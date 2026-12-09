@@ -33,8 +33,11 @@ transaction. An acknowledged hint alone does not pin the sender's opportunity. K
 receipt clocks; it cannot recover a lost, unselected pre-crash arrival time or guarantee every historical opportunity.
 
 The audit journal independently keeps its existing 256 KiB size batching and one-second short-tail durability timer;
-quotes do not create individual database commits. Its bounded queue, exact-chunk retries and backpressure remain in
-force. Audit records retain their original bytes and availability without becoming an advisory delivery queue.
+quotes do not create individual database commits. Default lossless callers retain bounded-queue backpressure and
+exact-chunk retries; the live execution worker uses `overflow: 'fail-incomplete'` with bounded uncompressed staging
+(16 MiB), off-thread `zlib.gzip` compression, and the 64 MiB compressed queue so a stalled database or extreme IEX burst
+marks capture `INCOMPLETE` and releases buffered chunks immediately instead of blocking live market projection. Audit
+records retain their original bytes and availability without becoming an advisory delivery queue.
 
 Kafka incorporation and SDK fetch/offset progress now trigger bootstrap checks directly. The original per-epoch
 bootstrap deadline remains a timer; there is no one-second readiness-discovery loop. A replacement epoch still

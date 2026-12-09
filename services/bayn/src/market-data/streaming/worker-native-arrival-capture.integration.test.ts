@@ -7,6 +7,7 @@ import {
   Cause,
   Clock,
   ConfigProvider,
+  Deferred,
   Effect,
   Exit,
   Fiber,
@@ -837,4 +838,131 @@ describePostgres('projection worker opt-in native arrival capture', () => {
       }).pipe(Effect.scoped),
     )
   }, 15_000)
+
+  test('stalled PostgreSQL chunk lock does not block live worker projection reads and drains cleanly once unblocked', async () => {
+    const locker = makeRuntime(database.url)
+    try {
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const { fixture, factory } = makeFixtureTransport()
+          const observedAtMs = Date.parse(fixture.input.query.observedAt)
+          const query = fixture.input.query
+          const locked = yield* Deferred.make<void>()
+          const releaseLock = yield* Deferred.make<void>()
+
+          const lockFiber = yield* Effect.promise(() =>
+            locker.runPromise(
+              Effect.gen(function* () {
+                const lockSql = yield* PgClient.PgClient
+                yield* lockSql.withTransaction(
+                  Effect.gen(function* () {
+                    yield* lockSql`LOCK TABLE native_arrival_chunks IN ACCESS EXCLUSIVE MODE`
+                    yield* Deferred.succeed(locked, undefined)
+                    yield* Deferred.await(releaseLock)
+                  }),
+                )
+              }),
+            ),
+          ).pipe(Effect.forkChild)
+          yield* Effect.addFinalizer(() =>
+            Deferred.succeed(releaseLock, undefined).pipe(Effect.andThen(Fiber.await(lockFiber)), Effect.asVoid),
+          )
+          yield* Deferred.await(locked)
+
+          const channel = new MessageChannel()
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              channel.port1.close()
+              channel.port2.close()
+            }),
+          )
+
+          const options = projectionWorkerOptions(
+            {
+              brokers: ['unused:9092'],
+              username: 'unused',
+              password: Redacted.make('unused-kafka-secret'),
+              groupPrefix: 'bayn-worker-pg-stall',
+              operationTimeoutMs: 5_000,
+              bootstrapTimeoutMs: 10_000,
+              timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+            },
+            fixture.manifest.marketSources,
+            nativeArrivalEpochFixture.build.sourceRevision,
+            {
+              database: {
+                operationTimeoutMs: 5_000,
+                postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+              },
+              build: nativeArrivalEpochFixture.build,
+            },
+          )
+
+          const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)
+          const marketReady = yield* waitForMarketReady(channel.port1).pipe(Effect.forkChild)
+          const worker = yield* projectionWorkerProgram(options, channel.port2, factory).pipe(
+            Effect.scoped,
+            Effect.provideService(Clock.Clock, makePinnedWallClock(observedAtMs - 5, observedAtMs)),
+            Effect.forkChild,
+          )
+          yield* Fiber.join(ready)
+          yield* Fiber.join(marketReady)
+
+          // Live worker projection serves complete cuts even while native_arrival_chunks writes are lock-blocked.
+          const readReply = yield* waitForPortMessage(channel.port1, 'Read', 1).pipe(Effect.forkChild)
+          channel.port1.postMessage({ operation: 'read', id: 1, query } satisfies ProjectionWorkerRequest)
+          const read = yield* Fiber.join(readReply)
+          expect(read.status.ready).toBe(true)
+          expect(read.value.consumerSequence).toBe(fixture.events.length)
+          const snapshot = Result.getOrThrow(constructStreamingSnapshot(read.value, query))
+          expect(snapshot.manifest.universeId).toBe(fixture.manifest.marketSources[0].universeId)
+
+          // Confirm the worker capture writer is genuinely waiting on the PG table lock while projection served reads.
+          yield* Effect.gen(function* () {
+            const waiting = yield* Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ count: Schema.Number })]))(
+              yield* sql`SELECT count(*)::int AS count FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND application_name = 'bayn-native-arrival'
+                  AND wait_event_type = 'Lock'`,
+            )
+            if (waiting[0].count === 0) return yield* Effect.fail('Capture writer has not reached PG chunk lock yet')
+          }).pipe(Effect.retry({ times: 40, schedule: Schedule.spaced('25 millis') }), Effect.orDie)
+
+          // Release the transient PG lock before shutdown; the bounded buffer drains and seals the complete prefix.
+          yield* Deferred.succeed(releaseLock, undefined)
+          yield* Fiber.join(lockFiber)
+
+          const stopped = yield* waitForPortMessage(channel.port1, 'Stopped', 2).pipe(Effect.forkChild)
+          channel.port1.postMessage({ operation: 'stop', id: 2 } satisfies ProjectionWorkerRequest)
+          yield* Fiber.join(stopped)
+          yield* awaitNoNativeArrivalConnections(sql)
+          yield* Fiber.interrupt(worker)
+
+          const endRows = yield* Schema.decodeUnknownEffect(
+            Schema.Tuple([
+              Schema.Struct({
+                status: Schema.String,
+                observed: Schema.Number,
+                durable: Schema.Number,
+              }),
+            ]),
+          )(
+            yield* sql`SELECT payload->>'status' AS status,
+              (payload->>'observedConsumerSequence')::int AS observed,
+              (payload->>'durableConsumerSequence')::int AS durable
+              FROM native_arrival_ends`,
+          )
+          expect(endRows[0]).toEqual({
+            status: 'STOPPED',
+            observed: fixture.events.length,
+            durable: fixture.events.length,
+          })
+          yield* assertZeroTradingTableRows(sql)
+        }).pipe(Effect.scoped),
+      )
+    } finally {
+      await locker.dispose()
+    }
+  }, 20_000)
 })
