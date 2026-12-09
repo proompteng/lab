@@ -37,20 +37,28 @@ const integer = (value: string | undefined): number | undefined => {
   return Number.isSafeInteger(parsed) ? parsed : undefined
 }
 
+// Canonical Bayn UTC instants require four-digit years (0000..9999); reject out-of-range provider headers.
+const maxCanonicalUtcEpochMillis = Date.UTC(9999, 11, 31, 23, 59, 59, 999)
+
+const canonicalEpochMillis = (millis: number): number =>
+  Number.isSafeInteger(millis) && millis >= 0 && millis <= maxCanonicalUtcEpochMillis ? millis : 0
+
 const resetTime = (value: string | undefined): number => {
   if (value === undefined) return 0
   const seconds = integer(value)
-  const millis = seconds === undefined ? Date.parse(value) : seconds * 1_000
-  return Number.isFinite(new Date(millis).getTime()) ? millis : 0
+  return canonicalEpochMillis(seconds === undefined ? Date.parse(value) : seconds * 1_000)
+}
+
+const retryAfterTime = (value: string | undefined, now: number): number => {
+  const seconds = integer(value)
+  return seconds === undefined ? resetTime(value) : canonicalEpochMillis(now + seconds * 1_000)
 }
 
 export const brokerReadBackoffUntil = (response: HttpClientResponse.HttpClientResponse, now: number) => {
-  const retry = response.headers['retry-after']
-  const seconds = integer(retry)
-  const retryTime = seconds === undefined ? resetTime(retry) : now + seconds * 1_000
-  const retryAt = Number.isFinite(new Date(retryTime).getTime()) ? retryTime : 0
+  const retryAt = retryAfterTime(response.headers['retry-after'], now)
   const resetAt = resetTime(response.headers['x-ratelimit-reset'])
-  if (response.status === 429) return Math.max(retryAt, resetAt > now ? resetAt : now + brokerObservationQuotaWindowMs)
+  const deadline = Math.max(retryAt, resetAt)
+  if (response.status === 429) return deadline > now ? deadline : now + brokerObservationQuotaWindowMs
   return retryAt > now ? retryAt : 0
 }
 
@@ -93,10 +101,7 @@ export const makeBrokerObservationBudget = Effect.gen(function* () {
       const reportedLimit = integer(response.headers['x-ratelimit-limit'])
       const remaining = integer(response.headers['x-ratelimit-remaining'])
       const windowEndsAt = resetTime(response.headers['x-ratelimit-reset'])
-      const retrySeconds = integer(response.headers['retry-after'])
-      const retryTime =
-        retrySeconds === undefined ? resetTime(response.headers['retry-after']) : now + retrySeconds * 1_000
-      const retryAtMs = Number.isSafeInteger(retryTime) ? retryTime : 0
+      const retryAtMs = retryAfterTime(response.headers['retry-after'], now)
       const resetAtMs = Math.max(windowEndsAt, retryAtMs)
       yield* Ref.update(state, (current) => {
         const limit = reportedLimit === undefined || reportedLimit === 0 ? current.limit : reportedLimit
