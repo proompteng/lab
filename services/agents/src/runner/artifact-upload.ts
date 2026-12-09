@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open, readFile, realpath } from 'node:fs/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
+  ArtifactUploadConfigurationError,
   normalizeArtifactKey,
   putS3Object,
   resolveArtifactUploadConfig,
@@ -19,6 +21,8 @@ import {
 import type { AgentProviderOutputArtifact } from './spec'
 
 const RUNNER_UPLOAD_TIMEOUT_MS = 30_000
+const MAX_RUNNER_UPLOAD_429_RETRIES = 20
+const READ_GROWTH_CHUNK_BYTES = 64 * 1024
 
 const normalizeNonEmpty = (value: string | undefined | null) => value?.trim() || null
 
@@ -42,6 +46,51 @@ const resolveRunnerArtifactTransportConfig = (
   return { baseUrl, tokenPath, runName, namespace, runUid }
 }
 
+const readBoundedHandle = async (
+  handle: Awaited<ReturnType<typeof open>>,
+  initialSize: number,
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> => {
+  const initial = new Uint8Array(Math.min(Math.max(0, initialSize), MAX_RUNNER_ARTIFACT_BYTES))
+  let offset = 0
+  while (offset < initial.byteLength) {
+    signal?.throwIfAborted()
+    const { bytesRead } = await handle.read(initial, offset, initial.byteLength - offset, null)
+    if (bytesRead === 0) break
+    offset += bytesRead
+  }
+  if (offset < initial.byteLength) {
+    return initial.subarray(0, offset)
+  }
+
+  // Probe boundedly beyond stat.size so a concurrently growing file cannot bypass the byte ceiling.
+  const extras: Uint8Array[] = []
+  let total = offset
+  for (;;) {
+    signal?.throwIfAborted()
+    const remaining = MAX_RUNNER_ARTIFACT_BYTES - total
+    const chunk = new Uint8Array(Math.min(READ_GROWTH_CHUNK_BYTES, remaining + 1))
+    const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, null)
+    if (bytesRead === 0) break
+    total += bytesRead
+    if (total > MAX_RUNNER_ARTIFACT_BYTES) {
+      throw new Error(`artifact exceeds maximum size of ${MAX_RUNNER_ARTIFACT_BYTES} bytes: ${filePath}`)
+    }
+    extras.push(chunk.subarray(0, bytesRead))
+  }
+  if (extras.length === 0) return initial
+
+  const merged = new Uint8Array(total)
+  merged.set(initial, 0)
+  let writeOffset = initial.byteLength
+  for (const part of extras) {
+    merged.set(part, writeOffset)
+    writeOffset += part.byteLength
+  }
+  return merged
+}
+
 const readStagedArtifactFile = async (filePath: string, signal?: AbortSignal) => {
   signal?.throwIfAborted()
   if (!isSafeArtifactStagingPath(filePath)) {
@@ -58,19 +107,19 @@ const readStagedArtifactFile = async (filePath: string, signal?: AbortSignal) =>
   if (isForbiddenStagingPath(resolved)) {
     throw new Error(`artifact staging path resolves to a forbidden location: ${filePath}`)
   }
-  const handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW)
+  const handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stats = await handle.stat()
     if (!stats.isFile()) {
       throw new Error(`artifact staging path is not a regular file: ${filePath}`)
     }
+    if (stats.dev !== linkStats.dev || stats.ino !== linkStats.ino) {
+      throw new Error(`artifact staging file changed while opening: ${filePath}`)
+    }
     if (stats.size > MAX_RUNNER_ARTIFACT_BYTES) {
       throw new Error(`artifact exceeds maximum size of ${MAX_RUNNER_ARTIFACT_BYTES} bytes: ${filePath}`)
     }
-    const body = await handle.readFile({ signal })
-    if (body.byteLength > MAX_RUNNER_ARTIFACT_BYTES) {
-      throw new Error(`artifact exceeds maximum size of ${MAX_RUNNER_ARTIFACT_BYTES} bytes: ${filePath}`)
-    }
+    const body = await readBoundedHandle(handle, stats.size, filePath, signal)
     const sha256 = createHash('sha256').update(body).digest('hex')
     return { body, sha256 }
   } finally {
@@ -109,31 +158,41 @@ const uploadViaRunnerTransport = async (
     const { body, sha256 } = await readStagedArtifactFile(path, signal)
     const timeout = AbortSignal.timeout(RUNNER_UPLOAD_TIMEOUT_MS)
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
-    // Read the kubelet-rotated Pod-bound token on demand; never log it or follow redirects.
-    const token = (await readFile(transport.tokenPath, { encoding: 'utf8', signal: deadline })).trim()
-    if (!token) {
-      throw new Error(`runner artifact upload token at ${transport.tokenPath} is empty`)
-    }
     const uploadUrl = new URL(
       runnerArtifactUploadPath(transport.runName, transport.namespace, artifact.name),
       transport.baseUrl,
     )
-    const response = await fetchImpl(uploadUrl, {
-      method: 'PUT',
-      redirect: 'error',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/octet-stream',
-        'x-agent-run-uid': transport.runUid,
-        [RUNNER_ARTIFACT_SHA256_HEADER]: sha256,
-      },
-      body: new Uint8Array(body).buffer,
-      signal: deadline,
-    })
-    if (!response.ok) {
-      const detail = await readErrorDetail(response)
+    let response: Response | null = null
+    for (let attempt = 0; attempt <= MAX_RUNNER_UPLOAD_429_RETRIES; attempt++) {
+      deadline.throwIfAborted()
+      // Read the kubelet-rotated Pod-bound token on demand; never log it or follow redirects.
+      const token = (await readFile(transport.tokenPath, { encoding: 'utf8', signal: deadline })).trim()
+      if (!token) {
+        throw new Error(`runner artifact upload token at ${transport.tokenPath} is empty`)
+      }
+      response = await fetchImpl(uploadUrl, {
+        method: 'PUT',
+        redirect: 'error',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/octet-stream',
+          'x-agent-run-uid': transport.runUid,
+          [RUNNER_ARTIFACT_SHA256_HEADER]: sha256,
+        },
+        body,
+        signal: deadline,
+      })
+      if (response.status !== 429 || attempt === MAX_RUNNER_UPLOAD_429_RETRIES) {
+        break
+      }
+      await response.body?.cancel().catch(() => undefined)
+      const backoffMs = Math.min(1_000, 50 * Math.min(attempt + 1, 6)) + Math.floor(Math.random() * 75)
+      await sleep(backoffMs, undefined, { signal: deadline })
+    }
+    if (!response || !response.ok) {
+      const detail = response ? await readErrorDetail(response) : null
       throw new Error(
-        `runner artifact upload failed for ${artifact.name}: HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
+        `runner artifact upload failed for ${artifact.name}: HTTP ${response?.status ?? 0}${detail ? `: ${detail}` : ''}`,
       )
     }
     const parsed = runnerArtifactUploadResponseSchema.safeParse(await response.json())
@@ -173,9 +232,17 @@ export const uploadOutputArtifacts = async (
 
   const env = options.env ?? process.env
   const fetchImpl = options.fetch ?? fetch
-  const config = resolveArtifactUploadConfig(env)
+  const transport = resolveRunnerArtifactTransportConfig(env)
+  let config: ReturnType<typeof resolveArtifactUploadConfig> = null
+  try {
+    config = resolveArtifactUploadConfig(env)
+  } catch (error) {
+    if (error instanceof ArtifactUploadConfigurationError && error.missingCredentials && transport) {
+      return uploadViaRunnerTransport(artifacts, transport, fetchImpl, options.signal)
+    }
+    throw error
+  }
   if (!config) {
-    const transport = resolveRunnerArtifactTransportConfig(env)
     if (transport) {
       return uploadViaRunnerTransport(artifacts, transport, fetchImpl, options.signal)
     }

@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { parseAllDocuments } from 'yaml'
@@ -16,10 +17,16 @@ import { buildRunSpecContext, resolveRunOutputArtifacts, submitJobRun } from '..
 import { observeJobRunner, runnerStatusOutputArtifacts } from '../server/agents-controller/runner-status'
 import { RESOURCE_MAP } from '../server/kube-types'
 import { createRunnerArtifactHandlers } from '../server/v1/runner-artifacts'
+import {
+  createRunnerListenerHandler,
+  createSteeringHandlers,
+  RUNNER_STEERING_MAX_BODY_BYTES,
+} from '../server/v1/steering'
 import { STEERING_AUDIENCE } from '../steering/schema'
 import { STEERING_RUN_RESOURCE } from '../steering/store'
 
 import { runAgyCliAdapter } from './agy-cli'
+import { uploadOutputArtifacts } from './artifact-upload'
 import type { AgentRunnerSpec } from './spec'
 
 const RUN_VERSION = 'agents.proompteng.ai/v1alpha1'
@@ -46,6 +53,40 @@ const readIncomingBody = async (request: IncomingMessage): Promise<Buffer> => {
   return Buffer.concat(chunks)
 }
 
+const toWebRequestStream = (req: IncomingMessage) => {
+  let closed = false
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+  const onData = (chunk: Buffer) => {
+    if (closed) return
+    streamController?.enqueue(new Uint8Array(chunk))
+  }
+  const onEnd = () => {
+    if (closed) return
+    closed = true
+    streamController?.close()
+  }
+  const onError = (error: Error) => {
+    if (closed) return
+    closed = true
+    streamController?.error(error)
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      streamController = controller
+      req.on('data', onData)
+      req.once('end', onEnd)
+      req.once('error', onError)
+    },
+    cancel() {
+      closed = true
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('error', onError)
+      req.resume()
+    },
+  })
+}
+
 type FakeRgwState = {
   objects: Map<string, Buffer>
   requests: Array<{
@@ -59,12 +100,17 @@ type FakeRgwState = {
   putStatusOverride?: number
   getStatusOverride?: number
   corruptReadback?: boolean
+  putDelayMs?: number
+  activePuts: number
+  maxConcurrentPuts: number
 }
 
 const startFakeRgw = async (bucket: string, accessKey: string) => {
   const state: FakeRgwState = {
     objects: new Map(),
     requests: [],
+    activePuts: 0,
+    maxConcurrentPuts: 0,
   }
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const body = await readIncomingBody(req)
@@ -88,20 +134,29 @@ const startFakeRgw = async (bucket: string, accessKey: string) => {
     }
 
     if (method === 'PUT') {
-      if (state.putStatusOverride !== undefined) {
-        record(state.putStatusOverride)
-        res.writeHead(state.putStatusOverride).end()
+      state.activePuts += 1
+      state.maxConcurrentPuts = Math.max(state.maxConcurrentPuts, state.activePuts)
+      try {
+        if (state.putDelayMs) {
+          await sleep(state.putDelayMs)
+        }
+        if (state.putStatusOverride !== undefined) {
+          record(state.putStatusOverride)
+          res.writeHead(state.putStatusOverride).end()
+          return
+        }
+        if (ifNoneMatch === '*' && state.objects.has(key)) {
+          record(412)
+          res.writeHead(412).end('PreconditionFailed')
+          return
+        }
+        state.objects.set(key, body)
+        record(200)
+        res.writeHead(200, { etag: `"${sha256Hex(body)}"` }).end()
         return
+      } finally {
+        state.activePuts -= 1
       }
-      if (ifNoneMatch === '*' && state.objects.has(key)) {
-        record(412)
-        res.writeHead(412).end('PreconditionFailed')
-        return
-      }
-      state.objects.set(key, body)
-      record(200)
-      res.writeHead(200, { etag: `"${sha256Hex(body)}"` }).end()
-      return
     }
 
     if (method === 'GET') {
@@ -116,9 +171,20 @@ const startFakeRgw = async (bucket: string, accessKey: string) => {
         res.writeHead(404).end('NoSuchKey')
         return
       }
+      // RFC 9110 / S3 GetObject: If-None-Match: * on an existing object returns 304 Not Modified.
+      if (ifNoneMatch === '*') {
+        record(304)
+        res.writeHead(304).end()
+        return
+      }
       const responseBody = state.corruptReadback ? Buffer.concat([stored, Buffer.from('corrupted')]) : stored
       record(200)
-      res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(responseBody)
+      res
+        .writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(responseBody.byteLength),
+        })
+        .end(responseBody)
       return
     }
 
@@ -150,6 +216,11 @@ const createControllerFixture = async (options: {
   bucket?: string
   includeArtifactSecret?: boolean
   podJobUid?: string
+  namespaces?: readonly string[]
+  env?: NodeJS.ProcessEnv
+  maxBytes?: number
+  maxConcurrentUploads?: number
+  maxInFlightBytes?: number
 }) => {
   const namespace = 'agents'
   const runName = (options.agentRun.metadata as { name: string }).name
@@ -210,6 +281,22 @@ const createControllerFixture = async (options: {
     get: vi.fn(async (kind: string, name: string, ns: string) =>
       structuredClone(resources.get(`${kind}/${ns}/${name}`) ?? null),
     ),
+    list: vi.fn(async () => ({ items: [] })),
+    logs: vi.fn(async () => ''),
+    createManifest: vi.fn(async (manifest: string, ns?: string | null) => {
+      const object = JSON.parse(manifest) as Record<string, unknown>
+      const metadata = (object.metadata as Record<string, unknown>) ?? {}
+      metadata.resourceVersion = '1'
+      object.metadata = metadata
+      resources.set(`configmap/${ns ?? namespace}/${String(metadata.name)}`, object)
+      return object
+    }),
+    patch: vi.fn(async (_resource: string, name: string, ns: string, patch: Record<string, unknown>) => {
+      const existing = resources.get(`configmap/${ns}/${name}`) ?? {}
+      const updated = { ...existing, data: patch.data }
+      resources.set(`configmap/${ns}/${name}`, updated)
+      return updated
+    }),
   }
 
   const caller: TokenReviewIdentity = {
@@ -232,41 +319,64 @@ const createControllerFixture = async (options: {
     return { ...caller, authenticated: false, audiences: [] }
   })
 
-  const handlers = createRunnerArtifactHandlers({
+  const artifactHandlers = createRunnerArtifactHandlers({
     kube,
     review,
-    namespaces: ['agents'],
+    namespaces: options.namespaces,
     env: {
       ...(options.rgwEndpoint ? { AGENTS_ARTIFACTS_ENDPOINT: options.rgwEndpoint } : {}),
       ...(options.bucket ? { AGENTS_ARTIFACTS_BUCKET: options.bucket } : {}),
+      ...options.env,
     },
+    maxBytes: options.maxBytes,
+    maxConcurrentUploads: options.maxConcurrentUploads,
+    maxInFlightBytes: options.maxInFlightBytes,
     now: () => new Date('2026-12-09T03:30:00.000Z'),
+  })
+  const steeringHandlers = createSteeringHandlers({
+    kube,
+    review,
+    checkAccess: vi.fn(async () => false),
+  })
+  const artifactUploadCalls = vi.fn()
+  const listener = createRunnerListenerHandler({
+    steering: () => steeringHandlers,
+    artifacts: () => ({
+      upload: (request, rawRunName, rawArtifactName) => {
+        artifactUploadCalls(rawRunName, rawArtifactName)
+        return artifactHandlers.upload(request, rawRunName, rawArtifactName)
+      },
+    }),
   })
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    const body = await readIncomingBody(req)
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const match = /^\/v1\/agent-runs\/([^/]+)\/artifacts\/([^/]+)$/.exec(url.pathname)
-    if (!match?.[1] || !match[2] || req.method !== 'PUT') {
-      res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'not found' }))
-      return
-    }
     const headers = new Headers()
     for (const [key, value] of Object.entries(req.headers)) {
       if (typeof value === 'string') headers.set(key, value)
       else if (Array.isArray(value)) headers.set(key, value.join(', '))
     }
+    const method = req.method ?? 'GET'
+    const canCarryBody = method !== 'GET' && method !== 'HEAD'
     const webReq = new Request(url, {
-      method: req.method,
+      method,
       headers,
-      body: new Uint8Array(body),
+      ...(canCarryBody
+        ? ({
+            body: toWebRequestStream(req),
+            duplex: 'half',
+          } as RequestInit)
+        : {}),
     })
-    const webRes = await handlers.upload(webReq, match[1], match[2])
+    const webRes = await listener(webReq)
     const responseBody = Buffer.from(await webRes.arrayBuffer())
     const responseHeaders: Record<string, string> = {}
     webRes.headers.forEach((value, key) => {
       responseHeaders[key] = value
     })
+    if (!req.complete) {
+      responseHeaders.connection = 'close'
+    }
     res.writeHead(webRes.status, responseHeaders).end(responseBody)
   })
 
@@ -279,6 +389,7 @@ const createControllerFixture = async (options: {
     baseUrl: `http://127.0.0.1:${address.port}`,
     kube,
     review,
+    artifactUploadCalls,
     resources,
     close: () => {
       server.closeAllConnections()
@@ -488,8 +599,10 @@ describe('agy-ultra private artifact handoff integration', () => {
     expect(rgw.state.requests[1]).toMatchObject({
       method: 'GET',
       path: `/agents-artifacts/${expectedKey}`,
+      ifNoneMatch: undefined,
       status: 200,
     })
+    expect(rgw.state.requests[1]?.authorization).not.toContain('if-none-match')
     expect(rgw.state.objects.get(expectedKey)?.toString('utf8')).toBe(canonicalPayload)
 
     // Runner terminal status records verified readback SHA-256 and propagates cleanly through observeJobRunner.
@@ -812,7 +925,7 @@ describe('agy-ultra private artifact handoff integration', () => {
       envDumpPath,
       symlinkTarget: secretFile,
     })
-    controller.review.mockClear()
+    controller.artifactUploadCalls.mockClear()
     await expect(
       runAgyCliAdapter(
         {
@@ -837,7 +950,7 @@ describe('agy-ultra private artifact handoff integration', () => {
         },
       ),
     ).rejects.toThrow('cannot be a symlink')
-    expect(controller.review).not.toHaveBeenCalled()
+    expect(controller.artifactUploadCalls).not.toHaveBeenCalled()
   })
 
   it('fails closed before Pod exit when storage credentials are missing, S3 is unavailable, readback is corrupted, or transport is unreachable', async () => {
@@ -966,5 +1079,306 @@ describe('agy-ultra private artifact handoff integration', () => {
     expect(unreachable.caught).not.toBeNull()
     expect(unreachable.status.status).toBe('failed')
     expect(unreachable.status.exitCode).toBe(1)
+  })
+
+  it('enforces the 4 KiB bound on steering and unmatched routes on the shared 16 MiB runner listener', async () => {
+    const { provider, agent } = loadAgyUltraManifests()
+    const rgw = await startFakeRgw('agents-artifacts', 'rgw-access-key')
+    onTestFinished(() => rgw.close())
+
+    const agentRun = {
+      metadata: { name: 'agy-ultra-bounds', namespace: 'agents', uid: 'run-uid-bounds' },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job' },
+        parameters: {
+          [RUNNER_ARTIFACT_PARAM_KEY]: JSON.stringify([
+            { name: 'payload', path: '/tmp/payload.bin', key: 'payload.bin' },
+          ]),
+        },
+      },
+      status: {
+        phase: 'Running',
+        runtimeRef: { type: 'job', name: 'agy-ultra-bounds-job', namespace: 'agents', uid: 'agy-ultra-bounds-job-uid' },
+      },
+    }
+    const controller = await createControllerFixture({
+      agentRun,
+      provider,
+      agent,
+      rgwEndpoint: rgw.endpoint,
+      bucket: 'agents-artifacts',
+      maxBytes: 128 * 1024,
+    })
+    onTestFinished(() => controller.close())
+
+    // 1. Valid steering poll works with no body.
+    const pollOk = await fetch(
+      new URL('/v1/agent-runs/agy-ultra-bounds/steering?namespace=agents&runner=true', controller.baseUrl),
+      {
+        method: 'GET',
+        headers: {
+          authorization: 'Bearer valid-steering-token',
+          'x-agent-run-uid': 'run-uid-bounds',
+        },
+      },
+    )
+    expect(pollOk.status).toBe(200)
+
+    // 2. Steering ack > 4 KiB fails with 413 before reaching Kubernetes auth/store.
+    controller.review.mockClear()
+    const oversizedAck = await fetch(
+      new URL(
+        '/v1/agent-runs/agy-ultra-bounds/steering/00000000-0000-4000-8000-000000000001/ack?namespace=agents',
+        controller.baseUrl,
+      ),
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer valid-steering-token',
+          'x-agent-run-uid': 'run-uid-bounds',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ status: 'applied', note: 'x'.repeat(RUNNER_STEERING_MAX_BODY_BYTES + 1) }),
+      },
+    )
+    expect(oversizedAck.status).toBe(413)
+    expect(controller.review).not.toHaveBeenCalled()
+
+    // 3. Unmatched route (e.g. operator /steer) with body > 4 KiB fails with 413.
+    const oversizedOther = await fetch(
+      new URL('/v1/agent-runs/agy-ultra-bounds/steer?namespace=agents', controller.baseUrl),
+      {
+        method: 'POST',
+        body: 'x'.repeat(RUNNER_STEERING_MAX_BODY_BYTES + 1),
+      },
+    )
+    expect(oversizedOther.status).toBe(413)
+
+    // 4. Artifact upload > 4 KiB succeeds while > maxBytes returns 413.
+    const validUploadBody = Buffer.alloc(64 * 1024, 0x42)
+    const uploadOk = await fetch(
+      new URL(runnerArtifactUploadPath('agy-ultra-bounds', 'agents', 'payload'), controller.baseUrl),
+      {
+        method: 'PUT',
+        headers: {
+          authorization: 'Bearer valid-steering-token',
+          'x-agent-run-uid': 'run-uid-bounds',
+          [RUNNER_ARTIFACT_SHA256_HEADER]: sha256Hex(validUploadBody),
+        },
+        body: validUploadBody,
+      },
+    )
+    expect(uploadOk.status).toBe(200)
+
+    const oversizedUploadBody = Buffer.alloc(128 * 1024 + 1, 0x43)
+    const oversizedUpload = await fetch(
+      new URL(runnerArtifactUploadPath('agy-ultra-bounds', 'agents', 'payload'), controller.baseUrl),
+      {
+        method: 'PUT',
+        headers: {
+          authorization: 'Bearer valid-steering-token',
+          'x-agent-run-uid': 'run-uid-bounds',
+          [RUNNER_ARTIFACT_SHA256_HEADER]: sha256Hex(oversizedUploadBody),
+        },
+        body: oversizedUploadBody,
+      },
+    )
+    expect(oversizedUpload.status).toBe(413)
+  })
+
+  it('bounds concurrency and in-flight memory under 20-way upload contention while completing all 20 verified uploads', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agy-private-handoff-20way-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+
+    const { provider, agent } = loadAgyUltraManifests()
+    const rgw = await startFakeRgw('agents-artifacts', 'rgw-access-key')
+    rgw.state.putDelayMs = 20
+    onTestFinished(() => rgw.close())
+
+    const tokenPath = join(dir, 'token')
+    await writeFile(tokenPath, 'valid-steering-token\n', { mode: 0o600 })
+
+    const artifactSpecs = await Promise.all(
+      Array.from({ length: 20 }, async (_, index) => {
+        const name = `shard-${index}`
+        const path = join(dir, `${name}.bin`)
+        const payload = Buffer.alloc(256 * 1024, index + 1)
+        await writeFile(path, payload)
+        return {
+          name,
+          path,
+          key: `${name}.bin`,
+          scopedKey: `agentruns/agents/agy-ultra-burst/run-uid-burst/${name}.bin`,
+          sha256: sha256Hex(payload),
+          bytes: payload.byteLength,
+        }
+      }),
+    )
+
+    const agentRun = {
+      metadata: { name: 'agy-ultra-burst', namespace: 'agents', uid: 'run-uid-burst' },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job' },
+        parameters: {
+          [RUNNER_ARTIFACT_PARAM_KEY]: JSON.stringify(
+            artifactSpecs.map(({ name, path, key }) => ({ name, path, key })),
+          ),
+        },
+      },
+      status: {
+        phase: 'Running',
+        runtimeRef: { type: 'job', name: 'agy-ultra-burst-job', namespace: 'agents', uid: 'agy-ultra-burst-job-uid' },
+      },
+    }
+
+    // Cap in-flight budget at 512 KiB (= at most 2 concurrent 256 KiB uploads) to prove both slot & byte bounds.
+    const controller = await createControllerFixture({
+      agentRun,
+      provider,
+      agent,
+      rgwEndpoint: rgw.endpoint,
+      bucket: 'agents-artifacts',
+      maxBytes: 512 * 1024,
+      maxConcurrentUploads: 4,
+      maxInFlightBytes: 512 * 1024,
+    })
+    onTestFinished(() => controller.close())
+
+    const env = {
+      AGENT_RUN_NAMESPACE: 'agents',
+      AGENT_RUN_NAME: 'agy-ultra-burst',
+      AGENT_RUN_UID: 'run-uid-burst',
+      AGENTS_STEERING_RUNNER_URL: controller.baseUrl,
+      AGENTS_STEERING_TOKEN_PATH: tokenPath,
+    }
+
+    const results = await Promise.all(
+      artifactSpecs.map((item) =>
+        uploadOutputArtifacts([{ name: item.name, path: item.path, key: item.scopedKey }], { env }),
+      ),
+    )
+
+    expect(rgw.state.maxConcurrentPuts).toBeLessThanOrEqual(2)
+    expect(rgw.state.objects.size).toBe(20)
+    for (let i = 0; i < artifactSpecs.length; i++) {
+      const expected = artifactSpecs[i]!
+      expect(results[i]).toEqual([
+        {
+          name: expected.name,
+          path: expected.path,
+          key: expected.scopedKey,
+          url: `s3://agents-artifacts/${expected.scopedKey}`,
+          sha256: expected.sha256,
+          bytes: expected.bytes,
+          verifiedReadback: true,
+        },
+      ])
+    }
+  })
+
+  it('rejects missing/directory/duplicate-key artifacts, oversized existing conflicts as 409, and out-of-scope default namespaces', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agy-private-handoff-edge-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+
+    const { provider, agent } = loadAgyUltraManifests()
+    const rgw = await startFakeRgw('agents-artifacts', 'rgw-access-key')
+    onTestFinished(() => rgw.close())
+
+    const agentRun = {
+      metadata: { name: 'agy-ultra-edge', namespace: 'agents', uid: 'run-uid-edge' },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job' },
+        parameters: {
+          [RUNNER_ARTIFACT_PARAM_KEY]: JSON.stringify([
+            { name: 'small-file', path: join(dir, 'small.json'), key: 'small.json' },
+          ]),
+        },
+      },
+      status: {
+        phase: 'Running',
+        runtimeRef: { type: 'job', name: 'agy-ultra-edge-job', namespace: 'agents', uid: 'agy-ultra-edge-job-uid' },
+      },
+    }
+
+    // 1. Duplicate resolved keys are rejected at controller resolution time.
+    const ctx = buildRunSpecContext(agentRun, agent, {}, {}, null, null)
+    expect(() =>
+      resolveRunOutputArtifacts(provider.spec as Record<string, unknown>, ctx, {
+        [RUNNER_ARTIFACT_PARAM_KEY]: JSON.stringify([
+          { name: 'first', path: '/tmp/first.json', key: 'shared.json' },
+          { name: 'second', path: '/tmp/second.json', key: 'shared.json' },
+        ]),
+      }),
+    ).toThrow('duplicate object key')
+
+    // 2. Default namespace scope fails closed to AGENTS_NAMESPACE ('agents') when AGENTS_CONTROLLER_NAMESPACES is unset.
+    const defaultScopeController = await createControllerFixture({
+      agentRun,
+      provider,
+      agent,
+      rgwEndpoint: rgw.endpoint,
+      bucket: 'agents-artifacts',
+      maxBytes: 64,
+    })
+    onTestFinished(() => defaultScopeController.close())
+
+    const otherNamespace = await fetch(
+      new URL(runnerArtifactUploadPath('agy-ultra-edge', 'other-ns', 'small-file'), defaultScopeController.baseUrl),
+      {
+        method: 'PUT',
+        headers: {
+          authorization: 'Bearer valid-steering-token',
+          'x-agent-run-uid': 'run-uid-edge',
+          [RUNNER_ARTIFACT_SHA256_HEADER]: sha256Hex('ok'),
+        },
+        body: 'ok',
+      },
+    )
+    expect(otherNamespace.status).toBe(403)
+
+    // 3. Existing S3 object larger than maxBytes returns 409 Conflict (not 502) on conditional PUT collision.
+    const runKey = 'agentruns/agents/agy-ultra-edge/run-uid-edge/small.json'
+    rgw.state.objects.set(runKey, Buffer.alloc(128, 0x7a))
+    const oversizedConflict = await fetch(
+      new URL(runnerArtifactUploadPath('agy-ultra-edge', 'agents', 'small-file'), defaultScopeController.baseUrl),
+      {
+        method: 'PUT',
+        headers: {
+          authorization: 'Bearer valid-steering-token',
+          'x-agent-run-uid': 'run-uid-edge',
+          [RUNNER_ARTIFACT_SHA256_HEADER]: sha256Hex('tiny'),
+        },
+        body: 'tiny',
+      },
+    )
+    expect(oversizedConflict.status).toBe(409)
+
+    // 4. Missing file and directory fail closed in runner before contacting controller.
+    const tokenPath = join(dir, 'token')
+    await writeFile(tokenPath, 'valid-steering-token\n', { mode: 0o600 })
+    const dirArtifact = join(dir, 'as-dir')
+    await mkdir(dirArtifact)
+    const runnerEnv = {
+      AGENT_RUN_NAMESPACE: 'agents',
+      AGENT_RUN_NAME: 'agy-ultra-edge',
+      AGENT_RUN_UID: 'run-uid-edge',
+      AGENTS_STEERING_RUNNER_URL: defaultScopeController.baseUrl,
+      AGENTS_STEERING_TOKEN_PATH: tokenPath,
+    }
+    defaultScopeController.review.mockClear()
+    await expect(
+      uploadOutputArtifacts([{ name: 'small-file', path: join(dir, 'does-not-exist.json'), key: runKey }], {
+        env: runnerEnv,
+      }),
+    ).rejects.toThrow()
+    await expect(
+      uploadOutputArtifacts([{ name: 'small-file', path: dirArtifact, key: runKey }], {
+        env: runnerEnv,
+      }),
+    ).rejects.toThrow('not a regular file')
+    expect(defaultScopeController.review).not.toHaveBeenCalled()
   })
 })

@@ -21,12 +21,24 @@ import { buildRunSpecContext, resolveRunOutputArtifacts } from '../agents-contro
 import { resolveParameters } from '../agents-controller/run-utils'
 import { errorResponse, okResponse } from '../http'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from '../kube-types'
+import { parseNamespaceScopeEnv } from '../namespace-scope'
 import { asRecord, asString, readNested } from '../primitives'
 import { ArtifactStorageUnavailableError, readNamespaceArtifactStorage } from '../run-artifact-storage'
-import { createSteeringAuthenticator, steeringBearer, steeringTarget, verifySteeringRunner } from './steering-auth'
+import {
+  createSteeringAuthenticator,
+  parseBoundedContentLength,
+  steeringBearer,
+  steeringTarget,
+  verifySteeringRunner,
+} from './steering-auth'
 
 const UPLOAD_READ_TIMEOUT_MS = 30_000
 const UPLOAD_S3_TIMEOUT_MS = 30_000
+export const DEFAULT_MAX_CONCURRENT_RUNNER_UPLOADS = 4
+export const DEFAULT_MAX_IN_FLIGHT_RUNNER_UPLOAD_BYTES = 32 * 1024 * 1024
+
+const EMPTY_BYTES = new Uint8Array(0)
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 
 type RunnerArtifactsDependencies = {
   kube: Pick<KubernetesClient, 'get'>
@@ -36,16 +48,18 @@ type RunnerArtifactsDependencies = {
   now?: () => Date
   namespaces?: readonly string[]
   maxBytes?: number
+  maxConcurrentUploads?: number
+  maxInFlightBytes?: number
 }
 
-const parseAllowedNamespaces = (env: NodeJS.ProcessEnv, explicit?: readonly string[]) => {
+const resolveAllowedNamespaces = (env: NodeJS.ProcessEnv, explicit?: readonly string[]) => {
   if (explicit) return explicit
-  const raw = env.AGENTS_CONTROLLER_NAMESPACES?.trim()
-  if (!raw) return ['*']
-  return raw
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean)
+  const fallbackNamespace = env.AGENTS_NAMESPACE?.trim() || 'agents'
+  return parseNamespaceScopeEnv(
+    'AGENTS_CONTROLLER_NAMESPACES',
+    { fallback: [fallbackNamespace], label: 'runner artifacts' },
+    env,
+  )
 }
 
 const resolveActiveRunParameters = (
@@ -72,46 +86,82 @@ const resolveActiveRunParameters = (
   return merged
 }
 
-const readBoundedBody = async (request: Request, maxBytes: number) => {
-  const contentLengthHeader = request.headers.get('content-length')
-  if (contentLengthHeader !== null) {
-    if (!/^\d+$/.test(contentLengthHeader.trim())) {
-      throw new SteeringError(400, 'Invalid artifact Content-Length header')
-    }
-    if (Number(contentLengthHeader) > maxBytes) {
-      throw new SteeringError(413, `Artifact exceeds maximum size of ${maxBytes} bytes`)
-    }
+const assembleChunks = (chunks: Uint8Array[], size: number): Uint8Array => {
+  if (size === 0) return EMPTY_BYTES
+  if (chunks.length === 1) return chunks[0]!
+  const out = new Uint8Array(size)
+  let offset = 0
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+    chunks[i] = EMPTY_BYTES
   }
+  chunks.length = 0
+  return out
+}
+
+const readBoundedBody = async (request: Request, maxBytes: number, contentLength: number | null) => {
   const reader = request.body?.getReader()
-  if (!reader) return { body: Buffer.alloc(0), sha256: createHash('sha256').digest('hex') }
+  if (!reader) {
+    if (contentLength !== null && contentLength > 0) {
+      throw new SteeringError(400, 'Artifact upload body length does not match Content-Length')
+    }
+    return { body: EMPTY_BYTES, sha256: EMPTY_SHA256 }
+  }
   const timeout = AbortSignal.timeout(UPLOAD_READ_TIMEOUT_MS)
   const signal = AbortSignal.any([request.signal, timeout])
   const cancel = () => void reader.cancel().catch(() => undefined)
   signal.addEventListener('abort', cancel, { once: true })
   const chunks: Uint8Array[] = []
+  let fixedBuffer: Uint8Array<ArrayBuffer> | null = null
   const hash = createHash('sha256')
   let size = 0
+  let ended = false
   try {
     for (;;) {
       signal.throwIfAborted()
       const part = await reader.read()
-      if (part.done) break
-      size += part.value.byteLength
-      if (size > maxBytes) {
+      if (part.done) {
+        ended = true
+        break
+      }
+      const chunk = part.value
+      const nextSize = size + chunk.byteLength
+      if (nextSize > maxBytes) {
         throw new SteeringError(413, `Artifact exceeds maximum size of ${maxBytes} bytes`)
       }
-      hash.update(part.value)
-      chunks.push(part.value)
+      if (contentLength !== null && nextSize > contentLength) {
+        throw new SteeringError(400, 'Artifact upload body length does not match Content-Length')
+      }
+      hash.update(chunk)
+      if (contentLength !== null) {
+        if (chunk.byteLength > 0) {
+          // Allocate the single target buffer only once bytes arrive so aborted headers cannot pin memory.
+          fixedBuffer ??= new Uint8Array(contentLength)
+          fixedBuffer.set(chunk, size)
+        }
+      } else if (chunk.byteLength > 0) {
+        chunks.push(chunk)
+      }
+      size = nextSize
     }
     signal.throwIfAborted()
-    return { body: Buffer.concat(chunks, size), sha256: hash.digest('hex') }
+    if (contentLength !== null && size !== contentLength) {
+      throw new SteeringError(400, 'Artifact upload body length does not match Content-Length')
+    }
+    return {
+      body: fixedBuffer ?? assembleChunks(chunks, size),
+      sha256: hash.digest('hex'),
+    }
   } catch (error) {
     if (error instanceof SteeringError) throw error
     if (timeout.aborted) throw new SteeringError(408, 'Artifact upload request timed out')
     throw new SteeringError(400, 'Artifact upload body could not be read')
   } finally {
     signal.removeEventListener('abort', cancel)
-    cancel()
+    if (!ended) cancel()
+    reader.releaseLock()
   }
 }
 
@@ -120,12 +170,23 @@ export const createRunnerArtifactHandlers = (dependencies: RunnerArtifactsDepend
   const env = dependencies.env ?? process.env
   const fetchImpl = dependencies.fetch ?? fetch
   const now = dependencies.now ?? (() => new Date())
-  const allowedNamespaces = parseAllowedNamespaces(env, dependencies.namespaces)
+  const allowedNamespaces = resolveAllowedNamespaces(env, dependencies.namespaces)
   const maxBytes = dependencies.maxBytes ?? MAX_RUNNER_ARTIFACT_BYTES
+  const maxConcurrentUploads = Math.max(1, dependencies.maxConcurrentUploads ?? DEFAULT_MAX_CONCURRENT_RUNNER_UPLOADS)
+  const maxInFlightBytes = Math.max(
+    maxBytes,
+    dependencies.maxInFlightBytes ?? DEFAULT_MAX_IN_FLIGHT_RUNNER_UPLOAD_BYTES,
+  )
+  let activeUploads = 0
+  let inFlightBytes = 0
 
   return {
     upload: async (request: Request, rawRunName: string, rawArtifactName: string): Promise<Response> => {
+      let bodyConsumed = false
       const finalize = (response: Response) => {
+        if (!bodyConsumed) {
+          void request.body?.cancel().catch(() => undefined)
+        }
         response.headers.set('cache-control', 'no-store')
         response.headers.set('x-content-type-options', 'nosniff')
         return response
@@ -154,138 +215,151 @@ export const createRunnerArtifactHandlers = (dependencies: RunnerArtifactsDepend
         if (!RUNNER_ARTIFACT_SHA256_RE.test(expectedSha256)) {
           return finalize(errorResponse(`Valid ${RUNNER_ARTIFACT_SHA256_HEADER} header is required`, 400))
         }
-        const contentLengthHeader = request.headers.get('content-length')
-        if (contentLengthHeader !== null) {
-          if (!/^\d+$/.test(contentLengthHeader.trim())) {
-            return finalize(errorResponse('Invalid artifact Content-Length header', 400))
-          }
-          if (Number(contentLengthHeader) > maxBytes) {
-            return finalize(errorResponse(`Artifact exceeds maximum size of ${maxBytes} bytes`, 413))
-          }
-        }
-
-        const token = steeringBearer(request)
-        let caller: Awaited<ReturnType<typeof review>>
-        try {
-          caller = await review(token, STEERING_AUDIENCE)
-        } catch {
-          return finalize(errorResponse('Artifact upload could not verify runner identity', 503))
-        }
-        if (!caller.authenticated || caller.error || !caller.audiences.includes(STEERING_AUDIENCE)) {
-          return finalize(errorResponse('Invalid runner token', 401))
-        }
-
-        let run: Awaited<ReturnType<typeof loadSteeringRun>>
-        try {
-          run = await loadSteeringRun(target, (name, namespace) => kube.get(STEERING_RUN_RESOURCE, name, namespace))
-          await verifySteeringRunner(caller, kube, run, request.headers.get('x-agent-run-uid'))
-        } catch (error) {
-          if (error instanceof SteeringError) return finalize(errorResponse(error.message, error.status))
-          return finalize(errorResponse('Artifact upload could not verify AgentRun ownership', 503))
-        }
-
-        const runRaw = asRecord(run.raw) ?? {}
-        const agentName = asString(readNested(runRaw, ['spec', 'agentRef', 'name']))?.trim()
-        if (!agentName) {
-          return finalize(errorResponse('AgentRun is missing agentRef', 403))
-        }
-        let agent: Record<string, unknown> | null
-        let provider: Record<string, unknown> | null
-        try {
-          agent = await kube.get(RESOURCE_MAP.Agent, agentName, target.namespace)
-          const providerName = asString(readNested(agent, ['spec', 'providerRef', 'name']))?.trim()
-          provider =
-            agent && !readNested(agent, ['metadata', 'deletionTimestamp']) && providerName
-              ? await kube.get(RESOURCE_MAP.AgentProvider, providerName, target.namespace)
-              : null
-        } catch {
-          return finalize(errorResponse('Artifact upload could not resolve AgentProvider configuration', 503))
-        }
-        if (!agent || !provider || readNested(provider, ['metadata', 'deletionTimestamp'])) {
-          return finalize(errorResponse('AgentProvider for this AgentRun is unavailable', 403))
-        }
-
-        const parameters = resolveActiveRunParameters(runRaw, asRecord(run.status?.runtimeRef) ?? undefined)
-        const context = buildRunSpecContext(
-          runRaw,
-          agent,
-          {},
-          parameters,
-          null,
-          asRecord(readNested(runRaw, ['status', 'vcs'])),
+        const contentLength = parseBoundedContentLength(
+          request,
+          maxBytes,
+          `Artifact exceeds maximum size of ${maxBytes} bytes`,
+          'Invalid artifact Content-Length header',
         )
-        let declaredKey: string | null = null
+        const token = steeringBearer(request)
+
+        const reservedBytes = contentLength ?? maxBytes
+        if (activeUploads >= maxConcurrentUploads || inFlightBytes + reservedBytes > maxInFlightBytes) {
+          const busy = finalize(errorResponse('Artifact upload concurrency budget reached; retry shortly', 429))
+          busy.headers.set('retry-after', '1')
+          return busy
+        }
+
+        activeUploads += 1
+        inFlightBytes += reservedBytes
         try {
-          const { declaredArtifacts } = resolveRunOutputArtifacts(asRecord(provider.spec) ?? {}, context, parameters)
-          const authorizedArtifacts = withDerivedRunnerLogKey(
-            declaredArtifacts.map((entry) => ({
-              name: asString(entry.name) ?? '',
-              path: asString(entry.path) ?? undefined,
-              key: asString(entry.key) ?? undefined,
-              url: asString(entry.url) ?? undefined,
-            })),
-            true,
+          let caller: Awaited<ReturnType<typeof review>>
+          try {
+            caller = await review(token, STEERING_AUDIENCE)
+          } catch {
+            return finalize(errorResponse('Artifact upload could not verify runner identity', 503))
+          }
+          if (!caller.authenticated || caller.error || !caller.audiences.includes(STEERING_AUDIENCE)) {
+            return finalize(errorResponse('Invalid runner token', 401))
+          }
+
+          let run: Awaited<ReturnType<typeof loadSteeringRun>>
+          try {
+            run = await loadSteeringRun(target, (name, namespace) => kube.get(STEERING_RUN_RESOURCE, name, namespace))
+            await verifySteeringRunner(caller, kube, run, request.headers.get('x-agent-run-uid'))
+          } catch (error) {
+            if (error instanceof SteeringError) return finalize(errorResponse(error.message, error.status))
+            return finalize(errorResponse('Artifact upload could not verify AgentRun ownership', 503))
+          }
+
+          const runRaw = asRecord(run.raw) ?? {}
+          const agentName = asString(readNested(runRaw, ['spec', 'agentRef', 'name']))?.trim()
+          if (!agentName) {
+            return finalize(errorResponse('AgentRun is missing agentRef', 403))
+          }
+          let agent: Record<string, unknown> | null
+          let provider: Record<string, unknown> | null
+          try {
+            agent = await kube.get(RESOURCE_MAP.Agent, agentName, target.namespace)
+            const providerName = asString(readNested(agent, ['spec', 'providerRef', 'name']))?.trim()
+            provider =
+              agent && !readNested(agent, ['metadata', 'deletionTimestamp']) && providerName
+                ? await kube.get(RESOURCE_MAP.AgentProvider, providerName, target.namespace)
+                : null
+          } catch {
+            return finalize(errorResponse('Artifact upload could not resolve AgentProvider configuration', 503))
+          }
+          if (!agent || !provider || readNested(provider, ['metadata', 'deletionTimestamp'])) {
+            return finalize(errorResponse('AgentProvider for this AgentRun is unavailable', 403))
+          }
+
+          const parameters = resolveActiveRunParameters(runRaw, asRecord(run.status?.runtimeRef) ?? undefined)
+          const context = buildRunSpecContext(
+            runRaw,
+            agent,
+            {},
+            parameters,
+            null,
+            asRecord(readNested(runRaw, ['status', 'vcs'])),
           )
-          const match = authorizedArtifacts.find((entry) => entry.name === decodedArtifactName)
-          const candidateKey = match?.key?.trim() ?? ''
-          if (candidateKey && isRunScopedArtifactKey(candidateKey, run.identity)) {
-            declaredKey = candidateKey
+          let declaredKey: string | null = null
+          try {
+            const { declaredArtifacts } = resolveRunOutputArtifacts(asRecord(provider.spec) ?? {}, context, parameters)
+            const authorizedArtifacts = withDerivedRunnerLogKey(
+              declaredArtifacts.map((entry) => ({
+                name: asString(entry.name) ?? '',
+                path: asString(entry.path) ?? undefined,
+                key: asString(entry.key) ?? undefined,
+                url: asString(entry.url) ?? undefined,
+              })),
+              true,
+            )
+            const match = authorizedArtifacts.find((entry) => entry.name === decodedArtifactName)
+            const candidateKey = match?.key?.trim() ?? ''
+            if (candidateKey && isRunScopedArtifactKey(candidateKey, run.identity)) {
+              declaredKey = candidateKey
+            }
+          } catch {
+            return finalize(errorResponse('AgentRun artifact declaration is invalid', 403))
           }
-        } catch {
-          return finalize(errorResponse('AgentRun artifact declaration is invalid', 403))
-        }
-        if (!declaredKey) {
-          return finalize(errorResponse(`Artifact "${decodedArtifactName}" is not authorized for this AgentRun`, 403))
-        }
+          if (!declaredKey) {
+            return finalize(errorResponse(`Artifact "${decodedArtifactName}" is not authorized for this AgentRun`, 403))
+          }
 
-        let storageConfig: Awaited<ReturnType<typeof readNamespaceArtifactStorage>>
-        try {
-          storageConfig = await readNamespaceArtifactStorage(kube, target.namespace, env)
-        } catch (error) {
-          if (error instanceof ArtifactStorageUnavailableError) {
-            return finalize(errorResponse(error.message, 503))
+          let storageConfig: Awaited<ReturnType<typeof readNamespaceArtifactStorage>>
+          try {
+            storageConfig = await readNamespaceArtifactStorage(kube, target.namespace, env)
+          } catch (error) {
+            if (error instanceof ArtifactStorageUnavailableError) {
+              return finalize(errorResponse(error.message, 503))
+            }
+            return finalize(errorResponse('Artifact storage is unavailable', 503))
           }
-          return finalize(errorResponse('Artifact storage is unavailable', 503))
-        }
 
-        const { body, sha256: computedSha256 } = await readBoundedBody(request, maxBytes)
-        if (computedSha256 !== expectedSha256) {
-          return finalize(errorResponse('Artifact body SHA-256 does not match declared header', 400))
-        }
+          bodyConsumed = true
+          const { body, sha256: computedSha256 } = await readBoundedBody(request, maxBytes, contentLength)
+          if (computedSha256 !== expectedSha256) {
+            return finalize(errorResponse('Artifact body SHA-256 does not match declared header', 400))
+          }
 
-        try {
-          const receipt = await putAndVerifyS3Object({
-            config: storageConfig,
-            key: declaredKey,
-            body,
-            expectedSha256,
-            ifNoneMatch: '*',
-            maxBytes,
-            fetch: fetchImpl,
-            now: now(),
-            timeoutMs: UPLOAD_S3_TIMEOUT_MS,
-            signal: request.signal,
-          })
-          return finalize(
-            okResponse({
-              ok: true,
-              artifact: {
-                name: decodedArtifactName,
-                ...receipt,
-              },
-            }),
-          )
-        } catch (error) {
-          if (error instanceof ArtifactConflictError) {
-            return finalize(errorResponse(error.message, 409))
+          try {
+            const receipt = await putAndVerifyS3Object({
+              config: storageConfig,
+              key: declaredKey,
+              body,
+              bodySha256: computedSha256,
+              expectedSha256,
+              ifNoneMatch: '*',
+              maxBytes,
+              fetch: fetchImpl,
+              now: now(),
+              timeoutMs: UPLOAD_S3_TIMEOUT_MS,
+              signal: request.signal,
+            })
+            return finalize(
+              okResponse({
+                ok: true,
+                artifact: {
+                  name: decodedArtifactName,
+                  ...receipt,
+                },
+              }),
+            )
+          } catch (error) {
+            if (error instanceof ArtifactConflictError) {
+              return finalize(errorResponse(error.message, 409))
+            }
+            if (error instanceof ArtifactVerificationError) {
+              return finalize(errorResponse('Artifact readback SHA-256 verification failed', 502))
+            }
+            if (error instanceof ArtifactStorageError) {
+              return finalize(errorResponse('Artifact storage upload or readback failed', 503))
+            }
+            return finalize(errorResponse('Artifact storage is unavailable', 503))
           }
-          if (error instanceof ArtifactVerificationError) {
-            return finalize(errorResponse('Artifact readback SHA-256 verification failed', 502))
-          }
-          if (error instanceof ArtifactStorageError) {
-            return finalize(errorResponse('Artifact storage upload or readback failed', 503))
-          }
-          return finalize(errorResponse('Artifact storage is unavailable', 503))
+        } finally {
+          activeUploads -= 1
+          inFlightBytes -= reservedBytes
         }
       } catch (error) {
         if (error instanceof SteeringError) {

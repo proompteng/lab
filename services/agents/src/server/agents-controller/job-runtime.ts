@@ -277,31 +277,12 @@ const buildProviderSecretEnv = (providerSpec: Record<string, unknown>): EnvVar[]
 
 const { buildEventPayload } = createImplementationContractTools(resolveParam)
 
-export const renderProviderOutputArtifacts = (
+const normalizeProviderOutputArtifacts = (
   providerSpec: Record<string, unknown>,
-  context: Record<string, unknown>,
-): Array<Record<string, unknown>> => {
+  context?: Record<string, unknown>,
+): DeclaredOutputArtifact[] => {
   const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
-  return outputArtifacts
-    .map((artifact): Record<string, unknown> | null => {
-      const record = asRecord(artifact)
-      const name = asString(record?.name)?.trim()
-      if (!name) return null
-      const path = asString(record?.path)
-      const key = asString(record?.key)
-      const url = asString(record?.url)
-      return {
-        name,
-        ...(path ? { path: renderTemplate(path, context) } : {}),
-        ...(key ? { key: renderTemplate(key, context) } : {}),
-        ...(url ? { url: renderTemplate(url, context) } : {}),
-      }
-    })
-    .filter((artifact): artifact is Record<string, unknown> => artifact !== null)
-}
-
-const normalizeRawProviderOutputArtifacts = (providerSpec: Record<string, unknown>): DeclaredOutputArtifact[] => {
-  const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+  const render = (value: string) => (context ? renderTemplate(value, context) : value)
   return outputArtifacts
     .map((artifact): DeclaredOutputArtifact | null => {
       const record = asRecord(artifact)
@@ -312,13 +293,18 @@ const normalizeRawProviderOutputArtifacts = (providerSpec: Record<string, unknow
       const url = asString(record?.url)
       return {
         name,
-        ...(path ? { path } : {}),
-        ...(key ? { key } : {}),
-        ...(url ? { url } : {}),
+        ...(path ? { path: render(path) } : {}),
+        ...(key ? { key: render(key) } : {}),
+        ...(url ? { url: render(url) } : {}),
       }
     })
     .filter((artifact): artifact is DeclaredOutputArtifact => artifact !== null)
 }
+
+export const renderProviderOutputArtifacts = (
+  providerSpec: Record<string, unknown>,
+  context: Record<string, unknown>,
+): Array<Record<string, unknown>> => normalizeProviderOutputArtifacts(providerSpec, context)
 
 const runScopeFromContext = (context: Record<string, unknown>): RunArtifactScope | null => {
   const agentRun = asRecord(context.agentRun)
@@ -334,8 +320,8 @@ export const resolveRunOutputArtifacts = (
   context: Record<string, unknown>,
   parameters: Record<string, string>,
 ) => {
-  const renderedProvider = renderProviderOutputArtifacts(providerSpec, context) as DeclaredOutputArtifact[]
-  const rawProvider = normalizeRawProviderOutputArtifacts(providerSpec)
+  const renderedProvider = normalizeProviderOutputArtifacts(providerSpec, context)
+  const rawProvider = normalizeProviderOutputArtifacts(providerSpec)
   const parameterArtifacts = parseDeclaredOutputArtifactsParameter(
     parameters[RUNNER_ARTIFACT_PARAM_KEY],
     runScopeFromContext(context),

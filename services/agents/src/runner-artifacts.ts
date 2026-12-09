@@ -69,7 +69,16 @@ export const isSafeArtifactKey = (raw: string): boolean => {
 }
 
 export const isRunScopedArtifactKey = (raw: string, scope: RunArtifactScope): boolean => {
-  if (!scope.namespace || !scope.name || !scope.uid) return false
+  if (
+    !scope.namespace ||
+    !scope.name ||
+    !scope.uid ||
+    scope.namespace.includes('/') ||
+    scope.name.includes('/') ||
+    scope.uid.includes('/')
+  ) {
+    return false
+  }
   if (!isSafeArtifactKey(raw)) return false
   const prefix = runScopedArtifactPrefix(scope)
   return raw.startsWith(prefix) && raw.length > prefix.length
@@ -110,7 +119,8 @@ export const parseDeclaredOutputArtifactsParameter = (
   }
 
   const prefix = runScopedArtifactPrefix(scope)
-  const seen = new Set<string>()
+  const seenNames = new Set<string>()
+  const seenKeys = new Set<string>()
   const output: Array<{ name: string; path: string; key: string }> = []
 
   for (const item of parsed) {
@@ -121,10 +131,10 @@ export const parseDeclaredOutputArtifactsParameter = (
       )
     }
     const { name, path, key: rawKey } = validated.data
-    if (seen.has(name)) {
+    if (seenNames.has(name)) {
       throw new Error(`parameters.${RUNNER_ARTIFACT_PARAM_KEY} contains duplicate artifact name "${name}"`)
     }
-    seen.add(name)
+    seenNames.add(name)
     if (!isSafeArtifactStagingPath(path)) {
       throw new Error(`parameters.${RUNNER_ARTIFACT_PARAM_KEY} artifact "${name}" has an unsafe staging path`)
     }
@@ -149,6 +159,10 @@ export const parseDeclaredOutputArtifactsParameter = (
     if (!isRunScopedArtifactKey(scopedKey, scope)) {
       throw new Error(`parameters.${RUNNER_ARTIFACT_PARAM_KEY} artifact "${name}" resolved key is invalid or too long`)
     }
+    if (seenKeys.has(scopedKey)) {
+      throw new Error(`parameters.${RUNNER_ARTIFACT_PARAM_KEY} contains duplicate object key for "${name}"`)
+    }
+    seenKeys.add(scopedKey)
     output.push({ name, path, key: scopedKey })
   }
 

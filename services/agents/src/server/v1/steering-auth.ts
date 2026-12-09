@@ -21,6 +21,27 @@ export const steeringBearer = (request: Request) => {
   return token
 }
 
+export const parseBoundedContentLength = (
+  request: Request,
+  maxBytes: number,
+  tooLargeMessage: string,
+  invalidMessage = 'Invalid Content-Length header',
+): number | null => {
+  const raw = request.headers.get('content-length')
+  if (raw === null) return null
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    void request.body?.cancel().catch(() => undefined)
+    throw new SteeringError(400, invalidMessage)
+  }
+  const bytes = Number(trimmed)
+  if (!Number.isSafeInteger(bytes) || bytes > maxBytes) {
+    void request.body?.cancel().catch(() => undefined)
+    throw new SteeringError(413, tooLargeMessage)
+  }
+  return bytes
+}
+
 type Run = {
   identity: RunIdentity
   status?: { phase?: string; runtimeRef?: { name?: string; namespace?: string; uid?: string; type: string } }

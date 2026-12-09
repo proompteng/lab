@@ -22,6 +22,7 @@ import { runnerArtifactHandlers } from './runner-artifacts'
 import {
   authorizeSteeringOperator,
   createSteeringAuthenticator,
+  parseBoundedContentLength,
   type ReviewAccess,
   rejectRunnerOperator,
   steeringBearer,
@@ -30,6 +31,7 @@ import {
 } from './steering-auth'
 
 export { steeringTarget }
+export const RUNNER_STEERING_MAX_BODY_BYTES = 4096
 
 type Dependencies = {
   kube: Pick<KubernetesClient, 'get' | 'list' | 'logs' | 'createManifest' | 'patch'>
@@ -81,10 +83,12 @@ export const createSteeringOperations = (kube: Dependencies['kube'] = createKube
 
 // Limit memory before decoding; message validation enforces the smaller decoded UTF-8 limit.
 const boundedJson = async (request: Request, maxBytes: number) => {
+  parseBoundedContentLength(request, maxBytes, 'Steering request body is too large')
   const reader = request.body?.getReader()
   if (!reader) throw new SteeringError(400, 'A JSON body is required')
   const chunks: Uint8Array[] = []
   let size = 0
+  let ended = false
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(3_000)])
   const cancel = () => void reader.cancel().catch(() => undefined)
   signal.addEventListener('abort', cancel, { once: true })
@@ -92,30 +96,35 @@ const boundedJson = async (request: Request, maxBytes: number) => {
     for (;;) {
       signal.throwIfAborted()
       const part = await reader.read()
-      if (part.done) break
+      if (part.done) {
+        ended = true
+        break
+      }
       size += part.value.length
       if (size > maxBytes) throw new SteeringError(413, 'Steering request body is too large')
       chunks.push(part.value)
     }
     signal.throwIfAborted()
-    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
+    return JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as unknown
   } catch (error) {
     if (error instanceof SteeringError) throw error
     throw new SteeringError(400, 'Invalid steering JSON body')
   } finally {
     signal.removeEventListener('abort', cancel)
-    cancel()
+    if (!ended) cancel()
+    reader.releaseLock()
   }
 }
 
 export const createSteeringHandlers = (dependencies: Dependencies) => {
   const { kube, review, checkAccess } = dependencies
   const { store, readRun, enqueue, inspect } = createSteeringOperations(kube)
-  const withError = async (run: () => Promise<Response>) => {
+  const withError = async (request: Request, run: () => Promise<Response>) => {
     let response: Response
     try {
       response = await run()
     } catch (error) {
+      void request.body?.cancel().catch(() => undefined)
       response =
         error instanceof SteeringError
           ? errorResponse(error.message, error.status)
@@ -144,14 +153,14 @@ export const createSteeringHandlers = (dependencies: Dependencies) => {
 
   return {
     steer: (request: Request, name: string) =>
-      withError(async () => {
+      withError(request, async () => {
         const target = steeringTarget(name, new URL(request.url).searchParams.get('namespace'))
         const sender = await identifyOperator(request, target, true)
         const input = await boundedJson(request, 100 * 1024)
         return okResponse({ ok: true, directive: await enqueue(target, input, sender) }, 201)
       }),
     get: (request: Request, name: string) =>
-      withError(async () => {
+      withError(request, async () => {
         const params = new URL(request.url).searchParams
         const target = steeringTarget(name, params.get('namespace'))
         if (params.get('runner') === 'true') {
@@ -169,12 +178,13 @@ export const createSteeringHandlers = (dependencies: Dependencies) => {
         return okResponse({ ok: true, ...(await inspect(target)) })
       }),
     ack: (request: Request, name: string, id: string) =>
-      withError(async () => {
+      withError(request, async () => {
+        parseBoundedContentLength(request, RUNNER_STEERING_MAX_BODY_BYTES, 'Steering request body is too large')
         const target = steeringTarget(name, new URL(request.url).searchParams.get('namespace'))
         if (!steeringDirectiveIdSchema.safeParse(id).success)
           throw new SteeringError(400, 'Invalid steering directive id')
         const { run, podUid } = await identifyRunner(request, target)
-        const ack = steeringAckSchema.safeParse(await boundedJson(request, 4096))
+        const ack = steeringAckSchema.safeParse(await boundedJson(request, RUNNER_STEERING_MAX_BODY_BYTES))
         if (!ack.success) throw new SteeringError(400, 'Invalid steering acknowledgement')
         const value = { ...ack.data, ...(ack.data.note ? { note: redactInspectionText(ack.data.note) } : {}) }
         return okResponse({ ok: true, directive: await store.ack(run, podUid, id, value) })
@@ -193,18 +203,67 @@ export const steeringHandlers = () =>
 let auth: ReturnType<typeof createSteeringAuthenticator> | undefined
 const authenticator = () => (auth ??= createSteeringAuthenticator())
 
-export const handleRunnerSteering = (request: Request) => {
-  const url = new URL(request.url)
-  const route = /^\/v1\/agent-runs\/([^/]+)\/steering(?:\/([^/]+)\/ack)?$/.exec(url.pathname)
-  if (route?.[1]) {
-    const [, name, id] = route
-    if (request.method === 'GET' && !id && url.searchParams.get('runner') === 'true')
-      return steeringHandlers().get(request, name!)
-    if (request.method === 'POST' && id) return steeringHandlers().ack(request, name!, id)
+export const createRunnerListenerHandler = (dependencies: {
+  steering: () => Pick<ReturnType<typeof createSteeringHandlers>, 'get' | 'ack'>
+  artifacts: () => Pick<ReturnType<typeof runnerArtifactHandlers>, 'upload'>
+}) => {
+  const finalize = (response: Response) => {
+    response.headers.set('cache-control', 'no-store')
+    response.headers.set('x-content-type-options', 'nosniff')
+    return response
   }
-  const artifactRoute = /^\/v1\/agent-runs\/([^/]+)\/artifacts\/([^/]+)$/.exec(url.pathname)
-  if (artifactRoute?.[1] && artifactRoute[2] && request.method === 'PUT') {
-    return runnerArtifactHandlers().upload(request, artifactRoute[1], artifactRoute[2])
+
+  return (request: Request): Response | Promise<Response> => {
+    const url = new URL(request.url)
+    const artifactRoute = /^\/v1\/agent-runs\/([^/]+)\/artifacts\/([^/]+)$/.exec(url.pathname)
+    if (artifactRoute?.[1] && artifactRoute[2] && request.method === 'PUT') {
+      return dependencies.artifacts().upload(request, artifactRoute[1], artifactRoute[2])
+    }
+
+    let contentLength: number | null
+    try {
+      contentLength = parseBoundedContentLength(
+        request,
+        RUNNER_STEERING_MAX_BODY_BYTES,
+        'Steering request body is too large',
+      )
+    } catch (error) {
+      const status = error instanceof SteeringError ? error.status : 400
+      const message = error instanceof SteeringError ? error.message : 'Invalid Content-Length header'
+      return finalize(errorResponse(message, status))
+    }
+
+    const route = /^\/v1\/agent-runs\/([^/]+)\/steering(?:\/([^/]+)\/ack)?$/.exec(url.pathname)
+    if (route?.[1]) {
+      const [, name, id] = route
+      if (request.method === 'GET' && !id && url.searchParams.get('runner') === 'true') {
+        if ((contentLength !== null && contentLength > 0) || request.headers.has('transfer-encoding') || request.body) {
+          void request.body?.cancel().catch(() => undefined)
+          return finalize(
+            errorResponse(
+              request.headers.has('transfer-encoding')
+                ? 'Steering request body is too large'
+                : 'Steering GET request must not include a body',
+              request.headers.has('transfer-encoding') ? 413 : 400,
+            ),
+          )
+        }
+        return dependencies.steering().get(request, name!)
+      }
+      if (request.method === 'POST' && id) {
+        return dependencies.steering().ack(request, name!, id)
+      }
+    }
+
+    void request.body?.cancel().catch(() => undefined)
+    if (request.headers.has('transfer-encoding')) {
+      return finalize(errorResponse('Steering request body is too large', 413))
+    }
+    return finalize(errorResponse('Runner steering route not found', 404))
   }
-  return errorResponse('Runner steering route not found', 404)
 }
+
+export const handleRunnerSteering = createRunnerListenerHandler({
+  steering: steeringHandlers,
+  artifacts: runnerArtifactHandlers,
+})
