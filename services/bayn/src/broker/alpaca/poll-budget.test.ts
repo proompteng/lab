@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { Clock, Effect, Fiber, Result, Schedule } from 'effect'
-import { HttpClient, HttpClientResponse } from 'effect/http'
+import { Clock, Effect, Fiber, Result, Schedule, Schema } from 'effect'
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
-import { makeBrokerObservationBudget } from './poll-budget'
+import { UtcInstantSchema } from '../../schemas'
+import { utcInstantFromEpochMillis } from '../../time'
+import { brokerReadBackoffUntil, makeBrokerObservationBudget } from './poll-budget'
 
 const url = 'https://paper-api.alpaca.markets/v2/account'
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect.pipe(Effect.provide(TestClock.layer())))
@@ -339,5 +341,76 @@ describe('broker observation HTTP budget', () => {
         expect(replacement.starts).toEqual([60_000])
       }),
     )
+  })
+
+  test.each([
+    {
+      name: '429 Retry-After seconds shorter than the default window without x-ratelimit-reset',
+      status: 429,
+      now: 10_000,
+      headers: { 'retry-after': '4' },
+      expected: 14_000,
+    },
+    {
+      name: '429 Retry-After HTTP date shorter than the default window without x-ratelimit-reset',
+      status: 429,
+      now: 10_000,
+      headers: { 'retry-after': new Date(14_000).toUTCString() },
+      expected: 14_000,
+    },
+    {
+      name: '429 future Retry-After when x-ratelimit-reset is already expired',
+      status: 429,
+      now: 10_000,
+      headers: { 'retry-after': '4', 'x-ratelimit-reset': '10' },
+      expected: 14_000,
+    },
+    {
+      name: '429 expired x-ratelimit-reset without a future Retry-After falls back to the quota window',
+      status: 429,
+      now: 10_000,
+      headers: { 'x-ratelimit-reset': '10', 'retry-after': '0' },
+      expected: 70_000,
+    },
+    {
+      name: '429 future x-ratelimit-reset when Retry-After is zero',
+      status: 429,
+      now: 10_000,
+      headers: { 'x-ratelimit-reset': '15', 'retry-after': '0' },
+      expected: 15_000,
+    },
+    {
+      name: '429 millisecond epoch x-ratelimit-reset outside canonical UTC falls back to the quota window',
+      status: 429,
+      now: 10_000,
+      headers: { 'x-ratelimit-reset': '1765140840000' },
+      expected: 70_000,
+    },
+    {
+      name: '429 out-of-range x-ratelimit-reset preserves a valid companion Retry-After',
+      status: 429,
+      now: 10_000,
+      headers: { 'x-ratelimit-reset': '1765140840000', 'retry-after': '5' },
+      expected: 15_000,
+    },
+    {
+      name: '429 out-of-range Retry-After falls back to the quota window',
+      status: 429,
+      now: 10_000,
+      headers: { 'retry-after': '999999999999' },
+      expected: 70_000,
+    },
+    {
+      name: '503 out-of-range Retry-After does not invent a non-canonical backoff',
+      status: 503,
+      now: 10_000,
+      headers: { 'retry-after': '999999999999' },
+      expected: 0,
+    },
+  ])('brokerReadBackoffUntil handles $name', ({ status, now, headers, expected }) => {
+    const response = HttpClientResponse.fromWeb(HttpClientRequest.get(url), new Response('{}', { status, headers }))
+    const backoffUntil = brokerReadBackoffUntil(response, now)
+    expect(backoffUntil).toBe(expected)
+    if (backoffUntil > 0) expect(Schema.is(UtcInstantSchema)(utcInstantFromEpochMillis(backoffUntil))).toBe(true)
   })
 })
