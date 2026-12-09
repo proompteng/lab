@@ -310,7 +310,14 @@ impl Authenticator {
             verified_rpc_admission: true,
             audit_scope: if matches!(
                 method,
-                "GetActiveCodexRuns" | "GetCodexRun" | "ResumeCodexThread"
+                "GetActiveCodexRuns"
+                    | "GetCodexRun"
+                    | "ResumeCodexThread"
+                    | "WatchCodexEvents"
+                    | "GetCodexAccount"
+                    | "ListCodexModels"
+                    | "ListCodexThreads"
+                    | "GetCodexLogin"
             ) {
                 ofz::AuditScope::Observation
             } else {
@@ -383,6 +390,9 @@ mod tests {
             ("GetActiveCodexRuns", true),
             ("GetCodexRun", true),
             ("ResumeCodexThread", true),
+            ("WatchCodexEvents", true),
+            ("ListCodexThreads", true),
+            ("GetCodexAccount", true),
             ("SendCodexInput", false),
             ("RecoverCodexRun", false),
         ] {

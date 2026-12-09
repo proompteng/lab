@@ -12,16 +12,29 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.11.1`
+- Current chart version: `0.12.1`
 
 ## AgentRun memory
 
-Enable `memoryMcpGateway.enabled` with matching controller and runner images to project memory into every Job-backed
-AgentRun. This requires an explicit `controller.namespaces` list (or the release namespace), and an existing memory
-database and embedding configuration. The gateway adds roles for those namespaces; runner service accounts gain no
-Kubernetes permissions. The chart isolates runner egress to the memory gateway and DNS unless you add
+Enable `memoryMcpGateway.enabled` with matching controller and runner images to project memory into Job-backed runs in
+`memoryMcpGateway.namespaces`. The scope defaults to the controller's namespaces. The gateway needs an existing memory
+database and embedding configuration and gets read-only roles in its configured namespaces. The chart isolates runner
+egress to the memory gateway and DNS unless you add
 `memoryMcpGateway.runnerEgress` rules for your model and other approved services. Remove overlapping allow-all policies
 for AgentRun Pods, because NetworkPolicies are additive. See the [compounding memory runbook](../../docs/agents/compounding-memory.md).
+
+To enable experiment registration, set `memoryMcpGateway.researchWriterSecretRef.name` and `.key` to the approved
+writer Secret in the gateway namespace (`fqdn-uri` for the DSN plus public `ca.crt`). The chart sends the URL and
+projects only `ca.crt` read-only onto `/var/run/secrets/bayn-research-writer/ca.crt` (with
+`BAYN_RESEARCH_WRITER_SSLROOTCERT`) on the gateway container only, preserving separate per-pool TLS trust, and adds the
+writer Secret to the controller's blocked-secret admission list. Leave the setting unset until the writer login,
+function grant, sealed gateway Secret, and gateway-only primary database egress are in place.
+
+## AgentRun concurrency
+
+Set `controller.concurrency.uncappedAgents` to exempt exact `namespace/agent-name` pairs from active AgentRun ceilings.
+Their active runs sit outside the shared namespace, cluster, and repository counts. Submission rate and queue limits still apply,
+and Kubernetes and model provider capacity determine how many jobs can run.
 
 ## Start Here
 

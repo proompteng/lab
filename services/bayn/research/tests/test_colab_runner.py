@@ -121,7 +121,7 @@ def test_extra_npz_near_64_mib_fits_gateway_requests_and_rejects_larger_files(tm
                 },
             },
         }
-        assert len(json.dumps(request).encode()) < 4 * 1024 * 1024
+        assert len(json.dumps(request).encode()) < 256 * 1024
         exec(code, {})
     assert sha256_file(remote) == payload.sha256
     with extra.open("rb+") as handle:
@@ -131,10 +131,22 @@ def test_extra_npz_near_64_mib_fits_gateway_requests_and_rejects_larger_files(tm
 
 
 class FakeColab:
-    def __init__(self, payload, available, *, a100_reject=(), execution_failure=False, leftover=False):
+    def __init__(
+        self,
+        payload,
+        available,
+        *,
+        a100_reject=(),
+        reject_by_spec=None,
+        specs=None,
+        execution_failure=False,
+        leftover=False,
+    ):
         self.payload = payload
         self.available = available
         self.a100_reject = iter(a100_reject)
+        self.reject_by_spec = {k: iter(v) for k, v in (reject_by_spec or {}).items()}
+        self.specs = specs
         self.execution_failure = execution_failure
         self.leftover = leftover
         self.calls = []
@@ -148,6 +160,8 @@ class FakeColab:
                 runtime = "runtimes/unexpected"
             return {"runtimes": [{"name": runtime}] if runtime else []}
         if name == "list_runtime_specs":
+            if self.specs is not None:
+                return {"runtimeSpecs": self.specs}
             return {
                 "runtimeSpecs": [
                     {
@@ -158,7 +172,11 @@ class FakeColab:
                 ],
             }
         if name == "create_runtime":
-            if args["runtime"]["runtimeSpec"]["accelerator"] == "A100" and (reason := next(self.a100_reject, None)):
+            spec = args["runtime"]["runtimeSpec"]
+            spec_key = (spec["accelerator"], spec["shape"])
+            if spec_key in self.reject_by_spec and (reason := next(self.reject_by_spec[spec_key], None)):
+                raise ColabFailure(reason)
+            if spec["accelerator"] == "A100" and (reason := next(self.a100_reject, None)):
                 raise ColabFailure(reason)
             self.runtime = f"runtimes/run-1234567890ab-{args['runtimeId']}"
             return {"name": self.runtime}
@@ -258,6 +276,93 @@ def test_auto_never_downgrades_on_uncertain_creation_or_failed_execution(
         assert [name for name, _ in fake.calls[-3:]] == ["delete_session", "delete_runtime", "list_runtimes"]
 
 
+def test_auto_prefers_h100_g4_and_highmem_shapes_before_standard(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+        {
+            "eligible": True,
+            "key": {"accelerator": "NVIDIA_H100_80GB", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"},
+        },
+    ]
+    fake = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={
+            ("NVIDIA_H100_80GB", "SHAPE_HIGHMEM"): ("FAILED_PRECONDITION",),
+            ("G4", "SHAPE_HIGHMEM"): ("RESOURCE_EXHAUSTED",),
+            ("L4", "SHAPE_STANDARD"): ("FAILED_PRECONDITION",),
+        },
+    )
+    result = asyncio.run(run_payload(payload, fake.call, accelerator="auto", lease_minutes=30, sleep=_no_delay))
+    assert result["accelerator"] == "T4"
+    attempted = [
+        (args["runtime"]["runtimeSpec"]["accelerator"], args["runtime"]["runtimeSpec"]["shape"])
+        for name, args in fake.calls
+        if name == "create_runtime"
+    ]
+    assert attempted == [
+        ("NVIDIA_H100_80GB", "SHAPE_HIGHMEM"),
+        ("G4", "SHAPE_HIGHMEM"),
+        ("L4", "SHAPE_STANDARD"),
+        ("T4", "SHAPE_HIGHMEM"),
+    ]
+
+
+def test_explicit_accelerator_prefers_highmem_and_falls_back_to_standard(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+    ]
+    fake = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={("T4", "SHAPE_HIGHMEM"): ("FAILED_PRECONDITION",)},
+    )
+    result = asyncio.run(run_payload(payload, fake.call, accelerator="T4", lease_minutes=30, sleep=_no_delay))
+    assert result["accelerator"] == "T4"
+    attempted = [
+        (args["runtime"]["runtimeSpec"]["accelerator"], args["runtime"]["runtimeSpec"]["shape"])
+        for name, args in fake.calls
+        if name == "create_runtime"
+    ]
+    assert attempted == [("T4", "SHAPE_HIGHMEM"), ("T4", "SHAPE_STANDARD")]
+
+
+def test_auto_retries_rate_limited_create_and_paces_between_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+    ]
+    delays: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    fake = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={
+            ("H100", "SHAPE_STANDARD"): ("RATE_LIMITED", "FAILED_PRECONDITION"),
+            ("G4", "SHAPE_STANDARD"): ("RATE_LIMITED",),
+        },
+    )
+    result = asyncio.run(run_payload(payload, fake.call, accelerator="auto", lease_minutes=60, sleep=record_sleep))
+    assert result["accelerator"] == "G4"
+    assert delays == [15.0, 2.0, 15.0]
+
+
 @pytest.mark.parametrize("minutes", [0, 61, True])
 def test_invalid_leases_never_reach_colab(tmp_path, minutes):
     payload = payload_for(build_pack(tmp_path, synthetic=True))
@@ -325,10 +430,219 @@ def test_default_and_max_chunks_fit_a_four_mib_request():
     raw = bytes(MAX_CHUNK_BYTES + 1)
     payload = Payload(raw, hashlib.sha256(raw).hexdigest(), "2023-12-29", 1)
     large = replace(payload, chunk_bytes=MAX_CHUNK_BYTES)
-    assert payload.chunk_count == large.chunk_count == 2
+    assert payload.chunk_count > large.chunk_count == 2
     for candidate in (payload, large):
         for code in candidate.chunks():
             # The remaining JSON-RPC envelope contains only small fixed-size identifiers.
             assert len(json.dumps({"code": code}).encode()) + 2048 < 4 * 1024 * 1024
     with pytest.raises(ValueError, match="chunk size"):
         replace(payload, chunk_bytes=MAX_CHUNK_BYTES + 1)
+
+
+def test_wait_for_capacity_retries_full_ladder_until_slot_opens_and_respects_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "A100", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+    ]
+    delays: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    # Round 1: both specs saturated; Round 2: L4 opens up.
+    fake = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={
+            ("A100", "SHAPE_HIGHMEM"): ("FAILED_PRECONDITION", "FAILED_PRECONDITION"),
+            ("L4", "SHAPE_STANDARD"): ("FAILED_PRECONDITION",),
+        },
+    )
+    result = asyncio.run(
+        run_payload(
+            payload,
+            fake.call,
+            accelerator="auto",
+            lease_minutes=60,
+            wait_for_capacity_seconds=180,
+            capacity_retry_interval=60.0,
+            sleep=record_sleep,
+        )
+    )
+    assert result["accelerator"] == "L4"
+    assert fake.attempts == ["A100", "L4", "A100", "L4"]
+    assert 60.0 in delays
+
+    # Exhausting wait_for_capacity_seconds fails closed with colab_accelerator_unavailable.
+    always_full = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={
+            ("A100", "SHAPE_HIGHMEM"): ("FAILED_PRECONDITION", "FAILED_PRECONDITION", "FAILED_PRECONDITION"),
+            ("L4", "SHAPE_STANDARD"): ("FAILED_PRECONDITION", "FAILED_PRECONDITION", "FAILED_PRECONDITION"),
+        },
+    )
+    full_delays: list[float] = []
+
+    async def record_full_sleep(seconds: float) -> None:
+        full_delays.append(seconds)
+
+    with pytest.raises(ColabFailure, match="colab_accelerator_unavailable"):
+        asyncio.run(
+            run_payload(
+                payload,
+                always_full.call,
+                accelerator="auto",
+                wait_for_capacity_seconds=100,
+                capacity_retry_interval=60.0,
+                sleep=record_full_sleep,
+            )
+        )
+    assert full_delays.count(60.0) == 1
+    assert any(0 < d <= 40.0 for d in full_delays)
+
+    # Unconfirmed runtime creation NEVER waits/retries another capacity round.
+    uncertain_delays: list[float] = []
+
+    async def record_uncertain_sleep(seconds: float) -> None:
+        uncertain_delays.append(seconds)
+
+    uncertain = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={("A100", "SHAPE_HIGHMEM"): ("colab_runtime_creation_unconfirmed", "FAILED_PRECONDITION")},
+    )
+    with pytest.raises(ColabFailure, match="colab_runtime_creation_unconfirmed"):
+        asyncio.run(
+            run_payload(
+                payload,
+                uncertain.call,
+                accelerator="auto",
+                wait_for_capacity_seconds=180,
+                capacity_retry_interval=60.0,
+                sleep=record_uncertain_sleep,
+            )
+        )
+    assert uncertain.attempts == ["A100"]
+    assert uncertain_delays == []
+
+    uncertain_l4 = FakeColab(
+        payload,
+        (),
+        specs=[{"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}],
+        reject_by_spec={("L4", "SHAPE_STANDARD"): ("colab_runtime_creation_unconfirmed", "FAILED_PRECONDITION")},
+    )
+    with pytest.raises(ColabFailure, match="colab_runtime_creation_unconfirmed"):
+        asyncio.run(
+            run_payload(
+                payload,
+                uncertain_l4.call,
+                accelerator="L4",
+                wait_for_capacity_seconds=180,
+                capacity_retry_interval=60.0,
+                sleep=record_uncertain_sleep,
+            )
+        )
+    assert uncertain_l4.attempts == ["L4", "L4"]
+    assert 60.0 not in uncertain_delays
+
+
+def test_wait_for_capacity_waits_on_gateway_runtime_limit_without_hammering_ladder(tmp_path, monkeypatch):
+    monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
+    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    specs = [
+        {"eligible": True, "key": {"accelerator": "A100", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+        {"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+    ]
+
+    # Gateway runtime-slot limit breaks out of the round immediately, waits, then succeeds on round 2.
+    delays: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    gated = FakeColab(
+        payload,
+        (),
+        specs=specs,
+        reject_by_spec={("A100", "SHAPE_HIGHMEM"): ("colab_runtime_limit_reached",)},
+    )
+    result = asyncio.run(
+        run_payload(
+            payload,
+            gated.call,
+            accelerator="auto",
+            wait_for_capacity_seconds=180,
+            capacity_retry_interval=60.0,
+            sleep=record_sleep,
+        )
+    )
+    assert result["accelerator"] == "A100"
+    assert gated.attempts == ["A100", "A100"]
+    assert delays == [60.0]
+
+    # Exhausting wait_for_capacity_seconds propagates colab_runtime_limit_reached cleanly.
+    exhausted = FakeColab(
+        payload,
+        (),
+        specs=[{"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}],
+        reject_by_spec={
+            ("L4", "SHAPE_STANDARD"): (
+                "colab_runtime_limit_reached",
+                "colab_runtime_limit_reached",
+                "colab_runtime_limit_reached",
+            )
+        },
+    )
+    exhausted_delays: list[float] = []
+
+    async def record_exhausted(seconds: float) -> None:
+        exhausted_delays.append(seconds)
+
+    with pytest.raises(ColabFailure, match="colab_runtime_limit_reached"):
+        asyncio.run(
+            run_payload(
+                payload,
+                exhausted.call,
+                accelerator="L4",
+                wait_for_capacity_seconds=100,
+                capacity_retry_interval=60.0,
+                sleep=record_exhausted,
+            )
+        )
+    assert exhausted.attempts == ["L4", "L4", "L4"]
+    assert exhausted_delays[0] == 60.0
+    assert 0 < exhausted_delays[1] <= 40.0
+
+    # Unconfirmed creation followed by colab_runtime_limit_reached NEVER waits; it fails closed as unconfirmed.
+    uncertain_limit = FakeColab(
+        payload,
+        (),
+        specs=[{"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}],
+        reject_by_spec={
+            ("L4", "SHAPE_STANDARD"): ("colab_runtime_creation_unconfirmed", "colab_runtime_limit_reached")
+        },
+    )
+    uncertain_delays: list[float] = []
+
+    async def record_uncertain(seconds: float) -> None:
+        uncertain_delays.append(seconds)
+
+    with pytest.raises(ColabFailure, match="colab_runtime_creation_unconfirmed"):
+        asyncio.run(
+            run_payload(
+                payload,
+                uncertain_limit.call,
+                accelerator="L4",
+                wait_for_capacity_seconds=180,
+                capacity_retry_interval=60.0,
+                sleep=record_uncertain,
+            )
+        )
+    assert uncertain_limit.attempts == ["L4", "L4"]
+    assert 60.0 not in uncertain_delays

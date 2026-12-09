@@ -166,6 +166,7 @@ export const makeAlphaStreamingSnapshot = (input: {
   readonly quoteAskSize?: number
   readonly pureEtf?: boolean
   readonly prematureSymbol?: string
+  readonly nanosecondOpeningBarTimestamp?: boolean
   readonly snapshotCalendar?: typeof calendar
 }) => {
   const activePolicy = input.pureEtf === true ? makePureEtfPolicy(protocol) : policy
@@ -240,7 +241,7 @@ export const makeAlphaStreamingSnapshot = (input: {
         channel: 'bars',
         final: true,
         symbol,
-        eventAt: barTime,
+        eventAt: m === 0 && input.nanosecondOpeningBarTimestamp === true ? barTime.replace('Z', '000000Z') : barTime,
         ingestedAt,
         feed: market.feed,
         delayClass: market.delayClass,

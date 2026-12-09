@@ -14,6 +14,8 @@ spec:
       app.kubernetes.io/name: oirat-alloy
   template:
     metadata:
+      annotations:
+        observability.proompteng.ai/alloy-config-sha256: b4e4c41b7bd83e49a880cdb946ede65423d5eb942a623354b88316c7066b828c
       labels:
         app.kubernetes.io/name: oirat-alloy
         app.kubernetes.io/component: logging

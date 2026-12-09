@@ -290,6 +290,33 @@ const seedRepairableCycle = (
     `
   })
 
+const seedActiveCycle = (
+  sql: PgClient.PgClient,
+  cycles: CycleStore['Service'],
+  fixture: ReturnType<typeof makeFixture>,
+) =>
+  Effect.gen(function* () {
+    yield* seedExecutionAuthority(sql, fixture)
+    yield* cycles.acquire(fixture.cycle, fixture.acquiredAt)
+    yield* cycles.activate(fixture.cycle.identity.cycleId, fixture.cycleActivatedAt)
+  })
+
+const seedRestriction = (sql: PgClient.PgClient, reason: string, restrictedAt: string) =>
+  sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
+      reason = ${reason}, version = version + 1, updated_at = ${restrictedAt} WHERE singleton`
+
+const seedExactReconciliation = (
+  sql: PgClient.PgClient,
+  fixture: { id: string; state: string; content: string; at: string },
+) =>
+  sql`INSERT INTO reconciliations (
+    reconciliation_id, schema_version, account_id, expected_hash, observed_hash, content_hash,
+    status, discrepancies, reconciled_at
+  ) VALUES (
+    ${fixture.id}, 'bayn.paper-reconciliation.v1', ${accountId}, ${fixture.state}, ${fixture.state},
+    ${fixture.content}, 'EXACT', ${sql.json([])}, ${fixture.at}
+  )`
+
 const makeRuntime = (url: string) =>
   ManagedRuntime.make(
     Layer.mergeAll(CycleStoreLive, BlockedCycleIntentStoreLive).pipe(
@@ -657,9 +684,7 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
           const blocked = yield* BlockedCycleIntentStore
           const fence = yield* WriterFence
           yield* seedExecutionAuthority(sql, fixture)
-          yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
-  reason = ${reason}, version = version + 1,
-  updated_at = ${fixture.restrictedAt} WHERE singleton`
+          yield* seedRestriction(sql, reason, fixture.restrictedAt)
           const authority = makeObserveAuthorityInterpreter(sql, makeAuthorityPostgres(sql), brokerIdentity)
           const before = yield* authority.readAuthorityState
           const error = operationalError({
@@ -946,9 +971,11 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         const sql = yield* PgClient.PgClient
         const blocked = yield* BlockedCycleIntentStore
         yield* seedExecutionAuthority(sql, fixture)
-        yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
-          reason = 'execution cycle loop restricted effective authority: run-cycle-pass: mutation autonomous cycle pass did not complete or reconcile within 30000ms',
-          version = version + 1, updated_at = ${fixture.restrictedAt} WHERE singleton`
+        yield* seedRestriction(
+          sql,
+          'execution cycle loop restricted effective authority: run-cycle-pass: mutation autonomous cycle pass did not complete or reconcile within 30000ms',
+          fixture.restrictedAt,
+        )
         const settlement = yield* blocked.settleCurrentTerminalGeneration({
           accountId,
           observedAt: fixture.reconciledAt,
@@ -976,14 +1003,12 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         })
 
         const exactHash = Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'unused-generation-exact' }))
-        yield* sql`INSERT INTO reconciliations (
-          reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
-          content_hash, status, discrepancies, reconciled_at
-        ) VALUES (
-          ${Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'unused-generation' }))}, 'bayn.paper-reconciliation.v1',
-          ${accountId}, ${exactHash}, ${exactHash}, ${exactHash},
-          'EXACT', ${sql.json([])}, ${fixture.reconciledAt}
-        )`
+        yield* seedExactReconciliation(sql, {
+          id: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'unused-generation' })),
+          state: exactHash,
+          content: exactHash,
+          at: fixture.reconciledAt,
+        })
         expect(yield* rotate).toMatchObject({
           generationHash: successorHash,
           maximum: Authority.Observe,
@@ -1270,8 +1295,7 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
           const sql = yield* PgClient.PgClient
           const blocked = yield* BlockedCycleIntentStore
           yield* seedExecutionAuthority(sql, fixture)
-          yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
-          reason = ${reason}, version = version + 1, updated_at = ${fixture.restrictedAt} WHERE singleton`
+          yield* seedRestriction(sql, reason, fixture.restrictedAt)
           expect(
             yield* blocked.settleCurrentTerminalGeneration({
               accountId: requestedAccount,
@@ -1299,9 +1323,7 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         const sql = yield* PgClient.PgClient
         const cycles = yield* CycleStore
         const blocked = yield* BlockedCycleIntentStore
-        yield* seedExecutionAuthority(sql, fixture)
-        yield* cycles.acquire(fixture.cycle, fixture.acquiredAt)
-        yield* cycles.activate(fixture.cycle.identity.cycleId, fixture.cycleActivatedAt)
+        yield* seedActiveCycle(sql, cycles, fixture)
         yield* sql`INSERT INTO autonomous_forward_performance_receipts (
           authority_generation_hash, cycle_id, document, created_at
         ) VALUES (
@@ -1315,17 +1337,13 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
             createdAt: fixture.restrictedAt,
           })}, ${fixture.restrictedAt}
         )`
-        yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
-          reason = ${reason}, version = version + 1, updated_at = ${fixture.restrictedAt} WHERE singleton`
-        const exactHash = Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'retired-exact' }))
-        yield* sql`INSERT INTO reconciliations (
-          reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
-          content_hash, status, discrepancies, reconciled_at
-        ) VALUES (
-          ${Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'retired' }))}, 'bayn.paper-reconciliation.v1',
-          ${accountId}, ${exactHash}, ${exactHash}, ${Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'retired-content' }))},
-          'EXACT', ${sql.json([])}, ${fixture.reconciledAt}
-        )`
+        yield* seedRestriction(sql, reason, fixture.restrictedAt)
+        yield* seedExactReconciliation(sql, {
+          id: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'retired' })),
+          state: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'retired-exact' })),
+          content: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'retired-content' })),
+          at: fixture.reconciledAt,
+        })
         const settlement = yield* blocked.settleCurrentTerminalGeneration({
           accountId,
           observedAt: fixture.reconciledAt,
@@ -1373,9 +1391,7 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
           const sql = yield* PgClient.PgClient
           const cycles = yield* CycleStore
           const blockedCycles = yield* BlockedCycleIntentStore
-          yield* seedExecutionAuthority(sql, fixture)
-          yield* cycles.acquire(fixture.cycle, fixture.acquiredAt)
-          yield* cycles.activate(fixture.cycle.identity.cycleId, fixture.cycleActivatedAt)
+          yield* seedActiveCycle(sql, cycles, fixture)
           yield* sql`
           UPDATE authority_state
           SET
@@ -1418,12 +1434,12 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         const sql = yield* PgClient.PgClient
         const cycles = yield* CycleStore
         const blocked = yield* BlockedCycleIntentStore
-        yield* seedExecutionAuthority(sql, fixture)
-        yield* cycles.acquire(fixture.cycle, fixture.acquiredAt)
-        yield* cycles.activate(fixture.cycle.identity.cycleId, fixture.cycleActivatedAt)
-        yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
-        reason = 'execution cycle loop restricted effective authority: pass timeout',
-        version = version + 1, updated_at = ${fixture.restrictedAt} WHERE singleton`
+        yield* seedActiveCycle(sql, cycles, fixture)
+        yield* seedRestriction(
+          sql,
+          'execution cycle loop restricted effective authority: pass timeout',
+          fixture.restrictedAt,
+        )
         const settled = yield* blocked.settleCurrentTerminalGeneration({ accountId, observedAt })
         const expired = yield* blocked.settleCurrentTerminalGeneration({
           accountId,
@@ -1453,12 +1469,8 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         const sql = yield* PgClient.PgClient
         const cycles = yield* CycleStore
         const blocked = yield* BlockedCycleIntentStore
-        yield* seedExecutionAuthority(sql, fixture)
-        yield* cycles.acquire(fixture.cycle, fixture.acquiredAt)
-        yield* cycles.activate(fixture.cycle.identity.cycleId, fixture.cycleActivatedAt)
-        yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
-          reason = ${reason},
-          version = version + 1, updated_at = ${fixture.restrictedAt} WHERE singleton`
+        yield* seedActiveCycle(sql, cycles, fixture)
+        yield* seedRestriction(sql, reason, fixture.restrictedAt)
         const settlement = yield* blocked.settleCurrentTerminalGeneration({
           accountId,
           observedAt: fixture.reconciledAt,
@@ -1466,19 +1478,12 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         if (settlement._tag !== 'TerminalGenerationSettled') return yield* Effect.die('expected settlement')
         const preserveCyclePlanHash = settlement.preserveCyclePlanHash
         if (preserveCyclePlanHash === undefined) return yield* Effect.die('expected preserved cycle')
-        const exactHash = Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'post-settlement-exact' }))
-        const reconciledAt = instant(Date.parse(fixture.reconciledAt) + 1_000)
-        yield* sql`
-          INSERT INTO reconciliations (
-            reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
-            content_hash, status, discrepancies, reconciled_at
-          ) VALUES (
-            ${Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'post-settlement' }))}, 'bayn.paper-reconciliation.v1',
-            ${accountId}, ${exactHash}, ${exactHash},
-            ${Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'post-settlement-content' }))},
-            'EXACT', ${sql.json([])}, ${reconciledAt}
-          )
-        `
+        yield* seedExactReconciliation(sql, {
+          id: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'post-settlement' })),
+          state: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'post-settlement-exact' })),
+          content: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'post-settlement-content' })),
+          at: instant(Date.parse(fixture.reconciledAt) + 1_000),
+        })
         const authority = makeObserveAuthorityInterpreter(sql, makeAuthorityPostgres(sql), brokerIdentity)
         const rotated = yield* authority.ensureAuthorityGeneration({
           generationHash: successorHash,
@@ -1506,12 +1511,8 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         const sql = yield* PgClient.PgClient
         const cycles = yield* CycleStore
         const blocked = yield* BlockedCycleIntentStore
-        yield* seedExecutionAuthority(sql, fixture)
-        yield* cycles.acquire(fixture.cycle, fixture.acquiredAt)
-        yield* cycles.activate(fixture.cycle.identity.cycleId, fixture.cycleActivatedAt)
-        yield* sql`UPDATE authority_state SET effective = 'OBSERVE', kill_state = 'ACTIVE',
-          reason = ${`reconciliation discrepancy ${discrepancyId}`},
-          version = version + 1, updated_at = ${fixture.restrictedAt} WHERE singleton`
+        yield* seedActiveCycle(sql, cycles, fixture)
+        yield* seedRestriction(sql, `reconciliation discrepancy ${discrepancyId}`, fixture.restrictedAt)
         const discrepancy = {
           discrepancyId,
           kind: 'CASH',
@@ -1548,15 +1549,12 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
         const restrictedState =
           yield* sql`SELECT generation_hash, effective, kill_state FROM authority_state WHERE singleton`
         const restrictedCycle = yield* cycles.read(fixture.cycle.identity.cycleId)
-        const exactHash = Result.getOrThrow(canonicalHashV1Result({ cash: discrepancy.expected }))
-        yield* sql`INSERT INTO reconciliations (
-          reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
-          content_hash, status, discrepancies, reconciled_at
-        ) VALUES (
-          ${Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'fees-reflected' }))}, 'bayn.paper-reconciliation.v1',
-          ${accountId}, ${exactHash}, ${exactHash}, ${Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'fees-reflected-content' }))},
-          'EXACT', ${sql.json([])}, ${instant(Date.parse(fixture.reconciledAt) + 1_000)}
-        )`
+        yield* seedExactReconciliation(sql, {
+          id: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'fees-reflected' })),
+          state: Result.getOrThrow(canonicalHashV1Result({ cash: discrepancy.expected })),
+          content: Result.getOrThrow(canonicalHashV1Result({ reconciliation: 'fees-reflected-content' })),
+          at: instant(Date.parse(fixture.reconciledAt) + 1_000),
+        })
         const rotated = yield* authority.ensureAuthorityGeneration(request)
         return {
           settlement,
@@ -1780,7 +1778,7 @@ const seedUntouchedExpiry = Effect.gen(function* () {
   yield* sql`CREATE TABLE mutation_events (
     event_id text PRIMARY KEY, schema_version text, mutation_id text, intent_id text, sequence integer,
     operation text, event_type text, request_hash text, request_body jsonb, consistency_delay_ms integer,
-    broker_order_id text, request_id text, response_status integer, response_content_hash text, occurred_at timestamptz, denial_reason text, routing jsonb
+    broker_order_id text, request_id text, response_status integer, response_content_hash text, occurred_at timestamptz, denial_reason text, routing jsonb, execution_build jsonb, execution_build_digest text
   )`
   yield* sql`CREATE TABLE orders (intent_id text)`
   yield* sql`CREATE TABLE fills (intent_id text)`

@@ -22,7 +22,7 @@ import {
 } from './execution-session'
 import { canonicalHashV1Result } from './hash'
 import { strictParseOptions } from './schemas'
-import { loadActiveStrategyProtocol } from './strategy'
+import { loadSharedJevProtocol } from './strategy'
 import { intradayMomentumExecutionModel } from './strategy/intraday-momentum/protocol'
 
 const hash = (character: string): string => character.repeat(64)
@@ -164,7 +164,7 @@ describe('intraday execution-session binding', () => {
         { start: '2026-11-25', end: monday },
       ),
     )
-    const { sharedProtocol } = value(loadActiveStrategyProtocol())
+    const sharedProtocol = value(loadSharedJevProtocol())
     const policy = value(makeCycleExecutionPolicyFromModel(sharedProtocol.executionModel))
     if (policy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') throw new Error('Expected v3 policy')
     expect(selectIntradayExecutionSession(hours, policy, '2026-11-27T17:55:00.000Z')).toMatchObject({

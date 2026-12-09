@@ -3,6 +3,7 @@ import { z } from 'zod'
 export const COLAB_AUDIENCE = 'agents.proompteng.ai/colab-mcp'
 export const COLAB_GATEWAY_NAME = 'agents-colab-mcp-gateway'
 export const COLAB_TOOL_TIMEOUT_MS = 630_000
+export const COLAB_QUOTA_WAIT_TIMEOUT_MS = 180_000
 export const COLAB_DISCOVERY_TIMEOUT_MS = 10_000
 
 const positiveInteger = (fallback: number, max: number) =>
@@ -15,6 +16,8 @@ const gatewayEnv = z.object({
   COLAB_MCP_ADC_PATH: z.string().startsWith('/').default('/var/run/secrets/colab-mcp-adc/credentials.json'),
   COLAB_QUOTA_PROJECT: z.string().trim().min(1).default('proompteng'),
   COLAB_MAX_CONCURRENT_RUNTIMES: positiveInteger(5, Number.MAX_SAFE_INTEGER),
+  COLAB_CREATE_RUNTIME_PER_MINUTE: positiveInteger(2, 1_000),
+  COLAB_EXECUTE_CODE_PER_MINUTE: positiveInteger(6, 10_000),
 })
 
 export const resolveColabGatewayConfig = (env: NodeJS.ProcessEnv = process.env) => {
@@ -22,13 +25,13 @@ export const resolveColabGatewayConfig = (env: NodeJS.ProcessEnv = process.env) 
   return {
     port: config.COLAB_MCP_PORT,
     namespace: config.COLAB_MCP_NAMESPACE,
-    serviceAccountsByProvider: {
-      codex: config.COLAB_MCP_CODEX_SERVICE_ACCOUNT,
-      google: 'google-triage-runner',
-    },
+    additionalRunnerBindings: env.AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS,
+    serviceAccountsByProvider: { codex: config.COLAB_MCP_CODEX_SERVICE_ACCOUNT, google: 'google-triage-runner' },
     adcPath: config.COLAB_MCP_ADC_PATH,
     quotaProject: config.COLAB_QUOTA_PROJECT,
     maxConcurrentRuntimes: config.COLAB_MAX_CONCURRENT_RUNTIMES,
+    createRuntimePerMinute: config.COLAB_CREATE_RUNTIME_PER_MINUTE,
+    executeCodePerMinute: config.COLAB_EXECUTE_CODE_PER_MINUTE,
   }
 }
 

@@ -9986,3 +9986,36 @@ test('AgentRun card refreshes and retains an uncertain cancellation on a narrow 
   const accessibility = await new AxeBuilder({ page }).include('[aria-label="Agent run"]').analyze()
   expect(accessibility.violations).toEqual([])
 })
+
+test('enters the ready desktop immediately after resume without waiting for another inventory fetch', async ({
+  page,
+}) => {
+  const mock = await mockTengri(page, { agent: { ...readyAgent, phase: 'sleeping' } })
+  let holdPostResumeSnapshots = false
+  let postResumeSnapshotFetches = 0
+  const releaseBackgroundSnapshot = requestGate()
+  await page.route('**/api/tengri', async (route) => {
+    if (route.request().method() === 'GET' && holdPostResumeSnapshots) {
+      postResumeSnapshotFetches += 1
+      await releaseBackgroundSnapshot.hold()
+    }
+    await route.fallback()
+  })
+
+  await page.goto('/')
+  const sleeping = page.getByRole('dialog', { name: 'Tengri is sleeping' })
+  await expect(sleeping).toBeVisible()
+  holdPostResumeSnapshots = true
+  await sleeping.getByRole('button', { name: 'Resume Agent' }).click()
+
+  // Desktop and first authenticated workspace action must succeed while the background GET /api/tengri is still held.
+  const dock = desktopDock(page)
+  await expect(dock).toBeVisible()
+  const finder = await openDesktopApp(page, 'Finder')
+  await expect(finder.getByText('README.md')).toBeVisible()
+  expect(mock.calls('resume-agent')).toHaveLength(1)
+  expect(mock.calls('list-files').length).toBeGreaterThan(0)
+  await expect.poll(() => postResumeSnapshotFetches).toBeGreaterThanOrEqual(1)
+
+  releaseBackgroundSnapshot.release()
+})

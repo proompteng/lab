@@ -397,9 +397,9 @@ export const executionControllerSuccessorSchedule = (
   const brokerReconciliationRetry =
     result.outcome._tag === ExecutionControllerOutcome.Blocked &&
     result.observation?.result === 'FAILURE' &&
-    result.observation.failure === 'market-data' &&
     (result.observation.operation === 'reconcile' ||
       (result.observation.operation === 'build-decision' &&
+        result.observation.failure === 'market-data' &&
         result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT'))
   const nextDueAt = Result.try({
     try: () => {

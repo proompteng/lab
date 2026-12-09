@@ -116,7 +116,7 @@ writable by job containers. Outside an AgentRun, use the default user cache or s
 Galactic S3 archive (2016-01-04 .. 2023-12-29)
   -> export-dev-cube.ts (bayn.colab-dev-cube.v1, SHA-256 MANIFEST.json)
   -> bayn_research kernels & models on Colab H100/A100/L4/G4 or Galactic 8x Blackwell GPUs
-  -> versioned experiment receipt in services/bayn/research/experiments/ledger.jsonl
+  -> verified receipt in private object storage
   -> single-shot sealed holdout check on Galactic (--develop -> --score <receipt>)
   -> compile winning deterministic strategy into services/bayn/src/strategy/<sleeve>/
 ```
@@ -178,16 +178,34 @@ check the current experiment: repeat the exact input only if it is still current
 and note inputs reuse a memory note ID. The tool validates the schema, not the underlying metrics or receipt bytes.
 Only URI references in the approved memory buckets are eligible for the memory note's artifact metadata.
 
-**Optional gateway setup.** Before the Bayn image applies [migration 0234](../migrations/0234_research_writer_role.ts),
-have the database administrator provision `bayn_research_writer` with no role memberships or elevated attributes.
-The migration can create a `NOLOGIN` role with a privileged migrator, but the production schema owner lacks
-`CREATEROLE`. If the role is missing at startup, the migration leaves the writer disabled and emits a notice.
-If provisioned later, rerun the migration's idempotent SQL block as the schema owner. Do not reset migration history.
+**Optional gateway setup.** Provision the dedicated experiment writer in two staged GitOps layers so CNPG's
+asynchronous role reconciliation completes before grants apply:
 
-After the grants are in place, provision the writer login through the approved secret-management path. Supply its
-TLS PostgreSQL URL as `BAYN_RESEARCH_WRITER_DATABASE_URL` only on `agents-memory-mcp-gateway`. Allow only that gateway,
-not AgentRun Pods, to reach the Bayn primary for this write. Do not substitute `bayn_app` or `bayn_audit_ro`. This
-opt-in exposes the write tool to the gateway's authenticated AgentRuns; leave it unset on memory-only gateways.
+1. **CNPG role and sealed login (Layer 1):**
+   [`argocd/applications/bayn/bayn-research-writer-db-sealedsecret.yaml`](../../../argocd/applications/bayn/bayn-research-writer-db-sealedsecret.yaml)
+   supplies the namespace-scoped `bayn/bayn-research-writer-db` `kubernetes.io/basic-auth` Secret (encrypted `username`
+   `bayn_research_writer` and `password` only, `cnpg.io/reload: "true"`, sync-wave `-6`, `wait-for-sealed-secret: "true"`)
+   before CNPG reconciles the managed `bayn_research_writer` login role declared in
+   [`argocd/applications/bayn/postgres-cluster.yaml`](../../../argocd/applications/bayn/postgres-cluster.yaml) with no
+   role memberships or elevated attributes and `connectionLimit: 6`. Verify CNPG `managedRolesStatus` and live
+   `pg_roles` (reconciled login, least privilege) before merging Layer 2.
+2. **Forward grant migration (Layer 2):** [Migration 0234](../migrations/0234_research_writer_role.ts) skipped when the
+   production `bayn_app` owner lacked `CREATEROLE`; narrow forward
+   [migration 0238](../migrations/0238_research_writer_grants.ts) hardens `public.upsert_research_experiment(...)`
+   (`SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp`, `PUBLIC` execute revoked) and grants
+   `bayn_research_writer` only `CONNECT` on `bayn`, `USAGE` on `public`, `SELECT` on `public.research_experiments`, and
+   `EXECUTE` on `public.upsert_research_experiment(...)` once during `PgMigrator.run`. Because Layer 1 ensures
+   `bayn_research_writer` exists before Layer 2 rolls out, `0238` applies deterministically without manual SQL
+   reapplication or trader restarts; if the role is absent in a non-CNPG database, `0238` emits a notice and never
+   blocks Bayn startup.
+
+After both layers are verified on `bayn-db`, provision the separate gateway-namespace writer URL Secret through the
+approved secret-management path. Supply its TLS PostgreSQL URL (`sslmode=verify-full` with the `bayn-db-ca` root
+certificate) via `memoryMcpGateway.researchWriterSecretRef` (`BAYN_RESEARCH_WRITER_DATABASE_URL`) only on
+`agents-memory-mcp-gateway`, paired with gateway-only egress and `bayn-db` primary (`cnpg.io/instanceRole: primary`)
+TCP 5432 ingress NetworkPolicies. Do not allow AgentRun Pods to reach `bayn-db`, and do not substitute `bayn_app` or
+`bayn_audit_ro`. This opt-in exposes the write tool to the gateway's authenticated AgentRuns; leave it unset on
+memory-only gateways.
 
 For direct, operator-managed Python use, `bayn_research.experiments.record_experiment(...)` remains available:
 
@@ -196,6 +214,10 @@ For direct, operator-managed Python use, `bayn_research.experiments.record_exper
 - Seeded with verified institutional memory from `ALPHA-5A` through `ALPHA-16`.
 
 ### 4. Single Sealed Holdout Check & Production Compilation
+
+The recursive discovery file CLI and playground `formal-eval` accept development inputs. Prospective qualification
+requires the frozen candidate and dated observations from an independently committed source. The file commands reject
+caller-supplied prospective observations and peer e-values until that evidence is available.
 
 Only candidates that clear dev CPCV PBO, DSR, plateau stability, cost resilience, and decorrelation vs `B0`/`Macro V3`/`F4`/`O1` earn a single sealed holdout check on Galactic (`2024-01-02` onward). Winning rules are compiled into pure, deterministic TypeScript under `services/bayn/src/strategy/<sleeve>/` with colocated unit tests—never loaded from Python or JSON at runtime.
 
@@ -218,7 +240,7 @@ catalog. Verify and review the proposal, then update the Git seed and run the on
 
 ### Reproduce ALPHA-14
 
-Start at the study revision cited in the [report](experiments/reports/alpha14-codex-ml-ontology.md).
+Start at the study revision cited in the archived ALPHA-14 report.
 On Galactic, with the read-only archive identity and the `gpu` extra installed:
 
 ```sh
@@ -253,18 +275,85 @@ uv run --directory services/bayn/research --extra gpu python -m bayn_research.ex
   score .work/dev.npz .work/dev-receipt.json .work/models.json
 ```
 
+## Reproduce ALPHA-39 on Colab
+
+Read the archived ALPHA-39 preregistration first. Use an authorized Colab bridge and
+the registered SIP development export and EDGAR collector. Do not use the generic multi-asset pack for this study:
+the stock-only input contains all 138 equity columns, no crypto rows, and two aligned incumbent return streams.
+The separate sealed tape is not an input. The initial archived Colab conformance report
+records input and encoder checks. The archived development report
+records the complete L4 fallback sweep and the no-promotion decision.
+
+1. From the Bayn service directory run
+   `bun --no-install research/scripts/alpha14-inputs.ts alpha28 "$WORK/market.json.gz" "$WORK/rth.tsv"`.
+   The daily export includes the exact RTX gap. The exporter requires a dev RTH output path, but ALPHA-39 does not
+   read that output. Retain the registered SIP daily manifest and build the compact SEC cache as in the
+   archived ALPHA-18 reproduction instructions.
+2. Run the following in `services/bayn/research` using a private, fresh working directory:
+
+   ```sh
+   uv run python -m bayn_research.data.alpha39 \
+     "$WORK/market.json.gz" "$WORK/market-manifest.json" "$WORK/sec" "$WORK/study.zip"
+   uv run python -m bayn_research.experiments.run_alpha39 stage "$WORK"
+   uv run python -m bayn_research.experiments.alpha39_colab "$WORK"
+   uv run python -m bayn_research.experiments.run_alpha39 formal "$WORK"
+   uv run python -m bayn_research.experiments.run_alpha39 publish "$WORK"
+   ```
+
+The Colab command binds the source and input hashes, uses native CUDA BF16, and tears down the owned session and
+runtime even after an error. Allocation eligibility is not a precision guarantee: the hardware probe rejects
+devices without native BF16 before uploading inputs. Use no CPU scoring substitute. The stock-only adapter
+supplies verified data to the unmodified `bayn-playground evaluate` engine with quote deferral. The ordinary CLI pack contract requires crypto
+members and cannot directly load this equity-only archive. The GPU phase replay and canonical replay use the same
+next-open fee, borrow, and deferral policy and compare their selected paths. No run grants capital authority.
+
+## Reproduce ALPHA-43 on Colab
+
+Follow the archived ALPHA-43 preregistration. Use a private scratch directory
+`$WORK`, the registered SIP daily manifest as `$WORK/daily-manifest.json`, and the cutoff-checked
+archived ALPHA-18 SEC collector instructions with output `$WORK/sec`.
+The exporter authenticates the development SIP inputs and omits crypto, sealed and intraday data from its output.
+Keep the market, filing and weight artifacts out of Git.
+
+```sh
+bun --no-install services/bayn/research/scripts/alpha14-inputs.ts alpha43 "$WORK/alpha43-market.json.gz"
+baynpy() { uv run --directory services/bayn/research python "$@"; }
+baynpy -m bayn_research.data.alpha43 "$WORK" > "$WORK/inputs.json"
+baynpy -m bayn_research.experiments.run_alpha43 stage "$WORK"
+baynpy -m bayn_research.experiments.alpha43_colab "$WORK"
+baynpy -m bayn_research.experiments.run_alpha43 formal "$WORK"
+baynpy -m bayn_research.experiments.run_alpha43 publish "$WORK"
+```
+
+Run the commands with the existing archive, Colab and artifact identities. Inference, all arm and phase scoring,
+fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical evaluator independently replays
+the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
+retrospective, not capital authority. Do not open the sealed holdout.
+
+## Experiment storage
+
+Store generated results in private content-addressed S3. Hash the final report bytes and verify the uploaded
+artifact by reading it back. Use the experiment ledger for structured results and shared memory for findings.
+
+[The archive pointer](experiment-archive.json) locates the historical study records, ledger, and cohort registry.
+Use the existing artifact-store connection to materialize the archive:
+
+```sh
+uv run --directory services/bayn/research python -m bayn_research.experiments.archive --fetch
+```
+
+Pass `--archive "$ARCHIVE_ZIP"` to use a predownloaded ZIP. The command verifies the ZIP and all member bytes before creating the private cache at
+`~/.cache/bayn-research/experiments`. Set `BAYN_RESEARCH_EXPERIMENTS_DIR` to use another directory outside Git.
+Research tests use the materialized archive when checking historical contracts.
+For a newer cohort registry, materialize the reviewed snapshot and set `BAYN_RESEARCH_COHORT_REGISTRY_SHA256`
+to its published digest before running formal evaluation.
+
 ## Local Validation
 
 Use `assert_strict_causality` with a time-major synthetic panel and a strategy callback that returns actual sized
 share/unit orders before the close. A fixed target weight does not prove causality: translating it into shares using
 the execution close leaks the print. Exercise dates with nonzero orders and let the verifier perturb future bars and
 the close at each decision independently. Fill prices and realized returns may change; order quantities must not.
-
-Store experiment receipts as strict `ExperimentRecord` JSON. When the artifact is the checked-in Markdown report, use
-`artifact_sha256 binds the checked-in Markdown report.` in `notes`, give the report the same stem as the receipt, and hash
-its final bytes **after** formatting. The pytest gate validates that binding. Bayn's lint gate runs the same check without
-research dependencies so a Markdown-only edit cannot leave a stale hash. The three historical ALPHA-14 auxiliary artifacts
-are not experiment records; pytest checks their original byte digests instead.
 
 ```sh
 uv run --directory services/bayn/research --extra dev ruff check .

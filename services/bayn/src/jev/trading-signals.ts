@@ -1,4 +1,3 @@
-import { jevBatchQuestionSetHash } from './batch'
 import { exchangeSessions } from '../market-hours'
 import { effectiveCryptoFeeTier } from '../broker/crypto-fees'
 import { jevMarketForSymbol } from './markets'
@@ -6,7 +5,7 @@ import { isContinuousMarket } from '../market-hours'
 import { rollingValues } from '../market-data/features/native-feature'
 import { missingMinuteBars } from '../market-data/streaming/inputs'
 import { isCryptoMarketFeature } from '../market-data/features/crypto-contract'
-import { BigDecimal, Result } from 'effect'
+import { BigDecimal, Result, Schema } from 'effect'
 
 import { numberToMicros, priceNumberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -19,19 +18,22 @@ import {
 } from '../market-data/intraday/model'
 import { intradayAgeNanos } from '../market-data/intraday/time'
 import { canonicalHashV1Result } from '../hash'
-import { freezeEvidence } from '../immutable-evidence'
+import { strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
 import { EntryAblationSelection, prepareEntryInferenceInput } from './entry-inference-input'
 import { instrumentMarket, MarketKind } from '../instruments'
 import {
-  decodeJevBatchPlan,
+  JevBatchPlanSchema,
   JevBatchPlanVersion,
+  JevCandidateExclusionSchema,
   JevCandidatePlanStatus,
   JevEntryExclusion,
-  makeJevBatchPlan,
+  prepareJevBatchPlan,
   type JevBatchPlan,
+  type PreparedJevBatchCandidate,
+  type PreparedJevBatchPlan,
 } from './batch'
-import { makeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
+import { prepareJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import { isOwnedJevObservation, reproduceJevCandidateObservation, type OwnedJevObservation } from './observation'
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import type { JevProtocol, RetainedVisualJevProtocolSchema } from './protocol'
@@ -499,11 +501,18 @@ const batchFromObservation = (
       return yield* unavailable('Jev batch deadline must equal its source-controlled validity interval')
     if (manifest.candidateSymbols === undefined || manifest.candidateSymbols.length === 0)
       return yield* unavailable('Jev batch requires the complete recorded candidate universe')
-    const candidates = []
+    const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
       const excluded = manifest.candidateExclusions?.find((candidate) => candidate.symbol === symbol)
       if (excluded !== undefined) {
-        candidates.push({ ...excluded, status: JevCandidatePlanStatus.Excluded })
+        const candidate = yield* Schema.decodeUnknownResult(
+          JevCandidateExclusionSchema,
+          strictParseOptions,
+        )({
+          ...excluded,
+          status: JevCandidatePlanStatus.Excluded,
+        })
+        candidates.push(candidate)
         continue
       }
       const prepared = yield* requestFromSnapshot(
@@ -530,33 +539,35 @@ const batchFromObservation = (
           }
         }
       }
-      const request = yield* makeJevEvaluationRequest({
-        schemaVersion: 'bayn.jev-evaluation-request.v3',
-        cycleId: observation.cycleId,
-        authorityGenerationHash: observation.authorityGenerationHash,
-        snapshotId: manifest.snapshotId,
-        symbol,
-        observedAt: manifest.observedAt,
-        expiresAt,
-        requestHash: prepared.requestHash,
-        request: prepared.input,
-      })
+      const request = yield* prepareJevEvaluationRequest(
+        {
+          schemaVersion: 'bayn.jev-evaluation-request.v3',
+          cycleId: observation.cycleId,
+          authorityGenerationHash: observation.authorityGenerationHash,
+          snapshotId: manifest.snapshotId,
+          symbol,
+          observedAt: manifest.observedAt,
+          expiresAt,
+        },
+        prepared,
+      )
       candidates.push({ symbol, status: JevCandidatePlanStatus.Requested, request })
     }
-    return yield* makeJevBatchPlan({
-      schemaVersion: planVersion,
-      cycleId: observation.cycleId,
-      authorityGenerationHash: observation.authorityGenerationHash,
-      observationHash: observation.contentHash,
-      protocolHash: yield* canonicalHashV1Result(protocol).pipe(
-        Result.mapError((cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause })),
-      ),
-      snapshotId: manifest.snapshotId,
-      observedAt: manifest.observedAt,
-      expiresAt,
-      questionSetHash: yield* jevBatchQuestionSetHash(candidates),
+    return yield* prepareJevBatchPlan(
+      {
+        schemaVersion: planVersion,
+        cycleId: observation.cycleId,
+        authorityGenerationHash: observation.authorityGenerationHash,
+        observationHash: observation.contentHash,
+        protocolHash: yield* canonicalHashV1Result(protocol).pipe(
+          Result.mapError((cause) => new JevContractError({ message: 'Jev source protocol cannot be hashed', cause })),
+        ),
+        snapshotId: manifest.snapshotId,
+        observedAt: manifest.observedAt,
+        expiresAt,
+      },
       candidates,
-    })
+    )
   })
 
 export const makeJevTradingSignalBatch = (input: {
@@ -566,6 +577,7 @@ export const makeJevTradingSignalBatch = (input: {
 }) =>
   reproduceJevCandidateObservation(input.observation).pipe(
     Result.flatMap((observation) => batchFromObservation(observation, input.expiresAt, input.planVersion)),
+    Result.map(({ plan }) => plan),
   )
 
 const PreparedBatchTypeId: unique symbol = Symbol('PreparedJevBatch')
@@ -573,6 +585,7 @@ const PreparedBatchTypeId: unique symbol = Symbol('PreparedJevBatch')
 export interface PreparedJevBatch {
   readonly [PreparedBatchTypeId]: true
   readonly plan: JevBatchPlan
+  readonly preparedPlan: PreparedJevBatchPlan
   readonly source: OwnedJevObservation
 }
 
@@ -588,10 +601,11 @@ export const prepareJevTradingSignalBatch = (
 ) =>
   Result.gen(function* () {
     if (!isOwnedJevObservation(source)) return yield* unavailable('Jev batch requires an independently verified source')
-    const plan = yield* batchFromObservation(source.verified, expiresAt, planVersion)
+    const preparedPlan = yield* batchFromObservation(source.verified, expiresAt, planVersion)
     const batch = Object.freeze({
       [PreparedBatchTypeId]: true,
-      plan: freezeEvidence(plan),
+      plan: preparedPlan.plan,
+      preparedPlan,
       source,
     } satisfies PreparedJevBatch)
     preparedBatches.add(batch)
@@ -600,12 +614,15 @@ export const prepareJevTradingSignalBatch = (
 
 export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown, input: unknown) =>
   Result.gen(function* () {
-    const plan = yield* decodeJevBatchPlan(input)
+    const { batchId, ...material } = yield* Schema.decodeUnknownResult(JevBatchPlanSchema, strictParseOptions)(input)
+    if ((yield* canonicalHashV1Result(material)) !== batchId)
+      return yield* unavailable('Stored Jev batch identity differs')
+    // The matching rebuilt plan verifies the supplied requests through the original observation.
     const observation = yield* reproduceJevCandidateObservation(inputObservation)
-    const reproduced = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion)
-    if (reproduced.batchId !== plan.batchId)
+    const preparedPlan = yield* batchFromObservation(observation, material.expiresAt, material.schemaVersion)
+    if (preparedPlan.plan.batchId !== batchId)
       return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
-    return { observation, plan: reproduced }
+    return { observation, plan: preparedPlan.plan, preparedPlan }
   })
 
 export const reproduceJevTradingSignalBatch = (observation: unknown, input: unknown) =>

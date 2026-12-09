@@ -12,6 +12,7 @@ import { intradayInstantNanos } from './market-data/intraday/time'
 import { decodeIntradayBarRows } from './market-data/intraday/rows'
 import { normalizeBar } from './market-data/intraday/verification'
 import { makeIntradayMarketDataQueries } from './market-data/intraday/queries'
+import { makeClickhouseTrailingBaseline, pureEtfCheckpointMinutes } from './market-data/intraday/trailing-baseline'
 import { makeDailySnapshotQueries } from './market-data/queries'
 import { baynTestClickhouseGuardToken, baynTestClickhouseUrl } from './test-environment.test-support'
 
@@ -264,6 +265,79 @@ describeClickhouse('Bayn ClickHouse market-data query contract', () => {
       )
     }
     await runtime.dispose()
+  })
+
+  test('loads a Pure ETF baseline from regular sessions including pre-cutover universe bars, quiet checkpoint minutes, and a half-day', async () => {
+    const result = await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* ClickhouseClient.ClickhouseClient
+        yield* sql.asCommand(sql`
+          INSERT INTO signal.intraday_bars_1m_v2
+            (symbol, universe_id, feed, source_topic, source_offset, event_ts, ingest_ts, open, high, low, close)
+          SELECT
+            'QQQ',
+            if(session = toDateTime('2026-11-24 14:30:00', 'UTC'), 'baseline-legacy', 'baseline-test'),
+            'iex',
+            'baseline-bars',
+            number,
+            bar_at,
+            bar_at,
+            100,
+            102,
+            99,
+            101
+          FROM (
+            SELECT number, session + toIntervalMinute(number) AS bar_at,
+              arrayJoin([toDateTime('2026-11-24 14:30:00', 'UTC'), toDateTime('2026-11-25 14:30:00', 'UTC'),
+                toDateTime('2026-11-27 14:30:00', 'UTC')]) AS session
+            FROM numbers(390)
+          )
+          WHERE NOT (session = toDateTime('2026-11-25 14:30:00', 'UTC') AND number = 29)
+        `)
+        const acquire = makeClickhouseTrailingBaseline(sql).acquire
+        if (acquire === undefined) throw new Error('Missing baseline acquisition')
+        return yield* acquire(
+          {
+            sessionDate: '2026-11-30',
+            symbols: ['QQQ'],
+            noiseAreaSymbols: ['QQQ'],
+            lookbackSessions: 2,
+            minimumSessions: 2,
+            checkpointMinutesFromOpen: pureEtfCheckpointMinutes,
+            sourceContract: {
+              provider: 'alpaca',
+              feed: 'iex',
+              sourceTopic: 'baseline-bars',
+              universeId: 'baseline-test',
+            },
+          },
+          {
+            regularOpenAt: '2026-11-30T14:30:00.000Z',
+            loadHistorySessions: Effect.succeed([
+              { date: '2026-11-24', openAt: '2026-11-24T14:30:00.000Z', closeAt: '2026-11-24T21:00:00.000Z' },
+              { date: '2026-11-25', openAt: '2026-11-25T14:30:00.000Z', closeAt: '2026-11-25T21:00:00.000Z' },
+              { date: '2026-11-27', openAt: '2026-11-27T14:30:00.000Z', closeAt: '2026-11-27T18:00:00.000Z' },
+            ]),
+          },
+        )
+      }),
+    )
+
+    expect(result.inputs.intradayDailyRows.map(({ sessionDate }) => sessionDate)).toEqual([
+      '2026-11-24',
+      '2026-11-25',
+      '2026-11-27',
+    ])
+    expect(
+      result.inputs.checkpointRows.find(
+        ({ sessionDate, minuteFromOpen }) => sessionDate === '2026-11-25' && minuteFromOpen === 30,
+      )?.close,
+    ).toBe(101)
+    expect(
+      result.inputs.checkpointRows.filter(({ sessionDate }) => sessionDate === '2026-11-27').at(-1)?.minuteFromOpen,
+    ).toBe(210)
+    expect(result.trailingBaseline.symbols['QQQ']?.priorSessions).toBe(2)
+    expect(result.trailingBaseline.symbols['QQQ']?.avgSwingByCheckpoint?.['330']).toBe(0.01)
   })
 
   test('reproduces the unqualified Date alias type failure that motivated PR 13347', async () => {

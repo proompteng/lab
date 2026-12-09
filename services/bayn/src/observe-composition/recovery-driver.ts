@@ -1,4 +1,3 @@
-import { alphaObservationVersion } from '../strategy/intraday-alpha/policy'
 import { positionProtectionIntervalMs } from '../jev/exit-policy'
 import { ExecutionProtectionRelease } from '../execution/events'
 import { firstIntradayObservationAtMs, selectIntradayExecutionSession } from '../cycle/runner/calendar-decisions'
@@ -19,7 +18,7 @@ import {
   type CycleRunResult,
 } from '../cycle/runner/model'
 import { cyclePassLogFacts } from '../cycle/runner/pass-decisions'
-import { nextJevEntryWindowDueAt } from './entry-window'
+import { nextEntryWindowReadiness } from './entry-window'
 import {
   decideIdleReconciliationCadence,
   validateCyclePassTimeout,
@@ -30,12 +29,15 @@ import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { CycleDecisionBindingEvidence } from '../cycle/store/model'
 import { OperationalError, operationalError } from '../errors'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
-import { mutationConsistencyDelayMs } from '../broker/alpaca/model'
+import { BrokerRead, mutationConsistencyDelayMs } from '../broker/alpaca/model'
 import { type IntradayMarketDataService } from '../market-data/intraday/model'
 import { type ReconciliationPassResult } from '../reconciler'
+import { isReconciliationPreparationContention } from '../simulation-reconciliation/broker-containment'
+import { reconciliationObservationCut } from '../simulation-reconciliation/broker-reconciler-program'
 import { type Policy } from '../risk'
 import { AuthorityGenerationStore } from '../db/execution-store/contract'
 import { Authority, OrderStatus, ReconciliationStatus, type AuthorityState } from '../execution/contracts'
+import type { BrokerStateVersion } from '../execution/broker-state-cache'
 import { currentUtcInstant } from '../time'
 import type { AutonomousCyclePassObservation } from '../runtime-state'
 import {
@@ -96,11 +98,12 @@ type RecoveryFirstDecisionBuilder = (
 
 const reconciliationReusableUntil = (
   cached: ReconciliationPassResult,
-  authority: AuthorityState,
   now: number,
   maximumAgeMs: number,
+  authority = cached.riskContext.authority,
 ): number | undefined => {
   if (
+    authority === null ||
     cached.riskContext.authority?.generationHash !== authority.generationHash ||
     cached.riskContext.authority.version !== authority.version ||
     cached.report.reconciliation.status !== ReconciliationStatus.Exact ||
@@ -121,22 +124,31 @@ const reconciliationReusableUntil = (
   return Math.min(...observations.map((at) => Date.parse(at ?? ''))) + maximumAgeMs
 }
 
-export const canReuseSourceWaitReconciliation = (
+export const sourceWaitReconciliationVersion = (
   previous: ReconciliationPassResult,
-  authority: AuthorityState,
   now: number,
   maximumAgeMs: number,
-): boolean => {
-  const freshUntil = reconciliationReusableUntil(previous, authority, now, maximumAgeMs)
-  return (
-    freshUntil !== undefined &&
-    now < freshUntil &&
-    previous.brokerState.positions.length === 0 &&
-    previous.brokerState.unknownOrderCount === 0 &&
-    !previous.brokerState.orders.some((order) =>
+): BrokerStateVersion | undefined => {
+  const authority = previous.riskContext.authority
+  const freshUntil = reconciliationReusableUntil(previous, now, maximumAgeMs)
+  if (
+    authority === null ||
+    freshUntil === undefined ||
+    now >= freshUntil ||
+    previous.brokerState.positions.length !== 0 ||
+    previous.brokerState.unknownOrderCount !== 0 ||
+    previous.brokerState.orders.some((order) =>
       [OrderStatus.New, OrderStatus.Pending, OrderStatus.PartiallyFilled].includes(order.status),
     )
   )
+    return undefined
+  const { reconciliationId, reconciledAt } = previous.report.reconciliation
+  return {
+    reconciliationId,
+    reconciledAt,
+    authorityGenerationHash: authority.generationHash,
+    authorityVersion: authority.version,
+  }
 }
 
 /** Owned by one serialized pass, discarded before its post-mutation continuation. */
@@ -167,7 +179,7 @@ export const reconciliationForPreparation = <R>(
           cached.riskContext.authority.version === authority.version
         )
           return cached
-        if (cached !== undefined && now < (reconciliationReusableUntil(cached, authority, now, maximumAgeMs) ?? now))
+        if (cached !== undefined && now < (reconciliationReusableUntil(cached, now, maximumAgeMs, authority) ?? now))
           return cached
         return yield* refreshAndRemember
       }),
@@ -179,7 +191,7 @@ export const reconciliationForPreparation = <R>(
           const authority = yield* readAuthority
           const now = yield* Clock.currentTimeMillis
           const freshUntil =
-            cached === undefined ? undefined : reconciliationReusableUntil(cached, authority, now, maximumAgeMs)
+            cached === undefined ? undefined : reconciliationReusableUntil(cached, now, maximumAgeMs, authority)
           if (cached !== undefined && freshUntil !== undefined && now + minimumRemainingMs < freshUntil)
             return { reconciliation: cached, freshUntil }
           const reconciliation = yield* refreshAndRemember
@@ -187,9 +199,9 @@ export const reconciliationForPreparation = <R>(
           const refreshedAt = yield* Clock.currentTimeMillis
           const refreshedUntil = reconciliationReusableUntil(
             reconciliation,
-            refreshedAuthority,
             refreshedAt,
             maximumAgeMs,
+            refreshedAuthority,
           )
           return {
             reconciliation,
@@ -389,6 +401,17 @@ const isMissingBrokerObservation = (error: CycleRunnerError): boolean =>
   error.cause.cause.retryable &&
   error.cause.cause.observationFailure === 'NO_ADMISSIBLE_CUT'
 
+const routeDecisionReconciliationFailure = (error: CycleRunnerError): CycleRunnerError => {
+  if (error.operation !== 'build-decision' || !(error.cause instanceof CycleDecisionBuildError)) return error
+  const cause = error.cause.cause
+  return cause instanceof OperationalError &&
+    cause.operation === 'reconciliation' &&
+    cause.retryable &&
+    isReconciliationPreparationContention(cause.cause)
+    ? new CycleRunnerError({ operation: 'reconcile', failure: error.failure, message: error.message, cause })
+    : error
+}
+
 const reconcileMutationBeforeExternallyDrivenAdvance = (
   input: ObserveAutonomousCycleInput,
   maximumAgeMs: number,
@@ -401,26 +424,41 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
     const decision = decideIdleReconciliationCadence(state, nowNanos, input.reconciliationIntervalMs)
     if (
       decision._tag === 'RECONCILE' ||
-      // A publication can repair local projection absence before the timer. Revalidate its durable
-      // fences on the admitted event; provider failures retain their existing recovery backoff.
+      // An admitted wake can find a fresh projection or a released preparation lease before the timer.
+      // Revalidate the durable fences; provider failures retain their existing recovery backoff.
       (state.lastFailure !== undefined &&
-        (pendingBrokerReconciliation(state.lastFailure) !== undefined || isMissingBrokerObservation(state.lastFailure)))
+        (pendingBrokerReconciliation(state.lastFailure) !== undefined ||
+          isMissingBrokerObservation(state.lastFailure) ||
+          (state.lastFailure.cause instanceof OperationalError &&
+            isReconciliationPreparationContention(state.lastFailure.cause.cause))))
     )
       return yield* attemptMutationIdleReconciliation(cadence, reconcile)
     else if (state.lastFailure !== undefined) return yield* state.lastFailure
     const previous = state.lastResult
     if (previous === undefined) return undefined
-    const store = yield* AuthorityGenerationStore
-    const authority = yield* store.readAuthorityState.pipe(Effect.mapError(reconciliationRunnerError))
-    const now = yield* Clock.currentTimeMillis
-    return canReuseSourceWaitReconciliation(
-      previous,
-      authority,
-      now,
-      Math.min(maximumAgeMs, input.reconciliationIntervalMs),
-    )
-      ? previous
-      : undefined
+    const { projection } = yield* BrokerRead
+    const cut = reconciliationObservationCut(previous)
+    if (cut !== undefined && projection?.isReconciliationCurrent !== undefined) {
+      const freshnessLimit = Math.min(maximumAgeMs, input.reconciliationIntervalMs)
+      const now = yield* Clock.currentTimeMillis
+      const version = sourceWaitReconciliationVersion(previous, now, freshnessLimit)
+      if (version !== undefined) {
+        const current = yield* projection.isReconciliationCurrent(cut, version).pipe(
+          Effect.mapError(reconciliationRunnerError),
+          Effect.tapError((lastFailure) =>
+            Clock.currentTimeNanos.pipe(
+              Effect.flatMap((lastAttemptAtNanos) => Ref.set(cadence, { lastAttemptAtNanos, lastFailure })),
+            ),
+          ),
+        )
+        if (
+          current &&
+          sourceWaitReconciliationVersion(previous, yield* Clock.currentTimeMillis, freshnessLimit) !== undefined
+        )
+          return previous
+      }
+    }
+    return yield* attemptMutationIdleReconciliation(cadence, reconcile)
   })
 
 const observeMutationCycleResult = (
@@ -783,16 +821,18 @@ const makeRecoveryFirstCycleDriverEffect = (
         }
       })
     }
-    const observeCycleFailure = (error: CycleRunnerError) =>
-      (capability._tag !== 'RecoveryOnly' && shouldRestrictMutationLoopFailure(error)
-        ? restrictMutationLoopFailure(error).pipe(
-            withObservedStage('bayn.execution.restriction-persistence', {
-              dependency: 'postgresql',
-              slowAfterMs: 1_000,
-              recordCompletion: true,
-            }),
-          )
-        : Effect.void
+    const observeCycleFailure = (failure: CycleRunnerError) => {
+      const error = routeDecisionReconciliationFailure(failure)
+      return (
+        capability._tag !== 'RecoveryOnly' && shouldRestrictMutationLoopFailure(error)
+          ? restrictMutationLoopFailure(error).pipe(
+              withObservedStage('bayn.execution.restriction-persistence', {
+                dependency: 'postgresql',
+                slowAfterMs: 1_000,
+                recordCompletion: true,
+              }),
+            )
+          : Effect.void
       ).pipe(
         Effect.catch((restrictionError: CycleRunnerError) =>
           currentUtcInstant.pipe(
@@ -804,6 +844,7 @@ const makeRecoveryFirstCycleDriverEffect = (
         ),
         Effect.andThen(observeReconciliationFailure(error)),
       )
+    }
     const observeTimeout = (error: CycleRunnerError) =>
       Ref.get(preflightOnly).pipe(
         Effect.flatMap((preflight) =>
@@ -879,14 +920,19 @@ const makeRecoveryFirstCycleDriverEffect = (
           accountId: input.accountId,
           authorityGenerationHash: input.authorityGenerationHash,
           executionPolicy: preparation.executionPolicy,
-          nextEntryWindowDueAt: (cycleId) =>
-            nextJevEntryWindowDueAt(
+          nextEntryWindowReadiness: (cycleId, context) =>
+            nextEntryWindowReadiness(
               cycleId,
               strategyTradingProtocol(input.strategy),
-              isIntradayAlphaRuntime(input.strategy)
-                ? alphaObservationVersion(input.strategy.definition.parameters)
-                : undefined,
-            ).pipe(Effect.mapError(decisionBuildError)),
+              context,
+              isIntradayAlphaRuntime(input.strategy) ? input.strategy.definition.parameters : undefined,
+            ).pipe(
+              Effect.mapError((cause) =>
+                cause._tag === 'JevContractError'
+                  ? new CycleDecisionBuildError({ failure: 'contract', message: cause.message, cause })
+                  : decisionBuildError(cause),
+              ),
+            ),
           buildDecision: (cycle) => buildDecision(cycle, reconcileForAdvance, readForPricing),
           buildDecisionEvidence: (document) => verifyDecisionBindingEvidence(input.intradayMarketData, document),
         }

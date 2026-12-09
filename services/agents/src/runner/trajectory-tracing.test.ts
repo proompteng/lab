@@ -21,9 +21,17 @@ it('exports a completed trace root immediately while the trajectory is still run
   if (!address || typeof address === 'string') throw new Error('no receiver address')
   const warn = vi.fn()
   try {
-    const tracing = createTrajectoryTracing({ OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${address.port}/` }, warn)!
+    const tracing = createTrajectoryTracing(
+      {
+        OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${address.port}/`,
+        AGENTS_POD_NAMESPACE: 'agents',
+        AGENTS_POD_NAME: 'agents-codex-runner-fixture',
+        AGENTS_POD_UID: '30593454-a2df-4b21-a94b-f97d0b89305b',
+      },
+      warn,
+    )!
     const telemetry = createRunnerTelemetry({
-      run: { name: 'codex-fixture', provider: 'codex' },
+      run: { name: 'codex-fixture', provider: 'codex', namespace: 'synthesis' },
       tracer: tracing.tracer,
       write: vi.fn(),
     })
@@ -37,6 +45,17 @@ it('exports a completed trace root immediately while the trajectory is still run
         ),
       )
       expect(received.mock.calls[0]?.[3]).toContain('agent.run.start')
+      for (const text of [
+        'k8s.namespace.name',
+        'k8s.pod.name',
+        'agents-codex-runner-fixture',
+        'k8s.pod.uid',
+        '30593454-a2df-4b21-a94b-f97d0b89305b',
+        'agent.run.namespace',
+        'synthesis',
+      ]) {
+        expect(received.mock.calls[0]?.[3]).toContain(text)
+      }
       expect(received.mock.calls[0]?.[3]).not.toContain('agents.agentrun')
       telemetry.observe({ method: 'turn/started', params: { turn: { id: 'fixture-turn' } } })
       await vi.waitFor(() => expect(received.mock.calls[1]?.[3]).toContain('codex.turn.start'))

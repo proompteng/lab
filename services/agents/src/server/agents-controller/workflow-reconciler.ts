@@ -1,10 +1,12 @@
 import { isCelError, run as runCel, type CelInput } from '@bufbuild/cel'
 import { Effect } from 'effect'
+import { parseDeclaredOutputArtifactsParameter, RUNNER_ARTIFACT_PARAM_KEY } from '../../runner-artifacts'
 import { asRecord, asString, readNested } from '../primitives'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
 import { type createKubernetesClient, RESOURCE_MAP } from '../kube-types'
 
 import { type Condition, upsertCondition } from './conditions'
+import { referencedImplementation } from './implementation-contract'
 import { parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import type { verifyJobConfigMaps } from './job-runtime'
@@ -314,7 +316,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
       const implRefName = asString(readNested(spec, ['implementationSpecRef', 'name']))
       if (implRefName) {
         const impl = await kube.get(RESOURCE_MAP.ImplementationSpec, implRefName, namespace)
-        implResource = asRecord(impl?.spec) ?? null
+        implResource = referencedImplementation(impl)
       }
     }
     if (!implResource) {
@@ -436,14 +438,16 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     step: WorkflowStepSpec,
     fallback: Record<string, unknown>,
   ) => {
-    if (step.implementationInline) return step.implementationInline
-    if (step.implementationSpecRefName) {
-      const impl = await kube.get(RESOURCE_MAP.ImplementationSpec, step.implementationSpecRefName, namespace)
-      return asRecord(impl?.spec) ?? null
-    }
-    const inline = resolveImplementation(agentRun)
-    if (inline) return inline
-    return fallback
+    const implementation =
+      step.implementationInline ??
+      (step.implementationSpecRefName
+        ? referencedImplementation(
+            await kube.get(RESOURCE_MAP.ImplementationSpec, step.implementationSpecRefName, namespace),
+          )
+        : (resolveImplementation(agentRun) ?? fallback))
+    return implementation && fallback.memoryReadOnly === true
+      ? { ...implementation, memoryReadOnly: true }
+      : implementation
   }
 
   const reconcileWorkflowRun = async (
@@ -702,6 +706,22 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
           workflowFailure = {
             reason: contractCheck.reason,
             message: `workflow step ${stepSpec.name} ${contractCheck.message}`,
+          }
+          break
+        }
+        try {
+          parseDeclaredOutputArtifactsParameter(stepParameters[RUNNER_ARTIFACT_PARAM_KEY], {
+            namespace,
+            name: runName,
+            uid: asString(metadata.uid) ?? '',
+          })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          setWorkflowStepPhase(stepStatus, 'Failed', message)
+          stepStatus.finishedAt = deps.nowIso()
+          workflowFailure = {
+            reason: 'InvalidOutputArtifacts',
+            message: `workflow step ${stepSpec.name} ${message}`,
           }
           break
         }

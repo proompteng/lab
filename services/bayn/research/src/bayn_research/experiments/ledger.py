@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, require_private_directory
+
 _IN_PROCESS_LEDGER_LOCK = threading.Lock()
 
 Verdict = Literal["PROMOTED", "NO_PROMOTION"]
@@ -40,7 +42,7 @@ REQUIRED_LEDGER_FIELDS: tuple[str, ...] = (
     "artifact_sha256",
 )
 
-DEFAULT_LEDGER_PATH = Path(__file__).resolve().parents[3] / "experiments" / "ledger.jsonl"
+DEFAULT_LEDGER_PATH = EXPERIMENTS_DIR / "ledger.jsonl"
 
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -331,6 +333,7 @@ def record_experiment(
         raise ValueError("Either ledger_path or a PostgreSQL target (database_url/db_connection) is required")
 
     path = Path(target_path)
+    require_private_directory(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _IN_PROCESS_LEDGER_LOCK, path.open("a+b") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)

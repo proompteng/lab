@@ -23,20 +23,31 @@ data:
       }
     }
 
+    discovery.relabel "oirat" {
+      targets = discovery.kubernetes.oirat.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+    }
+
     loki.source.kubernetes "oirat" {
-      targets    = discovery.kubernetes.oirat.targets
+      targets    = discovery.relabel.oirat.output
       forward_to = [loki.process.oirat.receiver]
     }
 
     loki.process "oirat" {
-      stage.labels {
-        values = {
-          namespace = "{{ .Labels.namespace }}",
-          pod       = "{{ .Labels.pod }}",
-          container = "{{ .Labels.container }}",
-        }
-      }
-
       stage.static_labels {
         values = {
           app = "oirat",

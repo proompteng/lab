@@ -55,7 +55,7 @@ rules:
     verbs: ["get"]
   - apiGroups: ["agents.proompteng.ai"]
     resources: ["agentproviders"]
-    resourceNames: ["codex", "google"]
+    resourceNames: {{ concat (list "codex" "google") (keys (get .Values.mcpAdditionalRunnerBindings $namespace | default dict) | sortAlpha) | uniq | toJson }}
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -71,6 +71,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ $namespace }}
+{{- include "agents.additionalMcpGatewayRoles" (dict "bindings" .Values.mcpAdditionalRunnerBindings "gateway" $name "gatewayNamespace" $namespace) }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -123,10 +124,16 @@ spec:
                   fieldPath: metadata.namespace
             - name: COLAB_MCP_CODEX_SERVICE_ACCOUNT
               value: {{ .Values.autoOntologyMcpGateway.runnerServiceAccountName | quote }}
+            - name: AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS
+              value: {{ .Values.mcpAdditionalRunnerBindings | toJson | quote }}
             - name: COLAB_QUOTA_PROJECT
               value: {{ $config.quotaProject | quote }}
             - name: COLAB_MAX_CONCURRENT_RUNTIMES
               value: {{ $config.maxConcurrentRuntimes | quote }}
+            - name: COLAB_CREATE_RUNTIME_PER_MINUTE
+              value: {{ $config.createRuntimePerMinute | quote }}
+            - name: COLAB_EXECUTE_CODE_PER_MINUTE
+              value: {{ $config.executeCodePerMinute | quote }}
           resources:
             {{- toYaml $config.resources | nindent 12 }}
           securityContext:
@@ -198,6 +205,9 @@ spec:
               - key: agents.proompteng.ai/provider
                 operator: In
                 values: [codex, google]
+        {{- with .Values.mcpAdditionalRunnerBindings }}
+        {{- include "agents.additionalMcpGatewayIngress" . | nindent 8 }}
+        {{- end }}
       ports:
         - port: 8080
           protocol: TCP

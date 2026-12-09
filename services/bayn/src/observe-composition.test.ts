@@ -77,7 +77,7 @@ import { runAutonomousCyclePass } from './cycle/runner/program'
 import type { ObserveDecisionRuntime } from './observe-composition/model'
 import {
   makeRecoveryFirstCycleDriver,
-  canReuseSourceWaitReconciliation,
+  sourceWaitReconciliationVersion,
   mutationDecisionBuilder,
   reconciliationForPreparation,
   runRestateAdvanceWithinTimeout,
@@ -96,6 +96,7 @@ import {
   type ReadResult,
 } from './broker/alpaca/model'
 import { BrokerReadError, BrokerReadErrorKind } from './broker/alpaca/failures'
+import { readStableBrokerSnapshot } from './simulation-reconciliation/broker-history'
 import { unusedAssetBySymbol } from './broker/alpaca-test-support'
 import { MutationOperation } from './broker/alpaca-mutations/model'
 import { orderRequestBody } from './broker/alpaca-mutations/decisions'
@@ -112,7 +113,7 @@ import { makeStrategyProtocolHash } from './contracts.test-support'
 import { CycleStore, CycleStoreError, type CycleStoreShape } from './cycle/store/model'
 import { attachCycleDecisionStoreEvidence } from './cycle/store/decision-contract'
 import { decideCompletion, validateCompletionDocument } from './cycle/store/decisions'
-import type { ReconciliationWriteResult } from './db/reconciliation'
+import { ReconciliationStoreError, type ReconciliationWriteResult } from './db/reconciliation'
 import {
   BrokerEventStore,
   AuthorityGenerationStore,
@@ -130,6 +131,8 @@ import {
 } from './db/execution-store/contract'
 import { operationalError, retryableOperationalError } from './errors'
 import { BrokerAccess, makeExecutionAuthority, grantedCapitalAuthority } from './execution/authority'
+import { executionControllerSuccessorSchedule } from './execution/controller'
+import { ExecutionControllerOutcome } from './execution/controller-status'
 import {
   IntentStore,
   planExecutionIntent,
@@ -145,7 +148,7 @@ import {
   type MutationStoreShape,
 } from './execution/mutations/model'
 import type { ExecutionProgram } from './execution/runtime-program'
-import { WriterFence, type WriterFenceService } from './execution/writer-fence'
+import { WriterFence, WriterFenceError, type WriterFenceService } from './execution/writer-fence'
 import { canonicalHashV1Result } from './hash'
 import {
   IntradaySnapshotPurpose,
@@ -776,7 +779,7 @@ const reconciliationResult = (
   }
 }
 
-test('short source retries require exact flat facts, unchanged authority and original freshness', () => {
+test('a source wait supplies its version only while the exact flat reconciliation is fresh', () => {
   const exact = reconciliationResult()
   const authority = exact.riskContext.authority
   if (authority === null) throw new Error('fixture requires authority')
@@ -797,15 +800,19 @@ test('short source retries require exact flat facts, unchanged authority and ori
     observedAt: reconciledAt,
   }
   const now = Date.parse(reconciledAt)
-  const supported = (facts: ReconciliationPassResult, at = now, current = authority, age = 30_000) =>
-    canReuseSourceWaitReconciliation(facts, current, at, age)
+  const supported = (facts: ReconciliationPassResult, at = now, age = 30_000) =>
+    sourceWaitReconciliationVersion(facts, at, age) !== undefined
+  expect(sourceWaitReconciliationVersion(exact, now, 30_000)).toEqual({
+    reconciliationId: exact.report.reconciliation.reconciliationId,
+    reconciledAt: exact.report.reconciliation.reconciledAt,
+    authorityGenerationHash: authority.generationHash,
+    authorityVersion: authority.version,
+  })
   expect(supported(exact)).toBe(true)
   expect(supported(exact, now + 29_999)).toBe(true)
   expect(supported(exact, now + 30_000)).toBe(false)
   expect(supported(exact, now - 1)).toBe(false)
-  expect(supported(exact, now, authority, 0)).toBe(false)
-  expect(supported(exact, now, { ...authority, version: authority.version + 1 })).toBe(false)
-  expect(supported(exact, now, { ...authority, generationHash: 'f'.repeat(64) })).toBe(false)
+  expect(supported(exact, now, 0)).toBe(false)
   expect(supported({ ...exact, riskContext: { ...exact.riskContext, unknownMutationCount: 1 } })).toBe(false)
   expect(
     supported({
@@ -1171,6 +1178,28 @@ const makeExactReconciliationServices = (maximum: Authority = Authority.Observe)
   }
   return { brokerRead, executionStore, writerFence }
 }
+
+const reconciliationProjectionFixture = (
+  fresh: BrokerReadShape,
+  isCurrent: Effect.Effect<boolean, BrokerReadError> = Effect.succeed(true),
+): BrokerReadShape => ({
+  ...fresh,
+  projection: {
+    fresh,
+    invalidate: Effect.void,
+    withMutation: (effect) => effect,
+    submissionSnapshot: () => Effect.die('A source wait cannot submit'),
+    reconciliationSnapshot: readStableBrokerSnapshot(fresh, Effect.succeed(reconciledAt)).pipe(
+      Effect.catchTag('ReconciliationError', (cause) => Effect.die(cause)),
+      Effect.map((snapshot) => ({
+        snapshot,
+        cut: { generation: 1, snapshotHash: '1'.repeat(64) },
+        complete: Effect.void,
+      })),
+    ),
+    isReconciliationCurrent: () => isCurrent,
+  },
+})
 
 const sandboxExecutionProgram = (
   authorityGenerationHash = generationHash,
@@ -5706,7 +5735,10 @@ describe('OBSERVE runtime composition', () => {
           }
           return first
         }).pipe(
-          Effect.provideService(BrokerRead, { ...services.brokerRead, marketCalendar: calendarRead([]) }),
+          Effect.provideService(
+            BrokerRead,
+            reconciliationProjectionFixture({ ...services.brokerRead, marketCalendar: calendarRead([]) }),
+          ),
           Effect.provideService(CycleStore, cycleStore),
           withExecutionStores(executionStore),
           withFixtureIntentStore(noProtection),
@@ -6340,7 +6372,7 @@ test.each(['discovery', 'calendar-reuse', 'pending', 'not-ready', 'activation-ex
             strategyName: 'jev',
             strategyProtocolHash: fixture.preparation.strategyProtocolHash,
             executionPolicy: fixture.preparation.executionPolicy,
-            nextEntryWindowDueAt: () => Effect.succeed(Option.none()),
+            nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
             buildDecision: (currentCycle) =>
               Effect.gen(function* () {
                 operations.push('build')
@@ -6489,7 +6521,7 @@ test.each(['verified', 'empty', 'contract', 'not-ready'] as const)(
               strategyName: 'jev',
               strategyProtocolHash: fixture.preparation.strategyProtocolHash,
               executionPolicy: fixture.preparation.executionPolicy,
-              nextEntryWindowDueAt: () => Effect.succeed(Option.none()),
+              nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
               buildDecision: () =>
                 Effect.sync(() => {
                   operations.push('build')
@@ -6573,7 +6605,7 @@ test('reads the execution closure once without weakening completion evidence', a
             strategyName: 'jev',
             strategyProtocolHash: fixture.preparation.strategyProtocolHash,
             executionPolicy: fixture.preparation.executionPolicy,
-            nextEntryWindowDueAt: () => Effect.succeed(Option.none()),
+            nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
             buildDecision: forbidden,
             buildDecisionEvidence: forbidden,
           },
@@ -6761,7 +6793,7 @@ test('settles the committed close after native protection observes a flat accoun
           strategyName: 'jev',
           strategyProtocolHash: fixture.preparation.strategyProtocolHash,
           executionPolicy: fixture.preparation.executionPolicy,
-          nextEntryWindowDueAt: () => Effect.succeed(Option.none()),
+          nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
           buildDecision: forbidden,
           buildDecisionEvidence: forbidden,
         },
@@ -6927,7 +6959,7 @@ test('recovery preserves a fresh admission for a real next strategy decision', a
           strategyName: 'jev',
           strategyProtocolHash: fixture.preparation.strategyProtocolHash,
           executionPolicy: fixture.preparation.executionPolicy,
-          nextEntryWindowDueAt: () => Effect.succeed(Option.none()),
+          nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
           buildDecision: () => unavailable('build decision before submission opens'),
           buildDecisionEvidence: () => unavailable('verify decision before submission opens'),
         },
@@ -6969,7 +7001,7 @@ test('recovery preserves a fresh admission for a real next strategy decision', a
           strategyName: 'jev',
           strategyProtocolHash: fixture.preparation.strategyProtocolHash,
           executionPolicy: fixture.preparation.executionPolicy,
-          nextEntryWindowDueAt: () => Effect.succeed(Option.none()),
+          nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
           buildDecision: (subject) =>
             mutationDecisionBuilder(
               input,
@@ -7559,6 +7591,99 @@ test.each([
   }
 })
 
+test.each(['preflight', 'build-decision'] as const)(
+  'a preparation lease held during %s gates market wakes and retries on an admitted wake',
+  async (phase) => {
+    const fixture = await executionLifecycleFixture()
+    const services = makeExactReconciliationServices(Authority.Execution)
+    const contention = new ExecutionStoreError({
+      operation: 'reconciliation',
+      failure: 'query',
+      message: 'reconciliation store operation failed',
+      cause: new ReconciliationStoreError({
+        operation: 'reconcile',
+        failure: 'preparation-contention',
+        message: 'preparation lease is held',
+        cause: new WriterFenceError({ operation: 'transaction', failure: 'busy', message: 'writer lease held' }),
+      }),
+    })
+    let held = true
+    let reconciliationAttempts = 0
+    let decisionAttempts = 0
+    const executionStore = {
+      ...services.executionStore,
+      reconcile: (id, snapshot) =>
+        Effect.gen(function* () {
+          reconciliationAttempts += 1
+          if (held && (phase === 'preflight' || decisionAttempts > 0)) return yield* contention
+          return yield* services.executionStore.reconcile(id, snapshot)
+        }),
+    } satisfies ExecutionStores
+    const store = cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(cycle)) })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(evaluatedAt))
+        const driver = yield* fixtureRecoveryDriver(fixture, (_cycle, reconcile, readForPricing) =>
+          Effect.gen(function* () {
+            decisionAttempts += 1
+            const read =
+              phase === 'build-decision' && readForPricing !== undefined
+                ? readForPricing(fixture.policy.maxBrokerStateAgeMs).pipe(Effect.asVoid)
+                : reconcile.pipe(Effect.asVoid)
+            yield* read.pipe(
+              Effect.mapError((cause) =>
+                decisionBuildError(
+                  retryableOperationalError({
+                    component: 'database',
+                    operation: 'reconciliation',
+                    message: 'same-pass reconciliation store operation failed',
+                    cause,
+                  }),
+                ),
+              ),
+            )
+            return yield* new CycleDecisionBuildError({ failure: 'not-ready', message: 'entry evidence pending' })
+          }),
+        )
+        const first = yield* driver.advance
+        expect(first.observation).toMatchObject({ result: 'FAILURE', failure: 'database' })
+        const deadline = utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 30_000)
+        expect(first.nextWakeAt).toBe(deadline)
+        expect(
+          Result.getOrThrow(
+            executionControllerSuccessorSchedule(
+              {},
+              {
+                completedAt: first.observation.observedAt,
+                observation: first.observation,
+                outcome: { _tag: ExecutionControllerOutcome.Blocked, nextWakeAt: deadline },
+              },
+            ),
+          ),
+        ).toEqual({ nextDueAt: deadline, marketEligibleAt: deadline })
+        expect(reconciliationAttempts).toBe(phase === 'preflight' ? 1 : 2)
+        expect(decisionAttempts).toBe(phase === 'preflight' ? 0 : 1)
+        held = false
+        yield* TestClock.adjust(500)
+        const afterWake = yield* driver.advance
+        expect(afterWake.observation).toMatchObject({ result: 'SUCCESS', recoveryAction: 'WAITING' })
+        expect(reconciliationAttempts).toBe(phase === 'preflight' ? 2 : 3)
+        expect(decisionAttempts).toBe(phase === 'preflight' ? 1 : 2)
+      }).pipe(
+        Effect.provideService(BrokerRead, services.brokerRead),
+        Effect.provideService(CycleStore, store),
+        withExecutionStores(executionStore),
+        withFixtureIntentStore(noProtection),
+        withFixtureMutationStore(),
+        Effect.provideService(WriterFence, services.writerFence),
+        withEmptyCandidateObservations,
+        provideJevTestServices,
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  },
+)
+
 test('a pending broker cut waits without cycle or order I/O and rechecks expiry on the next pass', async () => {
   const fixture = await executionLifecycleFixture()
   const services = makeExactReconciliationServices(Authority.Execution)
@@ -7698,7 +7823,7 @@ test.each([
         )
         return [firstCount, secondCount, reconciliationWrites]
       }).pipe(
-        Effect.provideService(BrokerRead, services.brokerRead),
+        Effect.provideService(BrokerRead, reconciliationProjectionFixture(services.brokerRead)),
         Effect.provideService(CycleStore, store),
         withExecutionStores(executionStore),
         withFixtureIntentStore({
@@ -7732,6 +7857,260 @@ test.each([
     expect(counts).toEqual(bound || reason === DecisionReadinessReason.InferenceUnavailable ? [1, 2, 3] : [1, 1, 2])
   },
 )
+
+test('an admitted source wake refreshes a changed broker cut before decision work', async () => {
+  const fixture = await executionLifecycleFixture()
+  const services = makeExactReconciliationServices(Authority.Execution)
+  const readiness = {
+    reason: DecisionReadinessReason.SnapshotCoverage,
+    message: 'Entry features are incomplete',
+  } as const
+  const pendingFeeCut = new BrokerReadError({
+    operation: 'preflight',
+    kind: BrokerReadErrorKind.ObservationPending,
+    retryable: true,
+    observationFailure: 'CASH_FEES_PENDING',
+    message: 'New broker cut contains an unposted fee',
+  })
+  let current = true
+  let brokerReads = 0
+  let decisionReads = 0
+  const brokerRead = reconciliationProjectionFixture(
+    {
+      ...services.brokerRead,
+      account: Effect.suspend(() => {
+        brokerReads += 1
+        return current ? services.brokerRead.account : Effect.fail(pendingFeeCut)
+      }),
+    },
+    Effect.sync(() => current),
+  )
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(evaluatedAt))
+      const driver = yield* fixtureRecoveryDriver(fixture, (_cycle, reconcile) =>
+        Effect.gen(function* () {
+          yield* reconcile.pipe(
+            Effect.mapError(
+              (cause) => new CycleDecisionBuildError({ failure: 'database', message: cause.message, cause }),
+            ),
+          )
+          decisionReads += 1
+          return yield* new CycleDecisionBuildError({ failure: 'not-ready', message: readiness.message, readiness })
+        }),
+      )
+      expect((yield* driver.advance).observation).toMatchObject({ result: 'SUCCESS', readiness })
+      yield* TestClock.adjust(500)
+      expect((yield* driver.advance).observation).toMatchObject({ result: 'SUCCESS', readiness })
+      expect(brokerReads).toBe(1)
+      expect(decisionReads).toBe(2)
+
+      current = false
+      yield* TestClock.adjust(500)
+      expect((yield* driver.advance).observation).toMatchObject({
+        result: 'SUCCESS',
+        waitReason: 'BROKER_OBSERVATION_PENDING',
+      })
+      expect(brokerReads).toBe(2)
+      expect(decisionReads).toBe(2)
+    }).pipe(
+      Effect.provideService(BrokerRead, brokerRead),
+      Effect.provideService(
+        CycleStore,
+        cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(cycle)) }),
+      ),
+      withExecutionStores(services.executionStore),
+      withFixtureIntentStore(noProtection),
+      withFixtureMutationStore(),
+      Effect.provideService(WriterFence, services.writerFence),
+      withEmptyCandidateObservations,
+      provideJevTestServices,
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+})
+
+test('source-wait reuse check failure retains reconciliation backoff and preflight handling', async () => {
+  const fixture = await executionLifecycleFixture()
+  const services = makeExactReconciliationServices(Authority.Execution)
+  const readiness = {
+    reason: DecisionReadinessReason.SnapshotCoverage,
+    message: 'Entry features are incomplete',
+  } as const
+  const checkFailure = new BrokerReadError({
+    operation: 'preflight',
+    kind: BrokerReadErrorKind.Timeout,
+    retryable: true,
+    message: 'Broker observation persistence failed',
+  })
+  const pendingFeeCut = new BrokerReadError({
+    operation: 'preflight',
+    kind: BrokerReadErrorKind.ObservationPending,
+    retryable: true,
+    observationFailure: 'CASH_FEES_PENDING',
+    message: 'New broker cut contains an unposted fee',
+  })
+  let checkMode: 'ok' | 'fail' = 'ok'
+  let accountMode: 'ok' | 'pending-fee' | 'timeout' = 'ok'
+  let brokerReads = 0
+  let decisionReads = 0
+  const brokerRead = reconciliationProjectionFixture(
+    {
+      ...services.brokerRead,
+      account: Effect.suspend(() => {
+        brokerReads += 1
+        if (accountMode === 'pending-fee') return Effect.fail(pendingFeeCut)
+        if (accountMode === 'timeout') return Effect.sleep(60_000).pipe(Effect.andThen(services.brokerRead.account))
+        return services.brokerRead.account
+      }),
+    },
+    Effect.suspend(() => (checkMode === 'fail' ? Effect.fail(checkFailure) : Effect.succeed(true))),
+  )
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(evaluatedAt))
+      const driver = yield* fixtureRecoveryDriver(fixture, (_cycle, reconcile) =>
+        Effect.gen(function* () {
+          yield* reconcile.pipe(
+            Effect.mapError(
+              (cause) => new CycleDecisionBuildError({ failure: 'database', message: cause.message, cause }),
+            ),
+          )
+          decisionReads += 1
+          return yield* new CycleDecisionBuildError({ failure: 'not-ready', message: readiness.message, readiness })
+        }),
+      )
+      expect((yield* driver.advance).observation).toMatchObject({ result: 'SUCCESS', readiness })
+      expect(brokerReads).toBe(1)
+      expect(decisionReads).toBe(1)
+
+      checkMode = 'fail'
+      yield* TestClock.adjust(500)
+      expect((yield* driver.advance).observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
+
+      // Inside reconciliationIntervalMs, the next wake must stay in preflight backoff instead of falling into
+      // buildDecision with preflightOnly cleared (which would misclassify pending fees or restrict authority on timeout).
+      accountMode = 'pending-fee'
+      yield* TestClock.adjust(500)
+      expect((yield* driver.advance).observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
+      expect(brokerReads).toBe(1)
+      expect(decisionReads).toBe(1)
+
+      // Once backoff expires, reconciliation runs in preflight and classifies CASH_FEES_PENDING cleanly as WAITING.
+      yield* TestClock.adjust(30_000)
+      const pending = yield* driver.advance
+      expect(pending.observation).toMatchObject({ result: 'SUCCESS', waitReason: 'BROKER_OBSERVATION_PENDING' })
+      expect(pending.nextDelayMs).toBe(30_000)
+      expect(brokerReads).toBe(2)
+      expect(decisionReads).toBe(1)
+
+      // A timeout on a subsequent preflight retry after a check failure also stays non-restricting.
+      accountMode = 'timeout'
+      const timedOut = yield* driver.advance.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(30_001)
+      expect((yield* Fiber.join(timedOut)).observation).toMatchObject({ result: 'FAILURE', operation: 'reconcile' })
+      expect(brokerReads).toBe(3)
+      expect(decisionReads).toBe(1)
+    }).pipe(
+      Effect.provideService(BrokerRead, brokerRead),
+      Effect.provideService(
+        CycleStore,
+        cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(cycle)) }),
+      ),
+      withExecutionStores(services.executionStore),
+      withFixtureIntentStore(noProtection),
+      withFixtureMutationStore(),
+      Effect.provideService(WriterFence, services.writerFence),
+      withEmptyCandidateObservations,
+      provideJevTestServices,
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+})
+
+test('source-wait reuse rejects an observation whose freshness expires during cut revalidation', async () => {
+  const fixture = await executionLifecycleFixture()
+  const services = makeExactReconciliationServices(Authority.Execution)
+  const readiness = {
+    reason: DecisionReadinessReason.SnapshotCoverage,
+    message: 'Entry features are incomplete',
+  } as const
+  const boundaryAt = utcInstantFromEpochMillis(Date.parse(reconciledAt) + 30_000)
+  const refreshed = reconciliationResultAt(boundaryAt)
+  let brokerReads = 0
+  let revalidationChecks = 0
+  const observedReconciledAt: string[] = []
+  const brokerRead = reconciliationProjectionFixture(
+    {
+      ...services.brokerRead,
+      account: Effect.suspend(() => {
+        brokerReads += 1
+        return services.brokerRead.account
+      }),
+    },
+    Effect.sync(() => {
+      revalidationChecks += 1
+    }).pipe(Effect.andThen(TestClock.adjust(50)), Effect.as(true)),
+  )
+  const executionStore: ExecutionStores = {
+    ...services.executionStore,
+    reconcile: (accountId, snapshot) =>
+      services.executionStore.reconcile(accountId, snapshot).pipe(
+        Effect.map((result) =>
+          brokerReads <= 1
+            ? result
+            : {
+                ...result,
+                persisted: {
+                  reconciliation: refreshed.report.reconciliation,
+                  metrics: refreshed.report.metrics,
+                  accountingHash: refreshed.brokerState.accountingHash,
+                  riskContext: refreshed.riskContext,
+                },
+              },
+        ),
+      ),
+  }
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(evaluatedAt))
+      const driver = yield* fixtureRecoveryDriver(fixture, (_cycle, reconcile) =>
+        Effect.gen(function* () {
+          const facts = yield* reconcile.pipe(
+            Effect.mapError(
+              (cause) => new CycleDecisionBuildError({ failure: 'database', message: cause.message, cause }),
+            ),
+          )
+          observedReconciledAt.push(facts.report.reconciliation.reconciledAt)
+          return yield* new CycleDecisionBuildError({ failure: 'not-ready', message: readiness.message, readiness })
+        }),
+      )
+      expect((yield* driver.advance).observation).toMatchObject({ result: 'SUCCESS', readiness })
+      expect(brokerReads).toBe(1)
+
+      // Start 50ms before the 30s freshness boundary from reconciledAt; revalidation runs, crosses the boundary, and
+      // must refresh instead of handing an expired reconciliation to decision preparation.
+      yield* TestClock.adjust(Date.parse(boundaryAt) - Date.parse(evaluatedAt) - 50)
+      expect((yield* driver.advance).observation).toMatchObject({ result: 'SUCCESS', readiness })
+      expect(revalidationChecks).toBe(1)
+      expect(brokerReads).toBe(2)
+      expect(observedReconciledAt).toEqual([reconciledAt, boundaryAt])
+    }).pipe(
+      Effect.provideService(BrokerRead, brokerRead),
+      Effect.provideService(
+        CycleStore,
+        cycleStoreFixture({ readOldestUnfinished: () => Effect.succeed(Option.some(cycle)) }),
+      ),
+      withExecutionStores(executionStore),
+      withFixtureIntentStore(noProtection),
+      withFixtureMutationStore(),
+      Effect.provideService(WriterFence, services.writerFence),
+      withEmptyCandidateObservations,
+      provideJevTestServices,
+      Effect.provide(TestClock.layer()),
+    ),
+  )
+})
 
 test('entry expiry during reconciliation remains a non-dispatchable lifecycle result', async () => {
   const fixture = await executionLifecycleFixture()
@@ -8254,7 +8633,7 @@ test.each(
                   strategyName: 'jev',
                   strategyProtocolHash: fixture.preparation.strategyProtocolHash,
                   executionPolicy: fixture.preparation.executionPolicy,
-                  nextEntryWindowDueAt: () => Effect.succeed(Option.none()),
+                  nextEntryWindowReadiness: () => Effect.succeed(Option.none()),
                   buildDecision: forbidden,
                   buildDecisionEvidence: forbidden,
                 },
