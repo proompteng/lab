@@ -19,7 +19,7 @@ import { defaultJevProtocolDocument } from '../jev/protocol'
 
 import { ClickhouseClient } from '@effect/sql-clickhouse'
 import { NodeHttpClient, NodeServices } from '@effect/platform-node'
-import { Effect, Layer, Redacted, type Context } from 'effect'
+import { Clock, Effect, Layer, Redacted, type Context } from 'effect'
 import { ClickhouseTrailingBaselineLive } from '../market-data/intraday/trailing-baseline'
 
 import type { ApplicationIdentity, ApplicationPlan } from '../app'
@@ -87,6 +87,23 @@ const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
   },
 ]
 
+export const selectWorkerNativeArrivalCapture = (
+  config: Pick<
+    LoadedRuntimeConfig,
+    'nativeArrivalCapture' | 'nativeArrivalCaptureUntil' | 'operationTimeoutMs' | 'postgres' | 'build'
+  >,
+  nowMs: number,
+) => {
+  if (config.nativeArrivalCapture !== true) return undefined
+  const until = config.nativeArrivalCaptureUntil
+  if (until !== undefined && nowMs >= Date.parse(until)) return undefined
+  return {
+    database: config,
+    build: config.build,
+    ...(until === undefined ? {} : { until }),
+  }
+}
+
 export const WorkerMarketProjectionLive = (
   plan: ApplicationIdentity,
 ): Layer.Layer<KafkaMarketProjection, DatabaseError | OperationalError> => {
@@ -102,26 +119,38 @@ export const WorkerMarketProjectionLive = (
         }),
       ),
     )
-  const capture =
-    plan.config.nativeArrivalCapture === true ? { database: plan.config, build: plan.config.build } : undefined
-  const projection = Layer.effect(
-    KafkaMarketProjection,
-    makeThreadedKafkaProjection(
-      projectionWorkerOptions(kafka, workerStreamingUniverse(plan), plan.config.build.sourceRevision, capture),
-    ).pipe(
-      Effect.mapError((cause) =>
-        operationalError({
-          component: 'market-data',
-          operation: 'load',
-          message: 'Kafka projection thread could not start',
-          cause,
-        }),
-      ),
-    ),
+  return Layer.unwrap(
+    Effect.gen(function* () {
+      const nowMs = yield* Clock.currentTimeMillis
+      const capture = selectWorkerNativeArrivalCapture(plan.config, nowMs)
+      if (plan.config.nativeArrivalCapture === true && capture === undefined) {
+        yield* Effect.logInfo(
+          'Native arrival capture deadline already reached at startup; starting projection without capture',
+          { captureUntil: plan.config.nativeArrivalCaptureUntil, observedAtMs: nowMs },
+        )
+      }
+      const projection = Layer.effect(
+        KafkaMarketProjection,
+        makeThreadedKafkaProjection(
+          projectionWorkerOptions(kafka, workerStreamingUniverse(plan), plan.config.build.sourceRevision, capture),
+        ).pipe(
+          Effect.mapError((cause) =>
+            operationalError({
+              component: 'market-data',
+              operation: 'load',
+              message: 'Kafka projection thread could not start',
+              cause,
+            }),
+          ),
+        ),
+      )
+      return capture === undefined
+        ? projection
+        : projection.pipe(
+            Layer.provide(PostgresMigrationsLive(plan.config).pipe(Layer.provide(ApplicationPlatformLive))),
+          )
+    }),
   )
-  return capture === undefined
-    ? projection
-    : projection.pipe(Layer.provide(PostgresMigrationsLive(plan.config).pipe(Layer.provide(ApplicationPlatformLive))))
 }
 
 const WorkerMarketDataLive = (
