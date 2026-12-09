@@ -225,7 +225,9 @@ or reversal in the projection. Canonical reconciliation owns the posted accounti
 Initial catchup proves a provider publication interval. Its count and hash must match the durable events in that
 interval. A live heartbeat confirms session liveness after coverage completes. A contradictory publication or
 conflicting source payload invalidates broker observations and blocks ordinary submission. Canonical readback
-continues for reconciliation and investigation. A missing or expired Activity view selects canonical REST recovery.
+continues for reconciliation and investigation. A missing or expired Activity view selects canonical REST recovery
+while retaining active fee witnesses from `broker_activity_event_projections`, so unsettled cash fees remain fenced
+across revision rollouts and heartbeat lapses until canonical REST fee rows match them.
 
 ## Profitability boundary
 

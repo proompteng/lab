@@ -1467,6 +1467,76 @@ describePostgres('Durable per-account broker observations', () => {
       expect(Result.isFailure(yield* store.readAccountActivity.pipe(Effect.result))).toBe(true)
     }))
 
+  test('retains active un-reversed fee witnesses across revision rollover, heartbeat expiry, and incomplete coverage', async () =>
+    run(function* (sql, predecessor) {
+      const feeOne = nonTradeActivityEvent(1, 1, 'FEE')
+      const feeTwo = nonTradeActivityEvent(2, 2, 'FEE')
+      const feeCorrection = activityFixture(
+        3,
+        3,
+        'FEE',
+        {
+          account_id: accountId,
+          status: 'executed',
+          currency: 'USD',
+          net_amount: '-0.05',
+          details: { system_date: '2026-11-21' },
+        },
+        1,
+      )
+      accepted<BrokerActivityReceipt>(yield* predecessor.recordActivity(feeOne, projectBrokerActivity(feeOne)))
+      accepted<BrokerActivityReceipt>(yield* predecessor.recordActivity(feeTwo, projectBrokerActivity(feeTwo)))
+      accepted<BrokerActivityReceipt>(
+        yield* predecessor.recordActivity(feeCorrection, projectBrokerActivity(feeCorrection)),
+      )
+      accepted<BrokerActivityCursorState>(
+        yield* predecessor.recordActivityCatchup(activityCatchup([feeOne, feeTwo, feeCorrection])),
+      )
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* predecessor.recordActivityHeartbeat(activityHeartbeat(feeCorrection.sourceEventId)),
+      )
+
+      const successorRevision = 'c'.repeat(40)
+      const successor = observationStore(sql, { revision: successorRevision })
+      yield* successor.activate(0)
+
+      // Before Wave 1 broker-feed sends a heartbeat for the successor revision, full activity cut is unavailable,
+      // but retained active fee witnesses still preserve feeTwo (-0.02) and feeCorrection (-0.05), excluding reversed feeOne.
+      expect(Result.isFailure(yield* successor.readAccountActivity.pipe(Effect.result))).toBe(true)
+      const rolloverState = yield* successor.readAccountActivityState
+      expect(rolloverState._tag).toBe('RetainedFeesOnly')
+      if (rolloverState._tag !== 'RetainedFeesOnly') throw new Error('expected RetainedFeesOnly during rollover')
+      expect([...rolloverState.witnesses.feeCounts]).toEqual([
+        ['["FEE","2026-11-21","-20000","0"]', 1],
+        ['["FEE","2026-11-21","-50000","0"]', 1],
+      ])
+      expect(yield* successor.readRetainedFeeWitnesses).toEqual(rolloverState.witnesses)
+
+      // Once successor receives its heartbeat, readAccountActivityState transitions to Ready with the same fee version.
+      const successorHeartbeat = {
+        ...activityHeartbeat(feeCorrection.sourceEventId),
+        session: {
+          ...activitySession,
+          sourceRevision: successorRevision,
+          sessionId: 'successor-activity-session',
+          requestId: 'successor-activity-request',
+        },
+      }
+      accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(successorHeartbeat))
+      const readyState = yield* successor.readAccountActivityState
+      expect(readyState._tag).toBe('Ready')
+      if (readyState._tag !== 'Ready') throw new Error('expected Ready after successor heartbeat')
+      expect(readyState.cut.feeVersion).toBe(rolloverState.witnesses.feeVersion)
+      expect([...readyState.cut.feeCounts]).toEqual([...rolloverState.witnesses.feeCounts])
+
+      // Expiring the heartbeat returns to RetainedFeesOnly without losing any active fee witnesses.
+      yield* sql`UPDATE broker_activity_cursors
+        SET heartbeat_at = clock_timestamp() - interval '60 seconds'
+        WHERE account_id = ${accountId}`
+      const staleState = yield* successor.readAccountActivityState
+      expect(staleState).toEqual(rolloverState)
+    }))
+
   test('migrates legacy receipts and fences predecessor order writes before any payload redelivery', async () =>
     runtime.runPromise(
       Effect.gen(function* () {
