@@ -35,6 +35,12 @@ Flamingo serves `qwen38-flash-next-flamingo` with vLLM `--reasoning-parser qwen3
 
 The backend startup init containers also apply `non-reasoning-thinking.patch` onto `/app/auto_ontology/utils/llm_invoke.py` and mount the patched directory read-only at `/app/auto_ontology/utils`. It injects `"chat_template_kwargs": {"enable_thinking": false}` into `/chat/completions` POST payloads only for `get_non_reasoning_llm_client()` while leaving `get_llm_client()` untouched. Set `AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING=false` to bypass this without removing the patch, or remove the patch once a dedicated non-reasoning model or upstream support is configured.
 
+## Fail-closed ReAct model errors
+
+In pinned Auto Ontology 1.3.0, when Flamingo is unreachable or fails a chat completion (`ECONNREFUSED`, HTTP 5xx, timeout), `react/loop.py` ends the episode with `reason="model_error"`, and `pipeline.route_react()` routes that failure to `unconstructable_sql_response`. That masks an upstream LLM outage as a successful SSE `result` frame with empty SQL (`sql=""`, `rows=[]`) and misleading "couldn't write a query" text, causing MCP clients and gateway telemetry to record `outcome: "success"`.
+
+The backend init container applies `model-error-propagation.patch` to `/app/auto_ontology/retrieval/text_to_sql/pipeline.py` so `route_react()` raises `UpstreamModelError` whenever `path_state["react_end_reason"] == "model_error"` on a non-answer decision. `stream_agent_response()` then emits an SSE `error` event (sanitized by the MCP gateway into `upstream_chat_error` with `isError: true` and `outcome: "error"`), while genuine non-answer refusals (`budget_exhausted`, `no_submission`) remain unchanged. Validate the patches locally with `python3 -m unittest discover -s argocd/applications/auto-ontology -p 'test_*.py' -v`. Remove the patch when upgrading to an upstream release that surfaces `model_error` as a stream error.
+
 ## PostgreSQL standby TLS
 
 The backend and ingestion init containers patch the pinned PostgreSQL connection factory to use `verify-full`
