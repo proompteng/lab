@@ -11,6 +11,13 @@ import {
   memoryMcpUrl,
 } from '../../memory-mcp/config'
 import { memoryMcpBridge, memoryMcpDescriptor, withMemoryProtocol } from '../../memory-mcp/projection'
+import {
+  mergeDeclaredOutputArtifacts,
+  parseDeclaredOutputArtifactsParameter,
+  RUNNER_ARTIFACT_PARAM_KEY,
+  type DeclaredOutputArtifact,
+  type RunArtifactScope,
+} from '../../runner-artifacts'
 import { STEERING_AUDIENCE, STEERING_TOKEN_PATH } from '../../steering/schema'
 import { addSwarmRunnerFiles, projectSwarmAdapter, SWARM_BRIDGE_ENV } from '../../swarm/projection'
 import { validateSwarmLaunch } from '../../swarm/resources'
@@ -291,6 +298,54 @@ export const renderProviderOutputArtifacts = (
       }
     })
     .filter((artifact): artifact is Record<string, unknown> => artifact !== null)
+}
+
+const normalizeRawProviderOutputArtifacts = (providerSpec: Record<string, unknown>): DeclaredOutputArtifact[] => {
+  const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+  return outputArtifacts
+    .map((artifact): DeclaredOutputArtifact | null => {
+      const record = asRecord(artifact)
+      const name = asString(record?.name)?.trim()
+      if (!name) return null
+      const path = asString(record?.path)
+      const key = asString(record?.key)
+      const url = asString(record?.url)
+      return {
+        name,
+        ...(path ? { path } : {}),
+        ...(key ? { key } : {}),
+        ...(url ? { url } : {}),
+      }
+    })
+    .filter((artifact): artifact is DeclaredOutputArtifact => artifact !== null)
+}
+
+const runScopeFromContext = (context: Record<string, unknown>): RunArtifactScope | null => {
+  const agentRun = asRecord(context.agentRun)
+  const namespace = asString(agentRun?.namespace)?.trim() ?? ''
+  const name = asString(agentRun?.name)?.trim() ?? ''
+  const uid = asString(agentRun?.uid)?.trim() ?? ''
+  if (!namespace || !name || !uid) return null
+  return { namespace, name, uid }
+}
+
+export const resolveRunOutputArtifacts = (
+  providerSpec: Record<string, unknown>,
+  context: Record<string, unknown>,
+  parameters: Record<string, string>,
+) => {
+  const renderedProvider = renderProviderOutputArtifacts(providerSpec, context) as DeclaredOutputArtifact[]
+  const rawProvider = normalizeRawProviderOutputArtifacts(providerSpec)
+  const parameterArtifacts = parseDeclaredOutputArtifactsParameter(
+    parameters[RUNNER_ARTIFACT_PARAM_KEY],
+    runScopeFromContext(context),
+  )
+  return {
+    declaredArtifacts: mergeDeclaredOutputArtifacts(renderedProvider, parameterArtifacts) as Array<
+      Record<string, unknown>
+    >,
+    runnerProviderOutputArtifacts: mergeDeclaredOutputArtifacts(rawProvider, parameterArtifacts),
+  }
 }
 
 export const buildRunSpec = (
@@ -659,11 +714,13 @@ const buildAgentRunnerSpec = (
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
     memoryReadOnly?: boolean
+    outputArtifacts?: DeclaredOutputArtifact[]
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter)
   const binary = asString(providerSpec.binary)
-  const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+  const outputArtifacts =
+    options.outputArtifacts ?? (Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : [])
   const adapterType = resolveProviderAdapterType(providerSpec)
   const defaultAdapter =
     adapterType === 'exec'
@@ -674,7 +731,7 @@ const buildAgentRunnerSpec = (
             ...(Array.isArray(providerSpec.argsTemplate) ? { argsTemplate: providerSpec.argsTemplate } : {}),
             ...(asRecord(providerSpec.envTemplate) ? { envTemplate: providerSpec.envTemplate } : {}),
             ...(Array.isArray(providerSpec.inputFiles) ? { inputFiles: providerSpec.inputFiles } : {}),
-            ...(Array.isArray(providerSpec.outputArtifacts) ? { outputArtifacts: providerSpec.outputArtifacts } : {}),
+            ...(outputArtifacts.length > 0 ? { outputArtifacts } : {}),
           },
         }
       : adapterType === 'agy-cli'
@@ -864,7 +921,11 @@ export const submitJobRun = async (
   const vcsContext = options.vcs?.context ?? null
   const vcsRuntime = options.vcs?.runtime ?? null
   const context = buildRunSpecContext(agentRun, agent, implementation, parameters, memory, vcsContext)
-  const outputArtifacts = renderProviderOutputArtifacts(providerSpec, context)
+  const { declaredArtifacts: outputArtifacts, runnerProviderOutputArtifacts } = resolveRunOutputArtifacts(
+    providerSpec,
+    context,
+    parameters,
+  )
 
   const argsTemplate = Array.isArray(providerSpec.argsTemplate) ? providerSpec.argsTemplate : []
   const args = argsTemplate.map((arg) => renderTemplate(String(arg), context))
@@ -965,6 +1026,7 @@ export const submitJobRun = async (
         systemPromptExpectedHash: options.systemPromptHash,
         memoryMcpUrl: memoryUrl,
         memoryReadOnly,
+        outputArtifacts: runnerProviderOutputArtifacts,
       })
     : null
   const serviceAccount = resolveRunnerServiceAccount(runtimeConfig, provider)

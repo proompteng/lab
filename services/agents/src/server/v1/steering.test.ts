@@ -157,5 +157,15 @@ describe('AgentRun steering HTTP auth', () => {
     expect(kube.createManifest).not.toHaveBeenCalled()
     expect((await handleRunnerSteering(request('run-a/steer', 'operator-token', { mode: 'pause' }))).status).toBe(404)
     expect((await handleRunnerSteering(request('run-a/steering'))).status).toBe(404)
+    expect((await handleRunnerSteering(request('run-a/artifacts/canonical-scores'))).status).toBe(404)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/artifacts/canonical-scores?namespace=agents', {
+            method: 'PUT',
+          }),
+        )
+      ).status,
+    ).toBe(400)
   })
 })

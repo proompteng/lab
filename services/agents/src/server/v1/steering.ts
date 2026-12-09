@@ -3,8 +3,6 @@ import {
   steeringAckSchema,
   steeringDirectiveIdSchema,
   steeringInputSchema,
-  steeringNamespaceSchema,
-  steeringRunNameSchema,
   steeringSenderSchema,
 } from '../../steering/schema'
 import type { createKubernetesTokenReviewer } from '../../linear-mcp/identity'
@@ -20,26 +18,23 @@ import {
 import { inspectRun } from '../../steering/supervision'
 import { errorResponse, okResponse } from '../http'
 import { createKubernetesClient, isKubeConflict, type KubernetesClient } from '../kube-types'
+import { runnerArtifactHandlers } from './runner-artifacts'
 import {
   authorizeSteeringOperator,
   createSteeringAuthenticator,
   type ReviewAccess,
   rejectRunnerOperator,
   steeringBearer,
+  steeringTarget,
   verifySteeringRunner,
 } from './steering-auth'
+
+export { steeringTarget }
 
 type Dependencies = {
   kube: Pick<KubernetesClient, 'get' | 'list' | 'logs' | 'createManifest' | 'patch'>
   review: ReturnType<typeof createKubernetesTokenReviewer>
   checkAccess: ReviewAccess
-}
-export const steeringTarget = (name: unknown, namespace: unknown): SteeringTarget => {
-  const parsedName = steeringRunNameSchema.safeParse(name)
-  const parsedNamespace = steeringNamespaceSchema.safeParse(namespace ?? process.env.AGENTS_NAMESPACE ?? 'agents')
-  if (!parsedName.success || !parsedNamespace.success)
-    throw new SteeringError(400, 'Invalid AgentRun name or namespace')
-  return { name: parsedName.data, namespace: parsedNamespace.data }
 }
 
 export const createSteeringOperations = (kube: Dependencies['kube'] = createKubernetesClient()) => {
@@ -206,6 +201,10 @@ export const handleRunnerSteering = (request: Request) => {
     if (request.method === 'GET' && !id && url.searchParams.get('runner') === 'true')
       return steeringHandlers().get(request, name!)
     if (request.method === 'POST' && id) return steeringHandlers().ack(request, name!, id)
+  }
+  const artifactRoute = /^\/v1\/agent-runs\/([^/]+)\/artifacts\/([^/]+)$/.exec(url.pathname)
+  if (artifactRoute?.[1] && artifactRoute[2] && request.method === 'PUT') {
+    return runnerArtifactHandlers().upload(request, artifactRoute[1], artifactRoute[2])
   }
   return errorResponse('Runner steering route not found', 404)
 }
