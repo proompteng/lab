@@ -40,6 +40,7 @@ import { JournalLive } from '../ledger'
 import { IntradayMarketData } from '../market-data/intraday/model'
 import { KafkaMarketProjection } from '../market-data/streaming/kafka'
 import { makeThreadedKafkaProjection, projectionWorkerOptions } from '../market-data/streaming/worker'
+import type { DatabaseError } from '../db/database-error'
 import { StreamingIntradayMarketDataLive } from '../market-data/streaming/service'
 import { operationalError, type OperationalError } from '../errors'
 
@@ -88,34 +89,39 @@ const workerStreamingUniverse = (plan: ApplicationIdentity): MarketSources => [
 
 export const WorkerMarketProjectionLive = (
   plan: ApplicationIdentity,
-): Layer.Layer<KafkaMarketProjection, OperationalError> => {
+): Layer.Layer<KafkaMarketProjection, DatabaseError | OperationalError> => {
   const kafka = plan.config.kafka
-  return kafka === undefined
-    ? Layer.effect(
-        KafkaMarketProjection,
-        Effect.fail(
-          operationalError({
-            component: 'config',
-            operation: 'market-data',
-            message: 'Trading requires configured Kafka market data',
-          }),
-        ),
-      )
-    : Layer.effect(
-        KafkaMarketProjection,
-        makeThreadedKafkaProjection(
-          projectionWorkerOptions(kafka, workerStreamingUniverse(plan), plan.config.build.sourceRevision),
-        ).pipe(
-          Effect.mapError((cause) =>
-            operationalError({
-              component: 'market-data',
-              operation: 'load',
-              message: 'Kafka projection thread could not start',
-              cause,
-            }),
-          ),
-        ),
-      )
+  if (kafka === undefined)
+    return Layer.effect(
+      KafkaMarketProjection,
+      Effect.fail(
+        operationalError({
+          component: 'config',
+          operation: 'market-data',
+          message: 'Trading requires configured Kafka market data',
+        }),
+      ),
+    )
+  const capture =
+    plan.config.nativeArrivalCapture === true ? { database: plan.config, build: plan.config.build } : undefined
+  const projection = Layer.effect(
+    KafkaMarketProjection,
+    makeThreadedKafkaProjection(
+      projectionWorkerOptions(kafka, workerStreamingUniverse(plan), plan.config.build.sourceRevision, capture),
+    ).pipe(
+      Effect.mapError((cause) =>
+        operationalError({
+          component: 'market-data',
+          operation: 'load',
+          message: 'Kafka projection thread could not start',
+          cause,
+        }),
+      ),
+    ),
+  )
+  return capture === undefined
+    ? projection
+    : projection.pipe(Layer.provide(PostgresMigrationsLive(plan.config).pipe(Layer.provide(ApplicationPlatformLive))))
 }
 
 const WorkerMarketDataLive = (

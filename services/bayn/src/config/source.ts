@@ -79,6 +79,7 @@ export const kafkaMarketConfig = Config.option(Config.schema(ReplicaAddresses, '
 
 export const runtimeConfigSource = Config.all({
   kafka: kafkaMarketConfig,
+  nativeArrivalCapture: Config.Boolean('BAYN_NATIVE_ARRIVAL_CAPTURE').pipe(Config.withDefault(false)),
   host: nonEmptyString('BAYN_HTTP_HOST').pipe(Config.withDefault('0.0.0.0')),
   port: Config.Port('BAYN_HTTP_PORT').pipe(Config.withDefault(8080)),
   sourceRevision: Config.schema(SourceRevision, 'BAYN_CODE_REVISION'),
@@ -134,6 +135,7 @@ export const runtimeConfigSource = Config.all({
   Config.map(
     (config): ParsedRuntimeConfig => ({
       kafka: config.kafka,
+      nativeArrivalCapture: config.nativeArrivalCapture,
       jevKey: Option.getOrUndefined(config.jevKey),
       host: config.host,
       port: config.port,
