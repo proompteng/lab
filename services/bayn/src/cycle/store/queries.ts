@@ -1,9 +1,12 @@
 import { isIntradayAlphaTarget } from '../../strategy/runtime-decision'
 import { PgClient } from '@effect/sql-pg'
-import { Effect } from 'effect'
+import { Effect, Schema } from 'effect'
 import { postgresWallClock, type DatabaseClock } from '../../db/clock'
+import { peakEquityQuery } from '../../db/risk-valuation-query'
+import { PositiveMicrosSchema } from '../../execution/contracts'
 
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
+import { Sha256Schema } from '../../schemas'
 import { isChartEntryTarget } from '../../strategy/runtime-decision'
 import {
   decodeCycleDecisionDocument,
@@ -59,10 +62,20 @@ export interface CycleQueries {
   ) => Effect.Effect<boolean, CycleStoreInternalError>
 }
 
+const REPLAY_ACCOUNT_ID_PATTERN = /^replay-[0-9a-f]{64}$/
+
+export interface ReplayOpeningPeak {
+  readonly accountId: string
+  readonly sourceManifestHash: string
+  readonly peakEquityMicros: string
+}
+
 export const makeCycleQueries = (
   sql: PgClient.PgClient,
-  clock: DatabaseClock = postgresWallClock(sql),
+  clock?: DatabaseClock,
+  replayOpeningPeak?: ReplayOpeningPeak,
 ): CycleQueries => {
+  const databaseClock = clock ?? postgresWallClock(sql)
   // A receipt binds a verified body to a digest computed by PostgreSQL from the
   // actual row, never its claimed contentHash. Every read refreshes live guards.
   let retainedDecision:
@@ -161,7 +174,7 @@ export const makeCycleQueries = (
           paper_cycle_completion_evidence_matches(
             cycle_id,
             decision_hash,
-            ${clock.now}
+            ${databaseClock.now}
           ) AS execution_completion_evidence_matches,
           paper_cycle_generation_is_superseded(
             cycle_id,
@@ -369,12 +382,35 @@ export const makeCycleQueries = (
               ORDER BY valuation.as_of, valuation.valuation_id COLLATE "C"
               LIMIT 1
             ) = ${riskContext.dayStartEquityMicros}
-            AND (
+            AND ${
+              replayOpeningPeak === undefined
+                ? sql`(
               SELECT max(valuation.equity_micros)::text
               FROM valuations AS valuation
               WHERE valuation.account_id = ${document.bindings.accountId}
                 AND valuation.as_of <= reconciliation.reconciled_at
-            ) = ${riskContext.peakEquityMicros}
+            ) = ${riskContext.peakEquityMicros}`
+                : clock !== undefined &&
+                    REPLAY_ACCOUNT_ID_PATTERN.test(replayOpeningPeak.accountId) &&
+                    replayOpeningPeak.accountId === document.bindings.accountId &&
+                    Schema.is(Sha256Schema)(replayOpeningPeak.sourceManifestHash) &&
+                    Schema.is(PositiveMicrosSchema)(replayOpeningPeak.peakEquityMicros)
+                  ? sql`EXISTS (
+              SELECT 1
+              FROM simulated_execution_clocks AS replay_clock
+              WHERE replay_clock.account_id = ${document.bindings.accountId}
+                AND replay_clock.source_manifest_hash = ${replayOpeningPeak.sourceManifestHash}
+            )
+            AND (
+              ${peakEquityQuery(
+                sql,
+                document.bindings.accountId,
+                sql`reconciliation.reconciled_at`,
+                replayOpeningPeak.peakEquityMicros,
+              )}
+            ) = ${riskContext.peakEquityMicros}`
+                  : sql`false`
+            }
             AND (
               SELECT count(*)::integer
               FROM intents AS intent

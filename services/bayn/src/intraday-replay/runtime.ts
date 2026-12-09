@@ -55,6 +55,7 @@ import {
 import {
   Authority,
   KillState,
+  PositiveMicrosSchema,
   ResearchCapitalGrantGenerationSchema,
   type ResearchCapitalGrantGeneration,
 } from '../execution/contracts'
@@ -262,6 +263,8 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       input.clock.sourceManifestHash !== input.source.sourceManifestHash
     )
       return yield* new ReplayBrokerFailure({ message: 'Replay runtime requires its synthetic sandbox account' })
+    if (input.openingRisk !== undefined && !Schema.is(PositiveMicrosSchema)(input.openingRisk.peakEquityMicros))
+      return yield* new ReplayBrokerFailure({ message: 'Replay opening risk requires a positive peak equity' })
     const sql = yield* PgClient.PgClient
     const fence = yield* WriterFence
     const admissionClock = yield* makeReplayAdmissionClock(input.clock)
@@ -284,7 +287,20 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       input.clock,
       input.openingRisk?.peakEquityMicros,
     )
-    const cycleStore = withWriterFenceCycleStore(yield* makeCycleStore(input.clock), fence, intentStore)
+    const cycleStore = withWriterFenceCycleStore(
+      yield* makeCycleStore(
+        input.clock,
+        input.openingRisk === undefined
+          ? undefined
+          : {
+              accountId: identity.accountId,
+              sourceManifestHash: input.source.sourceManifestHash,
+              peakEquityMicros: input.openingRisk.peakEquityMicros,
+            },
+      ),
+      fence,
+      intentStore,
+    )
     const marketData = yield* makeSimulatedMarketData(input.source, input.cursor)
     const candidateObservationStore = yield* makeCandidateObservationStore
     const jevClient = yield* JevClient

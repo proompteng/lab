@@ -25,12 +25,12 @@ import {
   type CycleStoreShape,
 } from './model'
 import { makeCycleMutationPrimitives } from './mutations'
-import { makeCycleQueries } from './queries'
+import { makeCycleQueries, type ReplayOpeningPeak } from './queries'
 import { makeCycleReadPrograms } from './read-program'
 
-export const makeCycleStore = (clock?: DatabaseClock) =>
+export const makeCycleStore = (clock?: DatabaseClock, replayOpeningPeak?: ReplayOpeningPeak) =>
   Effect.map(PgClient.PgClient, (sql) => {
-    const queries = makeCycleQueries(sql, clock)
+    const queries = makeCycleQueries(sql, clock, replayOpeningPeak)
     const mutations = makeCycleMutationPrimitives(sql, queries)
 
     return {

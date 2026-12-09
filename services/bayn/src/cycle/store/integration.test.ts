@@ -906,8 +906,29 @@ describePostgres('PostgreSQL intraday cycle store', () => {
               ${equityMicros}, 0, 0, ${equityMicros}, ${reconciledAt}
             )
         `
-        const queries = makeCycleQueries(sql)
+        let liveEvidenceStatement: Statement<Record<string, unknown>> | undefined
+        const monitoredLiveSql = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const result = Reflect.apply(target, receiver, argumentsList)
+            if (
+              typeof result === 'object' &&
+              result !== null &&
+              'compile' in result &&
+              typeof result.compile === 'function'
+            ) {
+              const statement = result as Statement<Record<string, unknown>>
+              if (statement.compile()[0].includes('AS mismatch')) liveEvidenceStatement = statement
+            }
+            return result
+          },
+        })
+        const queries = makeCycleQueries(monitoredLiveSql)
         const missingStreamReference = yield* queries.decisionEvidenceMismatch(document)
+        if (liveEvidenceStatement === undefined) throw new Error('Expected live decision evidence SQL statement')
+        const [liveEvidenceQuery] = liveEvidenceStatement.compile()
+        expect(liveEvidenceQuery).toContain('SELECT max(valuation.equity_micros)::text')
+        expect(liveEvidenceQuery).not.toContain('simulated_execution_clocks')
+        expect(liveEvidenceQuery).not.toContain('greatest(')
         yield* sql`
           INSERT INTO streaming_snapshot_references (
             snapshot_id, schema_version, content_hash, observed_at, manifest
@@ -1017,6 +1038,32 @@ describePostgres('PostgreSQL intraday cycle store', () => {
             riskContext: { ...riskContext, dayStartEquityMicros: (BigInt(equityMicros) + 1n).toString() },
           },
         })
+        const forgedPeak = yield* queries.decisionEvidenceMismatch({
+          ...document,
+          bindings: {
+            ...document.bindings,
+            riskContext: { ...riskContext, peakEquityMicros: (BigInt(equityMicros) + 1n).toString() },
+          },
+        })
+        const nonReplayOverride = yield* makeCycleQueries(
+          sql,
+          { now: sql`clock_timestamp()` },
+          {
+            accountId,
+            sourceManifestHash: 'a'.repeat(64),
+            peakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
+          },
+        ).decisionEvidenceMismatch({
+          ...document,
+          bindings: {
+            ...document.bindings,
+            riskContext: {
+              ...riskContext,
+              authority: storedAuthority,
+              peakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
+            },
+          },
+        })
         const forgedReconciliationCutoff = yield* queries.decisionEvidenceMismatch({
           ...document,
           deltaRisk: [{ facts: { state: { reconciliation: { reconciledAt: forgedReconciledAt } } } }],
@@ -1044,6 +1091,8 @@ describePostgres('PostgreSQL intraday cycle store', () => {
           unverifiedStreamReference,
           forgedAuthority,
           forgedEquity,
+          forgedPeak,
+          nonReplayOverride,
           forgedPolicyHash,
           forgedReconciliationCutoff,
           nonemptyPlanMissingRiskFacts,
@@ -1065,6 +1114,8 @@ describePostgres('PostgreSQL intraday cycle store', () => {
       unverifiedStreamReference: DecisionEvidenceMismatch.DecisionMarketData,
       forgedAuthority: DecisionEvidenceMismatch.RiskContext,
       forgedEquity: DecisionEvidenceMismatch.RiskContext,
+      forgedPeak: DecisionEvidenceMismatch.RiskContext,
+      nonReplayOverride: DecisionEvidenceMismatch.RiskContext,
       forgedPolicyHash: DecisionEvidenceMismatch.RiskContext,
       forgedReconciliationCutoff: DecisionEvidenceMismatch.RiskContext,
       nonemptyPlanMissingRiskFacts: DecisionEvidenceMismatch.RiskContext,
