@@ -1,9 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { MessageChannel } from 'node:worker_threads'
+import { gunzipSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import {
   Cause,
+  Clock,
   ConfigProvider,
   Effect,
   Exit,
@@ -14,6 +16,7 @@ import {
   ManagedRuntime,
   Path,
   Redacted,
+  Result,
   Schedule,
   Schema,
 } from 'effect'
@@ -22,15 +25,18 @@ import { postgresMigrations } from '../../db/postgres-migrations'
 import { readNativeArrivalEpoch } from '../../db/native-arrival-postgres'
 import { PostgresClientLive } from '../../db/postgres-client'
 import { MarketChangeReason } from '../../execution/events'
+import { canonicalHashV1Result, sha256 } from '../../hash'
+import { NativeArrivalExportManifestSchema } from '../../intraday-replay/native-arrival-export'
 import {
   openBacktestSource,
   validateBacktestSourceManifest,
   validateBacktestSourceReceipt,
 } from '../../intraday-replay/source'
+import { makeJevObservation } from '../../jev/observation'
 import { runNativeArrivalExportCommand } from '../../native-arrival-export-command'
-import { sha256 } from '../../hash'
+import { strictParseOptions } from '../../schemas'
 import { baynTestPostgresUrl } from '../../test-environment.test-support'
-import { retainedReplayFixture } from '../../testing/retained-replay-fixture'
+import { nativeReplayFixture } from '../../testing/retained-replay-fixture'
 import {
   prepareClonedPostgres,
   type PostgresTestDatabase,
@@ -44,8 +50,10 @@ import {
   type KafkaProjectionStream,
   type KafkaProjectionTransportFactory,
 } from './kafka'
+import { HistoricalMarketArrivalSchema } from './historical'
 import { projectionWorkerProgram } from './market-projection-worker'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
+import { constructStreamingSnapshot } from './snapshot'
 import { projectionWorkerOptions, type ProjectionWorkerRequest, type ProjectionWorkerResponse } from './worker'
 
 const testUrl = baynTestPostgresUrl ?? 'postgresql://bayn@127.0.0.1:55436/bayn_worker_native_arrival_test'
@@ -62,11 +70,26 @@ const makeRuntime = (url: string) =>
     ).pipe(Layer.provideMerge(NodeServices.layer), Layer.provideMerge(Logger.layer([]))),
   )
 
+const makePinnedWallClock = (firstArrivalMs: number, observedAtMs: number): Clock.Clock => {
+  const real = Clock.Clock.defaultValue()
+  let unsafeReads = 0
+  const nextUnsafeMs = () => (unsafeReads++ === 0 ? firstArrivalMs : observedAtMs)
+  return {
+    currentTimeMillisUnsafe: nextUnsafeMs,
+    currentTimeMillis: Effect.succeed(observedAtMs),
+    currentTimeNanosUnsafe: () => BigInt(observedAtMs) * 1_000_000n,
+    currentTimeNanos: Effect.succeed(BigInt(observedAtMs) * 1_000_000n),
+    monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(),
+    monotonicTimeNanos: real.monotonicTimeNanos,
+    sleep: (duration) => real.sleep(duration),
+  }
+}
+
 const makeFixtureTransport = (): {
-  readonly fixture: ReturnType<typeof retainedReplayFixture>
+  readonly fixture: ReturnType<typeof nativeReplayFixture>
   readonly factory: KafkaProjectionTransportFactory
 } => {
-  const fixture = retainedReplayFixture()
+  const fixture = nativeReplayFixture()
   const starts = fixture.manifest.positions.map(({ topic, partition, startOffset }) => ({
     topic,
     partition,
@@ -77,14 +100,26 @@ const makeFixtureTransport = (): {
     partition,
     offset: endOffsetExclusive,
   }))
-  const records: readonly KafkaConsumedRecord[] = fixture.events.map((event) => ({
-    topic: event.record.topic,
-    partition: event.record.partition,
-    offset: event.record.offset,
-    timestampMs: event.record.timestampMs ?? event.availableAtMs,
-    leaderEpoch: 1,
-    ...decodeKafkaTransportValue(Buffer.from(event.record.value), true, true),
-  }))
+  const records: readonly KafkaConsumedRecord[] = fixture.events.map((event) => {
+    const payload = JSON.parse(event.record.value) as {
+      readonly ingestTs?: unknown
+      readonly computedAtMs?: unknown
+    }
+    const timestampMs =
+      typeof payload.ingestTs === 'string'
+        ? Date.parse(payload.ingestTs)
+        : typeof payload.computedAtMs === 'number'
+          ? payload.computedAtMs
+          : (event.record.timestampMs ?? event.availableAtMs)
+    return {
+      topic: event.record.topic,
+      partition: event.record.partition,
+      offset: event.record.offset,
+      timestampMs,
+      leaderEpoch: 1,
+      ...decodeKafkaTransportValue(Buffer.from(event.record.value), true, true),
+    }
+  })
 
   const factory: KafkaProjectionTransportFactory = () => {
     let closed = false
@@ -140,6 +175,11 @@ const waitForPortMessage = <Tag extends ProjectionWorkerResponse['_tag']>(
         port.postMessage({ operation: 'memory-ack' } satisfies ProjectionWorkerRequest)
         return
       }
+      if (id !== undefined && 'id' in message && message.id === id && message._tag !== tag) {
+        port.off('message', onMessage)
+        resume(Effect.die(`Expected ${tag} reply for id=${id}, received ${JSON.stringify(message)}`))
+        return
+      }
       if (message._tag === tag && (id === undefined || ('id' in message && message.id === id))) {
         port.off('message', onMessage)
         resume(Effect.succeed(message as Extract<ProjectionWorkerResponse, { readonly _tag: Tag }>))
@@ -171,13 +211,72 @@ const waitForMarketReady = (port: MessageChannel['port1']) =>
     return Effect.sync(() => port.off('message', onMessage))
   }).pipe(Effect.timeout('10 seconds'), Effect.orDie)
 
+const countNativeArrivalConnections = (sql: PgClient.PgClient) =>
+  Effect.gen(function* () {
+    const rows = yield* Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ count: Schema.Number })]))(
+      yield* sql`SELECT count(*)::int AS count FROM pg_stat_activity
+        WHERE datname = current_database() AND application_name = 'bayn-native-arrival'`,
+    )
+    return rows[0].count
+  })
+
 const awaitNoNativeArrivalConnections = (sql: PgClient.PgClient) =>
   Effect.gen(function* () {
-    const rows = yield* sql`SELECT count(*)::text AS count FROM pg_stat_activity
-      WHERE datname = current_database() AND application_name = 'bayn-native-arrival'`
-    if (!Schema.is(Schema.Tuple([Schema.Struct({ count: Schema.Literal('0') })]))(rows))
+    if ((yield* countNativeArrivalConnections(sql)) !== 0)
       return yield* Effect.fail('Native arrival capture connection is still open')
   }).pipe(Effect.retry({ times: 20, schedule: Schedule.spaced('25 millis') }), Effect.orDie)
+
+const assertZeroTradingTableRows = (sql: PgClient.PgClient) =>
+  Effect.gen(function* () {
+    const counts = yield* Schema.decodeUnknownEffect(
+      Schema.Tuple([
+        Schema.Struct({
+          cycles: Schema.Number,
+          intents: Schema.Number,
+          orders: Schema.Number,
+          fills: Schema.Number,
+          mutations: Schema.Number,
+          broker_events: Schema.Number,
+          transactions: Schema.Number,
+        }),
+      ]),
+    )(
+      yield* sql`SELECT
+        (SELECT count(*)::int FROM autonomous_cycles) AS cycles,
+        (SELECT count(*)::int FROM intents) AS intents,
+        (SELECT count(*)::int FROM orders) AS orders,
+        (SELECT count(*)::int FROM fills) AS fills,
+        (SELECT count(*)::int FROM mutation_events) AS mutations,
+        (SELECT count(*)::int FROM broker_events) AS broker_events,
+        (SELECT count(*)::int FROM accounting_transactions) AS transactions`,
+    )
+    expect(counts[0]).toEqual({
+      cycles: 0,
+      intents: 0,
+      orders: 0,
+      fills: 0,
+      mutations: 0,
+      broker_events: 0,
+      transactions: 0,
+    })
+  })
+
+const IntervalReceiptSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.native-arrival-export-interval.v1'),
+  exportManifestHash: Schema.String,
+  firstConsumerSequence: Schema.Number,
+  finalConsumerSequence: Schema.Number,
+  firstAvailableAtMs: Schema.Number,
+  lastAvailableAtMs: Schema.Number,
+  positions: Schema.Array(
+    Schema.Struct({
+      topic: Schema.String,
+      partition: Schema.Number,
+      startOffset: Schema.String,
+      endOffsetExclusive: Schema.String,
+    }),
+  ),
+})
 
 describePostgres('projection worker opt-in native arrival capture', () => {
   let template: PostgresTestTemplate
@@ -210,70 +309,114 @@ describePostgres('projection worker opt-in native arrival capture', () => {
 
   afterAll(async () => template?.dispose())
 
-  test('opt-in worker capture seals original arrivals on stop, releases its database connection, and exports a verified replay prefix', async () => {
+  test('opt-in worker capture preserves exact projection cuts, seals explicit first/last raw arrivals and retained SHAs, binds build/feed/account, and enforces fail-closed read-only export', async () => {
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const fs = yield* FileSystem.FileSystem
         const path = yield* Path.Path
         const { fixture, factory } = makeFixtureTransport()
-        const channel = new MessageChannel()
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            channel.port1.close()
-            channel.port2.close()
-          }),
-        )
+        const observedAtMs = Date.parse(fixture.input.query.observedAt)
+        const firstArrivalMs = observedAtMs - 5
+        const query = fixture.input.query
 
-        const options = projectionWorkerOptions(
-          {
-            brokers: ['unused:9092'],
-            username: 'unused',
-            password: Redacted.make('unused-kafka-secret'),
-            groupPrefix: 'bayn-worker-capture',
-            operationTimeoutMs: 5_000,
-            bootstrapTimeoutMs: 10_000,
-            timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
-          },
-          fixture.manifest.marketSources,
-          nativeArrivalEpochFixture.build.sourceRevision,
-          {
-            database: {
-              operationTimeoutMs: 5_000,
-              postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
-            },
-            build: nativeArrivalEpochFixture.build,
-          },
-        )
+        const runWorkerCut = (captureEnabled: boolean) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const channel = new MessageChannel()
+              yield* Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  channel.port1.close()
+                  channel.port2.close()
+                }),
+              )
+              const options = projectionWorkerOptions(
+                {
+                  brokers: ['unused:9092'],
+                  username: 'unused',
+                  password: Redacted.make('unused-kafka-secret'),
+                  groupPrefix: captureEnabled ? 'bayn-worker-capture' : 'bayn-worker-baseline',
+                  operationTimeoutMs: 5_000,
+                  bootstrapTimeoutMs: 10_000,
+                  timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+                },
+                fixture.manifest.marketSources,
+                nativeArrivalEpochFixture.build.sourceRevision,
+                captureEnabled
+                  ? {
+                      database: {
+                        operationTimeoutMs: 5_000,
+                        postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+                      },
+                      build: nativeArrivalEpochFixture.build,
+                    }
+                  : undefined,
+              )
 
-        const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)
-        const marketReady = yield* waitForMarketReady(channel.port1).pipe(Effect.forkChild)
-        const worker = yield* projectionWorkerProgram(options, channel.port2, factory).pipe(
-          Effect.scoped,
-          Effect.forkChild,
-        )
-        yield* Fiber.join(ready)
-        yield* Fiber.join(marketReady)
+              const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)
+              const marketReady = yield* waitForMarketReady(channel.port1).pipe(Effect.forkChild)
+              const worker = yield* projectionWorkerProgram(options, channel.port2, factory).pipe(
+                Effect.scoped,
+                Effect.provideService(Clock.Clock, makePinnedWallClock(firstArrivalMs, observedAtMs)),
+                Effect.forkChild,
+              )
+              yield* Fiber.join(ready)
+              yield* Fiber.join(marketReady)
 
-        const statusReply = yield* waitForPortMessage(channel.port1, 'Status', 1).pipe(Effect.forkChild)
-        channel.port1.postMessage({ operation: 'status', id: 1 } satisfies ProjectionWorkerRequest)
-        const readyStatus = (yield* Fiber.join(statusReply)).value
-        expect(readyStatus.ready).toBe(true)
+              const readReply = yield* waitForPortMessage(channel.port1, 'Read', 1).pipe(Effect.forkChild)
+              channel.port1.postMessage({ operation: 'read', id: 1, query } satisfies ProjectionWorkerRequest)
+              const read = yield* Fiber.join(readReply)
+              const connectionsWhileRunning = yield* countNativeArrivalConnections(sql)
 
-        const stopped = yield* waitForPortMessage(channel.port1, 'Stopped', 2).pipe(Effect.forkChild)
-        channel.port1.postMessage({ operation: 'stop', id: 2 } satisfies ProjectionWorkerRequest)
-        yield* Fiber.join(stopped)
+              const stopped = yield* waitForPortMessage(channel.port1, 'Stopped', 2).pipe(Effect.forkChild)
+              channel.port1.postMessage({ operation: 'stop', id: 2 } satisfies ProjectionWorkerRequest)
+              yield* Fiber.join(stopped)
 
-        // Shutdown acknowledgement must wait for journal finalization and database connection release.
-        yield* awaitNoNativeArrivalConnections(sql)
+              // Shutdown acknowledgement must wait for journal finalization and database connection release.
+              yield* awaitNoNativeArrivalConnections(sql)
+              yield* Fiber.interrupt(worker)
+              return { cut: read.value, status: read.status, connectionsWhileRunning }
+            }),
+          )
 
+        // 1. Capture baseline projection cut with default production configuration (capture off).
+        const baseline = yield* runWorkerCut(false)
+        expect(baseline.status.ready).toBe(true)
+        expect(baseline.connectionsWhileRunning).toBe(0)
+        expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_epochs`).toEqual([{ count: 0 }])
+
+        // 2. Capture opt-in projection cut on identical feed/clock and prove zero strategy/order side-effects.
+        const captured = yield* runWorkerCut(true)
+        expect(captured.status.ready).toBe(true)
+        expect(captured.connectionsWhileRunning).toBeLessThanOrEqual(1)
+        expect(captured.cut.consumerSequence).toBe(fixture.events.length)
+        expect(captured.cut.consumerSequence).toBe(baseline.cut.consumerSequence)
+        expect(captured.cut.projection.sequence).toBe(baseline.cut.projection.sequence)
+        expect(captured.cut.positions).toEqual(baseline.cut.positions)
+        expect(captured.cut.deliveredPositions).toEqual(baseline.cut.deliveredPositions)
+
+        const baselineSnapshot = Result.getOrThrow(constructStreamingSnapshot(baseline.cut, query))
+        const capturedSnapshot = Result.getOrThrow(constructStreamingSnapshot(captured.cut, query))
+        expect(capturedSnapshot.bars).toEqual(baselineSnapshot.bars)
+        expect(capturedSnapshot.quotes).toEqual(baselineSnapshot.quotes)
+        expect(capturedSnapshot.trades).toEqual(baselineSnapshot.trades)
+        expect(capturedSnapshot.latestQuotes).toEqual(baselineSnapshot.latestQuotes)
+        expect(captured.cut.projection.features).toEqual(baseline.cut.projection.features)
+        expect(capturedSnapshot.manifest.feed).toBe(baselineSnapshot.manifest.feed)
+        expect(capturedSnapshot.manifest.delayClass).toBe(baselineSnapshot.manifest.delayClass)
+        expect(capturedSnapshot.manifest.universeId).toBe(baselineSnapshot.manifest.universeId)
+        expect(capturedSnapshot.manifest.universeSymbolHash).toBe(baselineSnapshot.manifest.universeSymbolHash)
+        expect(capturedSnapshot.manifest.symbols).toEqual(baselineSnapshot.manifest.symbols)
+        yield* assertZeroTradingTableRows(sql)
+
+        // 3. Verify sealed database prefix and exact STOPPED end marker.
         const epochRows = yield* Schema.decodeUnknownEffect(
           Schema.Tuple([Schema.Struct({ capture_id: Schema.String })]),
         )(yield* sql`SELECT capture_id FROM native_arrival_epochs`)
         const epoch = yield* readNativeArrivalEpoch(sql, epochRows[0].capture_id)
         expect(epoch.captureId).toBe(epochRows[0].capture_id)
         expect(epoch.build).toEqual(nativeArrivalEpochFixture.build)
-        expect(epoch.bootstrap.epoch).toBe(readyStatus.epoch)
+        expect(epoch.bootstrap.epoch).toBe(captured.status.epoch)
         expect(epoch.sources).toEqual(fixture.manifest.marketSources)
 
         const chunkRows = yield* Schema.decodeUnknownEffect(
@@ -312,10 +455,13 @@ describePostgres('projection worker opt-in native arrival capture', () => {
           consumerScopeCompleted: false,
         })
 
-        yield* Fiber.interrupt(worker)
-
+        // 4. Run disposable read-only exporter and assert explicit first/last raw arrivals, retained SHAs, and build/feed/account binding.
         const root = yield* fs.makeTempDirectoryScoped()
         const outputPath = path.join(root, 'native-arrival-export')
+        const exporterConfig = ConfigProvider.fromUnknown({
+          BAYN_POSTGRES_URL: database.url,
+          BAYN_POSTGRES_TLS: 'false',
+        })
         yield* runNativeArrivalExportCommand([
           '--capture-id',
           epoch.captureId,
@@ -323,32 +469,242 @@ describePostgres('projection worker opt-in native arrival capture', () => {
           String(lastChunk.ordinal),
           '--output',
           outputPath,
-        ]).pipe(
-          Effect.provideService(
-            ConfigProvider.ConfigProvider,
-            ConfigProvider.fromUnknown({
-              BAYN_POSTGRES_URL: database.url,
-              BAYN_POSTGRES_TLS: 'false',
-            }),
-          ),
-        )
+        ]).pipe(Effect.provideService(ConfigProvider.ConfigProvider, exporterConfig))
 
+        expect(Number((yield* fs.stat(outputPath)).mode) & 0o777).toBe(0o700)
+        expect(Number((yield* fs.stat(path.join(outputPath, 'source-receipt.json'))).mode) & 0o777).toBe(0o600)
+
+        const arrivalsBytes = yield* fs.readFile(path.join(outputPath, 'arrivals.ndjson.gz'))
+        const actualDataSha256 = sha256(arrivalsBytes)
         const exportManifestText = yield* fs.readFileString(path.join(outputPath, 'export-manifest.json'))
+        const exportManifest = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(NativeArrivalExportManifestSchema),
+        )(exportManifestText)
+        const expectedExportManifestHash = Result.getOrThrow(canonicalHashV1Result(exportManifest))
+        const interval = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(IntervalReceiptSchema))(
+          yield* fs.readFileString(path.join(outputPath, 'interval-receipt.json')),
+        )
+        const expectedIntervalHash = Result.getOrThrow(canonicalHashV1Result(interval))
         const manifest = yield* Effect.fromResult(
           validateBacktestSourceManifest(JSON.parse(yield* fs.readFileString(path.join(outputPath, 'source.json')))),
         )
         const receiptText = yield* fs.readFileString(path.join(outputPath, 'source-receipt.json'))
-        const receipt = yield* Effect.fromResult(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+        const receiptSha256 = sha256(receiptText)
+        const receipt = yield* Effect.fromResult(validateBacktestSourceReceipt(receiptText, receiptSha256))
+
+        expect(exportManifest.epoch.build).toEqual(nativeArrivalEpochFixture.build)
+        expect(exportManifest.epoch.sources).toEqual(fixture.manifest.marketSources)
+        expect(exportManifest.throughOrdinal).toBe(lastChunk.ordinal)
+        expect(exportManifest.finalChunkHash).toBe(lastChunk.content_hash)
+        expect(exportManifest.dataSha256).toBe(actualDataSha256)
+
+        expect(interval.exportManifestHash).toBe(expectedExportManifestHash)
+        expect(interval.firstConsumerSequence).toBe(1)
+        expect(interval.finalConsumerSequence).toBe(fixture.events.length)
+        expect(interval.firstAvailableAtMs).toBe(firstArrivalMs)
+        expect(interval.lastAvailableAtMs).toBe(observedAtMs)
+        expect(interval.firstAvailableAtMs).toBeLessThan(interval.lastAvailableAtMs)
+
+        expect(manifest.transport).toBe('original-capture')
+        expect(manifest.dataSha256).toBe(actualDataSha256)
+        expect(manifest.recordCount).toBe(fixture.events.length)
+        expect(manifest.firstAvailableAtMs).toBe(firstArrivalMs)
+        expect(manifest.lastAvailableAtMs).toBe(observedAtMs)
+        expect(manifest.coverageStartMs).toBe(firstArrivalMs)
+        expect(manifest.coverageEndMs).toBe(observedAtMs)
+        expect(manifest.marketSources).toEqual(fixture.manifest.marketSources)
+        expect(manifest.deliveryModel).toMatchObject({
+          schemaVersion: 'bayn.original-capture-arrivals.v1',
+          captureId: epoch.captureId,
+          consumerEpoch: captured.status.epoch,
+          exportManifestHash: expectedExportManifestHash,
+          intervalReceiptHash: expectedIntervalHash,
+          finalConsumerSequence: fixture.events.length,
+        })
+        expect(receipt.contentHash).toBe(receiptSha256)
+        expect(receipt.value.schemaVersion).toBe('bayn.original-capture-replay-receipt.v2')
+        expect(receipt.value.marketSources).toEqual(fixture.manifest.marketSources)
+        expect(receipt.value.coverageStartMs).toBe(firstArrivalMs)
+        expect(receipt.value.coverageEndMs).toBe(observedAtMs)
+        if (receipt.value.schemaVersion !== 'bayn.original-capture-replay-receipt.v2')
+          throw new Error('Expected original-capture-replay-receipt.v2')
+        expect(receipt.value.sourceDataSha256).toBe(actualDataSha256)
+
+        // Decode exported gzip NDJSON and pin exact first and last raw arrivals against fixture inputs.
+        const decodedLines = gunzipSync(arrivalsBytes).toString('utf8').trimEnd().split('\n')
+        expect(decodedLines).toHaveLength(fixture.events.length)
+        const firstDecoded = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(HistoricalMarketArrivalSchema),
+          strictParseOptions,
+        )(decodedLines[0])
+        const lastDecoded = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(HistoricalMarketArrivalSchema),
+          strictParseOptions,
+        )(decodedLines.at(-1))
+        if (
+          !('schemaVersion' in firstDecoded) ||
+          firstDecoded.schemaVersion !== 'bayn.original-market-arrival.v2' ||
+          !('schemaVersion' in lastDecoded) ||
+          lastDecoded.schemaVersion !== 'bayn.original-market-arrival.v2'
+        )
+          throw new Error('Expected original-market-arrival.v2 records')
+        const expectedFirst = fixture.events[0]
+        const expectedLast = fixture.events.at(-1)
+        if (expectedFirst === undefined || expectedLast === undefined) throw new Error('Expected non-empty fixture')
+
+        expect(firstDecoded.receipt.consumerSequence).toBe(1)
+        expect(firstDecoded.receipt.consumerEpoch).toBe(captured.status.epoch)
+        expect(firstDecoded.availableAtMs).toBe(firstArrivalMs)
+        expect(firstDecoded.record.topic).toBe(expectedFirst.record.topic)
+        expect(firstDecoded.record.partition).toBe(expectedFirst.record.partition)
+        expect(firstDecoded.record.offset).toBe(expectedFirst.record.offset)
+        expect(firstDecoded.record.value).toBe(expectedFirst.record.value)
+        expect(firstDecoded.rawValueBase64).toBe(Buffer.from(expectedFirst.record.value).toString('base64'))
+        expect(firstDecoded.receipt.rawValueSha256).toBe(sha256(Buffer.from(expectedFirst.record.value)))
+
+        expect(lastDecoded.receipt.consumerSequence).toBe(fixture.events.length)
+        expect(lastDecoded.receipt.consumerEpoch).toBe(captured.status.epoch)
+        expect(lastDecoded.availableAtMs).toBe(observedAtMs)
+        expect(lastDecoded.record.topic).toBe(expectedLast.record.topic)
+        expect(lastDecoded.record.partition).toBe(expectedLast.record.partition)
+        expect(lastDecoded.record.offset).toBe(expectedLast.record.offset)
+        expect(lastDecoded.record.value).toBe(expectedLast.record.value)
+        expect(lastDecoded.rawValueBase64).toBe(Buffer.from(expectedLast.record.value).toString('base64'))
+        expect(lastDecoded.receipt.rawValueSha256).toBe(sha256(Buffer.from(expectedLast.record.value)))
+
+        // Paired account-bound observation joins cleanly to the exact exported worker epoch and feed.
+        const observation = Result.getOrThrow(
+          makeJevObservation({
+            cycleId: fixture.input.observation.payload.cycleId,
+            authorityGenerationHash: fixture.input.observation.payload.authorityGenerationHash,
+            protocol: fixture.input.protocol,
+            portfolio: fixture.input.portfolio,
+            snapshot: capturedSnapshot,
+          }),
+        )
+        expect(observation.payload.portfolio.brokerState.account.accountId).toBe(
+          fixture.input.portfolio.brokerState.account.accountId,
+        )
+        const streamingEvidence = observation.payload.manifest.streaming
+        if (streamingEvidence === undefined || !('bootstrap' in streamingEvidence))
+          throw new Error('Expected live streaming snapshot evidence')
+        expect(streamingEvidence.bootstrap.epoch).toBe(exportManifest.epoch.bootstrap.epoch)
+        expect(observation.payload.manifest.feed).toBe('iex')
+        expect(observation.payload.manifest.universeId).toBe(fixture.manifest.marketSources[0].universeId)
+
+        // Whole-file replay reproduces the exact live worker cut via advanceToNativeCut.
         const source = yield* openBacktestSource(
           path.join(outputPath, 'arrivals.ndjson.gz'),
           manifest,
-          sha256(exportManifestText),
+          expectedExportManifestHash,
           receipt,
         )
-        yield* source.advanceTo(Number.MAX_SAFE_INTEGER, (work) => work)
-        const cursor = yield* source.cursor
-        expect(cursor.processedRecords).toBe(fixture.events.length)
-        expect(manifest.transport).toBe('original-capture')
+        yield* source.advanceToNativeCut(observedAtMs, {
+          bootstrap: captured.cut.bootstrap,
+          sequence: captured.cut.projection.sequence,
+          positions: captured.cut.positions,
+        })
+        expect((yield* source.cursor).processedRecords).toBe(fixture.events.length)
+
+        // 5. Fail-closed read-only controls: missing/truncated prefix and overwrite both fail without corrupting receipts.
+        const missingPrefixPath = path.join(root, 'missing-prefix')
+        const missingPrefix = yield* runNativeArrivalExportCommand([
+          '--capture-id',
+          epoch.captureId,
+          '--through-ordinal',
+          String(lastChunk.ordinal + 1),
+          '--output',
+          missingPrefixPath,
+        ]).pipe(Effect.provideService(ConfigProvider.ConfigProvider, exporterConfig), Effect.result)
+        expect(Result.isFailure(missingPrefix)).toBe(true)
+        expect(yield* fs.exists(path.join(missingPrefixPath, 'source-receipt.json'))).toBe(false)
+
+        const overwrite = yield* runNativeArrivalExportCommand([
+          '--capture-id',
+          epoch.captureId,
+          '--through-ordinal',
+          String(lastChunk.ordinal),
+          '--output',
+          outputPath,
+        ]).pipe(Effect.provideService(ConfigProvider.ConfigProvider, exporterConfig), Effect.result)
+        expect(Result.isFailure(overwrite)).toBe(true)
+        expect(sha256(yield* fs.readFileString(path.join(outputPath, 'source-receipt.json')))).toBe(receiptSha256)
+      }).pipe(Effect.scoped),
+    )
+  }, 20_000)
+
+  test('non-retryable capture write failure isolates bounded IO without disrupting the trading projection loop', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        // Simulate a non-retryable database write refusal after epoch begin.
+        yield* sql`CREATE FUNCTION reject_native_arrival_chunk_for_test() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            RAISE EXCEPTION 'simulated non-retryable capture write refusal' USING ERRCODE = '42501';
+          END $$`
+        yield* sql`CREATE TRIGGER reject_native_arrival_chunk_for_test
+          BEFORE INSERT ON native_arrival_chunks
+          FOR EACH ROW EXECUTE FUNCTION reject_native_arrival_chunk_for_test()`
+
+        const { fixture, factory } = makeFixtureTransport()
+        const observedAtMs = Date.parse(fixture.input.query.observedAt)
+        const query = fixture.input.query
+        const channel = new MessageChannel()
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            channel.port1.close()
+            channel.port2.close()
+          }),
+        )
+
+        const options = projectionWorkerOptions(
+          {
+            brokers: ['unused:9092'],
+            username: 'unused',
+            password: Redacted.make('unused-kafka-secret'),
+            groupPrefix: 'bayn-worker-io-isolation',
+            operationTimeoutMs: 5_000,
+            bootstrapTimeoutMs: 10_000,
+            timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+          },
+          fixture.manifest.marketSources,
+          nativeArrivalEpochFixture.build.sourceRevision,
+          {
+            database: {
+              operationTimeoutMs: 5_000,
+              postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+            },
+            build: nativeArrivalEpochFixture.build,
+          },
+        )
+
+        const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)
+        const marketReady = yield* waitForMarketReady(channel.port1).pipe(Effect.forkChild)
+        const worker = yield* projectionWorkerProgram(options, channel.port2, factory).pipe(
+          Effect.scoped,
+          Effect.provideService(Clock.Clock, makePinnedWallClock(observedAtMs - 5, observedAtMs)),
+          Effect.forkChild,
+        )
+        yield* Fiber.join(ready)
+        yield* Fiber.join(marketReady)
+
+        // Trading projection reads remain healthy despite non-retryable capture write refusal.
+        const readReply = yield* waitForPortMessage(channel.port1, 'Read', 1).pipe(Effect.forkChild)
+        channel.port1.postMessage({ operation: 'read', id: 1, query } satisfies ProjectionWorkerRequest)
+        const read = yield* Fiber.join(readReply)
+        expect(read.status.ready).toBe(true)
+        expect(read.value.consumerSequence).toBe(fixture.events.length)
+        const snapshot = Result.getOrThrow(constructStreamingSnapshot(read.value, query))
+        expect(snapshot.manifest.universeId).toBe(fixture.manifest.marketSources[0].universeId)
+
+        const stopped = yield* waitForPortMessage(channel.port1, 'Stopped', 2).pipe(Effect.forkChild)
+        channel.port1.postMessage({ operation: 'stop', id: 2 } satisfies ProjectionWorkerRequest)
+        yield* Fiber.join(stopped)
+        yield* awaitNoNativeArrivalConnections(sql)
+        yield* Fiber.interrupt(worker)
+
+        expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_chunks`).toEqual([{ count: 0 }])
+        yield* assertZeroTradingTableRows(sql)
       }).pipe(Effect.scoped),
     )
   }, 15_000)
