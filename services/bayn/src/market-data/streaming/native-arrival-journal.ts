@@ -186,25 +186,30 @@ export const makeNativeArrivalJournal = (
         Queue.offerUnsafe(wake, undefined)
       }
     })
-    const flushBackpressure = Effect.gen(function* () {
-      if (state !== 'RECORDING' || records.length === 0) return
-      const chunk = makeNativeArrivalChunk(epoch, ordinal, previousHash, records)
-      if (Result.isFailure(chunk)) return fail(chunk.failure)
-      if (chunk.success.compressed.byteLength > bounds.queueBytes)
-        return fail(
-          new NativeArrivalCaptureError({ message: 'Native arrival chunk exceeds the compressed queue byte bound' }),
+    const flushBackpressure = (draining = false) =>
+      Effect.gen(function* () {
+        if ((!draining && closing) || state !== 'RECORDING' || records.length === 0) return
+        const chunk = makeNativeArrivalChunk(epoch, ordinal, previousHash, records)
+        if (Result.isFailure(chunk)) return fail(chunk.failure)
+        if (chunk.success.compressed.byteLength > bounds.queueBytes)
+          return fail(
+            new NativeArrivalCaptureError({ message: 'Native arrival chunk exceeds the compressed queue byte bound' }),
+          )
+        while (
+          !closing &&
+          state === 'RECORDING' &&
+          queuedBytes + chunk.success.compressed.byteLength > bounds.queueBytes
         )
-      while (state === 'RECORDING' && queuedBytes + chunk.success.compressed.byteLength > bounds.queueBytes)
-        yield* Queue.take(space)
-      if (state !== 'RECORDING') return
-      records = []
-      recordBytes = 0
-      pending.push(chunk.success)
-      queuedBytes += chunk.success.compressed.byteLength
-      ordinal++
-      previousHash = chunk.success.contentHash
-      Queue.offerUnsafe(wake, undefined)
-    })
+          yield* Queue.take(space)
+        if ((!draining && closing) || state !== 'RECORDING') return
+        records = []
+        recordBytes = 0
+        pending.push(chunk.success)
+        queuedBytes += chunk.success.compressed.byteLength
+        ordinal++
+        previousHash = chunk.success.contentHash
+        Queue.offerUnsafe(wake, undefined)
+      })
     const drain = Effect.gen(function* () {
       while (pending.length > 0) {
         const batch: NativeArrivalChunk[] = []
@@ -272,12 +277,13 @@ export const makeNativeArrivalJournal = (
       : undefined
     const ticker = yield* Effect.forever(
       Effect.sleep('1 second').pipe(
-        Effect.andThen(failIncomplete ? flushStaged : buffer.withPermit(flushBackpressure)),
+        Effect.andThen(failIncomplete ? flushStaged : buffer.withPermit(flushBackpressure())),
       ),
     ).pipe(Effect.forkScoped)
     yield* Effect.addFinalizer((exit) =>
       Effect.gen(function* () {
         closing = true
+        Queue.offerUnsafe(space, undefined)
         yield* Fiber.interrupt(ticker)
         if (compressor !== undefined) yield* Fiber.interrupt(compressor)
         yield* Fiber.interrupt(worker)
@@ -290,7 +296,7 @@ export const makeNativeArrivalJournal = (
           if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
           yield* drain
         } else {
-          yield* flushBackpressure
+          yield* flushBackpressure(true)
           if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
           yield* drain
         }
@@ -347,10 +353,13 @@ export const makeNativeArrivalJournal = (
       return undefined
     }
     return {
-      flush: failIncomplete ? flushStaged : buffer.withPermit(flushBackpressure),
+      flush: failIncomplete
+        ? Effect.suspend(() => (closing ? Effect.void : flushStaged))
+        : buffer.withPermit(flushBackpressure()),
       observe: failIncomplete
         ? (input) =>
             Effect.suspend(() => {
+              if (closing || state === 'STOPPED') return Effect.void
               const previousObservedSequence = observedSequence
               observedSequence = input.consumerSequence
               if (state !== 'RECORDING') return Effect.void
@@ -383,12 +392,13 @@ export const makeNativeArrivalJournal = (
             })
         : (input) =>
             Effect.suspend(() => {
+              if (closing || state === 'STOPPED') return Effect.void
               const previousObservedSequence = observedSequence
               observedSequence = input.consumerSequence
               return buffer.withPermit(
                 Effect.gen(function* () {
                   const previousOrdinal = ordinal
-                  if (state !== 'RECORDING') return
+                  if (closing || state !== 'RECORDING') return
                   const invalid = validateObservation(input, previousObservedSequence)
                   if (invalid !== undefined) return fail(invalid)
                   const record = nativeArrival(epoch, input)
@@ -397,12 +407,12 @@ export const makeNativeArrivalJournal = (
                     return fail(
                       new NativeArrivalCaptureError({ message: 'Native arrival exceeds the bounded record size' }),
                     )
-                  if (recordBytes + bytes > maxChunkUncompressedBytes) yield* flushBackpressure
-                  if (state !== 'RECORDING') return
+                  if (recordBytes + bytes > maxChunkUncompressedBytes) yield* flushBackpressure()
+                  if (closing || state !== 'RECORDING') return
                   lastObservedAvailableAtMs = input.availableAtMs
                   records.push(record)
                   recordBytes += bytes
-                  if (recordBytes >= bounds.chunkBytes) yield* flushBackpressure
+                  if (recordBytes >= bounds.chunkBytes) yield* flushBackpressure()
                   if (ordinal !== previousOrdinal) yield* Effect.yieldNow
                 }),
               )

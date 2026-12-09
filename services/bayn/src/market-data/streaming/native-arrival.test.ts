@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { gzipSync } from 'node:zlib'
-import { Deferred, Effect, Exit, Fiber, Result } from 'effect'
+import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
@@ -1001,3 +1001,62 @@ test('fail-incomplete immediately flags cross-chunk clock regression as INCOMPLE
   })
   expect(ends[0]?.durableConsumerSequence).toBeLessThanOrEqual(1)
 })
+
+test.each(['fail-incomplete', 'backpressure'] as const)(
+  'closing a child capture scope freezes %s observation during and after finalization',
+  async (overflow) => {
+    const { chunks, ends, store } = memoryStore()
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const parentScope = yield* Effect.scope
+          const captureScope = yield* Scope.fork(parentScope)
+          const finalizing = yield* Deferred.make<void>()
+          const releaseEnd = yield* Deferred.make<void>()
+          const capture = yield* makeNativeArrivalJournal(
+            epoch,
+            {
+              ...store,
+              end: (end) =>
+                Deferred.succeed(finalizing, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseEnd)),
+                  Effect.andThen(store.end(end)),
+                ),
+            },
+            { chunkBytes: 1_024, queueBytes: 64 * 1_024, overflow },
+          ).pipe(Effect.provideService(Scope.Scope, captureScope))
+          yield* capture.observe(observation(1))
+          yield* capture.observe(observation(2))
+          const closing = yield* Scope.close(captureScope, Exit.void).pipe(Effect.forkChild)
+          yield* Deferred.await(finalizing)
+          yield* capture.observe(observation(3))
+          yield* Deferred.succeed(releaseEnd, undefined)
+          yield* Fiber.join(closing)
+          yield* capture.observe(observation(4))
+          expect(capture.status()).toMatchObject({
+            status: 'STOPPED',
+            observedConsumerSequence: 2,
+            durableConsumerSequence: 2,
+            queuedCompressedBytes: 0,
+            failure: null,
+          })
+        }),
+      ),
+    )
+    expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual([
+      nativeArrival(epoch, observation(1)),
+      nativeArrival(epoch, observation(2)),
+    ])
+    expect(ends).toEqual([
+      {
+        captureId: epoch.captureId,
+        status: 'STOPPED',
+        observedConsumerSequence: 2,
+        durableConsumerSequence: 2,
+        lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+        reason: null,
+        consumerScopeCompleted: true,
+      },
+    ])
+  },
+)
