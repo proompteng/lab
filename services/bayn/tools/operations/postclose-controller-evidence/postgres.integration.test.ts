@@ -6,14 +6,17 @@ import { Effect, Layer, Redacted, Schema } from 'effect'
 import { BrokerEnvironment } from '@/src/broker/identity'
 import { postgresMigrations } from '@/src/db/postgres-migrations'
 import { provideTestLayer } from '@/src/effect-test-support'
+import { Broker, OrderSide, OrderStatus } from '@/src/execution/contracts'
 import { sha256 } from '@/src/hash'
 import { baynTestPostgresUrl } from '@/src/test-environment.test-support'
 import { localPostgresTestUrl } from '@/tools/ci/postgres-test-databases'
 import {
+  BrokerObservationSummarySchema,
   ControllerBuildCoverageStatus,
   ControllerBuildGroupSchema,
   ControllerBuildTruncationReason,
   DiagnosticEvidenceClass,
+  ReconciliationSummarySchema,
 } from '@/tools/operations/postclose-controller-evidence/core'
 import {
   readBoundedControllerBuildEvidence,
@@ -30,8 +33,11 @@ const revOld = '3cee2b71a641363c11bca664642ebd9ce75a822f'
 const revNew = 'd8eaaea5b7f8fcb97169dc8e2b045d242dcc0ecf'
 const digestOld = `sha256:${sha256('postclose-fixture-image-old')}`
 const digestNew = `sha256:${sha256('postclose-fixture-image-new')}`
+const sessionDate = '2026-12-08'
 const startAt = '2026-12-08T14:30:00.000000Z'
 const endAt = '2026-12-08T21:00:00.000000Z'
+
+const JsonRowSchema = Schema.Struct({ row: Schema.Record(Schema.String, Schema.Unknown) })
 
 const collectPlanNodes = (node: unknown, out: Array<Record<string, unknown>> = []): Array<Record<string, unknown>> => {
   if (node === null || node === undefined || typeof node !== 'object') return out
@@ -86,12 +92,60 @@ const seedFixture = Effect.gen(function* () {
   yield* sql`
     INSERT INTO public.broker_observations (
       account_id, source_revision, generation, available, poll_started_at, observed_at, completed_at, snapshot_hash, state_hash
-    ) VALUES (
-      ${mainAccount}, ${revNew}, 10, true,
-      '2026-12-08T21:05:00Z'::timestamptz, '2026-12-08T21:05:01Z'::timestamptz, '2026-12-08T21:05:02Z'::timestamptz,
-      ${sha256('snap-main')}, ${sha256('state-main')}
-    )
+    ) VALUES
+      (${mainAccount}, ${revNew}, 10, true,
+       '2026-12-08T21:05:00Z'::timestamptz, '2026-12-08T21:05:01Z'::timestamptz, '2026-12-08T21:05:02Z'::timestamptz,
+       ${sha256('snap-main')}, ${sha256('state-main')}),
+      (${macroAccount}, ${revOld}, 7, true,
+       '2026-12-08T21:05:00Z'::timestamptz, '2026-12-08T21:05:01Z'::timestamptz, '2026-12-08T21:05:02Z'::timestamptz,
+       ${sha256('snap-macro')}, ${sha256('state-macro')})
   `
+
+  // Seed Dec 8 orders & fills for both Main and Macro so execution_order_churn_daily and
+  // execution_fill_slippage_daily return non-empty rows and prove exact account scoping + parity.
+  let seq = 0
+  const seedOrderAndFill = (account: string, symbol: string, orderId: string, fillId: string, price: number) =>
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const orderEventId = sha256(`${account}:order:${orderId}`)
+        const fillEventId = sha256(`${account}:fill:${fillId}`)
+        const orderAt = '2026-12-08T15:00:00.000000000Z'
+        const fillAt = '2026-12-08T15:00:01.000000000Z'
+        yield* sql`
+          INSERT INTO public.broker_events (
+            event_id, schema_version, content_hash, event_kind, broker,
+            account_id, source_event_id, source_sequence, occurred_at, observed_at
+          ) VALUES
+            (${orderEventId}, 'bayn.paper-broker-event.v1', ${orderEventId}, 'ORDER', ${Broker.Alpaca},
+             ${account}, ${`order:${orderId}:${orderAt}`}, ${++seq}, ${orderAt}::timestamptz, ${orderAt}::timestamptz),
+            (${fillEventId}, 'bayn.paper-broker-event.v1', ${fillEventId}, 'FILL', ${Broker.Alpaca},
+             ${account}, ${`fill:${fillId}`}, ${++seq}, ${fillAt}::timestamptz, ${fillAt}::timestamptz)
+        `
+        yield* sql`
+          INSERT INTO public.orders (
+            event_id, account_id, schema_version, broker_order_id, client_order_id, intent_id,
+            symbol, side, order_type, time_in_force, quantity_atoms, filled_quantity_atoms,
+            limit_price_micros, parent_broker_order_id, status, broker_updated_at
+          ) VALUES (
+            ${orderEventId}, ${account}, 'bayn.order.v3', ${orderId}, ${`client-${orderId}`}, NULL,
+            ${symbol}, ${OrderSide.Buy}, 'LIMIT', 'DAY', 2000000000, 2000000000,
+            ${price * 1_000_000}, NULL, ${OrderStatus.Filled}, ${orderAt}
+          )
+        `
+        yield* sql`
+          INSERT INTO public.fills (
+            event_id, account_id, schema_version, fill_id, broker_order_id,
+            client_order_id, symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp
+          ) VALUES (
+            ${fillEventId}, ${account}, 'bayn.fill.v2', ${fillId}, ${orderId},
+            ${`client-${orderId}`}, ${symbol}, ${OrderSide.Buy}, 2000000000, ${(price - 0.05) * 1_000_000_000},
+            50000, ${fillAt}
+          )
+        `
+      }),
+    )
+  yield* seedOrderAndFill(mainAccount, 'QQQ', 'ord-main-1', 'fill-main-1', 510)
+  yield* seedOrderAndFill(macroAccount, 'SPY', 'ord-macro-1', 'fill-macro-1', 605)
 
   // Seed historical rows (outside interval), Dec 8 Main rows with large incompressible TOAST blobs + rolling deploy
   // transitions + MISSING executionBuild + boundary timestamps (exact startAt included, exact endAt excluded),
@@ -163,11 +217,11 @@ const seedFixture = Effect.gen(function* () {
       )
     FROM generate_series(1, 20) g CROSS JOIN blobs
   `
-  yield* sql`ANALYZE public.execution_controller_observations, public.authority_generations, public.reconciliations, public.broker_observations`
+  yield* sql`ANALYZE public.execution_controller_observations, public.authority_generations, public.reconciliations, public.broker_observations, public.broker_events, public.orders, public.fills`
 })
 
 integration('post-close bounded controller evidence PostgreSQL integration', () => {
-  test('matches single-SQL key-constrained semantics losslessly, uses indexed plans, and emits exact truncation', async () => {
+  test('matches single-SQL key-constrained semantics losslessly across all 5 sections, uses indexed plans, and enforces limits', async () => {
     const url = localPostgresTestUrl(baynTestPostgresUrl)
     const layer = Layer.mergeAll(
       NodeServices.layer,
@@ -181,27 +235,94 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
           yield* seedFixture
           const sql = yield* PgClient.PgClient
 
-          // 1. Exact single-SQL key-constrained reference aggregate (ground truth for Main in [startAt, endAt))
-          const referenceRows = yield* sql`
-            WITH ctrl AS (
-              SELECT status->'last_pass'->'executionBuild' AS b, recorded_at
-              FROM public.execution_controller_observations
-              WHERE controller_key = ${mainKey}
-                AND recorded_at >= ${startAt}::timestamptz
-                AND recorded_at <  ${endAt}::timestamptz
-            )
-            SELECT
-              COALESCE(b->>'sourceRevision', 'MISSING') AS rev,
-              COALESCE(b->>'imageDigest', 'MISSING') AS digest,
-              count(*)::integer AS n,
-              to_char(min(recorded_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS lo,
-              to_char(max(recorded_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS hi
-            FROM ctrl
-            GROUP BY 1, 2
-            ORDER BY lo, rev, digest
-          `
-          const reference = yield* Schema.decodeUnknownEffect(Schema.Array(ControllerBuildGroupSchema))(referenceRows)
-          expect(reference.reduce((sum, row) => sum + row.n, 0)).toBe(60)
+          // 1. Exact old single-SQL reference aggregates across all 5 standby witness subsections.
+          const referenceBuilds = yield* Schema.decodeUnknownEffect(Schema.Array(ControllerBuildGroupSchema))(
+            yield* sql`
+              WITH ctrl AS (
+                SELECT status->'last_pass'->'executionBuild' AS b, recorded_at
+                FROM public.execution_controller_observations
+                WHERE controller_key = ${mainKey}
+                  AND recorded_at >= ${startAt}::timestamptz
+                  AND recorded_at <  ${endAt}::timestamptz
+              )
+              SELECT
+                COALESCE(b->>'sourceRevision', 'MISSING') AS rev,
+                COALESCE(b->>'imageDigest', 'MISSING') AS digest,
+                count(*)::integer AS n,
+                to_char(min(recorded_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS lo,
+                to_char(max(recorded_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS hi
+              FROM ctrl
+              GROUP BY 1, 2
+              ORDER BY lo, rev, digest
+            `,
+          )
+          expect(referenceBuilds.reduce((sum, row) => sum + row.n, 0)).toBe(60)
+
+          const referenceBrokerMain = yield* Schema.decodeUnknownEffect(Schema.Array(BrokerObservationSummarySchema))(
+            yield* sql`
+              SELECT
+                account_id,
+                source_revision,
+                available,
+                to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS completed_at
+              FROM public.broker_observations
+              WHERE account_id = ${mainAccount}
+              ORDER BY account_id
+            `,
+          )
+          const referenceReconMain = yield* Schema.decodeUnknownEffect(Schema.Array(ReconciliationSummarySchema))(
+            yield* sql`
+              SELECT
+                account_id,
+                status,
+                count(*)::integer AS n,
+                to_char(max(reconciled_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS hi
+              FROM public.reconciliations
+              WHERE account_id = ${mainAccount}
+                AND reconciled_at >= ${startAt}::timestamptz
+                AND reconciled_at <  ${endAt}::timestamptz
+              GROUP BY 1, 2
+              ORDER BY 1, 2
+            `,
+          )
+          const referenceChurnMain = (yield* Schema.decodeUnknownEffect(Schema.Array(JsonRowSchema))(
+            yield* sql`
+                SELECT row_to_json(c) AS row
+                FROM public.execution_order_churn_daily c
+                WHERE c.account_id = ${mainAccount}
+                  AND c.session_date = ${sessionDate}::date
+                ORDER BY c.account_id, c.symbol, c.strategy_name NULLS FIRST, c.strategy_parameter_schema_version NULLS FIRST
+              `,
+          )).map(({ row }) => row)
+          const referenceSlippageMain = (yield* Schema.decodeUnknownEffect(Schema.Array(JsonRowSchema))(
+            yield* sql`
+                SELECT row_to_json(s) AS row
+                FROM public.execution_fill_slippage_daily s
+                WHERE s.account_id = ${mainAccount}
+                  AND s.session_date = ${sessionDate}::date
+                ORDER BY s.account_id, s.symbol, s.side, s.strategy_name NULLS FIRST, s.strategy_parameter_schema_version NULLS FIRST
+              `,
+          )).map(({ row }) => row)
+          const referenceChurnAll = (yield* Schema.decodeUnknownEffect(Schema.Array(JsonRowSchema))(
+            yield* sql`
+                SELECT row_to_json(c) AS row
+                FROM public.execution_order_churn_daily c
+                WHERE c.session_date = ${sessionDate}::date
+                ORDER BY c.account_id, c.symbol, c.strategy_name NULLS FIRST, c.strategy_parameter_schema_version NULLS FIRST
+              `,
+          )).map(({ row }) => row)
+          const referenceSlippageAll = (yield* Schema.decodeUnknownEffect(Schema.Array(JsonRowSchema))(
+            yield* sql`
+                SELECT row_to_json(s) AS row
+                FROM public.execution_fill_slippage_daily s
+                WHERE s.session_date = ${sessionDate}::date
+                ORDER BY s.account_id, s.symbol, s.side, s.strategy_name NULLS FIRST, s.strategy_parameter_schema_version NULLS FIRST
+              `,
+          )).map(({ row }) => row)
+          expect(referenceChurnMain).toHaveLength(1)
+          expect(referenceSlippageMain).toHaveLength(1)
+          expect(referenceChurnAll).toHaveLength(2)
+          expect(referenceSlippageAll).toHaveLength(2)
 
           // 2. Bounded byte-budgeted multi-chunk read (force multiple chunks via 120 KiB byte budget)
           const bounded = yield* readBoundedControllerBuildEvidence(sql, {
@@ -223,10 +344,9 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
           expect(bounded.coverage.chunksCompleted).toBeGreaterThan(3)
           expect(bounded.coverage.totalStatusDiskBytes).toBeGreaterThan(500_000)
           expect(bounded.coverage.scannedStatusDiskBytes).toBe(bounded.coverage.totalStatusDiskBytes)
-          // Exact semantic parity: same rev/digest/n/lo/hi, no Macro leakage, no out-of-window rows
-          expect(bounded.builds).toEqual(reference)
+          expect(bounded.builds).toEqual(referenceBuilds)
 
-          // 3. Structured exact truncation when chunk budget stops before end of interval
+          // 3. Structured exact truncation when chunk limit stops before end of interval
           const truncated = yield* readBoundedControllerBuildEvidence(sql, {
             accountId: mainAccount,
             brokerEnvironment: BrokerEnvironment.Sandbox,
@@ -248,8 +368,8 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
           expect(truncated.coverage.coveredThroughObservationId).not.toBeNull()
           expect(truncated.coverage.nextObservationId).not.toBeNull()
 
-          // 4. Plain EXPLAIN (FORMAT JSON) plan verification: Pass 1 uses execution_controller_observations_time,
-          //    Pass 2 uses execution_controller_observations_pkey (zero Seq Scan on execution_controller_observations).
+          // 4. Plain EXPLAIN (FORMAT JSON) plan verification: Pass 1 uses execution_controller_observations_time
+          //    with zero TOAST detoast, Pass 2 uses execution_controller_observations_pkey (zero Seq Scan).
           const pass1Explain = yield* sql`
             EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
             SELECT observation_id::text, xmin::text, recorded_at, pg_column_size(status)
@@ -270,7 +390,6 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
             ),
           ).toBe(false)
           expect(pass1Nodes.some((node) => node['Index Name'] === 'execution_controller_observations_time')).toBe(true)
-          // Zero TOAST detoast proof: total buffers stay far below the TOAST block count (>1 MB TOAST = >128 8-KiB pages)
           const pass1Buffers =
             Number((pass1Plan as Record<string, unknown>)['Shared Hit Blocks'] ?? 0) +
             Number((pass1Plan as Record<string, unknown>)['Shared Read Blocks'] ?? 0)
@@ -319,11 +438,12 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
             ),
           ).toBe(false)
 
-          // 5. Full post-close standby witness preserves all 5 subsections + promotionEligible=false
-          const witness = yield* readPostcloseStandbyWitness(sql, {
+          // 5. Full post-close standby witness matches exact old SQL across all 5 subsections (single-account & all-accounts)
+          //    while keeping controllerBuilds strictly bound to Main and promotionEligible=false.
+          const witnessMain = yield* readPostcloseStandbyWitness(sql, {
             accountId: mainAccount,
             brokerEnvironment: BrokerEnvironment.Sandbox,
-            sessionDate: '2026-12-08',
+            sessionDate,
             startAt,
             endAtExclusive: endAt,
             sealedBindingSha256: sha256('dec8-sealed-binding'),
@@ -332,13 +452,34 @@ integration('post-close bounded controller evidence PostgreSQL integration', () 
             maxRowsPerChunk: 20,
             maxDiskBytesPerChunk: 120_000,
           })
-          expect(witness.scope.promotionEligible).toBe(false)
-          expect(witness.scope.evidenceClass).toBe(DiagnosticEvidenceClass.DiagnosticOnlyNonQualifying)
-          expect(witness.brokerObs.map((row) => row.account_id)).toEqual([mainAccount])
-          expect(witness.reconciliations.map((row) => row.account_id)).toEqual([mainAccount])
-          expect(witness.controllerBuilds.complete).toBe(true)
-          expect(witness.controllerBuilds.builds).toEqual(reference)
-          expect(witness.omittedAndUnmeasuredSources.length).toBeGreaterThanOrEqual(4)
+          expect(witnessMain.scope.promotionEligible).toBe(false)
+          expect(witnessMain.scope.evidenceClass).toBe(DiagnosticEvidenceClass.DiagnosticOnlyNonQualifying)
+          expect(witnessMain.brokerObs).toEqual(referenceBrokerMain)
+          expect(witnessMain.reconciliations).toEqual(referenceReconMain)
+          expect(witnessMain.orderChurn).toEqual(referenceChurnMain)
+          expect(witnessMain.fillSlippage).toEqual(referenceSlippageMain)
+          expect(witnessMain.controllerBuilds.complete).toBe(true)
+          expect(witnessMain.controllerBuilds.builds).toEqual(referenceBuilds)
+          expect(witnessMain.omittedAndUnmeasuredSources.length).toBeGreaterThanOrEqual(4)
+
+          const witnessAllCompanions = yield* readPostcloseStandbyWitness(sql, {
+            accountId: mainAccount,
+            brokerEnvironment: BrokerEnvironment.Sandbox,
+            sessionDate,
+            startAt,
+            endAtExclusive: endAt,
+            promotionEligible: false,
+            requireStandby: false,
+            includeAllAccountsInCompanions: true,
+            maxRowsPerChunk: 20,
+            maxDiskBytesPerChunk: 120_000,
+          })
+          expect(witnessAllCompanions.brokerObs.map((row) => row.account_id)).toEqual([macroAccount, mainAccount])
+          expect(witnessAllCompanions.reconciliations.map((row) => row.account_id)).toEqual([macroAccount, mainAccount])
+          expect(witnessAllCompanions.orderChurn).toEqual(referenceChurnAll)
+          expect(witnessAllCompanions.fillSlippage).toEqual(referenceSlippageAll)
+          // Even when companions include all accounts, controllerBuilds remains strictly Main-scoped (zero Macro leakage).
+          expect(witnessAllCompanions.controllerBuilds.builds).toEqual(referenceBuilds)
         }),
         layer,
       ),

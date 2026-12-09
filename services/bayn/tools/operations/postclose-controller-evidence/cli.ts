@@ -1,6 +1,7 @@
-import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
+import { link, open, readFile, unlink } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
@@ -8,6 +9,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Config, Effect, Option, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
+import { sha256 } from '@/src/hash'
 import { strictParseOptions } from '@/src/schemas'
 import {
   ControllerEvidenceError,
@@ -29,19 +31,26 @@ Environment:
   BAYN_POSTGRES_CA_PATH (optional TLS CA file)
   BAYN_POSTGRES_TLS_SERVERNAME (optional TLS SNI servername)
 
-Writes atomically to --out without overwriting existing sealed artifacts or leaving 0-byte files.
+Writes atomically to --out via same-filesystem hard-link publication without overwriting existing sealed artifacts or leaving 0-byte files.
 Always preserves promotionEligible=false. Exits 2 if controllerBuilds is truncated unless --allow-truncated is set.`
+
+const errnoCode = (cause: unknown): string | undefined => {
+  if (cause === null || cause === undefined || typeof cause !== 'object') return undefined
+  const code = (cause as Record<string, unknown>)['code']
+  return typeof code === 'string' ? code : undefined
+}
+
+const stageFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW
 
 export const writeAtomicJsonArtifact = (
   outputPath: string,
   payload: PostcloseStandbyWitness,
 ): Effect.Effect<{ readonly path: string; readonly sha256: string; readonly bytes: number }, ControllerEvidenceError> =>
   Effect.gen(function* () {
-    const target = resolve(outputPath)
-    if (existsSync(target)) {
+    if (outputPath.trim().length === 0) {
       return yield* new ControllerEvidenceError({
-        code: 'OUTPUT_EXISTS',
-        message: `Refusing to overwrite existing artifact at ${target}`,
+        code: 'INVALID_INPUT',
+        message: 'outputPath must be a non-empty file path',
       })
     }
     const validated = yield* Schema.decodeUnknownEffect(
@@ -57,28 +66,88 @@ export const writeAtomicJsonArtifact = (
           }),
       ),
     )
+    const target = resolve(outputPath)
+    const outputDir = dirname(target)
     const serialized = `${JSON.stringify(validated, null, 2)}\n`
-    const tmpPath = join(dirname(target), `.standby-witness.${process.pid}.${randomBytes(8).toString('hex')}.tmp`)
-    return yield* Effect.try({
-      try: () => {
-        try {
-          writeFileSync(tmpPath, serialized, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
-          const readback = readFileSync(tmpPath)
-          const digest = createHash('sha256').update(readback).digest('hex')
-          renameSync(tmpPath, target)
-          return { path: target, sha256: digest, bytes: readback.byteLength }
-        } catch (error) {
-          if (existsSync(tmpPath)) rmSync(tmpPath, { force: true })
-          throw error
+    const expectedBytes = Buffer.from(serialized, 'utf8')
+    const expectedSha256 = sha256(expectedBytes)
+    const tmpPath = join(outputDir, `.${basename(target)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`)
+
+    const published = yield* Effect.ensuring(
+      Effect.gen(function* () {
+        yield* Effect.acquireUseRelease(
+          Effect.tryPromise({
+            try: () => open(tmpPath, stageFlags, 0o600),
+            catch: (cause) =>
+              new ControllerEvidenceError({
+                code: 'IO_FAILED',
+                message: `Failed staging temporary artifact at ${tmpPath}`,
+                cause,
+              }),
+          }),
+          (handle) =>
+            Effect.tryPromise({
+              try: async () => {
+                await handle.writeFile(expectedBytes)
+                await handle.sync()
+              },
+              catch: (cause) =>
+                new ControllerEvidenceError({
+                  code: 'IO_FAILED',
+                  message: `Failed writing temporary artifact at ${tmpPath}`,
+                  cause,
+                }),
+            }),
+          (handle) => Effect.tryPromise(() => handle.close()).pipe(Effect.ignore),
+        )
+
+        const readback = yield* Effect.tryPromise({
+          try: () => readFile(tmpPath),
+          catch: (cause) =>
+            new ControllerEvidenceError({
+              code: 'IO_FAILED',
+              message: `Failed reading back staged artifact at ${tmpPath}`,
+              cause,
+            }),
+        })
+        const readbackSha256 = sha256(readback)
+        if (readback.byteLength !== expectedBytes.byteLength || readbackSha256 !== expectedSha256) {
+          return yield* new ControllerEvidenceError({
+            code: 'INTEGRITY_MISMATCH',
+            message: `Staged artifact readback mismatch for ${target}`,
+          })
         }
-      },
-      catch: (cause) =>
-        new ControllerEvidenceError({
-          code: 'IO_FAILED',
-          message: `Failed atomic write for ${outputPath}`,
-          cause,
-        }),
-    })
+
+        // POSIX link(2) on the same filesystem atomically publishes the fsynced inode and fails with EEXIST
+        // without replacing an existing regular file, 0-byte artifact, symlink, or directory.
+        yield* Effect.tryPromise({
+          try: () => link(tmpPath, target),
+          catch: (cause) =>
+            errnoCode(cause) === 'EEXIST'
+              ? new ControllerEvidenceError({
+                  code: 'OUTPUT_EXISTS',
+                  message: `Refusing to overwrite existing artifact at ${target}`,
+                  cause,
+                })
+              : new ControllerEvidenceError({
+                  code: 'IO_FAILED',
+                  message: `Failed atomic no-replace publication for ${target}`,
+                  cause,
+                }),
+        })
+
+        return { path: target, sha256: readbackSha256, bytes: readback.byteLength }
+      }),
+      Effect.tryPromise(() => unlink(tmpPath)).pipe(Effect.ignore),
+    )
+
+    yield* Effect.acquireUseRelease(
+      Effect.tryPromise(() => open(outputDir, fsConstants.O_RDONLY)),
+      (dir) => Effect.tryPromise(() => dir.sync()),
+      (dir) => Effect.tryPromise(() => dir.close()).pipe(Effect.ignore),
+    ).pipe(Effect.ignore)
+
+    return published
   })
 
 const parsePositiveIntFlag = (
@@ -178,8 +247,8 @@ const program = Effect.gen(function* () {
   const ca =
     caPath === undefined
       ? undefined
-      : yield* Effect.try({
-          try: () => readFileSync(caPath, 'utf8'),
+      : yield* Effect.tryPromise({
+          try: () => readFile(caPath, 'utf8'),
           catch: (cause) =>
             new ControllerEvidenceError({
               code: 'IO_FAILED',
@@ -223,6 +292,7 @@ const program = Effect.gen(function* () {
     maxConnections: 1,
     applicationName: 'bayn-postclose-standby-witness',
     connectTimeout: '5 seconds',
+    startupParameters: { default_transaction_read_only: 'on' },
     ...(ca === undefined && serverName === undefined
       ? {}
       : {

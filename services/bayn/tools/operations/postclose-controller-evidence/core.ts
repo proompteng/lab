@@ -1,4 +1,5 @@
 import { Data, Schema } from 'effect'
+import { isSqlError } from 'effect/sql/SqlError'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
 import {
@@ -293,6 +294,7 @@ export const isStatementTimeoutError = (cause: unknown): boolean => {
     const current = queue.shift()
     if (current === null || current === undefined || typeof current !== 'object' || seen.has(current)) continue
     seen.add(current)
+    if (isSqlError(current) && current.reason._tag === 'StatementTimeoutError') return true
     const record = current as Record<string, unknown>
     const code = record['code']
     const message = record['message']
