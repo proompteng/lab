@@ -528,6 +528,7 @@ export interface BrokerReadShape {
   readonly feeActivities: (query?: FeeActivitiesQuery) => Effect.Effect<ReadResult<FeeActivityPage>, BrokerReadError>
   readonly fillActivities: (query?: FillActivitiesQuery) => Effect.Effect<ReadResult<FillActivityPage>, BrokerReadError>
   readonly accountActivity?: Effect.Effect<import('../activities').AccountActivityCut, BrokerReadError>
+  readonly retainedFeeWitnesses?: Effect.Effect<import('../activities').RetainedFeeWitnesses, BrokerReadError>
   readonly marketCalendar: (
     query: MarketCalendarQuery,
   ) => Effect.Effect<ReadResult<MarketCalendarObservation>, BrokerReadError>

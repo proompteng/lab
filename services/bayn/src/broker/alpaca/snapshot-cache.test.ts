@@ -1866,6 +1866,121 @@ describe('complete history reuse between broker captures', () => {
     )
   })
 
+  test('retains witnessed cash fee fences during canonical REST fallback without caching REST fees', async () => {
+    const fees: FeeActivity[] = []
+    const source = fixture({ fees })
+    const cashFeeKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'FEE',
+        ref_id: 'streamed-cash-fee-fallback',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '-0.02',
+        details: { system_date: '2026-12-08' },
+      }),
+    ).key
+    const coinFeeKey = Result.getOrThrow(
+      decodeFeeActivityWitness({
+        activity_type: 'CFEE',
+        ref_id: 'streamed-coin-fee-fallback',
+        status: 'executed',
+        currency: 'USD',
+        net_amount: '0.0',
+        qty: '-0.000200',
+        price: '260.102',
+        details: { system_date: '2026-12-08' },
+      }),
+    ).key
+    let feeCounts = new Map([[cashFeeKey, 2]])
+    let feeVersion = 'v1'
+    let failWitnessRead = false
+    let driftOnRead = false
+    let witnessReads = 0
+    const read: BrokerReadShape = {
+      ...source.read,
+      retainedFeeWitnesses: Effect.suspend(() => {
+        witnessReads++
+        if (failWitnessRead)
+          return Effect.fail(
+            new BrokerReadError({
+              operation: 'preflight',
+              kind: BrokerReadErrorKind.Timeout,
+              retryable: true,
+              message: 'retained fee witness read failed',
+            }),
+          )
+        const version = driftOnRead && witnessReads % 2 === 0 ? `${feeVersion}-drifted` : feeVersion
+        return Effect.succeed({ feeVersion: version, feeCounts })
+      }),
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse('2026-12-09T03:28:50.000Z'))
+        const capture = yield* makeBrokerObservationCapture
+        const observe = (generation: number) =>
+          currentUtcInstant.pipe(Effect.flatMap((startedAt) => capture(read, { startedAt, generation }, 15_000)))
+
+        const pending = yield* observe(1)
+        expect(pending.pendingCashFeeCount).toBe(2)
+        expect(pending.snapshot.history.fees).toEqual([])
+        expect(source.calls.filter((call) => call.startsWith('fills:'))).toHaveLength(2)
+
+        // Unwitnessed REST rows are admitted during REST fallback while remaining retained witnesses stay pending.
+        fees.push(
+          { accountId, activityId: 'rest-settled-1', date: '2026-12-08', netAmountMicros: '-20000' },
+          { accountId, activityId: 'rest-unwitnessed', date: '2026-12-09', netAmountMicros: '-30000' },
+        )
+        const partial = yield* observe(2)
+        expect(partial.pendingCashFeeCount).toBe(1)
+        expect(partial.snapshot.history.fees.map(({ value }) => value)).toEqual(fees)
+
+        // Settling all retained witnesses clears pendingCashFeeCount, and subsequent REST fallback captures still read REST fees.
+        fees.push({ accountId, activityId: 'rest-settled-2', date: '2026-12-08', netAmountMicros: '-20000' })
+        const settled = yield* observe(3)
+        expect(settled.pendingCashFeeCount).toBe(0)
+        const feeCallsAfterSettled = source.calls.filter((call) => call === 'fees').length
+        const repeated = yield* observe(4)
+        expect(repeated.pendingCashFeeCount).toBe(0)
+        expect(source.calls.filter((call) => call === 'fees').length).toBeGreaterThan(feeCallsAfterSettled)
+
+        // Unresolved CFEE and future-dated FEE witnesses still reject capture in REST fallback mode.
+        feeCounts = new Map([
+          [cashFeeKey, 2],
+          [coinFeeKey, 1],
+        ])
+        feeVersion = 'v2-cfee'
+        expect(yield* observe(5).pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        })
+        feeCounts = new Map([
+          [cashFeeKey, 2],
+          [cashFeeKey.replace('2026-12-08', '2026-12-10'), 1],
+        ])
+        feeVersion = 'v3-future'
+        expect(yield* observe(6).pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        })
+
+        // Mid-capture witness drift and witness storage failure both fail closed.
+        feeCounts = new Map([[cashFeeKey, 2]])
+        feeVersion = 'v4-drift'
+        driftOnRead = true
+        expect(yield* observe(7).pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { message: 'Alpaca Activity SSE and fee authority have not converged' },
+        })
+        driftOnRead = false
+        failWitnessRead = true
+        expect(yield* observe(8).pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { message: 'retained fee witness read failed' },
+        })
+      }),
+    )
+  })
+
   test('empty recent-history projections retain real response evidence without additional probes', async () => {
     const source = fixture()
     await run(
