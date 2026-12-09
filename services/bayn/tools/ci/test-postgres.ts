@@ -8,6 +8,7 @@ import timings from '@/tools/ci/ci-postgres-timings.json'
 const files = [
   'tools/ontology/auto-ontology-postgres.integration.test.ts',
   'tools/jev/calibration-inventory.integration.test.ts',
+  'tools/operations/postclose-controller-evidence/postgres.integration.test.ts',
   'src/db/audit-reader-grants.integration.test.ts',
   'src/db/research-writer-role.integration.test.ts',
   'src/db/visual-non-dispatch-migration.integration.test.ts',
@@ -27,6 +28,7 @@ const files = [
   'src/db/jev-trade-plan-migration.integration.test.ts',
   'src/db/jev-entry-limits-migration.integration.test.ts',
   'src/execution/writer-fence.integration.test.ts',
+  'src/execution/mutations/execution-build.integration.test.ts',
   'src/execution/mutations/expired-entry-cancellation.integration.test.ts',
   'src/db/postgres-backend-tracing.integration.test.ts',
   'src/db/snapshot-rows.integration.test.ts',
@@ -48,6 +50,7 @@ const files = [
   'src/db/forward-performance-receipt.integration.test.ts',
   'src/db/streaming-snapshot.integration.test.ts',
   'src/db/native-arrival-postgres.integration.test.ts',
+  'src/market-data/streaming/worker-native-arrival-capture.integration.test.ts',
   'src/native-arrival-export-command.integration.test.ts',
   'src/db/jev-evaluation-postgres.integration.test.ts',
   'src/db/jev-evaluation-cohort-postgres.integration.test.ts',

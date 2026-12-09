@@ -80,6 +80,14 @@ spec:
             }
           }
         }
+  outputArtifacts:
+    - name: runner-result
+      path: /workspace/.agent/result.json
+      key: "{{ inputs.artifactKey }}"
+    - name: runner-log
+      path: /workspace/.agent/runner.log
+    - name: runner-status
+      path: /workspace/.agent/status.json
 ---
 apiVersion: agents.proompteng.ai/v1alpha1
 kind: Agent

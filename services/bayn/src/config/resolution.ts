@@ -123,6 +123,13 @@ const validatePostgresTls = (parsed: ParsedRuntimeConfig): Result.Result<void, R
     ? fail({ _tag: 'ProductionPostgresRequiresTls', postgresTls: false })
     : Result.succeed(undefined)
 
+const validateNativeArrivalCapture = (
+  parsed: ParsedRuntimeConfig,
+): Result.Result<void, RuntimeConfigResolutionFailure> =>
+  parsed.nativeArrivalCapture === true && parsed.kafka === undefined
+    ? fail({ _tag: 'NativeArrivalCaptureRequiresKafka' })
+    : Result.succeed(undefined)
+
 const runtimeBuildMetadata = (
   parsed: ParsedRuntimeConfig,
   embedded: EmbeddedBuildMetadata | undefined,
@@ -191,6 +198,7 @@ const baseConfig = (
   unknownMutationThresholdMs: parsed.unknownMutationThresholdMs,
   alpaca,
   kafka: parsed.kafka,
+  nativeArrivalCapture: parsed.nativeArrivalCapture ?? false,
   jevKey: parsed.jevKey,
   clickhouse: parsed.clickhouse,
   postgres: parsed.postgres,
@@ -227,6 +235,8 @@ export const resolveRuntimeConfig = (
   if (Result.isFailure(provenance)) return Result.fail(provenance.failure)
   const postgresTls = validatePostgresTls(parsed)
   if (Result.isFailure(postgresTls)) return Result.fail(postgresTls.failure)
+  const nativeArrivalCapture = validateNativeArrivalCapture(parsed)
+  if (Result.isFailure(nativeArrivalCapture)) return Result.fail(nativeArrivalCapture.failure)
   const build = runtimeBuildMetadata(parsed, input.embeddedBuildMetadata)
   if (Result.isFailure(build)) return Result.fail(build.failure)
   return loadedConfig(parsed, execution.success, build.success, alpaca.success)

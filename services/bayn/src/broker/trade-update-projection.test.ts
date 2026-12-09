@@ -274,6 +274,67 @@ describe('broker trade-update projection', () => {
     },
   )
 
+  test('defers an EquityShortBracket take_profit held child whose group_id differs from the parent order', () => {
+    const shortBinding: IntentBinding = {
+      intentId: '8'.repeat(64),
+      clientOrderId: 'bayn-short-bracket-entry',
+      symbol: 'NFLX',
+      quantityAtoms: '300000000000',
+      protection: {
+        _tag: 'EquityShortBracket',
+        stopPriceMicros: '58830000',
+        stopLimitPriceMicros: '58850000',
+        profitLimitPriceMicros: '58340000',
+      },
+    }
+    const source = childNotification('held', {
+      symbol: 'NFLX',
+      qty: '300',
+      side: 'buy',
+      type: 'limit',
+      order_type: 'limit',
+      limit_price: '58.34',
+      stop_price: null,
+      group_role: 'take_profit',
+    })
+    expect(projectBrokerTradeUpdate(source, [shortBinding])).toEqual({
+      _tag: 'ProtectionBindingRequired',
+      eventId: source.eventId,
+      observedAt: source.receivedAt,
+      brokerOrderId: orderId,
+      clientOrderId: childOrder.client_order_id,
+      canWait: true,
+    })
+    const liveNew = childNotification('new', {
+      symbol: 'NFLX',
+      qty: '300',
+      side: 'buy',
+      type: 'limit',
+      order_type: 'limit',
+      limit_price: '58.34',
+      stop_price: null,
+      group_role: 'take_profit',
+    })
+    expect(projectBrokerTradeUpdate(liveNew, [shortBinding])).toMatchObject({
+      _tag: 'ProtectionBindingRequired',
+      canWait: false,
+    })
+  })
+
+  test.each([
+    ['no intents', [], {}],
+    ['foreign symbol', [protectionBinding], { symbol: 'MSFT' }],
+    ['mismatched limit price', [protectionBinding], { limit_price: '118' }],
+    ['mismatched stop price', [protectionBinding], { stop_price: '121' }],
+    ['excess quantity', [protectionBinding], { qty: '3' }],
+    ['wrong side', [protectionBinding], { side: 'buy' }],
+  ])('fails closed as MissingIntent when a held child matches no protected intent (%s)', (_name, bindings, change) => {
+    expect(projectBrokerTradeUpdate(childNotification('held', change), bindings)).toMatchObject({
+      _tag: 'ReconcileRequired',
+      reason: BrokerStreamReconciliationReason.MissingIntent,
+    })
+  })
+
   test('unknown or duplicate intent evidence cannot bind a protective child', () => {
     const source = childNotification()
     expect(projectBrokerTradeUpdate(source, [], canonicalChildOrder())._tag).toBe('ReconcileRequired')

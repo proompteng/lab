@@ -1,7 +1,6 @@
 import { isBracketProtection, isOcoProtection, isStopProtection, isEquityShortProtection } from '../execution/contracts'
 import { replayFeeActivity } from './broker-fees'
-import { instrumentMarket, instrumentQuantityTerms, MarketKind } from '../instruments'
-import { jevMarketForSymbol } from '../jev/markets'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-history'
 import { Cause, Chunk, Clock, Data, Effect, Exit, Fiber, Option, Ref, Result, Schema, SynchronizedRef } from 'effect'
 
@@ -20,6 +19,7 @@ import {
   MarketCalendarQueryBase,
   type Account,
   type AssetObservation,
+  type BrokerReconciliationCut,
   type BrokerReadShape,
   type FeeActivity,
   type FillActivity,
@@ -46,19 +46,17 @@ import {
   type BrokerMutationShape,
   causeSummary,
 } from '../broker/alpaca-mutations/model'
-import { MutationOutcome, OrderSide as IntentSide, type Intent, type NativeProtection } from '../execution/contracts'
-import { quantityFromNumber } from '../quantity'
+import { MutationOutcome, type Intent, type NativeProtection } from '../execution/contracts'
 import { numberToMicros, notionalMicros } from '../strategy/execution-model/fixed-point'
-import { MICROS } from '../strategy/execution-model/model'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import type { ObservedMarketValue, ObservedQuoteSource } from '../market-data/streaming/projection'
 import type { ExecutionModelV6Schema } from '../execution-model-contract'
 import type { ReplayQuoteProtocol } from './broker-execution-evidence'
-import { equityStopTradeQuote, sipExecutionFeed, type EquityExecutionTape } from './equity-execution-tape'
+import { equityStopTradeQuote, type EquityExecutionTape } from './equity-execution-tape'
 import { applyReplayFill, createReplayLedger, type EconomicReplayFill, type ReplayLedger } from './ledger'
-import { simulateIntradayReplayExecution, type ReplayExecutionOutcome } from './execution-core'
+import type { ReplayExecutionOutcome } from './execution-core'
 import {
   makeReplayOrderExecution,
   replayQuoteRejection,
@@ -69,7 +67,10 @@ import { intradayInstantNanos } from '../market-data/intraday/time'
 import { utcInstantFromEpochMillis } from '../time'
 import type { ReplayExecutionAssumptions } from './execution-core'
 import {
+  executeReplayQuote,
   makeReplayBrokerCheckpoint,
+  quoteLiquidityKey,
+  replayBrokerQuoteProtocol,
   replayQuantityAtFill,
   restoreReplayBrokerCheckpoint,
   type ReplayBrokerCheckpoint,
@@ -207,6 +208,8 @@ const hash = (input: unknown) =>
   )
 const simulatedUuid = (digest: string) =>
   `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`
+export const simulatedReplayBrokerOrderId = (runId: string, clientOrderId: string) =>
+  hash({ runId, clientOrderId }).pipe(Result.map(simulatedUuid))
 const isOpen = (order: Order) => order.status === OrderStatus.New || order.status === OrderStatus.PartiallyFilled
 const isWorking = (order: Order) => isOpen(order) || order.status === OrderStatus.Held
 const publicOrder = (order: ReplayOrder, observedAt: string): Order => {
@@ -268,8 +271,6 @@ const reconcileProtectionGroups = (
   }
   return result
 }
-const quoteLiquidityKey = (symbol: string, side: ReplayBrokerFill['side'], source: ReplayBrokerFill['quoteSource']) =>
-  JSON.stringify([symbol, side, source.topic, source.partition, source.offset, source.availableAtMs])
 const consumedQuoteLiquidity = (fills: ReplayBrokerState['ledger']['fills'], key: string) =>
   fills.reduce(
     (consumed, fill) =>
@@ -292,10 +293,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
     const equityTape = config.equityExecutionTape
     const usesEquityTape = (symbol: string) =>
       equityTape !== undefined && instrumentMarket(symbol) === MarketKind.Equity
-    const quoteProtocol = (symbol: string) => ({
-      maximumQuoteAgeMs: config.protocol.maximumQuoteAgeMs,
-      ...(usesEquityTape(symbol) ? sipExecutionFeed : jevMarketForSymbol(symbol)),
-    })
+    const quoteProtocol = (symbol: string) => replayBrokerQuoteProtocol(config, symbol)
     const quoteAt: ReplayBrokerConfig['quoteAt'] = (symbol, atMs, source) =>
       usesEquityTape(symbol)
         ? Effect.sync(() => equityTape?.quoteAt(symbol, atMs, source))
@@ -474,43 +472,13 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
       quote: IntradayQuote,
       consumedLiquidityMicros = 0n,
     ) =>
-      Result.gen(function* () {
-        const displayedQuantityAtoms = yield* quantityFromNumber(
-          side === OrderSide.Buy ? quote.askSize : quote.bidSize,
-        ).pipe(Result.mapError((cause) => new ReplayBrokerFailure({ message: 'invalid displayed quantity', cause })))
-        const budgetMicros = (displayedQuantityAtoms * BigInt(config.assumptions.availableLiquidityPpm)) / MICROS
-        const remainingMicros = budgetMicros > consumedLiquidityMicros ? budgetMicros - consumedLiquidityMicros : 0n
-        const metadata = asset(quote.symbol)
-        if (metadata === undefined)
-          return yield* Result.fail(new ReplayBrokerFailure({ message: 'Missing frozen instrument metadata' }))
-        const instrument = {
-          symbol: quote.symbol,
-          market: instrumentMarket(quote.symbol),
-          minimumQuantityAtoms: BigInt(metadata.minimumQuantityAtoms),
-          quantityIncrementAtoms: BigInt(metadata.quantityIncrementAtoms),
-          priceIncrementAtoms: BigInt(metadata.priceIncrementAtoms),
-        }
-        const input = {
-          instrument: {
-            ...instrument,
-            ...instrumentQuantityTerms(instrument, metadata.fractionable && config.fractionalTrading),
-          },
-          quote: {
-            priceMicros: yield* numberToMicros(side === OrderSide.Buy ? quote.askPrice : quote.bidPrice, 'quote.price'),
-            displayedQuantityAtoms: remainingMicros,
-          },
-          executionModel: config.protocol.executionModel,
-          assumptions: { ...config.assumptions, availableLiquidityPpm: 1_000_000 },
-        }
-        return yield* simulateIntradayReplayExecution({
-          ...input,
-          order: {
-            side: side === OrderSide.Buy ? IntentSide.Buy : IntentSide.Sell,
-            quantityAtoms: BigInt(quantity),
-            limitPriceMicros: BigInt(limit),
-          },
-        })
-      })
+      executeReplayQuote(config, side, quantity, limit, quote, consumedLiquidityMicros).pipe(
+        Result.mapError((cause) =>
+          cause._tag === 'ReplayCheckpointFailure'
+            ? new ReplayBrokerFailure({ message: cause.message, cause: cause.cause })
+            : cause,
+        ),
+      )
     const settleOrder = (
       brokerOrderId: string,
       arrivedAt: string,
@@ -1284,8 +1252,8 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
                 'Replay native short requires explicit account and captured borrow assumptions',
               )
             const limit = yield* Effect.fromResult(decimalToMicrosResult(request.limit_price, false, 'limit price'))
-            const brokerOrderId = simulatedUuid(
-              yield* Effect.fromResult(hash({ runId: config.runId, clientOrderId: intent.clientOrderId })),
+            const brokerOrderId = yield* Effect.fromResult(
+              simulatedReplayBrokerOrderId(config.runId, intent.clientOrderId),
             )
             const pending: ReplayOrder = {
               accountId,
@@ -1320,7 +1288,7 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               const terms = intent.protection
               for (const kind of isBracketProtection(terms) ? ['profit', 'stop'] : ['stop']) {
                 const clientOrderId = `${intent.clientOrderId}-${kind}`
-                const childId = simulatedUuid(yield* Effect.fromResult(hash({ runId: config.runId, clientOrderId })))
+                const childId = yield* Effect.fromResult(simulatedReplayBrokerOrderId(config.runId, clientOrderId))
                 const { nativeProtection: _terms, ...base } = pending
                 children.push({
                   requestHash: prepared.requestHash,
@@ -1556,19 +1524,35 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             Effect.flatMap((at) => advanceToArrival(at + milliseconds)),
             Effect.mapError((cause) => readFailure('preflight', 'Replay snapshot retry could not advance', cause)),
           )
+    let reconciliationCut: { readonly id: symbol; readonly brokerState: ReplayBrokerPassState } | undefined
+    const reconciliationSnapshot = Effect.gen(function* () {
+      const brokerState = yield* SynchronizedRef.get(state)
+      const snapshot = yield* readStableBrokerSnapshot(read, now, waitForSnapshotRetry)
+      if ((yield* SynchronizedRef.get(state)) !== brokerState) return { snapshot, complete: Effect.void }
+      const id = Symbol()
+      reconciliationCut = { id, brokerState }
+      return { snapshot, cut: id, complete: Effect.void }
+    }).pipe(Effect.mapError((cause) => readFailure('preflight', 'Replay broker snapshot failed', cause)))
+    const isReconciliationCutCurrent = (cut: BrokerReconciliationCut) =>
+      Effect.gen(function* () {
+        const observed = reconciliationCut
+        if (observed === undefined || cut !== observed.id) return false
+        return (
+          (yield* Ref.get(retentionFailure)) === undefined &&
+          (yield* SynchronizedRef.get(state)) === observed.brokerState
+        )
+      })
     return {
       accountId,
       sourceManifestHash: config.sourceManifestHash,
+      isReconciliationCutCurrent,
       read: {
         ...read,
         projection: {
           fresh: read,
           invalidate: Effect.void,
           withMutation: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
-          reconciliationSnapshot: readStableBrokerSnapshot(read, now, waitForSnapshotRetry).pipe(
-            Effect.map((snapshot) => ({ snapshot, complete: Effect.void })),
-            Effect.mapError((cause) => readFailure('preflight', 'Replay broker snapshot failed', cause)),
-          ),
+          reconciliationSnapshot,
           submissionSnapshot: () =>
             Effect.all({
               account: read.account,
