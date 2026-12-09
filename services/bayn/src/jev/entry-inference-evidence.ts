@@ -27,6 +27,7 @@ import {
 } from './decisions'
 import { deriveEntryDispositionForChart, hasFeasibleEntrySource, type EntryHandoffMaterial } from './entry-inference'
 import {
+  isPreparedEntryInferenceSource,
   prepareEntryInferenceInput,
   type PreparedEntryInferenceSource,
   type EntryInferenceInput,
@@ -455,7 +456,10 @@ export const decodePreparedEntryInferenceCompletion = (
   source: Omit<EntrySource, 'input'>,
   request: PreparedEntryInferenceSource,
   input: unknown,
-) => decodeEntryCompletion({ ...source, input: request.input }, input, request)
+) =>
+  isPreparedEntryInferenceSource(request)
+    ? decodeEntryCompletion({ ...source, input: request.input }, input, request)
+    : invalid('Entry inference completion does not reproduce')
 
 export const verifyEntryCompletion = <H extends EntryHandoffMaterial>(
   source: Pick<EntrySource, 'expiresAt'> & {

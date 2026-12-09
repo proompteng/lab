@@ -6,7 +6,9 @@ import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from
 import { JevFailure } from './contract'
 import {
   EntryInferenceInputSchema,
+  isPreparedEntryInferenceInput,
   prepareEntryInferenceInput,
+  preparedEntryInferenceSource,
   type EntryInferenceInput,
   type PreparedEntryInferenceInput,
   type PreparedEntryInferenceSource,
@@ -89,26 +91,33 @@ export interface PreparedJevEvaluationRequest {
   readonly input: PreparedEntryInferenceSource
 }
 
+const preparedJevEvaluationRequests = new WeakSet<object>()
+
+export const isPreparedJevEvaluationRequest = (value: unknown): value is PreparedJevEvaluationRequest =>
+  typeof value === 'object' && value !== null && preparedJevEvaluationRequests.has(value)
+
 const sealJevEvaluationRequest = (material: typeof RequestMaterialSchema.Type, prepared: PreparedEntryInferenceInput) =>
   Result.gen(function* () {
+    const source = yield* preparedEntryInferenceSource(prepared)
     if (
-      material.symbol !== prepared.input.chartSource.symbol ||
-      prepared.input.chartSource.windowEndAt > material.observedAt ||
-      prepared.requestHash !== material.requestHash ||
-      Date.parse(material.expiresAt) - Date.parse(material.observedAt) !== prepared.input.protocol.inferenceValidityMs
+      material.symbol !== source.input.chartSource.symbol ||
+      source.input.chartSource.windowEndAt > material.observedAt ||
+      source.requestHash !== material.requestHash ||
+      Date.parse(material.expiresAt) - Date.parse(material.observedAt) !== source.input.protocol.inferenceValidityMs
     )
       return yield* invalid('Entry evaluation request has a mismatched source, hash or original validity interval')
     const request = freezeEvidence({
       ...material,
-      request: prepared.input,
+      request: source.input,
       requestId: yield* canonicalHashV1Result(material),
     })
-    const { body: _body, ...source } = prepared
-    return Object.freeze({
+    const evaluation = Object.freeze({
       [PreparedJevEvaluationRequestTypeId]: true,
       request,
-      input: Object.freeze(source),
+      input: source,
     } satisfies PreparedJevEvaluationRequest)
+    preparedJevEvaluationRequests.add(evaluation)
+    return evaluation
   })
 
 const invalidRequest = () =>
@@ -117,8 +126,9 @@ const invalidRequest = () =>
 export const prepareJevEvaluationRequest = (
   binding: typeof RequestBindingSchema.Type,
   input: PreparedEntryInferenceInput,
-) =>
-  Schema.decodeUnknownResult(
+) => {
+  if (!isPreparedEntryInferenceInput(input)) return Result.fail(invalidRequest())
+  return Schema.decodeUnknownResult(
     RequestBindingSchema,
     strictParseOptions,
   )(binding).pipe(
@@ -127,6 +137,7 @@ export const prepareJevEvaluationRequest = (
     ),
     Result.mapError(invalidRequest),
   )
+}
 
 export const makeJevEvaluationRequest = (input: unknown) =>
   Result.gen(function* () {
@@ -212,7 +223,9 @@ export const decodeJevEvaluationReceipt = (request: JevEvaluationRequest, input:
   decodeReceipt(request, input)
 
 export const decodePreparedJevEvaluationReceipt = (prepared: PreparedJevEvaluationRequest, input: unknown) =>
-  decodeReceipt(prepared.request, input, prepared.input)
+  isPreparedJevEvaluationRequest(prepared)
+    ? decodeReceipt(prepared.request, input, prepared.input)
+    : invalid('Stored entry receipt is malformed or does not reproduce')
 
 export const entryInferenceAvailableAt = (
   request: Pick<JevEvaluationRequest, 'expiresAt'> & {

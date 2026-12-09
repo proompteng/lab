@@ -13,6 +13,7 @@ import {
   decodeJevEvaluationReceipt,
   decodePreparedJevEvaluationRequest,
   decodePreparedJevEvaluationReceipt,
+  isPreparedJevEvaluationRequest,
   type PreparedJevEvaluationRequest,
   JevEvaluationReceiptSchema,
   JevEvaluationRequestSchema,
@@ -129,6 +130,17 @@ export interface PreparedJevBatchPlan {
   readonly requests: readonly (PreparedJevEvaluationRequest | undefined)[]
 }
 
+const preparedJevBatchPlans = new WeakSet<object>()
+
+export const isPreparedJevBatchPlan = (value: unknown): value is PreparedJevBatchPlan =>
+  typeof value === 'object' && value !== null && preparedJevBatchPlans.has(value)
+
+const PreparedRequestedCandidateSchema = Schema.Struct({
+  status: Schema.Literal(JevCandidatePlanStatus.Requested),
+  symbol: SymbolSchema,
+  request: Schema.Unknown,
+})
+
 const sealJevBatchPlan = (
   binding: typeof PlanBindingSchema.Type,
   proposed: readonly (PreparedJevBatchCandidate | typeof CandidatePlanSchema.Type)[],
@@ -149,8 +161,9 @@ const sealJevBatchPlan = (
         requests.push(undefined)
         continue
       }
-      const prepared =
-        'input' in candidate.request ? candidate.request : yield* decodePreparedJevEvaluationRequest(candidate.request)
+      const prepared = isPreparedJevEvaluationRequest(candidate.request)
+        ? candidate.request
+        : yield* decodePreparedJevEvaluationRequest(candidate.request)
       const request = prepared.request
       if (
         request.request.schemaVersion !==
@@ -165,7 +178,7 @@ const sealJevBatchPlan = (
         request.expiresAt !== binding.expiresAt
       )
         return yield* invalid('Jev batch mixes candidate identity, observation, deadline or question set')
-      candidates.push({ ...candidate, request })
+      candidates.push({ status: JevCandidatePlanStatus.Requested, symbol: candidate.symbol, request })
       requests.push(prepared)
     }
     const questionSetHash = yield* hashJevBatchQuestionSet(candidates, requests)
@@ -173,24 +186,52 @@ const sealJevBatchPlan = (
       return yield* invalid('Jev batch question set differs from its sealed candidate requests')
     const material = { ...binding, questionSetHash, candidates }
     const plan = freezeEvidence({ ...material, batchId: yield* hash(material) })
-    return Object.freeze({
+    const sealed = Object.freeze({
       [PreparedJevBatchPlanTypeId]: true,
       plan,
       requests: Object.freeze(requests),
     } satisfies PreparedJevBatchPlan)
+    preparedJevBatchPlans.add(sealed)
+    return sealed
   })
 
 export const prepareJevBatchPlan = (
   binding: typeof PlanBindingSchema.Type,
   candidates: readonly PreparedJevBatchCandidate[],
 ) =>
-  Schema.decodeUnknownResult(
-    PlanBindingSchema,
-    strictParseOptions,
-  )(binding).pipe(
-    Result.mapError(() => new JevEvidenceError({ message: 'Jev batch plan is malformed' })),
-    Result.flatMap((decoded) => sealJevBatchPlan(decoded, candidates)),
-  )
+  Result.gen(function* () {
+    const decoded = yield* Schema.decodeUnknownResult(
+      PlanBindingSchema,
+      strictParseOptions,
+    )(binding).pipe(Result.mapError(() => new JevEvidenceError({ message: 'Jev batch plan is malformed' })))
+    if (!Array.isArray(candidates)) return yield* invalid('Jev batch plan is malformed')
+    const verified: PreparedJevBatchCandidate[] = []
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'object' || candidate === null || !('status' in candidate))
+        return yield* invalid('Jev batch plan is malformed')
+      if (candidate.status === JevCandidatePlanStatus.Excluded) {
+        verified.push(
+          yield* Schema.decodeUnknownResult(
+            JevCandidateExclusionSchema,
+            strictParseOptions,
+          )(candidate).pipe(Result.mapError(() => new JevEvidenceError({ message: 'Jev batch plan is malformed' }))),
+        )
+        continue
+      }
+      const requested = yield* Schema.decodeUnknownResult(
+        PreparedRequestedCandidateSchema,
+        strictParseOptions,
+      )(candidate).pipe(Result.mapError(() => new JevEvidenceError({ message: 'Jev batch plan is malformed' })))
+      if (!isPreparedJevEvaluationRequest(requested.request))
+        return yield* invalid('Jev batch plan requires authenticated prepared candidate requests')
+      verified.push({
+        status: JevCandidatePlanStatus.Requested,
+        symbol: requested.symbol,
+        request: requested.request,
+      })
+    }
+    return yield* sealJevBatchPlan(decoded, verified)
+  })
 
 const prepareStoredJevBatchMaterial = ({ questionSetHash, candidates, ...binding }: typeof PlanMaterialSchema.Type) =>
   sealJevBatchPlan(binding, candidates, questionSetHash)
@@ -286,12 +327,15 @@ const decodeBatchResult = (plan: JevBatchPlan, input: unknown, requests?: Prepar
 export const decodeJevBatchResult = (plan: JevBatchPlan, input: unknown) => decodeBatchResult(plan, input)
 
 export const usablePreparedJevBatchInferences = (
-  { plan, requests }: PreparedJevBatchPlan,
+  prepared: PreparedJevBatchPlan,
   sourceResult: JevBatchResult,
   now: number,
   expectedVersion: JevBatchPlanVersion,
 ) =>
   Result.gen(function* () {
+    if (!isPreparedJevBatchPlan(prepared))
+      return yield* invalid('Jev batch requires an authenticated prepared plan', JevAvailabilityReason.InvalidEvidence)
+    const { plan, requests } = prepared
     if (plan.schemaVersion !== expectedVersion)
       return yield* invalid('Entry batch belongs to a different selection policy', JevAvailabilityReason.PolicyMismatch)
     const result = yield* decodeBatchResult(plan, sourceResult, requests)
