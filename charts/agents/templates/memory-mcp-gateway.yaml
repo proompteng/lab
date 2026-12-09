@@ -134,6 +134,13 @@ spec:
                   name: {{ .name | quote }}
                   key: {{ .key | quote }}
             {{- end }}
+            {{- with $config.researchWriterCaSecretRef }}
+            {{- if or (eq .key ".") (eq .key "..") }}
+            {{- fail "memoryMcpGateway.researchWriterCaSecretRef.key must be a valid file name" }}
+            {{- end }}
+            - name: BAYN_RESEARCH_WRITER_SSLROOTCERT
+              value: {{ printf "/etc/agents/research-writer-ca/%s" .key | quote }}
+            {{- end }}
             {{- $embeddingSecretNames := dict }}
             {{- range .Values.env.secrets }}
             {{- if or (eq .name "OPENAI_API_KEY") (eq .name "OPENAI_API_BASE_URL") (eq .name "OPENAI_API_BASE") (hasPrefix "OPENAI_EMBEDDING_" .name) }}
@@ -166,6 +173,22 @@ spec:
             httpGet:
               path: /healthz
               port: http
+          {{- with $config.researchWriterCaSecretRef }}
+          volumeMounts:
+            - name: research-writer-ca
+              mountPath: /etc/agents/research-writer-ca
+              readOnly: true
+          {{- end }}
+      {{- with $config.researchWriterCaSecretRef }}
+      volumes:
+        - name: research-writer-ca
+          secret:
+            secretName: {{ .name | quote }}
+            defaultMode: 292
+            items:
+              - key: {{ .key | quote }}
+                path: {{ .key | quote }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

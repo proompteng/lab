@@ -44,11 +44,28 @@ mcpAdditionalRunnerBindings:
 memoryMcpGateway:
   enabled: true
   namespaces: [agents, synthesis]
+  researchWriterSecretRef:
+    name: bayn-research-writer-db
+    key: fqdn-uri
+  researchWriterCaSecretRef:
+    name: bayn-research-writer-ca
+    key: ca.crt
   egress:
     - to:
         - podSelector:
             matchLabels:
               cnpg.io/cluster: agents-db-next
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: bayn
+          podSelector:
+            matchLabels:
+              cnpg.io/cluster: bayn-db
+              cnpg.io/instanceRole: primary
       ports:
         - port: 5432
           protocol: TCP
@@ -359,7 +376,7 @@ readinessProbe:
 controller:
   admissionPolicy:
     secrets:
-      blocked: [agents-db-app, auto-ontology-mcp-token]
+      blocked: [agents-db-app, auto-ontology-mcp-token, bayn-research-writer-db]
   defaultWorkload:
     nodeSelector: {}
     tolerations:

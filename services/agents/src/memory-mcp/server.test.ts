@@ -1,19 +1,22 @@
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { TLSSocket } from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
+import { Pool } from 'pg'
 import { expect, it, vi } from 'vitest'
 
 import { memoryIdentityFixture } from './__tests__/identity'
-import { baynResearchWriterDatabaseUrl, MEMORY_ACCESS_ANNOTATION } from './config'
+import { baynResearchWriterDatabaseUrl, baynResearchWriterPoolConfig, MEMORY_ACCESS_ANNOTATION } from './config'
 import { createResearchExperimentUpsert, type ResearchExperimentUpsert } from './research-experiments'
 import { createMemoryMcpHandler, maxMemoryMcpRequestBytes } from './server'
 
@@ -116,20 +119,314 @@ it('keeps the experiment tool hidden and unavailable without a writer', async ()
   expect(store.persist).not.toHaveBeenCalled()
 })
 
-it('accepts only the dedicated writer identity in the optional database URL', () => {
+it('accepts only the dedicated writer identity and verify-full TLS in the optional database URL', () => {
   expect(baynResearchWriterDatabaseUrl(undefined)).toBeUndefined()
   expect(baynResearchWriterDatabaseUrl(' ')).toBeUndefined()
   const url = 'postgresql://bayn_research_writer@writer.invalid/bayn?sslmode=verify-full'
   expect(baynResearchWriterDatabaseUrl(url)?.href).toBe(url)
+  const fqdnUri = 'postgresql://bayn_research_writer:secret@bayn-db-rw.bayn.svc.cluster.local:5432/bayn'
+  expect(baynResearchWriterDatabaseUrl(fqdnUri)?.href).toBe(fqdnUri)
   for (const invalid of [
     url.replace('bayn_research_writer', 'bayn_app'),
+    url.replace('bayn_research_writer', 'bayn_audit_ro'),
+    url.replace('bayn_research_writer', 'bayn_research'),
+    url.replace('bayn_research_writer', 'postgres'),
+    'postgresql://writer.invalid/bayn?sslmode=verify-full',
     `${url}&user=bayn_app`,
+    `${url}&USER=bayn_app`,
+    `${url}&host=other.invalid`,
+    `${url}&hostaddr=127.0.0.1`,
+    `${url}&port=5433`,
+    `${url}&dbname=other`,
+    `${url}&database=other`,
+    `${url}&ssl=false`,
+    `${url}&ssl=0`,
+    `${url}&ssl=no-verify`,
+    `${url}&uselibpqcompat=true`,
+    `${url}&sslmode=require`,
+    `${url}&sslrootcert=`,
     url.replace('verify-full', 'disable'),
+    url.replace('verify-full', 'allow'),
+    url.replace('verify-full', 'prefer'),
+    url.replace('verify-full', 'require'),
+    url.replace('verify-full', 'verify-ca'),
+    url.replace('verify-full', 'no-verify'),
+    `${fqdnUri}/extra`,
+    `${fqdnUri}#fragment`,
     'not-a-database-url',
   ]) {
-    expect(() => baynResearchWriterDatabaseUrl(invalid)).toThrow(
+    expect(() => baynResearchWriterDatabaseUrl(invalid), invalid).toThrow(
       'BAYN_RESEARCH_WRITER_DATABASE_URL must be a PostgreSQL URL for bayn_research_writer',
     )
+  }
+})
+
+it('builds explicit verify-full TLS pool config without connectionString clobbering and fails closed on bad CA', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agents-writer-ca-'))
+  const caPath = join(dir, 'ca.crt')
+  const altCaPath = join(dir, 'alt-ca.crt')
+  const badCaPath = join(dir, 'not-a-cert.txt')
+  const samplePem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n'
+  const altPem = '-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n'
+  try {
+    await writeFile(caPath, samplePem)
+    await writeFile(altCaPath, altPem)
+    await writeFile(badCaPath, 'not a pem certificate')
+
+    const fqdnUrl =
+      'postgresql://bayn_research_writer:pass%40word@bayn-db-rw.bayn.svc.cluster.local:5432/bayn?sslmode=verify-full'
+    const config = baynResearchWriterPoolConfig(fqdnUrl, {
+      BAYN_RESEARCH_WRITER_SSLROOTCERT: caPath,
+      PGSSLROOTCERT: altCaPath,
+    })
+    expect(config).toBeDefined()
+    expect(config?.connectionString).toBeUndefined()
+    expect(config?.host).toBe('bayn-db-rw.bayn.svc.cluster.local')
+    expect(config?.port).toBe(5432)
+    expect(config?.user).toBe('bayn_research_writer')
+    expect(config?.password).toBe('pass@word')
+    expect(config?.database).toBe('bayn')
+    expect(config?.ssl).toEqual({
+      rejectUnauthorized: true,
+      minVersion: 'TLSv1.3',
+      ca: samplePem,
+    })
+
+    // Query sslrootcert takes precedence over BAYN_RESEARCH_WRITER_SSLROOTCERT.
+    const urlCaConfig = baynResearchWriterPoolConfig(`${fqdnUrl}&sslrootcert=${encodeURIComponent(altCaPath)}`, {
+      BAYN_RESEARCH_WRITER_SSLROOTCERT: caPath,
+    })
+    expect(urlCaConfig?.ssl).toMatchObject({ rejectUnauthorized: true, minVersion: 'TLSv1.3', ca: altPem })
+
+    // Omitting sslmode (standard CNPG fqdn-uri) still enforces verify-full with the mounted CA.
+    const bareFqdn = 'postgresql://bayn_research_writer:pw@bayn-db-rw.bayn.svc.cluster.local:5432/bayn'
+    const bareConfig = baynResearchWriterPoolConfig(bareFqdn, { BAYN_RESEARCH_WRITER_SSLROOTCERT: caPath })
+    expect(bareConfig?.ssl).toEqual({ rejectUnauthorized: true, minVersion: 'TLSv1.3', ca: samplePem })
+
+    expect(() =>
+      baynResearchWriterPoolConfig(fqdnUrl, { BAYN_RESEARCH_WRITER_SSLROOTCERT: join(dir, 'missing.crt') }),
+    ).toThrow('BAYN_RESEARCH_WRITER_SSLROOTCERT must point to a readable PEM CA certificate')
+    expect(() => baynResearchWriterPoolConfig(fqdnUrl, { BAYN_RESEARCH_WRITER_SSLROOTCERT: badCaPath })).toThrow(
+      'BAYN_RESEARCH_WRITER_SSLROOTCERT must contain a PEM CA certificate',
+    )
+  } finally {
+    await rm(dir, { force: true, recursive: true })
+  }
+})
+
+it('enforces real pg Pool TLS 1.3 verify-full certificate and hostname/IP verification', async () => {
+  const execFileAsync = promisify(execFile)
+  const dir = await mkdtemp(join(tmpdir(), 'agents-writer-tls-'))
+  const runOpenssl = (args: string[]) => execFileAsync('openssl', args, { cwd: dir })
+
+  const createCa = async (prefix: string) => {
+    await runOpenssl(['genrsa', '-out', `${prefix}.key`, '2048'])
+    await runOpenssl([
+      'req',
+      '-x509',
+      '-new',
+      '-nodes',
+      '-key',
+      `${prefix}.key`,
+      '-sha256',
+      '-days',
+      '2',
+      '-subj',
+      `/CN=${prefix}`,
+      '-out',
+      `${prefix}.crt`,
+    ])
+  }
+
+  const createLeaf = async (prefix: string, caPrefix: string, cn: string, san: string) => {
+    await writeFile(join(dir, `${prefix}.ext`), `subjectAltName=${san}\nextendedKeyUsage=serverAuth\n`)
+    await runOpenssl(['genrsa', '-out', `${prefix}.key`, '2048'])
+    await runOpenssl(['req', '-new', '-key', `${prefix}.key`, '-subj', `/CN=${cn}`, '-out', `${prefix}.csr`])
+    await runOpenssl([
+      'x509',
+      '-req',
+      '-in',
+      `${prefix}.csr`,
+      '-CA',
+      `${caPrefix}.crt`,
+      '-CAkey',
+      `${caPrefix}.key`,
+      '-CAcreateserial',
+      '-out',
+      `${prefix}.crt`,
+      '-days',
+      '2',
+      '-sha256',
+      '-extfile',
+      `${prefix}.ext`,
+    ])
+  }
+
+  const startPgTlsResponder = async (options: {
+    rejectSsl?: boolean
+    key?: string
+    cert?: string
+    maxVersion?: 'TLSv1.2' | 'TLSv1.3'
+  }) => {
+    let handshakes = 0
+    const sockets = new Set<{ destroy: () => void }>()
+    const server = createNetServer((socket) => {
+      sockets.add(socket)
+      socket.once('close', () => sockets.delete(socket))
+      socket.once('data', (chunk) => {
+        // PostgreSQL SSLRequest: 8 bytes (len=8, code=80877103).
+        if (!Buffer.isBuffer(chunk) || chunk.length !== 8 || chunk.readInt32BE(4) !== 80877103) {
+          socket.destroy()
+          return
+        }
+        if (options.rejectSsl) {
+          socket.write('N')
+          socket.end()
+          return
+        }
+        socket.write('S')
+        const tlsSocket = new TLSSocket(socket, {
+          isServer: true,
+          key: options.key,
+          cert: options.cert,
+          ...(options.maxVersion ? { maxVersion: options.maxVersion } : {}),
+        })
+        sockets.add(tlsSocket)
+        tlsSocket.once('close', () => sockets.delete(tlsSocket))
+        tlsSocket.on('error', () => tlsSocket.destroy())
+        tlsSocket.once('secure', () => {
+          handshakes += 1
+          // After TLS succeeds, respond to PG startup with AuthenticationOk + ReadyForQuery so pg.Pool connects.
+          tlsSocket.once('data', () => {
+            const authOk = Buffer.from([0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00])
+            const ready = Buffer.from([0x5a, 0x00, 0x00, 0x00, 0x05, 0x49])
+            tlsSocket.write(Buffer.concat([authOk, ready]))
+          })
+        })
+      })
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Expected TCP port')
+    return {
+      port: address.port,
+      handshakes: () => handshakes,
+      close: async () => {
+        for (const socket of sockets) socket.destroy()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      },
+    }
+  }
+
+  try {
+    await createCa('good-ca')
+    await createCa('other-ca')
+    await createLeaf('good-server', 'good-ca', 'localhost', 'DNS:localhost,IP:127.0.0.1')
+    await createLeaf(
+      'wrong-host-server',
+      'good-ca',
+      'bayn-db-ro.bayn.svc.cluster.local',
+      'DNS:bayn-db-ro.bayn.svc.cluster.local',
+    )
+
+    const goodKey = await readFile(join(dir, 'good-server.key'), 'utf8')
+    const goodCert = await readFile(join(dir, 'good-server.crt'), 'utf8')
+    const wrongHostKey = await readFile(join(dir, 'wrong-host-server.key'), 'utf8')
+    const wrongHostCert = await readFile(join(dir, 'wrong-host-server.crt'), 'utf8')
+    const goodCaPath = join(dir, 'good-ca.crt')
+    const otherCaPath = join(dir, 'other-ca.crt')
+
+    // 1. Positive: valid CA + matching DNS SAN (localhost) AND matching IP SAN (127.0.0.1), with ?sslmode=verify-full.
+    const goodServer = await startPgTlsResponder({ key: goodKey, cert: goodCert })
+    try {
+      for (const target of [
+        `postgresql://bayn_research_writer:pw@localhost:${goodServer.port}/bayn?sslmode=verify-full`,
+        `postgresql://bayn_research_writer:pw@127.0.0.1:${goodServer.port}/bayn`,
+      ]) {
+        const pool = new Pool(baynResearchWriterPoolConfig(target, { BAYN_RESEARCH_WRITER_SSLROOTCERT: goodCaPath }))
+        try {
+          const client = await pool.connect()
+          client.release()
+        } finally {
+          await pool.end()
+        }
+      }
+      expect(goodServer.handshakes()).toBe(2)
+
+      // 2. Negative: untrusted CA rejected.
+      const wrongCaPool = new Pool(
+        baynResearchWriterPoolConfig(
+          `postgresql://bayn_research_writer:pw@localhost:${goodServer.port}/bayn?sslmode=verify-full`,
+          { BAYN_RESEARCH_WRITER_SSLROOTCERT: otherCaPath },
+        ),
+      )
+      try {
+        await expect(wrongCaPool.connect()).rejects.toThrow(/certificate|self-signed|unable to verify/i)
+      } finally {
+        await wrongCaPool.end()
+      }
+    } finally {
+      await goodServer.close()
+    }
+
+    // 3. Negative: valid CA but mismatched hostname SAN rejected (proves verify-full, not verify-ca).
+    const wrongHostServer = await startPgTlsResponder({ key: wrongHostKey, cert: wrongHostCert })
+    try {
+      for (const host of ['localhost', '127.0.0.1']) {
+        const mismatchPool = new Pool(
+          baynResearchWriterPoolConfig(
+            `postgresql://bayn_research_writer:pw@${host}:${wrongHostServer.port}/bayn?sslmode=verify-full`,
+            { BAYN_RESEARCH_WRITER_SSLROOTCERT: goodCaPath },
+          ),
+        )
+        try {
+          await expect(mismatchPool.connect()).rejects.toThrow(/altname|hostname|identity|not in the cert/i)
+        } finally {
+          await mismatchPool.end()
+        }
+      }
+    } finally {
+      await wrongHostServer.close()
+    }
+
+    // 4. Negative: TLS 1.2-only server rejected (enforces TLSv1.3 minimum matching bayn-db).
+    const tls12Server = await startPgTlsResponder({ key: goodKey, cert: goodCert, maxVersion: 'TLSv1.2' })
+    try {
+      const tls12Pool = new Pool(
+        baynResearchWriterPoolConfig(
+          `postgresql://bayn_research_writer:pw@localhost:${tls12Server.port}/bayn?sslmode=verify-full`,
+          { BAYN_RESEARCH_WRITER_SSLROOTCERT: goodCaPath },
+        ),
+      )
+      try {
+        await expect(tls12Pool.connect()).rejects.toThrow(/protocol|version|handshake|ECONNRESET|ended/i)
+      } finally {
+        await tls12Pool.end()
+      }
+    } finally {
+      await tls12Server.close()
+    }
+
+    // 5. Negative: plaintext-only server rejected.
+    const plainServer = await startPgTlsResponder({ rejectSsl: true })
+    try {
+      const plainPool = new Pool(
+        baynResearchWriterPoolConfig(
+          `postgresql://bayn_research_writer:pw@localhost:${plainServer.port}/bayn?sslmode=verify-full`,
+          { BAYN_RESEARCH_WRITER_SSLROOTCERT: goodCaPath },
+        ),
+      )
+      try {
+        await expect(plainPool.connect()).rejects.toThrow(/does not support SSL/i)
+      } finally {
+        await plainPool.end()
+      }
+    } finally {
+      await plainServer.close()
+    }
+  } finally {
+    await rm(dir, { force: true, recursive: true })
   }
 })
 

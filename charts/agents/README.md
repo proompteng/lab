@@ -12,7 +12,7 @@ The chart is published on Artifact Hub:
 
 - Artifact Hub: <https://artifacthub.io/packages/helm/agents/agents>
 - OCI chart: `oci://ghcr.io/proompteng/charts/agents`
-- Current chart version: `0.11.7`
+- Current chart version: `0.12.1`
 
 ## AgentRun memory
 
@@ -24,8 +24,10 @@ egress to the memory gateway and DNS unless you add
 for AgentRun Pods, because NetworkPolicies are additive. See the [compounding memory runbook](../../docs/agents/compounding-memory.md).
 
 To enable experiment registration, set `memoryMcpGateway.researchWriterSecretRef.name` and `.key` to the approved
-writer URL Secret in the gateway namespace. The chart sends that Secret reference to the gateway container.
-Leave the setting unset until the writer login, function grant, and gateway-only database egress are in place.
+writer URL Secret in the gateway namespace and `memoryMcpGateway.researchWriterCaSecretRef.name` and `.key` to its
+public PostgreSQL CA certificate Secret. The chart sends those Secret references only to the gateway container and adds
+the writer Secret to the controller's blocked-secret admission list. Leave the settings unset until the writer login,
+function grant, public CA publication, and gateway-only primary database egress are in place.
 
 ## AgentRun concurrency
 
