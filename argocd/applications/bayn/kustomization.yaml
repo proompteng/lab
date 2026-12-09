@@ -43,6 +43,7 @@ resources:
 - opencode-retained-state.yaml
 - research-networkpolicy.yaml
 - auto-ontology-networkpolicy.yaml
+- research-writer-networkpolicy.yaml
 configMapGenerator:
 - name: bayn-telemetry
   files:
@@ -56,10 +57,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:8520ca50493b3dd8c5938f280422d4ab6d7c466e52100fa7d3ca5719b99ea8d1
+  digest: sha256:df1ec4cfcf4439afd2837499e1dc587772a2d47e84db369358e9aa48b6f92940
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:9b9818cdf8cd7b98d5600b71e37a4cfd446b3ade10804430bf7de4a8824d9efb
+  digest: sha256:e93a95fcc1f1841033bf203c3f737c40dc34a278cf3756cffc82e90e3af35747
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:cdf01c272c8cfa7c59c1c95ddaa173df7e96e8963093d96316fbca611377c95e
+  digest: sha256:825cd0e544d0fd37ce88b698c4129f03435ed5df81ee47d836a8a01431d048d5
