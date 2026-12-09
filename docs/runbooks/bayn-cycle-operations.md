@@ -191,14 +191,28 @@ no-trade records remain readable for investigation; reading one grants no permis
    `intentId` and `closeOnly`. Use the durable intent/mutation history to bind its request and order afterward.
    Keep the identifiers in log payloads and persisted evidence, not Prometheus or Loki labels.
 3. Compare intent commit, final authorization and persistence with `bayn.alpaca.mutation`. Its `bayn.operation`
-   is `SUBMIT` or `CANCEL`. In the trace, match `broker.mutation.request_hash` to the durable mutation request and
-   resolve repeated hashes with the operation start and trace context. The `bayn.alpaca.mutation.headers` span
-   separates observed pre-dispatch work (pool wait and connection setup) from the response-header wait.
-   `broker.transport.phase` shows the last observed transport boundary. Treat an unobserved phase as unknown
-   dispatch. The `bayn.alpaca.mutation.body` span covers the response body read. `broker.mutation.response_observed_at`
-   records the completed body read, and `broker.mutation.after_response_ms` covers classification and post-response
-   projection invalidation through the mutation's return. The durable routing interval still covers the full
-   attempt. Reconcile an interrupted or unknown response through durable recovery before considering another order.
+   and `broker.operation` are `SUBMIT` or `CANCEL`. Join traces to durable `mutation_events` or
+   `native_protection_cancel_receipts` using exact request and receipt identity: `broker.operation`,
+   `broker.mutation.request_hash`, `broker.request_id`, `broker.status`, and `broker.content_hash`. Do not join
+   repeated `CANCEL` attempts by `broker.mutation.request_hash` alone (cancels on the same `brokerOrderId` share
+   one hash) or by `bayn.native_wall.started_at` (which can drift from `routing.startedAt`). Attribute builds with
+   `mutation_events.execution_build` / `execution_build_digest` (`readMutationExecutionBuildWitnesses` and
+   `matchedMutationExecutionBuild`, leaving pre-`0237` rows unknown) and cross-check trace resource
+   `service.version`, `bayn.execution_build.image_repository`, and `bayn.execution_build.image_digest` (when
+   present) against the running pod image digest. `bayn.alpaca.mutation` annotates observed response attributes,
+   `broker.mutation.response_observed_at`, and monotonic `broker.mutation.after_response_ms` inside `Effect.onExit`,
+   so post-response defects (such as PostgreSQL failover in projection invalidation) and external interruptions
+   retain observed response facts while `bayn.stage.outcome` stays `failed` or `interrupted`; fields before an
+   earlier cancellation, header failure, or stalled body remain absent. Keep clocks separate:
+   `bayn.alpaca.mutation.headers` (`broker.transport.phase`, `last_pre_dispatch_ms`, `last_response_wait_ms`)
+   reports Undici event-loop transport boundaries (`before_dispatch` with `started=0` can occur even when durable
+   `routing.requestDispatchedAt` is non-null, `waiting_response` marks Undici `onRequestStart` before wire writes,
+   and `last_response_wait_ms` absorbs event-loop stalls); `bayn.alpaca.mutation.body` and
+   `broker.mutation.response_observed_at` / `after_response_ms` measure application body completion and monotonic
+   post-response classification plus projection invalidation; durable `routing.{startedAt, requestDispatchedAt,
+   completedAt}` and `SUBMIT_ACCEPTED.occurred_at` remain wall-clock boundaries that exclude final-authorization
+   and receipt commit. Reconcile an interrupted or unknown response through durable recovery before considering
+   another order.
 4. Distinguish connection acquisition, writer-lease acquisition/check, `BEGIN`, `COMMIT` and `ROLLBACK` spans.
    Broker persistence reuses its owned writer transaction; healthy native snapshot passes need no nested savepoints.
    Standalone store mutations acquire their own fence. A held-lock check remains a real database round trip.
