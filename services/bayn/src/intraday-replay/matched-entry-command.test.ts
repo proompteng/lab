@@ -3422,6 +3422,11 @@ interface OriginalEpochFixtureSpec {
   readonly decidedAfterMs?: number
   readonly sameMsPostCutArrival?: boolean
   readonly includeZeroBatches?: boolean
+  readonly featuresTopic?: string
+  readonly partialVisibility?: boolean
+  readonly cryptoTrafficOnly?: boolean
+  readonly rejectedEquityRecordOnly?: boolean
+  readonly quoteStepMs?: number
 }
 
 const multiEpochTestDates = ['2026-09-04', '2026-09-08', '2026-09-09', '2026-09-10', '2026-09-11'] as const
@@ -3455,29 +3460,47 @@ const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
       universeId: equityMarketProfile.universeId,
       universeSymbolHash: equityMarketProfile.universeSymbolHash,
       symbols: equityMarketProfile.universe,
-      topics: { ...equityMarketProfile.sourceTopics, features: 'torghut.market-features.v1' },
+      topics: { ...equityMarketProfile.sourceTopics, features: spec.featuresTopic ?? 'torghut.market-features.v1' },
     } as const
-    const allPartitions = backtestSourcePartitions({
-      schemaVersion: 'bayn.backtest-source.v2',
-      encoding: 'ndjson-gzip',
-      transport: 'captured-kafka',
-      dataSha256: '0'.repeat(64),
-      recordCount: 1,
-      coverageStartMs: firstAt,
-      coverageEndMs: firstAt,
-      firstAvailableAtMs: firstAt,
-      lastAvailableAtMs: firstAt,
-      origin: 'topology-helper',
-      positions: [
-        { topic: equityMarketProfile.sourceTopics.bars, partition: 0, startOffset: '0', endOffsetExclusive: '1' },
-      ],
-      marketSources: [market],
-      deliveryModel: {
-        schemaVersion: 'bayn.supplied-arrival-times.v1',
-        description: 'topology-helper',
-        tieBreak: 'availability-topic-partition-offset',
-      },
-    })
+    const cryptoMarket = {
+      universeId: cryptoMarketProfile.universeId,
+      universeSymbolHash: cryptoMarketProfile.universeSymbolHash,
+      symbols: cryptoMarketProfile.universe,
+      topics: { ...cryptoMarketProfile.sourceTopics, features: cryptoMarketProfile.streamingInput.featureTopic },
+    } as const
+    const includeCrypto = spec.cryptoTrafficOnly === true || spec.rejectedEquityRecordOnly === true
+    const sources = includeCrypto ? ([market, cryptoMarket] as const) : ([market] as const)
+    const equityPartitions = spec.partialVisibility
+      ? [...new Set(Object.values(market.topics))].sort().map((topic) => ({ topic, partition: 0 }))
+      : backtestSourcePartitions({
+          schemaVersion: 'bayn.backtest-source.v2',
+          encoding: 'ndjson-gzip',
+          transport: 'captured-kafka',
+          dataSha256: '0'.repeat(64),
+          recordCount: 1,
+          coverageStartMs: firstAt,
+          coverageEndMs: firstAt,
+          firstAvailableAtMs: firstAt,
+          lastAvailableAtMs: firstAt,
+          origin: 'topology-helper',
+          positions: [
+            { topic: equityMarketProfile.sourceTopics.bars, partition: 0, startOffset: '0', endOffsetExclusive: '1' },
+          ],
+          marketSources: [market],
+          deliveryModel: {
+            schemaVersion: 'bayn.supplied-arrival-times.v1',
+            description: 'topology-helper',
+            tieBreak: 'availability-topic-partition-offset',
+          },
+        })
+    const cryptoPartitions = includeCrypto
+      ? [...new Set(Object.values(cryptoMarket.topics))].flatMap((topic) =>
+          [0, 1, 2].map((partition) => ({ topic, partition })),
+        )
+      : []
+    const allPartitions = [...equityPartitions, ...cryptoPartitions].sort(
+      (a, b) => a.topic.localeCompare(b.topic) || a.partition - b.partition,
+    )
     const bootstrap = {
       ...nativeArrivalEpochFixture.bootstrap,
       epoch: spec.consumerEpoch,
@@ -3493,8 +3516,8 @@ const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
     const epoch = {
       ...nativeArrivalEpochFixture,
       bootstrap,
-      sources: [market] as const,
-      captureId: Result.getOrThrow(nativeArrivalCaptureId(nativeArrivalEpochFixture.build, bootstrap, [market])),
+      sources,
+      captureId: Result.getOrThrow(nativeArrivalCaptureId(nativeArrivalEpochFixture.build, bootstrap, sources)),
     }
     const nextOffset = new Map<string, bigint>(
       bootstrap.partitions.map(({ topic, partition, startOffset }) => [`${topic}:${partition}`, BigInt(startOffset)]),
@@ -3508,22 +3531,38 @@ const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
     let projection = emptyStreamingProjection(bootstrap.epoch)
     let consumerSequence = 0
     const records: ReturnType<typeof nativeArrival>[] = []
-    const appendRecord = (topic: string, partition: number, offset: string, value: string, availableAtMs: number) => {
+    const appendRecord = (
+      topic: string,
+      partition: number,
+      offset: string,
+      value: string,
+      availableAtMs: number,
+      targetMarket: (typeof sources)[number] = market,
+      timestampMsOverride?: number,
+    ) => {
       const before = projection
       const rawValue = Buffer.from(value)
-      const payload: { ingestTs?: string; computedAtMs?: number } = JSON.parse(value)
+      let timestampMs = timestampMsOverride ?? availableAtMs
+      if (timestampMsOverride === undefined) {
+        try {
+          const payload: { ingestTs?: string; computedAtMs?: number } = JSON.parse(value)
+          timestampMs = payload.computedAtMs ?? Date.parse(payload.ingestTs ?? '')
+        } catch {
+          timestampMs = availableAtMs
+        }
+      }
       const record = {
         topic,
         partition,
         offset,
         value,
-        timestampMs: payload.computedAtMs ?? Date.parse(payload.ingestTs ?? ''),
+        timestampMs,
         leaderEpoch: 0,
         rawValue,
         rawValueSha256: sha256(rawValue),
         rawByteLength: rawValue.length,
       }
-      projection = incorporateMarketRecord(projection, record, market, availableAtMs)
+      projection = incorporateMarketRecord(projection, record, targetMarket, availableAtMs)
       consumerSequence += 1
       records.push(
         nativeArrival(epoch, {
@@ -3539,9 +3578,31 @@ const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
     const templateQuote = template.snapshot.latestQuotes['AAPL']
     if (templateQuote === undefined) throw new Error('Missing template AAPL quote')
     const appendQuote = (availableAtMs: number, priceMultiplier = 1, eventAtMs = availableAtMs) => {
-      const offset = takeOffset(templateQuote.sourceTopic, templateQuote.sourcePartition)
+      if (includeCrypto) {
+        const offset = takeOffset(cryptoMarket.topics.quotes, 0)
+        const value = JSON.stringify({
+          schemaVersion: 'alpaca.crypto.quote.v1',
+          symbol: 'BTC/USD',
+          ingestTs: new Date(eventAtMs).toISOString(),
+          seq: Number(offset) + 1,
+          payload: {
+            T: 'q',
+            S: 'BTC/USD',
+            bp: 50_000,
+            bs: 10,
+            ap: 50_001,
+            as: 10,
+            t: new Date(eventAtMs).toISOString(),
+          },
+        })
+        appendRecord(cryptoMarket.topics.quotes, 0, offset, value, availableAtMs, cryptoMarket)
+        return
+      }
+      const partition = spec.partialVisibility ? 0 : templateQuote.sourcePartition
+      const offset = takeOffset(templateQuote.sourceTopic, partition)
       const quote = {
         ...templateQuote,
+        sourcePartition: partition,
         sourceOffset: offset,
         eventAt: new Date(eventAtMs).toISOString(),
         ingestedAt: new Date(eventAtMs).toISOString(),
@@ -3552,10 +3613,22 @@ const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
       }
       const arrival = historicalRawArrivals({ bars: [], trades: [], quotes: [quote] }, availableAtMs)[0]
       if (arrival === undefined) throw new Error('Missing quote arrival')
-      appendRecord(arrival.record.topic, arrival.record.partition, offset, arrival.record.value, availableAtMs)
+      appendRecord(arrival.record.topic, partition, offset, arrival.record.value, availableAtMs)
     }
-    if (spec.coverageStartMs !== undefined && spec.coverageStartMs < firstAt) {
+    if (spec.coverageStartMs !== undefined && (observedAts.length === 0 || spec.coverageStartMs < firstAt)) {
       appendQuote(spec.coverageStartMs, 1, spec.coverageStartMs)
+      if (spec.rejectedEquityRecordOnly) {
+        const offset = takeOffset(market.topics.quotes, 0)
+        appendRecord(
+          market.topics.quotes,
+          0,
+          offset,
+          'not-valid-json',
+          spec.coverageStartMs,
+          market,
+          spec.coverageStartMs,
+        )
+      }
     }
     const produced: {
       readonly observation: Result.Result.Success<ReturnType<typeof makeJevObservation>>['payload']
@@ -3680,15 +3753,19 @@ const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
         cutProjectionSequence,
       })
       const nextObserved = observedAts[index + 1]
-      const nextBatchAt =
-        nextObserved === undefined ? at + 16 * 60_000 : Math.min(at + 16 * 60_000, Date.parse(nextObserved) - 60_000)
-      const tailLimit = spec.coverageEndMs === undefined ? nextBatchAt : Math.min(nextBatchAt, spec.coverageEndMs)
-      if (spec.sameMsPostCutArrival !== false && at <= tailLimit) {
-        appendQuote(at, 1, at)
-      }
-      for (let t = at + 100; t < tailLimit; t += 5_000) {
-        const factor = t >= at + 10_000 ? postEntryPriceMultiplier : 1
-        appendQuote(t, factor, t)
+      const nextObservedMs = nextObserved === undefined ? undefined : Date.parse(nextObserved)
+      if (nextObservedMs !== at) {
+        const nextBatchAt =
+          nextObservedMs === undefined ? at + 16 * 60_000 : Math.min(at + 16 * 60_000, nextObservedMs - 60_000)
+        const tailLimit = spec.coverageEndMs === undefined ? nextBatchAt : Math.min(nextBatchAt, spec.coverageEndMs)
+        if (spec.sameMsPostCutArrival !== false && at <= tailLimit) {
+          appendQuote(at, 1, at)
+        }
+        const quoteStepMs = spec.quoteStepMs ?? 5_000
+        for (let t = at + 100; t < tailLimit; t += quoteStepMs) {
+          const factor = t >= at + 10_000 ? postEntryPriceMultiplier : 1
+          appendQuote(t, factor, t)
+        }
       }
     }
     if (records.length === 0) {
@@ -4830,3 +4907,533 @@ test('multi-epoch matched study fails closed on unknown epochs, ambiguity, diges
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 }, 90_000)
+
+test('multi-epoch matched study rejects inconsistent topic/partition visibility, zero-studied-market-arrival multi-market epochs and unverified v2 post-coverage observations', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const open0 = Date.parse(multiEpochTestCalendar.sessions[0]!.openAt)
+      const midSession2 = Date.parse('2026-09-09T16:00:00.000Z')
+      const close4 = Date.parse(multiEpochTestCalendar.sessions[4]!.closeAt)
+      const fullEpochA = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'vis-full-a',
+        consumerEpoch: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1',
+        offsetShift: 1_000n,
+        cycleBindingPrefix: 'c1',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        coverageStartMs: open0,
+        coverageEndMs: midSession2 + 5_000,
+        postEntryPriceMultiplier: 1.002,
+      })
+      const partialVisEpochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'vis-partial-b',
+        consumerEpoch: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc2',
+        offsetShift: 2_000n,
+        cycleBindingPrefix: 'c2',
+        includeZeroBatches: true,
+        coverageStartMs: midSession2,
+        coverageEndMs: close4,
+        partialVisibility: true,
+      })
+      const wrongFeatureEpochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'vis-wrong-feature-b',
+        consumerEpoch: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc3',
+        offsetShift: 3_000n,
+        cycleBindingPrefix: 'c3',
+        includeZeroBatches: true,
+        coverageStartMs: midSession2,
+        coverageEndMs: close4,
+        featuresTopic: 'torghut.wrong-features.v999',
+      })
+      const cryptoOnlyTrafficEpochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'vis-crypto-only-b',
+        consumerEpoch: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc4',
+        offsetShift: 4_000n,
+        cycleBindingPrefix: 'c4',
+        includeZeroBatches: true,
+        coverageStartMs: open0,
+        coverageEndMs: close4,
+        cryptoTrafficOnly: true,
+      })
+      const rejectedEquityOnlyEpochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'vis-rejected-eq-b',
+        consumerEpoch: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc5',
+        offsetShift: 5_000n,
+        cycleBindingPrefix: 'c5',
+        includeZeroBatches: true,
+        coverageStartMs: open0,
+        coverageEndMs: close4,
+        rejectedEquityRecordOnly: true,
+      })
+      const batchA = fullEpochA.produced[0]!
+      const registration = makeMultiEpochRegistration()
+      const makeInputWithEpochB = (epochB: typeof partialVisEpochB) => ({
+        schemaVersion: 'bayn.matched-entry-input.v3' as const,
+        timings: [{ batchId: batchA.batchPlan.batchId, witness: null }],
+        witnesses: [],
+        study: {
+          schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1' as const,
+          runId: 'e'.repeat(64),
+          sources: [fullEpochA.source, epochB.source],
+          assumptions: multiEpochAssumptions,
+          batches: [{ observation: batchA.observation, batchPlan: batchA.batchPlan, batchResult: batchA.batchResult }],
+        },
+        inventory: multiEpochTestDates.map((sessionDate) => ({
+          sessionDate,
+          entryBatchIds: sessionDate === '2026-09-04' ? [batchA.batchPlan.batchId] : [],
+          evidenceHash: null,
+        })),
+        costs: [{ batchId: batchA.batchPlan.batchId, inference: null, sharedOperating: null }],
+      })
+
+      // 1. Overlapping coverage epoch with partial/degraded partition visibility (4/22 partitions) fails closed
+      const partialVisResult = yield* runMatchedEntryStudyMultiEpoch(
+        makeInputWithEpochB(partialVisEpochB),
+        registration,
+        [fullEpochA.binding, partialVisEpochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(partialVisResult)).toBeTrue()
+      if (Result.isFailure(partialVisResult))
+        expect(partialVisResult.failure).toMatchObject({
+          message: 'Original-capture epoch source has inconsistent partition visibility for the studied market',
+        })
+
+      // 2. Overlapping coverage epoch with wrong features topic fails closed
+      const wrongFeatureResult = yield* runMatchedEntryStudyMultiEpoch(
+        makeInputWithEpochB(wrongFeatureEpochB),
+        registration,
+        [fullEpochA.binding, wrongFeatureEpochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(wrongFeatureResult)).toBeTrue()
+      if (Result.isFailure(wrongFeatureResult))
+        expect(wrongFeatureResult.failure).toMatchObject({
+          message: 'Original-capture epoch source does not cover the studied market universe',
+        })
+
+      // 3. Broader multi-market [equity, crypto] epoch with zero studied equity arrivals fails closed
+      const cryptoOnlyResult = yield* runMatchedEntryStudyMultiEpoch(
+        makeInputWithEpochB(cryptoOnlyTrafficEpochB),
+        registration,
+        [fullEpochA.binding, cryptoOnlyTrafficEpochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(cryptoOnlyResult)).toBeTrue()
+      if (Result.isFailure(cryptoOnlyResult))
+        expect(cryptoOnlyResult.failure).toMatchObject({
+          message: 'Original-capture epoch source has no arrivals for the studied market',
+        })
+
+      // 4. Broader multi-market [equity, crypto] epoch with only a malformed/rejected equity record fails closed
+      const rejectedEquityResult = yield* runMatchedEntryStudyMultiEpoch(
+        makeInputWithEpochB(rejectedEquityOnlyEpochB),
+        registration,
+        [fullEpochA.binding, rejectedEquityOnlyEpochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(rejectedEquityResult)).toBeTrue()
+      if (Result.isFailure(rejectedEquityResult))
+        expect(rejectedEquityResult.failure).toMatchObject({
+          message: 'Original-capture epoch source incorporated no arrivals for the studied market',
+        })
+
+      // 5. Legacy v2 captured-kafka source cannot silently skip reproducing an entry observed after coverageEndMs
+      const v2Data = fixture()
+      const v2ShortSource = {
+        ...v2Data.input.study.source,
+        coverageEndMs: Date.parse(v2Data.evidence.observation.observedAt) - 1,
+        lastAvailableAtMs: Date.parse(v2Data.evidence.observation.observedAt) - 1,
+      }
+      const v2ShortReceipt = retainedReplayCaptureFixture(v2ShortSource)
+      const v2UnverifiedCutoff = yield* runMatchedEntryStudy(
+        {
+          ...v2Data.input,
+          study: { ...v2Data.input.study, source: v2ShortSource },
+        },
+        v2Data.registration,
+        '/unused-post-coverage-arrivals',
+        v2ShortReceipt,
+      ).pipe(Effect.result)
+      expect(Result.isFailure(v2UnverifiedCutoff)).toBeTrue()
+      if (Result.isFailure(v2UnverifiedCutoff))
+        expect(v2UnverifiedCutoff.failure).toMatchObject({
+          message: 'Source archive does not cover the retained observation',
+        })
+
+      // 6. Legacy v2 validates manifest/receipt cuts up front identically to v3 before touching arrivalsPath
+      const v2ReceiptMismatch = yield* runMatchedEntryStudy(
+        v2Data.input,
+        v2Data.registration,
+        '/unused-mismatched-arrivals',
+        v2ShortReceipt,
+      ).pipe(Effect.result)
+      expect(Result.isFailure(v2ReceiptMismatch)).toBeTrue()
+      if (Result.isFailure(v2ReceiptMismatch))
+        expect(v2ReceiptMismatch.failure).toMatchObject({
+          message: 'Study source manifest differs from its independently pinned receipt',
+        })
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 60_000)
+
+test('multi-epoch matched study enforces shared-millisecond multi-cut ordering, truncated entry/exit arrival isolation and cross-epoch cost conservation', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const open0 = Date.parse(multiEpochTestCalendar.sessions[0]!.openAt)
+      const close4 = Date.parse(multiEpochTestCalendar.sessions[4]!.closeAt)
+      const at0 = Date.parse('2026-09-04T14:00:00.000Z')
+
+      // 1. Shared millisecond inside ONE epoch: two native cuts at the exact same millisecond with distinct projection sequences,
+      //    a post-cut arrival in that same millisecond, and zero routing latency.
+      const sharedMsEpoch = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'shared-ms-epoch',
+        consumerEpoch: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1',
+        offsetShift: 1_000n,
+        cycleBindingPrefix: 'd1',
+        observedAts: ['2026-09-04T14:00:00.000Z', '2026-09-04T14:00:00.000Z'],
+        coverageStartMs: open0,
+        coverageEndMs: close4,
+        postEntryPriceMultiplier: 1.002,
+        decidedAfterMs: 0,
+        jevSelectedSymbol: 'AAPL',
+      })
+      const zeroLatencyAssumptions = { ...multiEpochAssumptions, latencyMs: 0 }
+      const zeroLatencyReg = {
+        ...makeMultiEpochRegistration(),
+        latencyMs: 0,
+        executionAssumptionsHash: Result.getOrThrow(canonicalHashV1Result(zeroLatencyAssumptions)),
+      }
+      const sharedMsReport = yield* runMatchedEntryStudyMultiEpoch(
+        {
+          schemaVersion: 'bayn.matched-entry-input.v3',
+          timings: sharedMsEpoch.produced.map((entry) => ({ batchId: entry.batchPlan.batchId, witness: null })),
+          witnesses: [],
+          study: {
+            schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1',
+            runId: 'e'.repeat(64),
+            sources: [sharedMsEpoch.source],
+            assumptions: zeroLatencyAssumptions,
+            batches: sharedMsEpoch.produced.map(({ observation, batchPlan, batchResult }) => ({
+              observation,
+              batchPlan,
+              batchResult,
+            })),
+          },
+          inventory: multiEpochTestDates.map((sessionDate) => ({
+            sessionDate,
+            entryBatchIds:
+              sessionDate === '2026-09-04' ? sharedMsEpoch.produced.map((entry) => entry.batchPlan.batchId) : [],
+            evidenceHash: null,
+          })),
+          costs: sharedMsEpoch.produced.map((entry) => ({
+            batchId: entry.batchPlan.batchId,
+            inference: null,
+            sharedOperating: null,
+          })),
+        },
+        zeroLatencyReg,
+        [sharedMsEpoch.binding],
+      )
+      expect(sharedMsReport.originalCuts).toHaveLength(2)
+      expect(sharedMsReport.originalCuts[0]!.projectionSequence).toBeLessThan(
+        sharedMsReport.originalCuts[1]!.projectionSequence,
+      )
+      expect(sharedMsReport.pairs.every((pair) => pair.jev?.status === 'RESOLVED')).toBeTrue()
+
+      // 2. Truncated responsible epochs ending before EntryArrival and before ExitArrival never borrow a broader epoch's quotes.
+      const broaderHealthy = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'trunc-broader-healthy',
+        consumerEpoch: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2',
+        offsetShift: 2_000n,
+        cycleBindingPrefix: 'd2',
+        includeZeroBatches: true,
+        coverageStartMs: open0,
+        coverageEndMs: close4,
+      })
+      const truncEntryArr = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'trunc-entry-arrival',
+        consumerEpoch: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd3',
+        offsetShift: 3_000n,
+        cycleBindingPrefix: 'd3',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        coverageStartMs: open0,
+        coverageEndMs: at0 + 1_050, // after completedAt (+1000), before EntryArrival (+1100)
+        jevSelectedSymbol: 'AAPL',
+      })
+      const truncExitArr = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'trunc-exit-arrival',
+        consumerEpoch: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd4',
+        offsetShift: 4_000n,
+        cycleBindingPrefix: 'd4',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        coverageStartMs: open0,
+        coverageEndMs: at0 + 11_150, // after stop Poll (+11100), before ExitArrival (+11200)
+        postEntryPriceMultiplier: 0.99,
+        jevSelectedSymbol: 'AAPL',
+        quoteStepMs: 1_000,
+      })
+      for (const [label, truncEpoch] of [
+        ['entry-arrival', truncEntryArr],
+        ['exit-arrival', truncExitArr],
+      ] as const) {
+        const b = truncEpoch.produced[0]!
+        const truncReport = yield* runMatchedEntryStudyMultiEpoch(
+          {
+            schemaVersion: 'bayn.matched-entry-input.v3',
+            timings: [{ batchId: b.batchPlan.batchId, witness: null }],
+            witnesses: [],
+            study: {
+              schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1',
+              runId: 'e'.repeat(64),
+              sources: [truncEpoch.source, broaderHealthy.source],
+              assumptions: multiEpochAssumptions,
+              batches: [{ observation: b.observation, batchPlan: b.batchPlan, batchResult: b.batchResult }],
+            },
+            inventory: multiEpochTestDates.map((sessionDate) => ({
+              sessionDate,
+              entryBatchIds: sessionDate === '2026-09-04' ? [b.batchPlan.batchId] : [],
+              evidenceHash: null,
+            })),
+            costs: [{ batchId: b.batchPlan.batchId, inference: null, sharedOperating: null }],
+          },
+          makeMultiEpochRegistration(),
+          [truncEpoch.binding, broaderHealthy.binding],
+        )
+        expect(
+          truncReport.summary.completenessProblems.some((p) => p.startsWith('source-does-not-cover-session:')),
+          label,
+        ).toBeFalse()
+        expect(truncReport.pairs[0]?.jev?.status, label).toBe('UNRESOLVED')
+        expect(truncReport.pairs[0]?.jev?.netExecutionPnlMicros, label).toBeNull()
+        expect(truncReport.summary.completion, label).toBe('INCOMPLETE')
+      }
+
+      // 3. Cross-epoch same-session cost conservation and direct library artifact aliasing checks.
+      const sameSessA = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'cost-same-sess-a',
+        consumerEpoch: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd5',
+        offsetShift: 5_000n,
+        cycleBindingPrefix: 'd5',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        coverageStartMs: open0,
+        coverageEndMs: close4,
+        postEntryPriceMultiplier: 1.012,
+        jevSelectedSymbol: 'AAPL',
+      })
+      const sameSessB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'cost-same-sess-b',
+        consumerEpoch: 'dddddddd-dddd-4ddd-8ddd-ddddddddddd6',
+        offsetShift: 6_000n,
+        cycleBindingPrefix: 'd6',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        coverageStartMs: open0,
+        coverageEndMs: close4,
+        postEntryPriceMultiplier: 0.99,
+        jevSelectedSymbol: 'AAPL',
+      })
+      const producedPair = [sameSessA.produced[0]!, sameSessB.produced[0]!] as const
+      const accountId = producedPair[0].observation.portfolio.brokerState.account.accountId
+      const accountBindingHash = Result.getOrThrow(
+        canonicalHashV1Result({ schemaVersion: 'bayn.jev-study-account.v1', accountId }),
+      )
+      const regDev = makeMultiEpochRegistration('a'.repeat(40), MatchedDataRole.Development)
+      const protocolHash = Result.getOrThrow(
+        makeStrategyProtocolHashResult({
+          name: 'jev',
+          behaviorHash: jevBehaviorHash,
+          parameterHash: regDev.protocolHash,
+          parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+        }),
+      )
+      const baseWitnesses: { path: string; sha256: string }[] = []
+      const inventory: {
+        sessionDate: (typeof multiEpochTestDates)[number]
+        entryBatchIds: string[]
+        evidenceHash: string
+      }[] = []
+      for (const sessionDate of multiEpochTestDates) {
+        const sessionBatches = sessionDate === '2026-09-04' ? [...producedPair] : []
+        const batchRows = sessionBatches
+          .map((entry) => ({
+            batchId: entry.batchPlan.batchId,
+            cycleId: entry.batchPlan.cycleId,
+            observationHash: entry.batchPlan.observationHash,
+            purpose: JevPurpose.Entry,
+            resultHash: entry.batchResult.resultHash,
+          }))
+          .sort((a, b) => a.batchId.localeCompare(b.batchId))
+        const cycles = [
+          ...sessionBatches.map((entry) => ({
+            cycleId: entry.batchPlan.cycleId,
+            protocolHash,
+            state: CycleState.Completed,
+            decisionHash: null,
+          })),
+          { cycleId: '0'.repeat(64), protocolHash, state: CycleState.Blocked, decisionHash: null },
+        ].sort((a, b) => a.cycleId.localeCompare(b.cycleId))
+        const receiptMaterial = {
+          schemaVersion: 'bayn.jev-study-export.v1',
+          accountBindingHash,
+          sessionDate,
+          asOf: '2026-09-12T00:00:00.000Z',
+          cycleCount: cycles.length,
+          batchCount: batchRows.length,
+          entryBatchCount: batchRows.length,
+          managementBatchCount: 0,
+          pendingResultCount: 0,
+          sourceCoverage: 'RECORDED_OBSERVATIONS_ONLY',
+          qualification: 'UNQUALIFIED',
+          controllerCoverage: 'UNKNOWN',
+          bytes: 1000,
+          dataSha256: sha256(`cross-epoch-inv-${sessionDate}`),
+        }
+        const invText = JSON.stringify({
+          schemaVersion: 'bayn.jev-study-inventory.v1',
+          receipt: { ...receiptMaterial, receiptHash: Result.getOrThrow(canonicalHashV1Result(receiptMaterial)) },
+          cycles,
+          batches: batchRows,
+        })
+        const invHash = sha256(invText)
+        const invPath = `${directory}/cross-inv-${sessionDate}.json`
+        yield* fs.writeFileString(invPath, invText)
+        baseWitnesses.push({ path: invPath, sha256: invHash })
+        inventory.push({ sessionDate, entryBatchIds: batchRows.map((row) => row.batchId), evidenceHash: invHash })
+      }
+      const baynSources = makeBaynCostSourceFixtures('2026-09-04', accountId)
+      // completePositiveSharedOperatingReport has INFERENCE=5000, SHARED_OPERATING=6000 (Data 2000 + Infra 3000 + Research 1000)
+      const costSrcText = JSON.stringify(baynSources.completePositiveSharedOperatingReport)
+      const costSrcHash = sha256(costSrcText)
+      const costSrcPath = `${directory}/cross-cost-source.json`
+      yield* fs.writeFileString(costSrcPath, costSrcText)
+      baseWitnesses.push({ path: costSrcPath, sha256: costSrcHash })
+
+      const runCrossEpochCostCase = (
+        label: string,
+        allocs: readonly [
+          { readonly inf: string; readonly op: string; readonly sourceText?: string },
+          { readonly inf: string; readonly op: string; readonly sourceText?: string },
+        ],
+      ) =>
+        Effect.gen(function* () {
+          const witnesses = [...baseWitnesses]
+          const costs: {
+            batchId: string
+            inference: { costMicros: string; evidenceHash: string; unresolvedCount: number }
+            sharedOperating: { costMicros: string; evidenceHash: string; unresolvedCount: number }
+          }[] = []
+          for (const [index, entry] of producedPair.entries()) {
+            const alloc = allocs[index]!
+            let srcHash = costSrcHash
+            if (alloc.sourceText !== undefined) {
+              srcHash = sha256(alloc.sourceText)
+              const srcPath = `${directory}/cross-src-${label}-${index}.json`
+              yield* fs.writeFileString(srcPath, alloc.sourceText)
+              witnesses.push({ path: srcPath, sha256: srcHash })
+            }
+            const infText = JSON.stringify({
+              schemaVersion: 'bayn.matched-entry-cost-witness.v1',
+              batchId: entry.batchPlan.batchId,
+              sessionDate: '2026-09-04',
+              kind: 'INFERENCE',
+              costMicros: alloc.inf,
+              unresolvedCount: 0,
+              sourceEvidenceHash: srcHash,
+            })
+            const opText = JSON.stringify({
+              schemaVersion: 'bayn.matched-entry-cost-witness.v1',
+              batchId: entry.batchPlan.batchId,
+              sessionDate: '2026-09-04',
+              kind: 'SHARED_OPERATING',
+              costMicros: alloc.op,
+              unresolvedCount: 0,
+              sourceEvidenceHash: srcHash,
+            })
+            const infHash = sha256(infText)
+            const opHash = sha256(opText)
+            const infPath = `${directory}/cross-inf-${label}-${index}.json`
+            const opPath = `${directory}/cross-op-${label}-${index}.json`
+            yield* fs.writeFileString(infPath, infText)
+            yield* fs.writeFileString(opPath, opText)
+            witnesses.push({ path: infPath, sha256: infHash }, { path: opPath, sha256: opHash })
+            costs.push({
+              batchId: entry.batchPlan.batchId,
+              inference: { costMicros: alloc.inf, evidenceHash: infHash, unresolvedCount: 0 },
+              sharedOperating: { costMicros: alloc.op, evidenceHash: opHash, unresolvedCount: 0 },
+            })
+          }
+          return yield* runMatchedEntryStudyMultiEpoch(
+            {
+              schemaVersion: 'bayn.matched-entry-input.v3',
+              timings: producedPair.map((entry) => ({ batchId: entry.batchPlan.batchId, witness: null })),
+              witnesses,
+              study: {
+                schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1',
+                runId: 'e'.repeat(64),
+                sources: [sameSessA.source, sameSessB.source],
+                assumptions: multiEpochAssumptions,
+                batches: producedPair.map(({ observation, batchPlan, batchResult }) => ({
+                  observation,
+                  batchPlan,
+                  batchResult,
+                })),
+              },
+              inventory,
+              costs,
+            },
+            regDev,
+            [sameSessA.binding, sameSessB.binding],
+          ).pipe(Effect.result)
+        })
+
+      // Exact split across both overlapping epochs conserves session totals (2000+3000=5000 inf, 2500+3500=6000 op)
+      const conserved = yield* runCrossEpochCostCase('conserved', [
+        { inf: '2000', op: '2500' },
+        { inf: '3000', op: '3500' },
+      ])
+      expect(Result.isSuccess(conserved)).toBeTrue()
+      // Under-allocation across the two overlapping epochs fails closed
+      const underAllocated = yield* runCrossEpochCostCase('under', [
+        { inf: '2000', op: '2500' },
+        { inf: '2999', op: '3500' },
+      ])
+      expect(Result.isFailure(underAllocated)).toBeTrue()
+      if (Result.isFailure(underAllocated))
+        expect(underAllocated.failure).toMatchObject({
+          message: 'Complete cost allocations do not conserve the reconciled cost source total',
+        })
+      // Over-allocation across the two overlapping epochs fails closed
+      const overAllocated = yield* runCrossEpochCostCase('over', [
+        { inf: '2000', op: '2500' },
+        { inf: '3001', op: '3500' },
+      ])
+      expect(Result.isFailure(overAllocated)).toBeTrue()
+      if (Result.isFailure(overAllocated))
+        expect(overAllocated.failure).toMatchObject({
+          message: 'Allocated costs exceed the reconciled cost source total',
+        })
+      // Direct library cost-source aliasing of export-manifest.json and interval-receipt.json fails closed
+      for (const artifactName of ['export-manifest.json', 'interval-receipt.json'] as const) {
+        const aliased = yield* runCrossEpochCostCase(`alias-${artifactName}`, [
+          { inf: '0', op: '0', sourceText: yield* fs.readFileString(`${sameSessA.dir}/${artifactName}`) },
+          { inf: '0', op: '0' },
+        ])
+        expect(Result.isFailure(aliased), artifactName).toBeTrue()
+        if (Result.isFailure(aliased))
+          expect(aliased.failure, artifactName).toMatchObject({
+            message: 'Cost source witness cannot alias another study witness or allocation receipt',
+          })
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 60_000)

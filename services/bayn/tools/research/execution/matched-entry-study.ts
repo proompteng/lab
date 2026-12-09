@@ -84,14 +84,20 @@ export const runMatchedCommand = (args: readonly string[]) =>
       Schema.fromJsonString(MatchedRegistrationSchema),
       strictParseOptions,
     )(registeredText)
-    if (singleSource !== null && input.schemaVersion !== 'bayn.matched-entry-input.v2')
-      return yield* new SignalStudyFailure({
-        message: 'Single-source flags require a bayn.matched-entry-input.v2 input',
-      })
-    if (multiEpoch !== null && input.schemaVersion !== 'bayn.matched-entry-input.v3')
-      return yield* new SignalStudyFailure({
-        message: 'Multi-epoch sources require a bayn.matched-entry-input.v3 input',
-      })
+    const resolvedInput =
+      singleSource !== null
+        ? input.schemaVersion === 'bayn.matched-entry-input.v2'
+          ? { mode: 'single' as const, input, ...singleSource }
+          : yield* new SignalStudyFailure({
+              message: 'Single-source flags require a bayn.matched-entry-input.v2 input',
+            })
+        : multiEpoch !== null
+          ? input.schemaVersion === 'bayn.matched-entry-input.v3'
+            ? { mode: 'multi-epoch' as const, input, ...multiEpoch }
+            : yield* new SignalStudyFailure({
+                message: 'Multi-epoch sources require a bayn.matched-entry-input.v3 input',
+              })
+          : yield* new SignalStudyFailure({ message: matchedEntryUsage })
     yield* verifyRegisteredCheckout(registration.sourceRevision)
     const verifyWitnesses = (forbidden: ReadonlySet<string>) =>
       Effect.gen(function* () {
@@ -105,25 +111,17 @@ export const runMatchedCommand = (args: readonly string[]) =>
         }
       })
     let report
-    if (singleSource !== null) {
-      if (input.schemaVersion !== 'bayn.matched-entry-input.v2')
-        return yield* new SignalStudyFailure({
-          message: 'Single-source flags require a bayn.matched-entry-input.v2 input',
-        })
+    if (resolvedInput.mode === 'single') {
       yield* verifyWitnesses(
-        new Set([inputHash, registeredHash, singleSource.receiptHash, input.study.source.dataSha256]),
+        new Set([inputHash, registeredHash, resolvedInput.receiptHash, resolvedInput.input.study.source.dataSha256]),
       )
       const receipt = yield* Effect.fromResult(
-        validateBacktestSourceReceipt(yield* fs.readFileString(singleSource.receiptPath), singleSource.receiptHash),
+        validateBacktestSourceReceipt(yield* fs.readFileString(resolvedInput.receiptPath), resolvedInput.receiptHash),
       )
-      report = yield* runMatchedEntryStudy(input, registration, singleSource.arrivals, receipt)
-    } else if (multiEpoch !== null) {
-      if (input.schemaVersion !== 'bayn.matched-entry-input.v3')
-        return yield* new SignalStudyFailure({
-          message: 'Multi-epoch sources require a bayn.matched-entry-input.v3 input',
-        })
-      const epochSourcesText = yield* fs.readFileString(multiEpoch.epochSourcesPath)
-      if (sha256(epochSourcesText) !== multiEpoch.epochSourcesHash)
+      report = yield* runMatchedEntryStudy(resolvedInput.input, registration, resolvedInput.arrivals, receipt)
+    } else {
+      const epochSourcesText = yield* fs.readFileString(resolvedInput.epochSourcesPath)
+      if (sha256(epochSourcesText) !== resolvedInput.epochSourcesHash)
         return yield* new SignalStudyFailure({ message: 'Epoch sources manifest hash differs' })
       const epochSources = yield* Schema.decodeUnknownEffect(
         Schema.fromJsonString(MatchedEpochSourcesManifestSchema),
@@ -133,8 +131,8 @@ export const runMatchedCommand = (args: readonly string[]) =>
         new Set([
           inputHash,
           registeredHash,
-          multiEpoch.epochSourcesHash,
-          ...input.study.sources.map((source) => source.dataSha256),
+          resolvedInput.epochSourcesHash,
+          ...resolvedInput.input.study.sources.map((source) => source.dataSha256),
           ...epochSources.epochs.flatMap((epoch) => [epoch.receiptSha256, epoch.arrivalsSha256]),
         ]),
       )
@@ -151,9 +149,7 @@ export const runMatchedCommand = (args: readonly string[]) =>
           receipt,
         })
       }
-      report = yield* runMatchedEntryStudyMultiEpoch(input, registration, bindings)
-    } else {
-      return yield* new SignalStudyFailure({ message: matchedEntryUsage })
+      report = yield* runMatchedEntryStudyMultiEpoch(resolvedInput.input, registration, bindings)
     }
     yield* verifyRegisteredCheckout(registration.sourceRevision)
     yield* fs.writeFileString(outputPath, `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx' })

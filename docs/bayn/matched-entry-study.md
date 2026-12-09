@@ -152,8 +152,9 @@ consumer sequence, and projection sequence reproduced each original cut. Under m
 restarts, each epoch archive remains separately hash-bound and independently preflighted, replayed, and drained without
 concatenating tapes or assigning any observation or lifecycle event to another worker's projections. Every native entry
 batch routes exclusively by its retained `manifest.streaming.bootstrap.epoch`; unknown epochs, duplicate or ambiguous
-epochs, mismatched digests or observations, missing observation/decision bindings within the responsible epoch, and
-foreign-market archives fail closed. Session coverage checks gap-free interval coverage across the registered session
+epochs, mismatched digests or observations, missing observation/decision bindings within the responsible epoch,
+inconsistent topic or partition visibility across epochs, epochs with no incorporated arrivals for the studied market,
+and foreign-market archives fail closed. Session coverage checks gap-free interval coverage across the registered session
 schedule; any session gap keeps qualification `INCOMPLETE` and withholds all headline means. An ordinary replay poll
 can consume later arrivals from the same millisecond. Native observation checks run before those polls. A partition
 watermark that advanced beyond what the journal can prove leaves the cut unresolved. Other captured sources can
