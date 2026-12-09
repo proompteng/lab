@@ -250,7 +250,7 @@ describe('Jev trading batch source reproduction', () => {
   })
 
   test('a correctly rehashed plan cannot omit a losing candidate or change model input', () => {
-    const { batchId: _, ...material } = Result.getOrThrow(makeJevTradingSignalBatch(input))
+    const { batchId, ...material } = Result.getOrThrow(makeJevTradingSignalBatch(input))
     const omitted = Result.getOrThrow(
       makeJevBatchPlan({
         ...material,
@@ -285,6 +285,7 @@ describe('Jev trading batch source reproduction', () => {
       }),
     )
     expect(Result.isFailure(reproduceJevTradingSignalBatch(input.observation, altered))).toBe(true)
+    expect(Result.isFailure(reproduceJevTradingSignalBatch(input.observation, { ...altered, batchId }))).toBe(true)
   })
 
   test('reproduction rejects a rehashed claim to an unrelated observation or protocol', () => {

@@ -6,6 +6,7 @@ resources:
   - postgres-upgrade-backup.yaml
   - agents-audit-ro-db-sealedsecret.yaml
   - agents-ci-audit-writer-db-sealedsecret.yaml
+  - bayn-research-writer-db-sealedsecret.yaml
   - ci-audit-db-access.yaml
   - ci-audit-public-ca.yaml
   - postgres-cluster.yaml

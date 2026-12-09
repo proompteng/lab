@@ -56,10 +56,31 @@ If memory is unavailable, report the gap instead of claiming that retrieval or a
 revert the coordinated GitOps and image change together, retaining the scoped egress for all other traffic.
 
 The five memory tools require no Bayn connection. The optional research write tool uses the same AgentRun
-authentication. With an approved writer login, set `memoryMcpGateway.researchWriterSecretRef` to the Secret
-`name` and `key` for its URL. Configure gateway-only database egress before enabling the reference. See
+authentication. With an approved writer login, set `memoryMcpGateway.researchWriterSecretRef` to the dedicated
+`agents/bayn-research-writer-db` Secret (`fqdn-uri` key, sealed in
+`argocd/applications/agents/bayn-research-writer-db-sealedsecret.yaml` with encrypted `fqdn-uri` and public `ca.crt`
+only). The chart projects only `ca.crt` read-only onto `/var/run/secrets/bayn-research-writer/ca.crt` for the gateway
+container and sets `BAYN_RESEARCH_WRITER_SSLROOTCERT` without modifying `PGSSLROOTCERT`, preserving separate per-pool
+TLS trust from `agents-db-next`. The gateway enforces `bayn_research_writer` identity and TLS 1.3 `verify-full`, the
+controller blocks AgentRuns from mounting `bayn-research-writer-db`, and primary-only TCP 5432 NetworkPolicies allow
+only `agents-memory-mcp-gateway` with its exact labels to reach `bayn-db` primary (following CNPG primary failover)
+while keeping AgentRuns and Auto Ontology read-only standby boundaries unchanged. See
 [Bayn research setup](../../services/bayn/research/README.md#3-record-experiment-outcome-in-postgresql-publicresearch_experiments)
 for the credential boundary and retry behavior.
+
+**Bayn server CA expiry and rotation (expires January 9, 2027).** Because Kubernetes RBAC cannot scope `get` on
+`bayn/bayn-db-ca` to `ca.crt` without also granting access to the private `ca.key`, no workload ServiceAccount or
+ExternalSecret reads `bayn/bayn-db-ca`. Before the current CNPG server CA expires on **January 9, 2027** (or whenever
+CNPG rotates `bayn-db-ca`), an authorized operator must extract only the public `ca.crt` from `bayn/bayn-db-ca` (as in
+the [Bayn audit runbook](../bayn/live-profitability-audit-runbook.md#connect-to-the-standby)), reseal
+`argocd/applications/agents/bayn-research-writer-db-sealedsecret.yaml` with strict-scoped `kubeseal` targeting
+`agents/bayn-research-writer-db` (`fqdn-uri` + public `ca.crt`, validated with `kubeseal --validate` as in the
+[Sealed Secrets workflow](../bayn/multi-account-sleeve-architecture.md)), sync Argo CD, and roll
+`deployment/agents-memory-mcp-gateway` (`kubectl -n agents rollout restart deployment/agents-memory-mcp-gateway`) so
+the gateway reloads the new CA into its in-memory `pg.Pool` TLS configuration. Automatic next-rotation trust without
+exposing `ca.key` requires a separate remediation (for example, switching `bayn-db` CA distribution to a public-only
+ConfigMap/bundle published by CNPG or cert-manager/trust-manager without granting any workload credential access to
+`ca.key`).
 
 ## Bayn catalog publication
 
