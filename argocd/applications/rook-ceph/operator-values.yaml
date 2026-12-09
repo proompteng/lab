@@ -1,6 +1,6 @@
 image:
   repository: docker.io/rook/ceph
-  tag: v1.21.1
+  tag: v1.21.3@sha256:3956e9b95a3c1803e5ae5db12d28b61f937faba753fcc50c3d068e08a1f0ecbe
   pullPolicy: IfNotPresent
 
 crds:
@@ -44,11 +44,13 @@ obcAllowAdditionalConfigFields: "maxObjects,maxSize,bucketLifecycle"
 
 csi:
   installCsiOperator: true
-  # The cluster is Kubernetes v1.37 with
-  # VolumeGroupSnapshot v1 and v1beta2 APIs served; keep the generated image
-  # set on the latest stable external-snapshotter release.
+  cephcsi:
+    repository: quay.io/cephcsi/cephcsi
+    tag: v3.18.2@sha256:55eac6e7afc3e48c545bb4f4686ddd068a9db9528726e1aed2babd85de861544
+  # Match the snapshot controller for the cluster's VolumeGroupSnapshot APIs.
   snapshotter:
-    tag: v8.6.0
+    repository: registry.k8s.io/sig-storage/csi-snapshotter
+    tag: v8.7.1@sha256:b534b99edb61a5f95e297da8e2a133d36e27ad098e2f643393986e86f093d425
 
 # Rook v1.20 transfers CSI configuration ownership to the ceph-csi-drivers chart.
 # The existing live Driver and OperatorConfig behavior is preserved in csi-driver-values.yaml.

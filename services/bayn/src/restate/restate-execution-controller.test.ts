@@ -25,6 +25,7 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { decisionBuildError, reconciliationRunnerError } from '../observe-composition/decision-builder'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { OperationalError } from '../errors'
+import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
 import {
   executionControllerAdvanceRunOptions,
   executionControllerAdvanceMaximumAttempts,
@@ -430,7 +431,7 @@ test('the authenticated market gateway awaits only its small private wake and re
   expect(deliveries).toHaveLength(1)
 })
 
-describe.each(['reconcile', 'build-decision'] as const)('a typed %s broker absence', (operation) => {
+describe.each(['reconcile', 'containment', 'build-decision'] as const)('a failed %s pass', (operation) => {
   test.each(['broker', 'inference', 'Startup', 'Ready', 'Recovery', 'market-boundary'] as const)(
     'retains market backoff and releases on %s',
     async (recovery) => {
@@ -444,10 +445,16 @@ describe.each(['reconcile', 'build-decision'] as const)('a typed %s broker absen
         observationFailure: 'NO_ADMISSIBLE_CUT',
         message: 'A differently worded local projection failure',
       })
+      const reconciliationFailure =
+        operation === 'containment'
+          ? new ReconciliationError({
+              operation: 'containment',
+              message: 'authority restriction failed after reconciliation failure',
+            })
+          : missing
       const error =
-        operation === 'reconcile'
-          ? reconciliationRunnerError(missing)
-          : new CycleRunnerError({
+        operation === 'build-decision'
+          ? new CycleRunnerError({
               operation,
               failure: 'market-data',
               message: 'Decision construction failed',
@@ -461,6 +468,7 @@ describe.each(['reconcile', 'build-decision'] as const)('a typed %s broker absen
                 }),
               ),
             })
+          : reconciliationRunnerError(reconciliationFailure)
       const object = controllerFixture(config, {
         advance: async () => ({
           completedAt: '2026-08-13T18:00:00.000Z',
@@ -1426,7 +1434,7 @@ describe('native Restate execution controller', () => {
       projectState: () => Promise.reject(new Error('postgres unavailable')),
     })
 
-    expect(object.activate(context, activation)).rejects.toThrow('postgres unavailable')
+    await expect(object.activate(context, activation)).rejects.toThrow('postgres unavailable')
     expect(state).toBeNull()
     expect(sets).toBe(0)
     expect(deliveries).toHaveLength(0)
@@ -1549,69 +1557,27 @@ describe('native Restate execution controller', () => {
     expect(deliveries).toHaveLength(0)
   })
 
-  test('quiesces a delayed tick with a foreign plan before advancing', async () => {
-    const state: ExecutionControllerState = controllerStateFixture({
-      epoch: 3,
-      planHash: 'd'.repeat(64),
-      initialSequence: 8,
-      nextSequence: 8,
-    })
-    let advances = 0
-    const context = {
-      key: controllerKey,
-      get: async () => state,
-      set: () => undefined,
-      genericSend: () => undefined,
-      request: () => invocationRequest('stale-deployment'),
-    } as unknown as TestContext
-    const object = controllerFixture(config, {
-      advance: () => {
-        advances += 1
-        return Promise.reject(new Error('must not advance'))
-      },
-    })
-
-    await object.tick(context, {
-      schemaVersion: 'bayn.execution-controller-tick.v1',
-      epoch: state.epoch,
-      sequence: state.nextSequence,
-    })
-    expect(advances).toBe(0)
-  })
-
-  test('quiesces a foreign durable binding until authenticated activation rotates it', async () => {
-    const previousBinding = { planHash: 'd'.repeat(64), sourceRevision: 'e'.repeat(40) }
-    const state: ExecutionControllerState = {
-      schemaVersion: 1,
-      active: true,
-      epoch: 3,
-      ...previousBinding,
-      initialSequence: 8,
-      nextSequence: 8,
-    }
-    let advances = 0
+  test.each([
+    ['plan', { planHash: 'd'.repeat(64) }],
+    ['plan and source', { planHash: 'd'.repeat(64), sourceRevision: 'e'.repeat(40) }],
+  ] as const)('quiesces a delayed tick with foreign %s before advancing or scheduling', async (_binding, previous) => {
+    const state = controllerStateFixture({ ...previous, epoch: 3, initialSequence: 8, nextSequence: 8 })
     const deliveries: Delivery[] = []
-    const context = {
-      key: controllerKey,
-      get: async () => state,
-      set: () => undefined,
-      genericSend: (delivery: Delivery) => deliveries.push(delivery),
-      request: () => invocationRequest('previous-binding'),
-    } as unknown as TestContext
-    const object = controllerFixture(config, {
-      advance: () => {
-        advances += 1
-        return Promise.reject(new Error('must not advance'))
+    const context = mutableControllerContext(
+      () => state,
+      () => {
+        throw new Error('foreign worker must not change durable state')
       },
+      { genericSend: (delivery) => deliveries.push(delivery), request: () => invocationRequest('foreign-binding') },
+    )
+    const object = controllerFixture(config, {
+      advance: () => Promise.reject(new Error('foreign worker must not advance')),
     })
-
     await object.tick(context, {
       schemaVersion: 'bayn.execution-controller-tick.v1',
       epoch: state.epoch,
       sequence: state.nextSequence,
     })
-
-    expect(advances).toBe(0)
     expect(deliveries).toHaveLength(0)
   })
 
@@ -2375,77 +2341,50 @@ describe('native Restate execution controller', () => {
       sourceRevision,
     }
 
-    expect(start(context, deployment)).rejects.toThrow(
+    await expect(start(context, deployment)).rejects.toThrow(
       'execution controller deployment activation authorization failed',
     )
-    expect(start(context, { ...deployment, epoch: 19, firstSequence: 41 })).rejects.toThrow(
+    await expect(start(context, { ...deployment, epoch: 19, firstSequence: 41 })).rejects.toThrow(
       'execution controller deployment activation failed validation',
     )
     expect(objectCalls).toBe(0)
   })
 
-  test('rejects a plan-drifted deployment before touching the native controller', async () => {
-    const token = Buffer.alloc(32, 7).toString('base64url')
-    let controllerCalls = 0
-    const controller = makeBaynExecutionController(config, {
-      advance: () => Promise.reject(new Error('must not advance')),
-    })
-    const start = handlers(controller).activateDeployment
-    const context = {
-      key: controllerKey,
-      request: () => ({
-        id: 'deployment-plan-drift',
-        headers: new Map([['authorization', `Bearer ${token}`]]),
-        attemptCompletedSignal: new AbortController().signal,
-      }),
-      objectClient: () => {
-        controllerCalls += 1
-        return { status: () => Promise.reject(new Error('must not read')) }
-      },
-    } as unknown as ObjectSharedContext
-
-    expect(
-      start(context, {
-        schemaVersion: 'bayn.execution-deployment-activation.v2',
-        controllerKey,
-        planHash: 'f'.repeat(64),
-        sourceRevision,
-      }),
-    ).rejects.toThrow('execution controller deployment activation does not match this immutable deployment')
-    expect(controllerCalls).toBe(0)
-  })
-
-  test('rejects a different object key before touching either owner', async () => {
-    const token = Buffer.alloc(32, 7).toString('base64url')
-    let ownerCalls = 0
-    const controller = makeBaynExecutionController(config, {
-      advance: () => Promise.reject(new Error('must not advance')),
-    })
-    const context = {
-      key: 'd'.repeat(64),
-      request: () => ({
-        id: 'deployment-wrong-object-key',
-        headers: new Map([['authorization', `Bearer ${token}`]]),
-        attemptCompletedSignal: new AbortController().signal,
-      }),
-      objectClient: () => {
+  test.each([
+    ['wrong plan', controllerKey, 'f'.repeat(64)],
+    ['wrong object key', 'd'.repeat(64), planHash],
+  ])(
+    'rejects an authenticated deployment with the %s before touching either owner',
+    async (name, key, requestedPlan) => {
+      const token = Buffer.alloc(32, 7).toString('base64url')
+      let ownerCalls = 0
+      const object = controllerFixture(config, {
+        advance: () => Promise.reject(new Error('must not advance')),
+      })
+      const touchOwner = () => {
         ownerCalls += 1
-      },
-      genericCall: () => {
-        ownerCalls += 1
-      },
-    } as unknown as ObjectSharedContext
+      }
+      const context = {
+        key,
+        request: () => ({
+          ...invocationRequest(name),
+          headers: new Map([['authorization', `Bearer ${token}`]]),
+        }),
+        objectClient: touchOwner,
+        genericCall: touchOwner,
+      } as unknown as ObjectSharedContext
 
-    expect(
-      handlers(controller).activateDeployment(context, {
-        schemaVersion: 'bayn.execution-deployment-activation.v2',
-        controllerKey,
-        planHash,
-        sourceRevision,
-      }),
-    ).rejects.toThrow('execution controller deployment activation does not match this immutable deployment')
-    expect(ownerCalls).toBe(0)
-  })
+      await expect(
+        object.activateDeployment(context, {
+          schemaVersion: 'bayn.execution-deployment-activation.v2',
+          controllerKey,
+          planHash: requestedPlan,
+          sourceRevision,
+        }),
+      ).rejects.toThrow('execution controller deployment activation does not match this immutable deployment')
+      expect(ownerCalls).toBe(0)
+    },
+  )
 
   test('retries the same command identity durably and starts a diagnosed recovery window after exhaustion', async () => {
     const state: ExecutionControllerState = controllerStateFixture({

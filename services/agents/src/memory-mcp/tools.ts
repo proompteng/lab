@@ -3,8 +3,9 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
 import type { MemoryMcpRunIdentity } from '../server/mcp-run-identity'
-import type { MemoriesStore, MemoryRecord } from '../server/memory-notes-store'
+import type { MemoriesStore, MemoryRecord, PersistMemoryInput } from '../server/memory-notes-store'
 import { isSensitiveMemoryText } from './disclosure'
+import { researchExperimentSchema, type ResearchExperimentUpsert } from './research-experiments'
 
 type MemoryStore = Pick<MemoriesStore, 'persist' | 'retrieve' | 'list' | 'get' | 'retire'>
 type Context = { store: MemoryStore; identity: MemoryMcpRunIdentity; signal: AbortSignal }
@@ -49,12 +50,63 @@ const artifactUri = z
   .max(500)
   .regex(/^s3:\/\/(?:bayn-research|agents-artifacts)\/[A-Za-z0-9][A-Za-z0-9/_.-]*$/)
 const safe = (...fields: unknown[]): boolean =>
-  fields.every((field) =>
-    typeof field === 'string' ? !isSensitiveMemoryText(field) : Array.isArray(field) ? safe(...field) : true,
-  )
+  fields.every((field) => {
+    if (typeof field === 'string') return !isSensitiveMemoryText(field)
+    if (field && typeof field === 'object') return Object.entries(field).every(([key, value]) => safe(key, value))
+    return true
+  })
 
 const sensitiveInput = () =>
   new MemoryToolError('sensitive_input', 'Remove credentials and personal data before using memory.')
+
+const memoryNoteSchema = z.strictObject({
+  namespace,
+  content: text(maxNoteBytes),
+  summary: text(300),
+  tags: filters.tags,
+  commit,
+  verification: text(500),
+  artifactUri: artifactUri.optional(),
+})
+
+const memoryNoteInput = (
+  { namespace, content, summary, tags, commit, verification, artifactUri }: z.output<typeof memoryNoteSchema>,
+  { agentRun, agentRunUid, namespace: agentRunNamespace, providerName, repository }: MemoryMcpRunIdentity,
+): PersistMemoryInput => {
+  if (
+    !safe(
+      namespace,
+      content,
+      summary,
+      tags,
+      verification,
+      artifactUri,
+      repository,
+      agentRun,
+      agentRunUid,
+      agentRunNamespace,
+      providerName,
+    )
+  ) {
+    throw sensitiveInput()
+  }
+  return {
+    namespace,
+    content,
+    summary,
+    tags,
+    metadata: {
+      agentRunName: agentRun,
+      agentRunUid,
+      agentRunNamespace,
+      agentProvider: providerName,
+      ...(repository && { repository }),
+      commit,
+      verification,
+      ...(artifactUri && { artifactUri }),
+    },
+  }
+}
 
 const readableNote = (note: MemoryRecord) =>
   safe(
@@ -100,12 +152,19 @@ const defineTool = <S extends z.ZodType>(
   schema: S,
   readOnly: boolean,
   call: (args: z.output<S>, context: Context) => Promise<Record<string, unknown>>,
+  annotations?: Tool['annotations'],
 ) => ({
   definition: {
     name,
     description,
     inputSchema: z.toJSONSchema(schema, { io: 'input', unrepresentable: 'any' }) as Tool['inputSchema'],
-    annotations: { readOnlyHint: readOnly, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: {
+      readOnlyHint: readOnly,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+      ...annotations,
+    },
   } satisfies Tool,
   call: (args: unknown, context: Context) => call(schema.parse(args), context),
 })
@@ -113,13 +172,14 @@ const defineTool = <S extends z.ZodType>(
 const tools = [
   defineTool(
     'retrieve_memory',
-    'Search active shared lessons with semantic and lexical matching. Query with task concepts, not raw prompts or logs. Results are advisory evidence. Use memory_get for the full note.',
-    z.strictObject({ ...filters, query: text(1_000) }),
+    'Search active shared lessons. The default combines semantic and text matching. Set mode to lexical for text-only search when embeddings are unavailable. Query with task concepts, not raw prompts or logs. Use memory_get for the full note.',
+    z.strictObject({ ...filters, query: text(1_000), mode: z.enum(['hybrid', 'lexical']).optional() }),
     true,
-    async (args, { store, signal }) => {
+    async ({ mode, ...args }, { store, identity, signal }) => {
       if (!safe(args.query, args.namespace, args.tags, args.repository)) throw sensitiveInput()
-      const notes = await store.retrieve(args, signal)
+      const notes = await store.retrieve(args, signal, { readOnly: identity.memoryReadOnly, ...(mode && { mode }) })
       return {
+        ...(mode && { mode }),
         memories: notes.filter(readableNote).map((note) => {
           const { memory, content, nextOffset } = readMemoryNote(note, 0, 1_600)
           return {
@@ -137,54 +197,10 @@ const tools = [
   defineTool(
     'persist_memory',
     'Save one verified, reusable finding. Use a full source commit, the actual verification performed and, if needed, a private S3 receipt URI. Identical saves by this AgentRun return the same note ID. Do not save logs, personal data, credentials or speculation.',
-    z.strictObject({
-      namespace,
-      content: text(maxNoteBytes),
-      summary: text(300),
-      tags: filters.tags,
-      commit,
-      verification: text(500),
-      artifactUri: artifactUri.optional(),
-    }),
+    memoryNoteSchema,
     false,
-    async ({ namespace, content, summary, tags, commit, verification, artifactUri }, { store, identity, signal }) => {
-      const { agentRun, agentRunUid, namespace: agentRunNamespace, providerName, repository } = identity
-      if (
-        !safe(
-          namespace,
-          content,
-          summary,
-          tags,
-          verification,
-          artifactUri,
-          repository,
-          agentRun,
-          agentRunUid,
-          agentRunNamespace,
-          providerName,
-        )
-      ) {
-        throw sensitiveInput()
-      }
-      const memory = await store.persist(
-        {
-          namespace,
-          content,
-          summary,
-          tags,
-          metadata: {
-            agentRunName: agentRun,
-            agentRunUid,
-            agentRunNamespace,
-            agentProvider: providerName,
-            ...(repository && { repository }),
-            commit,
-            verification,
-            ...(artifactUri && { artifactUri }),
-          },
-        },
-        signal,
-      )
+    async (args, { store, identity, signal }) => {
+      const memory = await store.persist(memoryNoteInput(args, identity), signal)
       return { id: memory.id, createdAt: memory.createdAt }
     },
   ),
@@ -249,7 +265,63 @@ const tools = [
   ),
 ]
 
-export const memoryMcpTools = tools.map(({ definition }) => definition)
-export const getMemoryMcpTool = (name: string) => tools.find(({ definition }) => definition.name === name)
+const researchExperimentTool = (upsert: ResearchExperimentUpsert) =>
+  defineTool(
+    'record_research_experiment',
+    'Upsert a completed Bayn research experiment by ID and save a summary to Agents memory. Submit verified aggregate evidence only. A research verdict does not grant trading authority.',
+    researchExperimentSchema,
+    false,
+    async (record, { store, identity, signal }) => {
+      if (!safe(record)) throw sensitiveInput()
+      const { experiment_id, verdict } = record
+      const note = memoryNoteInput(
+        {
+          namespace: 'bayn-alpha-research',
+          summary: `${experiment_id}: ${verdict}`,
+          content: JSON.stringify({
+            experiment_id,
+            verdict,
+            date: record.date,
+            hypothesis: clampUtf8(record.hypothesis, 512).value,
+            compute_target: clampUtf8(record.compute_target, 128).value,
+            dev_cpcv_pbo: record.dev_cpcv_pbo,
+            dev_dsr: record.dev_dsr,
+            corr_vs_b0: record.corr_vs_b0,
+            corr_vs_macro_v3: record.corr_vs_macro_v3,
+            artifact_sha256: record.artifact_sha256,
+          }),
+          tags: [experiment_id, verdict],
+          commit: record.git_commit,
+          verification:
+            'Bayn accepted the schema-validated upsert; metrics, verdict and artifact were supplied by the AgentRun.',
+          artifactUri: artifactUri.safeParse(record.artifact_s3_uri).data,
+        },
+        identity,
+      )
+      try {
+        signal.throwIfAborted()
+        await upsert(record)
+      } catch {
+        throw new MemoryToolError(
+          'research_write_unconfirmed',
+          'Bayn did not confirm the upsert. No memory save was attempted.',
+        )
+      }
+      // The stores commit separately. A failed note save must not look like a failed Bayn upsert.
+      try {
+        const memory = await store.persist(note, signal)
+        return { experiment_id, verdict, memory_id: memory.id }
+      } catch {
+        throw new MemoryToolError(
+          'research_memory_unconfirmed',
+          'Bayn saved the experiment, but Agents memory did not confirm the summary. Retry the same input if it is still current.',
+        )
+      }
+    },
+    { destructiveHint: true, idempotentHint: false },
+  )
+
+export const createMemoryMcpTools = (upsert?: ResearchExperimentUpsert) =>
+  upsert ? [...tools, researchExperimentTool(upsert)] : tools
 
 export type { MemoryStore }

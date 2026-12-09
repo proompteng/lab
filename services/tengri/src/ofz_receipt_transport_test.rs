@@ -119,6 +119,7 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource.clone()),
                 target: "/workspace/file".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
             AuditScope::Submission,
@@ -156,6 +157,7 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource.clone()),
                 target: "/workspace/file".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
             AuditScope::Submission,
@@ -179,7 +181,8 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                     action: Action::FilesObserve as i32,
                     resource: Some(resource.clone()),
                     target: "/workspace/file".into(),
-                    stream_receipt_id: String::new()
+                    stream_receipt_id: String::new(),
+                    skip_session_renewal: false,
                 },
                 1,
                 AuditScope::Submission,
@@ -203,6 +206,7 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource.clone()),
                 target: "/workspace/other".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
             AuditScope::Submission,
@@ -218,6 +222,7 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource.clone()),
                 target: "/workspace/file".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
             AuditScope::Submission,
@@ -246,6 +251,7 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
         resource: Some(resource.clone()),
         target: "/workspace/cold".into(),
         stream_receipt_id: String::new(),
+        skip_session_renewal: false,
     };
     let slot = client
         .receipts
@@ -263,6 +269,7 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
                 resource: Some(resource),
                 target: "/workspace/cold".into(),
                 stream_receipt_id: String::new(),
+                skip_session_renewal: false,
             },
             1,
             AuditScope::Submission,
@@ -320,7 +327,133 @@ async fn repeated_reads_still_call_ofz_and_control_submissions_keep_distinct_aud
         assert!(
             calls[before..]
                 .iter()
-                .all(|r| r.action == Action::CodexControl as i32)
+                .all(|r| r.action == Action::CodexControl as i32 && r.skip_session_renewal),
+            "control-permission observations must be passive and never renew human sessions"
+        );
+    }
+    let before_stream = service.calls.lock().await.len();
+    let terminal_principal =
+        crate::auth::Principal::fixture(&"a".repeat(64), uid, Action::TerminalControl);
+    let stream_access = authority
+        .access(
+            &terminal_principal,
+            uid,
+            &terminal_principal.context.runtime_epoch,
+            "term-1",
+        )
+        .unwrap()
+        .with_receipt_max_age(Duration::from_millis(10));
+    stream_access.require().await.unwrap();
+    stream_access.require().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    stream_access.require().await.unwrap();
+    stream_access.renew_session().await.unwrap();
+    {
+        let calls = service.calls.lock().await;
+        let stream_calls = &calls[before_stream..];
+        assert_eq!(stream_calls.len(), 4);
+        assert!(stream_calls[0].stream_receipt_id.is_empty());
+        assert!(!stream_calls[0].skip_session_renewal);
+        assert!(!stream_calls[1].stream_receipt_id.is_empty());
+        assert!(stream_calls[1].skip_session_renewal);
+        assert!(
+            stream_calls[2].stream_receipt_id.is_empty(),
+            "aged stream receipt must rotate before Ofz's 8-hour limit"
+        );
+        assert!(
+            stream_calls[2].skip_session_renewal,
+            "stream receipt rotation must stay passive"
+        );
+        assert!(
+            stream_calls[3].stream_receipt_id.is_empty() && !stream_calls[3].skip_session_renewal,
+            "explicit terminal interaction must renew session with a fresh non-passive check"
+        );
+    }
+    // Reconnecting an observational stream with a cached receipt must preserve the
+    // original receipt creation age so rotation still occurs before Ofz's 8-hour limit.
+    let before_reconnected = service.calls.lock().await.len();
+    let watch_first = authority
+        .access(
+            &observation,
+            uid,
+            &observation.context.runtime_epoch,
+            "watch-reconnect",
+        )
+        .unwrap()
+        .with_receipt_max_age(Duration::from_millis(60));
+    watch_first.require().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    let watch_reconnected = authority
+        .access(
+            &observation,
+            uid,
+            &observation.context.runtime_epoch,
+            "watch-reconnect",
+        )
+        .unwrap()
+        .with_receipt_max_age(Duration::from_millis(60));
+    watch_reconnected.require().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    watch_reconnected.require().await.unwrap();
+    {
+        let calls = service.calls.lock().await;
+        let reconnected = &calls[before_reconnected..];
+        assert_eq!(reconnected.len(), 3);
+        assert!(reconnected[0].stream_receipt_id.is_empty() && reconnected[0].skip_session_renewal);
+        assert!(
+            !reconnected[1].stream_receipt_id.is_empty() && reconnected[1].skip_session_renewal,
+            "reconnected observational stream reuses cached receipt initially"
+        );
+        assert!(
+            reconnected[2].stream_receipt_id.is_empty() && reconnected[2].skip_session_renewal,
+            "reconnected observational stream must rotate based on original cached receipt age"
+        );
+    }
+    let before_preview = service.calls.lock().await.len();
+    let mut preview_obs =
+        crate::auth::Principal::fixture(&"a".repeat(64), uid, Action::PreviewAccess);
+    preview_obs.audit_scope = AuditScope::Observation;
+    for _ in 0..2 {
+        authority
+            .access(
+                &preview_obs,
+                uid,
+                &preview_obs.context.runtime_epoch,
+                "/v1/preview/3000/items",
+            )
+            .unwrap()
+            .require()
+            .await
+            .unwrap();
+    }
+    let preview_write =
+        crate::auth::Principal::fixture(&"a".repeat(64), uid, Action::PreviewAccess);
+    for _ in 0..2 {
+        authority
+            .access(
+                &preview_write,
+                uid,
+                &preview_write.context.runtime_epoch,
+                "/v1/preview/3000/items",
+            )
+            .unwrap()
+            .require()
+            .await
+            .unwrap();
+    }
+    {
+        let calls = service.calls.lock().await;
+        let preview_calls = &calls[before_preview..];
+        assert_eq!(preview_calls.len(), 4);
+        assert!(preview_calls[0].skip_session_renewal);
+        assert!(
+            preview_calls[1].skip_session_renewal && !preview_calls[1].stream_receipt_id.is_empty()
+        );
+        assert!(
+            preview_calls[2..4]
+                .iter()
+                .all(|r| r.stream_receipt_id.is_empty() && !r.skip_session_renewal),
+            "preview HTTP writes to the same URI must keep distinct durable audits and renew sessions"
         );
     }
     let before_controls = service.calls.lock().await.len();

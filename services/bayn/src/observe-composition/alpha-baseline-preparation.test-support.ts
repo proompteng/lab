@@ -18,6 +18,7 @@ export const preparedAlphaBaselineFixture = (
   policy: IntradayAlphaPolicy = makeIntradayAlphaPolicy(
     Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument)),
   ),
+  { pureEtfCheckpointSwing = 0.004 }: { readonly pureEtfCheckpointSwing?: number } = {},
 ): RecordedAlphaBaselinePreparation => {
   const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)(date)
   const pureEtf = isPureEtfPolicy(policy)
@@ -73,7 +74,7 @@ export const preparedAlphaBaselineFixture = (
         symbol: row.symbol,
         sessionDate: row.sessionDate,
         minuteFromOpen,
-        close: pureEtf ? row.open * 1.004 : row.open + minuteFromOpen / 100,
+        close: pureEtf ? row.open * (1 + pureEtfCheckpointSwing) : row.open + minuteFromOpen / 100,
       })),
     )
   const trailingBaseline = Result.getOrThrow(

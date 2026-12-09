@@ -78,6 +78,7 @@ import {
   type MutationStoreShape,
 } from './mutations/model'
 import { WriterFenceError } from './writer-fence'
+import { strategyProtocolCutoverRestrictionReason } from './mandate'
 
 const intentId = 'a'.repeat(64)
 const orderId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -272,11 +273,25 @@ describe('MutationStore decision algebra', () => {
     const closeBinding = resultSuccess(
       decideMutationAuthority(
         MutationOperation.Submit,
-        { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active },
+        {
+          ...decisionAuthority,
+          effective: Authority.Observe,
+          killState: KillState.Active,
+          reason: strategyProtocolCutoverRestrictionReason,
+        },
         true,
       ),
     )
     expect(closeBinding).toEqual(submitBinding)
+    expect(
+      resultFailure(
+        decideMutationAuthority(
+          MutationOperation.Submit,
+          { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active, reason: 'operator hold' },
+          true,
+        ),
+      ),
+    ).toMatchObject({ failure: 'authority' })
     expect(
       resultFailure(
         decideMutationAuthority(MutationOperation.Submit, {
@@ -351,7 +366,12 @@ describe('MutationStore decision algebra', () => {
     const closeBinding = resultSuccess(
       decideMutationAuthority(
         MutationOperation.Submit,
-        { ...decisionAuthority, effective: Authority.Observe, killState: KillState.Active },
+        {
+          ...decisionAuthority,
+          effective: Authority.Observe,
+          killState: KillState.Active,
+          reason: strategyProtocolCutoverRestrictionReason,
+        },
         true,
       ),
     )
@@ -661,8 +681,6 @@ describe('MutationStore decision algebra', () => {
       event: { operation: cancelOperation, eventType, brokerOrderId: orderId },
       intentWrites: [],
     })
-    if (decision._tag !== 'AppendMutation') throw new Error('expected append decision')
-    expect(decision.intentWrites).toEqual([])
   })
 
   test.each([
@@ -1225,6 +1243,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
   let intentReads = 0
   let mutationReads = 0
   let submittedIntent: Intent | undefined
+  const retainedOrders: Order[] = []
 
   const event = (
     operation: MutationOperation,
@@ -1319,14 +1338,15 @@ const makeHarness = (options: HarnessOptions = {}) => {
         yield* options.afterBeginSubmit ?? Effect.void
         return { event: started, started: true }
       }),
-    submitAccepted: (_intentId, requestHash, brokerOrderId, response, terminal) => {
+    submitAccepted: (_intentId, requestHash, order, response, terminal) => {
+      retainedOrders.push(order)
       const accepted = event(
         MutationOperation.Submit,
         MutationEventType.SubmitAccepted,
         requestHash,
         latest.get(MutationOperation.Submit)?.consistencyDelayMs ?? 1,
         response.observedAt,
-        brokerOrderId,
+        order.brokerOrderId,
         response,
       )
       setState(terminal === undefined ? IntentState.Acknowledged : IntentState.Terminal, response.observedAt, terminal)
@@ -1439,7 +1459,8 @@ const makeHarness = (options: HarnessOptions = {}) => {
           completeEvidence(response),
         ),
       ),
-    recoveryFound: (_intentId, operation, requestHash, brokerOrderId, response, terminal) => {
+    recoveryFound: (_intentId, operation, requestHash, brokerOrderId, response, terminal, order) => {
+      if (order !== undefined) retainedOrders.push(order)
       const found = event(
         operation,
         MutationEventType.RecoveryFound,
@@ -1605,6 +1626,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
     calls: () => ({ submit: submitCalls, cancel: cancelCalls, lookup: lookupCalls }),
     storeReads: () => ({ intent: intentReads, mutation: mutationReads }),
     submittedIntent: () => submittedIntent,
+    retainedOrders: () => retainedOrders,
     lookupClientOrderId: () => lookupClientOrderId,
     intent: () => stored.intent,
     state: () => stored.intent.state,
@@ -1683,6 +1705,7 @@ describe('execution coordinator', () => {
     )
 
     expect(result.settled.eventType).toBe(MutationEventType.SubmitAccepted)
+    expect(harness.retainedOrders()).toEqual([brokerOrder()])
     expect(result.elapsedMs).toBe(40)
     expect(harness.storeReads()).toEqual({ intent: 1, mutation: 0 })
     expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 0 })
@@ -1861,45 +1884,29 @@ describe('execution coordinator', () => {
     expect(harness.state()).toBe(IntentState.Approved)
   })
 
-  test('rejects a dry-run request when its approved risk decision has expired', async () => {
-    const harness = makeHarness()
-    const failure = await Effect.runPromise(
-      harness.provideIntentRead(
-        Effect.gen(function* () {
-          yield* TestClock.adjust(600_000)
-          return yield* Effect.flip(dryRunSubmit(intentId))
-        }),
-      ),
-    )
+  test.each(['dry-run submission', 'submission'] as const)(
+    'rejects %s at exact risk expiry without broker I/O',
+    async (mode) => {
+      const harness = makeHarness()
+      const atExpiry = TestClock.adjust(600_000)
+      const failure =
+        mode === 'dry-run submission'
+          ? await Effect.runPromise(
+              harness.provideIntentRead(atExpiry.pipe(Effect.andThen(Effect.flip(dryRunSubmit(intentId))))),
+            )
+          : await Effect.runPromise(
+              harness.provide(atExpiry.pipe(Effect.andThen(Effect.flip(submit(intentId, 1_000))))),
+            )
 
-    expect(failure).toBeInstanceOf(ExecutionError)
-    expect(failure).toMatchObject({
-      failure: ExecutionFailure.InvalidState,
-      message: `dry-run submission risk decision expired at ${riskDecision.expiresAt}`,
-    })
-    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
-    expect(harness.state()).toBe(IntentState.Approved)
-  })
-
-  test('makes zero POST calls when the risk decision expires exactly at submission', async () => {
-    const harness = makeHarness()
-    const failure = await Effect.runPromise(
-      harness.provide(
-        Effect.gen(function* () {
-          yield* TestClock.adjust(600_000)
-          return yield* Effect.flip(submit(intentId, 1_000))
-        }),
-      ),
-    )
-
-    expect(failure).toBeInstanceOf(ExecutionError)
-    expect(failure).toMatchObject({
-      failure: ExecutionFailure.InvalidState,
-      message: `submission risk decision expired at ${riskDecision.expiresAt}`,
-    })
-    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
-    expect(harness.state()).toBe(IntentState.Approved)
-  })
+      expect(failure).toBeInstanceOf(ExecutionError)
+      expect(failure).toMatchObject({
+        failure: ExecutionFailure.InvalidState,
+        message: `${mode} risk decision expired at ${riskDecision.expiresAt}`,
+      })
+      expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
+      expect(harness.state()).toBe(IntentState.Approved)
+    },
+  )
 
   test('records a durable no-send outcome when the decision expires after SUBMIT_STARTED but before broker I/O', async () => {
     const harness = makeHarness({ afterBeginSubmit: TestClock.adjust(600_000) })
@@ -2140,23 +2147,29 @@ describe('execution coordinator', () => {
     expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 1 })
   })
 
-  test('rejects a submit replay whose committed consistency delay changes', async () => {
-    const harness = makeHarness()
-    const result = await Effect.runPromise(
-      harness.provide(
-        Effect.gen(function* () {
-          yield* submit(intentId, 1_000)
-          return yield* Effect.exit(submit(intentId, 1_001))
-        }),
-      ),
-    )
+  test.each([MutationOperation.Submit, MutationOperation.Cancel])(
+    'rejects a %s replay whose committed consistency delay changes',
+    async (operation) => {
+      const harness = makeHarness()
+      const result = await Effect.runPromise(
+        harness.provide(
+          Effect.gen(function* () {
+            yield* submit(intentId, 1_000)
+            if (operation === MutationOperation.Cancel) yield* cancel(intentId, 1_000)
+            return yield* Effect.exit(
+              operation === MutationOperation.Cancel ? cancel(intentId, 1_001) : submit(intentId, 1_001),
+            )
+          }),
+        ),
+      )
 
-    expect(Exit.isFailure(result)).toBe(true)
-    if (Exit.isFailure(result)) {
-      expect(Cause.pretty(result.cause)).toContain('mutation identity was reused with different request content')
-    }
-    expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 0 })
-  })
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) {
+        expect(Cause.pretty(result.cause)).toContain('mutation identity was reused with different request content')
+      }
+      expect(harness.calls()).toEqual({ submit: 1, cancel: operation === MutationOperation.Cancel ? 1 : 0, lookup: 0 })
+    },
+  )
 
   test('records a canceled LIMIT partial fill without changing the submitted quantity', async () => {
     const harness = makeHarness({
@@ -2230,6 +2243,7 @@ describe('execution coordinator', () => {
     expect(result.found.eventType).toBe(MutationEventType.RecoveryFound)
     expect(harness.calls()).toEqual({ submit: 1, cancel: 1, lookup: 1 })
     expect(harness.state()).toBe(IntentState.Terminal)
+    expect(harness.retainedOrders()).toEqual([])
   })
 
   test('keeps a partially filled mismatched order UNKNOWN after cancellation', async () => {
@@ -2380,7 +2394,12 @@ describe('execution coordinator', () => {
             if (operation === MutationOperation.Submit) {
               yield* harness.mutations.submitUnknown(intentId, requestHash, initialTime)
             } else {
-              yield* harness.mutations.submitAccepted(intentId, requestHash, orderId, evidence(200, initialTime))
+              yield* harness.mutations.submitAccepted(
+                intentId,
+                requestHash,
+                brokerOrder(OrderStatus.Accepted, initialTime),
+                evidence(200, initialTime),
+              )
               yield* harness.mutations.beginCancel(
                 intentId,
                 Result.getOrThrow(prepareCancel(orderId)).requestHash,
@@ -2461,7 +2480,7 @@ describe('execution coordinator', () => {
           yield* harness.mutations.submitAccepted(
             intentId,
             requestHash,
-            orderId,
+            brokerOrder(OrderStatus.Accepted, '1970-01-01T00:00:00.100Z'),
             evidence(200, '1970-01-01T00:00:00.100Z'),
           )
           yield* harness.mutations.beginCancel(
@@ -2569,25 +2588,6 @@ describe('execution coordinator', () => {
     expect(result).toEqual(Result.fail(rejected))
     expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 0 })
     expect(harness.state()).toBe(IntentState.Acknowledged)
-  })
-
-  test('rejects a cancel replay whose committed consistency delay changes', async () => {
-    const harness = makeHarness()
-    const result = await Effect.runPromise(
-      harness.provide(
-        Effect.gen(function* () {
-          yield* submit(intentId, 1_000)
-          yield* cancel(intentId, 1_000)
-          return yield* Effect.exit(cancel(intentId, 1_001))
-        }),
-      ),
-    )
-
-    expect(Exit.isFailure(result)).toBe(true)
-    if (Exit.isFailure(result)) {
-      expect(Cause.pretty(result.cause)).toContain('mutation identity was reused with different request content')
-    }
-    expect(harness.calls()).toEqual({ submit: 1, cancel: 1, lookup: 0 })
   })
 
   test('cancels the exact identified order after its new-exposure risk decision expires', async () => {

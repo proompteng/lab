@@ -526,6 +526,9 @@ const expected = {
       'nix/images/antigravity-cli.nix',
       'nix/images/openai-codex-cli.nix',
       'nix/images/agentrun-tools.nix',
+      'nix/images/agentrun-bayn-uv.sh',
+      'services/bayn/research/pyproject.toml',
+      'services/bayn/research/uv.lock',
       'argocd/applications/agents',
       'docs/agents/ontology',
       'charts/agents',
@@ -651,7 +654,7 @@ describe('Kargo direct-push GitOps contract', () => {
   })
 
   it('uses the current Kargo patch and persists Argo resource health for Stage checks', () => {
-    expect(kargoHelmElement?.version).toBe('1.12.7')
+    expect(kargoHelmElement?.version).toBe('1.12.8')
     expect(kargoHelmValues.global.systemResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global.sharedResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global).not.toHaveProperty('clusterSecretsNamespace')
@@ -907,6 +910,34 @@ describe('Kargo direct-push GitOps contract', () => {
 
     expect(git?.includePaths).toEqual(includePaths)
     expect(git?.excludePaths).toEqual(excludePaths)
+  })
+
+  it('withholds all five Agents aliases until the Nix receipts, rendered values and Anypi succeed', () => {
+    const values = agentsBuildWorkflow.jobs['write-values']
+    const publish = agentsBuildWorkflow.jobs['publish-kargo-receipts']
+    expect(values.needs).toEqual(['controller-image', 'control-plane-image', 'agents-shell-image', 'runner-image'])
+    expect(publish.needs).toEqual(['write-values', 'anypi-image'])
+    for (const job of [values, publish]) {
+      expect(job.if).toBe(
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'",
+      )
+      expect(job['continue-on-error']).toBeUndefined()
+    }
+    expect(values.steps.at(-1)).toMatchObject({
+      uses: 'actions/upload-artifact@v6',
+      with: { name: 'agents-values', 'if-no-files-found': 'error' },
+    })
+    expect(values.steps.at(-1).if).toBeUndefined()
+    expect(values.steps.at(-1)['continue-on-error']).toBeUndefined()
+    expect(publish.steps.at(-2)).toMatchObject({
+      id: 'anypi-receipt',
+      run: expect.stringContaining('--defer-kargo-tag'),
+    })
+    expect(
+      publish.steps.at(-1).run.match(/^\s*publish_receipt "\$\{[A-Z_]+_IMAGE\}" "\$\{[A-Z_]+_REFERENCE\}"$/gm),
+    ).toHaveLength(5)
+    expect(publish.steps.at(-1).if).toBeUndefined()
+    expect(publish.steps.at(-1)['continue-on-error']).toBeUndefined()
   })
 
   it('pairs promoted Redis bootstrap selection with the matching publisher and Warehouse', () => {

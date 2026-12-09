@@ -4,6 +4,7 @@ import { Context, Effect, Layer } from 'effect'
 
 import { resolveAgentRunAdmissionConfig } from '../agents-controller/controller-config'
 import { extractProviderSecretEnvNames } from '../agents-controller/policy'
+import { isUncappedAgent } from '../agents-controller/queue-state'
 import { resolveAgentRunnerDefaultsConfig } from '../agents-controller/runtime-config'
 import { resolveWorkloadImage } from '../agents-controller/workload-image'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
@@ -81,6 +82,7 @@ type AgentRunKubernetesServiceDefinition = {
   readonly evaluateAdmissionLimits: (
     kube: KubernetesClient,
     namespace: string,
+    agent: string,
     repository: string | null,
     config: Pick<AgentRunSubmissionConfig, 'admissionNamespaces' | 'concurrency' | 'queue' | 'rate'>,
     now: number,
@@ -129,6 +131,7 @@ export type AgentRunSubmissionConfig = {
   readonly concurrency: {
     readonly perNamespace: number
     readonly cluster: number
+    readonly uncappedAgents: ReadonlySet<string>
   }
   readonly queue: {
     readonly perNamespace: number
@@ -264,7 +267,7 @@ const parseTimestampMs = (value: unknown): number | null => {
   return null
 }
 
-export const makeAgentRunRuntimeConfigService = (
+const makeAgentRunRuntimeConfigService = (
   options: AgentRunRuntimeConfigOptions = {},
 ): AgentRunRuntimeConfigServiceDefinition => {
   const env = options.env ?? process.env
@@ -648,6 +651,7 @@ const checkAdmissionRateLimits = (
 const evaluateAdmissionLimits = async (
   kube: KubernetesClient,
   namespace: string,
+  agent: string,
   repository: string | null,
   config: Pick<AgentRunSubmissionConfig, 'admissionNamespaces' | 'concurrency' | 'queue' | 'rate'>,
   now: number,
@@ -674,16 +678,18 @@ const evaluateAdmissionLimits = async (
   for (const result of results) {
     const items = Array.isArray(result.list.items) ? (result.list.items as Record<string, unknown>[]) : []
     for (const run of items) {
+      const runAgent = asString(readNested(run, ['spec', 'agentRef', 'name']))
+      const countsTowardConcurrency = !isUncappedAgent(config.concurrency.uncappedAgents, result.namespace, runAgent)
       const phaseRaw = asString(readNested(run, ['status', 'phase'])) ?? 'Pending'
       const phase = phaseRaw.trim().toLowerCase()
       const isRunning = phase === RUNNING_PHASE
       const isQueued = QUEUED_PHASES.has(phase)
 
-      if (isRunning) runningCluster += 1
+      if (isRunning && countsTowardConcurrency) runningCluster += 1
       if (isQueued) queuedCluster += 1
 
       if (result.namespace === namespace) {
-        if (isRunning) runningNamespace += 1
+        if (isRunning && countsTowardConcurrency) runningNamespace += 1
         if (isQueued) queuedNamespace += 1
       }
 
@@ -704,7 +710,8 @@ const evaluateAdmissionLimits = async (
     recordQueueDepth(queuedRepo, { scope: 'repo', repository: normalizedRepo, namespace })
   }
 
-  if (config.concurrency.perNamespace > 0 && runningNamespace >= config.concurrency.perNamespace) {
+  const checkConcurrency = !isUncappedAgent(config.concurrency.uncappedAgents, namespace, agent)
+  if (checkConcurrency && config.concurrency.perNamespace > 0 && runningNamespace >= config.concurrency.perNamespace) {
     return {
       ok: false,
       status: 429,
@@ -713,7 +720,12 @@ const evaluateAdmissionLimits = async (
     }
   }
 
-  if (includeCluster && config.concurrency.cluster > 0 && runningCluster >= config.concurrency.cluster) {
+  if (
+    checkConcurrency &&
+    includeCluster &&
+    config.concurrency.cluster > 0 &&
+    runningCluster >= config.concurrency.cluster
+  ) {
     return {
       ok: false,
       status: 429,
@@ -763,7 +775,7 @@ const kubeEffect = <A>(
     catch: (cause) => new AgentRunKubeError({ operation, resource, namespace, cause }),
   })
 
-export const makeAgentRunSubmitLayer = (deps: AgentRunsApiDependencies) =>
+const makeAgentRunSubmitLayer = (deps: AgentRunsApiDependencies) =>
   Layer.mergeAll(
     Layer.succeed(AgentRunStoreService, makeAgentRunStoreService(deps.storeFactory)),
     Layer.succeed(AgentRunKubernetesService, {
@@ -794,9 +806,9 @@ export const makeAgentRunSubmitLayer = (deps: AgentRunsApiDependencies) =>
         kubeEffect('get-vcs-provider', RESOURCE_MAP.VersionControlProvider, namespace, () =>
           kube.get(RESOURCE_MAP.VersionControlProvider, name, namespace),
         ),
-      evaluateAdmissionLimits: (kube, namespace, repository, config, now, recordQueueDepth) =>
+      evaluateAdmissionLimits: (kube, namespace, agent, repository, config, now, recordQueueDepth) =>
         kubeEffect('evaluate-admission-limits', RESOURCE_MAP.AgentRun, namespace, () =>
-          evaluateAdmissionLimits(kube, namespace, repository, config, now, recordQueueDepth),
+          evaluateAdmissionLimits(kube, namespace, agent, repository, config, now, recordQueueDepth),
         ),
       createAgentRun: (kube, resource, namespace) =>
         kubeEffect('create-agent-run', RESOURCE_MAP.AgentRun, namespace, () =>
@@ -846,7 +858,7 @@ const parseDryRunQuery = (request: Request) => {
   throw new Error('dryRun must be true, false, or All')
 }
 
-export const createAgentRunResource = (
+const createAgentRunResource = (
   parsed: AgentRunPayload,
   deliveryId: string,
   runIdempotencyKey: string,
@@ -896,15 +908,6 @@ export const createAgentRunResource = (
   },
 })
 
-export const submitAgentRun = async (
-  request: Request,
-  deps: AgentRunsApiDependencies,
-): Promise<AgentRunSubmitSuccess> => {
-  const result = await Effect.runPromise(submitAgentRunEffect(request, deps).pipe(Effect.result))
-  if (result._tag === 'Failure') throw result.failure
-  return result.success
-}
-
 type AgentRunSubmitServices =
   | AgentRunStoreService
   | AgentRunKubernetesService
@@ -921,7 +924,7 @@ export const submitAgentRunEffect = (
 ): Effect.Effect<AgentRunSubmitSuccess, AgentRunSubmitError> =>
   submitAgentRunWithServicesEffect(request).pipe(Effect.provide(makeAgentRunSubmitLayer(deps)))
 
-export const submitAgentRunWithServicesEffect = (
+const submitAgentRunWithServicesEffect = (
   request: Request,
 ): Effect.Effect<AgentRunSubmitSuccess, AgentRunSubmitError, AgentRunSubmitServices> =>
   Effect.gen(function* () {
@@ -1269,6 +1272,7 @@ export const submitAgentRunWithServicesEffect = (
           const admission = yield* kubernetes.evaluateAdmissionLimits(
             kube,
             parsed.namespace,
+            parsed.agentRef.name,
             admissionRepository,
             submissionConfig,
             admissionNow,

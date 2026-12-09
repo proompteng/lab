@@ -5,10 +5,10 @@ catalog. Its links pin each definition and analysis to merged evidence. This cat
 it for execution, readiness, risk, reconciliation, or capital authority. A replay benchmark, catalog tag, or audit
 result cannot authorize an order.
 
-The Agents ontology CronJob does not publish this seed. For experiment history, use the reviewed
-[Git ledger](../../../services/bayn/research/experiments/ledger.jsonl). Bayn does not define a
-`public.research_experiments` relation. Do not schedule catalog publication against that name before a
-reviewed, SELECT-only standby projection is available. See the [AgentRun memory loop](../../agents/compounding-memory.md).
+The Agents ontology CronJob does not publish this seed. Migration 0233 defines `public.research_experiments`
+and grants SELECT to `bayn_audit_ro` if the role exists. Use the saved `Bayn: Alpha research experiment ledger`
+analysis after verifying the table and its grants on the registered standby. If it is unavailable, use the
+verified [private experiment archive](../../../services/bayn/research/README.md#experiment-storage).
 
 ## Onboard the standby and mint a token
 
@@ -72,11 +72,12 @@ Seed acronym names and `Bayn:` analysis names are reserved keys for this sync. U
 
 ### SQL parameters and limits
 
-All analyses bind `$1` as the verified account ID (`text`), `$2` as the inclusive start, and `$3` as the exclusive
-end (both `timestamptz`). Use driver bind parameters, never interpolation. Use an increasing bounded window and
-America/New_York midnights for a full execution date. Cash fee settlement uses the corresponding half-open range
-of New York economic dates, with `$3` also the posting cutoff. Pass account identity only at query time; never store
-it or the result rows in the catalog. The selected SQL is PostgreSQL, not ClickHouse or broker API data.
+Each analysis documents its bind parameters in its description. Account-scoped analyses bind `$1` to the verified
+account ID. The research experiment ledger binds `$1` to a verdict filter and uses UTC `recorded_at` bounds.
+Bind `$2` and `$3` to the inclusive start and exclusive end as `timestamptz`. Use driver bind parameters and an
+increasing bounded window. Use America/New_York midnights for a full execution date. Cash fee settlement uses the
+same half-open range for economic dates, with `$3` also the posting cutoff. Supply account identity only at query
+time. Keep account identities and result rows out of the catalog. The analyses query PostgreSQL.
 
 These are read-only exemplars, not dashboards that execute automatically. Use explicit columns, `public.*` relation
 names, and the reviewed read-only SQL subset; no wildcard projections, comments, locking clauses, or side-effecting

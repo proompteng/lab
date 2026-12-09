@@ -4,9 +4,10 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
 import { asRecord } from '../server/primitives'
-import { COLAB_DISCOVERY_TIMEOUT_MS } from './config'
+import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_QUOTA_WAIT_TIMEOUT_MS } from './config'
 import { ColabError } from './errors'
 import {
+  colabToolErrorCode,
   creationRejectedResult,
   isNotFoundResult,
   toolPayload,
@@ -69,9 +70,129 @@ type Reservation = {
   updatedAt: number
 }
 
+export type ColabRateLimitOptions = {
+  createRuntimePerMinute?: number
+  executeCodePerMinute?: number
+  windowMs?: number
+  waitTimeoutMs?: number
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+}
+
 export type ColabRuntimePolicyOptions = {
   unobservedTtlMs?: number
   now?: () => number
+  rateLimits?: ColabRateLimitOptions
+}
+
+const DEFAULT_RATE_WINDOW_MS = 62_000
+
+const abortableSleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+
+type LimiterWaiter = {
+  signal: AbortSignal
+  beforeDispatch?: () => Promise<unknown>
+  resolve: (value: unknown) => void
+  reject: (reason: unknown) => void
+  onAbort: () => void
+}
+
+type SlidingWindowLimiter = <T = void>(signal: AbortSignal, beforeDispatch?: () => Promise<T>) => Promise<T>
+
+const createSlidingWindowLimiter = (
+  limit: number | undefined,
+  windowMs: number,
+  now: () => number,
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>,
+): SlidingWindowLimiter => {
+  if (!limit || limit <= 0) {
+    return async <T = void>(signal: AbortSignal, beforeDispatch?: () => Promise<T>): Promise<T> => {
+      signal.throwIfAborted()
+      return (beforeDispatch ? await beforeDispatch() : undefined) as T
+    }
+  }
+  const timestamps: number[] = []
+  const waiters: LimiterWaiter[] = []
+  let active = false
+
+  const drain = () => {
+    while (!active && waiters.length > 0) {
+      const next = waiters.shift()!
+      next.signal.removeEventListener('abort', next.onAbort)
+      if (next.signal.aborted) {
+        next.reject(next.signal.reason)
+        continue
+      }
+      active = true
+      void (async () => {
+        try {
+          for (;;) {
+            next.signal.throwIfAborted()
+            const current = now()
+            while (timestamps.length > 0 && current - timestamps[0]! >= windowMs) {
+              timestamps.shift()
+            }
+            if (timestamps.length < limit) {
+              const value = next.beforeDispatch ? await next.beforeDispatch() : undefined
+              next.signal.throwIfAborted()
+              const dispatchedAt = now()
+              while (timestamps.length > 0 && dispatchedAt - timestamps[0]! >= windowMs) {
+                timestamps.shift()
+              }
+              timestamps.push(dispatchedAt)
+              next.resolve(value)
+              return
+            }
+            const waitMs = Math.max(1, timestamps[0]! + windowMs - current)
+            await sleep(waitMs, next.signal)
+          }
+        } catch (error) {
+          next.reject(error)
+        } finally {
+          active = false
+          drain()
+        }
+      })()
+    }
+  }
+
+  return <T = void>(signal: AbortSignal, beforeDispatch?: () => Promise<T>) =>
+    new Promise<T>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason)
+        return
+      }
+      const waiter: LimiterWaiter = {
+        signal,
+        beforeDispatch,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        onAbort: () => {
+          const index = waiters.indexOf(waiter)
+          if (index !== -1) {
+            waiters.splice(index, 1)
+            reject(signal.reason)
+          }
+        },
+      }
+      signal.addEventListener('abort', waiter.onAbort, { once: true })
+      waiters.push(waiter)
+      drain()
+    })
 }
 
 const forbidden = () =>
@@ -389,6 +510,42 @@ export const createColabRuntimePolicy = (
 ) => {
   const unobservedTtlMs = options.unobservedTtlMs ?? DEFAULT_UNOBSERVED_RESERVATION_TTL_MS
   const now = options.now ?? Date.now
+  const rateWindowMs = options.rateLimits?.windowMs ?? DEFAULT_RATE_WINDOW_MS
+  const quotaWaitTimeoutMs = options.rateLimits?.waitTimeoutMs ?? COLAB_QUOTA_WAIT_TIMEOUT_MS
+  const rateSleep = options.rateLimits?.sleep ?? abortableSleep
+  const createLimiter = createSlidingWindowLimiter(
+    options.rateLimits?.createRuntimePerMinute,
+    rateWindowMs,
+    now,
+    rateSleep,
+  )
+  const executeLimiter = createSlidingWindowLimiter(
+    options.rateLimits?.executeCodePerMinute,
+    rateWindowMs,
+    now,
+    rateSleep,
+  )
+  const acquireRateSlot = async <T>(
+    limiter: SlidingWindowLimiter,
+    signal: AbortSignal,
+    beforeDispatch: () => Promise<T>,
+  ): Promise<T> => {
+    const waitDeadline = AbortSignal.timeout(quotaWaitTimeoutMs)
+    const waitSignal = AbortSignal.any([signal, waitDeadline])
+    try {
+      return await limiter(waitSignal, beforeDispatch)
+    } catch (error) {
+      if (waitDeadline.aborted && !signal.aborted) {
+        throw new ColabError(
+          'colab_rate_limit_timeout',
+          'Timed out waiting for Colab per-minute request quota.',
+          true,
+          'RATE_LIMITED',
+        )
+      }
+      throw error
+    }
+  }
   // Keep reservations after the call returns until Google lists the runtime, confirms a rejection, or the
   // unobserved grace window expires without the runtime ever appearing in a non-paginated list_runtimes check.
   const reservations = new Map<string, Reservation>()
@@ -497,7 +654,10 @@ export const createColabRuntimePolicy = (
 
     if (name === 'delete_session' || name === 'execute_code') {
       validateSessionToolArgs(args, normalizedCaller, { requireSession: name === 'delete_session' })
-      const token = await upstream.getToken()
+      const token =
+        name === 'execute_code'
+          ? await acquireRateSlot(executeLimiter, context.signal, () => upstream.getToken())
+          : await upstream.getToken()
       return upstream.callTool(name, args, token, context)
     }
 
@@ -522,7 +682,12 @@ export const createColabRuntimePolicy = (
       const list = await upstream.callTool('list_runtimes', {}, token, context, COLAB_DISCOVERY_TIMEOUT_MS)
       const payload = admissionRuntimeListSchema.safeParse(toolPayload(list))
       if (list.isError || !payload.success) {
-        throw new ColabError('colab_runtime_count_unavailable', 'Could not verify the current Colab runtime count.')
+        throw new ColabError(
+          'colab_runtime_count_unavailable',
+          'Could not verify the current Colab runtime count.',
+          false,
+          list.isError ? colabToolErrorCode(list) : undefined,
+        )
       }
       const active = new Set('runtimes' in payload.data ? payload.data.runtimes.map((runtime) => runtime.name) : [])
       const existing = reservations.get(resource)
@@ -579,13 +744,34 @@ export const createColabRuntimePolicy = (
     await check
 
     let rejected = false
+    let upstreamInvoked = false
     let result: CallToolResult
     try {
-      result = await upstream.callTool(name, { ...parsed.data, requestId, runtimeId: id }, token, context)
+      const createToken = await acquireRateSlot(createLimiter, context.signal, () => upstream.getToken())
+      upstreamInvoked = true
+      result = await upstream.callTool(name, { ...parsed.data, requestId, runtimeId: id }, createToken, context)
       // A retry rejection (e.g. HTTP 429/401 or error) does not cancel an original in-flight creation at Google;
       // retain the uncertain reservation so the concurrency cap cannot be exceeded.
       rejected = !isRetry && creationRejectedResult(result)
+      if (!isRetry && result.isError && !rejected) {
+        try {
+          const probe = await upstream.callTool(
+            'get_runtime',
+            { name: resource },
+            createToken,
+            context,
+            COLAB_DISCOVERY_TIMEOUT_MS,
+          )
+          if (isNotFoundResult(probe)) rejected = true
+        } catch {
+          // Keep the conservative unobserved reservation if NOT_FOUND cannot be confirmed.
+        }
+      }
     } catch (error) {
+      if (!upstreamInvoked) {
+        rejected = !isRetry
+        throw error
+      }
       if (error instanceof ColabError && error.creationRejected) {
         rejected = !isRetry
         throw error
@@ -593,6 +779,8 @@ export const createColabRuntimePolicy = (
       throw new ColabError(
         'colab_runtime_creation_unconfirmed',
         `Colab did not confirm creation of ${resource}. Check list_runtimes before trying again.`,
+        false,
+        error instanceof ColabError ? error.errorCode : undefined,
       )
     } finally {
       if (rejected) reservations.delete(resource)

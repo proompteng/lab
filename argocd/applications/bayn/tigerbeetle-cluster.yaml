@@ -10,7 +10,7 @@ spec:
   replicas: 3
   image:
     repository: ghcr.io/tigerbeetle/tigerbeetle
-    tag: "0.17.9@sha256:48f623f9c1e9b6cc44d77ca93634595ae99cce3246ded418763eb1a62eee45e9"
+    tag: "0.18.0@sha256:a5ee515425b9e9accb948f549dc40c13dab5157957c91062916d8b74a86f28b8"
     pullPolicy: IfNotPresent
   storage:
     className: local-path

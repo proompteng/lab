@@ -105,7 +105,7 @@ export const awaitJevInferenceDispatch = (scope: JevInferenceController, previou
         (): JevInferenceWatchResult => ({ active: true, pending: previous, dispatch: [] }),
       )
     }),
-  ).pipe(withObservedStage('bayn.jev.watch', { dependency: 'postgresql' }))
+  ).pipe(withObservedStage('bayn.jev.watch', { dependency: 'postgresql', slowAfterMs: null }))
 
 const jobFromRow = (row: typeof WorkRow.Type): JevInferenceJob => ({
   schemaVersion: 'bayn.jev-inference-job.v1',

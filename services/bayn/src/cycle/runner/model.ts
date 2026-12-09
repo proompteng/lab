@@ -6,6 +6,8 @@ import type { AutonomousCycle, CycleExecutionPolicy } from '../model'
 import type { CycleAcquireReceipt, CycleDecisionBindingEvidence } from '../store/model'
 import type { CycleWaitingDetails, DecisionReadiness, DecisionReadinessReason } from './readiness'
 import type { AdmissionProtectionEvidence, ClosedEntryWindow } from './pass-observation'
+import type { MarketHours } from '../../market-hours'
+import type { IsoDateSchema } from '../../schemas'
 
 export type { CycleWaitReason } from './readiness'
 
@@ -17,6 +19,17 @@ export class CycleDecisionBuildError extends Data.TaggedError('CycleDecisionBuil
   readonly cause?: unknown
 }> {}
 
+export type EntryWindowReadiness = DecisionReadiness & {
+  readonly reason: DecisionReadinessReason.SignalWindowObserved | DecisionReadinessReason.NoEligibleCandidate
+  readonly availableAt: string
+}
+
+export interface EntryWindowContext {
+  readonly calendar: MarketHours
+  readonly sessionDate: typeof IsoDateSchema.Type
+  readonly observedAt: string
+}
+
 export interface CycleRunContext<R = never> {
   readonly cycleBindingId: string
   readonly strategyName: 'jev'
@@ -27,8 +40,11 @@ export interface CycleRunContext<R = never> {
     CycleExecutionPolicy,
     { readonly schemaVersion: 'bayn.autonomous-cycle-execution-policy.v3' }
   >
-  /** Known next signal boundary from durable entry consumption, not a claim that source rows have arrived. */
-  readonly nextEntryWindowDueAt: (cycleId: string) => Effect.Effect<Option.Option<string>, CycleDecisionBuildError, R>
+  /** Strategy eligibility and durable consumption bound admission; source arrival is verified by the later decision. */
+  readonly nextEntryWindowReadiness: (
+    cycleId: string,
+    context: EntryWindowContext,
+  ) => Effect.Effect<Option.Option<EntryWindowReadiness>, CycleDecisionBuildError, R>
   readonly buildDecision: (
     cycle: AutonomousCycle,
     reconciliationCompleted?: Effect.Effect<void>,
@@ -61,10 +77,7 @@ export type CycleRunResult =
       readonly outcome: 'ALREADY_TERMINAL'
       readonly observedAt: string
       readonly cycle: AutonomousCycle
-      readonly readiness?: DecisionReadiness & {
-        readonly reason: DecisionReadinessReason.SignalWindowObserved
-        readonly availableAt: string
-      }
+      readonly readiness?: EntryWindowReadiness
     }
   | ({
       readonly outcome: 'RECOVERED'

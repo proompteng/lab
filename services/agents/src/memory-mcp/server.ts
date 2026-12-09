@@ -6,7 +6,8 @@ import { z } from 'zod'
 import { BodyTooLargeError, readBoundedText } from '../auto-ontology-mcp/body'
 import { McpRunIdentityError, type MemoryMcpRunIdentity } from '../server/mcp-run-identity'
 import { MEMORY_MCP_GATEWAY } from './config'
-import { getMemoryMcpTool, memoryMcpTools, MemoryToolError, type MemoryStore } from './tools'
+import type { ResearchExperimentUpsert } from './research-experiments'
+import { createMemoryMcpTools, MemoryToolError, type MemoryStore } from './tools'
 
 export const maxMemoryMcpRequestBytes = 32 * 1024
 
@@ -19,9 +20,13 @@ const toolError = (code: string, message: string): CallToolResult => ({
   structuredContent: { error: code },
 })
 
-export const createMemoryMcpHandler =
-  (options: { verify: (token: string) => Promise<MemoryMcpRunIdentity>; store: MemoryStore }) =>
-  async (request: Request) => {
+export const createMemoryMcpHandler = (options: {
+  verify: (token: string) => Promise<MemoryMcpRunIdentity>
+  store: MemoryStore
+  upsertExperiment?: ResearchExperimentUpsert
+}) => {
+  const tools = createMemoryMcpTools(options.upsertExperiment)
+  return async (request: Request) => {
     const path = new URL(request.url).pathname
     if (request.method === 'GET' && path === '/healthz') return json(200, { status: 'ok' })
     if (path !== '/mcp') return json(404, { error: 'not_found' })
@@ -59,9 +64,14 @@ export const createMemoryMcpHandler =
     if (Array.isArray(parsedBody)) return json(400, { error: 'batch_not_supported' })
 
     const server = new Server({ name: MEMORY_MCP_GATEWAY, version: '1.0.0' }, { capabilities: { tools: {} } })
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: memoryMcpTools }))
+    const available = identity.memoryReadOnly
+      ? tools.filter(({ definition }) => definition.annotations?.readOnlyHint === true)
+      : tools
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: available.map(({ definition }) => definition),
+    }))
     server.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
-      const tool = getMemoryMcpTool(message.params.name)
+      const tool = available.find(({ definition }) => definition.name === message.params.name)
       if (!tool) return toolError('tool_not_exposed', 'Requested tool is not exposed.')
       try {
         const result = await tool.call(message.params.arguments ?? {}, {
@@ -88,3 +98,4 @@ export const createMemoryMcpHandler =
       await server.close()
     }
   }
+}

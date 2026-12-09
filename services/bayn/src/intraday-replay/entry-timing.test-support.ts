@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import { sha256 } from '../hash'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import type { ExecutionDecisionDocument } from '../shadow-decision-contract'
+import { ObservedStageOutcome, observedStageOutcomeAttribute } from '../telemetry'
 
 const ms = 1_000_000n
 type Attribute = { key: string; value: Record<string, unknown> }
@@ -49,9 +50,10 @@ export const nativeEntryTimingFixture = (decision: ExecutionDecisionDocument, so
       attribute('bayn.native_wall.clock', 'effect.Clock.currentTimeMillis'),
       attribute('bayn.native_wall.started_at', instant(start)),
       attribute('bayn.native_wall.finished_at', instant(end)),
+      attribute(observedStageOutcomeAttribute, ObservedStageOutcome.Succeeded),
       ...attributes,
     ],
-    status: { code: 'STATUS_CODE_OK' },
+    status: {},
   })
   const spans = [
     span('bayn.execution.cycle-pass', 1, undefined, observed - ms, commitNanos + 300n),
@@ -97,16 +99,38 @@ export const nativeEntryTimingFixture = (decision: ExecutionDecisionDocument, so
     existing.value = value
   }
   const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
-  const input = (document: unknown = decision) => {
-    const traceBytes = encode(trace)
+  const pinnedInput = (planningTrace: unknown, bindingTrace: unknown, document: unknown) => {
+    const planningTraceBytes = encode(planningTrace)
+    const bindingTraceBytes = encode(bindingTrace)
     const decisionBytes = encode(document)
     return {
-      traceBytes,
+      planningTraceBytes,
+      bindingTraceBytes,
       decisionBytes,
-      traceSha256: sha256(traceBytes),
+      planningTraceSha256: sha256(planningTraceBytes),
+      bindingTraceSha256: sha256(bindingTraceBytes),
       decisionSha256: sha256(decisionBytes),
       sourceRevision,
     }
   }
-  return { decision, target, observed, created, commitNanos, trace, spans, byName, set, input, encode }
+  const input = (document: unknown = decision) => pinnedInput(trace, trace, document)
+  const deferred = () => {
+    const planning = structuredClone(byName('bayn.jev.batch-plan'))
+    const planningPass = structuredClone(byName('bayn.execution.cycle-pass'))
+    planningPass.endTimeUnixNano = planning.endTimeUnixNano
+    set(planningPass, 'bayn.native_wall.finished_at', { stringValue: instant(BigInt(planning.endTimeUnixNano)) })
+    const later = structuredClone(spans.filter((value) => value.name !== planning.name))
+    for (const value of later) value.traceId = Buffer.alloc(16, 8).toString('base64')
+    const bindingPass = later.find((value) => value.name === planningPass.name)
+    if (bindingPass === undefined) throw new Error('Missing deferred cycle pass')
+    bindingPass.startTimeUnixNano = String(created - ms)
+    set(bindingPass, 'bayn.native_wall.started_at', { stringValue: instant(created - ms) })
+    const envelope = (items: TestSpan[]) => ({
+      batches: [{ resource: structuredClone(resource), scopeSpans: [{ scope: { name: 'effect' }, spans: items }] }],
+    })
+    const planningTrace = envelope([planningPass, planning])
+    const bindingTrace = envelope(later)
+    return { planningTrace, bindingTrace, input: () => pinnedInput(planningTrace, bindingTrace, decision) }
+  }
+  return { decision, target, observed, created, commitNanos, trace, spans, byName, set, input, deferred, encode }
 }

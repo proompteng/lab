@@ -23,6 +23,15 @@ files and commits made during the run. It does not include file contents or patc
 from the bounded runner heartbeat in Pod logs. Completed runs use the terminal snapshot in AgentRun status
 when available. The output identifies unavailable telemetry and includes the last heartbeat time.
 
+In Grafana's **Agents Trajectories & Harness Health** dashboard, enter an exact AgentRun name to see the
+prompt-cache ratio from its heartbeats and the Tempo link for each Codex turn. A turn trace starts at
+`codex.turn.start`; its `codex.turn` span records elapsed time, token usage since the previous turn's
+reported total, and completed tool failures. Use `agent.run.name` to find turns in Tempo and
+`agent.run.trace_id` to correlate them with the run anchor. The heartbeat retains the run anchor's trace ID.
+Run identities stay in logs and traces rather than Prometheus labels. The active-age percentiles use
+running AgentRuns with known start times at the last controller snapshot. Completed duration percentiles
+use terminal observations.
+
 These two commands can also use the Agents HTTP service. Use an HTTPS URL or a local port-forward and set
 `AGENTCTL_TOKEN` to a Kubernetes API bearer token for the operator identity, not a gRPC shared token.
 
@@ -35,8 +44,8 @@ agentctl --server https://agents.k8s.proompteng.ai -n agents inspect my-run
 - `GET /v1/agent-runs/:name/steering` returns the current snapshot and the directive queue. Use
   `snapshot=false` to read the queue alone. Both endpoints accept `namespace`, defaulting to `agents`.
 - The Agents MCP tools `inspect_agent_run` and `steer_agent_run` take the Kubernetes resource name, not a
-  projection ID. The control-plane MCP endpoint requires the operator bearer token for these tools. Private
-  Agents Shell MCP uses its existing authenticated operator scopes and namespace limits.
+  projection ID. A URL-only control-plane MCP connection can create and read projection records but cannot
+  inspect or steer. Use the [authenticated operator connection](codex-mcp-agents.md#authenticated-inspection-and-steering).
 
 ## What an acknowledgement means
 
@@ -75,4 +84,6 @@ Use the controller's existing ConfigMap permissions and grant only the control-p
 `create` on TokenReviews and SubjectAccessReviews. Set `AGENTS_STEERING_RUNNER_PORT` and
 `AGENTS_STEERING_RUNNER_URL` for the controller and route the internal service to that port. The production
 GitOps configuration does this. A missing or temporarily unreachable steering endpoint does not fail a
-normal runner turn.
+normal runner turn. Codex and Google keep steering transport failures out of heartbeat `lastError`.
+Their `steering_unavailable` warning distinguishes three consecutive failed polls from acknowledgement
+failures, with at most one warning per operation every five minutes. Directive rejections still have their own status.

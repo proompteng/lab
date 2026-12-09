@@ -80,23 +80,3 @@ export const resolveFeatureFlagsClientConfig = (env: EnvSource = process.env): F
     normalizeEnvValue(readAgentsEnv(env, 'AGENTS_FEATURE_FLAGS_NAMESPACE')) ?? DEFAULT_FEATURE_FLAGS_NAMESPACE,
   entityId: normalizeEnvValue(readAgentsEnv(env, 'AGENTS_FEATURE_FLAGS_ENTITY_ID')) ?? DEFAULT_FEATURE_FLAGS_ENTITY_ID,
 })
-
-export const validateIntegrationsConfig = (env: EnvSource = process.env) => {
-  const agentComms = resolveAgentCommsSubscriberConfig(env)
-  if (!agentComms.disabled) {
-    try {
-      new URL(agentComms.natsUrl)
-    } catch {
-      throw new Error(`NATS_URL is invalid: ${agentComms.natsUrl}`)
-    }
-  }
-
-  const featureFlags = resolveFeatureFlagsClientConfig(env)
-  if (featureFlags.endpoint) {
-    try {
-      new URL(featureFlags.endpoint)
-    } catch {
-      throw new Error(`AGENTS_FEATURE_FLAGS_URL is invalid: ${featureFlags.endpoint}`)
-    }
-  }
-}

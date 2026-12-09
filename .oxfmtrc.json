@@ -38,7 +38,7 @@
     "schemas",
     "docs/bayn/evidence/2026-11-27-etf-canary-macro-v2/{freeze,results}.json",
     "docs/bayn/evidence/2026-11-27-10yr-etf-overnight-vs-intraday/{freeze,results}.json",
-    "services/bayn/research/experiments/receipts/alpha14-{development,models}-cpu.json",
+    "services/bayn/research/experiments/studies/alpha14/{development,models}-cpu.json",
     "services/facteur/internal/facteurpb",
     "services/dernier/vendor",
     "apps/froussard/src/proto",

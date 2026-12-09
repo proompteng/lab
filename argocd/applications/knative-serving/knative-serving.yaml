@@ -4,7 +4,13 @@ metadata:
   name: knative-serving
   namespace: knative-serving
 spec:
-  version: 1.24.0
+  version: 1.24.1
+  # The Operator bundles 1.24.0. Use the complete upstream patch manifests.
+  manifests:
+    - URL: https://github.com/knative/serving/releases/download/knative-v${VERSION}/serving-crds.yaml
+    - URL: https://github.com/knative/serving/releases/download/knative-v${VERSION}/serving-core.yaml
+    - URL: https://github.com/knative/serving/releases/download/knative-v${VERSION}/serving-hpa.yaml
+    - URL: https://github.com/knative/serving/releases/download/knative-v${VERSION}/serving-post-install-jobs.yaml
   high-availability:
     replicas: 5
   ingress:
@@ -17,6 +23,7 @@ spec:
       min-non-active-revisions: "2"
       max-non-active-revisions: "5"
     features:
+      kubernetes.podspec-fieldref: "enabled"
       kubernetes.podspec-nodeselector: "enabled"
     certmanager:
       issuerRef: |

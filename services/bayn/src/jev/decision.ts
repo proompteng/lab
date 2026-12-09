@@ -8,7 +8,7 @@ import { canonicalHashV1Result } from '../hash'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import type { StrategyDefinition } from '../strategy/core'
-import { JevBatchPlanSchema, JevBatchResultSchema, usableEntryBatchInferences } from './batch'
+import { JevBatchPlanSchema, JevBatchResultSchema, usablePreparedJevBatchInferences } from './batch'
 import { JevContractError } from './contract'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { JevObservationSchema } from './observation-contract'
@@ -121,14 +121,14 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
     const prepared = typeof input === 'object' && input !== null ? decisionPreparations.get(input) : undefined
     const evidence =
       prepared?.evidence ?? (yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input))
-    const { observation, plan } =
+    const { observation, preparedPlan } =
       prepared === undefined
         ? yield* reproduceJevTradingSignalBatchEvidence(evidence.observation, evidence.batchPlan)
-        : { observation: prepared.batch.source.verified, plan: prepared.batch.plan }
+        : { observation: prepared.batch.source.verified, preparedPlan: prepared.batch.preparedPlan }
     if (observation.schemaVersion !== 'bayn.jev-observation.v1')
       return yield* unavailable('Native Jev decisions require native observations')
-    const inferences = yield* usableEntryBatchInferences(
-      plan,
+    const inferences = yield* usablePreparedJevBatchInferences(
+      preparedPlan,
       evidence.batchResult,
       Date.parse(evidence.decidedAt),
       expectedVersion,

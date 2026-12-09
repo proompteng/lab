@@ -42,6 +42,19 @@ spec:
         comment: Read-only profitability audit and observation evidence
         passwordSecret:
           name: bayn-audit-ro-db
+      - name: bayn_research_writer
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 6
+        comment: Scoped Alpha research experiment ledger writer
+        passwordSecret:
+          name: bayn-research-writer-db
   primaryUpdateStrategy: unsupervised
   primaryUpdateMethod: switchover
   affinity:
@@ -77,23 +90,27 @@ spec:
       encoding: UTF8
       dataChecksums: true
   postgresql:
+    shared_preload_libraries:
+      - pg_stat_statements
     synchronous:
       method: any
       number: 1
       dataDurability: required
     parameters:
       jit: "off"
-      shared_buffers: 512MB
-      effective_cache_size: 4GB
-      work_mem: 8MB
+      shared_buffers: 2GB
+      effective_cache_size: 6GB
+      work_mem: 16MB
       random_page_cost: "1.5"
       wal_buffers: 16MB
       wal_compression: lz4
-      max_wal_size: 4GB
+      max_wal_size: 12GB
       checkpoint_timeout: 15min
       checkpoint_completion_target: "0.9"
-      autovacuum_vacuum_scale_factor: "0.1"
-      autovacuum_analyze_scale_factor: "0.05"
+      autovacuum_vacuum_scale_factor: "0.02"
+      autovacuum_analyze_scale_factor: "0.01"
+      autovacuum_vacuum_cost_limit: "1000"
+      pg_stat_statements.track: top
       password_encryption: scram-sha-256
       ssl_min_protocol_version: TLSv1.3
       log_lock_waits: "on"

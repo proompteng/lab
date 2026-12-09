@@ -64,7 +64,7 @@ available trailing features and holds it fixed during the fold. A value at the m
 Returns are cumulative net P&L as a percentage of fixed starting capital, not annualized returns.
 Sharpe is annualized over all official sessions (including zero-trade days). Sharpe, drawdown and
 Pearson daily return correlation with B0 are at **5 bp**. Complete non-headline variants, blends and
-all cost-level statistics are in [results.json](results.json).
+all cost-level statistics are in [results.json](../archived-results.md#2026-11-27-10yr-intraday-vwap-regime).
 
 | Book                     | Net 0 bp | Net 2.5 bp | Net 5 bp | Net 10 bp | Sharpe |  MaxDD | Breakeven bp | Daily r vs B0 |
 | ------------------------ | -------: | ---------: | -------: | --------: | -----: | -----: | -----------: | ------------: |
@@ -106,7 +106,7 @@ The unrestricted high-RV fade also lost net at 0 bp (**−13.46%**).
 
 Each cell is **5 bp net return / annualized Sharpe**. The table shows the two confirmations, B0's high-RV
 stress alternative, and the best fully priced blend at 5 bp. [All ten folds and four costs for every
-book](results.json) retain the fitting cutoffs and exact session bounds.
+book](../archived-results.md#2026-11-27-10yr-intraday-vwap-regime) retain the fitting cutoffs and exact session bounds.
 
 | Fold ends  | Sessions |             B0 | B0/VWAP-aligned | B0/opening-break |     B0/high RV | B0 + Fade/inside/low RV |
 | ---------- | -------: | -------------: | --------------: | ---------------: | -------------: | ----------------------: |
@@ -157,7 +157,7 @@ The command writes a new file only. Raw prices are not part of the committed evi
 scratch=$(mktemp -d)
 bun services/bayn/tools/research-10yr-intraday-vwap-regime.ts --output "$scratch/results.json"
 bunx oxfmt --config .oxfmtrc.json "$scratch/results.json"
-cmp "$scratch/results.json" docs/bayn/evidence/2026-11-27-10yr-intraday-vwap-regime/results.json
+printf '%s  %s\n' '75eb94d09874965b50671fe5c8e327ce354907ca15e376ec6478b5ef55c208f0' "$scratch/results.json" | shasum -a 256 -c -
 rm -- "$scratch/results.json"
 rmdir -- "$scratch"
 ```

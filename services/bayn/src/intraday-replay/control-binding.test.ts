@@ -2,11 +2,12 @@ import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { AccountStatus, Authority } from '../execution/contracts'
-import { sha256 } from '../hash'
+import { canonicalHashV1Result, sha256 } from '../hash'
 import { prepareControlStudy } from './control-study'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { bindControlStudyInput, ControlStudyOpeningSchema } from './control-binding'
 import { controlBindingFixture } from './control-binding.test-support'
+import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
 
 test('binding inherits native cash and the used drawdown without pricing unknown costs at zero', () => {
   const { plan, opening, exported, source, receipt } = controlBindingFixture()
@@ -16,6 +17,44 @@ test('binding inherits native cash and the used drawdown without pricing unknown
   expect(input.riskEnvironment).toBe(BrokerEnvironment.Sandbox)
   expect(input.backtest.allocatedDataCostPerSessionMicros).toBeNull()
   expect(input.backtest.assumptions).toEqual(plan.controlTemplate.backtest.assumptions)
+})
+
+test('direct paired control replay inherits and enforces retained opening risk', () => {
+  const { plan, opening, exported, source, receipt } = controlBindingFixture()
+  const { riskPolicy: _boundPolicy, ...bound } = Result.getOrThrow(
+    bindControlStudyInput(plan, opening, exported, source, receipt),
+  )
+  const currentPolicy = plan.candidate.riskPolicy
+  const policy = {
+    ...currentPolicy,
+    schemaVersion: 'bayn.execution-risk-policy.v5' as const,
+    maxGrossExposureMicros: '100000000000',
+    maxDailyTradedNotionalMicros: null,
+  }
+  const input = {
+    ...bound,
+    backtest: {
+      ...bound.backtest,
+      retainedOpeningRisk: {
+        accountId: policy.accountId,
+        policyHash: Result.getOrThrow(canonicalHashV1Result(policy)),
+        evidenceSha256: sha256('retained opening'),
+        observedAt: opening.inputs.observedAt,
+        dayStartEquityMicros: opening.inputs.dayStartEquityMicros,
+        peakEquityMicros: opening.inputs.peakEquityMicros,
+        dailyTradedNotionalMicros: opening.dailyTradedNotionalMicros,
+      },
+    },
+  }
+  const study = Result.getOrThrow(prepareControlStudy(input, receipt))
+  expect(study.risk).toEqual({ ...policy, accountId: study.prepared.identity.accountId })
+  expect(Result.isSuccess(prepareControlStudy({ ...input, riskPolicy: policy }, receipt))).toBe(true)
+  expect(Result.isFailure(prepareControlStudy({ ...input, riskPolicy: currentPolicy }, receipt))).toBe(true)
+  expect(
+    Result.isFailure(
+      prepareControlStudy({ ...input, openingPeakEquityMicros: input.backtest.openingCashMicros }, receipt),
+    ),
+  ).toBe(true)
 })
 
 test.each(['retained-v4', 'retained-v5', 'current'] as const)(
@@ -182,4 +221,34 @@ test('the first regular open uses the native strict broker-state age boundary', 
     expect(Result.isFailure(result)).toBe(expired)
     if (Result.isFailure(result)) expect(String(result.failure.cause)).toContain('fresh at the first session boundary')
   }
+})
+
+test('mechanical control studies reject replay entrySizingControl', () => {
+  const { plan, opening, exported, source, receipt } = controlBindingFixture()
+  const entrySizingControl = {
+    schemaVersion: replayEntrySizingControlSchemaVersion,
+    timeZone: 'America/New_York',
+    sessions: [{ sessionDate: '2026-09-04', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+  } as const
+  const bound = Result.getOrThrow(bindControlStudyInput(plan, opening, exported, source, receipt))
+  expect(
+    Result.isFailure(
+      bindControlStudyInput(
+        {
+          ...plan,
+          controlTemplate: {
+            ...plan.controlTemplate,
+            backtest: { ...plan.controlTemplate.backtest, entrySizingControl },
+          },
+        },
+        opening,
+        exported,
+        source,
+        receipt,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(prepareControlStudy({ ...bound, backtest: { ...bound.backtest, entrySizingControl } }, receipt)),
+  ).toBe(true)
 })
