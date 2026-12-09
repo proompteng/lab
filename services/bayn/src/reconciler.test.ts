@@ -57,6 +57,7 @@ import {
 } from './simulation-reconciliation/broker-history'
 import { decideAccountBaseline } from './simulation-reconciliation/broker-normalization'
 import { normalizeTimestamp } from './simulation-reconciliation/broker-reconciler-model'
+import { reconciliationObservationCut } from './simulation-reconciliation/broker-reconciler-program'
 import { ExecutionStageTimings, type ExecutionStageTiming } from './telemetry'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -919,12 +920,14 @@ describe('execution reconciliation loop', () => {
         history: { orders: { rows: [], observedAt }, fills: [], fees: [] },
       }
       let completions = 0
+      const cut = Symbol()
       const read: BrokerReadShape = {
         ...fresh,
         projection: {
           fresh,
           reconciliationSnapshot: Effect.succeed({
             snapshot: stable,
+            cut,
             complete: Effect.sync(() => {
               expect(control.reconciliations).toHaveLength(1)
               completions += 1
@@ -936,8 +939,10 @@ describe('execution reconciliation loop', () => {
         },
       }
 
-      await Effect.runPromise(provide(read, store))
+      const result = await Effect.runPromise(provide(read, store))
       expect(completions).toBe(accountingExact ? 1 : 0)
+      expect(reconciliationObservationCut(result)).toBe(cut)
+      expect(Result.isSuccess(canonicalHashV1Result(result))).toBe(true)
     },
   )
 

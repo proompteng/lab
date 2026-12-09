@@ -11,6 +11,7 @@ configMapGenerator:
   - name: auto-ontology-sql-routing
     files:
       - sql-routing.patch
+      - model-error-propagation.patch
       - non-reasoning-thinking.patch
       - entity-coverage-non-reasoning.patch
       - connection-factory.py

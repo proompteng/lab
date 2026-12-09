@@ -20,6 +20,7 @@ import {
   MarketCalendarQueryBase,
   type Account,
   type AssetObservation,
+  type BrokerReconciliationCut,
   type BrokerReadShape,
   type FeeActivity,
   type FillActivity,
@@ -1556,19 +1557,35 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
             Effect.flatMap((at) => advanceToArrival(at + milliseconds)),
             Effect.mapError((cause) => readFailure('preflight', 'Replay snapshot retry could not advance', cause)),
           )
+    let reconciliationCut: { readonly id: symbol; readonly brokerState: ReplayBrokerPassState } | undefined
+    const reconciliationSnapshot = Effect.gen(function* () {
+      const brokerState = yield* SynchronizedRef.get(state)
+      const snapshot = yield* readStableBrokerSnapshot(read, now, waitForSnapshotRetry)
+      if ((yield* SynchronizedRef.get(state)) !== brokerState) return { snapshot, complete: Effect.void }
+      const id = Symbol()
+      reconciliationCut = { id, brokerState }
+      return { snapshot, cut: id, complete: Effect.void }
+    }).pipe(Effect.mapError((cause) => readFailure('preflight', 'Replay broker snapshot failed', cause)))
+    const isReconciliationCutCurrent = (cut: BrokerReconciliationCut) =>
+      Effect.gen(function* () {
+        const observed = reconciliationCut
+        if (observed === undefined || cut !== observed.id) return false
+        return (
+          (yield* Ref.get(retentionFailure)) === undefined &&
+          (yield* SynchronizedRef.get(state)) === observed.brokerState
+        )
+      })
     return {
       accountId,
       sourceManifestHash: config.sourceManifestHash,
+      isReconciliationCutCurrent,
       read: {
         ...read,
         projection: {
           fresh: read,
           invalidate: Effect.void,
           withMutation: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
-          reconciliationSnapshot: readStableBrokerSnapshot(read, now, waitForSnapshotRetry).pipe(
-            Effect.map((snapshot) => ({ snapshot, complete: Effect.void })),
-            Effect.mapError((cause) => readFailure('preflight', 'Replay broker snapshot failed', cause)),
-          ),
+          reconciliationSnapshot,
           submissionSnapshot: () =>
             Effect.all({
               account: read.account,

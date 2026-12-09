@@ -32,10 +32,12 @@ const fixture = () =>
         queries++
         const query = strings.join('')
         if (query.includes('AS "foreignRevision"')) return [{ foreignRevision: false }]
-        if (query.includes('AND available')) return fence === 'admitted' ? [row] : []
-        return fence === 'pending'
-          ? [{ ...row, newerMutation: true, newerBrokerEvent: false, newerNotification: false }]
-          : []
+        if (query.includes('AS "newerMutation"'))
+          return fence === 'pending'
+            ? [{ ...row, newerMutation: true, newerBrokerEvent: false, newerNotification: false }]
+            : []
+        if (query.includes('SELECT generation, snapshot_hash, state_hash,')) return fence === 'admitted' ? [row] : []
+        throw new Error('Unexpected broker observation query in materialization fixture')
       })) as unknown as PgClient.PgClient
     const cache = {
       ...valkey.cache,

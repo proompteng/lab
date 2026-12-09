@@ -34,6 +34,7 @@ resources:
 - jev-sealedsecret.yaml
 - bayn-research-db-sealedsecret.yaml
 - bayn-audit-ro-db-sealedsecret.yaml
+- bayn-research-writer-db-sealedsecret.yaml
 - bayn-research-authority-sealedsecret.yaml
 - research-worker.yaml
 - daily-sleeves-worker.yaml
@@ -55,10 +56,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:315baa00320ed4ad5a7df2628c179722cae4802cb8b03d33980bb4460772ad6e
+  digest: sha256:34ba095147df294b81fa11c0c4a1a3972c857d20f2b51f764b1986a7c5377117
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:2b6411bfe4863c8e5e71c64d86a8d90d5d6c6c38c4f82ed41d0d7bf1cf296ed1
+  digest: sha256:1c54373581f3affc2ddf47a209ff42a684efab2331f67d4d8f215726c1833f90
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:ec361f58eb7c294ca6577ed553a9000302b95860d5776bb06cd990844d47ebe8
+  digest: sha256:a59f9b4f993f2f1739221aedf39c8ccc898761dc1d01b41865f234440714ddb2

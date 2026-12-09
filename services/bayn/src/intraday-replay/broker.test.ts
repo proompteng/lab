@@ -148,6 +148,21 @@ test('an equity-only replay account leaves crypto eligibility unknown', async ()
   expect(account.value.nonMarginableBuyingPowerMicros).toBeNull()
 })
 
+test('a source-only wake preserves the replay reconciliation cut until broker facts change', async () => {
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup()
+      const { cut } = yield* broker.read.projection.reconciliationSnapshot
+      if (cut === undefined) throw new Error('Expected a stable replay reconciliation cut')
+      yield* TestClock.adjust(500)
+      yield* broker.observeMarket(startMs + 500, null)
+      expect(yield* broker.isReconciliationCutCurrent(cut)).toBe(true)
+      yield* submit(broker, intent())
+      expect(yield* broker.isReconciliationCutCurrent(cut)).toBe(false)
+    }),
+  )
+})
+
 test('simulated mutation receipts retain the original dispatch and completion clocks', async () => {
   await run(
     Effect.gen(function* () {

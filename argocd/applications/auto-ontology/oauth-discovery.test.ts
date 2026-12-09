@@ -143,6 +143,7 @@ test('SQL routing and non-reasoning thinking are patched on the backend image fr
   expect(spec.initContainers[0].args?.join('\n')).toContain(
     'cp -R /app/auto_ontology/retrieval/entity_coverage/. /work/original-entity-coverage/',
   )
+  expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/model-error-propagation.patch')
   expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/non-reasoning-thinking.patch')
   expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/entity-coverage-non-reasoning.patch')
   expect(backend?.volumeMounts).toContainEqual({
@@ -167,6 +168,7 @@ test('SQL routing and non-reasoning thinking are patched on the backend image fr
   expect(name).toMatch(/^auto-ontology-sql-routing-[a-z0-9]+$/)
   const configMap = resource<Resource & { data: Record<string, string> }>('ConfigMap', name!)
   expect(configMap.data['sql-routing.patch']).toContain('def resolve_connector_for_sql(')
+  expect(configMap.data['model-error-propagation.patch']).toContain('class UpstreamModelError(')
   expect(configMap.data['non-reasoning-thinking.patch']).toContain('def _with_thinking_disabled(')
   expect(configMap.data['non-reasoning-thinking.patch']).toContain('AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING')
   expect(configMap.data['entity-coverage-non-reasoning.patch']).toContain('get_non_reasoning_llm_client()')
