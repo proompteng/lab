@@ -105,12 +105,18 @@ The transport owns each SDK stream in the consume callback, before Node can run 
 error listener immediately and destroys any stream delivered after consumer shutdown. Constructor errors invalidate
 the projection and still reject iteration. Node subprocess tests cover late delivery, constructor failure, consumption
 after close, and normal shutdown using the real Kafka SDK streams.
-The pinned Kafka 2.12.1 package patch incrementally deserializes fetched responses into the Readable queue, stopping
+The pinned Kafka 2.12.1 package patch also prevents a late SASL callback or post-failure socket reset from emitting
+a second connection error after the socket is closing, closed, or already failed, and clears any reauthentication
+timer on close. A closed, reset, or timed-out socket still rejects connection readiness and invalidates the affected
+delivery epoch. Node regressions cover TCP closure during version negotiation, SASL authentication/handshake failure
+followed by TCP reset, readiness timeout, and real local SCRAM-SHA-512 reconnect recovery without an unhandled event.
+
+The package patch incrementally deserializes fetched responses into the Readable queue, stopping
 at its high-water mark. A broker's response remains in flight until drained, so buffer pressure cannot trigger more
 fetches for that broker. Offsets advance after the batch is delivered, including control-only batches. Node tests
 exercise multiple brokers, oversized responses, duplicate offsets, control markers, interruption and decoder errors.
 The bounded response fix is submitted as [upstream PR #426](https://github.com/platformatic/kafka/pull/426).
-Remove the patch when a published release contains both changes and passes the retained Node regressions.
+Remove the patch when a published release includes the fixes and passes the retained Node regressions.
 The patch also backports upstream [offset-refresh invalidation](https://github.com/platformatic/kafka/pull/422).
 Responses suspended by backpressure retain their fetch epoch; a rebalance discards their undelivered records.
 Delayed deserialization hooks release their broker and resume fetching from the restored offsets.
