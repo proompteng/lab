@@ -439,17 +439,23 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
     const { projection } = yield* BrokerRead
     const cut = reconciliationObservationCut(previous)
     if (cut !== undefined && projection?.isReconciliationCurrent !== undefined) {
+      const freshnessLimit = Math.min(maximumAgeMs, input.reconciliationIntervalMs)
       const now = yield* Clock.currentTimeMillis
-      const version = sourceWaitReconciliationVersion(
-        previous,
-        now,
-        Math.min(maximumAgeMs, input.reconciliationIntervalMs),
-      )
+      const version = sourceWaitReconciliationVersion(previous, now, freshnessLimit)
       if (version !== undefined) {
-        const current = yield* projection
-          .isReconciliationCurrent(cut, version)
-          .pipe(Effect.mapError(reconciliationRunnerError))
-        if (current) return previous
+        const current = yield* projection.isReconciliationCurrent(cut, version).pipe(
+          Effect.mapError(reconciliationRunnerError),
+          Effect.tapError((lastFailure) =>
+            Clock.currentTimeNanos.pipe(
+              Effect.flatMap((lastAttemptAtNanos) => Ref.set(cadence, { lastAttemptAtNanos, lastFailure })),
+            ),
+          ),
+        )
+        if (
+          current &&
+          sourceWaitReconciliationVersion(previous, yield* Clock.currentTimeMillis, freshnessLimit) !== undefined
+        )
+          return previous
       }
     }
     return yield* attemptMutationIdleReconciliation(cadence, reconcile)

@@ -1411,10 +1411,15 @@ export const makeBrokerObservationStore = (
               AND generation = ${cut.generation} AND snapshot_hash = ${cut.snapshotHash}
               AND observed_at <= ${now}::timestamptz
               AND observed_at > ${now}::timestamptz - ${maximumAgeMs}::bigint * interval '1 millisecond'
-              AND financial_reconciliation_fence_at IS NOT DISTINCT FROM notification_fence_at
+              AND notification_fence_at IS NOT NULL
+              AND financial_reconciliation_fence_at = notification_fence_at
               AND ${brokerReconciliationVersionMatches(sql, accountId, version, null)}
           ) AS reusable
-        `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ reusable: Schema.Boolean })]))))
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ reusable: Schema.Boolean })]), strictParseOptions),
+          ),
+        )
         return row.reusable
       }),
     )
