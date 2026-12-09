@@ -11,7 +11,7 @@ import {
   getJobAcceptanceSpecHash,
   isJobOwnedByAgentRun,
   makeName,
-  renderProviderOutputArtifacts,
+  resolveRunOutputArtifacts,
   verifyJobConfigMaps,
 } from './job-runtime'
 import type { AgentsPrimitivesStoreRef } from './mutable-state'
@@ -1167,10 +1167,32 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const vcsContext = vcsResolution.context ?? null
       const vcsStatus = vcsResolution.status ?? undefined
       const resolvedParameters = applyVcsMetadataToParameters(parameters, vcsContext)
-      const declaredArtifacts = renderProviderOutputArtifacts(
-        asRecord(resolvedProvider.spec) ?? {},
-        buildRunSpecContext(agentRun, resolvedAgent, implResource, resolvedParameters, memory, vcsContext),
-      )
+      let declaredArtifacts: Array<Record<string, unknown>>
+      try {
+        declaredArtifacts = resolveRunOutputArtifacts(
+          asRecord(resolvedProvider.spec) ?? {},
+          buildRunSpecContext(agentRun, resolvedAgent, implResource, resolvedParameters, memory, vcsContext),
+          resolvedParameters,
+        ).declaredArtifacts
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const updated = upsertCondition(baseConditions, {
+          type: 'InvalidSpec',
+          status: 'True',
+          reason: 'InvalidOutputArtifacts',
+          message,
+        })
+        logInvalidSpec('InvalidOutputArtifacts', message)
+        await setStatus(kube, agentRun, {
+          observedGeneration,
+          phase: 'Failed',
+          finishedAt: nowIso(),
+          conditions: updated,
+          vcs: vcsStatus ?? undefined,
+          contract: contractStatus,
+        })
+        return
+      }
 
       const reservation = await reserveStart()
       if (!reservation.ok) return reservation.retryAt
