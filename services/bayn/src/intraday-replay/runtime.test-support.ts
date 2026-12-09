@@ -48,7 +48,14 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 import { OperationDeadlineClock } from '../operation-timeout'
 
-import { AssetClass, AssetExchange, AssetStatus, MarketCalendarResponseSchema, OrderSide } from '../broker/alpaca/model'
+import {
+  AssetClass,
+  AssetExchange,
+  type AssetReadPurpose,
+  AssetStatus,
+  MarketCalendarResponseSchema,
+  OrderSide,
+} from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
@@ -734,10 +741,10 @@ export const testReplayRuntime = registerRuntimeScenarios(
             ...broker,
             read: {
               ...broker.read,
-              assetBySymbol: (symbol: string) =>
+              assetBySymbol: (symbol: string, purpose: AssetReadPurpose) =>
                 Ref.getAndSet(injectProtectionTransmissionRace, false).pipe(
                   Effect.flatMap((inject) => (inject ? recordRacingNotification : Effect.void)),
-                  Effect.andThen(broker.read.assetBySymbol(symbol)),
+                  Effect.andThen(broker.read.assetBySymbol(symbol, purpose)),
                 ),
               projection: {
                 ...broker.read.projection,
