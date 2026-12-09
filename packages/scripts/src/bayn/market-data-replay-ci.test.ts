@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,7 +16,14 @@ interface WorkflowJob {
     readonly 'fail-fast'?: boolean
     readonly matrix?: { readonly group?: readonly string[]; readonly shard?: readonly number[] }
   }
-  readonly steps: readonly { readonly name?: string; readonly run?: string; readonly env?: Record<string, string> }[]
+  readonly steps: readonly {
+    readonly name?: string
+    readonly uses?: string
+    readonly with?: Record<string, unknown>
+    readonly 'working-directory'?: string
+    readonly run?: string
+    readonly env?: Record<string, string>
+  }[]
 }
 const workflow = YAML.parse(
   readFileSync(join(import.meta.dir, '../../../../.github/workflows/bayn-ci.yml'), 'utf8'),
@@ -441,4 +448,51 @@ test('shared image helper changes can skip ledger shards while requiring full ru
   expect(gate.env?.LEDGER_RELEVANT).toBe('${{ needs.changes.outputs.ledger }}')
   expect((await run({ LEDGER_RELEVANT: 'false', LEDGER_RESULT: 'skipped' })).exit).toBe(0)
   expect((await run({ ...noChecks, LEDGER_RELEVANT: 'true', LEDGER_RESULT: 'success' })).exit).toBe(1)
+})
+
+test('archive-integration isolates its Dorvud Flink Gradle cache from broker-feed validation', () => {
+  const archive = workflow.jobs['archive-integration']
+  if (archive === undefined) throw new Error('Missing archive-integration job')
+
+  const javaStepIndex = archive.steps.findIndex((step) => step.uses?.startsWith('actions/setup-java@'))
+  const cacheStepIndex = archive.steps.findIndex((step) => step.uses === 'actions/cache@v4')
+  const buildStepIndex = archive.steps.findIndex((step) => step.name === 'Build the production Dorvud feature jar')
+  const testStepIndex = archive.steps.findIndex(
+    (step) => step.name === 'Verify production archive JDBC timestamp and crypto payload precision',
+  )
+  const stopStepIndex = archive.steps.findIndex((step) => step.name === 'Stop Gradle daemon before cache save')
+
+  expect(javaStepIndex).toBeGreaterThan(-1)
+  expect(cacheStepIndex).toBe(javaStepIndex + 1)
+  expect(buildStepIndex).toBe(cacheStepIndex + 1)
+  expect(testStepIndex).toBe(buildStepIndex + 1)
+  expect(stopStepIndex).toBe(testStepIndex + 1)
+
+  const javaStep = archive.steps[javaStepIndex]
+  expect(javaStep?.uses).toBe('actions/setup-java@v5')
+  expect(javaStep?.with).toEqual({ distribution: 'temurin', 'java-version': 25 })
+
+  const cacheStep = archive.steps[cacheStepIndex]
+  const expectedFiles = [
+    'services/dorvud/settings.gradle.kts',
+    'services/dorvud/build.gradle.kts',
+    'services/dorvud/gradle/wrapper/gradle-wrapper.properties',
+    'services/dorvud/platform/build.gradle.kts',
+    'services/dorvud/technical-analysis/build.gradle.kts',
+    'services/dorvud/technical-analysis-flink/build.gradle.kts',
+  ]
+  const root = join(import.meta.dir, '../../../..')
+  for (const relativePath of expectedFiles) expect(existsSync(join(root, relativePath))).toBe(true)
+
+  const expectedHashExpr = `hashFiles(${expectedFiles.map((file) => `'${file}'`).join(', ')})`
+  expect(cacheStep?.with).toEqual({
+    path: '~/.gradle/caches\n~/.gradle/wrapper\n',
+    key: `bayn-archive-gradle-\${{ runner.os }}-\${{ runner.arch }}-\${{ ${expectedHashExpr} }}`,
+    'restore-keys': 'bayn-archive-gradle-${{ runner.os }}-${{ runner.arch }}-\n',
+  })
+
+  expect(archive.steps[buildStepIndex]?.['working-directory']).toBe('services/dorvud')
+  expect(archive.steps[buildStepIndex]?.run).toBe('./gradlew :technical-analysis-flink:uberJar')
+  expect(archive.steps[stopStepIndex]?.['working-directory']).toBe('services/dorvud')
+  expect(archive.steps[stopStepIndex]?.run).toBe('./gradlew --stop')
 })
