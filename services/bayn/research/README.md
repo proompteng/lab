@@ -178,16 +178,34 @@ check the current experiment: repeat the exact input only if it is still current
 and note inputs reuse a memory note ID. The tool validates the schema, not the underlying metrics or receipt bytes.
 Only URI references in the approved memory buckets are eligible for the memory note's artifact metadata.
 
-**Optional gateway setup.** Before the Bayn image applies [migration 0234](../migrations/0234_research_writer_role.ts),
-have the database administrator provision `bayn_research_writer` with no role memberships or elevated attributes.
-The migration can create a `NOLOGIN` role with a privileged migrator, but the production schema owner lacks
-`CREATEROLE`. If the role is missing at startup, the migration leaves the writer disabled and emits a notice.
-If provisioned later, rerun the migration's idempotent SQL block as the schema owner. Do not reset migration history.
+**Optional gateway setup.** Provision the dedicated experiment writer in two staged GitOps layers so CNPG's
+asynchronous role reconciliation completes before grants apply:
 
-After the grants are in place, provision the writer login through the approved secret-management path. Supply its
-TLS PostgreSQL URL as `BAYN_RESEARCH_WRITER_DATABASE_URL` only on `agents-memory-mcp-gateway`. Allow only that gateway,
-not AgentRun Pods, to reach the Bayn primary for this write. Do not substitute `bayn_app` or `bayn_audit_ro`. This
-opt-in exposes the write tool to the gateway's authenticated AgentRuns; leave it unset on memory-only gateways.
+1. **CNPG role and sealed login (Layer 1):**
+   [`argocd/applications/bayn/bayn-research-writer-db-sealedsecret.yaml`](../../../argocd/applications/bayn/bayn-research-writer-db-sealedsecret.yaml)
+   supplies the namespace-scoped `bayn/bayn-research-writer-db` `kubernetes.io/basic-auth` Secret (encrypted `username`
+   `bayn_research_writer` and `password` only, `cnpg.io/reload: "true"`, sync-wave `-6`, `wait-for-sealed-secret: "true"`)
+   before CNPG reconciles the managed `bayn_research_writer` login role declared in
+   [`argocd/applications/bayn/postgres-cluster.yaml`](../../../argocd/applications/bayn/postgres-cluster.yaml) with no
+   role memberships or elevated attributes and `connectionLimit: 6`. Verify CNPG `managedRolesStatus` and live
+   `pg_roles` (reconciled login, least privilege) before merging Layer 2.
+2. **Forward grant migration (Layer 2):** [Migration 0234](../migrations/0234_research_writer_role.ts) skipped when the
+   production `bayn_app` owner lacked `CREATEROLE`; narrow forward
+   [migration 0238](../migrations/0238_research_writer_grants.ts) hardens `public.upsert_research_experiment(...)`
+   (`SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp`, `PUBLIC` execute revoked) and grants
+   `bayn_research_writer` only `CONNECT` on `bayn`, `USAGE` on `public`, `SELECT` on `public.research_experiments`, and
+   `EXECUTE` on `public.upsert_research_experiment(...)` once during `PgMigrator.run`. Because Layer 1 ensures
+   `bayn_research_writer` exists before Layer 2 rolls out, `0238` applies deterministically without manual SQL
+   reapplication or trader restarts; if the role is absent in a non-CNPG database, `0238` emits a notice and never
+   blocks Bayn startup.
+
+After both layers are verified on `bayn-db`, provision the separate gateway-namespace writer URL Secret through the
+approved secret-management path. Supply its TLS PostgreSQL URL (`sslmode=verify-full` with the `bayn-db-ca` root
+certificate) via `memoryMcpGateway.researchWriterSecretRef` (`BAYN_RESEARCH_WRITER_DATABASE_URL`) only on
+`agents-memory-mcp-gateway`, paired with gateway-only egress and `bayn-db` primary (`cnpg.io/instanceRole: primary`)
+TCP 5432 ingress NetworkPolicies. Do not allow AgentRun Pods to reach `bayn-db`, and do not substitute `bayn_app` or
+`bayn_audit_ro`. This opt-in exposes the write tool to the gateway's authenticated AgentRuns; leave it unset on
+memory-only gateways.
 
 For direct, operator-managed Python use, `bayn_research.experiments.record_experiment(...)` remains available:
 

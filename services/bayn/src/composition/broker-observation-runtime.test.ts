@@ -435,3 +435,47 @@ test.each(['invalid-response', 'defect', 'interruption'])(
     expect(JSON.stringify(result.logs)).not.toContain('synthetic private response detail')
   },
 )
+
+test.each(['predecessor-revision', 'ready', 'db-failure'] as const)(
+  'sandbox observation polling enforces retained fee witnesses on %s activity state',
+  async (mode) => {
+    const child = Bun.spawn(['bun', `${import.meta.dir}/broker-observation-activity-fallback.test-support.ts`, mode], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+    const line = stdout.split('\n').find((value) => value.startsWith('ACTIVITY_FALLBACK_RESULT='))
+    if (line === undefined) throw new Error(`Activity fallback worker returned no result: ${stdout}`)
+    const result = JSON.parse(line.slice('ACTIVITY_FALLBACK_RESULT='.length))
+    if (mode === 'db-failure') {
+      expect(result).toEqual({
+        pollTag: 'Unavailable',
+        restFillCalls: 0,
+        publications: 0,
+        publishedPendingCashFeeCount: null,
+        settlements: 1,
+      })
+    } else if (mode === 'predecessor-revision') {
+      expect(result).toEqual({
+        pollTag: 'Published',
+        restFillCalls: 2,
+        publications: 1,
+        publishedPendingCashFeeCount: 2,
+        settlements: 0,
+      })
+    } else {
+      expect(result).toEqual({
+        pollTag: 'Published',
+        restFillCalls: 0,
+        publications: 1,
+        publishedPendingCashFeeCount: 2,
+        settlements: 0,
+      })
+    }
+  },
+)

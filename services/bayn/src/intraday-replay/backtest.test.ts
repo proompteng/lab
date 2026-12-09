@@ -29,6 +29,7 @@ import {
   qualifiesReplayValuation,
   BacktestInputSchema,
   backtestBrokerEvidenceConfig,
+  backtestComparisonInput,
 } from './backtest'
 import {
   bindLatencyReplayInput,
@@ -47,6 +48,8 @@ import { MarketSourcesSchema } from '../market-data/streaming/raw-events'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { nativeReplayPolicyIdentity } from './native-policy'
 import { loadSharedJevProtocol, isIntradayAlphaRuntime } from '../strategy'
+import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
+import { makeResearchStrategyBinding, ResearchStrategyEngine } from '../system-assessment/strategy-binding'
 import { alphaReplayBaselineFixture } from './alpha-replay.test-support'
 import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
 import { readEquityExecutionTape } from './equity-execution-tape'
@@ -1309,3 +1312,130 @@ test('prepared replay admits a native control batch before any provider dispatch
       expect(yield* journal.calls).toEqual([])
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, TestClock.layer()))),
   ))
+
+test('unregistered Jev replay binds immutable timed entry sizing control and rejects registered or mismatched scopes', () => {
+  const base = fixture()
+  const control = {
+    schemaVersion: replayEntrySizingControlSchemaVersion,
+    timeZone: 'America/New_York',
+    sessions: [{ sessionDate: '2026-09-04' as const, effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+  }
+
+  // Unchanged Jev vs timed entry sizing control on identical opening risk keep arrival clocks, risk, identity, and costs identical while binding distinct runId/comparisonInput.
+  const incumbent = Result.getOrThrow(prepareBacktest(base))
+  const controlled = Result.getOrThrow(prepareBacktest({ ...base, entrySizingControl: control }))
+  expect(controlled.input.entrySizingControl).toEqual(control)
+  expect(controlled.runId).not.toBe(incumbent.runId)
+  expect(controlled.identity.accountId).toBe(`replay-${controlled.runId}`)
+  expect(controlled.identity.accountId).not.toBe(incumbent.identity.accountId)
+  expect(controlled.sourceReceipt.contentHash).toBe(incumbent.sourceReceipt.contentHash)
+  expect(controlled.openMs).toBe(incumbent.openMs)
+  expect(controlled.closeMs).toBe(incumbent.closeMs)
+  expect(controlled.brokerSessions).toEqual(incumbent.brokerSessions)
+  expect(controlled.reportingWindows).toEqual(incumbent.reportingWindows)
+  expect(controlled.openingRisk).toEqual(incumbent.openingRisk)
+  expect(controlled.policyIdentity).toEqual(incumbent.policyIdentity)
+  expect(controlled.buildEvidence).toEqual(incumbent.buildEvidence)
+  expect(controlled.input.assumptions).toEqual(incumbent.input.assumptions)
+  expect(controlled.input.inference).toEqual(incumbent.input.inference)
+  expect(controlled.input.allocatedDataCostPerSessionMicros).toBe(incumbent.input.allocatedDataCostPerSessionMicros)
+  expect(controlled.input.cadence).toEqual(incumbent.input.cadence)
+  expect(controlled.input.fractionalTrading).toBe(incumbent.input.fractionalTrading)
+  expect(controlled.input.openingCashMicros).toBe(incumbent.input.openingCashMicros)
+  const incumbentComparison = backtestComparisonInput(incumbent.input)
+  const { entrySizingControl: strippedControl, ...controlledCommonCut } = backtestComparisonInput(controlled.input)
+  expect(strippedControl).toEqual(control)
+  expect(controlledCommonCut).toEqual(incumbentComparison)
+  expect(Result.getOrThrow(canonicalHashV1Result(backtestComparisonInput(controlled.input)))).not.toBe(
+    Result.getOrThrow(canonicalHashV1Result(incumbentComparison)),
+  )
+
+  // Streaming v13 JEV_V44 INCUMBENT arm also accepts immutable entrySizingControl and preserves matched cuts.
+  const protocol = Result.getOrThrow(loadSharedJevProtocol())
+  const jevBinding = Result.getOrThrow(
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: protocol }),
+  )
+  const v13Incumbent = Result.getOrThrow(
+    prepareBacktest({
+      ...base,
+      schemaVersion: 'bayn.backtest.v13',
+      policy: JevResearchPolicy.Incumbent,
+      strategyBinding: jevBinding,
+      alphaBaselinePreparations: [],
+    }),
+  )
+  const v13Controlled = Result.getOrThrow(
+    prepareBacktest({
+      ...base,
+      schemaVersion: 'bayn.backtest.v13',
+      policy: JevResearchPolicy.Incumbent,
+      strategyBinding: jevBinding,
+      alphaBaselinePreparations: [],
+      entrySizingControl: control,
+    }),
+  )
+  expect(v13Controlled.input.entrySizingControl).toEqual(control)
+  expect(v13Controlled.runId).not.toBe(v13Incumbent.runId)
+  expect(v13Controlled.brokerSessions).toEqual(v13Incumbent.brokerSessions)
+  expect(v13Controlled.policyIdentity).toEqual(v13Incumbent.policyIdentity)
+  const { entrySizingControl: v13Stripped, ...v13CommonCut } = backtestComparisonInput(v13Controlled.input)
+  expect(v13Stripped).toEqual(control)
+  expect(v13CommonCut).toEqual(backtestComparisonInput(v13Incumbent.input))
+
+  // Rejects rule sessionDate outside the replay's broker sessions.
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        entrySizingControl: {
+          ...control,
+          sessions: [{ sessionDate: '2026-12-07' as const, effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+        },
+      }),
+    ),
+  ).toBe(true)
+
+  // Rejects non-Jev policies (Ablation, Momentum) and Alpha engines.
+  const ablation = Result.getOrThrow(nativeReplayPolicyIdentity(JevResearchPolicy.Ablation, protocol))
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        policy: JevResearchPolicy.Ablation,
+        build: {
+          ...base.build,
+          strategyBehaviorHash: ablation.strategy.behaviorHash,
+          strategyParameterHash: ablation.strategy.parameterHash,
+        },
+        entrySizingControl: control,
+      }),
+    ),
+  ).toBe(true)
+  const alphaRetained = preparedReplayAlphaBaselineFixture()
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        schemaVersion: 'bayn.backtest.v13',
+        strategyBinding: alphaRetained.binding,
+        alphaBaselinePreparations: [alphaRetained.source],
+        build: {
+          ...base.build,
+          strategyBehaviorHash: alphaRetained.binding.strategy.behaviorHash,
+          strategyParameterHash: alphaRetained.binding.strategy.parameterHash,
+        },
+        entrySizingControl: control,
+      }),
+    ),
+  ).toBe(true)
+
+  // Rejects registered latency-stress qualification inputs directly at bindLatencyReplayInput.
+  const parsed = Schema.decodeUnknownSync(
+    BacktestInputSchema,
+    strictParseOptions,
+  )({
+    ...base,
+    entrySizingControl: control,
+  })
+  expect(Result.isFailure(bindLatencyReplayInput(parsed, registrationFixture(), incumbent.identity))).toBe(true)
+})

@@ -145,7 +145,9 @@ per page for Pods without attributable Loki lines. Check `recent_logs` on each P
 containers. Use a smaller page or `pod_log_coverage` for containers outside the sample. `after_window_lines` counts
 recent lines beyond the requested end that can occupy the limited sample.
 The fleet investigation ImplementationSpec marks its Job for read-only memory. The memory gateway uses that
-verified Job annotation for discovery and tool calls.
+verified Job annotation to limit access to search, list, and get. Searches from these Jobs do not update note
+access timestamps. Call `retrieve_memory` with `mode: lexical` when the embedding service is unavailable.
+This mode searches note text without reporting a semantic distance.
 
 The gateway reads these signals through the existing GET-only observability proxy with its fixed tenant, no caller
 credentials or user-supplied destination, a 12-second deadline and a 256 KiB response limit. Narrow large queries

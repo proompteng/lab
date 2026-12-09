@@ -15,7 +15,7 @@ spec:
   template:
     metadata:
       annotations:
-        observability.proompteng.ai/config-sha256: 6758bbe8949b18a2c8cb3af761b58e284be056404f9e41b647e9c01ca140a301
+        observability.proompteng.ai/config-sha256: 8474b58b19681dd100054e8a355226584c633daa6ea56921777b0c8017e134d3
       labels:
         app.kubernetes.io/name: observability-cluster-metrics-alloy
         app.kubernetes.io/component: cluster-metrics

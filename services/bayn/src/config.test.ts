@@ -30,6 +30,9 @@ import { JevAcceptanceVersion } from './jev/acceptance'
 import { operationalRegistrationFixture } from './system-assessment/operational-period.test-support'
 import { qualificationDeadlines } from './system-assessment/configuration'
 import { makeBrokerIdentity } from './broker/identity'
+import { KafkaBootstrapTimestampPolicy } from './market-data/streaming/bootstrap'
+import { nativeArrivalEpochFixture } from './market-data/streaming/native-arrival.test-support'
+import { projectionWorkerOptions } from './market-data/streaming/worker'
 
 const sourceRevision = 'a'.repeat(40)
 const imageRepository = 'registry.ide-newton.ts.net/lab/bayn'
@@ -390,6 +393,31 @@ describe('pure runtime configuration resolution', () => {
       _tag: 'Failure',
       failure: { _tag: 'ProductionProvenanceRequiresEmbeddedMetadata' },
     })
+  })
+
+  test('defaults native arrival capture off and requires Kafka when enabled', () => {
+    const disabled = Result.getOrThrow(resolveRuntimeConfig(resolutionInput()))
+    expect(disabled.nativeArrivalCapture).toBe(false)
+
+    expectFailure({ nativeArrivalCapture: true }, { _tag: 'NativeArrivalCaptureRequiresKafka' })
+
+    const enabled = Result.getOrThrow(
+      resolveRuntimeConfig(
+        resolutionInput({
+          nativeArrivalCapture: true,
+          kafka: {
+            brokers: ['one:9092'],
+            username: 'bayn-market-data',
+            password: Redacted.make('kafka-secret'),
+            groupPrefix: 'bayn',
+            operationTimeoutMs: 30_000,
+            bootstrapTimeoutMs: 300_000,
+            timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+          },
+        }),
+      ),
+    )
+    expect(enabled.nativeArrivalCapture).toBe(true)
   })
 })
 
@@ -765,6 +793,77 @@ describe('runtime configuration loading', () => {
       cause: {
         _tag: 'InvalidExecutionPolicy',
         cause: { _tag: 'PersistedCapitalGrantRequired', environment: BrokerEnvironment.Live },
+      },
+    })
+  })
+
+  test('loads opt-in native arrival capture only with Kafka and without altering qualification or controller hashes', async () => {
+    const baseline = await Effect.runPromise(provideEnvironment(loadConfig(buildMetadata), runtimeEnvironment))
+    expect(baseline.nativeArrivalCapture).toBe(false)
+
+    const withoutKafka = new Map(runtimeEnvironment).set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true')
+    const missingKafkaFailure = await Effect.runPromise(
+      Effect.flip(provideEnvironment(loadConfig(buildMetadata), withoutKafka)),
+    )
+    expect(missingKafkaFailure).toMatchObject({
+      component: 'config',
+      operation: 'market-data',
+      retryable: false,
+      cause: { _tag: 'NativeArrivalCaptureRequiresKafka' },
+    })
+
+    const invalidBoolean = new Map(runtimeEnvironment).set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'maybe')
+    expect(
+      Result.isFailure(
+        await Effect.runPromise(Effect.result(provideEnvironment(loadConfig(buildMetadata), invalidBoolean))),
+      ),
+    ).toBe(true)
+
+    const streaming = new Map(runtimeEnvironment)
+    streaming.set('BAYN_POSTGRES_URL', postgresUrl)
+    streaming.set('BAYN_KAFKA_BROKERS', 'one:9092')
+    streaming.set('BAYN_KAFKA_USERNAME', 'bayn-market-data')
+    streaming.set('BAYN_KAFKA_PASSWORD', 'never-print-kafka-secret')
+    streaming.set('BAYN_KAFKA_TIMESTAMP_POLICY', 'dorvud.producer-clock.v1')
+    const disabledStreaming = await Effect.runPromise(provideEnvironment(loadConfig(buildMetadata), streaming))
+    expect(disabledStreaming.nativeArrivalCapture).toBe(false)
+
+    const enabledStreaming = await Effect.runPromise(
+      provideEnvironment(loadConfig(buildMetadata), new Map(streaming).set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true')),
+    )
+    expect(enabledStreaming.nativeArrivalCapture).toBe(true)
+
+    const protocol = Result.getOrThrow(loadSharedJevProtocol())
+    expect(qualificationRuntime(enabledStreaming, protocol)).toEqual(qualificationRuntime(disabledStreaming, protocol))
+    const serialized = JSON.stringify(enabledStreaming, (_key, value) =>
+      typeof value === 'bigint' ? value.toString() : value,
+    )
+    expect(serialized).not.toContain('never-print-kafka-secret')
+    expect(serialized).not.toContain('postgres-secret-must-remain-redacted')
+
+    const kafka = enabledStreaming.kafka
+    if (kafka === undefined) throw new Error('Expected configured Kafka market data')
+    const defaultWorker = projectionWorkerOptions(
+      kafka,
+      nativeArrivalEpochFixture.sources,
+      enabledStreaming.build.sourceRevision,
+    )
+    expect(defaultWorker.nativeArrivalCapture).toBeUndefined()
+    const capturingWorker = projectionWorkerOptions(
+      kafka,
+      nativeArrivalEpochFixture.sources,
+      enabledStreaming.build.sourceRevision,
+      { database: enabledStreaming, build: enabledStreaming.build },
+    )
+    expect(capturingWorker.nativeArrivalCapture).toEqual({
+      build: enabledStreaming.build,
+      database: {
+        operationTimeoutMs: enabledStreaming.operationTimeoutMs,
+        postgres: {
+          url: postgresUrl,
+          tls: enabledStreaming.postgres.tls,
+          caPath: enabledStreaming.postgres.caPath,
+        },
       },
     })
   })

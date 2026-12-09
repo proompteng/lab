@@ -7,36 +7,10 @@ automountServiceAccountToken: false
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: agy-ultra-home
-  annotations:
-    argocd.argoproj.io/sync-options: Prune=false,Delete=false
-spec:
-  accessModes: [ReadWriteOncePod]
-  storageClassName: rook-ceph-block
-  resources:
-    requests:
-      storage: 1Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: agy-ultra-session
-  annotations:
-    argocd.argoproj.io/sync-options: Prune=false,Delete=false
-    argocd.argoproj.io/sync-wave: '-2'
-spec:
-  accessModes: [ReadWriteMany]
-  storageClassName: rook-cephfs
-  resources:
-    requests:
-      storage: 1Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
   name: agy-ultra-shared-session
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    argocd.argoproj.io/sync-wave: '-1'
 spec:
   accessModes: [ReadWriteMany]
   storageClassName: rook-cephfs-fuse
@@ -106,6 +80,14 @@ spec:
             }
           }
         }
+  outputArtifacts:
+    - name: runner-result
+      path: /workspace/.agent/result.json
+      key: "{{ inputs.artifactKey }}"
+    - name: runner-log
+      path: /workspace/.agent/runner.log
+    - name: runner-status
+      path: /workspace/.agent/status.json
 ---
 apiVersion: agents.proompteng.ai/v1alpha1
 kind: Agent

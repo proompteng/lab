@@ -1,3 +1,4 @@
+import { MAX_RUNNER_ARTIFACT_BYTES } from '../runner-artifacts'
 import { startAgentsControllerServer } from './control-plane'
 import { handleRunnerSteering } from './v1/steering'
 import { startSwarmServer } from '../swarm/server'
@@ -10,7 +11,7 @@ if (import.meta.main && process.env.AGENTS_SWARM_RUNNER_PORT) {
     const runner = Bun.serve({
       port: Number(port),
       hostname: '0.0.0.0',
-      maxRequestBodySize: 4096,
+      maxRequestBodySize: MAX_RUNNER_ARTIFACT_BYTES,
       fetch: handleRunnerSteering,
     })
     for (const signal of ['SIGTERM', 'SIGINT'] as const)

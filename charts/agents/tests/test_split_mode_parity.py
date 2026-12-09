@@ -82,7 +82,7 @@ class SplitModeParityTest(unittest.TestCase):
         values = {
             "database": {"secretRef": {"name": "agents-test-db", "key": "uri"}},
             "controller": {
-                "concurrency": {"uncappedNamespaces": ["private-workers"]},
+                "concurrency": {"uncappedAgents": ["private-workers/exempt-agent"]},
                 "repoConcurrency": {"enabled": True, "default": 3, "overrides": {"example/project": 7}},
                 "jobTtlSecondsAfterFinished": 1500,
                 "logRetentionSeconds": 7200,
@@ -106,7 +106,7 @@ class SplitModeParityTest(unittest.TestCase):
             "AGENTS_AGENT_RUNNER_LOG_RETENTION_SECONDS": "7200",
             "AGENTS_AGENTRUN_ARTIFACTS_MAX": "12",
             "AGENTS_AGENTRUN_ARTIFACTS_STRICT": "true",
-            "AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_NAMESPACES": "private-workers",
+            "AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_AGENTS": "private-workers/exempt-agent",
             "AGENTS_CONTROLLER_REPO_CONCURRENCY_ENABLED": "true",
             "AGENTS_CONTROLLER_REPO_CONCURRENCY_DEFAULT": "3",
             "AGENTS_CONTROLLER_REPO_CONCURRENCY_OVERRIDES": '{"example/project":7}',

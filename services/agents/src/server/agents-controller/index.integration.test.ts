@@ -83,7 +83,7 @@ const defaultConcurrency = {
   perNamespace: 10,
   perAgent: 5,
   cluster: 100,
-  uncappedNamespaces: new Set<string>(),
+  uncappedAgents: new Set<string>(),
   repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map<string, number>() },
 }
 
@@ -1303,25 +1303,26 @@ describe('agents controller reconcileAgentRun', () => {
     }
   })
 
-  it('starts a run in an uncapped namespace while all active-run limits are saturated', async () => {
-    const uncappedNamespaces = new Set(['private-workers'])
-    const runs = new AgentRunIndex(uncappedNamespaces)
+  it('starts an exempt agent alongside capped runs while all active-run limits are saturated', async () => {
+    const uncappedAgents = new Set(['agents/uncapped'])
+    const runs = new AgentRunIndex(uncappedAgents)
     const active = buildAgentRun({
       status: { phase: 'Running', vcs: { repository: 'proompteng/lab' } },
     })
     runs.update('agents', 'shared-running', active)
-    runs.update('private-workers', 'private-running', active)
+    runs.update('agents', 'exempt-running', { ...active, spec: { agentRef: { name: 'uncapped' } } })
+    expect(runs.admission('agents', 'run-1', 'agent-1', 'proompteng/lab').runningNamespace).toBe(1)
     const run = buildAgentRun({
-      metadata: { name: 'run-1', namespace: 'private-workers', generation: 1, finalizers: [finalizer] },
-      spec: { ...defaultRunSpec(), parameters: { repository: 'proompteng/lab' } },
+      metadata: { name: 'run-1', namespace: 'agents', generation: 1, finalizers: [finalizer] },
+      spec: { ...defaultRunSpec(), agentRef: { name: 'uncapped' }, parameters: { repository: 'proompteng/lab' } },
     })
     const { kube, jobStatuses } = buildWorkflowKube()
 
-    await __test.reconcileAgentRun(kube as never, run, 'private-workers', [], runs, {
+    await __test.reconcileAgentRun(kube as never, run, 'agents', [], runs, {
       perNamespace: 1,
       perAgent: 1,
       cluster: 1,
-      uncappedNamespaces,
+      uncappedAgents,
       repoConcurrency: { enabled: true, defaultLimit: 1, overrides: new Map() },
     })
 
