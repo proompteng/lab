@@ -34,6 +34,7 @@ resources:
   - jev-sealedsecret.yaml
   - bayn-research-db-sealedsecret.yaml
   - bayn-audit-ro-db-sealedsecret.yaml
+  - bayn-research-writer-db-sealedsecret.yaml
   - bayn-research-authority-sealedsecret.yaml
   - research-worker.yaml
   - daily-sleeves-worker.yaml
