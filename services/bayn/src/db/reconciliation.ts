@@ -146,7 +146,7 @@ interface ComparisonReadPhase {
 
 export class ReconciliationStoreError extends Data.TaggedError('ReconciliationStoreError')<{
   readonly operation: 'bindings' | 'reconcile' | 'restrict-authority' | 'risk-context'
-  readonly failure: 'decode' | 'invariant' | 'ledger' | 'query'
+  readonly failure: 'decode' | 'invariant' | 'ledger' | 'preparation-contention' | 'query'
   readonly message: string
   readonly cause?: unknown
 }> {}
@@ -1108,7 +1108,12 @@ export const makeReconciliation = (
         .pipe(
           Effect.mapError((cause) =>
             cause instanceof WriterFenceError
-              ? storeError('reconcile', 'query', 'Reconciliation preparation transaction failed', cause)
+              ? storeError(
+                  'reconcile',
+                  cause.failure === 'busy' ? 'preparation-contention' : 'query',
+                  'Reconciliation preparation transaction failed',
+                  cause,
+                )
               : cause,
           ),
         )

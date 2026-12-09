@@ -149,17 +149,30 @@ before the session proof, or any later invalid, unsupported, unbound or conflict
 session's fast lane; all subsequent updates in that session take canonical reconciliation. A new gap-free
 `SessionReady` session can re-enter the fast path only after its own boundary is financially reconciled.
 
+An accepted submit response retains its versioned root order and verified nested protection children in the same
+writer-fenced transaction as `SUBMIT_ACCEPTED`. Exact lookup-only recovery retains the same evidence with
+`RECOVERY_FOUND`. The response group must match the retained immutable intent, and parent-first ingestion reuses
+the existing provider-version, conflict and idempotency checks. The order events preserve the response observation
+clock; mutation evidence preserves the later completion clock. A response missing any actual provider `updated_at`
+keeps its acknowledgement durable and leaves the group to canonical reconciliation. A zero-fill cancellation of a
+mismatched recovered order still records its terminal mutation without binding that order to the intended trade.
+Neither path invents fills, posts money, nor advances the financial-reconciliation boundary.
+
+Retained operational incident evidence:
+`s3://bayn-research-captures-b7849792-71db-4b29-99b6-6b8c76dda60a/captures/v1/operational-audit/2026-12-07/profitability/5e480f37e6e6232c2f12427157cd3a2fdc9578ea09b20782187cb726f7217a44.json`
+(SHA-256 `5e480f37e6e6232c2f12427157cd3a2fdc9578ea09b20782187cb726f7217a44`).
+
 Alpaca can emit zero-fill `held` or `accepted` observations for a protective child before the submit response or
-canonical capture establishes its parent. These recognized lifecycle observations may defer projection until the
-original notification time plus the configured operation timeout. The ordered projector requests canonical
-reconciliation before waiting and releases the PostgreSQL writer fence between attempts. It writes no projection
-receipt while that bounded proof is pending. Canonical coverage ends the wait without replaying the event; otherwise
-the exact account, broker order, client order, inherited intent, root parent and immutable protection terms must
-match retained canonical evidence. Group metadata is only an eligibility check, never an identity lookup. The
-canonical child association proves identity independently of financial coverage: capture claim time precedes the
-provider's observation time, so comparing those clocks would incorrectly reject the newest valid association.
-Unbound expiry and invalid content retain the existing session-gap behavior, and new session boundaries still
-require completed financial reconciliation. No historical gap receipt is removed or reclassified.
+canonical capture establishes its parent. When canonical `orders` already prove the exact account, broker order,
+client order, inherited intent, root parent and immutable protection terms, the stream reuses that canonical
+association directly. Otherwise, a verified zero-fill `held` or `accepted` protective child whose terms match a
+retained protected intent records an immutable `RECONCILE_REQUIRED` receipt with reason `PROTECTION_BINDING_PENDING`
+and requests canonical reconciliation without sleeping on the exclusive projector or poisoning unrelated intent-bound
+updates in the session. Group metadata is only an eligibility check, never an identity lookup, and the child itself
+is never projected until canonical evidence establishes its parent. Non-`held`/`accepted` unbound protective children
+(such as `new`, `canceled`, or fills) and all invalid, unsupported, conflicting, foreign-order, or premature
+session-boundary updates retain the existing permanent per-session gap fence; only a new broker session or source
+revision opens a fresh boundary after financial reconciliation. No historical gap receipt is removed or reclassified.
 
 The WebSocket projector never posts money. A valid later fill can arrive before an unseen valid predecessor, so
 serialized delivery alone cannot prove an economic prefix. The projector retains order/fill evidence and wakes the

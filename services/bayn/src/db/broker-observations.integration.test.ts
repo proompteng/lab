@@ -1667,6 +1667,56 @@ describePostgres('Durable per-account broker observations', () => {
       expect(yield* store.publish(recovery, snapshot(recovery), 0)).toBe(true)
       expect(yield* store.isNotificationCovered(invalid.eventId)).toBe(true)
       expect(yield* store.hasSessionProjectionGap(poisonedSession)).toBe(true)
+      yield* (yield* store.readForReconciliation).complete
+      expect(yield* store.hasSessionProjectionGap(poisonedSession)).toBe(true)
+
+      const cascaded = tradeSourceEvent('a'.repeat(64), receivedAt, poisonedSession)
+      yield* store.recordNotification(cascaded)
+      yield* store.recordProjection({
+        _tag: 'ReconcileRequired',
+        eventId: cascaded.eventId,
+        observedAt: cascaded.receivedAt,
+        reason: BrokerStreamReconciliationReason.UnresolvedGap,
+      })
+      const secondRecovery = yield* claim(store)
+      yield* advanceToTicket(secondRecovery)
+      expect(yield* store.publish(secondRecovery, snapshot(secondRecovery), 0)).toBe(true)
+      yield* (yield* store.readForReconciliation).complete
+      expect(yield* store.hasSessionProjectionGap(poisonedSession)).toBe(true)
+      expect(yield* store.hasSessionProjectionGap('replacement-session')).toBe(false)
+    }))
+
+  test('only PROTECTION_BINDING_PENDING on TradeUpdate avoids session poisoning while historic gap reasons stay fenced', async () =>
+    run(function* (_sql, store) {
+      yield* store.activate(0)
+      const receivedAt = '2026-11-01T00:00:00.000Z'
+      const pendingSession = 'protection-pending-session'
+      const pending = tradeSourceEvent('1'.repeat(64), receivedAt, pendingSession)
+      yield* store.recordNotification(pending)
+      yield* store.recordProjection({
+        _tag: 'ReconcileRequired',
+        eventId: pending.eventId,
+        observedAt: pending.receivedAt,
+        reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+      })
+      expect(yield* store.hasSessionProjectionGap(pendingSession)).toBe(false)
+
+      const missingSession = 'missing-intent-session'
+      const missing = tradeSourceEvent('2'.repeat(64), receivedAt, missingSession)
+      yield* store.recordNotification(missing)
+      yield* store.recordProjection({
+        _tag: 'ReconcileRequired',
+        eventId: missing.eventId,
+        observedAt: missing.receivedAt,
+        reason: BrokerStreamReconciliationReason.MissingIntent,
+      })
+      expect(yield* store.hasSessionProjectionGap(missingSession)).toBe(true)
+
+      const ticket = yield* claim(store)
+      yield* advanceToTicket(ticket)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      yield* (yield* store.readForReconciliation).complete
+      expect(yield* store.hasSessionProjectionGap(missingSession)).toBe(true)
       expect(yield* store.hasSessionProjectionGap('replacement-session')).toBe(false)
     }))
 
