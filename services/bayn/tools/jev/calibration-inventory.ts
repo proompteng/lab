@@ -406,6 +406,13 @@ export const CalibrationDecisionJsonRowSchema = Schema.Struct({
 })
 export type CalibrationDecisionJsonRow = typeof CalibrationDecisionJsonRowSchema.Type
 
+const ApplicationExitEvidenceRowSchema = Schema.Tuple([
+  Schema.Struct({
+    application_exit_intents: Schema.Array(CalibrationApplicationExitIntentRowSchema),
+    closures: Schema.Array(CalibrationClosureDocumentRowSchema),
+  }),
+])
+
 export const decodeJevCalibrationInventory = (
   input: unknown,
 ): Result.Result<JevCalibrationInventory, CalibrationInventoryError> =>
@@ -1144,6 +1151,62 @@ export const readJevCalibrationInventory = (
             candidateIntentIds.length === 0
               ? []
               : yield* sql`
+                  WITH candidate_intents AS MATERIALIZED (
+                    SELECT
+                      i.intent_id,
+                      i.client_order_id,
+                      i.cycle_id,
+                      i.account_id,
+                      i.symbol,
+                      i.side,
+                      i.order_type,
+                      i.time_in_force,
+                      i.quantity_atoms::text AS quantity_atoms,
+                      i.notional_limit_micros::text AS notional_limit_micros,
+                      i.limit_price_micros::text AS limit_price_micros,
+                      i.protection,
+                      i.replan_generation_hash,
+                      i.decision_hash,
+                      i.policy_hash,
+                      i.authority_generation_hash,
+                      i.created_at AS intent_created_at,
+                      c.qualification_run_id AS cycle_qualification_run_id,
+                      c.strategy_protocol_hash AS cycle_strategy_protocol_hash,
+                      c.decision_hash AS cycle_decision_hash,
+                      c.execution_session_date::text AS cycle_session_date
+                    FROM public.intents AS i
+                    JOIN public.autonomous_cycles AS c
+                      ON c.cycle_id = i.cycle_id
+                     AND c.account_id = i.account_id
+                    WHERE i.account_id = ${scope.accountId}
+                      AND i.intent_id = ANY(${candidateIntentIds}::text[])
+                      AND i.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND i.updated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND c.execution_session_date = ${scope.sessionDate}::date
+                      AND c.execution_session_date < DATE '2026-12-07'
+                      AND c.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND c.updated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND c.execution_open_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND c.submission_open_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND c.execution_close_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND c.submission_cutoff_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND (c.terminal_at IS NULL OR c.terminal_at < TIMESTAMPTZ '2026-12-07T00:00:00Z')
+                  ),
+                  candidate_generations AS MATERIALIZED (
+                    SELECT DISTINCT authority_generation_hash
+                    FROM candidate_intents
+                  ),
+                  generation_retirements AS MATERIALIZED (
+                    SELECT
+                      next_g.previous_generation_hash AS generation_hash,
+                      min(next_g.activated_at) AS retired_at
+                    FROM public.authority_generations AS next_g
+                    JOIN candidate_generations AS cg
+                      ON cg.authority_generation_hash = next_g.previous_generation_hash
+                    WHERE next_g.activated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      AND EXISTS (SELECT 1 FROM candidate_generations)
+                    GROUP BY next_g.previous_generation_hash
+                  )
                   SELECT
                     i.intent_id,
                     i.client_order_id,
@@ -1153,19 +1216,19 @@ export const readJevCalibrationInventory = (
                     i.side,
                     i.order_type,
                     i.time_in_force,
-                    i.quantity_atoms::text AS quantity_atoms,
-                    i.notional_limit_micros::text AS notional_limit_micros,
-                    i.limit_price_micros::text AS limit_price_micros,
+                    i.quantity_atoms,
+                    i.notional_limit_micros,
+                    i.limit_price_micros,
                     i.protection,
                     i.replan_generation_hash,
                     i.decision_hash,
                     i.policy_hash,
                     i.authority_generation_hash,
-                    ${databaseUtcInstant(sql, sql`i.created_at`)} AS intent_created_at,
-                    c.qualification_run_id AS cycle_qualification_run_id,
-                    c.strategy_protocol_hash AS cycle_strategy_protocol_hash,
-                    c.decision_hash AS cycle_decision_hash,
-                    c.execution_session_date::text AS cycle_session_date,
+                    ${databaseUtcInstant(sql, sql`i.intent_created_at`)} AS intent_created_at,
+                    i.cycle_qualification_run_id,
+                    i.cycle_strategy_protocol_hash,
+                    i.cycle_decision_hash,
+                    i.cycle_session_date,
                     g.maximum AS generation_maximum,
                     g.qualification_run_id AS generation_qualification_run_id,
                     g.research_plan_hash AS generation_research_plan_hash,
@@ -1175,36 +1238,14 @@ export const readJevCalibrationInventory = (
                     g.strategy_behavior_hash AS generation_behavior_hash,
                     g.strategy_parameter_schema_version AS generation_parameter_schema_version,
                     ${databaseUtcInstant(sql, sql`g.activated_at`)} AS generation_activated_at,
-                    ${databaseUtcInstant(
-                      sql,
-                      sql`(
-                        SELECT min(next_g.activated_at)
-                        FROM public.authority_generations AS next_g
-                        WHERE next_g.previous_generation_hash = g.generation_hash
-                          AND next_g.activated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                      )`,
-                    )} AS generation_retired_at
-                  FROM public.intents AS i
-                  JOIN public.autonomous_cycles AS c
-                    ON c.cycle_id = i.cycle_id
-                   AND c.account_id = i.account_id
+                    ${databaseUtcInstant(sql, sql`ret.retired_at`)} AS generation_retired_at
+                  FROM candidate_intents AS i
                   LEFT JOIN public.authority_generations AS g
                     ON g.generation_hash = i.authority_generation_hash
                    AND g.account_id = i.account_id
                    AND g.activated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                  WHERE i.account_id = ${scope.accountId}
-                    AND i.intent_id = ANY(${candidateIntentIds}::text[])
-                    AND i.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND i.updated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND c.execution_session_date = ${scope.sessionDate}::date
-                    AND c.execution_session_date < DATE '2026-12-07'
-                    AND c.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND c.updated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND c.execution_open_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND c.submission_open_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND c.execution_close_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND c.submission_cutoff_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    AND (c.terminal_at IS NULL OR c.terminal_at < TIMESTAMPTZ '2026-12-07T00:00:00Z')
+                  LEFT JOIN generation_retirements AS ret
+                    ON ret.generation_hash = g.generation_hash
                   ORDER BY i.intent_id COLLATE "C"
                 `.pipe(
                   Effect.flatMap(
@@ -1251,66 +1292,64 @@ export const readJevCalibrationInventory = (
             }
           }
 
-          const applicationExitCycleIds = [
-            ...new Set(
+          const applicationExitRoots = [
+            ...new Map(
               sqlInventory.entries
                 .filter(
                   (entry) =>
                     entry.nativeOutcomeDetail === CalibrationNativeOutcomeDetail.UnknownApplicationExit ||
                     entry.nativeOutcomeDetail === CalibrationNativeOutcomeDetail.UnknownMixedOrPartialExit,
                 )
-                .map((entry) => entry.cycleId),
-            ),
+                .map(
+                  (entry) =>
+                    [
+                      `${entry.cycleId}:${entry.symbol}:${entry.side}:${entry.entryIntentId}:${entry.authorityGenerationHash}`,
+                      {
+                        cycleId: entry.cycleId,
+                        symbol: entry.symbol,
+                        side: entry.side,
+                        entryIntentId: entry.entryIntentId,
+                        authorityGenerationHash: entry.authorityGenerationHash,
+                      },
+                    ] as const,
+                ),
+            ).values(),
           ]
-          const closureRows =
-            applicationExitCycleIds.length === 0
-              ? []
-              : yield* sql`
-                  SELECT
-                    closures.cycle_id,
-                    ${databaseUtcInstant(sql, sql`closures.created_at`)} AS created_at,
-                    ${databaseUtcInstant(sql, sql`closures.expires_at`)} AS expires_at,
-                    closures.document
-                  FROM (
-                    SELECT cycle_id, created_at, expires_at, document
-                    FROM public.autonomous_cycle_paper_closures
-                    WHERE cycle_id = ANY(${applicationExitCycleIds}::text[])
-                      AND created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                      AND expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                    UNION ALL
-                    SELECT cycle_id, created_at, expires_at, document
-                    FROM public.autonomous_cycle_paper_close_replans
-                    WHERE cycle_id = ANY(${applicationExitCycleIds}::text[])
-                      AND created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                      AND expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                  ) AS closures
-                  ORDER BY closures.cycle_id COLLATE "C", closures.created_at, closures.expires_at
-                `.pipe(
-                  Effect.flatMap(
-                    Schema.decodeUnknownEffect(Schema.Array(CalibrationClosureDocumentRowSchema), strictParseOptions),
-                  ),
-                )
-
           const sessionStartSourceTs = (sqlInventory.sessionStartAtUtc ?? '1970-01-01T00:00:00.000Z').slice(0, 19)
 
-          const applicationExitIntentRows =
-            applicationExitCycleIds.length === 0
-              ? []
-              : yield* sql`
-                  WITH candidate_intents AS MATERIALIZED (
-                    SELECT
+          const { application_exit_intents: applicationExitIntentRows, closures: closureRows } =
+            applicationExitRoots.length === 0
+              ? { application_exit_intents: [], closures: [] }
+              : (yield* sql`
+                  WITH exit_roots AS MATERIALIZED (
+                    SELECT *
+                    FROM unnest(
+                      ${applicationExitRoots.map((root) => root.cycleId)}::text[],
+                      ${applicationExitRoots.map((root) => root.symbol)}::text[],
+                      ${applicationExitRoots.map((root) => root.side)}::text[],
+                      ${applicationExitRoots.map((root) => root.entryIntentId)}::text[],
+                      ${applicationExitRoots.map((root) => root.authorityGenerationHash)}::text[]
+                    ) AS r(cycle_id, symbol, entry_side, entry_intent_id, authority_generation_hash)
+                  ),
+                  candidate_intents AS MATERIALIZED (
+                    SELECT DISTINCT
                       i.account_id,
                       i.cycle_id,
                       i.symbol,
                       i.side,
                       i.intent_id,
                       i.authority_generation_hash
-                    FROM public.intents AS i
-                    WHERE i.account_id = ${scope.accountId}
-                      AND i.cycle_id = ANY(${applicationExitCycleIds}::text[])
-                      AND i.protection IS NULL
-                      AND i.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
-                      AND i.updated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                    FROM exit_roots AS r
+                    JOIN public.intents AS i
+                      ON i.account_id = ${scope.accountId}
+                     AND i.cycle_id = r.cycle_id
+                     AND i.symbol = r.symbol
+                     AND i.side <> r.entry_side
+                     AND i.intent_id <> r.entry_intent_id
+                     AND i.authority_generation_hash = r.authority_generation_hash
+                     AND i.protection IS NULL
+                     AND i.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                     AND i.updated_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
                   ),
                   candidate_symbols AS MATERIALIZED (
                     SELECT DISTINCT account_id, symbol
@@ -1375,25 +1414,60 @@ export const readJevCalibrationInventory = (
                      AND e.event_kind = 'FILL'
                      AND e.occurred_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
                      AND e.observed_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                  ),
+                  matched_exit_intents AS MATERIALIZED (
+                    SELECT
+                      i.cycle_id,
+                      i.symbol,
+                      i.side,
+                      i.intent_id,
+                      i.authority_generation_hash
+                    FROM candidate_intents AS i
+                    JOIN filled_intent_ids AS fi
+                      ON fi.intent_id = i.intent_id
+                    ORDER BY i.cycle_id COLLATE "C", i.intent_id COLLATE "C"
+                  ),
+                  matched_exit_cycles AS MATERIALIZED (
+                    SELECT DISTINCT cycle_id
+                    FROM matched_exit_intents
                   )
                   SELECT
-                    i.cycle_id,
-                    i.symbol,
-                    i.side,
-                    i.intent_id,
-                    i.authority_generation_hash
-                  FROM candidate_intents AS i
-                  JOIN filled_intent_ids AS fi
-                    ON fi.intent_id = i.intent_id
-                  ORDER BY i.cycle_id COLLATE "C", i.intent_id COLLATE "C"
+                    COALESCE((
+                      SELECT jsonb_agg(jsonb_build_object(
+                        'cycle_id', i.cycle_id,
+                        'symbol', i.symbol,
+                        'side', i.side,
+                        'intent_id', i.intent_id,
+                        'authority_generation_hash', i.authority_generation_hash
+                      ) ORDER BY i.cycle_id COLLATE "C", i.intent_id COLLATE "C")
+                      FROM matched_exit_intents AS i
+                    ), '[]'::jsonb) AS application_exit_intents,
+                    COALESCE((
+                      SELECT jsonb_agg(jsonb_build_object(
+                        'cycle_id', closures.cycle_id,
+                        'created_at', ${databaseUtcInstant(sql, sql`closures.created_at`)},
+                        'expires_at', ${databaseUtcInstant(sql, sql`closures.expires_at`)},
+                        'document', closures.document
+                      ) ORDER BY closures.cycle_id COLLATE "C", closures.created_at, closures.expires_at)
+                      FROM (
+                        SELECT cl.cycle_id, cl.created_at, cl.expires_at, cl.document
+                        FROM matched_exit_cycles AS mc
+                        JOIN public.autonomous_cycle_paper_closures AS cl
+                          ON cl.cycle_id = mc.cycle_id
+                         AND cl.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                         AND cl.expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                        UNION ALL
+                        SELECT cr.cycle_id, cr.created_at, cr.expires_at, cr.document
+                        FROM matched_exit_cycles AS mc
+                        JOIN public.autonomous_cycle_paper_close_replans AS cr
+                          ON cr.cycle_id = mc.cycle_id
+                         AND cr.created_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                         AND cr.expires_at < TIMESTAMPTZ '2026-12-07T00:00:00Z'
+                      ) AS closures
+                    ), '[]'::jsonb) AS closures
                 `.pipe(
-                  Effect.flatMap(
-                    Schema.decodeUnknownEffect(
-                      Schema.Array(CalibrationApplicationExitIntentRowSchema),
-                      strictParseOptions,
-                    ),
-                  ),
-                )
+                  Effect.flatMap(Schema.decodeUnknownEffect(ApplicationExitEvidenceRowSchema, strictParseOptions)),
+                ))[0]
 
           return verifyCalibrationInventoryDecisions({
             sqlInventory,

@@ -251,6 +251,46 @@ crypto_session_intent_orders AS MATERIALIZED (
    AND oe.observed_at < s.dev_cutoff_at
   WHERE EXISTS (SELECT 1 FROM crypto_session_unattributed_fills)
 ),
+equity_session_intents_raw AS MATERIALIZED (
+  SELECT
+    i.intent_id,
+    i.account_id,
+    i.client_order_id,
+    i.cycle_id,
+    i.symbol,
+    i.side,
+    i.order_type,
+    i.time_in_force,
+    i.quantity_atoms,
+    i.limit_price_micros,
+    i.protection,
+    i.replan_generation_hash,
+    i.decision_hash AS intent_decision_hash,
+    i.policy_hash AS intent_policy_hash,
+    i.authority_generation_hash,
+    i.strategy_name AS intent_strategy_name,
+    i.state AS intent_state,
+    i.terminal_outcome AS intent_terminal_outcome,
+    i.created_at AS intent_created_at,
+    ec.qualification_run_id,
+    ec.execution_session_date,
+    ec.strategy_name AS cycle_strategy_name,
+    ec.strategy_protocol_hash AS cycle_protocol_hash,
+    ec.decision_hash AS cycle_decision_hash,
+    ec.execution_open_at,
+    ec.execution_close_at,
+    ec.submission_open_at,
+    ec.cycle_created_at,
+    ec.cycle_state
+  FROM all_session_cycles AS ec
+  JOIN scope AS s ON s.account_id = ec.account_id
+  JOIN public.intents AS i
+    ON i.account_id = ec.account_id
+   AND i.cycle_id = ec.cycle_id
+   AND i.created_at < s.dev_cutoff_at
+   AND i.updated_at < s.dev_cutoff_at
+  WHERE ec.market_schedule_kind = 'EQUITY'
+),
 market_session_evidence AS MATERIALIZED (
   SELECT
     count(*) FILTER (WHERE c.market_schedule_kind = 'EQUITY')::integer AS equity_session_cycles,
@@ -292,15 +332,8 @@ market_session_evidence AS MATERIALIZED (
     ) AS continuous_crypto_filled_entries,
     (
       SELECT count(DISTINCT i.intent_id)::integer
-      FROM all_session_cycles AS ec
-      JOIN scope AS s ON s.account_id = ec.account_id
-      JOIN public.intents AS i
-        ON i.account_id = ec.account_id
-       AND i.cycle_id = ec.cycle_id
-       AND i.created_at < s.dev_cutoff_at
-       AND i.updated_at < s.dev_cutoff_at
-      WHERE ec.market_schedule_kind = 'EQUITY'
-        AND i.symbol LIKE '%/%'
+      FROM equity_session_intents_raw AS i
+      WHERE i.symbol LIKE '%/%'
     ) AS crypto_symbol_in_equity_cycle_entries
   FROM all_session_cycles AS c
 ),
@@ -322,169 +355,15 @@ session_cycles AS MATERIALIZED (
   WHERE c.market_schedule_kind = 'EQUITY'
     AND NOT ms.unsupported_market_session
 ),
--- Compute exact historical active boundaries [activated_at, retired_at) and exact reconciliation
--- watermarks for each authority generation using ALL successor rows (including intervening OBSERVE
--- transitions without filtering by successor maximum or account_id).
-authority_generation_windows AS MATERIALIZED (
-  SELECT
-    g.*,
-    ret.retired_at,
-    COALESCE(
-      act_rec.reconciliation_id IS NOT NULL
-      AND act_rec.account_id = g.account_id
-      AND act_rec.status = 'EXACT'
-      AND act_rec.expected_hash = act_rec.observed_hash
-      AND jsonb_array_length(act_rec.discrepancies) = 0
-      AND act_rec.content_hash = g.reconciliation_content_hash
-      AND act_rec.reconciled_at <= g.activated_at
-      AND act_rec.reconciled_at < s.dev_cutoff_at,
-      false
-    ) AS generation_activation_reconciliation_ok,
-    COALESCE(
-      latest_rec.reconciliation_id IS NOT NULL
-      AND latest_rec.status = 'EXACT'
-      AND latest_rec.expected_hash = latest_rec.observed_hash
-      AND jsonb_array_length(latest_rec.discrepancies) = 0,
-      false
-    ) AS generation_latest_reconciliation_exact,
-    latest_rec.reconciled_at AS generation_latest_reconciled_at
-  FROM public.authority_generations AS g
-  JOIN scope AS s ON true
-  CROSS JOIN LATERAL (
-    SELECT min(next_g.activated_at) AS retired_at
-    FROM public.authority_generations AS next_g
-    WHERE next_g.previous_generation_hash = g.generation_hash
-      AND next_g.activated_at < s.dev_cutoff_at
-  ) AS ret
-  LEFT JOIN public.reconciliations AS act_rec
-    ON act_rec.reconciliation_id = g.reconciliation_id
-  LEFT JOIN LATERAL (
-    SELECT
-      rec.reconciliation_id,
-      rec.status,
-      rec.expected_hash,
-      rec.observed_hash,
-      rec.discrepancies,
-      rec.reconciled_at
-    FROM public.reconciliations AS rec
-    WHERE rec.account_id = g.account_id
-      AND rec.reconciled_at >= g.activated_at
-      AND rec.reconciled_at < s.dev_cutoff_at
-      AND (ret.retired_at IS NULL OR rec.reconciled_at <= ret.retired_at)
-    ORDER BY rec.reconciled_at DESC, rec.reconciliation_id COLLATE "C" DESC
-    LIMIT 1
-  ) AS latest_rec ON g.maximum = 'PAPER' AND g.account_id = s.account_id
-  WHERE g.account_id = s.account_id
-    AND g.activated_at < s.dev_cutoff_at
-),
-session_intents AS MATERIALIZED (
-  SELECT
-    i.intent_id,
-    i.account_id,
-    i.client_order_id,
-    i.cycle_id,
-    i.symbol,
-    i.side,
-    i.order_type,
-    i.time_in_force,
-    i.quantity_atoms,
-    i.limit_price_micros,
-    i.protection,
-    i.replan_generation_hash,
-    i.decision_hash AS intent_decision_hash,
-    i.policy_hash AS intent_policy_hash,
-    i.authority_generation_hash,
-    i.state AS intent_state,
-    i.terminal_outcome AS intent_terminal_outcome,
-    i.created_at AS intent_created_at,
-    c.qualification_run_id,
-    c.execution_session_date,
-    c.strategy_name AS cycle_strategy_name,
-    c.strategy_protocol_hash AS cycle_protocol_hash,
-    c.decision_hash AS cycle_decision_hash,
-    c.execution_open_at,
-    c.execution_close_at,
-    c.submission_open_at,
-    c.cycle_created_at,
-    c.cycle_state,
-    g.strategy_name AS generation_strategy_name,
-    g.strategy_parameter_schema_version AS generation_protocol_schema_version,
-    g.strategy_behavior_hash AS generation_behavior_hash,
-    g.strategy_parameter_hash AS generation_parameter_hash,
-    g.strategy_protocol_hash AS generation_protocol_hash,
-    g.broker_environment AS generation_broker_environment,
-    g.risk_policy_hash AS generation_risk_policy_hash,
-    g.activated_at AS generation_activated_at,
-    g.retired_at AS generation_retired_at,
-    COALESCE(g.generation_activation_reconciliation_ok, false) AS generation_activation_reconciliation_ok,
-    COALESCE(g.generation_latest_reconciliation_exact, false) AS generation_latest_reconciliation_exact,
-    g.generation_latest_reconciled_at,
-    CASE
-      WHEN g.activated_at IS NOT NULL
-        THEN to_char(g.activated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"000Z"')
-    END AS generation_activated_at_source_ts,
-    CASE
-      WHEN g.retired_at IS NOT NULL
-        THEN to_char(g.retired_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"000Z"')
-    END AS generation_retired_at_source_ts,
-    COALESCE(g.qualification_run_id, g.research_plan_hash) AS generation_qualification_run_id,
-    COALESCE(
-      i.strategy_name = s.expected_strategy_name
-      AND c.strategy_name = s.expected_strategy_name
-      AND c.strategy_protocol_hash = s.expected_protocol_hash
-      AND g.generation_hash IS NOT NULL
-      AND g.strategy_name = s.expected_strategy_name
-      AND g.strategy_parameter_schema_version = s.expected_protocol_schema_version
-      AND g.strategy_behavior_hash = s.expected_behavior_hash
-      AND g.strategy_parameter_hash = s.expected_parameter_hash
-      AND g.strategy_protocol_hash = s.expected_protocol_hash,
-      false
-    ) AS generation_protocol_ok,
-    COALESCE(
-      g.generation_hash IS NOT NULL
-      AND COALESCE(g.qualification_run_id, g.research_plan_hash) = c.qualification_run_id,
-      false
-    ) AS generation_qualification_lineage_ok,
-    COALESCE(
-      g.generation_hash IS NOT NULL
-      AND g.risk_policy_hash = i.policy_hash,
-      false
-    ) AS generation_risk_policy_ok,
-    COALESCE(
-      g.generation_hash IS NOT NULL
-      AND g.maximum = 'PAPER'
-      AND g.activated_at < s.dev_cutoff_at
-      AND i.created_at >= g.activated_at
-      AND (g.retired_at IS NULL OR i.created_at < g.retired_at),
-      false
-    ) AS generation_window_ok
-  FROM session_cycles AS c
-  JOIN scope AS s
-    ON s.account_id = c.account_id
-  JOIN public.intents AS i
-    ON i.account_id = c.account_id
-   AND i.cycle_id = c.cycle_id
-   AND i.created_at < s.dev_cutoff_at
-   AND i.updated_at < s.dev_cutoff_at
-  LEFT JOIN authority_generation_windows AS g
-    ON g.generation_hash = i.authority_generation_hash
-   AND g.account_id = i.account_id
-),
-session_intents_classified AS MATERIALIZED (
-  SELECT
-    si.*,
-    COALESCE(
-      si.generation_protocol_ok
-      AND si.generation_qualification_lineage_ok
-      AND si.generation_risk_policy_ok
-      AND si.generation_window_ok,
-      false
-    ) AS generation_is_exact_v44
-  FROM session_intents AS si
+session_intents_raw AS MATERIALIZED (
+  SELECT i.*
+  FROM equity_session_intents_raw AS i
+  CROSS JOIN market_support AS ms
+  WHERE NOT ms.unsupported_market_session
 ),
 session_symbols AS MATERIALIZED (
   SELECT DISTINCT account_id, symbol
-  FROM session_intents_classified
+  FROM session_intents_raw
 ),
 -- Collect all pre-cutoff fills bound to session intents via fills_account_intent_idx (preserving
 -- fills after session_end_at so cutoff/window violations cannot vanish), plus all other fills on
@@ -507,7 +386,7 @@ session_fills_raw AS MATERIALIZED (
     e.occurred_at,
     e.observed_at,
     e.source_sequence
-  FROM session_intents_classified AS si
+  FROM session_intents_raw AS si
   JOIN scope AS s ON true
   JOIN public.fills AS f
     ON f.account_id = si.account_id
@@ -549,7 +428,7 @@ session_fills_raw AS MATERIALIZED (
      f.intent_id IS NULL
      OR NOT EXISTS (
        SELECT 1
-       FROM session_intents_classified AS si2
+       FROM session_intents_raw AS si2
        WHERE si2.account_id = f.account_id
          AND si2.intent_id = f.intent_id
      )
@@ -763,6 +642,222 @@ order_summary AS MATERIALIZED (
   JOIN order_agg AS a
     USING (account_id, broker_order_id)
 ),
+-- Shrink authority-generation and closure lookups strictly to session intents that actually
+-- appear on session fills or their orders (parent entry roots and closing intents).
+filled_session_intent_ids AS MATERIALIZED (
+  SELECT DISTINCT account_id, intent_id
+  FROM (
+    SELECT f.account_id, f.intent_id
+    FROM session_fills AS f
+    WHERE f.intent_id IS NOT NULL
+    UNION ALL
+    SELECT o.account_id, o.latest_intent_id AS intent_id
+    FROM order_summary AS o
+    WHERE o.latest_intent_id IS NOT NULL
+  ) AS matched
+),
+filled_session_intents_raw AS MATERIALIZED (
+  SELECT si.*
+  FROM session_intents_raw AS si
+  JOIN filled_session_intent_ids AS fi
+    ON fi.account_id = si.account_id
+   AND fi.intent_id = si.intent_id
+),
+-- Compute exact historical active boundaries [activated_at, retired_at) ONLY for generations
+-- referenced by filled session intents, scanning ALL successor rows in one pass (including
+-- intervening OBSERVE transitions without filtering by successor maximum or account_id).
+authority_generation_windows AS MATERIALIZED (
+  SELECT
+    g.*,
+    ret.retired_at
+  FROM (
+    SELECT DISTINCT authority_generation_hash
+    FROM filled_session_intents_raw
+  ) AS h
+  JOIN scope AS s ON true
+  JOIN public.authority_generations AS g
+    ON g.generation_hash = h.authority_generation_hash
+   AND g.account_id = s.account_id
+   AND g.activated_at < s.dev_cutoff_at
+  LEFT JOIN (
+    SELECT
+      next_g.previous_generation_hash AS generation_hash,
+      min(next_g.activated_at) AS retired_at
+    FROM public.authority_generations AS next_g
+    JOIN scope AS s_ret ON true
+    JOIN (
+      SELECT DISTINCT authority_generation_hash
+      FROM filled_session_intents_raw
+    ) AS h_ret
+      ON h_ret.authority_generation_hash = next_g.previous_generation_hash
+    WHERE next_g.activated_at < s_ret.dev_cutoff_at
+    GROUP BY next_g.previous_generation_hash
+  ) AS ret
+    ON ret.generation_hash = g.generation_hash
+),
+session_intents_classified AS MATERIALIZED (
+  SELECT
+    si.intent_id,
+    si.account_id,
+    si.client_order_id,
+    si.cycle_id,
+    si.symbol,
+    si.side,
+    si.order_type,
+    si.time_in_force,
+    si.quantity_atoms,
+    si.limit_price_micros,
+    si.protection,
+    si.replan_generation_hash,
+    si.intent_decision_hash,
+    si.intent_policy_hash,
+    si.authority_generation_hash,
+    si.intent_state,
+    si.intent_terminal_outcome,
+    si.intent_created_at,
+    si.qualification_run_id,
+    si.execution_session_date,
+    si.cycle_strategy_name,
+    si.cycle_protocol_hash,
+    si.cycle_decision_hash,
+    si.execution_open_at,
+    si.execution_close_at,
+    si.submission_open_at,
+    si.cycle_created_at,
+    si.cycle_state,
+    g.strategy_name AS generation_strategy_name,
+    g.strategy_parameter_schema_version AS generation_protocol_schema_version,
+    g.strategy_behavior_hash AS generation_behavior_hash,
+    g.strategy_parameter_hash AS generation_parameter_hash,
+    g.strategy_protocol_hash AS generation_protocol_hash,
+    g.broker_environment AS generation_broker_environment,
+    g.risk_policy_hash AS generation_risk_policy_hash,
+    g.activated_at AS generation_activated_at,
+    g.retired_at AS generation_retired_at,
+    CASE
+      WHEN g.activated_at IS NOT NULL
+        THEN to_char(g.activated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"000Z"')
+    END AS generation_activated_at_source_ts,
+    CASE
+      WHEN g.retired_at IS NOT NULL
+        THEN to_char(g.retired_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"000Z"')
+    END AS generation_retired_at_source_ts,
+    COALESCE(g.qualification_run_id, g.research_plan_hash) AS generation_qualification_run_id,
+    checks.generation_protocol_ok,
+    checks.generation_qualification_lineage_ok,
+    checks.generation_risk_policy_ok,
+    checks.generation_window_ok,
+    COALESCE(
+      checks.generation_protocol_ok
+      AND checks.generation_qualification_lineage_ok
+      AND checks.generation_risk_policy_ok
+      AND checks.generation_window_ok,
+      false
+    ) AS generation_is_exact_v44
+  FROM filled_session_intents_raw AS si
+  JOIN scope AS s
+    ON s.account_id = si.account_id
+  LEFT JOIN authority_generation_windows AS g
+    ON g.generation_hash = si.authority_generation_hash
+   AND g.account_id = si.account_id
+  CROSS JOIN LATERAL (
+    SELECT
+      COALESCE(
+        si.intent_strategy_name = s.expected_strategy_name
+        AND si.cycle_strategy_name = s.expected_strategy_name
+        AND si.cycle_protocol_hash = s.expected_protocol_hash
+        AND g.generation_hash IS NOT NULL
+        AND g.strategy_name = s.expected_strategy_name
+        AND g.strategy_parameter_schema_version = s.expected_protocol_schema_version
+        AND g.strategy_behavior_hash = s.expected_behavior_hash
+        AND g.strategy_parameter_hash = s.expected_parameter_hash
+        AND g.strategy_protocol_hash = s.expected_protocol_hash,
+        false
+      ) AS generation_protocol_ok,
+      COALESCE(
+        g.generation_hash IS NOT NULL
+        AND COALESCE(g.qualification_run_id, g.research_plan_hash) = si.qualification_run_id,
+        false
+      ) AS generation_qualification_lineage_ok,
+      COALESCE(
+        g.generation_hash IS NOT NULL
+        AND g.risk_policy_hash = si.intent_policy_hash,
+        false
+      ) AS generation_risk_policy_ok,
+      COALESCE(
+        g.generation_hash IS NOT NULL
+        AND g.maximum = 'PAPER'
+        AND g.activated_at < s.dev_cutoff_at
+        AND si.intent_created_at >= g.activated_at
+        AND (g.retired_at IS NULL OR si.intent_created_at < g.retired_at),
+        false
+      ) AS generation_window_ok
+  ) AS checks
+),
+-- Detoast pre-cutoff paper closures and close-replans at most once per cycle that actually has
+-- a filled unprotected intent, reusing the extracted fields across parent-root exclusion and
+-- application-exit attribution.
+session_cycle_closures AS MATERIALIZED (
+  SELECT
+    raw_cl.cycle_id,
+    raw_cl.created_at,
+    raw_cl.expires_at,
+    cd."entryDecisionHash" AS entry_decision_hash,
+    cd."createdAt" AS envelope_created_at_text,
+    (jsonb_typeof(cd."document") = 'object') AS inner_document_is_object,
+    CASE
+      WHEN jsonb_typeof(cd."document") = 'object'
+        THEN cd."document" ->> 'createdAt'
+    END AS inner_created_at_text,
+    CASE
+      WHEN jsonb_typeof(cd."document") = 'object'
+        THEN cd."document" ->> 'expiresAt'
+    END AS inner_expires_at_text,
+    CASE
+      WHEN jsonb_typeof(cd."document") = 'object'
+        THEN cd."document" #>> '{bindings,accountId}'
+    END AS bindings_account_id,
+    CASE
+      WHEN jsonb_typeof(cd."document") = 'object'
+        THEN cd."document" #>> '{bindings,authorityGenerationHash}'
+    END AS bindings_authority_generation_hash,
+    CASE
+      WHEN jsonb_typeof(cd."document") = 'object'
+        THEN cd."document" #>> '{bindings,qualificationRunId}'
+    END AS bindings_qualification_run_id,
+    CASE
+      WHEN jsonb_typeof(cd."document") = 'object'
+        THEN cd."document" #>> '{bindings,policyHash}'
+    END AS bindings_policy_hash,
+    CASE
+      WHEN jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
+        THEN cd."document" -> 'orderedIntentIds'
+    END AS ordered_intent_ids
+  FROM (
+    SELECT DISTINCT cycle_id
+    FROM filled_session_intents_raw
+    WHERE protection IS NULL
+  ) AS cc
+  CROSS JOIN scope AS s
+  JOIN LATERAL (
+    SELECT cl.cycle_id, cl.created_at, cl.expires_at, cl.document
+    FROM public.autonomous_cycle_paper_closures AS cl
+    WHERE cl.cycle_id = cc.cycle_id
+      AND cl.created_at < s.dev_cutoff_at
+      AND cl.expires_at < s.dev_cutoff_at
+    UNION ALL
+    SELECT cr.cycle_id, cr.created_at, cr.expires_at, cr.document
+    FROM public.autonomous_cycle_paper_close_replans AS cr
+    WHERE cr.cycle_id = cc.cycle_id
+      AND cr.created_at < s.dev_cutoff_at
+      AND cr.expires_at < s.dev_cutoff_at
+  ) AS raw_cl ON true
+  CROSS JOIN LATERAL jsonb_to_record(raw_cl.document) AS cd(
+    "entryDecisionHash" text,
+    "createdAt" text,
+    "document" jsonb
+  )
+),
 -- Identify parent fills for candidate entry intents (excluding standalone protection, replan,
 -- pre-cutoff application closure intents, and later opposite-side unprotected close intents
 -- within an existing entry cycle).
@@ -838,23 +933,10 @@ parent_fill_matches AS MATERIALIZED (
         )
         AND NOT EXISTS (
           SELECT 1
-          FROM public.autonomous_cycle_paper_closures AS cl
-          CROSS JOIN LATERAL jsonb_to_record(cl.document) AS cd("document" jsonb)
+          FROM session_cycle_closures AS cl
           WHERE cl.cycle_id = si.cycle_id
-            AND cl.created_at < s.dev_cutoff_at
-            AND cl.expires_at < s.dev_cutoff_at
-            AND jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
-            AND (cd."document" -> 'orderedIntentIds') ? si.intent_id
-        )
-        AND NOT EXISTS (
-          SELECT 1
-          FROM public.autonomous_cycle_paper_close_replans AS cr
-          CROSS JOIN LATERAL jsonb_to_record(cr.document) AS cd("document" jsonb)
-          WHERE cr.cycle_id = si.cycle_id
-            AND cr.created_at < s.dev_cutoff_at
-            AND cr.expires_at < s.dev_cutoff_at
-            AND jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
-            AND (cd."document" -> 'orderedIntentIds') ? si.intent_id
+            AND cl.ordered_intent_ids IS NOT NULL
+            AND cl.ordered_intent_ids ? si.intent_id
         )
       )
     )
@@ -897,9 +979,6 @@ parent_roots_limited AS MATERIALIZED (
     generation_risk_policy_hash,
     generation_activated_at,
     generation_retired_at,
-    generation_activation_reconciliation_ok,
-    generation_latest_reconciliation_exact,
-    generation_latest_reconciled_at,
     generation_activated_at_source_ts,
     generation_retired_at_source_ts,
     generation_qualification_run_id,
@@ -961,9 +1040,6 @@ parent_roots_limited AS MATERIALIZED (
     generation_risk_policy_hash,
     generation_activated_at,
     generation_retired_at,
-    generation_activation_reconciliation_ok,
-    generation_latest_reconciliation_exact,
-    generation_latest_reconciled_at,
     generation_activated_at_source_ts,
     generation_retired_at_source_ts,
     generation_qualification_run_id,
@@ -985,19 +1061,66 @@ root_bounds AS MATERIALIZED (
     (cb.cycles_truncated OR (SELECT count(*) FROM parent_roots_limited) > 500) AS truncated
   FROM cycle_bounds AS cb
 ),
+-- Compute exact activation and latest in-window reconciliation watermarks ONLY for the distinct
+-- authority generations present on non-truncated parent entry roots, pushing the retirement upper
+-- bound directly into reconciliations_account_reconciled_at_idx via COALESCE(retired_at, dev_cutoff_at).
+parent_root_generation_reconciliations AS MATERIALIZED (
+  SELECT
+    g.account_id,
+    g.generation_hash,
+    COALESCE(
+      act_rec.reconciliation_id IS NOT NULL
+      AND act_rec.account_id = g.account_id
+      AND act_rec.status = 'EXACT'
+      AND act_rec.expected_hash = act_rec.observed_hash
+      AND jsonb_array_length(act_rec.discrepancies) = 0
+      AND act_rec.content_hash = g.reconciliation_content_hash
+      AND act_rec.reconciled_at <= g.activated_at
+      AND act_rec.reconciled_at < s.dev_cutoff_at,
+      false
+    ) AS generation_activation_reconciliation_ok,
+    COALESCE(
+      latest_rec.reconciliation_id IS NOT NULL
+      AND latest_rec.status = 'EXACT'
+      AND latest_rec.expected_hash = latest_rec.observed_hash
+      AND jsonb_array_length(latest_rec.discrepancies) = 0,
+      false
+    ) AS generation_latest_reconciliation_exact,
+    latest_rec.reconciled_at AS generation_latest_reconciled_at
+  FROM (
+    SELECT DISTINCT
+      r.account_id,
+      r.authority_generation_hash
+    FROM parent_roots_limited AS r
+    CROSS JOIN root_bounds AS rb
+    WHERE NOT rb.truncated
+  ) AS h
+  JOIN scope AS s
+    ON s.account_id = h.account_id
+  JOIN authority_generation_windows AS g
+    ON g.generation_hash = h.authority_generation_hash
+   AND g.account_id = h.account_id
+  LEFT JOIN public.reconciliations AS act_rec
+    ON act_rec.reconciliation_id = g.reconciliation_id
+  LEFT JOIN LATERAL (
+    SELECT
+      rec.reconciliation_id,
+      rec.status,
+      rec.expected_hash,
+      rec.observed_hash,
+      rec.discrepancies,
+      rec.reconciled_at
+    FROM public.reconciliations AS rec
+    WHERE rec.account_id = g.account_id
+      AND rec.reconciled_at >= g.activated_at
+      AND rec.reconciled_at <= COALESCE(g.retired_at, s.dev_cutoff_at)
+      AND rec.reconciled_at < s.dev_cutoff_at
+    ORDER BY rec.reconciled_at DESC, rec.reconciliation_id COLLATE "C" DESC
+    LIMIT 1
+  ) AS latest_rec ON g.maximum = 'PAPER' AND g.account_id = s.account_id
+),
 -- Index-only bounded SUBMIT mutation lookup on mutation_events_intent_id_operation_sequence_key
 -- for filled parent and closing intents strictly before dev_cutoff_at.
-filled_intent_ids AS MATERIALIZED (
-  SELECT entry_intent_id AS intent_id FROM parent_roots_limited
-  UNION
-  SELECT f.intent_id
-  FROM session_fills AS f
-  WHERE f.intent_id IS NOT NULL
-  UNION
-  SELECT o.latest_intent_id AS intent_id
-  FROM order_summary AS o
-  WHERE o.latest_intent_id IS NOT NULL
-),
 intent_submit_events AS MATERIALIZED (
   SELECT
     m.intent_id,
@@ -1006,12 +1129,15 @@ intent_submit_events AS MATERIALIZED (
     m.broker_order_id,
     m.response_status,
     m.occurred_at
-  FROM filled_intent_ids AS fi
+  FROM filled_session_intent_ids AS fi
   CROSS JOIN scope AS s
+  CROSS JOIN root_bounds AS rb
   JOIN public.mutation_events AS m
     ON m.intent_id = fi.intent_id
    AND m.operation = 'SUBMIT'
    AND m.occurred_at < s.dev_cutoff_at
+  WHERE NOT rb.truncated
+    AND rb.raw_root_count > 0
 ),
 intent_submit_latest AS MATERIALIZED (
   SELECT DISTINCT ON (intent_id)
@@ -1053,6 +1179,9 @@ intent_submit_mutations AS MATERIALIZED (
 parent_roots AS MATERIALIZED (
   SELECT
     r.*,
+    COALESCE(gr.generation_activation_reconciliation_ok, false) AS generation_activation_reconciliation_ok,
+    COALESCE(gr.generation_latest_reconciliation_exact, false) AS generation_latest_reconciliation_exact,
+    gr.generation_latest_reconciled_at,
     sm.first_submit_started_at,
     sm.last_submit_mutation_at,
     (count(*) OVER (PARTITION BY r.account_id, r.entry_intent_id))::integer AS parent_orders_for_intent,
@@ -1146,20 +1275,23 @@ parent_roots AS MATERIALIZED (
       false
     ) AS base_opening_precedes_fills,
     COALESCE(
-      r.generation_activation_reconciliation_ok IS TRUE
-      AND r.generation_latest_reconciliation_exact IS TRUE
-      AND r.generation_latest_reconciled_at IS NOT NULL
+      gr.generation_activation_reconciliation_ok IS TRUE
+      AND gr.generation_latest_reconciliation_exact IS TRUE
+      AND gr.generation_latest_reconciled_at IS NOT NULL
       AND r.last_parent_fill_observed_at IS NOT NULL
       AND r.last_parent_receipt_recorded_at IS NOT NULL
       AND po.latest_order_observed_at IS NOT NULL
-      AND r.generation_latest_reconciled_at >= r.last_parent_fill_observed_at
-      AND r.generation_latest_reconciled_at >= po.latest_order_observed_at
-      AND r.generation_latest_reconciled_at >= r.last_parent_receipt_recorded_at,
+      AND gr.generation_latest_reconciled_at >= r.last_parent_fill_observed_at
+      AND gr.generation_latest_reconciled_at >= po.latest_order_observed_at
+      AND gr.generation_latest_reconciled_at >= r.last_parent_receipt_recorded_at,
       false
     ) AS parent_reconciliation_ok
   FROM parent_roots_limited AS r
   CROSS JOIN scope AS s
   CROSS JOIN root_bounds AS rb
+  LEFT JOIN parent_root_generation_reconciliations AS gr
+    ON gr.account_id = r.account_id
+   AND gr.generation_hash = r.authority_generation_hash
   LEFT JOIN order_summary AS po
     ON po.account_id = r.account_id
    AND po.broker_order_id = r.parent_broker_order_id
@@ -1513,57 +1645,27 @@ closing_fills_attributed AS MATERIALIZED (
             THEN 'UNVERIFIED_NATIVE_CHILD'
           WHEN ci.protection IS NULL THEN
             CASE
-              WHEN r.cycle_decision_hash IS NOT NULL AND (
-                EXISTS (
-                  SELECT 1
-                  FROM public.autonomous_cycle_paper_closures AS cl
-                  CROSS JOIN LATERAL jsonb_to_record(cl.document) AS cd("entryDecisionHash" text, "createdAt" text, "document" jsonb)
-                  WHERE cl.cycle_id = r.cycle_id
-                    AND cl.created_at < s.dev_cutoff_at
-                    AND cl.expires_at < s.dev_cutoff_at
-                    AND cl.created_at >= r.generation_activated_at
-                    AND (r.generation_retired_at IS NULL OR cl.created_at < r.generation_retired_at)
-                    AND cl.created_at <= cf.occurred_at
-                    AND cd."entryDecisionHash" = r.cycle_decision_hash
-                    AND cd."createdAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                    AND (cd."createdAt")::timestamptz = cl.created_at
-                    AND jsonb_typeof(cd."document") = 'object'
-                    AND cd."document" ->> 'createdAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                    AND (cd."document" ->> 'createdAt')::timestamptz < s.dev_cutoff_at
-                    AND cd."document" ->> 'expiresAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                    AND (cd."document" ->> 'expiresAt')::timestamptz < s.dev_cutoff_at
-                    AND cd."document" #>> '{bindings,accountId}' = r.account_id
-                    AND cd."document" #>> '{bindings,authorityGenerationHash}' = r.authority_generation_hash
-                    AND cd."document" #>> '{bindings,qualificationRunId}' = r.qualification_run_id
-                    AND cd."document" #>> '{bindings,policyHash}' = r.generation_risk_policy_hash
-                    AND jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
-                    AND (cd."document" -> 'orderedIntentIds') ? ci.intent_id
-                )
-                OR EXISTS (
-                  SELECT 1
-                  FROM public.autonomous_cycle_paper_close_replans AS cr
-                  CROSS JOIN LATERAL jsonb_to_record(cr.document) AS cd("entryDecisionHash" text, "createdAt" text, "document" jsonb)
-                  WHERE cr.cycle_id = r.cycle_id
-                    AND cr.created_at < s.dev_cutoff_at
-                    AND cr.expires_at < s.dev_cutoff_at
-                    AND cr.created_at >= r.generation_activated_at
-                    AND (r.generation_retired_at IS NULL OR cr.created_at < r.generation_retired_at)
-                    AND cr.created_at <= cf.occurred_at
-                    AND cd."entryDecisionHash" = r.cycle_decision_hash
-                    AND cd."createdAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                    AND (cd."createdAt")::timestamptz = cr.created_at
-                    AND jsonb_typeof(cd."document") = 'object'
-                    AND cd."document" ->> 'createdAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                    AND (cd."document" ->> 'createdAt')::timestamptz < s.dev_cutoff_at
-                    AND cd."document" ->> 'expiresAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                    AND (cd."document" ->> 'expiresAt')::timestamptz < s.dev_cutoff_at
-                    AND cd."document" #>> '{bindings,accountId}' = r.account_id
-                    AND cd."document" #>> '{bindings,authorityGenerationHash}' = r.authority_generation_hash
-                    AND cd."document" #>> '{bindings,qualificationRunId}' = r.qualification_run_id
-                    AND cd."document" #>> '{bindings,policyHash}' = r.generation_risk_policy_hash
-                    AND jsonb_typeof(cd."document" -> 'orderedIntentIds') = 'array'
-                    AND (cd."document" -> 'orderedIntentIds') ? ci.intent_id
-                )
+              WHEN r.cycle_decision_hash IS NOT NULL AND EXISTS (
+                SELECT 1
+                FROM session_cycle_closures AS cl
+                WHERE cl.cycle_id = r.cycle_id
+                  AND cl.created_at >= r.generation_activated_at
+                  AND (r.generation_retired_at IS NULL OR cl.created_at < r.generation_retired_at)
+                  AND cl.created_at <= cf.occurred_at
+                  AND cl.entry_decision_hash = r.cycle_decision_hash
+                  AND cl.envelope_created_at_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+                  AND (cl.envelope_created_at_text)::timestamptz = cl.created_at
+                  AND cl.inner_document_is_object IS TRUE
+                  AND cl.inner_created_at_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+                  AND (cl.inner_created_at_text)::timestamptz < s.dev_cutoff_at
+                  AND cl.inner_expires_at_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+                  AND (cl.inner_expires_at_text)::timestamptz < s.dev_cutoff_at
+                  AND cl.bindings_account_id = r.account_id
+                  AND cl.bindings_authority_generation_hash = r.authority_generation_hash
+                  AND cl.bindings_qualification_run_id = r.qualification_run_id
+                  AND cl.bindings_policy_hash = r.generation_risk_policy_hash
+                  AND cl.ordered_intent_ids IS NOT NULL
+                  AND cl.ordered_intent_ids ? ci.intent_id
               ) THEN 'APPLICATION_EXIT'
               ELSE 'UNBOUND_PROTECTION_EXIT'
             END

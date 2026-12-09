@@ -745,4 +745,100 @@ test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-
   ])
   expect(result.status).toBe(CalibrationInventoryStatus.UnmeasuredNoFilledEntries)
   expect(result.verificationLevel).toBe(CalibrationVerificationLevel.CanonicalVerified)
+
+  // Measured session with an application-exit entry combines exit-intent and closure lookups into one round trip,
+  // whereas a native-target entry issues zero application-exit/closure round trips.
+  const runMeasuredRoundTripCount = async (detail: CalibrationNativeOutcomeDetail) => {
+    let queryRoundTrips = 0
+    const cycleId = sha256(`rt-cycle:${detail}`)
+    const genHash = sha256(`rt-gen:${detail}`)
+    const intentId = sha256(`rt-intent:${detail}`)
+    const decHash = sha256(`rt-dec:${detail}`)
+    const measuredInventory = makeSqlWitnessInventoryFixture({
+      status: CalibrationInventoryStatus.Measured,
+      entries: [
+        {
+          cycleId,
+          authorityGenerationHash: genHash,
+          entryIntentId: intentId,
+          parentBrokerOrderId: 'parent-rt-1',
+          entryDecisionHash: decHash,
+          symbol: 'AAPL',
+          side: OrderSide.Buy,
+          setup: null,
+          proposalId: null,
+          sqlWitnessPassed: true,
+          canonicalDecisionVerified: false,
+          exactV44Proof: false,
+          v44ProofFailureReasons: [CalibrationV44FailureReason.CanonicalDecisionUnverified],
+          selectedStructuralSupport: null,
+          modeledGainMicros: null,
+          modeledLossMicros: null,
+          parentOrderObserved: true,
+          parentFillCount: 1,
+          parentFilledAtoms: '1000000000',
+          parentAccountedWithReceipt: true,
+          openingPrecedesFills: true,
+          parentPrecedesClosingFills: true,
+          nativeOutcome:
+            detail === CalibrationNativeOutcomeDetail.NativeTarget
+              ? CalibrationNativeOutcome.NativeTarget
+              : CalibrationNativeOutcome.Unknown,
+          nativeOutcomeDetail: detail,
+          closingFillCount: 1,
+          rejectedClosingFillCount: 0,
+          closingFilledAtoms: '1000000000',
+          closingAccountedWithReceipt: true,
+          directFillFeesVerified: false,
+          directParentFeeMicros: '1000',
+          directClosingFeeMicros: null,
+          realizedPnlMicros: null,
+          firstParentFillAt: '2026-11-24T15:06:00.000000000Z',
+          firstClosingFillAt: '2026-11-24T19:05:00.000000000Z',
+        },
+      ],
+    })
+    const measuredSql = postgresQueryFixture(
+      Object.assign(
+        (parts: TemplateStringsArray) => {
+          const text = parts.join('?').trim()
+          return Effect.sync(() => {
+            if (!text.startsWith('SET ')) {
+              queryRoundTrips++
+            }
+            if (text.includes('application_exit_intents')) {
+              return [{ application_exit_intents: [], closures: [] }]
+            }
+            return []
+          })
+        },
+        {
+          withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+          unsafe: () =>
+            Effect.sync(() => {
+              queryRoundTrips++
+              return [{ inventory: measuredInventory }]
+            }),
+        },
+      ),
+    )
+    const inv = await Effect.runPromise(
+      provideTestLayer(
+        readJevCalibrationInventory(measuredSql, { accountId: 'paper-acct', sessionDate: '2026-11-24' }),
+        NodeServices.layer,
+      ),
+    )
+    return { queryRoundTrips, inv }
+  }
+
+  // NativeTarget: 1 main SQL + 1 lineage + 1 shadow decision batch = 3 queries (0 exit/closure queries).
+  const nativeRun = await runMeasuredRoundTripCount(CalibrationNativeOutcomeDetail.NativeTarget)
+  expect(nativeRun.queryRoundTrips).toBe(3)
+
+  // UnknownApplicationExit: adds exactly 1 combined exit-intent + closure round trip (= 4 queries total).
+  const appExitRun = await runMeasuredRoundTripCount(CalibrationNativeOutcomeDetail.UnknownApplicationExit)
+  expect(appExitRun.queryRoundTrips).toBe(4)
+  expect(appExitRun.inv.entries[0]?.nativeOutcomeDetail).toBe(
+    CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+  )
 })

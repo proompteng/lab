@@ -4278,4 +4278,777 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       await template.dispose()
     }
   }, 60_000)
+
+  test('bounds authority-generation, reconciliation, and closure work to relevant session cycles while preserving tie order and malformed-lineage fail-closed semantics', async () => {
+    const template = await prepareClonedPostgres(localPostgresTestUrl(baynTestPostgresUrl).toString(), (url) =>
+      Effect.runPromise(provideTestLayer(postgresMigrations, testLayer(url))),
+    )
+    try {
+      const db = await template.clone()
+      try {
+        await Effect.runPromise(
+          provideTestLayer(
+            Effect.gen(function* () {
+              const sql = yield* PgClient.PgClient
+              const query = yield* readCalibrationInventorySql
+              const seq = makeSeq()
+              const accountId = 'fixture-bounded-generations-closures'
+              const sessionDate = '2026-11-24'
+              const emptyDate = '2026-11-23'
+              const histGenCount = 405
+              const recsPerGen = 100
+              const dig = sha256('dig:bounded-gen-test')
+              const toastPadding = makeToastedPadding()
+
+              // Build a real compiled v44 decision (2026-09-04) + compiled application closure with 160KB TOAST padding.
+              const compiledDoc = yield* makePersistenceDocumentFixture(accountId, 9001, false)
+              const compiledTarget = compiledDoc.targetPlan.intentTargets[0]
+              const compiledRisk = compiledDoc.deltaRisk[0]
+              const compiledIntentId = compiledDoc.orderedIntentIds[0]
+              const compiledSession = compiledDoc.executionSession
+              if (
+                compiledTarget === undefined ||
+                compiledRisk === undefined ||
+                compiledIntentId === undefined ||
+                compiledSession === undefined ||
+                compiledDoc.strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7'
+              ) {
+                return yield* Effect.die('Compiled fixture did not produce a v7 entry decision')
+              }
+              const compiledPlan = compiledDoc.strategyDecision.exitPolicy.plans[compiledTarget.symbol]
+              if (compiledPlan === undefined) return yield* Effect.die('Missing compiled exit plan')
+              const compiledDate = compiledDoc.strategyDecision.sessionDate
+              const compiledReproduced = yield* Effect.fromResult(
+                makeExecutionIntentFromDecodedPlan(
+                  {
+                    schemaVersion: intentPlanSchemaVersion,
+                    ...compiledTarget,
+                    notionalLimitMicros: compiledRisk.notionalLimitMicros,
+                    limitPriceMicros: compiledRisk.limitPriceMicros,
+                    ...(compiledRisk.protection === undefined ? {} : { protection: compiledRisk.protection }),
+                  },
+                  compiledDoc.bindings.authorityGenerationHash,
+                ),
+              )
+              const compiledClosureFixture = yield* makeCompiledApplicationClosure(
+                compiledDoc,
+                '2026-09-04T19:00:00.000Z',
+                '2026-09-04T19:30:00.000Z',
+              )
+
+              const gTieExact = sha256('paper:tie-exact')
+              const gTieDisc = sha256('paper:tie-disc')
+              const gDec7Cutoff = sha256('paper:dec7-cutoff')
+              const gBranching = sha256('paper:branching')
+              const gBackward = sha256('paper:backward-clock')
+              const gForeignAcct = sha256('paper:foreign-acct')
+              const gPostCutoff = sha256('paper:post-cutoff')
+              const gObserve = sha256('obs:malformed-direct')
+
+              yield* sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`ALTER TABLE public.autonomous_cycles DISABLE TRIGGER autonomous_cycle_lifecycle`
+                  yield* sql`ALTER TABLE public.intents DISABLE TRIGGER intents_strategy_protection_plan`
+                  yield* sql`ALTER TABLE public.intents DISABLE TRIGGER intents_transition_only`
+
+                  // 1. Seed 405 historical PAPER generations + 405 OBSERVE retirements + 40,500+ reconciliations.
+                  yield* sql`
+                    WITH gen_seq AS (
+                      SELECT
+                        g AS n,
+                        TIMESTAMPTZ '2026-07-01T00:00:00Z' + ((g - 1) * interval '7 hours') AS act_at,
+                        encode(sha256(('h-obs:' || g)::bytea), 'hex') AS obs_hash,
+                        encode(sha256(('h-paper:' || g)::bytea), 'hex') AS paper_hash,
+                        encode(sha256(('h-act-rec:' || g)::bytea), 'hex') AS rec_id,
+                        encode(sha256(('h-dig:' || g)::bytea), 'hex') AS gdig
+                      FROM generate_series(1, ${histGenCount}::int) AS g
+                    ),
+                    ins_act_rec AS (
+                      INSERT INTO public.reconciliations (
+                        reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+                        content_hash, status, discrepancies, reconciled_at
+                      )
+                      SELECT rec_id, 'bayn.paper-reconciliation.v1', ${accountId}, gdig, gdig, gdig, 'EXACT', '[]'::jsonb, act_at
+                      FROM gen_seq
+                    ),
+                    ins_obs AS (
+                      INSERT INTO public.authority_generations (
+                        generation_hash, schema_version, previous_generation_hash, maximum, authority_version, activated_at
+                      )
+                      SELECT
+                        obs_hash, 'bayn.authority-generation-history.v1',
+                        CASE WHEN n > 1 THEN encode(sha256(('h-paper:' || (n - 1))::bytea), 'hex') ELSE NULL END,
+                        'OBSERVE', (n * 2 - 1),
+                        CASE WHEN n > 1 THEN act_at - interval '10 minutes' ELSE act_at END
+                      FROM gen_seq
+                    )
+                    INSERT INTO public.authority_generations (
+                      generation_hash, schema_version, activation_schema_version, previous_generation_hash,
+                      maximum, authority_version, activation_source_revision, activation_image_repository,
+                      activation_image_digest, strategy_name, strategy_behavior_hash, strategy_parameter_hash,
+                      strategy_parameter_schema_version, strategy_protocol_hash, account_id,
+                      broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment,
+                      risk_policy_hash, proof_plan_hash, reconciliation_id, reconciliation_content_hash,
+                      research_plan_hash, activated_at
+                    )
+                    SELECT
+                      paper_hash, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3',
+                      obs_hash, 'PAPER', (n * 2), substring(gdig from 1 for 40),
+                      'registry.example/bayn', 'sha256:' || gdig, 'jev', ${jevBehaviorHash},
+                      ${v44ParameterHash}, ${defaultJevProtocolDocument.schemaVersion}, ${v44ProtocolHash},
+                      ${accountId}, 'bayn.broker-identity.v2', gdig, 'alpaca', 'sandbox',
+                      gdig, gdig, rec_id, gdig, gdig, act_at
+                    FROM gen_seq
+                  `
+                  yield* sql`
+                    WITH rec_seq AS (
+                      SELECT
+                        g, r,
+                        TIMESTAMPTZ '2026-07-01T00:00:00Z'
+                          + ((g - 1) * interval '7 hours')
+                          + (((r::numeric / ${recsPerGen}::numeric) * 400.0) * interval '1 minute') AS rec_at,
+                        encode(sha256(('h-rec:' || g || ':' || r)::bytea), 'hex') AS rec_id,
+                        encode(sha256(('h-rec-d:' || g || ':' || r)::bytea), 'hex') AS gdig
+                      FROM generate_series(1, ${histGenCount}::int) AS g
+                      CROSS JOIN generate_series(1, ${recsPerGen}::int) AS r
+                    )
+                    INSERT INTO public.reconciliations (
+                      reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+                      content_hash, status, discrepancies, reconciled_at
+                    )
+                    SELECT rec_id, 'bayn.paper-reconciliation.v1', ${accountId}, gdig, gdig, gdig, 'EXACT', '[]'::jsonb, rec_at
+                    FROM rec_seq
+                  `
+
+                  // 2. Seed Nov 24 tie-order, boundary, and malformed-lineage generations.
+                  yield* seedGeneration(accountId, gTieExact, 10001, '2026-11-24T14:00:00Z', {
+                    riskPolicyHash: dig,
+                    researchPlanHash: dig,
+                  })
+                  yield* seedObserveRetirement({
+                    previousGenerationHash: gTieExact,
+                    observeGenerationHash: sha256('ret:tie-exact'),
+                    authorityVersion: 10003,
+                    retiredAt: '2026-11-24T23:00:00.123456Z',
+                    accountId: null,
+                  })
+                  // Exact-microsecond tie at retired_at: 'ffff...' EXACT wins over '0000...' DISCREPANCY;
+                  // DISCREPANCY at retired_at + 1us (.123457Z) must be excluded.
+                  yield* sql`
+                    INSERT INTO public.reconciliations (
+                      reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+                      content_hash, status, discrepancies, reconciled_at
+                    ) VALUES
+                      (${'0'.repeat(64)}, 'bayn.paper-reconciliation.v1', ${accountId}, ${dig}, ${sha256('d1')}, ${dig}, 'DISCREPANCY', '[{"k":"v"}]'::jsonb, '2026-11-24T23:00:00.123456Z'),
+                      (${'f'.repeat(64)}, 'bayn.paper-reconciliation.v1', ${accountId}, ${dig}, ${dig}, ${dig}, 'EXACT', '[]'::jsonb, '2026-11-24T23:00:00.123456Z'),
+                      (${'e'.repeat(64)}, 'bayn.paper-reconciliation.v1', ${accountId}, ${dig}, ${sha256('d2')}, ${dig}, 'DISCREPANCY', '[{"k":"v"}]'::jsonb, '2026-11-24T23:00:00.123457Z')
+                  `
+
+                  yield* seedGeneration(accountId, gTieDisc, 10011, '2026-11-24T14:01:00Z', {
+                    riskPolicyHash: dig,
+                    researchPlanHash: dig,
+                  })
+                  yield* seedObserveRetirement({
+                    previousGenerationHash: gTieDisc,
+                    observeGenerationHash: sha256('ret:tie-disc'),
+                    authorityVersion: 10013,
+                    retiredAt: '2026-11-24T23:00:00.223456Z',
+                    accountId: null,
+                  })
+                  // Exact-microsecond tie at retired_at: 'ffff...2' DISCREPANCY wins over '0000...2' EXACT.
+                  yield* sql`
+                    INSERT INTO public.reconciliations (
+                      reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+                      content_hash, status, discrepancies, reconciled_at
+                    ) VALUES
+                      (${`${'0'.repeat(63)}2`}, 'bayn.paper-reconciliation.v1', ${accountId}, ${dig}, ${dig}, ${dig}, 'EXACT', '[]'::jsonb, '2026-11-24T23:00:00.223456Z'),
+                      (${`${'f'.repeat(63)}2`}, 'bayn.paper-reconciliation.v1', ${accountId}, ${dig}, ${sha256('d3')}, ${dig}, 'DISCREPANCY', '[{"k":"v"}]'::jsonb, '2026-11-24T23:00:00.223456Z')
+                  `
+
+                  yield* seedGeneration(accountId, gDec7Cutoff, 10021, '2026-11-24T14:02:00Z', {
+                    riskPolicyHash: dig,
+                    researchPlanHash: dig,
+                  })
+                  yield* seedObserveRetirement({
+                    previousGenerationHash: gDec7Cutoff,
+                    observeGenerationHash: sha256('ret:dec7-cutoff'),
+                    authorityVersion: 10023,
+                    retiredAt: '2026-12-07T00:00:00Z',
+                    accountId: null,
+                  })
+                  yield* sql`
+                    INSERT INTO public.reconciliations (
+                      reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+                      content_hash, status, discrepancies, reconciled_at
+                    ) VALUES
+                      (${'a'.repeat(64)}, 'bayn.paper-reconciliation.v1', ${accountId}, ${dig}, ${dig}, ${dig}, 'EXACT', '[]'::jsonb, '2026-12-06T23:59:59.999999Z'),
+                      (${'b'.repeat(64)}, 'bayn.paper-reconciliation.v1', ${accountId}, ${dig}, ${sha256('d4')}, ${dig}, 'DISCREPANCY', '[{"k":"v"}]'::jsonb, '2026-12-07T00:00:00Z')
+                  `
+
+                  yield* seedGeneration(accountId, gBranching, 10031, '2026-11-24T14:03:00Z', {
+                    riskPolicyHash: dig,
+                    researchPlanHash: dig,
+                  })
+                  yield* seedObserveRetirement({
+                    previousGenerationHash: gBranching,
+                    observeGenerationHash: sha256('ret:branch-early'),
+                    authorityVersion: 10033,
+                    retiredAt: '2026-11-24T15:00:00Z',
+                    accountId: null,
+                  })
+                  yield* seedObserveRetirement({
+                    previousGenerationHash: gBranching,
+                    observeGenerationHash: sha256('ret:branch-late'),
+                    authorityVersion: 10034,
+                    retiredAt: '2026-11-24T20:00:00Z',
+                    accountId: null,
+                  })
+
+                  yield* seedGeneration(accountId, gBackward, 10041, '2026-11-24T14:04:00Z', {
+                    riskPolicyHash: dig,
+                    researchPlanHash: dig,
+                  })
+                  yield* seedObserveRetirement({
+                    previousGenerationHash: gBackward,
+                    observeGenerationHash: sha256('ret:backward-clock'),
+                    authorityVersion: 10043,
+                    retiredAt: '2026-11-24T13:59:00Z',
+                    accountId: null,
+                  })
+
+                  yield* seedGeneration('other-foreign-account', gForeignAcct, 10051, '2026-11-24T14:05:00Z', {
+                    riskPolicyHash: dig,
+                    researchPlanHash: dig,
+                  })
+                  yield* seedGeneration(accountId, gPostCutoff, 10061, '2026-12-07T00:00:00Z', {
+                    riskPolicyHash: dig,
+                    researchPlanHash: dig,
+                  })
+                  yield* sql`
+                    INSERT INTO public.authority_generations (
+                      generation_hash, schema_version, maximum, authority_version, account_id, activated_at
+                    ) VALUES (
+                      ${gObserve}, 'bayn.authority-generation-history.v1', 'OBSERVE', 10071, NULL, '2026-11-24T14:06:00Z'
+                    )
+                  `
+
+                  const bracket = {
+                    _tag: 'Bracket',
+                    stopPriceMicros: '95000000',
+                    stopLimitPriceMicros: '94000000',
+                    profitLimitPriceMicros: '112000000',
+                  }
+                  const nov24Entries = [
+                    { sym: 'AAPL', gen: gTieExact, ts: '2026-11-24T14:50:00.000Z' },
+                    { sym: 'MSFT', gen: gTieDisc, ts: '2026-11-24T14:52:00.000Z' },
+                    { sym: 'NVDA', gen: gDec7Cutoff, ts: '2026-11-24T14:54:00.000Z' },
+                    { sym: 'META', gen: gBranching, ts: '2026-11-24T15:05:00.000Z' },
+                    { sym: 'GOOG', gen: gBackward, ts: '2026-11-24T14:56:00.000Z' },
+                    { sym: 'AMZN', gen: gForeignAcct, ts: '2026-11-24T14:57:00.000Z' },
+                    { sym: 'NFLX', gen: gPostCutoff, ts: '2026-11-24T14:58:00.000Z' },
+                    { sym: 'AVGO', gen: gObserve, ts: '2026-11-24T14:59:00.000Z' },
+                  ] as const
+
+                  for (const [idx, spec] of nov24Entries.entries()) {
+                    const cid = sha256(`bg-cyc:${spec.sym}`)
+                    const iid = sha256(`bg-int:${spec.sym}`)
+                    const oid = `ord-bg-${spec.sym}`
+                    const clid = `cli-bg-${spec.sym}`
+                    const tsNs = `${spec.ts.slice(0, 23)}000000Z`
+                    yield* seedCycleAndDecision({
+                      cycleId: cid,
+                      accountId,
+                      qualificationRunId: dig,
+                      sessionDate,
+                      strategyProtocolHash: v44ProtocolHash,
+                      executionOpenAt: '2026-11-24T14:30:00.000Z',
+                      executionCloseAt: '2026-11-24T21:00:00.000Z',
+                      submissionOpenAt: '2026-11-24T14:40:00.000Z',
+                      submissionCutoffAt: '2026-11-24T20:40:00.000Z',
+                      cycleCreatedAt: '2026-11-24T14:44:00.000Z',
+                      decisionDocument: null,
+                      entryAttemptOrdinal: idx + 1,
+                    })
+                    yield* seedIntent({
+                      intentId: iid,
+                      accountId,
+                      clientOrderId: clid,
+                      cycleId: cid,
+                      symbol: spec.sym,
+                      side: OrderSide.Buy,
+                      limitPriceMicros: '100000000',
+                      protection: bracket,
+                      decisionHash: sha256(`bg-dec:${spec.sym}`),
+                      policyHash: dig,
+                      authorityGenerationHash: spec.gen,
+                      createdAt: spec.ts,
+                      submitStartedAt: spec.ts,
+                      submitOutcome: { kind: 'accepted', brokerOrderId: oid, occurredAt: spec.ts },
+                    })
+                    yield* seedOrderAndFill(seq, {
+                      accountId,
+                      tag: `bg-${spec.sym}`,
+                      brokerOrderId: oid,
+                      clientOrderId: clid,
+                      intentId: iid,
+                      symbol: spec.sym,
+                      side: OrderSide.Buy,
+                      limitPriceMicros: '100000000',
+                      feeMicros: '1000',
+                      at: tsNs,
+                    })
+                  }
+
+                  // Seed 20 unrelated Bracket cycles on Nov 24 with 160KB TOASTed closure rows (never touched!).
+                  for (let n = 1; n <= 20; n++) {
+                    const cid = sha256(`bg-unused-cl-cyc:${n}`)
+                    const clCreated = '2026-11-24T19:00:00.000Z'
+                    const clExpires = '2026-11-24T19:30:00.000Z'
+                    yield* seedCycleAndDecision({
+                      cycleId: cid,
+                      accountId,
+                      qualificationRunId: dig,
+                      sessionDate,
+                      strategyProtocolHash: v44ProtocolHash,
+                      executionOpenAt: '2026-11-24T14:30:00.000Z',
+                      executionCloseAt: '2026-11-24T21:00:00.000Z',
+                      submissionOpenAt: '2026-11-24T14:40:00.000Z',
+                      submissionCutoffAt: '2026-11-24T20:40:00.000Z',
+                      cycleCreatedAt: '2026-11-24T14:44:00.000Z',
+                      decisionDocument: null,
+                      entryAttemptOrdinal: 100 + n,
+                    })
+                    yield* sql`
+                      INSERT INTO public.autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+                      VALUES (
+                        ${cid},
+                        ${sql.json({
+                          schemaVersion: 'bayn.paper-cycle-closure.v1',
+                          cycleId: cid,
+                          entryDecisionHash: sha256(`unused-ed:${n}`),
+                          createdAt: clCreated,
+                          expiresAt: clExpires,
+                          contentHash: sha256(`unused-ch:${n}`),
+                          padding: toastPadding,
+                          document: {
+                            schemaVersion: 'bayn.paper-cycle-decision.v2',
+                            mode: 'PAPER',
+                            createdAt: clCreated,
+                            expiresAt: clExpires,
+                            submissionCutoffAt: clExpires,
+                            contentHash: sha256(`unused-inner:${n}`),
+                            bindings: {
+                              accountId,
+                              cycleId: cid,
+                              authorityGenerationHash: gTieExact,
+                              qualificationRunId: dig,
+                              policyHash: dig,
+                            },
+                            orderedIntentIds: [sha256(`unused-ci:${n}`)],
+                          },
+                        })},
+                        ${clCreated},
+                        ${clExpires}
+                      )
+                    `
+                  }
+
+                  // Seed 10 empty cycles on emptyDate (0 fills) to prove zero touches to authority/reconciliations/closures.
+                  for (let n = 1; n <= 10; n++) {
+                    yield* seedCycleAndDecision({
+                      cycleId: sha256(`bg-empty-cyc:${n}`),
+                      accountId,
+                      qualificationRunId: dig,
+                      sessionDate: emptyDate,
+                      strategyProtocolHash: v44ProtocolHash,
+                      executionOpenAt: `${emptyDate}T14:30:00.000Z`,
+                      executionCloseAt: `${emptyDate}T21:00:00.000Z`,
+                      submissionOpenAt: `${emptyDate}T14:40:00.000Z`,
+                      submissionCutoffAt: `${emptyDate}T20:40:00.000Z`,
+                      cycleCreatedAt: `${emptyDate}T14:44:00.000Z`,
+                      decisionDocument: null,
+                      entryAttemptOrdinal: n,
+                    })
+                  }
+
+                  // 3. Seed compiled v44 entry on compiledDate (2026-09-04) with 4 split application-exit fills
+                  // + 160KB TOASTed closure + 10 unrelated 160KB closures on other cycles of the same date.
+                  yield* seedGeneration(
+                    accountId,
+                    compiledDoc.bindings.authorityGenerationHash,
+                    9001,
+                    compiledSession.executionSession.openAt,
+                    {
+                      riskPolicyHash: compiledDoc.bindings.policyHash,
+                      researchPlanHash: compiledDoc.bindings.qualificationRunId,
+                    },
+                  )
+                  yield* seedObserveRetirement({
+                    previousGenerationHash: compiledDoc.bindings.authorityGenerationHash,
+                    observeGenerationHash: sha256('ret:compiled-app-exit'),
+                    authorityVersion: 9003,
+                    retiredAt: '2026-09-04T22:00:00.000Z',
+                    accountId: null,
+                  })
+                  yield* seedReconciliation({
+                    accountId,
+                    tag: 'compiled-app-exit-exact',
+                    reconciledAt: '2026-09-04T21:30:00.000Z',
+                  })
+                  yield* seedCycleAndDecision({
+                    cycleId: compiledDoc.bindings.cycleId,
+                    accountId,
+                    qualificationRunId: compiledDoc.bindings.qualificationRunId,
+                    sessionDate: compiledDate,
+                    strategyProtocolHash: compiledDoc.bindings.strategyProtocolHash,
+                    executionOpenAt: compiledSession.executionSession.openAt,
+                    executionCloseAt: compiledSession.executionSession.closeAt,
+                    submissionOpenAt: compiledSession.submissionOpenAt,
+                    submissionCutoffAt: compiledSession.submissionCutoffAt,
+                    cycleCreatedAt: compiledDoc.createdAt,
+                    decisionDocument: compiledDoc as unknown as Record<string, unknown>,
+                    decisionCreatedAt: compiledDoc.createdAt,
+                  })
+                  const compiledParentOrderId = 'ord-bg-compiled-parent'
+                  yield* seedIntent({
+                    intentId: compiledIntentId,
+                    accountId,
+                    clientOrderId: compiledReproduced.clientOrderId,
+                    cycleId: compiledDoc.bindings.cycleId,
+                    symbol: compiledTarget.symbol,
+                    side: OrderSide.Buy,
+                    quantityAtoms: compiledTarget.quantityAtoms,
+                    limitPriceMicros: compiledRisk.limitPriceMicros,
+                    notionalLimitMicros: compiledRisk.notionalLimitMicros,
+                    protection: {
+                      _tag: 'Bracket',
+                      stopPriceMicros: compiledPlan.levels.stopPriceMicros,
+                      stopLimitPriceMicros: compiledPlan.levels.stopLimitPriceMicros,
+                      profitLimitPriceMicros: compiledPlan.levels.profitLimitPriceMicros,
+                    },
+                    decisionHash: compiledDoc.bindings.strategyDecisionHash,
+                    policyHash: compiledDoc.bindings.policyHash,
+                    authorityGenerationHash: compiledDoc.bindings.authorityGenerationHash,
+                    createdAt: compiledDoc.createdAt,
+                    submitStartedAt: '2026-09-04T15:05:00.000Z',
+                    submitOutcome: {
+                      kind: 'accepted',
+                      brokerOrderId: compiledParentOrderId,
+                      occurredAt: '2026-09-04T15:05:01.000Z',
+                    },
+                  })
+                  yield* seedOrderAndFill(seq, {
+                    accountId,
+                    tag: 'bg-compiled-parent',
+                    brokerOrderId: compiledParentOrderId,
+                    clientOrderId: compiledReproduced.clientOrderId,
+                    intentId: compiledIntentId,
+                    symbol: compiledTarget.symbol,
+                    side: OrderSide.Buy,
+                    quantityAtoms: compiledTarget.quantityAtoms,
+                    limitPriceMicros: compiledRisk.limitPriceMicros,
+                    feeMicros: '1000',
+                    at: '2026-09-04T15:06:00.000000000Z',
+                  })
+                  const compiledCloseOrderId = 'ord-bg-compiled-close'
+                  yield* seedIntent({
+                    intentId: compiledClosureFixture.closeIntentId,
+                    accountId,
+                    clientOrderId: compiledClosureFixture.closeIntent.clientOrderId,
+                    cycleId: compiledDoc.bindings.cycleId,
+                    symbol: compiledTarget.symbol,
+                    side: OrderSide.Sell,
+                    quantityAtoms: compiledClosureFixture.closeTarget.quantityAtoms,
+                    limitPriceMicros: compiledClosureFixture.closeRisk.limitPriceMicros,
+                    notionalLimitMicros: compiledClosureFixture.closeRisk.notionalLimitMicros,
+                    protection: null,
+                    decisionHash: compiledClosureFixture.closure.document.bindings.strategyDecisionHash,
+                    policyHash: compiledDoc.bindings.policyHash,
+                    authorityGenerationHash: compiledDoc.bindings.authorityGenerationHash,
+                    createdAt: compiledClosureFixture.closure.createdAt,
+                    submitStartedAt: '2026-09-04T19:00:05.000Z',
+                    submitOutcome: {
+                      kind: 'accepted',
+                      brokerOrderId: compiledCloseOrderId,
+                      occurredAt: '2026-09-04T19:00:06.000Z',
+                    },
+                  })
+                  yield* sql`
+                    INSERT INTO public.autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+                    VALUES (
+                      ${compiledDoc.bindings.cycleId},
+                      ${sql.json(compiledClosureFixture.closure)},
+                      ${compiledClosureFixture.closure.createdAt},
+                      ${compiledClosureFixture.closure.expiresAt}
+                    )
+                  `
+                  // Split the closing quantity into 4 fills so correlated closure subqueries would re-probe 4x.
+                  const totalCloseAtoms = BigInt(compiledTarget.quantityAtoms)
+                  const chunkAtoms = totalCloseAtoms / 4n
+                  const lastChunkAtoms = totalCloseAtoms - chunkAtoms * 3n
+                  const splitAtoms = [chunkAtoms, chunkAtoms, chunkAtoms, lastChunkAtoms]
+                  let cumFilled = 0n
+                  for (const [idx, partAtoms] of splitAtoms.entries()) {
+                    cumFilled += partAtoms
+                    const fillIso = `2026-09-04T19:05:0${idx + 1}.000000000Z`
+                    yield* seedOrder(seq, {
+                      accountId,
+                      brokerOrderId: compiledCloseOrderId,
+                      clientOrderId: compiledClosureFixture.closeIntent.clientOrderId,
+                      intentId: compiledClosureFixture.closeIntentId,
+                      symbol: compiledTarget.symbol,
+                      side: OrderSide.Sell,
+                      quantityAtoms: compiledTarget.quantityAtoms,
+                      filledQuantityAtoms: cumFilled.toString(),
+                      limitPriceMicros: compiledClosureFixture.closeRisk.limitPriceMicros,
+                      status: idx === splitAtoms.length - 1 ? OrderStatus.Filled : OrderStatus.PartiallyFilled,
+                      at: fillIso,
+                    })
+                    yield* seedFill(seq, {
+                      accountId,
+                      fillId: `fill-bg-compiled-close-${idx + 1}`,
+                      brokerOrderId: compiledCloseOrderId,
+                      clientOrderId: compiledClosureFixture.closeIntent.clientOrderId,
+                      intentId: compiledClosureFixture.closeIntentId,
+                      symbol: compiledTarget.symbol,
+                      side: OrderSide.Sell,
+                      quantityAtoms: partAtoms.toString(),
+                      priceAtoms: (BigInt(compiledClosureFixture.closeRisk.limitPriceMicros) * 1000n).toString(),
+                      feeMicros: '500',
+                      realizedPnlMicros: '250000',
+                      at: fillIso,
+                    })
+                  }
+
+                  // Add 10 unrelated cycles on compiledDate with 160KB TOASTed closure rows.
+                  for (let n = 1; n <= 10; n++) {
+                    const cid = sha256(`bg-compiled-unused:${n}`)
+                    const clCreated = '2026-09-04T19:00:00.000Z'
+                    const clExpires = '2026-09-04T19:30:00.000Z'
+                    yield* seedCycleAndDecision({
+                      cycleId: cid,
+                      accountId,
+                      qualificationRunId: compiledDoc.bindings.qualificationRunId,
+                      sessionDate: compiledDate,
+                      strategyProtocolHash: compiledDoc.bindings.strategyProtocolHash,
+                      executionOpenAt: compiledSession.executionSession.openAt,
+                      executionCloseAt: compiledSession.executionSession.closeAt,
+                      submissionOpenAt: compiledSession.submissionOpenAt,
+                      submissionCutoffAt: compiledSession.submissionCutoffAt,
+                      cycleCreatedAt: compiledDoc.createdAt,
+                      decisionDocument: null,
+                      entryAttemptOrdinal: 20 + n,
+                    })
+                    yield* sql`
+                      INSERT INTO public.autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+                      VALUES (
+                        ${cid},
+                        ${sql.json({
+                          schemaVersion: 'bayn.paper-cycle-closure.v1',
+                          cycleId: cid,
+                          entryDecisionHash: sha256(`comp-unused-ed:${n}`),
+                          createdAt: clCreated,
+                          expiresAt: clExpires,
+                          contentHash: sha256(`comp-unused-ch:${n}`),
+                          padding: toastPadding,
+                          document: {
+                            schemaVersion: 'bayn.paper-cycle-decision.v2',
+                            mode: 'PAPER',
+                            createdAt: clCreated,
+                            expiresAt: clExpires,
+                            submissionCutoffAt: clExpires,
+                            contentHash: sha256(`comp-unused-inner:${n}`),
+                            bindings: {
+                              accountId,
+                              cycleId: cid,
+                              authorityGenerationHash: compiledDoc.bindings.authorityGenerationHash,
+                              qualificationRunId: compiledDoc.bindings.qualificationRunId,
+                              policyHash: compiledDoc.bindings.policyHash,
+                            },
+                            orderedIntentIds: [sha256(`comp-unused-ci:${n}`)],
+                          },
+                        })},
+                        ${clCreated},
+                        ${clExpires}
+                      )
+                    `
+                  }
+
+                  yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
+                  yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
+                  yield* sql`ALTER TABLE public.intents ENABLE TRIGGER intents_strategy_protection_plan`
+                  yield* sql`ALTER TABLE public.intents ENABLE TRIGGER intents_transition_only`
+                }),
+              )
+
+              yield* sql`ANALYZE public.authority_generations, public.reconciliations, public.autonomous_cycles, public.autonomous_cycle_paper_closures, public.intents, public.orders, public.fills, public.broker_events, public.accounting_transactions, public.accounting_receipts`
+
+              const explainSql = (date: string) =>
+                sql.withTransaction(
+                  Effect.gen(function* () {
+                    yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`
+                    yield* sql`SET LOCAL statement_timeout = '8s'`
+                    yield* sql`SET LOCAL lock_timeout = '2s'`
+                    yield* sql`SET LOCAL timezone = 'UTC'`
+                    const rows = yield* sql.unsafe<Readonly<{ 'QUERY PLAN': unknown }>>(
+                      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
+                      [accountId, date],
+                    )
+                    const nodes: Array<Record<string, unknown>> = []
+                    let totalSharedHits = 0
+                    const payload = rows[0]?.['QUERY PLAN']
+                    if (Array.isArray(payload)) {
+                      for (const item of payload) {
+                        if (typeof item === 'object' && item !== null && 'Plan' in item) {
+                          const rootPlan = (item as Record<string, unknown>)['Plan']
+                          if (typeof rootPlan === 'object' && rootPlan !== null) {
+                            totalSharedHits = Number((rootPlan as Record<string, unknown>)['Shared Hit Blocks'] ?? 0)
+                          }
+                          collectPlanNodes(rootPlan, nodes)
+                        }
+                      }
+                    }
+                    return { nodes, totalSharedHits }
+                  }),
+                )
+
+              // A. Verify Nov 24 tie-order, boundary, and malformed-lineage semantics under 405 historical gens / 40,500+ recs.
+              const nov24Inv = yield* readJevCalibrationInventory(sql, { accountId, sessionDate })
+              expect(nov24Inv.entries).toHaveLength(8)
+              const bySymbol = new Map(nov24Inv.entries.map((entry) => [entry.symbol, entry]))
+              // AAPL: EXACT wins tie at exact retired_at; DISCREPANCY at retired_at + 1us excluded.
+              expect(bySymbol.get('AAPL')?.v44ProofFailureReasons).not.toContain(
+                CalibrationV44FailureReason.ReconciliationUnproven,
+              )
+              expect(bySymbol.get('AAPL')?.v44ProofFailureReasons).not.toContain(
+                CalibrationV44FailureReason.GenerationWindowMismatch,
+              )
+              // MSFT: DISCREPANCY wins tie at exact retired_at.
+              expect(bySymbol.get('MSFT')?.v44ProofFailureReasons).toContain(
+                CalibrationV44FailureReason.ReconciliationUnproven,
+              )
+              // NVDA: Dec 7 successor & Dec 7 DISCREPANCY excluded; Dec 6 23:59:59.999999 EXACT selected.
+              expect(bySymbol.get('NVDA')?.v44ProofFailureReasons).not.toContain(
+                CalibrationV44FailureReason.ReconciliationUnproven,
+              )
+              expect(bySymbol.get('NVDA')?.v44ProofFailureReasons).not.toContain(
+                CalibrationV44FailureReason.GenerationWindowMismatch,
+              )
+              // META: earliest branching successor (15:00Z) wins over 20:00Z -> 15:05Z entry fails window.
+              expect(bySymbol.get('META')?.v44ProofFailureReasons).toContain(
+                CalibrationV44FailureReason.GenerationWindowMismatch,
+              )
+              // GOOG: backward-clock successor -> window & reconciliation both fail closed.
+              expect(bySymbol.get('GOOG')?.v44ProofFailureReasons).toContain(
+                CalibrationV44FailureReason.GenerationWindowMismatch,
+              )
+              expect(bySymbol.get('GOOG')?.v44ProofFailureReasons).toContain(
+                CalibrationV44FailureReason.ReconciliationUnproven,
+              )
+              // AMZN (foreign account), NFLX (post-cutoff Dec 7), AVGO (OBSERVE): all fail closed.
+              for (const sym of ['AMZN', 'NFLX', 'AVGO'] as const) {
+                expect(bySymbol.get(sym)?.v44ProofFailureReasons).toContain(
+                  CalibrationV44FailureReason.NonV44AuthorityGeneration,
+                )
+                expect(bySymbol.get(sym)?.v44ProofFailureReasons).toContain(
+                  CalibrationV44FailureReason.ReconciliationUnproven,
+                )
+              }
+
+              // B. Verify Nov 24 bounded plan: <= 1 Seq Scan of authority_generations, 0 rows removed on reconciliations,
+              // 0 touches to the 20 unrelated 160KB closures, and bounded total shared hits (< 5,000 vs 8M+ unoptimized).
+              const nov24Plan = yield* explainSql(sessionDate)
+              const agSeqScans = nov24Plan.nodes.filter(
+                (node) => node['Relation Name'] === 'authority_generations' && node['Node Type'] === 'Seq Scan',
+              )
+              const agIdxScans = nov24Plan.nodes.filter(
+                (node) => node['Relation Name'] === 'authority_generations' && node['Node Type'] === 'Index Scan',
+              )
+              const recWindowScans = nov24Plan.nodes.filter(
+                (node) =>
+                  node['Relation Name'] === 'reconciliations' &&
+                  node['Index Name'] === 'reconciliations_account_reconciled_at_idx',
+              )
+              const nov24ClosureScans = nov24Plan.nodes.filter(
+                (node) =>
+                  node['Relation Name'] === 'autonomous_cycle_paper_closures' ||
+                  node['Relation Name'] === 'autonomous_cycle_paper_close_replans',
+              )
+              expect(agSeqScans.reduce((sum, node) => sum + Number(node['Actual Loops'] ?? 0), 0)).toBeLessThanOrEqual(
+                1,
+              )
+              expect(agIdxScans.reduce((sum, node) => sum + Number(node['Actual Loops'] ?? 0), 0)).toBeLessThanOrEqual(
+                10,
+              )
+              expect(recWindowScans.length).toBeGreaterThan(0)
+              for (const node of recWindowScans) {
+                expect(Number(node['Actual Loops'] ?? 0)).toBeLessThanOrEqual(10)
+                expect(Number(node['Rows Removed by Filter'] ?? 0)).toBe(0)
+              }
+              expect(nov24ClosureScans.reduce((sum, node) => sum + Number(node['Actual Loops'] ?? 0), 0)).toBe(0)
+              expect(nov24Plan.totalSharedHits).toBeGreaterThan(0)
+              expect(nov24Plan.totalSharedHits).toBeLessThan(5_000)
+
+              // C. Verify empty session (0 fills) performs 0 loops on authority_generations, reconciliations, and closures.
+              const emptyPlan = yield* explainSql(emptyDate)
+              for (const rel of [
+                'authority_generations',
+                'reconciliations',
+                'autonomous_cycle_paper_closures',
+                'autonomous_cycle_paper_close_replans',
+              ]) {
+                const relLoops = emptyPlan.nodes
+                  .filter((node) => node['Relation Name'] === rel)
+                  .reduce((sum, node) => sum + Number(node['Actual Loops'] ?? 0), 0)
+                expect(relLoops).toBe(0)
+              }
+
+              // D. Verify compiled v44 entry with 4 split application-exit fills + 10 unrelated 160KB closures:
+              // canonical proof succeeds, only 1 closure row is read/detoasted (not 11 and not 4x split fills).
+              const compiledInv = yield* readJevCalibrationInventory(sql, { accountId, sessionDate: compiledDate })
+              expect(compiledInv.entries).toHaveLength(1)
+              expect(compiledInv.entries[0]).toMatchObject({
+                entryIntentId: compiledIntentId,
+                sqlWitnessPassed: true,
+                canonicalDecisionVerified: true,
+                exactV44Proof: true,
+                v44ProofFailureReasons: [],
+                nativeOutcome: CalibrationNativeOutcome.Unknown,
+                nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownApplicationExit,
+                closingFillCount: 4,
+                rejectedClosingFillCount: 0,
+                directFillFeesVerified: true,
+                directParentFeeMicros: '1000',
+                directClosingFeeMicros: '2000',
+                realizedPnlMicros: '1000000',
+              })
+              const compiledPlanRes = yield* explainSql(compiledDate)
+              const compiledClosureLoops = compiledPlanRes.nodes
+                .filter((node) => node['Relation Name'] === 'autonomous_cycle_paper_closures')
+                .reduce((sum, node) => sum + Number(node['Actual Loops'] ?? 0), 0)
+              const closureCteNode = compiledPlanRes.nodes.find(
+                (node) => node['Subplan Name'] === 'CTE session_cycle_closures',
+              )
+              expect(compiledClosureLoops).toBe(1)
+              expect(Number(closureCteNode?.['Actual Rows'] ?? 0)).toBe(1)
+              expect(Number(closureCteNode?.['Shared Hit Blocks'] ?? 0)).toBeLessThan(250)
+              for (const node of compiledPlanRes.nodes.filter(
+                (item) =>
+                  item['Relation Name'] === 'reconciliations' &&
+                  item['Index Name'] === 'reconciliations_account_reconciled_at_idx',
+              )) {
+                expect(Number(node['Actual Loops'] ?? 0)).toBe(1)
+                expect(Number(node['Rows Removed by Filter'] ?? 0)).toBe(0)
+              }
+            }),
+            testLayer(db.url),
+          ),
+        )
+      } finally {
+        await db.dispose()
+      }
+    } finally {
+      await template.dispose()
+    }
+  }, 120_000)
 })
