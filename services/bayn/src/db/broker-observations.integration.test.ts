@@ -7,7 +7,7 @@ import { NodeServices } from '@effect/platform-node'
 import { PgClient, PgMigrator } from '@effect/sql-pg'
 import { Clock, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Ref, Result, Schema, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
-import type { Statement } from 'effect/sql/Statement'
+import { CurrentTransformer, type Statement } from 'effect/sql/Statement'
 
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import {
@@ -27,7 +27,8 @@ import {
 } from '../testing/postgres-template.test-support'
 import { config as runtimeConfig } from '../testing/runtime-fixtures'
 import { BrokerReadErrorKind, type BrokerReadError } from '../broker/alpaca/failures'
-import { BrokerEnvironment } from '../broker/identity'
+import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { Authority } from '../execution/contracts'
 import type { BrokerNotification } from '../broker/notifications'
 import {
   brokerActivityVersion,
@@ -49,6 +50,9 @@ import { BrokerObservationClaimStatus, makeBrokerObservationStore } from './brok
 import { postgresHealthCheck, PostgresClientLive } from './postgres-client'
 import { postgresMigrations } from './postgres-migrations'
 import { migrationLoader } from './migrations'
+import { makeAuthorityPostgres } from './execution-store/authority-shared'
+import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
+import { restrictAuthority } from './reconciliation'
 
 let cacheFixture = valkeyFixture()
 const accountId = 'broker-observations-test-account'
@@ -2034,6 +2038,128 @@ describePostgres('Durable per-account broker observations', () => {
         observationFailure: 'CASH_FEES_PENDING',
       })
     }))
+
+  test('source-wait reuse requires the same reconciled observation and current durable broker facts', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const ticket = yield* claim(store)
+      yield* advanceToTicket(ticket)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      const read = yield* store.readForReconciliation
+      yield* read.complete
+      const { store: reader, reads } = cacheReadFixture(sql)
+      const version = {
+        reconciliationId: sha256('source-wait exact reconciliation'),
+        reconciledAt: ticket.startedAt,
+        authorityGenerationHash: generationHash,
+        authorityVersion: 1,
+      }
+      const stateHash = sha256('source-wait exact state')
+      const identity = Result.getOrThrow(
+        makeBrokerIdentity({
+          schemaVersion: 'bayn.broker-identity.v2',
+          provider: BrokerProvider.Alpaca,
+          environment: BrokerEnvironment.Sandbox,
+          accountId,
+        }),
+      )
+      yield* makeObserveAuthorityInterpreter(
+        sql,
+        makeAuthorityPostgres(sql),
+        identity,
+      ).readOrInitializeObserveAuthority({
+        generationHash,
+        maximum: Authority.Observe,
+      })
+      yield* sql`INSERT INTO reconciliations (reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+        content_hash, status, discrepancies, reconciled_at)
+        VALUES (${version.reconciliationId}, 'bayn.paper-reconciliation.v1', ${accountId}, ${stateHash}, ${stateHash},
+          ${stateHash}, 'EXACT', '[]'::jsonb, ${version.reconciledAt})`
+      expect(yield* reader.isReconciliationCurrent(read.cut, version)).toBe(true)
+      expect(yield* reader.isReconciliationCurrent(read.cut, { ...version, authorityVersion: 2 })).toBe(false)
+      expect(yield* reader.isReconciliationCurrent(read.cut, { ...version, reconciliationId: 'e'.repeat(64) })).toBe(
+        false,
+      )
+
+      yield* advanceToTicket(ticket, 2)
+      const arrivedAt = yield* currentUtcInstant
+      yield* store.recordNotification(sourceEvent('f'.repeat(64), arrivedAt))
+      expect(yield* reader.isReconciliationCurrent(read.cut, version)).toBe(false)
+      const replacement = yield* claim(store)
+      yield* advanceToTicket(replacement)
+      expect(yield* store.publish(replacement, { ...snapshot(replacement), pendingCashFeeCount: 1 }, 0)).toBe(true)
+      expect(yield* reader.isReconciliationCurrent(read.cut, version)).toBe(false)
+      expect(reads()).toBe(0)
+    }))
+
+  test('source-wait reuse rejects missing notification fences and authority restrictions or rotations', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const ticket = yield* claim(store)
+      yield* advanceToTicket(ticket)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      const read = yield* store.readForReconciliation
+      yield* read.complete
+      const { store: reader, reads } = cacheReadFixture(sql)
+      const version = {
+        reconciliationId: sha256('source-wait fence-and-authority reconciliation'),
+        reconciledAt: ticket.startedAt,
+        authorityGenerationHash: generationHash,
+        authorityVersion: 1,
+      }
+      const stateHash = sha256('source-wait fence-and-authority state')
+      const identity = Result.getOrThrow(
+        makeBrokerIdentity({
+          schemaVersion: 'bayn.broker-identity.v2',
+          provider: BrokerProvider.Alpaca,
+          environment: BrokerEnvironment.Sandbox,
+          accountId,
+        }),
+      )
+      const authority = makeObserveAuthorityInterpreter(sql, makeAuthorityPostgres(sql), identity)
+      yield* authority.readOrInitializeObserveAuthority({
+        generationHash,
+        maximum: Authority.Observe,
+      })
+      yield* sql`INSERT INTO reconciliations (reconciliation_id, schema_version, account_id, expected_hash, observed_hash,
+        content_hash, status, discrepancies, reconciled_at)
+        VALUES (${version.reconciliationId}, 'bayn.paper-reconciliation.v1', ${accountId}, ${stateHash}, ${stateHash},
+          ${stateHash}, 'EXACT', '[]'::jsonb, ${version.reconciledAt})`
+      expect(yield* reader.isReconciliationCurrent(read.cut, version)).toBe(true)
+
+      // Durable authority restriction bumps authority_state.version and invalidates reuse.
+      yield* restrictAuthority(sql, 'operator emergency stop', ticket.startedAt)
+      expect(yield* reader.isReconciliationCurrent(read.cut, version)).toBe(false)
+
+      // Authority generation rotation invalidates both the prior generation and prior version.
+      yield* sql`SELECT pg_sleep(0.01)`
+      const rotatedGeneration = 'c'.repeat(64)
+      const rotated = yield* authority.ensureAuthorityGeneration({
+        generationHash: rotatedGeneration,
+        maximum: Authority.Observe,
+      })
+      expect(yield* reader.isReconciliationCurrent(read.cut, { ...version, authorityVersion: rotated.version })).toBe(
+        false,
+      )
+      const rotatedVersion = {
+        ...version,
+        authorityGenerationHash: rotatedGeneration,
+        authorityVersion: rotated.version,
+      }
+      expect(yield* reader.isReconciliationCurrent(read.cut, rotatedVersion)).toBe(true)
+
+      // Missing notification_fence_at must never pass reuse even when financial_reconciliation_fence_at is also NULL.
+      yield* sql`UPDATE broker_observations
+        SET notification_fence_at = NULL, financial_reconciliation_fence_at = NULL
+        WHERE account_id = ${accountId}`
+      const uncoveredAt = utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 200)
+      yield* sql`INSERT INTO broker_source_events
+        (account_id, event_id, source_revision, received_at, recorded_at, event_kind, session_id, notification)
+        VALUES (${accountId}, ${'9'.repeat(64)}, ${revision}, ${uncoveredAt}::timestamptz,
+          ${uncoveredAt}::timestamptz, 'TradeUpdate', 'session-null-fence', '{}'::jsonb)`
+      expect(yield* reader.isReconciliationCurrent(read.cut, rotatedVersion)).toBe(false)
+      expect(reads()).toBe(0)
+    }))
   test('persists source precision and hashes across a reader restart', async () =>
     run(function* (sql, store) {
       yield* store.activate(0)
@@ -2312,19 +2438,15 @@ describePostgres('Durable per-account broker observations', () => {
             yield* sql`ANALYZE broker_source_events`
             yield* sql`ANALYZE intents`
             yield* sql`ANALYZE broker_observations`
-            const reads: Statement<Record<string, unknown>>[] = []
-            const monitored = new Proxy(sql, {
-              apply(target, receiver, argumentsList) {
-                const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
-                reads.push(statement)
-                return statement
-              },
-            })
-            const reader = observationStore(monitored)
-            // Store construction also builds the lazy invalidate statement;
-            // it is not executed by readState and is not part of this read path.
-            reads.length = 0
-            const { result, attributes } = yield* readWithPendingFences(reader.readState)
+            const reads: Statement<unknown>[] = []
+            const { result, attributes } = yield* readWithPendingFences(observationStore(sql).readState).pipe(
+              Effect.provideService(CurrentTransformer, (statement) =>
+                Effect.sync(() => {
+                  reads.push(statement)
+                  return statement
+                }),
+              ),
+            )
             expect(Result.isFailure(result)).toBe(true)
             if (Result.isFailure(result)) expect(result.failure.kind).toBe(BrokerReadErrorKind.ObservationPending)
             expect(attributes).toEqual({

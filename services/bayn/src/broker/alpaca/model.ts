@@ -13,7 +13,8 @@ import type { BrokerProvider } from '../connection'
 import type { EquityProviderSession } from '../../equity-hours'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
 import { BrokerReadError } from './failures'
-import type { ObservedBrokerState } from './observed-snapshot'
+import type { BrokerObservationCut, ObservedBrokerState } from './observed-snapshot'
+import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 
 import type { CashReportingQuantum } from './cash-reporting'
 import { CryptoFeeTierSchema, type CryptoFeeTier } from '../crypto-fees'
@@ -489,15 +490,23 @@ export interface BrokerSubmissionSnapshot {
   readonly openOrders: ReadResult<readonly Order[]>
 }
 
+/** Replay brokers retain their observation cut in process. */
+export type BrokerReconciliationCut = BrokerObservationCut | symbol
+
 export interface BrokerReadProjection {
   readonly healthSnapshot?: Effect.Effect<ObservedBrokerState, BrokerReadError>
   readonly reconciliationSnapshot: Effect.Effect<
     {
       readonly snapshot: StableBrokerSnapshot
       readonly complete: Effect.Effect<void, BrokerReadError>
+      readonly cut?: BrokerReconciliationCut
     },
     BrokerReadError
   >
+  readonly isReconciliationCurrent?: (
+    cut: BrokerReconciliationCut,
+    version: BrokerStateVersion,
+  ) => Effect.Effect<boolean, BrokerReadError>
   readonly submissionSnapshot: (intentId: string) => Effect.Effect<BrokerSubmissionSnapshot, BrokerReadError>
   readonly fresh: BrokerReadShape
   readonly invalidate: Effect.Effect<void>
