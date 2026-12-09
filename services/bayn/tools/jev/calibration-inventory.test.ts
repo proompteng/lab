@@ -682,6 +682,108 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     realizedPnlMicros: null,
     firstClosingFillAt: null,
   })
+
+  // SQL-reported PARENT_ORDER_FILL_MISMATCH (e.g., parent fill price worse than immutable opening limit)
+  // keeps exactV44Proof = false and withholds outcomes and economics even when the decision itself is valid.
+  const parentLimitViolatedWitness = makeSqlWitnessInventoryFixture({
+    ...sqlWitness,
+    entries: [
+      {
+        ...firstEntry,
+        sqlWitnessPassed: false,
+        v44ProofFailureReasons: [
+          CalibrationV44FailureReason.ParentOrderFillMismatch,
+          CalibrationV44FailureReason.CanonicalDecisionUnverified,
+        ],
+        nativeOutcome: CalibrationNativeOutcome.Unknown,
+        nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+        closingFillCount: 0,
+        rejectedClosingFillCount: 1,
+        closingFilledAtoms: '0',
+        closingAccountedWithReceipt: false,
+        directParentFeeMicros: null,
+        directClosingFeeMicros: null,
+        realizedPnlMicros: null,
+        firstClosingFillAt: null,
+      },
+    ],
+  })
+  const rejectedParentLimit = verifyCalibrationInventoryDecisions({
+    sqlInventory: parentLimitViolatedWitness,
+    scope: { accountId, sessionDate },
+    lineageRows: [lineageRow],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(doc),
+        created_at: doc.createdAt,
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedParentLimit.entries[0]).toMatchObject({
+    sqlWitnessPassed: false,
+    canonicalDecisionVerified: false,
+    exactV44Proof: false,
+    nativeOutcome: CalibrationNativeOutcome.Unknown,
+    nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+    realizedPnlMicros: null,
+    directParentFeeMicros: null,
+    directClosingFeeMicros: null,
+  })
+  expect(rejectedParentLimit.entries[0]?.v44ProofFailureReasons).toEqual([
+    CalibrationV44FailureReason.ParentOrderFillMismatch,
+  ])
+  expect(rejectedParentLimit.stageCounts.calibrationReadyNativeTargetEntries).toBe(0)
+
+  // Invalid nested calendar string (2026-11-31) in strategyDecision.observedAt fails closed without throwing.
+  const invalidCalDoc = {
+    ...doc,
+    strategyDecision: { ...doc.strategyDecision, observedAt: '2026-11-31T15:00:00.000Z' },
+  }
+  const rejectedInvalidCal = verifyCalibrationInventoryDecisions({
+    sqlInventory: makeSqlWitnessInventoryFixture({
+      ...sqlWitness,
+      entries: [
+        {
+          ...firstEntry,
+          sqlWitnessPassed: false,
+          openingPrecedesFills: false,
+          v44ProofFailureReasons: [
+            CalibrationV44FailureReason.DecisionClockAfterFill,
+            CalibrationV44FailureReason.CanonicalDecisionUnverified,
+          ],
+        },
+      ],
+    }),
+    scope: { accountId, sessionDate },
+    lineageRows: [lineageRow],
+    decisionRows: [
+      {
+        cycle_id: doc.bindings.cycleId,
+        decision_hash: doc.contentHash,
+        document_json: JSON.stringify(invalidCalDoc),
+        created_at: doc.createdAt,
+      },
+    ],
+    closureRows: [],
+    applicationExitIntentRows: [],
+  })
+  expect(rejectedInvalidCal.entries[0]).toMatchObject({
+    exactV44Proof: false,
+    openingPrecedesFills: false,
+    nativeOutcome: CalibrationNativeOutcome.Unknown,
+    nativeOutcomeDetail: CalibrationNativeOutcomeDetail.UnknownInvalidClockOrParent,
+    realizedPnlMicros: null,
+  })
+  expect(rejectedInvalidCal.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.DecisionClockAfterFill,
+  )
+  expect(rejectedInvalidCal.entries[0]?.v44ProofFailureReasons).toContain(
+    CalibrationV44FailureReason.CanonicalDecisionVerificationFailed,
+  )
 })
 
 test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-8 dates and sets read-only bounds on valid dates', async () => {

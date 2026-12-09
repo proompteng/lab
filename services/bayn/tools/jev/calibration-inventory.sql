@@ -67,6 +67,7 @@ SELECT (
   AND :'session_date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
   AND CASE
     WHEN :'session_date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+     AND pg_input_is_valid(:'session_date', 'date')
       THEN :'session_date'::date < DATE '2026-12-07'
     ELSE false
   END
@@ -497,6 +498,7 @@ order_fill_totals AS MATERIALIZED (
     count(*)::integer AS observed_fill_count,
     sum(quantity_atoms) AS observed_fill_quantity_atoms,
     count(DISTINCT intent_id)::integer AS fill_non_null_intent_variants,
+    count(DISTINCT (symbol, side, client_order_id))::integer AS fill_identity_variants,
     min(occurred_at) AS first_order_fill_occurred_at,
     max(occurred_at) AS last_order_fill_occurred_at
   FROM session_fills
@@ -619,7 +621,7 @@ order_agg AS MATERIALIZED (
   SELECT
     account_id,
     broker_order_id,
-    count(DISTINCT (order_type, parent_broker_order_id, side, symbol))::integer AS role_variants,
+    count(DISTINCT (order_type, parent_broker_order_id, side, symbol, client_order_id))::integer AS role_variants,
     count(DISTINCT intent_id)::integer AS non_null_intent_variants,
     COALESCE(array_remove(array_agg(DISTINCT intent_id), NULL), ARRAY[]::text[]) AS observed_intent_ids,
     COALESCE(array_remove(array_agg(DISTINCT parent_broker_order_id), NULL), ARRAY[]::text[]) AS observed_parent_broker_order_ids,
@@ -991,6 +993,21 @@ parent_roots_limited AS MATERIALIZED (
     COALESCE(bool_and(parent_order_role_unambiguous), false) AS parent_order_role_unambiguous,
     count(*)::integer AS parent_fill_count,
     sum(fill_quantity_atoms) AS parent_filled_atoms,
+    COALESCE(
+      bool_and(
+        CASE
+          WHEN order_type = 'MARKET' AND limit_price_micros IS NULL THEN true
+          WHEN order_type = 'LIMIT' AND limit_price_micros IS NOT NULL THEN
+            CASE
+              WHEN side = 'BUY' THEN fill_price_atoms <= limit_price_micros * 1000
+              WHEN side = 'SELL' THEN fill_price_atoms >= limit_price_micros * 1000
+              ELSE false
+            END
+          ELSE false
+        END
+      ),
+      false
+    ) AS parent_fills_within_limit_price,
     COALESCE(bool_and(fill_accounting_verified), false) AS parent_fills_all_accounted,
     -- Synthetic 0 fill fees are UNKNOWN, never verified zero.
     COALESCE(bool_and(fill_accounting_verified IS TRUE AND fill_fee_micros > 0), false) AS parent_fills_all_positive_fee,
@@ -1206,6 +1223,7 @@ parent_roots AS MATERIALIZED (
       AND po.latest_quantity_atoms = r.intent_quantity_atoms
       AND po.latest_notional_micros IS NULL
       AND po.latest_limit_price_micros IS NOT DISTINCT FROM r.intent_limit_price_micros
+      AND r.parent_fills_within_limit_price IS TRUE
       AND po.latest_stop_price_micros IS NULL
       AND po.latest_status IN ('FILLED', 'CANCELED', 'EXPIRED')
       AND po.latest_filled_quantity_atoms > 0
@@ -1213,6 +1231,7 @@ parent_roots AS MATERIALIZED (
       AND poft.observed_fill_quantity_atoms = r.parent_filled_atoms
       AND poft.observed_fill_count = r.parent_fill_count
       AND poft.fill_non_null_intent_variants <= 1
+      AND poft.fill_identity_variants = 1
       AND r.parent_filled_atoms > 0
       AND r.parent_filled_atoms <= r.intent_quantity_atoms
       AND (po.latest_status <> 'FILLED' OR r.parent_filled_atoms = r.intent_quantity_atoms)
@@ -1493,27 +1512,33 @@ v44_shadow_extract AS MATERIALIZED (
   LEFT JOIN LATERAL (
     SELECT
       CASE
-        WHEN top."createdAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+        WHEN top."createdAt" ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+         AND pg_input_is_valid(top."createdAt", 'timestamptz')
           THEN (top."createdAt")::timestamptz
       END AS doc_created_at,
       CASE
-        WHEN top."createdAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+        WHEN top."createdAt" ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+         AND pg_input_is_valid(top."createdAt", 'timestamptz')
           THEN left(top."createdAt", 19) || '.' || rpad(COALESCE(substring(top."createdAt" FROM '\.([0-9]{1,9})Z$'), ''), 9, '0') || 'Z'
       END AS doc_created_at_ns,
       CASE
-        WHEN sd."observedAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+        WHEN sd."observedAt" ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+         AND pg_input_is_valid(sd."observedAt", 'timestamptz')
           THEN (sd."observedAt")::timestamptz
       END AS observed_at,
       CASE
-        WHEN sd."observedAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+        WHEN sd."observedAt" ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+         AND pg_input_is_valid(sd."observedAt", 'timestamptz')
           THEN left(sd."observedAt", 19) || '.' || rpad(COALESCE(substring(sd."observedAt" FROM '\.([0-9]{1,9})Z$'), ''), 9, '0') || 'Z'
       END AS observed_at_ns,
       CASE
-        WHEN sd."decidedAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+        WHEN sd."decidedAt" ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+         AND pg_input_is_valid(sd."decidedAt", 'timestamptz')
           THEN (sd."decidedAt")::timestamptz
       END AS decided_at,
       CASE
-        WHEN sd."decidedAt" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
+        WHEN sd."decidedAt" ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+         AND pg_input_is_valid(sd."decidedAt", 'timestamptz')
           THEN left(sd."decidedAt", 19) || '.' || rpad(COALESCE(substring(sd."decidedAt" FROM '\.([0-9]{1,9})Z$'), ''), 9, '0') || 'Z'
       END AS decided_at_ns
   ) AS clock_extract ON d.cycle_id IS NOT NULL
@@ -1625,6 +1650,15 @@ closing_fills_attributed AS MATERIALIZED (
            AND r.entry_protection ->> 'stopLimitPriceMicros' ~ '^[1-9][0-9]{0,38}$'
            AND co.latest_stop_price_micros = (r.entry_protection ->> 'stopPriceMicros')::numeric(39, 0)
            AND co.latest_limit_price_micros = (r.entry_protection ->> 'stopLimitPriceMicros')::numeric(39, 0)
+           AND (
+             CASE
+               WHEN cf.side = 'SELL'
+                 THEN cf.price_atoms >= (r.entry_protection ->> 'stopLimitPriceMicros')::numeric(39, 0) * 1000
+               WHEN cf.side = 'BUY'
+                 THEN cf.price_atoms <= (r.entry_protection ->> 'stopLimitPriceMicros')::numeric(39, 0) * 1000
+               ELSE false
+             END
+           )
             THEN 'NATIVE_STOP'
           ELSE 'UNVERIFIED_NATIVE_CHILD'
         END
@@ -1645,7 +1679,13 @@ closing_fills_attributed AS MATERIALIZED (
             THEN 'UNVERIFIED_NATIVE_CHILD'
           WHEN ci.protection IS NULL THEN
             CASE
-              WHEN r.cycle_decision_hash IS NOT NULL AND EXISTS (
+              WHEN r.cycle_decision_hash IS NOT NULL
+               AND co.latest_parent_broker_order_id IS NULL
+               AND co.latest_client_order_id = ci.client_order_id
+               AND co.latest_order_type = ci.order_type
+               AND co.latest_limit_price_micros IS NOT DISTINCT FROM ci.limit_price_micros
+               AND co.latest_stop_price_micros IS NULL
+               AND EXISTS (
                 SELECT 1
                 FROM session_cycle_closures AS cl
                 WHERE cl.cycle_id = r.cycle_id
@@ -1653,13 +1693,25 @@ closing_fills_attributed AS MATERIALIZED (
                   AND (r.generation_retired_at IS NULL OR cl.created_at < r.generation_retired_at)
                   AND cl.created_at <= cf.occurred_at
                   AND cl.entry_decision_hash = r.cycle_decision_hash
-                  AND cl.envelope_created_at_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                  AND (cl.envelope_created_at_text)::timestamptz = cl.created_at
+                  AND CASE
+                    WHEN cl.envelope_created_at_text ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+                     AND pg_input_is_valid(cl.envelope_created_at_text, 'timestamptz')
+                      THEN (cl.envelope_created_at_text)::timestamptz = cl.created_at
+                    ELSE false
+                  END
                   AND cl.inner_document_is_object IS TRUE
-                  AND cl.inner_created_at_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                  AND (cl.inner_created_at_text)::timestamptz < s.dev_cutoff_at
-                  AND cl.inner_expires_at_text ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-                  AND (cl.inner_expires_at_text)::timestamptz < s.dev_cutoff_at
+                  AND CASE
+                    WHEN cl.inner_created_at_text ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+                     AND pg_input_is_valid(cl.inner_created_at_text, 'timestamptz')
+                      THEN (cl.inner_created_at_text)::timestamptz < s.dev_cutoff_at
+                    ELSE false
+                  END
+                  AND CASE
+                    WHEN cl.inner_expires_at_text ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+                     AND pg_input_is_valid(cl.inner_expires_at_text, 'timestamptz')
+                      THEN (cl.inner_expires_at_text)::timestamptz < s.dev_cutoff_at
+                    ELSE false
+                  END
                   AND cl.bindings_account_id = r.account_id
                   AND cl.bindings_authority_generation_hash = r.authority_generation_hash
                   AND cl.bindings_qualification_run_id = r.qualification_run_id
@@ -1703,10 +1755,21 @@ closing_fills_attributed AS MATERIALIZED (
                AND oco_parent.latest_parent_broker_order_id IS NULL
                AND oco_parent.latest_intent_id = ci.intent_id
                AND oco_parent.latest_client_order_id = ci.client_order_id
+               AND oco_parent.latest_symbol = ci.symbol
+               AND oco_parent.latest_side = ci.side
                AND ci.protection ->> 'stopPriceMicros' ~ '^[1-9][0-9]{0,38}$'
                AND ci.protection ->> 'stopLimitPriceMicros' ~ '^[1-9][0-9]{0,38}$'
                AND co.latest_stop_price_micros = (ci.protection ->> 'stopPriceMicros')::numeric(39, 0)
                AND co.latest_limit_price_micros = (ci.protection ->> 'stopLimitPriceMicros')::numeric(39, 0)
+               AND (
+                 CASE
+                   WHEN cf.side = 'SELL'
+                     THEN cf.price_atoms >= (ci.protection ->> 'stopLimitPriceMicros')::numeric(39, 0) * 1000
+                   WHEN cf.side = 'BUY'
+                     THEN cf.price_atoms <= (ci.protection ->> 'stopLimitPriceMicros')::numeric(39, 0) * 1000
+                   ELSE false
+                 END
+               )
                 THEN 'NATIVE_STOP'
               ELSE 'UNVERIFIED_NATIVE_CHILD'
             END
@@ -1722,8 +1785,18 @@ closing_fills_attributed AS MATERIALIZED (
                AND co.latest_parent_broker_order_id IS NULL
                AND co.latest_client_order_id = ci.client_order_id
                AND ci.protection ->> 'stopPriceMicros' ~ '^[1-9][0-9]{0,38}$'
+               AND ci.limit_price_micros IS NOT NULL
                AND co.latest_stop_price_micros = (ci.protection ->> 'stopPriceMicros')::numeric(39, 0)
                AND co.latest_limit_price_micros = ci.limit_price_micros
+               AND (
+                 CASE
+                   WHEN cf.side = 'SELL'
+                     THEN cf.price_atoms >= ci.limit_price_micros * 1000
+                   WHEN cf.side = 'BUY'
+                     THEN cf.price_atoms <= ci.limit_price_micros * 1000
+                   ELSE false
+                 END
+               )
                 THEN 'NATIVE_STOP'
               ELSE 'UNVERIFIED_NATIVE_CHILD'
             END
@@ -1807,6 +1880,22 @@ closing_fills_attributed AS MATERIALIZED (
       COALESCE(
         co.broker_order_id IS NOT NULL
         AND co.order_role_unambiguous IS TRUE
+        AND co.latest_symbol = cf.symbol
+        AND co.latest_side = cf.side
+        AND co.latest_client_order_id = cf.client_order_id
+        AND coft.fill_identity_variants = 1
+        AND (
+          (co.latest_order_type = 'MARKET' AND co.latest_limit_price_micros IS NULL)
+          OR (
+            co.latest_order_type IN ('LIMIT', 'STOP_LIMIT')
+            AND co.latest_limit_price_micros IS NOT NULL
+            AND CASE
+              WHEN cf.side = 'SELL' THEN cf.price_atoms >= co.latest_limit_price_micros * 1000
+              WHEN cf.side = 'BUY' THEN cf.price_atoms <= co.latest_limit_price_micros * 1000
+              ELSE false
+            END
+          )
+        )
         AND co.latest_status NOT IN ('NEW', 'PENDING', 'REJECTED')
         AND co.latest_quantity_atoms IS NOT NULL
         AND co.latest_filled_quantity_atoms > 0
@@ -1959,17 +2048,21 @@ session_fee_activities AS MATERIALIZED (
    AND f.first_observed_at < s.dev_cutoff_at
    AND (
      f.read_evidence ->> 'observedAt' IS NULL
-     OR (
-       f.read_evidence ->> 'observedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-       AND (f.read_evidence ->> 'observedAt')::timestamptz < s.dev_cutoff_at
-     )
+     OR CASE
+       WHEN f.read_evidence ->> 'observedAt' ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+        AND pg_input_is_valid(f.read_evidence ->> 'observedAt', 'timestamptz')
+         THEN (f.read_evidence ->> 'observedAt')::timestamptz < s.dev_cutoff_at
+       ELSE false
+     END
    )
    AND (
      f.read_evidence ->> 'sourceCreatedAt' IS NULL
-     OR (
-       f.read_evidence ->> 'sourceCreatedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z$'
-       AND (f.read_evidence ->> 'sourceCreatedAt')::timestamptz < s.dev_cutoff_at
-     )
+     OR CASE
+       WHEN f.read_evidence ->> 'sourceCreatedAt' ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?Z$'
+        AND pg_input_is_valid(f.read_evidence ->> 'sourceCreatedAt', 'timestamptz')
+         THEN (f.read_evidence ->> 'sourceCreatedAt')::timestamptz < s.dev_cutoff_at
+       ELSE false
+     END
    )
 ),
 fee_status AS MATERIALIZED (
