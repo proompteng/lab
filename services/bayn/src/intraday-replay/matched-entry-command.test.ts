@@ -1,5 +1,5 @@
 import { replayTestInstruments } from '../testing/replay-instruments'
-import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
+import { cryptoMarketProfile, currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { gzipSync } from 'node:zlib'
@@ -16,6 +16,7 @@ import { makeJevObservation } from '../jev/observation'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { historicalRawArrivals } from '../testing/historical-streaming-fixture'
 import { retainedReplayCaptureFixture } from '../testing/retained-replay-fixture'
+import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import {
   compareArrivalPositions,
   arrivalPosition,
@@ -27,7 +28,14 @@ import { makeNativeArrivalChunk, nativeArrival, nativeArrivalCaptureId } from '.
 import { nativeArrivalEpochFixture } from '../market-data/streaming/native-arrival.test-support'
 import { exportNativeArrivalPrefix } from './native-arrival-export'
 import { runMatchedCommand } from '@/tools/research/execution/matched-entry-study'
-import { matchedEntryDefinition, MatchedDataRole, runMatchedEntryStudy } from './matched-entry-study'
+import {
+  matchedEntryDefinition,
+  MatchedDataRole,
+  MatchedRecommendation,
+  runMatchedEntryStudy,
+  runMatchedEntryStudyMultiEpoch,
+  type MatchedEpochSourceBinding,
+} from './matched-entry-study'
 import { ControlExit } from './control-portfolio'
 import { OrderSide } from '../execution/contracts'
 import {
@@ -374,7 +382,7 @@ test('matched replay reproduces and records the original observation before late
   const batchResult = nativeJevBatchResult(batchPlan, data.evidence.decidedAt, (symbol) => symbol === 'AAPL')
   const records = [...prefix, ...nativeRecords(events.slice(boundary), boundary)]
   const chunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
-  const report = await Effect.runPromise(
+  const { report, sourceManifestHash, sourceReceiptSha256 } = await Effect.runPromise(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
       const dir = `${yield* fs.makeTempDirectoryScoped()}/capture`
@@ -393,7 +401,7 @@ test('matched replay reproduces and records the original observation before late
           exported.sourceReceiptSha256,
         ),
       )
-      return yield* runMatchedEntryStudy(
+      const studyReport = yield* runMatchedEntryStudy(
         {
           ...data.input,
           timings: [{ batchId: batchPlan.batchId, witness: null }],
@@ -408,15 +416,31 @@ test('matched replay reproduces and records the original observation before late
         `${dir}/arrivals.ndjson.gz`,
         receipt,
       )
+      return {
+        report: studyReport,
+        sourceManifestHash: yield* Effect.fromResult(canonicalHashV1Result(source)),
+        sourceReceiptSha256: exported.sourceReceiptSha256,
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
   expect(report.originalCuts).toEqual([
     {
       batchId: batchPlan.batchId,
+      consumerEpoch: bootstrap.epoch,
+      captureId: epoch.captureId,
+      sourceManifestHash,
+      sourceReceiptHash: sourceReceiptSha256,
       consumerSequence: boundary,
       projectionSequence: snapshot.manifest.streaming.sequence,
     },
   ])
+  expect(report.sourceEpochs).toHaveLength(1)
+  expect(report.sourceEpochs[0]).toMatchObject({
+    captureId: epoch.captureId,
+    consumerEpoch: bootstrap.epoch,
+    sourceManifestHash,
+    sourceReceiptHash: sourceReceiptSha256,
+  })
   expect(report.pairs[0]?.jev?.status).toBe('RESOLVED')
 })
 
@@ -1160,8 +1184,9 @@ test('offline command reproduces native observations, prices shared lifecycle on
       yield* fs.rename(`${checkout}/git-metadata`, `${checkout}/.git`)
       const report = yield* run(args)
       if (report === undefined) return yield* Effect.die('Expected a completed study report')
-      expect(report.schemaVersion).toBe('bayn.matched-entry-study.v11')
+      expect(report.schemaVersion).toBe('bayn.matched-entry-study.v12')
       expect(report.originalCuts).toEqual([])
+      expect(report.sourceEpochs).toEqual([])
       expect(report.summary.completenessProblems).toContain(
         `original-native-cut-not-observed:${report.pairs[0]?.batchId}`,
       )
@@ -1188,21 +1213,31 @@ test('offline command reproduces native observations, prices shared lifecycle on
         dataRole: MatchedDataRole.Prospective,
         registeredAt: '2026-09-04T13:30:00.000Z',
       }
-      const oldDefinitionHash = Result.getOrThrow(
-        canonicalHashV1Result({
+      for (const retiredDefinition of [
+        {
           ...matchedEntryDefinition,
           schemaVersion: 'bayn.matched-entry-definition.v10',
+          sourceComparison:
+            'bayn.matched-model-input-material.v2 with native epoch, projection sequence and partition offsets',
           costs:
             'Every batch pays its witnessed entry-inference cost on JEV including abstentions. Shared allocated operating cost is charged equally per opportunity. Stress adds ten bps per filled leg.',
-        }),
-      )
-      const oldRegistration = { ...data.registration, definitionHash: oldDefinitionHash }
-      const oldResult = yield* runMatchedEntryStudy(data.input, oldRegistration, arrivals, data.receipt).pipe(
-        Effect.result,
-      )
-      expect(Result.isFailure(oldResult)).toBeTrue()
-      if (Result.isFailure(oldResult))
-        expect(oldResult.failure).toMatchObject({ message: 'Frozen definition or routing assumptions differ' })
+        },
+        {
+          ...matchedEntryDefinition,
+          schemaVersion: 'bayn.matched-entry-definition.v11',
+          sourceComparison:
+            'bayn.matched-model-input-material.v2 with native epoch, projection sequence and partition offsets',
+        },
+      ]) {
+        const oldDefinitionHash = Result.getOrThrow(canonicalHashV1Result(retiredDefinition))
+        const oldRegistration = { ...data.registration, definitionHash: oldDefinitionHash }
+        const oldResult = yield* runMatchedEntryStudy(data.input, oldRegistration, arrivals, data.receipt).pipe(
+          Effect.result,
+        )
+        expect(Result.isFailure(oldResult)).toBeTrue()
+        if (Result.isFailure(oldResult))
+          expect(oldResult.failure).toMatchObject({ message: 'Frozen definition or routing assumptions differ' })
+      }
       expect(
         Result.isFailure(yield* runMatchedEntryStudy(data.input, late, arrivals, data.receipt).pipe(Effect.result)),
       ).toBeTrue()
@@ -3368,6 +3403,1430 @@ test('matched study preserves exact cohort conservation, true zero, partial coho
       )
       expect(opaqueStandalone.summary.completion).toBe('INCOMPLETE')
       expect(opaqueStandalone.summary.means.jevNetBudgetReturnBps).toBeNull()
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 90_000)
+
+interface OriginalEpochFixtureSpec {
+  readonly directory: string
+  readonly label: string
+  readonly consumerEpoch: string
+  readonly offsetShift: bigint
+  readonly cycleBindingPrefix: string
+  readonly observedAts?: readonly string[]
+  readonly baseObservedAt?: string
+  readonly coverageStartMs?: number
+  readonly coverageEndMs?: number
+  readonly postEntryPriceMultiplier?: number
+  readonly jevSelectedSymbol?: string | null
+  readonly decidedAfterMs?: number
+  readonly sameMsPostCutArrival?: boolean
+  readonly includeZeroBatches?: boolean
+}
+
+const multiEpochTestDates = ['2026-09-04', '2026-09-08', '2026-09-09', '2026-09-10', '2026-09-11'] as const
+const multiEpochTestCalendar = Result.getOrThrow(
+  normalizeMarketCalendarResult(
+    multiEpochTestDates.map((date) => ({
+      session_open: '0930',
+      session_close: '1600',
+      date,
+      open: '09:30',
+      close: '16:00',
+    })),
+    { start: multiEpochTestDates[0], end: multiEpochTestDates[4] },
+  ),
+)
+
+const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const baseObservedAt = spec.baseObservedAt ?? '2026-09-04T14:00:00.000Z'
+    const observedAts = spec.includeZeroBatches ? [] : (spec.observedAts ?? [baseObservedAt])
+    const firstObservedAt = observedAts[0] ?? baseObservedAt
+    const firstAt = Date.parse(firstObservedAt)
+    const template = nativeJevFixture(
+      JevPurpose.Entry,
+      '2026-09-04T14:00:00.000Z',
+      'jev-native-test',
+      defaultJevProtocolDocument,
+    )
+    const market = {
+      universeId: equityMarketProfile.universeId,
+      universeSymbolHash: equityMarketProfile.universeSymbolHash,
+      symbols: equityMarketProfile.universe,
+      topics: { ...equityMarketProfile.sourceTopics, features: 'torghut.market-features.v1' },
+    } as const
+    const allPartitions = backtestSourcePartitions({
+      schemaVersion: 'bayn.backtest-source.v2',
+      encoding: 'ndjson-gzip',
+      transport: 'captured-kafka',
+      dataSha256: '0'.repeat(64),
+      recordCount: 1,
+      coverageStartMs: firstAt,
+      coverageEndMs: firstAt,
+      firstAvailableAtMs: firstAt,
+      lastAvailableAtMs: firstAt,
+      origin: 'topology-helper',
+      positions: [
+        { topic: equityMarketProfile.sourceTopics.bars, partition: 0, startOffset: '0', endOffsetExclusive: '1' },
+      ],
+      marketSources: [market],
+      deliveryModel: {
+        schemaVersion: 'bayn.supplied-arrival-times.v1',
+        description: 'topology-helper',
+        tieBreak: 'availability-topic-partition-offset',
+      },
+    })
+    const bootstrap = {
+      ...nativeArrivalEpochFixture.bootstrap,
+      epoch: spec.consumerEpoch,
+      observedAtMs: Math.min(spec.coverageStartMs ?? firstAt, firstAt) - 1_000,
+      partitions: allPartitions.map(({ topic, partition }) => ({
+        topic,
+        partition,
+        startOffset: String(spec.offsetShift),
+        logStartOffset: String(spec.offsetShift),
+        endOffset: String(spec.offsetShift),
+      })),
+    }
+    const epoch = {
+      ...nativeArrivalEpochFixture,
+      bootstrap,
+      sources: [market] as const,
+      captureId: Result.getOrThrow(nativeArrivalCaptureId(nativeArrivalEpochFixture.build, bootstrap, [market])),
+    }
+    const nextOffset = new Map<string, bigint>(
+      bootstrap.partitions.map(({ topic, partition, startOffset }) => [`${topic}:${partition}`, BigInt(startOffset)]),
+    )
+    const takeOffset = (topic: string, partition: number) => {
+      const key = `${topic}:${partition}`
+      const value = nextOffset.get(key) ?? spec.offsetShift
+      nextOffset.set(key, value + 1n)
+      return String(value)
+    }
+    let projection = emptyStreamingProjection(bootstrap.epoch)
+    let consumerSequence = 0
+    const records: ReturnType<typeof nativeArrival>[] = []
+    const appendRecord = (topic: string, partition: number, offset: string, value: string, availableAtMs: number) => {
+      const before = projection
+      const rawValue = Buffer.from(value)
+      const payload: { ingestTs?: string; computedAtMs?: number } = JSON.parse(value)
+      const record = {
+        topic,
+        partition,
+        offset,
+        value,
+        timestampMs: payload.computedAtMs ?? Date.parse(payload.ingestTs ?? ''),
+        leaderEpoch: 0,
+        rawValue,
+        rawValueSha256: sha256(rawValue),
+        rawByteLength: rawValue.length,
+      }
+      projection = incorporateMarketRecord(projection, record, market, availableAtMs)
+      consumerSequence += 1
+      records.push(
+        nativeArrival(epoch, {
+          record,
+          availableAtMs,
+          consumerSequence,
+          projectionSequence: projection.sequence,
+          disposition: kafkaCaptureDisposition(before, projection),
+          assignmentInvalidated: false,
+        }),
+      )
+    }
+    const templateQuote = template.snapshot.latestQuotes['AAPL']
+    if (templateQuote === undefined) throw new Error('Missing template AAPL quote')
+    const appendQuote = (availableAtMs: number, priceMultiplier = 1, eventAtMs = availableAtMs) => {
+      const offset = takeOffset(templateQuote.sourceTopic, templateQuote.sourcePartition)
+      const quote = {
+        ...templateQuote,
+        sourceOffset: offset,
+        eventAt: new Date(eventAtMs).toISOString(),
+        ingestedAt: new Date(eventAtMs).toISOString(),
+        bidPrice: Number((templateQuote.bidPrice * priceMultiplier).toFixed(4)),
+        askPrice: Number((templateQuote.askPrice * priceMultiplier).toFixed(4)),
+        bidSize: 1000,
+        askSize: 1000,
+      }
+      const arrival = historicalRawArrivals({ bars: [], trades: [], quotes: [quote] }, availableAtMs)[0]
+      if (arrival === undefined) throw new Error('Missing quote arrival')
+      appendRecord(arrival.record.topic, arrival.record.partition, offset, arrival.record.value, availableAtMs)
+    }
+    if (spec.coverageStartMs !== undefined && spec.coverageStartMs < firstAt) {
+      appendQuote(spec.coverageStartMs, 1, spec.coverageStartMs)
+    }
+    const produced: {
+      readonly observation: Result.Result.Success<ReturnType<typeof makeJevObservation>>['payload']
+      readonly batchPlan: Result.Result.Success<ReturnType<typeof makeJevTradingSignalBatch>>
+      readonly batchResult: ReturnType<typeof nativeJevBatchResult>
+      readonly snapshot: Result.Result.Success<ReturnType<typeof constructStreamingSnapshot>>
+      readonly native: Pick<ReturnType<typeof nativeJevFixture>, 'protocol' | 'portfolio' | 'observation' | 'draft'> & {
+        readonly snapshot: Result.Result.Success<ReturnType<typeof constructStreamingSnapshot>>
+      }
+      readonly evidence: ReturnType<typeof nativeJevDecisionEvidence>
+      readonly at: number
+      readonly cutConsumerSequence: number
+      readonly cutProjectionSequence: number
+    }[] = []
+    const postEntryPriceMultiplier = spec.postEntryPriceMultiplier ?? 1
+    const decidedAfterMs = spec.decidedAfterMs ?? 1_000
+    for (const [index, observedAtIso] of observedAts.entries()) {
+      const at = Date.parse(observedAtIso)
+      const sessionDate = yield* Schema.decodeUnknownEffect(IsoDateSchema)(observedAtIso.slice(0, 10))
+      const sessionCalendar = Result.getOrThrow(
+        normalizeMarketCalendarResult(
+          [{ session_open: '0930', session_close: '1600', date: sessionDate, open: '09:30', close: '16:00' }],
+          { start: sessionDate, end: sessionDate },
+        ),
+      )
+      const cycleBindingId = `${spec.cycleBindingPrefix}${String(index).padStart(64 - spec.cycleBindingPrefix.length, '0')}`
+      const base = nativeJevFixture(
+        JevPurpose.Entry,
+        observedAtIso,
+        'jev-native-test',
+        defaultJevProtocolDocument,
+        cycleBindingId,
+        { AAPL: 0.02, AMZN: 0.01 },
+        sessionCalendar,
+      )
+      // Re-number bar/quote/trade offsets sequentially on this epoch's lineage and rebuild matching rolling features.
+      const shiftedRaw = {
+        bars: base.snapshot.bars.map((row) => ({
+          ...row,
+          sourceOffset: takeOffset(row.sourceTopic, row.sourcePartition),
+        })),
+        quotes: base.snapshot.quotes.map((row) => ({
+          ...row,
+          sourceOffset: takeOffset(row.sourceTopic, row.sourcePartition),
+        })),
+        trades: base.snapshot.trades.map((row) => ({
+          ...row,
+          sourceOffset: takeOffset(row.sourceTopic, row.sourcePartition),
+        })),
+      }
+      const rebuilt = streamingFixtureFromRaw(shiftedRaw, {
+        ...base.query,
+        sessionDate,
+        calendar: multiEpochTestCalendar,
+      })
+      const batchEvents = [
+        ...historicalRawArrivals(shiftedRaw, at),
+        ...[...rebuilt.cut.projection.features.values()].flat().map((feature) => ({
+          availableAtMs: at,
+          record: {
+            topic: feature.topic,
+            partition: feature.partition,
+            offset: takeOffset(feature.topic, feature.partition),
+            value: JSON.stringify(feature.value),
+          },
+        })),
+      ].sort((a, b) => compareArrivalPositions(arrivalPosition(a), arrivalPosition(b)))
+      for (const event of batchEvents) {
+        appendRecord(event.record.topic, event.record.partition, event.record.offset, event.record.value, at)
+      }
+      const cutConsumerSequence = consumerSequence
+      const cutProjectionSequence = projection.sequence
+      const positions = bootstrap.partitions.map(({ topic, partition, startOffset }) => {
+        const last = projection.offsets.get(`${topic}:${partition}`)
+        return { topic, partition, offset: last === undefined ? startOffset : String(BigInt(last) + 1n) }
+      })
+      const snapshot = Result.getOrThrow(
+        constructStreamingSnapshot(
+          { projection, positions, bootstrap },
+          { ...base.query, sessionDate, calendar: multiEpochTestCalendar },
+        ),
+      )
+      const native = {
+        ...base,
+        snapshot,
+        observation: Result.getOrThrow(
+          makeJevObservation({
+            cycleId: base.observation.payload.cycleId,
+            authorityGenerationHash: base.observation.payload.authorityGenerationHash,
+            protocol: base.protocol,
+            portfolio: base.portfolio,
+            snapshot,
+          }),
+        ),
+      }
+      const observation = native.observation.payload
+      const retained = nativeJevDecisionEvidence(native)
+      const batchPlan = Result.getOrThrow(
+        makeJevTradingSignalBatch({
+          observation,
+          expiresAt: retained.batchPlan.expiresAt,
+          planVersion: JevBatchPlanVersion.V8,
+        }),
+      )
+      const selected = spec.jevSelectedSymbol === undefined ? 'AAPL' : spec.jevSelectedSymbol
+      const completedAt = new Date(at + decidedAfterMs).toISOString()
+      const batchResult = nativeJevBatchResult(
+        batchPlan,
+        completedAt,
+        (symbol) => selected !== null && symbol === selected,
+      )
+      const evidence = { ...retained, observation, batchPlan, batchResult, decidedAt: completedAt }
+      produced.push({
+        observation,
+        batchPlan,
+        batchResult,
+        snapshot,
+        native,
+        evidence,
+        at,
+        cutConsumerSequence,
+        cutProjectionSequence,
+      })
+      const nextObserved = observedAts[index + 1]
+      const nextBatchAt =
+        nextObserved === undefined ? at + 16 * 60_000 : Math.min(at + 16 * 60_000, Date.parse(nextObserved) - 60_000)
+      const tailLimit = spec.coverageEndMs === undefined ? nextBatchAt : Math.min(nextBatchAt, spec.coverageEndMs)
+      if (spec.sameMsPostCutArrival !== false && at <= tailLimit) {
+        appendQuote(at, 1, at)
+      }
+      for (let t = at + 100; t < tailLimit; t += 5_000) {
+        const factor = t >= at + 10_000 ? postEntryPriceMultiplier : 1
+        appendQuote(t, factor, t)
+      }
+    }
+    if (records.length === 0) {
+      const startAt = spec.coverageStartMs ?? firstAt
+      appendQuote(startAt, 1, startAt)
+    }
+    const lastAvailableAtMs = records.at(-1)?.availableAtMs ?? firstAt
+    if (spec.coverageEndMs !== undefined && spec.coverageEndMs > lastAvailableAtMs) {
+      appendQuote(spec.coverageEndMs, postEntryPriceMultiplier, spec.coverageEndMs)
+    }
+    const chunks: Result.Result.Success<ReturnType<typeof makeNativeArrivalChunk>>[] = []
+    const chunkSize = 250
+    for (let start = 0; start < records.length; start += chunkSize) {
+      const slice = records.slice(start, start + chunkSize)
+      const previousHash = chunks.at(-1)?.contentHash ?? null
+      chunks.push(Result.getOrThrow(makeNativeArrivalChunk(epoch, chunks.length, previousHash, slice)))
+    }
+    const dir = `${spec.directory}/${spec.label}`
+    const exported = yield* exportNativeArrivalPrefix({
+      epoch,
+      throughOrdinal: chunks.length - 1,
+      outputPath: dir,
+      chunks: Stream.fromIterable(chunks),
+    })
+    const source = yield* Effect.fromResult(
+      validateBacktestSourceManifest(JSON.parse(yield* fs.readFileString(`${dir}/source.json`))),
+    )
+    const sourceManifestHash = yield* Effect.fromResult(canonicalHashV1Result(source))
+    const receiptPath = `${dir}/source-receipt.json`
+    const receiptText = yield* fs.readFileString(receiptPath)
+    const receipt = yield* Effect.fromResult(validateBacktestSourceReceipt(receiptText, exported.sourceReceiptSha256))
+    const arrivalsPath = `${dir}/arrivals.ndjson.gz`
+    const binding: MatchedEpochSourceBinding = {
+      captureId: epoch.captureId,
+      consumerEpoch: bootstrap.epoch,
+      arrivalsPath,
+      arrivalsSha256: exported.dataSha256,
+      receipt,
+    }
+    const descriptor = {
+      captureId: epoch.captureId,
+      consumerEpoch: bootstrap.epoch,
+      arrivalsPath,
+      arrivalsSha256: exported.dataSha256,
+      receiptPath,
+      receiptSha256: exported.sourceReceiptSha256,
+    }
+    return {
+      dir,
+      epoch,
+      source,
+      sourceManifestHash,
+      arrivalsPath,
+      arrivalsSha256: exported.dataSha256,
+      receiptPath,
+      receiptText,
+      receipt,
+      receiptSha256: exported.sourceReceiptSha256,
+      binding,
+      descriptor,
+      produced,
+    }
+  })
+
+const multiEpochAssumptions = {
+  instruments: replayTestInstruments,
+  latencyMs: 100,
+  slippageBps: 0,
+  availableLiquidityPpm: 1_000_000,
+  feeMultiplierPpm: 1_000_000,
+} as const
+
+const makeMultiEpochRegistration = (sourceRevision = 'a'.repeat(40), dataRole = MatchedDataRole.Development) => ({
+  schemaVersion: 'bayn.matched-entry-registration.v2' as const,
+  definitionHash: Result.getOrThrow(canonicalHashV1Result(matchedEntryDefinition)),
+  sourceRevision,
+  protocolHash: Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument)),
+  registeredAt: '2026-09-03T00:00:00.000Z',
+  dataRole,
+  sessionDates: multiEpochTestDates,
+  latencyMs: multiEpochAssumptions.latencyMs,
+  executionAssumptionsHash: Result.getOrThrow(canonicalHashV1Result(multiEpochAssumptions)),
+  latencyEvidenceHash: null as string | null,
+  capacityEvidenceHash: null as string | null,
+})
+
+test('multi-epoch matched study routes two distinct original-capture epochs independently, proves CLI checkout verification and preserves deterministic output', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const checkout = yield* fs.makeTempDirectoryScoped()
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const git = (args: readonly string[]) =>
+        ChildProcess.make('git', args, { cwd: checkout, stdin: 'ignore', stderr: 'ignore' })
+      expect(Number(yield* spawner.exitCode(git(['init', '--quiet'])))).toBe(0)
+      yield* fs.writeFileString(`${checkout}/source.ts`, 'export const value = 1\n')
+      expect(Number(yield* spawner.exitCode(git(['add', 'source.ts'])))).toBe(0)
+      expect(
+        Number(
+          yield* spawner.exitCode(
+            git([
+              '-c',
+              'user.name=Test',
+              '-c',
+              'user.email=test@example.invalid',
+              '-c',
+              'commit.gpgsign=false',
+              'commit',
+              '--quiet',
+              '-m',
+              'multi-epoch-fixture',
+            ]),
+          ),
+        ),
+      ).toBe(0)
+      const sourceRevision = (yield* spawner.string(git(['rev-parse', 'HEAD']))).trim()
+
+      // Two concurrent replicas observing in the exact same millisecond with distinct consumer epochs,
+      // distinct bootstrap predecessor offsets, and distinct post-entry quote paths.
+      const epochA = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'epoch-a',
+        consumerEpoch: '11111111-1111-4111-8111-111111111111',
+        offsetShift: 1_000n,
+        cycleBindingPrefix: 'a1',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        postEntryPriceMultiplier: 1.003,
+      })
+      const epochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'epoch-b',
+        consumerEpoch: '22222222-2222-4222-8222-222222222222',
+        offsetShift: 5_000n,
+        cycleBindingPrefix: 'b2',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        postEntryPriceMultiplier: 0.99,
+      })
+      const batchA = epochA.produced[0]!
+      const batchB = epochB.produced[0]!
+      const registration = makeMultiEpochRegistration(sourceRevision)
+      const inputV3 = {
+        schemaVersion: 'bayn.matched-entry-input.v3' as const,
+        timings: [
+          { batchId: batchA.batchPlan.batchId, witness: null },
+          { batchId: batchB.batchPlan.batchId, witness: null },
+        ],
+        witnesses: [],
+        study: {
+          schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1' as const,
+          runId: 'e'.repeat(64),
+          sources: [epochA.source, epochB.source],
+          assumptions: multiEpochAssumptions,
+          batches: [
+            { observation: batchA.observation, batchPlan: batchA.batchPlan, batchResult: batchA.batchResult },
+            { observation: batchB.observation, batchPlan: batchB.batchPlan, batchResult: batchB.batchResult },
+          ],
+        },
+        inventory: multiEpochTestDates.map((sessionDate) => ({
+          sessionDate,
+          entryBatchIds: sessionDate === '2026-09-04' ? [batchA.batchPlan.batchId, batchB.batchPlan.batchId] : [],
+          evidenceHash: null,
+        })),
+        costs: [
+          { batchId: batchA.batchPlan.batchId, inference: null, sharedOperating: null },
+          { batchId: batchB.batchPlan.batchId, inference: null, sharedOperating: null },
+        ],
+      }
+
+      // Single-source v2 cannot evaluate batches from both epochs (source.ts:564-571 / epoch check fails closed).
+      const singleEpochFail = yield* runMatchedEntryStudy(
+        {
+          ...inputV3,
+          schemaVersion: 'bayn.matched-entry-input.v2',
+          study: {
+            schemaVersion: 'bayn.jev-signal-study-input.v2',
+            runId: inputV3.study.runId,
+            source: epochA.source,
+            assumptions: multiEpochAssumptions,
+            batches: inputV3.study.batches,
+          },
+        },
+        registration,
+        epochA.arrivalsPath,
+        epochA.receipt,
+      ).pipe(Effect.result)
+      expect(Result.isFailure(singleEpochFail)).toBeTrue()
+
+      // Offline CLI with separately hash-bound --epoch-sources manifest succeeds and verifies checkout.
+      const inputPath = `${directory}/input-v3.json`
+      const registrationPath = `${directory}/registration.json`
+      const epochSourcesPath = `${directory}/epoch-sources.json`
+      const outputPath = `${directory}/report.json`
+      const inputText = JSON.stringify(inputV3)
+      const registrationText = JSON.stringify(registration)
+      const epochSourcesText = JSON.stringify({
+        schemaVersion: 'bayn.matched-entry-epoch-sources.v1',
+        epochs: [epochA.descriptor, epochB.descriptor],
+      })
+      yield* fs.writeFileString(inputPath, inputText)
+      yield* fs.writeFileString(registrationPath, registrationText)
+      yield* fs.writeFileString(epochSourcesPath, epochSourcesText)
+      const run = (args: readonly string[]) =>
+        runMatchedCommand(args).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              if (command._tag !== 'StandardCommand' || command.command !== 'git')
+                return Effect.die('Unexpected process in offline matched command')
+              return spawner.spawn(ChildProcess.make('git', command.args, { ...command.options, cwd: checkout }))
+            }),
+          ),
+        )
+      const report = yield* run([
+        '--input',
+        inputPath,
+        '--input-sha256',
+        sha256(inputText),
+        '--registration',
+        registrationPath,
+        '--registration-sha256',
+        sha256(registrationText),
+        '--epoch-sources',
+        epochSourcesPath,
+        '--epoch-sources-sha256',
+        sha256(epochSourcesText),
+        '--output',
+        outputPath,
+      ])
+      if (report === undefined) return yield* Effect.die('Expected a completed multi-epoch report')
+      expect(report.schemaVersion).toBe('bayn.matched-entry-study.v12')
+      expect(report.sourceManifestHash).toBeNull()
+      expect(report.sourceReceiptHash).toBeNull()
+      expect(report.sourceRecordCount).toBe(epochA.source.recordCount + epochB.source.recordCount)
+      expect(report.sourceEpochs).toHaveLength(2)
+      expect(report.sourceEpochs.map((entry) => entry.consumerEpoch)).toEqual([
+        epochA.epoch.bootstrap.epoch,
+        epochB.epoch.bootstrap.epoch,
+      ])
+      expect(report.sourceEpochs.map((entry) => entry.captureId)).toEqual([
+        epochA.epoch.captureId,
+        epochB.epoch.captureId,
+      ])
+      expect(report.originalCuts).toEqual([
+        {
+          batchId: batchA.batchPlan.batchId,
+          consumerEpoch: epochA.epoch.bootstrap.epoch,
+          captureId: epochA.epoch.captureId,
+          sourceManifestHash: epochA.sourceManifestHash,
+          sourceReceiptHash: epochA.receiptSha256,
+          consumerSequence: batchA.cutConsumerSequence,
+          projectionSequence: batchA.cutProjectionSequence,
+        },
+        {
+          batchId: batchB.batchPlan.batchId,
+          consumerEpoch: epochB.epoch.bootstrap.epoch,
+          captureId: epochB.epoch.captureId,
+          sourceManifestHash: epochB.sourceManifestHash,
+          sourceReceiptHash: epochB.receiptSha256,
+          consumerSequence: batchB.cutConsumerSequence,
+          projectionSequence: batchB.cutProjectionSequence,
+        },
+      ])
+      // Exact batch ordering preserved and independent per-worker quote trajectories yield distinct exit paths & P&L.
+      expect(report.observations.map((entry) => entry.batchId)).toEqual([
+        batchA.batchPlan.batchId,
+        batchB.batchPlan.batchId,
+      ])
+      expect(report.pairs.map((entry) => entry.batchId)).toEqual([batchA.batchPlan.batchId, batchB.batchPlan.batchId])
+      expect(report.pairs[0]?.jev?.status).toBe('RESOLVED')
+      expect(report.pairs[1]?.jev?.status).toBe('RESOLVED')
+      expect(report.pairs[0]?.jev?.episodes[0]?.reason).toBe(ControlExit.MaximumHold)
+      expect(report.pairs[1]?.jev?.episodes[0]?.reason).toBe(ControlExit.ProtectiveStop)
+      expect(BigInt(report.pairs[0]?.jev?.netExecutionPnlMicros ?? '0')).toBeGreaterThan(0n)
+      expect(BigInt(report.pairs[1]?.jev?.netExecutionPnlMicros ?? '0')).toBeLessThan(0n)
+      const { reportHash, ...reportMaterial } = report
+      expect(Result.getOrThrow(canonicalHashV1Result(reportMaterial))).toBe(reportHash)
+      expect(JSON.parse(yield* fs.readFileString(outputPath))).toEqual(report)
+
+      // Reordering epoch manifests and epoch bindings preserves canonical sourceEpochs, originalCuts, pairs and summary.
+      const reordered = yield* runMatchedEntryStudyMultiEpoch(
+        { ...inputV3, study: { ...inputV3.study, sources: [epochB.source, epochA.source] } },
+        registration,
+        [epochB.binding, epochA.binding],
+      )
+      expect(reordered.sourceEpochs).toEqual(report.sourceEpochs)
+      expect(reordered.originalCuts).toEqual(report.originalCuts)
+      expect(reordered.observations).toEqual(report.observations)
+      expect(reordered.pairs).toEqual(report.pairs)
+      expect(reordered.summary).toEqual(report.summary)
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 60_000)
+
+test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free sessions and becomes INCOMPLETE on a 1ms gap', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const open0 = Date.parse(multiEpochTestCalendar.sessions[0]!.openAt)
+      const midSession2 = Date.parse('2026-09-09T16:00:00.000Z')
+      const close4 = Date.parse(multiEpochTestCalendar.sessions[4]!.closeAt)
+      // 10 selections on Epoch A (5 on Session 0 + 5 on Session 1, spaced 60m apart, covering open0..midSession2+5s)
+      // + 10 selections on Epoch B (5 on Session 3 + 5 on Session 4, spaced 60m apart, covering midSession2..close4)
+      const hours = ['14', '15', '16', '17', '18'] as const
+      const epochAObservedAts = [
+        ...hours.map((hour) => `2026-09-04T${hour}:00:00.000Z`),
+        ...hours.map((hour) => `2026-09-08T${hour}:00:00.000Z`),
+      ]
+      const epochBObservedAts = [
+        ...hours.map((hour) => `2026-09-10T${hour}:00:00.000Z`),
+        ...hours.map((hour) => `2026-09-11T${hour}:00:00.000Z`),
+      ]
+      const epochA = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'complete-epoch-a',
+        consumerEpoch: '33333333-3333-4333-8333-333333333333',
+        offsetShift: 10_000n,
+        cycleBindingPrefix: 'c3',
+        observedAts: epochAObservedAts,
+        coverageStartMs: open0,
+        coverageEndMs: midSession2 + 5_000,
+        postEntryPriceMultiplier: 1.002,
+        jevSelectedSymbol: null,
+      })
+      const epochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'complete-epoch-b',
+        consumerEpoch: '44444444-4444-4444-8444-444444444444',
+        offsetShift: 20_000n,
+        cycleBindingPrefix: 'd4',
+        observedAts: epochBObservedAts,
+        coverageStartMs: midSession2,
+        coverageEndMs: close4,
+        postEntryPriceMultiplier: 1.002,
+        jevSelectedSymbol: null,
+      })
+      const allProduced = [...epochA.produced, ...epochB.produced]
+      const registration = makeMultiEpochRegistration('a'.repeat(40), MatchedDataRole.Prospective)
+      const latencyBytes = new TextEncoder().encode(JSON.stringify({ kind: 'latency-calibration', p99Ms: 95 }))
+      const capacityBytes = new TextEncoder().encode(JSON.stringify({ kind: 'capacity-calibration', verified: true }))
+      const latencyHash = sha256(latencyBytes)
+      const capacityHash = sha256(capacityBytes)
+      const latencyPath = `${directory}/latency.json`
+      const capacityPath = `${directory}/capacity.json`
+      yield* fs.writeFile(latencyPath, latencyBytes)
+      yield* fs.writeFile(capacityPath, capacityBytes)
+      const completeRegistration = {
+        ...registration,
+        latencyEvidenceHash: latencyHash,
+        capacityEvidenceHash: capacityHash,
+      }
+      const witnesses: { path: string; sha256: string }[] = [
+        { path: latencyPath, sha256: latencyHash },
+        { path: capacityPath, sha256: capacityHash },
+      ]
+      const protocolHash = Result.getOrThrow(
+        makeStrategyProtocolHashResult({
+          name: 'jev',
+          behaviorHash: jevBehaviorHash,
+          parameterHash: completeRegistration.protocolHash,
+          parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+        }),
+      )
+      const accountId = allProduced[0]!.observation.portfolio.brokerState.account.accountId
+      const accountBindingHash = Result.getOrThrow(
+        canonicalHashV1Result({ schemaVersion: 'bayn.jev-study-account.v1', accountId }),
+      )
+      const inventory = []
+      for (const sessionDate of multiEpochTestDates) {
+        const sessionBatches = allProduced.filter((entry) => entry.snapshot.manifest.sessionDate === sessionDate)
+        const batchRows = sessionBatches
+          .map((entry) => ({
+            batchId: entry.batchPlan.batchId,
+            cycleId: entry.batchPlan.cycleId,
+            observationHash: entry.batchPlan.observationHash,
+            purpose: JevPurpose.Entry,
+            resultHash: entry.batchResult.resultHash,
+          }))
+          .sort((a, b) => a.batchId.localeCompare(b.batchId))
+        const cycles = [
+          ...sessionBatches.map((entry) => ({
+            cycleId: entry.batchPlan.cycleId,
+            protocolHash,
+            state: CycleState.Completed,
+            decisionHash: null,
+          })),
+          { cycleId: '0'.repeat(64), protocolHash, state: CycleState.Blocked, decisionHash: null },
+        ].sort((a, b) => a.cycleId.localeCompare(b.cycleId))
+        const receiptMaterial = {
+          schemaVersion: 'bayn.jev-study-export.v1',
+          accountBindingHash,
+          sessionDate,
+          asOf: '2026-09-12T00:00:00.000Z',
+          cycleCount: cycles.length,
+          batchCount: batchRows.length,
+          entryBatchCount: batchRows.length,
+          managementBatchCount: 0,
+          pendingResultCount: 0,
+          sourceCoverage: 'RECORDED_OBSERVATIONS_ONLY',
+          qualification: 'UNQUALIFIED',
+          controllerCoverage: 'UNKNOWN',
+          bytes: 1000,
+          dataSha256: sha256(`inventory-data-${sessionDate}`),
+        }
+        const invText = JSON.stringify({
+          schemaVersion: 'bayn.jev-study-inventory.v1',
+          receipt: { ...receiptMaterial, receiptHash: Result.getOrThrow(canonicalHashV1Result(receiptMaterial)) },
+          cycles,
+          batches: batchRows,
+        })
+        const invHash = sha256(invText)
+        const invPath = `${directory}/inv-${sessionDate}.json`
+        yield* fs.writeFileString(invPath, invText)
+        witnesses.push({ path: invPath, sha256: invHash })
+        inventory.push({
+          sessionDate,
+          entryBatchIds: batchRows.map((row) => row.batchId),
+          evidenceHash: invHash,
+        })
+      }
+      const timings = []
+      const costs = []
+      const costSourcesByDate = new Map<string, string>()
+      for (const sessionDate of ['2026-09-04', '2026-09-08', '2026-09-10', '2026-09-11'] as const) {
+        const baynSources = makeBaynCostSourceFixtures(sessionDate, accountId)
+        const text = JSON.stringify(baynSources.completeZeroOperatingReport)
+        const hash = sha256(text)
+        const path = `${directory}/cost-source-${sessionDate}.json`
+        yield* fs.writeFileString(path, text)
+        witnesses.push({ path, sha256: hash })
+        costSourcesByDate.set(sessionDate, hash)
+      }
+      for (const [index, entry] of allProduced.entries()) {
+        const committed = yield* matchedCommittedDecisionFixture(entry.native, entry.evidence)
+        const decisionText = JSON.stringify(committed)
+        const decisionHash = sha256(decisionText)
+        const decisionPath = `${directory}/decision-${index}.json`
+        yield* fs.writeFileString(decisionPath, decisionText)
+        witnesses.push({ path: decisionPath, sha256: decisionHash })
+        const clocks = {
+          inputAvailableAt: entry.observation.observedAt,
+          deterministicSelectedAt: entry.observation.observedAt,
+          deterministicSymbol: 'AAPL',
+          batchCompletedAt: entry.batchResult.completedAt,
+          decisionCommittedAt: new Date(Date.parse(entry.batchResult.completedAt) + 100).toISOString(),
+        }
+        const timingText = JSON.stringify({
+          schemaVersion: 'bayn.jev-entry-timing.v2',
+          clock: 'effect.Clock.currentTimeMillis',
+          sourceRevision: completeRegistration.sourceRevision,
+          batchId: entry.batchPlan.batchId,
+          observationHash: entry.batchPlan.observationHash,
+          snapshotHash: entry.snapshot.manifest.contentHash,
+          decisionHash: committed.contentHash,
+          ...clocks,
+        })
+        const timingHash = sha256(timingText)
+        const timingPath = `${directory}/timing-${index}.json`
+        yield* fs.writeFileString(timingPath, timingText)
+        witnesses.push({ path: timingPath, sha256: timingHash })
+        timings.push({
+          batchId: entry.batchPlan.batchId,
+          witness: { ...clocks, evidenceHash: timingHash, decisionEvidenceHash: decisionHash },
+        })
+        const sourceEvidenceHash = costSourcesByDate.get(entry.snapshot.manifest.sessionDate)!
+        const infText = JSON.stringify({
+          schemaVersion: 'bayn.matched-entry-cost-witness.v1',
+          batchId: entry.batchPlan.batchId,
+          sessionDate: entry.snapshot.manifest.sessionDate,
+          kind: 'INFERENCE',
+          costMicros: '0',
+          unresolvedCount: 0,
+          sourceEvidenceHash,
+        })
+        const opText = JSON.stringify({
+          schemaVersion: 'bayn.matched-entry-cost-witness.v1',
+          batchId: entry.batchPlan.batchId,
+          sessionDate: entry.snapshot.manifest.sessionDate,
+          kind: 'SHARED_OPERATING',
+          costMicros: '0',
+          unresolvedCount: 0,
+          sourceEvidenceHash,
+        })
+        const infHash = sha256(infText)
+        const opHash = sha256(opText)
+        const infPath = `${directory}/inf-${index}.json`
+        const opPath = `${directory}/op-${index}.json`
+        yield* fs.writeFileString(infPath, infText)
+        yield* fs.writeFileString(opPath, opText)
+        witnesses.push({ path: infPath, sha256: infHash }, { path: opPath, sha256: opHash })
+        costs.push({
+          batchId: entry.batchPlan.batchId,
+          inference: { costMicros: '0', evidenceHash: infHash, unresolvedCount: 0 },
+          sharedOperating: { costMicros: '0', evidenceHash: opHash, unresolvedCount: 0 },
+        })
+      }
+
+      const completeInput = {
+        schemaVersion: 'bayn.matched-entry-input.v3' as const,
+        timings,
+        witnesses,
+        study: {
+          schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1' as const,
+          runId: 'e'.repeat(64),
+          sources: [epochA.source, epochB.source],
+          assumptions: multiEpochAssumptions,
+          batches: allProduced.map(({ observation, batchPlan, batchResult }) => ({
+            observation,
+            batchPlan,
+            batchResult,
+          })),
+        },
+        inventory,
+        costs,
+      }
+      const completeReport = yield* runMatchedEntryStudyMultiEpoch(completeInput, completeRegistration, [
+        epochA.binding,
+        epochB.binding,
+      ])
+      expect(completeReport.summary.completion).toBe('COMPLETE')
+      expect(completeReport.summary.completenessProblems).toEqual([])
+      expect(completeReport.summary.differentSelections).toBe(20)
+      expect(completeReport.summary.opportunityCount).toBe(20)
+      expect(completeReport.summary.recommendation).toBe(MatchedRecommendation.Stop)
+      expect(Object.values(completeReport.summary.means).every((value) => value !== null)).toBeTrue()
+      expect(completeReport.originalCuts).toHaveLength(20)
+      expect(new Set(completeReport.originalCuts.map((cut) => cut.consumerEpoch)).size).toBe(2)
+
+      // Introducing a 1ms interior gap inside Session 2 (2026-09-09) keeps qualification INCOMPLETE and withholds means.
+      const gappedEpochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'gapped-epoch-b',
+        consumerEpoch: '44444444-4444-4444-8444-444444444444',
+        offsetShift: 20_000n,
+        cycleBindingPrefix: 'd4',
+        observedAts: ['2026-09-10T14:00:00.000Z'],
+        coverageStartMs: midSession2 + 5_001,
+        coverageEndMs: close4,
+        postEntryPriceMultiplier: 1.002,
+        jevSelectedSymbol: null,
+      })
+      const gappedProduced = [...epochA.produced, ...gappedEpochB.produced]
+      const gappedInventory = []
+      for (const sessionDate of multiEpochTestDates) {
+        const sessionBatches = gappedProduced.filter((entry) => entry.snapshot.manifest.sessionDate === sessionDate)
+        const batchRows = sessionBatches
+          .map((entry) => ({
+            batchId: entry.batchPlan.batchId,
+            cycleId: entry.batchPlan.cycleId,
+            observationHash: entry.batchPlan.observationHash,
+            purpose: JevPurpose.Entry,
+            resultHash: entry.batchResult.resultHash,
+          }))
+          .sort((a, b) => a.batchId.localeCompare(b.batchId))
+        const cycles = [
+          ...sessionBatches.map((entry) => ({
+            cycleId: entry.batchPlan.cycleId,
+            protocolHash,
+            state: CycleState.Completed,
+            decisionHash: null,
+          })),
+          { cycleId: '0'.repeat(64), protocolHash, state: CycleState.Blocked, decisionHash: null },
+        ].sort((a, b) => a.cycleId.localeCompare(b.cycleId))
+        const receiptMaterial = {
+          schemaVersion: 'bayn.jev-study-export.v1',
+          accountBindingHash,
+          sessionDate,
+          asOf: '2026-09-12T00:00:00.000Z',
+          cycleCount: cycles.length,
+          batchCount: batchRows.length,
+          entryBatchCount: batchRows.length,
+          managementBatchCount: 0,
+          pendingResultCount: 0,
+          sourceCoverage: 'RECORDED_OBSERVATIONS_ONLY',
+          qualification: 'UNQUALIFIED',
+          controllerCoverage: 'UNKNOWN',
+          bytes: 1000,
+          dataSha256: sha256(`gapped-inventory-${sessionDate}`),
+        }
+        const invText = JSON.stringify({
+          schemaVersion: 'bayn.jev-study-inventory.v1',
+          receipt: { ...receiptMaterial, receiptHash: Result.getOrThrow(canonicalHashV1Result(receiptMaterial)) },
+          cycles,
+          batches: batchRows,
+        })
+        const invHash = sha256(invText)
+        const invPath = `${directory}/gapped-inv-${sessionDate}.json`
+        yield* fs.writeFileString(invPath, invText)
+        witnesses.push({ path: invPath, sha256: invHash })
+        gappedInventory.push({
+          sessionDate,
+          entryBatchIds: batchRows.map((row) => row.batchId),
+          evidenceHash: invHash,
+        })
+      }
+      const gappedReport = yield* runMatchedEntryStudyMultiEpoch(
+        {
+          schemaVersion: 'bayn.matched-entry-input.v3',
+          timings: gappedProduced.map((entry) => ({ batchId: entry.batchPlan.batchId, witness: null })),
+          witnesses,
+          study: {
+            schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1',
+            runId: 'e'.repeat(64),
+            sources: [epochA.source, gappedEpochB.source],
+            assumptions: multiEpochAssumptions,
+            batches: gappedProduced.map(({ observation, batchPlan, batchResult }) => ({
+              observation,
+              batchPlan,
+              batchResult,
+            })),
+          },
+          inventory: gappedInventory,
+          costs: gappedProduced.map((entry) => ({
+            batchId: entry.batchPlan.batchId,
+            inference: null,
+            sharedOperating: null,
+          })),
+        },
+        completeRegistration,
+        [epochA.binding, gappedEpochB.binding],
+      )
+      expect(gappedReport.summary.completion).toBe('INCOMPLETE')
+      expect(gappedReport.summary.completenessProblems).toContain('source-does-not-cover-session:2026-09-09')
+      expect(gappedReport.summary.completenessProblems).not.toContain('source-does-not-cover-session:2026-09-04')
+      expect(gappedReport.summary.completenessProblems).not.toContain('source-does-not-cover-session:2026-09-11')
+      expect(gappedReport.summary.recommendation).toBe(MatchedRecommendation.Inconclusive)
+      expect(Object.values(gappedReport.summary.means).every((value) => value === null)).toBeTrue()
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 90_000)
+
+test('multi-epoch matched study never assigns a mid-hold lifecycle to another worker epoch even when session coverage is gap-free', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const open0 = Date.parse(multiEpochTestCalendar.sessions[0]!.openAt)
+      const close4 = Date.parse(multiEpochTestCalendar.sessions[4]!.closeAt)
+      const atA = Date.parse('2026-09-04T14:00:00.000Z')
+      // Epoch A ends 60s after observation (before 15m max hold), while Epoch B overlaps at +30s and runs to close4.
+      const epochA = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'spill-epoch-a',
+        consumerEpoch: '55555555-5555-4555-8555-555555555555',
+        offsetShift: 1_000n,
+        cycleBindingPrefix: 'e5',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        coverageStartMs: open0,
+        coverageEndMs: atA + 60_000,
+        postEntryPriceMultiplier: 1.001,
+      })
+      const epochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'spill-epoch-b',
+        consumerEpoch: '66666666-6666-4666-8666-666666666666',
+        offsetShift: 5_000n,
+        cycleBindingPrefix: 'f6',
+        baseObservedAt: '2026-09-04T14:02:00.000Z',
+        coverageStartMs: atA + 30_000,
+        coverageEndMs: close4,
+        postEntryPriceMultiplier: 1.002,
+      })
+      const batchA = epochA.produced[0]!
+      const batchB = epochB.produced[0]!
+      const report = yield* runMatchedEntryStudyMultiEpoch(
+        {
+          schemaVersion: 'bayn.matched-entry-input.v3',
+          timings: [
+            { batchId: batchA.batchPlan.batchId, witness: null },
+            { batchId: batchB.batchPlan.batchId, witness: null },
+          ],
+          witnesses: [],
+          study: {
+            schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1',
+            runId: 'e'.repeat(64),
+            sources: [epochA.source, epochB.source],
+            assumptions: multiEpochAssumptions,
+            batches: [
+              { observation: batchA.observation, batchPlan: batchA.batchPlan, batchResult: batchA.batchResult },
+              { observation: batchB.observation, batchPlan: batchB.batchPlan, batchResult: batchB.batchResult },
+            ],
+          },
+          inventory: multiEpochTestDates.map((sessionDate) => ({
+            sessionDate,
+            entryBatchIds: sessionDate === '2026-09-04' ? [batchA.batchPlan.batchId, batchB.batchPlan.batchId] : [],
+            evidenceHash: null,
+          })),
+          costs: [
+            { batchId: batchA.batchPlan.batchId, inference: null, sharedOperating: null },
+            { batchId: batchB.batchPlan.batchId, inference: null, sharedOperating: null },
+          ],
+        },
+        makeMultiEpochRegistration(),
+        [epochA.binding, epochB.binding],
+      )
+      // Session schedule itself has zero gaps, yet Batch A stays UNRESOLVED because it never borrows Epoch B's quotes.
+      expect(
+        report.summary.completenessProblems.some((p) => p.startsWith('source-does-not-cover-session:')),
+      ).toBeFalse()
+      expect(report.pairs[0]?.jev?.status).toBe('UNRESOLVED')
+      expect(report.pairs[0]?.jev?.netExecutionPnlMicros).toBeNull()
+      expect(report.pairs[1]?.jev?.status).toBe('RESOLVED')
+      expect(report.summary.completenessProblems).toContain(`incomplete-pair:${batchA.batchPlan.batchId}`)
+      expect(report.summary.completion).toBe('INCOMPLETE')
+      expect(report.summary.means.jevNetBudgetReturnBps).toBeNull()
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+}, 60_000)
+
+test('multi-epoch matched study fails closed on unknown epochs, ambiguity, digest/predecessor mismatches, missing decision binding, foreign markets and CLI witness aliasing', async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const directory = yield* fs.makeTempDirectoryScoped()
+      const epochA = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'fail-epoch-a',
+        consumerEpoch: '77777777-7777-4777-8777-777777777777',
+        offsetShift: 1_000n,
+        cycleBindingPrefix: 'a7',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        postEntryPriceMultiplier: 1.002,
+      })
+      const epochB = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'fail-epoch-b',
+        consumerEpoch: '88888888-8888-4888-8888-888888888888',
+        offsetShift: 5_000n,
+        cycleBindingPrefix: 'b8',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        postEntryPriceMultiplier: 0.992,
+      })
+      const zeroBatchEpoch = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'fail-epoch-zero',
+        consumerEpoch: '99999999-9999-4999-8999-999999999999',
+        offsetShift: 9_000n,
+        cycleBindingPrefix: 'c9',
+        baseObservedAt: '2026-09-08T14:00:00.000Z',
+        includeZeroBatches: true,
+      })
+      const batchA = epochA.produced[0]!
+      const batchB = epochB.produced[0]!
+      const registration = makeMultiEpochRegistration()
+      const baseInput = {
+        schemaVersion: 'bayn.matched-entry-input.v3' as const,
+        timings: [
+          { batchId: batchA.batchPlan.batchId, witness: null },
+          { batchId: batchB.batchPlan.batchId, witness: null },
+        ],
+        witnesses: [] as { path: string; sha256: string }[],
+        study: {
+          schemaVersion: 'bayn.jev-matched-multi-epoch-study.v1' as const,
+          runId: 'e'.repeat(64),
+          sources: [epochA.source, epochB.source],
+          assumptions: multiEpochAssumptions,
+          batches: [
+            { observation: batchA.observation, batchPlan: batchA.batchPlan, batchResult: batchA.batchResult },
+            { observation: batchB.observation, batchPlan: batchB.batchPlan, batchResult: batchB.batchResult },
+          ],
+        },
+        inventory: multiEpochTestDates.map((sessionDate) => ({
+          sessionDate,
+          entryBatchIds: sessionDate === '2026-09-04' ? [batchA.batchPlan.batchId, batchB.batchPlan.batchId] : [],
+          evidenceHash: null,
+        })),
+        costs: [
+          { batchId: batchA.batchPlan.batchId, inference: null, sharedOperating: null },
+          { batchId: batchB.batchPlan.batchId, inference: null, sharedOperating: null },
+        ],
+      }
+
+      // 1. Unknown / omitted epoch (Epoch B omitted while Batch B references Epoch B)
+      const unknownEpoch = yield* runMatchedEntryStudyMultiEpoch(
+        { ...baseInput, study: { ...baseInput.study, sources: [epochA.source] } },
+        registration,
+        [epochA.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(unknownEpoch)).toBeTrue()
+      if (Result.isFailure(unknownEpoch))
+        expect(unknownEpoch.failure).toMatchObject({
+          message: 'Native observation epoch is missing from the supplied original-capture sources',
+        })
+
+      // 2. Ambiguous / duplicate consumerEpoch in study sources
+      const duplicateEpoch = yield* runMatchedEntryStudyMultiEpoch(
+        { ...baseInput, study: { ...baseInput.study, sources: [epochA.source, epochA.source] } },
+        registration,
+        [epochA.binding, epochA.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(duplicateEpoch)).toBeTrue()
+      if (Result.isFailure(duplicateEpoch))
+        expect(duplicateEpoch.failure).toMatchObject({
+          message: 'Duplicate or ambiguous original-capture epoch in study sources',
+        })
+
+      // 3. Mismatched count between input.study.sources and bindings
+      const countMismatch = yield* runMatchedEntryStudyMultiEpoch(baseInput, registration, [epochA.binding]).pipe(
+        Effect.result,
+      )
+      expect(Result.isFailure(countMismatch)).toBeTrue()
+
+      // 4. Swapped receipts between Epoch A and Epoch B
+      const swappedReceipt = yield* runMatchedEntryStudyMultiEpoch(baseInput, registration, [
+        { ...epochA.binding, receipt: epochB.receipt },
+        epochB.binding,
+      ]).pipe(Effect.result)
+      expect(Result.isFailure(swappedReceipt)).toBeTrue()
+
+      // 5. Tampered bytes in a zero-batch coverage archive still fail closed during preflight
+      const corruptZeroPath = `${directory}/corrupt-zero.ndjson.gz`
+      yield* fs.writeFile(corruptZeroPath, Buffer.from('corrupt-bytes'))
+      const corruptZero = yield* runMatchedEntryStudyMultiEpoch(
+        { ...baseInput, study: { ...baseInput.study, sources: [epochA.source, epochB.source, zeroBatchEpoch.source] } },
+        registration,
+        [epochA.binding, epochB.binding, { ...zeroBatchEpoch.binding, arrivalsPath: corruptZeroPath }],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(corruptZero)).toBeTrue()
+
+      // 6. Missing decision binding within the responsible epoch (even on an abstention!) fails closed
+      const truncatedAbstainEpoch = yield* exportOriginalEpochFixture({
+        directory,
+        label: 'fail-abstain-trunc',
+        consumerEpoch: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        offsetShift: 11_000n,
+        cycleBindingPrefix: 'ab',
+        baseObservedAt: '2026-09-04T14:00:00.000Z',
+        coverageEndMs: Date.parse('2026-09-04T14:00:00.500Z'),
+        decidedAfterMs: 2_000,
+        jevSelectedSymbol: null,
+      })
+      const abstainBatch = truncatedAbstainEpoch.produced[0]!
+      const missingBinding = yield* runMatchedEntryStudyMultiEpoch(
+        {
+          ...baseInput,
+          timings: [{ batchId: abstainBatch.batchPlan.batchId, witness: null }],
+          costs: [{ batchId: abstainBatch.batchPlan.batchId, inference: null, sharedOperating: null }],
+          inventory: multiEpochTestDates.map((sessionDate) => ({
+            sessionDate,
+            entryBatchIds: sessionDate === '2026-09-04' ? [abstainBatch.batchPlan.batchId] : [],
+            evidenceHash: null,
+          })),
+          study: {
+            ...baseInput.study,
+            sources: [truncatedAbstainEpoch.source, epochB.source],
+            batches: [
+              {
+                observation: abstainBatch.observation,
+                batchPlan: abstainBatch.batchPlan,
+                batchResult: abstainBatch.batchResult,
+              },
+            ],
+          },
+        },
+        registration,
+        [truncatedAbstainEpoch.binding, epochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(missingBinding)).toBeTrue()
+      if (Result.isFailure(missingBinding))
+        expect(missingBinding.failure).toMatchObject({
+          message: 'Responsible epoch archive does not cover the retained decision binding',
+        })
+
+      // 7. Predecessor bootstrap offset mismatch on Epoch B cut fails closed
+      const wrongPredecessorEpochB = {
+        ...epochB.source,
+        positions: epochB.source.positions.map((pos, idx) =>
+          idx === 0 ? { ...pos, startOffset: String(BigInt(pos.startOffset) + 1n) } : pos,
+        ),
+      }
+      const predecessorMismatch = yield* runMatchedEntryStudyMultiEpoch(
+        { ...baseInput, study: { ...baseInput.study, sources: [epochA.source, wrongPredecessorEpochB] } },
+        registration,
+        [epochA.binding, epochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(predecessorMismatch)).toBeTrue()
+
+      // 7b. Tampered observation cut sequence / positions on Epoch B fails closed
+      const wrongCutEpochB = {
+        ...batchB.observation,
+        manifest: {
+          ...batchB.observation.manifest,
+          streaming: {
+            ...batchB.observation.manifest.streaming,
+            sequence: batchB.observation.manifest.streaming.sequence + 1,
+          },
+        },
+      }
+      const wrongCutResult = yield* runMatchedEntryStudyMultiEpoch(
+        {
+          ...baseInput,
+          study: {
+            ...baseInput.study,
+            batches: [
+              { observation: batchA.observation, batchPlan: batchA.batchPlan, batchResult: batchA.batchResult },
+              { observation: wrongCutEpochB, batchPlan: batchB.batchPlan, batchResult: batchB.batchResult },
+            ],
+          },
+        },
+        registration,
+        [epochA.binding, epochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(wrongCutResult)).toBeTrue()
+
+      // 7c. Missing observation coverage in responsible epoch (observedAt outside Epoch A even though Epoch B covers session)
+      const shortCoverageEpochA = {
+        ...epochA.source,
+        coverageEndMs: batchA.at - 1,
+      }
+      const shortObsResult = yield* runMatchedEntryStudyMultiEpoch(
+        { ...baseInput, study: { ...baseInput.study, sources: [shortCoverageEpochA, epochB.source] } },
+        registration,
+        [epochA.binding, epochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(shortObsResult)).toBeTrue()
+
+      // 8. Non-original-capture transport (captured-kafka) rejected inside v3
+      const capturedFixture = fixture()
+      const mixedTransport = yield* runMatchedEntryStudyMultiEpoch(
+        { ...baseInput, study: { ...baseInput.study, sources: [epochA.source, capturedFixture.input.study.source] } },
+        registration,
+        [epochA.binding, epochB.binding],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(mixedTransport)).toBeTrue()
+      if (Result.isFailure(mixedTransport))
+        expect(mixedTransport.failure).toMatchObject({
+          message: 'Multi-epoch matched study admits only original-capture epoch archives',
+        })
+
+      // 9. Foreign-market original-capture archive (crypto-only) rejected in equity study
+      const cryptoMarket = {
+        universeId: cryptoMarketProfile.universeId,
+        universeSymbolHash: cryptoMarketProfile.universeSymbolHash,
+        symbols: cryptoMarketProfile.universe,
+        topics: { ...cryptoMarketProfile.sourceTopics, features: cryptoMarketProfile.streamingInput.featureTopic },
+      } as const
+      const cryptoPartitions = [
+        ...Array.from({ length: 3 }, (_, partition) => ({
+          topic: cryptoMarket.topics.bars,
+          partition,
+          startOffset: '0',
+          endOffsetExclusive: '0',
+        })),
+        ...Array.from({ length: 3 }, (_, partition) => ({
+          topic: cryptoMarket.topics.features,
+          partition,
+          startOffset: '0',
+          endOffsetExclusive: '0',
+        })),
+      ].sort((a, b) => a.topic.localeCompare(b.topic) || a.partition - b.partition)
+      const cryptoDeliveryModel = {
+        schemaVersion: 'bayn.original-capture-arrivals.v1' as const,
+        description: 'Foreign crypto archive fixture',
+        tieBreak: 'availability-receipt-sequence' as const,
+        captureId: sha256('foreign-crypto-capture'),
+        consumerEpoch: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        exportManifestHash: '1'.repeat(64),
+        intervalReceiptHash: '2'.repeat(64),
+        finalConsumerSequence: 1,
+      }
+      const foreignCryptoSource = Result.getOrThrow(
+        validateBacktestSourceManifest({
+          schemaVersion: 'bayn.backtest-source.v2',
+          encoding: 'ndjson-gzip',
+          transport: 'original-capture',
+          dataSha256: sha256('foreign-crypto-bytes'),
+          recordCount: 1,
+          coverageStartMs: Date.parse('2026-09-08T13:30:00.000Z'),
+          coverageEndMs: Date.parse('2026-09-08T20:00:00.000Z'),
+          firstAvailableAtMs: Date.parse('2026-09-08T13:30:00.000Z'),
+          lastAvailableAtMs: Date.parse('2026-09-08T20:00:00.000Z'),
+          origin: `bayn-native-arrival:${cryptoDeliveryModel.captureId}`,
+          positions: cryptoPartitions,
+          nativeVisiblePartitions: cryptoPartitions.map(({ topic, partition }) => ({ topic, partition })),
+          marketSources: [cryptoMarket],
+          deliveryModel: cryptoDeliveryModel,
+        }),
+      )
+      const foreignReceiptText = JSON.stringify({
+        schemaVersion: 'bayn.original-capture-replay-receipt.v2',
+        recordedAt: '2026-09-09T00:00:00.000Z',
+        origin: foreignCryptoSource.origin,
+        coverageStartMs: foreignCryptoSource.coverageStartMs,
+        coverageEndMs: foreignCryptoSource.coverageEndMs,
+        marketSources: foreignCryptoSource.marketSources,
+        positions: foreignCryptoSource.positions,
+        nativeVisiblePartitions: foreignCryptoSource.nativeVisiblePartitions,
+        deliveryModel: cryptoDeliveryModel,
+        sourceDataSha256: foreignCryptoSource.dataSha256,
+      })
+      const foreignReceipt = Result.getOrThrow(
+        validateBacktestSourceReceipt(foreignReceiptText, sha256(foreignReceiptText)),
+      )
+      const foreignMarketResult = yield* runMatchedEntryStudyMultiEpoch(
+        { ...baseInput, study: { ...baseInput.study, sources: [epochA.source, epochB.source, foreignCryptoSource] } },
+        registration,
+        [
+          epochA.binding,
+          epochB.binding,
+          {
+            captureId: cryptoDeliveryModel.captureId,
+            consumerEpoch: cryptoDeliveryModel.consumerEpoch,
+            arrivalsPath: `${directory}/unused-crypto.gz`,
+            arrivalsSha256: foreignCryptoSource.dataSha256,
+            receipt: foreignReceipt,
+          },
+        ],
+      ).pipe(Effect.result)
+      expect(Result.isFailure(foreignMarketResult)).toBeTrue()
+      if (Result.isFailure(foreignMarketResult))
+        expect(foreignMarketResult.failure).toMatchObject({
+          message: 'Original-capture epoch source does not cover the studied market universe',
+        })
+
+      // 10. CLI mode mismatches, bad --epoch-sources-sha256, and witness aliasing fail closed without writing output
+      const checkout = yield* fs.makeTempDirectoryScoped()
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const git = (args: readonly string[]) =>
+        ChildProcess.make('git', args, { cwd: checkout, stdin: 'ignore', stderr: 'ignore' })
+      expect(Number(yield* spawner.exitCode(git(['init', '--quiet'])))).toBe(0)
+      yield* fs.writeFileString(`${checkout}/source.ts`, 'export const value = 1\n')
+      expect(Number(yield* spawner.exitCode(git(['add', 'source.ts'])))).toBe(0)
+      expect(
+        Number(
+          yield* spawner.exitCode(
+            git([
+              '-c',
+              'user.name=Test',
+              '-c',
+              'user.email=test@example.invalid',
+              '-c',
+              'commit.gpgsign=false',
+              'commit',
+              '--quiet',
+              '-m',
+              'cli-fail-fixture',
+            ]),
+          ),
+        ),
+      ).toBe(0)
+      const rev = (yield* spawner.string(git(['rev-parse', 'HEAD']))).trim()
+      const regText = JSON.stringify({ ...registration, sourceRevision: rev })
+      const regPath = `${directory}/cli-reg.json`
+      yield* fs.writeFileString(regPath, regText)
+      const epochSourcesText = JSON.stringify({
+        schemaVersion: 'bayn.matched-entry-epoch-sources.v1',
+        epochs: [epochA.descriptor, epochB.descriptor],
+      })
+      const epochSourcesPath = `${directory}/cli-epoch-sources.json`
+      yield* fs.writeFileString(epochSourcesPath, epochSourcesText)
+      const epochSourcesHash = sha256(epochSourcesText)
+      const v3Path = `${directory}/cli-v3.json`
+      const v3Text = JSON.stringify(baseInput)
+      yield* fs.writeFileString(v3Path, v3Text)
+      const runCli = (args: readonly string[]) =>
+        runMatchedCommand(args).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              if (command._tag !== 'StandardCommand' || command.command !== 'git')
+                return Effect.die('Unexpected process in offline matched command')
+              return spawner.spawn(ChildProcess.make('git', command.args, { ...command.options, cwd: checkout }))
+            }),
+          ),
+          Effect.result,
+        )
+      // v3 with single-source flags fails
+      const v3WithSingleFlags = yield* runCli([
+        '--input',
+        v3Path,
+        '--input-sha256',
+        sha256(v3Text),
+        '--registration',
+        regPath,
+        '--registration-sha256',
+        sha256(regText),
+        '--arrivals',
+        epochA.arrivalsPath,
+        '--source-receipt',
+        epochA.receiptPath,
+        '--source-receipt-sha256',
+        epochA.receiptSha256,
+        '--output',
+        `${directory}/never-1.json`,
+      ])
+      expect(Result.isFailure(v3WithSingleFlags)).toBeTrue()
+      // Wrong --epoch-sources-sha256 fails
+      const badEpochSourcesHash = yield* runCli([
+        '--input',
+        v3Path,
+        '--input-sha256',
+        sha256(v3Text),
+        '--registration',
+        regPath,
+        '--registration-sha256',
+        sha256(regText),
+        '--epoch-sources',
+        epochSourcesPath,
+        '--epoch-sources-sha256',
+        '0'.repeat(64),
+        '--output',
+        `${directory}/never-2.json`,
+      ])
+      expect(Result.isFailure(badEpochSourcesHash)).toBeTrue()
+      // Witness aliasing epoch-sources manifest, Epoch B receipt, or Epoch B archive fails
+      for (const [label, alias] of [
+        ['epoch-sources', { path: epochSourcesPath, sha256: epochSourcesHash }],
+        ['epoch-b-receipt', { path: epochB.receiptPath, sha256: epochB.receiptSha256 }],
+        ['epoch-b-arrivals', { path: epochB.arrivalsPath, sha256: epochB.arrivalsSha256 }],
+      ] as const) {
+        const aliasInputText = JSON.stringify({ ...baseInput, witnesses: [alias] })
+        const aliasInputPath = `${directory}/alias-${label}.json`
+        yield* fs.writeFileString(aliasInputPath, aliasInputText)
+        const aliasResult = yield* runCli([
+          '--input',
+          aliasInputPath,
+          '--input-sha256',
+          sha256(aliasInputText),
+          '--registration',
+          regPath,
+          '--registration-sha256',
+          sha256(regText),
+          '--epoch-sources',
+          epochSourcesPath,
+          '--epoch-sources-sha256',
+          epochSourcesHash,
+          '--output',
+          `${directory}/never-${label}.json`,
+        ])
+        expect(Result.isFailure(aliasResult), label).toBeTrue()
+        if (Result.isFailure(aliasResult))
+          expect(aliasResult.failure, label).toMatchObject({
+            message: 'Private witness cannot alias the study input, registration, source receipt or arrivals archive',
+          })
+      }
+      expect(yield* fs.exists(`${directory}/never-1.json`)).toBeFalse()
+      expect(yield* fs.exists(`${directory}/never-2.json`)).toBeFalse()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 }, 90_000)
