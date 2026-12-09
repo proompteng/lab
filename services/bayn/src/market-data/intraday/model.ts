@@ -214,15 +214,9 @@ export interface IntradayMarketSnapshot {
 export type VerifiedMarketSnapshot = StreamingVerifiedMarketSnapshot | SimulatedVerifiedMarketSnapshot
 export type MarketSnapshotReference = StreamingVerifiedSnapshotReference | SimulatedSnapshotReference
 
-export interface IntradayFeatureWindow {
-  readonly candidateSymbols: readonly string[]
-  readonly windowEndMs: number
-  readonly observedAtMs: number
-}
-
 export interface IntradayMarketDataService {
   readonly check: Effect.Effect<void, OperationalError>
-  readonly hasEntryFeature?: (window: IntradayFeatureWindow) => Effect.Effect<boolean, OperationalError>
+  readonly hasEntryFeature?: (query: IntradaySnapshotQuery) => Effect.Effect<boolean, OperationalError>
   readonly loadSnapshot: (query: IntradaySnapshotQuery) => Effect.Effect<VerifiedMarketSnapshot, OperationalError>
   readonly verifyReference: (
     snapshot: StreamingMarketSnapshot | SimulatedMarketSnapshot,

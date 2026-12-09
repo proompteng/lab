@@ -12,6 +12,7 @@ import type { JevContractError } from '../jev/contract'
 import { JevDecisionEvidenceSchema, prepareJevDecisionEvidence } from '../jev/decision'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot } from '../jev/runtime'
+import { jevStalePricingSymbols } from '../jev/trading-signals'
 import type { IntradayMarketDataService, IntradaySnapshotQuery } from '../market-data/intraday/model'
 import type { IntradayAlphaTrailingBaseline } from '../market-data/intraday/trailing-baseline'
 import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -177,13 +178,17 @@ const chartEntryEligibility = (context: EntryObservationContext) =>
     const candidateSymbols = context.query.candidateSymbols ?? []
     if (context.hasEntryFeature !== undefined && candidateSymbols.length > 0) {
       const observedAt = yield* currentUtcInstant
-      const available = yield* context.hasEntryFeature({
-        candidateSymbols,
-        windowEndMs: Date.parse(context.query.rangeEndAt),
-        observedAtMs: Date.parse(observedAt),
-      })
+      const available = yield* context.hasEntryFeature({ ...context.query, observedAt })
       // A second cut is needed only if a feature arrived after this negative check.
-      if (!available) yield* context.loadSnapshot({ ...context.query, observedAt: yield* currentUtcInstant })
+      if (!available) {
+        const preflight = yield* context.loadSnapshot({ ...context.query, observedAt: yield* currentUtcInstant })
+        const staleSymbols = jevStalePricingSymbols(preflight)
+        if (staleSymbols.length > 0)
+          return yield* new JevAwaitingEvidence({
+            message: `Jev is waiting for fresh signal pricing for ${staleSymbols.join(', ')}`,
+            readiness: DecisionReadinessReason.SnapshotStale,
+          })
+      }
     }
     return yield* observeEntryEligibility(candidateSymbols)
   })

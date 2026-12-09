@@ -9,7 +9,7 @@ import {
   type KafkaPartitionPosition,
 } from './bootstrap'
 import { describe, expect, test } from 'bun:test'
-import { Clock, Deferred, Effect, Exit, Logger, Redacted, Result } from 'effect'
+import { Clock, Deferred, Effect, Exit, Logger, Redacted, Result, Scope } from 'effect'
 import { readFileSync } from 'node:fs'
 import { AuthenticationError, ProtocolError } from '@platformatic/kafka'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
@@ -2017,6 +2017,34 @@ describe('Kafka bootstrap and scoped consumption', () => {
       }),
     )
     expect(attempts).toBe(3)
+  })
+
+  test('scope shutdown revokes entry feature readiness, status, check and cuts immediately', async () => {
+    const transport = new RetainedLogTransport([...retainedLog], Object.values(source.topics))
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(fixture.query.observedAt))
+        const scope = yield* Scope.make()
+        const projection = yield* readyLogProjection(transport, source).pipe(Effect.provideService(Scope.Scope, scope))
+        expect(yield* projection.hasEntryFeature(fixture.query)).toBe(true)
+        expect((yield* projection.status).ready).toBe(true)
+        yield* Scope.close(scope, Exit.void)
+        expect((yield* projection.status).ready).toBe(false)
+        expect((yield* projection.status).failure).toBe('Kafka projection is stopped')
+        expect(yield* projection.hasEntryFeature(fixture.query).pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection is stopped' },
+        })
+        expect(yield* projection.read.pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection is stopped' },
+        })
+        expect(yield* projection.check.pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection is stopped' },
+        })
+      }).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+    )
   })
 
   test('startup timeout cancels the client and retries only within the configured bound', async () => {

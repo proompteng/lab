@@ -10,6 +10,7 @@ import { alpacaSandboxBaseUrl, BrokerProvider, decodeBrokerConnection } from '..
 import { AutonomousCycleSchema, CycleState, CycleTerminalReason } from '../cycle/model'
 import { hasExpiredUnusedEntryAdmission, unusedEntryExpiresAt } from '../cycle/entry-admission'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
+import { operationalError } from '../errors'
 import { advanceExecutionOnce } from '../execution/advance'
 import { BrokerEnvironment } from '../execution/authority'
 import {
@@ -170,10 +171,11 @@ test.each([true, false])(
     const outcome = await runObservation(
       observeNativeEntry({
         ...context,
-        hasEntryFeature: (window) =>
+        hasEntryFeature: (query) =>
           Effect.sync(() => {
-            expect(window.observedAtMs).toBe(now)
-            expect(window.windowEndMs).toBe(Date.parse(context.query.rangeEndAt))
+            expect(query.observedAt).toBe(context.observedAt)
+            expect(query.rangeEndAt).toBe(context.query.rangeEndAt)
+            expect(query.candidateSymbols).toEqual(context.query.candidateSymbols)
             calls.push('feature')
             return present
           }),
@@ -268,6 +270,43 @@ test('a missing entry feature returns the native snapshot wait without contactin
     Date.parse(context.observedAt),
   )
   expect(outcome).toEqual(Result.fail(wait))
+})
+
+test('a stale preflight cut rejects with SnapshotStale without contacting the broker', async () => {
+  const staleAt = new Date(Date.parse(context.observedAt) + 20_000).toISOString()
+  const staleSnapshot = {
+    ...fixture.snapshot,
+    manifest: { ...fixture.snapshot.manifest, observedAt: staleAt },
+  }
+  const outcome = await runObservation(
+    observeNativeEntry({
+      ...context,
+      hasEntryFeature: () => Effect.succeed(false),
+      loadSnapshot: () => Effect.succeed(staleSnapshot),
+    }).pipe(Effect.provide(newObservationServices)),
+    Date.parse(context.observedAt),
+  )
+  expect(Result.isFailure(outcome)).toBe(true)
+  if (Result.isFailure(outcome) && outcome.failure._tag === 'JevAwaitingEvidence')
+    expect(outcome.failure.readiness).toBe(DecisionReadinessReason.SnapshotStale)
+  else throw new Error('Expected stale preflight pricing to wait without contacting the broker')
+})
+
+test('a failed entry feature probe stops before snapshot transfer or broker eligibility reads', async () => {
+  const shutdownFailure = operationalError({
+    component: 'market-data',
+    operation: 'load',
+    message: 'Kafka market projection is not ready',
+  })
+  const outcome = await runObservation(
+    observeNativeEntry({
+      ...context,
+      hasEntryFeature: () => Effect.fail(shutdownFailure),
+      loadSnapshot: () => Effect.die('Shutdown feature probe must not load a snapshot'),
+    }).pipe(Effect.provide(newObservationServices)),
+    Date.parse(context.observedAt),
+  )
+  expect(outcome).toEqual(Result.fail(shutdownFailure))
 })
 
 test.each([

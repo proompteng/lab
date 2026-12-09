@@ -8,17 +8,20 @@ import { Result } from 'effect'
 import {
   IntradaySnapshotFailure,
   IntradaySnapshotPurpose,
+  usesCompletedBarBenchmark,
+  usesWindowTradeEvidence,
   type IntradayBar,
   type IntradayQuote,
   type IntradayTrade,
   type IntradayCandidateExclusion,
-  type IntradayFeatureWindow,
   type IntradaySnapshotQuery,
 } from '../intraday/model'
-import { intradayInstantNanos } from '../intraday/time'
+import { intradayAgeNanos, intradayInstantNanos, millisecondsAsNanos } from '../intraday/time'
 import {
   candidateAvailability,
   compareRecords,
+  latestQuotes,
+  validateBarCoverage,
   validateBarStructure,
   validateIdentity,
   validateSourceTopics,
@@ -57,16 +60,147 @@ export const missingMinuteBars = (bars: readonly IntradayBar[], startAt: string,
   return missing
 }
 
-/** A negative result only proves absence. Snapshot verification owns admission. */
-export const hasObservedEntryFeature = (state: StreamingProjection, window: IntradayFeatureWindow): boolean =>
-  window.candidateSymbols.some((symbol) =>
-    state.features
-      .get(symbol)
-      ?.some(
-        (entry) =>
-          entry.availableAtMs <= window.observedAtMs && entry.value.material.windowEndMs === window.windowEndMs,
-      ),
+/** A negative result proves no candidate is ready at this cut. Snapshot verification owns admission. */
+export const hasObservedEntryFeature = (state: StreamingProjection, query: IntradaySnapshotQuery): boolean => {
+  const verified = verifyIntradaySnapshotQuery(query)
+  if (Result.isFailure(verified)) return false
+  const request = verified.success
+  if (request.purpose !== undefined) return false
+  const observedAtMs = Date.parse(request.observedAt)
+  const rangeStartMs = Date.parse(request.rangeStartAt)
+  const rangeEndMs = Date.parse(request.rangeEndAt)
+  const start = intradayInstantNanos(request.rangeStartAt)
+  const end = intradayInstantNanos(request.rangeEndAt)
+  const symbols = request.symbols ?? request.universe
+  const source = state.sources.get(request.universeId)
+  const inputTopics = Object.values(source?.topics ?? request.sourceTopics)
+  if (
+    state.minimumObservationMs > observedAtMs ||
+    inputTopics.some((topic) => discardedRejectionsOverlap(state, rangeStartMs, topic))
   )
+    return false
+  const marketCloseAt = snapshotMarketCloseAt(request.calendar, request.sessionDate, request.observedAt)
+  if (marketCloseAt === undefined) return false
+  if (state.rejections.size > 0) {
+    const topics = [
+      ...inputTopics,
+      ...Object.values(request.sourceTopics),
+      ...[...state.features.values()]
+        .flat()
+        .filter((entry) => request.universe.includes(entry.value.material.symbol))
+        .map((entry) => entry.topic),
+    ]
+    for (const [key, history] of state.rejections) {
+      if (!topics.some((topic) => key.startsWith(`${topic}:`))) continue
+      if (history.some((entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs))
+        return false
+    }
+  }
+  const expectedEquityFeatureStartMs = Math.max(
+    rangeEndMs - marketHistoryMinutes[MarketKind.Equity] * 60_000,
+    rangeStartMs,
+  )
+  const symbolReady = (symbol: string): boolean => {
+    const symbolRequest: IntradaySnapshotQuery = { ...request, symbols: [symbol] }
+    const quote = observedQuoteAt(state, symbol, observedAtMs)
+    const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))
+    const symbolQuotes = quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start ? [quote.value] : []
+    const symbolTrades = trade !== undefined && intradayInstantNanos(trade.value.eventAt) >= start ? [trade.value] : []
+    if (!usesCompletedBarBenchmark(request, symbol)) {
+      const latest = latestQuotes(symbolRequest, symbolQuotes, symbolTrades, marketFeatureClockSkewAllowanceMs)
+      if (Result.isFailure(latest)) return false
+      if (
+        Result.isFailure(
+          validateIdentity(
+            symbolRequest,
+            [...symbolQuotes, ...symbolTrades],
+            marketCloseAt,
+            true,
+            undefined,
+            marketFeatureClockSkewAllowanceMs,
+          ),
+        )
+      )
+        return false
+      const pricingEvidence = usesWindowTradeEvidence(request, symbol)
+        ? [latest.success[symbol]]
+        : [latest.success[symbol], symbolTrades.at(-1)]
+      if (
+        pricingEvidence.some(
+          (evidence) =>
+            evidence !== undefined &&
+            intradayAgeNanos(request.observedAt, evidence.eventAt) > millisecondsAsNanos(request.maximumQuoteAgeMs),
+        )
+      )
+        return false
+    }
+    const matchingFeatures = (state.features.get(symbol) ?? []).filter(
+      (candidate) =>
+        candidate.availableAtMs <= observedAtMs &&
+        (isCryptoMarketFeature(candidate.value) || candidate.value.material.sessionDate === request.sessionDate) &&
+        (isCryptoMarketFeature(candidate.value)
+          ? rollingWindowStartMs(candidate.value) >= rangeStartMs
+          : rollingWindowStartMs(candidate.value) === expectedEquityFeatureStartMs) &&
+        candidate.value.material.windowEndMs === rangeEndMs,
+    )
+    if (matchingFeatures.length === 0) return false
+    const observedBars = observedBarsAt(state, symbol, start, end, observedAtMs)
+    const publicationBars: IntradayBar[] = []
+    const rawBars: IntradayBar[] = []
+    for (const bar of observedBars) {
+      const publication = bar.firstPublication
+      if (
+        publication !== undefined &&
+        (publication.availableAtMs > observedAtMs || publication.sequence >= bar.sequence)
+      )
+        return false
+      rawBars.push(bar.value)
+      publicationBars.push((publication ?? bar).value)
+    }
+    if (
+      Result.isFailure(validateSourceTopics(symbolRequest, rawBars, symbolQuotes, symbolTrades)) ||
+      Result.isFailure(
+        validateIdentity(
+          symbolRequest,
+          rawBars,
+          request.rangeEndAt,
+          false,
+          undefined,
+          marketFeatureClockSkewAllowanceMs,
+        ),
+      ) ||
+      Result.isFailure(validateBarStructure(symbolRequest, rawBars, marketFeatureClockSkewAllowanceMs)) ||
+      Result.isFailure(
+        validateIdentity(
+          symbolRequest,
+          publicationBars,
+          request.rangeEndAt,
+          false,
+          undefined,
+          marketFeatureClockSkewAllowanceMs,
+        ),
+      ) ||
+      Result.isFailure(validateBarStructure(symbolRequest, publicationBars, marketFeatureClockSkewAllowanceMs)) ||
+      Result.isFailure(validateBarCoverage(symbolRequest, publicationBars, marketFeatureClockSkewAllowanceMs))
+    )
+      return false
+    return matchingFeatures.some((candidate) => {
+      const windowStartNanos = BigInt(rollingWindowStartMs(candidate.value)) * 1_000_000n
+      const matched = nativeFeatureMatchesBars(
+        candidate.value,
+        rawBars.filter((bar) => intradayInstantNanos(bar.eventAt) >= windowStartNanos),
+      )
+      return Result.isSuccess(matched) && matched.success
+    })
+  }
+  const candidates = new Set(request.candidateSymbols)
+  for (const symbol of symbols) {
+    if (!candidates.has(symbol) && !symbolReady(symbol)) return false
+  }
+  return request.candidateSymbols !== undefined && request.candidateSymbols.length > 0
+    ? request.candidateSymbols.some((symbol) => symbolReady(symbol))
+    : true
+}
 
 /** Shared input policy only. This does not issue live snapshot or broker authority. */
 export const selectStreamingInputs = (state: StreamingProjection, query: IntradaySnapshotQuery) =>

@@ -81,7 +81,7 @@ const program = Effect.gen(function* () {
       {
         startWakeups: () => Effect.void,
         check: Effect.void,
-        hasEntryFeature: (window) => Effect.succeed(hasObservedEntryFeature(cut.projection, window)),
+        hasEntryFeature: (query) => Effect.succeed(hasObservedEntryFeature(cut.projection, query)),
         read: Effect.sync(() => {
           read = true
           return cut
@@ -239,7 +239,12 @@ const program = Effect.gen(function* () {
   }).pipe(Effect.forkIn(scope))
   const exposed =
     mode === 'hang'
-      ? { ...projection, read: Effect.never.pipe(Effect.ensuring(Effect.sync(() => Atomics.add(signals, 5, 1)))) }
+      ? {
+          ...projection,
+          hasEntryFeature: () =>
+            Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => Atomics.add(signals, 5, 1)))),
+          read: Effect.never.pipe(Effect.ensuring(Effect.sync(() => Atomics.add(signals, 5, 1)))),
+        }
       : projection
   if (mode === 'fail') throw new Error('Synthetic projection startup failure')
   return yield* serveProjectionWorker(exposed, Scope.close(scope, Exit.void), port)

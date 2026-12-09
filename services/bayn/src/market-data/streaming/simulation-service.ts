@@ -46,7 +46,16 @@ export const makeSimulatedMarketData = (
     const observed = new Map<string, SimulatedSnapshotManifest>()
     return {
       check: Effect.void,
-      hasEntryFeature: (window) => Effect.map(cursor, ({ projection }) => hasObservedEntryFeature(projection, window)),
+      hasEntryFeature: (query) =>
+        Effect.map(cursor, (state) => {
+          const observedAtMs = Date.parse(query.observedAt)
+          return (
+            state.projection.availabilityMode === 'simulated' &&
+            state.projection.sources.has(query.universeId) &&
+            (state.lastArrival === null || state.lastArrival.availableAtMs <= observedAtMs) &&
+            hasObservedEntryFeature(state.projection, query)
+          )
+        }),
       loadSnapshot: (query) =>
         Effect.gen(function* () {
           const state = yield* cursor
