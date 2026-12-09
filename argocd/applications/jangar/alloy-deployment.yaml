@@ -15,6 +15,7 @@ spec:
   template:
     metadata:
       annotations:
+        observability.proompteng.ai/alloy-config-sha256: 0a7d86d0ab1fc9c5c98ac7d7550a19d27e7edfa5fbb8a43b37d07da490f69275
         kubectl.kubernetes.io/restartedAt: "2026-03-19T06:31:00Z"
       labels:
         app.kubernetes.io/name: jangar-alloy

@@ -17,10 +17,10 @@
   "maxFailureWaitSeconds": 900,
   "failureFactor": 5,
   "accessTokenLifespan": 120,
-  "ssoSessionIdleTimeout": 1800,
-  "ssoSessionMaxLifespan": 28800,
-  "clientSessionIdleTimeout": 1800,
-  "clientSessionMaxLifespan": 28800,
+  "ssoSessionIdleTimeout": 7200,
+  "ssoSessionMaxLifespan": 43200,
+  "clientSessionIdleTimeout": 7200,
+  "clientSessionMaxLifespan": 43200,
   "accessCodeLifespan": 60,
   "accessCodeLifespanLogin": 300,
   "revokeRefreshToken": true,
@@ -163,7 +163,7 @@
       "alias": "tengri-level-two",
       "config": {
         "loa-condition-level": "2",
-        "loa-max-age": "28800"
+        "loa-max-age": "43200"
       }
     }
   ],

@@ -144,7 +144,7 @@ import { DecisionReadinessReason } from '../../src/cycle/runner/readiness'
 import {
   decisionReadinessContinuationDelayMs,
   unusedEntryHandoffDelayMs,
-  canReuseSourceWaitReconciliation,
+  sourceWaitReconciliationVersion,
 } from '../../src/observe-composition/recovery-driver'
 import { cachedBrokerStateFixture, nativeBrokerStateFixture } from '../../src/execution/broker-state-cache.fixture'
 import { AccountStatus as BrokerAccountStatus } from '../../src/broker/alpaca/model'
@@ -217,14 +217,14 @@ import {
   decisionAdmissionWitnesses,
   indexDecisionAdmissionMutations,
 } from '../../src/system-assessment/decision-admissions'
-import { equityTafRate } from '../../src/strategy/execution-model/fees'
+import { equityFeeScheduleAt } from '../../src/strategy/execution-model/fees'
 import { intradayExecutionModel, retainedIntradayExecutionModel } from '../../src/strategy/intraday-market'
 import { registrationBuildFixture } from '../../src/system-assessment/registration-build.test-support'
 
 const formal = formalModelExecutable === undefined ? describe.skip : describe
 
 formal('pinned Lean executable conformance', () => {
-  test('source-wait reconciliation retains exactness, authority, flat state and original freshness', () => {
+  test('source-wait reconciliation requires unchanged durable broker facts, authority and original freshness', () => {
     const origin = Date.parse('2026-11-05T14:30:00.000Z')
     const at = (offset: number) => new Date(origin + offset).toISOString()
     const base = nativeBrokerStateFixture(
@@ -275,7 +275,7 @@ formal('pinned Lean executable conformance', () => {
       status: OrderStatus.New,
       observedAt: at(0),
     }
-    const cases = Array.from({ length: 256 }, (_, mask) => mask).flatMap((mask) =>
+    const cases = Array.from({ length: 1024 }, (_, mask) => mask).flatMap((mask) =>
       [-1, 0, 1, 999, 29_999, 30_000, 30_001].flatMap((now) =>
         [0, 1_000, 30_000].map((maximumAge) => ({
           exact: (mask & 1) !== 0,
@@ -286,13 +286,15 @@ formal('pinned Lean executable conformance', () => {
           clearMutations: (mask & 32) !== 0,
           pending: (mask & 64) !== 0,
           unknownOrders: (mask & 128) !== 0,
+          sameCut: (mask & 256) !== 0,
+          sameReconciliation: (mask & 512) !== 0,
           now,
           maximumAge,
         })),
       ),
     )
-    const results = cases.map((c) =>
-      canReuseSourceWaitReconciliation(
+    const results = cases.map((c) => {
+      const candidate = sourceWaitReconciliationVersion(
         {
           ...base,
           report: {
@@ -320,11 +322,21 @@ formal('pinned Lean executable conformance', () => {
             },
           },
         },
-        authority,
         origin + c.now,
         c.maximumAge,
-      ),
-    )
+      )
+      // The PostgreSQL integration suite checks the current cut and reconciliation predicates on real rows.
+      const currentReconciliationId = c.sameReconciliation
+        ? base.report.reconciliation.reconciliationId
+        : 'e'.repeat(64)
+      return (
+        candidate !== undefined &&
+        c.sameCut &&
+        candidate.reconciliationId === currentReconciliationId &&
+        candidate.authorityGenerationHash === authority.generationHash &&
+        candidate.authorityVersion === authority.version
+      )
+    })
     expect(results).toContain(true)
     expect(results).toContain(false)
     expect(
@@ -645,6 +657,10 @@ formal('pinned Lean executable conformance', () => {
 
   test('dated fees and retained rates agree with Lean at every effective boundary', () => {
     const cases = [
+      { at: '2022-12-31', day: '20221231', retained: false },
+      { at: '2023-01-01', day: '20230101', retained: false },
+      { at: '2023-12-31', day: '20231231', retained: false },
+      { at: '2024-01-01', day: '20240101', retained: false },
       { at: '2026-06-30', day: '20260630', retained: false },
       { at: '2026-09-30', day: '20260930', retained: false },
       { at: '2026-10-01T03:59:59.000Z', day: '20260930', retained: false },
@@ -665,9 +681,9 @@ formal('pinned Lean executable conformance', () => {
       ),
     ).toEqual(
       cases.map((c) =>
-        Result.match(equityTafRate(c.retained ? retainedIntradayExecutionModel : intradayExecutionModel, c.at), {
+        Result.match(equityFeeScheduleAt(c.retained ? retainedIntradayExecutionModel : intradayExecutionModel, c.at), {
           onFailure: () => null,
-          onSuccess: (rate) => String(rate),
+          onSuccess: (fees) => fees.tafSellPerShareMicros,
         }),
       ),
     )

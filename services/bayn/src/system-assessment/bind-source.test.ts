@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
+import { MarketCalendarObservationSchema } from '../broker/alpaca/model'
+import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { MutationEventSchema } from '../execution/mutations/model'
+import { IsoDateSchema } from '../schemas'
+import { constructExecutionDecision } from '../shadow-decision'
+import { nativeAlphaDecisionFixture } from '../strategy/intraday-alpha/alpha-decision.test-support'
 import { bindSystemSourceCut } from './bind-source'
 import { mutationObligations } from './operational-obligations'
 import {
@@ -25,6 +30,9 @@ import { SystemSourceCutSchema } from './source-cut'
 import { cashInventoryTradingPnl, markedRisk } from './economics'
 import { equityFeeCashFixture } from './equity-fee-cash.test-support'
 import { JevResearchPolicy } from '../jev/acceptance'
+import { preparedAlphaRegistrationFixture } from './prepared-alpha-registration.test-support'
+import { ExecutionEvidenceKind } from './realism'
+import { ResearchStrategyEngine } from './strategy-binding'
 
 const event = (sequence: number, eventType: string, occurredAt: string) =>
   Schema.decodeUnknownSync(MutationEventSchema)({
@@ -41,6 +49,210 @@ const event = (sequence: number, eventType: string, occurredAt: string) =>
   })
 
 describe('immutable source binding', () => {
+  test('the incumbent snapshot proves visibility for a risk-blocked alpha decision without a broker route', async () => {
+    const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)('2026-11-02')
+    const calendar = Schema.decodeUnknownSync(MarketCalendarObservationSchema)(
+      Result.getOrThrow(
+        normalizeMarketCalendarResult(
+          [{ date: sessionDate, session_open: '0800', session_close: '1700', open: '09:30', close: '16:00' }],
+          { start: sessionDate, end: sessionDate },
+        ),
+      ),
+    )
+    const registration = preparedAlphaRegistrationFixture(
+      nativeRegistrationFixture(registrationFixture(undefined, 1), calendar),
+      { candidate: ResearchStrategyEngine.Jev, incumbent: ResearchStrategyEngine.IntradayAlpha },
+    )
+    const incumbent = registration.policies.find((policy) => policy.policy === JevResearchPolicy.Incumbent)
+    const session = registration.calendar.sessions[0]
+    const provider = registration.calendar.marketCalendar.providerSessions[0]
+    if (incumbent === undefined || session === undefined || provider === undefined)
+      throw new Error('Missing incumbent registration fixture')
+    const opts = {
+      accountId: incumbent.riskPolicy.accountId,
+      authorityGenerationHash: incumbent.authorityGenerationHash,
+      calendar,
+    }
+    const blocked = await nativeAlphaDecisionFixture({
+      ...opts,
+      constructExecution(input) {
+        const equity = input.plannerInput.brokerState.account.equityMicros
+        const dayStartEquityMicros = (BigInt(equity) + 10_000_000_000n).toString()
+        return constructExecutionDecision({
+          ...input,
+          riskInputs: input.riskInputs.map((risk) => ({
+            ...risk,
+            state: { ...risk.state, dayStartEquityMicros, peakEquityMicros: equity },
+          })),
+          riskContext: { ...input.riskContext, dayStartEquityMicros, peakEquityMicros: equity },
+        })
+      },
+    })
+    const routed = await nativeAlphaDecisionFixture(opts)
+    expect(blocked.document.dispatchable).toBe(false)
+    expect(blocked.document.orderedIntentIds).toHaveLength(1)
+    expect(routed.document.dispatchable).toBe(true)
+    const { input, cut, verifiedSources } = fixture(supportedAssessmentFixture(1, registration))
+    const state = equityFeeCashFixture({ ...session, recoveryCloseAt: provider.sessionCloseAt }, opts.accountId)
+    const bind = (document: typeof blocked.document, decisionVisibilityObserved: boolean) => {
+      const sourceMaterial = {
+        accounts: [
+          {
+            policy: incumbent.policy,
+            capturedAt: cut.asOf,
+            identity: state.identity,
+            forward: state.forward,
+            decisions: [{ sessionDate, document }],
+            protectionIntents: [],
+            fills: [],
+            execution: {
+              orders: [],
+              mutations: [],
+              decisionAdmissions: [],
+              ...(decisionVisibilityObserved ? { decisionVisibilityObserved: true } : {}),
+            },
+          },
+        ],
+      }
+      const captured = {
+        ...cut,
+        schemaVersion: 'bayn.system-source-cut.v6' as const,
+        alphaObservations: [],
+        alphaBaselinePreparations: [],
+        sourceMaterial,
+        sourceMaterialHash: testHash(sourceMaterial),
+      }
+      return Result.getOrThrow(
+        bindSystemSourceCut(
+          {
+            ...input,
+            sourceCutHash: testHash(captured),
+            realism: {
+              expectedDecisionIds: [document.contentHash],
+              expectedFillIds: [],
+              decisions: [
+                {
+                  decisionId: document.contentHash,
+                  policyDefinitionHash: testHash(incumbent),
+                  authorityGenerationHash: incumbent.authorityGenerationHash,
+                  snapshotHash: document.bindings.snapshotContentHash,
+                  decisionAt: document.createdAt,
+                  persistedAt: document.createdAt,
+                  inputs: [],
+                },
+              ],
+              fills: [],
+              unsupportedAssumptions: [],
+            },
+          },
+          captured,
+          verifiedSources,
+        ),
+      ).input.realism
+    }
+    const observed = bind(blocked.document, true)
+    const missingVisibility = `MISSING_DURABLE_DECISION_VISIBILITY:${blocked.document.contentHash}`
+    expect(observed.unsupportedAssumptions.includes(missingVisibility)).toBe(false)
+    expect(observed.decisions[0]?.persistedAt).toBe(cut.asOf)
+    expect(bind(blocked.document, false).unsupportedAssumptions).toContain(missingVisibility)
+    expect(bind(routed.document, true).unsupportedAssumptions).toContain(
+      `MISSING_DURABLE_DECISION_VISIBILITY:${routed.document.contentHash}`,
+    )
+  })
+
+  test('current paired qualification source-binds the incumbent and preserves a missing capture as incomplete', () => {
+    const registration = preparedAlphaRegistrationFixture(
+      nativeRegistrationFixture(registrationFixture(undefined, 1)),
+      {
+        candidate: ResearchStrategyEngine.Jev,
+        incumbent: ResearchStrategyEngine.Jev,
+      },
+    )
+    const { input, cut, verifiedSources } = fixture(supportedAssessmentFixture(1, registration))
+    const incumbent = registration.policies.find((policy) => policy.policy === JevResearchPolicy.Incumbent)
+    const session = registration.calendar.sessions[0]
+    const provider = registration.calendar.marketCalendar.providerSessions[0]
+    if (incumbent === undefined || session === undefined || provider === undefined)
+      throw new Error('Missing paired account fixture')
+    const state = equityFeeCashFixture(
+      { ...session, recoveryCloseAt: provider.sessionCloseAt },
+      incumbent.riskPolicy.accountId,
+    )
+    const peer = {
+      policy: incumbent.policy,
+      capturedAt: cut.asOf,
+      identity: state.identity,
+      forward: state.forward,
+      decisions: [],
+      protectionIntents: [],
+      fills: [],
+      execution: { orders: [], mutations: [], decisionAdmissions: [] },
+    }
+    const bind = (account: unknown, realism = input.realism) => {
+      const sourceMaterial = { accounts: [account] }
+      const source = {
+        ...cut,
+        schemaVersion: 'bayn.system-source-cut.v6' as const,
+        alphaObservations: [],
+        alphaBaselinePreparations: [],
+        sourceMaterial,
+        sourceMaterialHash: testHash(sourceMaterial),
+      }
+      return bindSystemSourceCut(
+        { ...input, realism, sourceCutHash: testHash(source), incumbentExecutionSourceHash: testHash('unbound input') },
+        source,
+        verifiedSources,
+      )
+    }
+    const { execution: _omitted, ...oldAccount } = peer
+    const missing = Result.getOrThrow(bind(oldAccount))
+    expect(missing.input.realism.unsupportedAssumptions).toContain('MISSING_NATIVE_INCUMBENT_EXECUTION')
+    expect(missing.input.incumbentExecutionSourceHash).toBeUndefined()
+
+    const withoutSuppliedExecution = {
+      ...input.realism,
+      decisions: [],
+      fills: [],
+      expectedDecisionIds: [],
+      expectedFillIds: [],
+    }
+    const retained = Result.getOrThrow(bind(peer, withoutSuppliedExecution))
+    const hash = retained.input.incumbentExecutionSourceHash
+    expect(hash).toBeDefined()
+    expect(retained.verifiedSources.has(hash ?? '')).toBe(true)
+    expect(retained.input.realism.unsupportedAssumptions).not.toContain('MISSING_NATIVE_INCUMBENT_EXECUTION')
+    expect(bind(peer)).toMatchObject({
+      _tag: 'Failure',
+      failure: { message: 'Incumbent realism differs from the independently captured decisions or fills' },
+    })
+
+    const supplied = input.realism.fills.find(
+      (fill) => fill.positionOwnerGenerationHash === incumbent.authorityGenerationHash,
+    )
+    if (supplied === undefined) throw new Error('Missing incumbent fill fixture')
+    const actual = {
+      fillId: supplied.fillId,
+      sourceSequence: '1',
+      brokerOrderId: supplied.orderId,
+      intentId: supplied.intentId,
+      decisionId: supplied.decisionId,
+      sourceHash: testHash('retained incumbent broker receipt'),
+      side: supplied.side,
+      quantityAtoms: supplied.fillQuantityAtoms,
+      priceAtoms: supplied.fillPriceAtoms,
+      occurredAt: supplied.filledAt,
+    }
+    const sameFillModeled = { ...supplied, kind: ExecutionEvidenceKind.Model, sourceHash: actual.sourceHash }
+    const modeled = bind(
+      { ...peer, fills: [actual] },
+      { ...withoutSuppliedExecution, expectedFillIds: [actual.fillId], fills: [sameFillModeled] },
+    )
+    expect(modeled).toMatchObject({
+      _tag: 'Failure',
+      failure: { message: 'Fill differs from its actual broker receipt' },
+    })
+  })
+
   test('native assessment derives fees and marked cash from retained witnesses', () => {
     const registration = nativeRegistrationFixture(registrationFixture(undefined, 1))
     const { input, cut, verifiedSources } = capturedAccountsFixture(supportedAssessmentFixture(1, registration))

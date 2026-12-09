@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import re
+import math
+import os
 import subprocess
 from datetime import date
 from pathlib import Path
@@ -11,10 +13,11 @@ from tempfile import TemporaryDirectory
 
 from bayn_research.data.dev_cube import assert_not_holdout
 from bayn_research.playground.dev_pack import ROOT
+from bayn_research.research_paths import ARCHIVE_POINTER, EXPERIMENTS_DIR
 
 REPOSITORY = ROOT.parents[2]
 RUNNER = ROOT.parent / "tools" / "run-recursive-discovery.ts"
-COHORT_REGISTRY = ROOT / "experiments" / "cohort-registry.json"
+COHORT_REGISTRY = EXPERIMENTS_DIR / "cohort-registry.json"
 REQUIRED_FIELDS = {
     "manifest",
     "developmentDates",
@@ -25,6 +28,7 @@ REQUIRED_FIELDS = {
     "totalTrialsEvaluated",
 }
 PROSPECTIVE_FIELDS = {"prospectiveDates", "prospectiveReturnDiffsMicros"}
+TURNOVER_FIELDS = {"candidateDailyTurnover", "familyDailyTurnoverMatrix"}
 
 
 def _session_dates(values: object, label: str) -> list[str]:
@@ -46,8 +50,10 @@ def _aligned_rows(rows: list, dates: list[str], label: str) -> None:
 def _discovery_input(payload: object, records: list[dict]) -> dict:
     if not isinstance(payload, dict) or REQUIRED_FIELDS - payload.keys():
         raise ValueError("expected a formal-eval object with a manifest, developmentDates, and all daily return arrays")
-    if payload.keys() - REQUIRED_FIELDS - PROSPECTIVE_FIELDS:
+    if payload.keys() - REQUIRED_FIELDS - PROSPECTIVE_FIELDS - TURNOVER_FIELDS:
         raise ValueError("formal-eval does not accept extra fields, external e-values, or threshold overrides")
+    if payload.keys() & PROSPECTIVE_FIELDS:
+        raise ValueError("formal-eval cannot verify prospective evidence against an independently committed source")
     manifest = payload["manifest"]
     if not isinstance(manifest, dict) or not isinstance(manifest.get("cohortId"), str):
         raise ValueError("manifest must name a committed cohortId")
@@ -70,42 +76,50 @@ def _discovery_input(payload: object, records: list[dict]) -> dict:
             "the family must include the selected candidate; trial count cannot be smaller than the family"
         )
 
-    prospective_fields = payload.keys() & PROSPECTIVE_FIELDS
-    if prospective_fields:
-        if prospective_fields != PROSPECTIVE_FIELDS:
-            raise ValueError("prospectiveDates and prospectiveReturnDiffsMicros must be provided together")
-        prospective = _session_dates(payload["prospectiveDates"], "prospectiveDates")
-        born_at = manifest.get("bornAt")
-        if not isinstance(born_at, str) or prospective[0] <= max(dates[-1], born_at[:10]):
-            raise ValueError("prospective sessions must be strictly after development and the UTC birth date")
-        differences = payload["prospectiveReturnDiffsMicros"]
-        if (
-            not isinstance(differences, list)
-            or len(differences) != len(prospective)
-            or not all(isinstance(v, str) and re.fullmatch(r"-?(?:0|[1-9][0-9]*)", v) for v in differences)
+    turnover_fields = payload.keys() & TURNOVER_FIELDS
+    if turnover_fields:
+        if turnover_fields != TURNOVER_FIELDS:
+            raise ValueError("candidateDailyTurnover and familyDailyTurnoverMatrix must be provided together")
+        cand_turnover = payload["candidateDailyTurnover"]
+        family_turnover = payload["familyDailyTurnoverMatrix"]
+        if not isinstance(family_turnover, list) or len(family_turnover) != len(family):
+            raise ValueError("familyDailyTurnoverMatrix must have one row per family arm")
+        _aligned_rows([cand_turnover], dates, "candidate daily turnover")
+        _aligned_rows(family_turnover, dates, "family daily turnover")
+        for row in [cand_turnover, *family_turnover]:
+            if any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in row
+            ):
+                raise ValueError("daily turnover must contain finite non-negative traded NAV fractions")
+        if not any(
+            arm == candidate and arm_turnover == cand_turnover
+            for arm, arm_turnover in zip(family, family_turnover, strict=True)
         ):
-            raise ValueError("prospective returns need one signed integer micro-unit string per prospective date")
+            raise ValueError("family must include a row matching both candidateReturns and candidateDailyTurnover")
 
     # TypeScript verifies the manifest, registry digest, birth time, and all returns, and owns the decision.
     return {
-        **{key: value for key, value in payload.items() if key not in {"developmentDates", "prospectiveDates"}},
+        **{key: value for key, value in payload.items() if key != "developmentDates"},
         "registeredCohort": matches[0],
     }
 
 
 def formal_evaluate(path: Path) -> bytes:
     """Return the exact RecursiveCandidateEvaluation JSON emitted by the TypeScript CLI."""
-    git_path = COHORT_REGISTRY.relative_to(REPOSITORY).as_posix()
-    snapshot = subprocess.run(["git", "show", f"HEAD:{git_path}"], cwd=REPOSITORY, capture_output=True, check=False)
-    if snapshot.returncode:
-        raise ValueError(f"no committed cohort registry at HEAD:{git_path}")
-    registry = json.loads(snapshot.stdout)
+    snapshot = COHORT_REGISTRY.read_bytes()
+    expected = (
+        os.environ.get("BAYN_RESEARCH_COHORT_REGISTRY_SHA256")
+        or json.loads(ARCHIVE_POINTER.read_bytes())["cohortRegistrySha256"]
+    )
+    if hashlib.sha256(snapshot).hexdigest() != expected:
+        raise ValueError("cohort registry does not match the configured archive SHA-256")
+    registry = json.loads(snapshot)
     payload = _discovery_input(json.loads(path.read_bytes()), registry["records"])
     with TemporaryDirectory(prefix="bayn-formal-eval-") as directory:
         request = Path(directory) / "input.json"
         committed = Path(directory) / "cohort-registry.json"
         request.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
-        committed.write_bytes(snapshot.stdout)
+        committed.write_bytes(snapshot)
         result = subprocess.run(
             ["bun", "--no-install", str(RUNNER), str(request), "--registry", str(committed)],
             cwd=REPOSITORY,

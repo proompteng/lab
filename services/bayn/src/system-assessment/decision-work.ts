@@ -480,11 +480,16 @@ export const accountProtectionWork = (
     }
   })
 
+export type RetainedDecisionEvidence = {
+  readonly sessionDate: string
+  readonly document: ExecutionDecisionDocument
+}
+
 /** A successful controller tick is insufficient: reproduce the retained strategy conclusion and its owner. */
 export const positionHoldWork = (
   pass: RecordedControllerPassEvidence,
   registration: ScheduledEvaluation,
-  decisions: readonly { readonly sessionDate: string; readonly document: ExecutionDecisionDocument }[],
+  entry: RetainedDecisionEvidence | undefined,
   witnessedAt: string,
   buildBinding: ControllerBuildBindingPolicy = 'CURRENT',
 ) =>
@@ -493,11 +498,11 @@ export const positionHoldWork = (
     if (observation.result !== 'SUCCESS' || observation.positionHold === undefined) return undefined
     const hold = observation.positionHold
     const evidence = hold.evidence
-    const entry = decisions.find(({ document }) => document.contentHash === hold.entryDecisionHash)
     const accountId = evidence.portfolio.brokerState.account.accountId
     const strategy = entry?.document.strategyDecision
     const correct =
       entry !== undefined &&
+      entry.document.contentHash === hold.entryDecisionHash &&
       (yield* registeredControllerOwns(
         pass,
         registration,

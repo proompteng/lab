@@ -21,7 +21,7 @@ aligned sessions, including 729 in Holdout. Daily bars use split-and-dividend ad
 24-hour diagnostic uses only split-adjusted 5-minute marks. The published
 [F4](../2026-11-27-10yr-vol-regime-carry/README.md), [O1](../2026-11-27-etf-canary-macro-v2/README.md)
 and [B0](../2026-11-27-10yr-qqq-smh-conditioning/README.md) split totals reproduced at their pinned
-costs before comparison. [results.json](results.json) retains the input receipts, split oracles,
+costs before comparison. [results.json](../archived-results.md#2026-11-27-10yr-event-calendar-overnight-etf) retains the input receipts, split oracles,
 all 31 trials × four costs, yearly and split returns, path digests, and unrounded gates.
 
 - The calendar had 652 turn-of-month, 86 scheduled FOMC, and 101 pre-holiday exit sessions.
@@ -140,7 +140,7 @@ From the repository root in the [archived checkout][study-revision], with read-o
 out=$(mktemp -d)
 bun services/bayn/tools/research-10yr-event-calendar-etf.ts --output "$out/results.json"
 bunx oxfmt "$out/results.json"
-cmp "$out/results.json" docs/bayn/evidence/2026-11-27-10yr-event-calendar-overnight-etf/results.json
+printf '%s  %s\n' '085a51d876144c1a0d89d68cc0f44dc3033b25d3c0808c975f54df5bdc4a00f3' "$out/results.json" | shasum -a 256 -c -
 unlink "$out/results.json"
 rmdir "$out"
 ```

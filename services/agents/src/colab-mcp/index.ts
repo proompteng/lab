@@ -1,4 +1,4 @@
-import { createMcpRunIdentityVerifier } from '../server/mcp-run-identity'
+import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { COLAB_AUDIENCE, COLAB_GATEWAY_NAME, resolveColabGatewayConfig } from './config'
 import { expireBaynColabLeases } from './expiry'
 import { createColabTokenProvider } from './oauth'
@@ -9,10 +9,21 @@ const config = resolveColabGatewayConfig()
 const tokens = createColabTokenProvider(config.adcPath)
 const upstream = createColabUpstream({ tokens, quotaProject: config.quotaProject })
 const handle = createColabGatewayHandler({
-  verify: createMcpRunIdentityVerifier({ ...config, audience: COLAB_AUDIENCE }),
+  verify: createMcpRunIdentityVerifier({
+    audience: COLAB_AUDIENCE,
+    runnerBindings: resolveMcpRunnerBindings(
+      config.namespace,
+      config.serviceAccountsByProvider,
+      config.additionalRunnerBindings,
+    ),
+  }),
   upstream,
   credentialsReady: tokens.credentialsReady,
   maxConcurrentRuntimes: config.maxConcurrentRuntimes,
+  rateLimits: {
+    createRuntimePerMinute: config.createRuntimePerMinute,
+    executeCodePerMinute: config.executeCodePerMinute,
+  },
   audit: (event) => console.info(JSON.stringify({ component: COLAB_GATEWAY_NAME, ...event })),
 })
 const server = Bun.serve({

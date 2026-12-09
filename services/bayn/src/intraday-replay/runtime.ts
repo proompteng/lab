@@ -20,7 +20,8 @@ import { PgClient } from '@effect/sql-pg'
 import { Context, Effect } from 'effect'
 import { operationTimeoutOrElse } from '../operation-timeout'
 
-import { BrokerRead } from '../broker/alpaca/model'
+import { BrokerRead, type BrokerReadProjection } from '../broker/alpaca/model'
+import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { BrokerEnvironment } from '../broker/identity'
 import type { RecordAutonomousCyclePass } from '../app'
 import type { SimulatedExecutionClock } from './clock'
@@ -36,7 +37,11 @@ import {
 } from '../db/execution-store/contract'
 import { ExecutionCycleClosureStore } from '../db/execution-cycle-closure'
 import { PersistedCapitalGrantStore } from '../db/persisted-capital-grant'
-import { readFinalExecutionRiskContext, verifyBrokerStateVersion } from '../db/reconciliation'
+import {
+  brokerReconciliationVersionIsCurrent,
+  readFinalExecutionRiskContext,
+  verifyBrokerStateVersion,
+} from '../db/reconciliation'
 import { readCurrentProtectionClose, readProtectionSubmit } from '../db/protection-release'
 import { CycleStore } from '../cycle/store/model'
 import { makeCycleStore, withWriterFenceCycleStore } from '../cycle/store/postgres'
@@ -74,6 +79,7 @@ import { ReconciliationError } from '../simulation-reconciliation/broker-reconci
 import { ReconciliationClock } from '../reconciler'
 import { CapitalActivationReconciliationNotExact, operationalError, OperationalError } from '../errors'
 import { currentUtcInstant } from '../time'
+import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
 import { makeReplayAdmissionClock } from './admission-clock'
 import { ReplayBrokerFailure, type makeReplayBroker } from './broker'
 import { makeReplayDecisionLatency } from './decision-latency'
@@ -109,6 +115,8 @@ export interface ReplayExecutionRuntimeInput {
   ) => ReturnType<ResearchAlphaBaselineLoader>
   readonly recordAlphaBaselineUse?: (use: AnyReplayAlphaBaselineUse) => Effect.Effect<void, OperationalError>
   readonly decisionTrigger?: 'polling' | 'streaming'
+  readonly openingRisk?: { readonly riskPolicyHash: string; readonly peakEquityMicros: string }
+  readonly entrySizingControl?: ReplayEntrySizingControl
   readonly decisionLatencyStress: Parameters<typeof makeReplayDecisionLatency>[1]
   readonly currentUtcInstant: ExecutionProgramDependencies['currentUtcInstant']
   readonly config: ExecutionStoreRuntimeConfig
@@ -157,6 +165,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
         alpaca: { expectedAccountId: identity.accountId, authorityGenerationHash: sourceGenerationHash },
       },
       input.clock,
+      input.openingRisk?.peakEquityMicros,
     )
     const cycleStore = withWriterFenceCycleStore(yield* makeCycleStore(input.clock), fence, intentStore)
     const marketData = yield* makeSimulatedMarketData(input.source, input.cursor)
@@ -175,7 +184,14 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       yield* makeJevBatchStore.pipe(Effect.provideService(JevEvaluationStore, jevEvaluations)),
     )
     const jevPositions = yield* makeJevPositionStore
-    const riskPolicy = yield* Effect.fromResult(strategyExecutionRiskPolicy(identity.accountId, input.strategy))
+    const riskPolicy = yield* Effect.fromResult(
+      strategyExecutionRiskPolicy(
+        identity.accountId,
+        input.strategy,
+        identity.environment,
+        input.openingRisk?.riskPolicyHash,
+      ),
+    )
     const plan = {
       schemaVersion: 'bayn.research-execution-plan.v1' as const,
       activation: {
@@ -238,7 +254,28 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             researchCapitalGrantProof(request),
             initialAuthority.generationHash,
           )
-    const resources = Context.make(BrokerRead, input.broker.read).pipe(
+    const isReconciliationCurrent: NonNullable<BrokerReadProjection['isReconciliationCurrent']> = (cut, version) =>
+      Effect.gen(function* () {
+        if (!(yield* input.broker.isReconciliationCutCurrent(cut))) return false
+        const valid = yield* brokerReconciliationVersionIsCurrent(sql, identity.accountId, version).pipe(
+          Effect.mapError(
+            (cause) =>
+              new BrokerReadError({
+                operation: 'preflight',
+                kind: BrokerReadErrorKind.InvalidResponse,
+                message: 'Replay reconciliation version could not be verified',
+                retryable: false,
+                cause,
+              }),
+          ),
+        )
+        return valid && (yield* input.broker.isReconciliationCutCurrent(cut))
+      })
+    const brokerRead = {
+      ...input.broker.read,
+      projection: { ...input.broker.read.projection, isReconciliationCurrent },
+    }
+    const resources = Context.make(BrokerRead, brokerRead).pipe(
       Context.add(DecisionConstruction, { observe: buildObserveShadowDecision, execution: buildExecutionDecision }),
       Context.add(ReconciliationClock, reconciliationTime),
       Context.add(CandidateObservationStore, latency.wrapObservations(candidateObservationStore)),
@@ -307,6 +344,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
                     latency.currentCommandIssuedAt.pipe(
                       Effect.flatMap((commandIssuedAt) => recordAlphaBaselineUse({ ...use, commandIssuedAt })),
                     ),
+              input.entrySizingControl,
             ),
           authority,
           riskPolicyHash: generation.riskPolicyHash,
@@ -317,10 +355,12 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             intradayMarketData: marketData,
             executionCycleClosureStore: closures,
             readProtectionClose: (reference, maxAgeMs) =>
-              readCurrentProtectionClose(reference, identity.accountId, maxAgeMs).pipe(
-                Effect.provideService(PgClient.PgClient, sql),
-                Effect.provideService(WriterFence, fence),
-              ),
+              readCurrentProtectionClose(
+                reference,
+                identity.accountId,
+                maxAgeMs,
+                input.openingRisk?.peakEquityMicros,
+              ).pipe(Effect.provideService(PgClient.PgClient, sql), Effect.provideService(WriterFence, fence)),
             blockedCycleIntentStore,
             reconciliationIntervalMs: input.reconciliationIntervalMs,
             reconciliationPassTimeoutMs: input.reconciliationPassTimeoutMs,
@@ -330,14 +370,14 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
             currentUtcInstant: input.currentUtcInstant,
             verifyBrokerStateVersion: (version, intentId, requireCryptoEntryFeeBound) =>
               verifyBrokerStateVersion(sql, identity.accountId, version, intentId, requireCryptoEntryFeeBound),
-            brokerRead: input.broker.read,
+            brokerRead,
             brokerMutation: input.broker.mutation,
             intentStore,
             mutationStore,
             writerFence: fence,
             persistedCapitalGrants,
             readFinalExecutionRiskContext: (observedAt) =>
-              readFinalExecutionRiskContext(sql, identity.accountId, observedAt),
+              readFinalExecutionRiskContext(sql, identity.accountId, observedAt, input.openingRisk?.peakEquityMicros),
             readProtectionSubmit: (intentId, proofId) =>
               readProtectionSubmit(intentId, proofId, 'transmission').pipe(
                 Effect.provideService(PgClient.PgClient, sql),

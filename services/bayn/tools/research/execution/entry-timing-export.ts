@@ -5,7 +5,7 @@ import { EntryTimingExportFailure, exportEntryTiming } from '@/src/intraday-repl
 import { Sha256Schema, SourceRevisionSchema } from '@/src/schemas'
 
 export const entryTimingExportUsage =
-  'Usage: node dist/research/entry-timing-export.js --trace <tempo-json> --trace-sha256 <sha256> --decision <native-json> --decision-sha256 <sha256> --source-revision <revision> --output <new-private-directory> | --help'
+  'Usage: node dist/research/entry-timing-export.js --planning-trace <tempo-json> --planning-trace-sha256 <sha256> --binding-trace <tempo-json> --binding-trace-sha256 <sha256> --decision <native-json> --decision-sha256 <sha256> --source-revision <revision> --output <new-private-directory> | --help'
 
 type EntryTimingExportArgs =
   | { readonly _tag: 'Help' }
@@ -16,8 +16,10 @@ export const parseEntryTimingExportArgs = (
 ): Result.Result<EntryTimingExportArgs, EntryTimingExportFailure> => {
   if (args.length === 1 && args[0] === '--help') return Result.succeed({ _tag: 'Help' } as const)
   const allowed = new Set([
-    '--trace',
-    '--trace-sha256',
+    '--planning-trace',
+    '--planning-trace-sha256',
+    '--binding-trace',
+    '--binding-trace-sha256',
     '--decision',
     '--decision-sha256',
     '--source-revision',
@@ -39,29 +41,34 @@ export const parseEntryTimingExportArgs = (
       return invalid()
     flags.set(key, value)
   }
-  const tracePath = flags.get('--trace')
-  const traceSha256 = flags.get('--trace-sha256')
+  const planningTracePath = flags.get('--planning-trace')
+  const planningTraceSha256 = flags.get('--planning-trace-sha256')
+  const bindingTracePath = flags.get('--binding-trace')
+  const bindingTraceSha256 = flags.get('--binding-trace-sha256')
   const decisionPath = flags.get('--decision')
   const decisionSha256 = flags.get('--decision-sha256')
   const sourceRevision = flags.get('--source-revision')
   const outputPath = flags.get('--output')
   if (
     flags.size !== allowed.size ||
-    tracePath === undefined ||
+    planningTracePath === undefined ||
+    bindingTracePath === undefined ||
     decisionPath === undefined ||
     outputPath === undefined ||
-    traceSha256 === undefined ||
     decisionSha256 === undefined ||
     sourceRevision === undefined ||
-    !Schema.is(Sha256Schema)(traceSha256) ||
+    !Schema.is(Sha256Schema)(planningTraceSha256) ||
+    !Schema.is(Sha256Schema)(bindingTraceSha256) ||
     !Schema.is(Sha256Schema)(decisionSha256) ||
     !Schema.is(SourceRevisionSchema)(sourceRevision)
   )
     return invalid()
   return Result.succeed({
     _tag: 'Export',
-    tracePath,
-    traceSha256,
+    planningTracePath,
+    planningTraceSha256,
+    bindingTracePath,
+    bindingTraceSha256,
     decisionPath,
     decisionSha256,
     sourceRevision,

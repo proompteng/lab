@@ -3,6 +3,7 @@ import { Chunk, Effect, HashSet, Result, Schedule, pipe } from 'effect'
 import {
   OrderCollection,
   SortDirection,
+  type BrokerReadProjection,
   type BrokerReadShape,
   type FillActivity,
   type FeeActivity,
@@ -315,14 +316,28 @@ export const readFeePages = (
     }
   })
 
-type ReadPaperActivities = Effect.Effect<
-  {
-    readonly cut: AccountActivityCut
-    readonly fees: readonly Observed<FeeActivity>[]
-    readonly pendingCashFeeCount: number
-  },
-  BrokerReadError | ReconciliationError
->
+type ReadPaperActivities =
+  | {
+      readonly _tag: 'Complete'
+      readonly read: Effect.Effect<
+        {
+          readonly cut: AccountActivityCut
+          readonly fees: readonly Observed<FeeActivity>[]
+          readonly pendingCashFeeCount: number
+        },
+        BrokerReadError | ReconciliationError
+      >
+    }
+  | {
+      readonly _tag: 'RetainedFees'
+      readonly read: Effect.Effect<
+        {
+          readonly fees: readonly Observed<FeeActivity>[]
+          readonly pendingCashFeeCount: number
+        },
+        BrokerReadError | ReconciliationError
+      >
+    }
 
 const readHistory = (read: BrokerReadShape, until: string, paperActivities: ReadPaperActivities | undefined) =>
   Effect.all(
@@ -334,19 +349,30 @@ const readHistory = (read: BrokerReadShape, until: string, paperActivities: Read
               { fills: readFillPages(read, until, initialFillPaginationState()), fees: readFeePages(read) },
               { concurrency: 2 },
             ).pipe(Effect.map((activities) => ({ ...activities, pendingCashFeeCount: 0 })))
-          : paperActivities.pipe(
-              Effect.map(({ cut, fees, pendingCashFeeCount }) => ({
-                fills: {
-                  rows: cut.fills,
-                  recentFills: {
-                    value: { items: cut.fills.slice(-1).map(({ value }) => value) },
-                    evidence: cut.evidence,
+          : paperActivities._tag === 'RetainedFees'
+            ? Effect.all(
+                { fills: readFillPages(read, until, initialFillPaginationState()), fees: paperActivities.read },
+                { concurrency: 2 },
+              ).pipe(
+                Effect.map(({ fills, fees: { fees, pendingCashFeeCount } }) => ({
+                  fills,
+                  fees,
+                  pendingCashFeeCount,
+                })),
+              )
+            : paperActivities.read.pipe(
+                Effect.map(({ cut, fees, pendingCashFeeCount }) => ({
+                  fills: {
+                    rows: cut.fills,
+                    recentFills: {
+                      value: { items: cut.fills.slice(-1).map(({ value }) => value) },
+                      evidence: cut.evidence,
+                    },
                   },
-                },
-                fees,
-                pendingCashFeeCount,
-              })),
-            ),
+                  fees,
+                  pendingCashFeeCount,
+                })),
+              ),
     },
     { concurrency: 2 },
   ).pipe(
@@ -475,10 +501,7 @@ export const readReconciliationSnapshot = (
   now: Effect.Effect<string, ReconciliationError>,
   waitForRetry: (milliseconds: number) => Effect.Effect<void, BrokerReadError | ReconciliationError> = Effect.sleep,
 ): Effect.Effect<
-  {
-    readonly snapshot: StableBrokerSnapshot
-    readonly complete: Effect.Effect<void, BrokerReadError>
-  },
+  Effect.Success<BrokerReadProjection['reconciliationSnapshot']>,
   BrokerReadError | ReconciliationError
 > =>
   read.projection?.reconciliationSnapshot ??

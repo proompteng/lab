@@ -104,6 +104,23 @@ in
             raise SystemExit(f"{req.name} {actual} does not satisfy {req.specifier}")
     PY
 
+    torch_cache_key="$(${python}/bin/python - "$lock" <<'PY'
+    import sys
+    import tomllib
+
+    with open(sys.argv[1], "rb") as handle:
+        data = tomllib.load(handle)
+    versions = [
+        pkg["version"]
+        for pkg in data.get("package", [])
+        if pkg.get("name") == "torch" and isinstance(pkg.get("version"), str)
+    ]
+    if not versions:
+        raise SystemExit("torch version missing from uv.lock")
+    print(f"{sys.version_info.major}.{sys.version_info.minor} {versions[0]} cpu")
+    PY
+    )"
+
     mkdir -p "$out/bin" "$out/share"
     cp "$manifest" "$out/share/pyproject.toml"
     cp "$lock" "$out/share/uv.lock"
@@ -114,11 +131,12 @@ in
       --replace-fail @ruff@ "${pkgs.ruff}/bin" \
       --replace-fail @coreutils@ "${pkgs.coreutils}/bin" \
       --replace-fail @diffutils@ "${pkgs.diffutils}/bin" \
-      --replace-fail @inputs@ "$out/share"
+      --replace-fail @inputs@ "$out/share" \
+      --replace-fail @torch_cache_key@ "$torch_cache_key"
     chmod +x "$out/bin/uv"
   '';
   contents = with pkgs; [
-    browser postgres spicedb openssl util-linux ripgrep buf rustc cargo rustfmt clippy
+    browser postgres spicedb openssl util-linux ripgrep ruff buf rustc cargo rustfmt clippy
     stdenv.cc pkg-config cmake protobuf gnumake gnugrep gnused gnutar gzip unzip
     file which
   ];

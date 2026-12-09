@@ -559,6 +559,7 @@ class ForwarderApp(
   ) {
     var attempt = 0
     while (scope.isActive) {
+      var proxyTunnelRetry = false
       try {
         ensureKafkaReady(producer, feed)
         streamMarketDataSession(producer, feed, symbolsTracker) {
@@ -585,6 +586,7 @@ class ForwarderApp(
           metrics.recordWsConnectError(errorClass)
           metrics.recordMarketDataWsConnectError(feed.config.feed, errorClass)
           recordFeedError(feed, errorClass)
+          proxyTunnelRetry = errorClass == ReadinessErrorClass.AlpacaProxyTunnel
         }
         logger.warn(e) { "alpaca ws session ended feed=${feed.config.feed}" }
       } finally {
@@ -592,6 +594,9 @@ class ForwarderApp(
       }
 
       if (!scope.isActive) break
+      if (proxyTunnelRetry && feed.config.core) {
+        notReadyLivenessGate.recordMarketDataTunnelRetry(currentReadinessGates())
+      }
       attempt += 1
       metrics.reconnects.increment()
       metrics.recordMarketDataReconnect(feed.config.feed)
