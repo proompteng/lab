@@ -69,9 +69,6 @@ export interface NativeArrivalChunk {
   readonly compressed: Uint8Array
 }
 export type NativeArrival = Extract<HistoricalMarketArrival, { schemaVersion: 'bayn.original-market-arrival.v2' }>
-export interface DecodedNativeArrivalChunk extends NativeArrivalChunk {
-  readonly records: readonly NativeArrival[]
-}
 
 export const nativeArrival = (epoch: NativeArrivalEpoch, input: NativeArrivalObservation): NativeArrival => ({
   schemaVersion: 'bayn.original-market-arrival.v2',
@@ -300,29 +297,13 @@ export const makeNativeArrivalChunkAsync = (
     Effect.flatMap((payload) => Effect.fromResult(sealNativeArrivalChunk(epoch, ordinal, previousHash, payload))),
   )
 
-interface VerifiedNativeArrivalChunkProof {
-  readonly header: NativeArrivalChunkHeader
-  readonly contentHash: string
-  readonly compressed: Uint8Array
-  readonly compressedByteLength: number
-  readonly records: readonly NativeArrival[]
-}
-
-// Module-private proof table keyed by verified chunk identity; weak keys let stream chunks be collected immediately.
-const verifiedNativeArrivalChunks = new WeakMap<NativeArrivalChunk, VerifiedNativeArrivalChunkProof>()
-
-const freezeNativeArrival = (record: NativeArrival): NativeArrival => {
-  Object.freeze(record.record)
-  Object.freeze(record.originalTransport.timestampMs)
-  Object.freeze(record.originalTransport)
-  Object.freeze(record.receipt)
-  return Object.freeze(record)
-}
-
-const decodeNativeArrivalChunkValidated = (chunk: NativeArrivalChunk) =>
+export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk, epoch: NativeArrivalEpoch) =>
   Result.gen(function* () {
+    if (!(chunk.compressed instanceof Uint8Array))
+      return yield* Result.fail(new NativeArrivalCaptureError({ message: 'Native arrival chunk bytes are invalid' }))
     const header = yield* Schema.decodeUnknownResult(NativeArrivalChunkHeaderSchema, strictParseOptions)(chunk.header)
     if (
+      header.captureId !== epoch.captureId ||
       (yield* canonicalHashV1Result(header)) !== chunk.contentHash ||
       sha256(chunk.compressed) !== header.compressedHash ||
       header.uncompressedBytes > 4 * 1024 * 1024
@@ -351,12 +332,11 @@ const decodeNativeArrivalChunkValidated = (chunk: NativeArrivalChunk) =>
       const rawBytes = record.rawValueBase64 === null ? null : Buffer.from(record.rawValueBase64, 'base64')
       if (
         record.receipt.captureId !== header.captureId ||
+        record.receipt.consumerEpoch !== epoch.bootstrap.epoch ||
         record.receipt.consumerSequence !== header.firstConsumerSequence + records.length ||
         record.receipt.sequence !== record.receipt.consumerSequence ||
         record.record.timestampMs !== undefined ||
-        (previous !== undefined &&
-          (record.availableAtMs < previous.availableAtMs ||
-            record.receipt.consumerEpoch !== previous.receipt.consumerEpoch)) ||
+        (previous !== undefined && record.availableAtMs < previous.availableAtMs) ||
         (rawBytes === null
           ? !record.receipt.tombstone ||
             record.record.value !== '' ||
@@ -379,53 +359,9 @@ const decodeNativeArrivalChunkValidated = (chunk: NativeArrivalChunk) =>
       records.at(-1)?.availableAtMs !== header.lastAvailableAtMs
     )
       return yield* Result.fail(new NativeArrivalCaptureError({ message: 'Native arrival chunk bounds differ' }))
-    return { header, records }
+    return records
   }).pipe(
     Result.mapError(
       (cause) => new NativeArrivalCaptureError({ message: 'Native arrival chunk verification failed', cause }),
     ),
   )
-
-export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk) =>
-  decodeNativeArrivalChunkValidated(chunk).pipe(Result.map(({ records }) => records))
-
-export const decodeVerifiedNativeArrivalChunk = (
-  chunk: NativeArrivalChunk,
-): Result.Result<DecodedNativeArrivalChunk, NativeArrivalCaptureError> =>
-  decodeNativeArrivalChunkValidated(chunk).pipe(
-    Result.map(({ header, records }) => {
-      const frozenHeader = Object.freeze({ ...header })
-      const frozenRecords = Object.freeze(records.map(freezeNativeArrival))
-      const verified: DecodedNativeArrivalChunk = Object.freeze({
-        header: frozenHeader,
-        contentHash: chunk.contentHash,
-        compressed: chunk.compressed,
-        records: frozenRecords,
-      })
-      verifiedNativeArrivalChunks.set(verified, {
-        header: frozenHeader,
-        contentHash: chunk.contentHash,
-        compressed: chunk.compressed,
-        compressedByteLength: chunk.compressed.byteLength,
-        records: frozenRecords,
-      })
-      return verified
-    }),
-  )
-
-/** Reuse records only for chunks verified in this module whose compressed bytes still match their header hash. */
-export const decodeNativeArrivalChunkRecords = (
-  chunk: NativeArrivalChunk,
-): Result.Result<readonly NativeArrival[], NativeArrivalCaptureError> => {
-  const proof = verifiedNativeArrivalChunks.get(chunk)
-  if (
-    proof !== undefined &&
-    chunk.header === proof.header &&
-    chunk.contentHash === proof.contentHash &&
-    chunk.compressed === proof.compressed &&
-    chunk.compressed.byteLength === proof.compressedByteLength &&
-    sha256(chunk.compressed) === proof.header.compressedHash
-  )
-    return Result.succeed(proof.records)
-  return decodeNativeArrivalChunk(chunk)
-}

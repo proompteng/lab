@@ -2,14 +2,12 @@ import type { PgClient } from '@effect/sql-pg'
 import { Array as Arr, Duration, Effect, Schedule, Schema, Stream } from 'effect'
 import { isSqlError, type SqlError } from 'effect/sql/SqlError'
 
-import { canonicalJsonV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from '../hash'
 import {
-  decodeVerifiedNativeArrivalChunk,
   NativeArrivalCaptureError,
   NativeArrivalChunkHeaderSchema,
   NativeArrivalEpochSchema,
   nativeArrivalCaptureId,
-  type DecodedNativeArrivalChunk,
   type NativeArrivalChunk,
   type NativeArrivalEpoch,
 } from '../market-data/streaming/native-arrival'
@@ -196,12 +194,12 @@ export const readNativeArrivalEpoch = (sql: PgClient.PgClient, captureId: string
     return epoch
   }).pipe(Effect.mapError(error))
 
-/** Pages retain compressed bytes; only the consumed chunk is decoded at a time. */
+/** Pages retain compressed bytes without decoding payloads; consumers verify each consumed chunk against its epoch once. */
 export const streamNativeArrivalChunkPage = (
   sql: PgClient.PgClient,
   epoch: NativeArrivalEpoch,
   afterOrdinal: number,
-): Stream.Stream<DecodedNativeArrivalChunk, NativeArrivalCaptureError> =>
+): Stream.Stream<NativeArrivalChunk, NativeArrivalCaptureError> =>
   Stream.fromEffect(
     Effect.gen(function* () {
       const after = yield* Schema.decodeUnknownEffect(
@@ -214,26 +212,28 @@ export const streamNativeArrivalChunkPage = (
         yield* sql`SELECT content_hash,header,compressed FROM native_arrival_chunks
         WHERE capture_id=${epoch.captureId} AND ordinal>${after} ORDER BY ordinal LIMIT 32`,
       )
-      return rows
+      return { after, rows }
     }),
   ).pipe(
-    Stream.flatMap(Stream.fromIterable),
-    Stream.mapEffect((row) =>
-      Effect.gen(function* () {
-        const header = yield* Schema.decodeUnknownEffect(
-          Schema.fromJsonString(NativeArrivalChunkHeaderSchema),
-          strictParseOptions,
-        )(row.header)
-        const chunk = yield* Effect.fromResult(
-          decodeVerifiedNativeArrivalChunk({ header, contentHash: row.content_hash, compressed: row.compressed }),
-        )
-        if (
-          chunk.header.captureId !== epoch.captureId ||
-          chunk.records.some((record) => record.receipt.consumerEpoch !== epoch.bootstrap.epoch)
-        )
-          return yield* error('Native chunk belongs to a different consumer epoch')
-        return chunk
-      }),
+    Stream.flatMap(({ after, rows }) =>
+      Stream.fromIterable(rows).pipe(
+        Stream.mapEffect((row) =>
+          Effect.gen(function* () {
+            const header = yield* Schema.decodeUnknownEffect(
+              Schema.fromJsonString(NativeArrivalChunkHeaderSchema),
+              strictParseOptions,
+            )(row.header)
+            if (
+              sha256(row.header) !== row.content_hash ||
+              header.captureId !== epoch.captureId ||
+              header.ordinal <= after ||
+              (yield* Effect.fromResult(canonicalHashV1Result(header))) !== row.content_hash
+            )
+              return yield* error('Native chunk header does not match its capture epoch or content hash')
+            return { header, contentHash: row.content_hash, compressed: row.compressed }
+          }),
+        ),
+      ),
     ),
     Stream.mapError(error),
   )

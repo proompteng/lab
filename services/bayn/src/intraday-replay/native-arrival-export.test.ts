@@ -4,11 +4,7 @@ import { Cause, Deferred, Effect, Fiber, FileSystem, Path, Result, Stream } from
 import { gunzipSync } from 'node:zlib'
 
 import { sha256 } from '../hash'
-import {
-  decodeVerifiedNativeArrivalChunk,
-  makeNativeArrivalChunk,
-  type DecodedNativeArrivalChunk,
-} from '../market-data/streaming/native-arrival'
+import { makeNativeArrivalChunk } from '../market-data/streaming/native-arrival'
 import { nativeArrivalExportFixture as fixture } from './native-arrival-export.test-support'
 import { parseNativeArrivalExportArgs } from '../native-arrival-export-command'
 import { exportNativeArrivalPrefix } from './native-arrival-export'
@@ -53,22 +49,58 @@ test('exports exact gzip members and validates the complete original prefix thro
       expect(report.sourceReceiptSha256).toBe(
         sha256(yield* fs.readFileString(path.join(outputPath, 'source-receipt.json'))),
       )
-      const verifiedPath = path.join(root, 'export-verified')
-      const verifiedChunks = data.chunks.map((chunk) => Result.getOrThrow(decodeVerifiedNativeArrivalChunk(chunk)))
-      const verifiedReport = yield* exportNativeArrivalPrefix({
-        ...data,
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+})
+
+test('concurrent Uint8Array mutation across write yield cannot alter exported bytes or manifest hash parity', async () => {
+  const data = fixture()
+  const first = data.chunks[0]
+  const second = data.chunks[1]
+  if (first === undefined || second === undefined) throw new Error('Fixture chunks are absent')
+  const mutableCompressed = new Uint8Array(first.compressed)
+  const expectedBytes = new Uint8Array(Buffer.concat([first.compressed, second.compressed]))
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const root = yield* fs.makeTempDirectoryScoped()
+      const outputPath = path.join(root, 'export-concurrent-mutation')
+      let mutated = false
+      const report = yield* exportNativeArrivalPrefix({
+        epoch: data.epoch,
         throughOrdinal: 1,
-        outputPath: verifiedPath,
-        chunks: Stream.fromIterable(verifiedChunks),
-      })
-      expect(verifiedReport.dataSha256).toBe(report.dataSha256)
-      expect(verifiedReport.exportManifestHash).toBe(report.exportManifestHash)
-      expect(verifiedReport.finalChunkHash).toBe(report.finalChunkHash)
-      expect(verifiedReport.recordCount).toBe(report.recordCount)
-      for (const file of ['arrivals.ndjson.gz', 'export-manifest.json', 'interval-receipt.json', 'source.json'])
-        expect(yield* fs.readFile(path.join(verifiedPath, file))).toEqual(
-          yield* fs.readFile(path.join(outputPath, file)),
-        )
+        outputPath,
+        chunks: Stream.fromIterable([{ ...first, compressed: mutableCompressed }, second]),
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          open: (filePath, options) =>
+            Effect.gen(function* () {
+              const file = yield* fs.open(filePath, options)
+              if (!filePath.endsWith('arrivals.ndjson.gz')) return file
+              return new Proxy(file, {
+                get(target, property) {
+                  if (property !== 'writeAll') return Reflect.get(target, property, target)
+                  return (chunkBytes: Uint8Array) =>
+                    Effect.suspend(() => {
+                      if (!mutated) {
+                        mutated = true
+                        // Mutate gzip MTIME header byte in caller buffer at write yield: valid gzip, same NDJSON, different SHA-256.
+                        mutableCompressed[4] = (mutableCompressed[4] ?? 0) ^ 0x01
+                      }
+                      return target.writeAll(chunkBytes)
+                    })
+                },
+              })
+            }),
+        }),
+      )
+      expect(mutated).toBe(true)
+      const exportedBytes = yield* fs.readFile(path.join(outputPath, 'arrivals.ndjson.gz'))
+      expect(exportedBytes).toEqual(expectedBytes)
+      expect(sha256(exportedBytes.subarray(0, first.compressed.byteLength))).toBe(first.header.compressedHash)
+      expect(report.dataSha256).toBe(sha256(expectedBytes))
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })
@@ -139,14 +171,13 @@ test.each([
   'missing-first',
   'missing-last',
   'wrong-epoch',
+  'foreign-consumer-epoch',
   'altered-bytes',
   'forged-unchecked-records',
-  'mutated-verified-bytes',
+  'mutated-bytes-before-decode',
   'truncated-compressed-member',
-  'truncated-verified-prefix',
   'reversed',
   'unreproducible-disposition',
-  'unreproducible-verified-disposition',
   'failed-read',
   'defect',
 ] as const)('failed export publishes no usable receipt: %s', async (failure) => {
@@ -158,38 +189,36 @@ test.each([
   if (failure === 'missing-first') chunks = [second]
   if (failure === 'missing-last') chunks = [first]
   if (failure === 'wrong-epoch') chunks = [{ ...first, header: { ...first.header, captureId: '0'.repeat(64) } }, second]
+  if (failure === 'foreign-consumer-epoch') {
+    const foreign = data.records
+      .slice(0, first.header.lastConsumerSequence)
+      .map((record) => ({ ...record, receipt: { ...record.receipt, consumerEpoch: 'foreign-consumer' } }))
+    chunks = [Result.getOrThrow(makeNativeArrivalChunk(data.epoch, 0, null, foreign)), second]
+  }
   if (failure === 'altered-bytes') chunks = [{ ...first, compressed: Uint8Array.of(0) }, second]
   if (failure === 'forged-unchecked-records') {
-    const forged: DecodedNativeArrivalChunk = {
+    const forged = {
       ...first,
       compressed: Uint8Array.of(0),
       records: data.records.slice(0, first.header.lastConsumerSequence),
     }
     chunks = [forged, second]
   }
-  if (failure === 'mutated-verified-bytes') {
+  if (failure === 'mutated-bytes-before-decode') {
     const mutable = Uint8Array.from(first.compressed)
-    const verified = Result.getOrThrow(decodeVerifiedNativeArrivalChunk({ ...first, compressed: mutable }))
     mutable[0] = (mutable[0] ?? 0) ^ 0xff
-    chunks = [verified, Result.getOrThrow(decodeVerifiedNativeArrivalChunk(second))]
+    chunks = [{ ...first, compressed: mutable }, second]
   }
   if (failure === 'truncated-compressed-member') {
-    const verified = Result.getOrThrow(decodeVerifiedNativeArrivalChunk(first))
-    chunks = [{ ...verified, compressed: verified.compressed.subarray(0, 12) }, second]
+    chunks = [{ ...first, compressed: first.compressed.subarray(0, 12) }, second]
   }
-  if (failure === 'truncated-verified-prefix') chunks = [Result.getOrThrow(decodeVerifiedNativeArrivalChunk(first))]
   if (failure === 'reversed') chunks = [second, first]
-  if (failure === 'unreproducible-disposition' || failure === 'unreproducible-verified-disposition') {
+  if (failure === 'unreproducible-disposition') {
     const records = data.records.map((record) => ({
       ...record,
       receipt: { ...record.receipt, projectionSequence: 9_000_000 },
     }))
-    const raw = Result.getOrThrow(makeNativeArrivalChunk(data.epoch, 0, null, records))
-    chunks = [
-      failure === 'unreproducible-verified-disposition'
-        ? Result.getOrThrow(decodeVerifiedNativeArrivalChunk(raw))
-        : raw,
-    ]
+    chunks = [Result.getOrThrow(makeNativeArrivalChunk(data.epoch, 0, null, records))]
   }
   const stream =
     failure === 'failed-read'
@@ -205,8 +234,7 @@ test.each([
       const outputPath = path.join(root, 'export')
       const exit = yield* exportNativeArrivalPrefix({
         epoch: data.epoch,
-        throughOrdinal:
-          failure === 'unreproducible-disposition' || failure === 'unreproducible-verified-disposition' ? 0 : 1,
+        throughOrdinal: failure === 'unreproducible-disposition' ? 0 : 1,
         chunks: stream,
         outputPath,
       }).pipe(Effect.exit)

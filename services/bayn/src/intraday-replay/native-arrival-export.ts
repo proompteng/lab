@@ -3,7 +3,7 @@ import { DateTime, Effect, FileSystem, Path, Schema, Stream } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
 import {
-  decodeNativeArrivalChunkRecords,
+  decodeNativeArrivalChunk,
   nativeArrivalCaptureId,
   NativeArrivalEpochSchema,
   type NativeArrivalChunk,
@@ -56,7 +56,11 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
     let firstAvailableAtMs: number | undefined
     yield* Stream.runForEach(input.chunks, (chunk) =>
       Effect.gen(function* () {
-        const { header } = chunk
+        if (!(chunk.compressed instanceof Uint8Array))
+          return yield* new ReplaySourceFailure({ message: 'Export chunk compressed bytes are invalid' })
+        const header = { ...chunk.header }
+        const { contentHash } = chunk
+        const compressed = new Uint8Array(chunk.compressed)
         if (
           header.captureId !== epoch.captureId ||
           header.ordinal !== (previous?.header.ordinal ?? -1) + 1 ||
@@ -66,7 +70,7 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
           header.firstAvailableAtMs < (previous?.header.lastAvailableAtMs ?? 0)
         )
           return yield* new ReplaySourceFailure({ message: 'Export chunks are not one complete ordered prefix' })
-        const records = yield* Effect.fromResult(decodeNativeArrivalChunkRecords(chunk))
+        const records = yield* Effect.fromResult(decodeNativeArrivalChunk({ header, contentHash, compressed }, epoch))
         for (const record of records) {
           const position = positions.get(`${record.record.topic}:${record.record.partition}`)
           if (record.receipt.consumerEpoch !== epoch.bootstrap.epoch || position === undefined)
@@ -78,10 +82,10 @@ export const exportNativeArrivalPrefix = <E, R>(input: {
           position.endOffsetExclusive = String(BigInt(record.record.offset) + 1n)
         }
         // Concatenated gzip members preserve the journal's exact compressed bytes and NDJSON delimiters.
-        yield* file.writeAll(chunk.compressed)
-        digest.update(chunk.compressed)
+        digest.update(compressed)
+        yield* file.writeAll(compressed)
         firstAvailableAtMs ??= header.firstAvailableAtMs
-        previous = { header, contentHash: chunk.contentHash }
+        previous = { header, contentHash }
       }),
     )
     if (previous === undefined || previous.header.ordinal !== throughOrdinal || firstAvailableAtMs === undefined)
