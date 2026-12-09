@@ -1,6 +1,7 @@
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
 import { nativeReplayPolicyIdentity, nativeReplayStrategyIdentity } from './native-policy'
+import { makeResearchStrategyBinding, ResearchStrategyEngine } from '../system-assessment/strategy-binding'
 import { alphaTradeReplayFixture } from './alpha-replay.test-support'
 import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
 import { PreparedReplayAlphaObservationSchema, ReplayAlphaObservationSchema } from './alpha-report'
@@ -42,7 +43,16 @@ import {
   momentumTradeReplayFixture,
 } from '../testing/retained-replay-fixture'
 import { config } from '../testing/runtime-fixtures'
-import { BacktestBuildEvidenceSchema, BacktestIssue, prepareBacktest, runBacktest, type BacktestPass } from './backtest'
+import {
+  BacktestBuildEvidenceSchema,
+  BacktestIssue,
+  backtestBrokerEvidenceConfig,
+  prepareBacktest,
+  reproduceRegisteredJevBacktest,
+  runBacktest,
+  type BacktestPass,
+} from './backtest'
+import { restoreReplayBrokerCheckpoint } from './broker-checkpoint'
 import { postgresMigrations } from '../db/postgres-migrations'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
@@ -247,6 +257,7 @@ durableTest(
 durableTest.each([
   'opening',
   'retained-opening-risk',
+  'regular-equity-window',
   'UTC-midnight',
   'unknown-data-cost',
   'retained-responses',
@@ -324,6 +335,7 @@ durableTest.each([
     const { verification: _verification, ...rootBuild } = config.build
     const policy = boundary.startsWith('momentum-') ? JevResearchPolicy.Momentum : JevResearchPolicy.Candidate
     const protocol = Result.getOrThrow(loadSharedJevProtocol())
+    const regularEquity = boundary === 'regular-equity-window'
     const identity =
       alphaFixture === null
         ? Result.getOrThrow(nativeReplayPolicyIdentity(policy, protocol))
@@ -346,7 +358,16 @@ durableTest.each([
       prepareBacktest(
         {
           ...(alphaFixture === null
-            ? { schemaVersion: 'bayn.backtest.v11' }
+            ? regularEquity
+              ? {
+                  schemaVersion: 'bayn.backtest.v13',
+                  alphaBaselinePreparations: [],
+                  regularSessionReporting: true,
+                  strategyBinding: Result.getOrThrow(
+                    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: protocol }),
+                  ),
+                }
+              : { schemaVersion: 'bayn.backtest.v11' }
             : {
                 ...(preparedFixture === null
                   ? { schemaVersion: 'bayn.backtest.v12', alphaBaselineSources: alphaFixture.alphaBaselineSources }
@@ -561,7 +582,8 @@ durableTest.each([
           )
         }
         expect(Date.parse(passes[0]?.observedAt ?? '')).toBeGreaterThanOrEqual(openMs)
-        if (alphaFixture === null) expect(Date.parse(passes.at(-1)?.observedAt ?? '')).toBeGreaterThanOrEqual(closeMs)
+        if (alphaFixture === null && !regularEquity)
+          expect(Date.parse(passes.at(-1)?.observedAt ?? '')).toBeGreaterThanOrEqual(closeMs)
         else {
           expect(passes.length).toBeGreaterThan(0)
           expect(
@@ -606,6 +628,38 @@ durableTest.each([
         expect(report.sessions[0]?.schedule.firstPollAtMs).toBe(openMs)
         expect(report.sessions.at(-1)?.schedule.lastPollAtMs).toBe(closeMs)
         expect(report.sessions).toHaveLength(boundary !== 'UTC-midnight' ? 1 : 2)
+        if (regularEquity) {
+          expect(report).toMatchObject({
+            schemaVersion: 'bayn.backtest-report.v11',
+            replayReplicate: prepared.input.replicate,
+            sessionDates: ['2026-09-04'],
+          })
+          expect(report.brokerCheckpoint.state.sessionCloses.map(({ sessionDate }) => sessionDate).join(',')).toBe(
+            report.sessionDates.join(','),
+          )
+          if (report.comparisonInput.schemaVersion !== 'bayn.backtest.v13' || report.replayReplicate === undefined)
+            throw new Error('Missing the native sizing input')
+          const reproduced = Result.getOrThrow(
+            reproduceRegisteredJevBacktest(
+              {
+                ...report.comparisonInput,
+                replicate: report.replayReplicate,
+                jevInstructionsHash: report.jevInstructions.contentHash,
+              },
+              prepared.sourceReceipt,
+              protocol,
+            ),
+          )
+          expect(reproduced.runId).toBe(report.runId)
+          expect(
+            Result.getOrThrow(
+              restoreReplayBrokerCheckpoint(
+                report.brokerCheckpoint,
+                Result.getOrThrow(backtestBrokerEvidenceConfig(reproduced)),
+              ),
+            ).checkpointHash,
+          ).toBe(report.brokerCheckpoint.checkpointHash)
+        }
         expect(report.schedule.failedPassCount).toBe(0)
         expect(report.brokerState.createdAt).toBe(new Date(openMs - 60_000).toISOString())
         if (boundary === 'UTC-midnight') {

@@ -8,12 +8,20 @@ import type { MarketCalendarSession } from '../broker/alpaca/model'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { makeStrategyProtocolHashResult } from '../contracts'
+import { InferenceCostCoverage, verifyInferenceCostReport } from '../inference-costs'
 import { jevBehaviorHash } from '../jev/protocol'
 import { EntryTimingReceiptSchema } from './entry-timing'
 import { ExecutionDecisionDocumentSchema } from '../shadow-decision-contract'
 import { JevPurpose } from '../jev/portfolio'
 import { CycleState } from '../cycle/model'
 import { verifyJevStudyInventory, type JevStudyInventory } from '../jev/study-inventory'
+import {
+  OperatingCostCoverage,
+  reconcileOperatingCostEvidence,
+  verifyOperatingCostReport,
+  type OperatingCostEvidence,
+} from '../operating-costs'
+import { validateOperatingCostWindow } from '../operating-cost-window'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { observedQuoteAt } from '../market-data/streaming/projection'
 import { constructSimulatedSnapshot, type StrategyMarketSnapshot } from '../market-data/streaming/snapshot'
@@ -50,7 +58,7 @@ export enum MatchedRecommendation {
 }
 
 export const matchedEntryDefinition = {
-  schemaVersion: 'bayn.matched-entry-definition.v10',
+  schemaVersion: 'bayn.matched-entry-definition.v11',
   timing: 'bayn.jev-entry-timing.v2: explicit native millisecond clock; conservative post-COMMIT bucket upper bound.',
   cryptoFees: cryptoTakerFeeSchedule,
   inventory:
@@ -66,7 +74,7 @@ export const matchedEntryDefinition = {
   comparison:
     'Immediate momentum starts at witnessed deterministic completion. Delayed momentum and Jev start at witnessed decision commitment. Selection is Jev minus delayed momentum; delay is delayed minus immediate; total is Jev minus immediate. Per-opportunity net micro-USD divided by the fixed budget. Include abstentions and unfilled entries as zero execution P&L; unknown model answers and unresolved lifecycles are missing, never zero.',
   costs:
-    'Every batch pays its witnessed entry-inference cost on JEV including abstentions. Shared allocated operating cost is charged equally per opportunity. Stress adds ten bps per filled leg.',
+    'Every batch pays its witnessed entry-inference cost on JEV including abstentions. Shared allocated operating cost is charged equally per opportunity. Each allocation receipt binds the entry batch, session, category, amount and unresolved count to retained reviewed source bytes. Stress adds ten bps per filled leg.',
   falsification:
     'With complete prospective evidence and at least twenty different selections, nonpositive Jev net budget return or total increment over immediate momentum in either base or ten-bp stress stops this entry hypothesis. Positive results only justify the separate frozen portfolio acceptance test.',
   limitations: [
@@ -98,6 +106,515 @@ const WitnessedCost = Schema.NullOr(
     unresolvedCount: NonNegativeIntegerSchema,
   }),
 )
+
+enum MatchedCostKind {
+  Inference = 'INFERENCE',
+  SharedOperating = 'SHARED_OPERATING',
+}
+
+const MatchedCostWitnessSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.matched-entry-cost-witness.v1'),
+  batchId: Sha256Schema,
+  sessionDate: IsoDateSchema,
+  kind: Schema.Enum(MatchedCostKind),
+  costMicros: UnsignedMicrosSchema,
+  unresolvedCount: NonNegativeIntegerSchema,
+  sourceEvidenceHash: Sha256Schema,
+})
+
+enum WitnessRole {
+  ArrivalsArchive = 'ARRIVALS_ARCHIVE',
+  SourceReceipt = 'SOURCE_RECEIPT',
+  LatencyCalibration = 'LATENCY_CALIBRATION',
+  CapacityCalibration = 'CAPACITY_CALIBRATION',
+  Inventory = 'INVENTORY',
+  Timing = 'TIMING',
+  Decision = 'DECISION',
+  CostClaim = 'COST_CLAIM',
+  CostSource = 'COST_SOURCE',
+}
+
+const forbiddenNonCostStudySchemaPrefixes = [
+  'bayn.matched-entry-registration.',
+  'bayn.matched-entry-input.',
+  'bayn.matched-entry-study.',
+  'bayn.jev-study-inventory.',
+  'bayn.jev-study-export.',
+  'bayn.jev-entry-timing.',
+  'bayn.jev-entry-timing-export.',
+  'bayn.jev-entry-benchmark-export.',
+  'bayn.replay-source-capture.',
+  'bayn.original-capture-replay-receipt.',
+  'bayn.archive-reconstruction-receipt.',
+  'bayn.alpaca-rest-replay-receipt.',
+  'bayn.backtest-source.',
+  'bayn.paper-cycle-decision.',
+  'bayn.observe-shadow-decision.',
+] as const
+
+const recognizedInferenceOnlySchemaPrefixes = [
+  'bayn.inference-expense-ledger-report.',
+  'bayn.inference-cost-report.',
+  'bayn.inference-cost-evidence.',
+  'bayn.inference-expense-quote.',
+  'bayn.inference-rate-card.',
+  'bayn.replay-inference-cost-basis.',
+] as const
+
+const recognizedOperatingSchemaPrefixes = [
+  'bayn.operating-cost-report.',
+  'bayn.operating-cost-evidence.',
+  'bayn.inference-economic-report.',
+] as const
+
+const InferenceEconomicReportEnvelopeSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.inference-economic-report.v1'),
+  inference: Schema.Unknown,
+  economic: Schema.Unknown,
+})
+
+interface ReconciledSessionCostSource {
+  readonly kind: 'RECONCILED_SESSION_SOURCE'
+  readonly accountBindingHash: string
+  readonly sessionDate: string
+  readonly complete: boolean
+  readonly inferenceComplete: boolean
+  readonly sharedOperatingComplete: boolean
+  readonly inferenceTotalMicros: bigint
+  readonly sharedOperatingTotalMicros: bigint
+  readonly operatingEvidences: readonly OperatingCostEvidence[]
+}
+
+type CostSourceBinding =
+  | ReconciledSessionCostSource
+  | { readonly kind: 'UNRECONCILED_BAYN_SOURCE' }
+  | { readonly kind: 'OPAQUE_SOURCE' }
+
+const isJsonObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const isBlankBytes = (bytes: Uint8Array) =>
+  bytes.byteLength === 0 || bytes.every((byte) => byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d)
+
+const isEmptyJsonPayload = (value: unknown) =>
+  value === null ||
+  (typeof value === 'string' && value.trim().length === 0) ||
+  (Array.isArray(value) && value.length === 0) ||
+  (isJsonObject(value) && Object.keys(value).length === 0)
+
+const collectJsonObjects = (root: unknown): readonly Readonly<Record<string, unknown>>[] => {
+  const objects: Readonly<Record<string, unknown>>[] = []
+  const stack: unknown[] = [root]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (Array.isArray(current)) {
+      for (let index = current.length - 1; index >= 0; index -= 1) stack.push(current[index])
+    } else if (isJsonObject(current)) {
+      objects.push(current)
+      const values = Object.values(current)
+      for (let index = values.length - 1; index >= 0; index -= 1) stack.push(values[index])
+    }
+  }
+  return objects
+}
+
+const isAllocationReceiptNode = (node: Readonly<Record<string, unknown>>) => {
+  const schemaVersion = typeof node['schemaVersion'] === 'string' ? node['schemaVersion'] : null
+  return (
+    (schemaVersion !== null && schemaVersion.startsWith('bayn.matched-entry-cost-witness.')) ||
+    Result.isSuccess(Schema.decodeUnknownResult(MatchedCostWitnessSchema, strictParseOptions)(node))
+  )
+}
+
+const isForbiddenNonCostStudyNode = (node: Readonly<Record<string, unknown>>) => {
+  const schemaVersion = typeof node['schemaVersion'] === 'string' ? node['schemaVersion'] : null
+  return (
+    schemaVersion !== null && forbiddenNonCostStudySchemaPrefixes.some((prefix) => schemaVersion.startsWith(prefix))
+  )
+}
+
+const hasExplicitIncompletenessMarker = (node: Readonly<Record<string, unknown>>) =>
+  node['invoiceReconciled'] === false ||
+  node['fullyCosted'] === false ||
+  node['completeMeteredCoverage'] === false ||
+  node['exactLedgerPrefix'] === false ||
+  node['coverage'] === InferenceCostCoverage.Incomplete ||
+  node['coverage'] === InferenceCostCoverage.Estimated ||
+  node['coverage'] === OperatingCostCoverage.Unknown ||
+  node['coverage'] === OperatingCostCoverage.Partial ||
+  node['totalOperatingCostMicros'] === null ||
+  node['estimatedTotalCostMicros'] === null ||
+  node['qualificationInferenceCostMicros'] === null
+
+const validateCalibrationWitnessBytes = (bytes: Uint8Array): Result.Result<void, SignalStudyFailure> => {
+  if (isBlankBytes(bytes))
+    return Result.fail(new SignalStudyFailure({ message: 'Referenced private witness cannot be empty' }))
+  const parsed = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown))(new TextDecoder().decode(bytes))
+  if (Result.isFailure(parsed)) return Result.void
+  if (isEmptyJsonPayload(parsed.success))
+    return Result.fail(new SignalStudyFailure({ message: 'Referenced private witness cannot be empty' }))
+  for (const node of collectJsonObjects(parsed.success)) {
+    if (isAllocationReceiptNode(node) || isForbiddenNonCostStudyNode(node))
+      return Result.fail(
+        new SignalStudyFailure({ message: 'Private witness hashes must stay disjoint across study roles' }),
+      )
+  }
+  return Result.void
+}
+
+const validateCostSourceBytes = (
+  bytes: Uint8Array,
+  costReceipt: typeof MatchedCostWitnessSchema.Type,
+  studyCostAccountBindingHash: string,
+): Result.Result<CostSourceBinding, SignalStudyFailure> =>
+  Result.gen(function* () {
+    if (isBlankBytes(bytes))
+      return yield* Result.fail(new SignalStudyFailure({ message: 'Cost source witness cannot be empty' }))
+    const parsed = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown))(new TextDecoder().decode(bytes))
+    if (Result.isFailure(parsed)) return { kind: 'OPAQUE_SOURCE' as const }
+    if (isEmptyJsonPayload(parsed.success))
+      return yield* Result.fail(new SignalStudyFailure({ message: 'Cost source witness cannot be empty' }))
+    for (const node of collectJsonObjects(parsed.success)) {
+      if (isAllocationReceiptNode(node))
+        return yield* Result.fail(
+          new SignalStudyFailure({ message: 'Cost source witness cannot be or contain a matched allocation receipt' }),
+        )
+      if (isForbiddenNonCostStudyNode(node))
+        return yield* Result.fail(
+          new SignalStudyFailure({
+            message: 'Cost source witness cannot alias another study witness or allocation receipt',
+          }),
+        )
+    }
+    const reconciledSources: ReconciledSessionCostSource[] = []
+    let sawInferenceOnly = false
+    let sawUnreconciledOperating = false
+    const checkScope = (accountBindingHash: unknown, sessionDate: unknown) =>
+      Result.gen(function* () {
+        if (typeof accountBindingHash === 'string' && accountBindingHash !== studyCostAccountBindingHash)
+          return yield* Result.fail(
+            new SignalStudyFailure({ message: 'Cost source witness belongs to another account' }),
+          )
+        if (typeof sessionDate === 'string' && sessionDate !== costReceipt.sessionDate)
+          return yield* Result.fail(
+            new SignalStudyFailure({ message: 'Cost source witness does not match the claimed session date' }),
+          )
+      })
+    const stack: unknown[] = [parsed.success]
+    while (stack.length > 0) {
+      const current = stack.pop()
+      if (Array.isArray(current)) {
+        for (let index = current.length - 1; index >= 0; index -= 1) stack.push(current[index])
+        continue
+      }
+      if (!isJsonObject(current)) continue
+      const schemaVersion = typeof current['schemaVersion'] === 'string' ? current['schemaVersion'] : null
+      if (schemaVersion === 'bayn.inference-economic-report.v1') {
+        const envelope = yield* Schema.decodeUnknownResult(
+          InferenceEconomicReportEnvelopeSchema,
+          strictParseOptions,
+        )(current).pipe(
+          Result.mapError(
+            (cause) =>
+              new SignalStudyFailure({
+                message: 'Complete cost claim cannot rely on an incomplete or unreconciled cost source',
+                cause,
+              }),
+          ),
+        )
+        const inference = yield* verifyInferenceCostReport(envelope.inference).pipe(
+          Result.mapError(
+            (cause) => new SignalStudyFailure({ message: 'Cost source witness inference report is invalid', cause }),
+          ),
+        )
+        const economic = yield* verifyOperatingCostReport(envelope.economic).pipe(
+          Result.mapError(
+            (cause) => new SignalStudyFailure({ message: 'Cost source witness operating report is invalid', cause }),
+          ),
+        )
+        if (
+          economic.report.inferenceReportHash !== inference.report.reportHash ||
+          economic.report.accountBindingHash !== inference.report.accountBindingHash ||
+          economic.report.sessionDate !== inference.report.sessionDate ||
+          economic.report.asOf < inference.report.asOf ||
+          economic.report.knownInferenceTariffCostMicros !== inference.report.knownEstimatedCostMicros ||
+          economic.report.unknownInferenceUsageCount !== inference.report.unknownUsageCount ||
+          economic.report.unpricedInferenceUsageCount !== inference.report.unpricedUsageCount
+        )
+          return yield* Result.fail(
+            new SignalStudyFailure({
+              message: 'Cost source witness economic report does not bind its inference report',
+            }),
+          )
+        yield* checkScope(economic.report.accountBindingHash, economic.report.sessionDate)
+        const complete = inference.complete && economic.completeForQualification
+        if (costReceipt.unresolvedCount === 0 && !complete)
+          return yield* Result.fail(
+            new SignalStudyFailure({
+              message: 'Complete cost claim cannot rely on an incomplete or unreconciled cost source',
+            }),
+          )
+        reconciledSources.push({
+          kind: 'RECONCILED_SESSION_SOURCE',
+          accountBindingHash: economic.report.accountBindingHash,
+          sessionDate: economic.report.sessionDate,
+          complete,
+          inferenceComplete: economic.inferenceComplete,
+          sharedOperatingComplete: economic.sharedOperatingComplete,
+          inferenceTotalMicros: economic.actualInferenceMicros,
+          sharedOperatingTotalMicros: economic.sharedOperatingMicros,
+          operatingEvidences: [],
+        })
+        continue
+      }
+      if (schemaVersion === 'bayn.operating-cost-report.v2') {
+        const verified = yield* verifyOperatingCostReport(current).pipe(
+          Result.mapError(
+            (cause) => new SignalStudyFailure({ message: 'Cost source witness operating report is invalid', cause }),
+          ),
+        )
+        yield* checkScope(verified.report.accountBindingHash, verified.report.sessionDate)
+        if (costReceipt.unresolvedCount === 0 && !verified.completeForQualification)
+          return yield* Result.fail(
+            new SignalStudyFailure({
+              message: 'Complete cost claim cannot rely on an incomplete or unreconciled cost source',
+            }),
+          )
+        reconciledSources.push({
+          kind: 'RECONCILED_SESSION_SOURCE',
+          accountBindingHash: verified.report.accountBindingHash,
+          sessionDate: verified.report.sessionDate,
+          complete: verified.completeForQualification,
+          inferenceComplete: verified.inferenceComplete,
+          sharedOperatingComplete: verified.sharedOperatingComplete,
+          inferenceTotalMicros: verified.actualInferenceMicros,
+          sharedOperatingTotalMicros: verified.sharedOperatingMicros,
+          operatingEvidences: [],
+        })
+        continue
+      }
+      if (schemaVersion === 'bayn.operating-cost-evidence.v1') {
+        const reconciled = yield* reconcileOperatingCostEvidence(current).pipe(
+          Result.mapError(
+            (cause) => new SignalStudyFailure({ message: 'Cost source witness operating evidence is invalid', cause }),
+          ),
+        )
+        yield* checkScope(reconciled.evidence.accountBindingHash, reconciled.evidence.sessionDate)
+        if (costReceipt.unresolvedCount === 0 && !reconciled.allComplete)
+          return yield* Result.fail(
+            new SignalStudyFailure({
+              message: 'Complete cost claim cannot rely on an incomplete or unreconciled cost source',
+            }),
+          )
+        reconciledSources.push({
+          kind: 'RECONCILED_SESSION_SOURCE',
+          accountBindingHash: reconciled.evidence.accountBindingHash,
+          sessionDate: reconciled.evidence.sessionDate,
+          complete: reconciled.allComplete,
+          inferenceComplete: reconciled.inferenceComplete,
+          sharedOperatingComplete: reconciled.sharedOperatingComplete,
+          inferenceTotalMicros: reconciled.actualInferenceMicros,
+          sharedOperatingTotalMicros: reconciled.sharedOperatingMicros,
+          operatingEvidences: [reconciled.evidence],
+        })
+        continue
+      }
+      if (
+        schemaVersion !== null &&
+        recognizedOperatingSchemaPrefixes.some((prefix) => schemaVersion.startsWith(prefix))
+      ) {
+        sawUnreconciledOperating = true
+        yield* checkScope(current['accountBindingHash'], current['sessionDate'])
+        if (costReceipt.unresolvedCount === 0)
+          return yield* Result.fail(
+            new SignalStudyFailure({
+              message: 'Complete cost claim cannot rely on an incomplete or unreconciled cost source',
+            }),
+          )
+        continue
+      }
+      if (
+        schemaVersion !== null &&
+        recognizedInferenceOnlySchemaPrefixes.some((prefix) => schemaVersion.startsWith(prefix))
+      ) {
+        sawInferenceOnly = true
+        if (schemaVersion === 'bayn.inference-cost-report.v3') {
+          const verified = yield* verifyInferenceCostReport(current).pipe(
+            Result.mapError(
+              (cause) => new SignalStudyFailure({ message: 'Cost source witness inference report is invalid', cause }),
+            ),
+          )
+          yield* checkScope(verified.report.accountBindingHash, verified.report.sessionDate)
+        } else {
+          yield* checkScope(current['accountBindingHash'], current['sessionDate'])
+        }
+        if (costReceipt.unresolvedCount === 0)
+          return yield* Result.fail(
+            new SignalStudyFailure({
+              message: 'Complete cost claim cannot rely on an incomplete or unreconciled cost source',
+            }),
+          )
+        continue
+      }
+      if (costReceipt.unresolvedCount === 0 && hasExplicitIncompletenessMarker(current))
+        return yield* Result.fail(
+          new SignalStudyFailure({
+            message: 'Complete cost claim cannot rely on an incomplete or unreconciled cost source',
+          }),
+        )
+      const values = Object.values(current)
+      for (let index = values.length - 1; index >= 0; index -= 1) stack.push(values[index])
+    }
+    if (costReceipt.kind === MatchedCostKind.SharedOperating && sawInferenceOnly && reconciledSources.length === 0)
+      return yield* Result.fail(
+        new SignalStudyFailure({ message: 'Inference-only cost source cannot support shared operating costs' }),
+      )
+    const first = reconciledSources[0]
+    if (first === undefined)
+      return sawInferenceOnly || sawUnreconciledOperating
+        ? ({ kind: 'UNRECONCILED_BAYN_SOURCE' } as const)
+        : ({ kind: 'OPAQUE_SOURCE' } as const)
+    const operatingEvidences = [...first.operatingEvidences]
+    for (const candidate of reconciledSources.slice(1)) {
+      if (
+        candidate.complete !== first.complete ||
+        candidate.inferenceComplete !== first.inferenceComplete ||
+        candidate.sharedOperatingComplete !== first.sharedOperatingComplete ||
+        candidate.inferenceTotalMicros !== first.inferenceTotalMicros ||
+        candidate.sharedOperatingTotalMicros !== first.sharedOperatingTotalMicros
+      )
+        return yield* Result.fail(
+          new SignalStudyFailure({ message: 'Cost source witness contains conflicting reconciled totals' }),
+        )
+      operatingEvidences.push(...candidate.operatingEvidences)
+    }
+    return { ...first, operatingEvidences }
+  })
+
+interface ValidatedCostReceipt {
+  readonly receipt: typeof MatchedCostWitnessSchema.Type & { readonly evidenceHash: string }
+  readonly binding: CostSourceBinding
+}
+
+const reconcileMatchedCostAllocations = (
+  sessionDates: readonly string[],
+  entries: readonly {
+    readonly plan: { readonly batchId: string }
+    readonly snapshot: { readonly manifest: { readonly sessionDate: string } }
+  }[],
+  inventories: readonly { readonly sessionDate: string }[],
+  existingProblems: readonly string[],
+  validatedReceipts: readonly ValidatedCostReceipt[],
+): Result.Result<readonly string[], SignalStudyFailure> =>
+  Result.gen(function* () {
+    const operatingEvidenceByHash = new Map<string, OperatingCostEvidence>()
+    for (const item of validatedReceipts) {
+      if (item.binding.kind !== 'RECONCILED_SESSION_SOURCE') continue
+      for (const evidence of item.binding.operatingEvidences) {
+        const hash = yield* canonicalHashV1Result(evidence).pipe(
+          Result.mapError(
+            (cause) => new SignalStudyFailure({ message: 'Operating-cost evidence cannot be hashed', cause }),
+          ),
+        )
+        operatingEvidenceByHash.set(hash, evidence)
+      }
+    }
+    if (operatingEvidenceByHash.size > 0) {
+      yield* validateOperatingCostWindow([...operatingEvidenceByHash.values()]).pipe(
+        Result.mapError(
+          (cause) =>
+            new SignalStudyFailure({
+              message:
+                'Operating-cost window has conflicting document identities, allocations or omitted allocated expenses',
+              cause,
+            }),
+        ),
+      )
+    }
+
+    const problemSet = new Set(existingProblems)
+    const costProblems: string[] = []
+    for (const sessionDate of sessionDates) {
+      const sessionEntries = entries.filter((batch) => batch.snapshot.manifest.sessionDate === sessionDate)
+      if (sessionEntries.length === 0) continue
+      const hasInventoryInput = inventories.some((entry) => entry.sessionDate === sessionDate)
+      const cohortCoversSessionEntries =
+        hasInventoryInput &&
+        !problemSet.has(`missing-inventory-witness:${sessionDate}`) &&
+        !problemSet.has(`entry-inventory-mismatch:${sessionDate}`) &&
+        !problemSet.has(`native-inventory-batch-mismatch:${sessionDate}`) &&
+        !problemSet.has(`nonterminal-inventory-cycle:${sessionDate}`) &&
+        !problemSet.has(`inventory-cut-before-session-close:${sessionDate}`) &&
+        !problemSet.has(`native-inventory-protocol-mismatch:${sessionDate}`)
+
+      const sessionReceipts = validatedReceipts.filter((item) => item.receipt.sessionDate === sessionDate)
+      let reconciledInferenceTotal: bigint | null = null
+      let reconciledSharedOperatingTotal: bigint | null = null
+      for (const item of sessionReceipts) {
+        if (item.binding.kind !== 'RECONCILED_SESSION_SOURCE') continue
+        if (item.binding.inferenceComplete) {
+          if (reconciledInferenceTotal !== null && reconciledInferenceTotal !== item.binding.inferenceTotalMicros)
+            return yield* Result.fail(
+              new SignalStudyFailure({
+                message: 'Reconciled cost sources disagree on the session total for the same cost category',
+              }),
+            )
+          reconciledInferenceTotal = item.binding.inferenceTotalMicros
+        }
+        if (item.binding.sharedOperatingComplete) {
+          if (
+            reconciledSharedOperatingTotal !== null &&
+            reconciledSharedOperatingTotal !== item.binding.sharedOperatingTotalMicros
+          )
+            return yield* Result.fail(
+              new SignalStudyFailure({
+                message: 'Reconciled cost sources disagree on the session total for the same cost category',
+              }),
+            )
+          reconciledSharedOperatingTotal = item.binding.sharedOperatingTotalMicros
+        }
+      }
+
+      for (const kind of [MatchedCostKind.Inference, MatchedCostKind.SharedOperating] as const) {
+        const items = sessionReceipts.filter((item) => item.receipt.kind === kind)
+        if (items.length === 0) continue
+
+        const reconciledTotal =
+          kind === MatchedCostKind.Inference ? reconciledInferenceTotal : reconciledSharedOperatingTotal
+
+        const allocatedTotal = items.reduce((sum, item) => sum + BigInt(item.receipt.costMicros), 0n)
+        if (reconciledTotal !== null && allocatedTotal > reconciledTotal)
+          return yield* Result.fail(
+            new SignalStudyFailure({ message: 'Allocated costs exceed the reconciled cost source total' }),
+          )
+
+        if (
+          items.some(
+            (item) =>
+              item.receipt.unresolvedCount === 0 &&
+              !(item.binding.kind === 'RECONCILED_SESSION_SOURCE' && item.binding.complete),
+          )
+        )
+          costProblems.push(`unreconciled-cost-source:${sessionDate}:${kind}`)
+
+        const allEntriesCompletelyClaimed =
+          items.length === sessionEntries.length && items.every((item) => item.receipt.unresolvedCount === 0)
+        if (
+          allEntriesCompletelyClaimed &&
+          cohortCoversSessionEntries &&
+          reconciledTotal !== null &&
+          allocatedTotal !== reconciledTotal
+        )
+          return yield* Result.fail(
+            new SignalStudyFailure({
+              message: 'Complete cost allocations do not conserve the reconciled cost source total',
+            }),
+          )
+      }
+    }
+    return costProblems
+  })
+
 export const MatchedEntryTimingSchema = Schema.Struct({
   inputAvailableAt: UtcInstantSchema,
   deterministicSelectedAt: UtcInstantSchema,
@@ -427,31 +944,67 @@ export const runMatchedEntryStudy = (
       (yield* Effect.fromResult(canonicalHashV1Result(input.study.assumptions)))
     )
       return yield* new SignalStudyFailure({ message: 'Execution assumptions differ from registration' })
+    const witnessRoles = new Map<string, WitnessRole>()
+    const bindWitnessRole = (hash: string | null, role: WitnessRole, message: string) => {
+      if (hash === null) return Effect.void
+      const existing = witnessRoles.get(hash)
+      if (existing !== undefined && existing !== role) return Effect.fail(new SignalStudyFailure({ message }))
+      witnessRoles.set(hash, role)
+      return Effect.void
+    }
+    const roleCollisionMessage = 'Private witness hashes must stay disjoint across study roles'
+    yield* bindWitnessRole(input.study.source.dataSha256, WitnessRole.ArrivalsArchive, roleCollisionMessage)
+    if ('sourceDataSha256' in receipt.value)
+      yield* bindWitnessRole(receipt.value.sourceDataSha256, WitnessRole.ArrivalsArchive, roleCollisionMessage)
+    yield* bindWitnessRole(receipt.contentHash, WitnessRole.SourceReceipt, roleCollisionMessage)
+    yield* bindWitnessRole(registration.latencyEvidenceHash, WitnessRole.LatencyCalibration, roleCollisionMessage)
+    yield* bindWitnessRole(registration.capacityEvidenceHash, WitnessRole.CapacityCalibration, roleCollisionMessage)
+    for (const entry of input.inventory)
+      yield* bindWitnessRole(entry.evidenceHash, WitnessRole.Inventory, roleCollisionMessage)
+    for (const entry of input.timings) {
+      yield* bindWitnessRole(entry.witness?.evidenceHash ?? null, WitnessRole.Timing, roleCollisionMessage)
+      yield* bindWitnessRole(entry.witness?.decisionEvidenceHash ?? null, WitnessRole.Decision, roleCollisionMessage)
+    }
+    for (const cost of input.costs) {
+      yield* bindWitnessRole(cost.inference?.evidenceHash ?? null, WitnessRole.CostClaim, roleCollisionMessage)
+      yield* bindWitnessRole(cost.sharedOperating?.evidenceHash ?? null, WitnessRole.CostClaim, roleCollisionMessage)
+    }
     const required = new Set([
       registration.latencyEvidenceHash,
       registration.capacityEvidenceHash,
       ...input.inventory.map((i) => i.evidenceHash),
       ...input.timings.map((entry) => entry.witness?.evidenceHash ?? null),
       ...input.timings.map((entry) => entry.witness?.decisionEvidenceHash ?? null),
-      ...input.costs.flatMap((c) => [c.inference?.evidenceHash ?? null, c.sharedOperating?.evidenceHash ?? null]),
     ])
     const fs = yield* FileSystem.FileSystem
     const witnessed = new Map<string, Uint8Array>()
+    const loadWitness = (hash: string) =>
+      Effect.gen(function* () {
+        const previous = witnessed.get(hash)
+        if (previous !== undefined) return previous
+        const file = input.witnesses.find((candidate) => candidate.sha256 === hash)
+        if (file === undefined)
+          return yield* new SignalStudyFailure({ message: 'Referenced private witness is missing from input' })
+        const bytes = yield* fs
+          .readFile(file.path)
+          .pipe(
+            Effect.mapError(
+              (cause) => new SignalStudyFailure({ message: 'Referenced private witness cannot be read', cause }),
+            ),
+          )
+        if (sha256(bytes) !== hash)
+          return yield* new SignalStudyFailure({ message: 'Referenced private witness bytes differ' })
+        witnessed.set(hash, bytes)
+        return bytes
+      })
     for (const hash of required) {
-      if (hash === null) continue
-      const file = input.witnesses.find((candidate) => candidate.sha256 === hash)
-      if (file === undefined)
-        return yield* new SignalStudyFailure({ message: 'Referenced private witness is missing from input' })
-      const bytes = yield* fs
-        .readFile(file.path)
-        .pipe(
-          Effect.mapError(
-            (cause) => new SignalStudyFailure({ message: 'Referenced private witness cannot be read', cause }),
-          ),
-        )
-      if (sha256(bytes) !== hash)
-        return yield* new SignalStudyFailure({ message: 'Referenced private witness bytes differ' })
-      witnessed.set(hash, bytes)
+      if (hash !== null) yield* loadWitness(hash)
+    }
+    for (const calibrationHash of [registration.latencyEvidenceHash, registration.capacityEvidenceHash]) {
+      if (calibrationHash === null) continue
+      const bytes = witnessed.get(calibrationHash)
+      if (bytes === undefined) return yield* new SignalStudyFailure({ message: 'Calibration witness file is missing' })
+      yield* Effect.fromResult(validateCalibrationWitnessBytes(bytes))
     }
     if (registration.definitionHash !== definitionHash || registration.latencyMs !== input.study.assumptions.latencyMs)
       return yield* new SignalStudyFailure({ message: 'Frozen definition or routing assumptions differ' })
@@ -505,18 +1058,24 @@ export const runMatchedEntryStudy = (
     const inventories = new Set<string>()
     const verifiedInventories: JevStudyInventory[] = []
     const entries = batches.filter((b) => b.observation.portfolio.purpose === JevPurpose.Entry)
-    const accountBindings = new Set(
-      yield* Effect.forEach(batches, (batch) =>
-        Effect.fromResult(
-          canonicalHashV1Result({
-            schemaVersion: 'bayn.jev-study-account.v1',
-            accountId: batch.observation.portfolio.brokerState.account.accountId,
-          }),
-        ),
-      ),
-    )
-    if (accountBindings.size !== 1)
+    const accountIds = new Set(batches.map((batch) => batch.observation.portfolio.brokerState.account.accountId))
+    const [studyAccountId] = accountIds
+    if (accountIds.size !== 1 || studyAccountId === undefined)
       return yield* new SignalStudyFailure({ message: 'Study batches belong to different accounts' })
+    const accountBindings = new Set([
+      yield* Effect.fromResult(
+        canonicalHashV1Result({
+          schemaVersion: 'bayn.jev-study-account.v1',
+          accountId: studyAccountId,
+        }),
+      ),
+    ])
+    const studyCostAccountBindingHash = yield* Effect.fromResult(
+      canonicalHashV1Result({
+        schemaVersion: 'bayn.inference-cost-account.v1',
+        accountId: studyAccountId,
+      }),
+    )
     for (const inventory of input.inventory) {
       if (
         inventories.has(inventory.sessionDate) ||
@@ -663,11 +1222,56 @@ export const runMatchedEntryStudy = (
     for (const batch of entries)
       if (!timings.has(batch.plan.batchId)) problems.push(`missing-entry-timing:${batch.plan.batchId}`)
     const costs = new Map<string, (typeof input.costs)[number]>()
+    const costReceipts: (typeof MatchedCostWitnessSchema.Type & { evidenceHash: string })[] = []
+    const validatedCostReceipts: ValidatedCostReceipt[] = []
     for (const cost of input.costs) {
-      if (costs.has(cost.batchId) || !entries.some((b) => b.plan.batchId === cost.batchId))
+      const batch = entries.find((entry) => entry.plan.batchId === cost.batchId)
+      if (costs.has(cost.batchId) || batch === undefined)
         return yield* new SignalStudyFailure({ message: 'Duplicate or unmatched batch costs' })
+      for (const [kind, claim] of [
+        [MatchedCostKind.Inference, cost.inference],
+        [MatchedCostKind.SharedOperating, cost.sharedOperating],
+      ] as const) {
+        if (claim === null) continue
+        const bytes = yield* loadWitness(claim.evidenceHash)
+        const costReceipt = yield* Schema.decodeUnknownEffect(
+          Schema.fromJsonString(MatchedCostWitnessSchema),
+          strictParseOptions,
+        )(new TextDecoder().decode(bytes)).pipe(
+          Effect.mapError(
+            (cause) => new SignalStudyFailure({ message: 'Cost witness is not a matched allocation receipt', cause }),
+          ),
+        )
+        if (
+          costReceipt.batchId !== cost.batchId ||
+          costReceipt.sessionDate !== batch.snapshot.manifest.sessionDate ||
+          costReceipt.kind !== kind ||
+          costReceipt.costMicros !== claim.costMicros ||
+          costReceipt.unresolvedCount !== claim.unresolvedCount
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Cost witness does not bind the entry batch, session, category, amount and coverage',
+          })
+        yield* bindWitnessRole(
+          costReceipt.sourceEvidenceHash,
+          WitnessRole.CostSource,
+          'Cost source witness cannot alias another study witness or allocation receipt',
+        )
+        const sourceBytes = yield* loadWitness(costReceipt.sourceEvidenceHash)
+        const binding = yield* Effect.fromResult(
+          validateCostSourceBytes(sourceBytes, costReceipt, studyCostAccountBindingHash),
+        )
+        const retainedReceipt = { ...costReceipt, evidenceHash: claim.evidenceHash }
+        costReceipts.push(retainedReceipt)
+        validatedCostReceipts.push({ receipt: retainedReceipt, binding })
+      }
       costs.set(cost.batchId, cost)
     }
+    problems.push(
+      ...(yield* Effect.fromResult(
+        reconcileMatchedCostAllocations(dates, entries, input.inventory, problems, validatedCostReceipts),
+      )),
+    )
     const source = yield* openBacktestSource(arrivalsPath, input.study.source, input.study.runId, receipt)
     type NativeCut = Parameters<typeof source.advanceToNativeCut>[1]
     const tasks: { atMs: number; run: Effect.Effect<void, SignalStudyFailure>; cut?: NativeCut }[] = []
@@ -835,7 +1439,7 @@ export const runMatchedEntryStudy = (
       }
     })
     const report = {
-      schemaVersion: 'bayn.matched-entry-study.v10',
+      schemaVersion: 'bayn.matched-entry-study.v11',
       definition: matchedEntryDefinition,
       definitionHash,
       registration,
@@ -847,6 +1451,7 @@ export const runMatchedEntryStudy = (
       originalCuts,
       strategyProtocolHashes: [...strategyProtocolHashes].sort(),
       inventories: verifiedInventories,
+      costReceipts: costReceipts.sort((a, b) => a.batchId.localeCompare(b.batchId) || a.kind.localeCompare(b.kind)),
       observations: entries.map((b) => ({
         batchId: b.plan.batchId,
         observedAt: b.observation.observedAt,
