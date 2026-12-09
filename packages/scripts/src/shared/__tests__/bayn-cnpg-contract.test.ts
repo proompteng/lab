@@ -13,11 +13,54 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   const cluster = readManifest('argocd/applications/bayn/postgres-cluster.yaml')
 
   expect(cluster.metadata.name).toBe('bayn-db')
+  expect(cluster.metadata.annotations['argocd.argoproj.io/sync-wave']).toBe('-5')
   expect(cluster.metadata.annotations['argocd.argoproj.io/sync-options']).toBe('Prune=false,Delete=false')
   expect(cluster.spec).toMatchObject({
     instances: 2,
     enablePDB: true,
     enableSuperuserAccess: false,
+    managed: {
+      roles: [
+        {
+          name: 'bayn_research',
+          ensure: 'present',
+          login: true,
+          inherit: false,
+          superuser: false,
+          createdb: false,
+          createrole: false,
+          replication: false,
+          bypassrls: false,
+          connectionLimit: 2,
+          passwordSecret: { name: 'bayn-research-db' },
+        },
+        {
+          name: 'bayn_audit_ro',
+          ensure: 'present',
+          login: true,
+          inherit: false,
+          superuser: false,
+          createdb: false,
+          createrole: false,
+          replication: false,
+          bypassrls: false,
+          passwordSecret: { name: 'bayn-audit-ro-db' },
+        },
+        {
+          name: 'bayn_research_writer',
+          ensure: 'present',
+          login: true,
+          inherit: false,
+          superuser: false,
+          createdb: false,
+          createrole: false,
+          replication: false,
+          bypassrls: false,
+          connectionLimit: 6,
+          passwordSecret: { name: 'bayn-research-writer-db' },
+        },
+      ],
+    },
     postgresql: { synchronous: { method: 'any', number: 1, dataDurability: 'required' } },
     walStorage: { storageClass: 'local-path', size: '32Gi', resizeInUseVolumes: false },
     primaryUpdateMethod: 'switchover',
@@ -55,6 +98,53 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   })
   expect(cluster.spec.minSyncReplicas).toBeUndefined()
   expect(cluster.spec.maxSyncReplicas).toBeUndefined()
+  expect(cluster.spec.managed.roles).toHaveLength(3)
+  const writerRole = cluster.spec.managed.roles.find((role: { name: string }) => role.name === 'bayn_research_writer')
+  expect(writerRole).toBeDefined()
+  expect(writerRole.inRoles).toBeUndefined()
+  const writerSecret = readManifest('argocd/applications/bayn/bayn-research-writer-db-sealedsecret.yaml')
+  expect(writerSecret).toMatchObject({
+    apiVersion: 'bitnami.com/v1alpha1',
+    kind: 'SealedSecret',
+    metadata: {
+      name: 'bayn-research-writer-db',
+      namespace: 'bayn',
+      annotations: {
+        'argocd.argoproj.io/sync-wave': '-6',
+        'argocd.proompteng.ai/wait-for-sealed-secret': 'true',
+      },
+    },
+    spec: {
+      template: {
+        metadata: {
+          labels: { 'cnpg.io/reload': 'true' },
+          name: 'bayn-research-writer-db',
+          namespace: 'bayn',
+        },
+        type: 'kubernetes.io/basic-auth',
+      },
+    },
+  })
+  expect(Number(writerSecret.metadata.annotations['argocd.argoproj.io/sync-wave'])).toBeLessThan(
+    Number(cluster.metadata.annotations['argocd.argoproj.io/sync-wave']),
+  )
+  expect(Object.keys(writerSecret.spec.encryptedData).sort()).toEqual(['password', 'username'])
+  expect(writerSecret.spec.encryptedData.username.length).toBeGreaterThan(100)
+  expect(writerSecret.spec.encryptedData.password.length).toBeGreaterThan(100)
+  expect(writerSecret.spec.template.data).toBeUndefined()
+  expect(readManifest('argocd/applications/bayn/kustomization.yaml').resources).toContain(
+    'bayn-research-writer-db-sealedsecret.yaml',
+  )
+  for (const manifest of [
+    'argocd/applications/bayn/deployment.yaml',
+    'argocd/applications/bayn/execution-controller.yaml',
+    'argocd/applications/bayn/execution-activation.yaml',
+    'argocd/applications/bayn/research-worker.yaml',
+    'argocd/applications/bayn/daily-sleeves-worker.yaml',
+    'argocd/applications/bayn/broker-feed.yaml',
+  ]) {
+    expect(readRepoFile(manifest)).not.toContain('bayn-research-writer-db')
+  }
   const localPath = readManifest('argocd/applications/local-path/patches/local-path-config.patch.yaml')
   const paths = JSON.parse(localPath.data['config.json']).storageClassConfigs[cluster.spec.storage.storageClass]
     .nodePathMap

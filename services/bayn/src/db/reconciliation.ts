@@ -146,7 +146,7 @@ interface ComparisonReadPhase {
 
 export class ReconciliationStoreError extends Data.TaggedError('ReconciliationStoreError')<{
   readonly operation: 'bindings' | 'reconcile' | 'restrict-authority' | 'risk-context'
-  readonly failure: 'decode' | 'invariant' | 'ledger' | 'query'
+  readonly failure: 'decode' | 'invariant' | 'ledger' | 'preparation-contention' | 'query'
   readonly message: string
   readonly cause?: unknown
 }> {}
@@ -492,19 +492,13 @@ export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: st
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz
           OR (data->'readEvidence'->>'observedAt')::timestamptz > ${reconciledAt}::timestamptz))`
 
-/** Called under the account writer fence; the current durable start reserves this cache version. */
-export const verifyBrokerStateVersion = (
+/** A candidate check has no reserved start. Final submission may exclude only its own. */
+export const brokerReconciliationVersionMatches = (
   sql: PgClient.PgClient,
   accountId: string,
   version: BrokerStateVersion,
-  intentId: string,
-  requireCryptoEntryFeeBound: boolean,
-): Effect.Effect<CryptoTakerFeeBps | null, ReconciliationStoreError> =>
-  runStore(
-    'risk-context',
-    Effect.gen(function* () {
-      const [row] = yield* sql<Record<string, unknown>>`
-    SELECT (
+  intentId: string | null,
+) => sql`(
       (SELECT reconciliation_id FROM reconciliations WHERE account_id = ${accountId}
         ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC LIMIT 1) = ${version.reconciliationId}
       AND EXISTS (SELECT 1 FROM reconciliations WHERE account_id = ${accountId}
@@ -517,7 +511,8 @@ export const verifyBrokerStateVersion = (
       AND NOT EXISTS (
         SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
         WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= ${version.reconciledAt}::timestamptz
-          AND NOT (mutation.intent_id = ${intentId} AND mutation.event_type = 'SUBMIT_STARTED')
+          AND NOT (${intentId}::text IS NOT NULL AND mutation.intent_id = ${intentId}
+            AND mutation.event_type = 'SUBMIT_STARTED')
       )
       AND (${currentAccountPostingBasis(sql, accountId, version.reconciledAt)})
       AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
@@ -529,7 +524,36 @@ export const verifyBrokerStateVersion = (
         AND recorded_at > ${version.reconciledAt}::timestamptz)
       AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
         AND status = 'POISONED')
-    ) AS valid
+    )`
+
+export const brokerReconciliationVersionIsCurrent = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+) =>
+  runStore(
+    'risk-context',
+    sql`SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, null)} IS TRUE AS valid`.pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ valid: Schema.Boolean })]), strictParseOptions),
+      ),
+      Effect.map(([row]) => row.valid),
+    ),
+  )
+
+/** Called under the account writer fence; the current durable start reserves this cache version. */
+export const verifyBrokerStateVersion = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+  intentId: string,
+  requireCryptoEntryFeeBound: boolean,
+): Effect.Effect<CryptoTakerFeeBps | null, ReconciliationStoreError> =>
+  runStore(
+    'risk-context',
+    Effect.gen(function* () {
+      const [row] = yield* sql<Record<string, unknown>>`
+        SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, intentId)} AS valid
   `.pipe(
         Effect.flatMap(
           Schema.decodeUnknownEffect(
@@ -1084,7 +1108,12 @@ export const makeReconciliation = (
         .pipe(
           Effect.mapError((cause) =>
             cause instanceof WriterFenceError
-              ? storeError('reconcile', 'query', 'Reconciliation preparation transaction failed', cause)
+              ? storeError(
+                  'reconcile',
+                  cause.failure === 'busy' ? 'preparation-contention' : 'query',
+                  'Reconciliation preparation transaction failed',
+                  cause,
+                )
               : cause,
           ),
         )

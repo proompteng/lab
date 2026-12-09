@@ -2,6 +2,7 @@ import { Result, Schema } from 'effect'
 
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { freezeEvidence } from '../immutable-evidence'
 import { canonicalHashV1Result, canonicalJsonWithHashV1Result } from '../hash'
 import { SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { ChartSourceSchema, decodeChartSource } from './chart-evidence'
@@ -159,6 +160,39 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     return { body, requestHash }
   })
 
+const PreparedEntryInferenceInputTypeId: unique symbol = Symbol('PreparedEntryInferenceInput')
+
+export interface PreparedEntryInferenceInput {
+  readonly [PreparedEntryInferenceInputTypeId]: true
+  readonly input: EntryInferenceInput
+  readonly body: string
+  readonly requestHash: string
+}
+
+export type PreparedEntryInferenceSource = Omit<PreparedEntryInferenceInput, 'body'>
+
+// Authenticate prepared values at runtime so callers cannot forge skipped input verification.
+const preparedEntryInferenceInputs = new WeakSet<object>()
+const preparedEntryInferenceSources = new WeakSet<object>()
+
+export const isPreparedEntryInferenceInput = (value: unknown): value is PreparedEntryInferenceInput =>
+  typeof value === 'object' && value !== null && preparedEntryInferenceInputs.has(value)
+
+export const isPreparedEntryInferenceSource = (value: unknown): value is PreparedEntryInferenceSource =>
+  typeof value === 'object' && value !== null && preparedEntryInferenceSources.has(value)
+
+export const preparedEntryInferenceSource = (prepared: PreparedEntryInferenceInput) => {
+  if (!isPreparedEntryInferenceInput(prepared))
+    return Result.fail(new JevContractError({ message: 'Entry inference source requires a prepared input' }))
+  const source = Object.freeze({
+    [PreparedEntryInferenceInputTypeId]: true,
+    input: prepared.input,
+    requestHash: prepared.requestHash,
+  } satisfies PreparedEntryInferenceSource)
+  preparedEntryInferenceSources.add(source)
+  return Result.succeed(source)
+}
+
 export const prepareEntryInferenceInput = (input: unknown) =>
   Result.gen(function* () {
     const value = yield* Schema.decodeUnknownResult(EntryInferenceInputSchema, strictParseOptions)(input)
@@ -166,7 +200,14 @@ export const prepareEntryInferenceInput = (input: unknown) =>
       return yield* Result.fail(new JevContractError({ message: 'Equity funding cannot carry a crypto fee tier' }))
     const prepared = yield* verifyEntryInferenceSource(value)
     const detached = yield* Schema.decodeUnknownResult(Schema.fromJsonString(EntryInferenceInputSchema))(prepared.body)
-    return { input: detached, ...prepared }
+    const sealed = freezeEvidence({
+      [PreparedEntryInferenceInputTypeId]: true,
+      input: detached,
+      ...prepared,
+    } satisfies PreparedEntryInferenceInput)
+    preparedEntryInferenceInputs.add(sealed)
+    preparedEntryInferenceSources.add(sealed)
+    return sealed
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference input violates its source-bound contract', cause }),

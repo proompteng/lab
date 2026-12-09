@@ -40,6 +40,7 @@ export interface RuntimeConfig {
       })
     | undefined
   readonly kafka?: KafkaMarketConfig | undefined
+  readonly nativeArrivalCapture?: boolean | undefined
   readonly clickhouse: {
     readonly url: string
     readonly username: string
@@ -100,6 +101,7 @@ export interface ParsedRuntimeConfig {
     readonly reconciliationIntervalMs: number
   }
   readonly kafka?: KafkaMarketConfig | undefined
+  readonly nativeArrivalCapture?: boolean | undefined
   readonly clickhouse: RuntimeConfig['clickhouse']
   readonly postgres: RuntimeConfig['postgres']
   readonly tigerBeetle: RuntimeConfig['tigerBeetle']
@@ -150,6 +152,9 @@ export type RuntimeConfigResolutionFailure =
   | {
       readonly _tag: 'ProductionPostgresRequiresTls'
       readonly postgresTls: false
+    }
+  | {
+      readonly _tag: 'NativeArrivalCaptureRequiresKafka'
     }
   | {
       readonly _tag: 'InvalidEmbeddedBuildMetadata'

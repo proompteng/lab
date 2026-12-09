@@ -209,7 +209,7 @@ const run = async (
           Layer.succeed(BrokerRead, {
             account: read('account', (broker) => broker.account),
             accountConfiguration: read('configuration', (broker) => broker.accountConfiguration),
-            assetBySymbol: (symbol) => read(symbol, (broker) => broker.assetBySymbol(symbol)),
+            assetBySymbol: (symbol, purpose) => read(symbol, (broker) => broker.assetBySymbol(symbol, purpose)),
             positions: unused,
             orders: () => unused,
             orderById: () => unused,
