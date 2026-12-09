@@ -85,7 +85,7 @@ export const decisionAdmissionWitnesses = (
         outcome.event.requestHash !== admitted.event.requestHash ||
         outcome.event.sequence <= admitted.event.sequence ||
         route.startedAt < admitted.event.occurredAt ||
-        route.startedAt > cut.asOf
+        route.completedAt > cut.asOf
       )
         return yield* Result.fail(
           new SystemAssessmentError({ message: 'Decision admission does not precede its routed mutation' }),

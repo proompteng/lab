@@ -11,7 +11,7 @@ import {
   getJobAcceptanceSpecHash,
   isJobOwnedByAgentRun,
   makeName,
-  renderProviderOutputArtifacts,
+  resolveRunOutputArtifacts,
   verifyJobConfigMaps,
 } from './job-runtime'
 import type { AgentsPrimitivesStoreRef } from './mutable-state'
@@ -27,7 +27,12 @@ import {
   validateProviderSecretEnvPolicy,
 } from './policy'
 import { extractProviderAwareJobFailure, isNonRetryableProviderFailure } from './provider-capacity'
-import { type AgentRunIndex, type RepoConcurrencyConfig, resolveRepoConcurrencyLimit } from './queue-state'
+import {
+  type AgentRunIndex,
+  type RepoConcurrencyConfig,
+  isUncappedAgent,
+  resolveRepoConcurrencyLimit,
+} from './queue-state'
 import {
   type ControllerRateState,
   type RateLimitBlock,
@@ -65,6 +70,7 @@ type ConcurrencyConfig = {
   perNamespace: number
   perAgent: number
   cluster: number
+  uncappedAgents: ReadonlySet<string>
   repoConcurrency: RepoConcurrencyConfig
 }
 
@@ -530,7 +536,8 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
 
     const normalizedRepo = normalizeRepository(repository)
     const admission = runs.admission(namespace, name, agentName, normalizedRepo)
-    if (shouldSubmit && agentName && admission.runningAgent >= concurrency.perAgent) {
+    const checkConcurrency = shouldSubmit && !isUncappedAgent(concurrency.uncappedAgents, namespace, agentName)
+    if (checkConcurrency && agentName && admission.runningAgent >= concurrency.perAgent) {
       const message = `Agent ${agentName} reached concurrency limit`
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
@@ -544,7 +551,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     }
 
     const repoLimit = resolveRepoConcurrencyLimit(repository, concurrency.repoConcurrency)
-    if (shouldSubmit && repoLimit !== null) {
+    if (checkConcurrency && repoLimit !== null) {
       if (admission.runningRepo >= repoLimit) {
         const message = `Repository ${repository} reached concurrency limit`
         const updated = upsertCondition(conditions, {
@@ -559,7 +566,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       }
     }
 
-    if (shouldSubmit && admission.runningNamespace >= concurrency.perNamespace) {
+    if (checkConcurrency && admission.runningNamespace >= concurrency.perNamespace) {
       const message = `Namespace ${namespace} reached concurrency limit`
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
@@ -572,7 +579,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       return
     }
 
-    if (shouldSubmit && admission.runningCluster >= concurrency.cluster) {
+    if (checkConcurrency && admission.runningCluster >= concurrency.cluster) {
       const message = 'Cluster concurrency limit reached'
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
@@ -1160,10 +1167,32 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const vcsContext = vcsResolution.context ?? null
       const vcsStatus = vcsResolution.status ?? undefined
       const resolvedParameters = applyVcsMetadataToParameters(parameters, vcsContext)
-      const declaredArtifacts = renderProviderOutputArtifacts(
-        asRecord(resolvedProvider.spec) ?? {},
-        buildRunSpecContext(agentRun, resolvedAgent, implResource, resolvedParameters, memory, vcsContext),
-      )
+      let declaredArtifacts: Array<Record<string, unknown>>
+      try {
+        declaredArtifacts = resolveRunOutputArtifacts(
+          asRecord(resolvedProvider.spec) ?? {},
+          buildRunSpecContext(agentRun, resolvedAgent, implResource, resolvedParameters, memory, vcsContext),
+          resolvedParameters,
+        ).declaredArtifacts
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const updated = upsertCondition(baseConditions, {
+          type: 'InvalidSpec',
+          status: 'True',
+          reason: 'InvalidOutputArtifacts',
+          message,
+        })
+        logInvalidSpec('InvalidOutputArtifacts', message)
+        await setStatus(kube, agentRun, {
+          observedGeneration,
+          phase: 'Failed',
+          finishedAt: nowIso(),
+          conditions: updated,
+          vcs: vcsStatus ?? undefined,
+          contract: contractStatus,
+        })
+        return
+      }
 
       const reservation = await reserveStart()
       if (!reservation.ok) return reservation.retryAt

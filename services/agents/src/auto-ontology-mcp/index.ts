@@ -1,4 +1,4 @@
-import { createMcpRunIdentityVerifier } from '../server/mcp-run-identity'
+import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { resolveAutoOntologyGatewayConfig } from './config'
 import { createObservabilityClient } from './observability'
 import { createAutoOntologyGatewayHandler, GATEWAY_NAME } from './server'
@@ -12,16 +12,17 @@ const server = Bun.serve({
   maxRequestBodySize: config.maxRequestBytes,
   fetch: createAutoOntologyGatewayHandler({
     verify: createMcpRunIdentityVerifier({
-      namespace: config.namespace,
       audience: config.audience,
-      serviceAccountsByProvider: {
-        ...triageAccounts,
-        anypi: 'anypi-auto-ontology-runner',
-      },
+      runnerBindings: resolveMcpRunnerBindings(
+        config.namespace,
+        { ...triageAccounts, anypi: 'anypi-auto-ontology-runner' },
+        config.additionalRunnerBindings,
+      ),
     }),
     upstream: createAutoOntologyUpstream(config.upstream),
     observability: createObservabilityClient(),
-    observabilityAccounts: new Set(Object.values(triageAccounts)),
+    canReadObservability: ({ namespace, serviceAccount }) =>
+      namespace === config.namespace && Object.values(triageAccounts).includes(serviceAccount),
     maxRequestBytes: config.maxRequestBytes,
     observeQuestionCall: (call) => console.log(JSON.stringify({ event: { type: 'auto_ontology_mcp_call', ...call } })),
   }),

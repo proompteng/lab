@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { STEERING_AUDIENCE } from '../../steering/schema'
 import type { TokenReviewIdentity } from '../../linear-mcp/identity'
 import { STEERING_RUN_RESOURCE } from '../../steering/store'
-import { createSteeringHandlers, handleRunnerSteering } from './steering'
+import { createSteeringHandlers, handleRunnerSteering, RUNNER_STEERING_MAX_BODY_BYTES } from './steering'
 
 const RUN_VERSION = 'agents.proompteng.ai/v1alpha1'
 const metadata = (kind: string, apiVersion: string, name: string) => ({ kind, apiVersion, name, uid: name + '-uid' })
@@ -157,5 +157,60 @@ describe('AgentRun steering HTTP auth', () => {
     expect(kube.createManifest).not.toHaveBeenCalled()
     expect((await handleRunnerSteering(request('run-a/steer', 'operator-token', { mode: 'pause' }))).status).toBe(404)
     expect((await handleRunnerSteering(request('run-a/steering'))).status).toBe(404)
+    expect((await handleRunnerSteering(request('run-a/artifacts/canonical-scores'))).status).toBe(404)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/artifacts/canonical-scores?namespace=agents', {
+            method: 'PUT',
+          }),
+        )
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/steering?namespace=agents&runner=true', {
+            method: 'GET',
+            headers: { 'content-length': String(RUNNER_STEERING_MAX_BODY_BYTES + 1) },
+          }),
+        )
+      ).status,
+    ).toBe(413)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request(
+            'http://agents.local/v1/agent-runs/run-a/steering/00000000-0000-4000-8000-000000000001/ack?namespace=agents',
+            {
+              method: 'POST',
+              headers: { 'content-length': String(RUNNER_STEERING_MAX_BODY_BYTES + 1) },
+              body: 'x'.repeat(RUNNER_STEERING_MAX_BODY_BYTES + 1),
+            },
+          ),
+        )
+      ).status,
+    ).toBe(413)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/steer?namespace=agents', {
+            method: 'POST',
+            headers: { 'content-length': String(RUNNER_STEERING_MAX_BODY_BYTES + 1) },
+            body: 'x'.repeat(RUNNER_STEERING_MAX_BODY_BYTES + 1),
+          }),
+        )
+      ).status,
+    ).toBe(413)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/steering?namespace=agents&runner=true', {
+            method: 'GET',
+            headers: { 'transfer-encoding': 'chunked' },
+          }),
+        )
+      ).status,
+    ).toBe(413)
   })
 })

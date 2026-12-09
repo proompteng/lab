@@ -6,6 +6,7 @@ import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/mo
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
+import { ReplayEntrySizingControlSchema } from '../target-planner/entry-sizing-control'
 import type { ReplayBrokerEvidenceConfig } from './broker-checkpoint'
 
 import { OperationDeadlineClock, operationTimeoutOrElse } from '../operation-timeout'
@@ -13,7 +14,12 @@ import { utcInstantFromEpochMillis } from '../time'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
-import { MarketCalendarResponseSchema, RetainedAssetResponseSchema } from '../broker/alpaca/model'
+import {
+  AssetClass,
+  MarketCalendarResponseSchema,
+  OrderType,
+  RetainedAssetResponseSchema,
+} from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
@@ -104,6 +110,7 @@ import {
   replayBrokerNotificationHash,
   summarizeReplayBrokerState,
   type ReplayBrokerPassState,
+  type ReplayOrder,
   type ReplayValuationEvidence,
 } from './broker'
 import type { CycleRunResult } from '../cycle/runner/model'
@@ -135,12 +142,29 @@ export enum BacktestIssue {
   MissingValuation = 'missing-valuation',
   MissingDecisionData = 'missing-decision-data',
   MissingCausalAlphaBaseline = 'missing-causal-alpha-baseline',
+  MissingEquityStopEvidence = 'missing-equity-stop-evidence',
   UnresolvedModelCost = 'unresolved-model-cost',
   UnresolvedExecutionCost = 'unresolved-execution-cost',
   UnresolvedDataCost = 'unresolved-data-cost',
   UnreleasedLatencyBatch = 'unreleased-latency-batch',
   UnreleasedLatencyObservation = 'unreleased-latency-observation',
 }
+
+export const equityStopEvidenceIssues = (
+  orders: readonly { readonly order: Pick<ReplayOrder, 'assetClass' | 'orderType' | 'firstArrivedAt'> }[],
+  hasEquityExecutionTape: boolean,
+  through?: string,
+): BacktestIssue[] =>
+  !hasEquityExecutionTape &&
+  orders.some(
+    ({ order }) =>
+      order.assetClass === AssetClass.UsEquity &&
+      order.orderType === OrderType.StopLimit &&
+      order.firstArrivedAt !== undefined &&
+      (through === undefined || order.firstArrivedAt <= through),
+  )
+    ? [BacktestIssue.MissingEquityStopEvidence]
+    : []
 
 export const assessBacktestSession = (input: {
   readonly finalWindow: boolean
@@ -214,6 +238,7 @@ export const BacktestInputV11Schema = Schema.Struct({
   equityExecutionTape: Schema.optionalKey(EquityExecutionTapeReferenceSchema),
   openingCashMicros: PositiveMicrosSchema,
   retainedOpeningRisk: Schema.optionalKey(RetainedReplayOpeningRiskSchema),
+  entrySizingControl: Schema.optionalKey(ReplayEntrySizingControlSchema),
   fractionalTrading: Schema.Boolean,
   equityShortAccount: Schema.optionalKey(
     Schema.Struct({
@@ -539,6 +564,23 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       .flatMap((day) => day.providerSessions)
       .map((session) => ({ date: session.date, openAt: session.regularOpenAt, closeAt: session.regularCloseAt }))
       .filter((session) => Date.parse(session.openAt) >= openMs && Date.parse(session.closeAt) <= closeMs)
+    const entrySizingControl = decoded.entrySizingControl
+    if (entrySizingControl !== undefined) {
+      const replaySessionDates = new Set(brokerSessions.map((session) => session.date))
+      if (
+        decoded.latencyStress !== null ||
+        decoded.schemaVersion === 'bayn.backtest.v14' ||
+        (decoded.policy !== JevResearchPolicy.Candidate && decoded.policy !== JevResearchPolicy.Incumbent) ||
+        (strategyBinding !== null && strategyBinding.engine !== ResearchStrategyEngine.Jev) ||
+        entrySizingControl.sessions.some((rule) => !replaySessionDates.has(rule.sessionDate))
+      )
+        return yield* Result.fail(
+          new ReplayBrokerFailure({
+            message:
+              'Replay entry sizing control requires an unregistered Jev replay and session rules inside its broker sessions',
+          }),
+        )
+    }
     const modeledAlpha =
       supplied.schemaVersion === 'bayn.backtest.v14'
         ? yield* prepareModeledReplayAlphaBaselines(supplied.strategyBinding, sourceReceipt, brokerSessions)
@@ -846,6 +888,9 @@ export const runBacktest = (
     const runtime = yield* makeReplayExecutionRuntime({
       decisionTrigger: prepared.input.schemaVersion === 'bayn.backtest.v11' ? 'polling' : 'streaming',
       ...(prepared.openingRisk === undefined ? {} : { openingRisk: prepared.openingRisk }),
+      ...(prepared.input.entrySizingControl === undefined
+        ? {}
+        : { entrySizingControl: prepared.input.entrySizingControl }),
       ...(strategyBinding === null
         ? {}
         : {
@@ -1057,6 +1102,7 @@ export const runBacktest = (
           })
           const issues = [
             ...assessed.issues,
+            ...equityStopEvidenceIssues(state.orders, equityExecutionTape !== undefined, session.closeAt),
             ...(modelCosts.unresolvedCallCount === 0 ? [] : [BacktestIssue.UnresolvedModelCost]),
             ...(allocatedDataCost === null ? [BacktestIssue.UnresolvedDataCost] : []),
           ]
@@ -1088,6 +1134,7 @@ export const runBacktest = (
       allocatedDataCost === null ? null : (BigInt(allocatedDataCost) * BigInt(sessions.length)).toString()
     const executionPnl = brokerState.ledger.netRealizedPnlAfterCostsMicros
     const issues = [
+      ...equityStopEvidenceIssues(brokerState.orders, equityExecutionTape !== undefined),
       ...(alphaBaselineGaps.length === 0 ? [] : [BacktestIssue.MissingCausalAlphaBaseline]),
       ...(modelCosts.unresolvedCallCount === 0 ? [] : [BacktestIssue.UnresolvedModelCost]),
       ...(executionPnl === null ? [BacktestIssue.UnresolvedExecutionCost] : []),
