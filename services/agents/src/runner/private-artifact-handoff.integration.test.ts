@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
@@ -6,6 +7,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { parseAllDocuments } from 'yaml'
@@ -14,8 +16,14 @@ import type { TokenReviewIdentity } from '../linear-mcp/identity'
 import { RUNNER_ARTIFACT_PARAM_KEY, RUNNER_ARTIFACT_SHA256_HEADER, runnerArtifactUploadPath } from '../runner-artifacts'
 import { limitAgentRunStatusArtifacts } from '../server/agents-controller/agentrun-artifacts'
 import { buildRunSpecContext, resolveRunOutputArtifacts, submitJobRun } from '../server/agents-controller/job-runtime'
-import { observeJobRunner, runnerStatusOutputArtifacts } from '../server/agents-controller/runner-status'
+import {
+  mergeAgentRunArtifacts,
+  observeJobRunner,
+  runnerStatusForAgentRunStatus,
+  runnerStatusOutputArtifacts,
+} from '../server/agents-controller/runner-status'
 import { RESOURCE_MAP } from '../server/kube-types'
+import { getAgentRunLogsHandler } from '../server/v1/agent-run-logs'
 import { createRunnerArtifactHandlers } from '../server/v1/runner-artifacts'
 import {
   createRunnerListenerHandler,
@@ -29,6 +37,7 @@ import { runAgyCliAdapter } from './agy-cli'
 import { uploadOutputArtifacts } from './artifact-upload'
 import type { AgentRunnerSpec } from './spec'
 
+const AGENT_RUNNER_ENTRYPOINT = fileURLToPath(new URL('../../scripts/codex/agent-runner.ts', import.meta.url))
 const RUN_VERSION = 'agents.proompteng.ai/v1alpha1'
 
 const sha256Hex = (value: Buffer | string) => createHash('sha256').update(value).digest('hex')
@@ -178,6 +187,22 @@ const startFakeRgw = async (bucket: string, accessKey: string) => {
         return
       }
       const responseBody = state.corruptReadback ? Buffer.concat([stored, Buffer.from('corrupted')]) : stored
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined
+      const suffixMatch = rangeHeader?.match(/^bytes=-(\d+)$/)
+      if (suffixMatch) {
+        const suffixBytes = Number(suffixMatch[1])
+        const start = Math.max(0, responseBody.byteLength - suffixBytes)
+        const slice = responseBody.subarray(start)
+        record(206)
+        res
+          .writeHead(206, {
+            'content-type': 'application/octet-stream',
+            'content-length': String(slice.byteLength),
+            'content-range': `bytes ${start}-${Math.max(start, responseBody.byteLength - 1)}/${responseBody.byteLength}`,
+          })
+          .end(slice)
+        return
+      }
       record(200)
       res
         .writeHead(200, {
@@ -230,10 +255,12 @@ const createControllerFixture = async (options: {
   const podName = `${runName}-pod`
   const podUid = `${runName}-pod-uid`
 
+  const agentName = (options.agent.metadata as { name: string }).name
+  const providerName = (options.provider.metadata as { name: string }).name
   const resources = new Map<string, Record<string, unknown>>()
   resources.set(`${STEERING_RUN_RESOURCE}/${namespace}/${runName}`, options.agentRun)
-  resources.set(`${RESOURCE_MAP.Agent}/${namespace}/agy-ultra`, options.agent)
-  resources.set(`${RESOURCE_MAP.AgentProvider}/${namespace}/agy-ultra`, options.provider)
+  resources.set(`${RESOURCE_MAP.Agent}/${namespace}/${agentName}`, options.agent)
+  resources.set(`${RESOURCE_MAP.AgentProvider}/${namespace}/${providerName}`, options.provider)
   resources.set(`job/${namespace}/${jobName}`, {
     metadata: {
       name: jobName,
@@ -1380,5 +1407,509 @@ describe('agy-ultra private artifact handoff integration', () => {
       }),
     ).rejects.toThrow('not a regular file')
     expect(defaultScopeController.review).not.toHaveBeenCalled()
+  })
+
+  it('reads a credential-free run retained runner-log after Pod deletion through /v1/control-plane/logs and blocks unverified declared keys', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agy-private-handoff-retained-log-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+
+    const { provider, agent } = loadAgyUltraManifests()
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const tokenPath = join(dir, 'steering-token')
+    const fakeAgyPath = join(dir, 'fake-agy')
+    await writeFile(tokenPath, 'valid-steering-token\n', { mode: 0o600 })
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { readFileSync } from 'node:fs'
+readFileSync(0, 'utf8')
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-retained-log' }))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-retained-log', status: 'SUCCESS', response: 'RETAINED_LOG_OK' } }))
+`,
+      { mode: 0o700 },
+    )
+
+    const parameters = {
+      [RUNNER_ARTIFACT_PARAM_KEY]: JSON.stringify([{ name: 'runner-result', path: resultPath, key: 'result.json' }]),
+    }
+    const agentRun = {
+      apiVersion: RUN_VERSION,
+      kind: 'AgentRun',
+      metadata: { name: 'agy-ultra-retained-log', namespace: 'agents', uid: 'run-uid-retained-log' },
+      spec: {
+        agentRef: { name: 'agy-ultra' },
+        runtime: { type: 'job' },
+        parameters,
+        implementation: { inline: { text: 'Persist scoped runner log without Pod S3 credentials.' } },
+      },
+      status: {
+        phase: 'Running',
+        runtimeRef: {
+          type: 'job',
+          name: 'agy-ultra-retained-log-job',
+          namespace: 'agents',
+          uid: 'agy-ultra-retained-log-job-uid',
+        },
+      },
+    }
+
+    const rgw = await startFakeRgw('agents-artifacts', 'rgw-access-key')
+    onTestFinished(() => rgw.close())
+    const controller = await createControllerFixture({
+      agentRun,
+      provider,
+      agent,
+      rgwEndpoint: rgw.endpoint,
+      bucket: 'agents-artifacts',
+    })
+    onTestFinished(() => controller.close())
+
+    const applied: Record<string, unknown>[] = []
+    const submitKube = {
+      apply: vi.fn(async (resource: Record<string, unknown>) => {
+        applied.push(resource)
+        return resource
+      }),
+      get: vi.fn(async () => null),
+    }
+    vi.stubEnv('AGENTS_STEERING_RUNNER_URL', controller.baseUrl)
+    await submitJobRun(
+      submitKube as never,
+      agentRun,
+      agent,
+      provider,
+      { text: 'Persist scoped runner log without Pod S3 credentials.' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:test',
+      'job',
+      { parameters },
+    )
+
+    const specConfigMap = applied.find(
+      (item) =>
+        item.kind === 'ConfigMap' &&
+        typeof (item.data as Record<string, unknown> | undefined)?.['run.json'] === 'string',
+    )
+    const specData = (specConfigMap?.data ?? {}) as Record<string, string>
+    const runSpec = JSON.parse(specData['run.json']!) as Record<string, unknown>
+    const runnerSpec = JSON.parse(specData['agent-runner.json']!) as AgentRunnerSpec
+    await writeFile(runPath, JSON.stringify(runSpec))
+
+    const exitCode = await runAgyCliAdapter(
+      {
+        ...runnerSpec,
+        payloads: { eventFilePath: runPath },
+        artifacts: { statusPath, resultPath, logPath },
+        providerSpec: {
+          outputArtifacts: (runnerSpec.providerSpec?.outputArtifacts ?? []).map((entry) =>
+            entry.name === 'runner-log' ? { ...entry, path: logPath } : entry,
+          ),
+        },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', effort: 'xhigh', adcAuth: false, prompt: 'test' },
+      {
+        env: {
+          PATH: process.env.PATH ?? '',
+          HOME: dir,
+          AGENT_RUN_NAMESPACE: 'agents',
+          AGENT_RUN_NAME: 'agy-ultra-retained-log',
+          AGENT_RUN_UID: 'run-uid-retained-log',
+          AGENT_RUN_POD_NAME: 'agy-ultra-retained-log-pod',
+          AGENTS_STEERING_RUNNER_URL: controller.baseUrl,
+          AGENTS_STEERING_TOKEN_PATH: tokenPath,
+        },
+      },
+    )
+    expect(exitCode).toBe(0)
+
+    const statusRaw = await readFile(statusPath, 'utf8')
+    const observed = await observeJobRunner(
+      {
+        list: async () => ({
+          items: [
+            {
+              metadata: { name: 'agy-ultra-retained-log-pod' },
+              status: {
+                containerStatuses: [{ name: 'agent-runner', state: { terminated: { message: statusRaw } } }],
+              },
+            },
+          ],
+        }),
+        logs: async () => '',
+      },
+      'agents',
+      'agy-ultra-retained-log-job',
+    )
+    expect(observed.status).not.toBeNull()
+    const mergedArtifacts = mergeAgentRunArtifacts(runSpec.artifacts, runnerStatusOutputArtifacts(observed.status!))
+    const limitedArtifacts = limitAgentRunStatusArtifacts(mergedArtifacts, {
+      maxEntries: 50,
+      strict: true,
+      urlMaxLength: 2048,
+    })
+    expect(limitedArtifacts.strictViolation).toBe(false)
+
+    const reconciledResource = {
+      ...agentRun,
+      status: {
+        ...agentRun.status,
+        phase: 'Succeeded',
+        artifacts: limitedArtifacts.artifacts,
+        runner: runnerStatusForAgentRunStatus(observed.status!),
+      },
+    }
+    const expectedLogKey = 'agentruns/agents/agy-ultra-retained-log/run-uid-retained-log/result.json.events.jsonl'
+    expect(rgw.state.objects.has(expectedLogKey)).toBe(true)
+
+    const postPodKube = {
+      apply: vi.fn(async () => ({})),
+      applyManifest: vi.fn(async () => ({})),
+      applyStatus: vi.fn(async () => ({})),
+      createManifest: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({})),
+      patch: vi.fn(async () => ({})),
+      get: vi.fn(async (resource: string, name: string, namespace: string) =>
+        resource === 'secret' && name === 'agents-artifacts' && namespace === 'agents'
+          ? {
+              data: {
+                AWS_ACCESS_KEY_ID: Buffer.from('rgw-access-key').toString('base64'),
+                AWS_SECRET_ACCESS_KEY: Buffer.from('rgw-secret-key').toString('base64'),
+              },
+            }
+          : null,
+      ),
+      list: vi.fn(async () => ({ items: [] })),
+      listEvents: vi.fn(async () => ({ items: [] })),
+      logs: vi.fn(async () => ''),
+    }
+    const logsEnv = {
+      AGENTS_ARTIFACTS_ENDPOINT: rgw.endpoint,
+      AGENTS_ARTIFACTS_BUCKET: 'agents-artifacts',
+      AGENTS_CONTROLLER_NAMESPACES: 'agents',
+    }
+    const rgwCountBeforeRead = rgw.state.requests.length
+    const allowedResponse = await getAgentRunLogsHandler(
+      new Request('http://agents/v1/control-plane/logs?name=agy-ultra-retained-log&namespace=agents'),
+      {
+        kubeClient: postPodKube,
+        env: logsEnv,
+        storeFactory: () => ({
+          ready: Promise.resolve(),
+          close: async () => {},
+          getAgentRunByExternalRunId: async () => ({
+            id: 'proj-retained-log',
+            agentName: 'agy-ultra',
+            deliveryId: 'delivery-retained-log',
+            provider: 'job',
+            status: 'Succeeded',
+            externalRunId: 'agy-ultra-retained-log',
+            payload: { request: { namespace: 'agents' }, resource: reconciledResource },
+          }),
+        }),
+      },
+    )
+    expect(allowedResponse.status).toBe(200)
+    const allowedBody = (await allowedResponse.json()) as Record<string, unknown>
+    expect(allowedBody).toMatchObject({
+      ok: true,
+      source: 'artifact',
+      pod: 'agy-ultra-retained-log-pod',
+      artifact: {
+        name: 'runner-log',
+        key: expectedLogKey,
+        url: `s3://agents-artifacts/${expectedLogKey}`,
+      },
+    })
+    expect(String(allowedBody.logs)).toContain('"threadId":"conv-retained-log"')
+    expect(String(allowedBody.logs)).toContain('"state":"finished"')
+    expect(String(allowedBody.logs)).toBe(rgw.state.objects.get(expectedLogKey)?.toString('utf8'))
+    expect(rgw.state.requests.slice(rgwCountBeforeRead)).toMatchObject([
+      { method: 'GET', path: `/agents-artifacts/${expectedLogKey}`, status: 206 },
+    ])
+
+    // Disallowed: declared key without verified controller receipt must not read credentials or RGW.
+    postPodKube.get.mockClear()
+    const rgwCountBeforeDenied = rgw.state.requests.length
+    const unverifiedResponse = await getAgentRunLogsHandler(
+      new Request('http://agents/v1/control-plane/logs?name=agy-ultra-retained-log&namespace=agents'),
+      {
+        kubeClient: postPodKube,
+        env: logsEnv,
+        storeFactory: () => ({
+          ready: Promise.resolve(),
+          close: async () => {},
+          getAgentRunByExternalRunId: async () => ({
+            id: 'proj-unverified-log',
+            agentName: 'agy-ultra',
+            deliveryId: 'delivery-unverified-log',
+            provider: 'job',
+            status: 'Failed',
+            externalRunId: 'agy-ultra-retained-log',
+            payload: {
+              request: { namespace: 'agents' },
+              resource: {
+                ...agentRun,
+                status: {
+                  ...agentRun.status,
+                  phase: 'Failed',
+                  artifacts: runSpec.artifacts,
+                },
+              },
+            },
+          }),
+        }),
+      },
+    )
+    expect(unverifiedResponse.status).toBe(404)
+    expect(postPodKube.get).not.toHaveBeenCalled()
+    expect(rgw.state.requests.slice(rgwCountBeforeDenied)).toEqual([])
+  })
+
+  it('delivers merged per-run and explicit exec adapter outputArtifacts to the agent-runner uploader', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'exec-explicit-artifacts-e2e-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+
+    const explicitStagedDir = join(dir, 'verify')
+    await mkdir(explicitStagedDir, { recursive: true })
+    const explicitPath = join(explicitStagedDir, 'explicit.json')
+    const sharedOverridePath = join(dir, 'shared-override.json')
+    const perRunPath = join(dir, 'per-run.json')
+    const ignoredTopPath = join(dir, 'ignored-top.json')
+    const runPath = join(dir, 'run.json')
+    const specPath = join(dir, 'agent-runner.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const tokenPath = join(dir, 'steering-token')
+    const scriptPath = join(dir, 'produce.sh')
+
+    await writeFile(tokenPath, 'valid-steering-token\n', { mode: 0o600 })
+    await writeFile(
+      scriptPath,
+      `#!/bin/sh
+set -eu
+printf '{"kind":"explicit"}\n' > ${JSON.stringify(explicitPath)}
+printf '{"kind":"shared-override"}\n' > ${JSON.stringify(sharedOverridePath)}
+printf '{"kind":"per-run"}\n' > ${JSON.stringify(perRunPath)}
+printf '{"kind":"ignored-top"}\n' > ${JSON.stringify(ignoredTopPath)}
+`,
+      { mode: 0o700 },
+    )
+
+    const cases: Array<{
+      label: string
+      runName: string
+      runUid: string
+      explicitArtifacts: Array<Record<string, string>>
+      parameters: Record<string, string>
+      expectedUploaded: Array<{ name: string; key: string; body: string }>
+    }> = [
+      {
+        label: 'explicit blank adapter.exec.outputArtifacts array',
+        runName: 'exec-blank-e2e',
+        runUid: 'uid-exec-blank-e2e',
+        explicitArtifacts: [] as Array<Record<string, string>>,
+        parameters: {
+          [RUNNER_ARTIFACT_PARAM_KEY]: JSON.stringify([{ name: 'per-run', path: perRunPath, key: 'per-run.json' }]),
+        },
+        expectedUploaded: [
+          {
+            name: 'per-run',
+            key: 'agentruns/agents/exec-blank-e2e/uid-exec-blank-e2e/per-run.json',
+            body: '{"kind":"per-run"}\n',
+          },
+        ],
+      },
+      {
+        label: 'explicit non-empty adapter.exec.outputArtifacts with template key + per-run override/addition',
+        runName: 'exec-explicit-e2e',
+        runUid: 'uid-exec-explicit-e2e',
+        explicitArtifacts: [
+          {
+            name: 'explicit-report',
+            path: `${dir}/{{ inputs.stage }}/explicit.json`,
+            key: '{{ inputs.explicitKey }}',
+          },
+          {
+            name: 'shared',
+            path: ignoredTopPath,
+            key: 'agentruns/agents/exec-explicit-e2e/uid-exec-explicit-e2e/old-shared.json',
+          },
+        ],
+        parameters: {
+          stage: 'verify',
+          explicitKey: 'agentruns/agents/exec-explicit-e2e/uid-exec-explicit-e2e/explicit.json',
+          [RUNNER_ARTIFACT_PARAM_KEY]: JSON.stringify([
+            { name: 'shared', path: sharedOverridePath, key: 'shared-override.json' },
+            { name: 'per-run', path: perRunPath, key: 'per-run.json' },
+          ]),
+        },
+        expectedUploaded: [
+          {
+            name: 'explicit-report',
+            key: 'agentruns/agents/exec-explicit-e2e/uid-exec-explicit-e2e/explicit.json',
+            body: '{"kind":"explicit"}\n',
+          },
+          {
+            name: 'shared',
+            key: 'agentruns/agents/exec-explicit-e2e/uid-exec-explicit-e2e/shared-override.json',
+            body: '{"kind":"shared-override"}\n',
+          },
+          {
+            name: 'per-run',
+            key: 'agentruns/agents/exec-explicit-e2e/uid-exec-explicit-e2e/per-run.json',
+            body: '{"kind":"per-run"}\n',
+          },
+        ],
+      },
+    ]
+
+    for (const testCase of cases) {
+      const rgw = await startFakeRgw('agents-artifacts', 'rgw-access-key')
+      onTestFinished(() => rgw.close())
+
+      const provider = {
+        apiVersion: RUN_VERSION,
+        kind: 'AgentProvider',
+        metadata: { name: 'exec-explicit-provider', namespace: 'agents' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          outputArtifacts: [
+            {
+              name: 'ignored-top',
+              path: ignoredTopPath,
+              key: `agentruns/agents/${testCase.runName}/${testCase.runUid}/ignored-top.json`,
+            },
+          ],
+          adapter: {
+            type: 'exec',
+            exec: {
+              binary: '/bin/sh',
+              argsTemplate: [scriptPath],
+              outputArtifacts: testCase.explicitArtifacts,
+            },
+          },
+        },
+      }
+      const agent = {
+        apiVersion: RUN_VERSION,
+        kind: 'Agent',
+        metadata: { name: 'exec-explicit-agent', namespace: 'agents' },
+        spec: { providerRef: { name: 'exec-explicit-provider' } },
+      }
+      const agentRun = {
+        apiVersion: RUN_VERSION,
+        kind: 'AgentRun',
+        metadata: { name: testCase.runName, namespace: 'agents', uid: testCase.runUid },
+        spec: {
+          agentRef: { name: 'exec-explicit-agent' },
+          runtime: { type: 'job' },
+          parameters: testCase.parameters,
+          implementation: { inline: { text: `Exercise ${testCase.label}` } },
+        },
+        status: {
+          phase: 'Running',
+          runtimeRef: {
+            type: 'job',
+            name: `${testCase.runName}-job`,
+            namespace: 'agents',
+            uid: `${testCase.runName}-job-uid`,
+          },
+        },
+      }
+
+      const controller = await createControllerFixture({
+        agentRun,
+        provider,
+        agent,
+        rgwEndpoint: rgw.endpoint,
+        bucket: 'agents-artifacts',
+      })
+      onTestFinished(() => controller.close())
+
+      const applied: Record<string, unknown>[] = []
+      const submitKube = {
+        apply: vi.fn(async (resource: Record<string, unknown>) => {
+          applied.push(resource)
+          return resource
+        }),
+        get: vi.fn(async () => null),
+      }
+      vi.stubEnv('AGENTS_STEERING_RUNNER_URL', controller.baseUrl)
+      await submitJobRun(
+        submitKube as never,
+        agentRun,
+        agent,
+        provider,
+        { text: `Exercise ${testCase.label}` },
+        null,
+        'agents',
+        'registry.example/agents-codex-runner:test',
+        'job',
+        { parameters: testCase.parameters },
+      )
+
+      const specConfigMap = applied.find(
+        (item) =>
+          item.kind === 'ConfigMap' &&
+          typeof (item.data as Record<string, unknown> | undefined)?.['run.json'] === 'string',
+      )
+      const specData = (specConfigMap?.data ?? {}) as Record<string, string>
+      const runnerSpec = JSON.parse(specData['agent-runner.json']!) as AgentRunnerSpec
+      await writeFile(runPath, specData['run.json']!)
+      await writeFile(
+        specPath,
+        JSON.stringify({
+          ...runnerSpec,
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+        }),
+      )
+
+      const runner = spawn('bun', [AGENT_RUNNER_ENTRYPOINT, specPath], {
+        cwd: dir,
+        env: {
+          HOME: dir,
+          PATH: process.env.PATH ?? '',
+          AGENT_RUN_NAMESPACE: 'agents',
+          AGENT_RUN_NAME: testCase.runName,
+          AGENT_RUN_UID: testCase.runUid,
+          AGENTS_STEERING_RUNNER_URL: controller.baseUrl,
+          AGENTS_STEERING_TOKEN_PATH: tokenPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let stderr = ''
+      runner.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      const [exitCode] = (await once(runner, 'close')) as [number | null, NodeJS.Signals | null]
+      expect(exitCode, `${testCase.label}: ${stderr}`).toBe(0)
+
+      expect([...rgw.state.objects.keys()].sort(), testCase.label).toEqual(
+        testCase.expectedUploaded.map((item) => item.key).sort(),
+      )
+      const status = JSON.parse(await readFile(statusPath, 'utf8')) as {
+        status: string
+        artifacts: { outputArtifacts: Array<Record<string, unknown>> }
+      }
+      expect(status.status, testCase.label).toBe('succeeded')
+      for (const expected of testCase.expectedUploaded) {
+        expect(rgw.state.objects.get(expected.key)?.toString('utf8'), testCase.label).toBe(expected.body)
+        expect(status.artifacts.outputArtifacts, testCase.label).toContainEqual(
+          expect.objectContaining({
+            name: expected.name,
+            key: expected.key,
+            url: `s3://agents-artifacts/${expected.key}`,
+            sha256: sha256Hex(expected.body),
+            bytes: Buffer.byteLength(expected.body),
+            verifiedReadback: true,
+          }),
+        )
+      }
+    }
   })
 })

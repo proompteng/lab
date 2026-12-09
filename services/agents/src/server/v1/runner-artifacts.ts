@@ -21,9 +21,12 @@ import { buildRunSpecContext, resolveRunOutputArtifacts } from '../agents-contro
 import { resolveParameters } from '../agents-controller/run-utils'
 import { errorResponse, okResponse } from '../http'
 import { createKubernetesClient, RESOURCE_MAP, type KubernetesClient } from '../kube-types'
-import { parseNamespaceScopeEnv } from '../namespace-scope'
 import { asRecord, asString, readNested } from '../primitives'
-import { ArtifactStorageUnavailableError, readNamespaceArtifactStorage } from '../run-artifact-storage'
+import {
+  ArtifactStorageUnavailableError,
+  readNamespaceArtifactStorage,
+  resolveArtifactAllowedNamespaces,
+} from '../run-artifact-storage'
 import {
   createSteeringAuthenticator,
   parseBoundedContentLength,
@@ -50,16 +53,6 @@ type RunnerArtifactsDependencies = {
   maxBytes?: number
   maxConcurrentUploads?: number
   maxInFlightBytes?: number
-}
-
-const resolveAllowedNamespaces = (env: NodeJS.ProcessEnv, explicit?: readonly string[]) => {
-  if (explicit) return explicit
-  const fallbackNamespace = env.AGENTS_NAMESPACE?.trim() || 'agents'
-  return parseNamespaceScopeEnv(
-    'AGENTS_CONTROLLER_NAMESPACES',
-    { fallback: [fallbackNamespace], label: 'runner artifacts' },
-    env,
-  )
 }
 
 const resolveActiveRunParameters = (
@@ -170,7 +163,7 @@ export const createRunnerArtifactHandlers = (dependencies: RunnerArtifactsDepend
   const env = dependencies.env ?? process.env
   const fetchImpl = dependencies.fetch ?? fetch
   const now = dependencies.now ?? (() => new Date())
-  const allowedNamespaces = resolveAllowedNamespaces(env, dependencies.namespaces)
+  const allowedNamespaces = resolveArtifactAllowedNamespaces(env, dependencies.namespaces)
   const maxBytes = dependencies.maxBytes ?? MAX_RUNNER_ARTIFACT_BYTES
   const maxConcurrentUploads = Math.max(1, dependencies.maxConcurrentUploads ?? DEFAULT_MAX_CONCURRENT_RUNNER_UPLOADS)
   const maxInFlightBytes = Math.max(

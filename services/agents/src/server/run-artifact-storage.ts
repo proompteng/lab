@@ -1,11 +1,28 @@
 import { ArtifactUploadConfigurationError, resolveArtifactUploadConfig } from '../artifact-storage'
+import { isRunScopedArtifactKey, type RunArtifactScope } from '../runner-artifacts'
 import type { KubernetesClient } from './kube-types'
+import { parseNamespaceScopeEnv } from './namespace-scope'
 import { asRecord, asString } from './primitives'
 
 export class ArtifactStorageUnavailableError extends Error {}
 
 export const hasRunArtifactStorage = (secrets: unknown) =>
   Array.isArray(secrets) && secrets.includes('agents-artifacts')
+
+export const resolveArtifactAllowedNamespaces = (env: NodeJS.ProcessEnv, explicit?: readonly string[]) => {
+  if (explicit) return explicit
+  const fallbackNamespace = env.AGENTS_NAMESPACE?.trim() || 'agents'
+  return parseNamespaceScopeEnv(
+    'AGENTS_CONTROLLER_NAMESPACES',
+    { fallback: [fallbackNamespace], label: 'runner artifacts' },
+    env,
+  )
+}
+
+export const isNamespaceInArtifactScope = (namespace: string, env: NodeJS.ProcessEnv, explicit?: readonly string[]) => {
+  const allowedNamespaces = resolveArtifactAllowedNamespaces(env, explicit)
+  return allowedNamespaces.includes('*') || allowedNamespaces.includes(namespace)
+}
 
 export const readNamespaceArtifactStorage = async (
   kube: Pick<KubernetesClient, 'get'>,
@@ -49,5 +66,21 @@ export const readRunArtifactStorage = async (
   env: NodeJS.ProcessEnv,
 ) => {
   if (!hasRunArtifactStorage(secrets)) throw new Error('run did not authorize artifact storage')
+  return readNamespaceArtifactStorage(kube, namespace, env)
+}
+
+export const readControllerRetainedArtifactStorage = async (
+  kube: Pick<KubernetesClient, 'get'>,
+  namespace: string,
+  key: string,
+  scope: RunArtifactScope | null,
+  env: NodeJS.ProcessEnv,
+) => {
+  if (!scope || scope.namespace !== namespace || !isRunScopedArtifactKey(key, scope)) {
+    throw new Error('run did not authorize artifact storage')
+  }
+  if (!isNamespaceInArtifactScope(namespace, env)) {
+    throw new Error('Namespace is outside controller artifact scope')
+  }
   return readNamespaceArtifactStorage(kube, namespace, env)
 }

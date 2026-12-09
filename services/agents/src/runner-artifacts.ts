@@ -42,17 +42,21 @@ const declaredArtifactEntrySchema = z.strictObject({
   key: z.string().min(1).max(512).optional(),
 })
 
+const verifiedArtifactReceiptFields = {
+  name: z.string().regex(RUNNER_ARTIFACT_NAME_RE),
+  key: z.string().min(1).max(512),
+  url: z.string().min(1).max(2048),
+  sha256: z.string().regex(RUNNER_ARTIFACT_SHA256_RE),
+  bytes: z.number().int().min(0).max(MAX_RUNNER_ARTIFACT_BYTES),
+  verifiedReadback: z.literal(true),
+}
+
 export const runnerArtifactUploadResponseSchema = z.strictObject({
   ok: z.literal(true),
-  artifact: z.strictObject({
-    name: z.string().regex(RUNNER_ARTIFACT_NAME_RE),
-    key: z.string().min(1).max(512),
-    url: z.string().min(1).max(2048),
-    sha256: z.string().regex(RUNNER_ARTIFACT_SHA256_RE),
-    bytes: z.number().int().min(0).max(MAX_RUNNER_ARTIFACT_BYTES),
-    verifiedReadback: z.literal(true),
-  }),
+  artifact: z.strictObject(verifiedArtifactReceiptFields),
 })
+
+export const verifiedRunnerArtifactReceiptSchema = z.object(verifiedArtifactReceiptFields)
 
 export type VerifiedArtifactReceipt = z.output<typeof runnerArtifactUploadResponseSchema>['artifact']
 
