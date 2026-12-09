@@ -43,7 +43,57 @@ def upstream_request(method, path, body=None, headers=None):
     return urllib.request.urlopen(request, timeout=timeout_seconds)
 
 
-def valid_embeddings(body, dimension=None):
+def positive_dimension(value):
+    return value if type(value) is int and value > 0 else None
+
+
+def prepare_embedding_request(path, body):
+    if path == "/v1/embeddings":
+        try:
+            payload = json.loads(body or b"")
+        except (ValueError, UnicodeDecodeError):
+            return None, None, "expected a JSON object"
+        if not isinstance(payload, dict):
+            return None, None, "expected a JSON object"
+        dimensions = payload.get("dimensions")
+        if dimensions is None:
+            expected_dimension = embedding_dimension
+            payload["dimensions"] = expected_dimension
+        else:
+            expected_dimension = positive_dimension(dimensions)
+            if expected_dimension is None:
+                return None, None, "dimensions must be a positive integer"
+        return json.dumps(payload).encode(), expected_dimension, None
+
+    if path == "/api/embed":
+        try:
+            payload = json.loads(body or b"")
+        except (ValueError, UnicodeDecodeError):
+            return body, None, None
+        if isinstance(payload, dict):
+            return body, positive_dimension(payload.get("dimensions")), None
+    return body, None, None
+
+
+def decode_vectors(payload, path):
+    if path == "/v1/embeddings":
+        data = payload.get("data")
+        if not isinstance(data, list):
+            return None
+        return [
+            item.get("embedding") if isinstance(item, dict) else None for item in data
+        ]
+    if path == "/api/embeddings":
+        return [payload["embedding"]] if "embedding" in payload else None
+    if path == "/api/embed":
+        vectors = payload.get("embeddings")
+        if isinstance(vectors, list) and vectors and not isinstance(vectors[0], list):
+            return [vectors]
+        return vectors
+    return None
+
+
+def valid_embeddings(body, path, dimension=None):
     try:
         payload = json.loads(body)
     except ValueError:
@@ -51,17 +101,7 @@ def valid_embeddings(body, dimension=None):
     if not isinstance(payload, dict):
         return False
 
-    data = payload.get("data")
-    if isinstance(data, list):
-        vectors = [
-            item.get("embedding") if isinstance(item, dict) else None for item in data
-        ]
-    elif "embedding" in payload:
-        vectors = [payload["embedding"]]
-    else:
-        vectors = payload.get("embeddings")
-        if isinstance(vectors, list) and vectors and not isinstance(vectors[0], list):
-            vectors = [vectors]
+    vectors = decode_vectors(payload, path)
     return (
         isinstance(vectors, list)
         and bool(vectors)
@@ -100,7 +140,21 @@ def model_is_resident(payload):
 
 
 warmup_lock = threading.Lock()
-validated = threading.Event()
+state_lock = threading.Lock()
+readiness_generation = 0
+validated_generation = None
+
+
+def is_validated():
+    with state_lock:
+        return validated_generation == readiness_generation
+
+
+def invalidate_readiness():
+    global readiness_generation, validated_generation
+    with state_lock:
+        readiness_generation += 1
+        validated_generation = None
 
 
 def resident():
@@ -108,18 +162,33 @@ def resident():
         return model_is_resident(json.load(response))
 
 
+def cached_ready():
+    with state_lock:
+        if validated_generation != readiness_generation:
+            return False
+        generation = readiness_generation
+    if not resident():
+        return False
+    with state_lock:
+        return validated_generation == generation and readiness_generation == generation
+
+
 def ready():
+    global readiness_generation, validated_generation
     try:
-        if validated.is_set() and resident():
+        if cached_ready():
             return True, "ok"
         # Only a cold or restarted runner needs an inference. Busy probes must
         # not enqueue behind user embeddings while Kubernetes removes the endpoint.
         if not warmup_lock.acquire(blocking=False):
             return False, "model warming"
         try:
-            if validated.is_set() and resident():
+            if cached_ready():
                 return True, "ok"
-            validated.clear()
+            with state_lock:
+                readiness_generation += 1
+                validated_generation = None
+                generation = readiness_generation
             body = json.dumps(
                 {
                     "model": embedding_model,
@@ -130,11 +199,16 @@ def ready():
             with upstream_request(
                 "POST", "/v1/embeddings", body, {"content-type": "application/json"}
             ) as response:
-                if not valid_embeddings(response.read(), embedding_dimension):
+                if not valid_embeddings(
+                    response.read(), "/v1/embeddings", embedding_dimension
+                ):
                     return False, "invalid embedding from Ollama"
             if not resident():
                 return False, "embedding model is not resident"
-            validated.set()
+            with state_lock:
+                if readiness_generation != generation:
+                    return False, "readiness invalidated during warmup"
+                validated_generation = generation
             return True, "ok"
         finally:
             warmup_lock.release()
@@ -192,37 +266,35 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", "0"))
         body = self.rfile.read(length) if length > 0 else None
         request_path = path.partition("?")[0]
-        if self.command == "POST" and request_path == "/v1/embeddings":
-            try:
-                payload = json.loads(body or b"")
-            except (ValueError, UnicodeDecodeError):
-                self.write_json(400, {"error": {"message": "expected a JSON object"}})
+        is_embedding_post = self.command == "POST" and request_path in embedding_paths
+        expected_dimension = None
+        if is_embedding_post:
+            body, expected_dimension, error_message = prepare_embedding_request(
+                request_path, body
+            )
+            if error_message is not None:
+                self.write_json(400, {"error": {"message": error_message}})
                 return
-            if not isinstance(payload, dict):
-                self.write_json(400, {"error": {"message": "expected a JSON object"}})
-                return
-            payload.setdefault("dimensions", embedding_dimension)
-            body = json.dumps(payload).encode()
         headers = {
             key: value
             for key, value in self.headers.items()
             if key.lower() in {"authorization", "content-type", "accept"}
         }
         try:
-            response = upstream_request(self.command, path, body, headers)
-            raw = response.read()
-            if (
-                self.command == "POST"
-                and request_path in embedding_paths
-                and not valid_embeddings(raw)
+            with upstream_request(self.command, path, body, headers) as response:
+                status = response.status
+                response_headers = list(response.headers.items())
+                raw = response.read()
+            if is_embedding_post and not valid_embeddings(
+                raw, request_path, expected_dimension
             ):
-                validated.clear()
+                invalidate_readiness()
                 self.write_json(
                     502, {"error": {"message": "invalid embedding from Ollama"}}
                 )
                 return
-            self.send_response(response.status)
-            for key, value in response.headers.items():
+            self.send_response(status)
+            for key, value in response_headers:
                 if key.lower() not in {
                     "transfer-encoding",
                     "connection",
@@ -233,11 +305,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
         except urllib.error.HTTPError as error:
-            raw = error.read()
+            with error:
+                raw = error.read()
+                content_type = (
+                    error.headers.get("content-type") if error.headers else None
+                ) or "application/json"
             self.send_response(error.code)
-            self.send_header(
-                "content-type", error.headers.get("content-type", "application/json")
-            )
+            self.send_header("content-type", content_type)
             self.send_header("content-length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)

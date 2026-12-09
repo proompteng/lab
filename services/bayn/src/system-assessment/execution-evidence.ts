@@ -9,6 +9,7 @@ import {
   reconciledPositionLiquidationBindingSchemaVersion,
 } from '../shadow-decision-contract'
 import { SystemAssessmentError } from './economics'
+import { JevResearchPolicy } from '../jev/acceptance'
 import { RetainedSystemSourceCutSchema, type SystemSourceCut } from './source-cut'
 import { ExecutionEvidenceKind, type FillRealismSchema } from './realism'
 import { canonicalHashV1Result } from '../hash'
@@ -95,10 +96,41 @@ export const captureExecutionFills = (
     return fills
   })
 
-/** Replace candidate order facts with the exact durable plan and measured broker routing. */
+const retainedIncumbentExecution = Schema.Struct({
+  capturedAt: UtcInstantSchema,
+  decisions: RetainedSystemSourceCutSchema.fields.decisions,
+  protectionIntents: RetainedSystemSourceCutSchema.fields.protectionIntents,
+  fills: RetainedSystemSourceCutSchema.fields.fills,
+  execution: Schema.optionalKey(
+    Schema.Struct({
+      decisionAdmissions: RetainedSystemSourceCutSchema.fields.decisionAdmissions,
+      decisionVisibilityObserved: Schema.optionalKey(Schema.Literal(true)),
+      mutations: RetainedSystemSourceCutSchema.fields.mutations,
+      orders: RetainedSystemSourceCutSchema.fields.orders,
+    }),
+  ),
+})
+const isIncumbentAccount = Schema.is(Schema.Struct({ policy: Schema.Literal(JevResearchPolicy.Incumbent) }))
+
+export const readRetainedIncumbentExecution = (sourceMaterial: unknown) =>
+  Result.gen(function* () {
+    const { accounts } = yield* Schema.decodeUnknownResult(
+      Schema.Struct({ accounts: Schema.optionalKey(Schema.Array(Schema.Unknown)) }),
+    )(sourceMaterial)
+    const raw = accounts?.find(isIncumbentAccount)
+    if (raw === undefined || !('execution' in raw)) return null
+    const {
+      capturedAt: asOf,
+      execution,
+      ...retained
+    } = yield* Schema.decodeUnknownResult(retainedIncumbentExecution)(raw)
+    return execution === undefined ? null : { ...retained, asOf, ...execution }
+  })
+
+/** Replace supplied order facts with the exact durable plan and measured broker routing. */
 export const bindExecutionEvidence = (
   suppliedFills: readonly (typeof FillRealismSchema.Type)[],
-  cut: SystemSourceCut,
+  cut: Pick<SystemSourceCut, 'asOf' | 'decisions' | 'protectionIntents' | 'orders' | 'fills' | 'mutations'>,
   authorityGenerationHash: string,
 ) =>
   Result.gen(function* () {
@@ -147,6 +179,10 @@ export const bindExecutionEvidence = (
             ? 1
             : a.fillId.localeCompare(b.fillId)),
     )) {
+      if (actual.occurredAt > cut.asOf)
+        return yield* Result.fail(
+          new SystemAssessmentError({ message: 'Retained broker fill occurred after its source cut' }),
+        )
       const quantity = (cumulative.get(actual.brokerOrderId) ?? 0n) + BigInt(actual.quantityAtoms)
       cumulative.set(actual.brokerOrderId, quantity)
       const ownedPlan = plans.get(actual.intentId)
@@ -180,9 +216,7 @@ export const bindExecutionEvidence = (
         supplied.positionOwnerGenerationHash !== authorityGenerationHash ||
         supplied.sourceHash !== actual.sourceHash
       )
-        return yield* Result.fail(
-          new SystemAssessmentError({ message: 'Candidate fill differs from its actual broker receipt' }),
-        )
+        return yield* Result.fail(new SystemAssessmentError({ message: 'Fill differs from its actual broker receipt' }))
       sources.add(actual.sourceHash)
       const plan = ownedPlan
       const document = plan?.document
@@ -304,7 +338,7 @@ export const bindExecutionEvidence = (
           fill = { ...fill, expiresAt: receipt.occurredAt }
         }
       } else missing.push(`MISSING_ORDER_EXPIRY:${actual.fillId}`)
-      if (routing === undefined || routing.requestDispatchedAt === null)
+      if (routing === undefined || routing.requestDispatchedAt === null || routing.completedAt > cut.asOf)
         missing.push(`MISSING_BROKER_ROUTING:${actual.fillId}`)
       else fill = { ...fill, routingStartedAt: routing.startedAt, requestDispatchedAt: routing.requestDispatchedAt }
       const shortOwner = directions.get(plan.positionOwnerDecisionId) === -1n

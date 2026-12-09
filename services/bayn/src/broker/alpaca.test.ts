@@ -6,11 +6,15 @@ import { TestClock } from 'effect/testing'
 import { HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
 import { canonicalHashV1Result } from '../hash'
+import { UtcInstantSchema } from '../schemas'
 import { BrokerEnvironment } from '../execution/authority'
+import { BrokerObservations } from './alpaca/observed-snapshot'
+import { makeProjectedBrokerRead } from './alpaca/snapshot-cache'
 import {
   AccountStatus,
   AssetClass,
   AssetExchange,
+  AssetReadPurpose,
   AssetStatus,
   BrokerRead,
   NonTradeActivityStatementSchema,
@@ -521,7 +525,9 @@ describe('Alpaca paper reads', () => {
       client,
       (read) =>
         Effect.gen(function* () {
-          const fiber = yield* read.assetBySymbol(requestedSymbol).pipe(Effect.forkChild)
+          const fiber = yield* read
+            .assetBySymbol(requestedSymbol, AssetReadPurpose.EntryEligibility)
+            .pipe(Effect.forkChild)
           yield* Effect.yieldNow
           yield* TestClock.adjust(2_000)
           releaseBody?.()
@@ -584,11 +590,15 @@ describe('Alpaca paper reads', () => {
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
 
     const first = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL')).pipe(Effect.provide(TestClock.layer())),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)).pipe(
+        Effect.provide(TestClock.layer()),
+      ),
     )
     response = { ...assetResponse, attributes: ['has_options', 'ipo'] }
     const second = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL')).pipe(Effect.provide(TestClock.layer())),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)).pipe(
+        Effect.provide(TestClock.layer()),
+      ),
     )
 
     expect(first.value.attributes).toEqual(['has_options', 'ipo'])
@@ -602,9 +612,13 @@ describe('Alpaca paper reads', () => {
     let response: unknown = withoutAttributes
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
 
-    const absent = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+    const absent = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
     response = { ...assetResponse, attributes: null }
-    const nullAttributes = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+    const nullAttributes = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
 
     expect(absent.value.attributes).toEqual([])
     expect(nullAttributes.value.attributes).toEqual([])
@@ -621,7 +635,9 @@ describe('Alpaca paper reads', () => {
     const response = { ...assetResponse, marginable: true, shortable: true, ...borrow }
     const client = HttpClient.make((request) => Effect.succeed(jsonResponse(request, response)))
 
-    const asset = await Effect.runPromise(withClient(client, (read) => read.assetBySymbol('AAPL')))
+    const asset = await Effect.runPromise(
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)),
+    )
 
     expect(asset.value.tradable).toBe(true)
     expect(asset.value.equityShort).toEqual(
@@ -637,7 +653,9 @@ describe('Alpaca paper reads', () => {
       return Effect.succeed(jsonResponse(request, response))
     })
     const readFailure = (symbol: string) =>
-      Effect.flip(withClient(client, (read) => read.assetBySymbol(symbol))).pipe(Effect.provide(TestClock.layer()))
+      Effect.flip(withClient(client, (read) => read.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility))).pipe(
+        Effect.provide(TestClock.layer()),
+      )
 
     const malformed = await Effect.runPromise(readFailure('AAPL'))
     expect(malformed).toMatchObject({
@@ -699,12 +717,410 @@ describe('Alpaca paper reads', () => {
     })
 
     const result = await Effect.runPromise(
-      withClient(client, (read) => read.assetBySymbol('AAPL'), { ...options, retryAttempts: 1 }),
+      withClient(client, (read) => read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility), {
+        ...options,
+        retryAttempts: 1,
+      }),
     )
 
     expect(result.value.symbol).toBe('AAPL')
     expect(calls).toBe(2)
     expect(methods).toEqual(['GET', 'GET'])
+  })
+
+  test.each([
+    { limitHeaders: { 'x-ratelimit-reset': '3' }, resumeAt: 3_000 },
+    { limitHeaders: { 'retry-after': '4', 'x-ratelimit-reset': '3' }, resumeAt: 4_000 },
+    { limitHeaders: { 'retry-after': '4' }, resumeAt: 4_000 },
+    { limitHeaders: { 'retry-after': '4', 'x-ratelimit-reset': '0' }, resumeAt: 4_000 },
+    { limitHeaders: { 'x-ratelimit-reset': '0' }, resumeAt: 60_000 },
+    { limitHeaders: { 'x-ratelimit-reset': '1765140840000' }, resumeAt: 60_000 },
+    { limitHeaders: {}, resumeAt: 60_000 },
+  ])(
+    'defers eligibility reads until the asset quota resets while allowing execution reads',
+    async ({ limitHeaders, resumeAt }) => {
+      let assetRequests = 0
+      const client = HttpClient.make((request, url) => {
+        if (url.pathname === '/v2/account') return Effect.succeed(jsonResponse(request, accountResponse))
+        assetRequests++
+        return Effect.succeed(
+          assetRequests === 1
+            ? jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+                'content-type': 'application/json',
+                'x-request-id': 'req-123',
+                ...limitHeaders,
+              })
+            : jsonResponse(request, { ...assetResponse, symbol: url.pathname.endsWith('MSFT') ? 'MSFT' : 'AAPL' }),
+        )
+      })
+
+      await Effect.runPromise(
+        withClient(client, (read) =>
+          Effect.gen(function* () {
+            const throttled = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            const expectedRetryNotBefore = new Date(resumeAt).toISOString()
+            expect(Schema.is(UtcInstantSchema)(expectedRetryNotBefore)).toBe(true)
+            expect(throttled).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                status: 429,
+                retryNotBefore: expectedRetryNotBefore,
+              },
+            })
+            expect(assetRequests).toBe(1)
+
+            expect((yield* read.account).value.id).toBe(accountId)
+            yield* TestClock.setTime(resumeAt - 1)
+            const executionAsset = yield* read.assetBySymbol('MSFT', AssetReadPurpose.ExecutionAuthorization)
+            expect(executionAsset.value.symbol).toBe('MSFT')
+            expect(assetRequests).toBe(2)
+            const deferred = yield* Effect.result(read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility))
+            expect(deferred).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                message: 'Alpaca asset lookup deferred until the broker quota resets',
+                retryNotBefore: expectedRetryNotBefore,
+              },
+            })
+            if (Result.isFailure(deferred)) {
+              expect(deferred.failure.status).toBeUndefined()
+              expect(deferred.failure.requestId).toBeUndefined()
+            }
+            expect(assetRequests).toBe(2)
+
+            yield* TestClock.setTime(resumeAt)
+            expect((yield* read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility)).value.symbol).toBe('MSFT')
+            expect(assetRequests).toBe(3)
+          }),
+        ).pipe(Effect.provide(TestClock.layer())),
+      )
+    },
+  )
+
+  test('keeps asset eligibility quota reset monotonic across concurrent and sequential 429 boundaries', async () => {
+    let requests = 0
+    let releaseSecond: (() => void) | undefined
+    const secondReady = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    const client = HttpClient.make((request, url) => {
+      requests++
+      if (url.pathname.endsWith('/AAPL')) {
+        return Effect.succeed(
+          jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+            'content-type': 'application/json',
+            'x-request-id': 'req-aapl',
+            'x-ratelimit-reset': '40',
+          }),
+        )
+      }
+      if (url.pathname.endsWith('/MSFT')) {
+        return Effect.promise(() => secondReady).pipe(
+          Effect.as(
+            jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+              'content-type': 'application/json',
+              'x-request-id': 'req-msft',
+              'x-ratelimit-reset': '20',
+            }),
+          ),
+        )
+      }
+      if (requests === 3) {
+        return Effect.succeed(
+          jsonResponse(request, { code: 42910000, message: 'rate limit exceeded again' }, 429, {
+            'content-type': 'application/json',
+            'x-request-id': 'req-nvda-1',
+            'x-ratelimit-reset': '75',
+          }),
+        )
+      }
+      return Effect.succeed(jsonResponse(request, { ...assetResponse, symbol: 'NVDA' }))
+    })
+
+    await Effect.runPromise(
+      withClient(client, (read) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(10_000)
+          const secondFiber = yield* Effect.result(read.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility)).pipe(
+            Effect.forkChild,
+          )
+          yield* Effect.yieldNow
+          const first = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+          releaseSecond?.()
+          const second = yield* Fiber.join(secondFiber)
+
+          expect(first).toMatchObject({
+            failure: {
+              kind: BrokerReadErrorKind.RateLimited,
+              status: 429,
+              retryNotBefore: new Date(40_000).toISOString(),
+            },
+          })
+          // A concurrent 429 carrying an earlier reset must never move the recorded reset backwards.
+          expect(second).toMatchObject({
+            failure: {
+              kind: BrokerReadErrorKind.RateLimited,
+              status: 429,
+              retryNotBefore: new Date(40_000).toISOString(),
+            },
+          })
+          expect(requests).toBe(2)
+
+          for (const at of [20_000, 39_999]) {
+            yield* TestClock.setTime(at)
+            const blocked = yield* Effect.result(read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility))
+            expect(blocked).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                message: 'Alpaca asset lookup deferred until the broker quota resets',
+                retryNotBefore: new Date(40_000).toISOString(),
+              },
+            })
+          }
+          expect(requests).toBe(2)
+
+          yield* TestClock.setTime(40_000)
+          const rethrottled = yield* Effect.result(read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility))
+          expect(rethrottled).toMatchObject({
+            failure: {
+              kind: BrokerReadErrorKind.RateLimited,
+              status: 429,
+              retryNotBefore: new Date(75_000).toISOString(),
+            },
+          })
+          expect(requests).toBe(3)
+
+          yield* TestClock.setTime(74_999)
+          const deferredAgain = yield* Effect.result(read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility))
+          expect(deferredAgain).toMatchObject({
+            failure: { kind: BrokerReadErrorKind.RateLimited, retryNotBefore: new Date(75_000).toISOString() },
+          })
+          expect(requests).toBe(3)
+
+          yield* TestClock.setTime(75_000)
+          const recovered = yield* read.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
+          expect(recovered.value.symbol).toBe('NVDA')
+          expect(requests).toBe(4)
+        }),
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+  })
+
+  test('isolates asset eligibility quota cooldown per broker account adapter while sharing projected fresh reads', async () => {
+    const secondAccountId = '11111111-2222-4333-8444-555555555555'
+    const secondOptions = Result.getOrThrow(
+      decodeBrokerConnection({
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        baseUrl: alpacaSandboxBaseUrl,
+        expectedAccountId: secondAccountId,
+        key: Redacted.make('sleeve-b-key'),
+        secret: Redacted.make('sleeve-b-secret'),
+        proxyUrl: 'http://bayn-egress-proxy:3128',
+        operationTimeoutMs: 1_000,
+        retryAttempts: 2,
+      }),
+    )
+    const requestsByKey: Record<string, number> = {}
+    const client = HttpClient.make((request, url) => {
+      const apiKey = request.headers['apca-api-key-id'] ?? 'unknown'
+      requestsByKey[apiKey] = (requestsByKey[apiKey] ?? 0) + 1
+      if (apiKey === 'paper-key' && requestsByKey[apiKey] === 1) {
+        return Effect.succeed(
+          jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+            'content-type': 'application/json',
+            'x-request-id': 'req-a-429',
+            'x-ratelimit-reset': '15',
+          }),
+        )
+      }
+      const symbol = url.pathname.split('/').at(-1) ?? 'AAPL'
+      return Effect.succeed(jsonResponse(request, { ...assetResponse, symbol }))
+    })
+    const unusedObservations = Effect.die('projected asset reads must bypass observation snapshots')
+    const observationsLayer = Layer.succeed(BrokerObservations, {
+      read: unusedObservations,
+      readState: unusedObservations,
+      readForReconciliation: unusedObservations,
+      readForSubmit: () => unusedObservations,
+      invalidate: Effect.void,
+    })
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const freshA = yield* make(options)
+        const readA = yield* makeProjectedBrokerRead(freshA)
+        const readB = yield* make(secondOptions)
+        yield* TestClock.setTime(5_000)
+
+        const throttledA = yield* Effect.result(
+          (readA.projection?.fresh ?? readA).assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility),
+        )
+        expect(throttledA).toMatchObject({
+          failure: {
+            kind: BrokerReadErrorKind.RateLimited,
+            status: 429,
+            retryNotBefore: new Date(15_000).toISOString(),
+          },
+        })
+        expect(requestsByKey['paper-key']).toBe(1)
+
+        yield* TestClock.setTime(14_999)
+        const deferredDirectA = yield* Effect.result(readA.assetBySymbol('MSFT', AssetReadPurpose.EntryEligibility))
+        const deferredFreshA = yield* Effect.result(
+          (readA.projection?.fresh ?? readA).assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility),
+        )
+        expect(deferredDirectA).toMatchObject({
+          failure: { kind: BrokerReadErrorKind.RateLimited, retryNotBefore: new Date(15_000).toISOString() },
+        })
+        expect(deferredFreshA).toMatchObject({
+          failure: { kind: BrokerReadErrorKind.RateLimited, retryNotBefore: new Date(15_000).toISOString() },
+        })
+        expect(requestsByKey['paper-key']).toBe(1)
+
+        // Another broker account sharing the same HTTP transport remains completely unblocked.
+        const assetB = yield* readB.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+        expect(assetB.value.symbol).toBe('AAPL')
+        expect(requestsByKey['sleeve-b-key']).toBe(1)
+
+        // Execution authorization on Account A remains unblocked during eligibility cooldown.
+        const execA = yield* readA.assetBySymbol('MSFT', AssetReadPurpose.ExecutionAuthorization)
+        expect(execA.value.symbol).toBe('MSFT')
+        expect(requestsByKey['paper-key']).toBe(2)
+
+        yield* TestClock.setTime(15_000)
+        const recoveredA = yield* readA.assetBySymbol('NVDA', AssetReadPurpose.EntryEligibility)
+        expect(recoveredA.value.symbol).toBe('NVDA')
+        expect(requestsByKey['paper-key']).toBe(3)
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+        Effect.provide(observationsLayer),
+        Effect.provide(TestClock.layer()),
+      ),
+    )
+  })
+
+  test('preserves unchanged execution authorization retries and eligibility failure recovery across 500, transport, and malformed 429 responses', async () => {
+    let phase: 'exec-429' | 'elig-500-then-429' | 'elig-transport-recover' | 'elig-503-exhaust' | 'elig-malformed-429' =
+      'exec-429'
+    let phaseCalls = 0
+    const client = HttpClient.make((request) => {
+      phaseCalls++
+      switch (phase) {
+        case 'exec-429':
+          return Effect.succeed(
+            phaseCalls <= 2
+              ? jsonResponse(request, { code: 42910000, message: 'exec throttle' }, 429)
+              : jsonResponse(request, assetResponse),
+          )
+        case 'elig-500-then-429':
+          return Effect.succeed(
+            phaseCalls === 1
+              ? jsonResponse(request, { code: 50010000, message: 'temporary error' }, 500)
+              : jsonResponse(request, { code: 42910000, message: 'rate limit exceeded' }, 429, {
+                  'content-type': 'application/json',
+                  'x-request-id': 'req-429-after-500',
+                  'retry-after': '5',
+                }),
+          )
+        case 'elig-transport-recover':
+          return phaseCalls === 1
+            ? Effect.fail(
+                new HttpClientError.HttpClientError({
+                  reason: new HttpClientError.TransportError({ request, cause: new Error('ECONNRESET') }),
+                }),
+              )
+            : Effect.succeed(jsonResponse(request, assetResponse))
+        case 'elig-503-exhaust':
+          return Effect.succeed(jsonResponse(request, { code: 50310000, message: 'unavailable' }, 503))
+        case 'elig-malformed-429':
+          return Effect.succeed(
+            phaseCalls === 1
+              ? HttpClientResponse.fromWeb(
+                  request,
+                  new Response('Too Many Requests', {
+                    status: 429,
+                    headers: { 'content-type': 'text/plain', 'retry-after': '8' },
+                  }),
+                )
+              : jsonResponse(request, assetResponse),
+          )
+      }
+    })
+
+    await Effect.runPromise(
+      withClient(
+        client,
+        (read) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(10_000)
+
+            // 1. ExecutionAuthorization keeps its original transient 429 retry policy and never arms eligibility cooldown.
+            const exec429 = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.ExecutionAuthorization))
+            expect(exec429).toMatchObject({ failure: { kind: BrokerReadErrorKind.RateLimited, status: 429 } })
+            if (Result.isFailure(exec429)) expect(exec429.failure.retryNotBefore).toBeUndefined()
+            expect(phaseCalls).toBe(2)
+
+            const eligAfterExec429 = yield* read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+            expect(eligAfterExec429.value.symbol).toBe('AAPL')
+            expect(phaseCalls).toBe(3)
+
+            // 2. EntryEligibility retries 500 once, then stops immediately on 429 without spending remaining retries.
+            phase = 'elig-500-then-429'
+            phaseCalls = 0
+            const after500 = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            expect(after500).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                status: 429,
+                retryNotBefore: new Date(15_000).toISOString(),
+              },
+            })
+            expect(phaseCalls).toBe(2)
+
+            // 3. After cooldown expiry, transient transport failures still retry and recover cleanly.
+            yield* TestClock.setTime(15_000)
+            phase = 'elig-transport-recover'
+            phaseCalls = 0
+            const recovered = yield* read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+            expect(recovered.value.symbol).toBe('AAPL')
+            expect(phaseCalls).toBe(2)
+
+            // 4. Exhausted 503 never arms asset quota cooldown.
+            phase = 'elig-503-exhaust'
+            phaseCalls = 0
+            const server503 = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            expect(server503).toMatchObject({ failure: { kind: BrokerReadErrorKind.Server, status: 503 } })
+            expect(phaseCalls).toBe(2)
+
+            // 5. Even a malformed-body edge 429 still arms cooldown so subsequent eligibility reads defer locally.
+            phase = 'elig-malformed-429'
+            phaseCalls = 0
+            const malformed429 = yield* Effect.result(read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility))
+            expect(malformed429).toMatchObject({ failure: { kind: BrokerReadErrorKind.InvalidResponse, status: 429 } })
+            expect(phaseCalls).toBe(1)
+
+            yield* TestClock.setTime(22_999)
+            const deferredAfterMalformed = yield* Effect.result(
+              read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility),
+            )
+            expect(deferredAfterMalformed).toMatchObject({
+              failure: {
+                kind: BrokerReadErrorKind.RateLimited,
+                message: 'Alpaca asset lookup deferred until the broker quota resets',
+                retryNotBefore: new Date(23_000).toISOString(),
+              },
+            })
+            expect(phaseCalls).toBe(1)
+
+            yield* TestClock.setTime(23_000)
+            const recoveredAfterMalformed = yield* read.assetBySymbol('AAPL', AssetReadPurpose.EntryEligibility)
+            expect(recoveredAfterMalformed.value.symbol).toBe('AAPL')
+            expect(phaseCalls).toBe(2)
+          }),
+        { ...options, retryAttempts: 1 },
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
   })
 
   test('reads one bounded market calendar range and returns deterministic UTC observation evidence', async () => {

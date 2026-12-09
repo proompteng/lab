@@ -29,12 +29,10 @@ const conditionFor = (path: string, name: string): string => {
 }
 
 const shared = '../../../../../argocd/applications/agents/agy-ultra-admission.yaml'
-const archived = '../../../../../argocd/applications/agents-ultra/admission.yaml'
 
 describe.each([
   [shared, 'agents-agy-ultra-configuration'],
   [shared, 'agents-agy-ultra-workload'],
-  [archived, 'agents-ultra-owner'],
 ])('%s / %s', (path, policy) => {
   const evaluate = (
     object: CelInput = finalized,

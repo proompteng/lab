@@ -916,6 +916,133 @@ test('failed native retention releases Kafka consumption and preserves incomplet
   expect(transports.every((transport) => transport.closeCount === 1)).toBe(true)
 })
 
+test('stalled native retention under fail-incomplete keeps live Kafka projection advancing while default backpressure pauses delivery', async () => {
+  const quoteTemplate = barsAndTicks.find((record) => record.topic === source.topics.quotes)
+  if (quoteTemplate === undefined) throw new Error('Missing quote fixture')
+  const makeQuote = (offset: number, nowMs: number): KafkaConsumedRecord => {
+    const eventAt = new Date(nowMs - 500 + offset).toISOString()
+    const timed = retimeTick(quoteTemplate)(eventAt, eventAt, nowMs - 500 + offset)
+    return {
+      topic: universe.topics.quotes,
+      partition: 0,
+      offset: String(offset),
+      timestampMs: timed.timestampMs,
+      leaderEpoch: 1,
+      ...decodeKafkaTransportValue(Buffer.from(timed.value, 'utf8'), true, true),
+    }
+  }
+
+  const runScenario = async (overflow: 'backpressure' | 'fail-incomplete') => {
+    const chunks: NativeArrivalChunk[] = []
+    const ends: NativeArrivalEnd[] = []
+    let capture: NativeArrivalCapture | undefined
+    let transport: FakeTransport | undefined
+    const whileStalled = await program(
+      Effect.gen(function* () {
+        const now = Date.parse(fixture.query.observedAt)
+        yield* TestClock.setTime(now)
+        const writing = yield* Deferred.make<void>()
+        const unblock = yield* Deferred.make<void>()
+        const allDelivered = yield* Deferred.make<void>()
+        let dataHints = 0
+        const market = yield* makeKafkaMarketProjection(
+          config,
+          [universe],
+          () => {
+            transport = new FakeTransport()
+            return transport
+          },
+          undefined,
+          (bootstrap, sources) =>
+            Effect.gen(function* () {
+              const build = nativeArrivalEpochFixture.build
+              const journal = yield* makeNativeArrivalJournal(
+                {
+                  ...nativeArrivalEpochFixture,
+                  captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                  bootstrap,
+                  sources,
+                },
+                {
+                  begin: () => Effect.void,
+                  append: (batch) =>
+                    Deferred.succeed(writing, undefined).pipe(
+                      Effect.andThen(Deferred.await(unblock)),
+                      Effect.andThen(Effect.sync(() => void chunks.push(...batch))),
+                    ),
+                  end: (end) => Effect.sync(() => void ends.push(end)),
+                },
+                { chunkBytes: 1, queueBytes: 1_500, overflow },
+              )
+              capture = journal
+              return journal
+            }),
+          {
+            changed: (reason) =>
+              reason === MarketChangeReason.Data && ++dataHints === 20
+                ? Deferred.succeed(allDelivered, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+          },
+        )
+        yield* TestClock.adjust(1_000)
+        if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
+        transport.send(makeQuote(0, now + 1_000))
+        yield* Deferred.await(writing)
+        for (let offset = 1; offset < 20; offset++) transport.send(makeQuote(offset, now + 1_000))
+        if (overflow === 'fail-incomplete') {
+          yield* Deferred.await(allDelivered)
+          while (capture.status().observedConsumerSequence < 20) yield* Effect.yieldNow
+        } else {
+          for (let turn = 0; turn < 40; turn++) yield* Effect.yieldNow
+        }
+        const cut = yield* market.read
+        const liquidation = yield* market.readForLiquidation
+        const captureStatus = capture.status()
+        yield* Deferred.succeed(unblock, undefined)
+        if (overflow === 'backpressure') {
+          yield* Deferred.await(allDelivered)
+          while (capture.status().observedConsumerSequence < 20) yield* Effect.yieldNow
+        }
+        return {
+          consumerSequence: cut.consumerSequence,
+          projectionSequence: cut.projection.sequence,
+          liquidationConsumerSequence: liquidation.consumerSequence,
+          latestQuoteOffset: cut.projection.quotes.get('AAPL')?.value.sourceOffset ?? null,
+          captureStatus,
+        }
+      }),
+    )
+    return { whileStalled, chunks, ends }
+  }
+
+  const backpressured = await runScenario('backpressure')
+  expect(backpressured.whileStalled.consumerSequence).toBeLessThan(20)
+  expect(backpressured.whileStalled.captureStatus.status).toBe('RECORDING')
+  expect(backpressured.ends).toHaveLength(1)
+  expect(backpressured.ends[0]).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: 20,
+    durableConsumerSequence: 20,
+  })
+
+  const bounded = await runScenario('fail-incomplete')
+  expect(bounded.whileStalled.consumerSequence).toBe(20)
+  expect(bounded.whileStalled.projectionSequence).toBe(20)
+  expect(bounded.whileStalled.liquidationConsumerSequence).toBe(20)
+  expect(bounded.whileStalled.latestQuoteOffset).toBe('19')
+  expect(bounded.whileStalled.captureStatus.status).toBe('INCOMPLETE')
+  expect(bounded.whileStalled.captureStatus.observedConsumerSequence).toBe(20)
+  expect(bounded.whileStalled.captureStatus.durableConsumerSequence).toBe(0)
+  expect(bounded.whileStalled.captureStatus.queuedCompressedBytes).toBeLessThanOrEqual(1_500)
+  expect(bounded.whileStalled.captureStatus.failure).not.toBeNull()
+  expect(bounded.ends).toHaveLength(1)
+  expect(bounded.ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 20,
+  })
+  expect(bounded.ends[0]?.durableConsumerSequence).toBeLessThan(20)
+})
+
 test('projection cuts preserve current offsets and fresh advancing outputs', async () => {
   await program(
     Effect.gen(function* () {

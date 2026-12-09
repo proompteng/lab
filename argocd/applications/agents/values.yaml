@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-68e054867ef7239ae2447eb923ac65b5ccf7961f-run-47789072618
-  digest: sha256:bb31dd9ee69e72946bc075c86115c98a283a6eadabd465adff3659a18d328573
+  tag: kargo-sha-6042eeb9535acf45e5827c2ee033c3da861d8e41-run-48231691728
+  digest: sha256:d6d6c55452a9ca4fdea4223735fb12ec1aed80ce9009243f81489dbbb1769d3c
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-68e054867ef7239ae2447eb923ac65b5ccf7961f-run-47789072618
-    digest: sha256:7e62e1ac850a2da1e717fd08700d9de6ac96191e85e9dd9928f06d8e93607907
+    tag: kargo-sha-6042eeb9535acf45e5827c2ee033c3da861d8e41-run-48231691728
+    digest: sha256:109818d7b5d9af3be70966e198a4f9a4fe5678101f73ca0ca52b0e0ad017c376
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,18 +24,18 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: 68e054867ef7239ae2447eb923ac65b5ccf7961f
-      AGENTS_GITOPS_REVISION: 68e054867ef7239ae2447eb923ac65b5ccf7961f
-      AGENTS_SOURCE_CI_RUN_ID: "47789072618"
+      AGENTS_SOURCE_HEAD_SHA: 6042eeb9535acf45e5827c2ee033c3da861d8e41
+      AGENTS_GITOPS_REVISION: 6042eeb9535acf45e5827c2ee033c3da861d8e41
+      AGENTS_SOURCE_CI_RUN_ID: "48231691728"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:7e62e1ac850a2da1e717fd08700d9de6ac96191e85e9dd9928f06d8e93607907
-      AGENTS_SERVING_BUILD_COMMIT: 68e054867ef7239ae2447eb923ac65b5ccf7961f
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:7e62e1ac850a2da1e717fd08700d9de6ac96191e85e9dd9928f06d8e93607907
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:109818d7b5d9af3be70966e198a4f9a4fe5678101f73ca0ca52b0e0ad017c376
+      AGENTS_SERVING_BUILD_COMMIT: 6042eeb9535acf45e5827c2ee033c3da861d8e41
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:109818d7b5d9af3be70966e198a4f9a4fe5678101f73ca0ca52b0e0ad017c376
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-68e054867ef7239ae2447eb923ac65b5ccf7961f-run-47789072618
-    digest: sha256:4f6e7f701205f2e291e32b5e1f57fba51b5b525ab27386e0b5305cb0565bd7e0
+    tag: kargo-sha-6042eeb9535acf45e5827c2ee033c3da861d8e41-run-48231691728
+    digest: sha256:437cf12f3d06a4fb85f3d785cfd9578555f18c8e997949a66c193188e1771488
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
@@ -44,11 +44,25 @@ mcpAdditionalRunnerBindings:
 memoryMcpGateway:
   enabled: true
   namespaces: [agents, synthesis]
+  researchWriterSecretRef:
+    name: bayn-research-writer-db
+    key: fqdn-uri
   egress:
     - to:
         - podSelector:
             matchLabels:
               cnpg.io/cluster: agents-db-next
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: bayn
+          podSelector:
+            matchLabels:
+              cnpg.io/cluster: bayn-db
+              cnpg.io/instanceRole: primary
       ports:
         - port: 5432
           protocol: TCP
@@ -172,8 +186,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-68e054867ef7239ae2447eb923ac65b5ccf7961f-run-47789072618
-    digest: sha256:86704d950fff511e5b87251122fcb5e5eaac411229b2fc3b00138e7ddc1843bb
+    tag: kargo-sha-6042eeb9535acf45e5827c2ee033c3da861d8e41-run-48231691728
+    digest: sha256:efe65f9c4cac2446e760fb3781cdde914c21b98dde005833b0c51a5c234c0949
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -324,8 +338,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-68e054867ef7239ae2447eb923ac65b5ccf7961f-run-47789072618
-    digest: sha256:bb31dd9ee69e72946bc075c86115c98a283a6eadabd465adff3659a18d328573
+    tag: kargo-sha-6042eeb9535acf45e5827c2ee033c3da861d8e41-run-48231691728
+    digest: sha256:d6d6c55452a9ca4fdea4223735fb12ec1aed80ce9009243f81489dbbb1769d3c
   autoscaling:
     enabled: false
   resources:
@@ -359,7 +373,7 @@ readinessProbe:
 controller:
   admissionPolicy:
     secrets:
-      blocked: [agents-db-app, auto-ontology-mcp-token]
+      blocked: [agents-db-app, auto-ontology-mcp-token, bayn-research-writer-db]
   defaultWorkload:
     nodeSelector: {}
     tolerations:

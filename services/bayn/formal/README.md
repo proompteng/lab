@@ -394,12 +394,14 @@ source instead of decompressing a maximum observation for every prior cycle. Man
 unbound blocked attempt before the original submission cutoff gets an immediate continuation. All successor
 admission and authority checks run again; the ended lease is never extended.
 
-`source_wait_reuse_preserves_authority_and_original_freshness` maps
-`canReuseSourceWaitReconciliation` in the recovery driver. The executable comparison covers all 256 combinations
-of exactness, accounting, generation/version identity, positions, unresolved mutations, pending orders and unknown
-orders across original freshness boundaries. `source_wait_cannot_reuse_at_original_freshness_boundary` excludes
-reuse at expiry. This proves the read predicate; serialized-driver regressions separately verify periodic refresh
-and discard after mutation, bound cycles and failures. Reuse never changes final submission authority.
+`source_wait_reuse_preserves_broker_cut_authority_and_original_freshness` maps `sourceWaitReconciliationVersion`
+and the recovery driver's current broker observation check. The executable comparison covers all 1,024 combinations
+of exactness, accounting, authority generation and version, broker cut and reconciliation identity, positions,
+unresolved mutations, pending orders, and unknown orders across original freshness boundaries.
+`source_wait_cannot_reuse_at_original_freshness_boundary` excludes reuse at expiry. PostgreSQL integration tests
+verify the current-cut predicates on real rows. Serialized-driver regressions exercise periodic refresh,
+discard after mutation, and preflight before decision work when the cut changes. Final submission checks its own
+mutation reservation and broker evidence.
 
 `source_window_wake_preserves_original_admission` covers a committed, source-excluded window with a known next
 signal time. `evaluateJevObservationFromSnapshot` retains the source failure and supplies that time from the consumed

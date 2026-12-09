@@ -31,7 +31,7 @@ it('exports a completed trace root immediately while the trajectory is still run
       warn,
     )!
     const telemetry = createRunnerTelemetry({
-      run: { name: 'codex-fixture', provider: 'codex', namespace: 'agents-ultra' },
+      run: { name: 'codex-fixture', provider: 'codex', namespace: 'synthesis' },
       tracer: tracing.tracer,
       write: vi.fn(),
     })
@@ -52,7 +52,7 @@ it('exports a completed trace root immediately while the trajectory is still run
         'k8s.pod.uid',
         '30593454-a2df-4b21-a94b-f97d0b89305b',
         'agent.run.namespace',
-        'agents-ultra',
+        'synthesis',
       ]) {
         expect(received.mock.calls[0]?.[3]).toContain(text)
       }
