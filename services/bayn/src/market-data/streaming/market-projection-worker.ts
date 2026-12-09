@@ -2,13 +2,33 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { randomUUID } from 'node:crypto'
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Cause, Context, Deferred, Effect, Exit, FiberMap, FiberSet, Layer, Logger, Redacted, Scope } from 'effect'
+import {
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  FiberMap,
+  FiberSet,
+  Layer,
+  Logger,
+  Redacted,
+  Schema,
+  Scope,
+} from 'effect'
 
 import { PostgresClientLive } from '../../db/postgres-client'
 import { makeNativeArrivalStore } from '../../db/native-arrival-postgres'
 import { initializeErrorTracking } from '../../error-tracking'
+import { UtcInstantSchema } from '../../schemas'
 import { sampleRuntimeMemory } from '../../telemetry-memory'
-import { KafkaMarketFailure, makeKafkaMarketProjection, type KafkaProjectionTransportFactory } from './kafka'
+import {
+  KafkaMarketFailure,
+  makeKafkaMarketProjection,
+  type KafkaProjectionTransportFactory,
+  type NativeArrivalCaptureDeadline,
+} from './kafka'
 import { IntradaySnapshotFailure, IntradaySnapshotPurpose } from '../intraday/model'
 import { compactStreamingProjection } from './query-cut'
 import { snapshotCutMeasurement, snapshotFailureMeasurement } from './telemetry'
@@ -151,6 +171,7 @@ export const projectionWorkerProgram = (
     ).pipe(Effect.forkIn(scope))
     const parent = yield* Effect.context<never>()
     let captureFactory: NativeArrivalCaptureFactory | undefined
+    let captureDeadline: NativeArrivalCaptureDeadline | undefined
     if (options.nativeArrivalCapture !== undefined) {
       const captureConfig = options.nativeArrivalCapture
       if (captureConfig.build.sourceRevision !== options.sourceRevision)
@@ -158,31 +179,58 @@ export const projectionWorkerProgram = (
           operation: 'bootstrap',
           message: 'Native arrival capture build differs from projection worker source revision',
         })
-      const database = PostgresClientLive(
-        {
-          ...captureConfig.database,
-          postgres: { ...captureConfig.database.postgres, url: Redacted.make(captureConfig.database.postgres.url) },
-        },
-        { maxConnections: 1, applicationName: 'bayn-native-arrival' },
-      )
-      const captureContext = yield* Layer.buildWithScope(database.pipe(Layer.provide(NodeServices.layer)), scope)
-      const sql = Context.get(captureContext, PgClient.PgClient)
-      captureFactory = (bootstrap, sources) =>
-        Effect.gen(function* () {
-          const captureId = yield* Effect.fromResult(nativeArrivalCaptureId(captureConfig.build, bootstrap, sources))
-          const epoch: NativeArrivalEpoch = {
-            schemaVersion: 'bayn.native-arrival-epoch.v1',
-            captureId,
-            build: captureConfig.build,
-            bootstrap,
-            sources,
-          }
-          return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql), {
-            chunkBytes: 256 * 1024,
-            queueBytes: 64 * 1024 * 1024,
-            overflow: 'fail-incomplete',
+      let captureUntilMs: number | undefined
+      if (captureConfig.until !== undefined) {
+        if (!Schema.is(UtcInstantSchema)(captureConfig.until))
+          return yield* new KafkaMarketFailure({
+            operation: 'bootstrap',
+            message: 'Native arrival capture end boundary must be a canonical UTC instant',
           })
+        captureUntilMs = Date.parse(captureConfig.until)
+      }
+      const observedAtMs = yield* Clock.currentTimeMillis
+      if (captureUntilMs !== undefined && observedAtMs >= captureUntilMs) {
+        yield* Effect.logInfo('Native arrival capture deadline already reached; starting projection without capture', {
+          captureUntil: captureConfig.until,
+          observedAtMs,
         })
+      } else {
+        const captureDatabaseScope = yield* Scope.fork(scope)
+        const database = PostgresClientLive(
+          {
+            ...captureConfig.database,
+            postgres: { ...captureConfig.database.postgres, url: Redacted.make(captureConfig.database.postgres.url) },
+          },
+          { maxConnections: 1, applicationName: 'bayn-native-arrival' },
+        )
+        const captureContext = yield* Layer.buildWithScope(
+          database.pipe(Layer.provide(NodeServices.layer)),
+          captureDatabaseScope,
+        )
+        const sql = Context.get(captureContext, PgClient.PgClient)
+        captureFactory = (bootstrap, sources) =>
+          Effect.gen(function* () {
+            const captureId = yield* Effect.fromResult(nativeArrivalCaptureId(captureConfig.build, bootstrap, sources))
+            const epoch: NativeArrivalEpoch = {
+              schemaVersion: 'bayn.native-arrival-epoch.v1',
+              captureId,
+              build: captureConfig.build,
+              bootstrap,
+              sources,
+            }
+            return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql), {
+              chunkBytes: 256 * 1024,
+              queueBytes: 64 * 1024 * 1024,
+              overflow: 'fail-incomplete',
+            })
+          })
+        if (captureUntilMs !== undefined) {
+          captureDeadline = {
+            untilMs: captureUntilMs,
+            onExpired: Scope.close(captureDatabaseScope, Exit.void),
+          }
+        }
+      }
     }
     const projection = yield* makeKafkaMarketProjection(
       { ...options.kafka, password: Redacted.make(options.kafka.password) },
@@ -191,6 +239,7 @@ export const projectionWorkerProgram = (
       undefined,
       captureFactory,
       hints,
+      captureDeadline,
     ).pipe(Effect.provideContext(Context.add(parent, Scope.Scope, scope)))
     const publish = hints.serve((event) =>
       Effect.gen(function* () {
