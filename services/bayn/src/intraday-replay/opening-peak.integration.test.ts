@@ -8,7 +8,8 @@ import { TestClock } from 'effect/testing'
 
 import { BrokerEnvironment } from '../broker/identity'
 import { DecisionEvidenceMismatch } from '../cycle/store/model'
-import { makeCycleQueries, type ReplayOpeningPeak } from '../cycle/store/queries'
+import { makeCycleQueries, type ReplayCycleOpeningPeak } from '../cycle/store/queries'
+import { postgresWallClock } from '../db/clock'
 import { ExecutionCycleClosureStoreLive } from '../db/execution-cycle-closure-postgres'
 import { PersistedCapitalGrantStoreLive } from '../db/persisted-capital-grant'
 import { PostgresClientLive } from '../db/postgres-client'
@@ -55,7 +56,7 @@ import { utcInstantFromEpochMillis } from '../time'
 import { BacktestIssue, prepareBacktest, runBacktest } from './backtest'
 import { makeReplayExecutionRuntime } from './runtime'
 import { makeReplayBroker, ReplayBrokerFailure } from './broker'
-import { makeSimulatedExecutionClock } from './clock'
+import { makeSimulatedExecutionClock, type SimulatedExecutionClock } from './clock'
 import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
 import { makeJevStrategyRuntime } from '../strategy'
 import { readEquityExecutionTape } from './equity-execution-tape'
@@ -575,13 +576,13 @@ postgresTest(
         expect(admittedIds.has(secondDecision.contentHash)).toBe(true)
 
         const sourceManifestHash = Result.getOrThrow(canonicalHashV1Result(source))
-        const replayClock = { now: sql`execution_account_now(${prepared.identity.accountId})` }
-        const replayOpeningPeak: ReplayOpeningPeak = {
-          accountId: prepared.identity.accountId,
-          sourceManifestHash,
-          peakEquityMicros: inheritedPeakEquityMicros,
+        const replayClock = yield* makeSimulatedExecutionClock(prepared.runId, sourceManifestHash, providerClock)
+        const otherReplayClock = yield* makeSimulatedExecutionClock('f'.repeat(64), sourceManifestHash, providerClock)
+        const replayOpeningPeak: ReplayCycleOpeningPeak = {
+          clock: replayClock,
+          openingPeakEquityMicros: inheritedPeakEquityMicros,
         }
-        const replayQueries = makeCycleQueries(sql, replayClock, replayOpeningPeak)
+        const replayQueries = makeCycleQueries(sql, replayOpeningPeak)
 
         // Configured replay store admits exact opening peak before crossing and exact observed peak after crossing.
         expect(yield* replayQueries.decisionEvidenceMismatch(firstDecision)).toBeNull()
@@ -620,22 +621,61 @@ postgresTest(
           ).toBe(DecisionEvidenceMismatch.RiskContext)
         }
 
-        // Without an opening override, live/Paper admission rejects a peak above MAX(valuations.equity_micros).
-        const liveQueries = makeCycleQueries(sql)
-        expect(yield* liveQueries.decisionEvidenceMismatch(firstDecision)).toBe(DecisionEvidenceMismatch.RiskContext)
-        expect(yield* liveQueries.decisionEvidenceMismatch(secondDecision)).toBeNull()
+        // Without an opening override, live/Paper, explicit wall clock, and plain replay clock reject peaks above MAX(valuations.equity_micros).
+        for (const unconfigured of [
+          makeCycleQueries(sql),
+          makeCycleQueries(sql, postgresWallClock(sql)),
+          makeCycleQueries(sql, replayClock),
+        ]) {
+          expect(yield* unconfigured.decisionEvidenceMismatch(firstDecision)).toBe(DecisionEvidenceMismatch.RiskContext)
+          expect(yield* unconfigured.decisionEvidenceMismatch(secondDecision)).toBeNull()
+        }
 
-        // Untrusted, mismatched, or wall-clock overrides fail closed.
+        // Explicit wall-clock, cross-account SQL clock, tampered clock, and untrusted replay overrides fail closed.
         for (const misconfigured of [
-          makeCycleQueries(sql, undefined, replayOpeningPeak),
-          makeCycleQueries(sql, replayClock, { ...replayOpeningPeak, sourceManifestHash: 'f'.repeat(64) }),
-          makeCycleQueries(sql, replayClock, { ...replayOpeningPeak, accountId: `replay-${'f'.repeat(64)}` }),
-          makeCycleQueries(sql, replayClock, { ...replayOpeningPeak, accountId: 'paper-account-1' }),
-          makeCycleQueries(sql, replayClock, { ...replayOpeningPeak, peakEquityMicros: '0' }),
-          makeCycleQueries(sql, replayClock, { ...replayOpeningPeak, peakEquityMicros: '-100' }),
-          makeCycleQueries(sql, replayClock, { ...replayOpeningPeak, peakEquityMicros: 'not-a-number' }),
+          makeCycleQueries(sql, {
+            clock: postgresWallClock(sql) as unknown as SimulatedExecutionClock,
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          }),
+          makeCycleQueries(sql, {
+            clock: { ...replayClock, now: postgresWallClock(sql).now } as unknown as SimulatedExecutionClock,
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          }),
+          makeCycleQueries(sql, {
+            clock: { ...replayClock, now: sql`clock_timestamp()` },
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          }),
+          makeCycleQueries(sql, {
+            clock: otherReplayClock,
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          }),
+          makeCycleQueries(sql, {
+            clock: { ...replayClock, now: otherReplayClock.now },
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          }),
+          makeCycleQueries(sql, {
+            clock: { ...replayClock, now: sql`'2026-09-04T14:00:00.000Z'::timestamptz` },
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          }),
+          makeCycleQueries(sql, {
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          } as unknown as ReplayCycleOpeningPeak),
+          makeCycleQueries(sql, {
+            clock: { ...replayClock, sourceManifestHash: 'f'.repeat(64) },
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          }),
+          makeCycleQueries(sql, {
+            clock: { ...replayClock, accountId: 'paper-account-1' },
+            openingPeakEquityMicros: inheritedPeakEquityMicros,
+          }),
+          makeCycleQueries(sql, { clock: replayClock, openingPeakEquityMicros: '0' }),
+          makeCycleQueries(sql, { clock: replayClock, openingPeakEquityMicros: '-100' }),
+          makeCycleQueries(sql, { clock: replayClock, openingPeakEquityMicros: 'not-a-number' }),
         ]) {
           expect(yield* misconfigured.decisionEvidenceMismatch(firstDecision)).toBe(
+            DecisionEvidenceMismatch.RiskContext,
+          )
+          expect(yield* misconfigured.decisionEvidenceMismatch(secondDecision)).toBe(
             DecisionEvidenceMismatch.RiskContext,
           )
         }
@@ -664,7 +704,6 @@ postgresTest(
             Effect.succeed(observedQuoteAt(simulation.cursor.projection, symbol, atMs, quoteSource)),
           advanceToArrival: () => Effect.void,
         })
-        const clock = yield* makeSimulatedExecutionClock(prepared.runId, sourceManifestHash, providerClock)
         const invalidRuntime = yield* makeReplayExecutionRuntime({
           openingRisk: {
             riskPolicyHash: prepared.openingRisk?.riskPolicyHash ?? '0'.repeat(64),
@@ -692,7 +731,7 @@ postgresTest(
             sourceManifestHash,
           },
           cursor: Effect.succeed(simulation.cursor),
-          clock,
+          clock: replayClock,
           recordPass: () => Effect.void,
           ...prepared.input.cadence,
         }).pipe(Effect.provideService(JevClient, jevProvider), Effect.flip)

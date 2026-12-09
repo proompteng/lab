@@ -289,13 +289,11 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
     )
     const cycleStore = withWriterFenceCycleStore(
       yield* makeCycleStore(
-        input.clock,
         input.openingRisk === undefined
-          ? undefined
+          ? input.clock
           : {
-              accountId: identity.accountId,
-              sourceManifestHash: input.source.sourceManifestHash,
-              peakEquityMicros: input.openingRisk.peakEquityMicros,
+              clock: input.clock,
+              openingPeakEquityMicros: input.openingRisk.peakEquityMicros,
             },
       ),
       fence,

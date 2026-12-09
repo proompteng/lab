@@ -47,7 +47,8 @@ import { makeCycleQueries } from './queries'
 import { DecisionEvidenceMismatch } from './model'
 import { makeAuthorityPostgres } from '../../db/execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from '../../db/execution-store/observe-authority'
-import { databaseUtcInstant } from '../../db/clock'
+import { databaseUtcInstant, postgresWallClock } from '../../db/clock'
+import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 import { decideJevEntry } from '../../jev/decision'
 import { nativeJevDecisionEvidence, nativeJevFixture, nativeJevBatchResult } from '../../jev/native.test-support'
 import { decideEntryAblation } from '../../jev/entry-ablation'
@@ -1045,15 +1046,7 @@ describePostgres('PostgreSQL intraday cycle store', () => {
             riskContext: { ...riskContext, peakEquityMicros: (BigInt(equityMicros) + 1n).toString() },
           },
         })
-        const nonReplayOverride = yield* makeCycleQueries(
-          sql,
-          { now: sql`clock_timestamp()` },
-          {
-            accountId,
-            sourceManifestHash: 'a'.repeat(64),
-            peakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
-          },
-        ).decisionEvidenceMismatch({
+        const forgedPeakDocument = {
           ...document,
           bindings: {
             ...document.bindings,
@@ -1063,7 +1056,23 @@ describePostgres('PostgreSQL intraday cycle store', () => {
               peakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
             },
           },
-        })
+        }
+        const nonReplayOverride = yield* makeCycleQueries(sql, {
+          clock: {
+            accountId,
+            sourceManifestHash: 'a'.repeat(64),
+            now: sql`execution_account_now(${accountId})`,
+          } as unknown as SimulatedExecutionClock,
+          openingPeakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
+        }).decisionEvidenceMismatch(forgedPeakDocument)
+        const wallClockOverride = yield* makeCycleQueries(sql, {
+          clock: postgresWallClock(sql) as unknown as SimulatedExecutionClock,
+          openingPeakEquityMicros: (BigInt(equityMicros) + 1n).toString(),
+        }).decisionEvidenceMismatch(forgedPeakDocument)
+        const explicitWallClockForgedPeak = yield* makeCycleQueries(
+          sql,
+          postgresWallClock(sql),
+        ).decisionEvidenceMismatch(forgedPeakDocument)
         const forgedReconciliationCutoff = yield* queries.decisionEvidenceMismatch({
           ...document,
           deltaRisk: [{ facts: { state: { reconciliation: { reconciledAt: forgedReconciledAt } } } }],
@@ -1093,6 +1102,8 @@ describePostgres('PostgreSQL intraday cycle store', () => {
           forgedEquity,
           forgedPeak,
           nonReplayOverride,
+          wallClockOverride,
+          explicitWallClockForgedPeak,
           forgedPolicyHash,
           forgedReconciliationCutoff,
           nonemptyPlanMissingRiskFacts,
@@ -1116,6 +1127,8 @@ describePostgres('PostgreSQL intraday cycle store', () => {
       forgedEquity: DecisionEvidenceMismatch.RiskContext,
       forgedPeak: DecisionEvidenceMismatch.RiskContext,
       nonReplayOverride: DecisionEvidenceMismatch.RiskContext,
+      wallClockOverride: DecisionEvidenceMismatch.RiskContext,
+      explicitWallClockForgedPeak: DecisionEvidenceMismatch.RiskContext,
       forgedPolicyHash: DecisionEvidenceMismatch.RiskContext,
       forgedReconciliationCutoff: DecisionEvidenceMismatch.RiskContext,
       nonemptyPlanMissingRiskFacts: DecisionEvidenceMismatch.RiskContext,

@@ -1,9 +1,11 @@
 import { isIntradayAlphaTarget } from '../../strategy/runtime-decision'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
+import { isFragment } from 'effect/sql/Statement'
 import { postgresWallClock, type DatabaseClock } from '../../db/clock'
 import { peakEquityQuery } from '../../db/risk-valuation-query'
 import { PositiveMicrosSchema } from '../../execution/contracts'
+import type { SimulatedExecutionClock } from '../../intraday-replay/clock'
 
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
 import { Sha256Schema } from '../../schemas'
@@ -64,18 +66,64 @@ export interface CycleQueries {
 
 const REPLAY_ACCOUNT_ID_PATTERN = /^replay-[0-9a-f]{64}$/
 
-export interface ReplayOpeningPeak {
+export interface ReplayCycleOpeningPeak {
+  readonly clock: SimulatedExecutionClock
+  readonly openingPeakEquityMicros: string
+}
+
+export type CycleStoreClock = DatabaseClock | ReplayCycleOpeningPeak
+
+interface VerifiedReplayOpeningPeak {
   readonly accountId: string
   readonly sourceManifestHash: string
   readonly peakEquityMicros: string
 }
 
-export const makeCycleQueries = (
+const isReplayCycleOpeningPeak = (config: CycleStoreClock | undefined): config is ReplayCycleOpeningPeak =>
+  typeof config === 'object' && config !== null && ('clock' in config || 'openingPeakEquityMicros' in config)
+
+const isReplayClockBoundToAccount = (sql: PgClient.PgClient, clock: object, accountId: string): boolean => {
+  if (!('now' in clock) || !isFragment(clock.now)) return false
+  const [actualSql, actualParams] = sql`SELECT ${clock.now}`.compile()
+  const [expectedSql, expectedParams] = sql`SELECT execution_account_now(${accountId})`.compile()
+  return (
+    actualSql === expectedSql &&
+    expectedParams.length === 1 &&
+    expectedParams[0] === accountId &&
+    actualParams.length === 1 &&
+    actualParams[0] === accountId
+  )
+}
+
+const verifyReplayOpeningPeak = (
   sql: PgClient.PgClient,
-  clock?: DatabaseClock,
-  replayOpeningPeak?: ReplayOpeningPeak,
-): CycleQueries => {
-  const databaseClock = clock ?? postgresWallClock(sql)
+  replay: ReplayCycleOpeningPeak,
+): VerifiedReplayOpeningPeak | undefined => {
+  const clock: unknown = replay.clock
+  if (typeof clock !== 'object' || clock === null) return undefined
+  const accountId = 'accountId' in clock ? clock.accountId : undefined
+  const sourceManifestHash = 'sourceManifestHash' in clock ? clock.sourceManifestHash : undefined
+  const peakEquityMicros: unknown = replay.openingPeakEquityMicros
+  if (
+    typeof accountId !== 'string' ||
+    typeof sourceManifestHash !== 'string' ||
+    !REPLAY_ACCOUNT_ID_PATTERN.test(accountId) ||
+    !Schema.is(Sha256Schema)(sourceManifestHash) ||
+    !Schema.is(PositiveMicrosSchema)(peakEquityMicros) ||
+    !isReplayClockBoundToAccount(sql, clock, accountId)
+  )
+    return undefined
+  return { accountId, sourceManifestHash, peakEquityMicros }
+}
+
+export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock): CycleQueries => {
+  const replay = isReplayCycleOpeningPeak(clock) ? clock : undefined
+  const verifiedReplayOpeningPeak = replay === undefined ? undefined : verifyReplayOpeningPeak(sql, replay)
+  const databaseClock: DatabaseClock = isReplayCycleOpeningPeak(clock)
+    ? verifiedReplayOpeningPeak !== undefined
+      ? { now: sql`execution_account_now(${verifiedReplayOpeningPeak.accountId})` }
+      : postgresWallClock(sql)
+    : (clock ?? postgresWallClock(sql))
   // A receipt binds a verified body to a digest computed by PostgreSQL from the
   // actual row, never its claimed contentHash. Every read refreshes live guards.
   let retainedDecision:
@@ -383,30 +431,27 @@ export const makeCycleQueries = (
               LIMIT 1
             ) = ${riskContext.dayStartEquityMicros}
             AND ${
-              replayOpeningPeak === undefined
+              replay === undefined
                 ? sql`(
               SELECT max(valuation.equity_micros)::text
               FROM valuations AS valuation
               WHERE valuation.account_id = ${document.bindings.accountId}
                 AND valuation.as_of <= reconciliation.reconciled_at
             ) = ${riskContext.peakEquityMicros}`
-                : clock !== undefined &&
-                    REPLAY_ACCOUNT_ID_PATTERN.test(replayOpeningPeak.accountId) &&
-                    replayOpeningPeak.accountId === document.bindings.accountId &&
-                    Schema.is(Sha256Schema)(replayOpeningPeak.sourceManifestHash) &&
-                    Schema.is(PositiveMicrosSchema)(replayOpeningPeak.peakEquityMicros)
+                : verifiedReplayOpeningPeak !== undefined &&
+                    verifiedReplayOpeningPeak.accountId === document.bindings.accountId
                   ? sql`EXISTS (
               SELECT 1
               FROM simulated_execution_clocks AS replay_clock
               WHERE replay_clock.account_id = ${document.bindings.accountId}
-                AND replay_clock.source_manifest_hash = ${replayOpeningPeak.sourceManifestHash}
+                AND replay_clock.source_manifest_hash = ${verifiedReplayOpeningPeak.sourceManifestHash}
             )
             AND (
               ${peakEquityQuery(
                 sql,
                 document.bindings.accountId,
                 sql`reconciliation.reconciled_at`,
-                replayOpeningPeak.peakEquityMicros,
+                verifiedReplayOpeningPeak.peakEquityMicros,
               )}
             ) = ${riskContext.peakEquityMicros}`
                   : sql`false`
