@@ -108,9 +108,17 @@
 - name: AGENTS_CONTROLLER_IMAGES_DENIED
   value: {{ .Values.controller.admissionPolicy.images.denied | toJson | quote }}
 {{- end }}
-{{- if and .Values.controller.admissionPolicy.secrets.blocked (gt (len .Values.controller.admissionPolicy.secrets.blocked) 0) }}
+{{- $blockedSecrets := list }}
+{{- range (.Values.controller.admissionPolicy.secrets.blocked | default list) }}
+{{- $blockedSecrets = append $blockedSecrets . }}
+{{- end }}
+{{- if and .Values.memoryMcpGateway.enabled .Values.memoryMcpGateway.researchWriterSecretRef .Values.memoryMcpGateway.researchWriterSecretRef.name }}
+{{- $blockedSecrets = append $blockedSecrets .Values.memoryMcpGateway.researchWriterSecretRef.name }}
+{{- end }}
+{{- $blockedSecrets = uniq $blockedSecrets }}
+{{- if gt (len $blockedSecrets) 0 }}
 - name: AGENTS_CONTROLLER_BLOCKED_SECRETS
-  value: {{ .Values.controller.admissionPolicy.secrets.blocked | toJson | quote }}
+  value: {{ $blockedSecrets | toJson | quote }}
 {{- end }}
 {{- $vcsProvidersEnabled := true }}
 {{- if and (hasKey .Values "controller") (hasKey .Values.controller "vcsProviders") (hasKey .Values.controller.vcsProviders "enabled") }}

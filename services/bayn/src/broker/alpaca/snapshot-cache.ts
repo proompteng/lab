@@ -214,6 +214,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
         readonly completedAt: string
         readonly generation: number
         readonly latestFillId: string | null
+        readonly retainedFeeVersion?: string
       }
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
@@ -221,10 +222,12 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
-  ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> =>
-    permit
+  ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
+    let capturedRetainedFeeVersion: string | undefined
+    return permit
       .withPermit(
         Effect.gen(function* () {
+          capturedRetainedFeeVersion = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
           if (
@@ -235,6 +238,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
           )
             previous = undefined
           const accountActivity = fresh.accountActivity
+          const retainedFeeWitnesses = accountActivity === undefined ? fresh.retainedFeeWitnesses : undefined
           let sampledFees:
             | {
                 readonly feeVersion: string
@@ -243,30 +247,62 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
               }
             | undefined
           const paperActivities =
-            accountActivity === undefined
-              ? undefined
-              : Effect.gen(function* () {
-                  const cut = yield* accountActivity
-                  if (verifiedFees?.feeVersion === cut.feeVersion)
-                    return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
-                  if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
-                  const fees = yield* readFeePages(fresh)
-                  const confirmed = yield* accountActivity
-                  const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
-                  if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
-                    return yield* observationUnavailable(
-                      'Alpaca Activity SSE and fee authority have not converged',
-                      undefined,
-                      BrokerPollFailureReason.SnapshotRejected,
-                    )
-                  if (pendingCashFeeCount === 0) verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
-                  sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
-                  return { cut: confirmed, ...sampledFees }
-                })
+            accountActivity !== undefined
+              ? ({
+                  _tag: 'Complete',
+                  read: Effect.gen(function* () {
+                    const cut = yield* accountActivity
+                    if (verifiedFees?.feeVersion === cut.feeVersion)
+                      return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
+                    if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
+                    const fees = yield* readFeePages(fresh)
+                    const confirmed = yield* accountActivity
+                    const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
+                    if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
+                      return yield* observationUnavailable(
+                        'Alpaca Activity SSE and fee authority have not converged',
+                        undefined,
+                        BrokerPollFailureReason.SnapshotRejected,
+                      )
+                    if (pendingCashFeeCount === 0) verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
+                    sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
+                    return { cut: confirmed, ...sampledFees }
+                  }),
+                } as const)
+              : retainedFeeWitnesses !== undefined
+                ? ({
+                    _tag: 'RetainedFees',
+                    read: Effect.gen(function* () {
+                      const witnesses = yield* retainedFeeWitnesses
+                      const fees = yield* readFeePages(fresh)
+                      const confirmed = yield* retainedFeeWitnesses
+                      const pendingCashFeeCount = pendingCashFees(witnesses.feeCounts, fees, startedAt, {
+                        allowUnwitnessedRows: true,
+                      })
+                      if (
+                        confirmed.feeVersion !== witnesses.feeVersion ||
+                        (capturedRetainedFeeVersion !== undefined &&
+                          capturedRetainedFeeVersion !== witnesses.feeVersion) ||
+                        pendingCashFeeCount === undefined
+                      )
+                        return yield* observationUnavailable(
+                          'Alpaca Activity SSE and fee authority have not converged',
+                          undefined,
+                          BrokerPollFailureReason.SnapshotRejected,
+                        )
+                      capturedRetainedFeeVersion = witnesses.feeVersion
+                      return { fees, pendingCashFeeCount }
+                    }),
+                  } as const)
+                : undefined
           if (previous !== undefined) {
             if (accountActivity === undefined) {
               const latest = yield* fresh.fillActivities({ pageSize: 1, direction: SortDirection.Descending })
               if (previous.latestFillId !== (latest.value.items[0]?.activityId ?? null)) previous = undefined
+              else if (retainedFeeWitnesses !== undefined) {
+                const witnesses = yield* retainedFeeWitnesses
+                if (previous.retainedFeeVersion !== witnesses.feeVersion) previous = undefined
+              }
             } else {
               const cut = yield* accountActivity
               if (
@@ -320,6 +356,9 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
                       completedAt: exit.value.completedAt,
                       generation: ticket.generation,
                       latestFillId: exit.value.recentFills.value.items[0]?.activityId ?? null,
+                      ...(capturedRetainedFeeVersion === undefined
+                        ? {}
+                        : { retainedFeeVersion: capturedRetainedFeeVersion }),
                     }
                   : undefined
             }),
@@ -349,6 +388,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
         }),
         Effect.withSpan('broker.observation.poll'),
       )
+  }
 })
 
 export const makeProjectedBrokerRead = (
@@ -364,8 +404,12 @@ export const makeProjectedBrokerRead = (
         fresh,
         invalidate,
         reconciliationSnapshot: observations.readForReconciliation.pipe(
-          Effect.map(({ observation, complete }) => ({ snapshot: observation.snapshot, complete })),
+          Effect.map(({ observation, ...cut }) => ({ snapshot: observation.snapshot, ...cut })),
         ),
+        isReconciliationCurrent: (cut, version) =>
+          typeof cut === 'symbol'
+            ? Effect.succeed(false)
+            : (observations.isReconciliationCurrent?.(cut, version) ?? Effect.succeed(false)),
         submissionSnapshot: (intentId) =>
           observations.readForSubmit(intentId).pipe(
             Effect.map((value) => ({

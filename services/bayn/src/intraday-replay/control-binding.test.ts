@@ -7,6 +7,7 @@ import { prepareControlStudy } from './control-study'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { bindControlStudyInput, ControlStudyOpeningSchema } from './control-binding'
 import { controlBindingFixture } from './control-binding.test-support'
+import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
 
 test('binding inherits native cash and the used drawdown without pricing unknown costs at zero', () => {
   const { plan, opening, exported, source, receipt } = controlBindingFixture()
@@ -220,4 +221,34 @@ test('the first regular open uses the native strict broker-state age boundary', 
     expect(Result.isFailure(result)).toBe(expired)
     if (Result.isFailure(result)) expect(String(result.failure.cause)).toContain('fresh at the first session boundary')
   }
+})
+
+test('mechanical control studies reject replay entrySizingControl', () => {
+  const { plan, opening, exported, source, receipt } = controlBindingFixture()
+  const entrySizingControl = {
+    schemaVersion: replayEntrySizingControlSchemaVersion,
+    timeZone: 'America/New_York',
+    sessions: [{ sessionDate: '2026-09-04', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+  } as const
+  const bound = Result.getOrThrow(bindControlStudyInput(plan, opening, exported, source, receipt))
+  expect(
+    Result.isFailure(
+      bindControlStudyInput(
+        {
+          ...plan,
+          controlTemplate: {
+            ...plan.controlTemplate,
+            backtest: { ...plan.controlTemplate.backtest, entrySizingControl },
+          },
+        },
+        opening,
+        exported,
+        source,
+        receipt,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(prepareControlStudy({ ...bound, backtest: { ...bound.backtest, entrySizingControl } }, receipt)),
+  ).toBe(true)
 })

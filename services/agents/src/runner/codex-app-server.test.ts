@@ -289,6 +289,59 @@ describe('codex app-server runner adapter', () => {
     expect(log).toContain('"phase":"git_checkout","outcome":"failed"')
   })
 
+  it('preserves an explicit runner-log key when runner-result also declares a key', async () => {
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('codex-explicit-log-key-')
+    await writeFile(
+      runPath,
+      JSON.stringify({ implementation: { text: 'task' }, parameters: { repository: 'proompteng/lab', base: 'main' } }),
+    )
+    const uploadArtifacts = vi.fn(async (artifacts: Array<{ name: string; path?: string; key?: string }>) =>
+      artifacts.map((artifact) => ({
+        ...artifact,
+        url: `s3://agents-artifacts/${artifact.key}`,
+      })),
+    )
+    await expect(
+      runCodexAppServerAdapter(
+        {
+          provider: 'codex',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+          providerSpec: {
+            outputArtifacts: [
+              {
+                name: 'runner-result',
+                path: join(dir, 'result.json'),
+                key: 'agentruns/agents/run-1/uid-1/result.json',
+              },
+              {
+                name: 'runner-log',
+                path: logPath,
+                key: 'agentruns/agents/run-1/uid-1/custom.log',
+              },
+            ],
+          },
+        },
+        { prompt: 'task', cwd: join(dir, 'workspace') },
+        {
+          createClient: vi.fn(),
+          runCommand: async () => {
+            throw new Error('checkout unavailable')
+          },
+          uploadArtifacts,
+        },
+      ),
+    ).rejects.toBeInstanceOf(CodexRunnerWorkspaceError)
+    expect(uploadArtifacts).toHaveBeenCalledOnce()
+    expect(uploadArtifacts.mock.calls[0]?.[0]).toEqual([
+      {
+        name: 'runner-log',
+        path: logPath,
+        key: 'agentruns/agents/run-1/uid-1/custom.log',
+      },
+    ])
+  })
+
   it('keeps long artifact references and Unicode previews within the termination byte limit', async () => {
     const { dir, runPath, statusPath, logPath } = await makeRunFiles('runner-status-budget-')
     await writeFile(runPath, JSON.stringify({ implementation: { text: 'task' } }))

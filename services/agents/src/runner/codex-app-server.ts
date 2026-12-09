@@ -36,7 +36,8 @@ import { Cause, Context, Data, Effect, Exit, Layer, ManagedRuntime, Option } fro
 import { ensureFileDirectory } from '../../scripts/codex/lib/fs'
 import { AGENT_RUNNER_RESULT_PREVIEW_CHARS, type AgentRunnerResultPreview } from '../runner-result'
 
-import { RUNNER_LOG_SUFFIX, type RunnerTelemetry } from '../runner-telemetry'
+import { withDerivedRunnerLogKey } from '../runner-artifacts'
+import { type RunnerTelemetry } from '../runner-telemetry'
 import { encodeRunnerStatus } from '../runner-status'
 import {
   isGitHubCloneBaseUrl,
@@ -1718,12 +1719,7 @@ export const runCodexAppServerAdapter = async (
           return new CodexRunnerLogError({ operation: 'close-log', path: logPath, cause })
         }
       }
-      const resultKey = state.outputArtifacts.find((artifact) => artifact.name === 'runner-result')?.key
-      if (resultKey && logPath) {
-        state.outputArtifacts = state.outputArtifacts.map((artifact) =>
-          artifact.name === 'runner-log' ? { ...artifact, key: `${resultKey}${RUNNER_LOG_SUFFIX}` } : artifact,
-        )
-      }
+      state.outputArtifacts = withDerivedRunnerLogKey(state.outputArtifacts, Boolean(logPath))
       const upload = options.uploadArtifacts ?? uploadOutputArtifacts
       const uploadMatching = async (isLog: boolean, uploadSignal: AbortSignal) => {
         const artifacts = state.outputArtifacts.filter((artifact) => (artifact.name === 'runner-log') === isLog)

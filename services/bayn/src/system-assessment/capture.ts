@@ -61,8 +61,14 @@ import { derivePreparedAlphaBaselineSources } from './alpha-baseline-witness'
 
 const readSnapshotTime = (sql: PgClient.PgClient) =>
   Effect.gen(function* () {
+    // Attest visibility after acquiring the snapshot and round the upper bound up to milliseconds.
     const times = yield* Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ asOf: UtcInstantSchema })))(
-      yield* sql`SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "asOf"`,
+      yield* sql`
+        WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS at FROM pg_current_snapshot())
+        SELECT to_char((date_trunc('milliseconds', at) +
+          CASE WHEN at > date_trunc('milliseconds', at) THEN interval '1 millisecond' ELSE interval '0' END)
+          AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "asOf"
+        FROM observed`,
     )
     const clock = times[0]
     if (clock === undefined)
@@ -193,6 +199,27 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
               definition.authorityGenerationHash,
             ),
           )
+          const incumbentExecution =
+            registration.schemaVersion === 'bayn.system-registration.v7' &&
+            definition.policy === JevResearchPolicy.Incumbent
+              ? {
+                  orders: yield* Effect.fromResult(
+                    captureExecutionOrders(
+                      plans,
+                      yield* readSystemExecutionOrders(scope),
+                      accountIdentity.accountId,
+                      definition.authorityGenerationHash,
+                    ),
+                  ),
+                  mutations: yield* readSystemMutationEvidence(
+                    accountIdentity.accountId,
+                    definition.authorityGenerationHash,
+                    first.openAt,
+                  ),
+                  decisionAdmissions: yield* readSystemDecisionAdmissions({ ...scope, openAt: first.openAt }),
+                  decisionVisibilityObserved: true as const,
+                }
+              : undefined
           const cashObservations = yield* readSystemCashObservations(accountIdentity.accountId, {
             accountBindingHash: definition.accountBindingHash,
             openAt: first.openAt,
@@ -312,6 +339,7 @@ export const captureSystemSourceCut = (config: ForwardPerformanceConfig, registr
             decisions,
             protectionIntents,
             fills,
+            ...(incumbentExecution === undefined ? {} : { execution: incumbentExecution }),
             accountMarks,
             cashObservations,
             ...(settlementAnchors === undefined ? {} : { settlementAnchors }),

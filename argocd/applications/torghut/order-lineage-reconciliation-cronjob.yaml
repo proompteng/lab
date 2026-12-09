@@ -88,11 +88,11 @@ spec:
                 - name: SIM_DB_DSN
                   value: postgresql://$(TORGHUT_SIM_DB_USER):$(TORGHUT_SIM_DB_PASSWORD)@$(TORGHUT_SIM_DB_HOST):$(TORGHUT_SIM_DB_PORT)/torghut_sim_default
                 - name: TORGHUT_VERSION
-                  value: kargo-sha-4a8ab30f53d6303a380e49d37a6eea380a048dd3
+                  value: kargo-sha-8d4c54a8ec2ed019b7031fd8a3e4cbefcef20aa9
                 - name: TORGHUT_COMMIT
-                  value: 4a8ab30f53d6303a380e49d37a6eea380a048dd3
+                  value: 8d4c54a8ec2ed019b7031fd8a3e4cbefcef20aa9
                 - name: TORGHUT_IMAGE_DIGEST
-                  value: sha256:e706f66da9cc90c3ba8f5cbb8f446e8da96b5ebaa92abcb58b3ae03fa845dd68
+                  value: sha256:13ef47125380248dd0c90e96651ceb4dd5d93373a6b0bb253a7543d276190b0f
                 - name: TORGHUT_REQUIRED_IMAGE_PLATFORMS
                   value: linux/amd64,linux/arm64
                 - name: TORGHUT_OBSERVED_IMAGE_PLATFORMS

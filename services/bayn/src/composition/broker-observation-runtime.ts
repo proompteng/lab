@@ -25,8 +25,8 @@ import { layer as brokerSessionLayer, BrokerSession } from '../broker/alpaca/ses
 import { alpacaHttpLayer, make as makeAlpacaRead } from '../broker/alpaca/http'
 import {
   brokerObservationQuotaWindowMs,
+  brokerReadBackoffUntil,
   makeBrokerObservationBudget,
-  protectionReadBackoffUntil,
 } from '../broker/alpaca/poll-budget'
 import { brokerSnapshotCacheConfig, makeBrokerObservationCapture } from '../broker/alpaca/snapshot-cache'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
@@ -282,23 +282,24 @@ export const acquireBrokerObservationRuntime = (
         ),
       ),
     )
-    const accountActivity =
+    const runStoreActivity = <A>(
+      read: (value: ReturnType<typeof makeBrokerObservationStore>) => Effect.Effect<A, BrokerReadError>,
+    ): Effect.Effect<A, BrokerReadError> =>
+      Effect.promise((signal) => managed.runPromiseExit(Effect.flatMap(store, read), { signal })).pipe(
+        Effect.flatMap((exit) => (Exit.isSuccess(exit) ? Effect.succeed(exit.value) : Effect.failCause(exit.cause))),
+        Effect.mapError((cause) =>
+          cause instanceof BrokerReadError
+            ? cause
+            : observationUnavailable('Durable Activity SSE storage is unavailable', cause),
+        ),
+      )
+    const sandboxActivity =
       plan.config.alpaca.environment === BrokerEnvironment.Sandbox
-        ? Effect.promise((signal) =>
-            managed.runPromiseExit(
-              Effect.flatMap(store, (value) => value.readAccountActivity),
-              { signal },
-            ),
-          ).pipe(
-            Effect.flatMap((exit) =>
-              Exit.isSuccess(exit) ? Effect.succeed(exit.value) : Effect.failCause(exit.cause),
-            ),
-            Effect.mapError((cause) =>
-              cause instanceof BrokerReadError
-                ? cause
-                : observationUnavailable('Durable Activity SSE storage is unavailable', cause),
-            ),
-          )
+        ? {
+            state: runStoreActivity((value) => value.readAccountActivityState),
+            ready: runStoreActivity((value) => value.readAccountActivity),
+            retainedFeeWitnesses: runStoreActivity((value) => value.readRetainedFeeWitnesses),
+          }
         : undefined
     const observeProjectionBacklog = Effect.promise((signal) =>
       managed.runPromise(
@@ -500,7 +501,7 @@ export const acquireBrokerObservationRuntime = (
                     Effect.tap((value) =>
                       Clock.currentTimeMillis.pipe(
                         Effect.flatMap((now) =>
-                          Ref.update(brokerBackoff, (until) => Math.max(until, protectionReadBackoffUntil(value, now))),
+                          Ref.update(brokerBackoff, (until) => Math.max(until, brokerReadBackoffUntil(value, now))),
                         ),
                       ),
                     ),
@@ -585,11 +586,13 @@ export const acquireBrokerObservationRuntime = (
                       Effect.gen(function* () {
                         const session = yield* BrokerSession
                         sessionVerified = true
-                        if (accountActivity === undefined)
+                        if (sandboxActivity === undefined)
                           return yield* broker.capture(session.read, ticket, captureTimeoutMs)
-                        const durableActivity = yield* accountActivity.pipe(Effect.option)
+                        const durableActivity = yield* sandboxActivity.state
                         return yield* broker.capture(
-                          Option.isNone(durableActivity) ? session.read : { ...session.read, accountActivity },
+                          durableActivity._tag === 'Ready'
+                            ? { ...session.read, accountActivity: sandboxActivity.ready }
+                            : { ...session.read, retainedFeeWitnesses: sandboxActivity.retainedFeeWitnesses },
                           ticket,
                           captureTimeoutMs,
                         )
