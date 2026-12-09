@@ -46,6 +46,7 @@ import {
   decideBrokerActivityEvent,
   decideBrokerActivityHeartbeat,
   type AccountActivityCut,
+  type AccountActivityReadState,
   type BrokerActivityCatchupResult,
   type BrokerActivityCatchupComplete,
   type BrokerActivityCursorState,
@@ -53,9 +54,11 @@ import {
   type BrokerActivityHeartbeat,
   type BrokerActivityHeartbeatReceipt,
   type BrokerActivityProjection,
+  type BrokerActivityReadyCursorState,
   type BrokerActivityRecordResult,
   type BrokerActivityReceipt,
   type BrokerActivityPersistenceResult,
+  type RetainedFeeWitnesses,
 } from '../broker/activities'
 
 const materializationBytes = Metric.histogram('bayn_broker_materialization_bytes', {
@@ -815,11 +818,27 @@ export const makeBrokerObservationStore = (
       ),
     )
   let activityView: AccountActivityCut | undefined
-  const readAccountActivity: Effect.Effect<AccountActivityCut, BrokerReadError> = run(
+  const activeActivityFees = sql`SELECT projection.source_event_id AS "sourceEventId", projection.fee_key AS key
+    FROM broker_activity_event_projections AS projection
+    WHERE projection.account_id = ${accountId} AND projection.outcome = 'FEE'
+      AND NOT EXISTS (
+        SELECT 1 FROM broker_activity_event_projections AS reversal
+        WHERE reversal.account_id = projection.account_id AND reversal.previous_ref_id = projection.ref_id
+          AND reversal.outcome IN ('FILL','FEE','BUST')
+      )
+    ORDER BY projection.source_event_id COLLATE "C"`.pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(ActivityFeeRows, strictParseOptions)),
+  )
+  const summarizeActivityFees = (
+    fees: readonly { readonly sourceEventId: string; readonly key: string }[],
+  ): RetainedFeeWitnesses => {
+    const feeVersion = sha256(fees.map(({ sourceEventId, key }) => `${sourceEventId}\n${key}`).join('\n\n'))
+    const feeCounts = new Map<string, number>()
+    for (const { key } of fees) feeCounts.set(key, (feeCounts.get(key) ?? 0) + 1)
+    return { feeVersion, feeCounts }
+  }
+  const readReadyAccountActivity = (cursor: BrokerActivityReadyCursorState) =>
     Effect.gen(function* () {
-      const cursor = (yield* cursorRows)[0]
-      if (cursor === undefined || !brokerActivityCursorIsReady(cursor, sourceRevision))
-        return yield* observationUnavailable('Durable Activity SSE fill and fee projection is not ready and complete')
       const version = sha256(`${cursor.cursor ?? 'empty'}\n${cursor.sourceRevision}`)
       // At a verified cursor the projections are immutable. Liveness still comes from the fresh cursor read.
       if (activityView?.version === version)
@@ -841,17 +860,7 @@ export const makeBrokerObservationStore = (
         ORDER BY projection.source_event_id COLLATE "C"`.pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(ActivityFillRows, strictParseOptions)),
       )
-      const fees = yield* sql`SELECT projection.source_event_id AS "sourceEventId", projection.fee_key AS key
-        FROM broker_activity_event_projections AS projection
-        WHERE projection.account_id = ${accountId} AND projection.outcome = 'FEE'
-          AND NOT EXISTS (
-            SELECT 1 FROM broker_activity_event_projections AS reversal
-            WHERE reversal.account_id = projection.account_id AND reversal.previous_ref_id = projection.ref_id
-              AND reversal.outcome IN ('FILL','FEE','BUST')
-          )
-        ORDER BY projection.source_event_id COLLATE "C"`.pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(ActivityFeeRows, strictParseOptions)),
-      )
+      const fees = yield* activeActivityFees
       const confirmedCursor = (yield* cursorRows)[0]
       if (
         confirmedCursor === undefined ||
@@ -860,9 +869,7 @@ export const makeBrokerObservationStore = (
       )
         return yield* observationUnavailable('Durable Activity SSE prefix changed while materializing its projection')
       const observedAt = yield* currentUtcInstant
-      const feeVersion = sha256(fees.map(({ sourceEventId, key }) => `${sourceEventId}\n${key}`).join('\n\n'))
-      const feeCounts = new Map<string, number>()
-      for (const { key } of fees) feeCounts.set(key, (feeCounts.get(key) ?? 0) + 1)
+      const { feeVersion, feeCounts } = summarizeActivityFees(fees)
       activityView = {
         version,
         feeVersion,
@@ -879,6 +886,24 @@ export const makeBrokerObservationStore = (
         },
       }
       return activityView
+    })
+  const readAccountActivity: Effect.Effect<AccountActivityCut, BrokerReadError> = run(
+    Effect.gen(function* () {
+      const cursor = (yield* cursorRows)[0]
+      if (cursor === undefined || !brokerActivityCursorIsReady(cursor, sourceRevision))
+        return yield* observationUnavailable('Durable Activity SSE fill and fee projection is not ready and complete')
+      return yield* readReadyAccountActivity(cursor)
+    }),
+  )
+  const readRetainedFeeWitnesses: Effect.Effect<RetainedFeeWitnesses, BrokerReadError> = run(
+    activeActivityFees.pipe(Effect.map(summarizeActivityFees)),
+  )
+  const readAccountActivityState: Effect.Effect<AccountActivityReadState, BrokerReadError> = run(
+    Effect.gen(function* () {
+      const cursor = (yield* cursorRows)[0]
+      if (cursor !== undefined && brokerActivityCursorIsReady(cursor, sourceRevision))
+        return { _tag: 'Ready', cut: yield* readReadyAccountActivity(cursor) } as const
+      return { _tag: 'RetainedFeesOnly', witnesses: summarizeActivityFees(yield* activeActivityFees) } as const
     }),
   )
   const isSessionBoundaryCovered = (sessionId: string) =>
@@ -1494,6 +1519,8 @@ export const makeBrokerObservationStore = (
     recordActivityCatchup,
     recordActivityHeartbeat,
     readAccountActivity,
+    readRetainedFeeWitnesses,
+    readAccountActivityState,
     isNotificationCovered,
     isSessionBoundaryCovered,
     readNotification,

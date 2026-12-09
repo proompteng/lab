@@ -33,8 +33,11 @@ transaction. An acknowledged hint alone does not pin the sender's opportunity. K
 receipt clocks; it cannot recover a lost, unselected pre-crash arrival time or guarantee every historical opportunity.
 
 The audit journal independently keeps its existing 256 KiB size batching and one-second short-tail durability timer;
-quotes do not create individual database commits. Its bounded queue, exact-chunk retries and backpressure remain in
-force. Audit records retain their original bytes and availability without becoming an advisory delivery queue.
+quotes do not create individual database commits. Default lossless callers retain bounded-queue backpressure and
+exact-chunk retries; the live execution worker uses `overflow: 'fail-incomplete'` with bounded uncompressed staging
+(16 MiB), off-thread `zlib.gzip` compression, and the 64 MiB compressed queue so a stalled database or extreme IEX burst
+marks capture `INCOMPLETE` and releases buffered chunks immediately instead of blocking live market projection. Audit
+records retain their original bytes and availability without becoming an advisory delivery queue.
 
 Kafka incorporation and SDK fetch/offset progress now trigger bootstrap checks directly. The original per-epoch
 bootstrap deadline remains a timer; there is no one-second readiness-discovery loop. A replacement epoch still
@@ -73,8 +76,13 @@ so it does not write OffsetCommit requests. An offset-coordinator write failure 
 projection. Assignment, heartbeat and fetch failures still invalidate the epoch and require reconstruction.
 Durable decision snapshots retain their source cuts and PostgreSQL references independently of the ephemeral consumer.
 
-The live worker keeps its Kafka projection in memory. Historical research can use original delivery files
-that were previously exported, preserving consumer order, bytes, and availability times.
+The live worker keeps its Kafka projection in memory by default (`BAYN_NATIVE_ARRIVAL_CAPTURE=false`). Setting
+`BAYN_NATIVE_ARRIVAL_CAPTURE=true` on a Kafka-configured execution worker opts that worker into the existing scoped
+single-connection PostgreSQL arrival journal (`native_arrival_epochs`, `native_arrival_chunks`, `native_arrival_ends`)
+outside the trading writer fence, binding the embedded execution build, bootstrap bounds, and market sources so
+upcoming bounded cohorts can be sealed read-only with `bayn-native-arrival-export` before hot retention expires.
+Historical research can use original delivery files that were exported from these tables, preserving consumer order,
+bytes, and availability times.
 
 The projection retains 391 equity bar minutes (121 for crypto), 512
 quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Discarded rejection cutoffs
