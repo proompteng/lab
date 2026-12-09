@@ -4,13 +4,15 @@ import type { KafkaBootstrapEvidence } from './bootstrap'
 import type { MarketSources } from './raw-events'
 import { reportNativeArrivalFailure } from '../../error-tracking'
 import {
-  compressNativeArrivalPayloadAsync,
+  compressEncodedNativeArrivalPayloadAsync,
   makeNativeArrivalChunk,
   nativeArrival,
   NativeArrivalCaptureError,
   sealNativeArrivalChunk,
+  type CompressedNativeArrivalPayload,
   type NativeArrival,
   type NativeArrivalChunk,
+  type NativeArrivalChunkBounds,
   type NativeArrivalEpoch,
   type NativeArrivalObservation,
 } from './native-arrival'
@@ -58,9 +60,11 @@ export type NativeArrivalCaptureFactory = (
 ) => Effect.Effect<NativeArrivalCapture, NativeArrivalCaptureError, Scope.Scope>
 
 interface StagedArrivalBatch {
-  readonly records: readonly NativeArrival[]
-  readonly lines: readonly string[]
-  readonly bytes: number
+  readonly bounds: NativeArrivalChunkBounds
+  readonly uncompressedBytes: number
+  utf8: Uint8Array | null
+  started: boolean
+  compressedPayload: CompressedNativeArrivalPayload | undefined
 }
 
 const maxChunkUncompressedBytes = 4 * 1024 * 1024
@@ -78,13 +82,19 @@ export const makeNativeArrivalJournal = (
     const failIncomplete = overflowPolicy === 'fail-incomplete'
     const maxStagedBytes = Math.min(bounds.queueBytes, maxUncompressedStagedBytes)
     const wake = yield* Queue.dropping<void>(1)
-    const compressWake = yield* Queue.dropping<void>(1)
+    const compressWake = yield* Queue.dropping<void>(asyncCompressionConcurrency)
     const space = yield* Queue.dropping<void>(1)
     const buffer = yield* Semaphore.make(1)
     let state: 'RECORDING' | 'INCOMPLETE' | 'STOPPED' = 'RECORDING'
     let failure: NativeArrivalCaptureError | undefined
     let records: NativeArrival[] = []
     let lines: string[] = []
+    let lineBounds: {
+      firstConsumerSequence: number
+      lastConsumerSequence: number
+      firstAvailableAtMs: number
+      lastAvailableAtMs: number
+    } | null = null
     let recordBytes = 0
     let lastObservedAvailableAtMs: number | undefined
     let ordinal = 0
@@ -95,6 +105,8 @@ export const makeNativeArrivalJournal = (
     let queuedBytes = 0
     let inFlightCount = 0
     let stagedBytes = 0
+    let stagedCompressedBytes = 0
+    let nextToCompress = 0
     const staged: StagedArrivalBatch[] = []
     const pending: NativeArrivalChunk[] = []
     const fail = (cause: NativeArrivalCaptureError) => {
@@ -103,15 +115,18 @@ export const makeNativeArrivalJournal = (
       state = 'INCOMPLETE'
       records = []
       lines = []
+      lineBounds = null
       recordBytes = 0
       staged.length = 0
+      nextToCompress = 0
       stagedBytes = 0
+      stagedCompressedBytes = 0
       if (failIncomplete && pending.length > inFlightCount) {
         const dropped = pending.splice(inFlightCount)
         for (const chunk of dropped) queuedBytes -= chunk.compressed.byteLength
       }
       Queue.offerUnsafe(wake, undefined)
-      Queue.offerUnsafe(compressWake, undefined)
+      for (let i = 0; i < asyncCompressionConcurrency; i++) Queue.offerUnsafe(compressWake, undefined)
       Queue.offerUnsafe(space, undefined)
     }
     let reportedFailure = false
@@ -127,12 +142,12 @@ export const makeNativeArrivalJournal = (
         )
       })
     const stageRecords = (): NativeArrivalCaptureError | undefined => {
-      if (state !== 'RECORDING' || records.length === 0) return undefined
-      const batchRecords = records
+      if (state !== 'RECORDING' || lines.length === 0 || lineBounds === null) return undefined
       const batchLines = lines
+      const batchBounds = lineBounds
       const batchBytes = recordBytes
-      records = []
       lines = []
+      lineBounds = null
       recordBytes = 0
       if (staged.length > 0 && stagedBytes + batchBytes > maxStagedBytes) {
         const cause = new NativeArrivalCaptureError({
@@ -141,8 +156,15 @@ export const makeNativeArrivalJournal = (
         fail(cause)
         return cause
       }
-      staged.push({ records: batchRecords, lines: batchLines, bytes: batchBytes })
-      stagedBytes += batchBytes
+      const utf8 = Buffer.from(batchLines.join(''), 'utf8')
+      staged.push({
+        bounds: batchBounds,
+        uncompressedBytes: utf8.byteLength,
+        utf8,
+        started: false,
+        compressedPayload: undefined,
+      })
+      stagedBytes += utf8.byteLength
       Queue.offerUnsafe(compressWake, undefined)
       return undefined
     }
@@ -150,40 +172,91 @@ export const makeNativeArrivalJournal = (
       const overflow = stageRecords()
       return overflow === undefined ? Effect.void : reportFailure(overflow)
     })
-    const compressStaged = Effect.gen(function* () {
-      while (state === 'RECORDING' && staged.length > 0) {
-        const batch = staged.slice(0, asyncCompressionConcurrency)
-        const payloads = yield* Effect.forEach(
-          batch,
-          (item) => compressNativeArrivalPayloadAsync(item.records, item.lines).pipe(Effect.result),
-          { concurrency: asyncCompressionConcurrency },
-        )
-        if (state !== 'RECORDING') return
-        for (let index = 0; index < batch.length; index++) {
-          const item = batch[index]
-          const payload = payloads[index]
-          if (item === undefined || payload === undefined) break
-          if (Result.isFailure(payload)) return yield* reportFailure(payload.failure)
-          const chunk = sealNativeArrivalChunk(epoch, ordinal, previousHash, payload.success)
-          if (Result.isFailure(chunk)) return yield* reportFailure(chunk.failure)
-          staged.shift()
-          stagedBytes -= item.bytes
-          if (chunk.success.compressed.byteLength > bounds.queueBytes)
-            return yield* reportFailure(
-              new NativeArrivalCaptureError({
-                message: 'Native arrival chunk exceeds the compressed queue byte bound',
-              }),
-            )
-          if (queuedBytes + chunk.success.compressed.byteLength > bounds.queueBytes)
-            return yield* reportFailure(
-              new NativeArrivalCaptureError({ message: 'Native arrival compressed queue byte bound exceeded' }),
-            )
-          pending.push(chunk.success)
-          queuedBytes += chunk.success.compressed.byteLength
-          ordinal++
-          previousHash = chunk.success.contentHash
+    const sealReadyStaged = (): NativeArrivalCaptureError | undefined => {
+      let sealedAny = false
+      while (state === 'RECORDING') {
+        const head = staged[0]
+        if (head === undefined || head.compressedPayload === undefined) break
+        const chunk = sealNativeArrivalChunk(epoch, ordinal, previousHash, head.compressedPayload)
+        if (Result.isFailure(chunk)) return chunk.failure
+        staged.shift()
+        if (nextToCompress > 0) nextToCompress--
+        stagedCompressedBytes -= chunk.success.compressed.byteLength
+        pending.push(chunk.success)
+        queuedBytes += chunk.success.compressed.byteLength
+        ordinal++
+        previousHash = chunk.success.contentHash
+        sealedAny = true
+      }
+      if (sealedAny) Queue.offerUnsafe(wake, undefined)
+      return undefined
+    }
+    const claimNextStaged = (): StagedArrivalBatch | undefined => {
+      while (nextToCompress < staged.length) {
+        const candidate = staged[nextToCompress]
+        nextToCompress++
+        if (candidate !== undefined && !candidate.started && candidate.compressedPayload === undefined) {
+          candidate.started = true
+          return candidate
         }
-        Queue.offerUnsafe(wake, undefined)
+      }
+      return undefined
+    }
+    const compressItem = (item: StagedArrivalBatch) =>
+      Effect.gen(function* () {
+        const utf8 = item.utf8
+        if (utf8 === null) return
+        const payload = yield* compressEncodedNativeArrivalPayloadAsync(item.bounds, utf8).pipe(Effect.result)
+        if (state !== 'RECORDING') return
+        if (Result.isFailure(payload)) return yield* reportFailure(payload.failure)
+        item.utf8 = null
+        stagedBytes -= item.uncompressedBytes
+        const compressedBytes = payload.success.compressed.byteLength
+        if (compressedBytes > bounds.queueBytes)
+          return yield* reportFailure(
+            new NativeArrivalCaptureError({
+              message: 'Native arrival chunk exceeds the compressed queue byte bound',
+            }),
+          )
+        if (queuedBytes + stagedCompressedBytes + compressedBytes > bounds.queueBytes)
+          return yield* reportFailure(
+            new NativeArrivalCaptureError({ message: 'Native arrival compressed queue byte bound exceeded' }),
+          )
+        stagedCompressedBytes += compressedBytes
+        item.compressedPayload = payload.success
+        const sealError = sealReadyStaged()
+        if (sealError !== undefined) return yield* reportFailure(sealError)
+      })
+    const compressAvailableStaged = Effect.gen(function* () {
+      while (state === 'RECORDING') {
+        const item = claimNextStaged()
+        if (item === undefined) break
+        yield* compressItem(item)
+      }
+    })
+    const compressRemainingStaged = Effect.gen(function* () {
+      if (state !== 'RECORDING') return
+      const sealError = sealReadyStaged()
+      if (sealError !== undefined) return yield* reportFailure(sealError)
+      if (staged.length === 0) return
+      let remaining = 0
+      for (const item of staged) {
+        if (item.compressedPayload === undefined) {
+          item.started = false
+          remaining++
+        }
+      }
+      if (remaining === 0) return
+      nextToCompress = 0
+      const concurrency = Math.min(asyncCompressionConcurrency, remaining)
+      yield* Effect.forEach(
+        Array.from({ length: concurrency }, (_, index) => index),
+        () => compressAvailableStaged,
+        { concurrency, discard: true },
+      )
+      if (state === 'RECORDING') {
+        const finalSealError = sealReadyStaged()
+        if (finalSealError !== undefined) return yield* reportFailure(finalSealError)
       }
     })
     const flushBackpressure = (draining = false) =>
@@ -260,21 +333,25 @@ export const makeNativeArrivalJournal = (
       ),
       Effect.forkScoped,
     )
-    const compressor = failIncomplete
-      ? yield* Effect.forever(Queue.take(compressWake).pipe(Effect.andThen(compressStaged))).pipe(
-          Effect.onExit((exit) =>
-            closing || state !== 'RECORDING'
-              ? Effect.void
-              : reportFailure(
-                  new NativeArrivalCaptureError({
-                    message: 'Native arrival compressor stopped before owner shutdown',
-                    cause: Exit.isFailure(exit) ? exit.cause : undefined,
-                  }),
-                ),
-          ),
-          Effect.forkScoped,
+    const compressors = failIncomplete
+      ? yield* Effect.forEach(
+          Array.from({ length: asyncCompressionConcurrency }, (_, index) => index),
+          () =>
+            Effect.forever(Queue.take(compressWake).pipe(Effect.andThen(compressAvailableStaged))).pipe(
+              Effect.onExit((exit) =>
+                closing || state !== 'RECORDING'
+                  ? Effect.void
+                  : reportFailure(
+                      new NativeArrivalCaptureError({
+                        message: 'Native arrival compressor stopped before owner shutdown',
+                        cause: Exit.isFailure(exit) ? exit.cause : undefined,
+                      }),
+                    ),
+              ),
+              Effect.forkScoped,
+            ),
         )
-      : undefined
+      : []
     const ticker = yield* Effect.forever(
       Effect.sleep('1 second').pipe(
         Effect.andThen(failIncomplete ? flushStaged : buffer.withPermit(flushBackpressure())),
@@ -285,14 +362,14 @@ export const makeNativeArrivalJournal = (
         closing = true
         Queue.offerUnsafe(space, undefined)
         yield* Fiber.interrupt(ticker)
-        if (compressor !== undefined) yield* Fiber.interrupt(compressor)
+        if (compressors.length > 0) yield* Fiber.interruptAll(compressors)
         yield* Fiber.interrupt(worker)
         yield* drain
         if (failIncomplete) {
-          yield* compressStaged
+          yield* compressRemainingStaged
           yield* drain
           yield* flushStaged
-          yield* compressStaged
+          yield* compressRemainingStaged
           if (failure !== undefined && !reportedFailure) yield* reportFailure(failure)
           yield* drain
         } else {
@@ -380,7 +457,17 @@ export const makeNativeArrivalJournal = (
               }
               if (state !== 'RECORDING') return Effect.void
               lastObservedAvailableAtMs = input.availableAtMs
-              records.push(record)
+              if (lineBounds === null) {
+                lineBounds = {
+                  firstConsumerSequence: record.receipt.consumerSequence,
+                  lastConsumerSequence: record.receipt.consumerSequence,
+                  firstAvailableAtMs: record.availableAtMs,
+                  lastAvailableAtMs: record.availableAtMs,
+                }
+              } else {
+                lineBounds.lastConsumerSequence = record.receipt.consumerSequence
+                lineBounds.lastAvailableAtMs = record.availableAtMs
+              }
               lines.push(line)
               recordBytes += bytes
               if (recordBytes >= bounds.chunkBytes) {
@@ -422,7 +509,7 @@ export const makeNativeArrivalJournal = (
         status: state,
         observedConsumerSequence: observedSequence,
         durableConsumerSequence: durableSequence,
-        queuedCompressedBytes: queuedBytes,
+        queuedCompressedBytes: queuedBytes + stagedCompressedBytes,
         failure: failure?.message ?? null,
       }),
     }

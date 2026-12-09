@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { randomBytes } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -6,11 +7,13 @@ import fc from 'fast-check'
 
 import { sha256, canonicalHashV1Result } from '../../hash'
 import {
+  compressEncodedNativeArrivalPayloadAsync,
   decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
   makeNativeArrivalChunkAsync,
   nativeArrival,
   NativeArrivalCaptureError,
+  sealNativeArrivalChunk,
   type NativeArrivalChunk,
 } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalEnd, type NativeArrivalStore } from './native-arrival-journal'
@@ -1060,3 +1063,160 @@ test.each(['fail-incomplete', 'backpressure'] as const)(
     ])
   },
 )
+
+test('compressEncodedNativeArrivalPayloadAsync rejects invalid bounds and matches async chunk output', async () => {
+  const records = [
+    nativeArrival(epoch, observation(1, 'αβγ-non-ascii')),
+    nativeArrival(epoch, observation(2, sha256('second-encoded'))),
+  ]
+  const syncChunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
+  const asyncChunk = await Effect.runPromise(makeNativeArrivalChunkAsync(epoch, 0, null, records))
+  const utf8 = Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join(''), 'utf8')
+  const payload = await Effect.runPromise(
+    compressEncodedNativeArrivalPayloadAsync(
+      {
+        firstConsumerSequence: 1,
+        lastConsumerSequence: 2,
+        firstAvailableAtMs: records[0]!.availableAtMs,
+        lastAvailableAtMs: records[1]!.availableAtMs,
+      },
+      utf8,
+    ),
+  )
+  const sealed = Result.getOrThrow(sealNativeArrivalChunk(epoch, 0, null, payload))
+  expect(sealed.header).toEqual(asyncChunk.header)
+  expect(sealed.contentHash).toBe(asyncChunk.contentHash)
+  expect(Buffer.compare(sealed.compressed, asyncChunk.compressed)).toBe(0)
+  expect(sealed.header.recordsHash).toBe(syncChunk.header.recordsHash)
+  expect(sealed.header.uncompressedBytes).toBe(syncChunk.header.uncompressedBytes)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(sealed))).toEqual(records)
+
+  const invalidCases = [
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 0, lastConsumerSequence: 1, firstAvailableAtMs: 1_000, lastAvailableAtMs: 1_001 },
+      utf8,
+    ),
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 2, lastConsumerSequence: 1, firstAvailableAtMs: 1_000, lastAvailableAtMs: 1_001 },
+      utf8,
+    ),
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 1, lastConsumerSequence: 2, firstAvailableAtMs: 1_002, lastAvailableAtMs: 1_001 },
+      utf8,
+    ),
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 1, lastConsumerSequence: 1, firstAvailableAtMs: 1_000, lastAvailableAtMs: 1_000 },
+      Buffer.alloc(0),
+    ),
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 1, lastConsumerSequence: 1, firstAvailableAtMs: 1_000, lastAvailableAtMs: 1_000 },
+      Buffer.alloc(4 * 1024 * 1024 + 1, 0x61),
+    ),
+  ]
+  for (const invalid of invalidCases) {
+    const result = await Effect.runPromise(invalid.pipe(Effect.result))
+    expect(Result.isFailure(result)).toBe(true)
+  }
+})
+
+test('fail-incomplete sustains high-entropy bursts and a large head record without staging overflow, preserving exact FIFO order', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const largeHighEntropy = observation(1, randomBytes(960 * 1024).toString('base64'))
+  const smallHighEntropyPool = Array.from({ length: 64 }, () => randomBytes(1_024).toString('base64'))
+  const burstRecords = 6_400 // > 24 MiB uncompressed NDJSON (> 1.5x the 16 MiB staging bound)
+  const expectedTotal = burstRecords + 1
+  const capture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 256 * 1024,
+          queueBytes: 64 * 1024 * 1024,
+          overflow: 'fail-incomplete',
+        })
+        yield* capture.observe(largeHighEntropy)
+        for (let index = 0; index < burstRecords; index++) {
+          // Simulate projection work between chunk boundaries so event-loop turns overlap async gzip.
+          if (index % 64 === 0) {
+            const until = performance.now() + 2
+            while (performance.now() < until) {
+              // intentional bounded CPU work between yields
+            }
+          }
+          yield* capture.observe(observation(index + 2, smallHighEntropyPool[index % smallHighEntropyPool.length]))
+        }
+        return capture
+      }),
+    ),
+  )
+  expect(capture.status()).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: expectedTotal,
+    durableConsumerSequence: expectedTotal,
+    queuedCompressedBytes: 0,
+    failure: null,
+  })
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: expectedTotal,
+    durableConsumerSequence: expectedTotal,
+    lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+    reason: null,
+    consumerScopeCompleted: true,
+  })
+  let expectedSequence = 1
+  let previousHash: string | null = null
+  for (const [ordinal, chunk] of chunks.entries()) {
+    expect(chunk.header.ordinal).toBe(ordinal)
+    expect(chunk.header.previousHash).toBe(previousHash)
+    const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk))
+    for (const record of decoded) {
+      expect(record.receipt.consumerSequence).toBe(expectedSequence)
+      expectedSequence++
+    }
+    previousHash = chunk.contentHash
+  }
+  expect(expectedSequence - 1).toBe(expectedTotal)
+}, 15_000)
+
+test('interrupting a fail-incomplete journal mid-pipelined compression seals the exact observed prefix without duplication', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const pool = Array.from({ length: 16 }, (_, idx) => `${sha256(`interrupt-${idx}`)}`.repeat(128))
+  let observed = 0
+  const exit = await Effect.runPromiseExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 64 * 1024,
+          queueBytes: 64 * 1024 * 1024,
+          overflow: 'fail-incomplete',
+        })
+        for (let sequence = 1; sequence <= 128; sequence++) {
+          yield* capture.observe(observation(sequence, pool[sequence % pool.length]))
+        }
+        observed = capture.status().observedConsumerSequence
+        return yield* Effect.interrupt
+      }),
+    ),
+  )
+  expect(Exit.hasInterrupts(exit)).toBe(true)
+  expect(observed).toBe(128)
+  const decoded = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+  expect(decoded.map((record) => record.receipt.consumerSequence)).toEqual(
+    Array.from({ length: observed }, (_, index) => index + 1),
+  )
+  expect(chunks.map((chunk) => chunk.header.previousHash)).toEqual(
+    chunks.map((_, index) => (index === 0 ? null : chunks[index - 1]?.contentHash)),
+  )
+  expect(ends).toEqual([
+    {
+      captureId: epoch.captureId,
+      status: 'STOPPED',
+      observedConsumerSequence: observed,
+      durableConsumerSequence: observed,
+      lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+      reason: null,
+      consumerScopeCompleted: false,
+    },
+  ])
+})
