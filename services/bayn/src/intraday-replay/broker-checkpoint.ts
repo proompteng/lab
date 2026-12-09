@@ -1,6 +1,7 @@
 import { ObservedFeeActivitySchema } from '../broker/fee-activity'
 import {
   NativeProtectionSchema,
+  isBracketProtection,
   isEquityShortProtection,
   isOcoProtection,
   isStopProtection,
@@ -8,7 +9,13 @@ import {
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
 import { replayFeeActivity } from './broker-fees'
 import { cryptoTakerFeeSchedule } from '../strategy/execution-model/fees'
-import { InstrumentSymbolSchema, instrumentMarket, MarketKind } from '../instruments'
+import { InstrumentSymbolSchema, instrumentMarket, instrumentQuantityTerms, MarketKind } from '../instruments'
+import { jevMarketForSymbol } from '../jev/markets'
+import { intradayInstantNanos } from '../market-data/intraday/time'
+import { quantityFromNumber } from '../quantity'
+import { numberToMicros } from '../strategy/execution-model/fixed-point'
+import { MICROS } from '../strategy/execution-model/model'
+import { accountTradingDate } from '../time'
 import { Data, Result, Schema } from 'effect'
 import {
   AssetClass,
@@ -36,11 +43,18 @@ import {
   StrictNonEmptyStringSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
+  UtcSourceTimestampSchema,
   strictParseOptions,
 } from '../schemas'
 import { applyReplayFill, createReplayLedger } from './ledger'
-import { ReplayOrderExecutionSchema, replayArrivalQuote } from './broker-execution-evidence'
-import { equityStopTradeQuote } from './equity-execution-tape'
+import {
+  ReplayOrderExecutionSchema,
+  replayArrivalQuote,
+  replayQuoteRejection,
+  type ReplayQuoteProtocol,
+} from './broker-execution-evidence'
+import { equityStopTradeQuote, sipExecutionFeed } from './equity-execution-tape'
+import { simulateIntradayReplayExecution } from './execution-core'
 import type { ReplayBrokerConfig, ReplayBrokerFill, ReplayBrokerState, ReplayOrder } from './broker'
 
 const OrderFields = {
@@ -181,6 +195,75 @@ export type ReplayBrokerEvidenceConfig = Pick<
   | 'calendar'
 >
 
+export const quoteLiquidityKey = (
+  symbol: string,
+  side: ReplayBrokerFill['side'],
+  source: ReplayBrokerFill['quoteSource'],
+) => JSON.stringify([symbol, side, source.topic, source.partition, source.offset, source.availableAtMs])
+
+export const replayBrokerQuoteProtocol = (
+  config: Pick<ReplayBrokerEvidenceConfig, 'protocol' | 'equityExecutionTape'>,
+  symbol: string,
+): ReplayQuoteProtocol => ({
+  maximumQuoteAgeMs: config.protocol.maximumQuoteAgeMs,
+  ...(config.equityExecutionTape !== undefined && instrumentMarket(symbol) === MarketKind.Equity
+    ? sipExecutionFeed
+    : jevMarketForSymbol(symbol)),
+})
+
+export const executeReplayQuote = (
+  config: Pick<ReplayBrokerEvidenceConfig, 'assets' | 'assumptions' | 'fractionalTrading' | 'protocol'>,
+  side: OrderSide,
+  quantity: string,
+  limit: string,
+  quote: {
+    readonly symbol: string
+    readonly askPrice: number
+    readonly bidPrice: number
+    readonly askSize: number
+    readonly bidSize: number
+  },
+  consumedLiquidityMicros = 0n,
+) =>
+  Result.gen(function* () {
+    const displayedQuantityAtoms = yield* quantityFromNumber(
+      side === OrderSide.Buy ? quote.askSize : quote.bidSize,
+    ).pipe(Result.mapError((cause) => new ReplayCheckpointFailure({ message: 'invalid displayed quantity', cause })))
+    const budgetMicros = (displayedQuantityAtoms * BigInt(config.assumptions.availableLiquidityPpm)) / MICROS
+    const remainingMicros = budgetMicros > consumedLiquidityMicros ? budgetMicros - consumedLiquidityMicros : 0n
+    const metadata = config.assets.find(
+      (entry) =>
+        entry.symbol === quote.symbol &&
+        entry.assetClass ===
+          (instrumentMarket(quote.symbol) === MarketKind.Crypto ? AssetClass.Crypto : AssetClass.UsEquity),
+    )
+    if (metadata === undefined) return yield* fail('Missing frozen instrument metadata')
+    const instrument = {
+      symbol: quote.symbol,
+      market: instrumentMarket(quote.symbol),
+      minimumQuantityAtoms: BigInt(metadata.minimumQuantityAtoms),
+      quantityIncrementAtoms: BigInt(metadata.quantityIncrementAtoms),
+      priceIncrementAtoms: BigInt(metadata.priceIncrementAtoms),
+    }
+    return yield* simulateIntradayReplayExecution({
+      instrument: {
+        ...instrument,
+        ...instrumentQuantityTerms(instrument, metadata.fractionable && config.fractionalTrading),
+      },
+      quote: {
+        priceMicros: yield* numberToMicros(side === OrderSide.Buy ? quote.askPrice : quote.bidPrice, 'quote.price'),
+        displayedQuantityAtoms: remainingMicros,
+      },
+      executionModel: config.protocol.executionModel,
+      assumptions: { ...config.assumptions, availableLiquidityPpm: 1_000_000 },
+      order: {
+        side: side === OrderSide.Buy ? DomainSide.Buy : DomainSide.Sell,
+        quantityAtoms: BigInt(quantity),
+        limitPriceMicros: BigInt(limit),
+      },
+    })
+  })
+
 export const replayBrokerConfigurationHash = (config: ReplayBrokerEvidenceConfig) =>
   canonicalHashV1Result({
     runId: config.runId,
@@ -232,6 +315,17 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       state.ledger.fills.some((fill) => fill.observedAt < state.createdAt)
     )
       return yield* fail('Broker checkpoint account inception does not bound its activity and observation')
+    const normalizedCalendars = yield* Result.all(
+      config.calendar.map((session) =>
+        normalizeMarketCalendarResult([session], { start: session.date, end: session.date }),
+      ),
+    )
+    const calendarSessions = new Map(
+      normalizedCalendars.flatMap((calendar) => {
+        const session = calendar.providerSessions[0]
+        return session === undefined ? [] : [[session.date, session] as const]
+      }),
+    )
     const orderIds = new Set<string>(),
       clientIds = new Set<string>()
     for (const { order, requestHash } of state.orders) {
@@ -265,6 +359,18 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
         return yield* fail('Generated protection child has no matching submitted parent')
       if (order.parentBrokerOrderId !== undefined && parent === undefined)
         return yield* fail('Generated protection child references an absent parent')
+      if (
+        parent !== undefined &&
+        terms !== undefined &&
+        order.firstArrivedAt !== undefined &&
+        ((isBracketProtection(terms) &&
+          (parent.order.status !== OrderStatus.Filled ||
+            parent.order.filledAt === undefined ||
+            order.firstArrivedAt < parent.order.filledAt)) ||
+          (isOcoProtection(terms) &&
+            (parent.order.firstArrivedAt === undefined || order.firstArrivedAt < parent.order.firstArrivedAt)))
+      )
+        return yield* fail('Generated protection child arrived before its parent activated it')
       const body =
         parent !== undefined
           ? null
@@ -323,9 +429,14 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       if (
         order.orderType === OrderType.StopLimit &&
         (order.stopPriceMicros === undefined ||
+          (order.stopTriggeredAt === undefined && (record?.executions.length ?? 0) > 0) ||
           (order.stopTriggeredAt !== undefined &&
             (order.stopTriggeredAt < order.createdAt ||
               order.stopTriggeredAt > order.updatedAt ||
+              record?.executions.some((execution) => execution.arrivedAt < (order.stopTriggeredAt ?? '')) === true ||
+              (tape !== undefined &&
+                (record?.executions[0]?.stopTradeIndex === undefined ||
+                  record.executions[0].arrivedAt !== order.stopTriggeredAt)) ||
               record?.executions.some((execution) => {
                 const quote = execution.quote
                 const stopPrice = order.stopPriceMicros
@@ -368,22 +479,40 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
           record?.executions.some((execution) => execution.arrivedAt < (order.firstArrivedAt ?? '')) === true)
       )
         return yield* fail('Broker arrival must precede every order execution and follow routing latency')
+      if (
+        order.timeInForce === TimeInForce.ImmediateOrCancel &&
+        ((record?.executions.length ?? 0) > 1 ||
+          record?.executions.some((execution) => execution.arrivedAt !== order.firstArrivedAt) === true)
+      )
+        return yield* fail('Immediate-or-cancel order cannot execute after its first broker arrival')
+      if (tape !== undefined && record !== undefined) {
+        let previousOffset: bigint | undefined
+        for (const execution of record.executions) {
+          if (execution.quote === null) continue
+          const offset = BigInt(execution.quote.sourceOffset)
+          if (previousOffset !== undefined && offset <= previousOffset)
+            return yield* fail('Broker checkpoint order executions reverse or repeat tape quote coordinates')
+          previousOffset = offset
+        }
+      }
       orderIds.add(order.brokerOrderId)
       clientIds.add(order.clientOrderId)
     }
     let ledger = yield* createReplayLedger<ReplayBrokerFill>(config.openingCashMicros)
     const expectedFills: (typeof state.fills)[number][] = []
     const expectedFees: (typeof state.fees)[number][] = []
+    const consumedLiquidity = new Map<string, bigint>()
     const filledOrders = new Map<
       string,
       { quantity: bigint; notional: bigint; lastFillAt: string; indices: Set<number> }
     >()
     let previousFillAt = ''
-    for (const fill of state.ledger.fills) {
+    for (const [fillIndex, fill] of state.ledger.fills.entries()) {
       const record = state.orders.find((entry) => entry.order.brokerOrderId === fill.brokerOrderId)
       const order = record?.order
       const prior = filledOrders.get(fill.brokerOrderId)
       const execution = record?.executions[fill.executionIndex - 1]
+      const arrivedAtMs = Date.parse(fill.observedAt)
       if (
         order === undefined ||
         fill.executionIndex <= 0 ||
@@ -393,16 +522,133 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
         execution.outcome.fillPriceMicros !== fill.priceMicros ||
         execution.outcome.fillNotionalMicros !== fill.notionalMicros ||
         execution.arrivedAt !== fill.observedAt ||
+        execution.maximumQuoteAgeMs !== config.protocol.maximumQuoteAgeMs ||
+        execution.quote === null ||
+        order.firstArrivedAt === undefined ||
+        fill.observedAt < order.firstArrivedAt ||
+        (order.orderType === OrderType.StopLimit &&
+          (order.stopTriggeredAt === undefined || fill.observedAt < order.stopTriggeredAt)) ||
+        (order.timeInForce === TimeInForce.ImmediateOrCancel && fill.observedAt !== order.firstArrivedAt) ||
         fill.clientOrderId !== order.clientOrderId ||
         fill.symbol !== order.symbol ||
         fill.side !== order.side ||
         fill.observedAt < order.createdAt ||
         fill.observedAt < previousFillAt ||
         fill.observedAt > decoded.observedAt ||
-        fill.quoteSource.availableAtMs > Date.parse(fill.observedAt)
+        fill.quoteSource.availableAtMs > arrivedAtMs ||
+        execution.quote.symbol !== fill.symbol ||
+        execution.quote.sourceTopic !== fill.quoteSource.topic ||
+        execution.quote.sourcePartition !== fill.quoteSource.partition ||
+        execution.quote.sourceOffset !== fill.quoteSource.offset ||
+        execution.quote.availableAtMs !== fill.quoteSource.availableAtMs ||
+        !Schema.is(UtcSourceTimestampSchema)(execution.quote.eventAt) ||
+        execution.quote.ageNanos !==
+          (BigInt(arrivedAtMs) * 1_000_000n - intradayInstantNanos(execution.quote.eventAt)).toString()
       )
         return yield* fail('Broker checkpoint fill is not bound to its order and quote evaluation')
-      const quantityAtFill = replayQuantityAtFill(state, order, state.ledger.fills.indexOf(fill))
+      if (
+        instrumentMarket(order.symbol) === MarketKind.Equity &&
+        (order.timeInForce === TimeInForce.Day || order.timeInForce === TimeInForce.ImmediateOrCancel)
+      ) {
+        const session = calendarSessions.get(accountTradingDate(order.submittedAt))
+        const openAt =
+          session === undefined ? undefined : order.extendedHours ? session.sessionOpenAt : session.regularOpenAt
+        const closeAt =
+          session === undefined ? undefined : order.extendedHours ? session.sessionCloseAt : session.regularCloseAt
+        if (
+          openAt === undefined ||
+          closeAt === undefined ||
+          arrivedAtMs >= Date.parse(closeAt) ||
+          (order.timeInForce === TimeInForce.ImmediateOrCancel && Date.parse(order.submittedAt) < Date.parse(openAt))
+        )
+          return yield* fail('Broker checkpoint equity fill falls outside its active trading session')
+      }
+      const tape = instrumentMarket(fill.symbol) === MarketKind.Equity ? config.equityExecutionTape : undefined
+      const quoteProtocol = replayBrokerQuoteProtocol(config, fill.symbol)
+      let executionQuote: {
+        readonly symbol: string
+        readonly askPrice: number
+        readonly bidPrice: number
+        readonly askSize: number
+        readonly bidSize: number
+      } = execution.quote
+      if (tape !== undefined) {
+        const authoritativeQuote =
+          execution.stopTradeIndex !== undefined
+            ? order.orderType === OrderType.StopLimit &&
+              order.stopPriceMicros !== undefined &&
+              order.stopTriggeredAt === fill.observedAt
+              ? equityStopTradeQuote({
+                  tape,
+                  index: execution.stopTradeIndex,
+                  symbol: fill.symbol,
+                  side: order.side,
+                  stopMicros: order.stopPriceMicros,
+                  atMs: arrivedAtMs,
+                  maximumQuoteAgeMs: config.protocol.maximumQuoteAgeMs,
+                })
+              : undefined
+            : tape.quoteAt(fill.symbol, arrivedAtMs, fill.quoteSource)
+        if (
+          authoritativeQuote === undefined ||
+          replayQuoteRejection(authoritativeQuote, fill.symbol, arrivedAtMs, quoteProtocol) !== null ||
+          authoritativeQuote.value.sourceTopic !== fill.quoteSource.topic ||
+          authoritativeQuote.value.sourcePartition !== fill.quoteSource.partition ||
+          authoritativeQuote.value.sourceOffset !== fill.quoteSource.offset ||
+          authoritativeQuote.availableAtMs !== fill.quoteSource.availableAtMs ||
+          !canonicalJsonEqualV1(execution.quote, replayArrivalQuote(authoritativeQuote, fill.observedAt))
+        )
+          return yield* fail('Broker checkpoint fill does not match an executable equity execution tape quote')
+        if (execution.stopTradeIndex === undefined) {
+          const latestAtArrival =
+            fill.observedAt === order.firstArrivedAt ? tape.quoteAt(fill.symbol, arrivedAtMs, null) : undefined
+          const matchesInitialArrival =
+            latestAtArrival !== undefined &&
+            latestAtArrival.value.sourceTopic === authoritativeQuote.value.sourceTopic &&
+            latestAtArrival.value.sourcePartition === authoritativeQuote.value.sourcePartition &&
+            latestAtArrival.value.sourceOffset === authoritativeQuote.value.sourceOffset &&
+            latestAtArrival.availableAtMs === authoritativeQuote.availableAtMs
+          const matchesRestingArrival =
+            order.timeInForce !== TimeInForce.ImmediateOrCancel && authoritativeQuote.availableAtMs === arrivedAtMs
+          const requiresInitialArrival =
+            order.timeInForce === TimeInForce.ImmediateOrCancel ||
+            (order.parentBrokerOrderId === undefined &&
+              fill.executionIndex === 1 &&
+              order.orderType !== OrderType.StopLimit)
+          if ((requiresInitialArrival && !matchesInitialArrival) || (!matchesInitialArrival && !matchesRestingArrival))
+            return yield* fail('Broker checkpoint fill does not match the point-in-time execution tape quote')
+        }
+        executionQuote = authoritativeQuote.value
+      } else if (
+        replayQuoteRejection(
+          { availableAtMs: execution.quote.availableAtMs, value: execution.quote },
+          fill.symbol,
+          arrivedAtMs,
+          quoteProtocol,
+        ) !== null
+      )
+        return yield* fail('Broker checkpoint fill quote violates replay freshness or identity rules')
+      const quantityAtFill = replayQuantityAtFill(state, order, fillIndex)
+      const remainingAtFill = quantityAtFill - (prior?.quantity ?? 0n)
+      const liquidityKey = quoteLiquidityKey(fill.symbol, order.side, fill.quoteSource)
+      const priorConsumption = consumedLiquidity.get(liquidityKey) ?? 0n
+      const outcome = yield* executeReplayQuote(
+        config,
+        order.side,
+        remainingAtFill.toString(),
+        order.limitPriceMicros,
+        executionQuote,
+        priorConsumption,
+      )
+      if (
+        outcome.status !== 'filled' ||
+        outcome.filledQuantityAtoms.toString() !== fill.quantityAtoms ||
+        outcome.fillPriceMicros.toString() !== fill.priceMicros ||
+        outcome.fillNotionalMicros.toString() !== fill.notionalMicros ||
+        outcome.remainingQuantityAtoms.toString() !== execution.outcome.remainingQuantityAtoms
+      )
+        return yield* fail('Broker checkpoint fill differs from replay quote execution rules')
+      consumedLiquidity.set(liquidityKey, priorConsumption + BigInt(fill.quantityAtoms))
       const owner =
         order.parentBrokerOrderId === undefined
           ? order
@@ -417,7 +663,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
       const next = yield* applyReplayFill(
         ledger,
         fill,
-        (quantityAtFill - (prior?.quantity ?? 0n)).toString(),
+        remainingAtFill.toString(),
         config.protocol.executionModel,
         config.assumptions.feeMultiplierPpm,
       )
@@ -501,11 +747,7 @@ export const restoreReplayBrokerCheckpoint = (input: unknown, config: ReplayBrok
     )
       return yield* fail('Broker checkpoint session closes are duplicated or outside its calendar')
     for (const close of state.sessionCloses) {
-      const calendar = yield* normalizeMarketCalendarResult(
-        config.calendar.filter((session) => session.date === close.sessionDate),
-        { start: close.sessionDate, end: close.sessionDate },
-      )
-      const session = calendar.providerSessions[0]
+      const session = calendarSessions.get(close.sessionDate)
       if (
         session === undefined ||
         session.regularCloseAt > decoded.observedAt ||

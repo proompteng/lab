@@ -2,7 +2,11 @@ import { Context, Data, Effect, Option, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { legacyCycleClosureSchemaVersion, legacyExecutionAuthorityToken } from '../execution/legacy-wire'
-import { ExecutionDecisionDocumentSchema } from '../shadow-decision-contract'
+import type { JevProtocol } from '../jev/protocol'
+import {
+  ExecutionDecisionDocumentSchema,
+  decodeRegisteredJevExecutionDecisionDocument,
+} from '../shadow-decision-contract'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 
 const ExecutionCycleClosureMaterialSchema = Schema.Struct({
@@ -83,3 +87,71 @@ export const decodeExecutionCycleClosureResult = Schema.decodeUnknownResult(
   ExecutionCycleClosureSchema,
   strictParseOptions,
 )
+
+const RegisteredExecutionCycleClosureEnvelopeSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(legacyCycleClosureSchemaVersion),
+  cycleId: Sha256Schema,
+  entryDecisionHash: Sha256Schema,
+  document: Schema.Unknown,
+  createdAt: UtcInstantSchema,
+  expiresAt: UtcInstantSchema,
+  contentHash: Sha256Schema,
+})
+
+/** Offline cross-build verifier: reproduce every closure check against one preregistered Jev protocol. */
+export const decodeRegisteredJevExecutionCycleClosureResult = (
+  input: unknown,
+  expectedProtocol: JevProtocol,
+): Result.Result<ExecutionCycleClosure, ExecutionCycleClosureStoreError> =>
+  Result.gen(function* () {
+    const envelope = yield* Result.mapError(
+      Schema.decodeUnknownResult(RegisteredExecutionCycleClosureEnvelopeSchema, strictParseOptions)(input),
+      (cause) =>
+        new ExecutionCycleClosureStoreError({
+          operation: 'read',
+          failure: 'decode',
+          message: 'Registered Jev execution cycle closure envelope is malformed',
+          cause,
+        }),
+    )
+    const document = yield* Result.mapError(
+      decodeRegisteredJevExecutionDecisionDocument(envelope.document, expectedProtocol),
+      (cause) =>
+        new ExecutionCycleClosureStoreError({
+          operation: 'read',
+          failure: 'decode',
+          message: 'Registered Jev execution cycle closure decision failed its durable contract',
+          cause,
+        }),
+    )
+    const { contentHash, ...material } = { ...envelope, document }
+    const expectedHash = yield* Result.mapError(
+      canonicalHashV1Result(material),
+      (cause) =>
+        new ExecutionCycleClosureStoreError({
+          operation: 'read',
+          failure: 'invariant',
+          message: 'Registered Jev execution cycle closure could not be hashed',
+          cause,
+        }),
+    )
+    if (
+      document.mode !== legacyExecutionAuthorityToken ||
+      !document.dispatchable ||
+      document.bindings.cycleId !== envelope.cycleId ||
+      document.submissionCutoffAt !== envelope.expiresAt ||
+      document.expiresAt !== envelope.expiresAt ||
+      document.createdAt !== envelope.createdAt ||
+      (document.strategyDecision?.schemaVersion === 'bayn.jev-exit-target.v5' &&
+        document.strategyDecision.entryDecisionHash !== envelope.entryDecisionHash) ||
+      expectedHash !== contentHash
+    )
+      return yield* Result.fail(
+        new ExecutionCycleClosureStoreError({
+          operation: 'read',
+          failure: 'invariant',
+          message: 'Registered Jev execution cycle closure differs from its bound decision or content hash',
+        }),
+      )
+    return { ...material, contentHash } as ExecutionCycleClosure
+  })
