@@ -10,11 +10,14 @@ import {
   compressEncodedNativeArrivalPayloadAsync,
   compressNativeArrivalPayloadAsync,
   decodeNativeArrivalChunk,
+  decodeNativeArrivalChunkRecords,
+  decodeVerifiedNativeArrivalChunk,
   makeNativeArrivalChunk,
   makeNativeArrivalChunkAsync,
   nativeArrival,
   NativeArrivalCaptureError,
   sealNativeArrivalChunk,
+  type DecodedNativeArrivalChunk,
   type NativeArrivalChunk,
 } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalEnd, type NativeArrivalStore } from './native-arrival-journal'
@@ -87,6 +90,49 @@ test('native chunk validation rejects changed bytes, missing deliveries and rewr
       ),
     ).toBe(true)
   }
+})
+
+test('verified native chunks reuse validated records while rejecting unchecked, spread, or mutated chunks', () => {
+  const records = [nativeArrival(epoch, observation(1)), nativeArrival(epoch, observation(2))]
+  const raw = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
+  const verified = Result.getOrThrow(decodeVerifiedNativeArrivalChunk(raw))
+
+  expect(verified.records).toEqual(records)
+  expect(Result.getOrThrow(decodeNativeArrivalChunkRecords(verified))).toBe(verified.records)
+  expect(Result.getOrThrow(canonicalHashV1Result(verified.header))).toBe(raw.contentHash)
+  expect(Result.isSuccess(canonicalHashV1Result(verified.records[0]))).toBe(true)
+
+  // Deep immutability prevents callers from altering verified chunk metadata or decoded records.
+  expect(Object.isFrozen(verified)).toBe(true)
+  expect(Object.isFrozen(verified.header)).toBe(true)
+  expect(Object.isFrozen(verified.records)).toBe(true)
+  expect(Object.isFrozen(verified.records[0])).toBe(true)
+  expect(Object.isFrozen(verified.records[0]?.record)).toBe(true)
+  expect(Object.isFrozen(verified.records[0]?.receipt)).toBe(true)
+  expect(Object.isFrozen(verified.records[0]?.originalTransport)).toBe(true)
+  expect(Object.isFrozen(verified.records[0]?.originalTransport.timestampMs)).toBe(true)
+
+  // Unchecked plain objects carrying caller-supplied records never bypass full chunk verification.
+  const uncheckedValid: DecodedNativeArrivalChunk = { ...raw, records }
+  const decodedUnchecked = Result.getOrThrow(decodeNativeArrivalChunkRecords(uncheckedValid))
+  expect(decodedUnchecked).toEqual(records)
+  expect(decodedUnchecked).not.toBe(records)
+  const uncheckedCorrupt: DecodedNativeArrivalChunk = { ...raw, compressed: Uint8Array.of(0), records }
+  expect(Result.isFailure(decodeNativeArrivalChunkRecords(uncheckedCorrupt))).toBe(true)
+
+  // Spread copies drop verified chunk identity and still verify from compressed bytes.
+  const spreadCopy = { ...verified }
+  expect(Result.getOrThrow(decodeNativeArrivalChunkRecords(spreadCopy))).not.toBe(verified.records)
+  expect(
+    Result.isFailure(decodeNativeArrivalChunkRecords({ ...verified, compressed: verified.compressed.subarray(0, 8) })),
+  ).toBe(true)
+
+  // In-place mutation of compressed bytes invalidates the verified proof.
+  const mutableCompressed = Uint8Array.from(raw.compressed)
+  const verifiedMutable = Result.getOrThrow(decodeVerifiedNativeArrivalChunk({ ...raw, compressed: mutableCompressed }))
+  expect(Result.getOrThrow(decodeNativeArrivalChunkRecords(verifiedMutable))).toBe(verifiedMutable.records)
+  mutableCompressed[0] = (mutableCompressed[0] ?? 0) ^ 0xff
+  expect(Result.isFailure(decodeNativeArrivalChunkRecords(verifiedMutable))).toBe(true)
 })
 
 test('a clock regression recovered within one chunk cannot be sealed as complete retained evidence', async () => {

@@ -7,6 +7,7 @@ import { TestClock } from 'effect/testing'
 
 import { canonicalJsonV1Result } from '../hash'
 import {
+  decodeNativeArrivalChunkRecords,
   makeNativeArrivalChunk,
   nativeArrival,
   NativeArrivalCaptureError,
@@ -129,6 +130,8 @@ test('native pages decode only consumed chunks and reject corruption when reache
         const page = streamNativeArrivalChunkPage(sql, epoch, -1)
         const consumed = yield* page.pipe(Stream.take(1), Stream.runCollect)
         expect(consumed).toEqual([{ ...first, records: [nativeArrival(epoch, observation(1))] }])
+        const decodedChunk = consumed[0] ?? expect.unreachable()
+        expect(Result.getOrThrow(decodeNativeArrivalChunkRecords(decodedChunk))).toBe(decodedChunk.records)
         expect(Result.isFailure(yield* page.pipe(Stream.runCollect, Effect.result))).toBe(true)
         const wrongEpoch = { ...epoch, bootstrap: { ...epoch.bootstrap, epoch: 'different-consumer' } }
         expect(

@@ -4,7 +4,11 @@ import { Cause, Deferred, Effect, Fiber, FileSystem, Path, Result, Stream } from
 import { gunzipSync } from 'node:zlib'
 
 import { sha256 } from '../hash'
-import { makeNativeArrivalChunk } from '../market-data/streaming/native-arrival'
+import {
+  decodeVerifiedNativeArrivalChunk,
+  makeNativeArrivalChunk,
+  type DecodedNativeArrivalChunk,
+} from '../market-data/streaming/native-arrival'
 import { nativeArrivalExportFixture as fixture } from './native-arrival-export.test-support'
 import { parseNativeArrivalExportArgs } from '../native-arrival-export-command'
 import { exportNativeArrivalPrefix } from './native-arrival-export'
@@ -49,6 +53,22 @@ test('exports exact gzip members and validates the complete original prefix thro
       expect(report.sourceReceiptSha256).toBe(
         sha256(yield* fs.readFileString(path.join(outputPath, 'source-receipt.json'))),
       )
+      const verifiedPath = path.join(root, 'export-verified')
+      const verifiedChunks = data.chunks.map((chunk) => Result.getOrThrow(decodeVerifiedNativeArrivalChunk(chunk)))
+      const verifiedReport = yield* exportNativeArrivalPrefix({
+        ...data,
+        throughOrdinal: 1,
+        outputPath: verifiedPath,
+        chunks: Stream.fromIterable(verifiedChunks),
+      })
+      expect(verifiedReport.dataSha256).toBe(report.dataSha256)
+      expect(verifiedReport.exportManifestHash).toBe(report.exportManifestHash)
+      expect(verifiedReport.finalChunkHash).toBe(report.finalChunkHash)
+      expect(verifiedReport.recordCount).toBe(report.recordCount)
+      for (const file of ['arrivals.ndjson.gz', 'export-manifest.json', 'interval-receipt.json', 'source.json'])
+        expect(yield* fs.readFile(path.join(verifiedPath, file))).toEqual(
+          yield* fs.readFile(path.join(outputPath, file)),
+        )
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 })
@@ -120,8 +140,13 @@ test.each([
   'missing-last',
   'wrong-epoch',
   'altered-bytes',
+  'forged-unchecked-records',
+  'mutated-verified-bytes',
+  'truncated-compressed-member',
+  'truncated-verified-prefix',
   'reversed',
   'unreproducible-disposition',
+  'unreproducible-verified-disposition',
   'failed-read',
   'defect',
 ] as const)('failed export publishes no usable receipt: %s', async (failure) => {
@@ -134,13 +159,37 @@ test.each([
   if (failure === 'missing-last') chunks = [first]
   if (failure === 'wrong-epoch') chunks = [{ ...first, header: { ...first.header, captureId: '0'.repeat(64) } }, second]
   if (failure === 'altered-bytes') chunks = [{ ...first, compressed: Uint8Array.of(0) }, second]
+  if (failure === 'forged-unchecked-records') {
+    const forged: DecodedNativeArrivalChunk = {
+      ...first,
+      compressed: Uint8Array.of(0),
+      records: data.records.slice(0, first.header.lastConsumerSequence),
+    }
+    chunks = [forged, second]
+  }
+  if (failure === 'mutated-verified-bytes') {
+    const mutable = Uint8Array.from(first.compressed)
+    const verified = Result.getOrThrow(decodeVerifiedNativeArrivalChunk({ ...first, compressed: mutable }))
+    mutable[0] = (mutable[0] ?? 0) ^ 0xff
+    chunks = [verified, Result.getOrThrow(decodeVerifiedNativeArrivalChunk(second))]
+  }
+  if (failure === 'truncated-compressed-member') {
+    const verified = Result.getOrThrow(decodeVerifiedNativeArrivalChunk(first))
+    chunks = [{ ...verified, compressed: verified.compressed.subarray(0, 12) }, second]
+  }
+  if (failure === 'truncated-verified-prefix') chunks = [Result.getOrThrow(decodeVerifiedNativeArrivalChunk(first))]
   if (failure === 'reversed') chunks = [second, first]
-  if (failure === 'unreproducible-disposition') {
+  if (failure === 'unreproducible-disposition' || failure === 'unreproducible-verified-disposition') {
     const records = data.records.map((record) => ({
       ...record,
       receipt: { ...record.receipt, projectionSequence: 9_000_000 },
     }))
-    chunks = [Result.getOrThrow(makeNativeArrivalChunk(data.epoch, 0, null, records))]
+    const raw = Result.getOrThrow(makeNativeArrivalChunk(data.epoch, 0, null, records))
+    chunks = [
+      failure === 'unreproducible-verified-disposition'
+        ? Result.getOrThrow(decodeVerifiedNativeArrivalChunk(raw))
+        : raw,
+    ]
   }
   const stream =
     failure === 'failed-read'
@@ -156,7 +205,8 @@ test.each([
       const outputPath = path.join(root, 'export')
       const exit = yield* exportNativeArrivalPrefix({
         epoch: data.epoch,
-        throughOrdinal: failure === 'unreproducible-disposition' ? 0 : 1,
+        throughOrdinal:
+          failure === 'unreproducible-disposition' || failure === 'unreproducible-verified-disposition' ? 0 : 1,
         chunks: stream,
         outputPath,
       }).pipe(Effect.exit)

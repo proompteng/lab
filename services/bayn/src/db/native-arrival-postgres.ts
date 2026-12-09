@@ -4,11 +4,12 @@ import { isSqlError, type SqlError } from 'effect/sql/SqlError'
 
 import { canonicalJsonV1Result, sha256 } from '../hash'
 import {
-  decodeNativeArrivalChunk,
+  decodeVerifiedNativeArrivalChunk,
   NativeArrivalCaptureError,
   NativeArrivalChunkHeaderSchema,
   NativeArrivalEpochSchema,
   nativeArrivalCaptureId,
+  type DecodedNativeArrivalChunk,
   type NativeArrivalChunk,
   type NativeArrivalEpoch,
 } from '../market-data/streaming/native-arrival'
@@ -196,7 +197,11 @@ export const readNativeArrivalEpoch = (sql: PgClient.PgClient, captureId: string
   }).pipe(Effect.mapError(error))
 
 /** Pages retain compressed bytes; only the consumed chunk is decoded at a time. */
-export const streamNativeArrivalChunkPage = (sql: PgClient.PgClient, epoch: NativeArrivalEpoch, afterOrdinal: number) =>
+export const streamNativeArrivalChunkPage = (
+  sql: PgClient.PgClient,
+  epoch: NativeArrivalEpoch,
+  afterOrdinal: number,
+): Stream.Stream<DecodedNativeArrivalChunk, NativeArrivalCaptureError> =>
   Stream.fromEffect(
     Effect.gen(function* () {
       const after = yield* Schema.decodeUnknownEffect(
@@ -219,14 +224,15 @@ export const streamNativeArrivalChunkPage = (sql: PgClient.PgClient, epoch: Nati
           Schema.fromJsonString(NativeArrivalChunkHeaderSchema),
           strictParseOptions,
         )(row.header)
-        const chunk = { header, contentHash: row.content_hash, compressed: row.compressed }
-        const records = yield* Effect.fromResult(decodeNativeArrivalChunk(chunk))
+        const chunk = yield* Effect.fromResult(
+          decodeVerifiedNativeArrivalChunk({ header, contentHash: row.content_hash, compressed: row.compressed }),
+        )
         if (
-          header.captureId !== epoch.captureId ||
-          records.some((record) => record.receipt.consumerEpoch !== epoch.bootstrap.epoch)
+          chunk.header.captureId !== epoch.captureId ||
+          chunk.records.some((record) => record.receipt.consumerEpoch !== epoch.bootstrap.epoch)
         )
           return yield* error('Native chunk belongs to a different consumer epoch')
-        return { ...chunk, records }
+        return chunk
       }),
     ),
     Stream.mapError(error),
