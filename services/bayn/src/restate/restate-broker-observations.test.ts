@@ -504,6 +504,32 @@ describe('event-driven Restate broker observation owner', () => {
       maxRetryInterval: 1000,
     })
   })
+  test('an early zero-fill held protection child dispatches reconciliation immediately without sleeping or waking execution', async () => {
+    const h = harness({
+      runtime: {
+        project: async (_signal, eventId) => ({
+          _tag: 'ReconcileRequired',
+          eventId,
+          observedAt: new Date(initialNow).toISOString(),
+          reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+        }),
+      },
+    })
+    expect(await h.projectorHandlers.project(h.context, receipt)).toEqual({
+      _tag: 'ReconcileRequired',
+      eventId: receipt.eventId,
+      observedAt: new Date(initialNow).toISOString(),
+      reason: BrokerStreamReconciliationReason.ProtectionBindingPending,
+    })
+    expect(h.sleeps).toEqual([])
+    expect(h.deliveries).toMatchObject([
+      {
+        service: 'BaynBrokerObservations',
+        method: 'reconcile',
+        idempotencyKey: `broker-source-reconcile:${receipt.eventId}`,
+      },
+    ])
+  })
   test('a projected source event wakes execution immediately without waiting for the reconciliation capture', async () => {
     const h = harness({
       runtime: {

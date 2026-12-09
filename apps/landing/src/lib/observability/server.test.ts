@@ -15,8 +15,15 @@ test('BFF exports a joined OTLP request without credentials, query strings, or b
   })
   const previousEndpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
   const previousRevision = process.env.APP_SOURCE_REVISION
+  const podEnv = {
+    POD_NAME: 'proompteng-74984bcd7d-ths44',
+    POD_NAMESPACE: 'proompteng',
+    POD_UID: '72fbd45e-9e95-4fac-bf44-cd3c9db9c4de',
+  }
+  const previousPodEnv = Object.fromEntries(Object.keys(podEnv).map((name) => [name, process.env[name]]))
   process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = `http://127.0.0.1:${collector.port}/v1/traces`
   process.env.APP_SOURCE_REVISION = 'a'.repeat(40)
+  Object.assign(process.env, podEnv)
   try {
     initializeObservability()
     trace.getTracer('next.js').startActiveSpan('framework.request', (span) => {
@@ -51,10 +58,17 @@ test('BFF exports a joined OTLP request without credentials, query strings, or b
     expect(bytes.includes(Buffer.from('1'.repeat(32), 'hex'))).toBe(true)
     expect(bytes.includes(Buffer.from('tengri.action'))).toBe(true)
     expect(bytes.includes(Buffer.from('a'.repeat(40)))).toBe(true)
+    for (const attribute of ['k8s.pod.name', 'k8s.namespace.name', 'k8s.pod.uid', ...Object.values(podEnv)]) {
+      expect(bytes.includes(Buffer.from(attribute))).toBe(true)
+    }
     expect(bytes.includes(Buffer.from('PRIVATE_SENTINEL'))).toBe(false)
   } finally {
     process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = previousEndpoint
     process.env.APP_SOURCE_REVISION = previousRevision
+    for (const [name, value] of Object.entries(previousPodEnv)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
     context.disable()
     trace.disable()
     propagation.disable()

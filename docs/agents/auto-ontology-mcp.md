@@ -72,16 +72,31 @@ Pass a row's `inspect_workload` arguments to that tool to join its exact Pod ins
 Argo and Kargo receipts, Service endpoints and bound volumes. The inspection rejects a reused Pod name.
 Controller revision labels identify Kubernetes controller revisions when present. Use the running image ID
 and applied Argo receipt to verify release provenance.
+Use `workload_identity` for the ServiceAccount named by the Pod, its explicit automount setting, and the
+containers configured to mount projected ServiceAccount tokens or a SPIFFE Workload API socket. A null token
+audience uses the Kubernetes default. `inspect_workload` also resolves the current ServiceAccount UID and
+automount setting, or returns its read error. To establish credential use, check runtime authentication evidence.
 For Tengri slot Pods, `tengri_slot` verifies the matching allocation Lease by Pod UID. It distinguishes
 unassigned pool slots from an assigned MicroVM when the Lease epoch, MicroVM name and UID match the
 Pod's controller reference. It returns the Lease UID so the allocation evidence can be checked independently.
-State samples and Tempo spans match the Pod UID.
+State samples and UID-tagged Tempo spans match the Pod UID in the fleet inventory. CPU and memory coverage counts
+retained `kubelet-cadvisor` samples at the Pod cgroup, using its namespace, name, and cgroup identity.
+Static mirror Pods use their kubelet configuration hash in the cgroup path. Supply `pod_uid` and, for a static Pod,
+`static_pod_config_hash` from the inventory or workload inspection to `pod_signal_coverage`. Without a UID, that tool
+counts Pod cgroup samples by namespace and Pod name.
 Instrumented workloads attach Kubernetes Pod identity at export time using Downward API fields. Exact trace attribution
 uses the UID recorded in Tempo so spans from a replaced Pod stay with their original workload instance.
+The Restate StatefulSet uses a cluster and node name in its trace resource. For its running Pods,
+`restate_trace_identity` reports the instance ID derived from the Pod's Downward API configuration and its
+earliest attribution time. `restate_instance_spans` reports name-scoped spans that lack a Pod UID and returns
+null when the requested window predates the Pod or Tempo cannot provide evidence.
+For windows up to one hour, `fleet_signal_coverage.trace_identity` reports Tempo span counts with and without
+Pod UID tags for each service name, service namespace, and version. Use Pod coverage to match a specific UID
+and use verified native identifiers such as Restate node IDs where available.
 Scrape samples and Loki lines match namespace and Pod name. Check `pod_existed_for_window` before attributing
-name-scoped signals to a recently recreated Pod. A zero means the source returned no matching samples in the
-window. A null means the source read failed, with the error in `sources`. Tempo reports separate resource-tagged
-and span-tagged counts. A span can appear in both.
+name-scoped signals to a recently recreated Pod. For these Pod-scoped counts, zero means the source returned no matching
+samples in the window. Null means the source read failed, with the error in `sources`. Tempo reports separate
+resource-tagged and span-tagged counts. A span can appear in both.
 
 `get_cluster_evidence` returns resource identities, controller references, image receipts and bounded status
 projections. List resources by type and follow `next_cursor`. Provide namespace and name for a specific object.
@@ -125,8 +140,14 @@ references are separate from verified controller links.
 Use `pod_log_coverage` to distinguish recent container activity from missing Loki evidence. It samples up to 50 lines
 and 16 KiB from the current container log with the existing triage identity. It returns timestamps and counts. Sample
 limits, log rotation, and container restarts can affect the coverage. Use Loki for retained logs.
+For a window within the last hour, set `sample_recent_logs` on `list_pod_signal_coverage` to sample up to 20 containers
+per page for Pods without attributable Loki lines. Check `recent_logs` on each Pod for counts, read errors, and unsampled
+containers. Use a smaller page or `pod_log_coverage` for containers outside the sample. `after_window_lines` counts
+recent lines beyond the requested end that can occupy the limited sample.
 The fleet investigation ImplementationSpec marks its Job for read-only memory. The memory gateway uses that
-verified Job annotation for discovery and tool calls.
+verified Job annotation to limit access to search, list, and get. Searches from these Jobs do not update note
+access timestamps. Call `retrieve_memory` with `mode: lexical` when the embedding service is unavailable.
+This mode searches note text without reporting a semantic distance.
 
 The gateway reads these signals through the existing GET-only observability proxy with its fixed tenant, no caller
 credentials or user-supplied destination, a 12-second deadline and a 256 KiB response limit. Narrow large queries

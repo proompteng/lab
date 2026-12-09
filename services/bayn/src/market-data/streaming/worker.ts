@@ -5,6 +5,8 @@ import { strictParseOptions } from '../../schemas'
 import { marketHintRecoverySchedule } from './readiness'
 
 import { observeWorkerMemory, RuntimeIsolate, type RuntimeMemorySample } from '../../telemetry-memory'
+import type { LoadedRuntimeConfig } from '../../config/model'
+import type { NativeArrivalEpoch } from './native-arrival'
 import type { MarketSources } from './raw-events'
 import {
   KafkaMarketFailure,
@@ -16,10 +18,19 @@ import { IntradaySnapshotFailure, type IntradaySnapshotQuery } from '../intraday
 
 export type ProjectionStatus = Effect.Success<KafkaMarketProjection['Service']['status']>
 
+export interface ProjectionWorkerNativeArrivalCaptureOptions {
+  readonly database: {
+    readonly operationTimeoutMs: number
+    readonly postgres: { readonly url: string; readonly tls: boolean; readonly caPath: string }
+  }
+  readonly build: NativeArrivalEpoch['build']
+}
+
 export interface ProjectionWorkerOptions {
   readonly kafka: Omit<KafkaMarketConfig, 'password'> & { readonly password: string }
   readonly sources: MarketSources
   readonly sourceRevision: string
+  readonly nativeArrivalCapture?: ProjectionWorkerNativeArrivalCaptureOptions | undefined
 }
 
 type ProjectionWorkerOperation =
@@ -67,10 +78,28 @@ export const projectionWorkerOptions = (
   kafka: KafkaMarketConfig,
   sources: MarketSources,
   sourceRevision: string,
+  nativeArrivalCapture?: {
+    readonly database: Pick<LoadedRuntimeConfig, 'postgres' | 'operationTimeoutMs'>
+    readonly build: NativeArrivalEpoch['build']
+  },
 ): ProjectionWorkerOptions => ({
   kafka: { ...kafka, password: Redacted.value(kafka.password) },
   sources,
   sourceRevision,
+  ...(nativeArrivalCapture === undefined
+    ? {}
+    : {
+        nativeArrivalCapture: {
+          build: nativeArrivalCapture.build,
+          database: {
+            operationTimeoutMs: nativeArrivalCapture.database.operationTimeoutMs,
+            postgres: {
+              ...nativeArrivalCapture.database.postgres,
+              url: Redacted.value(nativeArrivalCapture.database.postgres.url),
+            },
+          },
+        },
+      }),
 })
 
 export const makeThreadedKafkaProjection = (

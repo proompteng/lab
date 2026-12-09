@@ -133,6 +133,8 @@ spec:
                 secretKeyRef:
                   name: {{ .name | quote }}
                   key: {{ .key | quote }}
+            - name: BAYN_RESEARCH_WRITER_SSLROOTCERT
+              value: "/var/run/secrets/bayn-research-writer/ca.crt"
             {{- end }}
             {{- $embeddingSecretNames := dict }}
             {{- range .Values.env.secrets }}
@@ -166,6 +168,22 @@ spec:
             httpGet:
               path: /healthz
               port: http
+          {{- with $config.researchWriterSecretRef }}
+          volumeMounts:
+            - name: bayn-research-writer-ca
+              mountPath: /var/run/secrets/bayn-research-writer
+              readOnly: true
+          {{- end }}
+      {{- with $config.researchWriterSecretRef }}
+      volumes:
+        - name: bayn-research-writer-ca
+          secret:
+            secretName: {{ .name | quote }}
+            defaultMode: 292
+            items:
+              - key: ca.crt
+                path: ca.crt
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

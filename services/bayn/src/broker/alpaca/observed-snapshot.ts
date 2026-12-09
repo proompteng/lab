@@ -5,6 +5,7 @@ import { Sha256Schema, UtcInstantSchema, UtcSourceTimestampSchema, strictParseOp
 import { BrokerReadError, BrokerReadErrorKind, type BrokerPollFailureReason } from './failures'
 import { CashReportingQuantumSchema } from './cash-reporting'
 import { CryptoFeeTierSchema } from '../crypto-fees'
+import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 import {
   AccountStatus,
   AssetClass,
@@ -318,13 +319,23 @@ export interface BrokerObservationTicket {
   readonly generation: number
   readonly startedAt: string
 }
+export interface BrokerObservationCut {
+  readonly generation: number
+  readonly snapshotHash: string
+}
+
 export interface ReconciliableBrokerObservation {
   readonly observation: ObservedBrokerSnapshot
   readonly complete: Effect.Effect<void, BrokerReadError>
+  readonly cut?: BrokerObservationCut
 }
 export interface BrokerObservationsShape {
   readonly read: Effect.Effect<ObservedBrokerSnapshot, BrokerReadError>
   readonly readForReconciliation: Effect.Effect<ReconciliableBrokerObservation, BrokerReadError>
+  readonly isReconciliationCurrent?: (
+    cut: BrokerObservationCut,
+    version: BrokerStateVersion,
+  ) => Effect.Effect<boolean, BrokerReadError>
   readonly readState: Effect.Effect<ObservedBrokerState, BrokerReadError>
   readonly readForSubmit: (intentId: string) => Effect.Effect<ObservedBrokerState, BrokerReadError>
   readonly invalidate: Effect.Effect<void, BrokerReadError>
