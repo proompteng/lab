@@ -73,8 +73,13 @@ so it does not write OffsetCommit requests. An offset-coordinator write failure 
 projection. Assignment, heartbeat and fetch failures still invalidate the epoch and require reconstruction.
 Durable decision snapshots retain their source cuts and PostgreSQL references independently of the ephemeral consumer.
 
-The live worker keeps its Kafka projection in memory. Historical research can use original delivery files
-that were previously exported, preserving consumer order, bytes, and availability times.
+The live worker keeps its Kafka projection in memory by default (`BAYN_NATIVE_ARRIVAL_CAPTURE=false`). Setting
+`BAYN_NATIVE_ARRIVAL_CAPTURE=true` on a Kafka-configured execution worker opts that worker into the existing scoped
+single-connection PostgreSQL arrival journal (`native_arrival_epochs`, `native_arrival_chunks`, `native_arrival_ends`)
+outside the trading writer fence, binding the embedded execution build, bootstrap bounds, and market sources so
+upcoming bounded cohorts can be sealed read-only with `bayn-native-arrival-export` before hot retention expires.
+Historical research can use original delivery files that were exported from these tables, preserving consumer order,
+bytes, and availability times.
 
 The projection retains 391 equity bar minutes (121 for crypto), 512
 quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Discarded rejection cutoffs
