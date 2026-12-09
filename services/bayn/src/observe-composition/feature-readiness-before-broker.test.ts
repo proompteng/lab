@@ -4,6 +4,7 @@ import { Clock, Deferred, Effect, Exit, Layer, Logger, Option, Redacted, Result,
 import { Reactivity } from 'effect/reactivity'
 import { TestClock } from 'effect/testing'
 
+import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import {
   AccountStatus as BrokerAccountStatus,
   AssetClass,
@@ -19,6 +20,7 @@ import {
   TradeActivityType,
   type Account as BrokerAccount,
   type BrokerReadShape,
+  type BrokerReconciliationCut,
   type MarketCalendarObservation,
   type ReadEvidence,
 } from '../broker/alpaca/model'
@@ -366,6 +368,7 @@ interface HarnessCounters {
   eligibilityAccountReads: number
   eligibilityConfigReads: number
   reconciliations: number
+  reconciliationCurrentChecks: number
   marketCalendarReads: number
   featureProbes: number
   featureProbeResults: (boolean | 'ERROR')[]
@@ -377,6 +380,7 @@ interface HarnessCounters {
 const makeControlledV44Harness = (options: {
   readonly transports: readonly ControlledKafkaTransport[]
   readonly startTimeMs?: number
+  readonly reconciliationIntervalMs?: number
   readonly positions?: readonly Position[]
   readonly orders?: readonly Order[]
   readonly initialCycle?: AutonomousCycle
@@ -385,6 +389,9 @@ const makeControlledV44Harness = (options: {
   readonly readProtectionClose?: Parameters<typeof makeRecoveryFirstCycleDriver>[0]['readProtectionClose']
   readonly executionCycleClosureStore?: ExecutionCycleClosureStoreShape
   readonly brokerEnvironment?: BrokerEnvironment
+  readonly reconciliationCut?: () => BrokerReconciliationCut
+  readonly isReconciliationCurrent?: NonNullable<NonNullable<BrokerReadShape['projection']>['isReconciliationCurrent']>
+  readonly beforeReconciliationSnapshot?: Effect.Effect<void, BrokerReadError>
 }) =>
   Effect.gen(function* () {
     const startTimeMs = options.startTimeMs ?? Date.parse(evaluatedAt)
@@ -396,6 +403,7 @@ const makeControlledV44Harness = (options: {
       eligibilityAccountReads: 0,
       eligibilityConfigReads: 0,
       reconciliations: 0,
+      reconciliationCurrentChecks: 0,
       marketCalendarReads: 0,
       featureProbes: 0,
       featureProbeResults: [],
@@ -494,7 +502,7 @@ const makeControlledV44Harness = (options: {
     const driverInput = {
       accountId,
       authorityGenerationHash: generationHash,
-      reconciliationIntervalMs: 30_000,
+      reconciliationIntervalMs: options.reconciliationIntervalMs ?? 30_000,
       reconciliationPassTimeoutMs: 30_000,
       strategy: fixtureRuntime,
       intradayMarketData: marketData,
@@ -730,15 +738,31 @@ const makeControlledV44Harness = (options: {
     const brokerRead: BrokerReadShape = {
       ...brokerReadBase,
       projection: {
-        reconciliationSnapshot: readReconciliationSnapshot(
-          brokerReadBase,
-          Clock.currentTimeMillis.pipe(Effect.map((now) => new Date(now).toISOString())),
-        ).pipe(
-          Effect.catchIf(
-            (cause): cause is ReconciliationError => cause instanceof ReconciliationError,
-            (cause) => Effect.die(cause),
+        reconciliationSnapshot: (options.beforeReconciliationSnapshot ?? Effect.void).pipe(
+          Effect.andThen(
+            readReconciliationSnapshot(
+              brokerReadBase,
+              Clock.currentTimeMillis.pipe(Effect.map((now) => new Date(now).toISOString())),
+            ).pipe(
+              Effect.catchIf(
+                (cause): cause is ReconciliationError => cause instanceof ReconciliationError,
+                (cause) => Effect.die(cause),
+              ),
+              Effect.map((result) => ({
+                ...result,
+                cut: options.reconciliationCut?.() ?? { generation: 1, snapshotHash: '1'.repeat(64) },
+              })),
+            ),
           ),
         ),
+        isReconciliationCurrent: (cut, version) =>
+          Effect.suspend(() => {
+            counters.reconciliationCurrentChecks += 1
+            counters.calls.push('broker.isReconciliationCurrent')
+            return options.isReconciliationCurrent === undefined
+              ? Effect.succeed(true)
+              : options.isReconciliationCurrent(cut, version)
+          }),
         submissionSnapshot: () => Effect.die('Unexpected submissionSnapshot'),
         fresh: {
           account: freshEligibilityReads.account,
@@ -1176,6 +1200,125 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     expect(result.counters.eligibilityAccountReads).toBe(0)
     expect(result.counters.eligibilityConfigReads).toBe(0)
     expect(result.counters.reconciliations).toBe(1)
+    expect(result.counters.reconciliationCurrentChecks).toBe(4)
+    expect(result.counters.authorityRestrictions).toBe(0)
+  })
+
+  test('source-wait reuse preserves current-observation revalidation and CASH_FEES_PENDING fail-closed gate before entry readiness', async () => {
+    const rawOnly = buildV44Records(v44EntryQuery, { includeFeatures: false })
+    const aaplFeatureOnly = buildV44Records(v44EntryQuery, { includeFeatures: true, featureSymbols: ['AAPL'] })
+    const transport = new ControlledKafkaTransport(rawOnly.all)
+    const pendingFeeCut = new BrokerReadError({
+      operation: 'preflight',
+      kind: BrokerReadErrorKind.ObservationPending,
+      retryable: true,
+      observationFailure: 'CASH_FEES_PENDING',
+      message: 'New broker cut contains an unposted cash fee',
+    })
+    let cutGeneration = 1
+    let cutCurrent = true
+    let feesPending = false
+
+    const result = await runTest(
+      Effect.gen(function* () {
+        const harness = yield* makeControlledV44Harness({
+          transports: [transport],
+          reconciliationIntervalMs: 5_000,
+          reconciliationCut: () => ({ generation: cutGeneration, snapshotHash: String(cutGeneration).repeat(64) }),
+          isReconciliationCurrent: () => Effect.sync(() => cutCurrent),
+          beforeReconciliationSnapshot: Effect.suspend(() => (feesPending ? Effect.fail(pendingFeeCut) : Effect.void)),
+        })
+
+        // Wake 1: initial reconciliation, missing features -> WAITING with 0 broker eligibility reads.
+        const wake1 = yield* harness.advance()
+        // Wake 2: unchanged current broker cut -> revalidates and reuses flat reconciliation.
+        yield* TestClock.adjust('1 second')
+        const wake2 = yield* harness.advance()
+
+        // Broker publishes a new cut with unsettled cash fees while an entry feature arrives.
+        cutCurrent = false
+        feesPending = true
+        const arrived = yield* harness.waitForData
+        for (const record of aaplFeatureOnly.featureRecords) transport.push(record)
+        yield* Deferred.await(arrived)
+
+        // Wake 3: fails closed on CASH_FEES_PENDING before entry feature probing or broker eligibility.
+        yield* TestClock.adjust('1 second')
+        const wake3Pending = yield* harness.advance()
+        const pendingCounters = {
+          reconciliations: harness.counters.reconciliations,
+          reconciliationCurrentChecks: harness.counters.reconciliationCurrentChecks,
+          featureProbes: harness.counters.featureProbes,
+          eligibilityAssets: harness.counters.eligibilityAssetSymbols.length,
+          eligibilityAccount: harness.counters.eligibilityAccountReads,
+          eligibilityConfig: harness.counters.eligibilityConfigReads,
+          authorityRestrictions: harness.counters.authorityRestrictions,
+        }
+
+        // Wake 4: inside backoff window, stays WAITING / BROKER_OBSERVATION_PENDING without probing or reading broker.
+        yield* TestClock.adjust('1 second')
+        const wake4Backoff = yield* harness.advance()
+
+        // Wake 5: fees settle and backoff elapses -> fresh reconciliation succeeds, feature probe passes, entry binds.
+        feesPending = false
+        cutGeneration = 2
+        cutCurrent = true
+        yield* TestClock.adjust('4 seconds')
+        const wake5Recovered = yield* harness.advance()
+        yield* Scope.close(harness.projectionScope, Exit.void)
+
+        return {
+          wake1,
+          wake2,
+          wake3Pending,
+          wake4Backoff,
+          wake5Recovered,
+          pendingCounters,
+          counters: harness.counters,
+          document: harness.document,
+        }
+      }),
+    )
+
+    for (const waiting of [result.wake1, result.wake2]) {
+      expect(waiting.observation.result).toBe('SUCCESS')
+      expect(waiting.result).toMatchObject({
+        outcome: 'RECOVERED',
+        action: 'WAITING',
+        readiness: { reason: DecisionReadinessReason.SnapshotUnavailable },
+      })
+    }
+    expect(result.wake3Pending.observation).toMatchObject({
+      result: 'SUCCESS',
+      waitReason: 'BROKER_OBSERVATION_PENDING',
+    })
+    expect(result.wake3Pending.nextDelayMs).toBe(5_000)
+    expect(result.pendingCounters).toEqual({
+      reconciliations: 1,
+      reconciliationCurrentChecks: 2,
+      featureProbes: 2,
+      eligibilityAssets: 0,
+      eligibilityAccount: 0,
+      eligibilityConfig: 0,
+      authorityRestrictions: 0,
+    })
+    expect(result.wake4Backoff.observation).toMatchObject({
+      result: 'SUCCESS',
+      waitReason: 'BROKER_OBSERVATION_PENDING',
+    })
+    expect(result.wake5Recovered.observation.result).toBe('SUCCESS')
+    expect(result.wake5Recovered.result).toMatchObject({
+      outcome: 'RECOVERED',
+      action: 'WAITING',
+      waitReason: 'POST_MUTATION_RECONCILIATION',
+    })
+    expect(result.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
+    expect(result.counters.reconciliations).toBe(2)
+    expect(result.counters.featureProbes).toBe(3)
+    expect(result.counters.featureProbeResults).toEqual([false, false, true])
+    expect(result.counters.eligibilityAssetSymbols).toHaveLength(10)
+    expect(result.counters.eligibilityAccountReads).toBe(1)
+    expect(result.counters.eligibilityConfigReads).toBe(1)
     expect(result.counters.authorityRestrictions).toBe(0)
   })
 
