@@ -1,5 +1,5 @@
-import { gzipSync, gunzipSync } from 'node:zlib'
-import { Data, Result, Schema } from 'effect'
+import { gzip, gzipSync, gunzipSync } from 'node:zlib'
+import { Data, Effect, Result, Schema } from 'effect'
 
 import { EmbeddedBuildMetadataSchema } from '../../build'
 import { canonicalHashV1Result, sha256 } from '../../hash'
@@ -95,12 +95,7 @@ export const nativeArrival = (epoch: NativeArrivalEpoch, input: NativeArrivalObs
   },
 })
 
-export const makeNativeArrivalChunk = (
-  epoch: NativeArrivalEpoch,
-  ordinal: number,
-  previousHash: string | null,
-  records: readonly NativeArrival[],
-): Result.Result<NativeArrivalChunk, NativeArrivalCaptureError> =>
+const validateChunkRecords = (records: readonly NativeArrival[]) =>
   Result.gen(function* () {
     const first = records[0]
     const last = records.at(-1)
@@ -122,11 +117,19 @@ export const makeNativeArrivalChunk = (
         )
       previousAvailableAtMs = record.availableAtMs
     }
-    const text = records.map((record) => JSON.stringify(record) + '\n').join('')
-    const compressed = yield* Result.try({
-      try: () => gzipSync(text, { level: 1 }),
-      catch: (cause) => new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause }),
-    })
+    return { first, last }
+  })
+
+const finalizeNativeArrivalChunk = (
+  epoch: NativeArrivalEpoch,
+  ordinal: number,
+  previousHash: string | null,
+  first: NativeArrival,
+  last: NativeArrival,
+  text: string,
+  compressed: Uint8Array,
+): Result.Result<NativeArrivalChunk, NativeArrivalCaptureError> =>
+  Result.gen(function* () {
     const header: NativeArrivalChunkHeader = {
       schemaVersion: 'bayn.native-arrival-chunk.v1',
       captureId: epoch.captureId,
@@ -143,6 +146,86 @@ export const makeNativeArrivalChunk = (
     const contentHash = yield* canonicalHashV1Result(header)
     return { header, contentHash, compressed }
   }).pipe(Result.mapError((cause) => new NativeArrivalCaptureError({ message: 'Invalid native arrival chunk', cause })))
+
+export const makeNativeArrivalChunk = (
+  epoch: NativeArrivalEpoch,
+  ordinal: number,
+  previousHash: string | null,
+  records: readonly NativeArrival[],
+): Result.Result<NativeArrivalChunk, NativeArrivalCaptureError> =>
+  Result.gen(function* () {
+    const { first, last } = yield* validateChunkRecords(records)
+    const text = records.map((record) => JSON.stringify(record) + '\n').join('')
+    const compressed = yield* Result.try({
+      try: () => gzipSync(text, { level: 1 }),
+      catch: (cause) => new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause }),
+    })
+    return yield* finalizeNativeArrivalChunk(epoch, ordinal, previousHash, first, last, text, compressed)
+  }).pipe(Result.mapError((cause) => new NativeArrivalCaptureError({ message: 'Invalid native arrival chunk', cause })))
+
+export interface CompressedNativeArrivalPayload {
+  readonly first: NativeArrival
+  readonly last: NativeArrival
+  readonly text: string
+  readonly compressed: Uint8Array
+}
+
+export const compressNativeArrivalPayloadAsync = (
+  records: readonly NativeArrival[],
+  encodedLines?: readonly string[],
+): Effect.Effect<CompressedNativeArrivalPayload, NativeArrivalCaptureError> =>
+  Effect.gen(function* () {
+    const { first, last } = yield* Effect.fromResult(validateChunkRecords(records))
+    if (encodedLines !== undefined && encodedLines.length !== records.length)
+      return yield* new NativeArrivalCaptureError({
+        message: 'Native arrival encoded line count differs from record count',
+      })
+    const text =
+      encodedLines !== undefined
+        ? encodedLines.join('')
+        : records.map((record) => JSON.stringify(record) + '\n').join('')
+    const compressed = yield* Effect.callback<Buffer, NativeArrivalCaptureError>((resume) => {
+      gzip(text, { level: 1 }, (cause, result) => {
+        if (cause !== null)
+          resume(Effect.fail(new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause })))
+        else resume(Effect.succeed(result))
+      })
+    })
+    return { first, last, text, compressed }
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause instanceof NativeArrivalCaptureError
+        ? cause
+        : new NativeArrivalCaptureError({ message: 'Invalid native arrival chunk', cause }),
+    ),
+  )
+
+export const sealNativeArrivalChunk = (
+  epoch: NativeArrivalEpoch,
+  ordinal: number,
+  previousHash: string | null,
+  payload: CompressedNativeArrivalPayload,
+): Result.Result<NativeArrivalChunk, NativeArrivalCaptureError> =>
+  finalizeNativeArrivalChunk(
+    epoch,
+    ordinal,
+    previousHash,
+    payload.first,
+    payload.last,
+    payload.text,
+    payload.compressed,
+  )
+
+export const makeNativeArrivalChunkAsync = (
+  epoch: NativeArrivalEpoch,
+  ordinal: number,
+  previousHash: string | null,
+  records: readonly NativeArrival[],
+  encodedLines?: readonly string[],
+): Effect.Effect<NativeArrivalChunk, NativeArrivalCaptureError> =>
+  compressNativeArrivalPayloadAsync(records, encodedLines).pipe(
+    Effect.flatMap((payload) => Effect.fromResult(sealNativeArrivalChunk(epoch, ordinal, previousHash, payload))),
+  )
 
 export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk) =>
   Result.gen(function* () {

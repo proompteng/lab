@@ -330,13 +330,20 @@ export const projectBrokerActivity = (event: BrokerActivityEvent): BrokerActivit
   return { _tag: 'ReconcileRequired', refId: event.refId, reason: 'UNSUPPORTED_ACTIVITY' }
 }
 
-export interface AccountActivityCut {
-  readonly version: string
+export interface RetainedFeeWitnesses {
   readonly feeVersion: string
-  readonly fills: readonly Observed<FillActivity>[]
   readonly feeCounts: ReadonlyMap<string, number>
+}
+
+export interface AccountActivityCut extends RetainedFeeWitnesses {
+  readonly version: string
+  readonly fills: readonly Observed<FillActivity>[]
   readonly evidence: ReadEvidence
 }
+
+export type AccountActivityReadState =
+  | { readonly _tag: 'Ready'; readonly cut: AccountActivityCut }
+  | { readonly _tag: 'RetainedFeesOnly'; readonly witnesses: RetainedFeeWitnesses }
 
 export interface BrokerActivityCursorState {
   readonly cursor: string | null

@@ -7,6 +7,7 @@ import { Cause, Effect, Result } from 'effect'
 
 import {
   AccountStatus,
+  AssetReadPurpose,
   OrderClass as BrokerOrderClass,
   OrderSide as BrokerOrderSide,
   OrderType as BrokerOrderType,
@@ -1033,7 +1034,7 @@ export const confirmExecutionBrokerState = (
     const { asset, confirmedAccount, shortConfiguration } = yield* Effect.all(
       {
         asset: (openingShort ? fresh : brokerRead)
-          .assetBySymbol(intent.symbol)
+          .assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
           .pipe(Effect.mapError((cause) => mutationAuthorizationError('broker instrument confirmation failed', cause))),
         // The canonical account cut can outlive the shorter borrow eligibility window.
         confirmedAccount: openingShort
