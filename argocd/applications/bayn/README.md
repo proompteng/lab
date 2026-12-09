@@ -388,6 +388,14 @@ Secret and staged rollout boundaries:
   3. Live `pg_roles` verification confirms `bayn_research_writer` exists with `rolcanlogin=true`, `rolconnlimit=6`, all
      elevated flags `false`, no role memberships, and zero table/function privileges prior to the dependent grant
      migration PR.
+- **Database grants (Layer 2 migration `0238`):** Narrow forward
+  [migration 0238](../../../services/bayn/migrations/0238_research_writer_grants.ts) runs once during `PgMigrator.run`
+  as the ordinary `bayn_app` owner after Layer 1's role is verified live (zero recurring startup scan on Bayn trading
+  boot, and no manual SQL reapplication or trader restarts). It hardens `public.upsert_research_experiment(...)` as
+  `SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp` with `PUBLIC` execute revoked, then grants
+  `bayn_research_writer` only `CONNECT` on `bayn`, `USAGE` on `public`, `SELECT` on `public.research_experiments`, and
+  `EXECUTE` on `public.upsert_research_experiment(...)`. On disposable or non-CNPG databases where
+  `bayn_research_writer` is absent, `0238` emits a diagnostic notice and returns without blocking Bayn startup.
 - **Gateway worker handoff (separate package):** After both the CNPG role layer and the dependent grant migration are
   verified on `bayn-db`, enable the separate gateway-side package: an `agents`-namespace Secret supplying
   `BAYN_RESEARCH_WRITER_DATABASE_URL` for `bayn_research_writer` targeting `bayn-db-rw.bayn.svc.cluster.local:5432/bayn`
