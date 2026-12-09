@@ -97,10 +97,11 @@ The transport owns each SDK stream in the consume callback, before Node can run 
 error listener immediately and destroys any stream delivered after consumer shutdown. Constructor errors invalidate
 the projection and still reject iteration. Node subprocess tests cover late delivery, constructor failure, consumption
 after close, and normal shutdown using the real Kafka SDK streams.
-The pinned Kafka 2.12.1 package patch also prevents a late SASL callback from emitting a second connection error
-after the socket is closing, closed, or already failed. A closed socket rejects connection readiness and still
-invalidates the affected delivery epoch. The Node regression closes a local socket during the initial version
-probe and verifies that the rejection survives without an unhandled event.
+The pinned Kafka 2.12.1 package patch also prevents a late SASL callback or post-failure socket reset from emitting
+a second connection error after the socket is closing, closed, or already failed, and clears any reauthentication
+timer on close. A closed, reset, or timed-out socket still rejects connection readiness and invalidates the affected
+delivery epoch. Node regressions cover TCP closure during version negotiation, SASL authentication/handshake failure
+followed by TCP reset, readiness timeout, and real local SCRAM-SHA-512 reconnect recovery without an unhandled event.
 
 The package patch incrementally deserializes fetched responses into the Readable queue, stopping
 at its high-water mark. A broker's response remains in flight until drained, so buffer pressure cannot trigger more
