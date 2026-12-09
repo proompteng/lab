@@ -7,7 +7,7 @@ import type { JevExitTarget } from '../jev/exit'
 import { BrokerEnvironment } from '../broker/identity'
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
 
-import { BrokerRead, type Account, type BrokerReadShape } from '../broker/alpaca/model'
+import { AssetReadPurpose, BrokerRead, type Account, type BrokerReadShape } from '../broker/alpaca/model'
 import { BrokerMutation, type BrokerMutationShape } from '../broker/alpaca-mutations/model'
 import { unknownOutcome } from '../broker/alpaca-mutations/model'
 import type { PersistedCapitalGrantStoreShape } from '../db/persisted-capital-grant'
@@ -178,7 +178,7 @@ const finalBrokerAuthorization = (
         dependencies.readProtectionSubmit === undefined
       )
         return yield* Effect.fail({ _tag: 'ProtectionReleaseUnavailable' as const })
-      const asset = yield* dependencies.brokerRead.assetBySymbol(intent.symbol)
+      const asset = yield* dependencies.brokerRead.assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
       const proof = yield* dependencies.readProtectionSubmit(intent.intentId, protectionProofId)
       if (proof === undefined) return yield* Effect.fail({ _tag: 'BrokerStateStale' as const, protectionProofId })
       snapshot = {

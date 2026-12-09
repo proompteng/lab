@@ -15,4 +15,4 @@ resources:
 - pod-disruption-budget.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/proompteng
-  digest: sha256:72b4950b1031e83d40fe8d8e9540447a195782b52e7c8172f1d1ceda823d2999
+  digest: sha256:c321f8dd75ad9dc912542f5356532d5395246a2da24acabdc1abf33d04d38a43

@@ -367,6 +367,7 @@ export const seedManagedPosition = (
   })
 
 export type NativeJevPostgres = {
+  readonly url: string
   readonly runtime: ReturnType<typeof makeRuntime>
   readonly restartRuntime: () => Promise<void>
   readonly makeAdditionalRuntime: () => ReturnType<typeof makeRuntime>
@@ -412,6 +413,9 @@ export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostg
     })
     afterAll(async () => template?.dispose())
     defineTests({
+      get url() {
+        return database.url
+      },
       get runtime() {
         return runtime
       },

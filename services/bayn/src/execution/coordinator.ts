@@ -194,14 +194,8 @@ const persistSubmitDecision = (
 ) =>
   Match.value(decision).pipe(
     Match.tagsExhaustive({
-      SubmitAccepted: ({ brokerOrderId, evidence, terminalOutcome }) =>
-        services.mutations.submitAccepted(
-          started.intentId,
-          started.requestHash,
-          brokerOrderId,
-          evidence,
-          terminalOutcome,
-        ),
+      SubmitAccepted: ({ order, evidence, terminalOutcome }) =>
+        services.mutations.submitAccepted(started.intentId, started.requestHash, order, evidence, terminalOutcome),
       SubmitRejected: ({ evidence }) =>
         services.mutations.submitRejected(started.intentId, started.requestHash, evidence),
       SubmitDenied: ({ denialReason }) => denyStartedSubmit(services.mutations, started, denialReason),
@@ -508,7 +502,7 @@ const persistRecoveryDecision = (
   recoveryObservationRequiresPersistence(current, decision)
     ? Match.value(decision).pipe(
         Match.tagsExhaustive({
-          RecoveryFound: ({ brokerOrderId, evidence, terminalOutcome }) =>
+          RecoveryFound: ({ brokerOrderId, evidence, terminalOutcome, order }) =>
             services.mutations.recoveryFound(
               intentId,
               operation,
@@ -516,6 +510,7 @@ const persistRecoveryDecision = (
               brokerOrderId,
               evidence,
               terminalOutcome,
+              order,
             ),
           RecoveryNotFound: ({ evidence }) =>
             services.mutations.recoveryNotFound(intentId, operation, requestHash, evidence),

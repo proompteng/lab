@@ -41,6 +41,7 @@ spec:
               cd /work/patched
               find . -name '*.pyc' -delete
               patch -p1 -i /config/sql-routing.patch
+              patch -p1 -i /config/model-error-propagation.patch
               cd /work/patched-utils
               find . -name '*.pyc' -delete
               patch -p1 -i /config/non-reasoning-thinking.patch

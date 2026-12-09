@@ -4,7 +4,7 @@ import { createAgentRunLifecycleRecorder } from './tracing'
 
 const run = {
   name: 'run-test',
-  namespace: 'agents-ultra',
+  namespace: 'synthesis',
   runtime: 'job',
   outcome: 'Failed' as const,
   model: 'gpt-6.2-sol',
@@ -41,7 +41,7 @@ describe('Agents lifecycle tracing', () => {
         'Failed',
         'gpt-6.2-sol',
         'agentrun.namespace',
-        'agents-ultra',
+        'synthesis',
         'k8s.namespace.name',
         'k8s.pod.name',
         'agents-controllers-fixture',
