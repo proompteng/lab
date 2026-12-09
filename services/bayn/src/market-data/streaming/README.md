@@ -81,8 +81,13 @@ The live worker keeps its Kafka projection in memory by default (`BAYN_NATIVE_AR
 single-connection PostgreSQL arrival journal (`native_arrival_epochs`, `native_arrival_chunks`, `native_arrival_ends`)
 outside the trading writer fence, binding the embedded execution build, bootstrap bounds, and market sources so
 upcoming bounded cohorts can be sealed read-only with `bayn-native-arrival-export` before hot retention expires.
-Historical research can use original delivery files that were exported from these tables, preserving consumer order,
-bytes, and availability times.
+Optionally setting `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` to a canonical UTC instant (`YYYY-MM-DDTHH:mm:ss.sssZ`) bounds
+that capture window: before the deadline, the worker records with the existing `fail-incomplete` limits; at or after the
+deadline, it freezes the observed prefix, seals it through the existing five-second journal finalizer without stalling
+Kafka projection, reads, or Restate work, closes its archive connection pool, and refuses to reopen or enable raw-byte
+capture on later deliveries, reconnects, or post-expiry boots. Absent `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL`, opt-in
+capture runs until worker shutdown. Historical research can use original delivery files that were exported from these
+tables, preserving consumer order, bytes, and availability times.
 
 The projection retains 391 equity bar minutes (121 for crypto), 512
 quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Discarded rejection cutoffs

@@ -28,18 +28,21 @@ import {
   Clock,
   Context,
   Data,
+  Deferred,
   Duration,
   Effect,
+  Exit,
   Queue,
   Redacted,
   Result,
   Schedule,
+  Scope,
+  Semaphore,
   Stream,
-  type Scope,
 } from 'effect'
 import { MarketChangeReason, type MarketChangedWakeup } from '../../execution/events'
 import { makeKafkaArrivalEnvelope } from './arrival-envelope'
-import type { NativeArrivalCaptureFactory } from './native-arrival-journal'
+import type { NativeArrivalCapture, NativeArrivalCaptureFactory } from './native-arrival-journal'
 import {
   featureAvailabilityMeasurement,
   partitionLagMeasurements,
@@ -369,6 +372,11 @@ export class KafkaMarketProjection extends Context.Service<
   }
 >()('@proompteng/bayn/KafkaMarketProjection') {}
 
+export interface NativeArrivalCaptureDeadline {
+  readonly untilMs: number
+  readonly onExpired?: Effect.Effect<void>
+}
+
 export const makeKafkaMarketProjection = (
   config: KafkaMarketConfig,
   universe: MarketSources,
@@ -378,10 +386,82 @@ export const makeKafkaMarketProjection = (
   notifications?: {
     readonly changed: (reason: MarketChangedWakeup['reason']) => Effect.Effect<void>
   },
+  captureDeadline?: NativeArrivalCaptureDeadline,
 ) =>
   Effect.gen(function* () {
     const clock = yield* Clock.Clock
     const owner = yield* Effect.scope
+    const captureUntilMs = captureFactory === undefined ? undefined : captureDeadline?.untilMs
+    if (captureUntilMs !== undefined && !Number.isSafeInteger(captureUntilMs))
+      return yield* Effect.die('Native arrival capture deadline must be a safe UTC epoch millisecond')
+    const captureOnExpired = captureFactory === undefined ? undefined : captureDeadline?.onExpired
+    const captureLock = yield* Semaphore.make(1)
+    const expireWake = yield* Queue.dropping<void>(1)
+    let ownerClosing = false
+    let captureExpired = false
+    let captureExpiredNotified = false
+    let activeCapture:
+      | {
+          readonly capture: NativeArrivalCapture
+          readonly freeze: () => void
+          readonly close: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>
+        }
+      | undefined
+    const isCaptureExpired = (nowMs: number): boolean =>
+      captureExpired || (captureUntilMs !== undefined && nowMs >= captureUntilMs)
+    const notifyCaptureExpired = Effect.suspend(() => {
+      if (captureExpiredNotified || captureOnExpired === undefined) return Effect.void
+      captureExpiredNotified = true
+      return captureOnExpired.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning('Native arrival capture cleanup failed after deadline', {
+            cause: Cause.pretty(cause),
+          }),
+        ),
+      )
+    })
+    const expireCapture = Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (ownerClosing) return
+        captureExpired = true
+        activeCapture?.freeze()
+        yield* captureLock.withPermit(
+          Effect.gen(function* () {
+            const current = activeCapture
+            if (current !== undefined) {
+              current.freeze()
+              yield* current.close(Exit.void)
+              if (activeCapture === current) activeCapture = undefined
+              yield* Effect.logInfo('Native arrival capture stopped at configured deadline', {
+                captureUntilMs,
+                nativeArrivalCapture: current.capture.status(),
+              })
+            }
+            yield* notifyCaptureExpired
+          }),
+        )
+      }),
+    )
+    if (captureUntilMs !== undefined) {
+      if ((yield* Clock.currentTimeMillis) >= captureUntilMs) {
+        captureExpired = true
+        yield* notifyCaptureExpired
+      } else {
+        yield* Effect.gen(function* () {
+          while (!captureExpired) {
+            const remainingMs = captureUntilMs - (yield* Clock.currentTimeMillis)
+            if (remainingMs <= 0) break
+            yield* Queue.take(expireWake).pipe(
+              Effect.timeoutOrElse({
+                duration: Duration.millis(remainingMs),
+                orElse: () => Effect.void,
+              }),
+            )
+          }
+          yield* expireCapture
+        }).pipe(Effect.forkIn(owner))
+      }
+    }
     let projection = emptyStreamingProjection(
       'starting',
       universe.find((source) => source.topics.technicalFeatures !== undefined)?.topics.technicalFeatures,
@@ -400,6 +480,7 @@ export const makeKafkaMarketProjection = (
       | undefined
     const cycle = Effect.scoped(
       Effect.gen(function* () {
+        const cycleScope = yield* Effect.scope
         const epoch = yield* Effect.sync(randomUUID)
         const progress = yield* Queue.dropping<void>(1)
         Queue.offerUnsafe(progress, undefined)
@@ -430,9 +511,10 @@ export const makeKafkaMarketProjection = (
 
         if (notifications !== undefined) yield* notifications.changed(MarketChangeReason.Startup)
 
+        const captureEnabled = captureFactory !== undefined && !isCaptureExpired(yield* Clock.currentTimeMillis)
         const transport = yield* Effect.acquireRelease(
           Effect.try({
-            try: () => factory(config, epoch, captureFactory !== undefined, captureFactory !== undefined),
+            try: () => factory(config, epoch, captureEnabled, captureEnabled),
             catch: (cause) => failure('connect', 'Kafka client acquisition failed', cause),
           }),
           (resource) =>
@@ -531,12 +613,64 @@ export const makeKafkaMarketProjection = (
           partitions,
         }
         const evidence = bootstrap
-        const capture =
-          captureFactory === undefined
-            ? undefined
-            : yield* captureFactory(evidence, universe).pipe(
+        let capture: NativeArrivalCapture | undefined
+        let captureFrozen = false
+        if (captureEnabled && captureFactory !== undefined) {
+          capture = yield* captureLock.withPermit(
+            Effect.gen(function* () {
+              if (isCaptureExpired(yield* Clock.currentTimeMillis)) {
+                captureExpired = true
+                captureFrozen = true
+                Queue.offerUnsafe(expireWake, undefined)
+                return undefined
+              }
+              const captureScope = yield* Scope.fork(cycleScope)
+              const opened = yield* captureFactory(evidence, universe).pipe(
+                Effect.provideService(Scope.Scope, captureScope),
+                Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(captureScope, exit) : Effect.void)),
                 Effect.mapError((cause) => failure('bootstrap', 'Native arrival capture could not start', cause)),
               )
+              if (isCaptureExpired(yield* Clock.currentTimeMillis)) {
+                captureExpired = true
+                captureFrozen = true
+                Queue.offerUnsafe(expireWake, undefined)
+                yield* Scope.close(captureScope, Exit.void)
+                return opened
+              }
+              let captureClosed = false
+              const captureDone = yield* Deferred.make<void>()
+              const closeCapture = (exit: Exit.Exit<unknown, unknown>): Effect.Effect<void> =>
+                Effect.uninterruptible(
+                  Effect.suspend(() => {
+                    if (captureClosed) return Deferred.await(captureDone)
+                    captureClosed = true
+                    captureFrozen = true
+                    return Scope.close(captureScope, exit).pipe(
+                      Effect.ensuring(Deferred.succeed(captureDone, undefined)),
+                    )
+                  }),
+                )
+              const handle = {
+                capture: opened,
+                freeze: () => {
+                  captureFrozen = true
+                },
+                close: closeCapture,
+              }
+              activeCapture = handle
+              yield* Scope.addFinalizerExit(cycleScope, (exit) =>
+                closeCapture(exit).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      if (activeCapture === handle) activeCapture = undefined
+                    }),
+                  ),
+                ),
+              )
+              return opened
+            }),
+          )
+        }
         let invalidation: KafkaMarketFailure | undefined
         const terminals = new Map<string, KafkaPartitionPosition>()
         positions = partitions.map((partition) => ({
@@ -617,15 +751,22 @@ export const makeKafkaMarketProjection = (
               if (disposition === CaptureDisposition.Accepted && notifications !== undefined)
                 yield* notifications.changed(MarketChangeReason.Data)
 
-              if (capture !== undefined)
-                yield* capture.observe({
-                  record,
-                  availableAtMs,
-                  consumerSequence,
-                  projectionSequence: projection.sequence,
-                  disposition,
-                  assignmentInvalidated: invalidation !== undefined,
-                })
+              if (capture !== undefined && !captureFrozen) {
+                if (captureUntilMs !== undefined && availableAtMs >= captureUntilMs) {
+                  captureExpired = true
+                  captureFrozen = true
+                  Queue.offerUnsafe(expireWake, undefined)
+                } else {
+                  yield* capture.observe({
+                    record,
+                    availableAtMs,
+                    consumerSequence,
+                    projectionSequence: projection.sequence,
+                    disposition,
+                    assignmentInvalidated: invalidation !== undefined,
+                  })
+                }
+              }
 
               if (invalidation !== undefined) return
               if (record.tombstone === true)
@@ -858,6 +999,12 @@ export const makeKafkaMarketProjection = (
       ),
     )
     yield* supervision.pipe(Effect.forever, Effect.forkIn(owner))
+    yield* Scope.addFinalizer(
+      owner,
+      Effect.sync(() => {
+        ownerClosing = true
+      }),
+    )
     let memoPositions = positions
     let offsetMemo: Array<{ last: string; parsedLast: bigint; base: string; next: string | null } | undefined> = []
     const readCut = (requireHistory: boolean) =>
