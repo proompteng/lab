@@ -150,6 +150,8 @@ export const jevBacktestOutcome = (input: {
     const report = yield* Schema.decodeUnknownResult(NativeEconomicReportSchema)(raw)
     if (report.comparisonInput.policy !== JevResearchPolicy.Candidate)
       return yield* invalid('Instruction-variant economics require the candidate policy')
+    if (report.comparisonInput.entrySizingControl !== undefined)
+      return yield* invalid('Instruction-variant economics cannot bind an unregistered replay entry sizing control')
     const variantBuild =
       input.variantBuild === null
         ? null

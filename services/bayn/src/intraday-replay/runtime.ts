@@ -79,6 +79,7 @@ import { ReconciliationError } from '../simulation-reconciliation/broker-reconci
 import { ReconciliationClock } from '../reconciler'
 import { CapitalActivationReconciliationNotExact, operationalError, OperationalError } from '../errors'
 import { currentUtcInstant } from '../time'
+import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
 import { makeReplayAdmissionClock } from './admission-clock'
 import { ReplayBrokerFailure, type makeReplayBroker } from './broker'
 import { makeReplayDecisionLatency } from './decision-latency'
@@ -115,6 +116,7 @@ export interface ReplayExecutionRuntimeInput {
   readonly recordAlphaBaselineUse?: (use: AnyReplayAlphaBaselineUse) => Effect.Effect<void, OperationalError>
   readonly decisionTrigger?: 'polling' | 'streaming'
   readonly openingRisk?: { readonly riskPolicyHash: string; readonly peakEquityMicros: string }
+  readonly entrySizingControl?: ReplayEntrySizingControl
   readonly decisionLatencyStress: Parameters<typeof makeReplayDecisionLatency>[1]
   readonly currentUtcInstant: ExecutionProgramDependencies['currentUtcInstant']
   readonly config: ExecutionStoreRuntimeConfig
@@ -342,6 +344,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
                     latency.currentCommandIssuedAt.pipe(
                       Effect.flatMap((commandIssuedAt) => recordAlphaBaselineUse({ ...use, commandIssuedAt })),
                     ),
+              input.entrySizingControl,
             ),
           authority,
           riskPolicyHash: generation.riskPolicyHash,
