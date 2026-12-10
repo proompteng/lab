@@ -264,6 +264,7 @@ test('Bayn keeps the read plane and serialized execution service tolerant of one
     (document) => document.toJSON(),
   )
   const egressProxy = egressProxyResources.find((manifest) => manifest.kind === 'Deployment')
+  const egressProxyService = egressProxyResources.find((manifest) => manifest.kind === 'Service')
   const egressProxyDisruptionBudget = egressProxyResources.find((manifest) => manifest.kind === 'PodDisruptionBudget')
   const controller = readManifest('argocd/applications/bayn/execution-controller.yaml')
   const controllerDisruptionBudget = readManifest('argocd/applications/bayn/execution-controller-pdb.yaml')
@@ -311,6 +312,22 @@ test('Bayn keeps the read plane and serialized execution service tolerant of one
       rollingUpdate: { maxSurge: 1, maxUnavailable: 0 },
     },
   })
+  const egressProxySquid = egressProxy.spec.template.spec.containers.find(
+    (container: { name: string }) => container.name === 'squid',
+  )
+  expect(egressProxy.spec.template.spec.automountServiceAccountToken).toBe(false)
+  expect(egressProxySquid.ports).toEqual([
+    { name: 'proxy', containerPort: 3128, protocol: 'TCP' },
+    { name: 'marketdata', containerPort: 3130, protocol: 'TCP' },
+    { name: 'opencode', containerPort: 3129, protocol: 'TCP' },
+    { name: 'jev-replay', containerPort: 3131, protocol: 'TCP' },
+  ])
+  expect(egressProxyService.spec.ports).toEqual([
+    { name: 'proxy', port: 3128, targetPort: 'proxy', protocol: 'TCP' },
+    { name: 'marketdata', port: 3130, targetPort: 'marketdata', protocol: 'TCP' },
+    { name: 'opencode', port: 3129, targetPort: 'opencode', protocol: 'TCP' },
+    { name: 'jev-replay', port: 3131, targetPort: 'jev-replay', protocol: 'TCP' },
+  ])
   expect(egressProxy.spec.template.spec.nodeSelector).toEqual({ 'network.proompteng.ai/100g': 'true' })
   expect(egressProxy.spec.template.spec.topologySpreadConstraints).toEqual([
     {
@@ -519,6 +536,17 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
       },
     ]),
   )
+  expect(egressProxyPolicy.spec.ingress).toHaveLength(4)
+  expect(egressProxyPolicy.spec.ingress).toContainEqual({
+    from: [
+      {
+        podSelector: {
+          matchExpressions: [{ key: 'app', operator: 'In', values: ['torghut-ws', 'torghut-ws-sip'] }],
+        },
+      },
+    ],
+    ports: [{ port: 3130, protocol: 'TCP' }],
+  })
   expect(egressProxyPolicy.spec.ingress).toContainEqual({
     from: [
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn' } } },
@@ -545,9 +573,23 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
   const researchPolicies = YAML.parseAllDocuments(
     readRepoFile('argocd/applications/bayn/research-networkpolicy.yaml'),
   ).map((document) => document.toJSON())
+  expect(researchPolicies.map((policy) => policy.metadata.name)).toEqual([
+    'bayn-research',
+    'bayn-db-research-ingress',
+    'bayn-jev-replay',
+  ])
   const researchPolicy = researchPolicies.find((policy) => policy.metadata.name === 'bayn-research')
   const jevReplayPolicy = researchPolicies.find((policy) => policy.metadata.name === 'bayn-jev-replay')
-  expect(jevReplayPolicy).toMatchObject({
+  expect(jevReplayPolicy).toEqual({
+    apiVersion: 'networking.k8s.io/v1',
+    kind: 'NetworkPolicy',
+    metadata: {
+      name: 'bayn-jev-replay',
+      labels: {
+        'app.kubernetes.io/name': 'bayn-jev-replay',
+        'app.kubernetes.io/part-of': 'bayn',
+      },
+    },
     spec: {
       podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-jev-replay' } },
       policyTypes: ['Ingress', 'Egress'],
