@@ -73,12 +73,13 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
       yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* sql`SELECT pg_advisory_xact_lock(hashtextextended(${first.header.captureId},49181))`
+          const ordinals = material.map(({ chunk }) => BigInt(chunk.header.ordinal))
           const prior = yield* Schema.decodeUnknownEffect(
             Schema.Array(Schema.Struct({ ordinal: Schema.String, content_hash: Sha256Schema, header: Schema.String })),
             strictParseOptions,
           )(
             yield* sql`SELECT ordinal::text,content_hash,header FROM native_arrival_chunks
-            WHERE capture_id=${first.header.captureId} AND ordinal IN ${sql.in(material.map(({ chunk }) => chunk.header.ordinal))}`,
+            WHERE capture_id=${first.header.captureId} AND ordinal = ANY(${ordinals}::bigint[])`,
           )
           const existing = new Map(prior.map((row) => [row.ordinal, row]))
           const additions: {
@@ -86,7 +87,7 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
             ordinal: number
             content_hash: string
             header: string
-            compressed: Buffer
+            compressed: Uint8Array
           }[] = []
           for (const { chunk, header } of material) {
             const stored = existing.get(String(chunk.header.ordinal))
@@ -99,7 +100,7 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
                 ordinal: chunk.header.ordinal,
                 content_hash: chunk.contentHash,
                 header,
-                compressed: Buffer.from(chunk.compressed),
+                compressed: chunk.compressed,
               })
           }
           let batch: typeof additions = []

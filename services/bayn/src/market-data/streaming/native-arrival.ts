@@ -218,13 +218,17 @@ export interface CompressedNativeArrivalPayload {
 export const compressEncodedNativeArrivalPayloadAsync = (
   bounds: NativeArrivalChunkBounds,
   utf8: Uint8Array,
+  options?: { readonly level?: number },
 ): Effect.Effect<CompressedNativeArrivalPayload, NativeArrivalCaptureError> =>
   Effect.gen(function* () {
     const uncompressedBytes = utf8.byteLength
     yield* Effect.fromResult(validateChunkBounds(bounds, uncompressedBytes))
+    const level = options?.level ?? 1
+    if (!Number.isInteger(level) || level < 1 || level > 9)
+      return yield* new NativeArrivalCaptureError({ message: 'Native arrival compression level is invalid' })
     const recordsHash = sha256(utf8)
     const compressed = yield* Effect.callback<Buffer, NativeArrivalCaptureError>((resume) => {
-      gzip(utf8, { level: 1, chunkSize: gzipChunkSize(uncompressedBytes) }, (cause, result) => {
+      gzip(utf8, { level, chunkSize: gzipChunkSize(uncompressedBytes) }, (cause, result) => {
         if (cause !== null)
           resume(Effect.fail(new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause })))
         else resume(Effect.succeed(result))
