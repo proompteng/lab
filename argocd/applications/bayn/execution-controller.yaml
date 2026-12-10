@@ -195,6 +195,13 @@ spec:
               value: dorvud.producer-clock.v1
             - name: BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS
               value: "300000"
+            # Bounded single-session original-arrival capture for Thu 2026-12-10 Paper session
+            # (14:30-21:00Z + 5m close tail). Seals and closes the scoped bayn-native-arrival
+            # pool automatically at 21:05:00.000Z without a mid-session rollout.
+            - name: BAYN_NATIVE_ARRIVAL_CAPTURE
+              value: "true"
+            - name: BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL
+              value: "2026-12-10T21:05:00.000Z"
             - name: BAYN_JEV_API_KEY
               valueFrom:
                 secretKeyRef:
