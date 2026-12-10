@@ -11,7 +11,12 @@ import { sha256 } from '../hash'
 import type { ReconciliationPassResult } from '../reconciler'
 import { ControlStudyOpeningSchema, ControlStudyPlanSchema } from './control-binding'
 import { controlBindingFixture } from './control-binding.test-support'
-import { captureControlStudyOpening, retainControlStudyOpening } from './control-opening'
+import { ControlStudyFailure } from './control-portfolio'
+import {
+  captureControlStudyOpening,
+  retainControlStudyOpening,
+  verifyControlStudyOpeningPreflight,
+} from './control-opening'
 
 const fixture = () => {
   const raw = controlBindingFixture()
@@ -82,6 +87,58 @@ test('native capture retains the exact preflight including accounting identity, 
   expect(Schema.is(ControlStudyOpeningSchema)(captured)).toBeTrue()
 })
 
+test('preflight verifies runtime and bound authority without reconciliation and reports generation mismatch hashes', async () => {
+  const x = fixture()
+  const matched = await Effect.runPromise(
+    verifyControlStudyOpeningPreflight(x.plan, x.runtime, {
+      readBoundGeneration: Effect.succeed(x.opening.inputs.authority.generationHash),
+    }),
+  )
+  expect(matched).toEqual({
+    brokerIdentityHash: x.runtime.broker.identityHash,
+    requestHash: x.runtime.requestHash,
+    authorityGenerationHash: x.plan.candidate.authorityGenerationHash,
+  })
+
+  const successor = sha256('successor generation')
+  const stale = await Effect.runPromise(
+    verifyControlStudyOpeningPreflight(x.plan, x.runtime, {
+      readBoundGeneration: Effect.succeed(successor),
+    }).pipe(Effect.result),
+  )
+  expect(Result.isFailure(stale)).toBeTrue()
+  if (Result.isFailure(stale)) {
+    expect(stale.failure).toBeInstanceOf(ControlStudyFailure)
+    if (stale.failure instanceof ControlStudyFailure) {
+      expect(stale.failure.message).toContain('Current authority differs from the frozen candidate')
+      expect(stale.failure.message).toContain(successor)
+      expect(stale.failure.message).toContain(x.plan.candidate.authorityGenerationHash)
+    }
+  }
+})
+
+test.each(['live account', 'other request', 'other build', 'changed policy'] as const)(
+  'preflight rejects %s before reading bound authority',
+  async (fault) => {
+    const x = fixture()
+    if (fault === 'live account') x.runtime.broker = { ...x.runtime.broker, environment: BrokerEnvironment.Live }
+    if (fault === 'other request') x.runtime.requestHash = sha256('other request')
+    if (fault === 'other build') x.runtime.build = { ...x.runtime.build, sourceRevision: 'f'.repeat(40) }
+    if (fault === 'changed policy') x.runtime.policy = { ...x.runtime.policy, maxDrawdownMicros: '1' }
+    let authorityReads = 0
+    const exit = await Effect.runPromiseExit(
+      verifyControlStudyOpeningPreflight(x.plan, x.runtime, {
+        readBoundGeneration: Effect.sync(() => {
+          authorityReads++
+          return x.opening.inputs.authority.generationHash
+        }),
+      }),
+    )
+    expect(exit._tag).toBe('Failure')
+    expect(authorityReads).toBe(0)
+  },
+)
+
 test.each(['live account', 'other request', 'other build', 'changed policy', 'other authority'] as const)(
   'capture rejects %s before native reconciliation',
   async (fault) => {
@@ -91,10 +148,11 @@ test.each(['live account', 'other request', 'other build', 'changed policy', 'ot
     if (fault === 'other build') x.runtime.build = { ...x.runtime.build, sourceRevision: 'f'.repeat(40) }
     if (fault === 'changed policy') x.runtime.policy = { ...x.runtime.policy, maxDrawdownMicros: '1' }
     let reconciliations = 0
+    const otherGeneration = sha256('other generation')
     const exit = await Effect.runPromiseExit(
       captureControlStudyOpening(x.plan, x.runtime, {
         readBoundGeneration: Effect.succeed(
-          fault === 'other authority' ? sha256('other generation') : x.opening.inputs.authority.generationHash,
+          fault === 'other authority' ? otherGeneration : x.opening.inputs.authority.generationHash,
         ),
         reconcile: Effect.sync(() => {
           reconciliations++
@@ -105,21 +163,28 @@ test.each(['live account', 'other request', 'other build', 'changed policy', 'ot
     )
     expect(exit._tag).toBe('Failure')
     expect(reconciliations).toBe(0)
+    if (fault === 'other authority') {
+      expect(String(exit)).toContain(otherGeneration)
+      expect(String(exit)).toContain(x.plan.candidate.authorityGenerationHash)
+    }
   },
 )
 
 test('capture rejects an authority change during the native pass', async () => {
   const x = fixture()
+  const rotatedGeneration = sha256('other generation')
   const changed = {
     ...x.pass,
     riskContext: {
       ...x.pass.riskContext,
-      authority: { ...x.opening.inputs.authority, generationHash: sha256('other generation') },
+      authority: { ...x.opening.inputs.authority, generationHash: rotatedGeneration },
       authorityObservedAt: x.opening.inputs.authorityObservedAt,
     },
   }
   const exit = await Effect.runPromiseExit(x.capture(Effect.succeed(changed)))
   expect(exit._tag).toBe('Failure')
+  expect(String(exit)).toContain(rotatedGeneration)
+  expect(String(exit)).toContain(x.plan.candidate.authorityGenerationHash)
 })
 
 test('failed native request-to-generation verification propagates before reconciliation', async () => {
