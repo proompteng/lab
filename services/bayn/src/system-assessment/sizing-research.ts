@@ -1,11 +1,12 @@
 import { Effect, Option, Result, Schema, Stream } from 'effect'
 
+import { AccountingInventorySide, prepareAccounting } from '../accounting/domain'
 import { MarketCalendarObservationSchema, OrderSide as AlpacaOrderSide } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment } from '../broker/identity'
-import { orderObservation } from '../broker/observations'
+import { fillObservation, orderObservation } from '../broker/observations'
 import { decodeRegisteredJevExecutionCycleClosureResult } from '../db/execution-cycle-closure'
 import {
   isBracketProtection,
@@ -68,7 +69,6 @@ import {
   toFreshAnchorReconciliationFact,
 } from '../intraday-replay/fresh-anchor-witness'
 import { intradayInstantNanos } from '../market-data/intraday/time'
-import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
 import { qualificationCalendar } from './calendar'
 import {
   ConditionalStatisticalPlanSchema,
@@ -950,7 +950,7 @@ const verifyReplayOrderAuthority = (input: {
           return yield* fail(`${policy} fresh-anchor protection cancel evidence differs from verified intents`)
       }
 
-      if (evidence.fills.length !== fills.length)
+      if (evidence.fills.length !== fills.length || checkpoint.state.fills.length !== fills.length)
         return yield* fail(`${policy} fresh-anchor fill evidence count differs from verified ledger fills`)
       const evidenceFillQueues = new Map<string, FreshAnchorWitnessFillFact[]>()
       const seenFillEvents = new Set<string>()
@@ -977,22 +977,96 @@ const verifyReplayOrderAuthority = (input: {
       }
 
       const accountingStateBySymbol = new Map<string, { qty: bigint; cost: bigint }>()
-      for (const ledgerFill of fills) {
+      let hasUnaccountedFill = false
+      for (const [fillIndex, ledgerFill] of fills.entries()) {
         const verified = verifiedOrdersById.get(ledgerFill.brokerOrderId)
-        if (verified === undefined)
+        const activity = checkpoint.state.fills[fillIndex]
+        if (verified === undefined || activity === undefined)
           return yield* fail(`${policy} ledger fill lacks verified order during fresh-anchor verification`)
+        const activityContentHash = yield* Result.mapError(
+          canonicalHashV1Result(activity),
+          (cause) =>
+            new SystemAssessmentError({ message: `${policy} replay fill activity could not be hashed`, cause }),
+        )
+        // Reproduce native replay normalization (normalizeFills calls fillObservation without a fee override).
+        const normalizedFillEvent = yield* Result.mapError(
+          fillObservation(
+            activity,
+            verified.entry.order,
+            {
+              requestId: 'replay',
+              status: 200,
+              contentHash: activityContentHash,
+              observedAt: verified.entry.order.observedAt,
+            },
+            { intentId: verified.plan.intentId },
+          ),
+          (cause) =>
+            new SystemAssessmentError({
+              message: `${policy} replay fill failed native normalization during fresh-anchor verification`,
+              cause,
+            }),
+        )
+        const normalizedFill = normalizedFillEvent.fill
         const fillSide = ledgerFill.side === AlpacaOrderSide.Buy ? 'BUY' : 'SELL'
         const priceAtoms = (BigInt(ledgerFill.priceMicros) * 1000n).toString()
+        if (
+          normalizedFill.accountId !== prepared.identity.accountId ||
+          normalizedFill.brokerOrderId !== ledgerFill.brokerOrderId ||
+          normalizedFill.clientOrderId !== ledgerFill.clientOrderId ||
+          normalizedFill.symbol !== ledgerFill.symbol ||
+          normalizedFill.side !== fillSide ||
+          normalizedFill.quantityAtoms !== ledgerFill.quantityAtoms ||
+          normalizedFill.priceAtoms !== priceAtoms ||
+          intradayInstantNanos(normalizedFillEvent.sourceTimestamp) !== intradayInstantNanos(ledgerFill.observedAt)
+        )
+          return yield* fail(`${policy} replay fill activity differs from its verified ledger fill`)
         const key = [
-          ledgerFill.brokerOrderId,
-          ledgerFill.clientOrderId,
-          ledgerFill.symbol,
-          fillSide,
-          ledgerFill.quantityAtoms,
-          priceAtoms,
-          intradayInstantNanos(ledgerFill.observedAt).toString(),
+          normalizedFill.brokerOrderId,
+          normalizedFill.clientOrderId,
+          normalizedFill.symbol,
+          normalizedFill.side,
+          normalizedFill.quantityAtoms,
+          normalizedFill.priceAtoms,
+          intradayInstantNanos(normalizedFillEvent.sourceTimestamp).toString(),
         ].join('|')
-        const evidenceFill = evidenceFillQueues.get(key)?.shift()
+        const queue = evidenceFillQueues.get(key)
+        if (queue === undefined || queue.length === 0)
+          return yield* fail(`${policy} fresh-anchor fill evidence does not match verified ledger fills`)
+        const firstQueued = queue[0]
+        if (firstQueued === undefined)
+          return yield* fail(`${policy} fresh-anchor fill evidence does not match verified ledger fills`)
+        const prior = accountingStateBySymbol.get(ledgerFill.symbol) ?? { qty: 0n, cost: 0n }
+        const inventorySide =
+          ledgerFill.inventorySide === 'SHORT' ? AccountingInventorySide.Short : AccountingInventorySide.Long
+        let evidenceFill: FreshAnchorWitnessFillFact | undefined
+        if (queue.length === 1) {
+          evidenceFill = queue.shift()
+        } else {
+          // Disambiguate same-timestamp identical-key multi-fills by their exact native accounting amounts.
+          const probe = hasUnaccountedFill
+            ? undefined
+            : prepareAccounting(
+                firstQueued.eventId,
+                normalizedFill,
+                { quantityAtoms: prior.qty.toString(), costMicros: prior.cost.toString() },
+                1,
+                inventorySide,
+              )
+          const matchIndex =
+            probe !== undefined && Result.isSuccess(probe)
+              ? queue.findIndex(
+                  (candidate) =>
+                    candidate.accountingTransaction !== null &&
+                    candidate.accountingTransaction.schemaVersion === probe.success.transaction.schemaVersion &&
+                    candidate.accountingTransaction.feeMicros === probe.success.transaction.feeMicros &&
+                    candidate.accountingTransaction.quantityDeltaAtoms ===
+                      probe.success.transaction.quantityDeltaAtoms &&
+                    candidate.accountingTransaction.realizedPnlMicros === probe.success.transaction.realizedPnlMicros,
+                )
+              : -1
+          evidenceFill = queue.splice(matchIndex >= 0 ? matchIndex : 0, 1)[0]
+        }
         if (evidenceFill === undefined)
           return yield* fail(`${policy} fresh-anchor fill evidence does not match verified ledger fills`)
         const expectedSessionDate =
@@ -1008,75 +1082,75 @@ const verifyReplayOrderAuthority = (input: {
           !canonicalJsonEqualV1(evidenceFill.intentProtection, projectPlanProtection(verified.plan.risk.protection))
         )
           return yield* fail(`${policy} fresh-anchor fill metadata differs from its verified native order plan`)
+        if (evidenceFill.feeMicros !== normalizedFill.feeMicros)
+          return yield* fail(`${policy} fresh-anchor fill fee differs from native replay fill normalization`)
+        if (intradayInstantNanos(evidenceFill.occurredAt) !== intradayInstantNanos(normalizedFill.occurredAt))
+          return yield* fail(`${policy} fresh-anchor fill occurredAt differs from native replay fill normalization`)
         const tx = evidenceFill.accountingTransaction
-        if (tx !== null) {
-          const prior = accountingStateBySymbol.get(ledgerFill.symbol) ?? { qty: 0n, cost: 0n }
-          const quantity = BigInt(ledgerFill.quantityAtoms)
-          const notional = yield* Result.mapError(
-            roundUnsignedHalfUp(quantity * BigInt(priceAtoms), 1_000_000_000_000n),
+        const receipt = evidenceFill.accountingReceipt
+        if (tx === null) {
+          if (receipt !== null)
+            return yield* fail(`${policy} fresh-anchor accounting receipt lacks its accounting transaction`)
+          hasUnaccountedFill = true
+        } else {
+          if (hasUnaccountedFill)
+            return yield* fail(`${policy} fresh-anchor accounted fill follows an unaccounted predecessor fill`)
+          const preparedAccounting = yield* Result.mapError(
+            prepareAccounting(
+              evidenceFill.eventId,
+              normalizedFill,
+              { quantityAtoms: prior.qty.toString(), costMicros: prior.cost.toString() },
+              1,
+              inventorySide,
+            ),
             (cause) =>
-              new SystemAssessmentError({ message: `${policy} fresh-anchor fill notional rounding failed`, cause }),
+              new SystemAssessmentError({
+                message: `${policy} fresh-anchor fill accounting reproduction failed`,
+                cause,
+              }),
           )
-          const isShort = ledgerFill.inventorySide === 'SHORT'
-          let expectedQtyDelta: bigint
-          let expectedRealizedPnl: bigint
-          if (isShort) {
-            if (tx.schemaVersion !== 'bayn.equity-short-accounting-transaction.v1')
-              return yield* fail(`${policy} fresh-anchor short fill uses non-short accounting schema`)
-            if (fillSide === 'SELL') {
-              expectedQtyDelta = -quantity
-              expectedRealizedPnl = 0n
-              accountingStateBySymbol.set(ledgerFill.symbol, { qty: prior.qty - quantity, cost: prior.cost - notional })
-            } else {
-              const outstanding = -prior.qty
-              if (quantity <= 0n || quantity > outstanding)
-                return yield* fail(`${policy} fresh-anchor short cover exceeds accounted short inventory`)
-              const basis =
-                quantity === outstanding
-                  ? -prior.cost
-                  : yield* Result.mapError(
-                      roundUnsignedHalfUp(-prior.cost * quantity, outstanding),
-                      (cause) =>
-                        new SystemAssessmentError({
-                          message: `${policy} fresh-anchor short basis rounding failed`,
-                          cause,
-                        }),
-                    )
-              expectedQtyDelta = quantity
-              expectedRealizedPnl = basis - notional
-              accountingStateBySymbol.set(ledgerFill.symbol, { qty: prior.qty + quantity, cost: prior.cost + basis })
-            }
-          } else {
-            if (tx.schemaVersion !== 'bayn.accounting-transaction.v2')
-              return yield* fail(`${policy} fresh-anchor long fill uses non-long accounting schema`)
-            if (fillSide === 'BUY') {
-              expectedQtyDelta = quantity
-              expectedRealizedPnl = 0n
-              accountingStateBySymbol.set(ledgerFill.symbol, { qty: prior.qty + quantity, cost: prior.cost + notional })
-            } else {
-              if (quantity <= 0n || quantity > prior.qty)
-                return yield* fail(`${policy} fresh-anchor long close exceeds accounted long inventory`)
-              const basis =
-                quantity === prior.qty
-                  ? prior.cost
-                  : yield* Result.mapError(
-                      roundUnsignedHalfUp(prior.cost * quantity, prior.qty),
-                      (cause) =>
-                        new SystemAssessmentError({
-                          message: `${policy} fresh-anchor long basis rounding failed`,
-                          cause,
-                        }),
-                    )
-              expectedQtyDelta = -quantity
-              expectedRealizedPnl = notional - basis
-              accountingStateBySymbol.set(ledgerFill.symbol, { qty: prior.qty - quantity, cost: prior.cost - basis })
-            }
-          }
+          const expectedTx = preparedAccounting.transaction
+          const expectedPostedMicros = preparedAccounting.ledger.transfers
+            .reduce((sum, transfer) => sum + transfer.amount, 0n)
+            .toString()
+          if (tx.schemaVersion !== expectedTx.schemaVersion)
+            return yield* fail(
+              `${policy} fresh-anchor ${inventorySide === AccountingInventorySide.Short ? 'short' : 'long'} fill uses non-${inventorySide === AccountingInventorySide.Short ? 'short' : 'long'} accounting schema`,
+            )
+          if (tx.feeMicros !== expectedTx.feeMicros)
+            return yield* fail(`${policy} fresh-anchor accounting fee fails exact native reproduction`)
           if (
-            BigInt(tx.quantityDeltaAtoms) !== expectedQtyDelta ||
-            BigInt(tx.realizedPnlMicros) !== expectedRealizedPnl
+            tx.transactionId !== expectedTx.transactionId ||
+            tx.brokerEventId !== expectedTx.brokerEventId ||
+            tx.intentId !== (expectedTx.intentId ?? null) ||
+            tx.accountId !== expectedTx.accountId ||
+            tx.symbol !== expectedTx.symbol ||
+            tx.side !== expectedTx.side ||
+            tx.quantityAtoms !== expectedTx.quantityAtoms ||
+            tx.priceAtoms !== expectedTx.priceAtoms ||
+            intradayInstantNanos(tx.occurredAt) !== intradayInstantNanos(expectedTx.occurredAt)
+          )
+            return yield* fail(`${policy} fresh-anchor accounting transaction metadata differs from verified fill`)
+          if (
+            BigInt(tx.quantityDeltaAtoms) !== BigInt(expectedTx.quantityDeltaAtoms) ||
+            BigInt(tx.realizedPnlMicros) !== BigInt(expectedTx.realizedPnlMicros)
           )
             return yield* fail(`${policy} fresh-anchor accounting PnL or inventory delta fails exact reproduction`)
+          accountingStateBySymbol.set(ledgerFill.symbol, {
+            qty: prior.qty + BigInt(expectedTx.quantityDeltaAtoms),
+            cost: prior.cost + BigInt(expectedTx.costBasisDeltaMicros),
+          })
+          if (receipt === null) {
+            hasUnaccountedFill = true
+          } else if (
+            receipt.brokerEventId !== evidenceFill.eventId ||
+            receipt.intentId !== (expectedTx.intentId ?? null) ||
+            receipt.debitMicros !== expectedPostedMicros ||
+            receipt.creditMicros !== expectedPostedMicros ||
+            intradayInstantNanos(receipt.recordedAt) > checkpointObservedNanos
+          ) {
+            return yield* fail(`${policy} fresh-anchor accounting receipt fails exact native reproduction`)
+          }
         }
       }
 
@@ -1185,11 +1259,16 @@ const verifyReplayOrderAuthority = (input: {
           return yield* fail(`${policy} entry decision fresh-anchor evaluation does not reproduce causal evidence`)
         if (
           expectedEvaluation.outcome === 'STALE_ANCHOR_SKIPPED' &&
-          (document.targetPlan.status !== TargetPlanStatus.NoTrade ||
+          ((document.targetPlan.status !== TargetPlanStatus.NoTrade &&
+            document.targetPlan.status !== TargetPlanStatus.Blocked) ||
+            document.targetPlan.intentTargets.length !== 0 ||
             document.orderedIntentIds.length !== 0 ||
-            document.deltaRisk.length !== 0)
+            document.deltaRisk.length !== 0 ||
+            document.riskBlock !== undefined)
         )
-          return yield* fail(`${policy} stale-anchor skipped entry decision must produce a zero-order NO_TRADE plan`)
+          return yield* fail(
+            `${policy} stale-anchor skipped entry decision must produce a zero-order NO_TRADE or BLOCKED plan`,
+          )
       }
     }
 
