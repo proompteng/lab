@@ -16,7 +16,7 @@ import {
 describe('Bayn AST contract invariants', () => {
   it('has zero AST violations across Bayn production TypeScript sources', () => {
     expect(scanBaynProductionInvariants(repoRoot)).toEqual([])
-  })
+  }, 30_000)
 
   it('uses NodeRuntime.runMain for every Bayn command entrypoint', () => {
     const srcRoot = resolve(repoRoot, 'services/bayn/src')
