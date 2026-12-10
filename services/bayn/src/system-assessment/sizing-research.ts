@@ -7,7 +7,14 @@ import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment } from '../broker/identity'
 import { orderObservation } from '../broker/observations'
 import { decodeRegisteredJevExecutionCycleClosureResult } from '../db/execution-cycle-closure'
-import { OrderSide, ResearchCapitalGrantGenerationSchema, type Order } from '../execution/contracts'
+import {
+  isBracketProtection,
+  isOcoProtection,
+  OrderSide,
+  OrderType,
+  ResearchCapitalGrantGenerationSchema,
+  type Order,
+} from '../execution/contracts'
 import { clientOrderIdForIntentId } from '../execution/intents/domain'
 import { makeEventResult, mutationIdResult } from '../execution/mutations/decisions'
 import { MutationEventType } from '../execution/mutations/model'
@@ -55,9 +62,11 @@ import {
   type FreshAnchorWitnessClosureFact,
   type FreshAnchorWitnessFillFact,
   type FreshAnchorWitnessProtection,
-  type FreshAnchorWitnessReconciliationFact,
 } from '../target-planner/fresh-anchor-control'
-import { ReplayFreshAnchorEvidenceSchema } from '../intraday-replay/fresh-anchor-witness'
+import {
+  ReplayFreshAnchorEvidenceSchema,
+  toFreshAnchorReconciliationFact,
+} from '../intraday-replay/fresh-anchor-witness'
 import { intradayInstantNanos } from '../market-data/intraday/time'
 import { roundUnsignedHalfUp } from '../unsigned-round-half-up'
 import { qualificationCalendar } from './calendar'
@@ -833,17 +842,84 @@ const verifyReplayOrderAuthority = (input: {
                 : {}),
             }
 
+      // Reconstruct each protection-group stop leg's causal quantity timeline matching reconcileProtectionGroups.
+      const stopQuantityTimelines = new Map<
+        string,
+        readonly { readonly atNanos: bigint; readonly quantityAtoms: bigint }[]
+      >()
+      for (const [brokerOrderId, verified] of verifiedOrdersById) {
+        const parentId = verified.order.parentBrokerOrderId
+        const protection = verified.plan.risk.protection
+        if (
+          parentId === undefined ||
+          verified.order.orderType !== OrderType.StopLimit ||
+          (!isBracketProtection(protection) && !isOcoProtection(protection))
+        )
+          continue
+        const parent = rootByBrokerOrderId.get(parentId)
+        if (parent === undefined) return yield* fail(`${policy} protective stop leg lacks its verified parent order`)
+        const profitOrderId = isOcoProtection(protection)
+          ? parent.order.brokerOrderId
+          : childrenByParentId
+              .get(parentId)
+              ?.find((child) => verifiedOrdersById.get(child.order.brokerOrderId)?.order.orderType === OrderType.Limit)
+              ?.order.brokerOrderId
+        if (profitOrderId === undefined)
+          return yield* fail(`${policy} protective stop leg lacks its sibling profit leg`)
+        const original = BigInt(parent.order.quantityAtoms)
+        const transitions: { readonly atNanos: bigint; readonly quantityAtoms: bigint }[] = [
+          { atNanos: intradayInstantNanos(parent.order.submittedAt), quantityAtoms: original },
+        ]
+        let profitFilled = 0n
+        let stopFilled = 0n
+        let currentQty = original
+        for (const fill of fills) {
+          if (fill.brokerOrderId === brokerOrderId) {
+            stopFilled += BigInt(fill.quantityAtoms)
+          } else if (fill.brokerOrderId === profitOrderId) {
+            profitFilled += BigInt(fill.quantityAtoms)
+            if (original - profitFilled - stopFilled > 0n) {
+              const nextQty = original - profitFilled
+              if (nextQty < currentQty) {
+                currentQty = nextQty
+                transitions.push({ atNanos: intradayInstantNanos(fill.observedAt), quantityAtoms: currentQty })
+              }
+            }
+          }
+        }
+        if (BigInt(verified.order.quantityAtoms ?? '0') !== currentQty)
+          return yield* fail(`${policy} verified stop leg terminal quantity disagrees with sibling profit fills`)
+        stopQuantityTimelines.set(brokerOrderId, transitions)
+      }
+
       const seenOrderEvents = new Set<string>()
       for (const order of evidence.orders) {
+        const orderOccurredNanos = intradayInstantNanos(order.occurredAt)
+        const orderObservedNanos = intradayInstantNanos(order.observedAt)
         if (
           seenOrderEvents.has(order.eventId) ||
           order.accountId !== prepared.identity.accountId ||
-          intradayInstantNanos(order.occurredAt) > checkpointObservedNanos ||
-          intradayInstantNanos(order.observedAt) > checkpointObservedNanos
+          orderOccurredNanos > orderObservedNanos ||
+          orderOccurredNanos > checkpointObservedNanos ||
+          orderObservedNanos > checkpointObservedNanos
         )
           return yield* fail(`${policy} fresh-anchor order evidence duplicates identity or escapes replay scope`)
         seenOrderEvents.add(order.eventId)
         const verified = verifiedOrdersById.get(order.brokerOrderId)
+        const stopTimeline = stopQuantityTimelines.get(order.brokerOrderId)
+        const orderQuantityAtoms = BigInt(order.quantityAtoms)
+        const quantityMatches =
+          verified !== undefined &&
+          (stopTimeline === undefined
+            ? order.quantityAtoms === verified.order.quantityAtoms
+            : stopTimeline.some((entry, index) => {
+                const next = stopTimeline[index + 1]
+                return (
+                  entry.quantityAtoms === orderQuantityAtoms &&
+                  entry.atNanos <= orderOccurredNanos &&
+                  (next === undefined || orderObservedNanos <= next.atNanos)
+                )
+              }))
         if (
           verified === undefined ||
           order.clientOrderId !== verified.order.clientOrderId ||
@@ -853,11 +929,11 @@ const verifyReplayOrderAuthority = (input: {
           order.side !== verified.order.side ||
           order.orderType !== verified.order.orderType ||
           order.timeInForce !== verified.order.timeInForce ||
-          order.quantityAtoms !== verified.order.quantityAtoms ||
+          !quantityMatches ||
           (order.limitPriceMicros ?? undefined) !== verified.order.limitPriceMicros ||
           (order.stopPriceMicros ?? undefined) !== verified.order.stopPriceMicros ||
           BigInt(order.filledQuantityAtoms) > BigInt(verified.order.filledQuantityAtoms) ||
-          BigInt(order.filledQuantityAtoms) > BigInt(order.quantityAtoms)
+          BigInt(order.filledQuantityAtoms) > orderQuantityAtoms
         )
           return yield* fail(`${policy} fresh-anchor order evidence differs from verified broker orders`)
       }
@@ -1084,25 +1160,8 @@ const verifyReplayOrderAuthority = (input: {
                 orders: evidence.orders,
                 closures,
                 protectionCancels: evidence.protectionCancels,
-                reconciliations: evidence.reconciliations.map(
-                  (rec): FreshAnchorWitnessReconciliationFact => ({
-                    reconciliationId: rec.reconciliationId,
-                    accountId: rec.accountId,
-                    expectedHash: rec.expectedHash,
-                    observedHash: rec.observedHash,
-                    contentHash: rec.contentHash,
-                    status: rec.status,
-                    discrepancyCount: rec.discrepancyCount,
-                    reconciledAt: rec.reconciledAt,
-                    positionSnapshotId: rec.positionSnapshotId,
-                    positionSnapshotObservedAt: rec.positionSnapshotObservedAt,
-                    positionCount: rec.positionCount,
-                    openPositionRowCount: rec.openPositionRowCount,
-                    symbolQuantityAtoms: rec.positions
-                      .filter((position) => position.symbol === definingBar.symbol)
-                      .reduce((sum, position) => sum + BigInt(position.quantityAtoms), 0n)
-                      .toString(),
-                  }),
+                reconciliations: evidence.reconciliations.map((rec) =>
+                  toFreshAnchorReconciliationFact(rec, definingBar.symbol),
                 ),
               }),
               (message) =>
@@ -1271,19 +1330,22 @@ export const assessSizingResearch = <ObserverDependencies = never>(
       return yield* new SystemAssessmentError({
         message: 'The timed size-only arm must reuse the exact incumbent Jev build, protocol and tariff',
       })
-    if (
-      control.sessions.length !== sessions.length ||
-      control.sessions.some((rule, index) => {
+    const coversRegisteredSessionsWithInteriorCutoff = (
+      rules: readonly { readonly sessionDate: string; readonly effectiveFromLocalTime: string }[],
+      timeZone: string,
+    ) =>
+      rules.length === sessions.length &&
+      rules.every((rule, index) => {
         const session = sessions[index]
-        const cutoff = resolveSessionRuleCutoffEpochMs(rule.sessionDate, rule.effectiveFromLocalTime, control.timeZone)
+        const cutoff = resolveSessionRuleCutoffEpochMs(rule.sessionDate, rule.effectiveFromLocalTime, timeZone)
         return (
-          session?.sessionDate !== rule.sessionDate ||
-          Option.isNone(cutoff) ||
-          cutoff.value <= Date.parse(session.openAt) ||
-          cutoff.value >= Date.parse(session.closeAt)
+          session?.sessionDate === rule.sessionDate &&
+          Option.isSome(cutoff) &&
+          cutoff.value > Date.parse(session.openAt) &&
+          cutoff.value < Date.parse(session.closeAt)
         )
       })
-    )
+    if (!coversRegisteredSessionsWithInteriorCutoff(control.sessions, control.timeZone))
       return yield* new SystemAssessmentError({
         message: 'The timed size-only schedule must cover every registered regular session with an interior cutoff',
       })
@@ -1298,21 +1360,13 @@ export const assessSizingResearch = <ObserverDependencies = never>(
           message: 'The fresh-anchor candidate arm must reuse the exact incumbent Jev build, protocol and tariff',
         })
       if (
-        candidateFreshAnchorControl.sessions.length !== sessions.length ||
-        candidateFreshAnchorControl.sessions.some((sessionDate, index) => {
-          const session = sessions[index]
-          const cutoff = resolveSessionRuleCutoffEpochMs(
+        !coversRegisteredSessionsWithInteriorCutoff(
+          candidateFreshAnchorControl.sessions.map((sessionDate) => ({
             sessionDate,
-            candidateFreshAnchorControl.effectiveFromLocalTime,
-            candidateFreshAnchorControl.timeZone,
-          )
-          return (
-            session?.sessionDate !== sessionDate ||
-            Option.isNone(cutoff) ||
-            cutoff.value <= Date.parse(session.openAt) ||
-            cutoff.value >= Date.parse(session.closeAt)
-          )
-        })
+            effectiveFromLocalTime: candidateFreshAnchorControl.effectiveFromLocalTime,
+          })),
+          candidateFreshAnchorControl.timeZone,
+        )
       )
         return yield* new SystemAssessmentError({
           message: 'The fresh-anchor schedule must cover every registered regular session with an interior cutoff',

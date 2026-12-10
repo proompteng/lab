@@ -70,6 +70,7 @@ const files = [
   'src/db/jev-native-position-postgres.integration.test.ts',
   'src/db/jev-position-protection-evidence.integration.test.ts',
   'src/intraday-replay/clock.integration.test.ts',
+  'src/intraday-replay/fresh-anchor-witness.integration.test.ts',
   'src/inference-costs-postgres.integration.test.ts',
   'src/inference-expense-runtime.integration.test.ts',
   'src/inference-expense-listener.integration.test.ts',

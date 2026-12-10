@@ -247,6 +247,31 @@ const ReplayFreshAnchorEvaluationBase = Schema.Struct({
   outcome: ReplayFreshAnchorOutcomeSchema,
 })
 
+const isStopWitnessCausalForSelection = (
+  witness: typeof FreshAnchorStopWitnessBase.Type,
+  symbol: string,
+  sessionDate: IsoDate,
+  selectionAt: string,
+): boolean => {
+  const selectionNanos = intradayInstantNanos(selectionAt)
+  return (
+    witness.symbol === symbol &&
+    witness.sessionDate === sessionDate &&
+    intradayInstantNanos(witness.lastStopFillAt) < selectionNanos &&
+    intradayInstantNanos(witness.lastFillObservedAt) < selectionNanos &&
+    intradayInstantNanos(witness.lastAccountingRecordedAt) < selectionNanos &&
+    intradayInstantNanos(witness.flatReconciledAt) < selectionNanos
+  )
+}
+
+const outcomeForStopWitness = (
+  definingBar: FreshAnchorDefiningBar,
+  witness: typeof FreshAnchorStopWitnessBase.Type,
+): ReplayFreshAnchorOutcome =>
+  intradayInstantNanos(definingBar.barStartAt) > intradayInstantNanos(witness.lastStopFillAt)
+    ? 'FRESH_ANCHOR_ALLOWED'
+    : 'STALE_ANCHOR_SKIPPED'
+
 const replayFreshAnchorEvaluationIssues = (
   evaluation: typeof ReplayFreshAnchorEvaluationBase.Type,
 ): readonly Schema.FilterIssue[] => {
@@ -286,14 +311,13 @@ const replayFreshAnchorEvaluationIssues = (
     return issues
   }
   const witness = evaluation.stopWitness
-  const selectionNanos = intradayInstantNanos(evaluation.selectionAt)
   if (
-    witness.symbol !== evaluation.definingBar.symbol ||
-    witness.sessionDate !== evaluation.sessionDate ||
-    intradayInstantNanos(witness.lastStopFillAt) >= selectionNanos ||
-    intradayInstantNanos(witness.lastFillObservedAt) >= selectionNanos ||
-    intradayInstantNanos(witness.lastAccountingRecordedAt) >= selectionNanos ||
-    intradayInstantNanos(witness.flatReconciledAt) >= selectionNanos
+    !isStopWitnessCausalForSelection(
+      witness,
+      evaluation.definingBar.symbol,
+      evaluation.sessionDate,
+      evaluation.selectionAt,
+    )
   ) {
     issues.push({
       path: ['stopWitness'],
@@ -301,10 +325,7 @@ const replayFreshAnchorEvaluationIssues = (
     })
     return issues
   }
-  const expectedOutcome: ReplayFreshAnchorOutcome =
-    intradayInstantNanos(evaluation.definingBar.barStartAt) > intradayInstantNanos(witness.lastStopFillAt)
-      ? 'FRESH_ANCHOR_ALLOWED'
-      : 'STALE_ANCHOR_SKIPPED'
+  const expectedOutcome = outcomeForStopWitness(evaluation.definingBar, witness)
   if (evaluation.outcome !== expectedOutcome) {
     issues.push({
       path: ['outcome'],
@@ -374,21 +395,10 @@ export const evaluateReplayFreshAnchor = (input: {
     })
   }
   const witness = input.stopWitness
-  const selectionNanos = intradayInstantNanos(input.selectionAt)
-  if (
-    witness.symbol !== input.definingBar.symbol ||
-    witness.sessionDate !== input.sessionDate ||
-    intradayInstantNanos(witness.lastStopFillAt) >= selectionNanos ||
-    intradayInstantNanos(witness.lastFillObservedAt) >= selectionNanos ||
-    intradayInstantNanos(witness.lastAccountingRecordedAt) >= selectionNanos ||
-    intradayInstantNanos(witness.flatReconciledAt) >= selectionNanos
-  ) {
+  if (!isStopWitnessCausalForSelection(witness, input.definingBar.symbol, input.sessionDate, input.selectionAt)) {
     return Result.fail('Stop witness violates symbol, session or strict pre-selection causality')
   }
-  const outcome: ReplayFreshAnchorOutcome =
-    intradayInstantNanos(input.definingBar.barStartAt) > intradayInstantNanos(witness.lastStopFillAt)
-      ? 'FRESH_ANCHOR_ALLOWED'
-      : 'STALE_ANCHOR_SKIPPED'
+  const outcome = outcomeForStopWitness(input.definingBar, witness)
   return Result.succeed({
     schemaVersion: replayFreshAnchorEvaluationSchemaVersion,
     selectionAt: input.selectionAt,
@@ -538,13 +548,6 @@ export const extractJevEntryDefiningBar = (
   })
 }
 
-export const FreshAnchorWitnessCycleFactSchema = Schema.Struct({
-  cycleId: Sha256Schema,
-  accountId: StrictNonEmptyStringSchema,
-  executionSessionDate: IsoDateSchema,
-})
-export type FreshAnchorWitnessCycleFact = typeof FreshAnchorWitnessCycleFactSchema.Type
-
 export const FreshAnchorWitnessProtectionSchema = Schema.Struct({
   _tag: Schema.Literals([
     'Bracket',
@@ -680,12 +683,21 @@ export interface FreshAnchorWitnessQueryFacts {
   readonly reconciliations: readonly FreshAnchorWitnessReconciliationFact[]
 }
 
-type ClassifiedFillKind =
+type InitialFillClassification =
   | 'OPENING'
   | 'NON_STOP'
   | 'NATIVE_STOP_LIMIT'
   | 'PROTECTIVE_STOP_CLOSURE'
-  | 'PROTECTION_RELEASED_AFTER_STOP'
+  | 'PENDING_PROTECTION_RELEASE'
+
+const isShortProtectionTag = (tag: FreshAnchorWitnessProtection['_tag']): boolean =>
+  tag === 'EquityShortBracket' || tag === 'EquityShortOco' || tag === 'EquityShortStopLimit'
+
+const isPrimaryNonStopCancelReason = (reason: string): boolean =>
+  reason === 'PROFIT_TARGET' || reason === 'MAXIMUM_HOLD' || reason === 'OPPOSITE_BAND_EXIT'
+
+const isKnownCancelReason = (reason: string): boolean =>
+  reason === 'PROTECTIVE_STOP' || reason === 'PROTECTION_RELEASED' || isPrimaryNonStopCancelReason(reason)
 
 const maxInstantByNanos = (values: readonly string[]): string => {
   let latest = values[0] ?? ''
@@ -821,13 +833,12 @@ const classifyNativeProtectionFill = (
   return Result.succeed(isNativeStop ? 'NATIVE_STOP_LIMIT' : 'NON_STOP')
 }
 
-const classifyClosingFill = (
+const classifyInitialFill = (
   fill: FreshAnchorWitnessFillFact,
   orders: readonly FreshAnchorWitnessOrderFact[],
   closures: readonly FreshAnchorWitnessClosureFact[],
-  protectionCancels: readonly FreshAnchorWitnessProtectionCancelFact[],
   selectionNanos: bigint,
-): Result.Result<ClassifiedFillKind, string> => {
+): Result.Result<InitialFillClassification, string> => {
   const tx = fill.accountingTransaction
   if (tx === null) {
     return Result.fail(`Closing fill ${fill.eventId} is missing accounting transaction`)
@@ -838,12 +849,7 @@ const classifyClosingFill = (
   if (!isClosing) return Result.succeed('OPENING')
 
   if (fill.intentProtection !== null) {
-    const expectedClosingSide =
-      fill.intentProtection._tag === 'EquityShortBracket' ||
-      fill.intentProtection._tag === 'EquityShortOco' ||
-      fill.intentProtection._tag === 'EquityShortStopLimit'
-        ? 'BUY'
-        : 'SELL'
+    const expectedClosingSide = isShortProtectionTag(fill.intentProtection._tag) ? 'BUY' : 'SELL'
     if (fill.side !== expectedClosingSide) {
       return Result.fail(`Closing fill ${fill.eventId} side disagrees with native protection tag`)
     }
@@ -884,37 +890,74 @@ const classifyClosingFill = (
     case 'MAXIMUM_HOLD':
     case 'OPPOSITE_BAND_EXIT':
       return Result.succeed('NON_STOP')
-    case 'PROTECTION_RELEASED': {
-      const cancels = protectionCancels.filter(
-        (cancel) =>
-          cancel.cycleId === fill.cycleId &&
-          cancel.accountId === fill.accountId &&
-          cancel.symbol === fill.symbol &&
-          !cancel.reanchor &&
-          intradayInstantNanos(cancel.requestedAt) < selectionNanos,
-      )
-      const reasons = new Set(cancels.map((cancel) => cancel.exitTargetReason).filter((reason) => reason !== null))
-      if (reasons.size === 0) {
-        return Result.fail(
-          `PROTECTION_RELEASED closing fill ${fill.eventId} lacks causal native_protection_cancel_commands exit_target reason`,
-        )
-      }
-      if (reasons.has('PROTECTIVE_STOP') && reasons.size > 1) {
-        return Result.fail(
-          `PROTECTION_RELEASED closing fill ${fill.eventId} has conflicting cancel reasons (${[...reasons].join(',')})`,
-        )
-      }
-      return Result.succeed(reasons.has('PROTECTIVE_STOP') ? 'PROTECTION_RELEASED_AFTER_STOP' : 'NON_STOP')
-    }
+    case 'PROTECTION_RELEASED':
+      return Result.succeed('PENDING_PROTECTION_RELEASE')
     default:
       return Result.fail(`Closing fill ${fill.eventId} has unrecognized exit reason ${closure.exitReason ?? '<null>'}`)
   }
 }
 
-const isStopFillKind = (
-  kind: ClassifiedFillKind,
-): kind is 'NATIVE_STOP_LIMIT' | 'PROTECTIVE_STOP_CLOSURE' | 'PROTECTION_RELEASED_AFTER_STOP' =>
-  kind === 'NATIVE_STOP_LIMIT' || kind === 'PROTECTIVE_STOP_CLOSURE' || kind === 'PROTECTION_RELEASED_AFTER_STOP'
+const classifyProtectionReleasedFill = (
+  fill: FreshAnchorWitnessFillFact,
+  nativeStopFills: readonly FreshAnchorWitnessFillFact[],
+  protectionCancels: readonly FreshAnchorWitnessProtectionCancelFact[],
+  selectionNanos: bigint,
+): Result.Result<'PROTECTION_RELEASED_AFTER_STOP' | 'NON_STOP', string> => {
+  const fillSourceNanos = intradayInstantNanos(fill.sourceTimestamp)
+  const fillOccurredNanos = intradayInstantNanos(fill.occurredAt)
+  const fillObservedNanos = intradayInstantNanos(fill.observedAt)
+  const hasPrecedingNativeStop = nativeStopFills.some(
+    (stopFill) =>
+      stopFill.eventId !== fill.eventId &&
+      stopFill.accountingTransaction !== null &&
+      stopFill.accountingReceipt !== null &&
+      intradayInstantNanos(stopFill.sourceTimestamp) <= fillSourceNanos &&
+      intradayInstantNanos(stopFill.occurredAt) <= fillOccurredNanos &&
+      intradayInstantNanos(stopFill.accountingTransaction.occurredAt) <= fillOccurredNanos &&
+      intradayInstantNanos(stopFill.observedAt) <= fillOccurredNanos &&
+      intradayInstantNanos(stopFill.observedAt) <= fillObservedNanos &&
+      intradayInstantNanos(stopFill.accountingReceipt.recordedAt) <= fillOccurredNanos,
+  )
+  const cancels = protectionCancels.filter((cancel) => {
+    if (
+      cancel.cycleId !== fill.cycleId ||
+      cancel.accountId !== fill.accountId ||
+      cancel.symbol !== fill.symbol ||
+      cancel.reanchor
+    )
+      return false
+    const requestedNanos = intradayInstantNanos(cancel.requestedAt)
+    return (
+      requestedNanos < selectionNanos &&
+      requestedNanos <= fillSourceNanos &&
+      requestedNanos <= fillOccurredNanos &&
+      requestedNanos <= fillObservedNanos
+    )
+  })
+  const reasons = new Set(cancels.map((cancel) => cancel.exitTargetReason).filter((reason) => reason !== null))
+  const unknownReasons = [...reasons].filter((reason) => !isKnownCancelReason(reason))
+  if (unknownReasons.length > 0) {
+    return Result.fail(
+      `PROTECTION_RELEASED closing fill ${fill.eventId} has unrecognized cancel exit_target reason (${unknownReasons.join(',')})`,
+    )
+  }
+  const hasExplicitStopCancel = reasons.has('PROTECTIVE_STOP')
+  const nonStopReasons = [...reasons].filter(isPrimaryNonStopCancelReason)
+  if ((hasExplicitStopCancel || hasPrecedingNativeStop) && nonStopReasons.length > 0) {
+    return Result.fail(
+      `PROTECTION_RELEASED closing fill ${fill.eventId} has conflicting stop and non-stop cancel reasons (${[...reasons].join(',')})`,
+    )
+  }
+  if (hasExplicitStopCancel || hasPrecedingNativeStop) {
+    return Result.succeed('PROTECTION_RELEASED_AFTER_STOP')
+  }
+  if (nonStopReasons.length > 0) {
+    return Result.succeed('NON_STOP')
+  }
+  return Result.fail(
+    `PROTECTION_RELEASED closing fill ${fill.eventId} lacks a causal primary cancel reason or preceding verified native stop`,
+  )
+}
 
 const combineStopSources = (
   kinds: readonly ('NATIVE_STOP_LIMIT' | 'PROTECTIVE_STOP_CLOSURE' | 'PROTECTION_RELEASED_AFTER_STOP')[],
@@ -1088,6 +1131,12 @@ export const resolveFreshAnchorStopWitnessFromFacts = (
       readonly receipt: NonNullable<FreshAnchorWitnessFillFact['accountingReceipt']>
       readonly kind: 'NATIVE_STOP_LIMIT' | 'PROTECTIVE_STOP_CLOSURE' | 'PROTECTION_RELEASED_AFTER_STOP'
     }[] = []
+    const nativeStopFills: FreshAnchorWitnessFillFact[] = []
+    const pendingReleaseEntries: {
+      readonly fill: FreshAnchorWitnessFillFact
+      readonly tx: NonNullable<FreshAnchorWitnessFillFact['accountingTransaction']>
+      readonly receipt: NonNullable<FreshAnchorWitnessFillFact['accountingReceipt']>
+    }[] = []
     let cycleNetQuantityAtoms = 0n
 
     for (const fill of cycleFills) {
@@ -1095,16 +1144,27 @@ export const resolveFreshAnchorStopWitnessFromFacts = (
       const receipt = fill.accountingReceipt
       if (tx === null || receipt === null) continue
       cycleNetQuantityAtoms += BigInt(tx.quantityDeltaAtoms)
-      const classified = classifyClosingFill(
-        fill,
-        facts.orders,
-        facts.closures,
+      const classified = classifyInitialFill(fill, facts.orders, facts.closures, selectionNanos)
+      if (Result.isFailure(classified)) return Result.fail(classified.failure)
+      if (classified.success === 'NATIVE_STOP_LIMIT') {
+        nativeStopFills.push(fill)
+        stopEntries.push({ fill, tx, receipt, kind: 'NATIVE_STOP_LIMIT' })
+      } else if (classified.success === 'PROTECTIVE_STOP_CLOSURE') {
+        stopEntries.push({ fill, tx, receipt, kind: 'PROTECTIVE_STOP_CLOSURE' })
+      } else if (classified.success === 'PENDING_PROTECTION_RELEASE') {
+        pendingReleaseEntries.push({ fill, tx, receipt })
+      }
+    }
+    for (const entry of pendingReleaseEntries) {
+      const releaseKind = classifyProtectionReleasedFill(
+        entry.fill,
+        nativeStopFills,
         facts.protectionCancels,
         selectionNanos,
       )
-      if (Result.isFailure(classified)) return Result.fail(classified.failure)
-      if (isStopFillKind(classified.success)) {
-        stopEntries.push({ fill, tx, receipt, kind: classified.success })
+      if (Result.isFailure(releaseKind)) return Result.fail(releaseKind.failure)
+      if (releaseKind.success === 'PROTECTION_RELEASED_AFTER_STOP') {
+        stopEntries.push({ ...entry, kind: 'PROTECTION_RELEASED_AFTER_STOP' })
       }
     }
     if (stopEntries.length === 0) continue

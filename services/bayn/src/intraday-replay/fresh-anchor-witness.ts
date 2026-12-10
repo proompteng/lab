@@ -26,7 +26,6 @@ import {
   FreshAnchorWitnessOrderFactSchema,
   FreshAnchorWitnessProtectionCancelFactSchema,
   FreshAnchorWitnessProtectionSchema,
-  FreshAnchorWitnessReconciliationFactSchema,
   isReplayFreshAnchorGateActive,
   resolveFreshAnchorStopWitnessFromFacts,
   type FreshAnchorWitnessClosureFact,
@@ -133,10 +132,6 @@ const decodeClosureRows = Schema.decodeUnknownEffect(
 )
 const decodeProtectionCancelRows = Schema.decodeUnknownEffect(
   Schema.Array(FreshAnchorWitnessProtectionCancelFactSchema),
-  strictParseOptions,
-)
-const decodeReconciliationRows = Schema.decodeUnknownEffect(
-  Schema.Array(FreshAnchorWitnessReconciliationFactSchema),
   strictParseOptions,
 )
 const decodeReportReconciliationRows = Schema.decodeUnknownEffect(
@@ -384,12 +379,33 @@ const queryProtectionCancelFacts = (
     ),
   )
 
-const queryReconciliationFacts = (
+export const toFreshAnchorReconciliationFact = (
+  row: ReplayFreshAnchorReconciliationReportRow,
+  symbol: string,
+): FreshAnchorWitnessReconciliationFact => ({
+  reconciliationId: row.reconciliationId,
+  accountId: row.accountId,
+  expectedHash: row.expectedHash,
+  observedHash: row.observedHash,
+  contentHash: row.contentHash,
+  status: row.status,
+  discrepancyCount: row.discrepancyCount,
+  reconciledAt: row.reconciledAt,
+  positionSnapshotId: row.positionSnapshotId,
+  positionSnapshotObservedAt: row.positionSnapshotObservedAt,
+  positionCount: row.positionCount,
+  openPositionRowCount: row.openPositionRowCount,
+  symbolQuantityAtoms: row.positions
+    .filter((position) => position.symbol === symbol)
+    .reduce((sum, position) => sum + BigInt(position.quantityAtoms), 0n)
+    .toString(),
+})
+
+const queryReconciliationReportRows = (
   sql: PgClient.PgClient,
   accountId: string,
-  symbol: string,
-  sessionDate: IsoDate,
-): Effect.Effect<readonly FreshAnchorWitnessReconciliationFact[], OperationalError> =>
+  sessionDate?: IsoDate,
+): Effect.Effect<readonly ReplayFreshAnchorReconciliationReportRow[], OperationalError> =>
   sql<Record<string, unknown>>`
     SELECT
       r.reconciliation_id AS "reconciliationId",
@@ -409,20 +425,21 @@ const queryReconciliationFacts = (
         WHERE p.snapshot_id = r.position_snapshot_id AND p.account_id = r.account_id
       ), 0) AS "openPositionRowCount",
       COALESCE((
-        SELECT sum(p.quantity_atoms)::text
+        SELECT jsonb_agg(
+          jsonb_build_object('symbol', p.symbol, 'quantityAtoms', p.quantity_atoms::text)
+          ORDER BY p.symbol COLLATE "C"
+        )
         FROM positions AS p
-        WHERE p.snapshot_id = r.position_snapshot_id
-          AND p.account_id = r.account_id
-          AND p.symbol = ${symbol}
-      ), '0') AS "symbolQuantityAtoms"
+        WHERE p.snapshot_id = r.position_snapshot_id AND p.account_id = r.account_id
+      ), '[]'::jsonb) AS positions
     FROM reconciliations AS r
     LEFT JOIN position_snapshots AS ps
       ON ps.snapshot_id = r.position_snapshot_id AND ps.account_id = r.account_id
     WHERE r.account_id = ${accountId}
-      AND (r.reconciled_at AT TIME ZONE 'America/New_York')::date = ${sessionDate}::date
+      AND (${sessionDate ?? null}::date IS NULL OR (r.reconciled_at AT TIME ZONE 'America/New_York')::date = ${sessionDate ?? null}::date)
     ORDER BY r.reconciled_at ASC, r.reconciliation_id COLLATE "C" ASC
   `.pipe(
-    Effect.flatMap(decodeReconciliationRows),
+    Effect.flatMap(decodeReportReconciliationRows),
     Effect.mapError((cause) =>
       witnessError('Failed to decode durable reconciliation evidence for fresh-anchor witness', cause),
     ),
@@ -441,12 +458,12 @@ export const readReplayFreshAnchorWitnessFacts = (
     if (!scope.accountId.startsWith('replay-')) {
       return yield* witnessError('Fresh-anchor witness queries are restricted to synthetic replay accounts')
     }
-    const [fills, orders, closures, protectionCancels, reconciliations] = yield* Effect.all([
+    const [fills, orders, closures, protectionCancels, reconciliationRows] = yield* Effect.all([
       queryFillFacts(sql, scope.accountId, scope.symbol),
       queryOrderFacts(sql, scope.accountId, scope.symbol),
       queryClosureFacts(sql, scope.accountId, scope.sessionDate),
       queryProtectionCancelFacts(sql, scope.accountId, scope.symbol),
-      queryReconciliationFacts(sql, scope.accountId, scope.symbol, scope.sessionDate),
+      queryReconciliationReportRows(sql, scope.accountId, scope.sessionDate),
     ])
     return {
       accountId: scope.accountId,
@@ -457,7 +474,7 @@ export const readReplayFreshAnchorWitnessFacts = (
       orders,
       closures,
       protectionCancels,
-      reconciliations,
+      reconciliations: reconciliationRows.map((row) => toFreshAnchorReconciliationFact(row, scope.symbol)),
     }
   })
 
@@ -524,43 +541,7 @@ export const readReplayFreshAnchorReportEvidence = (
       queryFillFacts(sql, accountId),
       queryOrderFacts(sql, accountId),
       queryProtectionCancelFacts(sql, accountId),
-      sql<Record<string, unknown>>`
-        SELECT
-          r.reconciliation_id AS "reconciliationId",
-          r.account_id AS "accountId",
-          r.expected_hash AS "expectedHash",
-          r.observed_hash AS "observedHash",
-          r.content_hash AS "contentHash",
-          r.status,
-          jsonb_array_length(r.discrepancies)::int AS "discrepancyCount",
-          ${databaseUtcInstant(sql, sql`r.reconciled_at`)} AS "reconciledAt",
-          r.position_snapshot_id AS "positionSnapshotId",
-          CASE WHEN ps.observed_at IS NULL THEN NULL ELSE ${databaseUtcInstant(sql, sql`ps.observed_at`)} END AS "positionSnapshotObservedAt",
-          ps.position_count AS "positionCount",
-          COALESCE((
-            SELECT count(*)::int
-            FROM positions AS p
-            WHERE p.snapshot_id = r.position_snapshot_id AND p.account_id = r.account_id
-          ), 0) AS "openPositionRowCount",
-          COALESCE((
-            SELECT jsonb_agg(
-              jsonb_build_object('symbol', p.symbol, 'quantityAtoms', p.quantity_atoms::text)
-              ORDER BY p.symbol COLLATE "C"
-            )
-            FROM positions AS p
-            WHERE p.snapshot_id = r.position_snapshot_id AND p.account_id = r.account_id
-          ), '[]'::jsonb) AS positions
-        FROM reconciliations AS r
-        LEFT JOIN position_snapshots AS ps
-          ON ps.snapshot_id = r.position_snapshot_id AND ps.account_id = r.account_id
-        WHERE r.account_id = ${accountId}
-        ORDER BY r.reconciled_at ASC, r.reconciliation_id COLLATE "C" ASC
-      `.pipe(
-        Effect.flatMap(decodeReportReconciliationRows),
-        Effect.mapError((cause) =>
-          witnessError('Failed to decode durable reconciliation report evidence for fresh-anchor witness', cause),
-        ),
-      ),
+      queryReconciliationReportRows(sql, accountId),
     ])
     return {
       schemaVersion: replayFreshAnchorEvidenceSchemaVersion,

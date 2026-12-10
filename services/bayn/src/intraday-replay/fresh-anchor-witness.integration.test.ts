@@ -6,6 +6,7 @@ import { Cause, Effect, Exit, Layer, ManagedRuntime, Redacted, Result, Schema } 
 
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { sourceTimestamp } from '../broker/observations'
+import { readProtectionEvidence } from '../db/jev-position-postgres'
 import { postgresMigrations } from '../db/postgres-migrations'
 import { CycleState } from '../cycle/model'
 import { makeInitialCycle } from '../cycle/store/decisions'
@@ -23,7 +24,7 @@ import { JevExitReason } from '../jev/exit'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { makeJevObservation } from '../jev/observation'
-import { JevPurpose } from '../jev/portfolio'
+import { currentProtectionEvidenceVersion, JevPurpose } from '../jev/portfolio'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { compileJevEntry } from '../jev/runtime'
 import { makeJevTradingSignalBatch } from '../jev/trading-signals'
@@ -51,6 +52,7 @@ import {
   TargetPlanStatus,
   type QuoteBoundTargetPlannerInput,
 } from '../target-planner/index'
+import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
   prepareClonedPostgres,
   type PostgresTestDatabase,
@@ -61,11 +63,12 @@ import {
   evaluateReplayFreshAnchorFromPostgres,
   readReplayFreshAnchorReportEvidence,
   ReplayFreshAnchorEvidenceSchema,
+  toFreshAnchorReconciliationFact,
 } from './fresh-anchor-witness'
 
 setDefaultTimeout(60_000)
 
-const testUrl = process.env['BAYN_TEST_POSTGRES_URL'] ?? ''
+const testUrl = baynTestPostgresUrl ?? ''
 const describePostgres = testUrl.length > 0 ? describe : describe.skip
 
 const h = (value: unknown): string => Result.getOrThrow(canonicalHashV1Result(value))
@@ -988,13 +991,7 @@ describePostgres('PostgreSQL native fresh-anchor witness integration (long + sho
             orders: reportEvidence.orders,
             closures: [],
             protectionCancels: reportEvidence.protectionCancels,
-            reconciliations: reportEvidence.reconciliations.map((rec) => ({
-              ...rec,
-              symbolQuantityAtoms: rec.positions
-                .filter((p) => p.symbol === 'AAPL')
-                .reduce((sum, p) => sum + BigInt(p.quantityAtoms), 0n)
-                .toString(),
-            })),
+            reconciliations: reportEvidence.reconciliations.map((rec) => toFreshAnchorReconciliationFact(rec, 'AAPL')),
           }),
         )
         expect(reproducedWitness).toEqual(staleEval.stopWitness)
@@ -1459,6 +1456,285 @@ describePostgres('PostgreSQL native fresh-anchor witness integration (long + sho
 
         // Synthetic integration fixture proves causal PostgreSQL witness fidelity only — NOT profitability or alpha.
         expect(built.decision.schemaVersion).toBe('bayn.jev-entry-target.v7')
+      }),
+    )
+  })
+
+  test('proves real PostgreSQL readProtectionEvidence latch -> PROTECTION_RELEASED cancel -> MIXED_STOP_AND_RELEASE witness (long + short)', async () => {
+    await runOrThrow(
+      runtime,
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* seedAccountPrereqs(sql, accountA, generationHashA, 1, '2026-12-03T14:30:00.000Z')
+        yield* seedAccountPrereqs(sql, accountB, generationHashB, 2, '2026-12-03T14:30:00.000Z')
+
+        for (const [index, direction] of (['long', 'short'] as const).entries()) {
+          const accountId = index === 0 ? accountA : accountB
+          const runId = index === 0 ? runIdA : runIdB
+          const generationHash = index === 0 ? generationHashA : generationHashB
+          const selectionAt = '2026-12-03T17:20:00.000Z'
+          const sessionDate = '2026-12-03' as const
+          const built = buildNativeReplayDecision({
+            accountId,
+            runId,
+            sessionDate,
+            observedAt: selectionAt,
+            direction,
+          })
+          const definingBar = Result.getOrThrow(extractJevEntryDefiningBar(built.decision, built.decisionSnapshot.bars))
+          const isShort = direction === 'short'
+          const openSide = isShort ? ('SELL' as const) : ('BUY' as const)
+          const closeSide = isShort ? ('BUY' as const) : ('SELL' as const)
+          const protection = isShort
+            ? {
+                _tag: 'EquityShortBracket' as const,
+                stopPriceMicros: '101000000',
+                stopLimitPriceMicros: '101100000',
+                profitLimitPriceMicros: '97000000',
+              }
+            : {
+                _tag: 'Bracket' as const,
+                stopPriceMicros: '99500000',
+                stopLimitPriceMicros: '99400000',
+                profitLimitPriceMicros: '103000000',
+              }
+
+          // Place partial native stop STRICTLY BEFORE definingBar.barStartAt, and residual PROTECTION_RELEASED STRICTLY AFTER definingBar.barStartAt!
+          const entryAt = new Date(Date.parse(definingBar.barStartAt) - 180_000).toISOString()
+          const partialStopAt = new Date(Date.parse(definingBar.barStartAt) - 30_000).toISOString()
+          const cancelAt = new Date(Date.parse(definingBar.barStartAt) - 10_000).toISOString()
+          const residualAt = new Date(Date.parse(definingBar.barStartAt) + 15_000).toISOString()
+          const flatAt = new Date(Date.parse(residualAt) + 500).toISOString()
+          const entryIntentId = h({ mixedEntry: direction })
+          const closeIntentId = h({ mixedClose: direction })
+
+          const seeded = yield* seedCycleAndEntry(sql, {
+            accountId,
+            generationHash,
+            sessionDate,
+            cycleKey: `cycle-mixed-${direction}`,
+            intentId: entryIntentId,
+            symbol: 'AAPL',
+            side: openSide,
+            quantityAtoms: '10000000000',
+            limitPriceMicros: '100000000',
+            protection,
+            createdAt: entryAt,
+          })
+          yield* seedOrderRow(sql, {
+            accountId,
+            eventKey: `mixed-parent-${direction}`,
+            brokerOrderId: `brk-mixed-parent-${direction}`,
+            clientOrderId: seeded.clientOrderId,
+            parentBrokerOrderId: null,
+            intentId: entryIntentId,
+            symbol: 'AAPL',
+            side: openSide,
+            orderType: 'LIMIT',
+            quantityAtoms: '10000000000',
+            filledQuantityAtoms: '10000000000',
+            limitPriceMicros: '100000000',
+            stopPriceMicros: null,
+            status: 'FILLED',
+            occurredAt: entryAt,
+            observedAt: entryAt,
+          })
+          yield* seedOrderRow(sql, {
+            accountId,
+            eventKey: `mixed-stop-${direction}`,
+            brokerOrderId: `brk-mixed-stop-${direction}`,
+            clientOrderId: `${seeded.clientOrderId}-stop`,
+            parentBrokerOrderId: `brk-mixed-parent-${direction}`,
+            intentId: entryIntentId,
+            symbol: 'AAPL',
+            side: closeSide,
+            orderType: 'STOP_LIMIT',
+            quantityAtoms: '10000000000',
+            filledQuantityAtoms: '4000000000',
+            limitPriceMicros: protection.stopLimitPriceMicros,
+            stopPriceMicros: protection.stopPriceMicros,
+            status: 'PARTIALLY_FILLED',
+            occurredAt: partialStopAt,
+            observedAt: partialStopAt,
+          })
+          yield* seedFillWithAccounting(sql, {
+            accountId,
+            fillKey: `mixed-open-${direction}`,
+            brokerOrderId: `brk-mixed-parent-${direction}`,
+            clientOrderId: seeded.clientOrderId,
+            intentId: entryIntentId,
+            symbol: 'AAPL',
+            side: openSide,
+            shortAccounting: isShort,
+            quantityAtoms: '10000000000',
+            priceAtoms: '100000000000',
+            notionalMicros: '1000000000',
+            costBasisMicros: '1000000000',
+            realizedPnlMicros: '0',
+            quantityDeltaAtoms: isShort ? '-10000000000' : '10000000000',
+            costBasisDeltaMicros: isShort ? '-1000000000' : '1000000000',
+            cashDeltaMicros: isShort ? '1000000000' : '-1000000000',
+            occurredAt: entryAt,
+            observedAt: entryAt,
+            recordedAt: entryAt,
+          })
+          const partialStopFill = yield* seedFillWithAccounting(sql, {
+            accountId,
+            fillKey: `mixed-partial-stop-${direction}`,
+            brokerOrderId: `brk-mixed-stop-${direction}`,
+            clientOrderId: `${seeded.clientOrderId}-stop`,
+            intentId: entryIntentId,
+            symbol: 'AAPL',
+            side: closeSide,
+            shortAccounting: isShort,
+            quantityAtoms: '4000000000',
+            priceAtoms: isShort ? '101050000000' : '99500000000',
+            notionalMicros: isShort ? '404200000' : '398000000',
+            costBasisMicros: '400000000',
+            realizedPnlMicros: isShort ? '-4200000' : '-2000000',
+            quantityDeltaAtoms: isShort ? '4000000000' : '-4000000000',
+            costBasisDeltaMicros: isShort ? '400000000' : '-400000000',
+            cashDeltaMicros: isShort ? '-404200000' : '398000000',
+            occurredAt: partialStopAt,
+            observedAt: partialStopAt,
+            recordedAt: partialStopAt,
+          })
+
+          // Confirm real PostgreSQL db/jev-position-postgres latches exitRequestedAt from the accounted native partial stop.
+          const protectionEvidence = yield* readProtectionEvidence(
+            sql,
+            seeded.cycleId,
+            seeded.decisionHash,
+            currentProtectionEvidenceVersion,
+            cancelAt,
+            'AAPL',
+          )
+          expect(protectionEvidence.exitRequestedAt).toBe(partialStopAt)
+          expect(protectionEvidence.profitExitRequested).toBe(false)
+
+          // Protection interpreter records residual cancellation with reason PROTECTION_RELEASED (not PROTECTIVE_STOP).
+          const closeClientId = `bayn-${closeIntentId.slice(0, 16)}`
+          yield* sql`INSERT INTO intents (
+            intent_id, schema_version, account_id, client_order_id, symbol, side, order_type, time_in_force,
+            quantity_atoms, notional_limit_micros, limit_price_micros, state, created_at, updated_at,
+            cycle_id, strategy_name, decision_hash, policy_hash, authority_generation_hash, protection
+          ) VALUES (
+            ${closeIntentId}, 'bayn.execution-intent.v5', ${accountId}, ${closeClientId}, 'AAPL', ${closeSide},
+            'LIMIT', 'DAY', '6000000000', ${isShort ? '612000000' : '588000000'}, ${isShort ? '102000000' : '98000000'}, 'PLANNED',
+            ${cancelAt}::timestamptz, ${cancelAt}::timestamptz, ${seeded.cycleId}, 'jev',
+            ${h({ mixedCloseDec: direction })}, ${h('policy')}, ${generationHash}, NULL
+          )`
+          yield* sql`INSERT INTO native_protection_cancel_commands (
+            intent_id, account_id, broker_order_id, requested_at, exit_target, reanchor
+          ) VALUES (
+            ${entryIntentId}, ${accountId}, ${`brk-mixed-stop-${direction}`}, ${cancelAt}::timestamptz,
+            ${sql.json({ schemaVersion: 'bayn.jev-exit-target.v5', reason: JevExitReason.ProtectionReleased })}, false
+          )`
+          const closeExpiresAt = `${sessionDate}T20:50:00.000Z`
+          const closureDoc = {
+            schemaVersion: 'bayn.paper-cycle-closure.v1',
+            cycleId: seeded.cycleId,
+            createdAt: cancelAt,
+            expiresAt: closeExpiresAt,
+            contentHash: h({ mixedClosureWrapper: direction }),
+            document: {
+              schemaVersion: 'bayn.paper-cycle-decision.v2',
+              contentHash: h({ mixedCloseDec: direction }),
+              mode: 'PAPER',
+              bindings: { cycleId: seeded.cycleId, accountId },
+              submissionCutoffAt: closeExpiresAt,
+              expiresAt: closeExpiresAt,
+              orderedIntentIds: [closeIntentId],
+              strategyDecision: {
+                schemaVersion: 'bayn.jev-exit-target.v5',
+                reason: JevExitReason.ProtectionReleased,
+                commitDeadlineAt: closeExpiresAt,
+              },
+            },
+          }
+          yield* sql`UPDATE simulated_execution_clocks SET observed_at = ${cancelAt}::timestamptz WHERE account_id = ${accountId}`
+          yield* sql`INSERT INTO autonomous_cycle_paper_closures (cycle_id, document, created_at, expires_at)
+            VALUES (${seeded.cycleId}, ${sql.json(closureDoc)}, ${cancelAt}::timestamptz, ${closeExpiresAt}::timestamptz)`
+
+          const residualFill = yield* seedFillWithAccounting(sql, {
+            accountId,
+            fillKey: `mixed-residual-${direction}`,
+            brokerOrderId: `brk-mixed-residual-${direction}`,
+            clientOrderId: closeClientId,
+            intentId: closeIntentId,
+            symbol: 'AAPL',
+            side: closeSide,
+            shortAccounting: isShort,
+            quantityAtoms: '6000000000',
+            priceAtoms: isShort ? '102000000000' : '98000000000',
+            notionalMicros: isShort ? '612000000' : '588000000',
+            costBasisMicros: '600000000',
+            realizedPnlMicros: '-12000000',
+            quantityDeltaAtoms: isShort ? '6000000000' : '-6000000000',
+            costBasisDeltaMicros: isShort ? '600000000' : '-600000000',
+            cashDeltaMicros: isShort ? '-612000000' : '588000000',
+            occurredAt: residualAt,
+            observedAt: residualAt,
+            recordedAt: residualAt,
+          })
+          yield* seedExactReconciliation(sql, {
+            accountId,
+            recKey: `mixed-flat-${direction}`,
+            positionObservedAt: residualAt,
+            reconciledAt: flatAt,
+            positions: [],
+          })
+
+          // Because residual release filled AFTER definingBar.barStartAt, the defining bar is STALE and must be skipped!
+          const evaluation = yield* evaluateReplayFreshAnchorFromPostgres(sql, freshAnchorControl, {
+            accountId,
+            sessionDate,
+            decision: built.decision,
+            snapshotBars: built.decisionSnapshot.bars,
+          })
+          expect(evaluation.outcome).toBe('STALE_ANCHOR_SKIPPED')
+          expect(evaluation.stopWitness).toMatchObject({
+            cycleId: seeded.cycleId,
+            stopSource: 'MIXED_STOP_AND_RELEASE',
+            lastStopFillAt: residualFill.srcTs,
+            netRealizedPnlMicros: isShort ? '-16200000' : '-14000000',
+          })
+          expect(evaluation.stopWitness?.fillEventIds).toEqual(
+            [partialStopFill.eventId, residualFill.eventId].toSorted(),
+          )
+
+          // Report evidence extracted from PostgreSQL must resolve to the exact same MIXED_STOP_AND_RELEASE witness.
+          const reportEvidence = yield* readReplayFreshAnchorReportEvidence(sql, accountId)
+          expect(
+            Result.isSuccess(
+              Schema.decodeUnknownResult(ReplayFreshAnchorEvidenceSchema, strictParseOptions)(reportEvidence),
+            ),
+          ).toBe(true)
+          const fromReport = Result.getOrThrow(
+            resolveFreshAnchorStopWitnessFromFacts({
+              accountId,
+              symbol: 'AAPL',
+              sessionDate,
+              selectionAt,
+              orders: reportEvidence.orders,
+              fills: reportEvidence.fills,
+              closures: [
+                {
+                  cycleId: seeded.cycleId,
+                  decisionHash: h({ mixedCloseDec: direction }),
+                  orderedIntentIds: [closeIntentId],
+                  strategySchemaVersion: 'bayn.jev-exit-target.v5',
+                  exitReason: JevExitReason.ProtectionReleased,
+                },
+              ],
+              protectionCancels: reportEvidence.protectionCancels,
+              reconciliations: reportEvidence.reconciliations.map((row) =>
+                toFreshAnchorReconciliationFact(row, 'AAPL'),
+              ),
+            }),
+          )
+          expect(fromReport).toEqual(evaluation.stopWitness)
+        }
       }),
     )
   })

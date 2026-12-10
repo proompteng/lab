@@ -107,6 +107,7 @@ import {
 } from '../target-planner/fresh-anchor-control'
 import {
   replayFreshAnchorEvidenceSchemaVersion,
+  toFreshAnchorReconciliationFact,
   type ReplayFreshAnchorEvidence,
 } from '../intraday-replay/fresh-anchor-witness'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
@@ -2304,361 +2305,357 @@ test('trusted container execution attestation verifies embedded arm receipts and
   ).toBe(true)
 })
 
+const buildFreshAnchorEpisodeDecision = async (input: {
+  readonly policy: SizingPolicy
+  readonly setup: ReturnType<typeof fixture>
+  readonly observedAt: string
+  readonly cycleKey: string
+  readonly cashMicros: string
+  readonly equityMicros: string
+  readonly dailyTradedNotionalMicros: string
+  readonly priorFreshAnchorEvidence: ReplayFreshAnchorEvidence
+  readonly freshAnchorControl: NonNullable<
+    ReturnType<typeof fixture>['payload']['registration']['candidateFreshAnchorControl']
+  >
+}) => {
+  const { selected, backtest, prepared, authorityGeneration } = input.setup.reportConfig(input.policy)
+  if (selected.strategyBinding.engine !== ResearchStrategyEngine.Jev) throw new Error('Expected Jev binding')
+  if (prepared.openingRisk === undefined) throw new Error('Expected opening risk')
+  const protocol = selected.strategyBinding.parameters
+  const accountId = prepared.identity.accountId
+  const authorityGenerationHash = authorityGeneration.generationHash
+  const firstDay = input.setup.rawCalendar[0]
+  if (firstDay === undefined) throw new Error('Missing first session day in calendar fixture')
+  const dayCalendar = Result.getOrThrow(
+    normalizeMarketCalendarResult([firstDay], { start: firstDay.date, end: firstDay.date }),
+  )
+  const { query } = nativeJevMarketInputs(JevPurpose.Entry, input.observedAt, protocol, dayCalendar)
+  const raw = withObservedEntryBars(
+    makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }),
+    protocol,
+  )
+  const simulatedSource = {
+    runId: prepared.runId,
+    sourceManifestHash: hash(backtest.source),
+    marketSources: backtest.source.marketSources,
+    deliveryModel: backtest.source.deliveryModel,
+  }
+  const makeSimSnapshot = (request: IntradaySnapshotQuery) => {
+    const built = streamingFixtureFromRaw(raw, request)
+    const baseCursor = Result.getOrThrow(
+      createHistoricalMarketCursor(prepared.runId, backtest.source.marketSources, undefined, simulatedSource),
+    )
+    const cursor = {
+      ...baseCursor,
+      projection: {
+        ...built.cut.projection,
+        epoch: `historical-${prepared.runId}`,
+        availabilityMode: 'simulated' as const,
+      },
+      processedRecords: built.cut.consumerSequence,
+    }
+    return Result.getOrThrow(constructSimulatedSnapshot(cursor, simulatedSource, built.query))
+  }
+  const decisionSnapshot = makeSimSnapshot(query)
+  const material = {
+    account: {
+      schemaVersion: 'bayn.paper-account-snapshot.v2' as const,
+      cryptoFeeTier: null,
+      accountId,
+      status: AccountStatus.Active,
+      currency: 'USD' as const,
+      cashMicros: input.cashMicros,
+      equityMicros: input.equityMicros,
+      buyingPowerMicros: input.cashMicros,
+      observedAt: input.observedAt,
+    },
+    positions: [],
+    positionsObservedAt: input.observedAt,
+    orders: [],
+    ordersObservedAt: input.observedAt,
+    accountingHash: hash({ accounting: prepared.runId, at: input.observedAt }),
+  }
+  const stateHash = Result.getOrThrow(reconciledStateHash(material))
+  const brokerState = {
+    ...material,
+    unknownOrderCount: 0,
+    reconciliation: {
+      schemaVersion: 'bayn.paper-reconciliation.v1' as const,
+      reconciliationId: hash({ reconciliation: prepared.runId, at: input.observedAt }),
+      accountId,
+      expectedHash: stateHash,
+      observedHash: stateHash,
+      contentHash: hash(material),
+      status: ReconciliationStatus.Exact,
+      discrepancies: [],
+      reconciledAt: input.observedAt,
+    },
+  }
+  const portfolio = Result.getOrThrow(decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState }))
+  const draft = nativeJevCycleDraft(protocol, decisionSnapshot.manifest.calendar, accountId, hash(input.cycleKey))
+  const observation = Result.getOrThrow(
+    makeJevObservation({
+      cycleId: draft.identity.cycleId,
+      authorityGenerationHash,
+      protocol,
+      portfolio,
+      snapshot: decisionSnapshot,
+    }),
+  )
+  const decidedAt = new Date(Date.parse(input.observedAt) + 100).toISOString()
+  const batchPlan = Result.getOrThrow(
+    makeJevTradingSignalBatch({
+      observation: observation.payload,
+      expiresAt: new Date(Date.parse(input.observedAt) + protocol.inferenceValidityMs).toISOString(),
+      planVersion: JevBatchPlanVersion.V8,
+    }),
+  )
+  const batchResult = nativeJevBatchResult(batchPlan, decidedAt, (symbol) => symbol === 'AAPL', 0.9)
+  const inferenceCalls: ReplayInferenceCall[] = []
+  for (const candidate of batchResult.candidates) {
+    if (candidate.status !== JevCandidateResultStatus.Resolved) continue
+    const planned = batchPlan.candidates.find(
+      (entry) => entry.status === JevCandidatePlanStatus.Requested && entry.symbol === candidate.symbol,
+    )
+    if (planned === undefined || planned.status !== JevCandidatePlanStatus.Requested) continue
+    if (candidate.receipt === null || candidate.receipt.outcome.status !== 'COMPLETED') continue
+    const { handoff, jev } = candidate.receipt.outcome.completion
+    if (handoff.disposition.status !== 'SOURCE_INFEASIBLE' && handoff.disposition.status !== 'VISUAL_FAILED') {
+      const chart = Result.getOrThrow(makeNativeChartEvidence(planned.request.request.chartSource))
+      const rawChartRequest = Result.getOrThrow(
+        makeInitialChartStageRequest({
+          chart,
+          protocol: planned.request.request.protocol,
+          funding: planned.request.request.funding,
+        }),
+      )
+      const chartRequest = Result.getOrThrow(prepareJevRequest(rawChartRequest.request))
+      inferenceCalls.push(
+        Schema.decodeUnknownSync(
+          ReplayInferenceCallSchema,
+          strictParseOptions,
+        )({
+          schemaVersion: 'bayn.replay-inference-call.v4',
+          stage: 'CHART',
+          budgetMs: 10_000,
+          request: chartRequest.request,
+          requestHash: chartRequest.requestHash,
+          simulatedStartedAt: decidedAt,
+          providerStartedAt: decidedAt,
+          providerCompletedAt: decidedAt,
+          outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
+        }),
+      )
+    }
+    if (handoff.disposition.status === 'READY' && jev.status === 'RECEIVED') {
+      const jevRequest = Result.getOrThrow(prepareJevRequest(handoff.disposition.jevRequest))
+      inferenceCalls.push({
+        schemaVersion: 'bayn.replay-inference-call.v4',
+        stage: 'JEV',
+        budgetMs: 10_000,
+        request: jevRequest.request,
+        requestHash: jevRequest.requestHash,
+        simulatedStartedAt: decidedAt,
+        providerStartedAt: decidedAt,
+        providerCompletedAt: decidedAt,
+        outcome: { status: 'RECEIVED', inference: jev.inference },
+      })
+    }
+  }
+  const decisionTarget = Result.getOrThrow(
+    decideJevEntry({ observation: observation.payload, batchPlan, batchResult, decidedAt }),
+  )
+  const definingBar = Result.getOrThrow(extractJevEntryDefiningBar(decisionTarget, decisionSnapshot.bars))
+  const sessionDate = decisionSnapshot.manifest.sessionDate
+  const stopWitness = Result.getOrThrow(
+    resolveFreshAnchorStopWitnessFromFacts({
+      accountId,
+      symbol: definingBar.symbol,
+      sessionDate,
+      selectionAt: decidedAt,
+      fills: input.priorFreshAnchorEvidence.fills,
+      orders: input.priorFreshAnchorEvidence.orders,
+      closures: [],
+      protectionCancels: input.priorFreshAnchorEvidence.protectionCancels,
+      reconciliations: input.priorFreshAnchorEvidence.reconciliations.map((rec) =>
+        toFreshAnchorReconciliationFact(rec, definingBar.symbol),
+      ),
+    }),
+  )
+  const freshAnchorEvaluation = Result.getOrThrow(
+    evaluateReplayFreshAnchor({
+      control: input.freshAnchorControl,
+      sessionDate,
+      selectionAt: decidedAt,
+      definingBar,
+      stopWitness,
+    }),
+  )
+  const { candidateEvidencePolicy: _candidates, candidateSymbols: _symbols, ...baseQuery } = query
+  const pricingSnapshot = makeSimSnapshot({
+    ...baseQuery,
+    observedAt: decisionTarget.decidedAt,
+    symbols: decisionTarget.selectedSymbols,
+    purpose: IntradaySnapshotPurpose.EntryPricing,
+  })
+  const compiled = Result.getOrThrow(compileJevEntry(decisionTarget, decisionSnapshot, pricingSnapshot))
+  const cycle = { ...makeInitialCycle(draft, input.observedAt), state: CycleState.Active }
+  const riskPolicy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox))
+  const execMarket = compiled.executionMarketData
+  const prices = {
+    schemaVersion: intradaySnapshotReferencePricesSchemaVersion,
+    signalDate: sessionDate,
+    observedAt: execMarket.observedAt,
+    snapshotId: execMarket.snapshotId,
+    snapshotContentHash: execMarket.contentHash,
+    priceReference: 'verified-adverse-quote-boundary' as const,
+    priceMicros: compiled.priceMicros,
+    bidPriceMicros: compiled.bidPriceMicros,
+    askPriceMicros: compiled.askPriceMicros,
+  }
+  const plannerInput: QuoteBoundTargetPlannerInput = {
+    schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
+    strategyName: 'jev',
+    cycleId: cycle.identity.cycleId,
+    decisionHash: hash(decisionTarget),
+    policyHash: hash(riskPolicy),
+    accountId,
+    signalDate: sessionDate,
+    targetWeights: compiled.planningTargetWeights,
+    referencePrices: { ...prices, contentHash: hash(prices) },
+    brokerState,
+    precision: { ...protocol.executionModel.precision, quantityIncrementAtoms: '1' },
+    allocationCapitalMicros: input.equityMicros,
+    freshAnchorControl: input.freshAnchorControl,
+    freshAnchorEvaluation,
+    executionTerms: {
+      orderType: OrderType.Limit,
+      timeInForce: cashSpotLimitTimeInForce(instrumentMarket(decisionTarget.selectedSymbols[0] ?? 'AAPL')),
+      priceReference: 'verified-adverse-quote-boundary' as const,
+      snapshotId: execMarket.snapshotId,
+      snapshotContentHash: execMarket.contentHash,
+      maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
+      maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
+    },
+    maximumInputAgeMs: riskPolicy.maxMarketDataAgeMs,
+    submissionCutoffAt: cycle.window.submissionCutoffAt,
+    observedAt: decidedAt,
+  }
+  const targetPlan = Result.getOrThrow(planTargets(plannerInput))
+  const executionSession = Result.getOrThrow(
+    bindCycleExecutionSession({
+      cycle,
+      executionSessionDate: sessionDate,
+      planningBrokerState: { observedAt: input.observedAt, contentHash: brokerState.reconciliation.observedHash },
+      calendar: decisionSnapshot.manifest.calendar,
+      executionModel: protocol.executionModel,
+    }),
+  )
+  const riskContext = {
+    authority: {
+      schemaVersion: 'bayn.paper-authority.v1' as const,
+      generationHash: authorityGenerationHash,
+      maximum: Authority.Execution,
+      effective: Authority.Execution,
+      kill: KillState.Clear,
+      version: 1,
+      updatedAt: decidedAt,
+    },
+    authorityObservedAt: decidedAt,
+    unknownMutationCount: 0,
+    dailyTradedNotionalMicros: input.dailyTradedNotionalMicros,
+    dayStartEquityMicros: backtest.openingCashMicros,
+    peakEquityMicros: prepared.openingRisk.peakEquityMicros,
+  }
+  const riskInputs = targetPlan.intentTargets.map((target) => {
+    const planned = targetPlan.targets.find((item) => item.symbol === target.symbol)
+    if (planned === undefined) throw new Error('Missing planned target')
+    const pricing = Result.getOrThrow(
+      deriveExecutionIntentPricing({
+        ...target,
+        quantityAtoms: BigInt(target.quantityAtoms),
+        referencePriceMicros: BigInt(planned.referencePriceMicros),
+        limitSlippageBps: 0n,
+      }),
+    )
+    const state = Schema.decodeUnknownSync(StateSchema)({
+      schemaVersion: 'bayn.paper-risk-state.v2',
+      brokerMode: BrokerMode.Execution,
+      ...brokerState,
+      ...riskContext,
+      marketDataSymbol: target.symbol,
+      marketDataHash: execMarket.contentHash,
+      executionMarketDataHash: execMarket.contentHash,
+      referencePriceMicros: planned.referencePriceMicros,
+      expectedExecutionPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+      marketDataObservedAt: execMarket.observedAt,
+      entryQuote: compiled.entryQuotes[target.symbol],
+      executionSession,
+      reservedBuyingPowerMicros: '0',
+      evaluatedAt: decidedAt,
+    })
+    return {
+      symbol: target.symbol,
+      notionalLimitMicros: pricing.notionalLimitMicros.toString(),
+      limitPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
+      state,
+    }
+  })
+  const decisionDocument = await Effect.runPromise(
+    constructExecutionDecision({
+      cycle,
+      snapshot: {
+        snapshotId: decisionSnapshot.manifest.snapshotId,
+        contentHash: decisionSnapshot.manifest.contentHash,
+        finalizedAt: decisionSnapshot.manifest.observedAt,
+      },
+      compiledDecision: decisionTarget,
+      ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
+      ...(compiled.executionMarketDataRows === undefined
+        ? {}
+        : { executionMarketDataRows: compiled.executionMarketDataRows }),
+      executionMarketData: execMarket,
+      plannerInput,
+      targetPlan,
+      policy: riskPolicy,
+      riskInputs,
+      authorityGenerationHash,
+      executionSession,
+      riskContext,
+    }),
+  )
+  const obsReconciliationRow = {
+    reconciliationId: brokerState.reconciliation.reconciliationId,
+    accountId,
+    expectedHash: brokerState.reconciliation.expectedHash,
+    observedHash: brokerState.reconciliation.observedHash,
+    contentHash: brokerState.reconciliation.contentHash,
+    status: 'EXACT' as const,
+    discrepancyCount: 0,
+    reconciledAt: brokerState.reconciliation.reconciledAt,
+    positionSnapshotId: hash({ posSnap: brokerState.reconciliation.reconciliationId }),
+    positionSnapshotObservedAt: brokerState.positionsObservedAt,
+    positionCount: 0,
+    openPositionRowCount: 0,
+    positions: [],
+  }
+  return {
+    decisionDocument,
+    batch: { plan: batchPlan, result: batchResult },
+    inferenceCalls,
+    definingBar,
+    freshAnchorEvaluation,
+    obsReconciliationRow,
+    decidedAt,
+  }
+}
+
 test('same-engine three-arm fresh-anchor candidate verifies real tape-backed stop -> stale skip -> fresh re-entry, CLI, container attestation and adversarial tamper rejections', async () => {
   const { interval } = controlBindingFixture().plan.controlTemplate.backtest
   const { universeId, universeSymbolHash, universe: symbols } = currentEquityMarketProfile
 
   // Helper to build one native Jev entry decision + batch + inference calls for a given wall time.
-  const buildEpisodeDecision = async (input: {
-    readonly policy: SizingPolicy
-    readonly setup: ReturnType<typeof fixture>
-    readonly observedAt: string
-    readonly cycleKey: string
-    readonly cashMicros: string
-    readonly equityMicros: string
-    readonly dailyTradedNotionalMicros: string
-    readonly priorFreshAnchorEvidence: ReplayFreshAnchorEvidence
-    readonly freshAnchorControl: NonNullable<
-      ReturnType<typeof fixture>['payload']['registration']['candidateFreshAnchorControl']
-    >
-  }) => {
-    const { selected, backtest, prepared, authorityGeneration } = input.setup.reportConfig(input.policy)
-    if (selected.strategyBinding.engine !== ResearchStrategyEngine.Jev) throw new Error('Expected Jev binding')
-    if (prepared.openingRisk === undefined) throw new Error('Expected opening risk')
-    const protocol = selected.strategyBinding.parameters
-    const accountId = prepared.identity.accountId
-    const authorityGenerationHash = authorityGeneration.generationHash
-    const firstDay = input.setup.rawCalendar[0]
-    if (firstDay === undefined) throw new Error('Missing first session day in calendar fixture')
-    const dayCalendar = Result.getOrThrow(
-      normalizeMarketCalendarResult([firstDay], { start: firstDay.date, end: firstDay.date }),
-    )
-    const { query } = nativeJevMarketInputs(JevPurpose.Entry, input.observedAt, protocol, dayCalendar)
-    const raw = withObservedEntryBars(
-      makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }),
-      protocol,
-    )
-    const simulatedSource = {
-      runId: prepared.runId,
-      sourceManifestHash: hash(backtest.source),
-      marketSources: backtest.source.marketSources,
-      deliveryModel: backtest.source.deliveryModel,
-    }
-    const makeSimSnapshot = (request: IntradaySnapshotQuery) => {
-      const built = streamingFixtureFromRaw(raw, request)
-      const baseCursor = Result.getOrThrow(
-        createHistoricalMarketCursor(prepared.runId, backtest.source.marketSources, undefined, simulatedSource),
-      )
-      const cursor = {
-        ...baseCursor,
-        projection: {
-          ...built.cut.projection,
-          epoch: `historical-${prepared.runId}`,
-          availabilityMode: 'simulated' as const,
-        },
-        processedRecords: built.cut.consumerSequence,
-      }
-      return Result.getOrThrow(constructSimulatedSnapshot(cursor, simulatedSource, built.query))
-    }
-    const decisionSnapshot = makeSimSnapshot(query)
-    const material = {
-      account: {
-        schemaVersion: 'bayn.paper-account-snapshot.v2' as const,
-        cryptoFeeTier: null,
-        accountId,
-        status: AccountStatus.Active,
-        currency: 'USD' as const,
-        cashMicros: input.cashMicros,
-        equityMicros: input.equityMicros,
-        buyingPowerMicros: input.cashMicros,
-        observedAt: input.observedAt,
-      },
-      positions: [],
-      positionsObservedAt: input.observedAt,
-      orders: [],
-      ordersObservedAt: input.observedAt,
-      accountingHash: hash({ accounting: prepared.runId, at: input.observedAt }),
-    }
-    const stateHash = Result.getOrThrow(reconciledStateHash(material))
-    const brokerState = {
-      ...material,
-      unknownOrderCount: 0,
-      reconciliation: {
-        schemaVersion: 'bayn.paper-reconciliation.v1' as const,
-        reconciliationId: hash({ reconciliation: prepared.runId, at: input.observedAt }),
-        accountId,
-        expectedHash: stateHash,
-        observedHash: stateHash,
-        contentHash: hash(material),
-        status: ReconciliationStatus.Exact,
-        discrepancies: [],
-        reconciledAt: input.observedAt,
-      },
-    }
-    const portfolio = Result.getOrThrow(decodeJevPortfolio({ purpose: JevPurpose.Entry, brokerState }))
-    const draft = nativeJevCycleDraft(protocol, decisionSnapshot.manifest.calendar, accountId, hash(input.cycleKey))
-    const observation = Result.getOrThrow(
-      makeJevObservation({
-        cycleId: draft.identity.cycleId,
-        authorityGenerationHash,
-        protocol,
-        portfolio,
-        snapshot: decisionSnapshot,
-      }),
-    )
-    const decidedAt = new Date(Date.parse(input.observedAt) + 100).toISOString()
-    const batchPlan = Result.getOrThrow(
-      makeJevTradingSignalBatch({
-        observation: observation.payload,
-        expiresAt: new Date(Date.parse(input.observedAt) + protocol.inferenceValidityMs).toISOString(),
-        planVersion: JevBatchPlanVersion.V8,
-      }),
-    )
-    const batchResult = nativeJevBatchResult(batchPlan, decidedAt, (symbol) => symbol === 'AAPL', 0.9)
-    const inferenceCalls: ReplayInferenceCall[] = []
-    for (const candidate of batchResult.candidates) {
-      if (candidate.status !== JevCandidateResultStatus.Resolved) continue
-      const planned = batchPlan.candidates.find(
-        (entry) => entry.status === JevCandidatePlanStatus.Requested && entry.symbol === candidate.symbol,
-      )
-      if (planned === undefined || planned.status !== JevCandidatePlanStatus.Requested) continue
-      if (candidate.receipt === null || candidate.receipt.outcome.status !== 'COMPLETED') continue
-      const { handoff, jev } = candidate.receipt.outcome.completion
-      if (handoff.disposition.status !== 'SOURCE_INFEASIBLE' && handoff.disposition.status !== 'VISUAL_FAILED') {
-        const chart = Result.getOrThrow(makeNativeChartEvidence(planned.request.request.chartSource))
-        const rawChartRequest = Result.getOrThrow(
-          makeInitialChartStageRequest({
-            chart,
-            protocol: planned.request.request.protocol,
-            funding: planned.request.request.funding,
-          }),
-        )
-        const chartRequest = Result.getOrThrow(prepareJevRequest(rawChartRequest.request))
-        inferenceCalls.push(
-          Schema.decodeUnknownSync(
-            ReplayInferenceCallSchema,
-            strictParseOptions,
-          )({
-            schemaVersion: 'bayn.replay-inference-call.v4',
-            stage: 'CHART',
-            budgetMs: 10_000,
-            request: chartRequest.request,
-            requestHash: chartRequest.requestHash,
-            simulatedStartedAt: decidedAt,
-            providerStartedAt: decidedAt,
-            providerCompletedAt: decidedAt,
-            outcome: { status: 'RECEIVED', inference: handoff.disposition.visual },
-          }),
-        )
-      }
-      if (handoff.disposition.status === 'READY' && jev.status === 'RECEIVED') {
-        const jevRequest = Result.getOrThrow(prepareJevRequest(handoff.disposition.jevRequest))
-        inferenceCalls.push({
-          schemaVersion: 'bayn.replay-inference-call.v4',
-          stage: 'JEV',
-          budgetMs: 10_000,
-          request: jevRequest.request,
-          requestHash: jevRequest.requestHash,
-          simulatedStartedAt: decidedAt,
-          providerStartedAt: decidedAt,
-          providerCompletedAt: decidedAt,
-          outcome: { status: 'RECEIVED', inference: jev.inference },
-        })
-      }
-    }
-    const decisionTarget = Result.getOrThrow(
-      decideJevEntry({ observation: observation.payload, batchPlan, batchResult, decidedAt }),
-    )
-    const definingBar = Result.getOrThrow(extractJevEntryDefiningBar(decisionTarget, decisionSnapshot.bars))
-    const sessionDate = decisionSnapshot.manifest.sessionDate
-    const stopWitness = Result.getOrThrow(
-      resolveFreshAnchorStopWitnessFromFacts({
-        accountId,
-        symbol: definingBar.symbol,
-        sessionDate,
-        selectionAt: decidedAt,
-        fills: input.priorFreshAnchorEvidence.fills,
-        orders: input.priorFreshAnchorEvidence.orders,
-        closures: [],
-        protectionCancels: input.priorFreshAnchorEvidence.protectionCancels,
-        reconciliations: input.priorFreshAnchorEvidence.reconciliations.map((rec) => ({
-          ...rec,
-          symbolQuantityAtoms: rec.positions
-            .filter((pos) => pos.symbol === definingBar.symbol)
-            .reduce((sum, pos) => sum + BigInt(pos.quantityAtoms), 0n)
-            .toString(),
-        })),
-      }),
-    )
-    const freshAnchorEvaluation = Result.getOrThrow(
-      evaluateReplayFreshAnchor({
-        control: input.freshAnchorControl,
-        sessionDate,
-        selectionAt: decidedAt,
-        definingBar,
-        stopWitness,
-      }),
-    )
-    const { candidateEvidencePolicy: _candidates, candidateSymbols: _symbols, ...baseQuery } = query
-    const pricingSnapshot = makeSimSnapshot({
-      ...baseQuery,
-      observedAt: decisionTarget.decidedAt,
-      symbols: decisionTarget.selectedSymbols,
-      purpose: IntradaySnapshotPurpose.EntryPricing,
-    })
-    const compiled = Result.getOrThrow(compileJevEntry(decisionTarget, decisionSnapshot, pricingSnapshot))
-    const cycle = { ...makeInitialCycle(draft, input.observedAt), state: CycleState.Active }
-    const riskPolicy = Result.getOrThrow(
-      makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox),
-    )
-    const execMarket = compiled.executionMarketData
-    const prices = {
-      schemaVersion: intradaySnapshotReferencePricesSchemaVersion,
-      signalDate: sessionDate,
-      observedAt: execMarket.observedAt,
-      snapshotId: execMarket.snapshotId,
-      snapshotContentHash: execMarket.contentHash,
-      priceReference: 'verified-adverse-quote-boundary' as const,
-      priceMicros: compiled.priceMicros,
-      bidPriceMicros: compiled.bidPriceMicros,
-      askPriceMicros: compiled.askPriceMicros,
-    }
-    const plannerInput: QuoteBoundTargetPlannerInput = {
-      schemaVersion: quoteBoundTargetPlannerInputSchemaVersion,
-      strategyName: 'jev',
-      cycleId: cycle.identity.cycleId,
-      decisionHash: hash(decisionTarget),
-      policyHash: hash(riskPolicy),
-      accountId,
-      signalDate: sessionDate,
-      targetWeights: compiled.planningTargetWeights,
-      referencePrices: { ...prices, contentHash: hash(prices) },
-      brokerState,
-      precision: { ...protocol.executionModel.precision, quantityIncrementAtoms: '1' },
-      allocationCapitalMicros: input.equityMicros,
-      freshAnchorControl: input.freshAnchorControl,
-      freshAnchorEvaluation,
-      executionTerms: {
-        orderType: OrderType.Limit,
-        timeInForce: cashSpotLimitTimeInForce(instrumentMarket(decisionTarget.selectedSymbols[0] ?? 'AAPL')),
-        priceReference: 'verified-adverse-quote-boundary' as const,
-        snapshotId: execMarket.snapshotId,
-        snapshotContentHash: execMarket.contentHash,
-        maximumBuyQuantityAtoms: compiled.maximumBuyQuantityAtoms,
-        maximumSellQuantityAtoms: compiled.maximumSellQuantityAtoms,
-      },
-      maximumInputAgeMs: riskPolicy.maxMarketDataAgeMs,
-      submissionCutoffAt: cycle.window.submissionCutoffAt,
-      observedAt: decidedAt,
-    }
-    const targetPlan = Result.getOrThrow(planTargets(plannerInput))
-    const executionSession = Result.getOrThrow(
-      bindCycleExecutionSession({
-        cycle,
-        executionSessionDate: sessionDate,
-        planningBrokerState: { observedAt: input.observedAt, contentHash: brokerState.reconciliation.observedHash },
-        calendar: decisionSnapshot.manifest.calendar,
-        executionModel: protocol.executionModel,
-      }),
-    )
-    const riskContext = {
-      authority: {
-        schemaVersion: 'bayn.paper-authority.v1' as const,
-        generationHash: authorityGenerationHash,
-        maximum: Authority.Execution,
-        effective: Authority.Execution,
-        kill: KillState.Clear,
-        version: 1,
-        updatedAt: decidedAt,
-      },
-      authorityObservedAt: decidedAt,
-      unknownMutationCount: 0,
-      dailyTradedNotionalMicros: input.dailyTradedNotionalMicros,
-      dayStartEquityMicros: backtest.openingCashMicros,
-      peakEquityMicros: prepared.openingRisk.peakEquityMicros,
-    }
-    const riskInputs = targetPlan.intentTargets.map((target) => {
-      const planned = targetPlan.targets.find((item) => item.symbol === target.symbol)
-      if (planned === undefined) throw new Error('Missing planned target')
-      const pricing = Result.getOrThrow(
-        deriveExecutionIntentPricing({
-          ...target,
-          quantityAtoms: BigInt(target.quantityAtoms),
-          referencePriceMicros: BigInt(planned.referencePriceMicros),
-          limitSlippageBps: 0n,
-        }),
-      )
-      const state = Schema.decodeUnknownSync(StateSchema)({
-        schemaVersion: 'bayn.paper-risk-state.v2',
-        brokerMode: BrokerMode.Execution,
-        ...brokerState,
-        ...riskContext,
-        marketDataSymbol: target.symbol,
-        marketDataHash: execMarket.contentHash,
-        executionMarketDataHash: execMarket.contentHash,
-        referencePriceMicros: planned.referencePriceMicros,
-        expectedExecutionPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
-        marketDataObservedAt: execMarket.observedAt,
-        entryQuote: compiled.entryQuotes[target.symbol],
-        executionSession,
-        reservedBuyingPowerMicros: '0',
-        evaluatedAt: decidedAt,
-      })
-      return {
-        symbol: target.symbol,
-        notionalLimitMicros: pricing.notionalLimitMicros.toString(),
-        limitPriceMicros: pricing.expectedExecutionPriceMicros.toString(),
-        state,
-      }
-    })
-    const decisionDocument = await Effect.runPromise(
-      constructExecutionDecision({
-        cycle,
-        snapshot: {
-          snapshotId: decisionSnapshot.manifest.snapshotId,
-          contentHash: decisionSnapshot.manifest.contentHash,
-          finalizedAt: decisionSnapshot.manifest.observedAt,
-        },
-        compiledDecision: decisionTarget,
-        ...(compiled.decisionMarketData === undefined ? {} : { decisionMarketData: compiled.decisionMarketData }),
-        ...(compiled.executionMarketDataRows === undefined
-          ? {}
-          : { executionMarketDataRows: compiled.executionMarketDataRows }),
-        executionMarketData: execMarket,
-        plannerInput,
-        targetPlan,
-        policy: riskPolicy,
-        riskInputs,
-        authorityGenerationHash,
-        executionSession,
-        riskContext,
-      }),
-    )
-    const obsReconciliationRow = {
-      reconciliationId: brokerState.reconciliation.reconciliationId,
-      accountId,
-      expectedHash: brokerState.reconciliation.expectedHash,
-      observedHash: brokerState.reconciliation.observedHash,
-      contentHash: brokerState.reconciliation.contentHash,
-      status: 'EXACT' as const,
-      discrepancyCount: 0,
-      reconciledAt: brokerState.reconciliation.reconciledAt,
-      positionSnapshotId: hash({ posSnap: brokerState.reconciliation.reconciliationId }),
-      positionSnapshotObservedAt: brokerState.positionsObservedAt,
-      positionCount: 0,
-      openPositionRowCount: 0,
-      positions: [],
-    }
-    return {
-      decisionDocument,
-      batch: { plan: batchPlan, result: batchResult },
-      inferenceCalls,
-      definingBar,
-      freshAnchorEvaluation,
-      obsReconciliationRow,
-      decidedAt,
-    }
-  }
+  const buildEpisodeDecision = buildFreshAnchorEpisodeDecision
 
   // First build a probe fixture to discover the exact native Bracket stopPrice & stopLimitPrice for Episode 1.
   const probeSetup = fixture(undefined, '5000000', '12:00:00.000', true)
@@ -3629,4 +3626,499 @@ test('same-engine three-arm fresh-anchor candidate verifies real tape-backed sto
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+}, 45_000)
+
+test('fresh-anchor assessment validates causal historical stop quantities after earlier partial profit fills and rejects stale, premature or fabricated quantities', async () => {
+  const { interval } = controlBindingFixture().plan.controlTemplate.backtest
+  const { universeId, universeSymbolHash, universe: symbols } = currentEquityMarketProfile
+
+  const probeSetup = fixture(undefined, '5000000', '12:00:00.000', true)
+  const freshControl = probeSetup.payload.registration.candidateFreshAnchorControl
+  if (freshControl === undefined) throw new Error('Expected candidateFreshAnchorControl on fixture')
+  const probeAccountId = probeSetup.reportConfig(Candidate).prepared.identity.accountId
+  const emptyEvidence: ReplayFreshAnchorEvidence = {
+    schemaVersion: replayFreshAnchorEvidenceSchemaVersion,
+    accountId: probeAccountId,
+    fills: [],
+    orders: [],
+    protectionCancels: [],
+    reconciliations: [],
+  }
+  const ep1At = '2026-09-04T15:55:02.000Z'
+  const ep1Probe = await buildFreshAnchorEpisodeDecision({
+    policy: Candidate,
+    setup: probeSetup,
+    observedAt: ep1At,
+    cycleKey: 'fresh-anchor-partial-profit-ep1',
+    cashMicros: probeSetup.reportConfig(Candidate).backtest.openingCashMicros,
+    equityMicros: probeSetup.reportConfig(Candidate).backtest.openingCashMicros,
+    dailyTradedNotionalMicros: '0',
+    priorFreshAnchorEvidence: emptyEvidence,
+    freshAnchorControl: freshControl,
+  })
+  const ep1Prot = ep1Probe.decisionDocument.deltaRisk[0]?.protection
+  if (ep1Prot === undefined || ep1Prot._tag !== 'Bracket') throw new Error('Expected long Bracket protection on ep1')
+  const ep1EntryLimit = Number(ep1Probe.decisionDocument.deltaRisk[0]!.limitPriceMicros) / 1_000_000
+  const ep1ProfitLimit = Number(ep1Prot.profitLimitPriceMicros) / 1_000_000
+  const ep1StopPrice = Number(ep1Prot.stopPriceMicros) / 1_000_000
+  const totalShares = Number(
+    BigInt(ep1Probe.decisionDocument.targetPlan.intentTargets[0]!.quantityAtoms) / 1_000_000_000n,
+  )
+  expect(totalShares).toBeGreaterThanOrEqual(8)
+
+  const openMs = Date.parse(interval.startAt)
+  const profit1At = '2026-09-04T15:56:00.000Z'
+  const profit2At = '2026-09-04T15:57:00.000Z'
+  const stopQuoteAt = '2026-09-04T15:59:54.900Z'
+  const stopTradeAt = '2026-09-04T15:59:55.000Z'
+  const executionTape = equityExecutionTapeFixture(interval, [
+    ...symbols.map((symbol) => ({
+      kind: 'quote' as const,
+      symbol,
+      at: new Date(openMs).toISOString(),
+      bid: symbol === 'AAPL' ? ep1EntryLimit - 0.1 : 100,
+      ask: symbol === 'AAPL' ? ep1EntryLimit - 0.05 : 100.01,
+      bidSize: 1000,
+      askSize: 1000,
+    })),
+    {
+      kind: 'quote' as const,
+      symbol: 'AAPL',
+      at: '2026-09-04T15:55:02.100Z',
+      bid: ep1EntryLimit - 0.1,
+      ask: ep1EntryLimit - 0.05,
+      bidSize: 1000,
+      askSize: 1000,
+    },
+    // Partial profit fill 1: 2 shares at profit limit -> reconcileProtectionGroups reduces stop qty by 2 shares.
+    {
+      kind: 'quote' as const,
+      symbol: 'AAPL',
+      at: profit1At,
+      bid: ep1ProfitLimit + 0.05,
+      ask: ep1ProfitLimit + 0.1,
+      bidSize: 2,
+      askSize: 1000,
+    },
+    // Partial profit fill 2: 3 shares at profit limit -> reconcileProtectionGroups reduces stop qty by 3 more shares.
+    {
+      kind: 'quote' as const,
+      symbol: 'AAPL',
+      at: profit2At,
+      bid: ep1ProfitLimit + 0.05,
+      ask: ep1ProfitLimit + 0.1,
+      bidSize: 3,
+      askSize: 1000,
+    },
+    // Losing stop fill for the remaining shares.
+    {
+      kind: 'quote' as const,
+      symbol: 'AAPL',
+      at: stopQuoteAt,
+      bid: ep1StopPrice,
+      ask: ep1StopPrice + 0.05,
+      bidSize: 1000,
+      askSize: 1000,
+    },
+    {
+      kind: 'trade' as const,
+      symbol: 'AAPL',
+      at: stopTradeAt,
+      price: ep1StopPrice,
+    },
+  ])
+  const tape = await Effect.runPromise(
+    readEquityExecutionTape(Stream.make(executionTape.bytes), executionTape.reference, {
+      universeId,
+      universeSymbolHash,
+      symbols,
+    }),
+  )
+
+  const setup = fixture({ ...executionTape, tape }, '5000000000', '12:00:00.000', true)
+  const candConfig = setup.reportConfig(Candidate)
+  const candAccountId = candConfig.prepared.identity.accountId
+  const candAuthHash = candConfig.authorityGeneration.generationHash
+  const candFreshControl = setup.payload.registration.candidateFreshAnchorControl!
+  const openingCash = candConfig.backtest.openingCashMicros
+
+  const ep1 = await buildFreshAnchorEpisodeDecision({
+    policy: Candidate,
+    setup,
+    observedAt: ep1At,
+    cycleKey: 'fresh-anchor-partial-profit-ep1',
+    cashMicros: openingCash,
+    equityMicros: openingCash,
+    dailyTradedNotionalMicros: '0',
+    priorFreshAnchorEvidence: {
+      schemaVersion: replayFreshAnchorEvidenceSchemaVersion,
+      accountId: candAccountId,
+      fills: [],
+      orders: [],
+      protectionCancels: [],
+      reconciliations: [],
+    },
+    freshAnchorControl: candFreshControl,
+  })
+  const targetIntent = ep1.decisionDocument.targetPlan.intentTargets[0]!
+  const deltaRisk = ep1.decisionDocument.deltaRisk[0]!
+  const baseIntent = Result.getOrThrow(
+    makeExecutionIntentFromDecodedPlan(
+      {
+        schemaVersion: intentPlanSchemaVersion,
+        ...targetIntent,
+        notionalLimitMicros: deltaRisk.notionalLimitMicros,
+        limitPriceMicros: deltaRisk.limitPriceMicros,
+        ...(deltaRisk.protection === undefined ? {} : { protection: deltaRisk.protection }),
+      },
+      candAuthHash,
+    ),
+  )
+  const submitIntent: Intent = {
+    ...baseIntent,
+    riskDecisionId: deltaRisk.evaluation.decision.decisionId,
+    state: IntentState.IoStarted,
+  }
+  const requestHash = hash(Result.getOrThrow(orderRequestBody(submitIntent)))
+  const mutationId = Result.getOrThrow(mutationIdResult(submitIntent.intentId, MutationOperation.Submit))
+  const submitMs = Date.parse(ep1.decidedAt) + 50
+  const startedAt = new Date(submitMs).toISOString()
+  const startedEvent = Result.getOrThrow(
+    makeEventResult('begin-submit', {
+      mutationId,
+      intentId: submitIntent.intentId,
+      sequence: 1,
+      operation: MutationOperation.Submit,
+      eventType: MutationEventType.SubmitStarted,
+      requestHash,
+      consistencyDelayMs: 5_000,
+      occurredAt: startedAt,
+    }),
+  )
+  const admissionMaterial = {
+    eventId: startedEvent.eventId,
+    decisionId: ep1.decisionDocument.contentHash,
+    observedAt: startedAt,
+  }
+  const decisionAdmission = { ...admissionMaterial, sourceHash: hash(admissionMaterial) }
+
+  // Run real ReplayBroker and capture real historical stop observations before profit1, after profit1, and after stop fill.
+  const brokerRun = await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(openMs)
+      const broker = yield* makeReplayBroker({
+        ...candConfig.brokerConfig,
+        quoteAt: () => Effect.fail(new ReplayBrokerFailure({ message: 'Unexpected non-tape quote read' })),
+      })
+      yield* TestClock.setTime(Date.parse('2026-09-04T15:55:02.100Z'))
+      yield* broker.observeEquityExecution(symbols.length)
+      yield* TestClock.setTime(submitMs)
+      const pending = yield* broker.mutation.submit(submitIntent).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust(candConfig.brokerConfig.assumptions.latencyMs)
+      const submitReceipt = yield* Fiber.join(pending)
+      yield* TestClock.setTime(Date.parse('2026-09-04T15:55:10.000Z'))
+      const snapBeforeProfit = yield* broker.snapshot
+      yield* TestClock.setTime(Date.parse(profit1At))
+      yield* broker.observeEquityExecution(symbols.length + 1)
+      yield* TestClock.setTime(Date.parse('2026-09-04T15:56:10.000Z'))
+      const snapAfterProfit1 = yield* broker.snapshot
+      yield* TestClock.setTime(Date.parse(profit2At))
+      yield* broker.observeEquityExecution(symbols.length + 2)
+      yield* TestClock.setTime(Date.parse('2026-09-04T15:57:10.000Z'))
+      const snapAfterProfit2 = yield* broker.snapshot
+      yield* TestClock.setTime(Date.parse(stopQuoteAt))
+      yield* broker.observeEquityExecution(symbols.length + 3)
+      yield* TestClock.setTime(Date.parse(stopTradeAt))
+      yield* broker.observeEquityExecution(symbols.length + 4)
+      for (const window of candConfig.prepared.reportingWindows) {
+        yield* TestClock.setTime(Date.parse(window.closeAt))
+        yield* broker.valuationAt(window.closeAt)
+      }
+      return {
+        submitReceipt,
+        snapBeforeProfit,
+        snapAfterProfit1,
+        snapAfterProfit2,
+        terminal: yield* broker.snapshot,
+        checkpoint: yield* broker.checkpoint,
+      }
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  )
+
+  expect(brokerRun.terminal.ledger.fills).toHaveLength(4)
+  expect(brokerRun.terminal.ledger.positions).toHaveLength(0)
+  const stopBeforeProfit = brokerRun.snapBeforeProfit.orders.find((o) => o.order.orderType === 'stop_limit')!.order
+  const stopAfterProfit1 = brokerRun.snapAfterProfit1.orders.find((o) => o.order.orderType === 'stop_limit')!.order
+  const stopAfterProfit2 = brokerRun.snapAfterProfit2.orders.find((o) => o.order.orderType === 'stop_limit')!.order
+  const stopTerminal = brokerRun.terminal.orders.find((o) => o.order.orderType === 'stop_limit')!.order
+  const parentTerminal = brokerRun.terminal.orders.find((o) => o.order.parentBrokerOrderId === undefined)!.order
+  const profitTerminal = brokerRun.terminal.orders.find(
+    (o) => o.order.parentBrokerOrderId !== undefined && o.order.orderType === 'limit',
+  )!.order
+  expect(BigInt(stopBeforeProfit.quantityAtoms)).toBe(BigInt(parentTerminal.quantityAtoms))
+  expect(BigInt(stopAfterProfit1.quantityAtoms)).toBe(BigInt(parentTerminal.quantityAtoms) - 2_000_000_000n)
+  expect(BigInt(stopAfterProfit2.quantityAtoms)).toBe(BigInt(parentTerminal.quantityAtoms) - 5_000_000_000n)
+  expect(stopTerminal.quantityAtoms).toBe(stopAfterProfit2.quantityAtoms)
+  expect(stopTerminal.filledQuantityAtoms).toBe(stopTerminal.quantityAtoms)
+
+  const ep1ProtProjected = {
+    _tag: 'Bracket' as const,
+    stopPriceMicros: ep1Prot.stopPriceMicros,
+    stopLimitPriceMicros: ep1Prot.stopLimitPriceMicros,
+    profitLimitPriceMicros: ep1Prot.profitLimitPriceMicros,
+  }
+  const [entryFill, profitFill1, profitFill2, stopFill] = brokerRun.terminal.ledger.fills
+  if (!entryFill || !profitFill1 || !profitFill2 || !stopFill) throw new Error('Expected 4 fills')
+  const roundHalfUp = (num: bigint, den: bigint) => (num + den / 2n) / den
+  let openQty = 0n
+  let openCost = 0n
+  const buildEvidenceFill = (fill: typeof entryFill, key: string) => {
+    const qty = BigInt(fill.quantityAtoms)
+    const priceAtoms = BigInt(fill.priceMicros) * 1000n
+    const notional = roundHalfUp(qty * priceAtoms, 1_000_000_000_000n)
+    const side = fill.side === AlpacaOrderSide.Buy ? ('BUY' as const) : ('SELL' as const)
+    let realizedPnl = 0n
+    let qtyDelta = qty
+    if (side === 'BUY') {
+      openQty += qty
+      openCost += notional
+    } else {
+      const basis = qty === openQty ? openCost : roundHalfUp(openCost * qty, openQty)
+      realizedPnl = notional - basis
+      qtyDelta = -qty
+      openQty -= qty
+      openCost -= basis
+    }
+    const eventId = hash({ partialProfitFillEvt: key })
+    return {
+      eventId,
+      accountId: candAccountId,
+      symbol: fill.symbol,
+      side,
+      brokerOrderId: fill.brokerOrderId,
+      clientOrderId: fill.clientOrderId,
+      intentId: submitIntent.intentId,
+      cycleId: ep1.decisionDocument.bindings.cycleId,
+      cycleSessionDate: '2026-09-04' as const,
+      intentQuantityAtoms: submitIntent.quantityAtoms,
+      intentSide: 'BUY' as const,
+      intentClientOrderId: submitIntent.clientOrderId,
+      intentLimitPriceMicros: submitIntent.limitPriceMicros,
+      intentProtection: ep1ProtProjected,
+      quantityAtoms: fill.quantityAtoms,
+      priceAtoms: priceAtoms.toString(),
+      feeMicros: '0',
+      sourceTimestamp: Result.getOrThrow(sourceTimestamp(fill.observedAt)),
+      occurredAt: fill.observedAt,
+      observedAt: fill.observedAt,
+      accountingTransaction: {
+        transactionId: hash({ partialProfitTx: key }),
+        schemaVersion: 'bayn.accounting-transaction.v2' as const,
+        brokerEventId: eventId,
+        intentId: submitIntent.intentId,
+        accountId: candAccountId,
+        symbol: fill.symbol,
+        side,
+        quantityAtoms: fill.quantityAtoms,
+        priceAtoms: priceAtoms.toString(),
+        feeMicros: '0',
+        realizedPnlMicros: realizedPnl.toString(),
+        quantityDeltaAtoms: qtyDelta.toString(),
+        occurredAt: fill.observedAt,
+      },
+      accountingReceipt: {
+        receiptId: hash({ partialProfitRcpt: key }),
+        brokerEventId: eventId,
+        intentId: submitIntent.intentId,
+        debitMicros: notional.toString(),
+        creditMicros: notional.toString(),
+        recordedAt: fill.observedAt,
+      },
+    }
+  }
+
+  const evidenceFills = [
+    buildEvidenceFill(entryFill, 'open'),
+    buildEvidenceFill(profitFill1, 'profit-1'),
+    buildEvidenceFill(profitFill2, 'profit-2'),
+    buildEvidenceFill(stopFill, 'stop'),
+  ]
+  const toOrderFact = (
+    key: string,
+    order: typeof stopTerminal,
+    observedAt: string,
+    overrides?: { readonly quantityAtoms?: string; readonly occurredAt?: string; readonly observedAt?: string },
+  ) => ({
+    eventId: hash({ partialProfitOrdEvt: key }),
+    accountId: candAccountId,
+    brokerOrderId: order.brokerOrderId,
+    clientOrderId: order.clientOrderId,
+    parentBrokerOrderId: order.parentBrokerOrderId ?? null,
+    intentId: submitIntent.intentId,
+    symbol: order.symbol,
+    side: order.side === AlpacaOrderSide.Buy ? ('BUY' as const) : ('SELL' as const),
+    orderType: order.orderType === 'stop_limit' ? ('STOP_LIMIT' as const) : ('LIMIT' as const),
+    timeInForce: 'DAY' as const,
+    quantityAtoms: overrides?.quantityAtoms ?? order.quantityAtoms,
+    filledQuantityAtoms: order.filledQuantityAtoms,
+    limitPriceMicros: order.limitPriceMicros ?? null,
+    stopPriceMicros: order.stopPriceMicros ?? null,
+    occurredAt: overrides?.occurredAt ?? order.updatedAt,
+    observedAt: overrides?.observedAt ?? observedAt,
+  })
+  const baseEvidenceOrders = [
+    toOrderFact('parent', parentTerminal, parentTerminal.observedAt),
+    toOrderFact('profit', profitTerminal, profitTerminal.observedAt),
+    // Historical stop observations across BOTH partial profit reductions plus terminal filled stop:
+    toOrderFact('stop-before-profit', stopBeforeProfit, '2026-09-04T15:55:10.000Z'),
+    toOrderFact('stop-after-profit-1', stopAfterProfit1, '2026-09-04T15:56:10.000Z'),
+    toOrderFact('stop-after-profit-2', stopAfterProfit2, '2026-09-04T15:57:10.000Z'),
+    toOrderFact('stop-terminal', stopTerminal, stopTerminal.observedAt),
+  ]
+
+  const flatRecRow = {
+    reconciliationId: hash({ rec: 'partial-profit-flat', accountId: candAccountId }),
+    accountId: candAccountId,
+    expectedHash: hash({ flatState: 'partial-profit' }),
+    observedHash: hash({ flatState: 'partial-profit' }),
+    contentHash: hash({ flatContent: 'partial-profit' }),
+    status: 'EXACT' as const,
+    discrepancyCount: 0,
+    reconciledAt: '2026-09-04T15:59:56.000Z',
+    positionSnapshotId: hash({ posSnap: 'partial-profit-flat' }),
+    positionSnapshotObservedAt: stopFill.observedAt,
+    positionCount: 0,
+    openPositionRowCount: 0,
+    positions: [],
+  }
+  const ep2 = await buildFreshAnchorEpisodeDecision({
+    policy: Candidate,
+    setup,
+    observedAt: '2026-09-04T16:00:02.000Z',
+    cycleKey: 'fresh-anchor-partial-profit-ep2-stale',
+    cashMicros: brokerRun.terminal.ledger.cashMicros,
+    equityMicros: brokerRun.terminal.ledger.cashMicros,
+    dailyTradedNotionalMicros: brokerRun.terminal.ledger.fills
+      .reduce((sum, f) => sum + BigInt(f.notionalMicros), 0n)
+      .toString(),
+    priorFreshAnchorEvidence: {
+      schemaVersion: replayFreshAnchorEvidenceSchemaVersion,
+      accountId: candAccountId,
+      fills: evidenceFills,
+      orders: baseEvidenceOrders,
+      protectionCancels: [],
+      reconciliations: [ep1.obsReconciliationRow, flatRecRow],
+    },
+    freshAnchorControl: candFreshControl,
+  })
+  expect(ep2.freshAnchorEvaluation.outcome).toBe('STALE_ANCHOR_SKIPPED')
+
+  const acceptedEvent = Result.getOrThrow(
+    makeEventResult('record-submit', {
+      mutationId,
+      intentId: submitIntent.intentId,
+      sequence: 2,
+      operation: MutationOperation.Submit,
+      eventType: MutationEventType.SubmitAccepted,
+      requestHash,
+      consistencyDelayMs: 5_000,
+      brokerOrderId: brokerRun.submitReceipt.order.brokerOrderId,
+      requestId: brokerRun.submitReceipt.evidence.requestId,
+      responseStatus: brokerRun.submitReceipt.evidence.status,
+      responseContentHash: brokerRun.submitReceipt.evidence.contentHash,
+      ...(brokerRun.submitReceipt.evidence.routing === undefined
+        ? {}
+        : { routing: brokerRun.submitReceipt.evidence.routing }),
+      occurredAt: brokerRun.submitReceipt.evidence.observedAt,
+    }),
+  )
+  const allCalls = [...ep1.inferenceCalls, ...ep2.inferenceCalls]
+  const assessOrders = async (orders: typeof baseEvidenceOrders) => {
+    const report = setup.report(Candidate, brokerRun.checkpoint, {
+      batches: [ep1.batch, ep2.batch],
+      inferenceCalls: allCalls,
+      decisions: [ep1.decisionDocument, ep2.decisionDocument],
+      mutations: [
+        {
+          authorityGenerationHash: candAuthHash,
+          strategyDecisionHash: ep1.decisionDocument.bindings.strategyDecisionHash,
+          event: startedEvent,
+        },
+        {
+          authorityGenerationHash: candAuthHash,
+          strategyDecisionHash: ep1.decisionDocument.bindings.strategyDecisionHash,
+          event: acceptedEvent,
+        },
+      ],
+      decisionAdmissions: [decisionAdmission],
+      freshAnchorEvidence: {
+        schemaVersion: replayFreshAnchorEvidenceSchemaVersion,
+        accountId: candAccountId,
+        fills: evidenceFills,
+        orders,
+        protectionCancels: [],
+        reconciliations: [ep1.obsReconciliationRow, flatRecRow, ep2.obsReconciliationRow],
+      },
+    })
+    const payload = {
+      ...setup.payload,
+      evidence: {
+        ...setup.payload.evidence,
+        [Candidate]: {
+          ...setup.payload.evidence[Candidate],
+          reportFileHash: setup.retainReport(report),
+          costs: { ...setup.payload.evidence[Candidate].costs, inferenceCalls: allCalls },
+        },
+      },
+    }
+    return Effect.runPromise(Effect.result(assess(payload, hash(payload.registration), setup.artifacts)))
+  }
+
+  // Positive: legitimate historical stop quantities across partial profit reductions pass all 3 registered policies.
+  const positive = Result.getOrThrow(await assessOrders(baseEvidenceOrders))
+  expect(positive.policies.map((row) => [row.policy, row.complete])).toEqual([
+    [Candidate, true],
+    [Incumbent, true],
+    [SizeOnly, true],
+  ])
+
+  // Adversarial 1: Stale pre-reduction quantity observed strictly AFTER profit fill 1 fails closed.
+  expect(
+    await assessOrders([
+      ...baseEvidenceOrders,
+      toOrderFact('stale-stop-after-profit1', stopBeforeProfit, '2026-09-04T15:56:05.000Z', {
+        quantityAtoms: stopBeforeProfit.quantityAtoms,
+        occurredAt: stopBeforeProfit.updatedAt,
+        observedAt: '2026-09-04T15:56:05.000Z',
+      }),
+    ]),
+  ).toMatchObject({
+    failure: { message: expect.stringContaining('fresh-anchor order evidence differs from verified broker orders') },
+  })
+
+  // Adversarial 2: Premature reduced quantity with occurredAt strictly BEFORE profit fill 1 fails closed.
+  expect(
+    await assessOrders([
+      ...baseEvidenceOrders,
+      toOrderFact('premature-stop-before-profit1', stopAfterProfit1, '2026-09-04T15:55:15.000Z', {
+        quantityAtoms: stopAfterProfit1.quantityAtoms,
+        occurredAt: '2026-09-04T15:55:10.000Z',
+        observedAt: '2026-09-04T15:55:15.000Z',
+      }),
+    ]),
+  ).toMatchObject({
+    failure: { message: expect.stringContaining('fresh-anchor order evidence differs from verified broker orders') },
+  })
+
+  // Adversarial 3: Fabricated intermediate stop quantity that never occurred in protection-group transitions fails closed.
+  expect(
+    await assessOrders([
+      ...baseEvidenceOrders,
+      toOrderFact('fabricated-stop-qty', stopAfterProfit1, '2026-09-04T15:56:15.000Z', {
+        quantityAtoms: (BigInt(parentTerminal.quantityAtoms) - 1_000_000_000n).toString(),
+      }),
+    ]),
+  ).toMatchObject({
+    failure: { message: expect.stringContaining('fresh-anchor order evidence differs from verified broker orders') },
+  })
 }, 45_000)
