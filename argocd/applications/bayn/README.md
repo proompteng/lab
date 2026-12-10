@@ -18,6 +18,66 @@ report command rejects them. Both artifacts publish as one commit- and run-bound
 workload credentials and network policies remain separate. Operator qualification commands need their existing
 explicit target configuration; the research service's scoped database identity is not a financial-report credential.
 
+## Daily paper sleeves and scorecard
+
+`bayn-daily-sleeves` is a dedicated `RestateDeployment` running `dist/restate-daily-sleeves-server.js` from the
+`bayn-research` image alias selected by the Bayn Kargo Stage. It serves the `BaynDailySleeves` Restate Virtual Object:
+`daily` owns planning and scorecards, while `macro-canary` and `macro-core` independently own opening dispatch and
+execution observations. It durably stores receipts, submission journals and scorecard JSON in Restate state
+and self-schedules weekdays at 20:20
+`America/New_York` (after the SIP embargo) via idempotent Restate delayed sends (`ensureScheduled` / `runScheduled`).
+
+The former CronJobs' two receipt claims remain in the Bayn application for historical evidence. Both claims retain
+`Prune=false,Delete=false` and their original storage specs. The Restate worker reads and writes its own durable state.
+
+Each daily run executes four durable steps in order:
+1. Standalone F4 (`macro-core`) in `--mode shadow` on Account #2 (`bayn-alpaca-macro-core-auth`) to capture a clean
+   pre-dispatch baseline snapshot before planning the opening orders (preserving an existing clean same-session baseline on
+   retries).
+2. Prepare `O1` (`macro-canary`) for isolated Paper Account #3 (`bayn-alpaca-macro-canary-auth`) with a $10,000
+   budget and empty-book bootstrap.
+3. Prepare promoted Macro V3 (`ALPHA-5A`, coordinated F4+O1) for isolated Paper Account #2
+   (`bayn-alpaca-macro-core-auth`) with a $10,000 budget, empty-book bootstrap and full QQQ eligibility.
+4. Daily scorecard (`runScorecard --postgres`) reading Paper Account #1's intraday audit (`BAYN_AUDIT_ACCOUNT_ID`) from
+   the TLS-verified PostgreSQL standby via the SELECT-only `bayn_audit_ro` login (`bayn-audit-ro-db`) alongside the
+   Restate-persisted sleeve receipts.
+
+The plans retain their prior-close price limits and quantities and schedule an independent durable dispatch for each
+account two seconds after the provider's regular open. During the first minute, the worker verifies the account,
+available inventory, buying power, gross, broker clock and account-wide order occupancy before sending IOC limit orders.
+Dispatch stops at the window deadline or on an uncertain broker write. An acknowledged order can expire with zero fills.
+
+`bayn-daily-sleeves` never mounts `bayn-alpaca-auth` (Account #1) or `bayn-db-app` and verifies incoming Restate
+requests using `RESTATE_REQUEST_IDENTITY_KEYS`. Query current receipts and schedule state via the read-only shared
+handler `POST /BaynDailySleeves/daily/status` on Restate ingress.
+
+The recurring handler arms the following weekday before current-session work. Same-session retries preserve the
+dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
+produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
+
+Startup accepts `ensureScheduled` only when its JSON response confirms `bayn.daily-sleeves-bootstrap.v1` and a valid
+schedule. That acknowledgement is returned after legacy observation recovery and both opening-owner recovery sends
+are durably requested. During a rollout, HTTP 200 from an older registered implementation is retried within the
+existing bounded startup budget; HTTP success alone cannot complete bootstrap. The marker proves compatible
+recovery behavior, not an exact source revision or trading authority.
+
+Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
+positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified
+close plus 15 minutes. Previously staged opening plans without a verified close retain only the two open-relative
+observations. There are at most three observations, using only PAPER broker GETs with a cancellable 12-second deadline. `filled`
+requires exact order terms, complete quantities, in-limit fill prices in the bound session, matching final positions
+and zero open orders. Terminal unfilled plans are `incomplete`; missing or contradictory evidence is `unresolved`,
+with unknown counts represented as `null`. These observations cannot submit replacement orders or qualify capital.
+
+Daily status resolves each dispatch owner's receipt by exact session and plan hash and exposes
+`latestCanaryExecution` and `latestV3Execution`. Read a retained plan through
+`POST /BaynDailySleeves/daily/paperExecution` with `{ "sleeve": "canary", "planSha256": "<retained hash>" }`
+(use `v3` for Macro V3). Results are archived by sleeve and plan hash. Startup verifies the canonical hashes of legacy
+dispatch receipts and schedules a read-only observation when due; their old `completed` phase is displayed as
+`submitted` until verified. A legacy receipt provides one post-open observation because it lacks a verified close.
+See the [November 30 investigation](../../../docs/bayn/incidents/2026-11-30-performance-and-execution.md) for the
+expired-order regression and release acceptance boundary.
+
 ## Streaming broker delivery
 
 `bayn-broker-feed` runs Dorvud's `BrokerFeedMain` for the existing Bayn PAPER account. It verifies `/v2/account`
@@ -86,7 +146,7 @@ reconciliation and deadline timers retain their specific purpose.
 
 The feed can reach only DNS, the existing egress proxy and Restate ingress 8080. Restate can reach the registered Bayn
 execution endpoint through its existing policy. HMAC authentication remains necessary even inside those network
-boundaries. Torghut's collector, account, credentials, topics and consumer groups are independent.
+boundaries. The shared market-data collector uses the primary provider entitlement through the market-data-only proxy listener. Its Kafka producer identity, topics and consumer groups stay independent of the private broker feed.
 
 The feed is the third member of Bayn's atomic image cohort. The main-only workflow tests and publishes
 `lab/bayn`, `lab/bayn-research` and `lab/bayn-broker-feed` under the same successful source/run receipt, withholding
@@ -121,7 +181,7 @@ source and account key, then proves each old call's source from its retained jou
 Run from `services/bayn`, using the exact deployed source and prior source revisions recorded before rollout:
 
 ```sh
-bun tools/retire-broker-polls.ts \
+bun tools/operations/retire-broker-polls.ts \
   --admin-url <approved-restate-admin-url> \
   --controller-key <configured-broker-identity-sha256> \
   --source-revision <current-deployed-git-sha> \
@@ -282,7 +342,9 @@ evidence pages. During an observed inference-request insert on October 29, 2026,
 memory-limit hits and reclaimed about 120 MiB of file cache. Separate samples showed receipt and resolution inserts
 waiting on physical reads, and a batch completion took 17.4 seconds against its original ten-second inference window.
 This allocation addresses the observed cache pressure; verify its effect on native batch and dispatch latency after
-rollout. PostgreSQL parameters, synchronous replication, storage, backups and trading limits retain their contracts.
+rollout. The [cluster performance runbook](../../../docs/runbooks/cluster-performance-audit-2026-11-27.md#bayn-postgresql)
+records the planner and vacuum settings for this memory budget. Synchronous replication, storage, backups and
+trading limits retain their contracts.
 
 CNPG applies the resource update through its existing unsupervised switchover policy. Allow for a brief connection
 interruption; verify both pods' resource limits, current primary, synchronous standby, exact financial reconciliation,
@@ -297,6 +359,50 @@ separate 32Gi NVMe claims. Required host anti-affinity, synchronous `ANY 1`, TLS
 
 The [November 9 migration record](../../../docs/bayn/unified-nvme-migration.md) documents the bulk archive copy
 into this database. Live Kafka projection now runs in memory and application startup owns financial schema migrations.
+
+### Dedicated experiment ledger writer
+
+`postgres-cluster.yaml` declares the CNPG-managed `bayn_research_writer` login role (`ensure: present`, `login: true`,
+`inherit: false`, `superuser: false`, `createdb: false`, `createrole: false`, `replication: false`, `bypassrls: false`,
+`connectionLimit: 6`, no `inRoles` memberships) bound to the namespace-scoped `bayn/bayn-research-writer-db` basic-auth
+Secret. The six-connection cap covers two `agents-memory-mcp-gateway` replicas (`max: 2` each) plus one rolling-update
+surge pod without risking `bayn-db` connection exhaustion.
+
+Secret and staged rollout boundaries:
+
+- **Namespace-scoped CNPG Secret (`bayn/bayn-research-writer-db`):** `bayn-research-writer-db-sealedsecret.yaml`
+  (wired in `kustomization.yaml`) seals only `username` (`bayn_research_writer`) and `password` as a
+  `kubernetes.io/basic-auth` Secret in namespace `bayn` with template label `cnpg.io/reload: "true"` and annotations
+  `argocd.argoproj.io/sync-wave: "-6"` and `argocd.proompteng.ai/wait-for-sealed-secret: "true"` (matching
+  `bayn-audit-ro-db-sealedsecret.yaml`) so the Secret exists before `bayn-db` reconciles in wave `-5`. No Bayn
+  workload pod mounts `bayn-research-writer-db`.
+- **Role-first rollout gate (before grant migration):** Argo CD's CNPG Cluster health check
+  (`argocd/applications/argocd/overlays/argocd-cm.yaml`) marks `bayn-db` `Healthy` whenever
+  `status.phase == "Cluster in healthy state"`, without waiting for asynchronous `status.managedRolesStatus`
+  reconciliation. Wave `-6` deterministically precedes wave `-5` via `wait-for-sealed-secret: "true"`, whereas wave `-5`
+  to wave `-1` (`bayn-execution-controller`) would race CNPG role creation if the role and grant migration shipped in
+  the same rollout. Land and verify this role layer first:
+  1. `SealedSecret/bayn-research-writer-db` reports `Synced=True` and Secret `bayn/bayn-research-writer-db` exists with
+     label `cnpg.io/reload=true`.
+  2. `Cluster/bayn-db` `.status.managedRolesStatus` reports `bayn_research_writer` reconciled.
+  3. Live `pg_roles` verification confirms `bayn_research_writer` exists with `rolcanlogin=true`, `rolconnlimit=6`, all
+     elevated flags `false`, no role memberships, and zero table/function privileges prior to the dependent grant
+     migration PR.
+- **Database grants (Layer 2 migration `0238`):** Narrow forward
+  [migration 0238](../../../services/bayn/migrations/0238_research_writer_grants.ts) runs once during `PgMigrator.run`
+  as the ordinary `bayn_app` owner after Layer 1's role is verified live (zero recurring startup scan on Bayn trading
+  boot, and no manual SQL reapplication or trader restarts). It hardens `public.upsert_research_experiment(...)` as
+  `SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp` with `PUBLIC` execute revoked, then grants
+  `bayn_research_writer` only `CONNECT` on `bayn`, `USAGE` on `public`, `SELECT` on `public.research_experiments`, and
+  `EXECUTE` on `public.upsert_research_experiment(...)`. On disposable or non-CNPG databases where
+  `bayn_research_writer` is absent, `0238` emits a diagnostic notice and returns without blocking Bayn startup.
+- **Gateway worker handoff (separate package):** After both the CNPG role layer and the dependent grant migration are
+  verified on `bayn-db`, enable the separate gateway-side package: an `agents`-namespace Secret supplying
+  `BAYN_RESEARCH_WRITER_DATABASE_URL` for `bayn_research_writer` targeting `bayn-db-rw.bayn.svc.cluster.local:5432/bayn`
+  with `sslmode=verify-full`, the trusted `bayn-db-ca` root certificate (`BAYN_RESEARCH_WRITER_SSLROOTCERT` or
+  `sslrootcert`), paired gateway egress and `bayn-db` primary (`cnpg.io/instanceRole: primary`) TCP 5432 ingress
+  NetworkPolicies scoped exclusively to `agents/agents-memory-mcp-gateway`, and `memoryMcpGateway.researchWriterSecretRef`
+  (never AgentRun pods, `bayn_app`, or `bayn_audit_ro`).
 
 ## Isolated Jev instruction research
 
@@ -655,7 +761,7 @@ trace at Tempo and inspect accepted, failed and sent span counters. Do not resta
 The standalone regression uses the same configuration with only local endpoints and a deliberately rejecting sink:
 
 ```sh
-python3 services/bayn/tools/verify-telemetry-relay.py --binary /path/to/pinned/alloy \
+python3 services/bayn/tools/operations/verify-telemetry-relay.py --binary /path/to/pinned/alloy \
   --config argocd/applications/bayn/telemetry.alloy
 ```
 

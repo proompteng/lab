@@ -46,6 +46,19 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [223, 'intraday_alpha_v1_paper_settlement'],
     [224, 'strategy_bound_qualification'],
     [225, 'alpha_baseline_preparation'],
+    [226, 'audit_reader_grants'],
+    [227, 'audit_reader_view_grant'],
+    [228, 'intraday_alpha_v3_admission'],
+    [229, 'intraday_alpha_v2_paper_settlement'],
+    [230, 'execution_quality_audit_views'],
+    [231, 'execution_quality_benchmark_notional'],
+    [232, 'execution_decision_reference_targets'],
+    [233, 'research_experiments'],
+    [234, 'research_writer_role'],
+    [235, 'alpha_baseline_regular_session'],
+    [236, 'intraday_alpha_v3_paper_settlement'],
+    [237, 'mutation_event_execution_build'],
+    [238, 'research_writer_grants'],
   ])
 })
 

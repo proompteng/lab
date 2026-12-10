@@ -13,6 +13,7 @@ export type ArtifactUploadOptions = {
   env?: Record<string, string | undefined>
   fetch?: typeof fetch
   now?: () => Date
+  signal?: AbortSignal
 }
 
 const DEFAULT_REGION = 'us-east-1'
@@ -33,6 +34,14 @@ const firstNonEmpty = (...values: Array<string | undefined | null>) => {
     if (normalized) return normalized
   }
   return null
+}
+
+export class ArtifactUploadConfigurationError extends Error {
+  constructor(readonly missingCredentials: boolean) {
+    super(
+      'artifact upload requires AGENTS_ARTIFACTS_ENDPOINT, AGENTS_ARTIFACTS_ACCESS_KEY_ID, AGENTS_ARTIFACTS_SECRET_ACCESS_KEY, and AGENTS_ARTIFACTS_BUCKET',
+    )
+  }
 }
 
 export const resolveArtifactUploadConfig = (
@@ -59,9 +68,7 @@ export const resolveArtifactUploadConfig = (
   const bucket = firstNonEmpty(env.AGENTS_ARTIFACTS_BUCKET, env.MINIO_BUCKET, env.ARTIFACT_BUCKET)
   if (!endpointRaw && !accessKey && !secretKey && !bucket) return null
   if (!endpointRaw || !accessKey || !secretKey || !bucket) {
-    throw new Error(
-      'artifact upload requires AGENTS_ARTIFACTS_ENDPOINT, AGENTS_ARTIFACTS_ACCESS_KEY_ID, AGENTS_ARTIFACTS_SECRET_ACCESS_KEY, and AGENTS_ARTIFACTS_BUCKET',
-    )
+    throw new ArtifactUploadConfigurationError(!accessKey || !secretKey)
   }
 
   const explicitSecure = parseBool(env.AGENTS_ARTIFACTS_SECURE) || parseBool(env.MINIO_SECURE)
@@ -90,7 +97,17 @@ const encodePath = (path: string) =>
     .join('/')
     .replace(/\/+/g, '/')
 
-const sha256Hex = (value: Buffer | string) => createHash('sha256').update(value).digest('hex')
+const EMPTY_BYTES = new Uint8Array(0)
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+const sha256Hex = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex')
+
+const toFetchBody = (body: Uint8Array): BodyInit => {
+  if (body.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+  }
+  return new Uint8Array(body)
+}
 
 const hmac = (key: Buffer | string, value: string) => createHmac('sha256', key).update(value).digest()
 
@@ -130,23 +147,35 @@ const buildObjectUrl = (config: ArtifactUploadConfig, key: string) => {
 const requestS3Object = async (input: {
   method: 'GET' | 'PUT'
   range?: string
+  ifNoneMatch?: string
+  allowPreconditionFailed?: boolean
   timeoutMs?: number
+  signal?: AbortSignal
   config: ArtifactUploadConfig
   key: string
-  body: Buffer
+  body: Uint8Array
+  bodySha256?: string
   fetch: typeof fetch
   now: Date
 }) => {
+  input.signal?.throwIfAborted()
   const key = normalizeArtifactKey(input.key)
   if (!key) throw new Error('artifact upload key is empty')
 
   const { amzDate, datestamp } = toAmzDates(input.now)
-  const payloadHash = sha256Hex(input.body)
+  const payloadHash = input.bodySha256 ?? sha256Hex(input.body)
   const { url, canonicalUri, host } = buildObjectUrl(input.config, key)
-  const signedHeaders = 'host;x-amz-content-sha256;x-amz-date'
-  const canonicalHeaders = [`host:${host}`, `x-amz-content-sha256:${payloadHash}`, `x-amz-date:${amzDate}`, ''].join(
-    '\n',
-  )
+  const signedHeaderEntries: Array<[string, string]> = [
+    ['host', host],
+    ['x-amz-content-sha256', payloadHash],
+    ['x-amz-date', amzDate],
+  ]
+  if (input.ifNoneMatch) {
+    signedHeaderEntries.push(['if-none-match', input.ifNoneMatch])
+  }
+  signedHeaderEntries.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+  const signedHeaders = signedHeaderEntries.map(([name]) => name).join(';')
+  const canonicalHeaders = `${signedHeaderEntries.map(([name, value]) => `${name}:${value}`).join('\n')}\n`
   const canonicalRequest = [input.method, canonicalUri, '', canonicalHeaders, signedHeaders, payloadHash].join('\n')
   const scope = `${datestamp}/${input.config.region}/s3/aws4_request`
   const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n')
@@ -157,20 +186,23 @@ const requestS3Object = async (input: {
     `Signature=${signature}`,
   ].join(', ')
 
-  const response = await input.fetch(url, {
+  const timeout = AbortSignal.timeout(input.timeoutMs ?? 15_000)
+  const requestInit: RequestInit & { decompress?: boolean } = {
     method: input.method,
     redirect: 'error',
     headers: {
       Authorization: authorization,
       'x-amz-content-sha256': payloadHash,
       'x-amz-date': amzDate,
+      ...(input.ifNoneMatch ? { 'if-none-match': input.ifNoneMatch } : {}),
       ...(input.range ? { Range: input.range } : {}),
     },
-    ...(input.method === 'PUT' ? { body: new Uint8Array(input.body).buffer } : {}),
-    signal: AbortSignal.timeout(input.timeoutMs ?? 15_000),
-  })
-  if (!response.ok) {
-    await response.body?.cancel()
+    ...(input.method === 'PUT' ? { body: toFetchBody(input.body) } : { decompress: false }),
+    signal: input.signal ? AbortSignal.any([input.signal, timeout]) : timeout,
+  }
+  const response = await input.fetch(url, requestInit)
+  if (!response.ok && !(input.allowPreconditionFailed && response.status === 412)) {
+    await response.body?.cancel().catch(() => undefined)
     throw new ArtifactStorageError(
       response.status,
       `artifact ${input.method === 'PUT' ? 'upload' : 'read'} failed for s3://${input.config.bucket}/${key}: HTTP ${response.status}`,
@@ -188,16 +220,154 @@ export class ArtifactStorageError extends Error {
   }
 }
 
+export class ArtifactConflictError extends Error {}
+
+export class ArtifactVerificationError extends Error {}
+
 type S3ObjectRequest = {
   timeoutMs?: number
+  signal?: AbortSignal
   config: ArtifactUploadConfig
   key: string
   fetch: typeof fetch
   now: Date
 }
 
-export const putS3Object = async (input: S3ObjectRequest & { body: Buffer }) => {
-  await requestS3Object({ ...input, method: 'PUT' })
+export const putS3Object = async (input: S3ObjectRequest & { body: Uint8Array; ifNoneMatch?: string }) => {
+  const response = await requestS3Object({
+    config: input.config,
+    key: input.key,
+    method: 'PUT',
+    body: input.body,
+    ifNoneMatch: input.ifNoneMatch,
+    fetch: input.fetch,
+    now: input.now,
+    timeoutMs: input.timeoutMs,
+    signal: input.signal,
+  })
+  await response.body?.cancel().catch(() => undefined)
+}
+
+export const readS3ObjectSha256 = async (input: S3ObjectRequest & { maxBytes: number }) => {
+  const response = await requestS3Object({
+    config: input.config,
+    key: input.key,
+    method: 'GET',
+    body: EMPTY_BYTES,
+    bodySha256: EMPTY_SHA256,
+    fetch: input.fetch,
+    now: input.now,
+    timeoutMs: input.timeoutMs,
+    signal: input.signal,
+  })
+  if (response.status !== 200) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new ArtifactStorageError(
+      response.status,
+      `artifact read failed for s3://${input.config.bucket}/${normalizeArtifactKey(input.key)}: HTTP ${response.status}`,
+    )
+  }
+  const contentLengthHeader = response.headers.get('content-length')?.trim()
+  if (contentLengthHeader && /^\d+$/.test(contentLengthHeader) && Number(contentLengthHeader) > input.maxBytes) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new ArtifactVerificationError('artifact readback exceeds its byte budget')
+  }
+  const reader = response.body?.getReader()
+  const hash = createHash('sha256')
+  let bytes = 0
+  if (reader) {
+    let ended = false
+    try {
+      while (true) {
+        const chunk = await reader.read()
+        if (chunk.done) {
+          ended = true
+          break
+        }
+        bytes += chunk.value.byteLength
+        if (bytes > input.maxBytes) {
+          throw new ArtifactVerificationError('artifact readback exceeds its byte budget')
+        }
+        hash.update(chunk.value)
+      }
+    } finally {
+      if (!ended) await reader.cancel().catch(() => undefined)
+      reader.releaseLock()
+    }
+  }
+  return { sha256: hash.digest('hex'), bytes }
+}
+
+export const putAndVerifyS3Object = async (
+  input: S3ObjectRequest & {
+    body: Uint8Array
+    bodySha256?: string
+    expectedSha256?: string
+    ifNoneMatch?: string
+    maxBytes: number
+  },
+) => {
+  const normalizedKey = normalizeArtifactKey(input.key)
+  if (!normalizedKey) throw new Error('artifact upload key is empty')
+  const bodyLength = input.body.byteLength
+  const computedSha256 = input.bodySha256 ?? sha256Hex(input.body)
+  if (input.expectedSha256 && input.expectedSha256 !== computedSha256) {
+    throw new ArtifactVerificationError('uploaded artifact body does not match declared SHA-256')
+  }
+  const ifNoneMatch = input.ifNoneMatch ?? '*'
+  const putResponse = await requestS3Object({
+    config: input.config,
+    key: normalizedKey,
+    method: 'PUT',
+    body: input.body,
+    bodySha256: computedSha256,
+    ifNoneMatch,
+    allowPreconditionFailed: ifNoneMatch === '*',
+    fetch: input.fetch,
+    now: input.now,
+    timeoutMs: input.timeoutMs,
+    signal: input.signal,
+  })
+  const existed = putResponse.status === 412
+  await putResponse.body?.cancel().catch(() => undefined)
+
+  let readback: { sha256: string; bytes: number }
+  try {
+    readback = await readS3ObjectSha256({
+      config: input.config,
+      key: normalizedKey,
+      maxBytes: input.maxBytes,
+      fetch: input.fetch,
+      now: input.now,
+      timeoutMs: input.timeoutMs,
+      signal: input.signal,
+    })
+  } catch (error) {
+    if (existed && error instanceof ArtifactVerificationError) {
+      throw new ArtifactConflictError(
+        `artifact already exists at s3://${input.config.bucket}/${normalizedKey} with different content`,
+      )
+    }
+    throw error
+  }
+  if (readback.bytes !== bodyLength || readback.sha256 !== computedSha256) {
+    if (existed) {
+      throw new ArtifactConflictError(
+        `artifact already exists at s3://${input.config.bucket}/${normalizedKey} with different content`,
+      )
+    }
+    throw new ArtifactVerificationError(
+      `artifact readback SHA-256 verification failed for s3://${input.config.bucket}/${normalizedKey}`,
+    )
+  }
+
+  return {
+    key: normalizedKey,
+    url: `s3://${input.config.bucket}/${normalizedKey}`,
+    sha256: readback.sha256,
+    bytes: readback.bytes,
+    verifiedReadback: true as const,
+  }
 }
 
 export const getS3ObjectTail = async (input: S3ObjectRequest & { maxBytes?: number }) => {

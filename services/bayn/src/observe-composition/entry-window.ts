@@ -1,8 +1,13 @@
-import { Effect, Option } from 'effect'
+import { Effect, Option, Result } from 'effect'
 
+import type { EntryWindowContext, EntryWindowReadiness } from '../cycle/runner/model'
+import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import { JevPurpose } from '../jev/portfolio'
 import type { JevProtocol } from '../jev/protocol'
+import { JevAwaitingEvidence } from '../jev/runtime'
+import { alphaObservationVersion, isPureEtfPolicy, type IntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
+import { makeIntradayAlphaEntryQuery } from '../strategy/intraday-alpha/runtime'
 import { utcInstantFromEpochMillis } from '../time'
 import { CandidateObservationStore } from './candidate-observation'
 
@@ -13,7 +18,8 @@ export const nextJevEntryWindowDueAt = (
   schemaVersion?:
     | 'bayn.jev-observation.v1'
     | 'bayn.intraday-alpha-observation.v1'
-    | 'bayn.intraday-alpha-observation.v2',
+    | 'bayn.intraday-alpha-observation.v2'
+    | 'bayn.intraday-alpha-observation.v3',
 ) =>
   CandidateObservationStore.pipe(
     Effect.flatMap((store) =>
@@ -29,3 +35,47 @@ export const nextJevEntryWindowDueAt = (
       ),
     ),
   )
+
+/** Keep an expired lease terminal while its strategy has no eligible checkpoint. Recovery retains its own owner. */
+export const nextEntryWindowReadiness = (
+  cycleId: string,
+  protocol: JevProtocol,
+  context: EntryWindowContext,
+  intradayPolicy?: IntradayAlphaPolicy,
+) =>
+  Effect.gen(function* () {
+    const consumed = yield* nextJevEntryWindowDueAt(
+      cycleId,
+      protocol,
+      intradayPolicy === undefined ? undefined : alphaObservationVersion(intradayPolicy),
+    )
+    const now = Date.parse(context.observedAt)
+    const earliest = Math.max(now, Option.isSome(consumed) ? Date.parse(consumed.value) : now)
+    if (intradayPolicy !== undefined && isPureEtfPolicy(intradayPolicy)) {
+      // Reuse the actual strategy query so early closes, the decision delay and the final checkpoint stay identical.
+      const query = makeIntradayAlphaEntryQuery({
+        policy: intradayPolicy,
+        calendar: context.calendar,
+        sessionDate: context.sessionDate,
+        observedAtMs: earliest,
+      })
+      if (Result.isFailure(query)) {
+        if (!(query.failure instanceof JevAwaitingEvidence)) return yield* query.failure
+        const availableAt = query.failure.availableAt
+        if (availableAt !== undefined && Date.parse(availableAt) > now)
+          return Option.some<EntryWindowReadiness>({
+            reason: DecisionReadinessReason.NoEligibleCandidate,
+            message: query.failure.message,
+            availableAt,
+          })
+      }
+    }
+    return Option.map(
+      consumed,
+      (availableAt): EntryWindowReadiness => ({
+        reason: DecisionReadinessReason.SignalWindowObserved,
+        message: 'The current entry signal window is already consumed; successor admission awaits the next due window',
+        availableAt,
+      }),
+    )
+  })

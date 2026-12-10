@@ -11,7 +11,6 @@ use kube::{
     api::{Patch, PatchParams},
 };
 use serde_json::json;
-use tracing::warn;
 
 use crate::{
     crd::MicroVM,
@@ -58,7 +57,7 @@ impl AgentWorkMonitor {
     }
 }
 
-const ACTIVITY_WRITE_INTERVAL: Duration = Duration::from_secs(20);
+const STREAM_ACTIVITY_INTERVAL: Duration = Duration::from_secs(10);
 const CONTROL_ADMISSION_RETRY_BUDGET: Duration = Duration::from_secs(1);
 pub const LAST_AGENT_WORK_ANNOTATION: &str = "runtime.proompteng.ai/last-agent-work-at";
 pub const LAST_ACTIVITY_ANNOTATION: &str = "runtime.proompteng.ai/last-activity-at";
@@ -78,6 +77,31 @@ pub fn has_idle_sleep_claim(microvm: &MicroVM) -> bool {
 
 pub fn is_idle_sleep_claim(value: &str) -> bool {
     value.starts_with(IDLE_SLEEP_PREFIX)
+}
+
+pub fn has_active_run_pin(microvm: &MicroVM) -> bool {
+    microvm
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ACTIVE_RUN_ANNOTATION))
+        .is_some_and(|value| !is_idle_sleep_claim(value))
+}
+
+pub fn current_ready_at(microvm: &MicroVM) -> Option<&str> {
+    let status = microvm.status.as_ref()?;
+    if status.phase != crate::crd::MicroVMPhase::Ready
+        || !status.guest_ready
+        || status.runtime_epoch != microvm.spec.runtime_epoch
+    {
+        return None;
+    }
+    if let Some(slot) = microvm.spec.slot.as_ref()
+        && status.pod_uid.as_deref() != Some(slot.pod_uid.as_str())
+    {
+        return None;
+    }
+    status.ready_at.as_deref()
 }
 
 pub async fn claim_idle_sleep(
@@ -106,7 +130,6 @@ pub(crate) enum ControlActivity {
 pub struct ActivityTracker {
     client: Client,
     namespace: Arc<str>,
-    last_write: Arc<Mutex<HashMap<String, Instant>>>,
     admissions: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -115,7 +138,6 @@ impl ActivityTracker {
         Self {
             client,
             namespace: namespace.into(),
-            last_write: Arc::new(Mutex::new(HashMap::new())),
             admissions: Default::default(),
         }
     }
@@ -209,6 +231,24 @@ impl ActivityTracker {
         ))
     }
 
+    // Coalesce stream activity writes per connection using the claim-bound CAS.
+    // Advance the throttle only after Kubernetes confirms the update so transient
+    // failures retry on the next interaction and committed sleep fails closed.
+    pub(crate) async fn record_stream_activity(
+        &self,
+        claim: &crate::slot::Claim,
+        last_confirmed: &mut Option<Instant>,
+    ) -> Result<(), tonic::Status> {
+        if last_confirmed.is_some_and(|at| at.elapsed() < STREAM_ACTIVITY_INTERVAL) {
+            return Ok(());
+        }
+        self.admit_control(claim, ControlActivity::Interaction)
+            .await?;
+        *last_confirmed = Some(Instant::now());
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub async fn touch_now(&self, agent_id: &str, now: DateTime<Utc>) -> Result<(), kube::Error> {
         let agents: Api<MicroVM> = Api::namespaced(self.client.clone(), &self.namespace);
         agents
@@ -239,57 +279,36 @@ impl ActivityTracker {
             .await?;
         Ok(())
     }
-
-    pub fn touch(&self, agent_id: &str) {
-        let now = Instant::now();
-        let should_write = self.last_write.lock().is_ok_and(|mut writes| {
-            writes
-                .retain(|_, touched_at| now.duration_since(*touched_at) < Duration::from_secs(300));
-            match writes.get(agent_id) {
-                Some(touched_at) if now.duration_since(*touched_at) < ACTIVITY_WRITE_INTERVAL => {
-                    false
-                }
-                _ => {
-                    writes.insert(agent_id.to_owned(), now);
-                    true
-                }
-            }
-        });
-        if !should_write {
-            return;
-        }
-
-        let tracker = self.clone();
-        let agent_id = agent_id.to_owned();
-        tokio::spawn(async move {
-            if let Err(error) = tracker.touch_now(&agent_id, Utc::now()).await {
-                warn!(agent_id, error = %error, "failed to record authenticated agent activity");
-            }
-        });
-    }
 }
 
 pub fn last_activity_at(microvm: &MicroVM) -> Option<String> {
+    last_activity_at_with_ready(microvm, current_ready_at(microvm))
+}
+
+pub fn last_activity_at_with_ready(microvm: &MicroVM, ready_at: Option<&str>) -> Option<String> {
     let annotation = microvm
         .metadata
         .annotations
         .as_ref()
-        .and_then(|annotations| annotations.get(LAST_ACTIVITY_ANNOTATION));
+        .and_then(|annotations| annotations.get(LAST_ACTIVITY_ANNOTATION))
+        .map(String::as_str);
     let agent_work = microvm
         .metadata
         .annotations
         .as_ref()
-        .and_then(|annotations| annotations.get(LAST_AGENT_WORK_ANNOTATION));
+        .and_then(|annotations| annotations.get(LAST_AGENT_WORK_ANNOTATION))
+        .map(String::as_str);
     let status = microvm
         .status
         .as_ref()
-        .and_then(|status| status.last_activity_at.as_ref());
+        .and_then(|status| status.last_activity_at.as_deref());
 
     [
         annotation,
         agent_work,
+        ready_at,
         status,
-        Some(&microvm.spec.created_at),
+        Some(microvm.spec.created_at.as_str()),
     ]
     .into_iter()
     .flatten()
@@ -320,7 +339,10 @@ pub fn effective_idle_deadline(microvm: &MicroVM) -> Option<String> {
 
 fn effective_idle_deadline_at(microvm: &MicroVM) -> Option<DateTime<Utc>> {
     let minutes = microvm.spec.power.idle_timeout_minutes;
-    if minutes == 0 {
+    if minutes == 0
+        || has_active_run_pin(microvm)
+        || microvm.spec.desired_state != crate::crd::MicroVMDesiredState::Running
+    {
         return None;
     }
     let configured_deadline = DateTime::parse_from_rfc3339(&microvm.spec.idle_deadline)
@@ -806,5 +828,168 @@ mod tests {
             &microvm,
             now + chrono::Duration::minutes(5)
         ));
+    }
+
+    #[test]
+    fn current_ready_at_gives_full_interval_after_slow_restore_and_ignores_stale_epochs() {
+        let now = Utc::now();
+        for timeout_minutes in [1_u32, 2, 5] {
+            let mut microvm = test_microvm(now);
+            microvm.spec.power.idle_timeout_minutes = timeout_minutes;
+            // Restore started 10 minutes ago (already past spec.idle_deadline), but guest only became ready now.
+            microvm.spec.idle_deadline =
+                (now - chrono::Duration::minutes(10 - i64::from(timeout_minutes))).to_rfc3339();
+            microvm.spec.slot = Some(crate::crd::MicroVMSlot {
+                name: "slot-1".into(),
+                pod_uid: "pod-1".into(),
+                pvc_name: "pvc-1".into(),
+                pvc_uid: "pvc-uid-1".into(),
+                epoch: 1,
+            });
+            microvm.status = Some(MicroVMStatus {
+                phase: crate::crd::MicroVMPhase::Ready,
+                guest_ready: true,
+                runtime_epoch: microvm.spec.runtime_epoch.clone(),
+                pod_uid: Some("pod-1".into()),
+                ready_at: Some(now.to_rfc3339()),
+                ..MicroVMStatus::default()
+            });
+            assert!(!idle_deadline_passed(
+                &microvm,
+                now + chrono::Duration::minutes(i64::from(timeout_minutes))
+                    - chrono::Duration::seconds(1),
+            ));
+            assert!(idle_deadline_passed(
+                &microvm,
+                now + chrono::Duration::minutes(i64::from(timeout_minutes)),
+            ));
+
+            // Stale runtime_epoch or pod_uid cannot extend idle from a previous activation.
+            let mut stale_epoch = microvm.clone();
+            stale_epoch.status.as_mut().unwrap().runtime_epoch =
+                "55555555-5555-4555-8555-555555555555".into();
+            assert!(current_ready_at(&stale_epoch).is_none());
+            assert!(idle_deadline_passed(&stale_epoch, now));
+
+            let mut stale_pod = microvm.clone();
+            stale_pod.status.as_mut().unwrap().pod_uid = Some("pod-old".into());
+            assert!(current_ready_at(&stale_pod).is_none());
+            assert!(idle_deadline_passed(&stale_pod, now));
+        }
+
+        // Pinned active runs and sleeping workspaces expose no countdown deadline.
+        let mut pinned = test_microvm(now);
+        pinned.metadata.annotations.get_or_insert_default().insert(
+            ACTIVE_RUN_ANNOTATION.into(),
+            r#"["11111111-1111-4111-8111-111111111111"]"#.into(),
+        );
+        assert!(effective_idle_deadline(&pinned).is_none());
+
+        let mut sleeping = test_microvm(now);
+        sleeping.spec.desired_state = crate::crd::MicroVMDesiredState::Sleeping;
+        assert!(effective_idle_deadline(&sleeping).is_none());
+    }
+
+    #[tokio::test]
+    async fn record_stream_activity_coalesces_only_on_success_and_fails_closed_on_sleep() {
+        let now = Utc::now();
+        let mut agent = test_microvm(now);
+        agent.metadata.uid = Some("11111111-1111-4111-8111-111111111111".into());
+        agent.metadata.resource_version = Some("1".into());
+        let claim = crate::slot::Claim {
+            microvm_id: agent.name_any(),
+            microvm_uid: agent.uid().unwrap(),
+            runtime_epoch: agent.spec.runtime_epoch.clone(),
+            epoch: 1,
+        };
+        let state = Arc::new(Mutex::new((agent, 1_u64, true, 0_usize)));
+        let api_state = state.clone();
+        let service = tower::service_fn(move |request: Request<KubeBody>| {
+            let state = api_state.clone();
+            async move {
+                let is_patch = request.method() == http::Method::PATCH;
+                let patch_bytes = if is_patch {
+                    Some(request.into_body().collect_bytes().await.unwrap())
+                } else {
+                    None
+                };
+                let mut guard = state.lock().unwrap();
+                if let Some(patch_bytes) = patch_bytes {
+                    guard.3 += 1;
+                    if guard.2 {
+                        guard.2 = false;
+                        return Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .header("content-type", "application/json")
+                                .body(KubeBody::from(
+                                    br#"{"apiVersion":"v1","kind":"Status","status":"Failure","message":"unavailable","code":503}"#.to_vec(),
+                                ))
+                                .unwrap(),
+                        );
+                    }
+                    let patch: serde_json::Value = serde_json::from_slice(&patch_bytes).unwrap();
+                    assert_eq!(patch["metadata"]["uid"], guard.0.uid().unwrap());
+                    assert_eq!(
+                        patch["metadata"]["resourceVersion"],
+                        guard.0.resource_version().unwrap()
+                    );
+                    for (key, value) in patch["metadata"]["annotations"].as_object().unwrap() {
+                        guard
+                            .0
+                            .annotations_mut()
+                            .insert(key.clone(), value.as_str().unwrap().into());
+                    }
+                    guard.1 += 1;
+                    guard.0.metadata.resource_version = Some(guard.1.to_string());
+                }
+                let body = serde_json::to_vec(&guard.0).unwrap();
+                Ok(Response::builder()
+                    .header("content-type", "application/json")
+                    .body(KubeBody::from(body))
+                    .unwrap())
+            }
+        });
+        let tracker = ActivityTracker::new(Client::new(service, "tengri"), "tengri".into());
+        let mut last_confirmed = None;
+
+        // First call hits transient 503 and MUST NOT advance last_confirmed.
+        assert_eq!(
+            tracker
+                .record_stream_activity(&claim, &mut last_confirmed)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unavailable
+        );
+        assert!(last_confirmed.is_none());
+
+        // Immediate retry succeeds and advances throttle; a subsequent call within 10s coalesces.
+        tracker
+            .record_stream_activity(&claim, &mut last_confirmed)
+            .await
+            .unwrap();
+        assert!(last_confirmed.is_some());
+        let patches_after_success = state.lock().unwrap().3;
+        tracker
+            .record_stream_activity(&claim, &mut last_confirmed)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().3, patches_after_success);
+
+        // Once the window expires and idle-sleep claims the workspace, activity fails closed.
+        last_confirmed = Some(Instant::now() - STREAM_ACTIVITY_INTERVAL);
+        state.lock().unwrap().0.annotations_mut().insert(
+            ACTIVE_RUN_ANNOTATION.into(),
+            format!("{IDLE_SLEEP_PREFIX}{}", claim.runtime_epoch),
+        );
+        assert_eq!(
+            tracker
+                .record_stream_activity(&claim, &mut last_confirmed)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
     }
 }

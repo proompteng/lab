@@ -4,6 +4,7 @@ import { Data, Result, Schema } from 'effect'
 import { canonicalHashV1Result } from './hash'
 import {
   IsoDateSchema,
+  NonNegativeIntegerSchema,
   Sha256Schema,
   StrictNonEmptyStringSchema,
   UnsignedMicrosSchema,
@@ -517,6 +518,38 @@ export const priceInferenceUsage = (
   )
 }
 
+export const InferenceCostReportSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.inference-cost-report.v3'),
+  accountBindingHash: Sha256Schema,
+  sessionDate: IsoDateSchema,
+  asOf: UtcInstantSchema,
+  evidenceHash: Sha256Schema,
+  rateCardHash: Sha256Schema,
+  coverage: Schema.Enum(InferenceCostCoverage),
+  invoiceReconciled: Schema.Literal(false),
+  requestCount: NonNegativeIntegerSchema,
+  providerRequestCount: NonNegativeIntegerSchema,
+  meteredRequestCount: NonNegativeIntegerSchema,
+  rejectedResponseUsageCount: NonNegativeIntegerSchema,
+  notDispatchedRequestCount: NonNegativeIntegerSchema,
+  unknownUsageCount: NonNegativeIntegerSchema,
+  unpricedUsageCount: NonNegativeIntegerSchema,
+  inputTokens: UnsignedMicrosSchema,
+  outputTokens: UnsignedMicrosSchema,
+  knownEstimatedCostPicoUsd: UnsignedMicrosSchema,
+  knownEstimatedCostMicros: UnsignedMicrosSchema,
+  estimatedTotalCostMicros: Schema.NullOr(UnsignedMicrosSchema),
+  requests: Schema.Array(InferenceCostLineSchema),
+  requestTimings: Schema.Array(
+    Schema.Struct({
+      requestKey: StrictNonEmptyStringSchema,
+      startedAt: Schema.NullOr(UtcInstantSchema),
+      estimatedCostPicoUsd: Schema.NullOr(UnsignedMicrosSchema),
+    }),
+  ),
+  reportHash: Sha256Schema,
+})
+
 export interface InferenceCostReport {
   readonly schemaVersion: 'bayn.inference-cost-report.v3'
   readonly accountBindingHash: string
@@ -855,3 +888,67 @@ export const makeInferenceCostReport = (
         : new InferenceCostError({ message: 'Inference cost evidence or tariff is malformed', cause }),
     ),
   )
+
+export const verifyInferenceCostReport = (input: unknown) =>
+  Result.gen(function* () {
+    const report = yield* Schema.decodeUnknownResult(
+      InferenceCostReportSchema,
+      strictParseOptions,
+    )(input).pipe(
+      Result.mapError((cause) => new InferenceCostError({ message: 'Inference cost report is malformed', cause })),
+    )
+    const { reportHash, ...material } = report
+    const actualHash = yield* canonicalHashV1Result(material).pipe(
+      Result.mapError((cause) => new InferenceCostError({ message: 'Inference cost report cannot be hashed', cause })),
+    )
+    if (actualHash !== reportHash) return yield* failure('Inference cost report hash differs from its material')
+    const lines = new Map<string, InferenceCostLine>()
+    let totalPicoUsd = 0n
+    let unknownUsageCount = 0
+    let unpricedUsageCount = 0
+    let notDispatchedRequestCount = 0
+    let rejectedResponseUsageCount = 0
+    for (const line of report.requests) {
+      const key = inferenceStageKey(line)
+      if (lines.has(key)) return yield* failure('Inference cost report contains duplicate request lines')
+      lines.set(key, line)
+      if (line.usageStatus === InferenceUsageStatus.Unknown) {
+        unknownUsageCount++
+        if (line.estimatedCostPicoUsd !== null)
+          return yield* failure('Inference cost report prices an unknown usage line')
+      } else {
+        if (line.usageStatus === InferenceUsageStatus.NotDispatched) notDispatchedRequestCount++
+        if (line.usageStatus === InferenceUsageStatus.Rejected) rejectedResponseUsageCount++
+        if (line.estimatedCostPicoUsd === null) unpricedUsageCount++
+        else totalPicoUsd += BigInt(line.estimatedCostPicoUsd)
+      }
+    }
+    const seenTimings = new Set<string>()
+    for (const timing of report.requestTimings) {
+      const line = lines.get(timing.requestKey)
+      if (
+        line === undefined ||
+        seenTimings.has(timing.requestKey) ||
+        timing.estimatedCostPicoUsd !== line.estimatedCostPicoUsd
+      )
+        return yield* failure('Inference cost report timings disagree with its request lines')
+      seenTimings.add(timing.requestKey)
+    }
+    const complete = unknownUsageCount === 0 && unpricedUsageCount === 0
+    const knownEstimatedCostMicros = ((totalPicoUsd + 999_999n) / 1_000_000n).toString()
+    if (
+      seenTimings.size !== lines.size ||
+      report.providerRequestCount !== report.requests.length ||
+      report.unknownUsageCount !== unknownUsageCount ||
+      report.unpricedUsageCount !== unpricedUsageCount ||
+      report.notDispatchedRequestCount !== notDispatchedRequestCount ||
+      report.rejectedResponseUsageCount !== rejectedResponseUsageCount ||
+      report.meteredRequestCount !== report.requests.length - unknownUsageCount - notDispatchedRequestCount ||
+      report.knownEstimatedCostPicoUsd !== totalPicoUsd.toString() ||
+      report.knownEstimatedCostMicros !== knownEstimatedCostMicros ||
+      report.coverage !== (complete ? InferenceCostCoverage.Estimated : InferenceCostCoverage.Incomplete) ||
+      report.estimatedTotalCostMicros !== (complete ? knownEstimatedCostMicros : null)
+    )
+      return yield* failure('Inference cost report totals disagree with its request lines')
+    return { report, complete, totalPicoUsd }
+  })

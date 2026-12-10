@@ -1,3 +1,4 @@
+import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
   entryAblationStrategyIdentity,
   makeEntryAblationPolicy,
@@ -26,7 +27,8 @@ import {
 import {
   intradayAlphaStrategyIdentity,
   makeIntradayAlphaPolicy,
-  type IntradayAlphaPolicy,
+  makePureEtfPolicy,
+  type IntradayAlphaPolicyMaterial,
 } from './strategy/intraday-alpha/policy'
 import { entryBracketProtection } from './execution/position-protection'
 import { jevProfitTargetLimitFloors, jevProfitTargetLimitCeilings } from './jev/exit'
@@ -48,6 +50,7 @@ import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './jev/decis
 import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './jev/entry-sizing'
 import { jevEntryPriceAllowances, jevMaximumEntryAskMicros } from './jev/entry-economics'
 import {
+  decodeJevProtocol,
   defaultJevProtocolDocument,
   retainedJevProtocolV38Document,
   retainedJevProtocolV39Document,
@@ -87,7 +90,7 @@ import {
 import { ExecutionSessionBindingSchema } from './execution-session'
 import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from './hash'
 import { intradayAgeNanos, millisecondsAsNanos } from './market-data/intraday/time'
-import { IntradaySnapshotPurpose } from './market-data/intraday/model'
+import { IntradaySnapshotPurpose, sameIntradaySource } from './market-data/intraday/model'
 import {
   AuthorityStateSchema,
   OrderSide,
@@ -117,6 +120,7 @@ import {
   TargetPlannerInputSchema,
   TargetPlanResultSchema,
   TargetPlanStatus,
+  extractJevEntryDefiningBar,
   planTargets,
   quoteBoundTargetPlannerInputSchemaVersion,
   type PlannedTargetQuantity,
@@ -125,6 +129,7 @@ import {
 import { verifyIntradayMomentumDecisionEnvelope } from './strategy/intraday-momentum/decision'
 import { deriveIntradayMomentumSignalMetrics } from './strategy/intraday-momentum/decision-core'
 import { isFlatExecutionTarget, RuntimeStrategyDecisionSchema } from './strategy/runtime-decision'
+import { decodeJevPortfolio, JevPurpose } from './jev/portfolio'
 import {
   intradayMomentumSignalRejectionReasons,
   selectCanonicalIntradayMomentumSignals,
@@ -376,14 +381,6 @@ export const isSnapshotExecutionMarketDataBinding = (
 
 const sameStrings = (left: readonly string[], right: readonly string[]): boolean =>
   left.length === right.length && left.every((value, index) => value === right[index])
-
-const sameSourceUniverse = (
-  left: SnapshotExecutionMarketDataBinding,
-  right: SnapshotExecutionMarketDataBinding,
-): boolean =>
-  left.universeId === right.universeId &&
-  left.universeSymbolHash === right.universeSymbolHash &&
-  sameStrings(left.universe, right.universe)
 
 const ShadowDecisionBindingsSchema = Schema.Struct({
   strategyName: StrictNonEmptyStringSchema,
@@ -1043,7 +1040,7 @@ const streamingPricingEvidenceIssues = (
   )
     return [{ path: ['plannerInput'], issue: 'streaming execution requires quote-bound planner inputs' }]
   const target = document.strategyDecision
-  const isIntradayAlpha = target?.schemaVersion === 'bayn.intraday-alpha-target.v2'
+  const isIntradayAlpha = isIntradayAlphaTarget(target)
   const alphaBarCloses = isIntradayAlpha
     ? Result.gen(function* () {
         const rangeEndAt = target.evidence.observation.manifest['rangeEndAt']
@@ -1351,9 +1348,10 @@ export const jevProtocolIdentityMatches = (protocol: JevProtocol, strategyProtoc
 const recordedJevProtocolIdentityMatches = (
   protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type,
   strategyProtocolHash: string,
+  expectedProtocol?: JevProtocol,
 ): boolean => {
   const parameters = canonicalHashV1Result(protocol)
-  const expected = canonicalHashV1Result(retainedExpectedProtocolDocument(protocol))
+  const expected = canonicalHashV1Result(expectedProtocol ?? retainedExpectedProtocolDocument(protocol))
   if (Result.isFailure(parameters) || Result.isFailure(expected) || parameters.success !== expected.success)
     return false
   const identity = makeStrategyProtocolHashResult({
@@ -1414,13 +1412,11 @@ const momentumProtocolIdentityMatches = (
 }
 
 const intradayAlphaProtocolIdentityMatches = (
-  policy: Omit<IntradayAlphaPolicy, 'sharedProtocol'> & {
-    readonly sharedProtocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type
-  },
+  policy: IntradayAlphaPolicyMaterial,
   strategyProtocolHash: string,
 ): boolean => {
   const parameters = canonicalHashV1Result(policy.sharedProtocol)
-  const expected = canonicalHashV1Result({ ...retainedExpectedProtocolDocument(policy.sharedProtocol) })
+  const expected = canonicalHashV1Result(defaultJevProtocolDocument)
   const identity = intradayAlphaStrategyIdentity(policy)
   return (
     Result.isSuccess(parameters) &&
@@ -1431,7 +1427,10 @@ const intradayAlphaProtocolIdentityMatches = (
   )
 }
 
-const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): readonly Schema.FilterIssue[] => {
+const jevEntryEvidenceIssues = (
+  document: ExecutionDecisionValidationMaterial,
+  expectedJevProtocol?: JevProtocol,
+): readonly Schema.FilterIssue[] => {
   const target = document.strategyDecision
   const plannerInput = executionDecisionPlannerInput(document)
   if (!isProtectedEntryTarget(target) || plannerInput === undefined)
@@ -1478,7 +1477,7 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
             targetWeights: jevPlanningTargetWeights(target),
             capitalMicros: observation.portfolio.brokerState.account.equityMicros,
             precision: observation.protocol.executionModel.precision,
-            ...(target.schemaVersion === 'bayn.intraday-alpha-target.v2' ? { ignoreDisplayedBidSize: true } : {}),
+            ...(isIntradayAlphaTarget(target) ? { ignoreDisplayedBidSize: true } : {}),
           }),
           equityShortEntries: protectedEntryShortEligibility(target),
         }
@@ -1529,7 +1528,7 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
     target.selectedSymbols.some(
       (symbol) =>
         (document.entryLimitSlippageBps ?? 0) >
-        (target.schemaVersion === 'bayn.intraday-alpha-target.v2'
+        (isIntradayAlphaTarget(target)
           ? target.policy.entryLimitSlippageBps
           : jevEntryPriceAllowances(observation.protocol, symbol).limitSlippageBps),
     )
@@ -1550,13 +1549,20 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
     : undefined
   const equal = canonicalJsonEqualV1
   if (
-    !(target.schemaVersion === 'bayn.repeated-momentum-target.v1'
-      ? momentumProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
-      : target.schemaVersion === 'bayn.intraday-alpha-target.v2'
-        ? intradayAlphaProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
-        : target.schemaVersion === 'bayn.entry-ablation-target.v1'
-          ? ablationProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
-          : recordedJevProtocolIdentityMatches(observation.protocol, document.bindings.strategyProtocolHash)) ||
+    !(expectedJevProtocol !== undefined
+      ? target.schemaVersion === 'bayn.jev-entry-target.v7' &&
+        recordedJevProtocolIdentityMatches(
+          observation.protocol,
+          document.bindings.strategyProtocolHash,
+          expectedJevProtocol,
+        )
+      : target.schemaVersion === 'bayn.repeated-momentum-target.v1'
+        ? momentumProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
+        : isIntradayAlphaTarget(target)
+          ? intradayAlphaProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
+          : target.schemaVersion === 'bayn.entry-ablation-target.v1'
+            ? ablationProtocolIdentityMatches(target.policy, document.bindings.strategyProtocolHash)
+            : recordedJevProtocolIdentityMatches(observation.protocol, document.bindings.strategyProtocolHash)) ||
     observation.cycleId !== document.bindings.cycleId ||
     observation.authorityGenerationHash !== document.bindings.authorityGenerationHash ||
     observation.portfolio.brokerState.account.accountId !== document.bindings.accountId ||
@@ -1582,8 +1588,21 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
       path: ['decisionMarketDataRows'],
       issue: 'Jev source rows and snapshot must exactly match the recorded observation',
     })
+  const validEntryBook =
+    plannerInput.executionTerms.executionPurpose === 'disjoint-entry'
+      ? isIntradayAlphaTarget(target) &&
+        observation.portfolio.purpose === JevPurpose.Entry &&
+        observation.portfolio.concurrentDisjointPositions === true &&
+        Result.isSuccess(
+          decodeJevPortfolio({
+            purpose: JevPurpose.Entry,
+            concurrentDisjointPositions: true,
+            brokerState: plannerInput.brokerState,
+          }),
+        )
+      : plannerInput.brokerState.positions.every((position) => BigInt(position.quantityAtoms) === 0n)
   if (
-    plannerInput.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n) ||
+    !validEntryBook ||
     plannerInput.brokerState.reconciliation.reconciledAt <
       observation.portfolio.brokerState.reconciliation.reconciledAt ||
     !equal(plannerInput.targetWeights, jevPlanningTargetWeights(target)) ||
@@ -1594,12 +1613,12 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
   )
     issues.push({
       path: ['plannerInput'],
-      issue: 'Jev entry requires fresh flat reconciliation and the exact model-selected weights',
+      issue: 'Jev entry requires fresh flat or authorized disjoint reconciliation and the exact strategy weights',
     })
   if (
     !isSnapshotExecutionMarketDataBinding(source) ||
     !isSnapshotExecutionMarketDataBinding(pricing) ||
-    !sameSourceUniverse(source, pricing) ||
+    !sameIntradaySource(source, pricing) ||
     document.executionSession === undefined ||
     !sameMarketHours(source.calendar, document.executionSession.calendar) ||
     !sameMarketHours(pricing.calendar, source.calendar) ||
@@ -1613,7 +1632,7 @@ const jevEntryEvidenceIssues = (document: ExecutionDecisionValidationMaterial): 
   )
     issues.push({
       path: ['bindings'],
-      issue: 'Jev execution requires fresh quote pricing from the same verified source universe and session',
+      issue: 'Jev execution requires fresh quote pricing from the same verified market source and session',
     })
   issues.push(...streamingPricingEvidenceIssues(document))
   return issues
@@ -1624,7 +1643,10 @@ const entryQuoteAgeLimit = (document: ExecutionDecisionValidationMaterial, event
     ? jevEntryQuoteMaximumAgeMs(document.strategyDecision, eventAt, limit)
     : limit
 
-const jevExitEvidenceIssues = (document: ExecutionDecisionValidationMaterial): readonly Schema.FilterIssue[] => {
+const jevExitEvidenceIssues = (
+  document: ExecutionDecisionValidationMaterial,
+  expectedJevProtocol?: JevProtocol,
+): readonly Schema.FilterIssue[] => {
   const target = document.strategyDecision
   if (target?.schemaVersion !== 'bayn.jev-exit-target.v5') return []
   const evidence = target.evidence
@@ -1645,21 +1667,29 @@ const jevExitEvidenceIssues = (document: ExecutionDecisionValidationMaterial): r
     input === undefined ||
     position === undefined ||
     evidence.portfolio.purpose !== 'MANAGE' ||
-    !(
-      recordedJevProtocolIdentityMatches(evidence.protocol, document.bindings.strategyProtocolHash) ||
-      ablationProtocolIdentityMatches(
-        makeEntryAblationPolicy(evidence.protocol),
-        document.bindings.strategyProtocolHash,
-      ) ||
-      momentumProtocolIdentityMatches(
-        makeRepeatedMomentumPolicy(evidence.protocol),
-        document.bindings.strategyProtocolHash,
-      ) ||
-      intradayAlphaProtocolIdentityMatches(
-        makeIntradayAlphaPolicy(evidence.protocol),
-        document.bindings.strategyProtocolHash,
-      )
-    ) ||
+    !(expectedJevProtocol !== undefined
+      ? recordedJevProtocolIdentityMatches(
+          evidence.protocol,
+          document.bindings.strategyProtocolHash,
+          expectedJevProtocol,
+        )
+      : recordedJevProtocolIdentityMatches(evidence.protocol, document.bindings.strategyProtocolHash) ||
+        ablationProtocolIdentityMatches(
+          makeEntryAblationPolicy(evidence.protocol),
+          document.bindings.strategyProtocolHash,
+        ) ||
+        momentumProtocolIdentityMatches(
+          makeRepeatedMomentumPolicy(evidence.protocol),
+          document.bindings.strategyProtocolHash,
+        ) ||
+        intradayAlphaProtocolIdentityMatches(
+          makeIntradayAlphaPolicy(evidence.protocol),
+          document.bindings.strategyProtocolHash,
+        ) ||
+        intradayAlphaProtocolIdentityMatches(
+          makePureEtfPolicy(evidence.protocol),
+          document.bindings.strategyProtocolHash,
+        )) ||
     target.cycleId !== document.bindings.cycleId ||
     target.sessionDate !== document.executionSession?.executionSession.date ||
     evidence.portfolio.brokerState.account.accountId !== document.bindings.accountId ||
@@ -1692,7 +1722,10 @@ const jevExitEvidenceIssues = (document: ExecutionDecisionValidationMaterial): r
   return []
 }
 
-const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial): readonly Schema.FilterIssue[] => {
+const executionMaterialIssues = (
+  document: ExecutionDecisionValidationMaterial,
+  expectedJevProtocol?: JevProtocol,
+): readonly Schema.FilterIssue[] => {
   const issues: Schema.FilterIssue[] = []
   const planned = document.targetPlan.status === TargetPlanStatus.Planned
   const intradayStrategy = ['intraday-momentum', 'jev'].includes(document.bindings.strategyName)
@@ -1853,8 +1886,67 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
         issue: 'simulated input cuts require one source manifest, replay run, and its synthetic account',
       })
   }
-  if (document.bindings.strategyName === 'jev' && !isClosePlan) issues.push(...jevEntryEvidenceIssues(document))
-  issues.push(...jevExitEvidenceIssues(document))
+  if (
+    document.plannerInput?.entrySizingControl !== undefined &&
+    (isClosePlan ||
+      document.bindings.strategyName !== 'jev' ||
+      strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
+      decisionMarketData?.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+      executionMarketData?.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+      document.bindings.accountId !== `replay-${executionMarketData.streaming.runId}`)
+  ) {
+    issues.push({
+      path: ['plannerInput', 'entrySizingControl'],
+      issue: 'replay entry sizing control may bind only simulated replay Jev entry decisions',
+    })
+  }
+  if (
+    document.plannerInput?.freshAnchorControl !== undefined ||
+    document.plannerInput?.freshAnchorEvaluation !== undefined
+  ) {
+    if (
+      document.plannerInput.freshAnchorControl === undefined ||
+      document.plannerInput.entrySizingControl !== undefined ||
+      isClosePlan ||
+      document.bindings.strategyName !== 'jev' ||
+      strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
+      decisionMarketData?.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+      executionMarketData?.schemaVersion !== 'bayn.execution-market-data-binding.v4' ||
+      document.bindings.accountId !== `replay-${executionMarketData.streaming.runId}`
+    ) {
+      issues.push({
+        path: ['plannerInput', 'freshAnchorControl'],
+        issue:
+          'replay fresh-anchor control may bind only simulated replay Jev entry decisions without entrySizingControl',
+      })
+    } else if (strategyDecision.selectedSymbols.length === 0) {
+      if (document.plannerInput.freshAnchorEvaluation !== undefined) {
+        issues.push({
+          path: ['plannerInput', 'freshAnchorEvaluation'],
+          issue: 'fresh-anchor evaluation must be absent when no symbol is selected',
+        })
+      }
+    } else {
+      const evaluation = document.plannerInput.freshAnchorEvaluation
+      const definingBar = extractJevEntryDefiningBar(strategyDecision)
+      if (
+        evaluation === undefined ||
+        Result.isFailure(definingBar) ||
+        evaluation.selectionAt !== strategyDecision.decidedAt ||
+        !canonicalJsonEqualV1(definingBar.success, evaluation.definingBar) ||
+        (evaluation.stopWitness !== null && evaluation.stopWitness.accountId !== document.bindings.accountId)
+      ) {
+        issues.push({
+          path: ['plannerInput', 'freshAnchorEvaluation'],
+          issue:
+            'fresh-anchor evaluation must bind the exact Jev entry selection time, defining invalidation bar and account',
+        })
+      }
+    }
+  }
+  if (document.bindings.strategyName === 'jev' && !isClosePlan)
+    issues.push(...jevEntryEvidenceIssues(document, expectedJevProtocol))
+  issues.push(...jevExitEvidenceIssues(document, expectedJevProtocol))
   if (document.bindings.strategyName === 'intraday-momentum' && !isClosePlan) {
     if (document.plannerInput === undefined) {
       issues.push({
@@ -1982,7 +2074,7 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
             issue: 'dedicated intraday execution pricing must be explicitly quote-only',
           })
         }
-        if (!sameSourceUniverse(decisionMarketData, executionMarketData)) {
+        if (!sameIntradaySource(decisionMarketData, executionMarketData)) {
           issues.push({
             path: ['bindings', 'executionMarketData', 'universe'],
             issue: 'intraday decision and execution pricing evidence must share one immutable source universe',
@@ -2352,10 +2444,14 @@ const executionMaterialIssues = (document: ExecutionDecisionValidationMaterial):
   return issues
 }
 
-const ExecutionDecisionDocumentSemanticSchema = Schema.Struct({
+const ExecutionDecisionDocumentBaseSchema = Schema.Struct({
   ...ExecutionDecisionMaterialSchema.fields,
   contentHash: Sha256Schema,
-}).check(Schema.makeFilter(executionMaterialIssues))
+})
+
+const ExecutionDecisionDocumentSemanticSchema = ExecutionDecisionDocumentBaseSchema.check(
+  Schema.makeFilter((document) => executionMaterialIssues(document)),
+)
 
 export const ExecutionDecisionDocumentSchema = ExecutionDecisionDocumentSemanticSchema.check(
   Schema.makeFilter((document) => {
@@ -2382,7 +2478,7 @@ export const RetainedJevExecutionDecisionDocumentSchema = Schema.Struct({
   ),
   contentHash: Sha256Schema,
 }).check(
-  Schema.makeFilter(executionMaterialIssues),
+  Schema.makeFilter((document) => executionMaterialIssues(document)),
   Schema.makeFilter((document) => {
     const { contentHash, ...material } = document
     const expected = canonicalHashV1Result(material)
@@ -2534,7 +2630,7 @@ export const makeExecutionDecisionDocument = (
       Result.map(
         Result.mapError(
           Schema.decodeUnknownResult(
-            ExecutionDecisionMaterialSchema.check(Schema.makeFilter(executionMaterialIssues)),
+            ExecutionDecisionMaterialSchema.check(Schema.makeFilter((document) => executionMaterialIssues(document))),
             strictParseOptions,
           )(JSON.parse(json)),
           (cause) => makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
@@ -2550,3 +2646,41 @@ export const decodeExecutionDecisionDocument = (
   Result.mapError(decodeExecutionDocumentResult(input), (cause) =>
     decodeDocumentFailure('contract', 'execution decision document failed its durable contract', cause),
   )
+
+/** Offline cross-build verifier: reproduce every native execution check against one preregistered Jev protocol. */
+export const decodeRegisteredJevExecutionDecisionDocument = (
+  input: unknown,
+  expectedProtocol: JevProtocol,
+): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> =>
+  Result.gen(function* () {
+    const protocol = yield* Result.mapError(decodeJevProtocol(expectedProtocol), (cause) =>
+      decodeDocumentFailure('contract', 'registered Jev protocol is invalid', cause),
+    )
+    const schema = ExecutionDecisionDocumentBaseSchema.check(
+      Schema.makeFilter((document) => {
+        const issues = [...executionMaterialIssues(document, protocol)]
+        if (
+          document.bindings.strategyName !== 'jev' ||
+          !recordedJevProtocolIdentityMatches(protocol, document.bindings.strategyProtocolHash, protocol)
+        ) {
+          issues.push({
+            path: ['bindings', 'strategyProtocolHash'],
+            issue: 'must match the preregistered Jev protocol identity',
+          })
+        }
+        const { contentHash, ...material } = document
+        const expectedHash = canonicalHashV1Result(material)
+        if (Result.isFailure(expectedHash) || expectedHash.success !== contentHash) {
+          issues.push({ path: ['contentHash'], issue: 'must match the canonical execution decision material' })
+        }
+        return issues
+      }),
+    )
+    return yield* Result.mapError(Schema.decodeUnknownResult(schema, strictParseOptions)(input), (cause) =>
+      decodeDocumentFailure(
+        'contract',
+        'registered Jev execution decision document failed its durable contract',
+        cause,
+      ),
+    )
+  })

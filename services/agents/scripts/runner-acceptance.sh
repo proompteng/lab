@@ -6,7 +6,7 @@ smoke() (
   temporary="$(mktemp -d)"
   trap 'rm -rf "$temporary"' EXIT
   test -x /usr/bin/env
-  for command in bun node codex python3 git gh rg apply_patch openssl uuidgen buf cargo rustc rustfmt clippy-driver cc cmake protoc initdb postgres spicedb agentrun-chromium; do
+  for command in bun node codex python3 uv ruff git gh jq rg apply_patch openssl uuidgen buf cargo rustc rustfmt clippy-driver cc cmake protoc initdb postgres spicedb agentrun-chromium; do
     command -v "$command" >/dev/null
   done
   /usr/bin/env node --version
@@ -17,6 +17,13 @@ smoke() (
   rustfmt --version
   postgres --version
   spicedb version
+  uv venv --no-project --no-python-downloads --python "$(command -v python3)" "$temporary/wheel-venv"
+  "$temporary/wheel-venv/bin/python" - <<'PY'
+from ctypes import CDLL
+CDLL('libstdc++.so.6')
+CDLL('libz.so.1')
+print('PASS: uv virtualenv can load scientific wheel runtime libraries')
+PY
   uuidgen | python3 -c 'import sys, uuid; uuid.UUID(sys.stdin.read().strip())'
   (
     cd "$temporary"

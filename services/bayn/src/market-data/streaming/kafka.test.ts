@@ -9,7 +9,7 @@ import {
   type KafkaPartitionPosition,
 } from './bootstrap'
 import { describe, expect, test } from 'bun:test'
-import { Clock, Deferred, Effect, Exit, Logger, Redacted, Result } from 'effect'
+import { Clock, Deferred, Effect, Exit, Fiber, Logger, Redacted, Result, Scope } from 'effect'
 import { readFileSync } from 'node:fs'
 import { AuthenticationError, ProtocolError } from '@platformatic/kafka'
 import { decodeRollingMarketFeature, featureBarContentHash } from '../features/contract'
@@ -21,7 +21,12 @@ import { provideTestLayer } from '../../effect-test-support'
 import { historicalRawArrivals } from '../../testing/historical-streaming-fixture'
 import { streamingFixture, streamingFixtureFromRaw } from '../../testing/streaming-market-fixture'
 import { CaptureDisposition } from './transport-evidence'
-import { nativeArrivalCaptureId, type NativeArrivalChunk, type NativeArrivalObservation } from './native-arrival'
+import {
+  decodeNativeArrivalChunk,
+  nativeArrivalCaptureId,
+  type NativeArrivalChunk,
+  type NativeArrivalObservation,
+} from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalCapture, type NativeArrivalEnd } from './native-arrival-journal'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
 import { persistIntradayRecordRows } from '../intraday/verification'
@@ -208,14 +213,18 @@ const readyLogProjection = (transport: RetainedLogTransport, source: StreamingUn
     return projection
   })
 
-const snapshotLog = (fixture: Pick<ReturnType<typeof streamingFixtureFromRaw>, 'snapshot' | 'cut'>) => [
-  ...historicalRawArrivals(fixture.snapshot, Date.parse(fixture.snapshot.manifest.observedAt)).map(({ record }) => ({
+type ReplayFixture = ReturnType<typeof streamingFixtureFromRaw>
+
+const marketLog = (snapshot: ReplayFixture['snapshot']): KafkaConsumedRecord[] =>
+  historicalRawArrivals(snapshot, Date.parse(snapshot.manifest.observedAt)).map(({ record }) => ({
     ...record,
     timestampMs: Date.parse(JSON.parse(record.value).ingestTs),
     leaderEpoch: 1,
     rawByteLength: Buffer.byteLength(record.value),
-  })),
-  ...[...fixture.cut.projection.features.values()].flat().map((feature) => {
+  }))
+
+const featureLog = (cut: ReplayFixture['cut']): KafkaConsumedRecord[] =>
+  [...cut.projection.features.values()].flat().map((feature) => {
     const value = JSON.stringify(feature.value)
     return {
       topic: feature.topic,
@@ -226,8 +235,36 @@ const snapshotLog = (fixture: Pick<ReturnType<typeof streamingFixtureFromRaw>, '
       leaderEpoch: 1,
       rawByteLength: Buffer.byteLength(value),
     }
-  }),
-]
+  })
+
+const fixture = streamingFixture()
+const source: StreamingUniverse = {
+  universeId: fixture.protocol.universeId,
+  universeSymbolHash: fixture.protocol.universeSymbolHash,
+  symbols: fixture.protocol.universe,
+  topics: { ...fixture.protocol.sourceTopics, features: fixture.protocol.streamingInput.featureTopic },
+}
+const barsAndTicks = marketLog(fixture.snapshot)
+const features = featureLog(fixture.cut)
+const retainedLog: readonly KafkaConsumedRecord[] = [...barsAndTicks, ...features]
+
+const retimeTick = (record: KafkaConsumedRecord) => {
+  const envelope = JSON.parse(record.value)
+  return (eventAt: string, ingestedAt: string, timestampMs: number): KafkaConsumedRecord => {
+    const value = JSON.stringify({
+      ...envelope,
+      eventTs: eventAt,
+      ingestTs: ingestedAt,
+      payload: { ...envelope.payload, t: eventAt },
+    })
+    return {
+      ...record,
+      value,
+      timestampMs,
+      ...(record.rawByteLength === undefined ? {} : { rawByteLength: Buffer.byteLength(value) }),
+    }
+  }
+}
 
 const clockEdges = [
   { ingestionSkewMs: -5_000, kafkaSkewMs: -5_000 },
@@ -244,28 +281,14 @@ test.each(clockEdges)(
   async ({ ingestionSkewMs, kafkaSkewMs }) => {
     await program(
       Effect.gen(function* () {
-        const fixture = streamingFixture()
         const now = Date.parse(fixture.query.observedAt)
-        const source = fixture.cut.projection.sources.get(fixture.query.universeId)
-        if (source === undefined) throw new Error('Missing fixture source')
         const eventAt = new Date(now - 10_000).toISOString()
         const ingestedAt = new Date(Date.parse(eventAt) + ingestionSkewMs).toISOString()
-        const log = snapshotLog(fixture).map((record) => {
-          const value = JSON.parse(record.value)
-          if (record.topic !== source.topics.quotes || value.symbol !== 'AAPL') return record
-          const encoded = JSON.stringify({
-            ...value,
-            eventTs: eventAt,
-            ingestTs: ingestedAt,
-            payload: { ...value.payload, t: eventAt },
-          })
-          return {
-            ...record,
-            value: encoded,
-            rawByteLength: Buffer.byteLength(encoded),
-            timestampMs: Date.parse(ingestedAt) + kafkaSkewMs,
-          }
-        })
+        const log = retainedLog.map((record) =>
+          record.topic === source.topics.quotes && JSON.parse(record.value).symbol === 'AAPL'
+            ? retimeTick(record)(eventAt, ingestedAt, Date.parse(ingestedAt) + kafkaSkewMs)
+            : record,
+        )
         yield* TestClock.setTime(now)
         const transport = new RetainedLogTransport(log, Object.values(source.topics))
         const projection = yield* readyLogProjection(transport, source)
@@ -286,49 +309,48 @@ test.each(clockEdges)(
   },
 )
 
+const alignedTradeFixture = (() => {
+  const end = Date.parse(fixture.query.rangeEndAt) - 60_000
+  const start = end - 30 * 60_000
+  const now = end + 61_999
+  const query = {
+    ...fixture.query,
+    rangeStartAt: new Date(start).toISOString(),
+    rangeEndAt: new Date(end).toISOString(),
+    observedAt: new Date(now).toISOString(),
+  }
+  const shifted = (value: string) => new Date(Date.parse(value) - 60_000).toISOString()
+  const eventAt = new Date(start).toISOString()
+  const quoteAt = new Date(now - 1).toISOString()
+  const { snapshot, cut } = streamingFixtureFromRaw(
+    {
+      bars: fixture.snapshot.bars.map((bar) => ({
+        ...bar,
+        eventAt: shifted(bar.eventAt),
+        ingestedAt: shifted(bar.ingestedAt),
+      })),
+      quotes: fixture.snapshot.quotes.map((quote) => ({ ...quote, eventAt: quoteAt, ingestedAt: quoteAt })),
+      trades: fixture.snapshot.trades.map((trade) =>
+        trade.symbol === 'AAPL'
+          ? { ...trade, eventAt, ingestedAt: eventAt }
+          : { ...trade, eventAt: shifted(trade.eventAt), ingestedAt: shifted(trade.ingestedAt) },
+      ),
+    },
+    query,
+  )
+  return { now, start, query, eventAt, records: [...marketLog(snapshot), ...featureLog(cut)] }
+})()
+
 test.each(clockEdges)(
   'aligned trade context includes its first row with ingestion skew $ingestionSkewMs and Kafka skew $kafkaSkewMs',
   async ({ ingestionSkewMs, kafkaSkewMs }) => {
     await program(
       Effect.gen(function* () {
-        const base = streamingFixture()
-        const end = Date.parse(base.query.rangeEndAt) - 60_000
-        const start = end - 30 * 60_000
-        const now = end + 61_999
-        const query = {
-          ...base.query,
-          rangeStartAt: new Date(start).toISOString(),
-          rangeEndAt: new Date(end).toISOString(),
-          observedAt: new Date(now).toISOString(),
-        }
-        const shifted = (value: string) => new Date(Date.parse(value) - 60_000).toISOString()
-        const eventAt = new Date(start).toISOString()
+        const { now, query, start, eventAt, records } = alignedTradeFixture
         const ingestedAt = new Date(start + ingestionSkewMs).toISOString()
-        const fixture = streamingFixtureFromRaw(
-          {
-            bars: base.snapshot.bars.map((bar) => ({
-              ...bar,
-              eventAt: shifted(bar.eventAt),
-              ingestedAt: shifted(bar.ingestedAt),
-            })),
-            quotes: base.snapshot.quotes.map((quote) => ({
-              ...quote,
-              eventAt: new Date(now - 1).toISOString(),
-              ingestedAt: new Date(now - 1).toISOString(),
-            })),
-            trades: base.snapshot.trades.map((trade) => ({
-              ...trade,
-              eventAt: trade.symbol === 'AAPL' ? eventAt : shifted(trade.eventAt),
-              ingestedAt: trade.symbol === 'AAPL' ? ingestedAt : shifted(trade.ingestedAt),
-            })),
-          },
-          query,
-        )
-        const source = fixture.cut.projection.sources.get(query.universeId)
-        if (source === undefined) throw new Error('Missing fixture source')
-        const log = snapshotLog(fixture).map((record) =>
+        const log = records.map((record) =>
           record.topic === source.topics.trades && JSON.parse(record.value).symbol === 'AAPL'
-            ? { ...record, timestampMs: Date.parse(ingestedAt) + kafkaSkewMs }
+            ? retimeTick(record)(eventAt, ingestedAt, Date.parse(ingestedAt) + kafkaSkewMs)
             : record,
         )
         yield* TestClock.setTime(now)
@@ -351,33 +373,21 @@ test.each(clockEdges)(
 test('a timestamp lookup racing appended records consumes from the captured end without skipping either append', async () => {
   await program(
     Effect.gen(function* () {
-      const fixture = streamingFixture()
       const now = Date.parse(fixture.query.observedAt)
-      const template = historicalRawArrivals(fixture.snapshot, now).find(
-        ({ record }) =>
-          record.topic === fixture.query.sourceTopics.quotes && JSON.parse(record.value).symbol === 'AAPL',
+      const template = barsAndTicks.find(
+        (record) => record.topic === source.topics.quotes && JSON.parse(record.value).symbol === 'AAPL',
       )
       if (template === undefined) throw new Error('Missing quote envelope')
-      const value = JSON.parse(template.record.value)
-      const quote = (offset: string, ageMs: number): KafkaConsumedRecord => {
-        const eventAt = new Date(now - ageMs).toISOString()
-        const ingestedAt = new Date(now - ageMs - 5_000).toISOString()
-        const encoded = JSON.stringify({
-          ...value,
-          eventTs: eventAt,
-          ingestTs: ingestedAt,
-          payload: { ...value.payload, t: eventAt },
-        })
-        return {
-          topic: universe.topics.quotes,
-          partition: 0,
-          offset,
-          value: encoded,
-          timestampMs: now - ageMs - 10_000,
-          leaderEpoch: 1,
-          rawByteLength: Buffer.byteLength(encoded),
-        }
-      }
+      const quote = (offset: string, ageMs: number): KafkaConsumedRecord => ({
+        ...retimeTick(template)(
+          new Date(now - ageMs).toISOString(),
+          new Date(now - ageMs - 5_000).toISOString(),
+          now - ageMs - 10_000,
+        ),
+        topic: universe.topics.quotes,
+        partition: 0,
+        offset,
+      })
       const log = [quote('0', 30_000)]
       const transport = new RetainedLogTransport(log, Object.values(universe.topics))
       const offsets = transport.offsets
@@ -441,18 +451,9 @@ test('history arriving after the original bootstrap deadline cannot make a cold 
 test('an accepted quote emits a data hint before audit capture or its one-second flush', async () => {
   await program(
     Effect.gen(function* () {
-      const fixture = streamingFixture()
       const now = Date.parse(fixture.query.observedAt) + 1_000
       yield* TestClock.setTime(now)
-      const source: StreamingUniverse = {
-        universeId: fixture.protocol.universeId,
-        universeSymbolHash: fixture.protocol.universeSymbolHash,
-        symbols: fixture.protocol.universe,
-        topics: { ...fixture.protocol.sourceTopics, features: fixture.protocol.streamingInput.featureTopic },
-      }
-      const arrival = historicalRawArrivals(fixture.snapshot, now).find(
-        ({ record }) => record.topic === source.topics.quotes,
-      )
+      const arrival = barsAndTicks.find((record) => record.topic === source.topics.quotes)
       if (arrival === undefined) throw new Error('Missing fresh quote fixture')
       const transport = new FakeTransport()
       const bounds = Object.values(source.topics).map((topic) => ({ topic, partition: 0, offset: '0' }))
@@ -491,7 +492,8 @@ test('an accepted quote emits a data hint before audit capture or its one-second
             }),
         },
       )
-      transport.send({ ...arrival.record, timestampMs: now, leaderEpoch: 1 })
+      const { rawByteLength: _rawByteLength, ...record } = arrival
+      transport.send({ ...record, timestampMs: now })
       yield* Deferred.await(data)
       yield* Deferred.await(captured)
       expect(reasons).toContain(MarketChangeReason.Data)
@@ -555,45 +557,20 @@ test('quiet metadata failure emits recovery before readiness and recovers withou
 test('a later worker recovers the final fresh quote and a 15-second-old trade without a new input', async () => {
   await program(
     Effect.gen(function* () {
-      const fixture = streamingFixture()
       const originalObservedAtMs = Date.parse(fixture.query.observedAt)
-      const source: StreamingUniverse = {
-        universeId: fixture.protocol.universeId,
-        universeSymbolHash: fixture.protocol.universeSymbolHash,
-        symbols: fixture.protocol.universe,
-        topics: { ...fixture.protocol.sourceTopics, features: fixture.protocol.streamingInput.featureTopic },
-      }
       const tradeAt = new Date(originalObservedAtMs - 15_000).toISOString()
-      const ticks = historicalRawArrivals(
-        {
-          ...fixture.snapshot,
-          trades: fixture.snapshot.trades.map((trade) => ({ ...trade, eventAt: tradeAt, ingestedAt: tradeAt })),
-        },
-        originalObservedAtMs,
-      ).map(({ record }) => ({
-        ...record,
-        timestampMs: Date.parse(JSON.parse(record.value).ingestTs),
-        leaderEpoch: 1,
-        rawByteLength: Buffer.byteLength(record.value),
-      }))
       const tickTopics = [source.topics.quotes, source.topics.trades]
-      const log: KafkaConsumedRecord[] = [
-        ...ticks.filter((record) => !tickTopics.includes(record.topic)),
-        ...[...fixture.cut.projection.features.values()].flat().map((feature) => ({
-          topic: feature.topic,
-          partition: feature.partition,
-          offset: feature.offset,
-          timestampMs: feature.value.computedAtMs,
-          value: JSON.stringify(feature.value),
-          leaderEpoch: 1,
-          rawByteLength: Buffer.byteLength(JSON.stringify(feature.value)),
-        })),
-      ]
+      const ticks = barsAndTicks
+        .filter((record) => tickTopics.includes(record.topic))
+        .map((record) =>
+          record.topic === source.topics.trades ? retimeTick(record)(tradeAt, tradeAt, Date.parse(tradeAt)) : record,
+        )
+      const log = retainedLog.filter((record) => !tickTopics.includes(record.topic))
       yield* TestClock.setTime(originalObservedAtMs)
       const transportA = new RetainedLogTransport(log, Object.values(source.topics))
       const A = yield* readyLogProjection(transportA, source)
       yield* A.check
-      for (const record of ticks.filter((record) => tickTopics.includes(record.topic))) {
+      for (const record of ticks) {
         log.push(record)
         transportA.send(record)
       }
@@ -648,22 +625,11 @@ test('a later worker recovers the final fresh quote and a 15-second-old trade wi
           ),
       ).toBe(true)
       const staleAt = new Date(originalObservedAtMs - fixture.query.maximumQuoteAgeMs - 1).toISOString()
-      const staleLog = log.map((record) => {
-        const value = JSON.parse(record.value)
-        if (record.topic !== source.topics.quotes || value.symbol !== 'AAPL') return record
-        const encoded = JSON.stringify({
-          ...value,
-          eventTs: staleAt,
-          ingestTs: staleAt,
-          payload: { ...value.payload, t: staleAt },
-        })
-        return {
-          ...record,
-          value: encoded,
-          rawByteLength: Buffer.byteLength(encoded),
-          timestampMs: Date.parse(staleAt),
-        }
-      })
+      const staleLog = log.map((record) =>
+        record.topic === source.topics.quotes && JSON.parse(record.value).symbol === 'AAPL'
+          ? retimeTick(record)(staleAt, staleAt, Date.parse(staleAt))
+          : record,
+      )
       const staleTransport = new RetainedLogTransport(staleLog, Object.values(source.topics))
       const stale = yield* readyLogProjection(staleTransport, source)
       const staleSnapshot = Result.getOrThrow(
@@ -684,60 +650,21 @@ test('a later worker recovers the final fresh quote and a 15-second-old trade wi
 test('a bounded simulated retained-log burst cannot block source bootstrap on a busy hint receiver', async () => {
   await program(
     Effect.gen(function* () {
-      const fixture = streamingFixture()
       const now = Date.parse(fixture.query.observedAt)
-      const source: StreamingUniverse = {
-        universeId: fixture.protocol.universeId,
-        universeSymbolHash: fixture.protocol.universeSymbolHash,
-        symbols: fixture.protocol.universe,
-        topics: { ...fixture.protocol.sourceTopics, features: fixture.protocol.streamingInput.featureTopic },
-      }
-      const original = historicalRawArrivals(fixture.snapshot, now).map(({ record }) => ({
-        ...record,
-        timestampMs: Date.parse(JSON.parse(record.value).ingestTs),
-        leaderEpoch: 1,
-        rawByteLength: Buffer.byteLength(record.value),
-      }))
-      const log: KafkaConsumedRecord[] = original.filter((record) => record.topic === source.topics.bars)
+      const log = barsAndTicks.filter((record) => record.topic === source.topics.bars)
       for (const [topic, seconds] of [
         [source.topics.quotes, 310],
         [source.topics.trades, 1800],
       ] as const) {
-        const templates = original.filter((record) => record.topic === topic).map((record) => JSON.parse(record.value))
+        const templates = barsAndTicks.filter((record) => record.topic === topic).map(retimeTick)
         let offset = 0
         for (let second = seconds - 1; second >= 0; second--) {
-          const eventAt = new Date(now - second * 1000).toISOString()
-          for (const template of templates) {
-            const value = JSON.stringify({
-              ...template,
-              eventTs: eventAt,
-              ingestTs: eventAt,
-              payload: { ...template.payload, t: eventAt },
-            })
-            log.push({
-              topic,
-              partition: 0,
-              offset: String(offset++),
-              value,
-              timestampMs: Date.parse(eventAt),
-              leaderEpoch: 1,
-              rawByteLength: Buffer.byteLength(value),
-            })
-          }
+          const timestamp = now - second * 1000
+          const eventAt = new Date(timestamp).toISOString()
+          for (const tick of templates) log.push({ ...tick(eventAt, eventAt, timestamp), offset: String(offset++) })
         }
       }
-      for (const feature of [...fixture.cut.projection.features.values()].flat()) {
-        const value = JSON.stringify(feature.value)
-        log.push({
-          topic: feature.topic,
-          partition: feature.partition,
-          offset: feature.offset,
-          timestampMs: feature.value.computedAtMs,
-          value,
-          leaderEpoch: 1,
-          rawByteLength: Buffer.byteLength(value),
-        })
-      }
+      log.push(...features)
       yield* TestClock.setTime(now)
       const transport = new RetainedLogTransport(log, Object.values(source.topics))
       const hints = yield* makeMarketHints('a'.repeat(40), '96d77600-414a-4211-9342-f3a986254fbc')
@@ -992,6 +919,611 @@ test('failed native retention releases Kafka consumption and preserves incomplet
   )
   expect(ends.map((end) => end.status)).toEqual(['INCOMPLETE', 'STOPPED'])
   expect(transports.every((transport) => transport.closeCount === 1)).toBe(true)
+})
+
+test('stalled native retention under fail-incomplete keeps live Kafka projection advancing while default backpressure pauses delivery', async () => {
+  const quoteTemplate = barsAndTicks.find((record) => record.topic === source.topics.quotes)
+  if (quoteTemplate === undefined) throw new Error('Missing quote fixture')
+  const makeQuote = (offset: number, nowMs: number): KafkaConsumedRecord => {
+    const eventAt = new Date(nowMs - 500 + offset).toISOString()
+    const timed = retimeTick(quoteTemplate)(eventAt, eventAt, nowMs - 500 + offset)
+    return {
+      topic: universe.topics.quotes,
+      partition: 0,
+      offset: String(offset),
+      timestampMs: timed.timestampMs,
+      leaderEpoch: 1,
+      ...decodeKafkaTransportValue(Buffer.from(timed.value, 'utf8'), true, true),
+    }
+  }
+
+  const runScenario = async (overflow: 'backpressure' | 'fail-incomplete') => {
+    const chunks: NativeArrivalChunk[] = []
+    const ends: NativeArrivalEnd[] = []
+    let capture: NativeArrivalCapture | undefined
+    let transport: FakeTransport | undefined
+    const whileStalled = await program(
+      Effect.gen(function* () {
+        const now = Date.parse(fixture.query.observedAt)
+        yield* TestClock.setTime(now)
+        const writing = yield* Deferred.make<void>()
+        const unblock = yield* Deferred.make<void>()
+        const allDelivered = yield* Deferred.make<void>()
+        let dataHints = 0
+        const market = yield* makeKafkaMarketProjection(
+          config,
+          [universe],
+          () => {
+            transport = new FakeTransport()
+            return transport
+          },
+          undefined,
+          (bootstrap, sources) =>
+            Effect.gen(function* () {
+              const build = nativeArrivalEpochFixture.build
+              const journal = yield* makeNativeArrivalJournal(
+                {
+                  ...nativeArrivalEpochFixture,
+                  captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                  bootstrap,
+                  sources,
+                },
+                {
+                  begin: () => Effect.void,
+                  append: (batch) =>
+                    Deferred.succeed(writing, undefined).pipe(
+                      Effect.andThen(Deferred.await(unblock)),
+                      Effect.andThen(Effect.sync(() => void chunks.push(...batch))),
+                    ),
+                  end: (end) => Effect.sync(() => void ends.push(end)),
+                },
+                { chunkBytes: 1, queueBytes: 1_500, overflow },
+              )
+              capture = journal
+              return journal
+            }),
+          {
+            changed: (reason) =>
+              reason === MarketChangeReason.Data && ++dataHints === 20
+                ? Deferred.succeed(allDelivered, undefined).pipe(Effect.asVoid)
+                : Effect.void,
+          },
+        )
+        yield* TestClock.adjust(1_000)
+        if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
+        transport.send(makeQuote(0, now + 1_000))
+        yield* Deferred.await(writing)
+        for (let offset = 1; offset < 20; offset++) transport.send(makeQuote(offset, now + 1_000))
+        if (overflow === 'fail-incomplete') {
+          yield* Deferred.await(allDelivered)
+          while (capture.status().observedConsumerSequence < 20) yield* Effect.yieldNow
+        } else {
+          for (let turn = 0; turn < 40; turn++) yield* Effect.yieldNow
+        }
+        const cut = yield* market.read
+        const liquidation = yield* market.readForLiquidation
+        const captureStatus = capture.status()
+        yield* Deferred.succeed(unblock, undefined)
+        if (overflow === 'backpressure') {
+          yield* Deferred.await(allDelivered)
+          while (capture.status().observedConsumerSequence < 20) yield* Effect.yieldNow
+        }
+        return {
+          consumerSequence: cut.consumerSequence,
+          projectionSequence: cut.projection.sequence,
+          liquidationConsumerSequence: liquidation.consumerSequence,
+          latestQuoteOffset: cut.projection.quotes.get('AAPL')?.value.sourceOffset ?? null,
+          captureStatus,
+        }
+      }),
+    )
+    return { whileStalled, chunks, ends }
+  }
+
+  const backpressured = await runScenario('backpressure')
+  expect(backpressured.whileStalled.consumerSequence).toBeLessThan(20)
+  expect(backpressured.whileStalled.captureStatus.status).toBe('RECORDING')
+  expect(backpressured.ends).toHaveLength(1)
+  expect(backpressured.ends[0]).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: 20,
+    durableConsumerSequence: 20,
+  })
+
+  const bounded = await runScenario('fail-incomplete')
+  expect(bounded.whileStalled.consumerSequence).toBe(20)
+  expect(bounded.whileStalled.projectionSequence).toBe(20)
+  expect(bounded.whileStalled.liquidationConsumerSequence).toBe(20)
+  expect(bounded.whileStalled.latestQuoteOffset).toBe('19')
+  expect(bounded.whileStalled.captureStatus.status).toBe('INCOMPLETE')
+  expect(bounded.whileStalled.captureStatus.observedConsumerSequence).toBe(20)
+  expect(bounded.whileStalled.captureStatus.durableConsumerSequence).toBe(0)
+  expect(bounded.whileStalled.captureStatus.queuedCompressedBytes).toBeLessThanOrEqual(1_500)
+  expect(bounded.whileStalled.captureStatus.failure).not.toBeNull()
+  expect(bounded.ends).toHaveLength(1)
+  expect(bounded.ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 20,
+  })
+  expect(bounded.ends[0]?.durableConsumerSequence).toBeLessThan(20)
+})
+
+describe('bounded native arrival capture deadline', () => {
+  const quoteTemplate = barsAndTicks.find((record) => record.topic === source.topics.quotes)
+  if (quoteTemplate === undefined) throw new Error('Missing quote fixture')
+  const makeQuote = (offset: number, nowMs: number, captureRaw = true): KafkaConsumedRecord => {
+    const eventAt = new Date(nowMs - 500 + offset).toISOString()
+    const timed = retimeTick(quoteTemplate)(eventAt, eventAt, nowMs - 500 + offset)
+    return {
+      topic: universe.topics.quotes,
+      partition: 0,
+      offset: String(offset),
+      timestampMs: timed.timestampMs,
+      leaderEpoch: 1,
+      ...decodeKafkaTransportValue(Buffer.from(timed.value, 'utf8'), captureRaw, captureRaw),
+    }
+  }
+
+  test('seals the on-time continuous prefix at deadline, ignores post-expiry deliveries, and keeps projection reads and recovery running without raw-byte capture', async () => {
+    const rawSelections: Array<{ readonly captureRawIdentity: boolean; readonly captureRawValues: boolean }> = []
+    const transports: FakeTransport[] = []
+    const captures: NativeArrivalCapture[] = []
+    const chunks: NativeArrivalChunk[] = []
+    const ends: NativeArrivalEnd[] = []
+    let expiredNotifications = 0
+    let dataHints = 0
+    const now = Date.parse(fixture.query.observedAt)
+    const untilMs = now + 5_000
+
+    await program(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now)
+        const expired = yield* Deferred.make<void>()
+        const market = yield* makeKafkaMarketProjection(
+          config,
+          [universe],
+          (_config, _epoch, captureRawIdentity = false, captureRawValues = false) => {
+            rawSelections.push({ captureRawIdentity, captureRawValues })
+            const transport = new FakeTransport()
+            transports.push(transport)
+            return transport
+          },
+          undefined,
+          (bootstrap, sources) =>
+            Effect.gen(function* () {
+              const build = nativeArrivalEpochFixture.build
+              const journal = yield* makeNativeArrivalJournal(
+                {
+                  ...nativeArrivalEpochFixture,
+                  captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                  bootstrap,
+                  sources,
+                },
+                {
+                  begin: () => Effect.void,
+                  append: (batch) => Effect.sync(() => void chunks.push(...batch)),
+                  end: (end) => Effect.sync(() => void ends.push(end)),
+                },
+                { chunkBytes: 256 * 1024, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
+              )
+              captures.push(journal)
+              return journal
+            }),
+          {
+            changed: (reason) =>
+              Effect.sync(() => {
+                if (reason === MarketChangeReason.Data) dataHints += 1
+              }),
+          },
+          {
+            untilMs,
+            onExpired: Effect.sync(() => {
+              expiredNotifications += 1
+            }).pipe(Effect.andThen(Deferred.succeed(expired, undefined)), Effect.asVoid),
+          },
+        )
+        yield* TestClock.adjust('1 second')
+        const first = transports[0]
+        const capture = captures[0]
+        if (first === undefined || capture === undefined) throw new Error('missing initial transport or capture')
+        expect(rawSelections).toEqual([{ captureRawIdentity: true, captureRawValues: true }])
+
+        first.send(makeQuote(0, now + 1_000))
+        first.send(makeQuote(1, now + 1_000))
+        yield* TestClock.adjust('2 seconds')
+        first.send(makeQuote(2, now + 3_000))
+        while ((yield* market.read).consumerSequence < 3) yield* Effect.yieldNow
+        expect(capture.status()).toMatchObject({ status: 'RECORDING', observedConsumerSequence: 3 })
+
+        // Cross the exact deadline: capture freezes at 1..3, seals STOPPED, and notifies onExpired once.
+        yield* TestClock.adjust('2 seconds')
+        yield* Deferred.await(expired)
+        expect(yield* Clock.currentTimeMillis).toBe(untilMs)
+        expect(ends).toHaveLength(1)
+        expect(ends[0]).toMatchObject({
+          captureId: capture.status().captureId,
+          status: 'STOPPED',
+          observedConsumerSequence: 3,
+          durableConsumerSequence: 3,
+          reason: null,
+          consumerScopeCompleted: true,
+        })
+        expect(expiredNotifications).toBe(1)
+        expect(capture.status()).toMatchObject({
+          status: 'STOPPED',
+          observedConsumerSequence: 3,
+          durableConsumerSequence: 3,
+          queuedCompressedBytes: 0,
+          failure: null,
+        })
+        const sealedRecords = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+        expect(sealedRecords.map((record) => record.receipt.consumerSequence)).toEqual([1, 2, 3])
+        expect(sealedRecords.every((record) => record.availableAtMs < untilMs)).toBe(true)
+
+        // Post-expiry deliveries advance live projection, reads, liquidation cuts, checks, and hints without recording.
+        yield* TestClock.adjust('1 second')
+        first.send(makeQuote(3, now + 6_000))
+        first.send(makeQuote(4, now + 6_000))
+        while ((yield* market.read).consumerSequence < 5) yield* Effect.yieldNow
+        yield* market.check
+        const postExpiryCut = yield* market.read
+        const postExpiryLiquidation = yield* market.readForLiquidation
+        expect(postExpiryCut.consumerSequence).toBe(5)
+        expect(postExpiryCut.projection.quotes.get('AAPL')?.value.sourceOffset).toBe('4')
+        expect(postExpiryLiquidation.consumerSequence).toBe(5)
+        expect(dataHints).toBe(5)
+        expect(capture.status()).toMatchObject({
+          status: 'STOPPED',
+          observedConsumerSequence: 3,
+          durableConsumerSequence: 3,
+          queuedCompressedBytes: 0,
+        })
+        expect(ends).toHaveLength(1)
+
+        // A post-expiry epoch replacement must not reopen capture or request raw-byte capture.
+        first.invalidated?.(new Error('synthetic post-expiry rebalance'))
+        yield* TestClock.adjust('3 seconds')
+        expect(transports).toHaveLength(2)
+        expect(captures).toHaveLength(1)
+        expect(rawSelections).toEqual([
+          { captureRawIdentity: true, captureRawValues: true },
+          { captureRawIdentity: false, captureRawValues: false },
+        ])
+        transports[1]?.send(makeQuote(0, now + 9_000, false))
+        while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+        expect((yield* market.read).projection.quotes.get('AAPL')?.value.sourceOffset).toBe('0')
+        expect(ends).toHaveLength(1)
+        expect(expiredNotifications).toBe(1)
+      }),
+    )
+    expect(ends).toHaveLength(1)
+    expect(expiredNotifications).toBe(1)
+  })
+
+  test('delivery arriving at or after expiry before the deadline timer wakes is excluded from capture and triggers sealing without blocking projection', async () => {
+    const chunks: NativeArrivalChunk[] = []
+    const ends: NativeArrivalEnd[] = []
+    let transport: FakeTransport | undefined
+    let capture: NativeArrivalCapture | undefined
+    let expiredNotifications = 0
+    const now = Date.parse(fixture.query.observedAt)
+    const untilMs = now + 5_000
+    let currentUnsafeMs = now + 1_000
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const real = yield* Clock.Clock
+          const steppedClock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => currentUnsafeMs,
+            currentTimeMillis: Effect.sync(() => currentUnsafeMs),
+            currentTimeNanosUnsafe: () => BigInt(currentUnsafeMs) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(currentUnsafeMs) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(),
+            monotonicTimeNanos: real.monotonicTimeNanos,
+            sleep: (duration) => real.sleep(duration),
+          }
+          const market = yield* makeKafkaMarketProjection(
+            config,
+            [universe],
+            () => {
+              transport = new FakeTransport()
+              return transport
+            },
+            undefined,
+            (bootstrap, sources) =>
+              Effect.gen(function* () {
+                const build = nativeArrivalEpochFixture.build
+                const journal = yield* makeNativeArrivalJournal(
+                  {
+                    ...nativeArrivalEpochFixture,
+                    captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                    bootstrap,
+                    sources,
+                  },
+                  {
+                    begin: () => Effect.void,
+                    append: (batch) => Effect.sync(() => void chunks.push(...batch)),
+                    end: (end) => Effect.sync(() => void ends.push(end)),
+                  },
+                  { chunkBytes: 256 * 1024, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
+                )
+                capture = journal
+                return journal
+              }),
+            undefined,
+            {
+              untilMs,
+              onExpired: Effect.sync(() => {
+                expiredNotifications += 1
+              }),
+            },
+          ).pipe(Effect.provideService(Clock.Clock, steppedClock))
+
+          while (!(yield* market.status).ready) yield* Effect.yieldNow
+          if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
+          transport.send(makeQuote(0, currentUnsafeMs))
+          while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+          expect(capture.status()).toMatchObject({ status: 'RECORDING', observedConsumerSequence: 1 })
+
+          // Jump the wall clock to the exact deadline before the real sleep timer fires, then deliver a record.
+          currentUnsafeMs = untilMs
+          transport.send(makeQuote(1, untilMs))
+          while ((yield* market.read).consumerSequence < 2) yield* Effect.yieldNow
+          while (ends.length === 0 || expiredNotifications === 0) yield* Effect.yieldNow
+
+          expect((yield* market.read).projection.quotes.get('AAPL')?.value.sourceOffset).toBe('1')
+          expect(ends).toHaveLength(1)
+          expect(ends[0]).toMatchObject({
+            status: 'STOPPED',
+            observedConsumerSequence: 1,
+            durableConsumerSequence: 1,
+            reason: null,
+            consumerScopeCompleted: true,
+          })
+          expect(expiredNotifications).toBe(1)
+          const sealedRecords = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+          expect(sealedRecords.map((record) => record.receipt.consumerSequence)).toEqual([1])
+        }),
+      ),
+    )
+    expect(ends).toHaveLength(1)
+    expect(expiredNotifications).toBe(1)
+  })
+
+  test.each(['deadline-first', 'shutdown-first'] as const)(
+    'shutdown racing expiry (%s) seals idempotently exactly once and awaits in-flight finalization',
+    async (raceOrder) => {
+      const chunks: NativeArrivalChunk[] = []
+      const ends: NativeArrivalEnd[] = []
+      let transport: FakeTransport | undefined
+      let expiredNotifications = 0
+      const now = Date.parse(fixture.query.observedAt)
+      const untilMs = now + 5_000
+
+      await program(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(now)
+          const endStarted = yield* Deferred.make<void>()
+          const releaseEnd = yield* Deferred.make<void>()
+          const projectionScope = yield* Scope.make()
+          const market = yield* makeKafkaMarketProjection(
+            config,
+            [universe],
+            () => {
+              transport = new FakeTransport()
+              return transport
+            },
+            undefined,
+            (bootstrap, sources) =>
+              makeNativeArrivalJournal(
+                {
+                  ...nativeArrivalEpochFixture,
+                  captureId: Result.getOrThrow(
+                    nativeArrivalCaptureId(nativeArrivalEpochFixture.build, bootstrap, sources),
+                  ),
+                  bootstrap,
+                  sources,
+                },
+                {
+                  begin: () => Effect.void,
+                  append: (batch) => Effect.sync(() => void chunks.push(...batch)),
+                  end: (end) =>
+                    Deferred.succeed(endStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseEnd)),
+                      Effect.andThen(Effect.sync(() => void ends.push(end))),
+                    ),
+                },
+                { chunkBytes: 256 * 1024, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
+              ),
+            undefined,
+            {
+              untilMs,
+              onExpired: Effect.sync(() => {
+                expiredNotifications += 1
+              }),
+            },
+          ).pipe(Effect.provideService(Scope.Scope, projectionScope))
+
+          yield* TestClock.adjust('1 second')
+          if (transport === undefined) throw new Error('missing transport')
+          transport.send(makeQuote(0, now + 1_000))
+          while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+
+          const shutdownDone = yield* Deferred.make<void>()
+          if (raceOrder === 'deadline-first') {
+            yield* TestClock.adjust('4 seconds')
+            yield* Deferred.await(endStarted)
+            const closing = yield* Scope.close(projectionScope, Exit.void).pipe(
+              Effect.andThen(Deferred.succeed(shutdownDone, undefined)),
+              Effect.forkChild,
+            )
+            for (let turn = 0; turn < 10; turn++) yield* Effect.yieldNow
+            expect(yield* Deferred.isDone(shutdownDone)).toBe(false)
+            expect(expiredNotifications).toBe(0)
+            yield* Deferred.succeed(releaseEnd, undefined)
+            yield* Fiber.join(closing)
+          } else {
+            const closing = yield* Scope.close(projectionScope, Exit.void).pipe(
+              Effect.andThen(Deferred.succeed(shutdownDone, undefined)),
+              Effect.forkChild,
+            )
+            yield* Deferred.await(endStarted)
+            yield* TestClock.adjust('4 seconds')
+            expect(yield* Deferred.isDone(shutdownDone)).toBe(false)
+            yield* Deferred.succeed(releaseEnd, undefined)
+            yield* Fiber.join(closing)
+          }
+
+          expect(ends).toHaveLength(1)
+          expect(ends[0]).toMatchObject({
+            status: 'STOPPED',
+            observedConsumerSequence: 1,
+            durableConsumerSequence: 1,
+            reason: null,
+            consumerScopeCompleted: raceOrder === 'deadline-first',
+          })
+          expect(expiredNotifications).toBe(raceOrder === 'deadline-first' ? 1 : 0)
+        }),
+      )
+      expect(ends).toHaveLength(1)
+    },
+  )
+
+  test.each([0, 60_000] as const)(
+    'already expired boot (+%sms past deadline) skips raw-byte capture and never opens a journal',
+    async (pastMs) => {
+      const rawSelections: Array<{ readonly captureRawIdentity: boolean; readonly captureRawValues: boolean }> = []
+      let transport: FakeTransport | undefined
+      let captureFactoryCalls = 0
+      let expiredNotifications = 0
+      const now = Date.parse(fixture.query.observedAt)
+      const untilMs = now - pastMs
+
+      await program(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(now)
+          const market = yield* makeKafkaMarketProjection(
+            config,
+            [universe],
+            (_config, _epoch, captureRawIdentity = false, captureRawValues = false) => {
+              rawSelections.push({ captureRawIdentity, captureRawValues })
+              transport = new FakeTransport()
+              return transport
+            },
+            undefined,
+            () => {
+              captureFactoryCalls += 1
+              return Effect.die('captureFactory must not be called for an expired-at-start run')
+            },
+            undefined,
+            {
+              untilMs,
+              onExpired: Effect.sync(() => {
+                expiredNotifications += 1
+              }),
+            },
+          )
+          yield* TestClock.adjust('1 second')
+          expect(rawSelections).toEqual([{ captureRawIdentity: false, captureRawValues: false }])
+          expect(captureFactoryCalls).toBe(0)
+          expect(expiredNotifications).toBe(1)
+          if (transport === undefined) throw new Error('missing transport')
+          transport.send(makeQuote(0, now + 1_000, false))
+          while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+          expect((yield* market.read).projection.quotes.get('AAPL')?.value.sourceOffset).toBe('0')
+        }),
+      )
+      expect(captureFactoryCalls).toBe(0)
+      expect(expiredNotifications).toBe(1)
+    },
+  )
+
+  test('stalled persistence at deadline respects the five-second finalization bound, never fabricates STOPPED, and never blocks live projection reads', async () => {
+    const ends: NativeArrivalEnd[] = []
+    let transport: FakeTransport | undefined
+    let capture: NativeArrivalCapture | undefined
+    let expiredNotifications = 0
+    const now = Date.parse(fixture.query.observedAt)
+    const untilMs = now + 5_000
+
+    await program(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now)
+        const appendEntered = yield* Deferred.make<void>()
+        const market = yield* makeKafkaMarketProjection(
+          config,
+          [universe],
+          () => {
+            transport = new FakeTransport()
+            return transport
+          },
+          undefined,
+          (bootstrap, sources) =>
+            Effect.gen(function* () {
+              const build = nativeArrivalEpochFixture.build
+              const journal = yield* makeNativeArrivalJournal(
+                {
+                  ...nativeArrivalEpochFixture,
+                  captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                  bootstrap,
+                  sources,
+                },
+                {
+                  begin: () => Effect.void,
+                  append: () => Deferred.succeed(appendEntered, undefined).pipe(Effect.andThen(Effect.never)),
+                  end: (end) => Effect.sync(() => void ends.push(end)),
+                },
+                { chunkBytes: 1, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
+              )
+              capture = journal
+              return journal
+            }),
+          undefined,
+          {
+            untilMs,
+            onExpired: Effect.sync(() => {
+              expiredNotifications += 1
+            }),
+          },
+        )
+        yield* TestClock.adjust('1 second')
+        if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
+        transport.send(makeQuote(0, now + 1_000))
+        yield* Deferred.await(appendEntered)
+
+        // Hit the deadline while append is stalled; live projection and reads must keep advancing immediately.
+        yield* TestClock.adjust('4 seconds')
+        transport.send(makeQuote(1, untilMs))
+        transport.send(makeQuote(2, untilMs))
+        while ((yield* market.read).consumerSequence < 3) yield* Effect.yieldNow
+        expect((yield* market.read).projection.quotes.get('AAPL')?.value.sourceOffset).toBe('2')
+        expect((yield* market.readForLiquidation).consumerSequence).toBe(3)
+        expect(ends).toHaveLength(0)
+
+        // Before 5 seconds elapse, finalizer has not timed out yet; at 5 seconds it marks INCOMPLETE without STOPPED.
+        yield* TestClock.adjust('4 seconds')
+        expect(expiredNotifications).toBe(0)
+        yield* TestClock.adjust('1 second')
+        expect(expiredNotifications).toBe(1)
+        expect(ends).toHaveLength(0)
+        expect(capture.status()).toMatchObject({
+          status: 'INCOMPLETE',
+          observedConsumerSequence: 1,
+          durableConsumerSequence: 0,
+          failure: 'Native arrival finalization did not confirm a sealed prefix',
+        })
+
+        // Post-timeout deliveries continue advancing market reads without mutating the frozen capture sequence.
+        transport.send(makeQuote(3, untilMs + 5_000))
+        while ((yield* market.read).consumerSequence < 4) yield* Effect.yieldNow
+        expect((yield* market.read).projection.quotes.get('AAPL')?.value.sourceOffset).toBe('3')
+        expect(capture.status().observedConsumerSequence).toBe(1)
+      }),
+    )
+    expect(ends).toHaveLength(0)
+    expect(expiredNotifications).toBe(1)
+  })
 })
 
 test('projection cuts preserve current offsets and fresh advancing outputs', async () => {
@@ -1314,40 +1846,21 @@ describe('Kafka bootstrap and scoped consumption', () => {
   })
 
   test('rebuilds retained RTH history without a new lookback wait or backdated availability', async () => {
-    const fixture = streamingFixture()
     const bootAtMs = Date.parse(fixture.query.observedAt) + 1000
-    const retainedUniverse: StreamingUniverse = {
-      universeId: fixture.protocol.universeId,
-      universeSymbolHash: fixture.protocol.universeSymbolHash,
-      symbols: fixture.protocol.universe,
-      topics: { ...fixture.protocol.sourceTopics, features: fixture.protocol.streamingInput.featureTopic },
-    }
-    const records: KafkaConsumedRecord[] = [
-      ...historicalRawArrivals(fixture.snapshot, bootAtMs).map(({ record }) => ({
-        ...record,
-        timestampMs: Date.parse(JSON.parse(record.value).ingestTs),
-        leaderEpoch: 1,
-      })),
-      ...[...fixture.cut.projection.features.values()].flat().map((feature) => ({
-        topic: feature.topic,
-        partition: feature.partition,
-        offset: feature.offset,
-        timestampMs: feature.value.computedAtMs,
-        value: JSON.stringify(feature.value),
-        leaderEpoch: 1,
-      })),
-    ].sort(
-      (a, b) =>
-        a.topic.localeCompare(b.topic) || a.partition - b.partition || Number(BigInt(a.offset) - BigInt(b.offset)),
-    )
-    const delayedBars = records.filter((record) => record.topic === retainedUniverse.topics.bars)
+    const records = retainedLog
+      .map(({ rawByteLength: _rawByteLength, ...record }) => record)
+      .sort(
+        (a, b) =>
+          a.topic.localeCompare(b.topic) || a.partition - b.partition || Number(BigInt(a.offset) - BigInt(b.offset)),
+      )
+    const delayedBars = records.filter((record) => record.topic === source.topics.bars)
     if (delayedBars.length === 0) throw new Error('retained bar fixture is empty')
-    const tickTopics = [retainedUniverse.topics.quotes, retainedUniverse.topics.trades]
+    const tickTopics = [source.topics.quotes, source.topics.trades]
     const ticks = records.filter((record) => tickTopics.includes(record.topic))
     const transport = new FakeTransport()
     transport.drained = undefined
     transport.queue = records.filter(
-      (record) => record.topic !== retainedUniverse.topics.bars && !tickTopics.includes(record.topic),
+      (record) => record.topic !== source.topics.bars && !tickTopics.includes(record.topic),
     )
     transport.offsets = async (topics, timestamp) => {
       transport.lookups.push(timestamp)
@@ -1361,7 +1874,7 @@ describe('Kafka bootstrap and scoped consumption', () => {
     await program(
       Effect.gen(function* () {
         yield* TestClock.setTime(bootAtMs)
-        const projection = yield* makeKafkaMarketProjection(config, [retainedUniverse], () => transport)
+        const projection = yield* makeKafkaMarketProjection(config, [source], () => transport)
         yield* TestClock.adjust('1 second')
         expect(Exit.isFailure(yield* Effect.exit(projection.read))).toBe(true)
         for (const record of delayedBars) transport.send(record)
@@ -1380,24 +1893,14 @@ describe('Kafka bootstrap and scoped consumption', () => {
         const nextOffsets = new Map(
           fixture.cut.positions.map((position) => [`${position.topic}:${position.partition}`, BigInt(position.offset)]),
         )
-        const tickAt = new Date(yield* Clock.currentTimeMillis).toISOString()
+        const timestamp = yield* Clock.currentTimeMillis
+        const at = new Date(timestamp).toISOString()
         for (const record of ticks) {
           const key = `${record.topic}:${record.partition}`
           const offset = nextOffsets.get(key)
           if (offset === undefined) throw new Error('tick partition missing')
           nextOffsets.set(key, offset + 1n)
-          const value = JSON.parse(record.value)
-          transport.send({
-            ...record,
-            offset: String(offset),
-            timestampMs: Date.parse(tickAt),
-            value: JSON.stringify({
-              ...value,
-              eventTs: tickAt,
-              ingestTs: tickAt,
-              payload: { ...value.payload, t: tickAt },
-            }),
-          })
+          transport.send({ ...retimeTick(record)(at, at, timestamp), offset: String(offset) })
         }
         yield* TestClock.adjust('1 second')
         const cut = yield* projection.read

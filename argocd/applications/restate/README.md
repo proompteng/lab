@@ -1,8 +1,12 @@
 # Restate
 
-Restate 1.8.1 uses three retained members on three physical hosts. Each member keeps its native node identity,
+Restate 1.8.1-hotfix.3 uses three retained members on three physical hosts. Each member keeps its native node identity,
 metadata, logs and worker state on the existing generic `local-path` class backed by local NVMe. The three claims
-request 16Gi each. Local-path requests do not reserve space or impose quotas; monitor actual host free space.
+request 16Gi each. Local-path requests do not reserve space or impose quotas; monitor actual host free space. On Turin,
+`storage-restate-0`'s retained PV (`pvc-fbe0fade-23c8-4e12-8e4f-ed2a96bcca07`) binds to
+`/var/mnt/turin-nvme-transcend/restate/pvc-fbe0fade-23c8-4e12-8e4f-ed2a96bcca07_restate_storage-restate-0`
+(`/dev/disk/by-id/nvme-TS256GMTE652T2_I203860329`) to isolate `restate-0` I/O from system-disk workloads on
+`/var/local-path-provisioner` while preserving the immutable `local-path` claim class and UID.
 
 | Member | Host | Roles |
 | --- | --- | --- |
@@ -53,7 +57,7 @@ singleton path or overwrite newer acknowledged work with an older offline copy.
 
 ## Runtime and failure detection
 
-The [runtime build](../../../services/restate/README.md) pins upstream Restate 1.8.1 and retains two regression-tested
+The [runtime build](../../../services/restate/README.md) pins upstream Restate 1.8.1-hotfix.3 and retains two regression-tested
 patches. Metadata writes use the existing background I/O executor while still awaiting durable completion. Bounded
 cold-peer election requests can reach a newly connected peer. Log-server and partition writes use their native
 `always-commit-in-background` options.
@@ -66,6 +70,11 @@ cold-peer election requests can reach a newly connected peer. Log-server and par
 | Gossip message age | 5s |
 | Peer connect, handshake and HTTP/2 keep-alive timeout | 10s each |
 | Metadata-client connect and keep-alive timeout | 10s each |
+| Pod resources | `requests`: `500m` CPU / `2Gi` RAM (fits Ryzen); `limits`: `6` CPU / `8Gi` RAM |
+| Service routing | `Service/restate` uses `trafficDistribution: PreferSameNode` so Turin/Altra workloads hit their node-local Restate worker (`restate-0`/`restate-2`) instead of hopping across Ryzen's link, with automatic fallback when a local pod is unready |
+| Internal networking | `[networking] disable-compression = true` on all nodes (avoids HTTP/2 compression on small internal Bifrost/shuffle batches) |
+| Worker RocksDB & Bifrost (`restate-0`, `restate-2`) | `3Gi` total (`0.4` memtables ratio → `1.8Gi` shared block cache, `0.65`/`0.33`/`0.02` worker/log/metadata ratios), `cleanup-interval=10m`, `trim-delay-interval=2m`, WAL and L0/L1 compression disabled (WAL + fsync and L2+ compression retained), `512Mi` Bifrost record cache, `readahead-records=64` / `read-batch-size=128KiB`, `2` flushes / `4` compactions / `2` sub-compactions / L0 trigger `4` |
+| Non-worker RocksDB (`restate-1`) | `1Gi` total (`0.5` memtables ratio → `512Mi` shared block cache), log-server WAL and L0/L1 compression disabled (WAL + fsync retained), `2` log-server compactions / `2` sub-compactions |
 
 Metadata heartbeats remain two ticks apart. Leader replacement can exceed Bayn's 30s pass deadline; Bayn retains its
 normal restriction, settlement and recovery behavior. These settings are not an availability or latency guarantee.
@@ -75,8 +84,8 @@ normal restriction, settlement and recovery behavior. These settings are not an 
 Native workers create snapshots every 30 minutes and retain two. The PostSync restore proof and daily drill use the
 promoted runtime's same-version `restate-doctor` to open all 24 latest snapshots in an isolated read-only store and query
 invocations. They have no object-store write command. An unsuccessful doctor command cannot supply a success marker.
-The proof must succeed before the release completes. A failure requires inspecting its Job/logs and fixing the cause;
-keep the protected bucket and production data intact.
+The proof must succeed before the release completes. Capture failure logs within one hour, before Kubernetes can remove
+the Job. Fix the cause while keeping the protected bucket and production data intact.
 
 All three NodeCtl endpoints are scraped directly. Mimir covers node/quorum health, partition progress, snapshots and
 restore-drill freshness. Investigate alerts from time-aligned native logs, metrics and database state. Measure storage

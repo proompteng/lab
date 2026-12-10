@@ -53,6 +53,44 @@ describe('frozen research contract and existing expense ledger', () => {
     expect(Result.isFailure(decodeResearchRun(unknown))).toBe(true)
     expect(Result.isFailure(decodeRetainedResearchRun(unknown))).toBe(true)
   })
+  test('retains retired v0.34.0 NVIDIA Qwen3.8 Flash-Next receipts while rejecting new registrations', () => {
+    const current = editorFixture()
+    const retired = {
+      ...current,
+      policy: {
+        ...current.policy,
+        model: 'qwen38-flash-next-flamingo' as const,
+        checkpoint: 'fc694b54fb0174e0913e6adf86691ef85a4ead47' as const,
+        servingImage: 'sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1' as const,
+        tokenizerRevision: 'fc694b54fb0174e0913e6adf86691ef85a4ead47' as const,
+        chatTemplateRevision: 'fc694b54fb0174e0913e6adf86691ef85a4ead47' as const,
+      },
+    }
+    const retained = Result.getOrThrow(decodeRetainedResearchRun(retired))
+    const retainedReceipt = retainedReceiptFixture(retained)
+    expect(Result.isFailure(decodeResearchRun(retired))).toBe(true)
+    expect(Result.getOrThrow(verifyResearchReceipt(retained, retainedReceipt))).toEqual(retainedReceipt)
+    expect(Result.isFailure(verifyResearchReceipt(current, retainedReceipt))).toBe(true)
+  })
+  test('retains retired v0.34.0 Qwen3.8 27B receipts while rejecting new registrations', () => {
+    const current = editorFixture()
+    const retired = {
+      ...current,
+      policy: {
+        ...current.policy,
+        model: 'qwen38-flamingo' as const,
+        checkpoint: '482ca0f3832238542f8f5295dde86b5f22711d80' as const,
+        servingImage: 'sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1' as const,
+        tokenizerRevision: '482ca0f3832238542f8f5295dde86b5f22711d80' as const,
+        chatTemplateRevision: '482ca0f3832238542f8f5295dde86b5f22711d80' as const,
+      },
+    }
+    const retained = Result.getOrThrow(decodeRetainedResearchRun(retired))
+    const retainedReceipt = retainedReceiptFixture(retained)
+    expect(Result.isFailure(decodeResearchRun(retired))).toBe(true)
+    expect(Result.getOrThrow(verifyResearchReceipt(retained, retainedReceipt))).toEqual(retainedReceipt)
+    expect(Result.isFailure(verifyResearchReceipt(current, retainedReceipt))).toBe(true)
+  })
   // Hashes were captured from these synthetic fixtures before the serving-image admission change.
   test.each([
     [

@@ -1,15 +1,19 @@
 import { expect, test } from 'bun:test'
+import { randomBytes } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
-import { Deferred, Effect, Exit, Fiber, Result } from 'effect'
+import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
 import { sha256, canonicalHashV1Result } from '../../hash'
 import {
+  compressEncodedNativeArrivalPayloadAsync,
   decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
+  makeNativeArrivalChunkAsync,
   nativeArrival,
   NativeArrivalCaptureError,
+  sealNativeArrivalChunk,
   type NativeArrivalChunk,
 } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalEnd, type NativeArrivalStore } from './native-arrival-journal'
@@ -757,4 +761,462 @@ test('property: original bytes and delivered sequence survive chunking while com
       },
     ),
   )
+})
+
+test('async chunk compression decodes identically to synchronous output and rejects mismatched pre-encoded lines', async () => {
+  const records = [
+    nativeArrival(epoch, observation(1, 'αβγ-non-ascii')),
+    nativeArrival(epoch, observation(2, sha256('second-record'))),
+    nativeArrival(epoch, observation(3, sha256('third-record'))),
+  ]
+  const syncChunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
+  const asyncDefault = await Effect.runPromise(makeNativeArrivalChunkAsync(epoch, 0, null, records))
+  const asyncPreencoded = await Effect.runPromise(
+    makeNativeArrivalChunkAsync(
+      epoch,
+      0,
+      null,
+      records,
+      records.map((record) => `${JSON.stringify(record)}\n`),
+    ),
+  )
+  expect(asyncPreencoded).toEqual(asyncDefault)
+  expect(Buffer.compare(asyncPreencoded.compressed, asyncDefault.compressed)).toBe(0)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(asyncDefault))).toEqual(records)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(asyncPreencoded))).toEqual(records)
+  expect(asyncDefault.header.recordsHash).toBe(syncChunk.header.recordsHash)
+  expect(asyncDefault.header.uncompressedBytes).toBe(syncChunk.header.uncompressedBytes)
+  expect(asyncDefault.header.firstConsumerSequence).toBe(syncChunk.header.firstConsumerSequence)
+  expect(asyncDefault.header.lastConsumerSequence).toBe(syncChunk.header.lastConsumerSequence)
+  expect(asyncDefault.header.firstAvailableAtMs).toBe(syncChunk.header.firstAvailableAtMs)
+  expect(asyncDefault.header.lastAvailableAtMs).toBe(syncChunk.header.lastAvailableAtMs)
+  const mismatched = await Effect.runPromise(
+    makeNativeArrivalChunkAsync(epoch, 0, null, records, ['only-one-line\n']).pipe(Effect.result),
+  )
+  expect(Result.isFailure(mismatched)).toBe(true)
+})
+
+test('fail-incomplete compressed queue overflow under stalled persistence marks INCOMPLETE without blocking observe', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const { capture, whileStalled } = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const paused = yield* Deferred.make<void>()
+        const writing = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              Deferred.succeed(writing, undefined).pipe(
+                Effect.andThen(Deferred.await(paused)),
+                Effect.andThen(store.append(batch)),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1_500, overflow: 'fail-incomplete' },
+        )
+        yield* capture.observe(observation(1, sha256('1').repeat(4)))
+        yield* Deferred.await(writing)
+        for (let sequence = 2; sequence <= 12 && capture.status().status === 'RECORDING'; sequence++) {
+          const queuedBefore = capture.status().queuedCompressedBytes
+          yield* capture.observe(observation(sequence, sha256(String(sequence)).repeat(4)))
+          while (capture.status().status === 'RECORDING' && capture.status().queuedCompressedBytes === queuedBefore)
+            yield* Effect.yieldNow
+        }
+        const observedBeforeRest = capture.status().observedConsumerSequence
+        for (let sequence = observedBeforeRest + 1; sequence <= 20; sequence++)
+          yield* capture.observe(observation(sequence, sha256(String(sequence)).repeat(4)))
+        const whileStalled = capture.status()
+        yield* Deferred.succeed(paused, undefined)
+        return { capture, whileStalled }
+      }),
+    ),
+  )
+  expect(whileStalled.status).toBe('INCOMPLETE')
+  expect(whileStalled.failure).toBe('Native arrival compressed queue byte bound exceeded')
+  expect(whileStalled.observedConsumerSequence).toBe(20)
+  expect(whileStalled.durableConsumerSequence).toBe(0)
+  expect(whileStalled.queuedCompressedBytes).toBeLessThanOrEqual(1_500)
+  expect(chunks).toHaveLength(1)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    captureId: epoch.captureId,
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 20,
+    durableConsumerSequence: 1,
+    lastChunkHash: chunks[0]?.contentHash ?? null,
+    reason: 'Native arrival compressed queue byte bound exceeded',
+    consumerScopeCompleted: true,
+  })
+  expect(capture.status()).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 20,
+    durableConsumerSequence: 1,
+    queuedCompressedBytes: 0,
+  })
+})
+
+test('fail-incomplete overflow never blocks observe on a stalled store, frees queued buffers, and seals INCOMPLETE', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const { capture, whileStalled } = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const paused = yield* Deferred.make<void>()
+        const writing = yield* Deferred.make<void>()
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              Deferred.succeed(writing, undefined).pipe(
+                Effect.andThen(Deferred.await(paused)),
+                Effect.andThen(store.append(batch)),
+              ),
+          },
+          { chunkBytes: 1, queueBytes: 1_500, overflow: 'fail-incomplete' },
+        )
+        yield* capture.observe(observation(1, sha256('1').repeat(4)))
+        yield* Deferred.await(writing)
+        for (let sequence = 2; sequence <= 100; sequence++)
+          yield* capture.observe(observation(sequence, sha256(String(sequence)).repeat(4)))
+        const whileStalled = capture.status()
+        yield* Deferred.succeed(paused, undefined)
+        return { capture, whileStalled }
+      }),
+    ),
+  )
+  expect(whileStalled.status).toBe('INCOMPLETE')
+  expect(whileStalled.observedConsumerSequence).toBe(100)
+  expect(whileStalled.durableConsumerSequence).toBe(0)
+  expect(whileStalled.queuedCompressedBytes).toBeLessThanOrEqual(1_500)
+  expect(whileStalled.failure).not.toBeNull()
+  expect(chunks.length).toBeGreaterThanOrEqual(1)
+  expect(chunks.length).toBeLessThan(100)
+  const committed = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+  expect(committed.map((record) => record.receipt.consumerSequence)).toEqual(
+    Array.from({ length: committed.length }, (_, index) => index + 1),
+  )
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    captureId: epoch.captureId,
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 100,
+    durableConsumerSequence: committed.length,
+    lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+    consumerScopeCompleted: true,
+  })
+  expect(capture.status()).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 100,
+    durableConsumerSequence: committed.length,
+    queuedCompressedBytes: 0,
+  })
+})
+
+test('fail-incomplete seals the complete prefix as STOPPED when persistence keeps up and survives interruption', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const inputs = Array.from({ length: 12 }, (_, index) => observation(index + 1, sha256(`ok-${index}`).repeat(2)))
+  const capture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 1_024,
+          queueBytes: 1_024 * 1_024,
+          overflow: 'fail-incomplete',
+        })
+        for (const input of inputs) yield* capture.observe(input)
+        return capture
+      }),
+    ),
+  )
+  expect(capture.status()).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: inputs.length,
+    durableConsumerSequence: inputs.length,
+    queuedCompressedBytes: 0,
+    failure: null,
+  })
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual(
+    inputs.map((input) => nativeArrival(epoch, input)),
+  )
+  expect(ends).toEqual([
+    {
+      captureId: epoch.captureId,
+      status: 'STOPPED',
+      observedConsumerSequence: inputs.length,
+      durableConsumerSequence: inputs.length,
+      lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+      reason: null,
+      consumerScopeCompleted: true,
+    },
+  ])
+
+  const interrupted = memoryStore()
+  const exit = await Effect.runPromiseExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, interrupted.store, {
+          chunkBytes: 1_024,
+          queueBytes: 1_024 * 1_024,
+          overflow: 'fail-incomplete',
+        })
+        yield* capture.observe(observation(1))
+        yield* capture.observe(observation(2))
+        return yield* Effect.interrupt
+      }),
+    ),
+  )
+  expect(Exit.hasInterrupts(exit)).toBe(true)
+  expect(interrupted.chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual([
+    nativeArrival(epoch, observation(1)),
+    nativeArrival(epoch, observation(2)),
+  ])
+  expect(interrupted.ends).toHaveLength(1)
+  expect(interrupted.ends[0]).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: 2,
+    durableConsumerSequence: 2,
+    consumerScopeCompleted: false,
+  })
+})
+
+test('fail-incomplete immediately flags cross-chunk clock regression as INCOMPLETE without sealing STOPPED', async () => {
+  const { chunks, ends, store } = memoryStore()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 1,
+          queueBytes: 64 * 1_024,
+          overflow: 'fail-incomplete',
+        })
+        yield* capture.observe({ ...observation(1), availableAtMs: 2_000 })
+        yield* capture.observe({ ...observation(2), availableAtMs: 1_999 })
+        expect(capture.status().status).toBe('INCOMPLETE')
+      }),
+    ),
+  )
+  expect(chunks.length).toBeLessThanOrEqual(1)
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'INCOMPLETE',
+    observedConsumerSequence: 2,
+  })
+  expect(ends[0]?.durableConsumerSequence).toBeLessThanOrEqual(1)
+})
+
+test.each(['fail-incomplete', 'backpressure'] as const)(
+  'closing a child capture scope freezes %s observation during and after finalization',
+  async (overflow) => {
+    const { chunks, ends, store } = memoryStore()
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const parentScope = yield* Effect.scope
+          const captureScope = yield* Scope.fork(parentScope)
+          const finalizing = yield* Deferred.make<void>()
+          const releaseEnd = yield* Deferred.make<void>()
+          const capture = yield* makeNativeArrivalJournal(
+            epoch,
+            {
+              ...store,
+              end: (end) =>
+                Deferred.succeed(finalizing, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseEnd)),
+                  Effect.andThen(store.end(end)),
+                ),
+            },
+            { chunkBytes: 1_024, queueBytes: 64 * 1_024, overflow },
+          ).pipe(Effect.provideService(Scope.Scope, captureScope))
+          yield* capture.observe(observation(1))
+          yield* capture.observe(observation(2))
+          const closing = yield* Scope.close(captureScope, Exit.void).pipe(Effect.forkChild)
+          yield* Deferred.await(finalizing)
+          yield* capture.observe(observation(3))
+          yield* Deferred.succeed(releaseEnd, undefined)
+          yield* Fiber.join(closing)
+          yield* capture.observe(observation(4))
+          expect(capture.status()).toMatchObject({
+            status: 'STOPPED',
+            observedConsumerSequence: 2,
+            durableConsumerSequence: 2,
+            queuedCompressedBytes: 0,
+            failure: null,
+          })
+        }),
+      ),
+    )
+    expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual([
+      nativeArrival(epoch, observation(1)),
+      nativeArrival(epoch, observation(2)),
+    ])
+    expect(ends).toEqual([
+      {
+        captureId: epoch.captureId,
+        status: 'STOPPED',
+        observedConsumerSequence: 2,
+        durableConsumerSequence: 2,
+        lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+        reason: null,
+        consumerScopeCompleted: true,
+      },
+    ])
+  },
+)
+
+test('compressEncodedNativeArrivalPayloadAsync rejects invalid bounds and matches async chunk output', async () => {
+  const records = [
+    nativeArrival(epoch, observation(1, 'αβγ-non-ascii')),
+    nativeArrival(epoch, observation(2, sha256('second-encoded'))),
+  ]
+  const syncChunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
+  const asyncChunk = await Effect.runPromise(makeNativeArrivalChunkAsync(epoch, 0, null, records))
+  const utf8 = Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join(''), 'utf8')
+  const payload = await Effect.runPromise(
+    compressEncodedNativeArrivalPayloadAsync(
+      {
+        firstConsumerSequence: 1,
+        lastConsumerSequence: 2,
+        firstAvailableAtMs: records[0]!.availableAtMs,
+        lastAvailableAtMs: records[1]!.availableAtMs,
+      },
+      utf8,
+    ),
+  )
+  const sealed = Result.getOrThrow(sealNativeArrivalChunk(epoch, 0, null, payload))
+  expect(sealed.header).toEqual(asyncChunk.header)
+  expect(sealed.contentHash).toBe(asyncChunk.contentHash)
+  expect(Buffer.compare(sealed.compressed, asyncChunk.compressed)).toBe(0)
+  expect(sealed.header.recordsHash).toBe(syncChunk.header.recordsHash)
+  expect(sealed.header.uncompressedBytes).toBe(syncChunk.header.uncompressedBytes)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(sealed))).toEqual(records)
+
+  const invalidCases = [
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 0, lastConsumerSequence: 1, firstAvailableAtMs: 1_000, lastAvailableAtMs: 1_001 },
+      utf8,
+    ),
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 2, lastConsumerSequence: 1, firstAvailableAtMs: 1_000, lastAvailableAtMs: 1_001 },
+      utf8,
+    ),
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 1, lastConsumerSequence: 2, firstAvailableAtMs: 1_002, lastAvailableAtMs: 1_001 },
+      utf8,
+    ),
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 1, lastConsumerSequence: 1, firstAvailableAtMs: 1_000, lastAvailableAtMs: 1_000 },
+      Buffer.alloc(0),
+    ),
+    compressEncodedNativeArrivalPayloadAsync(
+      { firstConsumerSequence: 1, lastConsumerSequence: 1, firstAvailableAtMs: 1_000, lastAvailableAtMs: 1_000 },
+      Buffer.alloc(4 * 1024 * 1024 + 1, 0x61),
+    ),
+  ]
+  for (const invalid of invalidCases) {
+    const result = await Effect.runPromise(invalid.pipe(Effect.result))
+    expect(Result.isFailure(result)).toBe(true)
+  }
+})
+
+test('fail-incomplete sustains high-entropy bursts and a large head record without staging overflow, preserving exact FIFO order', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const largeHighEntropy = observation(1, randomBytes(960 * 1024).toString('base64'))
+  const smallHighEntropyPool = Array.from({ length: 64 }, () => randomBytes(1_024).toString('base64'))
+  const burstRecords = 6_400 // > 24 MiB uncompressed NDJSON (> 1.5x the 16 MiB staging bound)
+  const expectedTotal = burstRecords + 1
+  const capture = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 256 * 1024,
+          queueBytes: 64 * 1024 * 1024,
+          overflow: 'fail-incomplete',
+        })
+        yield* capture.observe(largeHighEntropy)
+        for (let index = 0; index < burstRecords; index++) {
+          // Simulate projection work between chunk boundaries so event-loop turns overlap async gzip.
+          if (index % 64 === 0) {
+            const until = performance.now() + 2
+            while (performance.now() < until) {
+              // intentional bounded CPU work between yields
+            }
+          }
+          yield* capture.observe(observation(index + 2, smallHighEntropyPool[index % smallHighEntropyPool.length]))
+        }
+        return capture
+      }),
+    ),
+  )
+  expect(capture.status()).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: expectedTotal,
+    durableConsumerSequence: expectedTotal,
+    queuedCompressedBytes: 0,
+    failure: null,
+  })
+  expect(ends).toHaveLength(1)
+  expect(ends[0]).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: expectedTotal,
+    durableConsumerSequence: expectedTotal,
+    lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+    reason: null,
+    consumerScopeCompleted: true,
+  })
+  let expectedSequence = 1
+  let previousHash: string | null = null
+  for (const [ordinal, chunk] of chunks.entries()) {
+    expect(chunk.header.ordinal).toBe(ordinal)
+    expect(chunk.header.previousHash).toBe(previousHash)
+    const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk))
+    for (const record of decoded) {
+      expect(record.receipt.consumerSequence).toBe(expectedSequence)
+      expectedSequence++
+    }
+    previousHash = chunk.contentHash
+  }
+  expect(expectedSequence - 1).toBe(expectedTotal)
+}, 15_000)
+
+test('interrupting a fail-incomplete journal mid-pipelined compression seals the exact observed prefix without duplication', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const pool = Array.from({ length: 16 }, (_, idx) => `${sha256(`interrupt-${idx}`)}`.repeat(128))
+  let observed = 0
+  const exit = await Effect.runPromiseExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capture = yield* makeNativeArrivalJournal(epoch, store, {
+          chunkBytes: 64 * 1024,
+          queueBytes: 64 * 1024 * 1024,
+          overflow: 'fail-incomplete',
+        })
+        for (let sequence = 1; sequence <= 128; sequence++) {
+          yield* capture.observe(observation(sequence, pool[sequence % pool.length]))
+        }
+        observed = capture.status().observedConsumerSequence
+        return yield* Effect.interrupt
+      }),
+    ),
+  )
+  expect(Exit.hasInterrupts(exit)).toBe(true)
+  expect(observed).toBe(128)
+  const decoded = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+  expect(decoded.map((record) => record.receipt.consumerSequence)).toEqual(
+    Array.from({ length: observed }, (_, index) => index + 1),
+  )
+  expect(chunks.map((chunk) => chunk.header.previousHash)).toEqual(
+    chunks.map((_, index) => (index === 0 ? null : chunks[index - 1]?.contentHash)),
+  )
+  expect(ends).toEqual([
+    {
+      captureId: epoch.captureId,
+      status: 'STOPPED',
+      observedConsumerSequence: observed,
+      durableConsumerSequence: observed,
+      lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+      reason: null,
+      consumerScopeCompleted: false,
+    },
+  ])
 })

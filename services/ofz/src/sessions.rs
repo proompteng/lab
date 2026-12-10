@@ -19,6 +19,20 @@ use crate::{
     store::{self, Database, sql_error},
 };
 
+pub(crate) const SESSION_IDLE_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1000;
+pub(crate) const SESSION_IDLE_REFRESH_STEP_MS: u64 = 30_000;
+pub(crate) const SESSION_ABSOLUTE_LIFETIME_SECS: u64 = 12 * 60 * 60;
+pub(crate) const SESSION_ABSOLUTE_LIFETIME_MS: u64 = SESSION_ABSOLUTE_LIFETIME_SECS * 1000;
+
+fn session_deadlines(auth_time_secs: u64, now_ms: u64) -> (u64, u64) {
+    let expires_at = auth_time_secs
+        .saturating_mul(1000)
+        .saturating_add(SESSION_ABSOLUTE_LIFETIME_MS)
+        .min(now_ms.saturating_add(SESSION_ABSOLUTE_LIFETIME_MS));
+    let idle_deadline = expires_at.min(now_ms.saturating_add(SESSION_IDLE_TIMEOUT_MS));
+    (expires_at, idle_deadline)
+}
+
 fn opaque_hash(value: &str) -> Result<Vec<u8>, Status> {
     if value.len() != 43
         || !URL_SAFE_NO_PAD
@@ -291,7 +305,7 @@ impl Issuer {
             || claims.exp <= now
             || claims.auth_time > now + 30
             || claims.auth_time > claims.iat + 30
-            || claims.auth_time + 28_800 <= now
+            || claims.auth_time + SESSION_ABSOLUTE_LIFETIME_SECS <= now
         {
             return Err(Status::unauthenticated("identity claim binding failed"));
         }
@@ -600,12 +614,12 @@ async fn establish_verified(
             .await?;
         }
     }
-    let expires_at = (claims.auth_time * 1000 + 28_800_000).min(state.now_ms + 28_800_000);
+    let (expires_at, idle_deadline) = session_deadlines(claims.auth_time, state.now_ms);
     let session = Session {
         id: id.to_string(),
         human_id: human.clone(),
         expires_at_unix_ms: expires_at,
-        idle_deadline_unix_ms: expires_at.min(state.now_ms + 1_800_000),
+        idle_deadline_unix_ms: idle_deadline,
         mfa_at_unix_ms: claims.auth_time * 1000,
         recovery_generation: state.recovery_generation,
         credential: request.credential.clone(),
@@ -777,4 +791,25 @@ pub async fn revoke(
     tx.execute("INSERT INTO ofz.session_revocations(operation_id,credential_hash,origin,receipt) VALUES($1,$2,$3,$4)", &[&operation,&hash,&request.origin,&store::encode(&receipt)?]).await.map_err(sql_error)?;
     tx.commit().await.map_err(sql_error)?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_deadlines_honor_two_hour_idle_and_twelve_hour_auth_time_anchor() {
+        let now_secs = 1_800_000_000_u64;
+        let now_ms = now_secs * 1000;
+        let (expires_at, idle_deadline) = session_deadlines(now_secs, now_ms);
+        assert_eq!(expires_at, now_ms + 12 * 60 * 60 * 1000);
+        assert_eq!(idle_deadline, now_ms + 2 * 60 * 60 * 1000);
+
+        // An SSO token whose auth_time is 11 hours old anchors absolute expiry at auth_time + 12h
+        // and caps the 2-hour idle window to that remaining 1 hour.
+        let aged_auth_time = now_secs - 11 * 60 * 60;
+        let (aged_expires, aged_idle) = session_deadlines(aged_auth_time, now_ms);
+        assert_eq!(aged_expires, now_ms + 60 * 60 * 1000);
+        assert_eq!(aged_idle, aged_expires);
+    }
 }

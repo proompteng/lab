@@ -1,3 +1,4 @@
+import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import { buildExecutionDecision, buildObserveShadowDecision, type DecisionConstruction } from '../decision-construction'
 import { observeNativeEntry, type EntryObservation } from './entry-observation'
 import {
@@ -16,9 +17,13 @@ import { cashSpotLimitTimeInForce } from '../execution/order-terms'
 import { accountTradingDate } from '../time'
 import { MarketKind, instrumentMarket } from '../instruments'
 import type { ProtectionCloseBasis } from '../execution/protection-close-basis'
-import { continuousMarketHours, type MarketHours } from '../market-hours'
+import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
+import type { ReplayFreshAnchorControl, ReplayFreshAnchorEvaluation } from '../target-planner/fresh-anchor-control'
+import type { JevEntryTarget } from '../jev/decision'
+import { continuousMarketHours, executionCloseRecoveryExpiry, type MarketHours } from '../market-hours'
 import type { ReconciliationRuntime } from './model'
 import { CandidateObservationStore } from './candidate-observation'
+import { executionCycleCloseSchedule } from './execution-window'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevClient } from '../jev/client'
@@ -62,7 +67,7 @@ import {
 } from '../execution-session'
 import { OperationalError, operationalError, retryableOperationalError } from '../errors'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
-import { IntradaySnapshotPurpose, type IntradaySnapshotQuery } from '../market-data/intraday/model'
+import { IntradaySnapshotPurpose, type IntradayBar, type IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { type PersistedIntradaySnapshotRows } from '../market-data/intraday/verification'
 import { isIntradaySnapshotPending } from '../market-data/intraday/pending'
 import { IntradaySnapshotFailure } from '../market-data/intraday/model'
@@ -75,6 +80,7 @@ import { deriveExecutionIntentPricing } from '../execution/intent-pricing'
 import { isQuoteBoundExecutionModel, type CycleExecutionModel } from '../execution-model-contract'
 import { legacyRiskStateSchemaVersion } from '../execution/legacy-wire'
 import { runOnce, type ReconciliationPassResult } from '../reconciler'
+import { isReconciliationPreparationContention } from '../simulation-reconciliation/broker-containment'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { accountEntryProtectionReasons, BrokerMode, type Policy, type State, type EntryQuoteFreshness } from '../risk'
 import { type ExecutionDecisionInput, type ShadowDecisionError, type ShadowDeltaRiskInput } from '../shadow-decision'
@@ -326,6 +332,19 @@ type ObservePlannerOverrides = {
   readonly allocationCapitalMicros?: string
   readonly targetWeights?: RuntimeStrategyDecision['targetWeights']
   readonly submissionCutoffAt?: string
+  readonly entrySizingControl?: ReplayEntrySizingControl
+  readonly freshAnchorControl?: ReplayFreshAnchorControl
+  readonly freshAnchorEvaluation?: ReplayFreshAnchorEvaluation
+}
+
+export type FreshAnchorCandidateEvaluator = {
+  readonly control: ReplayFreshAnchorControl
+  readonly evaluate: (input: {
+    readonly accountId: string
+    readonly sessionDate: IsoDate
+    readonly decision: JevEntryTarget
+    readonly snapshotBars: readonly IntradayBar[]
+  }) => Effect.Effect<ReplayFreshAnchorEvaluation, OperationalError>
 }
 
 const compositionFailure = (
@@ -349,7 +368,7 @@ const reconciliationOperationalError = (cause: ReconciliationPassError): Operati
         cause,
       })
     case 'ExecutionStoreError':
-      return operationalError({
+      return (isReconciliationPreparationContention(cause) ? retryableOperationalError : operationalError)({
         component: 'database',
         operation: 'reconciliation',
         message: 'same-pass reconciliation store operation failed',
@@ -823,6 +842,7 @@ const prepareExecutionSessionBinding = <R>(
 type CompiledObserveStrategyDecision = {
   readonly entryQuotes?: Readonly<Record<string, EntryQuoteFreshness>>
   readonly decision: RuntimeStrategyDecision
+  readonly decisionSnapshotBars?: readonly IntradayBar[]
   readonly decisionMarketDataRows?: PersistedIntradaySnapshotRows
   readonly executionMarketDataRows?: PersistedIntradaySnapshotRows
   /** Signal date remains bound separately to the execution date. */
@@ -946,9 +966,14 @@ const compileObserveStrategyDecision = <R>(
       admissionExpiresAt,
       loadSnapshot,
     })
+    const hasCoHeldPositions =
+      isIntradayAlphaRuntime(input.strategy) &&
+      portfolio.brokerState.positions.some((position) => BigInt(position.quantityAtoms) !== 0n)
+    // The observation is durable. An empty concurrent attempt can expire without settling another cycle's protection.
     if (
       decision.selectedSymbols.length === 0 &&
-      admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0)
+      (hasCoHeldPositions ||
+        admissionExpiresAt - Date.parse(decision.decidedAt) > (input.decisionFinalizationHeadroomMs ?? 0))
     )
       return yield* new JevAwaitingEvidence({
         message: 'Jev entry remains armed for a qualifying fresh signal',
@@ -1040,7 +1065,11 @@ const compileObserveStrategyDecision = <R>(
       })
     const compiled = yield* Effect.fromResult(compileJevEntry(decision, snapshot, pricingSnapshot))
     return {
-      compiled: { ...compiled, signalDate: input.cycle.identity.executionSessionDate },
+      compiled: {
+        ...compiled,
+        decisionSnapshotBars: snapshot.bars,
+        signalDate: input.cycle.identity.executionSessionDate,
+      },
       facts: { ...initialFacts, reconciliation, evaluatedAt },
     }
   }).pipe(
@@ -1148,6 +1177,11 @@ export const prepareObservePlanner = <R>(
               minimumBuyNotionalMicros: input.executionModel.precision.minimumBuyNotionalMicros,
             },
             allocationCapitalMicros: overrides.allocationCapitalMicros,
+            ...(overrides.entrySizingControl === undefined ? {} : { entrySizingControl: overrides.entrySizingControl }),
+            ...(overrides.freshAnchorControl === undefined ? {} : { freshAnchorControl: overrides.freshAnchorControl }),
+            ...(overrides.freshAnchorEvaluation === undefined
+              ? {}
+              : { freshAnchorEvaluation: overrides.freshAnchorEvaluation }),
             executionTerms: {
               ...(hasCoHeldPositions ? { executionPurpose: 'disjoint-entry' as const } : {}),
               orderType: OrderType.Limit,
@@ -1348,7 +1382,12 @@ export const buildObserveCycleDecision = <R>(
 
 type CycleDecisionRequirements = { readonly observeEntry: EntryObservation } & (
   | { readonly authorityRequirement: Authority.Observe; readonly documentMode: Authority.Observe }
-  | { readonly authorityRequirement: Authority.Execution; readonly documentMode: Authority.Execution }
+  | {
+      readonly authorityRequirement: Authority.Execution
+      readonly documentMode: Authority.Execution
+      readonly entrySizingControl?: ReplayEntrySizingControl
+      readonly freshAnchorCandidate?: FreshAnchorCandidateEvaluator
+    }
 )
 
 export function buildStrategyCycleDecision<R>(
@@ -1369,6 +1408,8 @@ export function buildStrategyCycleDecision<R>(
     readonly observeEntry: EntryObservation
     readonly authorityRequirement: Authority.Execution
     readonly documentMode: Authority.Execution
+    readonly entrySizingControl?: ReplayEntrySizingControl
+    readonly freshAnchorCandidate?: FreshAnchorCandidateEvaluator
   },
 ): Effect.Effect<
   ExecutionDecisionDocument,
@@ -1469,12 +1510,59 @@ export function buildStrategyCycleDecision<R>(
     } else if (isQuoteBoundExecutionModel(input.executionModel)) {
       allocationCapitalMicros = BigInt(facts.reconciliation.brokerState.account.equityMicros)
     }
+    let freshAnchorControl: ReplayFreshAnchorControl | undefined
+    let freshAnchorEvaluation: ReplayFreshAnchorEvaluation | undefined
+    if (requirements.authorityRequirement === Authority.Execution && requirements.freshAnchorCandidate !== undefined) {
+      if (requirements.entrySizingControl !== undefined) {
+        return yield* Effect.fail(
+          compositionFailure(
+            'cycle-binding',
+            'Replay fresh-anchor candidate cannot be combined with replay entry sizing control',
+          ),
+        )
+      }
+      if (!input.cycle.identity.accountId.startsWith('replay-')) {
+        return yield* Effect.fail(
+          compositionFailure(
+            'cycle-binding',
+            'Replay fresh-anchor candidate applies only to synthetic replay accounts',
+          ),
+        )
+      }
+      if (compiled.decision.schemaVersion !== 'bayn.jev-entry-target.v7') {
+        return yield* Effect.fail(
+          compositionFailure('cycle-binding', 'Replay fresh-anchor candidate requires a native Jev entry decision'),
+        )
+      }
+      freshAnchorControl = requirements.freshAnchorCandidate.control
+      if (compiled.decision.selectedSymbols.length > 0) {
+        if (compiled.decisionSnapshotBars === undefined) {
+          return yield* Effect.fail(
+            compositionFailure(
+              'cycle-binding',
+              'Replay fresh-anchor candidate requires snapshot bars from the compiled Jev entry observation',
+            ),
+          )
+        }
+        freshAnchorEvaluation = yield* requirements.freshAnchorCandidate.evaluate({
+          accountId: input.cycle.identity.accountId,
+          sessionDate: input.cycle.identity.executionSessionDate,
+          decision: compiled.decision,
+          snapshotBars: compiled.decisionSnapshotBars,
+        })
+      }
+    }
     const plannerPreparation = yield* Effect.fromResult(
       prepareObservePlanner(input, facts, compiled, {
         targetWeights: planningTargetWeights,
         ...(allocationCapitalMicros === undefined
           ? {}
           : { allocationCapitalMicros: allocationCapitalMicros.toString() }),
+        ...(requirements.authorityRequirement === Authority.Execution && requirements.entrySizingControl !== undefined
+          ? { entrySizingControl: requirements.entrySizingControl }
+          : {}),
+        ...(freshAnchorControl === undefined ? {} : { freshAnchorControl }),
+        ...(freshAnchorEvaluation === undefined ? {} : { freshAnchorEvaluation }),
       }),
     )
     const targetPlan = yield* Effect.fromResult(planTargets(plannerPreparation.plannerInput))
@@ -1496,7 +1584,7 @@ export function buildStrategyCycleDecision<R>(
     }
     const entryLimitSlippageBps =
       requirements.documentMode === Authority.Execution
-        ? entryDecision.schemaVersion === 'bayn.intraday-alpha-target.v2'
+        ? isIntradayAlphaTarget(entryDecision)
           ? Math.min(input.policy.maxAdverseSlippageBps, entryDecision.policy.entryLimitSlippageBps)
           : isProtectedEntryTarget(entryDecision)
             ? Math.min(
@@ -1705,6 +1793,12 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const intradayParameters = yield* Effect.fromResult(nativeJevProtocol(input.strategy)).pipe(
       Effect.mapError((cause) => mutationRunnerError({ message: cause.message, cause, failure: 'contract' })),
     )
+    const schedule = executionCycleCloseSchedule(cycle, entryDocument, intradayParameters)
+    const regularCloseMs = Date.parse(schedule.executionCloseAt)
+    const flatLeadMs =
+      schedule.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1'
+        ? intradayParameters.flattenBeforeCloseMinutes * 60_000
+        : schedule.sessionCloseStartLeadMs
     const target = request.exitTarget
     const mandatoryExit =
       source === 'reconciled-position' &&
@@ -1721,7 +1815,6 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         ? target
         : undefined
     const requireFallbackWindow = (observedAt: string) => {
-      const closeAt = Date.parse(cycle.window.executionCloseAt)
       const observed = Date.parse(observedAt)
       const portfolio = mandatoryExit?.evidence.portfolio
       const targetSymbol = mandatoryExit?.symbols[0]
@@ -1749,9 +1842,9 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
           (mandatoryExit.reason === JevExitReason.ProtectionReleased &&
             portfolio.exitRequestedAt !== null &&
             !portfolio.profitExitRequested))
-      return (observed >= closeAt - intradayParameters.flattenBeforeCloseMinutes * 60_000 || resumeMandatoryExit) &&
+      return (observed >= regularCloseMs - flatLeadMs || resumeMandatoryExit) &&
         (cycle.window.executionCalendarSchemaVersion === 'bayn.continuous-market-hours.v1' ||
-          observed < closeAt - intradayParameters.hardFlatBeforeCloseMinutes * 60_000) &&
+          observed < regularCloseMs - schedule.sessionCloseSubmitLeadMs) &&
         observedAt < closeExpiresAt
         ? Effect.void
         : Effect.fail(
@@ -1808,7 +1901,12 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
       })
     }
     // Reconciliation can cross the deadline; the early guard never replaces this final check.
-    if (evaluatedAt >= closeExpiresAt)
+    const sessionEnded = evaluatedAt >= schedule.executionCloseAt
+    const recoveryExpiresAt = sessionEnded ? executionCloseRecoveryExpiry(executionSession.calendar, evaluatedAt) : null
+    if (
+      evaluatedAt >= closeExpiresAt ||
+      (sessionEnded && (recoveryExpiresAt === null || closeExpiresAt > recoveryExpiresAt))
+    )
       return yield* new ExecutionCloseAwaitingMarketData({
         message: 'execution close lease expired before construction',
         observedAt: evaluatedAt,
@@ -1818,14 +1916,17 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
     const persistedUniverse = isSnapshotExecutionMarketDataBinding(entryMarketData)
       ? entryMarketData.universe
       : undefined
-    const ownedSymbols =
-      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v2'
-        ? Object.keys(entryDocument.strategyDecision.exitPolicy.plans).sort()
+    const ownedSymbols = isIntradayAlphaTarget(entryDocument.strategyDecision)
+      ? Object.keys(entryDocument.strategyDecision.exitPolicy.plans).sort()
+      : undefined
+    const requestedLeg =
+      entryDocument.strategyDecision?.schemaVersion === 'bayn.intraday-alpha-target.v3'
+        ? request.exitTarget?.symbols
         : undefined
     const closingPass = selectClosingSymbolPass(
       reconciliation.brokerState.positions,
       persistedUniverse ?? intradayParameters.universe,
-      ownedSymbols,
+      requestedLeg === undefined ? ownedSymbols : ownedSymbols?.filter((symbol) => requestedLeg.includes(symbol)),
     )
     const symbols = closingPass.symbols
     const closingSymbol = symbols[0]
@@ -1864,11 +1965,7 @@ const buildClosingExecutionCycleDecisionWithSource = <R, Evidence extends CloseP
         }),
     )
     const closeExecutionMarketData = yield* Effect.gen(function* () {
-      if (
-        closingPass.kind === 'broker-position' ||
-        source === 'reconciled-position' ||
-        evaluatedAt >= cycle.window.executionCloseAt
-      ) {
+      if (closingPass.kind === 'broker-position' || source === 'reconciled-position' || sessionEnded) {
         if (protectionClose !== undefined)
           return yield* new ExecutionCloseAwaitingMarketData({
             message: 'a protection release requires a current executable close quote',

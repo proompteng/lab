@@ -16,6 +16,7 @@ import { makeJevTradingSignalBatch } from './trading-signals'
 export const shortNativeEntryFixture = (
   accountId = 'jev-native-short-test',
   protocolDocument: unknown = defaultJevProtocolDocument,
+  momentum = true,
 ) =>
   Result.gen(function* () {
     const native = nativeJevFixture(
@@ -27,14 +28,15 @@ export const shortNativeEntryFixture = (
       undefined,
       undefined,
       true,
-      true,
+      momentum,
       true,
     )
     const observedAt = native.observation.payload.observedAt
-    const observation = (yield* makeJevObservation({
+    const ownedObservation = yield* makeJevObservation({
       ...native.input,
       equityShortEligibility: { AAPL: shortEligibilityFixture(accountId, 'AAPL', observedAt) },
-    })).payload
+    })
+    const observation = ownedObservation.payload
     const at = new Date(Date.parse(observedAt) + 100).toISOString()
     const batchPlan = yield* makeJevTradingSignalBatch({
       observation,
@@ -112,5 +114,5 @@ export const shortNativeEntryFixture = (
     })
     const evidence = { observation, batchPlan, batchResult, decidedAt: at }
     const decision = yield* decideJevEntry(evidence)
-    return { ...native, observation, batchPlan, batchResult, evidence, decision }
+    return { ...native, observation, ownedObservation, batchPlan, batchResult, evidence, decision }
   })

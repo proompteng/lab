@@ -4,7 +4,7 @@ import { chartProviderFixture } from '../jev/entry-inference.test-support'
 import { equityMarketProfile } from '../jev/markets'
 
 import { expect, test } from 'bun:test'
-import { Clock, Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect'
+import { Chunk, Clock, Deferred, Effect, Exit, Fiber, Result, Scope, Stream } from 'effect'
 import { TestClock } from 'effect/testing'
 import {
   AssetClass,
@@ -16,18 +16,28 @@ import {
   OrderType as BrokerOrderType,
   SortDirection,
   TimeInForce as BrokerTimeInForce,
+  TradeActivityType,
 } from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { prepareAccounting } from '../accounting/domain'
 import { IntentState, OrderSide, OrderType, TimeInForce, type Intent } from '../execution/contracts'
 import { streamingFixture } from '../testing/streaming-market-fixture'
-import { canonicalHashV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import type { IntradayQuote } from '../market-data/intraday/model'
-import { makeReplayBroker, ReplayBrokerFailure, type ReplayBrokerConfig } from './broker'
+import {
+  makeReplayBroker,
+  ReplayBrokerFailure,
+  replayBrokerNotificationHash,
+  summarizeReplayBrokerState,
+  type ReplayBrokerConfig,
+} from './broker'
 import { fillObservation, orderObservation, positionSnapshot } from '../broker/observations'
+import { replayFeeActivity } from './broker-fees'
+import { applyReplayFill, createReplayLedger } from './ledger'
 import { restoreReplayBrokerCheckpoint, type ReplayBrokerCheckpoint } from './broker-checkpoint'
-import { ReplayQuoteRejection } from './broker-execution-evidence'
-import { decodeEquityExecutionTape } from './equity-execution-tape'
+import { ReplayQuoteRejection, replayArrivalQuote } from './broker-execution-evidence'
+import { readEquityExecutionTape } from './equity-execution-tape'
+import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { makeReplayInferenceTiming } from './inference-timing'
 import {
   emptyStreamingProjection,
@@ -56,6 +66,14 @@ const observedQuote = (value: IntradayQuote, availableAtMs = startMs) => ({
   sequence: 1,
   recordHash: Result.getOrThrow(canonicalHashV1Result(value)),
 })
+const observedQuoteAtTime = (at: number, overrides: Partial<IntradayQuote> = {}) => {
+  const instant = new Date(at).toISOString()
+  return observedQuote({ ...quote, eventAt: instant, ingestedAt: instant, ...overrides }, at)
+}
+
+const openingQuote = observedQuote(quote)
+const thinQuoteAtOpen = () => Effect.succeed(observedQuote({ ...quote, askSize: 2 }))
+
 const config: ReplayBrokerConfig = {
   runId,
   sourceManifestHash: 'c'.repeat(64),
@@ -81,7 +99,7 @@ const config: ReplayBrokerConfig = {
       ),
     ),
   ],
-  quoteAt: () => Effect.succeed(observedQuote(quote)),
+  quoteAt: () => Effect.succeed(openingQuote),
 }
 const intent = (overrides: Partial<Intent> = {}): Intent => ({
   schemaVersion: 'bayn.execution-intent.v5',
@@ -110,6 +128,13 @@ const setup = (overrides: Partial<ReplayBrokerConfig> = {}) =>
     yield* TestClock.setTime(startMs)
     return yield* makeReplayBroker({ ...config, ...overrides })
   })
+const restore = (checkpoint: ReplayBrokerCheckpoint, overrides: Partial<ReplayBrokerConfig> = {}) =>
+  makeReplayBroker({
+    ...config,
+    ...overrides,
+    restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
+  })
+
 type Broker = Effect.Success<ReturnType<typeof setup>>
 const submit = (broker: Broker, order: Intent) =>
   Effect.gen(function* () {
@@ -124,6 +149,21 @@ test('an equity-only replay account leaves crypto eligibility unknown', async ()
   const account = await run(setup().pipe(Effect.flatMap((broker) => broker.read.account)))
   expect(account.value.cryptoStatus).toBeNull()
   expect(account.value.nonMarginableBuyingPowerMicros).toBeNull()
+})
+
+test('a source-only wake preserves the replay reconciliation cut until broker facts change', async () => {
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup()
+      const { cut } = yield* broker.read.projection.reconciliationSnapshot
+      if (cut === undefined) throw new Error('Expected a stable replay reconciliation cut')
+      yield* TestClock.adjust(500)
+      yield* broker.observeMarket(startMs + 500, null)
+      expect(yield* broker.isReconciliationCutCurrent(cut)).toBe(true)
+      yield* submit(broker, intent())
+      expect(yield* broker.isReconciliationCutCurrent(cut)).toBe(false)
+    }),
+  )
 })
 
 test('simulated mutation receipts retain the original dispatch and completion clocks', async () => {
@@ -213,10 +253,7 @@ test('same-millisecond round trips preserve fill accounting order across checkpo
       let broker = yield* setup(frozen)
       yield* broker.mutation.submit(intent())
       const bought = yield* broker.checkpoint
-      broker = yield* makeReplayBroker({
-        ...frozen,
-        restoreCheckpoint: { value: bought, expectedHash: bought.checkpointHash },
-      })
+      broker = yield* restore(bought, frozen)
       yield* broker.mutation.submit(
         intent({
           clientOrderId: 'same-millisecond-sell',
@@ -245,10 +282,7 @@ test('same-millisecond round trips preserve fill accounting order across checkpo
         }
       }
       expect(position).toEqual({ quantityAtoms: '0', costMicros: '0' })
-      const restored = yield* makeReplayBroker({
-        ...frozen,
-        restoreCheckpoint: { value: flat, expectedHash: flat.checkpointHash },
-      })
+      const restored = yield* restore(flat, frozen)
       expect((yield* restored.snapshot).fills).toEqual(flat.state.fills)
     }),
   )
@@ -291,17 +325,11 @@ test('a DAY order captures a later brief crossing before the next account poll',
         const at = startMs + delay
         yield* broker.observeMarket(
           at,
-          observedQuote(
-            {
-              ...quote,
-              eventAt: new Date(at).toISOString(),
-              ingestedAt: new Date(at).toISOString(),
-              bidPrice: price,
-              askPrice: price,
-              sourceOffset: offset,
-            },
-            at,
-          ),
+          observedQuoteAtTime(at, {
+            bidPrice: price,
+            askPrice: price,
+            sourceOffset: offset,
+          }),
         )
       }
       yield* TestClock.setTime(startMs + 2_000)
@@ -314,39 +342,82 @@ test('a DAY order captures a later brief crossing before the next account poll',
   expect(state.ledger.fills[0]?.priceMicros).toBe('99010000')
 })
 
+test('a resting order retains missed quotes without emitting a broker change', async () => {
+  await run(
+    Effect.gen(function* () {
+      const assumptions = { ...config.assumptions, slippageBps: 1 }
+      const broker = yield* setup({ assumptions })
+      yield* submit(
+        broker,
+        intent({
+          limitPriceMicros: '100000000',
+          notionalLimitMicros: '500000000',
+        }),
+      )
+      const opened = yield* broker.passSnapshot
+      const missedAt = startMs + 1_000
+      yield* TestClock.setTime(missedAt)
+      yield* broker.observeMarket(
+        missedAt,
+        observedQuoteAtTime(missedAt, { bidPrice: 101, askPrice: 101, sourceOffset: '2' }),
+      )
+      const missed = yield* broker.passSnapshot
+      expect(missed.orders[0]?.executions.length).toBe((opened.orders[0]?.executions.length ?? 0) + 1)
+      expect(missed.orders[0]?.order.updatedAt).not.toBe(opened.orders[0]?.order.updatedAt)
+      expect(Result.getOrThrow(replayBrokerNotificationHash(missed))).toBe(
+        Result.getOrThrow(replayBrokerNotificationHash(opened)),
+      )
+      const checkpoint = yield* broker.checkpoint
+      const restored = yield* restore(checkpoint, { assumptions })
+      expect(yield* restored.snapshot).toEqual(yield* broker.snapshot)
+
+      const crossingAt = startMs + 1_100
+      yield* TestClock.setTime(crossingAt)
+      yield* broker.observeMarket(
+        crossingAt,
+        observedQuoteAtTime(crossingAt, { bidPrice: 99, askPrice: 99, sourceOffset: '3' }),
+      )
+      const filled = yield* broker.passSnapshot
+      expect(filled.ledger.fills).toHaveLength(1)
+      const order = filled.orders[0]
+      if (order === undefined || order.executions.length === 0)
+        throw new Error('Expected recorded executions for the filled resting order')
+      let executions = order.executions
+      while (executions.length < 1_000_000) executions = Chunk.appendAll(executions, executions)
+      const reportState = summarizeReplayBrokerState({ ...filled, orders: [{ ...order, executions }] })
+      const serialized = Result.getOrThrow(canonicalJsonV1Result(reportState))
+      const { executions: _executions, ...retainedOrder } = order
+      expect(JSON.parse(serialized)).toEqual({
+        ...filled,
+        schemaVersion: 'bayn.simulated-broker-summary.v1',
+        orders: [{ ...retainedOrder, executionCount: executions.length }],
+      })
+      expect(Result.getOrThrow(replayBrokerNotificationHash(filled))).not.toBe(
+        Result.getOrThrow(replayBrokerNotificationHash(missed)),
+      )
+    }),
+  )
+})
+
 test('a partial DAY order resumes after restart and retains each fill and fee activity', async () => {
   const laterAt = startMs + 1_000
   const firstQuote = observedQuote({ ...quote, askSize: 2 })
-  const laterQuote = observedQuote(
-    {
-      ...quote,
-      eventAt: new Date(laterAt).toISOString(),
-      ingestedAt: new Date(laterAt).toISOString(),
-      bidPrice: 100.5,
-      askPrice: 100.5,
-      sourceOffset: '2',
-    },
-    laterAt,
-  )
+  const laterQuote = observedQuoteAtTime(laterAt, {
+    bidPrice: 100.5,
+    askPrice: 100.5,
+    sourceOffset: '2',
+  })
   const quoteAt: ReplayBrokerConfig['quoteAt'] = (_symbol, at) => Effect.succeed(at < laterAt ? firstQuote : laterQuote)
   const result = await run(
     Effect.gen(function* () {
       const broker = yield* setup({ quoteAt })
       const first = yield* submit(broker, intent())
       const checkpoint = yield* broker.checkpoint
-      const restored = yield* makeReplayBroker({
-        ...config,
-        quoteAt,
-        restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-      })
+      const restored = yield* restore(checkpoint, { quoteAt })
       yield* restored.observeMarket(laterAt, laterQuote)
       yield* TestClock.setTime(laterAt)
       const completed = yield* restored.checkpoint
-      const secondRestore = yield* makeReplayBroker({
-        ...config,
-        quoteAt,
-        restoreCheckpoint: { value: completed, expectedHash: completed.checkpointHash },
-      })
+      const secondRestore = yield* restore(completed, { quoteAt })
       yield* secondRestore.observeMarket(laterAt, laterQuote)
       return { first, state: yield* restored.snapshot, recovered: yield* secondRestore.snapshot }
     }),
@@ -415,11 +486,7 @@ test('DAY recovery retains distinct fills from quotes available in the same mill
         new Date(atMs).toISOString(),
       ])
       expect(new Set(checkpoint.state.ledger.fills.map((fill) => fill.quoteSource.offset)).size).toBe(2)
-      const restored = yield* makeReplayBroker({
-        ...config,
-        quoteAt,
-        restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-      })
+      const restored = yield* restore(checkpoint, { quoteAt })
       expect(yield* restored.snapshot).toEqual(yield* broker.snapshot)
       const current = projection.quotes.get('AAPL')
       if (current === undefined) throw new Error('Missing accepted equal-time quote')
@@ -446,17 +513,11 @@ test('canceling a resting DAY order prevents execution on subsequent quotes', as
       const at = startMs + 1_000
       yield* broker.observeMarket(
         at,
-        observedQuote(
-          {
-            ...quote,
-            eventAt: new Date(at).toISOString(),
-            ingestedAt: new Date(at).toISOString(),
-            bidPrice: 99,
-            askPrice: 99,
-            sourceOffset: '2',
-          },
-          at,
-        ),
+        observedQuoteAtTime(at, {
+          bidPrice: 99,
+          askPrice: 99,
+          sourceOffset: '2',
+        }),
       )
       yield* TestClock.setTime(at)
       return yield* broker.snapshot
@@ -869,7 +930,7 @@ test('a later quote and the opposite side each have their own displayed-liquidit
 test('simultaneous deliveries cannot spend the same quote budget twice', async () => {
   const state = await run(
     Effect.gen(function* () {
-      const broker = yield* setup({ quoteAt: () => Effect.succeed(observedQuote({ ...quote, askSize: 2 })) })
+      const broker = yield* setup({ quoteAt: thinQuoteAtOpen })
       const first = yield* broker.mutation
         .submit(
           intent({
@@ -1235,14 +1296,7 @@ test('missing retained close pricing prevents a fabricated next-day equity basel
     Effect.gen(function* () {
       const broker = yield* setup({
         quoteAt: (_symbol, at) =>
-          Effect.succeed(
-            at === Date.parse('2026-09-04T20:00:00.000Z')
-              ? undefined
-              : observedQuote(
-                  { ...quote, eventAt: new Date(at).toISOString(), ingestedAt: new Date(at).toISOString() },
-                  at,
-                ),
-          ),
+          Effect.succeed(at === Date.parse('2026-09-04T20:00:00.000Z') ? undefined : observedQuoteAtTime(at)),
         calendar: [
           ...config.calendar,
           { session_open: '0930', session_close: '1600', date: '2026-09-08', open: '09:30', close: '16:00' },
@@ -1438,10 +1492,7 @@ test('checkpoint restores exact fills, activities, request identity and idempote
       const broker = yield* setup()
       const original = yield* submit(broker, intent())
       const checkpoint = yield* broker.checkpoint
-      const restored = yield* makeReplayBroker({
-        ...config,
-        restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-      })
+      const restored = yield* restore(checkpoint)
       expect(yield* restored.snapshot).toEqual(yield* broker.snapshot)
       expect((yield* restored.read.orderByClientId(intent().clientOrderId)).value).toEqual(original.order)
       yield* restored.mutation.submit(intent())
@@ -1472,14 +1523,7 @@ test('checkpoint rejects changed economics, requests, source, configuration and 
       for (const changed of [changedCash, changedRequest]) {
         const { checkpointHash: _checkpointHash, ...material } = changed
         const resigned = { ...material, checkpointHash: Result.getOrThrow(canonicalHashV1Result(material)) }
-        expect(
-          (yield* Effect.exit(
-            makeReplayBroker({
-              ...config,
-              restoreCheckpoint: { value: resigned, expectedHash: resigned.checkpointHash },
-            }),
-          ))._tag,
-        ).toBe('Failure')
+        expect((yield* Effect.exit(restore(resigned)))._tag).toBe('Failure')
       }
       expect(
         (yield* Effect.exit(
@@ -1500,14 +1544,7 @@ test('checkpoint rejects changed economics, requests, source, configuration and 
         ))._tag,
       ).toBe('Failure')
       yield* TestClock.adjust(1)
-      expect(
-        (yield* Effect.exit(
-          makeReplayBroker({
-            ...config,
-            restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-          }),
-        ))._tag,
-      ).toBe('Failure')
+      expect((yield* Effect.exit(restore(checkpoint)))._tag).toBe('Failure')
     }),
   )
 })
@@ -1560,7 +1597,10 @@ test('checkpoint restoration verifies fill prices against the retained arrival q
       }
       const forged = { ...material, checkpointHash: Result.getOrThrow(canonicalHashV1Result(material)) }
       const outcome = yield* Effect.exit(
-        makeReplayBroker({ ...config, restoreCheckpoint: { value: forged, expectedHash: forged.checkpointHash } }),
+        makeReplayBroker({
+          ...config,
+          restoreCheckpoint: { value: forged, expectedHash: forged.checkpointHash },
+        }),
       )
       expect(outcome._tag).toBe('Failure')
     }),
@@ -1585,7 +1625,10 @@ test('checkpoint restoration recomputes closing equity instead of trusting a reh
       const forged = { ...altered, checkpointHash: Result.getOrThrow(canonicalHashV1Result(altered)) }
       expect(
         (yield* Effect.exit(
-          makeReplayBroker({ ...config, restoreCheckpoint: { value: forged, expectedHash: forged.checkpointHash } }),
+          makeReplayBroker({
+            ...config,
+            restoreCheckpoint: { value: forged, expectedHash: forged.checkpointHash },
+          }),
         ))._tag,
       ).toBe('Failure')
     }),
@@ -1711,10 +1754,7 @@ test('cancellation commits before its response and can restore before delivery l
       expect((yield* broker.read.orderById(pending.brokerOrderId)).value.status).toBe(OrderStatus.New)
       yield* Deferred.succeed(committed, undefined)
       yield* Fiber.join(cancelFiber)
-      const restored = yield* makeReplayBroker({
-        ...config,
-        restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-      })
+      const restored = yield* restore(checkpoint)
       expect((yield* restored.read.orderById(pending.brokerOrderId)).value.status).toBe(OrderStatus.Canceled)
       expect((yield* restored.snapshot).fills).toHaveLength(0)
       yield* TestClock.adjust(100)
@@ -1904,8 +1944,11 @@ const cryptoAsset = (symbol: string, observedAt: string) =>
     ),
   )
 
-for (const symbol of ['BTC/USD', 'ETH/USD', 'SOL/USD']) {
-  test(`${symbol} IOC cancels its partial remainder and cannot fill on a later quote`, async () => {
+const cryptoSymbols = ['BTC/USD', 'ETH/USD', 'SOL/USD'] as const
+
+test.each([...cryptoSymbols])(
+  '%s IOC cancels its partial remainder and cannot fill on a later quote',
+  async (symbol) => {
     const cryptoQuote = observedQuote({
       ...quote,
       symbol,
@@ -1946,8 +1989,11 @@ for (const symbol of ['BTC/USD', 'ETH/USD', 'SOL/USD']) {
     expect(state.orders[0]?.order.status).toBe(OrderStatus.Canceled)
     expect(state.ledger.fills).toHaveLength(1)
     expect(state.ledger.fills[0]?.quantityAtoms).toBe('2000000000')
-  })
-  test(`${symbol} settles and restores the shared broker across Sunday midnight with coin fees and an IOC close`, async () => {
+  },
+)
+test.each([...cryptoSymbols])(
+  '%s settles and restores the shared broker across Sunday midnight with coin fees and an IOC close',
+  async (symbol) => {
     const start = Date.parse('2026-10-11T23:59:59.850Z')
     const asset = cryptoAsset(symbol, new Date(start).toISOString())
     await run(
@@ -1997,10 +2043,7 @@ for (const symbol of ['BTC/USD', 'ETH/USD', 'SOL/USD']) {
         expect(held.state.fees[0]?.coinDebit?.quantityAtoms).toBe('82625')
         expect((yield* broker.read.account).value.nonMarginableBuyingPowerMicros).toBe(held.state.ledger.cashMicros)
         expect(Result.getOrThrow(restoreReplayBrokerCheckpoint(held, frozen)).state.ledger).toEqual(held.state.ledger)
-        const restored = yield* makeReplayBroker({
-          ...frozen,
-          restoreCheckpoint: { value: held, expectedHash: held.checkpointHash },
-        })
+        const restored = yield* restore(held, frozen)
         const midnight = Date.parse('2026-10-12T00:00:00.000Z')
         yield* TestClock.setTime(midnight)
         const mark = yield* restored.valuationAt(new Date(midnight).toISOString())
@@ -2045,8 +2088,8 @@ for (const symbol of ['BTC/USD', 'ETH/USD', 'SOL/USD']) {
         expect(Result.isFailure(restoreReplayBrokerCheckpoint(oldCheckpoint, frozen))).toBe(true)
       }),
     )
-  })
-}
+  },
+)
 
 test('a new weekend account uses its opening capital before its first broker reference close', async () => {
   const sunday = Date.parse('2026-10-18T23:59:00.000Z')
@@ -2089,17 +2132,11 @@ test('a resting equity DAY order survives a winter UTC report and expires at the
         calendar: [{ session_open: '0400', session_close: '2000', date: '2026-11-04', open: '09:30', close: '16:00' }],
         quoteAt: () =>
           Effect.succeed(
-            observedQuote(
-              {
-                ...quote,
-                eventAt: new Date(entryAt).toISOString(),
-                ingestedAt: new Date(entryAt).toISOString(),
-                marketSession: 'post',
-                bidPrice: 100,
-                askPrice: 100.01,
-              },
-              entryAt,
-            ),
+            observedQuoteAtTime(entryAt, {
+              marketSession: 'post',
+              bidPrice: 100,
+              askPrice: 100.01,
+            }),
           ),
       })
       const submitted = yield* submit(
@@ -2134,33 +2171,18 @@ test('extended-hours reports preserve the regular-close broker equity reference'
   const regularClose = Date.parse('2026-11-04T21:00:00.000Z')
   const dataClose = Date.parse('2026-11-04T22:00:00.000Z')
   const points = [
-    observedQuote(
-      { ...quote, eventAt: new Date(entryAt).toISOString(), ingestedAt: new Date(entryAt).toISOString() },
-      entryAt,
-    ),
-    observedQuote(
-      {
-        ...quote,
-        eventAt: new Date(regularClose - 1).toISOString(),
-        ingestedAt: new Date(regularClose - 1).toISOString(),
-        sourceOffset: '1',
-        bidPrice: 101,
-        askPrice: 101,
-      },
-      regularClose - 1,
-    ),
-    observedQuote(
-      {
-        ...quote,
-        eventAt: new Date(dataClose - 1).toISOString(),
-        ingestedAt: new Date(dataClose - 1).toISOString(),
-        sourceOffset: '2',
-        marketSession: 'post',
-        bidPrice: 102,
-        askPrice: 102,
-      },
-      dataClose - 1,
-    ),
+    observedQuoteAtTime(entryAt),
+    observedQuoteAtTime(regularClose - 1, {
+      sourceOffset: '1',
+      bidPrice: 101,
+      askPrice: 101,
+    }),
+    observedQuoteAtTime(dataClose - 1, {
+      sourceOffset: '2',
+      marketSession: 'post',
+      bidPrice: 102,
+      askPrice: 102,
+    }),
   ]
   const result = await run(
     Effect.gen(function* () {
@@ -2183,10 +2205,7 @@ test('extended-hours reports preserve the regular-close broker equity reference'
       const regular = yield* broker.valuationAt(new Date(regularClose).toISOString())
       const checkpoint = yield* broker.checkpoint
       expect(checkpoint.state.sessionCloses).toHaveLength(1)
-      broker = yield* makeReplayBroker({
-        ...frozen,
-        restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-      })
+      broker = yield* restore(checkpoint, frozen)
       yield* TestClock.setTime(dataClose)
       const extended = yield* broker.valuationAt(new Date(dataClose).toISOString())
       yield* TestClock.setTime(Date.parse('2026-11-05T14:31:00.000Z'))
@@ -2205,33 +2224,18 @@ test.each(['stale', 'no-bid-liquidity'])(
     const nextDay = Date.parse('2026-11-05T14:31:00.000Z')
     const closeQuoteAt = closeAt - (mode === 'stale' ? 11_000 : 1)
     const points = [
-      observedQuote(
-        { ...quote, eventAt: new Date(entryAt).toISOString(), ingestedAt: new Date(entryAt).toISOString() },
-        entryAt,
-      ),
-      observedQuote(
-        {
-          ...quote,
-          eventAt: new Date(closeQuoteAt).toISOString(),
-          ingestedAt: new Date(closeQuoteAt).toISOString(),
-          sourceOffset: '1',
-          bidPrice: 101,
-          askPrice: 101,
-          bidSize: mode === 'no-bid-liquidity' ? 0 : 100,
-        },
-        closeQuoteAt,
-      ),
-      observedQuote(
-        {
-          ...quote,
-          eventAt: new Date(nextDay).toISOString(),
-          ingestedAt: new Date(nextDay).toISOString(),
-          sourceOffset: '2',
-          bidPrice: 102,
-          askPrice: 102,
-        },
-        nextDay,
-      ),
+      observedQuoteAtTime(entryAt),
+      observedQuoteAtTime(closeQuoteAt, {
+        sourceOffset: '1',
+        bidPrice: 101,
+        askPrice: 101,
+        bidSize: mode === 'no-bid-liquidity' ? 0 : 100,
+      }),
+      observedQuoteAtTime(nextDay, {
+        sourceOffset: '2',
+        bidPrice: 102,
+        askPrice: 102,
+      }),
     ]
     await run(
       Effect.gen(function* () {
@@ -2263,13 +2267,13 @@ test.each(['stale', 'no-bid-liquidity'])(
         const forged = { ...forgedMaterial, checkpointHash: Result.getOrThrow(canonicalHashV1Result(forgedMaterial)) }
         expect(
           (yield* Effect.exit(
-            makeReplayBroker({ ...frozen, restoreCheckpoint: { value: forged, expectedHash: forged.checkpointHash } }),
+            makeReplayBroker({
+              ...frozen,
+              restoreCheckpoint: { value: forged, expectedHash: forged.checkpointHash },
+            }),
           ))._tag,
         ).toBe('Failure')
-        broker = yield* makeReplayBroker({
-          ...frozen,
-          restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-        })
+        broker = yield* restore(checkpoint, frozen)
         yield* TestClock.setTime(nextDay)
         expect((yield* broker.read.account).value.lastEquityMicros).toBe(mark.equityMicros)
         expect((yield* broker.valuationAt(new Date(nextDay).toISOString())).valuationQualified).toBe(false)
@@ -2287,6 +2291,59 @@ const bracketTerms = {
   profitLimitPriceMicros: '103000000',
 } as const
 
+test('consolidated replay bounds resting limit misses and restores the exact later fill', async () => {
+  const at = (ms: number) => new Date(startMs + ms).toISOString()
+  const miss = { kind: 'quote', symbol: 'AAPL', bid: 100.95, ask: 101, bidSize: 100, askSize: 100 } as const
+  const retainedMissCount = 1_000
+  const lastMissMs = 100 + retainedMissCount
+  const fillMs = lastMissMs + 1
+  const { bytes, reference } = equityExecutionTapeFixture({ startAt: at(0), endAt: at(2_000) }, [
+    { ...miss, at: at(0) },
+    ...Array.from({ length: retainedMissCount }, (_, index) => ({ ...miss, at: at(101 + index) })),
+    { ...miss, at: at(fillMs), bid: 98.95, ask: 99 },
+  ])
+  const equityExecutionTape = await Effect.runPromise(
+    readEquityExecutionTape(Stream.make(bytes), reference, {
+      universeId: quote.universeId,
+      universeSymbolHash: quote.universeSymbolHash,
+      symbols: ['AAPL'],
+    }),
+  )
+  const tapeConfig = { ...config, equityExecutionTape }
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup(tapeConfig)
+      yield* broker.observeEquityExecution(0)
+      const submission = yield* submit(
+        broker,
+        intent({ limitPriceMicros: '100000000', notionalLimitMicros: '500000000' }),
+      )
+      for (let index = 1; index <= retainedMissCount; index++) yield* broker.observeEquityExecution(index)
+      yield* TestClock.setTime(startMs + lastMissMs)
+      const resting = yield* broker.checkpoint
+      expect(resting.state.orders[0]?.executions.map(({ arrivedAt }) => arrivedAt)).toEqual([at(100), at(101)])
+      expect(resting.state.orders[0]?.order.updatedAt).toBe(at(lastMissMs))
+      expect(resting.state.ledger.fills).toEqual([])
+
+      const restored = yield* restore(resting, tapeConfig)
+      yield* TestClock.setTime(startMs + fillMs)
+      for (const instance of [broker, restored]) yield* instance.observeEquityExecution(retainedMissCount + 1)
+      const filled = yield* broker.checkpoint
+      expect((yield* restored.checkpoint).checkpointHash).toBe(filled.checkpointHash)
+      expect(filled.state.ledger.fills).toEqual([
+        expect.objectContaining({
+          brokerOrderId: submission.order.brokerOrderId,
+          executionIndex: 3,
+          priceMicros: '99000000',
+          quantityAtoms: '5000000000',
+          observedAt: at(fillMs),
+        }),
+      ])
+      expect((yield* (yield* restore(filled, tapeConfig)).checkpoint).checkpointHash).toBe(filled.checkpointHash)
+    }),
+  )
+})
+
 test('consolidated replay binds stop election to a causal print inside its own quote', async () => {
   const at = (ms: number) => new Date(startMs + ms).toISOString()
   const scope = {
@@ -2294,22 +2351,14 @@ test('consolidated replay binds stop election to a causal print inside its own q
     universeSymbolHash: quote.universeSymbolHash,
     symbols: ['AAPL'],
   }
-  const tapeDocument = {
-    schemaVersion: 'bayn.historical-sip-execution-tape.v1',
-    startAt: at(0),
-    endAt: at(1000),
-    events: [
-      { kind: 'quote', symbol: 'AAPL', at: at(0), bid: 99.95, ask: 100, bidSize: 100, askSize: 100 },
-      { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 98.95, ask: 99.1, bidSize: 100, askSize: 100 },
-      { kind: 'trade', symbol: 'AAPL', at: at(350), price: 98.9 },
-      { kind: 'trade', symbol: 'AAPL', at: at(400), price: 99.02 },
-      { kind: 'trade', symbol: 'AAPL', at: at(450), price: 98.99 },
-    ],
-  }
-  const text = JSON.stringify(tapeDocument)
-  const reference = { sha256: sha256(text), startAt: tapeDocument.startAt, endAt: tapeDocument.endAt }
-  expect(Result.isFailure(decodeEquityExecutionTape(`${text}\n`, reference, scope))).toBe(true)
-  const equityExecutionTape = Result.getOrThrow(decodeEquityExecutionTape(text, reference, scope))
+  const { bytes, reference } = equityExecutionTapeFixture({ startAt: at(0), endAt: at(1000) }, [
+    { kind: 'quote', symbol: 'AAPL', at: at(0), bid: 99.95, ask: 100, bidSize: 100, askSize: 100 },
+    { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 98.95, ask: 99.1, bidSize: 100, askSize: 100 },
+    { kind: 'trade', symbol: 'AAPL', at: at(350), price: 98.9 },
+    { kind: 'trade', symbol: 'AAPL', at: at(400), price: 99.02 },
+    { kind: 'trade', symbol: 'AAPL', at: at(450), price: 98.99 },
+  ])
+  const equityExecutionTape = await Effect.runPromise(readEquityExecutionTape(Stream.make(bytes), reference, scope))
   const tapeConfig = { ...config, equityExecutionTape }
   await run(
     Effect.gen(function* () {
@@ -2332,10 +2381,7 @@ test('consolidated replay binds stop election to a causal print inside its own q
       const stop = checkpoint.state.orders.find(({ order }) => order.orderType === BrokerOrderType.StopLimit)
       expect(stop?.order.stopTriggeredAt).toBe(at(450))
       expect(stop?.executions[0]?.stopTradeIndex).toBe(4)
-      const restored = yield* makeReplayBroker({
-        ...tapeConfig,
-        restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-      })
+      const restored = yield* restore(checkpoint, tapeConfig)
       expect((yield* restored.checkpoint).checkpointHash).toBe(checkpoint.checkpointHash)
 
       const { checkpointHash: _checkpointHash, ...material } = checkpoint
@@ -2364,6 +2410,303 @@ test('consolidated replay binds stop election to a causal print inside its own q
   )
 })
 
+test('checkpoint restore verifies equity execution tape fill provenance, point-in-time causality and liquidity rules', async () => {
+  const at = (ms: number) => new Date(startMs + ms).toISOString()
+  const scope = {
+    universeId: quote.universeId,
+    universeSymbolHash: quote.universeSymbolHash,
+    symbols: ['AAPL'],
+  }
+  const { bytes, reference } = equityExecutionTapeFixture({ startAt: at(0), endAt: at(2_000) }, [
+    { kind: 'quote', symbol: 'AAPL', at: at(0), bid: 98.95, ask: 99, bidSize: 100, askSize: 10 },
+    { kind: 'quote', symbol: 'AAPL', at: at(50), bid: 99.95, ask: 100, bidSize: 100, askSize: 10 },
+    { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 100.5, ask: 100.55, bidSize: 10, askSize: 10 },
+  ])
+  const equityExecutionTape = await Effect.runPromise(readEquityExecutionTape(Stream.make(bytes), reference, scope))
+  const tapeConfig: ReplayBrokerConfig = {
+    ...config,
+    equityExecutionTape,
+    assumptions: { ...config.assumptions, slippageBps: 1 },
+  }
+  const resignConsistent = (
+    checkpoint: ReplayBrokerCheckpoint,
+    edit: (state: ReplayBrokerCheckpoint['state']) => ReplayBrokerCheckpoint['state'],
+  ): ReplayBrokerCheckpoint => {
+    const editedState = edit(checkpoint.state)
+    let ledger = Result.getOrThrow(
+      createReplayLedger<ReplayBrokerCheckpoint['state']['ledger']['fills'][number]>(tapeConfig.openingCashMicros),
+    )
+    const fills: ReplayBrokerCheckpoint['state']['fills'][number][] = []
+    const fees: ReplayBrokerCheckpoint['state']['fees'][number][] = []
+    const totals = new Map<string, { quantity: bigint; notional: bigint; lastAt: string }>()
+    for (const fill of editedState.ledger.fills) {
+      const order = editedState.orders.find((entry) => entry.order.brokerOrderId === fill.brokerOrderId)?.order
+      if (order === undefined) throw new Error('Missing order in test checkpoint')
+      const prior = totals.get(fill.brokerOrderId) ?? { quantity: 0n, notional: 0n, lastAt: fill.observedAt }
+      const remaining = BigInt(order.quantityAtoms) - prior.quantity
+      const next = Result.getOrThrow(
+        applyReplayFill(
+          ledger,
+          fill,
+          remaining.toString(),
+          tapeConfig.protocol.executionModel,
+          tapeConfig.assumptions.feeMultiplierPpm,
+        ),
+      )
+      const fee = replayFeeActivity(
+        editedState.accountId,
+        fill,
+        ledger.executionFeesMicros,
+        next.executionFeesMicros,
+        tapeConfig.assumptions.feeMultiplierPpm,
+      )
+      if (fee !== null) fees.push(fee as ReplayBrokerCheckpoint['state']['fees'][number])
+      const quantity = prior.quantity + BigInt(fill.quantityAtoms)
+      const notional = prior.notional + BigInt(fill.notionalMicros)
+      const complete = quantity === BigInt(order.quantityAtoms)
+      fills.push({
+        accountId: editedState.accountId,
+        activityId: `fill::${String(fills.length).padStart(16, '0')}::${fill.brokerOrderId}::${fill.executionIndex}`,
+        cumulativeQuantityAtoms: quantity.toString(),
+        leavesQuantityAtoms: (BigInt(order.quantityAtoms) - quantity).toString(),
+        priceAtoms: (BigInt(fill.priceMicros) * 1000n).toString(),
+        quantityAtoms: fill.quantityAtoms,
+        side: fill.side,
+        symbol: fill.symbol,
+        transactionTime: fill.observedAt,
+        brokerOrderId: fill.brokerOrderId,
+        type: complete ? TradeActivityType.Fill : TradeActivityType.PartialFill,
+        orderStatus: complete ? OrderStatus.Filled : OrderStatus.PartiallyFilled,
+      })
+      totals.set(fill.brokerOrderId, { quantity, notional, lastAt: fill.observedAt })
+      ledger = next
+    }
+    const orders = editedState.orders.map((entry) => {
+      const total = totals.get(entry.order.brokerOrderId)
+      if (total === undefined) return entry
+      return {
+        ...entry,
+        order: {
+          ...entry.order,
+          filledQuantityAtoms: total.quantity.toString(),
+          filledAt: total.lastAt,
+          filledAveragePriceMicros: (
+            (total.notional * 1_000_000_000n + total.quantity / 2n) /
+            total.quantity
+          ).toString(),
+        },
+      }
+    })
+    const { checkpointHash: _hash, ...material } = checkpoint
+    const updated = { ...material, state: { ...editedState, ledger, orders, fills, fees } }
+    return { ...updated, checkpointHash: Result.getOrThrow(canonicalHashV1Result(updated)) }
+  }
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup(tapeConfig)
+      yield* broker.observeEquityExecution(0)
+      yield* broker.observeEquityExecution(1)
+      yield* submit(broker, intent({ limitPriceMicros: '101000000', notionalLimitMicros: '505000000' }))
+      yield* TestClock.setTime(startMs + 300)
+      yield* broker.observeEquityExecution(2)
+      yield* submit(
+        broker,
+        intent({
+          clientOrderId: 'replay-sell-1',
+          side: OrderSide.Sell,
+          limitPriceMicros: '100000000',
+          notionalLimitMicros: '500000000',
+        }),
+      )
+      const checkpoint = yield* broker.checkpoint
+      // Positive control: genuine tape-backed checkpoint passes restoreReplayBrokerCheckpoint.
+      expect(Result.getOrThrow(restoreReplayBrokerCheckpoint(checkpoint, tapeConfig)).checkpointHash).toBe(
+        checkpoint.checkpointHash,
+      )
+
+      const quote0 = equityExecutionTape.quoteAt('AAPL', startMs, null)
+      if (quote0 === undefined) throw new Error('Missing quote 0')
+
+      // 1. Fabricated quote source not present on the equity execution tape.
+      const forgedOffset = resignConsistent(checkpoint, (state) => ({
+        ...state,
+        ledger: {
+          ...state.ledger,
+          fills: state.ledger.fills.map((fill, index) =>
+            index === 0 ? { ...fill, quoteSource: { ...fill.quoteSource, offset: '999' } } : fill,
+          ),
+        },
+        orders: state.orders.map((entry, index) =>
+          index === 0
+            ? {
+                ...entry,
+                executions: entry.executions.map((execution) => ({
+                  ...execution,
+                  quote: execution.quote === null ? null : { ...execution.quote, sourceOffset: '999' },
+                })),
+              }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(forgedOffset, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('executable equity execution tape quote') } },
+      })
+
+      // 2. Superseded earlier quote on the tape at initial arrival (offset 0 at t=0 instead of point-in-time offset 1 at t=50).
+      const supersededPrice = '99010000'
+      const supersededNotional = '495050000'
+      const superseded = resignConsistent(checkpoint, (state) => ({
+        ...state,
+        ledger: {
+          ...state.ledger,
+          fills: state.ledger.fills.map((fill, index) =>
+            index === 0
+              ? {
+                  ...fill,
+                  priceMicros: supersededPrice,
+                  notionalMicros: supersededNotional,
+                  quoteSource: {
+                    topic: quote0.value.sourceTopic,
+                    partition: quote0.value.sourcePartition,
+                    offset: quote0.value.sourceOffset,
+                    availableAtMs: quote0.availableAtMs,
+                  },
+                }
+              : fill,
+          ),
+        },
+        orders: state.orders.map((entry, index) =>
+          index === 0
+            ? {
+                ...entry,
+                executions: entry.executions.map((execution) => ({
+                  ...execution,
+                  quote: replayArrivalQuote(quote0, execution.arrivedAt),
+                  outcome:
+                    execution.outcome.status === 'filled'
+                      ? {
+                          ...execution.outcome,
+                          fillPriceMicros: supersededPrice,
+                          fillNotionalMicros: supersededNotional,
+                        }
+                      : execution.outcome,
+                })),
+              }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(superseded, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('point-in-time execution tape quote') } },
+      })
+
+      // 3. Price-improvement fill violating replay slippage rule on the real point-in-time quote.
+      const favorablePrice = '100000000'
+      const favorableNotional = '500000000'
+      const priceTampered = resignConsistent(checkpoint, (state) => ({
+        ...state,
+        ledger: {
+          ...state.ledger,
+          fills: state.ledger.fills.map((fill, index) =>
+            index === 0 ? { ...fill, priceMicros: favorablePrice, notionalMicros: favorableNotional } : fill,
+          ),
+        },
+        orders: state.orders.map((entry, index) =>
+          index === 0
+            ? {
+                ...entry,
+                executions: entry.executions.map((execution) => ({
+                  ...execution,
+                  outcome:
+                    execution.outcome.status === 'filled'
+                      ? { ...execution.outcome, fillPriceMicros: favorablePrice, fillNotionalMicros: favorableNotional }
+                      : execution.outcome,
+                })),
+              }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(priceTampered, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('replay quote execution rules') } },
+      })
+
+      // 4. Null execution quote or tampered execution.quote fields.
+      const nullQuote = resignConsistent(checkpoint, (state) => ({
+        ...state,
+        orders: state.orders.map((entry, index) =>
+          index === 0
+            ? { ...entry, executions: entry.executions.map((execution) => ({ ...execution, quote: null })) }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(nullQuote, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('not bound to its order and quote evaluation') } },
+      })
+
+      // 5. Double-spending displayed quote liquidity across two orders against the same quote.
+      const secondBroker = yield* setup(tapeConfig)
+      yield* secondBroker.observeEquityExecution(0)
+      yield* secondBroker.observeEquityExecution(1)
+      yield* submit(
+        secondBroker,
+        intent({
+          clientOrderId: 'liquidity-buy-1',
+          quantityAtoms: '6000000000',
+          limitPriceMicros: '101000000',
+          notionalLimitMicros: '606000000',
+        }),
+      )
+      yield* TestClock.setTime(startMs)
+      yield* submit(
+        secondBroker,
+        intent({
+          clientOrderId: 'liquidity-buy-2',
+          quantityAtoms: '6000000000',
+          limitPriceMicros: '101000000',
+          notionalLimitMicros: '606000000',
+        }),
+      )
+      const sharedLiquidityCheckpoint = yield* secondBroker.checkpoint
+      expect(
+        Result.getOrThrow(restoreReplayBrokerCheckpoint(sharedLiquidityCheckpoint, tapeConfig)).state.ledger.fills.map(
+          (fill) => fill.quantityAtoms,
+        ),
+      ).toEqual(['6000000000', '4000000000'])
+      const overfilled = resignConsistent(sharedLiquidityCheckpoint, (state) => ({
+        ...state,
+        ledger: {
+          ...state.ledger,
+          fills: state.ledger.fills.map((fill, index) =>
+            index === 1 ? { ...fill, quantityAtoms: '6000000000', notionalMicros: '600060000' } : fill,
+          ),
+        },
+        orders: state.orders.map((entry, index) =>
+          index === 1
+            ? {
+                ...entry,
+                order: { ...entry.order, status: OrderStatus.Filled },
+                executions: entry.executions.map((execution) => ({
+                  ...execution,
+                  outcome:
+                    execution.outcome.status === 'filled'
+                      ? {
+                          ...execution.outcome,
+                          filledQuantityAtoms: '6000000000',
+                          fillNotionalMicros: '600060000',
+                          remainingQuantityAtoms: '0',
+                        }
+                      : execution.outcome,
+                })),
+              }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(overfilled, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('replay quote execution rules') } },
+      })
+    }),
+  )
+})
+
 test.each(['target', 'stop'] as const)(
   'native short replay covers at the ask through its %s and restores the exact liability checkpoint',
   async (kind) => {
@@ -2371,17 +2714,11 @@ test.each(['target', 'stop'] as const)(
       Effect.gen(function* () {
         const quoteAt = startMs + 1000
         const coverAsk = kind === 'target' ? 97 : 102.5
-        const cover = observedQuote(
-          {
-            ...quote,
-            eventAt: new Date(quoteAt).toISOString(),
-            ingestedAt: new Date(quoteAt).toISOString(),
-            bidPrice: coverAsk - 0.02,
-            askPrice: coverAsk,
-            sourceOffset: '1000',
-          },
-          quoteAt,
-        )
+        const cover = observedQuoteAtTime(quoteAt, {
+          bidPrice: coverAsk - 0.02,
+          askPrice: coverAsk,
+          sourceOffset: '1000',
+        })
         const shortConfig = {
           ...config,
           shortingEnabled: true,
@@ -2399,7 +2736,7 @@ test.each(['target', 'stop'] as const)(
                   fractionable: true,
                   marginable: true,
                   shortable: true,
-                  easy_to_borrow: true,
+                  borrow_status: 'easy_to_borrow',
                 },
                 'AAPL',
                 observedAt,
@@ -2465,27 +2802,19 @@ test.each(['target', 'stop'] as const)(
   },
 )
 
-const laterMarket = (delay: number, bid: number, size = 100) => {
-  const at = startMs + delay
-  return observedQuote(
-    {
-      ...quote,
-      bidPrice: bid,
-      askPrice: bid,
-      bidSize: size,
-      askSize: size,
-      eventAt: new Date(at).toISOString(),
-      ingestedAt: new Date(at).toISOString(),
-      sourceOffset: String(delay),
-    },
-    at,
-  )
-}
+const laterMarket = (delay: number, price: number, size = 100) =>
+  observedQuoteAtTime(startMs + delay, {
+    bidPrice: price,
+    askPrice: price,
+    bidSize: size,
+    askSize: size,
+    sourceOffset: String(delay),
+  })
 
 test('regular-close expiration includes partially filled DAY entries and held DAY protection', async () => {
   await run(
     Effect.gen(function* () {
-      const broker = yield* setup({ quoteAt: () => Effect.succeed(observedQuote({ ...quote, askSize: 2 })) })
+      const broker = yield* setup({ quoteAt: thinQuoteAtOpen })
       yield* submit(broker, intent({ protection: bracketTerms }))
       const closeAt = Date.parse('2026-09-04T20:00:00.000Z')
       yield* TestClock.setTime(closeAt - 1)
@@ -2512,7 +2841,7 @@ test('regular-close expiration includes partially filled DAY entries and held DA
 test('native bracket children remain held after a partial entry and cancel with the entry', async () => {
   await run(
     Effect.gen(function* () {
-      const broker = yield* setup({ quoteAt: () => Effect.succeed(observedQuote({ ...quote, askSize: 2 })) })
+      const broker = yield* setup({ quoteAt: thinQuoteAtOpen })
       const accepted = yield* submit(broker, intent({ protection: bracketTerms }))
       expect(accepted.order.status).toBe(OrderStatus.PartiallyFilled)
       expect(accepted.order.legs?.map((leg) => leg.status)).toEqual([OrderStatus.Held, OrderStatus.Held])
@@ -2560,11 +2889,7 @@ test('native bracket reduces the stop after a partial target and restores exact 
       expect(replayEvent.sourceEventId).toBe(reducedEvent.sourceEventId)
       expect(replayEvent.contentHash).toBe(reducedEvent.contentHash)
       const retained = yield* broker.checkpoint
-      broker = yield* makeReplayBroker({
-        ...config,
-        quoteAt,
-        restoreCheckpoint: { value: retained, expectedHash: retained.checkpointHash },
-      })
+      broker = yield* restore(retained, { quoteAt })
       yield* broker.observeMarket(startMs + 2000, laterMarket(2000, 98))
       yield* TestClock.setTime(startMs + 2000)
       const gap = yield* broker.checkpoint
@@ -2572,11 +2897,7 @@ test('native bracket reduces the stop after a partial target and restores exact 
       expect(
         gap.state.orders.find(({ order }) => order.orderType === BrokerOrderType.StopLimit)?.order.stopTriggeredAt,
       ).toBe(new Date(startMs + 2000).toISOString())
-      broker = yield* makeReplayBroker({
-        ...config,
-        quoteAt,
-        restoreCheckpoint: { value: gap, expectedHash: gap.checkpointHash },
-      })
+      broker = yield* restore(gap, { quoteAt })
       yield* broker.observeMarket(startMs + 3000, laterMarket(3000, 98.95))
       yield* TestClock.setTime(startMs + 3000)
       const flat = yield* broker.checkpoint
@@ -2587,11 +2908,7 @@ test('native bracket reduces the stop after a partial target and restores exact 
         '3000000000',
       ])
       expect((yield* broker.read.orders({ status: OrderCollection.Open })).value).toEqual([])
-      yield* makeReplayBroker({
-        ...config,
-        quoteAt,
-        restoreCheckpoint: { value: flat, expectedHash: flat.checkpointHash },
-      })
+      yield* restore(flat, { quoteAt })
     }),
   )
 })
@@ -2674,10 +2991,7 @@ for (const symbol of ['BTC/USD', 'ETH/USD', 'SOL/USD']) {
           }),
         )
         const checkpoint = yield* broker.checkpoint
-        broker = yield* makeReplayBroker({
-          ...frozen,
-          restoreCheckpoint: { value: checkpoint, expectedHash: checkpoint.checkpointHash },
-        })
+        broker = yield* restore(checkpoint, frozen)
         yield* TestClock.setTime(midnight)
         const arrival = yield* frozen.quoteAt(symbol, midnight, null)
         if (arrival === undefined) throw new Error('Missing midnight quote')
@@ -2686,7 +3000,7 @@ for (const symbol of ['BTC/USD', 'ETH/USD', 'SOL/USD']) {
         expect(flat.state.ledger.positions).toEqual([])
         expect(flat.state.orders.at(-1)?.order.timeInForce).toBe(BrokerTimeInForce.GoodUntilCanceled)
         expect(flat.state.orders.at(-1)?.order.status).toBe(OrderStatus.Filled)
-        yield* makeReplayBroker({ ...frozen, restoreCheckpoint: { value: flat, expectedHash: flat.checkpointHash } })
+        yield* restore(flat, frozen)
       }),
     )
   })
@@ -2736,8 +3050,9 @@ test('routing quotes cannot fill a bracket or its children before the parent rea
   )
 })
 
-for (const kind of ['Oco', 'StopLimit'] as const) {
-  test(`${kind} cannot trigger on quotes delivered before protective-order arrival`, async () => {
+test.each(['Oco', 'StopLimit'] as const)(
+  '%s cannot trigger on quotes delivered before protective-order arrival',
+  async (kind) => {
     await run(
       Effect.gen(function* () {
         let broker: Broker
@@ -2786,10 +3101,7 @@ for (const kind of ['Oco', 'StopLimit'] as const) {
                 order.firstArrivedAt === new Date(startMs + 2000).toISOString() && order.stopTriggeredAt === undefined,
             ),
         ).toBe(true)
-        broker = yield* makeReplayBroker({
-          ...frozen,
-          restoreCheckpoint: { value: armed, expectedHash: armed.checkpointHash },
-        })
+        broker = yield* restore(armed, frozen)
         yield* broker.observeMarket(startMs + 2100, laterMarket(2100, 99))
         yield* TestClock.setTime(startMs + 2100)
         const flat = yield* broker.checkpoint
@@ -2797,8 +3109,8 @@ for (const kind of ['Oco', 'StopLimit'] as const) {
         expect(flat.state.ledger.fills.at(-1)?.observedAt).toBe(new Date(startMs + 2100).toISOString())
       }),
     )
-  })
-}
+  },
+)
 
 test('failed bracket delivery cancels held children without inventing an arrival', async () => {
   await run(

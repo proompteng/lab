@@ -7,7 +7,7 @@ operatorConfig:
   driverSpecDefaults:
     log: null
     imageSet:
-      name: rook-csi-operator-image-set-configmap
+      name: rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1
     clusterName: rook-ceph
     enableMetadata: false
     enableFencing: false
@@ -17,7 +17,7 @@ operatorConfig:
     generateOMapInfo: false
     fsGroupPolicy: File
     attachRequired: true
-    deployCsiAddons: false
+    deployCsiAddons: true
     cephFsClientType: autodetect
     kernelMountOptions: {}
     fuseMountOptions: {}
@@ -66,7 +66,7 @@ drivers:
     enabled: true
     log: null
     imageSet:
-      name: rook-csi-operator-image-set-configmap
+      name: rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1
     clusterName: rook-ceph
     enableMetadata: false
     enableFencing: false
@@ -75,7 +75,7 @@ drivers:
     generateOMapInfo: false
     fsGroupPolicy: File
     attachRequired: true
-    deployCsiAddons: false
+    deployCsiAddons: true
     cephFsClientType: autodetect
     kernelMountOptions: {}
     fuseMountOptions: {}
@@ -175,7 +175,7 @@ drivers:
     enabled: true
     log: null
     imageSet:
-      name: rook-csi-operator-image-set-configmap
+      name: rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1
     clusterName: rook-ceph
     enableMetadata: false
     enableFencing: false

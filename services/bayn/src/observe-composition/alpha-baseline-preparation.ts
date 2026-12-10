@@ -1,3 +1,4 @@
+import type { BrokerReadShape } from '../broker/alpaca/model'
 import { Context, Effect, Result, Schema } from 'effect'
 
 import { ExecutionBuildSchema, type ExecutionBuild } from '../build'
@@ -25,7 +26,7 @@ import {
 import {
   decodeIntradayAlphaPolicy,
   IntradayAlphaPolicySchema,
-  intradayAlphaEquityMarketProfile,
+  makeIntradayAlphaTrailingBaselineQuery,
   type IntradayAlphaPolicy,
 } from '../strategy/intraday-alpha/policy'
 
@@ -62,6 +63,7 @@ export class NativeAlphaBaselinePreparation extends Context.Service<
   {
     readonly prepare: (
       request: NativeAlphaBaselinePreparationRequest,
+      marketCalendar?: BrokerReadShape['marketCalendar'],
     ) => Effect.Effect<RecordedAlphaBaselinePreparation, OperationalError | TrailingBaselinePendingCoverage>
   }
 >()('@proompteng/bayn/observe-composition/NativeAlphaBaselinePreparation') {}
@@ -89,20 +91,14 @@ export const alphaBaselinePreparationIdentity = (
       provider.regularCloseAt > native.closeAt
     )
       return yield* invalid('Baseline preparation has no matching native and provider regular session')
+    const baselineQuery = makeIntradayAlphaTrailingBaselineQuery(policy, request.sessionDate)
     const query = yield* Schema.decodeUnknownResult(
       TrailingBaselineQuerySchema,
       strictParseOptions,
     )({
-      sessionDate: request.sessionDate,
-      symbols: [...policy.candidateSymbols].sort(),
-      noiseAreaSymbols: [...policy.noiseAreaSymbols].sort(),
-      ...policy.trailingBaseline,
-      sourceContract: {
-        provider: 'alpaca',
-        feed: intradayAlphaEquityMarketProfile.feed,
-        sourceTopic: intradayAlphaEquityMarketProfile.sourceTopics.bars,
-        universeId: intradayAlphaEquityMarketProfile.universeId,
-      },
+      ...baselineQuery,
+      symbols: baselineQuery.symbols.toSorted(),
+      noiseAreaSymbols: baselineQuery.noiseAreaSymbols.toSorted(),
     })
     const scope = {
       schemaVersion: 'bayn.intraday-alpha-baseline-preparation-scope.v1',

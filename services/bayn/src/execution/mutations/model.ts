@@ -7,7 +7,9 @@ import {
   type MutationEvidence,
   type PartialMutationEvidence,
 } from '../../broker/alpaca-mutations/model'
+import { ExecutionBuildSchema } from '../../build'
 import type { CanonicalHashFailure } from '../../hash'
+import type { Order } from '../../broker/alpaca/model'
 import { Authority, IntentState, KillState, OrderSide, TerminalOutcome } from '../contracts'
 import { legacyMutationEventSchemaVersion } from '../legacy-wire'
 import {
@@ -15,6 +17,7 @@ import {
   StrictNonEmptyStringSchema as NonEmptyString,
   UtcInstantSchema as UtcInstant,
 } from '../../schemas'
+import type { IntentEvent } from '../intents/lifecycle'
 import type { WriterFenceError } from '../writer-fence'
 import { SubmissionDenialReasonSchema, type SubmissionDenialReason } from '../submission-denial'
 
@@ -57,6 +60,30 @@ export const MutationEventSchema = Schema.Struct({
 })
 export type MutationEvent = typeof MutationEventSchema.Type
 
+export const mutationExecutionBuildSchemaVersion = 'bayn.mutation-execution-build.v1' as const
+
+export const MutationExecutionBuildAttributionSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(mutationExecutionBuildSchemaVersion),
+  eventId: Sha256,
+  executionBuild: ExecutionBuildSchema,
+  digest: Sha256,
+})
+export type MutationExecutionBuildAttribution = typeof MutationExecutionBuildAttributionSchema.Type
+
+export const MutationExecutionBuildWitnessSchema = Schema.Struct({
+  event: MutationEventSchema,
+  attribution: Schema.NullOr(MutationExecutionBuildAttributionSchema),
+})
+export type MutationExecutionBuildWitness = typeof MutationExecutionBuildWitnessSchema.Type
+
+export const ScopedMutationExecutionBuildWitnessSchema = Schema.Struct({
+  authorityGenerationHash: Sha256,
+  strategyDecisionHash: Sha256,
+  event: MutationEventSchema,
+  attribution: Schema.NullOr(MutationExecutionBuildAttributionSchema),
+})
+export type ScopedMutationExecutionBuildWitness = typeof ScopedMutationExecutionBuildWitnessSchema.Type
+
 /** Evidence for the isolated expired-entry path, checked again at durable cancellation admission. */
 export const ExpiredEntryCancellationAdmissionSchema = Schema.Struct({
   accountId: NonEmptyString,
@@ -96,6 +123,7 @@ export const StartInputSchema = Schema.Struct({
   closeOnly: Schema.optionalKey(Schema.Literal(true)),
   protectionProofId: Schema.optionalKey(Sha256),
   expiredEntryCancellation: Schema.optionalKey(ExpiredEntryCancellationAdmissionSchema),
+  executionBuild: Schema.optionalKey(ExecutionBuildSchema),
 })
 export const OutcomeInputSchema = Schema.Struct({
   intentId: Sha256,
@@ -105,6 +133,7 @@ export const OutcomeInputSchema = Schema.Struct({
   evidence: Schema.optionalKey(MutationEvidenceSchema),
   routing: Schema.optionalKey(MutationRoutingSchema),
   denialReason: Schema.optionalKey(SubmissionDenialReasonSchema),
+  executionBuild: Schema.optionalKey(ExecutionBuildSchema),
 })
 
 export type MutationCanonicalizationFact =
@@ -119,6 +148,10 @@ export type MutationCanonicalizationFact =
       readonly operation: MutationOperation
       readonly sequence: number
       readonly eventType: MutationEventType
+    }
+  | {
+      readonly _tag: 'MutationExecutionBuildAttribution'
+      readonly eventId: string
     }
 
 export interface MutationCanonicalizationFailure {
@@ -168,7 +201,7 @@ export interface MutationStoreShape {
   readonly submitAccepted: (
     intentId: string,
     requestHash: string,
-    brokerOrderId: string,
+    order: Order,
     evidence: MutationEvidence,
     terminalOutcome?: TerminalOutcome,
   ) => Effect.Effect<MutationEvent, MutationStoreError | WriterFenceError>
@@ -218,6 +251,7 @@ export interface MutationStoreShape {
     brokerOrderId: string,
     evidence: MutationEvidence,
     terminalOutcome?: TerminalOutcome,
+    order?: Order,
   ) => Effect.Effect<MutationEvent, MutationStoreError | WriterFenceError>
   readonly recoveryNotFound: (
     intentId: string,
@@ -249,6 +283,7 @@ export interface MutationAuthoritySnapshot {
   readonly maximum: Authority
   readonly effective: Authority
   readonly killState: KillState
+  readonly reason?: string
   readonly generationHash: string
   readonly generationMaximum: Authority | null
   readonly generationAccountId: string | null
@@ -279,26 +314,15 @@ export type MutationStartReplayDecision =
 
 export type MutationStartDecision = {
   readonly event: MutationEvent
-  readonly intentTransition: 'KeepIntentState' | 'ApprovedToIoStarted'
+  readonly executionBuildAttribution?: MutationExecutionBuildAttribution
+  readonly intentTransition?: MutationIntentWrite
 }
 
-export type MutationIntentTransition =
-  | { readonly _tag: 'KeepIntentState' }
-  | {
-      readonly _tag: 'TransitionFromIoStarted'
-      readonly nextState: IntentState
-      readonly terminalOutcome?: TerminalOutcome
-    }
-  | {
-      readonly _tag: 'RecoverSubmit'
-      readonly nextState: IntentState.Acknowledged | IntentState.Terminal
-      readonly terminalOutcome?: TerminalOutcome
-    }
-  | {
-      readonly _tag: 'RecoverCancelTerminal'
-      readonly nextState: IntentState.Terminal
-      readonly terminalOutcome: TerminalOutcome
-    }
+export interface MutationIntentWrite {
+  readonly from: IntentState
+  readonly to: IntentState
+  readonly terminalOutcome: TerminalOutcome | null
+}
 
 export type MutationCancelFirstDecision =
   | { readonly _tag: 'SkipCancelFirstRead' }
@@ -322,8 +346,8 @@ export type MutationOutcomeDefinition =
 export interface MutationOutcomeFacts {
   readonly operation: MutationOperation
   readonly eventType: MutationEventType
-  readonly transition: MutationIntentTransition
-  readonly replayIntent?: MutationReplayIntentExpectation
+  readonly intentEvent?: IntentEvent
+  readonly checkNonterminalReplay?: true
   readonly cancelFirst: MutationCancelFirstDecision
 }
 
@@ -332,23 +356,12 @@ export interface MutationReplayIntentSnapshot {
   readonly terminalOutcome: TerminalOutcome | null
 }
 
-export type MutationReplayIntentExpectation =
-  | {
-      readonly _tag: 'ExactReplayIntent'
-      readonly snapshot: MutationReplayIntentSnapshot
-    }
-  | { readonly _tag: 'NonTerminalReplayIntent' }
-
 export type MutationOutcomeDecision =
   | { readonly _tag: 'ReplayMutation'; readonly event: MutationEvent }
   | {
       readonly _tag: 'AppendMutation'
       readonly event: MutationEvent
-      readonly transition: MutationIntentTransition
+      readonly executionBuildAttribution?: MutationExecutionBuildAttribution
+      readonly intentWrites: readonly MutationIntentWrite[]
       readonly cancelFirst: MutationCancelFirstDecision
     }
-
-export type SubmitRecoveryWriteDecision =
-  | { readonly _tag: 'TransitionRecoveredIntent' }
-  | { readonly _tag: 'TransitionAcknowledgedTerminalIntent' }
-  | { readonly _tag: 'VerifyAcknowledgedIntent' }

@@ -5,6 +5,7 @@ metadata:
   namespace: proompteng
 spec:
   replicas: 2
+  revisionHistoryLimit: 2
   selector:
     matchLabels:
       app: proompteng
@@ -37,6 +38,18 @@ spec:
       automountServiceAccountToken: false
       containers:
         - env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - name: SENTRY_DSN
               valueFrom:
                 configMapKeyRef:

@@ -1,7 +1,9 @@
 import { Cause, Effect, Exit } from 'effect'
+import { getNextSnapshot, initialTransition, setup } from 'xstate'
 
 import { BrokerReadError } from '../broker/alpaca/failures'
-import type { ExecutionStoreError, ReconciliationPersistence } from '../db/execution-store/contract'
+import { ExecutionStoreError, type ReconciliationPersistence } from '../db/execution-store/contract'
+import { ReconciliationStoreError } from '../db/reconciliation'
 import type { WriterFenceError, WriterFenceService } from '../execution/writer-fence'
 import { ReconciliationError, incompletePassReason, type ReconciliationPassError } from './broker-reconciler-model'
 
@@ -9,14 +11,50 @@ export type ContainmentDecision =
   | { readonly _tag: 'PreserveAuthority' }
   | { readonly _tag: 'RestrictAuthority'; readonly reason: typeof incompletePassReason }
 
-const isRetryableBrokerReadFailure = (cause: Cause.Cause<ReconciliationPassError>): boolean =>
+export const isReconciliationPreparationContention = (failure: unknown): boolean =>
+  failure instanceof ExecutionStoreError &&
+  failure.operation === 'reconciliation' &&
+  failure.cause instanceof ReconciliationStoreError &&
+  failure.cause.failure === 'preparation-contention'
+
+const isRetryableReconciliationFailure = (cause: Cause.Cause<ReconciliationPassError>): boolean =>
   cause.reasons.length > 0 &&
-  cause.reasons.every(
-    (reason) => Cause.isFailReason(reason) && reason.error instanceof BrokerReadError && reason.error.retryable,
-  )
+  cause.reasons.every((reason) => {
+    if (!Cause.isFailReason(reason)) return false
+    const failure = reason.error
+    if (failure instanceof BrokerReadError) return failure.retryable
+    return isReconciliationPreparationContention(failure)
+  })
+
+export const brokerContainmentMachine = setup({
+  types: { events: {} as { readonly type: 'PASS_FAILED'; readonly cause: Cause.Cause<ReconciliationPassError> } },
+  guards: {
+    interrupted: ({ event }) => Cause.hasInterruptsOnly(event.cause),
+    retryableFailure: ({ event }) => isRetryableReconciliationFailure(event.cause),
+  },
+}).createMachine({
+  id: 'brokerContainment',
+  initial: 'Reconciling',
+  states: {
+    Reconciling: {
+      on: {
+        PASS_FAILED: [
+          { guard: 'interrupted', target: 'PreserveAuthority' },
+          { guard: 'retryableFailure', target: 'PreserveAuthority' },
+          { target: 'RestrictAuthority' },
+        ],
+      },
+    },
+    PreserveAuthority: { type: 'final' },
+    RestrictAuthority: { type: 'final' },
+  },
+})
 
 export const decideContainment = (cause: Cause.Cause<ReconciliationPassError>): ContainmentDecision =>
-  Cause.hasInterruptsOnly(cause) || isRetryableBrokerReadFailure(cause)
+  getNextSnapshot(brokerContainmentMachine, initialTransition(brokerContainmentMachine)[0], {
+    type: 'PASS_FAILED',
+    cause,
+  }).matches('PreserveAuthority')
     ? { _tag: 'PreserveAuthority' }
     : { _tag: 'RestrictAuthority', reason: incompletePassReason }
 

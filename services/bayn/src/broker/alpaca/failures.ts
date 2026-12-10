@@ -49,6 +49,7 @@ export class BrokerReadError extends Data.TaggedError('BrokerReadError')<{
   readonly requestId?: string
   readonly contentHash?: string
   readonly observedAt?: string
+  readonly retryNotBefore?: string
   readonly observationFailure?: 'NO_ADMISSIBLE_CUT' | 'CASH_FEES_PENDING'
   readonly pollFailureReason?: BrokerPollFailureReason
   readonly cause?: unknown
@@ -227,6 +228,7 @@ export const statusError = (
   observedAt: string,
   code: string | number,
   detail: string,
+  retryNotBefore?: string,
 ): BrokerReadError => {
   const kind =
     status === 401
@@ -249,6 +251,7 @@ export const statusError = (
     requestId,
     contentHash,
     observedAt,
+    ...(retryNotBefore === undefined ? {} : { retryNotBefore }),
   })
 }
 

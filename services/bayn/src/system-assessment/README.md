@@ -124,6 +124,13 @@ terms, fill quantity and precision, limit prices, and execution deadlines. Conse
 verified liquidity capacity and cannot assume favorable price improvement. Repeated fills consume shared capacity.
 Actual broker receipts retain their explicit evidence kind.
 
+Current paired capture retains the incumbent's orders, mutations and decision admissions in its own snapshot.
+Assessment verifies both accounts' decisions and fills in their respective source cuts. Native entry timing and routed
+mutation evidence use each account's snapshot cutoff. A historical cut without incumbent execution records is
+incomplete for a new paired assessment. Stored assessment receipts keep their original proof and risk scope.
+For incumbent decisions with no executable route, the independent repeatable-read snapshot supplies an upper bound on
+durable visibility. Routed decisions still require earlier commit or mutation-admission evidence.
+
 The function reports `VIOLATED` for contradictions and `INCOMPLETE` for absent evidence or unsupported assumptions.
 The caller supplies the expected decisions and fills and a set of verified source hashes; source-cut admission must
 bind those identities to the registered policy, account, generation, and window. `SUPPORTED` here does not establish
@@ -137,7 +144,8 @@ Stored prior versions retain their original registration, policy hashes, and ass
 and `INCUMBENT_JEV` are comparison roles; either may explicitly bind Jev v44 or intraday alpha v2. Their role names
 and the shared internal strategy name `jev` never select an implementation. The incumbent must match its separately
 witnessed serving generation, including its complete strategy material. Native admission binds a candidate and an `INCUMBENT_JEV`
-control to separate account and authority identities under the same execution risk policy. The incumbent's
+control to separate account and authority identities under the same execution risk policy. Current qualification
+checks maximum loss and drawdown on both accounts. Each account keeps its own equity peak. The incumbent's
 PostgreSQL store locks its active PAPER authority through candidate admission and writes its own witness.
 The candidate store seals the pair after the peer witness commits. Both commit deadlines precede the first
 open. An interrupted attempt without a peer witness remains incomplete and retains its attempt index.
@@ -228,6 +236,72 @@ content-addressed documents. Migration 156 makes history and registrations appen
 program row, and requires the next attempt index and predecessor hash. Both insertion and deferred transaction
 completion must precede the first open. Retries return the same registration; failures and candidate changes cannot
 reset the attempt history. These functions require verified audit and allocation-source hashes from their caller.
+
+### Offline Jev sizing research
+
+`bayn-system-assessment --system-assess-sizing` compares three native Jev replay books: `JEV`,
+`INCUMBENT_JEV`, and `SIZE_ONLY_JEV`. The timed sizing control uses the incumbent role, build, complete Jev
+protocol and tariff. Its distinct cost scope is bound to the registered `sizeOnlyEntrySizingControl` schedule.
+The schedule supplies one interior cutoff per regular session and affects only the size-only arm. Each run
+retains the common opening risk and causal market cut. The candidate uses its own registered build, protocol
+and cost scope, or optionally binds a research-only `candidateFreshAnchorControl` (`bayn.replay-fresh-anchor-control.v1`,
+pinned to definition SHA-256 `45e08ae2b321db71cb33af510b19bc4036a43da1ec4d3e4bbe6ba4fa94be9446`) on the exact
+incumbent Jev build, protocol and tariff with its own distinct cost scope, broker chronology, and causal
+`freshAnchorEvidence` verification.
+
+Seal a `bayn.jev-sizing-research-registration.v1` before the first native open. It binds the calendar, opening
+account/request/generation/risk policy and build, replay scenario, exact sizing schedule, policy definitions, tariffs, allocation
+plans, attempt index and statistical supports. Use the registration's Bayn canonical JSON SHA-256 from the
+independent pre-open record. After the full window, make an evidence packet with a
+`bayn.jev-sizing-research-evidence.v1` payload. Include the exact registration, one `asOf`, the original
+source receipt and physical opening artifact hashes, and one report hash and cost record per role. Each cost
+record has the fields of `ReplaySessionCostsSchema` except `policy`; the evidence map already names the role.
+Set `regularSessionReporting: true` in each native v13 backtest input, with `latencyStress: null` and an
+interval from the first registered regular open through the last registered regular close. List the referenced
+report, opening, receipt, support, expense and any compressed equity execution tape files in the packet's
+`artifacts` array.
+
+```sh
+node services/bayn/dist/system-assessment-command.js \
+  --system-assess-sizing /private/evidence.json \
+  --registration-sha256 "$PREOPEN_REGISTRATION_SHA256" \
+  --packet-sha256 "$VERIFIED_EVIDENCE_PACKET_SHA256" > /private/sizing-assessment.json
+```
+
+Get the packet's byte SHA-256 from the independent evidence readback, not from an edited copy of the packet.
+The assessment reconstructs each native v13 run identity from the v11 report and restores its broker
+checkpoint using the registered execution settings and verified execution tape. Any recorded replay fill
+requires that verified equity execution tape and must reproduce its point-in-time quote, causality,
+shared quote liquidity budget, and replay fill rules. It also enforces native Jev order authority fail-closed
+across every recorded broker order and fill using the v11 producer's retained `authorityGenerations`, `batches`,
+`inference.calls`, `decisions`, `closingDecisions`, `protectionIntents`, `mutations`, and `decisionAdmissions`:
+
+- `authorityGenerations` must descend deterministically from the arm's exact `(runId, build, strategyBinding, account, riskPolicyHash)` research mandate.
+- Every `decisions`, `closingDecisions`, and `protectionIntents` record must decode under that arm's exact registered Jev protocol, bind this replay's `v4` simulated market-data cut, and match the recorded Jev batches and inference calls.
+- Every root and protective child broker order must match a sealed dispatchable `orderedIntentIds` entry or deterministic replacement protection intent, its canonical `orderRequestBody` hash, its deterministic simulated broker order ID, a committed `SUBMIT_STARTED` mutation with a PostgreSQL `decisionAdmissions` receipt, a routed `SUBMIT` outcome matching `order.submittedAt` strictly before `submissionDeadlineAt`, and exact bracket/OCO sibling terms via `resolveExecutionOrderTerms`.
+- Every fill must belong to a verified native order and preserve non-negative chronological owned inventory per owning decision; standalone broker submissions, orphan orders, tampered child legs, or unrelated non-empty `report.batches` fail closed and cannot yield `complete: true` or confidence.
+
+It checks the registered equity cuts, reconciled cash, inherited drawdown peak and inference receipts, and requires
+the native flat, settled opening with no prior daily turnover. Offline `--system-assess-sizing` runs open no Docker,
+broker, inference provider, or database connection, never admit caller-supplied execution-attestation fields from the
+evidence packet, and report each arm's `executionAttestation` as `UNATTESTED_OFFLINE_REPORT`. An operator can capture local stopped containers by adding
+`--observe-replay /private/observations.json --observation-sha256 "$VERIFIED_OBSERVATION_SHA256"`. The observation
+file uses `schemaVersion: "bayn.sizing-replay-observation.v1"` and a `containers` object keyed by `JEV`,
+`INCUMBENT_JEV`, and `SIZE_ONLY_JEV`. Each entry supplies its distinct full `containerId` and `imagePlatform`.
+Use an independently retained file digest. The command defaults to the local `/var/run/docker.sock` Unix socket.
+Use `--docker-socket` with an absolute local socket path when the daemon has a different local address.
+
+The operator path observes stopped `retained-responses` replay containers after the assessor validates each arm.
+The observer verifies image membership, replay input, retained pass log and report hashes. The assessor matches each
+receipt to its exact registered arm and requires distinct containers from one daemon before returning
+`TRUSTED_CONTAINER_DAEMON_OBSERVATION`. Measured-provider runs remain offline research evidence. Independently
+verify the source capture and pre-open registration timing.
+
+The existing replay ledger carries each book's own closing cash into its next session. Its operating-cost proof
+reproduces each book's net P&L. Incomplete runs or costs withhold confidence for the whole family. The conditional
+confidence calculation uses the existing attempt budget and registered bounds across the candidate and both controls. The result is
+`RESEARCH_ONLY` and cannot be admitted as a PAPER qualification registration. This command opens no broker,
+inference provider or database connection.
 
 ### Native engine replay and timing
 
@@ -433,7 +507,7 @@ See the [statistical procedure](../../../../docs/bayn/jev-migration-validation.m
 Stored `RESEARCH_EVIDENCE_V5` assessments retain `STATISTICAL_COVERAGE_NOT_ESTABLISHED`, their original bootstrap outputs
 and policy hash. Earlier registration versions retain their original rules. New admission uses the current policy
 identities and extends the immutable attempt history. The private reporting
-command owns current assessment. `tools/jev-acceptance.ts --retained-input` reproduces the retained v5 numerical research
+command owns current assessment. `tools/jev/jev-acceptance.ts --retained-input` reproduces the retained v5 numerical research
 checker and is not a current qualification route.
 
 A complete failed window and an incomplete window retain distinct outcomes. Source calendar evidence must support

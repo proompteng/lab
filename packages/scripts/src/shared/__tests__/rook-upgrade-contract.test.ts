@@ -33,6 +33,7 @@ type ResourceRequirements = {
 type Driver = {
   name: string
   enabled: boolean
+  imageSet: { name: string }
   grpcTimeout: number
   snapshotPolicy: string
   cephFsClientType: string
@@ -57,12 +58,18 @@ test('keeps the Rook v1.21 operator, CSI, and cluster charts aligned', () => {
   const kustomization = readYaml<Kustomization>('argocd/applications/rook-ceph/kustomization.yaml')
 
   expect(kustomization.helmCharts).toMatchObject([
-    { name: 'rook-ceph', version: '1.21.1' },
+    { name: 'rook-ceph', version: '1.21.3' },
     { name: 'ceph-csi-drivers', version: '1.0.4' },
-    { name: 'rook-ceph-cluster', version: '1.21.1' },
+    { name: 'rook-ceph-cluster', version: '1.21.3' },
   ])
   expect(kustomization.resources).not.toContain('csi-legacy-service-account-bridge.yaml')
 
+  const imageSetPatch = kustomization.patches.find(
+    ({ target }) => target.kind === 'ConfigMap' && target.name === 'rook-csi-operator-image-set-configmap',
+  )
+  expect(YAML.parse(imageSetPatch?.patch ?? '')).toEqual([
+    { op: 'replace', path: '/metadata/name', value: 'rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1' },
+  ])
   const csiOwnershipPatches = kustomization.patches.filter(
     ({ target }) => target.group === 'csi.ceph.io' && target.version === 'v1',
   )
@@ -162,6 +169,7 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
   const driverValues = readYaml<{
     operatorConfig: {
       driverSpecDefaults: {
+        imageSet: { name: string }
         clusterName: string
         cephFsClientType: string
         grpcTimeout: number
@@ -176,11 +184,21 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
     }
   }>('argocd/applications/rook-ceph/csi-driver-values.yaml')
 
-  expect(operatorValues.image).toMatchObject({ repository: 'docker.io/rook/ceph', tag: 'v1.21.1' })
+  expect(operatorValues.image).toMatchObject({
+    repository: 'docker.io/rook/ceph',
+    tag: 'v1.21.3@sha256:3956e9b95a3c1803e5ae5db12d28b61f937faba753fcc50c3d068e08a1f0ecbe',
+  })
   expect(clusterValues.cephClusterSpec.security.cephx.allowedCiphers).toEqual(['aes256k'])
   expect(operatorValues.csi).toMatchObject({
     installCsiOperator: true,
-    snapshotter: { tag: 'v8.6.0' },
+    cephcsi: {
+      repository: 'quay.io/cephcsi/cephcsi',
+      tag: 'v3.18.2@sha256:55eac6e7afc3e48c545bb4f4686ddd068a9db9528726e1aed2babd85de861544',
+    },
+    snapshotter: {
+      repository: 'registry.k8s.io/sig-storage/csi-snapshotter',
+      tag: 'v8.7.1@sha256:b534b99edb61a5f95e297da8e2a133d36e27ad098e2f643393986e86f093d425',
+    },
   })
   expect(operatorValues.monitoring?.enabled ?? false).toBe(false)
   expect(operatorValues['ceph-csi-operator']).toBeUndefined()
@@ -207,8 +225,9 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
   })
   expect(clusterValues.monitoring).toEqual({ enabled: false, createPrometheusRules: false })
   expect(clusterValues.cephClusterSpec.upgradeOSDRequiresHealthyPGs).toBe(true)
-  expect(clusterValues.cephClusterSpec.csi.cephfs.kernelMountOptions).toBe('ms_mode=crc')
+  expect(clusterValues.cephClusterSpec.csi.cephfs.kernelMountOptions).toBe('ms_mode=crc,read_from_replica=balance')
   expect(driverValues.operatorConfig.driverSpecDefaults).toMatchObject({
+    imageSet: { name: 'rook-csi-operator-images-cephcsi-3-18-2-snapshotter-8-7-1' },
     clusterName: 'rook-ceph',
     cephFsClientType: 'autodetect',
     grpcTimeout: 150,
@@ -217,6 +236,7 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
 
   for (const driver of [driverValues.drivers.rbd, driverValues.drivers.cephfs]) {
     expect(driver.enabled).toBe(true)
+    expect(driver.imageSet.name).toBe(driverValues.operatorConfig.driverSpecDefaults.imageSet.name)
     expect(driver.grpcTimeout).toBe(150)
     expect(driver.cephFsClientType).toBe('autodetect')
     expect(driver.nodePlugin.updateStrategy).toEqual({
@@ -237,11 +257,13 @@ test('preserves the Ceph data plane and live CSI behavior through the Umbrella u
   expect(driverValues.drivers.rbd).toMatchObject({
     name: 'rook-ceph.rbd.csi.ceph.com',
     snapshotPolicy: 'volumeSnapshot',
+    deployCsiAddons: true,
   })
   expect(driverValues.drivers.rbd.nodePlugin.resources.plugin.limits.memory).toBe('1Gi')
   expect(driverValues.drivers.cephfs).toMatchObject({
     name: 'rook-ceph.cephfs.csi.ceph.com',
     snapshotPolicy: 'volumeGroupSnapshot',
+    deployCsiAddons: false,
   })
   expect(driverValues.drivers.cephfs.nodePlugin.resources.plugin.limits.memory).toBe('4Gi')
   expect(driverValues.drivers.nfs.enabled).toBe(false)

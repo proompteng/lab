@@ -3,12 +3,16 @@ import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effec
 
 import { readBrokerSnapshotOnce, readFeePages } from '../../simulation-reconciliation/broker-history'
 import { ordersPageSize } from '../../simulation-reconciliation/broker-reconciler-model'
+import { intradayInstantNanos } from '../../market-data/intraday/time'
+import { UtcSourceTimestampSchema } from '../../schemas'
 import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
 import { BrokerPollFailureReason, BrokerReadError, configurationError } from './failures'
 import {
+  OrderClass,
   OrderCollection,
   OrderStatus,
+  OrderType,
   SortDirection,
   type BrokerHistory,
   type BrokerReadShape,
@@ -22,7 +26,6 @@ import {
   maximumBrokerObservationAgeMs,
   observationTimes,
   observationUnavailable,
-  requireSettledCashFees,
   type ObservedBrokerSnapshot,
   type BrokerObservationTicket,
 } from './observed-snapshot'
@@ -44,20 +47,81 @@ export const brokerSnapshotCacheConfig: Effect.Effect<BrokerSnapshotCacheConfig,
 const openOrder = (order: Order) =>
   ![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status)
 const orderContent = ({ observedAt: _readClock, legs: _nested, ...order }: Order) => order
+const isValidUtcSourceTimestamp = Schema.is(UtcSourceTimestampSchema)
+const nanosPerMicrosecond = 1_000n
+const halfMicrosecondNanos = 500n
+
+const fractionalDigits = (timestamp: string): number => {
+  const separator = timestamp.lastIndexOf('.')
+  return separator === -1 ? 0 : timestamp.length - separator - 2
+}
+
+const roundHalfUpToMicrosecondNanos = (nanos: bigint): bigint =>
+  ((nanos + halfMicrosecondNanos) / nanosPerMicrosecond) * nanosPerMicrosecond
+
+/** Nested Alpaca order history rounds legs to microseconds while direct GET /v2/orders/{id} retains nanoseconds. */
+const sameHeldStopTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
+  if (history === undefined || direct === undefined) return history === direct
+  if (!isValidUtcSourceTimestamp(history) || !isValidUtcSourceTimestamp(direct)) return false
+  const historyNanos = intradayInstantNanos(history)
+  const directNanos = intradayInstantNanos(direct)
+  if (historyNanos === directNanos) return true
+  return (
+    historyNanos >= 0n &&
+    directNanos >= 0n &&
+    fractionalDigits(history) <= 6 &&
+    fractionalDigits(direct) > 6 &&
+    roundHalfUpToMicrosecondNanos(directNanos) === historyNanos
+  )
+}
+
+const heldStopMaterial = ({
+  observedAt: _readClock,
+  legs: _nested,
+  createdAt: _createdAt,
+  updatedAt: _updatedAt,
+  submittedAt: _submittedAt,
+  filledAt: _filledAt,
+  expiredAt: _expiredAt,
+  canceledAt: _canceledAt,
+  failedAt: _failedAt,
+  replacedAt: _replacedAt,
+  ...material
+}: Order) => material
+
+const sameHeldStop = (history: Order, direct: Order): boolean =>
+  isDeepStrictEqual(heldStopMaterial(history), heldStopMaterial(direct)) &&
+  sameHeldStopTimestamp(history.createdAt, direct.createdAt) &&
+  sameHeldStopTimestamp(history.updatedAt, direct.updatedAt) &&
+  sameHeldStopTimestamp(history.submittedAt, direct.submittedAt) &&
+  sameHeldStopTimestamp(history.filledAt, direct.filledAt) &&
+  sameHeldStopTimestamp(history.expiredAt, direct.expiredAt) &&
+  sameHeldStopTimestamp(history.canceledAt, direct.canceledAt) &&
+  sameHeldStopTimestamp(history.failedAt, direct.failedAt) &&
+  sameHeldStopTimestamp(history.replacedAt, direct.replacedAt)
+
 const unavailableOpenOrders = (message: string) =>
   Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
 
-/** The full history supplies nested lineage, never invented group metadata or an alternative open-order read. */
-const completeOpenOrders = (read: ReadResult<readonly Order[]>, history: BrokerHistory['orders']) =>
-  Result.gen(function* () {
+/** The full history supplies lineage. A held stop omitted by the open filter requires an individual readback. */
+const completeOpenOrders = (
+  read: ReadResult<readonly Order[]>,
+  history: BrokerHistory['orders'],
+  orderById: BrokerReadShape['orderById'],
+) =>
+  Effect.gen(function* () {
     // Alpaca counts parent and child rows toward its page limit. A saturated page cannot prove completeness.
     if (read.value.reduce((count, order) => count + 1 + (order.legs?.length ?? 0), 0) >= ordersPageSize)
-      return yield* unavailableOpenOrders('Open broker order page does not prove complete coverage')
+      return yield* Effect.fromResult(unavailableOpenOrders('Open broker order page does not prove complete coverage'))
+    const historyOrders = new Map<string, Order>()
     const historyChildren = new Map<string, Order>()
     for (const { value: parent } of history.rows) {
+      historyOrders.set(parent.brokerOrderId, parent)
       for (const child of parent.legs ?? []) {
         if (child.parentBrokerOrderId !== parent.brokerOrderId || historyChildren.has(child.brokerOrderId))
-          return yield* unavailableOpenOrders('Broker history contains conflicting protection child identities')
+          return yield* Effect.fromResult(
+            unavailableOpenOrders('Broker history contains conflicting protection child identities'),
+          )
         historyChildren.set(child.brokerOrderId, child)
       }
     }
@@ -97,16 +161,48 @@ const completeOpenOrders = (read: ReadResult<readonly Order[]>, history: BrokerH
         }
         return new Map([...indexed].filter(([, { order }]) => openOrder(order)).map(([id, { order }]) => [id, order]))
       })
-    const expected = yield* index(history.rows.map(({ value }) => value))
-    const observed = yield* index(read.value)
+    const expected = yield* Effect.fromResult(index(history.rows.map(({ value }) => value)))
+    const observed = yield* Effect.fromResult(index(read.value))
     if (
-      expected.size !== observed.size ||
       [...observed].some(([id, order]) => {
         const known = expected.get(id)
         return known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order))
       })
     )
-      return yield* unavailableOpenOrders('Open broker orders differ from the complete broker history')
+      return yield* Effect.fromResult(
+        unavailableOpenOrders('Open broker orders differ from the complete broker history'),
+      )
+    const missingStops: { readonly id: string; readonly order: Order; readonly parentId: string }[] = []
+    for (const [id, order] of expected) {
+      if (observed.has(id)) continue
+      const parent = order.parentBrokerOrderId === undefined ? undefined : historyOrders.get(order.parentBrokerOrderId)
+      if (
+        order.status !== OrderStatus.Held ||
+        order.orderType !== OrderType.StopLimit ||
+        order.updatedAt === undefined ||
+        parent?.status !== OrderStatus.Filled ||
+        parent.orderClass !== OrderClass.Bracket ||
+        parent.legs?.length !== 2 ||
+        !parent.legs.some((leg) => leg.orderType === OrderType.Limit && observed.has(leg.brokerOrderId))
+      )
+        return yield* Effect.fromResult(
+          unavailableOpenOrders('Open broker orders differ from the complete broker history'),
+        )
+      missingStops.push({ id, order, parentId: parent.brokerOrderId })
+    }
+    for (const { id, order, parentId } of missingStops) {
+      const confirmed = yield* orderById(id)
+      const value = { ...confirmed.value, parentBrokerOrderId: parentId }
+      if (
+        confirmed.value.legs !== undefined ||
+        (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
+        !sameHeldStop(order, value)
+      )
+        return yield* Effect.fromResult(
+          unavailableOpenOrders('Held broker stop differs from the complete broker history'),
+        )
+      observed.set(id, value)
+    }
     return { ...read, value: [...observed.values()] }
   })
 
@@ -118,6 +214,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
         readonly completedAt: string
         readonly generation: number
         readonly latestFillId: string | null
+        readonly retainedFeeVersion?: string
       }
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
@@ -125,10 +222,12 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
-  ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> =>
-    permit
+  ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
+    let capturedRetainedFeeVersion: string | undefined
+    return permit
       .withPermit(
         Effect.gen(function* () {
+          capturedRetainedFeeVersion = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
           if (
@@ -139,6 +238,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
           )
             previous = undefined
           const accountActivity = fresh.accountActivity
+          const retainedFeeWitnesses = accountActivity === undefined ? fresh.retainedFeeWitnesses : undefined
           let sampledFees:
             | {
                 readonly feeVersion: string
@@ -147,30 +247,62 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
               }
             | undefined
           const paperActivities =
-            accountActivity === undefined
-              ? undefined
-              : Effect.gen(function* () {
-                  const cut = yield* accountActivity
-                  if (verifiedFees?.feeVersion === cut.feeVersion)
-                    return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
-                  if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
-                  const fees = yield* readFeePages(fresh)
-                  const confirmed = yield* accountActivity
-                  const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
-                  if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
-                    return yield* observationUnavailable(
-                      'Alpaca Activity SSE and fee authority have not converged',
-                      undefined,
-                      BrokerPollFailureReason.SnapshotRejected,
-                    )
-                  if (pendingCashFeeCount === 0) verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
-                  sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
-                  return { cut: confirmed, ...sampledFees }
-                })
+            accountActivity !== undefined
+              ? ({
+                  _tag: 'Complete',
+                  read: Effect.gen(function* () {
+                    const cut = yield* accountActivity
+                    if (verifiedFees?.feeVersion === cut.feeVersion)
+                      return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
+                    if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
+                    const fees = yield* readFeePages(fresh)
+                    const confirmed = yield* accountActivity
+                    const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
+                    if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
+                      return yield* observationUnavailable(
+                        'Alpaca Activity SSE and fee authority have not converged',
+                        undefined,
+                        BrokerPollFailureReason.SnapshotRejected,
+                      )
+                    if (pendingCashFeeCount === 0) verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
+                    sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
+                    return { cut: confirmed, ...sampledFees }
+                  }),
+                } as const)
+              : retainedFeeWitnesses !== undefined
+                ? ({
+                    _tag: 'RetainedFees',
+                    read: Effect.gen(function* () {
+                      const witnesses = yield* retainedFeeWitnesses
+                      const fees = yield* readFeePages(fresh)
+                      const confirmed = yield* retainedFeeWitnesses
+                      const pendingCashFeeCount = pendingCashFees(witnesses.feeCounts, fees, startedAt, {
+                        allowUnwitnessedRows: true,
+                      })
+                      if (
+                        confirmed.feeVersion !== witnesses.feeVersion ||
+                        (capturedRetainedFeeVersion !== undefined &&
+                          capturedRetainedFeeVersion !== witnesses.feeVersion) ||
+                        pendingCashFeeCount === undefined
+                      )
+                        return yield* observationUnavailable(
+                          'Alpaca Activity SSE and fee authority have not converged',
+                          undefined,
+                          BrokerPollFailureReason.SnapshotRejected,
+                        )
+                      capturedRetainedFeeVersion = witnesses.feeVersion
+                      return { fees, pendingCashFeeCount }
+                    }),
+                  } as const)
+                : undefined
           if (previous !== undefined) {
             if (accountActivity === undefined) {
               const latest = yield* fresh.fillActivities({ pageSize: 1, direction: SortDirection.Descending })
               if (previous.latestFillId !== (latest.value.items[0]?.activityId ?? null)) previous = undefined
+              else if (retainedFeeWitnesses !== undefined) {
+                const witnesses = yield* retainedFeeWitnesses
+                if (previous.retainedFeeVersion !== witnesses.feeVersion) previous = undefined
+              }
             } else {
               const cut = yield* accountActivity
               if (
@@ -191,13 +323,16 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
             },
             { concurrency: 2 },
           )
+          const openOrders = yield* completeOpenOrders(
+            value.openOrders,
+            value.capture.snapshot.history.orders,
+            fresh.orderById,
+          )
           const completedAt = yield* currentUtcInstant
           const candidate = {
             ...value.capture,
             configuration: value.configuration,
-            openOrders: yield* Effect.fromResult(
-              completeOpenOrders(value.openOrders, value.capture.snapshot.history.orders),
-            ),
+            openOrders,
             startedAt,
             completedAt,
             observedAt: startedAt,
@@ -221,6 +356,9 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
                       completedAt: exit.value.completedAt,
                       generation: ticket.generation,
                       latestFillId: exit.value.recentFills.value.items[0]?.activityId ?? null,
+                      ...(capturedRetainedFeeVersion === undefined
+                        ? {}
+                        : { retainedFeeVersion: capturedRetainedFeeVersion }),
                     }
                   : undefined
             }),
@@ -250,6 +388,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
         }),
         Effect.withSpan('broker.observation.poll'),
       )
+  }
 })
 
 export const makeProjectedBrokerRead = (
@@ -261,12 +400,16 @@ export const makeProjectedBrokerRead = (
     return {
       ...fresh,
       projection: {
-        healthSnapshot: cached.pipe(Effect.tap(requireSettledCashFees)),
+        healthSnapshot: cached,
         fresh,
         invalidate,
         reconciliationSnapshot: observations.readForReconciliation.pipe(
-          Effect.map(({ observation, complete }) => ({ snapshot: observation.snapshot, complete })),
+          Effect.map(({ observation, ...cut }) => ({ snapshot: observation.snapshot, ...cut })),
         ),
+        isReconciliationCurrent: (cut, version) =>
+          typeof cut === 'symbol'
+            ? Effect.succeed(false)
+            : (observations.isReconciliationCurrent?.(cut, version) ?? Effect.succeed(false)),
         submissionSnapshot: (intentId) =>
           observations.readForSubmit(intentId).pipe(
             Effect.map((value) => ({

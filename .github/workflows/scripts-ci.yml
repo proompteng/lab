@@ -51,6 +51,12 @@ on:
       - 'docs/agents/leader-election-design.md'
       - 'docs/agents/agentctl-cli-design.md'
       - 'docs/documentation-authority.md'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'skills/**'
+      - '.agents/skills/**'
+      - 'devices/galactic/omni/**'
+      - 'services/bayn/src/**'
       - 'docs/runbooks/rook-ceph-client-ops-performance.md'
       - 'docs/nix-enabled-app-build-performance-rollout-plan.md'
       - 'devices/galactic/docs/bootstrap-argocd.md'
@@ -120,6 +126,12 @@ on:
       - 'docs/agents/leader-election-design.md'
       - 'docs/agents/agentctl-cli-design.md'
       - 'docs/documentation-authority.md'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'skills/**'
+      - '.agents/skills/**'
+      - 'devices/galactic/omni/**'
+      - 'services/bayn/src/**'
       - 'docs/runbooks/rook-ceph-client-ops-performance.md'
       - 'docs/nix-enabled-app-build-performance-rollout-plan.md'
       - 'devices/galactic/docs/bootstrap-argocd.md'
@@ -147,7 +159,8 @@ jobs:
   lint-and-test:
     uses: ./.github/workflows/common-monorepo.yml
     with:
-      bun-version: 1.4.2
+      # 1.4.3 fixes callbacks outliving isolated file globals under --parallel.
+      bun-version: 1.4.3
       node-version: 24.11.1
       install-command: |
         set -euo pipefail
@@ -161,12 +174,13 @@ jobs:
         echo "62d177feb18c9b6ffd636c8273aa82a6afc75a507d096ff951749df23c3176f9  ${RUNNER_TEMP}/alloy.zip" | sha256sum --check --strict
         unzip -q "${RUNNER_TEMP}/alloy.zip" -d "${RUNNER_TEMP}/alloy"
         sudo install "${RUNNER_TEMP}/alloy/alloy-linux-amd64" /usr/local/bin/alloy
-        bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/scripts --filter @proompteng/bumba --filter @proompteng/temporal-bun-sdk
+        bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/scripts --filter @proompteng/agents --filter @proompteng/bumba --filter @proompteng/temporal-bun-sdk
         bun run --filter @proompteng/temporal-bun-sdk build
       lint-command: bun run --filter @proompteng/scripts lint
       oxlint-command: bun run --cwd packages/scripts lint:oxlint
       oxlint-type-command: bun run --cwd packages/scripts lint:oxlint:type
       test-command: >-
         bunx tsc --noEmit --project packages/scripts/tsconfig.atlas.json &&
-        bun test --isolate --randomize packages/scripts/src &&
+        bun run --filter @proompteng/scripts typecheck:ontology &&
+        bun test --isolate --randomize --parallel=4 packages/scripts/src &&
         bun test scripts/jangar/validate-primitives.test.ts

@@ -4,16 +4,11 @@ import { makeJevDefinition, type JevDecisionEvidence } from './jev/decision'
 import type { JevContractError } from './jev/contract'
 import type { StrategyDefinition } from './strategy/core'
 import type { ChartEntryTarget } from './strategy/runtime-decision'
-import { decodeJevProtocol, defaultJevProtocolDocument, type JevProtocol } from './jev/protocol'
+import { decodeJevProtocol, defaultJevProtocolDocument, jevBehaviorHash, type JevProtocol } from './jev/protocol'
 import { Result } from 'effect'
 import type { makeRepeatedMomentumDefinition } from './strategy/repeated-momentum/decision'
-import { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
-import {
-  decodeIntradayAlphaPolicy,
-  intradayAlphaBehaviorHash,
-  makeIntradayAlphaPolicy,
-  type IntradayAlphaPolicy,
-} from './strategy/intraday-alpha/policy'
+import type { makeIntradayAlphaDefinition } from './strategy/intraday-alpha/decision'
+import { decodePureEtfPolicy, makePureEtfPolicy } from './strategy/intraday-alpha/policy'
 
 /** Shared Jev protocol supplying execution-model, market-profile, and session bounds. */
 export const loadSharedJevProtocol = () => decodeJevProtocol(defaultJevProtocolDocument)
@@ -24,17 +19,13 @@ export const makeJevStrategyRuntime = (protocol: JevProtocol, provenance: Runtim
     provenance,
   }) satisfies StrategyRuntime
 
+export const loadPureEtfPolicy = () =>
+  loadSharedJevProtocol().pipe(Result.flatMap((shared) => decodePureEtfPolicy(makePureEtfPolicy(shared))))
+
 /** The application root composes exactly one reviewed strategy implementation. */
 export const activeStrategyName = 'jev' as const
-export const activeStrategyBehaviorHash = intradayAlphaBehaviorHash
-export const loadActiveStrategyProtocol = () =>
-  loadSharedJevProtocol().pipe(Result.flatMap((shared) => decodeIntradayAlphaPolicy(makeIntradayAlphaPolicy(shared))))
-
-export const makeActiveStrategyRuntime = (policy: IntradayAlphaPolicy, provenance: RuntimeProvenance) =>
-  ({
-    definition: makeIntradayAlphaDefinition(policy),
-    provenance,
-  }) satisfies StrategyRuntime
+export const activeStrategyBehaviorHash = jevBehaviorHash
+export const loadActiveStrategyProtocol = loadSharedJevProtocol
 
 interface ChartStrategyRuntime {
   readonly definition: StrategyDefinition<
@@ -61,7 +52,8 @@ export const isRepeatedMomentumRuntime = (runtime: StrategyRuntime): runtime is 
   runtime.definition.parameters.schemaVersion === 'bayn.repeated-momentum-policy.v1'
 
 export const isIntradayAlphaRuntime = (runtime: StrategyRuntime): runtime is IntradayAlphaStrategyRuntime =>
-  runtime.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v2'
+  runtime.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v2' ||
+  runtime.definition.parameters.schemaVersion === 'bayn.intraday-alpha-policy.v3'
 
 export const strategyTradingProtocol = (runtime: StrategyRuntime): JevProtocol => {
   const parameters = runtime.definition.parameters

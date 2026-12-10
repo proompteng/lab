@@ -9,6 +9,7 @@ import {
   assessBacktestSession,
   backtestBrokerEvidenceConfig,
   backtestComparisonInput,
+  equityStopEvidenceIssues,
   prepareBacktest,
 } from '../intraday-replay/backtest'
 import { ReplayBrokerCheckpointSchema } from '../intraday-replay/broker-checkpoint'
@@ -24,7 +25,7 @@ import { replayDecisionReleaseAt } from '../intraday-replay/decision-latency'
 import { ReplayInferenceCallSchema } from '../intraday-replay/inference-timing'
 import { calculateReplayInferenceCosts, ReplayInferenceCostSummarySchema } from '../intraday-replay/inference-costs'
 import { ReconciliationStatus } from '../execution/contracts'
-import { validateRetainedReplayCalls } from '../intraday-replay/recorded-inference'
+import { validateReplayBatchInferenceCalls, validateRetainedReplayCalls } from '../intraday-replay/recorded-inference'
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import { decodeJevBatchPlan, decodeJevBatchResult, JevBatchPlanSchema, JevBatchResultSchema } from '../jev/batch'
 import { reproduceJevCandidateObservation } from '../jev/observation'
@@ -49,7 +50,7 @@ import { VerifiedReplayImage } from './replay-image'
 import type { ReplayExecutionReceiptSchema } from './replay-execution'
 import { FrozenControlReplaySchema, prepareFrozenControlReplay } from './frozen-control-replay'
 import { FrozenControlReportSchema, reproduceFrozenControlReport } from './frozen-control-report'
-import { ResearchStrategyEngine } from './strategy-binding'
+import { isAlphaBinding } from './strategy-binding'
 
 // The complete report is hashed first; this projection decodes only fields used by this verifier.
 const RetainedLatencyReportSchema = Schema.Struct({
@@ -351,6 +352,8 @@ export const bindLatencyStressSources = (
         return yield* fail('Latency report differs from its registered replay, retained costs or calibration')
 
       const windows = registration.calendar.sessions
+      const orders = report.brokerCheckpoint.state.orders
+      const hasEquityExecutionTape = input.equityExecutionTape !== undefined
       if (
         report.sessions.length !== windows.length ||
         report.brokerCheckpoint.state.sessionCloses.length !== windows.length ||
@@ -360,6 +363,11 @@ export const bindLatencyStressSources = (
         ))
       )
         return yield* fail('Latency report omits or substitutes registered sessions')
+      if (
+        equityStopEvidenceIssues(orders, hasEquityExecutionTape).length > 0 !==
+        report.issues.includes(BacktestIssue.MissingEquityStopEvidence)
+      )
+        return yield* fail('Latency report contradicts its retained equity stop evidence')
       let allSessionsComplete = true
       for (const [index, window] of windows.entries()) {
         const session = report.sessions[index]
@@ -405,6 +413,7 @@ export const bindLatencyStressSources = (
         })
         const issues = [
           ...assessed.issues,
+          ...equityStopEvidenceIssues(orders, hasEquityExecutionTape, window.closeAt),
           ...(modelCosts.unresolvedCallCount === 0 ? [] : [BacktestIssue.UnresolvedModelCost]),
           ...(session.allocatedDataCostMicros === null ? [BacktestIssue.UnresolvedDataCost] : []),
         ]
@@ -461,7 +470,7 @@ export const bindLatencyStressSources = (
         )
           return yield* fail('Latency release does not reproduce its original command, result and registered floor')
       }
-      const alpha = prepared.strategyBinding?.engine === ResearchStrategyEngine.IntradayAlpha
+      const alpha = isAlphaBinding(prepared.strategyBinding)
       if (report.schemaVersion !== 'bayn.backtest-report.v9') {
         if (prepared.strategyBinding === null)
           return yield* fail('Native alpha report requires its independently verified strategy binding')
@@ -560,80 +569,18 @@ export const bindLatencyStressSources = (
       }
       if (report.completion === 'COMPLETE') {
         yield* validateRetainedReplayCalls(input.inference.recording, report.inference.calls)
-        const available = new Map<string, (typeof report.inference.calls)[number][]>()
-        for (const call of report.inference.calls) {
-          const key = `${call.stage}:${call.requestHash}`
-          const entries = available.get(key) ?? []
-          entries.push(call)
-          available.set(key, entries)
-        }
-        const consume = (
-          stage: string,
-          requestHash: string,
-          responseHash: string | null,
-          status: 'RECEIVED' | 'FAILED',
-          start: string,
-          end: string,
-        ) => {
-          const entries = available.get(`${stage}:${requestHash}`)
-          const index =
-            entries?.findIndex((call) => {
-              const outcome = call.outcome
-              return (
-                call.simulatedStartedAt >= start &&
-                call.simulatedStartedAt <= end &&
-                outcome.status === status &&
-                (outcome.status === 'RECEIVED'
-                  ? outcome.inference.responseHash === responseHash
-                  : outcome.status === 'FAILED' && outcome.responseHash === responseHash)
-              )
-            }) ?? -1
-          if (entries === undefined || index < 0) return false
-          entries.splice(index, 1)
-          return true
-        }
-        for (const batch of report.batches)
-          for (const candidate of batch.result?.candidates ?? []) {
-            if (candidate.status !== 'RESOLVED') continue
-            const receipt = candidate.receipt
-            if (receipt?.outcome.status !== 'COMPLETED') continue
-            const completion = receipt.outcome.completion
-            const { disposition, visualRequestHash } = completion.handoff
-            if (disposition.status !== 'SOURCE_INFEASIBLE') {
-              const received = disposition.status !== 'VISUAL_FAILED'
-              const responseHash =
-                disposition.status === 'VISUAL_FAILED'
-                  ? disposition.failure.responseHash
-                  : disposition.visual.responseHash
-              if (
-                !consume(
-                  'CHART',
-                  visualRequestHash,
-                  responseHash,
-                  received ? 'RECEIVED' : 'FAILED',
-                  receipt.startedAt,
-                  receipt.completedAt,
-                )
-              )
-                return yield* fail('Latency report omitted or substituted a charged chart inference')
-            }
-            if (completion.jev.status === 'RECEIVED' || completion.jev.status === 'FAILED') {
-              if (
-                disposition.status !== 'READY' ||
-                !consume(
-                  'JEV',
-                  disposition.jevRequestHash,
-                  completion.jev.status === 'RECEIVED'
-                    ? completion.jev.inference.responseHash
-                    : completion.jev.responseHash,
-                  completion.jev.status,
-                  receipt.startedAt,
-                  receipt.completedAt,
-                )
-              )
-                return yield* fail('Latency report omitted or substituted a charged Jev inference')
-            }
-          }
+        yield* validateReplayBatchInferenceCalls(
+          report.batches.map((batch) => batch.result),
+          report.inference.calls,
+        ).pipe(
+          Result.mapError(
+            (cause) =>
+              new SystemAssessmentError({
+                message: `Latency report ${cause.message}`,
+                cause,
+              }),
+          ),
+        )
       }
       const reproducedEconomics =
         report.completion === 'COMPLETE' &&

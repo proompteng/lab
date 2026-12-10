@@ -68,11 +68,11 @@ import {
   compareOpeningCash,
   decideReconciliation,
   makeAccountingHistoryVerifier,
+  makeAccountingReceiptVerifier,
   projectIntentExpectations,
   reconciliationAlgebraFailureDetails,
   riskContextFromRow,
   validateReconciliationReadback,
-  verifyAccountingReceipts,
   type AccountingHistoryVerifier,
   type ReconciliationAlgebraFailure,
 } from '../reconciliation/algebra'
@@ -146,7 +146,7 @@ interface ComparisonReadPhase {
 
 export class ReconciliationStoreError extends Data.TaggedError('ReconciliationStoreError')<{
   readonly operation: 'bindings' | 'reconcile' | 'restrict-authority' | 'risk-context'
-  readonly failure: 'decode' | 'invariant' | 'ledger' | 'query'
+  readonly failure: 'decode' | 'invariant' | 'ledger' | 'preparation-contention' | 'query'
   readonly message: string
   readonly cause?: unknown
 }> {}
@@ -448,6 +448,7 @@ export const readFinalExecutionRiskContext = (
   sql: PgClient.PgClient,
   accountId: string,
   observedAt: string,
+  replayOpeningPeakMicros?: string,
 ): Effect.Effect<FinalExecutionRiskContext, ReconciliationStoreError> =>
   runStore(
     'risk-context',
@@ -464,7 +465,7 @@ export const readFinalExecutionRiskContext = (
             AND (transaction.occurred_at AT TIME ZONE 'America/New_York')::date = boundary.trading_date
         ), '0') AS daily_traded_notional_micros,
         (
-          ${peakEquityQuery(sql, accountId, observedAt)}
+          ${peakEquityQuery(sql, accountId, observedAt, replayOpeningPeakMicros)}
         ) AS peak_equity_micros
         FROM boundary
       `.pipe(Effect.flatMap(decodeFinalExecutionRiskContext))
@@ -491,19 +492,13 @@ export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: st
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz
           OR (data->'readEvidence'->>'observedAt')::timestamptz > ${reconciledAt}::timestamptz))`
 
-/** Called under the account writer fence; the current durable start reserves this cache version. */
-export const verifyBrokerStateVersion = (
+/** A candidate check has no reserved start. Final submission may exclude only its own. */
+export const brokerReconciliationVersionMatches = (
   sql: PgClient.PgClient,
   accountId: string,
   version: BrokerStateVersion,
-  intentId: string,
-  requireCryptoEntryFeeBound: boolean,
-): Effect.Effect<CryptoTakerFeeBps | null, ReconciliationStoreError> =>
-  runStore(
-    'risk-context',
-    Effect.gen(function* () {
-      const [row] = yield* sql<Record<string, unknown>>`
-    SELECT (
+  intentId: string | null,
+) => sql`(
       (SELECT reconciliation_id FROM reconciliations WHERE account_id = ${accountId}
         ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC LIMIT 1) = ${version.reconciliationId}
       AND EXISTS (SELECT 1 FROM reconciliations WHERE account_id = ${accountId}
@@ -516,7 +511,8 @@ export const verifyBrokerStateVersion = (
       AND NOT EXISTS (
         SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
         WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= ${version.reconciledAt}::timestamptz
-          AND NOT (mutation.intent_id = ${intentId} AND mutation.event_type = 'SUBMIT_STARTED')
+          AND NOT (${intentId}::text IS NOT NULL AND mutation.intent_id = ${intentId}
+            AND mutation.event_type = 'SUBMIT_STARTED')
       )
       AND (${currentAccountPostingBasis(sql, accountId, version.reconciledAt)})
       AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
@@ -528,7 +524,36 @@ export const verifyBrokerStateVersion = (
         AND recorded_at > ${version.reconciledAt}::timestamptz)
       AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
         AND status = 'POISONED')
-    ) AS valid
+    )`
+
+export const brokerReconciliationVersionIsCurrent = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+) =>
+  runStore(
+    'risk-context',
+    sql`SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, null)} IS TRUE AS valid`.pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ valid: Schema.Boolean })]), strictParseOptions),
+      ),
+      Effect.map(([row]) => row.valid),
+    ),
+  )
+
+/** Called under the account writer fence; the current durable start reserves this cache version. */
+export const verifyBrokerStateVersion = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+  intentId: string,
+  requireCryptoEntryFeeBound: boolean,
+): Effect.Effect<CryptoTakerFeeBps | null, ReconciliationStoreError> =>
+  runStore(
+    'risk-context',
+    Effect.gen(function* () {
+      const [row] = yield* sql<Record<string, unknown>>`
+        SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, intentId)} AS valid
   `.pipe(
         Effect.flatMap(
           Schema.decodeUnknownEffect(
@@ -567,8 +592,8 @@ export const verifyBrokerStateVersion = (
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v1'
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.intraday-alpha-policy.v1'
               AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44'))
-            OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v2'
-              AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.intraday-alpha-policy.v2'
+            OR (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3')
+              AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3')
               AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44'))
           )
           AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,schemaVersion}' = 'bayn.paper-account-snapshot.v2'
@@ -599,6 +624,7 @@ export const readReconciliationRiskContext = (
   accountId: string,
   reconciledAt: string,
   unknownMutationCount: number,
+  replayOpeningPeakMicros?: string,
 ): Effect.Effect<ReconciliationRiskContext, ReconciliationStoreError> =>
   runStore(
     'reconcile',
@@ -629,7 +655,7 @@ export const readReconciliationRiskContext = (
             ${firstSessionEquityQuery(sql, accountId, reconciledAt)}
           ) AS day_start_equity_micros,
           (
-            ${peakEquityQuery(sql, accountId, reconciledAt)}
+            ${peakEquityQuery(sql, accountId, reconciledAt, replayOpeningPeakMicros)}
           ) AS peak_equity_micros
         FROM boundary
         LEFT JOIN authority_state AS authority ON authority.singleton
@@ -672,8 +698,10 @@ export const makeReconciliation = (
   config: Pick<RuntimeConfig, 'tigerBeetle'>,
   writerFence: WriterFenceService,
   clock: DatabaseClock = postgresWallClock(sql),
+  replayOpeningPeakMicros?: string,
 ) => {
   const verifyAccountingHistory = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
+  const verifyAccountingReceipts = makeAccountingReceiptVerifier(config)
 
   const readAccountingPhase = (
     snapshot: BrokerSnapshot,
@@ -790,7 +818,7 @@ export const makeReconciliation = (
           decodeAccountingReceipt(accountingReceiptFromRow(row)),
         )
         const { exactReceipts, plans } = yield* Effect.suspend(() =>
-          fromDecision('reconcile', verifyAccountingReceipts(prepared, receipts, config)),
+          fromDecision('reconcile', verifyAccountingReceipts(prepared, receipts)),
         ).pipe(withObservedStage('bayn.reconciliation.accounting-receipt-verify'))
         const ledgerExact = yield* journal
           .verifyAccount(accountId, [
@@ -987,6 +1015,7 @@ export const makeReconciliation = (
           accountId,
           snapshot.reconciledAt,
           accounting.unknownMutationCount,
+          replayOpeningPeakMicros,
         ).pipe(withObservedStage('bayn.reconciliation.risk-context', { dependency: 'postgresql' }))
         return { reconciliation, metrics: comparison.metrics, accountingHash, riskContext }
       }),
@@ -1079,7 +1108,12 @@ export const makeReconciliation = (
         .pipe(
           Effect.mapError((cause) =>
             cause instanceof WriterFenceError
-              ? storeError('reconcile', 'query', 'Reconciliation preparation transaction failed', cause)
+              ? storeError(
+                  'reconcile',
+                  cause.failure === 'busy' ? 'preparation-contention' : 'query',
+                  'Reconciliation preparation transaction failed',
+                  cause,
+                )
               : cause,
           ),
         )

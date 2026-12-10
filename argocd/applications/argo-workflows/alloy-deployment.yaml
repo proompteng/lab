@@ -8,11 +8,14 @@ metadata:
     app.kubernetes.io/component: logging
 spec:
   replicas: 1
+  revisionHistoryLimit: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: argo-workflows-alloy
   template:
     metadata:
+      annotations:
+        observability.proompteng.ai/alloy-config-sha256: 0021bff497de19d8a97efcba53474421a6417317d654ef9991830df64d13f273
       labels:
         app.kubernetes.io/name: argo-workflows-alloy
         app.kubernetes.io/component: logging

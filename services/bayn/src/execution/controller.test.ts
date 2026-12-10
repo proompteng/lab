@@ -12,6 +12,7 @@ import {
   decideExecutionControllerActivation,
   decideExecutionDeploymentActivation,
   decideExecutionControllerDeactivation,
+  decideExecutionControllerRotation,
   decideExecutionControllerTick,
   executionControllerMaximumRecoveryWindow,
   executionControllerSuccessorPassCompleted,
@@ -91,7 +92,7 @@ describe('execution controller decisions', () => {
       expect(recovered.nextDueAt).toBeUndefined()
     },
   )
-  describe.each(['failed', 'pending', 'decision'] as const)(
+  describe.each(['failed', 'pending', 'decision', 'containment', 'database'] as const)(
     'broker recovery deadline after a %s observation',
     (kind) => {
       const at = (seconds: number) => new Date(Date.parse('2026-08-13T18:00:00.000Z') + seconds * 1_000).toISOString()
@@ -123,7 +124,8 @@ describe('execution controller decisions', () => {
                       result: 'FAILURE',
                       observedAt: completedAt,
                       operation: kind === 'decision' ? 'build-decision' : 'reconcile',
-                      failure: 'market-data',
+                      failure:
+                        kind === 'containment' ? 'operational' : kind === 'database' ? 'database' : 'market-data',
                       message: 'Broker observation is unavailable or invalidated by a mutation',
                       ...(kind === 'decision' ? { brokerObservationFailure: 'NO_ADMISSIBLE_CUT' as const } : {}),
                     }
@@ -180,6 +182,30 @@ describe('execution controller decisions', () => {
       expect(state.marketEligibleAt).toBeUndefined()
     },
   )
+
+  test('an expired close window is not awakened by market ticks', () => {
+    const observedAt = '2026-11-27T22:00:02.000Z'
+    const state = Result.getOrThrow(
+      completeExecutionControllerTick(
+        activated(),
+        { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 0 },
+        {
+          completedAt: observedAt,
+          observation: {
+            result: 'SUCCESS',
+            observedAt,
+            outcome: 'RECOVERED',
+            recoveryAction: 'WAITING',
+            waitReason: 'CLOSE_WINDOW_EXPIRED',
+          },
+          outcome: { ...completedResult.outcome, _tag: ExecutionControllerOutcome.Waiting },
+        },
+        sourceRevision,
+      ),
+    )
+    expect(state.nextDueAt).toBeUndefined()
+    expect(state.marketDataWakeSuppressed).toBe(true)
+  })
 
   test('successful progress replaces an earlier broker recovery deadline', () => {
     const nextWakeAt = '2026-08-13T18:00:42.000Z'
@@ -669,4 +695,61 @@ describe('execution controller decisions', () => {
       sourceRevision: nextSourceRevision,
     })
   })
+})
+
+test('only the active epoch can complete, rotate, and deactivate; the exact handoff can replay', () => {
+  const owner = activated()
+  const activationRequest = activation()
+  const deployment = {
+    schemaVersion: 'bayn.execution-deployment-activation.v2',
+    controllerKey,
+    planHash: nextPlanHash,
+    sourceRevision: nextSourceRevision,
+  } as const
+  const deactivation = {
+    schemaVersion: 'bayn.execution-controller-deactivation.v1',
+    controllerKey,
+    epoch: owner.epoch,
+    planHash,
+    sourceRevision,
+  } as const
+  const rotation = {
+    schemaVersion: 'bayn.execution-controller-rotation.v1',
+    deployment,
+    predecessor: deactivation,
+  } as const
+  const inactive = Result.getOrThrow(decideExecutionControllerDeactivation(owner, deactivation)).state
+  const tick = {
+    schemaVersion: 'bayn.execution-controller-tick.v1',
+    epoch: owner.epoch,
+    sequence: owner.nextSequence,
+  } as const
+  const replacement = Result.getOrThrow(decideExecutionControllerRotation(owner, rotation)).state
+  expect(Result.getOrThrow(decideExecutionControllerRotation(replacement, rotation))).toEqual({
+    _tag: 'Replayed',
+    state: replacement,
+  })
+  expect(Result.isFailure(decideExecutionControllerRotation(inactive, rotation))).toBe(true)
+  expect(
+    Result.isFailure(
+      decideExecutionControllerRotation(owner, { ...rotation, deployment: { ...deployment, controllerKey: planHash } }),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      decideExecutionControllerRotation(owner, {
+        ...rotation,
+        predecessor: { ...deactivation, epoch: owner.epoch + 1 },
+      }),
+    ),
+  ).toBe(true)
+  expect(Result.isFailure(completeExecutionControllerTick(inactive, tick, completedResult, sourceRevision))).toBe(true)
+  expect(Result.isFailure(completeExecutionControllerTick(replacement, tick, completedResult, sourceRevision))).toBe(
+    true,
+  )
+  expect(Result.isFailure(decideExecutionControllerActivation(inactive, activationRequest))).toBe(true)
+  expect(
+    Result.getOrThrow(decideExecutionControllerActivation(inactive, { ...activationRequest, epoch: inactive.epoch }))
+      ._tag,
+  ).toBe('Activated')
 })

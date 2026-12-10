@@ -16,6 +16,12 @@ Bayn remains fail-closed. A healthy pod, a clear alert, or a terminal cycle does
    ownership, not session readiness. `RECOVERY_ONLY`, `BLOCKED`, `INPUT_UNAVAILABLE`, `EVALUATION_UNAVAILABLE` and
    `DECISION_LAGGING` require investigation; ordinary `ABSTAINING` does not imply a system failure.
 
+For the Pure ETF strategy, distinguish an expired unused-entry lease from a missed signal. The 60-second lease still
+expires on its original deadline. Successor admission reuses the strategy's eligible checkpoint and the fresh broker
+calendar, so `ALREADY_TERMINAL` with `NO_ELIGIBLE_CANDIDATE` can wait until the next checkpoint without creating
+another minute-long attempt. `SIGNAL_WINDOW_OBSERVED` specifically identifies retained consumption. Source arrival
+is verified again when a new decision is built; this admission wait does not defer order, position or mutation recovery.
+
 ## Bounded session-opening verification
 
 Resolve the broker calendar's exact session date and opening instant in `America/New_York`, then convert each
@@ -259,6 +265,17 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynEgressProxyReplicaTargetMissed`: compare the `bayn-egress-proxy` Deployment's desired and available replicas.
   Preserve both stateless proxy replicas and their hostname spread so one node loss does not remove broker read
   connectivity. Do not bypass the proxy or broaden broker egress.
+- `BaynBrokerEgressTunnelFailures`: inspect `kubectl -n bayn logs -l app.kubernetes.io/name=bayn-egress-proxy -c squid --since=15m --tail=-1 --prefix`
+  for `TCP_TUNNEL/503` and compare the affected hosts and pods. TCP readiness does not prove upstream connectivity.
+  The native access fields are followed by Squid's `error` code and `dns_ms`, the DNS lookup time in milliseconds.
+  In `bayn_egress_proxy_connect_failures_total`, `ERR_DNS_FAIL` and `ERR_CONNECT_FAIL` identify the failure Squid
+  reported; `other` includes all other codes and logs predating the added fields. A 503 alone does not identify the
+  underlying cause. Correlate with broker-feed and execution-controller logs and provider status. Alloy seeds a zero
+  at the creation time of each counter, so the first scrape can count a burst. The alert excludes logs older than
+  five minutes at collection time; recent replay can still count. Use the original timestamps in Loki for incident
+  timelines, not the counter.
+  Verify fresh authenticated broker reads, exact reconciliation, and the next controller deadline after recovery.
+  Do not bypass egress restrictions or alter execution authority to recover connectivity.
 - `BaynBrokerFeedUnavailable`: verify the single `bayn-broker-feed` pod's account check, authenticated WebSocket,
   exact source revision, and `bayn.broker-source-projection.v1` acknowledgement. Readiness proves connection and
   durable source acceptance only; use PostgreSQL source/projection evidence and canonical reconciliation before
@@ -350,6 +367,12 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynRuntimeDegraded`: inspect `operational`, all `dependencies` (including `cycleRunner`), `autonomousCycleLoop`,
   and the broker read/account-binding facts in `GET /v1/status`. Restore the failed dependency or the existing scoped
   loop; do not bypass OBSERVE or create a replacement scheduler.
+- `CASH_FEES_PENDING`: Alpaca's stream can report cash fees before REST provides the authoritative records.
+  When this is the only blocker, Bayn reports `cycle.condition=WAITING` and `executionSession.condition=BLOCKED`
+  without a cycle-failed or runtime-degraded page. A fresh broker cut with settled fees and exact reconciliation
+  are still required to resume submissions. The execution-window alert still checks readiness for a verified
+  submission window. If the wait persists, inspect the broker observation and the account activities; never
+  bypass the fee gate. A broker-snapshot wait is recorded as `outcome="pending"`, not a failure.
 - `BaynRepeatedEntryExpiry`: inspect the last ten minutes of durable cycle outcomes and their original deadlines.
   This alert observes at least five changes to a replica's latest terminal timestamp while all sampled terminal
   reasons remain `BLOCKED_UNUSED_ENTRY_EXPIRED`, within its current submission window and with fresh projection

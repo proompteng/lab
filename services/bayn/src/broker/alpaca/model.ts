@@ -13,7 +13,8 @@ import type { BrokerProvider } from '../connection'
 import type { EquityProviderSession } from '../../equity-hours'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
 import { BrokerReadError } from './failures'
-import type { ObservedBrokerState } from './observed-snapshot'
+import type { BrokerObservationCut, ObservedBrokerState } from './observed-snapshot'
+import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 
 import type { CashReportingQuantum } from './cash-reporting'
 import { CryptoFeeTierSchema, type CryptoFeeTier } from '../crypto-fees'
@@ -147,6 +148,11 @@ export enum AssetStatus {
   Inactive = 'inactive',
 }
 
+export enum AssetBorrowStatus {
+  EasyToBorrow = 'easy_to_borrow',
+  HardToBorrow = 'hard_to_borrow',
+}
+
 export type AssetObservationExchange = Exclude<AssetExchange, AssetExchange.Empty>
 
 export enum PositionSide {
@@ -266,6 +272,7 @@ export interface Account {
   readonly buyingPowerMicros: string
   readonly accountBlocked: boolean
   readonly tradingBlocked: boolean
+  readonly transfersBlocked?: boolean
   readonly tradeSuspendedByUser: boolean
   readonly shortingEnabled?: boolean
   readonly observedAt: string
@@ -374,6 +381,11 @@ export interface MarketCalendarQuery {
   readonly end: string
 }
 
+export enum AssetReadPurpose {
+  EntryEligibility = 'entry-eligibility',
+  ExecutionAuthorization = 'execution-authorization',
+}
+
 export interface AssetObservation {
   readonly schemaVersion: typeof assetObservationSchemaVersion
   readonly source: typeof assetObservationSource
@@ -478,15 +490,23 @@ export interface BrokerSubmissionSnapshot {
   readonly openOrders: ReadResult<readonly Order[]>
 }
 
+/** Replay brokers retain their observation cut in process. */
+export type BrokerReconciliationCut = BrokerObservationCut | symbol
+
 export interface BrokerReadProjection {
   readonly healthSnapshot?: Effect.Effect<ObservedBrokerState, BrokerReadError>
   readonly reconciliationSnapshot: Effect.Effect<
     {
       readonly snapshot: StableBrokerSnapshot
       readonly complete: Effect.Effect<void, BrokerReadError>
+      readonly cut?: BrokerReconciliationCut
     },
     BrokerReadError
   >
+  readonly isReconciliationCurrent?: (
+    cut: BrokerReconciliationCut,
+    version: BrokerStateVersion,
+  ) => Effect.Effect<boolean, BrokerReadError>
   readonly submissionSnapshot: (intentId: string) => Effect.Effect<BrokerSubmissionSnapshot, BrokerReadError>
   readonly fresh: BrokerReadShape
   readonly invalidate: Effect.Effect<void>
@@ -497,7 +517,10 @@ export interface BrokerReadShape {
   readonly projection?: BrokerReadProjection
   readonly account: Effect.Effect<ReadResult<Account>, BrokerReadError>
   readonly accountConfiguration: Effect.Effect<ReadResult<AccountConfigurationObservation>, BrokerReadError>
-  readonly assetBySymbol: (symbol: string) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
+  readonly assetBySymbol: (
+    symbol: string,
+    purpose: AssetReadPurpose,
+  ) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
   readonly positions: Effect.Effect<ReadResult<readonly Position[]>, BrokerReadError>
   readonly orders: (query?: OrdersQuery) => Effect.Effect<ReadResult<readonly Order[]>, BrokerReadError>
   readonly orderById: (orderId: string) => Effect.Effect<ReadResult<Order>, BrokerReadError>
@@ -505,6 +528,7 @@ export interface BrokerReadShape {
   readonly feeActivities: (query?: FeeActivitiesQuery) => Effect.Effect<ReadResult<FeeActivityPage>, BrokerReadError>
   readonly fillActivities: (query?: FillActivitiesQuery) => Effect.Effect<ReadResult<FillActivityPage>, BrokerReadError>
   readonly accountActivity?: Effect.Effect<import('../activities').AccountActivityCut, BrokerReadError>
+  readonly retainedFeeWitnesses?: Effect.Effect<import('../activities').RetainedFeeWitnesses, BrokerReadError>
   readonly marketCalendar: (
     query: MarketCalendarQuery,
   ) => Effect.Effect<ReadResult<MarketCalendarObservation>, BrokerReadError>
@@ -555,6 +579,7 @@ export const AccountResponseSchema = Schema.Struct({
   crypto_tier: Schema.optionalKey(Schema.NullOr(CryptoFeeTierSchema)),
   account_blocked: Schema.Boolean,
   trading_blocked: Schema.Boolean,
+  transfers_blocked: Schema.optionalKey(Schema.Boolean),
   trade_suspended_by_user: Schema.Boolean,
   shorting_enabled: Schema.optionalKey(Schema.Boolean),
 })
@@ -602,11 +627,16 @@ export const AssetResponseSchema = Schema.Struct({
   fractionable: Schema.Boolean,
   marginable: Schema.optionalKey(Schema.Boolean),
   shortable: Schema.optionalKey(Schema.Boolean),
-  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
+  borrow_status: Schema.optionalKey(Schema.NullOr(Schema.String)),
   min_order_size: Schema.optionalKey(Decimal),
   min_trade_increment: Schema.optionalKey(Decimal),
   price_increment: Schema.optionalKey(Decimal),
   attributes: Schema.optionalKey(Schema.NullOr(Schema.Array(NonEmptyString))),
+})
+
+export const RetainedAssetResponseSchema = Schema.Struct({
+  ...AssetResponseSchema.fields,
+  easy_to_borrow: Schema.optionalKey(Schema.Boolean),
 })
 
 const OrderLeafResponseSchema = Schema.Struct({

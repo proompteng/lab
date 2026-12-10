@@ -438,7 +438,10 @@ fn control_activity(method: &str, body: &[u8]) -> Result<crate::activity::Contro
                 | "thread/list"
                 | "thread/read"
                 | "thread/turns/list"
-                | "thread/items/list" => ControlActivity::Observation,
+                | "thread/items/list"
+                | "tengri/operation"
+                | "tengri/pending"
+                | "tengri/reconcileOperation" => ControlActivity::Observation,
                 _ => ControlActivity::Interaction,
             })
         }
@@ -462,6 +465,9 @@ mod activity_tests {
             "thread/read",
             "thread/turns/list",
             "thread/items/list",
+            "tengri/operation",
+            "tengri/pending",
+            "tengri/reconcileOperation",
         ] {
             let body = super::super::rpc::proto::CodexRequest {
                 method: call.into(),

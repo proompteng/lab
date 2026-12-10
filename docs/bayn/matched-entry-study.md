@@ -1,6 +1,6 @@
 # Matched Jev entry experiment
 
-`services/bayn/tools/matched-entry-study.ts` tests one frozen question: does retained Jev entry selection add value
+`services/bayn/tools/research/execution/matched-entry-study.ts` tests one frozen question: does retained Jev entry selection add value
 over immediately executable positive benchmark-relative momentum on the same observed opportunities? It runs entirely offline and
 never calls a provider, places orders, changes safeguards or promotes a strategy.
 
@@ -93,16 +93,44 @@ Independent review must still establish that the witness is the complete native 
 does not prove that provenance. Missing historical witnesses remain `null` and incomplete. Do not manufacture them
 from a selected subset, reuse another session's witness or relabel an old report.
 
-Use the native inference-cost report with request/receipt/resolution coverage and effective-dated tariffs.
-Allocate every entry call, including abstentions, failures and unselected symbols. Missing/unpriced calls remain
-unknown: an unpriced known subtotal of zero is not zero expense. Carry missing coverage in `unresolvedCount`.
-Shared infrastructure, data and subscription allocations need explicit witnessed scope; otherwise use `null`.
-These are witnessed allocation scenarios, not invoice reconciliation. Hashes establish identity; review the
-allocation's source joins and accounting scope independently.
+Use reviewed inference cost evidence with request, receipt and resolution coverage. Allocate every entry call,
+including abstentions, failures and unselected symbols. Request usage and tariff estimates can help review coverage
+but do not establish posted costs. Shared infrastructure, data and subscription allocations need explicit witnessed
+scope. Keep unsupported expenses `null`. For a supported subtotal with unresolved coverage, record the subtotal
+and `unresolvedCount`; even a subtotal of zero remains unknown for net returns until coverage is complete.
 
-Every referenced witness is read and hashed as raw bytes, including latency, capacity, zero-batch inventories and
-both cost allocations. Missing, unreadable or changed files fail the command before evaluation. Timing and native
-decision decoders consume those same verified bytes without rereading a mutable path.
+For each non-null cost, retain a `bayn.matched-entry-cost-witness.v1` JSON receipt with `schemaVersion`, `batchId`,
+`sessionDate`, `kind` (`INFERENCE` or `SHARED_OPERATING`), `costMicros`, `unresolvedCount` and
+`sourceEvidenceHash`. The inline claim's `evidenceHash` pins the receipt. List both the receipt and its reviewed
+source by byte hash and path in `witnesses`. One source can support several receipts, but each receipt must match
+its retained entry batch and session, cost category, amount and unresolved count. Incoming retained hashes must stay
+disjoint across study roles—registration latency and capacity calibrations, inventories, timing and decision witnesses,
+cost allocation receipts, cost sources, the study source receipt, arrivals archive, input and registration. Cost
+sources must be non-empty bytes (and non-empty JSON when JSON-encoded) and cannot be or contain an undeclared or
+nested allocation receipt or another study artifact. Complete or certified-zero claims (`unresolvedCount: 0`) are
+rejected when a recognized Bayn inference-expense or operating-cost source (or explicit source status) declares
+incomplete invoice reconciliation, metered coverage, allocation coverage or effective total, fails canonical schema,
+internal reconciliation or report-hash verification, or disagrees with the study account, claimed session or category.
+Recognized reconciled Bayn session sources (`bayn.operating-cost-report.v2`, `bayn.inference-economic-report.v1` and
+`bayn.operating-cost-evidence.v1`, plus multi-session `validateOperatingCostWindow` checks across operating-cost
+evidence) bind exact cost-kind totals (`INFERENCE` to the invoiced `INFERENCE` category and `SHARED_OPERATING` to
+`DATA + INFRASTRUCTURE + RESEARCH`): excess or double allocation above a reconciled source total is always rejected, and
+when all entry batches of a covered session cohort claim complete costs (`unresolvedCount: 0`) their summed allocations
+must conserve the reconciled total (preventing forged certified-zero or under-allocated claims from a positive
+reconciled source while preserving true source-certified zero when the reconciled total is `0`). Partial cohorts
+(omitted, unwitnessed, mismatched, early or nonterminal session inventory, or sessions with missing or partial batch costs) are
+bounded above by the reconciled total without falsely requiring the partial cohort to allocate the whole session, and
+remain `INCOMPLETE`. Reviewed opaque invoice or evidence packets remain accepted for diagnostic inspection where role
+and status are bound, but an opaque file hash is not numeric proof of a conserved total and keeps qualification
+incomplete (`unreconciled-cost-source:<sessionDate>:<kind>`). Supported partial subtotals (`unresolvedCount > 0`) remain
+preserved in `costReceipts` with unknown (`null`) final pair cost. A certified zero needs the same evidence as a
+positive amount. The report retains verified receipts and both digests in `costReceipts`, including partial coverage,
+without copying source paths or contents.
+
+Independently review the source, its joins and accounting scope, then pin the input byte SHA-256. The CLI verifies
+identity and matching claims; matching hashes do not establish provenance, tariff accuracy or invoice reconciliation.
+Do not relabel estimates as posted expense. Missing, unreadable or changed evidence files fail before evaluation.
+Timing and native decision decoders consume the same verified bytes without rereading a mutable path.
 
 Every original native observation remains independently validated. Its selected bars, quotes, trades, feature
 payloads (including optional technical indicators), model-relevant session/window context and exact source
@@ -112,28 +140,31 @@ offset and full producer payload must agree. Timestamp spellings are compared as
 integer nanoseconds; one-nanosecond changes still fail. Native receipt sequence and provenance are preserved.
 Reconstructed/REST sources remain development diagnostics and cannot complete the experiment because original stream
 availability is unobserved. The full source is hash/cut/order validated and consumed before writing a report.
-Both captured-Kafka and original-capture sources retain their own independently pinned receipt and arrival contracts;
-recognizing either transport does not waive source verification, session coverage or any other completeness witness.
+Native observations need the original worker capture from the same consumer epoch. The study advances to the
+retained projection sequence and checks the next offsets of the snapshot's partitions, including untouched partitions
+at their bootstrap offsets. It records which consumer sequence reproduced each original cut. An ordinary replay poll
+can consume later arrivals from the same millisecond. Native observation checks run before those polls. A partition
+watermark that advanced beyond what the journal can prove leaves the cut unresolved. Other captured sources can
+still support diagnostics when the native frontier is unavailable.
 Candidate exclusions remain in the report; omitted entire batches fail the independent inventory gate.
 
 ### Timing and report versions
 
-Definition and report are `bayn.matched-entry-definition.v9` and `bayn.matched-entry-study.v9`. Input is v2;
-registration is v2 with the new definition hash, native millisecond timing contract and frozen profit-target lifecycle. Old input contracts and registrations are rejected.
+Definition and report are `bayn.matched-entry-definition.v11` and `bayn.matched-entry-study.v11`. Input and
+registration are v2. Freeze the new definition hash and reviewed source revision before evaluating a new study.
 Historical reports retain their original identities and must not be relabeled as prospective evidence.
-Version 9 corrects the native cycle identity comparison; it does not change entry selection, execution, costs or
-acceptance thresholds. Freeze the new definition hash and reviewed source revision before a new evaluation.
+Version 11 binds each non-null cost to its allocation receipt and source bytes. It preserves version 10's
+reproducible native observation cuts and original consumer sequences, and does not change qualification policy.
 
 The in-process recorder and its interval replay API have been removed. Producing new timing witnesses through that
 path is unavailable. The [market-data archive boundary](market-data-archive.md) keeps its replacement outside trading;
 an independent Kafka archive cannot reconstruct the trading worker's original arrival or decision-commit clocks.
 
-The native `bayn.jev.batch-plan` trace span now carries `bayn.entry_timing.batch_id`, `observation_hash`,
-`snapshot_hash`, and the worker's actual `input_available_at`. For current momentum-first entry batch v6, it also carries
-`deterministic_selected_at`, observed after the existing ranking and batch construction finish and before inference
-admission. This includes the actual observation-persistence delay; it is not a hypothetical earlier computation.
-The selected control symbol must be reproduced from the same retained snapshot with `jevMomentumEntryCandidates`.
-No extra ranking, database write, archive upload, or research RPC is added to execution.
+The native `bayn.jev.batch-plan` trace span carries `bayn.entry_timing.batch_id`, `observation_hash`,
+`snapshot_hash`, and the worker's actual `input_available_at`. Entry batch v8 also carries
+`deterministic_selected_at`, observed after batch construction and before inference admission. This includes
+the actual observation-persistence delay. The exporter runs `momentumControlCandidates` offline when the
+same retained snapshot includes the required benchmark scope.
 
 The native `bayn.jev.entry-decision-binding` span identifies the decision and exact batch completion. Its PostgreSQL
 children inherit those identities. Cycle-pass, planning, binding, writer-fence and COMMIT stages also carry
@@ -162,31 +193,36 @@ The [incremental-value audit](jev-incremental-audit.md) explains why selection a
 
 ### Export a retained native timing witness
 
-`services/bayn/tools/entry-timing-export.ts` derives the v2 timing receipt from one independently retained
-Tempo trace query response and the exact committed native execution-decision document. It runs offline, reproduces
+`services/bayn/tools/research/execution/entry-timing-export.ts` derives the v2 timing witness from the retained original
+Tempo responses for planning and binding and the exact committed native execution-decision document. It runs offline, reproduces
 the current native decision and momentum selection, and has no database, broker or model client.
+
+Use the Node build pinned by the repository's `nix develop` shell for the compiled timing, benchmark, and
+matched-study commands. Box request hashes include compressed PNG bytes, so reproducing them requires the pinned
+zlib build even when another distribution reports the same Node version.
 
 ```sh
 bun run --filter @proompteng/bayn build:research
 node services/bayn/dist/research/entry-timing-export.js \
-  --trace /private/tempo-trace.json --trace-sha256 <pinned-original-trace-sha256> \
+  --planning-trace /private/planning-trace.json --planning-trace-sha256 <pinned-planning-trace-sha256> \
+  --binding-trace /private/binding-trace.json --binding-trace-sha256 <pinned-binding-trace-sha256> \
   --decision /private/native-decision.json --decision-sha256 <pinned-original-decision-sha256> \
   --source-revision <instrumented-worker-source-revision> \
   --output /private/new-timing-directory
 ```
 
-Run the compiled exporter with the pinned Node runtime that produces native chart receipts. Bun's PNG compression
-produces different image bytes, so direct Bun execution cannot reproduce retained production request hashes.
+Each file must contain the original JSON for one trace from Tempo's `/api/traces/<traceId>` query endpoint. The
+`batches` envelope uses canonical protobuf base64 identifiers and string enums. The command validates all three
+input hashes before decoding. Each input is limited to 16 MiB and each trace to 10,000 spans. Preserve the private
+original files, capture and review seals, and exporter code revision to establish independent capture.
 
-The trace must be the original JSON returned by Tempo's `/api/traces/<traceId>` query endpoint: a `batches` envelope,
-canonical protobuf base64 trace/span identifiers and string enums. This is a Tempo query representation, not the
-different OTLP/JSON ingestion wire format. The command validates both input hashes before decoding those same bytes;
-each input is limited to 16 MiB and the trace to 10,000 spans. It rejects malformed or duplicate identities and
-attributes. Preserve the private original files, capture/review seals and exporter code revision; hashes do not prove
-that a trace or native document was independently captured.
-
-The native planning and accepted binding must belong to the same successful cycle pass, source revision and worker
-instance. The command requires exactly one successful direct writer-fence child of that binding and one successful
+The planning span and accepted binding must each descend from a successful native cycle pass and share the same
+source revision, worker instance and batch identity. Deferred inference typically records them in separate passes.
+Bayn records `bayn.stage.outcome=succeeded` on each successful stage. The timing exporter requires that outcome
+on each selected span and rejects an OTLP error. Effect uses the default OTLP status for successful stages, so
+captures without the Bayn outcome marker cannot establish success.
+If both spans appear in one trace, provide the same original file and hash for both inputs. Different responses for
+one trace ID are rejected. The command requires exactly one successful direct writer-fence child of the binding and one successful
 COMMIT child of the fence, matching the exact native decision, batch and result. Replays, rejected bindings, rollback,
 missing or ambiguous spans, foreign processes, inconsistent ancestry and conflicting clocks fail without a completed
 export. Valid native abstentions can supply timing; unavailable inference or an uncommitted batch cannot.
@@ -203,11 +239,45 @@ The receipt retains both the original trace nanoseconds and explicit native wall
 receipts remain historical artifacts and cannot supply a v2 witness through a fallback.
 
 The new directory has mode `0700`, with `timing.json` and `receipt.json` at `0600`. Existing destinations are never
-overwritten. The `bayn.jev-entry-timing-export.v2` receipt binds both input byte hashes, the timing-file hash, exact
+overwritten. The `bayn.jev-entry-timing-export.v3` receipt binds all input byte hashes, the timing-file hash, exact
 selected trace/span identities and nanosecond boundaries, native clock intervals and commitment upper bound. A directory
 without a complete receipt is an incomplete attempt. The command prints only output receipt metadata.
 Pin the raw `timing.json` hash as the matched input's `evidenceHash`, and the original native-decision file hash as
 `decisionEvidenceHash`; copy the timing fields from that verified receipt into the inline witness.
+System assessment uses `planningTraceHash` and `bindingTraceHash` in each `entryTimingSources` descriptor.
+
+## Independent SPY benchmark for v44
+
+The v44 equity observation can contain only its candidates. To recover the SPY-relative selection from an original
+arrival journal, use the benchmark exporter on a clean checkout.
+
+```sh
+node services/bayn/dist/research/entry-benchmark-export.js \
+  --input /private/benchmark-input.json --input-sha256 <input-hash> \
+  --arrivals /private/capture/arrivals.ndjson.gz \
+  --source-receipt /private/capture/source-receipt.json --source-receipt-sha256 <receipt-hash> \
+  --output /private/benchmark-receipt.json
+```
+
+The `bayn.jev-entry-benchmark-input.v1` file contains `replayRevision`, the verified capture's `source.json` object
+as `source`, and `decisions` in native cutoff order. Each decision entry contains the original private file's `path`
+and `sha256`. Supply the original journal of the same worker epoch. Producer-time archives and delayed SIP cannot
+establish IEX availability at that cut.
+
+The exporter reproduces the original market inputs and constructs the SPY comparator using arrivals visible at the
+native observation time and sequence. It checks the benchmark's quote, lookback trade, rolling feature, and ending bar.
+The archived worker frontier can include later arrivals. The exporter verifies its exact sequence and partition
+offsets before the retained inference completion and keeps those later arrivals out of both snapshots.
+
+The `bayn.jev-entry-benchmark-export.v2` receipt binds the two snapshots, the original decision and observation,
+the visible consumer and projection sequences, and the verified worker frontier. `momentumSymbol: null` records an
+abstention after a valid comparison. Missing evidence fails the export. Keep the `UNQUALIFIED` selection receipt
+with the `timing.json` receipt and original decision as separate immutable inputs.
+
+The exporter accepts verified native long, short, and abstaining decisions. A snapshot outside the required
+benchmark scope can supply native timing with `deterministicSymbol: null`. The export receipt records that
+control selection is unavailable. The long-only matched study still requires original benchmark evidence
+and rejects selected shorts.
 
 An export establishes only observed entry timing. It remains `UNQUALIFIED` and does not provide complete source,
 session or controller coverage, latency/capacity calibration, cost allocations or profitability evidence. Every

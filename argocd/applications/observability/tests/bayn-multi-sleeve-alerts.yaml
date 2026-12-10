@@ -1,0 +1,136 @@
+rule_files:
+  - rules.yaml
+evaluation_interval: 30s
+tests:
+  - name: Black Friday broker preflight failure cadence fires within five minutes
+    interval: 30s
+    input_series:
+      # The OTLP failure series starts at 1, not at an initialized zero.
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.reconciliation.broker-snapshot",outcome="failed",instance="worker-a"}
+        values: '_ 1+1x8 9+0x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts:
+          - exp_labels: &burst_labels
+              namespace: bayn
+              service: bayn-execution-controller
+              team: trading
+              severity: critical
+              notify: email
+            exp_annotations: &burst_annotations
+              summary: Bayn execution controller is repeatedly failing a stage
+              description: A cycle pass, broker reconciliation stage, or liquidation snapshot read recorded an estimated four or more failures or interruptions per three minutes for one minute. Compare the stage rates, controller observations and corresponding worker logs before intervening.
+              runbook_url: docs/runbooks/bayn-cycle-operations.md
+              dashboard_url: https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
+      - eval_time: 8m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts: []
+
+  - name: close quote retries fire even when the enclosing cycle pass succeeds
+    interval: 30s
+    input_series:
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.market-data.snapshot",operation="LIQUIDATION",outcome="failed",source_revision="a"}
+        values: '_ 18+18x10'
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.execution.cycle-pass",outcome="succeeded",source_revision="a"}
+        values: '0+18x20'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts:
+          - exp_labels: *burst_labels
+            exp_annotations: *burst_annotations
+
+  - name: repeated cycle-pass interruptions across workers keep one alert identity
+    interval: 30s
+    input_series:
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.execution.cycle-pass",outcome="interrupted",instance="worker-a",source_revision="old"}
+        values: '0+1x20'
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.execution.cycle-pass",outcome="failed",instance="worker-b",source_revision="new"}
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts:
+          - exp_labels: *burst_labels
+            exp_annotations: *burst_annotations
+
+  - name: pending broker snapshots, healthy volume, entry reads and single nested errors do not page
+    interval: 30s
+    input_series:
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.execution.cycle-pass",outcome="succeeded"}
+        values: '0+18x20'
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.market-data.snapshot",operation="SIGNAL",outcome="failed"}
+        values: '0+18x20'
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.reconciliation.broker-snapshot",outcome="failed"}
+        values: '8+0x7 9+0x12'
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.reconciliation.broker-snapshot",outcome="pending"}
+        values: '0+1x20'
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn-execution-controller",stage="bayn.execution.cycle-pass",outcome="failed"}
+        values: '42+0x7 43+0x3 0+0x8'
+      - series: bayn_operation_duration_seconds_count{namespace="bayn",service="bayn",stage="bayn.execution.cycle-pass",outcome="failed"}
+        values: '0+18x20'
+      - series: bayn_operation_duration_seconds_count{namespace="other",service="bayn-execution-controller",stage="bayn.execution.cycle-pass",outcome="failed"}
+        values: '0+18x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: BaynExecutionControllerErrorBurst
+        exp_alerts: []
+
+  - name: Auto Ontology short replacement and scaled-to-zero Deployments remain quiet
+    interval: 30s
+    input_series:
+      - series: kube_deployment_spec_replicas{job="kube-state-metrics",namespace="auto-ontology",deployment="auto-ontology-mcp"}
+        values: '1+0x20'
+      - series: kube_deployment_status_replicas_available{job="kube-state-metrics",namespace="auto-ontology",deployment="auto-ontology-mcp"}
+        values: '0+0x8 1+0x11'
+      - series: kube_deployment_spec_replicas{job="kube-state-metrics",namespace="auto-ontology",deployment="intentionally-scaled-down"}
+        values: '0+0x20'
+      - series: kube_deployment_status_replicas_available{job="kube-state-metrics",namespace="auto-ontology",deployment="intentionally-scaled-down"}
+        values: '0+0x20'
+      - series: kube_deployment_spec_replicas{job="kube-state-metrics",namespace="other",deployment="auto-ontology-mcp"}
+        values: '1+0x20'
+      - series: kube_deployment_status_replicas_available{job="kube-state-metrics",namespace="other",deployment="auto-ontology-mcp"}
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: AutoOntologyDeploymentUnavailable
+        exp_alerts: []
+
+  - name: sustained partial readiness is strictly advisory and clears on recovery
+    interval: 30s
+    input_series:
+      - series: kube_deployment_spec_replicas{job="kube-state-metrics",namespace="auto-ontology",deployment="auto-ontology-mcp"}
+        values: '2+0x20'
+      - series: kube_deployment_status_replicas_available{job="kube-state-metrics",namespace="auto-ontology",deployment="auto-ontology-mcp"}
+        values: '1+0x11 2+0x8'
+    alert_rule_test:
+      - eval_time: 4m30s
+        alertname: AutoOntologyDeploymentUnavailable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AutoOntologyDeploymentUnavailable
+        exp_alerts:
+          - exp_labels:
+              namespace: auto-ontology
+              deployment: auto-ontology-mcp
+              service: auto-ontology
+              team: platform
+              advisory: "true"
+              severity: warning
+            exp_annotations:
+              summary: Auto Ontology deployment auto-ontology-mcp is below its replica target
+              description: Available replicas have remained below the desired count for five minutes. This advisory signals degraded collective knowledge availability, not a trading-critical outage or execution gate.
+              dashboard_url: https://grafana.ide-newton.ts.net/d/bayn-multi-sleeve-operations
+      - eval_time: 6m
+        alertname: AutoOntologyDeploymentUnavailable
+        exp_alerts: []

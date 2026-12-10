@@ -1,3 +1,4 @@
+import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
@@ -8,15 +9,18 @@ import {
   IntradayAlphaObservationSchema,
   reproduceIntradayAlphaObservation,
 } from '../strategy/intraday-alpha/observation'
-import { ResearchStrategyEngine, type ResearchStrategyBinding } from '../system-assessment/strategy-binding'
+import { makeIntradayAlphaTrailingBaselineQuery } from '../strategy/intraday-alpha/policy'
+import { isAlphaBinding, type ResearchStrategyBinding } from '../system-assessment/strategy-binding'
 import type { AlphaBaselineSource } from '../system-assessment/alpha-observation-witness'
 import type { PreparedAlphaBaselineSource } from '../system-assessment/alpha-baseline-witness'
 import { prepareReplayAlphaBaselineSources, selectReplayAlphaBaselineSource } from './alpha-baseline'
 import { prepareReplayAlphaBaselinePreparations, selectReplayAlphaBaselinePreparation } from './alpha-prepared-baseline'
+import { selectModeledReplayAlphaBaseline, type ModeledReplayAlphaBaselines } from './alpha-modeled-baseline'
 import {
   AnyReplayAlphaBaselineUseSchema,
   ReplayAlphaBaselineUseSchema,
   PreparedReplayAlphaBaselineUseSchema,
+  ModeledReplayAlphaBaselineUseSchema,
 } from './alpha-baseline-use'
 import type { ReplayObservationLatencyReceipt } from './decision-latency'
 import { ReplayBrokerFailure } from './broker'
@@ -31,6 +35,11 @@ export const PreparedReplayAlphaObservationSchema = Schema.Struct({
   payload: IntradayAlphaObservationSchema,
   baselineUse: PreparedReplayAlphaBaselineUseSchema,
 })
+export const ModeledReplayAlphaObservationSchema = Schema.Struct({
+  contentHash: Sha256Schema,
+  payload: IntradayAlphaObservationSchema,
+  baselineUse: ModeledReplayAlphaBaselineUseSchema,
+})
 export const ReplayAlphaBaselineGapSchema = Schema.Struct({
   reason: Schema.Literal('MISSING_CAUSAL_ALPHA_BASELINE'),
   sessionDate: IsoDateSchema,
@@ -44,6 +53,7 @@ interface AlphaEvidenceInput {
   readonly observations: readonly (
     | typeof ReplayAlphaObservationSchema.Type
     | typeof PreparedReplayAlphaObservationSchema.Type
+    | typeof ModeledReplayAlphaObservationSchema.Type
   )[]
   readonly baselineGaps: readonly ReplayAlphaBaselineGap[]
   readonly decisions: readonly unknown[]
@@ -53,6 +63,7 @@ interface AlphaEvidenceInput {
 type AlphaEvidenceSources =
   | { readonly sourceKind: 'observation'; readonly sources: readonly AlphaBaselineSource[] }
   | { readonly sourceKind: 'preparation'; readonly preparations: readonly PreparedAlphaBaselineSource[] }
+  | { readonly sourceKind: 'modeled'; readonly modeled: ModeledReplayAlphaBaselines }
 
 /** Source portfolio and eligibility never replace the replay broker; only the witnessed historical baseline is reused. */
 const verifyAlphaEvidence = (input: AlphaEvidenceInput & AlphaEvidenceSources) =>
@@ -63,7 +74,7 @@ const verifyAlphaEvidence = (input: AlphaEvidenceInput & AlphaEvidenceSources) =
       input.sourceKind === 'preparation'
         ? yield* prepareReplayAlphaBaselinePreparations(binding, input.preparations)
         : []
-    if (binding.engine !== ResearchStrategyEngine.IntradayAlpha) {
+    if (!isAlphaBinding(binding)) {
       if (input.observations.length !== 0 || input.baselineGaps.length !== 0)
         return yield* fail('A different replay engine cannot claim alpha observations or baseline gaps')
       return []
@@ -83,7 +94,13 @@ const verifyAlphaEvidence = (input: AlphaEvidenceInput & AlphaEvidenceSources) =
         AnyReplayAlphaBaselineUseSchema,
         strictParseOptions,
       )(row.baselineUse)
-      if ((input.sourceKind === 'preparation') !== (use.schemaVersion === 'bayn.replay-alpha-baseline-use.v2'))
+      const sourceVersion =
+        input.sourceKind === 'modeled'
+          ? 'bayn.replay-alpha-baseline-use.v3'
+          : input.sourceKind === 'preparation'
+            ? 'bayn.replay-alpha-baseline-use.v2'
+            : 'bayn.replay-alpha-baseline-use.v1'
+      if (use.schemaVersion !== sourceVersion)
         return yield* fail('Alpha baseline-use receipt differs from its replay source version')
       const release = releases.get(row.contentHash)
       if (
@@ -110,42 +127,40 @@ const verifyAlphaEvidence = (input: AlphaEvidenceInput & AlphaEvidenceSources) =
           (release.commandIssuedAt !== use.commandIssuedAt || release.observedAt !== observed.observedAt))
       )
         return yield* fail('Alpha baseline-use receipt changed its original command, admission, owner or window')
-      const query = {
-        sessionDate: manifest.sessionDate,
-        symbols: binding.parameters.candidateSymbols,
-        noiseAreaSymbols: binding.parameters.noiseAreaSymbols,
-        lookbackSessions: binding.parameters.trailingBaseline.lookbackSessions,
-        minimumSessions: binding.parameters.trailingBaseline.minimumSessions,
-        sourceContract: {
-          provider: 'alpaca' as const,
-          feed: manifest.feed,
-          sourceTopic: manifest.sourceTopics.bars,
-          universeId: manifest.universeId,
-        },
-      }
+      const query = makeIntradayAlphaTrailingBaselineQuery(binding.parameters, manifest.sessionDate, manifest)
       const selected =
-        input.sourceKind === 'preparation'
-          ? yield* selectReplayAlphaBaselinePreparation(binding, preparations, query, use.commandIssuedAt).pipe(
+        input.sourceKind === 'modeled'
+          ? yield* selectModeledReplayAlphaBaseline(input.modeled, query.sessionDate, use.commandIssuedAt).pipe(
               Result.map((source) => ({
-                sourceHash: source.preparationHash,
-                witnessSourceHash: source.witnessSourceHash,
-                baseline: source.payload.acquisition.trailingBaseline,
+                sourceHash: source.sourceReceiptHash,
+                witnessSourceHash: undefined,
+                baseline: source.trailingBaseline,
               })),
             )
-          : yield* selectReplayAlphaBaselineSource(binding, sources, query, use.admissionObservedAt).pipe(
-              Result.map((source) => ({
-                sourceHash: source.observationHash,
-                witnessSourceHash: source.witnessSourceHash,
-                baseline: source.payload.trailingBaseline,
-              })),
-            )
+          : input.sourceKind === 'preparation'
+            ? yield* selectReplayAlphaBaselinePreparation(binding, preparations, query, use.commandIssuedAt).pipe(
+                Result.map((source) => ({
+                  sourceHash: source.preparationHash,
+                  witnessSourceHash: source.witnessSourceHash,
+                  baseline: source.payload.acquisition.trailingBaseline,
+                })),
+              )
+            : yield* selectReplayAlphaBaselineSource(binding, sources, query, use.admissionObservedAt).pipe(
+                Result.map((source) => ({
+                  sourceHash: source.observationHash,
+                  witnessSourceHash: source.witnessSourceHash,
+                  baseline: source.payload.trailingBaseline,
+                })),
+              )
       const baselineHash = yield* canonicalHashV1Result(selected.baseline)
       if (
         selected.sourceHash !==
-          (use.schemaVersion === 'bayn.replay-alpha-baseline-use.v2'
-            ? use.sourcePreparationHash
-            : use.sourceObservationHash) ||
-        selected.witnessSourceHash !== use.sourceWitnessHash ||
+          (use.schemaVersion === 'bayn.replay-alpha-baseline-use.v3'
+            ? use.sourceReceiptHash
+            : use.schemaVersion === 'bayn.replay-alpha-baseline-use.v2'
+              ? use.sourcePreparationHash
+              : use.sourceObservationHash) ||
+        selected.witnessSourceHash !== ('sourceWitnessHash' in use ? use.sourceWitnessHash : undefined) ||
         baselineHash !== use.baselineHash ||
         baselineHash !== (yield* canonicalHashV1Result(observed.trailingBaseline))
       )
@@ -159,12 +174,11 @@ const verifyAlphaEvidence = (input: AlphaEvidenceInput & AlphaEvidenceSources) =
     for (const raw of input.decisions) {
       const document = yield* decodeExecutionDecisionDocument(raw)
       const target = document.strategyDecision
-      const observationHash =
-        target?.schemaVersion === 'bayn.intraday-alpha-target.v2'
-          ? yield* canonicalHashV1Result(target.evidence.observation)
-          : null
+      const observationHash = isIntradayAlphaTarget(target)
+        ? yield* canonicalHashV1Result(target.evidence.observation)
+        : null
       if (
-        target?.schemaVersion !== 'bayn.intraday-alpha-target.v2' ||
+        !isIntradayAlphaTarget(target) ||
         decisions.has(document.contentHash) ||
         document.bindings.accountId !== accountId ||
         document.bindings.strategyProtocolHash !== binding.protocolHash ||
@@ -182,13 +196,17 @@ const verifyAlphaEvidence = (input: AlphaEvidenceInput & AlphaEvidenceSources) =
     for (const gap of input.baselineGaps) {
       const key = `${gap.sessionDate}:${gap.observedAt}`
       const firstAvailable =
-        input.sourceKind === 'preparation'
-          ? (preparations
-              .filter((source) => source.payload.sessionDate === gap.sessionDate)
-              .toSorted((a, b) => Date.parse(a.availableAt) - Date.parse(b.availableAt))[0]?.availableAt ?? null)
-          : (sources
-              .filter((source) => source.payload.trailingBaseline.sessionDate === gap.sessionDate)
-              .toSorted((a, b) => Date.parse(a.availableAt) - Date.parse(b.availableAt))[0]?.availableAt ?? null)
+        input.sourceKind === 'modeled'
+          ? (input.modeled.sessions.find(
+              (session) => session.sessionDate === gap.sessionDate && session.baseline !== null,
+            )?.availableAt ?? null)
+          : input.sourceKind === 'preparation'
+            ? (preparations
+                .filter((source) => source.payload.sessionDate === gap.sessionDate)
+                .toSorted((a, b) => Date.parse(a.availableAt) - Date.parse(b.availableAt))[0]?.availableAt ?? null)
+            : (sources
+                .filter((source) => source.payload.trailingBaseline.sessionDate === gap.sessionDate)
+                .toSorted((a, b) => Date.parse(a.availableAt) - Date.parse(b.availableAt))[0]?.availableAt ?? null)
       if (
         gapKeys.has(key) ||
         gap.firstAvailableAt !== firstAvailable ||
@@ -213,3 +231,10 @@ export const verifyPreparedReplayAlphaEvidence = (
     readonly preparations: readonly PreparedAlphaBaselineSource[]
   },
 ) => verifyAlphaEvidence({ ...input, sourceKind: 'preparation' })
+
+export const verifyModeledReplayAlphaEvidence = (
+  input: Omit<AlphaEvidenceInput, 'observations'> & {
+    readonly observations: readonly (typeof ModeledReplayAlphaObservationSchema.Type)[]
+    readonly modeled: ModeledReplayAlphaBaselines
+  },
+) => verifyAlphaEvidence({ ...input, sourceKind: 'modeled' })

@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.26.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bayn-research"
+version = "0.1.0"
+description = "Offline PyTorch/CUDA/Triton ML quantitative alpha research package for Bayn."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "jsonschema>=4.23,<5",
+  "mcp>=1.19,<2",
+  "numpy>=1.26,<3",
+  "psycopg[binary]>=3.2,<4",
+  "pyarrow>=17,<25",
+  "scikit-learn>=1.5,<2",
+  "scipy>=1.13,<2",
+  "statsmodels>=0.14,<1",
+]
+
+[project.scripts]
+bayn-playground = "bayn_research.playground.cli:main"
+
+[project.optional-dependencies]
+gpu = ["torch>=2.3,<3", "triton>=3,<4; platform_system == 'Linux' and platform_machine == 'x86_64'"]
+hf = ["transformers>=4.50,<6"]
+dev = ["pytest>=8.0.0,<9.0", "ruff>=0.9.0,<1.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bayn_research"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "RUF", "SIM", "UP"]
+
+[tool.ruff.format]
+indent-style = "space"
+quote-style = "double"

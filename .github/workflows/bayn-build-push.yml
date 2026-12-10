@@ -16,21 +16,29 @@ on:
       - main
     paths:
       - 'services/bayn/**'
-      # Tests and operating guides do not reactivate the production controller.
+      # Tests, operating guides, and standalone studies are not shipped in the cohort.
       - '!services/bayn/**/*.test.ts'
       - '!services/bayn/src/jev/native.test-support.ts'
       - '!services/bayn/src/testing/postgres-template.test-support.ts'
       - '!services/bayn/src/testing/streaming-market-fixture.ts'
       - '!services/bayn/formal/**'
-      - '!services/bayn/README.md'
-      - '!services/bayn/tools/test-*.ts'
-      - '!services/bayn/tools/postgres-file-preload.ts'
-      - '!services/bayn/tools/postgres-test-databases.ts'
-      - '!services/bayn/tools/ci-*-timings.json'
-      - '!services/bayn/tools/verify-image-metadata.ts'
+      - '!services/bayn/**/*.md'
+      - '!services/bayn/.gitignore'
+      # Bayn research CI validates experiment evidence separately from image publication.
+      - '!services/bayn/research/experiments/**'
+      - '!services/bayn/tools/research-*.ts'
+      - '!services/bayn/tools/research/**/research-*.ts'
+      - '!services/bayn/tools/control/test-frozen-control.ts'
+      - '!services/bayn/tools/ci/test-*.ts'
+      - '!services/bayn/tools/ci/postgres-file-preload.ts'
+      - '!services/bayn/tools/ci/postgres-test-databases.ts'
+      - '!services/bayn/tools/ci/ci-*-timings.json'
+      - '!services/bayn/tools/ci/verify-image-metadata.ts'
       - '!services/bayn/scripts/test-streaming-integrations.sh'
       - '!services/bayn/scripts/test_verify_integration_results.py'
       - '!services/bayn/scripts/verify-integration-results.py'
+      # The retained acceptance protocol is imported by Bayn source.
+      - 'docs/bayn/jev-migration-acceptance-v2.json'
       - 'services/dorvud/gradle/**'
       - 'services/dorvud/gradlew'
       - 'services/dorvud/gradle.properties'
@@ -59,7 +67,8 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'bun.lock'
-      - '**/package.json'
+      # services/bayn/** covers the only non-root workspace in Bayn's Bun install closure.
+      - 'package.json'
       - '.npmrc'
       - 'bunfig.toml'
       - 'patches/**'
@@ -69,33 +78,36 @@ on:
       - 'argocd/applicationsets/product.yaml'
 
 concurrency:
-  group: ${{ github.workflow }}-main
+  # Keep one pending run. Its planner compares against the last published cohort, not the previous push.
+  group: >-
+    ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.expected_main_sha == github.sha)
+        && format('{0}-main', github.workflow) || format('{0}-rejected-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: false
-  # A later dependency-only skip must retain pending production changes.
-  queue: max
 
 jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
-      image: ${{ fromJSON(steps.filter.outputs.affected).image }}
+      image: ${{ steps.plan.outputs.image }}
     steps:
       - name: Require main publication ref
         run: test "$GITHUB_REF" = 'refs/heads/main'
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          filter: blob:none
       - name: Verify publication source
         env:
           BAYN_EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
         run: bash packages/scripts/src/bayn/verify-publication-source.sh
-      - uses: ./.github/actions/affected-inputs
-        id: filter
+      - uses: oven-sh/setup-bun@v2
         with:
-          workflow: .github/workflows/bayn-build-push.yml
-          dependency-aware-push: 'true'
-          workspaces: |
-            image: ['', 'services/bayn']
+          bun-version: 1.4.2
+      - name: Plan from the last published cohort
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun run packages/scripts/src/bayn/plan-publication.ts
 
   validation:
     needs: changes
@@ -109,11 +121,13 @@ jobs:
     uses: ./.github/workflows/bayn-broker-feed-validation.yml
 
   image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn
       package_attr: bayn-image
+      tmpfs: true
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false
@@ -125,11 +139,13 @@ jobs:
     secrets: inherit
 
   research-image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn-research
       package_attr: bayn-research-image
+      tmpfs: true
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false
@@ -140,11 +156,13 @@ jobs:
     secrets: inherit
 
   broker-feed-image:
-    needs: [validation, broker-feed-validation]
+    needs: [changes]
+    if: needs.changes.outputs.image == 'true'
     uses: ./.github/workflows/nix-oci-build-common.yml
     with:
       image_name: bayn-broker-feed
       package_attr: bayn-broker-feed-image
+      tmpfs: true
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false
@@ -155,13 +173,18 @@ jobs:
     secrets: inherit
 
   publish-cohort:
-    needs: [image, research-image, broker-feed-image]
+    needs: [validation, broker-feed-validation, image, research-image, broker-feed-image]
     runs-on: arc-amd64
     timeout-minutes: 15
     env:
       KARGO_TAG: kargo-sha-${{ github.sha }}-run-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            .github/actions/setup-nix-toolchain
+            packages/scripts/src/bayn
+            packages/scripts/src/shared
       - uses: ./.github/actions/setup-nix-toolchain
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

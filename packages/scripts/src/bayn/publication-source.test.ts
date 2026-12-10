@@ -119,7 +119,9 @@ test('the workflow rejects a wrong ref before checkout and guards both admission
   const admission = changes[2]
   expect(admission.run).toBe('bash packages/scripts/src/bayn/verify-publication-source.sh')
   expect(admission.env).toEqual({ BAYN_EXPECTED_MAIN_SHA: '${{ inputs.expected_main_sha }}' })
-  expect(changes[3].uses).toBe('./.github/actions/affected-inputs')
+  expect(changes[3].uses).toBe('oven-sh/setup-bun@v2')
+  expect(changes[4].run).toBe('bun run packages/scripts/src/bayn/plan-publication.ts')
+  expect(changes[4].env).toEqual({ GH_TOKEN: '${{ github.token }}' })
   const discovery = workflow.jobs['publish-cohort'].steps
   const publishIndex = discovery.findIndex(
     (step: { name?: string }) => step.name === 'Publish the verified cohort for Kargo',
@@ -138,11 +140,6 @@ test('recovery retains every validation and immutable cohort dependency without 
       type: 'string',
     },
   })
-  expect(workflow.concurrency).toEqual({
-    group: '${{ github.workflow }}-main',
-    'cancel-in-progress': false,
-    queue: 'max',
-  })
   expect(workflow.jobs.validation).toEqual({
     needs: 'changes',
     if: "needs.changes.outputs.image == 'true'",
@@ -155,11 +152,19 @@ test('recovery retains every validation and immutable cohort dependency without 
     uses: './.github/workflows/bayn-broker-feed-validation.yml',
   })
   for (const image of ['image', 'research-image', 'broker-feed-image']) {
-    expect(workflow.jobs[image].needs).toEqual(['validation', 'broker-feed-validation'])
-    expect(workflow.jobs[image].with.source_revision).toBe('${{ github.sha }}')
-    expect(workflow.jobs[image].with.publish_on_dispatch).toBe(false)
-    expect(workflow.jobs[image].with.publish_kargo_tag).toBe(false)
-    expect(workflow.jobs[image].with.latest).toBe(false)
+    expect(workflow.jobs[image].with).toMatchObject({
+      source_revision: '${{ github.sha }}',
+      publish_on_dispatch: false,
+      publish_index: false,
+      publish_kargo_tag: false,
+      latest: false,
+    })
   }
-  expect(workflow.jobs['publish-cohort'].needs).toEqual(['image', 'research-image', 'broker-feed-image'])
+  expect(workflow.jobs['publish-cohort'].needs).toEqual([
+    'validation',
+    'broker-feed-validation',
+    'image',
+    'research-image',
+    'broker-feed-image',
+  ])
 })
