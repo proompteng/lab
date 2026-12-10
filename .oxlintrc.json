@@ -44,6 +44,8 @@
       "files": ["**/services/bayn/src/**/*.ts"],
       "plugins": ["node", "unicorn"],
       "rules": {
+        "eslint/no-empty": "error",
+        "eslint/preserve-caught-error": "error",
         "node/no-process-env": "error",
         "unicorn/no-process-exit": "error"
       }
@@ -58,8 +60,16 @@
       ],
       "plugins": ["node", "unicorn"],
       "rules": {
+        "eslint/preserve-caught-error": "off",
         "node/no-process-env": "off",
         "unicorn/no-process-exit": "off"
+      }
+    },
+    {
+      "files": ["**/packages/scripts/src/shared/**/*.ts"],
+      "rules": {
+        "eslint/no-empty": "error",
+        "eslint/preserve-caught-error": "error"
       }
     }
   ]
