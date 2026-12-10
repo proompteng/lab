@@ -55,6 +55,7 @@ import {
 import {
   Authority,
   KillState,
+  PositiveMicrosSchema,
   ResearchCapitalGrantGenerationSchema,
   type ResearchCapitalGrantGeneration,
 } from '../execution/contracts'
@@ -265,6 +266,8 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       input.clock.sourceManifestHash !== input.source.sourceManifestHash
     )
       return yield* new ReplayBrokerFailure({ message: 'Replay runtime requires its synthetic sandbox account' })
+    if (input.openingRisk !== undefined && !Schema.is(PositiveMicrosSchema)(input.openingRisk.peakEquityMicros))
+      return yield* new ReplayBrokerFailure({ message: 'Replay opening risk requires a positive peak equity' })
     if (input.entrySizingControl !== undefined && input.freshAnchorControl !== undefined)
       return yield* new ReplayBrokerFailure({
         message: 'Replay runtime cannot combine entrySizingControl and freshAnchorControl',
@@ -291,7 +294,18 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       input.clock,
       input.openingRisk?.peakEquityMicros,
     )
-    const cycleStore = withWriterFenceCycleStore(yield* makeCycleStore(input.clock), fence, intentStore)
+    const cycleStore = withWriterFenceCycleStore(
+      yield* makeCycleStore(
+        input.openingRisk === undefined
+          ? input.clock
+          : {
+              clock: input.clock,
+              openingPeakEquityMicros: input.openingRisk.peakEquityMicros,
+            },
+      ),
+      fence,
+      intentStore,
+    )
     const marketData = yield* makeSimulatedMarketData(input.source, input.cursor)
     const candidateObservationStore = yield* makeCandidateObservationStore
     const jevClient = yield* JevClient
