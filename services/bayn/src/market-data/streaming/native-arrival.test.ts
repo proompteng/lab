@@ -8,6 +8,7 @@ import fc from 'fast-check'
 import { sha256, canonicalHashV1Result } from '../../hash'
 import {
   compressEncodedNativeArrivalPayloadAsync,
+  compressNativeArrivalPayloadAsync,
   decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
   makeNativeArrivalChunkAsync,
@@ -1227,10 +1228,19 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
   const batchBytes: number[] = []
   const firstAppend = await Effect.runPromise(Deferred.make<void>())
   const releaseFirstAppend = await Effect.runPromise(Deferred.make<void>())
+  const allAppended = await Effect.runPromise(Deferred.make<void>())
   const totalRecords = 600
   const { capture, observedBeforeFirstDurable } = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
+        const expectedQueuedBytes = yield* Effect.forEach(
+          Array.from({ length: totalRecords }, (_, index) => index + 1),
+          (sequence) =>
+            compressNativeArrivalPayloadAsync([nativeArrival(epoch, observation(sequence))]).pipe(
+              Effect.map((payload) => payload.compressed.byteLength),
+            ),
+          { concurrency: 4 },
+        ).pipe(Effect.map((sizes) => sizes.reduce((sum, size) => sum + size, 0)))
         let appendIndex = 0
         let firstDurableSnapshot = 0
         const capture = yield* makeNativeArrivalJournal(
@@ -1247,6 +1257,9 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
                   yield* Deferred.await(releaseFirstAppend)
                 }
                 yield* store.append(batch)
+                if (batch.at(-1)?.header.lastConsumerSequence === totalRecords) {
+                  yield* Deferred.succeed(allAppended, undefined)
+                }
               }),
           },
           { chunkBytes: 1, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
@@ -1257,14 +1270,18 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
           yield* capture.observe(observation(sequence))
         }
         firstDurableSnapshot = capture.status().durableConsumerSequence
-        // Wait until the backlog compresses into pending before releasing the delayed first commit.
-        while (capture.status().queuedCompressedBytes < 550 * 200) {
+        // Wait until all 600 single-record chunks finish compressing and seal into pending
+        // before releasing the delayed first commit; staged is empty once queuedCompressedBytes
+        // reaches the exact sum of all compressed chunks.
+        while (
+          capture.status().status === 'RECORDING' &&
+          capture.status().queuedCompressedBytes < expectedQueuedBytes
+        ) {
           yield* Effect.sleep('5 millis')
         }
+        expect(capture.status().queuedCompressedBytes).toBe(expectedQueuedBytes)
         yield* Deferred.succeed(releaseFirstAppend, undefined)
-        while (capture.status().status === 'RECORDING' && capture.status().durableConsumerSequence < totalRecords) {
-          yield* Effect.sleep('10 millis')
-        }
+        yield* Deferred.await(allAppended)
         return { capture, observedBeforeFirstDurable: firstDurableSnapshot }
       }),
     ),
@@ -1277,6 +1294,7 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
     queuedCompressedBytes: 0,
     failure: null,
   })
+  expect(batchSizes).toEqual([1, 512, totalRecords - 1 - 512])
   expect(Math.max(...batchSizes)).toBeGreaterThan(256)
   expect(Math.max(...batchSizes)).toBeLessThanOrEqual(512)
   expect(Math.max(...batchBytes)).toBeLessThanOrEqual(16 * 1024 * 1024)
