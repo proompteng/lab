@@ -977,7 +977,7 @@ const verifyReplayOrderAuthority = (input: {
       }
 
       const accountingStateBySymbol = new Map<string, { qty: bigint; cost: bigint }>()
-      let hasUnaccountedFill = false
+      const unaccountedSymbols = new Set<string>()
       for (const [fillIndex, ledgerFill] of fills.entries()) {
         const verified = verifiedOrdersById.get(ledgerFill.brokerOrderId)
         const activity = checkpoint.state.fills[fillIndex]
@@ -1044,7 +1044,7 @@ const verifyReplayOrderAuthority = (input: {
           evidenceFill = queue.shift()
         } else {
           // Disambiguate same-timestamp identical-key multi-fills by their exact native accounting amounts.
-          const probe = hasUnaccountedFill
+          const probe = unaccountedSymbols.has(ledgerFill.symbol)
             ? undefined
             : prepareAccounting(
                 firstQueued.eventId,
@@ -1091,9 +1091,9 @@ const verifyReplayOrderAuthority = (input: {
         if (tx === null) {
           if (receipt !== null)
             return yield* fail(`${policy} fresh-anchor accounting receipt lacks its accounting transaction`)
-          hasUnaccountedFill = true
+          unaccountedSymbols.add(ledgerFill.symbol)
         } else {
-          if (hasUnaccountedFill)
+          if (unaccountedSymbols.has(ledgerFill.symbol))
             return yield* fail(`${policy} fresh-anchor accounted fill follows an unaccounted predecessor fill`)
           const preparedAccounting = yield* Result.mapError(
             prepareAccounting(
@@ -1141,7 +1141,7 @@ const verifyReplayOrderAuthority = (input: {
             cost: prior.cost + BigInt(expectedTx.costBasisDeltaMicros),
           })
           if (receipt === null) {
-            hasUnaccountedFill = true
+            unaccountedSymbols.add(ledgerFill.symbol)
           } else if (
             receipt.brokerEventId !== evidenceFill.eventId ||
             receipt.intentId !== (expectedTx.intentId ?? null) ||
