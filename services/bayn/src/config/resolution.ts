@@ -4,7 +4,7 @@ import { decodeBrokerConnection, type BrokerConnection } from '../broker/connect
 import { EmbeddedBuildMetadataSchema, type EmbeddedBuildMetadata } from '../build'
 import { BrokerAccess } from '../execution/authority'
 import { CapitalAuthoritySelection, resolveExecutionPolicy, type ExecutionPolicy } from '../execution/configuration'
-import { strictParseOptions as StrictParseOptions } from '../schemas'
+import { strictParseOptions as StrictParseOptions, UtcInstantSchema } from '../schemas'
 import {
   type AlpacaCredentialPresence,
   type AlpacaRuntimeConfig,
@@ -125,10 +125,21 @@ const validatePostgresTls = (parsed: ParsedRuntimeConfig): Result.Result<void, R
 
 const validateNativeArrivalCapture = (
   parsed: ParsedRuntimeConfig,
-): Result.Result<void, RuntimeConfigResolutionFailure> =>
-  parsed.nativeArrivalCapture === true && parsed.kafka === undefined
-    ? fail({ _tag: 'NativeArrivalCaptureRequiresKafka' })
-    : Result.succeed(undefined)
+): Result.Result<void, RuntimeConfigResolutionFailure> => {
+  if (parsed.nativeArrivalCapture === true && parsed.kafka === undefined) {
+    return fail({ _tag: 'NativeArrivalCaptureRequiresKafka' })
+  }
+  if (parsed.nativeArrivalCaptureUntil !== undefined && parsed.nativeArrivalCapture !== true) {
+    return fail({ _tag: 'NativeArrivalCaptureUntilRequiresCapture' })
+  }
+  if (
+    parsed.nativeArrivalCaptureUntil !== undefined &&
+    !Schema.is(UtcInstantSchema)(parsed.nativeArrivalCaptureUntil)
+  ) {
+    return fail({ _tag: 'InvalidNativeArrivalCaptureUntil', value: parsed.nativeArrivalCaptureUntil })
+  }
+  return Result.succeed(undefined)
+}
 
 const runtimeBuildMetadata = (
   parsed: ParsedRuntimeConfig,
@@ -199,6 +210,7 @@ const baseConfig = (
   alpaca,
   kafka: parsed.kafka,
   nativeArrivalCapture: parsed.nativeArrivalCapture ?? false,
+  nativeArrivalCaptureUntil: parsed.nativeArrivalCaptureUntil,
   jevKey: parsed.jevKey,
   clickhouse: parsed.clickhouse,
   postgres: parsed.postgres,

@@ -391,6 +391,11 @@ bun run native:export --capture-id <capture-id> --through-ordinal <final-chunk-o
 
 The published Bayn image exposes the same command as `bayn-native-arrival-export`.
 
+TLS defaults to enabled with `BAYN_POSTGRES_CA_PATH` (`/var/run/secrets/bayn/postgres/ca.crt`). When dialing a
+standby through a local port-forward (`127.0.0.1`), set optional `BAYN_POSTGRES_TLS_SERVERNAME` to the verified
+cluster DNS SAN (for example, `bayn-db-ro.bayn.svc.cluster.local`) instead of disabling TLS or weakening hostname
+verification; leave it unset when the URL host already matches the certificate SAN.
+
 The command opens only the native-arrival archive, through read-only connections, without migrations or broker
 credentials. The metadata connection closes after its read; the chunk stream owns and closes its connection pool
 before local whole-file validation and receipt publication. There is no transaction spanning offline validation.

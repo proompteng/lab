@@ -32,9 +32,9 @@ Example (what happened in `enrichFile`):
 
 ## How To Detect It
 
-Use the repo Temporal skill for connection defaults:
+Use the Temporal SDK CLI guide for connection defaults:
 
-- `skills/temporal/SKILL.md`
+- `packages/temporal-bun-sdk/skills/temporal/SKILL.md`
 
 Minimal triage:
 
@@ -142,6 +142,6 @@ Reset creates a new run ID. Re-check progress on the new run.
 
 ## Related Docs
 
-- `skills/temporal/assets/temporal-triage.md`
+- `packages/temporal-bun-sdk/skills/temporal/assets/temporal-triage.md`
 - `docs/replay-runbook.md`
 - `packages/temporal-bun-sdk/docs/production-design.md` (determinism guard / replay harness)

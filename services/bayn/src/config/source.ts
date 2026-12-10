@@ -11,6 +11,7 @@ import {
   ImageRepositorySchema as ImageRepository,
   PositiveIntegerSchema as PositiveInteger,
   TrimmedNonEmptyStringSchema as NonEmptyString,
+  UtcInstantSchema,
 } from '../schemas'
 import {
   CapitalAuthoritySelectionSchema,
@@ -80,6 +81,7 @@ export const kafkaMarketConfig = Config.option(Config.schema(ReplicaAddresses, '
 export const runtimeConfigSource = Config.all({
   kafka: kafkaMarketConfig,
   nativeArrivalCapture: Config.Boolean('BAYN_NATIVE_ARRIVAL_CAPTURE').pipe(Config.withDefault(false)),
+  nativeArrivalCaptureUntil: Config.option(Config.schema(UtcInstantSchema, 'BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL')),
   host: nonEmptyString('BAYN_HTTP_HOST').pipe(Config.withDefault('0.0.0.0')),
   port: Config.Port('BAYN_HTTP_PORT').pipe(Config.withDefault(8080)),
   sourceRevision: Config.schema(SourceRevision, 'BAYN_CODE_REVISION'),
@@ -136,6 +138,7 @@ export const runtimeConfigSource = Config.all({
     (config): ParsedRuntimeConfig => ({
       kafka: config.kafka,
       nativeArrivalCapture: config.nativeArrivalCapture,
+      nativeArrivalCaptureUntil: Option.getOrUndefined(config.nativeArrivalCaptureUntil),
       jevKey: Option.getOrUndefined(config.jevKey),
       host: config.host,
       port: config.port,

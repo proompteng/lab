@@ -8,6 +8,7 @@ import {
   Clock,
   ConfigProvider,
   Deferred,
+  Duration,
   Effect,
   Exit,
   Fiber,
@@ -810,6 +811,33 @@ describePostgres('projection worker opt-in native arrival capture', () => {
         }
         expect(transportCalls).toBe(0)
 
+        const invalidUntilOptions = projectionWorkerOptions(
+          kafka,
+          fixture.manifest.marketSources,
+          nativeArrivalEpochFixture.build.sourceRevision,
+          {
+            database: {
+              operationTimeoutMs: 500,
+              postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+            },
+            build: nativeArrivalEpochFixture.build,
+            until: '2026-12-09T21:15:00Z',
+          },
+        )
+        const invalidUntilExit = yield* Effect.exit(
+          projectionWorkerProgram(invalidUntilOptions, channel.port2, unexpectedTransport).pipe(Effect.scoped),
+        )
+        expect(Exit.isFailure(invalidUntilExit)).toBe(true)
+        if (Exit.isFailure(invalidUntilExit)) {
+          const failure = Cause.squash(invalidUntilExit.cause)
+          expect(failure).toBeInstanceOf(KafkaMarketFailure)
+          expect(failure).toMatchObject({
+            operation: 'bootstrap',
+            message: 'Native arrival capture end boundary must be a canonical UTC instant',
+          })
+        }
+        expect(transportCalls).toBe(0)
+
         const secretPassword = 'never-leak-capture-pg-password'
         const brokenUrlOptions = projectionWorkerOptions(
           kafka,
@@ -965,4 +993,330 @@ describePostgres('projection worker opt-in native arrival capture', () => {
       await locker.dispose()
     }
   }, 20_000)
+
+  test('bounded capture seals its pre-deadline prefix in PostgreSQL, closes its archive connection on expiry, and keeps worker reads advancing on post-expiry deliveries', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = nativeReplayFixture()
+        const observedAtMs = Date.parse(fixture.input.query.observedAt)
+        const query = fixture.input.query
+        const prefixCount = fixture.events.length - 1
+        const allRecords: readonly KafkaConsumedRecord[] = fixture.events.map((event) => {
+          const payload = JSON.parse(event.record.value) as {
+            readonly ingestTs?: unknown
+            readonly computedAtMs?: unknown
+          }
+          const timestampMs =
+            typeof payload.ingestTs === 'string'
+              ? Date.parse(payload.ingestTs)
+              : typeof payload.computedAtMs === 'number'
+                ? payload.computedAtMs
+                : (event.record.timestampMs ?? event.availableAtMs)
+          return {
+            topic: event.record.topic,
+            partition: event.record.partition,
+            offset: event.record.offset,
+            timestampMs,
+            leaderEpoch: 1,
+            ...decodeKafkaTransportValue(Buffer.from(event.record.value), true, true),
+          }
+        })
+        const starts = fixture.manifest.positions.map(({ topic, partition, startOffset }) => ({
+          topic,
+          partition,
+          offset: startOffset,
+        }))
+        const prefixEnds = new Map(starts.map((pos) => [`${pos.topic}:${pos.partition}`, { ...pos }]))
+        for (const record of allRecords.slice(0, prefixCount)) {
+          prefixEnds.set(`${record.topic}:${record.partition}`, {
+            topic: record.topic,
+            partition: record.partition,
+            offset: String(BigInt(record.offset) + 1n),
+          })
+        }
+        const bootstrapEnds = [...prefixEnds.values()]
+        const rawSelections: Array<{ readonly captureRawIdentity: boolean; readonly captureRawValues: boolean }> = []
+        let releasePostExpiry: (() => void) | undefined
+        const factory: KafkaProjectionTransportFactory = (
+          _config,
+          _epoch,
+          captureRawIdentity = false,
+          captureRawValues = false,
+        ) => {
+          rawSelections.push({ captureRawIdentity, captureRawValues })
+          let closed = false
+          let unlocked = false
+          let index = 0
+          let waiting: ((value: IteratorResult<KafkaConsumedRecord>) => void) | undefined
+          const wake = () => {
+            if (waiting === undefined) return
+            const limit = unlocked ? allRecords.length : prefixCount
+            if (index < limit) {
+              const resolve = waiting
+              waiting = undefined
+              const value = allRecords[index++]
+              if (value !== undefined) resolve({ done: false, value })
+            }
+          }
+          releasePostExpiry = () => {
+            unlocked = true
+            wake()
+          }
+          const stream: KafkaProjectionStream = {
+            queuedRecords: () => Math.max(0, (unlocked ? allRecords.length : prefixCount) - index),
+            drainedPositions: () => (index >= prefixCount ? bootstrapEnds : undefined),
+            [Symbol.asyncIterator]: () => ({
+              next: () => {
+                const limit = unlocked ? allRecords.length : prefixCount
+                if (index < limit) {
+                  const value = allRecords[index++]
+                  if (value !== undefined) return Promise.resolve({ done: false, value })
+                }
+                if (closed) return Promise.resolve({ done: true, value: undefined })
+                return new Promise((resolve) => {
+                  waiting = resolve
+                })
+              },
+            }),
+          }
+          return {
+            offsets: async (topics, timestampMs) =>
+              (timestampMs === -1n ? bootstrapEnds : starts).filter((position) => topics.includes(position.topic)),
+            consume: async () => stream,
+            close: async () => {
+              if (!closed) {
+                closed = true
+                waiting?.({ done: true, value: undefined })
+              }
+              return { _tag: 'Closed' }
+            },
+          }
+        }
+
+        const realClock = Clock.Clock.defaultValue()
+        const initialMs = observedAtMs - 5
+        const untilMs = observedAtMs - 2
+        const until = new Date(untilMs).toISOString()
+        const deadlineDelayMs = untilMs - initialMs
+        let currentMs = initialMs
+        const deadlineGate = yield* Deferred.make<void>()
+        const controllableClock: Clock.Clock = {
+          currentTimeMillisUnsafe: () => currentMs,
+          currentTimeMillis: Effect.sync(() => currentMs),
+          currentTimeNanosUnsafe: () => BigInt(currentMs) * 1_000_000n,
+          currentTimeNanos: Effect.sync(() => BigInt(currentMs) * 1_000_000n),
+          monotonicTimeNanosUnsafe: () => realClock.monotonicTimeNanosUnsafe(),
+          monotonicTimeNanos: realClock.monotonicTimeNanos,
+          sleep: (duration) =>
+            Duration.toMillis(duration) === deadlineDelayMs ? Deferred.await(deadlineGate) : realClock.sleep(duration),
+        }
+
+        const channel = new MessageChannel()
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            channel.port1.close()
+            channel.port2.close()
+          }),
+        )
+
+        const options = projectionWorkerOptions(
+          {
+            brokers: ['unused:9092'],
+            username: 'unused',
+            password: Redacted.make('unused-kafka-secret'),
+            groupPrefix: 'bayn-worker-bounded-deadline',
+            operationTimeoutMs: 5_000,
+            bootstrapTimeoutMs: 10_000,
+            timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+          },
+          fixture.manifest.marketSources,
+          nativeArrivalEpochFixture.build.sourceRevision,
+          {
+            database: {
+              operationTimeoutMs: 5_000,
+              postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+            },
+            build: nativeArrivalEpochFixture.build,
+            until,
+          },
+        )
+
+        const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)
+        const marketReady = yield* waitForMarketReady(channel.port1).pipe(Effect.forkChild)
+        const worker = yield* projectionWorkerProgram(options, channel.port2, factory).pipe(
+          Effect.scoped,
+          Effect.provideService(Clock.Clock, controllableClock),
+          Effect.forkChild,
+        )
+        yield* Fiber.join(ready)
+        yield* Fiber.join(marketReady)
+        expect(rawSelections).toEqual([{ captureRawIdentity: true, captureRawValues: true }])
+
+        // Trigger the configured deadline deterministically after the pre-deadline prefix is incorporated.
+        currentMs = untilMs
+        yield* Deferred.succeed(deadlineGate, undefined)
+
+        // Wait for the configured deadline to seal the pre-deadline prefix in PostgreSQL while worker keeps running.
+        const endRow = yield* Effect.gen(function* () {
+          const rows = yield* Schema.decodeUnknownEffect(
+            Schema.Array(
+              Schema.Struct({
+                capture_id: Schema.String,
+                status: Schema.String,
+                observed: Schema.Number,
+                durable: Schema.Number,
+                completed: Schema.Boolean,
+                reason: Schema.NullOr(Schema.String),
+              }),
+            ),
+          )(
+            yield* sql`SELECT capture_id,
+              payload->>'status' AS status,
+              (payload->>'observedConsumerSequence')::int AS observed,
+              (payload->>'durableConsumerSequence')::int AS durable,
+              (payload->'consumerScopeCompleted')::boolean AS completed,
+              payload->>'reason' AS reason
+              FROM native_arrival_ends`,
+          )
+          const row = rows[0]
+          if (row === undefined) return yield* Effect.fail('Bounded capture has not sealed at deadline yet')
+          return row
+        }).pipe(Effect.retry({ times: 120, schedule: Schedule.spaced('25 millis') }), Effect.orDie)
+
+        expect(endRow).toMatchObject({
+          status: 'STOPPED',
+          observed: prefixCount,
+          durable: prefixCount,
+          completed: true,
+          reason: null,
+        })
+        // Archive connection pool closes immediately on deadline while the worker keeps serving projection reads.
+        yield* awaitNoNativeArrivalConnections(sql)
+
+        // Deliver the remaining record AFTER expiry; live worker projection advances while PostgreSQL stays frozen.
+        currentMs = observedAtMs
+        releasePostExpiry?.()
+        const postExpiryRead = yield* Effect.gen(function* () {
+          const replyFiber = yield* waitForPortMessage(channel.port1, 'Read', 1).pipe(Effect.forkChild)
+          channel.port1.postMessage({ operation: 'read', id: 1, query } satisfies ProjectionWorkerRequest)
+          const reply = yield* Fiber.join(replyFiber)
+          if (reply.value.consumerSequence < fixture.events.length) {
+            return yield* Effect.fail('Post-expiry delivery has not reached live projection yet')
+          }
+          return reply
+        }).pipe(Effect.retry({ times: 40, schedule: Schedule.spaced('25 millis') }), Effect.orDie)
+
+        expect(postExpiryRead.status.ready).toBe(true)
+        expect(postExpiryRead.value.consumerSequence).toBe(fixture.events.length)
+        const snapshot = Result.getOrThrow(constructStreamingSnapshot(postExpiryRead.value, query))
+        expect(snapshot.manifest.universeId).toBe(fixture.manifest.marketSources[0].universeId)
+
+        const checked = yield* waitForPortMessage(channel.port1, 'Checked', 2).pipe(Effect.forkChild)
+        channel.port1.postMessage({ operation: 'check', id: 2 } satisfies ProjectionWorkerRequest)
+        expect((yield* Fiber.join(checked)).status.ready).toBe(true)
+
+        const stopped = yield* waitForPortMessage(channel.port1, 'Stopped', 3).pipe(Effect.forkChild)
+        channel.port1.postMessage({ operation: 'stop', id: 3 } satisfies ProjectionWorkerRequest)
+        yield* Fiber.join(stopped)
+        yield* awaitNoNativeArrivalConnections(sql)
+        yield* Fiber.interrupt(worker)
+
+        // Verify PostgreSQL retained the exact contiguous pre-deadline prefix with no post-expiry additions.
+        const chunkSummary = yield* Schema.decodeUnknownEffect(
+          Schema.Tuple([Schema.Struct({ max_seq: Schema.Number, count: Schema.Number })]),
+        )(
+          yield* sql`SELECT max((header::jsonb->>'lastConsumerSequence')::int) AS max_seq,
+            count(*)::int AS count
+            FROM native_arrival_chunks WHERE capture_id = ${endRow.capture_id}`,
+        )
+        expect(chunkSummary[0].max_seq).toBe(prefixCount)
+        expect(chunkSummary[0].count).toBeGreaterThanOrEqual(1)
+        expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_ends`).toEqual([{ count: 1 }])
+        yield* assertZeroTradingTableRows(sql)
+      }).pipe(Effect.scoped),
+    )
+  }, 20_000)
+
+  test('already expired worker boot opens zero PostgreSQL capture connections, disables raw-byte capture, and serves live reads', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const { fixture, factory } = makeFixtureTransport()
+        const observedAtMs = Date.parse(fixture.input.query.observedAt)
+        const query = fixture.input.query
+        const rawSelections: Array<{ readonly captureRawIdentity: boolean; readonly captureRawValues: boolean }> = []
+        const observingFactory: KafkaProjectionTransportFactory = (
+          kafkaConfig,
+          epoch,
+          captureRawIdentity = false,
+          captureRawValues = false,
+        ) => {
+          rawSelections.push({ captureRawIdentity, captureRawValues })
+          return factory(kafkaConfig, epoch, captureRawIdentity, captureRawValues)
+        }
+
+        const channel = new MessageChannel()
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            channel.port1.close()
+            channel.port2.close()
+          }),
+        )
+
+        const options = projectionWorkerOptions(
+          {
+            brokers: ['unused:9092'],
+            username: 'unused',
+            password: Redacted.make('unused-kafka-secret'),
+            groupPrefix: 'bayn-worker-expired-boot',
+            operationTimeoutMs: 5_000,
+            bootstrapTimeoutMs: 10_000,
+            timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+          },
+          fixture.manifest.marketSources,
+          nativeArrivalEpochFixture.build.sourceRevision,
+          {
+            database: {
+              operationTimeoutMs: 5_000,
+              postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+            },
+            build: nativeArrivalEpochFixture.build,
+            until: new Date(observedAtMs - 1_000).toISOString(),
+          },
+        )
+
+        const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)
+        const marketReady = yield* waitForMarketReady(channel.port1).pipe(Effect.forkChild)
+        const worker = yield* projectionWorkerProgram(options, channel.port2, observingFactory).pipe(
+          Effect.scoped,
+          Effect.provideService(Clock.Clock, makePinnedWallClock(observedAtMs - 5, observedAtMs)),
+          Effect.forkChild,
+        )
+        yield* Fiber.join(ready)
+        yield* Fiber.join(marketReady)
+
+        expect(rawSelections).toEqual([{ captureRawIdentity: false, captureRawValues: false }])
+        expect(yield* countNativeArrivalConnections(sql)).toBe(0)
+
+        const readReply = yield* waitForPortMessage(channel.port1, 'Read', 1).pipe(Effect.forkChild)
+        channel.port1.postMessage({ operation: 'read', id: 1, query } satisfies ProjectionWorkerRequest)
+        const read = yield* Fiber.join(readReply)
+        expect(read.status.ready).toBe(true)
+        expect(read.value.consumerSequence).toBe(fixture.events.length)
+        const snapshot = Result.getOrThrow(constructStreamingSnapshot(read.value, query))
+        expect(snapshot.manifest.universeId).toBe(fixture.manifest.marketSources[0].universeId)
+
+        const stopped = yield* waitForPortMessage(channel.port1, 'Stopped', 2).pipe(Effect.forkChild)
+        channel.port1.postMessage({ operation: 'stop', id: 2 } satisfies ProjectionWorkerRequest)
+        yield* Fiber.join(stopped)
+        yield* Fiber.interrupt(worker)
+
+        expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_epochs`).toEqual([{ count: 0 }])
+        expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_chunks`).toEqual([{ count: 0 }])
+        expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_ends`).toEqual([{ count: 0 }])
+        yield* assertZeroTradingTableRows(sql)
+      }).pipe(Effect.scoped),
+    )
+  }, 15_000)
 })

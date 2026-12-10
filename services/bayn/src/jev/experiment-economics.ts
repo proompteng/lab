@@ -152,6 +152,8 @@ export const jevBacktestOutcome = (input: {
       return yield* invalid('Instruction-variant economics require the candidate policy')
     if (report.comparisonInput.entrySizingControl !== undefined)
       return yield* invalid('Instruction-variant economics cannot bind an unregistered replay entry sizing control')
+    if (report.comparisonInput.freshAnchorControl !== undefined)
+      return yield* invalid('Instruction-variant economics cannot bind an unregistered replay fresh-anchor control')
     const variantBuild =
       input.variantBuild === null
         ? null

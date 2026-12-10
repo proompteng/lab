@@ -7,6 +7,7 @@ import { computeTargetPlan, finalizeTargetPlan } from './planning'
 import type { TargetPlanResult } from './result'
 
 export * from './entry-sizing-control'
+export * from './fresh-anchor-control'
 export * from './model'
 export { decodeTargetPlanResult, TargetPlanResultSchema } from './result'
 export type {

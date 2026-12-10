@@ -17,6 +17,8 @@ import { BrokerAccess, BrokerEnvironment, CapitalAuthorityKind } from './executi
 import { CapitalAuthoritySelection } from './execution/configuration'
 import { loadApplicationPlan } from './application-plan'
 import { executionControllerConfig } from './composition/native-execution-runtime'
+import { selectWorkerNativeArrivalCapture } from './composition/resources'
+import { makeApplicationPlan } from './app'
 import { executionControllerPlanHash } from './execution/controller-plan'
 import { loadForwardPerformanceConfig } from './forward-performance/config'
 import { captureQualificationRuntime, qualificationRuntime } from './system-assessment/configuration'
@@ -398,26 +400,54 @@ describe('pure runtime configuration resolution', () => {
   test('defaults native arrival capture off and requires Kafka when enabled', () => {
     const disabled = Result.getOrThrow(resolveRuntimeConfig(resolutionInput()))
     expect(disabled.nativeArrivalCapture).toBe(false)
+    expect(disabled.nativeArrivalCaptureUntil).toBeUndefined()
 
     expectFailure({ nativeArrivalCapture: true }, { _tag: 'NativeArrivalCaptureRequiresKafka' })
+    expectFailure(
+      { nativeArrivalCaptureUntil: '2026-12-09T21:15:00.000Z' },
+      { _tag: 'NativeArrivalCaptureUntilRequiresCapture' },
+    )
+    expectFailure(
+      { nativeArrivalCapture: false, nativeArrivalCaptureUntil: '2026-12-09T21:15:00.000Z' },
+      { _tag: 'NativeArrivalCaptureUntilRequiresCapture' },
+    )
+
+    const kafka = {
+      brokers: ['one:9092'],
+      username: 'bayn-market-data',
+      password: Redacted.make('kafka-secret'),
+      groupPrefix: 'bayn',
+      operationTimeoutMs: 30_000,
+      bootstrapTimeoutMs: 300_000,
+      timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+    }
+    expectFailure(
+      { nativeArrivalCapture: true, nativeArrivalCaptureUntil: '2026-12-09T21:15:00Z', kafka },
+      { _tag: 'InvalidNativeArrivalCaptureUntil', value: '2026-12-09T21:15:00Z' },
+    )
 
     const enabled = Result.getOrThrow(
       resolveRuntimeConfig(
         resolutionInput({
           nativeArrivalCapture: true,
-          kafka: {
-            brokers: ['one:9092'],
-            username: 'bayn-market-data',
-            password: Redacted.make('kafka-secret'),
-            groupPrefix: 'bayn',
-            operationTimeoutMs: 30_000,
-            bootstrapTimeoutMs: 300_000,
-            timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
-          },
+          kafka,
         }),
       ),
     )
     expect(enabled.nativeArrivalCapture).toBe(true)
+    expect(enabled.nativeArrivalCaptureUntil).toBeUndefined()
+
+    const bounded = Result.getOrThrow(
+      resolveRuntimeConfig(
+        resolutionInput({
+          nativeArrivalCapture: true,
+          nativeArrivalCaptureUntil: '2026-12-09T21:15:00.000Z',
+          kafka,
+        }),
+      ),
+    )
+    expect(bounded.nativeArrivalCapture).toBe(true)
+    expect(bounded.nativeArrivalCaptureUntil).toBe('2026-12-09T21:15:00.000Z')
   })
 })
 
@@ -797,9 +827,10 @@ describe('runtime configuration loading', () => {
     })
   })
 
-  test('loads opt-in native arrival capture only with Kafka and without altering qualification or controller hashes', async () => {
+  test('loads opt-in native arrival capture and optional UTC end boundary without altering qualification or controller hashes', async () => {
     const baseline = await Effect.runPromise(provideEnvironment(loadConfig(buildMetadata), runtimeEnvironment))
     expect(baseline.nativeArrivalCapture).toBe(false)
+    expect(baseline.nativeArrivalCaptureUntil).toBeUndefined()
 
     const withoutKafka = new Map(runtimeEnvironment).set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true')
     const missingKafkaFailure = await Effect.runPromise(
@@ -810,6 +841,20 @@ describe('runtime configuration loading', () => {
       operation: 'market-data',
       retryable: false,
       cause: { _tag: 'NativeArrivalCaptureRequiresKafka' },
+    })
+
+    const untilWithoutCapture = new Map(runtimeEnvironment).set(
+      'BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL',
+      '2026-12-09T21:15:00.000Z',
+    )
+    const missingCaptureFailure = await Effect.runPromise(
+      Effect.flip(provideEnvironment(loadConfig(buildMetadata), untilWithoutCapture)),
+    )
+    expect(missingCaptureFailure).toMatchObject({
+      component: 'config',
+      operation: 'market-data',
+      retryable: false,
+      cause: { _tag: 'NativeArrivalCaptureUntilRequiresCapture' },
     })
 
     const invalidBoolean = new Map(runtimeEnvironment).set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'maybe')
@@ -827,19 +872,94 @@ describe('runtime configuration loading', () => {
     streaming.set('BAYN_KAFKA_TIMESTAMP_POLICY', 'dorvud.producer-clock.v1')
     const disabledStreaming = await Effect.runPromise(provideEnvironment(loadConfig(buildMetadata), streaming))
     expect(disabledStreaming.nativeArrivalCapture).toBe(false)
+    expect(disabledStreaming.nativeArrivalCaptureUntil).toBeUndefined()
+
+    const disabledWithUntil = new Map(streaming).set('BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL', '2026-12-09T21:15:00.000Z')
+    expect(
+      await Effect.runPromise(Effect.flip(provideEnvironment(loadConfig(buildMetadata), disabledWithUntil))),
+    ).toMatchObject({
+      component: 'config',
+      operation: 'market-data',
+      retryable: false,
+      cause: { _tag: 'NativeArrivalCaptureUntilRequiresCapture' },
+    })
 
     const enabledStreaming = await Effect.runPromise(
       provideEnvironment(loadConfig(buildMetadata), new Map(streaming).set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true')),
     )
     expect(enabledStreaming.nativeArrivalCapture).toBe(true)
+    expect(enabledStreaming.nativeArrivalCaptureUntil).toBeUndefined()
+
+    const emptyUntil = await Effect.runPromise(
+      provideEnvironment(
+        loadConfig(buildMetadata),
+        new Map(streaming).set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true').set('BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL', ''),
+      ),
+    )
+    expect(emptyUntil.nativeArrivalCapture).toBe(true)
+    expect(emptyUntil.nativeArrivalCaptureUntil).toBeUndefined()
+
+    const until = '2026-12-09T21:15:00.000Z'
+    const untilMs = Date.parse(until)
+    for (const invalidUntil of [
+      ' ',
+      '2026-12-09',
+      '2026-12-09T21:15:00Z',
+      '2026-12-09T21:15:00.000+00:00',
+      '2026-12-09T21:15:00.000-05:00',
+      '2026-02-30T21:15:00.000Z',
+      'not-a-timestamp',
+    ]) {
+      const invalidEnv = new Map(streaming)
+        .set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true')
+        .set('BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL', invalidUntil)
+      expect(
+        Result.isFailure(
+          await Effect.runPromise(Effect.result(provideEnvironment(loadConfig(buildMetadata), invalidEnv))),
+        ),
+      ).toBe(true)
+    }
+
+    const boundedStreaming = await Effect.runPromise(
+      provideEnvironment(
+        loadConfig(buildMetadata),
+        new Map(streaming).set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true').set('BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL', until),
+      ),
+    )
+    expect(boundedStreaming.nativeArrivalCapture).toBe(true)
+    expect(boundedStreaming.nativeArrivalCaptureUntil).toBe(until)
 
     const protocol = Result.getOrThrow(loadSharedJevProtocol())
     expect(qualificationRuntime(enabledStreaming, protocol)).toEqual(qualificationRuntime(disabledStreaming, protocol))
-    const serialized = JSON.stringify(enabledStreaming, (_key, value) =>
+    expect(qualificationRuntime(boundedStreaming, protocol)).toEqual(qualificationRuntime(disabledStreaming, protocol))
+    const makePlan = (config: typeof disabledStreaming) =>
+      makeApplicationPlan({
+        config,
+        parameterHash: buildMetadata.strategyParameterHash,
+        strategy: {} as never,
+        strategyProtocolHash: '7'.repeat(64),
+      })
+    expect(Result.getOrThrow(executionControllerConfig(makePlan(boundedStreaming)))).toEqual(
+      Result.getOrThrow(executionControllerConfig(makePlan(disabledStreaming))),
+    )
+    const serialized = JSON.stringify(boundedStreaming, (_key, value) =>
       typeof value === 'bigint' ? value.toString() : value,
     )
     expect(serialized).not.toContain('never-print-kafka-secret')
     expect(serialized).not.toContain('postgres-secret-must-remain-redacted')
+
+    expect(selectWorkerNativeArrivalCapture(disabledStreaming, untilMs - 1)).toBeUndefined()
+    expect(selectWorkerNativeArrivalCapture(enabledStreaming, untilMs + 60_000)).toEqual({
+      database: enabledStreaming,
+      build: enabledStreaming.build,
+    })
+    expect(selectWorkerNativeArrivalCapture(boundedStreaming, untilMs - 1)).toEqual({
+      database: boundedStreaming,
+      build: boundedStreaming.build,
+      until,
+    })
+    expect(selectWorkerNativeArrivalCapture(boundedStreaming, untilMs)).toBeUndefined()
+    expect(selectWorkerNativeArrivalCapture(boundedStreaming, untilMs + 1)).toBeUndefined()
 
     const kafka = enabledStreaming.kafka
     if (kafka === undefined) throw new Error('Expected configured Kafka market data')
@@ -866,5 +986,30 @@ describe('runtime configuration loading', () => {
         },
       },
     })
+    const boundedWorker = projectionWorkerOptions(
+      kafka,
+      nativeArrivalEpochFixture.sources,
+      boundedStreaming.build.sourceRevision,
+      selectWorkerNativeArrivalCapture(boundedStreaming, untilMs - 1),
+    )
+    expect(boundedWorker.nativeArrivalCapture).toEqual({
+      build: boundedStreaming.build,
+      until,
+      database: {
+        operationTimeoutMs: boundedStreaming.operationTimeoutMs,
+        postgres: {
+          url: postgresUrl,
+          tls: boundedStreaming.postgres.tls,
+          caPath: boundedStreaming.postgres.caPath,
+        },
+      },
+    })
+    const expiredWorker = projectionWorkerOptions(
+      kafka,
+      nativeArrivalEpochFixture.sources,
+      boundedStreaming.build.sourceRevision,
+      selectWorkerNativeArrivalCapture(boundedStreaming, untilMs),
+    )
+    expect(expiredWorker.nativeArrivalCapture).toBeUndefined()
   })
 })
