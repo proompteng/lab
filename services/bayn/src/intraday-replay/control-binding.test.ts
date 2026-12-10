@@ -8,6 +8,12 @@ import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { bindControlStudyInput, ControlStudyOpeningSchema } from './control-binding'
 import { controlBindingFixture } from './control-binding.test-support'
 import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
+import {
+  frozenFreshAnchorDefinitionSha256,
+  frozenFreshAnchorEffectiveFromLocalTime,
+  frozenFreshAnchorTimeZone,
+  replayFreshAnchorControlSchemaVersion,
+} from '../target-planner/fresh-anchor-control'
 
 test('binding inherits native cash and the used drawdown without pricing unknown costs at zero', () => {
   const { plan, opening, exported, source, receipt } = controlBindingFixture()
@@ -250,5 +256,37 @@ test('mechanical control studies reject replay entrySizingControl', () => {
   ).toBe(true)
   expect(
     Result.isFailure(prepareControlStudy({ ...bound, backtest: { ...bound.backtest, entrySizingControl } }, receipt)),
+  ).toBe(true)
+})
+
+test('mechanical control studies reject replay freshAnchorControl', () => {
+  const { plan, opening, exported, source, receipt } = controlBindingFixture()
+  const freshAnchorControl = {
+    schemaVersion: replayFreshAnchorControlSchemaVersion,
+    definitionSha256: frozenFreshAnchorDefinitionSha256,
+    timeZone: frozenFreshAnchorTimeZone,
+    effectiveFromLocalTime: frozenFreshAnchorEffectiveFromLocalTime,
+    sessions: ['2026-09-04'],
+  } as const
+  const bound = Result.getOrThrow(bindControlStudyInput(plan, opening, exported, source, receipt))
+  expect(
+    Result.isFailure(
+      bindControlStudyInput(
+        {
+          ...plan,
+          controlTemplate: {
+            ...plan.controlTemplate,
+            backtest: { ...plan.controlTemplate.backtest, freshAnchorControl },
+          },
+        },
+        opening,
+        exported,
+        source,
+        receipt,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(prepareControlStudy({ ...bound, backtest: { ...bound.backtest, freshAnchorControl } }, receipt)),
   ).toBe(true)
 })

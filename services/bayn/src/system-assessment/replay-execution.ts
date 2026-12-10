@@ -14,6 +14,7 @@ import {
 } from '../intraday-replay/backtest'
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
+import type { ReplayFreshAnchorControl } from '../target-planner/fresh-anchor-control'
 import {
   ImageDigestSchema,
   Sha256Schema,
@@ -267,8 +268,21 @@ export type SizingReplayObservationTarget = {
     readonly imageDigest: string
   }
 } & (
-  | { readonly policy: 'SIZE_ONLY_JEV'; readonly entrySizingControl: ReplayEntrySizingControl }
-  | { readonly policy: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent; readonly entrySizingControl?: never }
+  | {
+      readonly policy: 'SIZE_ONLY_JEV'
+      readonly entrySizingControl: ReplayEntrySizingControl
+      readonly freshAnchorControl?: never
+    }
+  | {
+      readonly policy: JevResearchPolicy.Candidate
+      readonly entrySizingControl?: never
+      readonly freshAnchorControl?: ReplayFreshAnchorControl
+    }
+  | {
+      readonly policy: JevResearchPolicy.Incumbent
+      readonly entrySizingControl?: never
+      readonly freshAnchorControl?: never
+    }
 )
 
 export const sizingReplayImagePolicy = (
@@ -489,6 +503,16 @@ const observeReplayExecutionTarget = (
       )
         return yield* new SystemAssessmentError({
           message: 'Captured sizing replay changed its registered timing control',
+        })
+      const expectedFreshAnchorControl = target.sizing.freshAnchorControl
+      if (
+        expectedFreshAnchorControl === undefined
+          ? wire.freshAnchorControl !== undefined
+          : wire.freshAnchorControl === undefined ||
+            !canonicalJsonEqualV1(wire.freshAnchorControl, expectedFreshAnchorControl)
+      )
+        return yield* new SystemAssessmentError({
+          message: 'Captured sizing replay changed its registered fresh-anchor control',
         })
       const capture = yield* Effect.fromResult(
         validateBacktestSourceReceipt(new TextDecoder().decode(captureBytes), target.sizing.sourceReceiptHash),
