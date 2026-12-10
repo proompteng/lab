@@ -11,6 +11,7 @@ import {
   findTryCatchWrappingYield,
   findTypedJsonAssertions,
   scanBaynProductionInvariants,
+  scanBaynSourceText,
 } from './contract-invariants'
 
 describe('Bayn AST contract invariants', () => {
@@ -53,5 +54,20 @@ describe('Bayn AST contract invariants', () => {
         "import { ClickhouseClient } from '@effect/sql-clickhouse'\nconst q = 'CREATE TABLE signal.foo (id Int64)'",
       ),
     ).toEqual([2])
+  })
+
+  it('catches whitespace-separated syntax through the single-pass scanner prefilter', () => {
+    expect(
+      scanBaynSourceText('spaced.ts', 'const f = Effect.gen(function* () { try { yield * Effect.void } catch {} })'),
+    ).toEqual(['spaced.ts:1 wraps yield* inside JS try/catch'])
+    expect(scanBaynSourceText('spaced.ts', 'const row = await res .json <Row>()')).toEqual([
+      'spaced.ts:1 uses unvalidated .json<T>() type assertion',
+    ])
+    expect(scanBaynSourceText('spaced.ts', "process .on('SIGTERM', () => {})")).toEqual([
+      'spaced.ts:1 registers a raw process signal handler',
+    ])
+    expect(scanBaynSourceText('spaced.ts', 'Effect .runPromise(prog) .catch(() => {})')).toEqual([
+      'spaced.ts:1 calls Effect.runPromise(...).catch(...)',
+    ])
   })
 })
