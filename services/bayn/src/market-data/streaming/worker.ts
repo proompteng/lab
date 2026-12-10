@@ -175,7 +175,9 @@ export const makeThreadedKafkaProjection = (
           memory.receive(reply.memory)
           try {
             worker.postMessage({ operation: 'memory-ack' } satisfies ProjectionWorkerRequest)
-          } catch {}
+          } catch {
+            // Worker already terminated; ignore best-effort memory acknowledgement failure.
+          }
           return
         }
         if (reply._tag === 'Ready') {
