@@ -7,11 +7,11 @@ SERVICE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${SERVICE_DIR}"
 
 configs=("pyrightconfig.json")
-while IFS= read -r cfg; do
-  if [[ "${cfg}" != "pyrightconfig.json" ]]; then
+for cfg in pyrightconfig*.json; do
+  if [[ -f "${cfg}" && "${cfg}" != "pyrightconfig.json" ]]; then
     configs+=("${cfg}")
   fi
-done < <(find . -maxdepth 1 -name 'pyrightconfig*.json' -printf '%f\n' 2>/dev/null || ls -1 pyrightconfig*.json | sort)
+done
 
 for cfg in "${configs[@]}"; do
   echo "Running pyright --project ${cfg}"
