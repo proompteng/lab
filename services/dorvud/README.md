@@ -347,6 +347,9 @@ loop runs in Kafka publication. Torghut Alloy retains these meters with the exis
 Missing upstream market events keep readiness false without escalating channel starvation into a process restart.
 The existing WebSocket idle watchdog owns reconnection. Authentication, Kafka and trade-update failures retain their bounded
 liveness escalation, and market-data freshness checks remain required for readiness.
+A completed core market-data proxy CONNECT failure is classified as `alpaca_proxy_tunnel` and refreshes the existing
+liveness deadline only while the Kafka and trade-update gates are healthy. It never marks the feed ready. If
+retries stop making progress, the same liveness deadline still expires; other failures keep their existing behavior.
 
 During a stall, align `torghut_ws_kafka_send_latency_seconds_{count,sum,max}`, send errors, readiness, pod restarts,
 `jvm_memory_used_bytes{area="heap"}`, `jvm_memory_max_bytes{area="heap"}`, `jvm_gc_pause_seconds_{count,sum,max}`,

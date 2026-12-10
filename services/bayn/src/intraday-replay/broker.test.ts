@@ -16,6 +16,7 @@ import {
   OrderType as BrokerOrderType,
   SortDirection,
   TimeInForce as BrokerTimeInForce,
+  TradeActivityType,
 } from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { prepareAccounting } from '../accounting/domain'
@@ -31,8 +32,10 @@ import {
   type ReplayBrokerConfig,
 } from './broker'
 import { fillObservation, orderObservation, positionSnapshot } from '../broker/observations'
+import { replayFeeActivity } from './broker-fees'
+import { applyReplayFill, createReplayLedger } from './ledger'
 import { restoreReplayBrokerCheckpoint, type ReplayBrokerCheckpoint } from './broker-checkpoint'
-import { ReplayQuoteRejection } from './broker-execution-evidence'
+import { ReplayQuoteRejection, replayArrivalQuote } from './broker-execution-evidence'
 import { readEquityExecutionTape } from './equity-execution-tape'
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 import { makeReplayInferenceTiming } from './inference-timing'
@@ -146,6 +149,21 @@ test('an equity-only replay account leaves crypto eligibility unknown', async ()
   const account = await run(setup().pipe(Effect.flatMap((broker) => broker.read.account)))
   expect(account.value.cryptoStatus).toBeNull()
   expect(account.value.nonMarginableBuyingPowerMicros).toBeNull()
+})
+
+test('a source-only wake preserves the replay reconciliation cut until broker facts change', async () => {
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup()
+      const { cut } = yield* broker.read.projection.reconciliationSnapshot
+      if (cut === undefined) throw new Error('Expected a stable replay reconciliation cut')
+      yield* TestClock.adjust(500)
+      yield* broker.observeMarket(startMs + 500, null)
+      expect(yield* broker.isReconciliationCutCurrent(cut)).toBe(true)
+      yield* submit(broker, intent())
+      expect(yield* broker.isReconciliationCutCurrent(cut)).toBe(false)
+    }),
+  )
 })
 
 test('simulated mutation receipts retain the original dispatch and completion clocks', async () => {
@@ -2388,6 +2406,303 @@ test('consolidated replay binds stop election to a causal print inside its own q
           Result.isFailure(restoreReplayBrokerCheckpoint({ ...edited, checkpointHash: editedHash }, tapeConfig)),
         ).toBe(true)
       }
+    }),
+  )
+})
+
+test('checkpoint restore verifies equity execution tape fill provenance, point-in-time causality and liquidity rules', async () => {
+  const at = (ms: number) => new Date(startMs + ms).toISOString()
+  const scope = {
+    universeId: quote.universeId,
+    universeSymbolHash: quote.universeSymbolHash,
+    symbols: ['AAPL'],
+  }
+  const { bytes, reference } = equityExecutionTapeFixture({ startAt: at(0), endAt: at(2_000) }, [
+    { kind: 'quote', symbol: 'AAPL', at: at(0), bid: 98.95, ask: 99, bidSize: 100, askSize: 10 },
+    { kind: 'quote', symbol: 'AAPL', at: at(50), bid: 99.95, ask: 100, bidSize: 100, askSize: 10 },
+    { kind: 'quote', symbol: 'AAPL', at: at(300), bid: 100.5, ask: 100.55, bidSize: 10, askSize: 10 },
+  ])
+  const equityExecutionTape = await Effect.runPromise(readEquityExecutionTape(Stream.make(bytes), reference, scope))
+  const tapeConfig: ReplayBrokerConfig = {
+    ...config,
+    equityExecutionTape,
+    assumptions: { ...config.assumptions, slippageBps: 1 },
+  }
+  const resignConsistent = (
+    checkpoint: ReplayBrokerCheckpoint,
+    edit: (state: ReplayBrokerCheckpoint['state']) => ReplayBrokerCheckpoint['state'],
+  ): ReplayBrokerCheckpoint => {
+    const editedState = edit(checkpoint.state)
+    let ledger = Result.getOrThrow(
+      createReplayLedger<ReplayBrokerCheckpoint['state']['ledger']['fills'][number]>(tapeConfig.openingCashMicros),
+    )
+    const fills: ReplayBrokerCheckpoint['state']['fills'][number][] = []
+    const fees: ReplayBrokerCheckpoint['state']['fees'][number][] = []
+    const totals = new Map<string, { quantity: bigint; notional: bigint; lastAt: string }>()
+    for (const fill of editedState.ledger.fills) {
+      const order = editedState.orders.find((entry) => entry.order.brokerOrderId === fill.brokerOrderId)?.order
+      if (order === undefined) throw new Error('Missing order in test checkpoint')
+      const prior = totals.get(fill.brokerOrderId) ?? { quantity: 0n, notional: 0n, lastAt: fill.observedAt }
+      const remaining = BigInt(order.quantityAtoms) - prior.quantity
+      const next = Result.getOrThrow(
+        applyReplayFill(
+          ledger,
+          fill,
+          remaining.toString(),
+          tapeConfig.protocol.executionModel,
+          tapeConfig.assumptions.feeMultiplierPpm,
+        ),
+      )
+      const fee = replayFeeActivity(
+        editedState.accountId,
+        fill,
+        ledger.executionFeesMicros,
+        next.executionFeesMicros,
+        tapeConfig.assumptions.feeMultiplierPpm,
+      )
+      if (fee !== null) fees.push(fee as ReplayBrokerCheckpoint['state']['fees'][number])
+      const quantity = prior.quantity + BigInt(fill.quantityAtoms)
+      const notional = prior.notional + BigInt(fill.notionalMicros)
+      const complete = quantity === BigInt(order.quantityAtoms)
+      fills.push({
+        accountId: editedState.accountId,
+        activityId: `fill::${String(fills.length).padStart(16, '0')}::${fill.brokerOrderId}::${fill.executionIndex}`,
+        cumulativeQuantityAtoms: quantity.toString(),
+        leavesQuantityAtoms: (BigInt(order.quantityAtoms) - quantity).toString(),
+        priceAtoms: (BigInt(fill.priceMicros) * 1000n).toString(),
+        quantityAtoms: fill.quantityAtoms,
+        side: fill.side,
+        symbol: fill.symbol,
+        transactionTime: fill.observedAt,
+        brokerOrderId: fill.brokerOrderId,
+        type: complete ? TradeActivityType.Fill : TradeActivityType.PartialFill,
+        orderStatus: complete ? OrderStatus.Filled : OrderStatus.PartiallyFilled,
+      })
+      totals.set(fill.brokerOrderId, { quantity, notional, lastAt: fill.observedAt })
+      ledger = next
+    }
+    const orders = editedState.orders.map((entry) => {
+      const total = totals.get(entry.order.brokerOrderId)
+      if (total === undefined) return entry
+      return {
+        ...entry,
+        order: {
+          ...entry.order,
+          filledQuantityAtoms: total.quantity.toString(),
+          filledAt: total.lastAt,
+          filledAveragePriceMicros: (
+            (total.notional * 1_000_000_000n + total.quantity / 2n) /
+            total.quantity
+          ).toString(),
+        },
+      }
+    })
+    const { checkpointHash: _hash, ...material } = checkpoint
+    const updated = { ...material, state: { ...editedState, ledger, orders, fills, fees } }
+    return { ...updated, checkpointHash: Result.getOrThrow(canonicalHashV1Result(updated)) }
+  }
+  await run(
+    Effect.gen(function* () {
+      const broker = yield* setup(tapeConfig)
+      yield* broker.observeEquityExecution(0)
+      yield* broker.observeEquityExecution(1)
+      yield* submit(broker, intent({ limitPriceMicros: '101000000', notionalLimitMicros: '505000000' }))
+      yield* TestClock.setTime(startMs + 300)
+      yield* broker.observeEquityExecution(2)
+      yield* submit(
+        broker,
+        intent({
+          clientOrderId: 'replay-sell-1',
+          side: OrderSide.Sell,
+          limitPriceMicros: '100000000',
+          notionalLimitMicros: '500000000',
+        }),
+      )
+      const checkpoint = yield* broker.checkpoint
+      // Positive control: genuine tape-backed checkpoint passes restoreReplayBrokerCheckpoint.
+      expect(Result.getOrThrow(restoreReplayBrokerCheckpoint(checkpoint, tapeConfig)).checkpointHash).toBe(
+        checkpoint.checkpointHash,
+      )
+
+      const quote0 = equityExecutionTape.quoteAt('AAPL', startMs, null)
+      if (quote0 === undefined) throw new Error('Missing quote 0')
+
+      // 1. Fabricated quote source not present on the equity execution tape.
+      const forgedOffset = resignConsistent(checkpoint, (state) => ({
+        ...state,
+        ledger: {
+          ...state.ledger,
+          fills: state.ledger.fills.map((fill, index) =>
+            index === 0 ? { ...fill, quoteSource: { ...fill.quoteSource, offset: '999' } } : fill,
+          ),
+        },
+        orders: state.orders.map((entry, index) =>
+          index === 0
+            ? {
+                ...entry,
+                executions: entry.executions.map((execution) => ({
+                  ...execution,
+                  quote: execution.quote === null ? null : { ...execution.quote, sourceOffset: '999' },
+                })),
+              }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(forgedOffset, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('executable equity execution tape quote') } },
+      })
+
+      // 2. Superseded earlier quote on the tape at initial arrival (offset 0 at t=0 instead of point-in-time offset 1 at t=50).
+      const supersededPrice = '99010000'
+      const supersededNotional = '495050000'
+      const superseded = resignConsistent(checkpoint, (state) => ({
+        ...state,
+        ledger: {
+          ...state.ledger,
+          fills: state.ledger.fills.map((fill, index) =>
+            index === 0
+              ? {
+                  ...fill,
+                  priceMicros: supersededPrice,
+                  notionalMicros: supersededNotional,
+                  quoteSource: {
+                    topic: quote0.value.sourceTopic,
+                    partition: quote0.value.sourcePartition,
+                    offset: quote0.value.sourceOffset,
+                    availableAtMs: quote0.availableAtMs,
+                  },
+                }
+              : fill,
+          ),
+        },
+        orders: state.orders.map((entry, index) =>
+          index === 0
+            ? {
+                ...entry,
+                executions: entry.executions.map((execution) => ({
+                  ...execution,
+                  quote: replayArrivalQuote(quote0, execution.arrivedAt),
+                  outcome:
+                    execution.outcome.status === 'filled'
+                      ? {
+                          ...execution.outcome,
+                          fillPriceMicros: supersededPrice,
+                          fillNotionalMicros: supersededNotional,
+                        }
+                      : execution.outcome,
+                })),
+              }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(superseded, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('point-in-time execution tape quote') } },
+      })
+
+      // 3. Price-improvement fill violating replay slippage rule on the real point-in-time quote.
+      const favorablePrice = '100000000'
+      const favorableNotional = '500000000'
+      const priceTampered = resignConsistent(checkpoint, (state) => ({
+        ...state,
+        ledger: {
+          ...state.ledger,
+          fills: state.ledger.fills.map((fill, index) =>
+            index === 0 ? { ...fill, priceMicros: favorablePrice, notionalMicros: favorableNotional } : fill,
+          ),
+        },
+        orders: state.orders.map((entry, index) =>
+          index === 0
+            ? {
+                ...entry,
+                executions: entry.executions.map((execution) => ({
+                  ...execution,
+                  outcome:
+                    execution.outcome.status === 'filled'
+                      ? { ...execution.outcome, fillPriceMicros: favorablePrice, fillNotionalMicros: favorableNotional }
+                      : execution.outcome,
+                })),
+              }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(priceTampered, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('replay quote execution rules') } },
+      })
+
+      // 4. Null execution quote or tampered execution.quote fields.
+      const nullQuote = resignConsistent(checkpoint, (state) => ({
+        ...state,
+        orders: state.orders.map((entry, index) =>
+          index === 0
+            ? { ...entry, executions: entry.executions.map((execution) => ({ ...execution, quote: null })) }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(nullQuote, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('not bound to its order and quote evaluation') } },
+      })
+
+      // 5. Double-spending displayed quote liquidity across two orders against the same quote.
+      const secondBroker = yield* setup(tapeConfig)
+      yield* secondBroker.observeEquityExecution(0)
+      yield* secondBroker.observeEquityExecution(1)
+      yield* submit(
+        secondBroker,
+        intent({
+          clientOrderId: 'liquidity-buy-1',
+          quantityAtoms: '6000000000',
+          limitPriceMicros: '101000000',
+          notionalLimitMicros: '606000000',
+        }),
+      )
+      yield* TestClock.setTime(startMs)
+      yield* submit(
+        secondBroker,
+        intent({
+          clientOrderId: 'liquidity-buy-2',
+          quantityAtoms: '6000000000',
+          limitPriceMicros: '101000000',
+          notionalLimitMicros: '606000000',
+        }),
+      )
+      const sharedLiquidityCheckpoint = yield* secondBroker.checkpoint
+      expect(
+        Result.getOrThrow(restoreReplayBrokerCheckpoint(sharedLiquidityCheckpoint, tapeConfig)).state.ledger.fills.map(
+          (fill) => fill.quantityAtoms,
+        ),
+      ).toEqual(['6000000000', '4000000000'])
+      const overfilled = resignConsistent(sharedLiquidityCheckpoint, (state) => ({
+        ...state,
+        ledger: {
+          ...state.ledger,
+          fills: state.ledger.fills.map((fill, index) =>
+            index === 1 ? { ...fill, quantityAtoms: '6000000000', notionalMicros: '600060000' } : fill,
+          ),
+        },
+        orders: state.orders.map((entry, index) =>
+          index === 1
+            ? {
+                ...entry,
+                order: { ...entry.order, status: OrderStatus.Filled },
+                executions: entry.executions.map((execution) => ({
+                  ...execution,
+                  outcome:
+                    execution.outcome.status === 'filled'
+                      ? {
+                          ...execution.outcome,
+                          filledQuantityAtoms: '6000000000',
+                          fillNotionalMicros: '600060000',
+                          remainingQuantityAtoms: '0',
+                        }
+                      : execution.outcome,
+                })),
+              }
+            : entry,
+        ),
+      }))
+      expect(restoreReplayBrokerCheckpoint(overfilled, tapeConfig)).toMatchObject({
+        failure: { cause: { message: expect.stringContaining('replay quote execution rules') } },
+      })
     }),
   )
 })

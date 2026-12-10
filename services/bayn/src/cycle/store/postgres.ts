@@ -1,6 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Effect, Layer } from 'effect'
-import type { DatabaseClock } from '../../db/clock'
 
 import { legacyExecutionAuthorityToken } from '../../execution/legacy-wire'
 import { intentPlanSchemaVersion } from '../../execution/contracts'
@@ -25,10 +24,10 @@ import {
   type CycleStoreShape,
 } from './model'
 import { makeCycleMutationPrimitives } from './mutations'
-import { makeCycleQueries } from './queries'
+import { makeCycleQueries, type CycleStoreClock } from './queries'
 import { makeCycleReadPrograms } from './read-program'
 
-export const makeCycleStore = (clock?: DatabaseClock) =>
+export const makeCycleStore = (clock?: CycleStoreClock) =>
   Effect.map(PgClient.PgClient, (sql) => {
     const queries = makeCycleQueries(sql, clock)
     const mutations = makeCycleMutationPrimitives(sql, queries)

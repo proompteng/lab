@@ -6,7 +6,7 @@ sources:
   - https://github.com/proompteng/charts/tree/main/charts/agents
 type: application
 kubeVersion: '>=1.25.0-0'
-version: 0.12.0
+version: 0.12.1
 appVersion: '0.9.0'
 icon: https://avatars.githubusercontent.com/u/234536857
 keywords:
@@ -208,6 +208,8 @@ annotations:
           implement: {targetRef: {kind: OrchestrationRun, name: codex-orchestration-run}}
           verify: {targetRef: {kind: AgentRun, name: codex-run-sample}}
   artifacthub.io/changes: |
+    - kind: added
+      description: "Project only ca.crt from memoryMcpGateway.researchWriterSecretRef onto /var/run/secrets/bayn-research-writer/ca.crt for verified research writer TLS and automatically block the research writer Secret from AgentRun admission."
     - kind: added
       description: "Allow dedicated namespaces to opt out of active AgentRun concurrency ceilings."
     - kind: added

@@ -217,7 +217,7 @@ export const replayOperationalSourceRecords = (
         pass.observation.result === 'SUCCESS' && pass.observation.positionHold !== undefined
           ? decisions.get(pass.observation.positionHold.entryDecisionHash)
           : undefined
-      const entry = entryReference === undefined ? [] : [yield* readDecision(entryReference, registration)]
+      const entry = entryReference === undefined ? undefined : yield* readDecision(entryReference, registration)
       const work = yield* Effect.fromResult(
         registeredControllerWork(pass, registration, entry, witness.witnessedAt, buildBinding),
       )

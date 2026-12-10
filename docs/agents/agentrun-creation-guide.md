@@ -137,8 +137,33 @@ For rollout acceptance, verify a new Job uses the `agy-ultra` workload service a
 prompt without Cloud ADC or a Gemini API key. Run two fresh Jobs concurrently and verify that each answers and can
 refresh an expired access token using its own home.
 
-The retired `agents-ultra` namespace retains historical runs and protected session volumes. Admission rejects new runs
-there and directs submissions to `agents`.
+### Retaining Selected Artifacts Without Pod S3 Credentials
+
+To privately retain selected files staged outside Git without mounting the `agents-artifacts` secret into runner Pods,
+declare them per run in the operator-owned `spec.parameters.outputArtifacts` JSON array (and optionally require
+`outputArtifacts` in `ImplementationSpec.spec.contract.requiredKeys`):
+
+```yaml
+parameters:
+  outputArtifacts: >-
+    [
+      {
+        "name": "canonical-scores",
+        "path": "/tmp/handoff/canonical-scores.json",
+        "key": "canonical-scores.json"
+      }
+    ]
+```
+
+The controller scopes each declared object key to `agentruns/<namespace>/<agentRun.name>/<agentRun.uid>/<key>`. Before
+Pod exit, `agent-runner` uploads each declared regular file over the existing Pod-authenticated runner listener
+(`AGENTS_STEERING_RUNNER_URL` on port `8091`) without exposing S3 credentials to the Pod or model subprocess. The
+controller verifies the Pod -> Job -> AgentRun ownership chain and operator declaration, writes conditionally to the
+namespace's `agents-artifacts` bucket with `If-None-Match: *`, performs an independent `GET` readback to confirm the
+SHA-256 digest and byte length, and returns the verified receipt (`url`, `sha256`, `bytes`, `verifiedReadback: true`)
+recorded in terminal runner status (`status.runner.artifacts.outputArtifacts` and `status.artifacts`). Runs that omit
+keyed artifacts perform no upload; missing files, unauthorized targets, storage outages, or readback mismatches fail the
+run closed before exit.
 
 ## Create An AgentRun With A Codex Goal
 

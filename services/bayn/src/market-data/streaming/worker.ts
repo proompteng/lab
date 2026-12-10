@@ -5,6 +5,8 @@ import { strictParseOptions } from '../../schemas'
 import { marketHintRecoverySchedule } from './readiness'
 
 import { observeWorkerMemory, RuntimeIsolate, type RuntimeMemorySample } from '../../telemetry-memory'
+import type { LoadedRuntimeConfig } from '../../config/model'
+import type { NativeArrivalEpoch } from './native-arrival'
 import type { MarketSources } from './raw-events'
 import {
   KafkaMarketFailure,
@@ -16,10 +18,20 @@ import { IntradaySnapshotFailure, type IntradaySnapshotQuery } from '../intraday
 
 export type ProjectionStatus = Effect.Success<KafkaMarketProjection['Service']['status']>
 
+export interface ProjectionWorkerNativeArrivalCaptureOptions {
+  readonly database: {
+    readonly operationTimeoutMs: number
+    readonly postgres: { readonly url: string; readonly tls: boolean; readonly caPath: string }
+  }
+  readonly build: NativeArrivalEpoch['build']
+  readonly until?: string | undefined
+}
+
 export interface ProjectionWorkerOptions {
   readonly kafka: Omit<KafkaMarketConfig, 'password'> & { readonly password: string }
   readonly sources: MarketSources
   readonly sourceRevision: string
+  readonly nativeArrivalCapture?: ProjectionWorkerNativeArrivalCaptureOptions | undefined
 }
 
 type ProjectionWorkerOperation =
@@ -67,10 +79,30 @@ export const projectionWorkerOptions = (
   kafka: KafkaMarketConfig,
   sources: MarketSources,
   sourceRevision: string,
+  nativeArrivalCapture?: {
+    readonly database: Pick<LoadedRuntimeConfig, 'postgres' | 'operationTimeoutMs'>
+    readonly build: NativeArrivalEpoch['build']
+    readonly until?: string | undefined
+  },
 ): ProjectionWorkerOptions => ({
   kafka: { ...kafka, password: Redacted.value(kafka.password) },
   sources,
   sourceRevision,
+  ...(nativeArrivalCapture === undefined
+    ? {}
+    : {
+        nativeArrivalCapture: {
+          build: nativeArrivalCapture.build,
+          ...(nativeArrivalCapture.until === undefined ? {} : { until: nativeArrivalCapture.until }),
+          database: {
+            operationTimeoutMs: nativeArrivalCapture.database.operationTimeoutMs,
+            postgres: {
+              ...nativeArrivalCapture.database.postgres,
+              url: Redacted.value(nativeArrivalCapture.database.postgres.url),
+            },
+          },
+        },
+      }),
 })
 
 export const makeThreadedKafkaProjection = (
@@ -143,7 +175,9 @@ export const makeThreadedKafkaProjection = (
           memory.receive(reply.memory)
           try {
             worker.postMessage({ operation: 'memory-ack' } satisfies ProjectionWorkerRequest)
-          } catch {}
+          } catch {
+            // Worker already terminated; ignore best-effort memory acknowledgement failure.
+          }
           return
         }
         if (reply._tag === 'Ready') {

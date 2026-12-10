@@ -24,6 +24,9 @@ export type AgentProviderOutputArtifact = {
   path?: string
   key?: string
   url?: string
+  sha256?: string
+  bytes?: number
+  verifiedReadback?: boolean
 }
 
 export type AgentProviderSpec = {

@@ -1,10 +1,10 @@
 import { NodeHttpClient } from '@effect/platform-node'
 import * as Undici from '@effect/platform-node/Undici'
-import { Cause, Context, Effect, Layer, Redacted, Result, Schema, Scope } from 'effect'
+import { Cause, Clock, Context, Effect, Layer, Redacted, Ref, Result, Schedule, Schema, Scope } from 'effect'
 import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../../hash'
-import { currentUtcInstant } from '../../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../../time'
 import { withObservedStage } from '../../telemetry'
 import { type BrokerConnection } from '../connection'
 import { BrokerEnvironment } from '../identity'
@@ -21,7 +21,9 @@ import {
   transportError,
   type BrokerReadOperation,
 } from './failures'
+import { brokerReadBackoffUntil } from './poll-budget'
 import {
+  AssetReadPurpose,
   ResponseHeadersSchema,
   decodeAccount,
   decodeAccountConfiguration,
@@ -97,6 +99,11 @@ const marketCalendarTimeoutMs = 5_000
 // Retry a stuck read before it consumes the observation's whole freshness lead.
 // The read below still bounds headers, retries, body decoding and validation together.
 const readAttemptTimeoutMs = 5_000
+const assetReadRetrySchedule = Schedule.forever.pipe(
+  Schedule.while(
+    ({ input }) => typeof input !== 'object' || input === null || !('status' in input) || input.status !== 429,
+  ),
+)
 export class AlpacaHttpClient extends Context.Service<AlpacaHttpClient, HttpClient.HttpClient>()(
   '@proompteng/bayn/broker/alpaca/http/AlpacaHttpClient',
 ) {}
@@ -173,18 +180,38 @@ export const make = (connection: BrokerConnection) =>
     const sensitiveValues = [key, secret]
     const baseClient = yield* HttpClient.HttpClient
     const observeDiagnostic = yield* makeReadDiagnostics(connection.identity)
+    const assetReadNotBefore = yield* Ref.make(0)
 
     const readResponse = <A, E extends Schema.SchemaError | BrokerReadContractFailure>(
       operation: BrokerReadOperation,
       url: URL,
       decoder: (input: unknown) => Result.Result<A, E>,
-      timeoutMs = connection.operationTimeoutMs,
+      {
+        timeoutMs = connection.operationTimeoutMs,
+        respectAssetQuota = false,
+      }: { readonly timeoutMs?: number; readonly respectAssetQuota?: boolean } = {},
     ): Effect.Effect<ReadResult<A> & { readonly diagnostic?: ReadDiagnostic }, BrokerReadError> => {
       // A shorter whole-read deadline owns cancellation; an equal attempt timer can race it into another retry.
       const bounded =
         timeoutMs > readAttemptTimeoutMs ? baseClient.pipe(HttpClient.timeout(readAttemptTimeoutMs)) : baseClient
-      const client = bounded.pipe(HttpClient.retryTransient({ times: connection.retryAttempts }))
+      const client = bounded.pipe(
+        HttpClient.retryTransient({
+          times: connection.retryAttempts,
+          ...(respectAssetQuota ? { schedule: assetReadRetrySchedule } : {}),
+        }),
+      )
       return Effect.gen(function* () {
+        if (respectAssetQuota) {
+          const notBefore = yield* Ref.get(assetReadNotBefore)
+          if ((yield* Clock.currentTimeMillis) < notBefore)
+            return yield* new BrokerReadError({
+              operation,
+              kind: BrokerReadErrorKind.RateLimited,
+              message: 'Alpaca asset lookup deferred until the broker quota resets',
+              retryable: true,
+              retryNotBefore: utcInstantFromEpochMillis(notBefore),
+            })
+        }
         const request = HttpClientRequest.get(url, {
           acceptJson: true,
           headers: {
@@ -197,6 +224,17 @@ export const make = (connection: BrokerConnection) =>
           withObservedStage('bayn.alpaca.read.headers', { dependency: 'alpaca', operation, diagnosticOnly: true }),
           Effect.mapError((cause) => transportError(operation, cause, sensitiveValues)),
         )
+        const retryNotBefore =
+          respectAssetQuota && response.status === 429
+            ? yield* Clock.currentTimeMillis.pipe(
+                Effect.flatMap((now) =>
+                  Ref.updateAndGet(assetReadNotBefore, (current) =>
+                    Math.max(current, brokerReadBackoffUntil(response, now)),
+                  ),
+                ),
+                Effect.map(utcInstantFromEpochMillis),
+              )
+            : undefined
         const headers = yield* decodeResponseHeaders(response).pipe(
           Effect.mapError((cause) =>
             invalidResponse({
@@ -264,6 +302,7 @@ export const make = (connection: BrokerConnection) =>
             evidence.observedAt,
             failure.code,
             failure.message,
+            retryNotBefore,
           )
         }
 
@@ -377,12 +416,12 @@ export const make = (connection: BrokerConnection) =>
       ),
     )
 
-    const assetBySymbol = (symbol: string) =>
+    const assetBySymbol = (symbol: string, purpose: AssetReadPurpose) =>
       decodeInput('asset-by-symbol', decodeAssetSymbol, symbol, 'invalid Alpaca asset symbol').pipe(
         Effect.flatMap((decoded) =>
-          readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset).pipe(
-            Effect.map((result) => ({ decoded, result })),
-          ),
+          readResponse('asset-by-symbol', assetBySymbolUrl(connection, decoded), decodeAsset, {
+            respectAssetQuota: purpose === AssetReadPurpose.EntryEligibility,
+          }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
           normalizeRead(
@@ -396,12 +435,9 @@ export const make = (connection: BrokerConnection) =>
     const marketCalendar = (query: MarketCalendarQuery) =>
       decodeInput('market-calendar', decodeMarketCalendarQuery, query, 'invalid Alpaca market calendar query').pipe(
         Effect.flatMap((decoded) =>
-          readResponse(
-            'market-calendar',
-            marketCalendarUrl(connection, decoded),
-            decodeMarketCalendar,
-            Math.min(connection.operationTimeoutMs, marketCalendarTimeoutMs),
-          ).pipe(Effect.map((result) => ({ decoded, result }))),
+          readResponse('market-calendar', marketCalendarUrl(connection, decoded), decodeMarketCalendar, {
+            timeoutMs: Math.min(connection.operationTimeoutMs, marketCalendarTimeoutMs),
+          }).pipe(Effect.map((result) => ({ decoded, result }))),
         ),
         Effect.flatMap(({ decoded, result }) =>
           normalizeRead('market-calendar', result.evidence, normalizeMarketCalendarResult(result.value, decoded)),
