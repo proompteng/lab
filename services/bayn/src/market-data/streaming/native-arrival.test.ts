@@ -1221,56 +1221,17 @@ test('interrupting a fail-incomplete journal mid-pipelined compression seals the
   ])
 })
 
-test('compressEncodedNativeArrivalPayloadAsync supports valid custom gzip levels and rejects invalid levels', async () => {
-  const records = Array.from({ length: 32 }, (_, index) =>
-    nativeArrival(
-      epoch,
-      observation(index + 1, JSON.stringify({ symbol: 'AAPL', bar: index, text: 'market-bar-payload-'.repeat(8) })),
-    ),
-  )
-  const utf8 = Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join(''), 'utf8')
-  const bounds = {
-    firstConsumerSequence: 1,
-    lastConsumerSequence: records.length,
-    firstAvailableAtMs: records[0]!.availableAtMs,
-    lastAvailableAtMs: records.at(-1)!.availableAtMs,
-  }
-  const fast = await Effect.runPromise(compressEncodedNativeArrivalPayloadAsync(bounds, utf8, { level: 1 }))
-  const compact = await Effect.runPromise(compressEncodedNativeArrivalPayloadAsync(bounds, utf8, { level: 6 }))
-  expect(compact.recordsHash).toBe(fast.recordsHash)
-  expect(compact.uncompressedBytes).toBe(fast.uncompressedBytes)
-  expect(compact.compressed.byteLength).toBeLessThanOrEqual(fast.compressed.byteLength)
-  const sealed = Result.getOrThrow(sealNativeArrivalChunk(epoch, 0, null, compact))
-  expect(Result.getOrThrow(decodeNativeArrivalChunk(sealed))).toEqual(records)
-
-  for (const level of [0, -1, 10, 1.5, Number.NaN]) {
-    const failed = await Effect.runPromise(
-      compressEncodedNativeArrivalPayloadAsync(bounds, utf8, { level }).pipe(Effect.result),
-    )
-    expect(Result.isFailure(failed)).toBe(true)
-  }
-})
-
-test('fail-incomplete drains a bounded burst under delayed durable acknowledgements with adaptive packing and headroom-bounded batches without blocking observe', async () => {
+test('fail-incomplete drains a bounded burst under delayed durable acknowledgements in larger bounded batches without blocking observe', async () => {
   const { chunks, ends, store } = memoryStore()
   const batchSizes: number[] = []
   const batchBytes: number[] = []
-  const pool = Array.from({ length: 16 }, (_, index) =>
-    JSON.stringify({
-      symbol: `SYM${index}`,
-      seq: index,
-      bars: Array.from({ length: 12 }, (_, bar) => ({
-        t: 1_765_363_260_000 + bar * 60_000,
-        o: 100 + index + bar * 0.1,
-        c: 100.5 + index + bar * 0.1,
-        v: 1_000 + bar * 17,
-      })),
-    }),
-  )
-  const totalRecords = 1_800
+  const firstAppend = await Effect.runPromise(Deferred.make<void>())
+  const releaseFirstAppend = await Effect.runPromise(Deferred.make<void>())
+  const totalRecords = 600
   const { capture, observedBeforeFirstDurable } = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
+        let appendIndex = 0
         let firstDurableSnapshot = 0
         const capture = yield* makeNativeArrivalJournal(
           epoch,
@@ -1278,18 +1239,29 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
             ...store,
             append: (batch) =>
               Effect.gen(function* () {
+                const call = ++appendIndex
                 batchSizes.push(batch.length)
                 batchBytes.push(batch.reduce((sum, chunk) => sum + chunk.compressed.byteLength, 0))
-                yield* Effect.sleep('40 millis')
+                if (call === 1) {
+                  yield* Deferred.succeed(firstAppend, undefined)
+                  yield* Deferred.await(releaseFirstAppend)
+                }
                 yield* store.append(batch)
               }),
           },
-          { chunkBytes: 64 * 1024, queueBytes: 8 * 1024 * 1024, overflow: 'fail-incomplete' },
+          { chunkBytes: 1, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
         )
-        for (let sequence = 1; sequence <= totalRecords; sequence++) {
-          yield* capture.observe(observation(sequence, pool[sequence % pool.length]))
-          if (sequence === totalRecords) firstDurableSnapshot = capture.status().durableConsumerSequence
+        yield* capture.observe(observation(1))
+        yield* Deferred.await(firstAppend)
+        for (let sequence = 2; sequence <= totalRecords; sequence++) {
+          yield* capture.observe(observation(sequence))
         }
+        firstDurableSnapshot = capture.status().durableConsumerSequence
+        // Wait until the backlog compresses into pending before releasing the delayed first commit.
+        while (capture.status().queuedCompressedBytes < 550 * 200) {
+          yield* Effect.sleep('5 millis')
+        }
+        yield* Deferred.succeed(releaseFirstAppend, undefined)
         while (capture.status().status === 'RECORDING' && capture.status().durableConsumerSequence < totalRecords) {
           yield* Effect.sleep('10 millis')
         }
@@ -1297,7 +1269,7 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
       }),
     ),
   )
-  expect(observedBeforeFirstDurable).toBeLessThan(totalRecords)
+  expect(observedBeforeFirstDurable).toBe(0)
   expect(capture.status()).toMatchObject({
     status: 'STOPPED',
     observedConsumerSequence: totalRecords,
@@ -1305,12 +1277,9 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
     queuedCompressedBytes: 0,
     failure: null,
   })
-  expect(batchSizes.length).toBeGreaterThanOrEqual(1)
+  expect(Math.max(...batchSizes)).toBeGreaterThan(256)
   expect(Math.max(...batchSizes)).toBeLessThanOrEqual(512)
   expect(Math.max(...batchBytes)).toBeLessThanOrEqual(16 * 1024 * 1024)
-  // Adaptive burst packing should coalesce beyond the 64 KiB steady-state chunk size while staying <= 256 KiB.
-  expect(chunks.some((chunk) => chunk.header.uncompressedBytes > 64 * 1024)).toBe(true)
-  expect(chunks.every((chunk) => chunk.header.uncompressedBytes <= 4 * 1024 * 1024)).toBe(true)
   expect(ends).toEqual([
     {
       captureId: epoch.captureId,

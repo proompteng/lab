@@ -74,13 +74,6 @@ const defaultDrainMaxChunks = 256
 const defaultDrainMaxBytes = 8 * 1024 * 1024
 const failIncompleteDrainMaxChunks = 512
 const failIncompleteDrainMaxBytes = 16 * 1024 * 1024
-const failIncompleteMinHeadroomBatchBytes = 4 * 1024 * 1024
-const failIncompleteCoalesceMaxChunks = 16
-const failIncompleteCoalesceTargetBytes = 2 * 1024 * 1024
-const adaptiveChunkMinimumBytes = 64 * 1024
-const adaptiveCompressionQueueBytes = 4 * 1024 * 1024
-const adaptiveCompressionMaxStagedBytes = 4 * 1024 * 1024
-const backlogGzipLevel = 6
 
 export const makeNativeArrivalJournal = (
   epoch: NativeArrivalEpoch,
@@ -96,12 +89,6 @@ export const makeNativeArrivalJournal = (
     const drainMaxBytes = failIncomplete
       ? Math.min(failIncompleteDrainMaxBytes, Math.max(defaultDrainMaxBytes, Math.floor(bounds.queueBytes / 2)))
       : defaultDrainMaxBytes
-    const minHeadroomBatchBytes = Math.min(drainMaxBytes, failIncompleteMinHeadroomBatchBytes)
-    const coalesceTargetBytes = Math.min(failIncompleteCoalesceTargetBytes, Math.floor(bounds.queueBytes / 4))
-    const burstChunkBytes =
-      failIncomplete && bounds.chunkBytes >= adaptiveChunkMinimumBytes
-        ? Math.min(maxChunkUncompressedBytes, bounds.chunkBytes * 4)
-        : bounds.chunkBytes
     const wake = yield* Queue.dropping<void>(1)
     const compressWake = yield* Queue.dropping<void>(asyncCompressionConcurrency)
     const space = yield* Queue.dropping<void>(1)
@@ -227,14 +214,7 @@ export const makeNativeArrivalJournal = (
       Effect.gen(function* () {
         const utf8 = item.utf8
         if (utf8 === null) return
-        const compressionLevel =
-          queuedBytes + stagedCompressedBytes >= adaptiveCompressionQueueBytes &&
-          stagedBytes <= adaptiveCompressionMaxStagedBytes
-            ? backlogGzipLevel
-            : 1
-        const payload = yield* compressEncodedNativeArrivalPayloadAsync(item.bounds, utf8, {
-          level: compressionLevel,
-        }).pipe(Effect.result)
+        const payload = yield* compressEncodedNativeArrivalPayloadAsync(item.bounds, utf8).pipe(Effect.result)
         if (state !== 'RECORDING') return
         if (Result.isFailure(payload)) return yield* reportFailure(payload.failure)
         item.utf8 = null
@@ -313,28 +293,12 @@ export const makeNativeArrivalJournal = (
       })
     const drain = Effect.gen(function* () {
       while (pending.length > 0) {
-        while (
-          failIncomplete &&
-          !closing &&
-          state === 'RECORDING' &&
-          staged.length > 0 &&
-          pending.length < failIncompleteCoalesceMaxChunks &&
-          queuedBytes < coalesceTargetBytes
-        ) {
-          yield* Queue.take(wake)
-        }
-        if (pending.length === 0) break
-        const headroomBytes = Math.max(0, bounds.queueBytes - queuedBytes - stagedCompressedBytes)
-        const batchMaxBytes =
-          failIncomplete && !closing
-            ? Math.min(drainMaxBytes, Math.max(minHeadroomBatchBytes, Math.floor(headroomBytes / 2)))
-            : drainMaxBytes
         const batch: NativeArrivalChunk[] = []
         let bytes = 0
         for (const chunk of pending) {
           if (
             batch.length > 0 &&
-            (batch.length >= drainMaxChunks || bytes + chunk.compressed.byteLength > batchMaxBytes)
+            (batch.length >= drainMaxChunks || bytes + chunk.compressed.byteLength > drainMaxBytes)
           )
             break
           batch.push(chunk)
@@ -521,8 +485,7 @@ export const makeNativeArrivalJournal = (
               }
               lines.push(line)
               recordBytes += bytes
-              const targetChunkBytes = queuedBytes > 0 || staged.length > 0 ? burstChunkBytes : bounds.chunkBytes
-              if (recordBytes >= targetChunkBytes) {
+              if (recordBytes >= bounds.chunkBytes) {
                 const overflow = stageRecords()
                 if (overflow !== undefined) return reportFailure(overflow)
                 stagedBatch = true
