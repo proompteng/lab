@@ -213,7 +213,7 @@ const inferenceFields = {
   maximumCalls: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1_000_000)),
 }
 
-const RetainedReplayOpeningRiskSchema = Schema.Struct({
+export const RetainedReplayOpeningRiskSchema = Schema.Struct({
   accountId: StrictNonEmptyStringSchema,
   policyHash: Sha256Schema,
   evidenceSha256: Sha256Schema,
@@ -222,6 +222,7 @@ const RetainedReplayOpeningRiskSchema = Schema.Struct({
   peakEquityMicros: PositiveMicrosSchema,
   dailyTradedNotionalMicros: Schema.Literal('0'),
 })
+export type RetainedReplayOpeningRisk = typeof RetainedReplayOpeningRiskSchema.Type
 
 export const BacktestInputV11Schema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest.v11'),

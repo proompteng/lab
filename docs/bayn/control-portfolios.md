@@ -88,6 +88,34 @@ The binding records byte identities and capital derivation. It does not authenti
 the market-data file. The study reader retains whole-file replay verification. Source and opening provenance,
 prospective completeness, calibration, full costs and economic qualification still require their own evidence.
 
+### Materialize matched v13 Jev replay inputs from a bound control
+
+To materialize offline `bayn.backtest.v13` replay inputs for the three preregistered Jev arms (`JEV` with frozen
+`freshAnchorControl`, unchanged `INCUMBENT_JEV`, and `SIZE_ONLY_JEV` with frozen `entrySizingControl`) directly from a
+genuine `control:bind` output without fabricating `system-assess-sizing` registration supports or operating-expense
+receipts, run `control:bind-jev-replay`:
+
+```sh
+bun run --filter @proompteng/bayn control:bind-jev-replay \
+  --bound /private/new-bound-input --binding-sha256 <retained-binding-sha256> \
+  --plan /private/plan.json --plan-sha256 <independently-retained-plan-sha256> \
+  --opening /private/opening.json --opening-sha256 <retained-native-opening-sha256> \
+  --source-receipt /private/native-export/source-receipt.json --source-receipt-sha256 <independently-retained-receipt-sha256> \
+  --spec /private/jev-pilot-spec.json --spec-sha256 <independently-retained-spec-sha256> \
+  --equity-execution-tape /private/equity-execution-tape.ndjson.gz --equity-execution-tape-sha256 <independently-retained-tape-sha256> \
+  --output /private/new-matched-jev-replay-inputs
+```
+
+The command verifies raw file digests before decoding JSON, cross-checks `binding.json` against the pinned plan,
+physical sandbox opening, original-capture source receipt, frozen `bayn.matched-jev-replay-spec.v1` treatment/scenario
+spec, and optional compressed SIP equity execution tape (or retained inference recording). It preserves opening cash,
+`retainedOpeningRisk`, observed assets, calendar, source bounds, inference inputs, and unknown operating expenses
+(`allocatedDataCostPerSessionMicros: null` remains `null`), then validates every arm through `BacktestInputV13Schema`,
+`prepareBacktest`, and `reproduceRegisteredJevBacktest` before writing private `jev.json`, `incumbent-jev.json`,
+`size-only-jev.json`, and atomically renaming `manifest.json` last. This materialization grants no economic
+qualification or promotion authority; `bayn-system-assessment --system-assess-sizing` continues to require its complete
+preregistration, cost, and statistical artifacts.
+
 ### Check complete input coverage
 
 Run the command with `--mode preflight` and the same pinned input, arrivals and source receipt before an economic
