@@ -177,7 +177,6 @@ pending fail-closed removal in `docs/repository-cleanup-todo.md`; do not use the
 | `proto/`         | Protobuf definitions                                                                                     |
 | `schemas/`       | SQL and schema assets                                                                                    |
 | `scripts/`       | Repository-level helpers                                                                                 |
-| `skills/`        | Agent skill definitions                                                                                  |
 
 ## Recommended Starting Points
 

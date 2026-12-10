@@ -11,6 +11,8 @@ import {
   makeOperatingCostReport,
   OperatingCostCategory,
   OperatingCostCoverage,
+  reconcileOperatingCostEvidence,
+  verifyOperatingCostReport,
   type OperatingCostEvidence,
 } from './operating-costs'
 
@@ -432,5 +434,56 @@ describe('document-bound external operating costs', () => {
         expect(malformed.failure).toHaveProperty('cause')
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     )
+  })
+
+  test('verifies operating-cost reports and standalone evidence reconciliation against tampered totals', () => {
+    const completeReport = Result.getOrThrow(
+      makeOperatingCostReport(inference(), { ...evidence(true), consumption: [charge()] }, verified),
+    )
+    const verifiedComplete = Result.getOrThrow(verifyOperatingCostReport(completeReport))
+    expect(verifiedComplete.completeForQualification).toBe(true)
+    expect(verifiedComplete.actualInferenceMicros).toBe(2000n)
+    expect(verifiedComplete.sharedOperatingMicros).toBe(0n)
+
+    const incompleteReport = Result.getOrThrow(makeOperatingCostReport(inference(), evidence(false), verified))
+    const verifiedIncomplete = Result.getOrThrow(verifyOperatingCostReport(incompleteReport))
+    expect(verifiedIncomplete.completeForQualification).toBe(false)
+    expect(verifiedIncomplete.allComplete).toBe(false)
+
+    const { reportHash: _hash, ...material } = completeReport
+    const tamperedMaterial = { ...material, totalOperatingCostMicros: '0' }
+    const rehashedTampered = {
+      ...tamperedMaterial,
+      reportHash: Result.getOrThrow(canonicalHashV1Result(tamperedMaterial)),
+    }
+    const prematureMaterial = { ...material, asOf: '2026-09-03T23:59:59Z' }
+    const rehashedPremature = {
+      ...prematureMaterial,
+      reportHash: Result.getOrThrow(canonicalHashV1Result(prematureMaterial)),
+    }
+    const orphanTradingMaterial = { ...material, tradingSourceHash: null }
+    const rehashedOrphanTrading = {
+      ...orphanTradingMaterial,
+      reportHash: Result.getOrThrow(canonicalHashV1Result(orphanTradingMaterial)),
+    }
+    expect(Result.isFailure(verifyOperatingCostReport({ ...completeReport, totalOperatingCostMicros: '0' }))).toBe(true)
+    expect(Result.isFailure(verifyOperatingCostReport(rehashedTampered))).toBe(true)
+    expect(Result.isFailure(verifyOperatingCostReport(rehashedPremature))).toBe(true)
+    expect(Result.isFailure(verifyOperatingCostReport(rehashedOrphanTrading))).toBe(true)
+
+    const reconciledEvidence = Result.getOrThrow(
+      reconcileOperatingCostEvidence({ ...evidence(true), consumption: [charge()] }),
+    )
+    expect(reconciledEvidence.allComplete).toBe(true)
+    expect(reconciledEvidence.actualInferenceMicros).toBe(2000n)
+    expect(reconciledEvidence.sharedOperatingMicros).toBe(0n)
+    expect(
+      Result.isFailure(
+        reconcileOperatingCostEvidence({
+          ...evidence(true),
+          consumption: [{ ...charge(), allocations: [], unallocatedMicros: '0' }],
+        }),
+      ),
+    ).toBe(true)
   })
 })

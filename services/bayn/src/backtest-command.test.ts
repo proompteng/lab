@@ -25,6 +25,12 @@ import { currentEquityMarketProfile as equityMarketProfile } from './jev/markets
 import { activeStrategyBehaviorHash, loadActiveStrategyProtocol, loadSharedJevProtocol } from './strategy'
 import { makeResearchStrategyBinding, ResearchStrategyEngine } from './system-assessment/strategy-binding'
 import { replayEntrySizingControlSchemaVersion } from './target-planner/entry-sizing-control'
+import {
+  frozenFreshAnchorDefinitionSha256,
+  frozenFreshAnchorEffectiveFromLocalTime,
+  frozenFreshAnchorTimeZone,
+  replayFreshAnchorControlSchemaVersion,
+} from './target-planner/fresh-anchor-control'
 import { replayRateCardFixture } from './testing/inference-rate-card.test-support'
 import { replayTestInstruments } from './testing/replay-instruments'
 import { currentJevReplayFixture } from './testing/retained-replay-fixture'
@@ -446,6 +452,51 @@ test('compiled native backtest-command accepts valid v13 entrySizingControl and 
     })
     expect(momentumRun.exitCode).toBe(1)
     expect(momentumRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
+
+    // Valid v13 Candidate JEV_V44 frozen freshAnchorControl passes prepareBacktest and proceeds to DB config.
+    const validFreshControl = {
+      schemaVersion: replayFreshAnchorControlSchemaVersion,
+      definitionSha256: frozenFreshAnchorDefinitionSha256,
+      timeZone: frozenFreshAnchorTimeZone,
+      effectiveFromLocalTime: frozenFreshAnchorEffectiveFromLocalTime,
+      sessions: ['2026-09-04'],
+    }
+    const { entrySizingControl: _removedSizing, ...baseWithoutSizing } = validInput
+    const validFreshRun = await runWithInput('valid-v13-fresh-anchor', {
+      ...baseWithoutSizing,
+      policy: JevResearchPolicy.Candidate,
+      freshAnchorControl: validFreshControl,
+    })
+    expect(validFreshRun.exitCode).toBe(1)
+    expect(validFreshRun.output).toContain('BAYN_BACKTEST_POSTGRES_URL')
+
+    // Incumbent with freshAnchorControl, mixed sizing+fresh controls, and tampered definitionSha256 fail before DB config.
+    const incumbentFreshRun = await runWithInput('incumbent-fresh-anchor', {
+      ...baseWithoutSizing,
+      policy: JevResearchPolicy.Incumbent,
+      freshAnchorControl: validFreshControl,
+    })
+    expect(incumbentFreshRun.exitCode).toBe(1)
+    expect(incumbentFreshRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
+    expect(incumbentFreshRun.output).toContain(
+      'Replay fresh-anchor control requires an unregistered Candidate Jev replay',
+    )
+
+    const mixedControlsRun = await runWithInput('mixed-controls', {
+      ...validInput,
+      policy: JevResearchPolicy.Candidate,
+      freshAnchorControl: validFreshControl,
+    })
+    expect(mixedControlsRun.exitCode).toBe(1)
+    expect(mixedControlsRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
+
+    const tamperedHashRun = await runWithInput('tampered-fresh-hash', {
+      ...baseWithoutSizing,
+      policy: JevResearchPolicy.Candidate,
+      freshAnchorControl: { ...validFreshControl, definitionSha256: '0'.repeat(64) },
+    })
+    expect(tamperedHashRun.exitCode).toBe(1)
+    expect(tamperedHashRun.output).not.toContain('BAYN_BACKTEST_POSTGRES_URL')
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
