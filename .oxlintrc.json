@@ -38,5 +38,39 @@
     "packages/temporal-bun-sdk/tests",
     "packages/temporal-bun-sdk-example",
     "apps/docs/.source"
+  ],
+  "overrides": [
+    {
+      "files": ["**/services/bayn/src/**/*.ts"],
+      "plugins": ["node", "unicorn"],
+      "rules": {
+        "eslint/no-empty": "error",
+        "eslint/preserve-caught-error": "error",
+        "node/no-process-env": "error",
+        "unicorn/no-process-exit": "error"
+      }
+    },
+    {
+      "files": [
+        "**/services/bayn/src/**/*.test.ts",
+        "**/services/bayn/src/**/*test-support*.ts",
+        "**/services/bayn/src/testing/**",
+        "**/services/bayn/src/error-tracking.ts",
+        "**/services/bayn/src/glitchtip-smoke-command.ts"
+      ],
+      "plugins": ["node", "unicorn"],
+      "rules": {
+        "eslint/preserve-caught-error": "off",
+        "node/no-process-env": "off",
+        "unicorn/no-process-exit": "off"
+      }
+    },
+    {
+      "files": ["**/packages/scripts/src/shared/**/*.ts"],
+      "rules": {
+        "eslint/no-empty": "error",
+        "eslint/preserve-caught-error": "error"
+      }
+    }
   ]
 }

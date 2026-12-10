@@ -32,6 +32,10 @@ add_manifest_file() {
     return
   fi
   if grep -Eq '^[[:space:]]*kind:' "$file"; then
+    if [[ "$file" == *"argocd/applications/"* ]] && grep -Eq '^kind:[[:space:]]*Namespace[[:space:]]*$' "$file" && ! grep -Eq '^\$patch:[[:space:]]*delete[[:space:]]*$' "$file"; then
+      echo "Forbidden standalone Namespace resource under argocd/applications/**: $file (use ApplicationSet CreateNamespace=true or \$patch: delete)" >&2
+      exit 1
+    fi
     filtered+=("$file")
   fi
 }
