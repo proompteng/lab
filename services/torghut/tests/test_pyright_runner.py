@@ -12,9 +12,15 @@ def test_run_pyright_script_covers_all_torghut_pyright_configs() -> None:
     assert script.is_file()
     assert script.stat().st_mode & 0o111, "run_pyright.sh must be executable"
 
-    ci_workflow = (REPO_ROOT / ".github" / "workflows" / "torghut-ci.yml").read_text(encoding="utf-8")
-    ci_configs = sorted(set(re.findall(r"pyright --project (pyrightconfig[^\s]+)", ci_workflow)))
-    disk_configs = sorted(path.name for path in SERVICE_ROOT.glob("pyrightconfig*.json"))
+    ci_workflow = (REPO_ROOT / ".github" / "workflows" / "torghut-ci.yml").read_text(
+        encoding="utf-8"
+    )
+    ci_configs = sorted(
+        set(re.findall(r"pyright --project (pyrightconfig[^\s]+)", ci_workflow))
+    )
+    disk_configs = sorted(
+        path.name for path in SERVICE_ROOT.glob("pyrightconfig*.json")
+    )
 
     assert disk_configs, "expected pyrightconfig*.json files in services/torghut"
     assert ci_configs == disk_configs, (
