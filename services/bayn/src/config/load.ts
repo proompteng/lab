@@ -59,10 +59,26 @@ const presentRuntimeConfigFailure = (failure: RuntimeConfigResolutionFailure): R
         operation: 'market-data',
         message: 'native arrival capture end boundary requires BAYN_NATIVE_ARRIVAL_CAPTURE=true',
       }
+    case 'NativeArrivalCaptureWindowsRequiresCapture':
+      return {
+        operation: 'market-data',
+        message: 'native arrival capture windows require BAYN_NATIVE_ARRIVAL_CAPTURE=true',
+      }
+    case 'NativeArrivalCaptureBoundaryConflict':
+      return {
+        operation: 'market-data',
+        message:
+          'native arrival capture cannot set both BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL and BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS',
+      }
     case 'InvalidNativeArrivalCaptureUntil':
       return {
         operation: 'market-data',
         message: 'native arrival capture end boundary must be a canonical UTC instant (YYYY-MM-DDTHH:mm:ss.sssZ)',
+      }
+    case 'InvalidNativeArrivalCaptureWindows':
+      return {
+        operation: 'market-data',
+        message: failure.message,
       }
     case 'InvalidEmbeddedBuildMetadata':
       return { operation: 'provenance', message: `invalid build provenance: ${failure.cause.message}` }

@@ -7,6 +7,7 @@ import { marketHintRecoverySchedule } from './readiness'
 import { observeWorkerMemory, RuntimeIsolate, type RuntimeMemorySample } from '../../telemetry-memory'
 import type { LoadedRuntimeConfig } from '../../config/model'
 import type { NativeArrivalEpoch } from './native-arrival'
+import type { NativeArrivalCaptureWindow } from './native-arrival-schedule'
 import type { MarketSources } from './raw-events'
 import {
   KafkaMarketFailure,
@@ -25,6 +26,7 @@ export interface ProjectionWorkerNativeArrivalCaptureOptions {
   }
   readonly build: NativeArrivalEpoch['build']
   readonly until?: string | undefined
+  readonly windows?: readonly NativeArrivalCaptureWindow[] | undefined
 }
 
 export interface ProjectionWorkerOptions {
@@ -83,6 +85,7 @@ export const projectionWorkerOptions = (
     readonly database: Pick<LoadedRuntimeConfig, 'postgres' | 'operationTimeoutMs'>
     readonly build: NativeArrivalEpoch['build']
     readonly until?: string | undefined
+    readonly windows?: readonly NativeArrivalCaptureWindow[] | undefined
   },
 ): ProjectionWorkerOptions => ({
   kafka: { ...kafka, password: Redacted.value(kafka.password) },
@@ -94,6 +97,7 @@ export const projectionWorkerOptions = (
         nativeArrivalCapture: {
           build: nativeArrivalCapture.build,
           ...(nativeArrivalCapture.until === undefined ? {} : { until: nativeArrivalCapture.until }),
+          ...(nativeArrivalCapture.windows === undefined ? {} : { windows: nativeArrivalCapture.windows }),
           database: {
             operationTimeoutMs: nativeArrivalCapture.database.operationTimeoutMs,
             postgres: {
