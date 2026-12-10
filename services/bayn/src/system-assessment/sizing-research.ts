@@ -1,13 +1,21 @@
 import { Effect, Option, Result, Schema, Stream } from 'effect'
 
+import { AccountingInventorySide, prepareAccounting } from '../accounting/domain'
 import { MarketCalendarObservationSchema, OrderSide as AlpacaOrderSide } from '../broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '../broker/alpaca/normalizers'
 import { orderRequestBody } from '../broker/alpaca-mutations/decisions'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import { BrokerEnvironment } from '../broker/identity'
-import { orderObservation } from '../broker/observations'
+import { fillObservation, orderObservation } from '../broker/observations'
 import { decodeRegisteredJevExecutionCycleClosureResult } from '../db/execution-cycle-closure'
-import { OrderSide, ResearchCapitalGrantGenerationSchema } from '../execution/contracts'
+import {
+  isBracketProtection,
+  isOcoProtection,
+  OrderSide,
+  OrderType,
+  ResearchCapitalGrantGenerationSchema,
+  type Order,
+} from '../execution/contracts'
 import { clientOrderIdForIntentId } from '../execution/intents/domain'
 import { makeEventResult, mutationIdResult } from '../execution/mutations/decisions'
 import { MutationEventType } from '../execution/mutations/model'
@@ -45,6 +53,22 @@ import {
   type ExecutionDecisionDocument,
 } from '../shadow-decision-contract'
 import { ReplayEntrySizingControlSchema, resolveSessionRuleCutoffEpochMs } from '../target-planner/entry-sizing-control'
+import { TargetPlanStatus } from '../target-planner/model'
+import {
+  evaluateReplayFreshAnchor,
+  extractJevEntryDefiningBar,
+  isReplayFreshAnchorGateActive,
+  ReplayFreshAnchorControlSchema,
+  resolveFreshAnchorStopWitnessFromFacts,
+  type FreshAnchorWitnessClosureFact,
+  type FreshAnchorWitnessFillFact,
+  type FreshAnchorWitnessProtection,
+} from '../target-planner/fresh-anchor-control'
+import {
+  ReplayFreshAnchorEvidenceSchema,
+  toFreshAnchorReconciliationFact,
+} from '../intraday-replay/fresh-anchor-witness'
+import { intradayInstantNanos } from '../market-data/intraday/time'
 import { qualificationCalendar } from './calendar'
 import {
   ConditionalStatisticalPlanSchema,
@@ -105,6 +129,7 @@ const RegistrationSchema = Schema.Struct({
   calendar: MarketCalendarObservationSchema,
   scenario: ScenarioSchema,
   sizeOnlyEntrySizingControl: ReplayEntrySizingControlSchema,
+  candidateFreshAnchorControl: Schema.optionalKey(ReplayFreshAnchorControlSchema),
   opening: Schema.Struct({ ...ControlStudyPlanSchema.fields.candidate.fields, build: replay.build }),
   policies: Schema.Struct({ [Candidate]: ArmSchema, [Incumbent]: ArmSchema, [SizeOnly]: ArmSchema }),
   costAllocationPlans: Schema.Array(CostAllocationPlanSchema),
@@ -167,6 +192,7 @@ const ReportSchema = Schema.Struct({
   protectionIntents: Schema.Array(ProtectionIntentEvidenceSchema),
   mutations: RetainedSystemSourceCutSchema.fields.mutations,
   decisionAdmissions: RetainedSystemSourceCutSchema.fields.decisionAdmissions,
+  freshAnchorEvidence: Schema.optionalKey(ReplayFreshAnchorEvidenceSchema),
   executableSha256: Schema.optionalKey(Sha256Schema),
   passLog: Schema.optionalKey(ReportPassLogSchema),
   inference: Schema.Struct({
@@ -274,11 +300,22 @@ const verifyReplayOrderAuthority = (input: {
   readonly source: SizingComparisonInput['source']
   readonly checkpoint: ReplayBrokerCheckpoint
   readonly entrySizingControl: SizingComparisonInput['entrySizingControl']
+  readonly freshAnchorControl: SizingComparisonInput['freshAnchorControl']
   readonly admissionObservedAsOf: string
 }) =>
   Result.gen(function* () {
-    const { policy, arm, binding, report, prepared, source, checkpoint, entrySizingControl, admissionObservedAsOf } =
-      input
+    const {
+      policy,
+      arm,
+      binding,
+      report,
+      prepared,
+      source,
+      checkpoint,
+      entrySizingControl,
+      freshAnchorControl,
+      admissionObservedAsOf,
+    } = input
     if (prepared.openingRisk === undefined)
       return yield* fail(`${policy} replay lacks retained opening risk policy identity`)
     const sourceManifestHash = yield* Result.mapError(
@@ -431,6 +468,14 @@ const verifyReplayOrderAuthority = (input: {
               (decisionControl === undefined && document.orderedIntentIds.length > 0)
         )
           return yield* fail(`${policy} entry decision does not bind its registered timing control`)
+        const decisionFreshAnchorControl = document.plannerInput?.freshAnchorControl
+        if (
+          freshAnchorControl === undefined
+            ? decisionFreshAnchorControl !== undefined || document.plannerInput?.freshAnchorEvaluation !== undefined
+            : decisionFreshAnchorControl === undefined ||
+              !canonicalJsonEqualV1(decisionFreshAnchorControl, freshAnchorControl)
+        )
+          return yield* fail(`${policy} entry decision does not bind its registered fresh-anchor control`)
         const batch = batchesById.get(strategy.evidence.batchPlan.batchId)
         if (
           batch === undefined ||
@@ -647,6 +692,7 @@ const verifyReplayOrderAuthority = (input: {
       string,
       {
         readonly entry: ReplayBrokerOrder
+        readonly order: Order
         readonly side: OrderSide
         readonly plan: ExecutionOrderPlan
         readonly ownerDecisionId: string
@@ -738,6 +784,7 @@ const verifyReplayOrderAuthority = (input: {
           return yield* fail(`${policy} broker order group is missing required native protection legs: ${terms.reason}`)
         verifiedOrdersById.set(entry.order.brokerOrderId, {
           entry,
+          order: receipt.order,
           side: receipt.order.side,
           plan,
           ownerDecisionId,
@@ -771,6 +818,460 @@ const verifyReplayOrderAuthority = (input: {
       ownedInventory.set(verified.ownerDecisionId, balance)
     }
 
+    if (freshAnchorControl === undefined) {
+      if (report.freshAnchorEvidence !== undefined)
+        return yield* fail(`${policy} unexpectedly carried fresh-anchor evidence without a registered control`)
+    } else {
+      const evidence = report.freshAnchorEvidence
+      if (evidence === undefined || evidence.accountId !== prepared.identity.accountId)
+        return yield* fail(`${policy} requires account-bound replay fresh-anchor witness evidence`)
+      const checkpointObservedNanos = intradayInstantNanos(checkpoint.observedAt)
+      const projectPlanProtection = (
+        protection: ExecutionOrderPlan['risk']['protection'],
+      ): FreshAnchorWitnessProtection | null =>
+        protection === undefined
+          ? null
+          : {
+              _tag: protection._tag,
+              stopPriceMicros: protection.stopPriceMicros,
+              ...('stopLimitPriceMicros' in protection
+                ? { stopLimitPriceMicros: protection.stopLimitPriceMicros }
+                : {}),
+              ...('profitLimitPriceMicros' in protection
+                ? { profitLimitPriceMicros: protection.profitLimitPriceMicros }
+                : {}),
+            }
+
+      // Reconstruct each protection-group stop leg's causal quantity timeline matching reconcileProtectionGroups.
+      const stopQuantityTimelines = new Map<
+        string,
+        readonly { readonly atNanos: bigint; readonly quantityAtoms: bigint }[]
+      >()
+      for (const [brokerOrderId, verified] of verifiedOrdersById) {
+        const parentId = verified.order.parentBrokerOrderId
+        const protection = verified.plan.risk.protection
+        if (
+          parentId === undefined ||
+          verified.order.orderType !== OrderType.StopLimit ||
+          (!isBracketProtection(protection) && !isOcoProtection(protection))
+        )
+          continue
+        const parent = rootByBrokerOrderId.get(parentId)
+        if (parent === undefined) return yield* fail(`${policy} protective stop leg lacks its verified parent order`)
+        const profitOrderId = isOcoProtection(protection)
+          ? parent.order.brokerOrderId
+          : childrenByParentId
+              .get(parentId)
+              ?.find((child) => verifiedOrdersById.get(child.order.brokerOrderId)?.order.orderType === OrderType.Limit)
+              ?.order.brokerOrderId
+        if (profitOrderId === undefined)
+          return yield* fail(`${policy} protective stop leg lacks its sibling profit leg`)
+        const original = BigInt(parent.order.quantityAtoms)
+        const transitions: { readonly atNanos: bigint; readonly quantityAtoms: bigint }[] = [
+          { atNanos: intradayInstantNanos(parent.order.submittedAt), quantityAtoms: original },
+        ]
+        let profitFilled = 0n
+        let stopFilled = 0n
+        let currentQty = original
+        for (const fill of fills) {
+          if (fill.brokerOrderId === brokerOrderId) {
+            stopFilled += BigInt(fill.quantityAtoms)
+          } else if (fill.brokerOrderId === profitOrderId) {
+            profitFilled += BigInt(fill.quantityAtoms)
+            if (original - profitFilled - stopFilled > 0n) {
+              const nextQty = original - profitFilled
+              if (nextQty < currentQty) {
+                currentQty = nextQty
+                transitions.push({ atNanos: intradayInstantNanos(fill.observedAt), quantityAtoms: currentQty })
+              }
+            }
+          }
+        }
+        if (BigInt(verified.order.quantityAtoms ?? '0') !== currentQty)
+          return yield* fail(`${policy} verified stop leg terminal quantity disagrees with sibling profit fills`)
+        stopQuantityTimelines.set(brokerOrderId, transitions)
+      }
+
+      const seenOrderEvents = new Set<string>()
+      for (const order of evidence.orders) {
+        const orderOccurredNanos = intradayInstantNanos(order.occurredAt)
+        const orderObservedNanos = intradayInstantNanos(order.observedAt)
+        if (
+          seenOrderEvents.has(order.eventId) ||
+          order.accountId !== prepared.identity.accountId ||
+          orderOccurredNanos > orderObservedNanos ||
+          orderOccurredNanos > checkpointObservedNanos ||
+          orderObservedNanos > checkpointObservedNanos
+        )
+          return yield* fail(`${policy} fresh-anchor order evidence duplicates identity or escapes replay scope`)
+        seenOrderEvents.add(order.eventId)
+        const verified = verifiedOrdersById.get(order.brokerOrderId)
+        const stopTimeline = stopQuantityTimelines.get(order.brokerOrderId)
+        const orderQuantityAtoms = BigInt(order.quantityAtoms)
+        const quantityMatches =
+          verified !== undefined &&
+          (stopTimeline === undefined
+            ? order.quantityAtoms === verified.order.quantityAtoms
+            : stopTimeline.some((entry, index) => {
+                const next = stopTimeline[index + 1]
+                return (
+                  entry.quantityAtoms === orderQuantityAtoms &&
+                  entry.atNanos <= orderOccurredNanos &&
+                  (next === undefined || orderObservedNanos <= next.atNanos)
+                )
+              }))
+        if (
+          verified === undefined ||
+          order.clientOrderId !== verified.order.clientOrderId ||
+          (order.parentBrokerOrderId ?? undefined) !== verified.order.parentBrokerOrderId ||
+          order.intentId !== verified.plan.intentId ||
+          order.symbol !== verified.order.symbol ||
+          order.side !== verified.order.side ||
+          order.orderType !== verified.order.orderType ||
+          order.timeInForce !== verified.order.timeInForce ||
+          !quantityMatches ||
+          (order.limitPriceMicros ?? undefined) !== verified.order.limitPriceMicros ||
+          (order.stopPriceMicros ?? undefined) !== verified.order.stopPriceMicros ||
+          BigInt(order.filledQuantityAtoms) > BigInt(verified.order.filledQuantityAtoms) ||
+          BigInt(order.filledQuantityAtoms) > orderQuantityAtoms
+        )
+          return yield* fail(`${policy} fresh-anchor order evidence differs from verified broker orders`)
+      }
+
+      for (const cancel of evidence.protectionCancels) {
+        const plan = plans.get(cancel.intentId)
+        if (
+          cancel.accountId !== prepared.identity.accountId ||
+          intradayInstantNanos(cancel.requestedAt) > checkpointObservedNanos ||
+          plan === undefined ||
+          plan.document.bindings.cycleId !== cancel.cycleId ||
+          plan.target.symbol !== cancel.symbol
+        )
+          return yield* fail(`${policy} fresh-anchor protection cancel evidence differs from verified intents`)
+      }
+
+      if (evidence.fills.length !== fills.length || checkpoint.state.fills.length !== fills.length)
+        return yield* fail(`${policy} fresh-anchor fill evidence count differs from verified ledger fills`)
+      const evidenceFillQueues = new Map<string, FreshAnchorWitnessFillFact[]>()
+      const seenFillEvents = new Set<string>()
+      for (const evidenceFill of evidence.fills) {
+        if (
+          seenFillEvents.has(evidenceFill.eventId) ||
+          evidenceFill.accountId !== prepared.identity.accountId ||
+          intradayInstantNanos(evidenceFill.observedAt) > checkpointObservedNanos
+        )
+          return yield* fail(`${policy} fresh-anchor fill evidence duplicates identity or escapes replay scope`)
+        seenFillEvents.add(evidenceFill.eventId)
+        const key = [
+          evidenceFill.brokerOrderId,
+          evidenceFill.clientOrderId,
+          evidenceFill.symbol,
+          evidenceFill.side,
+          evidenceFill.quantityAtoms,
+          evidenceFill.priceAtoms,
+          intradayInstantNanos(evidenceFill.sourceTimestamp).toString(),
+        ].join('|')
+        const queue = evidenceFillQueues.get(key)
+        if (queue === undefined) evidenceFillQueues.set(key, [evidenceFill])
+        else queue.push(evidenceFill)
+      }
+
+      const accountingStateBySymbol = new Map<string, { qty: bigint; cost: bigint }>()
+      let hasUnaccountedFill = false
+      for (const [fillIndex, ledgerFill] of fills.entries()) {
+        const verified = verifiedOrdersById.get(ledgerFill.brokerOrderId)
+        const activity = checkpoint.state.fills[fillIndex]
+        if (verified === undefined || activity === undefined)
+          return yield* fail(`${policy} ledger fill lacks verified order during fresh-anchor verification`)
+        const activityContentHash = yield* Result.mapError(
+          canonicalHashV1Result(activity),
+          (cause) =>
+            new SystemAssessmentError({ message: `${policy} replay fill activity could not be hashed`, cause }),
+        )
+        // Reproduce native replay normalization (normalizeFills calls fillObservation without a fee override).
+        const normalizedFillEvent = yield* Result.mapError(
+          fillObservation(
+            activity,
+            verified.entry.order,
+            {
+              requestId: 'replay',
+              status: 200,
+              contentHash: activityContentHash,
+              observedAt: verified.entry.order.observedAt,
+            },
+            { intentId: verified.plan.intentId },
+          ),
+          (cause) =>
+            new SystemAssessmentError({
+              message: `${policy} replay fill failed native normalization during fresh-anchor verification`,
+              cause,
+            }),
+        )
+        const normalizedFill = normalizedFillEvent.fill
+        const fillSide = ledgerFill.side === AlpacaOrderSide.Buy ? 'BUY' : 'SELL'
+        const priceAtoms = (BigInt(ledgerFill.priceMicros) * 1000n).toString()
+        if (
+          normalizedFill.accountId !== prepared.identity.accountId ||
+          normalizedFill.brokerOrderId !== ledgerFill.brokerOrderId ||
+          normalizedFill.clientOrderId !== ledgerFill.clientOrderId ||
+          normalizedFill.symbol !== ledgerFill.symbol ||
+          normalizedFill.side !== fillSide ||
+          normalizedFill.quantityAtoms !== ledgerFill.quantityAtoms ||
+          normalizedFill.priceAtoms !== priceAtoms ||
+          intradayInstantNanos(normalizedFillEvent.sourceTimestamp) !== intradayInstantNanos(ledgerFill.observedAt)
+        )
+          return yield* fail(`${policy} replay fill activity differs from its verified ledger fill`)
+        const key = [
+          normalizedFill.brokerOrderId,
+          normalizedFill.clientOrderId,
+          normalizedFill.symbol,
+          normalizedFill.side,
+          normalizedFill.quantityAtoms,
+          normalizedFill.priceAtoms,
+          intradayInstantNanos(normalizedFillEvent.sourceTimestamp).toString(),
+        ].join('|')
+        const queue = evidenceFillQueues.get(key)
+        if (queue === undefined || queue.length === 0)
+          return yield* fail(`${policy} fresh-anchor fill evidence does not match verified ledger fills`)
+        const firstQueued = queue[0]
+        if (firstQueued === undefined)
+          return yield* fail(`${policy} fresh-anchor fill evidence does not match verified ledger fills`)
+        const prior = accountingStateBySymbol.get(ledgerFill.symbol) ?? { qty: 0n, cost: 0n }
+        const inventorySide =
+          ledgerFill.inventorySide === 'SHORT' ? AccountingInventorySide.Short : AccountingInventorySide.Long
+        let evidenceFill: FreshAnchorWitnessFillFact | undefined
+        if (queue.length === 1) {
+          evidenceFill = queue.shift()
+        } else {
+          // Disambiguate same-timestamp identical-key multi-fills by their exact native accounting amounts.
+          const probe = hasUnaccountedFill
+            ? undefined
+            : prepareAccounting(
+                firstQueued.eventId,
+                normalizedFill,
+                { quantityAtoms: prior.qty.toString(), costMicros: prior.cost.toString() },
+                1,
+                inventorySide,
+              )
+          const matchIndex =
+            probe !== undefined && Result.isSuccess(probe)
+              ? queue.findIndex(
+                  (candidate) =>
+                    candidate.accountingTransaction !== null &&
+                    candidate.accountingTransaction.schemaVersion === probe.success.transaction.schemaVersion &&
+                    candidate.accountingTransaction.feeMicros === probe.success.transaction.feeMicros &&
+                    candidate.accountingTransaction.quantityDeltaAtoms ===
+                      probe.success.transaction.quantityDeltaAtoms &&
+                    candidate.accountingTransaction.realizedPnlMicros === probe.success.transaction.realizedPnlMicros,
+                )
+              : -1
+          evidenceFill = queue.splice(matchIndex >= 0 ? matchIndex : 0, 1)[0]
+        }
+        if (evidenceFill === undefined)
+          return yield* fail(`${policy} fresh-anchor fill evidence does not match verified ledger fills`)
+        const expectedSessionDate =
+          verified.plan.document.executionSession?.executionSession.date ?? fallbackSessionDate
+        if (
+          evidenceFill.intentId !== verified.plan.intentId ||
+          evidenceFill.cycleId !== verified.plan.document.bindings.cycleId ||
+          evidenceFill.cycleSessionDate !== expectedSessionDate ||
+          evidenceFill.intentQuantityAtoms !== verified.plan.target.quantityAtoms ||
+          evidenceFill.intentSide !== verified.plan.target.side ||
+          evidenceFill.intentClientOrderId !== clientOrderIdForIntentId(verified.plan.intentId) ||
+          evidenceFill.intentLimitPriceMicros !== verified.plan.risk.limitPriceMicros ||
+          !canonicalJsonEqualV1(evidenceFill.intentProtection, projectPlanProtection(verified.plan.risk.protection))
+        )
+          return yield* fail(`${policy} fresh-anchor fill metadata differs from its verified native order plan`)
+        if (evidenceFill.feeMicros !== normalizedFill.feeMicros)
+          return yield* fail(`${policy} fresh-anchor fill fee differs from native replay fill normalization`)
+        if (intradayInstantNanos(evidenceFill.occurredAt) !== intradayInstantNanos(normalizedFill.occurredAt))
+          return yield* fail(`${policy} fresh-anchor fill occurredAt differs from native replay fill normalization`)
+        const tx = evidenceFill.accountingTransaction
+        const receipt = evidenceFill.accountingReceipt
+        if (tx === null) {
+          if (receipt !== null)
+            return yield* fail(`${policy} fresh-anchor accounting receipt lacks its accounting transaction`)
+          hasUnaccountedFill = true
+        } else {
+          if (hasUnaccountedFill)
+            return yield* fail(`${policy} fresh-anchor accounted fill follows an unaccounted predecessor fill`)
+          const preparedAccounting = yield* Result.mapError(
+            prepareAccounting(
+              evidenceFill.eventId,
+              normalizedFill,
+              { quantityAtoms: prior.qty.toString(), costMicros: prior.cost.toString() },
+              1,
+              inventorySide,
+            ),
+            (cause) =>
+              new SystemAssessmentError({
+                message: `${policy} fresh-anchor fill accounting reproduction failed`,
+                cause,
+              }),
+          )
+          const expectedTx = preparedAccounting.transaction
+          const expectedPostedMicros = preparedAccounting.ledger.transfers
+            .reduce((sum, transfer) => sum + transfer.amount, 0n)
+            .toString()
+          if (tx.schemaVersion !== expectedTx.schemaVersion)
+            return yield* fail(
+              `${policy} fresh-anchor ${inventorySide === AccountingInventorySide.Short ? 'short' : 'long'} fill uses non-${inventorySide === AccountingInventorySide.Short ? 'short' : 'long'} accounting schema`,
+            )
+          if (tx.feeMicros !== expectedTx.feeMicros)
+            return yield* fail(`${policy} fresh-anchor accounting fee fails exact native reproduction`)
+          if (
+            tx.transactionId !== expectedTx.transactionId ||
+            tx.brokerEventId !== expectedTx.brokerEventId ||
+            tx.intentId !== (expectedTx.intentId ?? null) ||
+            tx.accountId !== expectedTx.accountId ||
+            tx.symbol !== expectedTx.symbol ||
+            tx.side !== expectedTx.side ||
+            tx.quantityAtoms !== expectedTx.quantityAtoms ||
+            tx.priceAtoms !== expectedTx.priceAtoms ||
+            intradayInstantNanos(tx.occurredAt) !== intradayInstantNanos(expectedTx.occurredAt)
+          )
+            return yield* fail(`${policy} fresh-anchor accounting transaction metadata differs from verified fill`)
+          if (
+            BigInt(tx.quantityDeltaAtoms) !== BigInt(expectedTx.quantityDeltaAtoms) ||
+            BigInt(tx.realizedPnlMicros) !== BigInt(expectedTx.realizedPnlMicros)
+          )
+            return yield* fail(`${policy} fresh-anchor accounting PnL or inventory delta fails exact reproduction`)
+          accountingStateBySymbol.set(ledgerFill.symbol, {
+            qty: prior.qty + BigInt(expectedTx.quantityDeltaAtoms),
+            cost: prior.cost + BigInt(expectedTx.costBasisDeltaMicros),
+          })
+          if (receipt === null) {
+            hasUnaccountedFill = true
+          } else if (
+            receipt.brokerEventId !== evidenceFill.eventId ||
+            receipt.intentId !== (expectedTx.intentId ?? null) ||
+            receipt.debitMicros !== expectedPostedMicros ||
+            receipt.creditMicros !== expectedPostedMicros ||
+            intradayInstantNanos(receipt.recordedAt) > checkpointObservedNanos
+          ) {
+            return yield* fail(`${policy} fresh-anchor accounting receipt fails exact native reproduction`)
+          }
+        }
+      }
+
+      const reconciliationsById = new Map<string, (typeof evidence.reconciliations)[number]>()
+      for (const rec of evidence.reconciliations) {
+        if (
+          reconciliationsById.has(rec.reconciliationId) ||
+          rec.accountId !== prepared.identity.accountId ||
+          intradayInstantNanos(rec.reconciledAt) > checkpointObservedNanos
+        )
+          return yield* fail(
+            `${policy} fresh-anchor reconciliation evidence duplicates identity or escapes replay scope`,
+          )
+        reconciliationsById.set(rec.reconciliationId, rec)
+      }
+
+      const closures: FreshAnchorWitnessClosureFact[] = closingDecisions.map((closure) => {
+        const strategy = closure.document.strategyDecision
+        return {
+          cycleId: closure.cycleId,
+          decisionHash: closure.document.contentHash,
+          orderedIntentIds: [...closure.document.orderedIntentIds],
+          strategySchemaVersion: strategy?.schemaVersion ?? null,
+          exitReason: strategy?.schemaVersion === 'bayn.jev-exit-target.v5' ? strategy.reason : null,
+        }
+      })
+
+      for (const document of entryDecisionsById.values()) {
+        const strategy = document.strategyDecision
+        if (strategy?.schemaVersion !== 'bayn.jev-entry-target.v7') continue
+        const obsBroker = strategy.evidence.observation.portfolio.brokerState
+        const observedRec = reconciliationsById.get(obsBroker.reconciliation.reconciliationId)
+        const expectedPositions = obsBroker.positions
+          .filter((position) => BigInt(position.quantityAtoms) !== 0n)
+          .map((position) => ({ symbol: position.symbol, quantityAtoms: position.quantityAtoms }))
+          .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+        const observedPositions =
+          observedRec === undefined
+            ? []
+            : observedRec.positions
+                .filter((position) => BigInt(position.quantityAtoms) !== 0n)
+                .toSorted((left, right) => left.symbol.localeCompare(right.symbol))
+        if (
+          observedRec === undefined ||
+          observedRec.contentHash !== obsBroker.reconciliation.contentHash ||
+          observedRec.status !== obsBroker.reconciliation.status ||
+          intradayInstantNanos(observedRec.reconciledAt) !==
+            intradayInstantNanos(obsBroker.reconciliation.reconciledAt) ||
+          observedRec.discrepancyCount !== obsBroker.reconciliation.discrepancies.length ||
+          observedRec.positionSnapshotObservedAt === null ||
+          intradayInstantNanos(observedRec.positionSnapshotObservedAt) !==
+            intradayInstantNanos(obsBroker.positionsObservedAt) ||
+          !canonicalJsonEqualV1(observedPositions, expectedPositions)
+        )
+          return yield* fail(
+            `${policy} fresh-anchor reconciliation evidence omits or alters a sealed entry observation reconciliation`,
+          )
+
+        if (strategy.selectedSymbols.length === 0) {
+          if (document.plannerInput?.freshAnchorEvaluation !== undefined)
+            return yield* fail(`${policy} unselected entry decision must not carry a fresh-anchor evaluation`)
+          continue
+        }
+        const sessionDate = document.plannerInput?.signalDate
+        if (sessionDate === undefined)
+          return yield* fail(`${policy} selected entry decision lacks target planner input`)
+        const definingBar = yield* Result.mapError(
+          extractJevEntryDefiningBar(strategy),
+          (message) => new SystemAssessmentError({ message: `${policy} fresh-anchor defining bar failed: ${message}` }),
+        )
+        const gate = isReplayFreshAnchorGateActive(freshAnchorControl, sessionDate, strategy.decidedAt)
+        const expectedWitness = !gate.active
+          ? null
+          : yield* Result.mapError(
+              resolveFreshAnchorStopWitnessFromFacts({
+                accountId: prepared.identity.accountId,
+                symbol: definingBar.symbol,
+                sessionDate,
+                selectionAt: strategy.decidedAt,
+                fills: evidence.fills,
+                orders: evidence.orders,
+                closures,
+                protectionCancels: evidence.protectionCancels,
+                reconciliations: evidence.reconciliations.map((rec) =>
+                  toFreshAnchorReconciliationFact(rec, definingBar.symbol),
+                ),
+              }),
+              (message) =>
+                new SystemAssessmentError({ message: `${policy} fresh-anchor stop witness failed: ${message}` }),
+            )
+        const expectedEvaluation = yield* Result.mapError(
+          evaluateReplayFreshAnchor({
+            control: freshAnchorControl,
+            sessionDate,
+            selectionAt: strategy.decidedAt,
+            definingBar,
+            stopWitness: expectedWitness,
+          }),
+          (message) =>
+            new SystemAssessmentError({ message: `${policy} fresh-anchor evaluation reproduction failed: ${message}` }),
+        )
+        if (
+          document.plannerInput?.freshAnchorEvaluation === undefined ||
+          !canonicalJsonEqualV1(document.plannerInput.freshAnchorEvaluation, expectedEvaluation)
+        )
+          return yield* fail(`${policy} entry decision fresh-anchor evaluation does not reproduce causal evidence`)
+        if (
+          expectedEvaluation.outcome === 'STALE_ANCHOR_SKIPPED' &&
+          ((document.targetPlan.status !== TargetPlanStatus.NoTrade &&
+            document.targetPlan.status !== TargetPlanStatus.Blocked) ||
+            document.targetPlan.intentTargets.length !== 0 ||
+            document.orderedIntentIds.length !== 0 ||
+            document.deltaRisk.length !== 0 ||
+            document.riskBlock !== undefined)
+        )
+          return yield* fail(
+            `${policy} stale-anchor skipped entry decision must produce a zero-order NO_TRADE or BLOCKED plan`,
+          )
+      }
+    }
+
     return {
       authorityGenerationCount: generations.length,
       decisionCount: decisions.length,
@@ -790,7 +1291,10 @@ const verifyAttestedExecution = (input: {
   readonly reportFileHash: string
   readonly reportHash: string
   readonly report: SizingReport
-  readonly cut: Omit<SizingComparisonInput, 'build' | 'policy' | 'strategyBinding' | 'inference' | 'entrySizingControl'>
+  readonly cut: Omit<
+    SizingComparisonInput,
+    'build' | 'policy' | 'strategyBinding' | 'inference' | 'entrySizingControl' | 'freshAnchorControl'
+  >
   readonly rawReceipt: typeof ReplayExecutionReceiptSchema.Type
 }) =>
   Result.gen(function* () {
@@ -894,6 +1398,7 @@ export const assessSizingResearch = <ObserverDependencies = never>(
     const sizing = registration.policies[SizeOnly]
     const candidateArm = registration.policies[Candidate]
     const control = registration.sizeOnlyEntrySizingControl
+    const candidateFreshAnchorControl = registration.candidateFreshAnchorControl
     if (
       incumbent.strategyBinding.engine !== ResearchStrategyEngine.Jev ||
       sizing.strategyBinding.engine !== ResearchStrategyEngine.Jev ||
@@ -904,22 +1409,48 @@ export const assessSizingResearch = <ObserverDependencies = never>(
       return yield* new SystemAssessmentError({
         message: 'The timed size-only arm must reuse the exact incumbent Jev build, protocol and tariff',
       })
-    if (
-      control.sessions.length !== sessions.length ||
-      control.sessions.some((rule, index) => {
+    const coversRegisteredSessionsWithInteriorCutoff = (
+      rules: readonly { readonly sessionDate: string; readonly effectiveFromLocalTime: string }[],
+      timeZone: string,
+    ) =>
+      rules.length === sessions.length &&
+      rules.every((rule, index) => {
         const session = sessions[index]
-        const cutoff = resolveSessionRuleCutoffEpochMs(rule.sessionDate, rule.effectiveFromLocalTime, control.timeZone)
+        const cutoff = resolveSessionRuleCutoffEpochMs(rule.sessionDate, rule.effectiveFromLocalTime, timeZone)
         return (
-          session?.sessionDate !== rule.sessionDate ||
-          Option.isNone(cutoff) ||
-          cutoff.value <= Date.parse(session.openAt) ||
-          cutoff.value >= Date.parse(session.closeAt)
+          session?.sessionDate === rule.sessionDate &&
+          Option.isSome(cutoff) &&
+          cutoff.value > Date.parse(session.openAt) &&
+          cutoff.value < Date.parse(session.closeAt)
         )
       })
-    )
+    if (!coversRegisteredSessionsWithInteriorCutoff(control.sessions, control.timeZone))
       return yield* new SystemAssessmentError({
         message: 'The timed size-only schedule must cover every registered regular session with an interior cutoff',
       })
+    if (candidateFreshAnchorControl !== undefined) {
+      if (
+        candidateArm.strategyBinding.engine !== ResearchStrategyEngine.Jev ||
+        !canonicalJsonEqualV1(incumbent.strategyBinding, candidateArm.strategyBinding) ||
+        !canonicalJsonEqualV1(incumbent.build, candidateArm.build) ||
+        !canonicalJsonEqualV1(incumbent.inferenceRateCard, candidateArm.inferenceRateCard)
+      )
+        return yield* new SystemAssessmentError({
+          message: 'The fresh-anchor candidate arm must reuse the exact incumbent Jev build, protocol and tariff',
+        })
+      if (
+        !coversRegisteredSessionsWithInteriorCutoff(
+          candidateFreshAnchorControl.sessions.map((sessionDate) => ({
+            sessionDate,
+            effectiveFromLocalTime: candidateFreshAnchorControl.effectiveFromLocalTime,
+          })),
+          candidateFreshAnchorControl.timeZone,
+        )
+      )
+        return yield* new SystemAssessmentError({
+          message: 'The fresh-anchor schedule must cover every registered regular session with an interior cutoff',
+        })
+    }
     if (!canonicalJsonEqualV1(registration.opening.build, incumbent.build))
       return yield* new SystemAssessmentError({
         message: 'Physical opening must retain the registered incumbent Jev build',
@@ -927,11 +1458,15 @@ export const assessSizingResearch = <ObserverDependencies = never>(
     const accountScopes = new Set(policies.map((policy) => registration.policies[policy].accountBindingHash))
     if (
       accountScopes.size !== policies.length ||
-      candidateArm.strategyBinding.protocolHash === incumbent.strategyBinding.protocolHash ||
-      candidateArm.build.imageDigest === incumbent.build.imageDigest
+      (candidateFreshAnchorControl === undefined &&
+        (candidateArm.strategyBinding.protocolHash === incumbent.strategyBinding.protocolHash ||
+          candidateArm.build.imageDigest === incumbent.build.imageDigest))
     )
       return yield* new SystemAssessmentError({
-        message: 'Sizing research requires distinct cost scopes and a distinct candidate build and protocol',
+        message:
+          candidateFreshAnchorControl === undefined
+            ? 'Sizing research requires distinct cost scopes and a distinct candidate build and protocol'
+            : 'Sizing research requires distinct cost scopes across all three arms',
       })
     yield* Effect.fromResult(
       validateCostAllocationPlans(
@@ -990,7 +1525,15 @@ export const assessSizingResearch = <ObserverDependencies = never>(
         ComparisonInputSchema,
         strictParseOptions,
       )(report.comparisonInput)
-      const { build, policy: replayRole, strategyBinding, inference, entrySizingControl, ...cut } = comparisonInput
+      const {
+        build,
+        policy: replayRole,
+        strategyBinding,
+        inference,
+        entrySizingControl,
+        freshAnchorControl,
+        ...cut
+      } = comparisonInput
       const cutHash = yield* Effect.fromResult(canonicalHashV1Result(cut))
       if (
         report.comparisonInputHash !== (yield* Effect.fromResult(canonicalHashV1Result(comparisonInput))) ||
@@ -1010,6 +1553,15 @@ export const assessSizingResearch = <ObserverDependencies = never>(
       )
         return yield* new SystemAssessmentError({
           message: 'Only the size-only arm may execute the exact preregistered timed sizing schedule',
+        })
+      if (
+        policy === Candidate && candidateFreshAnchorControl !== undefined
+          ? freshAnchorControl === undefined || !canonicalJsonEqualV1(freshAnchorControl, candidateFreshAnchorControl)
+          : freshAnchorControl !== undefined
+      )
+        return yield* new SystemAssessmentError({
+          message:
+            'Only a registered fresh-anchor candidate arm may execute the exact preregistered fresh-anchor control',
         })
       if (
         (commonCutHash !== undefined && commonCutHash !== cutHash) ||
@@ -1128,6 +1680,7 @@ export const assessSizingResearch = <ObserverDependencies = never>(
           source: cut.source,
           checkpoint,
           entrySizingControl,
+          freshAnchorControl,
           admissionObservedAsOf: data.asOf,
         }),
       )
@@ -1143,7 +1696,11 @@ export const assessSizingResearch = <ObserverDependencies = never>(
                 build: arm.build,
               }
               const rawReceipt = yield* observeExecution(
-                policy === SizeOnly ? { ...target, policy, entrySizingControl: control } : { ...target, policy },
+                policy === SizeOnly
+                  ? { ...target, policy, entrySizingControl: control }
+                  : policy === Candidate && candidateFreshAnchorControl !== undefined
+                    ? { ...target, policy, freshAnchorControl: candidateFreshAnchorControl }
+                    : { ...target, policy },
               )
               const attestation = yield* Effect.fromResult(
                 verifyAttestedExecution({

@@ -7,6 +7,8 @@ import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
 import { ReplayEntrySizingControlSchema } from '../target-planner/entry-sizing-control'
+import { ReplayFreshAnchorControlSchema } from '../target-planner/fresh-anchor-control'
+import { readReplayFreshAnchorReportEvidence } from './fresh-anchor-witness'
 import type { ReplayBrokerEvidenceConfig } from './broker-checkpoint'
 
 import { OperationDeadlineClock, operationTimeoutOrElse } from '../operation-timeout'
@@ -243,6 +245,7 @@ export const BacktestInputV11Schema = Schema.Struct({
   openingCashMicros: PositiveMicrosSchema,
   retainedOpeningRisk: Schema.optionalKey(RetainedReplayOpeningRiskSchema),
   entrySizingControl: Schema.optionalKey(ReplayEntrySizingControlSchema),
+  freshAnchorControl: Schema.optionalKey(ReplayFreshAnchorControlSchema),
   fractionalTrading: Schema.Boolean,
   equityShortAccount: Schema.optionalKey(
     Schema.Struct({
@@ -547,6 +550,13 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
         new ReplayBrokerFailure({ message: 'Regular-session reporting requires the complete native equity window' }),
       )
     const entrySizingControl = decoded.entrySizingControl
+    const freshAnchorControl = decoded.freshAnchorControl
+    if (entrySizingControl !== undefined && freshAnchorControl !== undefined)
+      return yield* Result.fail(
+        new ReplayBrokerFailure({
+          message: 'Replay cannot combine entrySizingControl and freshAnchorControl',
+        }),
+      )
     if (entrySizingControl !== undefined) {
       const replaySessionDates = new Set(brokerSessions.map((session) => session.date))
       if (
@@ -560,6 +570,22 @@ const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt
           new ReplayBrokerFailure({
             message:
               'Replay entry sizing control requires an unregistered Jev replay and session rules inside its broker sessions',
+          }),
+        )
+    }
+    if (freshAnchorControl !== undefined) {
+      const replaySessionDates = new Set(brokerSessions.map((session) => session.date))
+      if (
+        decoded.latencyStress !== null ||
+        decoded.schemaVersion === 'bayn.backtest.v14' ||
+        decoded.policy !== JevResearchPolicy.Candidate ||
+        (strategyBinding !== null && strategyBinding.engine !== ResearchStrategyEngine.Jev) ||
+        freshAnchorControl.sessions.some((sessionDate) => !replaySessionDates.has(sessionDate))
+      )
+        return yield* Result.fail(
+          new ReplayBrokerFailure({
+            message:
+              'Replay fresh-anchor control requires an unregistered Candidate Jev replay and sessions inside its broker sessions',
           }),
         )
     }
@@ -954,6 +980,9 @@ export const runBacktest = (
       ...(prepared.input.entrySizingControl === undefined
         ? {}
         : { entrySizingControl: prepared.input.entrySizingControl }),
+      ...(prepared.input.freshAnchorControl === undefined
+        ? {}
+        : { freshAnchorControl: prepared.input.freshAnchorControl }),
       ...(strategyBinding === null
         ? {}
         : {
@@ -1434,6 +1463,10 @@ export const runBacktest = (
           asOf: admissionAsOf,
         }),
       )).flat()
+      const freshAnchorEvidence =
+        prepared.input.freshAnchorControl === undefined
+          ? undefined
+          : yield* readReplayFreshAnchorReportEvidence(sql, broker.accountId)
       const report = {
         ...brokerEvidence,
         latencyStress:
@@ -1498,6 +1531,7 @@ export const runBacktest = (
         protectionIntents,
         mutations,
         decisionAdmissions,
+        ...(freshAnchorEvidence === undefined ? {} : { freshAnchorEvidence }),
         accountingEvidence: {
           encoding: 'postgres-json-text-preserving-numeric-precision',
           transactions: accountingTransactions.map(({ json }) => json),
