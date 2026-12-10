@@ -81,8 +81,13 @@ The live worker keeps its Kafka projection in memory by default (`BAYN_NATIVE_AR
 single-connection PostgreSQL arrival journal (`native_arrival_epochs`, `native_arrival_chunks`, `native_arrival_ends`)
 outside the trading writer fence, binding the embedded execution build, bootstrap bounds, and market sources so
 upcoming bounded cohorts can be sealed read-only with `bayn-native-arrival-export` before hot retention expires.
-Historical research can use original delivery files that were exported from these tables, preserving consumer order,
-bytes, and availability times.
+Optionally setting `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` to a canonical UTC instant (`YYYY-MM-DDTHH:mm:ss.sssZ`) bounds
+that capture window: before the deadline, the worker records with the existing `fail-incomplete` limits; at or after the
+deadline, it freezes the observed prefix, seals it through the existing five-second journal finalizer without stalling
+Kafka projection, reads, or Restate work, closes its archive connection pool, and refuses to reopen or enable raw-byte
+capture on later deliveries, reconnects, or post-expiry boots. Absent `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL`, opt-in
+capture runs until worker shutdown. Historical research can use original delivery files that were exported from these
+tables, preserving consumer order, bytes, and availability times.
 
 The projection retains 391 equity bar minutes (121 for crypto), 512
 quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Discarded rejection cutoffs
@@ -105,12 +110,18 @@ The transport owns each SDK stream in the consume callback, before Node can run 
 error listener immediately and destroys any stream delivered after consumer shutdown. Constructor errors invalidate
 the projection and still reject iteration. Node subprocess tests cover late delivery, constructor failure, consumption
 after close, and normal shutdown using the real Kafka SDK streams.
-The pinned Kafka 2.12.1 package patch incrementally deserializes fetched responses into the Readable queue, stopping
+The pinned Kafka 2.12.1 package patch also prevents a late SASL callback or post-failure socket reset from emitting
+a second connection error after the socket is closing, closed, or already failed, and clears any reauthentication
+timer on close. A closed, reset, or timed-out socket still rejects connection readiness and invalidates the affected
+delivery epoch. Node regressions cover TCP closure during version negotiation, SASL authentication/handshake failure
+followed by TCP reset, readiness timeout, and real local SCRAM-SHA-512 reconnect recovery without an unhandled event.
+
+The package patch incrementally deserializes fetched responses into the Readable queue, stopping
 at its high-water mark. A broker's response remains in flight until drained, so buffer pressure cannot trigger more
 fetches for that broker. Offsets advance after the batch is delivered, including control-only batches. Node tests
 exercise multiple brokers, oversized responses, duplicate offsets, control markers, interruption and decoder errors.
 The bounded response fix is submitted as [upstream PR #426](https://github.com/platformatic/kafka/pull/426).
-Remove the patch when a published release contains both changes and passes the retained Node regressions.
+Remove the patch when a published release includes the fixes and passes the retained Node regressions.
 The patch also backports upstream [offset-refresh invalidation](https://github.com/platformatic/kafka/pull/422).
 Responses suspended by backpressure retain their fetch epoch; a rebalance discards their undelivered records.
 Delayed deserialization hooks release their broker and resume fetching from the restored offsets.

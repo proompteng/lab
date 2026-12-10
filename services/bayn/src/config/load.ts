@@ -54,6 +54,16 @@ const presentRuntimeConfigFailure = (failure: RuntimeConfigResolutionFailure): R
         operation: 'market-data',
         message: 'native arrival capture requires configured Kafka market data',
       }
+    case 'NativeArrivalCaptureUntilRequiresCapture':
+      return {
+        operation: 'market-data',
+        message: 'native arrival capture end boundary requires BAYN_NATIVE_ARRIVAL_CAPTURE=true',
+      }
+    case 'InvalidNativeArrivalCaptureUntil':
+      return {
+        operation: 'market-data',
+        message: 'native arrival capture end boundary must be a canonical UTC instant (YYYY-MM-DDTHH:mm:ss.sssZ)',
+      }
     case 'InvalidEmbeddedBuildMetadata':
       return { operation: 'provenance', message: `invalid build provenance: ${failure.cause.message}` }
     case 'SourceRevisionMismatch':

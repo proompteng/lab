@@ -7,6 +7,8 @@ import timings from '@/tools/ci/ci-postgres-timings.json'
 
 const files = [
   'tools/ontology/auto-ontology-postgres.integration.test.ts',
+  'tools/jev/calibration-inventory.integration.test.ts',
+  'tools/operations/postclose-controller-evidence/postgres.integration.test.ts',
   'src/db/audit-reader-grants.integration.test.ts',
   'src/db/research-writer-role.integration.test.ts',
   'src/db/visual-non-dispatch-migration.integration.test.ts',
@@ -69,6 +71,8 @@ const files = [
   'src/db/jev-native-position-postgres.integration.test.ts',
   'src/db/jev-position-protection-evidence.integration.test.ts',
   'src/intraday-replay/clock.integration.test.ts',
+  'src/intraday-replay/fresh-anchor-witness.integration.test.ts',
+  'src/intraday-replay/opening-peak.integration.test.ts',
   'src/inference-costs-postgres.integration.test.ts',
   'src/inference-expense-runtime.integration.test.ts',
   'src/inference-expense-listener.integration.test.ts',

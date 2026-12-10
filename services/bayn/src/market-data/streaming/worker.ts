@@ -24,6 +24,7 @@ export interface ProjectionWorkerNativeArrivalCaptureOptions {
     readonly postgres: { readonly url: string; readonly tls: boolean; readonly caPath: string }
   }
   readonly build: NativeArrivalEpoch['build']
+  readonly until?: string | undefined
 }
 
 export interface ProjectionWorkerOptions {
@@ -81,6 +82,7 @@ export const projectionWorkerOptions = (
   nativeArrivalCapture?: {
     readonly database: Pick<LoadedRuntimeConfig, 'postgres' | 'operationTimeoutMs'>
     readonly build: NativeArrivalEpoch['build']
+    readonly until?: string | undefined
   },
 ): ProjectionWorkerOptions => ({
   kafka: { ...kafka, password: Redacted.value(kafka.password) },
@@ -91,6 +93,7 @@ export const projectionWorkerOptions = (
     : {
         nativeArrivalCapture: {
           build: nativeArrivalCapture.build,
+          ...(nativeArrivalCapture.until === undefined ? {} : { until: nativeArrivalCapture.until }),
           database: {
             operationTimeoutMs: nativeArrivalCapture.database.operationTimeoutMs,
             postgres: {
@@ -172,7 +175,9 @@ export const makeThreadedKafkaProjection = (
           memory.receive(reply.memory)
           try {
             worker.postMessage({ operation: 'memory-ack' } satisfies ProjectionWorkerRequest)
-          } catch {}
+          } catch {
+            // Worker already terminated; ignore best-effort memory acknowledgement failure.
+          }
           return
         }
         if (reply._tag === 'Ready') {

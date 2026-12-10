@@ -49,6 +49,12 @@ import { JevResearchPolicy } from '../jev/acceptance'
 import { nativeReplayPolicyIdentity } from './native-policy'
 import { loadSharedJevProtocol, isIntradayAlphaRuntime } from '../strategy'
 import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
+import {
+  frozenFreshAnchorDefinitionSha256,
+  frozenFreshAnchorEffectiveFromLocalTime,
+  frozenFreshAnchorTimeZone,
+  replayFreshAnchorControlSchemaVersion,
+} from '../target-planner/fresh-anchor-control'
 import { makeResearchStrategyBinding, ResearchStrategyEngine } from '../system-assessment/strategy-binding'
 import { alphaReplayBaselineFixture } from './alpha-replay.test-support'
 import { preparedReplayAlphaBaselineFixture } from './alpha-prepared-baseline.test-support'
@@ -1438,4 +1444,116 @@ test('unregistered Jev replay binds immutable timed entry sizing control and rej
     entrySizingControl: control,
   })
   expect(Result.isFailure(bindLatencyReplayInput(parsed, registrationFixture(), incumbent.identity))).toBe(true)
+})
+
+test('unregistered Candidate Jev replay binds frozen fresh-anchor control and rejects non-Candidate, mixed, out-of-session or registered scopes', () => {
+  const base = fixture()
+  const freshAnchorControl = {
+    schemaVersion: replayFreshAnchorControlSchemaVersion,
+    definitionSha256: frozenFreshAnchorDefinitionSha256,
+    timeZone: frozenFreshAnchorTimeZone,
+    effectiveFromLocalTime: frozenFreshAnchorEffectiveFromLocalTime,
+    sessions: ['2026-09-04' as const],
+  }
+  const protocol = Result.getOrThrow(loadSharedJevProtocol())
+  const jevBinding = Result.getOrThrow(
+    makeResearchStrategyBinding({ engine: ResearchStrategyEngine.Jev, parameters: protocol }),
+  )
+
+  // Candidate v13 JEV_V44 accepts frozen freshAnchorControl with distinct runId/accountId and matched commonCut.
+  const v13Incumbent = Result.getOrThrow(
+    prepareBacktest({
+      ...base,
+      schemaVersion: 'bayn.backtest.v13',
+      policy: JevResearchPolicy.Candidate,
+      strategyBinding: jevBinding,
+      alphaBaselinePreparations: [],
+    }),
+  )
+  const v13FreshAnchor = Result.getOrThrow(
+    prepareBacktest({
+      ...base,
+      schemaVersion: 'bayn.backtest.v13',
+      policy: JevResearchPolicy.Candidate,
+      strategyBinding: jevBinding,
+      alphaBaselinePreparations: [],
+      freshAnchorControl,
+    }),
+  )
+  expect(v13FreshAnchor.input.freshAnchorControl).toEqual(freshAnchorControl)
+  expect(v13FreshAnchor.runId).not.toBe(v13Incumbent.runId)
+  expect(v13FreshAnchor.identity.accountId).toBe(`replay-${v13FreshAnchor.runId}`)
+  expect(v13FreshAnchor.identity.accountId).not.toBe(v13Incumbent.identity.accountId)
+  const { freshAnchorControl: stripped, ...freshCommonCut } = backtestComparisonInput(v13FreshAnchor.input)
+  expect(stripped).toEqual(freshAnchorControl)
+  expect(freshCommonCut).toEqual(backtestComparisonInput(v13Incumbent.input))
+
+  // Rejects Incumbent role (Candidate-only).
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        schemaVersion: 'bayn.backtest.v13',
+        policy: JevResearchPolicy.Incumbent,
+        strategyBinding: jevBinding,
+        alphaBaselinePreparations: [],
+        freshAnchorControl,
+      }),
+    ),
+  ).toBe(true)
+
+  // Rejects mixing freshAnchorControl with entrySizingControl.
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        schemaVersion: 'bayn.backtest.v13',
+        policy: JevResearchPolicy.Candidate,
+        strategyBinding: jevBinding,
+        alphaBaselinePreparations: [],
+        entrySizingControl: {
+          schemaVersion: replayEntrySizingControlSchemaVersion,
+          timeZone: 'America/New_York',
+          sessions: [{ sessionDate: '2026-09-04' as const, effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+        },
+        freshAnchorControl,
+      }),
+    ),
+  ).toBe(true)
+
+  // Rejects out-of-session date, Alpha engine, and registered latency-stress qualification inputs.
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        freshAnchorControl: { ...freshAnchorControl, sessions: ['2026-12-03' as const] },
+      }),
+    ),
+  ).toBe(true)
+  const alphaRetained = preparedReplayAlphaBaselineFixture()
+  expect(
+    Result.isFailure(
+      prepareBacktest({
+        ...base,
+        schemaVersion: 'bayn.backtest.v13',
+        policy: JevResearchPolicy.Candidate,
+        strategyBinding: alphaRetained.binding,
+        alphaBaselinePreparations: [alphaRetained.source],
+        build: {
+          ...base.build,
+          strategyBehaviorHash: alphaRetained.binding.strategy.behaviorHash,
+          strategyParameterHash: alphaRetained.binding.strategy.parameterHash,
+        },
+        freshAnchorControl,
+      }),
+    ),
+  ).toBe(true)
+  const parsedFresh = Schema.decodeUnknownSync(
+    BacktestInputSchema,
+    strictParseOptions,
+  )({
+    ...base,
+    freshAnchorControl,
+  })
+  expect(Result.isFailure(bindLatencyReplayInput(parsedFresh, registrationFixture(), v13Incumbent.identity))).toBe(true)
 })
