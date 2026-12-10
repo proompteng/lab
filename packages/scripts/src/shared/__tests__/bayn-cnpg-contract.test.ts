@@ -538,9 +538,40 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
     ],
     ports: [{ port: 3129, protocol: 'TCP' }],
   })
-  const researchPolicy = YAML.parseAllDocuments(readRepoFile('argocd/applications/bayn/research-networkpolicy.yaml'))
-    .map((document) => document.toJSON())
-    .find((policy) => policy.metadata.name === 'bayn-research')
+  expect(egressProxyPolicy.spec.ingress).toContainEqual({
+    from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-jev-replay' } } }],
+    ports: [{ port: 3131, protocol: 'TCP' }],
+  })
+  const researchPolicies = YAML.parseAllDocuments(
+    readRepoFile('argocd/applications/bayn/research-networkpolicy.yaml'),
+  ).map((document) => document.toJSON())
+  const researchPolicy = researchPolicies.find((policy) => policy.metadata.name === 'bayn-research')
+  const jevReplayPolicy = researchPolicies.find((policy) => policy.metadata.name === 'bayn-jev-replay')
+  expect(jevReplayPolicy).toMatchObject({
+    spec: {
+      podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-jev-replay' } },
+      policyTypes: ['Ingress', 'Egress'],
+      ingress: [],
+      egress: [
+        {
+          to: [
+            {
+              namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } },
+              podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } },
+            },
+          ],
+          ports: [
+            { port: 53, protocol: 'UDP' },
+            { port: 53, protocol: 'TCP' },
+          ],
+        },
+        {
+          to: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-egress-proxy' } } }],
+          ports: [{ port: 3131, protocol: 'TCP' }],
+        },
+      ],
+    },
+  })
   expect(researchPolicy.spec.egress).toContainEqual({
     to: [
       {
