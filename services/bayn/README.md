@@ -336,8 +336,9 @@ separately verified SIP cut cannot reprice an in-flight IEX signal.
 `bayn` contains status, execution, activation, projection and operating diagnostics. It retains the private
 `bayn-forward-performance` financial report. Its replay executable and compiler-dependency receipt also remain
 in the trading artifact: candidate qualification verifies them against the actual trading image digest.
-`bayn-control-opening` also stays in the trading artifact. Opening capture verifies the deployed candidate's
-embedded build, capital request and frozen plan; it cannot run under a research image identity.
+`bayn-control-opening` also stays in the trading artifact. Opening capture and its read-only `--check` preflight verify
+the deployed candidate's embedded build, capital request, bound authority generation, and frozen plan. The binary cannot
+run under a research image identity. See [control portfolios](../../docs/bayn/control-portfolios.md#bind-a-frozen-plan-to-native-opening-evidence).
 `bayn-research` contains the research server, GEPA, replay and study
 commands, frozen-control compiler receipts, Python, Git, Bun and Crane. The research artifact also owns
 `bayn-system-assessment`; `--system-*` qualification flags are removed from the financial-report command.

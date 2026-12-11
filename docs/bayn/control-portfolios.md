@@ -54,7 +54,26 @@ native risk policy. It omits source, opening cash and opening equity peak. The o
 retained native preflight inputs, physical build, broker identity, request and actual daily turnover. Capture those
 inputs from the native broker/PostgreSQL/TigerBeetle evidence path; never hand-enter or reset balances.
 
-Capture that file with the reviewed deployed binary, using the independently frozen plan:
+Before arming or scheduling opening capture, test the frozen plan against the deployed runtime and currently bound
+durable authority with `--check`:
+
+```sh
+bayn-control-opening \
+  --plan /private/plan.json --plan-sha256 <independently-retained-plan-sha256> \
+  --check
+```
+
+`--check` is mutually exclusive with `--output`. It runs the same plan hash check, strict schema decode, embedded
+production build check, runtime match, and native `readBoundCapitalActivationGeneration` verification over a single
+read-only PostgreSQL session (`default_transaction_read_only=on`). It acquires no broker connection, writer fence, or
+TigerBeetle client. It performs no broker orders, database reconciliation, filesystem reservation, output writes, or
+opening receipt. On a valid match, it prints the matched `planSha256`, `brokerIdentityHash`, `requestHash`, and
+`authorityGenerationHash` to stdout without credentials. On a stale authority generation, it fails and reports both
+the bound and frozen generation hashes. Do not rehearse with an existing `--output` directory. The `EEXIST` directory
+fence fails before PostgreSQL authority verification and does not detect a stale authority generation.
+
+Passing `--check` does not reserve capture or guarantee that authority stays unchanged until open. Capture the opening
+file near the first regular open with the reviewed deployed binary and the same frozen plan:
 
 ```sh
 bayn-control-opening \
@@ -62,18 +81,17 @@ bayn-control-opening \
   --output /private/new-native-opening
 ```
 
-The command requires an embedded production build, the configured sealed sandbox request and the exact frozen
-account, build and native risk policy. Before reconciliation, the existing native generation verifier checks durable
-authority history against the sealed request and its configured continuation or build lineage. Capture requires that
-verified generation to match the frozen plan and checks the reconciler's returned generation again. It acquires only
-broker read access; it cannot submit orders or activate
-capital. Normal reconciliation may retain broker events, accounting and ledger effects, and restrict authority on a
-discrepancy. It does not initialize a new generation, reset balances or change limits. The captured inputs include
-the native accounting hash, original equity peak, actual daily turnover and day-start equity, including used budgets.
-An output directory is claimed before reconciliation; reusing it fails without another pass. Native clients close
-before private `opening.json` and the final `opening-receipt.json` are published. A failure leaves no completed receipt.
-The printed opening SHA-256 pins the file for binding. Capture near the first regular open; a capture made earlier
-is diagnostic evidence and will fail binding's freshness check. The capture receipt does not independently authenticate
+The command requires an embedded production build, the configured sealed sandbox request, and the exact frozen
+account, build, and native risk policy. Before reconciliation, capture runs the same shared runtime and
+`readBoundCapitalActivationGeneration` check and rejects any authority drift with both generation hashes. It checks
+the reconciler's returned generation again after reconciliation. It acquires only broker read access and cannot submit
+orders or activate capital. Normal reconciliation may retain broker events, accounting and ledger effects, and restrict
+authority on a discrepancy. It does not initialize a new generation, reset balances, or change limits. The captured
+inputs include the native accounting hash, original equity peak, actual daily turnover, and day-start equity, including
+used budgets. An output directory is claimed before reconciliation, so reusing it fails without another pass. Native
+clients close before private `opening.json` and the final `opening-receipt.json` are published. A failure leaves no
+completed receipt. The printed opening SHA-256 pins the file for binding. A capture made before the freshness window is
+diagnostic evidence and will fail binding's freshness check. The capture receipt does not independently authenticate
 when the file existed or qualify an economic result.
 
 Binding requires the same account, build and risk policy, exact flat native state, fully available cash, fresh observations
