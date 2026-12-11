@@ -151,7 +151,9 @@ data class ForwarderConfig(
         }
         require(shardCount == 1) { "consolidated SIP requires one WebSocket owner" }
         require(configuredObservationSymbols == null) { "consolidated SIP must bind the universe contract to SYMBOLS" }
-        require("ALPACA_LATEST_SYMBOLS" !in mergedEnv) { "ALPACA_LATEST_SYMBOLS is IEX-only and cannot be used on consolidated SIP" }
+        for (latestEnv in listOf("ALPACA_LATEST_SYMBOLS", "ALPACA_LATEST_QUOTE_SYMBOLS", "ALPACA_LATEST_TRADE_SYMBOLS")) {
+          require(latestEnv !in mergedEnv) { "$latestEnv is IEX-only and cannot be used on consolidated SIP" }
+        }
       }
       val allowedChannels =
         when (alpacaMarketType) {
@@ -204,21 +206,44 @@ data class ForwarderConfig(
         }
       }
       val alpacaMarketDataSymbolOverrides = configuredSymbolOverrides
-      val latestSymbols = mergedEnv["ALPACA_LATEST_SYMBOLS"]?.split(",")?.map { it.trim().uppercase() }
-      val latestMarketData =
-        latestSymbols?.let { symbols ->
+
+      fun parseLatestSymbolList(environmentName: String): List<String>? =
+        mergedEnv[environmentName]?.let { raw ->
+          val symbols = raw.split(",").map { it.trim().uppercase() }
           require(symbols.isNotEmpty() && symbols.size <= 100 && symbols.distinct() == symbols && symbols.all { it in staticSymbolSet }) {
-            "ALPACA_LATEST_SYMBOLS must contain 1 to 100 unique symbols present in SYMBOLS"
+            "$environmentName must contain 1 to 100 unique symbols present in SYMBOLS"
           }
+          symbols
+        }
+
+      val latestSymbols = parseLatestSymbolList("ALPACA_LATEST_SYMBOLS")
+      val latestQuoteSymbols = parseLatestSymbolList("ALPACA_LATEST_QUOTE_SYMBOLS")
+      val latestTradeSymbols = parseLatestSymbolList("ALPACA_LATEST_TRADE_SYMBOLS")
+      require(latestSymbols == null || (latestQuoteSymbols == null && latestTradeSymbols == null)) {
+        "ALPACA_LATEST_SYMBOLS cannot be combined with ALPACA_LATEST_QUOTE_SYMBOLS or ALPACA_LATEST_TRADE_SYMBOLS"
+      }
+      val latestMarketData =
+        if (latestSymbols != null || latestQuoteSymbols != null || latestTradeSymbols != null) {
           require(
             alpacaMarketType == AlpacaMarketType.EQUITY && alpacaFeed == "iex" && shardCount == 1 &&
               mergedEnv["JANGAR_SYMBOLS_URL"].isNullOrBlank(),
           ) {
-            "ALPACA_LATEST_SYMBOLS requires one static equity IEX shard"
+            val envNames =
+              listOf("ALPACA_LATEST_SYMBOLS", "ALPACA_LATEST_QUOTE_SYMBOLS", "ALPACA_LATEST_TRADE_SYMBOLS")
+                .filter { it in mergedEnv }
+                .joinToString("/")
+            "$envNames requires one static equity IEX shard"
           }
-          for (channel in listOf("quotes", "trades")) {
+          val quoteSymbols = latestSymbols ?: latestQuoteSymbols.orEmpty()
+          val tradeSymbols = latestSymbols ?: latestTradeSymbols.orEmpty()
+          val unionSymbols = latestSymbols ?: (quoteSymbols + tradeSymbols).distinct().sorted()
+          for ((channel, envName, symbols) in listOf(
+            Triple("quotes", if (latestSymbols != null) "ALPACA_LATEST_SYMBOLS" else "ALPACA_LATEST_QUOTE_SYMBOLS", quoteSymbols),
+            Triple("trades", if (latestSymbols != null) "ALPACA_LATEST_SYMBOLS" else "ALPACA_LATEST_TRADE_SYMBOLS", tradeSymbols),
+          )) {
+            if (symbols.isEmpty()) continue
             val streamed = if (channel in alpacaMarketDataChannels) configuredSymbolOverrides[channel] ?: staticSymbolSet else emptySet()
-            require(symbols.none { it in streamed }) { "ALPACA_LATEST_SYMBOLS must not overlap WebSocket $channel symbols" }
+            require(symbols.none { it in streamed }) { "$envName must not overlap WebSocket $channel symbols" }
           }
           val interval =
             mergedEnv["ALPACA_LATEST_POLL_INTERVAL_MS"]?.let {
@@ -235,7 +260,10 @@ data class ForwarderConfig(
           val barSymbols = mergedEnv["ALPACA_LATEST_BAR_SYMBOLS"]?.split(",")?.map { it.trim().uppercase() } ?: emptyList()
           if ("ALPACA_LATEST_BAR_SYMBOLS" in mergedEnv) {
             require(
-              barSymbols.isNotEmpty() && barSymbols.size <= 100 && barSymbols.distinct() == barSymbols && barSymbols.all { it in symbols },
+              barSymbols.isNotEmpty() &&
+                barSymbols.size <= 100 &&
+                barSymbols.distinct() == barSymbols &&
+                barSymbols.all { it in unionSymbols },
             ) {
               "ALPACA_LATEST_BAR_SYMBOLS must contain unique latest-observation symbols"
             }
@@ -243,13 +271,22 @@ data class ForwarderConfig(
             require(barSymbols.none { it in streamedBars }) { "ALPACA_LATEST_BAR_SYMBOLS must not overlap WebSocket bars" }
             require(interval <= maximumAge) { "latest completed-bar polling must fit its end-of-minute freshness bound" }
           }
-          LatestMarketDataConfig(symbols, interval, maximumAge, barSymbols)
+          LatestMarketDataConfig(
+            symbols = unionSymbols,
+            pollIntervalMs = interval,
+            maximumAgeMs = maximumAge,
+            barSymbols = barSymbols,
+            quoteSymbols = quoteSymbols,
+            tradeSymbols = tradeSymbols,
+          )
+        } else {
+          null
         }
       require(
-        latestSymbols != null ||
+        latestMarketData != null ||
           listOf("ALPACA_LATEST_POLL_INTERVAL_MS", "ALPACA_LATEST_MAX_AGE_MS", "ALPACA_LATEST_BAR_SYMBOLS").none { it in mergedEnv },
       ) {
-        "latest observation settings require ALPACA_LATEST_SYMBOLS"
+        "latest observation settings require ALPACA_LATEST_SYMBOLS, ALPACA_LATEST_QUOTE_SYMBOLS, or ALPACA_LATEST_TRADE_SYMBOLS"
       }
       val optionsMarketHolidays = parseIsoDateSet(mergedEnv["OPTIONS_MARKET_HOLIDAYS"])
 

@@ -462,6 +462,17 @@ Kargo writes activation Job and pod version labels as `sha-<12-character revisio
 exponent-looking commit prefixes as YAML strings, as Kubernetes requires for label values. The activation Job name,
 full source revision, immutable image digest and authored research lineage retain their existing contracts.
 
+Isolated Jev research replay Jobs running in namespace `bayn` with pod label `app.kubernetes.io/name=bayn-jev-replay`
+use the dedicated `bayn-egress-proxy` listener `jev-replay` on TCP port `3131`
+(`http://bayn-egress-proxy.bayn.svc.cluster.local:3131`). Its Squid ACL permits only `CONNECT api.typesafe.ai:443`
+after denying non-`CONNECT` requests, non-`443` ports, private/reserved IPv4/IPv6 destinations, broker domains, and all
+other hosts, with explicit exclusion from the `3128` trading allowlist. Paired NetworkPolicies (`bayn-jev-replay` in
+`research-networkpolicy.yaml` and `bayn-egress-proxy` in `networkpolicy.yaml`) deny all ingress to replay pods, limit
+replay egress to `kube-dns` (`53/UDP`, `53/TCP`) and `bayn-egress-proxy:3131`, and permit inbound `:3131` on the proxy
+only from same-namespace `app.kubernetes.io/name=bayn-jev-replay` pods. Bayn GitOps owns this listener and policy
+boundary; the Bayn owner separately maintains the private verified replay Job renderer and approves network permission
+changes.
+
 ## Research storage foundation
 
 Research storage uses the standard Rook `ObjectBucketClaim` named `bayn-research-captures` in `rook-ceph`.

@@ -52,7 +52,7 @@ _WEBSOCKET_BAR_UNIVERSE = (
     "TSLA",
     "WDC",
 )
-_WEBSOCKET_QUOTE_TRADE_UNIVERSE = ("AAPL", "AMZN", "NVDA", "SPY")
+_WEBSOCKET_QUOTE_TRADE_UNIVERSE = ("AAPL", "AMZN", "NVDA", "TSLA")
 _CHIP_UNIVERSE_SYMBOLS = set(_RESEARCHED_CHIP_TECH_UNIVERSE)
 _LIVE_EXECUTION_CHIP_UNIVERSE_SYMBOLS = set(_LIVE_EXECUTION_CHIP_TECH_UNIVERSE)
 
@@ -332,7 +332,7 @@ def _assert_exact_shared_market_data_universes(
     test_case: TestCase, data: Mapping[str, object]
 ) -> None:
     # Completed bars for every shared symbol must arrive on the streamed decision path.
-    # Preserve active execution quotes/trades and SPY within the same 30-unit budget.
+    # Preserve active execution quotes/trades within the same 30-unit budget.
     shared_symbols = _csv_symbols(data.get("SYMBOLS"))
     streamed_bars = _csv_symbols(data.get("ALPACA_MARKET_DATA_BARS_SYMBOLS"))
     rest_bars = _csv_symbols(data.get("ALPACA_LATEST_BAR_SYMBOLS"))
