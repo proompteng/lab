@@ -50,7 +50,10 @@ export const serveProjectionWorker = (
   Effect.gen(function* () {
     const run = yield* FiberSet.makeRuntime()
     const requests = yield* FiberMap.make<number>()
+    let stopping = false
     const send = (reply: ProjectionWorkerResponse) => Effect.sync(() => port.postMessage(reply))
+    const stoppedFailure = () =>
+      new KafkaMarketFailure({ operation: 'read', message: 'Kafka projection thread is stopped' })
     yield* send({ _tag: 'Ready', value: yield* projection.status })
     return yield* Effect.callback<void>((_resume) => {
       const onMessage = (request: ProjectionWorkerRequest) => {
@@ -68,13 +71,22 @@ export const serveProjectionWorker = (
                 Effect.gen(function* () {
                   switch (request.operation) {
                     case 'check':
+                      if (stopping) return yield* stoppedFailure()
                       yield* projection.check
                       return {
                         _tag: 'Checked',
                         id: request.id,
                         status: yield* projection.status,
                       } satisfies ProjectionWorkerResponse
+                    case 'entry-feature':
+                      if (stopping) return yield* stoppedFailure()
+                      return {
+                        _tag: 'EntryFeature',
+                        id: request.id,
+                        available: yield* projection.hasEntryFeature(request.query),
+                      } satisfies ProjectionWorkerResponse
                     case 'read': {
+                      if (stopping) return yield* stoppedFailure()
                       const cut = yield* request.query.purpose === IntradaySnapshotPurpose.Liquidation
                         ? projection.readForLiquidation
                         : projection.read
@@ -93,13 +105,18 @@ export const serveProjectionWorker = (
                         status: yield* projection.status,
                       } satisfies ProjectionWorkerResponse
                     }
-                    case 'status':
+                    case 'status': {
+                      const status = yield* projection.status
                       return {
                         _tag: 'Status',
                         id: request.id,
-                        value: yield* projection.status,
+                        value: stopping
+                          ? { ...status, ready: false, failure: status.failure ?? 'Kafka projection thread is stopped' }
+                          : status,
                       } satisfies ProjectionWorkerResponse
+                    }
                     case 'stop':
+                      stopping = true
                       yield* close
                       return { _tag: 'Stopped', id: request.id } satisfies ProjectionWorkerResponse
                   }
