@@ -13,6 +13,7 @@
     "control:study": "node dist/research/control-study-command.js",
     "control:opening": "node dist/control-opening-command.js",
     "control:bind": "bun tools/control/bind-control-input.ts",
+    "control:bind-jev-replay": "bun tools/control/bind-jev-replay-inputs.ts",
     "capital:study": "node dist/research/capital-study.js",
     "entry:benchmark-export": "node dist/research/entry-benchmark-export.js",
     "entry:timing-export": "node dist/research/entry-timing-export.js",
