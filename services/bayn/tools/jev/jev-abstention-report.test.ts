@@ -359,7 +359,7 @@ const auditedPathFixture = (
     sources,
     captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
   }
-  const arrivals = [-1, 100, 900001].map((delay, index) => {
+  const arrivals = [-1, 100, 2_700_001].map((delay, index) => {
     const at = new Date(f.at + delay).toISOString()
     const value = JSON.stringify({
       provider: 'alpaca',
@@ -406,7 +406,7 @@ const auditedPathFixture = (
       },
     ],
     end: null,
-    interval: { startMs: f.at, endMs: f.at + 900000 - (change === 'interval' ? 1 : 0) },
+    interval: { startMs: f.at, endMs: f.at + 2_700_000 - (change === 'interval' ? 1 : 0) },
     symbols: ['AAPL'],
   }
   const sourceBundle = Buffer.from(JSON.stringify(bundle))
@@ -480,7 +480,7 @@ test('missing and stale original quotes cannot become resolved outcomes', () => 
   const empty = reportJevPlanPath({ ...base, quotes: [] })
   expect(empty.observedOrder).toBe('NO_THRESHOLD_OBSERVED')
   expect(empty.coverage.firstAt).toBeNull()
-  expect(empty.coverage.largestGapMs).toBe(900_000)
+  expect(empty.coverage.largestGapMs).toBe(2_700_000)
   const staleAge = f.document.strategyDecision.evidence.observation.protocol.maximumQuoteAgeMs + 1
   const stale = reportJevPlanPath({ ...base, quotes: [f.quote(staleAge, 1, f.target, 0)] })
   expect(stale.firstTarget).toBeNull()
@@ -525,7 +525,7 @@ test('observation and hypothetical first-fill clocks stay explicitly distinct', 
     windowAnchor: 'HYPOTHETICAL_FIRST_FILL',
     windowStartAt: new Date(f.at + 20).toISOString(),
   })
-  expect(hypothetical.windowEndAt).toBe(new Date(f.at + 20 + 900000).toISOString())
+  expect(hypothetical.windowEndAt).toBe(new Date(f.at + 20 + 2_700_000).toISOString())
   expect(hypothetical.netEconomicPnlMicros).toBeNull()
 })
 
@@ -560,7 +560,7 @@ test('sealed wait diagnostics preserve decisions and distinguish protocol from i
   expect(report).toMatchObject({
     diagnosticOnly: true,
     schemaVersion: 'bayn.jev-abstention-report.v3',
-    protocol: 'bayn.jev.protocol.v44',
+    protocol: 'bayn.jev.protocol.v45',
     inputDefinition: 'bayn.jev-entry-state.v24',
     selectedSymbols: [],
     profitableEdgeProven: false,
@@ -572,7 +572,7 @@ test('sealed wait diagnostics preserve decisions and distinguish protocol from i
     selectedProposalId: null,
     rejection: 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS',
     fundedPlanCount: 2,
-    horizonMinutes: 15,
+    horizonMinutes: 45,
     coverage: { suppliedBarCount: 30 },
   })
   expect(JSON.stringify(document)).toBe(original)

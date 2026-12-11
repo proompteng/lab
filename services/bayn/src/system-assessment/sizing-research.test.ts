@@ -2342,18 +2342,29 @@ const buildFreshAnchorEpisodeDecision = async (input: {
     normalizeMarketCalendarResult([firstDay], { start: firstDay.date, end: firstDay.date }),
   )
   const { query } = nativeJevMarketInputs(JevPurpose.Entry, input.observedAt, protocol, dayCalendar)
+  const observationBidSizes = direction === 'short' ? { AAPL: 250 } : {}
+  const pricingBidSizes = input.bidSizes ?? observationBidSizes
   const raw = withObservedEntryBars(
-    makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }, 100, input.bidSizes ?? {}),
+    makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }, 100, observationBidSizes),
     protocol,
+    direction === 'short',
   )
+  const pricingRaw =
+    input.bidSizes === undefined
+      ? raw
+      : withObservedEntryBars(
+          makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }, 100, pricingBidSizes),
+          protocol,
+          direction === 'short',
+        )
   const simulatedSource = {
     runId: prepared.runId,
     sourceManifestHash: hash(backtest.source),
     marketSources: backtest.source.marketSources,
     deliveryModel: backtest.source.deliveryModel,
   }
-  const makeSimSnapshot = (request: IntradaySnapshotQuery) => {
-    const built = streamingFixtureFromRaw(raw, request)
+  const makeSimSnapshot = (request: IntradaySnapshotQuery, snapshotRaw = raw) => {
+    const built = streamingFixtureFromRaw(snapshotRaw, request)
     const baseCursor = Result.getOrThrow(
       createHistoricalMarketCursor(prepared.runId, backtest.source.marketSources, undefined, simulatedSource),
     )
@@ -2583,12 +2594,15 @@ const buildFreshAnchorEpisodeDecision = async (input: {
     }),
   )
   const { candidateEvidencePolicy: _candidates, candidateSymbols: _symbols, ...baseQuery } = query
-  const pricingSnapshot = makeSimSnapshot({
-    ...baseQuery,
-    observedAt: decisionTarget.decidedAt,
-    symbols: decisionTarget.selectedSymbols,
-    purpose: IntradaySnapshotPurpose.EntryPricing,
-  })
+  const pricingSnapshot = makeSimSnapshot(
+    {
+      ...baseQuery,
+      observedAt: decisionTarget.decidedAt,
+      symbols: decisionTarget.selectedSymbols,
+      purpose: IntradaySnapshotPurpose.EntryPricing,
+    },
+    pricingRaw,
+  )
   const compiled = Result.getOrThrow(compileJevEntry(decisionTarget, decisionSnapshot, pricingSnapshot))
   const cycle = { ...makeInitialCycle(draft, input.observedAt), state: CycleState.Active }
   const riskPolicy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox))

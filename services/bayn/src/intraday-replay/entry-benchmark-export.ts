@@ -57,7 +57,8 @@ export const runEntryBenchmarkExport = (raw: unknown, arrivalsPath: string, capt
       const native = yield* Effect.fromResult(reproduceJevCandidateObservation(observation))
       const manifest = native.snapshot.manifest
       if (
-        native.protocol.schemaVersion !== 'bayn.jev.protocol.v44' ||
+        (native.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
+          native.protocol.schemaVersion !== 'bayn.jev.protocol.v45') ||
         manifest.schemaVersion !== 'bayn.streaming-market-snapshot.v1' ||
         manifest.feed !== 'iex' ||
         manifest.delayClass !== 'real_time_exchange_only' ||
@@ -67,7 +68,7 @@ export const runEntryBenchmarkExport = (raw: unknown, arrivalsPath: string, capt
         manifest.contentHash !== document.bindings.snapshotContentHash ||
         seenBatches.has(batchPlan.batchId)
       )
-        return yield* fail('Benchmark request does not bind a unique candidate-only v44 equity observation')
+        return yield* fail('Benchmark request does not bind a unique candidate-only v44 or v45 equity observation')
       seenBatches.add(batchPlan.batchId)
       const observedAtMs = Date.parse(manifest.observedAt)
       const frontier = yield* source.advanceToBenchmarkCut(

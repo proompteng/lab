@@ -7,7 +7,7 @@ import { provideTestLayer } from '@/src/effect-test-support'
 import { Authority, OrderSide, OrderType, TimeInForce, intentPlanSchemaVersion } from '@/src/execution/contracts'
 import { makeExecutionIntentFromDecodedPlan } from '@/src/execution/intents/domain'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
-import { defaultJevProtocolDocument, jevBehaviorHash } from '@/src/jev/protocol'
+import { retainedJevProtocolV44Document, jevBehaviorHash } from '@/src/jev/protocol'
 import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import {
@@ -31,13 +31,13 @@ import {
 } from '@/tools/jev/calibration-inventory'
 
 const scriptText = await Bun.file(calibrationInventorySqlPath).text()
-const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument))
+const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV44Document))
 const v44ProtocolHash = Result.getOrThrow(
   makeStrategyProtocolHashResult({
     name: 'jev',
     behaviorHash: jevBehaviorHash,
     parameterHash: v44ParameterHash,
-    parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+    parameterSchemaVersion: retainedJevProtocolV44Document.schemaVersion,
   }),
 )
 
@@ -190,7 +190,9 @@ test('extracts a parameterized WITH query from calibration-inventory.sql and rej
 
 test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions and rejects tampered hash, lineage, or closure evidence', async () => {
   const accountId = 'paper-unit-canonical'
-  const doc = await Effect.runPromise(makePersistenceDocumentFixture(accountId, 1, false))
+  const doc = await Effect.runPromise(
+    makePersistenceDocumentFixture(accountId, 1, false, retainedJevProtocolV44Document),
+  )
   const target = doc.targetPlan.intentTargets[0]
   const risk = doc.deltaRisk[0]
   const intentId = doc.orderedIntentIds[0]
@@ -245,7 +247,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     generation_protocol_hash: v44ProtocolHash,
     generation_parameter_hash: v44ParameterHash,
     generation_behavior_hash: jevBehaviorHash,
-    generation_parameter_schema_version: defaultJevProtocolDocument.schemaVersion,
+    generation_parameter_schema_version: retainedJevProtocolV44Document.schemaVersion,
     generation_activated_at: '2026-09-04T13:30:00.000Z',
     generation_retired_at: null,
   }

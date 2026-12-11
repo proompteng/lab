@@ -111,10 +111,10 @@ const strategyIdentity = (material: ResearchStrategyMaterial) =>
     if (material.engine !== ResearchStrategyEngine.FrozenDeployed) {
       const protocol =
         material.engine === ResearchStrategyEngine.Jev ? material.parameters : material.parameters.sharedProtocol
-      if (protocol.schemaVersion !== 'bayn.jev.protocol.v44')
+      if (protocol.schemaVersion !== 'bayn.jev.protocol.v44' && protocol.schemaVersion !== 'bayn.jev.protocol.v45')
         return yield* Result.fail(
           new SystemAssessmentError({
-            message: 'This research engine requires its explicit v44 shared execution protocol',
+            message: 'This research engine requires its explicit v44 or v45 shared execution protocol',
           }),
         )
     }

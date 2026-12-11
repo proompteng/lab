@@ -2,6 +2,7 @@ import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
 import riskSymmetryAdmission from '../../migrations/0213_risk_symmetry_admission'
 import stopFloorRewardRiskAdmission from '../../migrations/0217_stop_floor_reward_risk_admission'
 import positiveNetTargetAdmission from '../../migrations/0219_positive_net_target_admission'
+import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import jevBoxInference from '../../migrations/0188_jev_box_inference'
 import {
   defaultJevProtocolDocument,
@@ -10,6 +11,7 @@ import {
   retainedJevProtocolV41Document,
   retainedJevProtocolV42Document,
   retainedJevProtocolV43Document,
+  retainedJevProtocolV44Document,
 } from '../jev/protocol'
 import effectiveEntryAllowanceInput from '../../migrations/0184_effective_entry_allowance_input'
 import webullEntryContext from '../../migrations/0178_webull_entry_context'
@@ -2483,8 +2485,17 @@ integration('committed sequential provider handoff', () => {
         'positive net target migration 219 enforces OBSERVE cutover guard, admits v44 equity (5,5) and crypto (0,0), and rejects v43 claims',
       admission: positiveNetTargetAdmission,
       priorProtocol: retainedJevProtocolV43Document,
-      nextProtocol: defaultJevProtocolDocument,
+      nextProtocol: retainedJevProtocolV44Document,
       cutoverErrorPrefix: 'positive-net-target cutover requires',
+    },
+    {
+      migrationId: 240,
+      label:
+        'v45 protocol cutover migration 240 enforces OBSERVE cutover guard, admits v45 equity (5,5) and crypto (0,0), and rejects v44 claims',
+      admission: v45ProtocolCutover,
+      priorProtocol: retainedJevProtocolV44Document,
+      nextProtocol: defaultJevProtocolDocument,
+      cutoverErrorPrefix: 'v45 protocol cutover requires',
     },
   ])
     test(label, async () =>

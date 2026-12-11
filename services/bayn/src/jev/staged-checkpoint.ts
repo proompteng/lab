@@ -162,8 +162,9 @@ export const decodeStagedCheckpointForRequest = (
       if (new Set(rows.map((row) => row.stage)).size !== rows.length)
         return yield* invalid('Duplicate staged journal row')
     if (
-      (request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+      (request.request.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
         request.request.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
         request.request.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
         request.request.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
         request.request.protocol.schemaVersion === 'bayn.jev.protocol.v40') &&
@@ -239,7 +240,8 @@ export const decodeStagedCheckpointForRequest = (
           (request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v41' &&
             request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v42' &&
             request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v43' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v44') ||
+            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
+            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v45') ||
           terminal.stage !== 'CHART' ||
           proof.checkedAt < claim.claimedAt ||
           proof.checkedAt > terminal.recordedAt ||
