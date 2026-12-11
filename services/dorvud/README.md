@@ -228,9 +228,12 @@ the derived path.
 
 The producer can supply missing IEX quotes and trades with Alpaca's bulk
 [latest-quotes](https://docs.alpaca.markets/us/reference/stocklatestquotes-1) and
-[latest-trades](https://docs.alpaca.markets/us/reference/stocklatesttrades-1) endpoints. Enable it with
-`ALPACA_LATEST_SYMBOLS`, listing static equity symbols that have neither quote nor trade WebSocket subscriptions.
-The configuration requires one shard and the existing IEX feed. An absent symbol list disables polling.
+[latest-trades](https://docs.alpaca.markets/us/reference/stocklatesttrades-1) endpoints. Enable it either with
+`ALPACA_LATEST_SYMBOLS` (shared quote/trade list for static equity symbols that have neither quote nor trade WebSocket
+subscriptions) or independently with `ALPACA_LATEST_QUOTE_SYMBOLS` and/or `ALPACA_LATEST_TRADE_SYMBOLS` (mutually
+exclusive with `ALPACA_LATEST_SYMBOLS`, allowing asymmetric WebSocket quote and trade channel allocations such as 22
+bars + 7 quotes + 1 trade within the 30-unit IEX Basic limit). The configuration requires one shard and the existing
+IEX feed. Absent symbol lists disable polling.
 
 `ALPACA_LATEST_POLL_INTERVAL_MS` defaults to 2,000 ms and accepts values from 1,000 to 60,000 ms. Each pass requests both
 channels and pipelines Kafka sends per channel before awaiting broker acknowledgements; the next pass starts after the
@@ -269,9 +272,9 @@ required beyond Kafka's configured retention period.
 
 Roll out the TA sample exclusions and the producer implementation first. Verify the deployed TA image contains the
 exclusion before adding `ALPACA_LATEST_SYMBOLS` through GitOps. The shared IEX plan streams completed bars for all
-22 source symbols, plus quotes and trades for `AAPL,AMZN,NVDA,SPY`, within the existing 30-unit admission budget.
-The remaining 18 symbols use latest REST quotes and trades. Bayn's entry candidates, the retained Torghut candidate
-configuration, and SPY keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
+22 source symbols, plus quotes and trades for `AAPL,AMZN,NVDA,TSLA`, within the existing 30-unit admission budget.
+The remaining 18 symbols (including benchmark `SPY`) use 1,000 ms latest REST quotes and trades. Bayn's entry candidates
+and the retained Torghut candidate configuration keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
 their trade-derived microbars are no longer populated from the stream, so do not admit them to an execution universe
 requiring tick-volume evidence without reviewing this source allocation.
 

@@ -25,6 +25,8 @@ data class LatestMarketDataConfig(
   val pollIntervalMs: Long,
   val maximumAgeMs: Long,
   val barSymbols: List<String> = emptyList(),
+  val quoteSymbols: List<String> = symbols,
+  val tradeSymbols: List<String> = symbols,
 )
 
 internal enum class LatestMarketDataChannel(
@@ -45,6 +47,8 @@ data class LatestMarketDataCoverage(
   val lastAttemptAtMs: Long?,
   val errors: Map<String, String>,
   val barSymbols: List<String> = emptyList(),
+  val quoteSymbols: List<String> = symbols,
+  val tradeSymbols: List<String> = symbols,
 )
 
 private val latestMarketDataJson = Json { ignoreUnknownKeys = true }
@@ -135,12 +139,27 @@ internal class LatestMarketDataPoller(
 ) {
   private val acknowledged = ConcurrentHashMap<Pair<String, String>, Envelope<JsonElement>>()
 
-  private fun symbols(channel: LatestMarketDataChannel) = if (channel == LatestMarketDataChannel.Bars) config.barSymbols else config.symbols
+  private fun symbols(channel: LatestMarketDataChannel): List<String> =
+    when (channel) {
+      LatestMarketDataChannel.Quotes -> config.quoteSymbols
+      LatestMarketDataChannel.Trades -> config.tradeSymbols
+      LatestMarketDataChannel.Bars -> config.barSymbols
+    }
 
   private val channels = LatestMarketDataChannel.entries.filter { symbols(it).isNotEmpty() }
   private val status =
     AtomicReference(
-      LatestMarketDataCoverage(config.symbols, config.maximumAgeMs, emptyMap(), emptyMap(), null, emptyMap(), config.barSymbols),
+      LatestMarketDataCoverage(
+        symbols = config.symbols,
+        maximumAgeMs = config.maximumAgeMs,
+        acknowledgedEventAtMs = emptyMap(),
+        unavailableSymbols = emptyMap(),
+        lastAttemptAtMs = null,
+        errors = emptyMap(),
+        barSymbols = config.barSymbols,
+        quoteSymbols = config.quoteSymbols,
+        tradeSymbols = config.tradeSymbols,
+      ),
     )
 
   fun coverage(): LatestMarketDataCoverage {
@@ -221,18 +240,21 @@ internal class LatestMarketDataPoller(
     }
     status.set(
       LatestMarketDataCoverage(
-        config.symbols,
-        config.maximumAgeMs,
-        acknowledged.entries.groupBy { it.key.first }.mapValues { (_, rows) ->
-          rows.associate {
-            it.key.second to
-              it.value.eventTs.toEpochMilli()
-          }
-        },
-        emptyMap(),
-        nowMs(),
-        errors.toMap(),
-        config.barSymbols,
+        symbols = config.symbols,
+        maximumAgeMs = config.maximumAgeMs,
+        acknowledgedEventAtMs =
+          acknowledged.entries.groupBy { it.key.first }.mapValues { (_, rows) ->
+            rows.associate {
+              it.key.second to
+                it.value.eventTs.toEpochMilli()
+            }
+          },
+        unavailableSymbols = emptyMap(),
+        lastAttemptAtMs = nowMs(),
+        errors = errors.toMap(),
+        barSymbols = config.barSymbols,
+        quoteSymbols = config.quoteSymbols,
+        tradeSymbols = config.tradeSymbols,
       ),
     )
   }
