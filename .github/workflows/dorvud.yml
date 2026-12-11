@@ -25,23 +25,30 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Java 25
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 25
           cache: gradle
 
-      - name: Run ktlint
-        run: ./gradlew ktlintCheck
-        working-directory: services/dorvud
-
-      - name: Run Dorvud tests
-        run: ./gradlew :platform:test :websockets:test :technical-analysis:test :technical-analysis-flink:test :hyperliquid-feed:test :webull-feed:test
+      - name: Run ktlint and Dorvud tests
+        run: >-
+          ./gradlew
+          --parallel
+          --build-cache
+          -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+          ktlintCheck
+          :platform:test
+          :websockets:test
+          :technical-analysis:test
+          :technical-analysis-flink:test
+          :hyperliquid-feed:test
+          :webull-feed:test
         working-directory: services/dorvud
