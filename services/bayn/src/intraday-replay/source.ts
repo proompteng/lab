@@ -554,6 +554,7 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
       readSource: <E>(work: Effect.Effect<void, E>) => Effect.Effect<void, E | ReplaySourceFailure>,
       cut?: NativeCut,
       inferenceCompletedAtMs?: number,
+      onVisibleArrival?: (arrival: HistoricalMarketArrival, current: HistoricalMarketCursor) => void,
     ) =>
       permit.withPermit(
         Effect.gen(function* () {
@@ -590,6 +591,7 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
               if (publishBroker && brokerObserver !== undefined) {
                 yield* brokerObserver(next.availableAtMs, advanced.acceptedQuote)
               }
+              if (onVisibleArrival !== undefined) onVisibleArrival(next, cursor)
             }
           })
           // Empty time advances do no fixture I/O. Broker deadline work still runs on the measured clock.
@@ -642,8 +644,12 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
         advanceTo(atMs, true, readSource).pipe(Effect.asVoid),
       advanceToNativeCut: (atMs: number, cut: NativeCut) =>
         advanceTo(atMs, false, (work) => work, cut).pipe(Effect.asVoid),
-      advanceToBenchmarkCut: (atMs: number, cut: NativeCut, inferenceCompletedAtMs: number) =>
-        advanceTo(atMs, false, (work) => work, cut, inferenceCompletedAtMs),
+      advanceToBenchmarkCut: (
+        atMs: number,
+        cut: NativeCut,
+        inferenceCompletedAtMs: number,
+        onVisibleArrival?: (arrival: HistoricalMarketArrival, current: HistoricalMarketCursor) => void,
+      ) => advanceTo(atMs, false, (work) => work, cut, inferenceCompletedAtMs, onVisibleArrival),
       observeBroker: (observer: NonNullable<typeof brokerObserver>) =>
         Effect.acquireRelease(
           Effect.gen(function* () {
