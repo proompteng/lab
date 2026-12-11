@@ -44,9 +44,13 @@ export const brokerSnapshotCacheConfig: Effect.Effect<BrokerSnapshotCacheConfig,
   ),
 )
 
-const openOrder = (order: Order) =>
-  ![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status)
+const openOrder = (order: Order): boolean =>
+  order.status !== OrderStatus.Filled &&
+  order.status !== OrderStatus.Canceled &&
+  order.status !== OrderStatus.Expired &&
+  order.status !== OrderStatus.Rejected
 const orderContent = ({ observedAt: _readClock, legs: _nested, ...order }: Order) => order
+const heldStopReadbackConcurrency = 4
 const isValidUtcSourceTimestamp = Schema.is(UtcSourceTimestampSchema)
 const nanosPerMicrosecond = 1_000n
 const halfMicrosecondNanos = 500n
@@ -125,84 +129,110 @@ const completeOpenOrders = (
         historyChildren.set(child.brokerOrderId, child)
       }
     }
-    const index = (rows: readonly Order[]) =>
+    const index = (rows: Iterable<Order>) =>
       Result.gen(function* () {
         const indexed = new Map<string, { readonly order: Order; readonly nested: boolean }>()
+        const openIndexed = new Map<string, Order>()
         const topIds = new Set<string>()
         const clients = new Map<string, string>()
+        const visit = (parent: Order, candidate: Order, nested: boolean) => {
+          if (nested && (candidate.parentBrokerOrderId !== parent.brokerOrderId || candidate.legs !== undefined))
+            return unavailableOpenOrders('Broker order response contains invalid nested protection lineage')
+          const known = historyChildren.get(candidate.brokerOrderId)
+          let leaf = candidate
+          if (candidate.legs !== undefined) {
+            const { legs: _children, ...stripped } = candidate
+            leaf = stripped
+          }
+          const order =
+            known?.parentBrokerOrderId !== undefined && leaf.parentBrokerOrderId === undefined
+              ? { ...leaf, parentBrokerOrderId: known.parentBrokerOrderId }
+              : leaf
+          if (known !== undefined && !isDeepStrictEqual(orderContent(known), orderContent(order)))
+            return unavailableOpenOrders('Open protection child differs from the complete broker history')
+          const previous = indexed.get(order.brokerOrderId)
+          if (
+            previous !== undefined &&
+            (previous.nested === nested || !isDeepStrictEqual(orderContent(previous.order), orderContent(order)))
+          )
+            return unavailableOpenOrders('Broker order response contains duplicate or conflicting identities')
+          const clientOwner = clients.get(order.clientOrderId)
+          if (clientOwner !== undefined && clientOwner !== order.brokerOrderId)
+            return unavailableOpenOrders('Broker order response repeats a client identity')
+          clients.set(order.clientOrderId, order.brokerOrderId)
+          indexed.set(order.brokerOrderId, { order, nested })
+          if (openOrder(order)) openIndexed.set(order.brokerOrderId, order)
+          return Result.succeed(undefined)
+        }
         for (const parent of rows) {
           if (topIds.has(parent.brokerOrderId))
             return yield* unavailableOpenOrders('Broker order response repeats a top-level identity')
           topIds.add(parent.brokerOrderId)
-          for (const [position, candidate] of [parent, ...(parent.legs ?? [])].entries()) {
-            const nested = position > 0
-            if (nested && (candidate.parentBrokerOrderId !== parent.brokerOrderId || candidate.legs !== undefined))
-              return yield* unavailableOpenOrders('Broker order response contains invalid nested protection lineage')
-            const known = historyChildren.get(candidate.brokerOrderId)
-            const { legs: _children, ...leaf } = candidate
-            const order =
-              known?.parentBrokerOrderId !== undefined && leaf.parentBrokerOrderId === undefined
-                ? { ...leaf, parentBrokerOrderId: known.parentBrokerOrderId }
-                : leaf
-            if (known !== undefined && !isDeepStrictEqual(orderContent(known), orderContent(order)))
-              return yield* unavailableOpenOrders('Open protection child differs from the complete broker history')
-            const previous = indexed.get(order.brokerOrderId)
-            if (
-              previous !== undefined &&
-              (previous.nested === nested || !isDeepStrictEqual(orderContent(previous.order), orderContent(order)))
-            )
-              return yield* unavailableOpenOrders('Broker order response contains duplicate or conflicting identities')
-            const clientOwner = clients.get(order.clientOrderId)
-            if (clientOwner !== undefined && clientOwner !== order.brokerOrderId)
-              return yield* unavailableOpenOrders('Broker order response repeats a client identity')
-            clients.set(order.clientOrderId, order.brokerOrderId)
-            indexed.set(order.brokerOrderId, { order, nested })
+          yield* visit(parent, parent, false)
+          if (parent.legs !== undefined) {
+            for (const leg of parent.legs) yield* visit(parent, leg, true)
           }
         }
-        return new Map([...indexed].filter(([, { order }]) => openOrder(order)).map(([id, { order }]) => [id, order]))
+        return openIndexed
       })
-    const expected = yield* Effect.fromResult(index(history.rows.map(({ value }) => value)))
+    function* historyOrderValues() {
+      for (const { value } of history.rows) yield value
+    }
+    const expected = yield* Effect.fromResult(index(historyOrderValues()))
     const observed = yield* Effect.fromResult(index(read.value))
-    if (
-      [...observed].some(([id, order]) => {
-        const known = expected.get(id)
-        return known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order))
-      })
-    )
-      return yield* Effect.fromResult(
-        unavailableOpenOrders('Open broker orders differ from the complete broker history'),
-      )
+    for (const [id, order] of observed) {
+      const known = expected.get(id)
+      if (known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order)))
+        return yield* Effect.fromResult(
+          unavailableOpenOrders('Open broker orders differ from the complete broker history'),
+        )
+    }
     const missingStops: { readonly id: string; readonly order: Order; readonly parentId: string }[] = []
     for (const [id, order] of expected) {
       if (observed.has(id)) continue
       const parent = order.parentBrokerOrderId === undefined ? undefined : historyOrders.get(order.parentBrokerOrderId)
+      const bracketHeldStop =
+        parent?.status === OrderStatus.Filled &&
+        parent.orderClass === OrderClass.Bracket &&
+        parent.legs?.length === 2 &&
+        parent.legs.some((leg) => leg.orderType === OrderType.Limit && observed.has(leg.brokerOrderId))
+      const ocoHeldStop =
+        parent?.orderClass === OrderClass.OneCancelsOther &&
+        parent.orderType === OrderType.Limit &&
+        parent.legs?.length === 1 &&
+        parent.legs[0]?.brokerOrderId === id &&
+        observed.has(parent.brokerOrderId)
       if (
         order.status !== OrderStatus.Held ||
         order.orderType !== OrderType.StopLimit ||
         order.updatedAt === undefined ||
-        parent?.status !== OrderStatus.Filled ||
-        parent.orderClass !== OrderClass.Bracket ||
-        parent.legs?.length !== 2 ||
-        !parent.legs.some((leg) => leg.orderType === OrderType.Limit && observed.has(leg.brokerOrderId))
+        parent === undefined ||
+        (!bracketHeldStop && !ocoHeldStop)
       )
         return yield* Effect.fromResult(
           unavailableOpenOrders('Open broker orders differ from the complete broker history'),
         )
       missingStops.push({ id, order, parentId: parent.brokerOrderId })
     }
-    for (const { id, order, parentId } of missingStops) {
-      const confirmed = yield* orderById(id)
-      const value = { ...confirmed.value, parentBrokerOrderId: parentId }
-      if (
-        confirmed.value.legs !== undefined ||
-        (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
-        !sameHeldStop(order, value)
-      )
-        return yield* Effect.fromResult(
-          unavailableOpenOrders('Held broker stop differs from the complete broker history'),
-        )
-      observed.set(id, value)
-    }
+    const confirmedStops = yield* Effect.forEach(
+      missingStops,
+      ({ id, order, parentId }) =>
+        Effect.gen(function* () {
+          const confirmed = yield* orderById(id)
+          const value = { ...confirmed.value, parentBrokerOrderId: parentId }
+          if (
+            confirmed.value.legs !== undefined ||
+            (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
+            !sameHeldStop(order, value)
+          )
+            return yield* Effect.fromResult(
+              unavailableOpenOrders('Held broker stop differs from the complete broker history'),
+            )
+          return { id, value } as const
+        }),
+      { concurrency: heldStopReadbackConcurrency },
+    )
+    for (const { id, value } of confirmedStops) observed.set(id, value)
     return { ...read, value: [...observed.values()] }
   })
 
@@ -211,6 +241,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
   let previous:
     | {
         readonly history: BrokerHistory
+        readonly historyHash: string
         readonly completedAt: string
         readonly generation: number
         readonly latestFillId: string | null
@@ -226,11 +257,13 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
   ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
     let capturedRetainedFeeVersion: string | undefined
     let capturedOrderPageCursors: readonly string[] | undefined
+    let capturedHistoryHash: string | undefined
     return permit
       .withPermit(
         Effect.gen(function* () {
           capturedRetainedFeeVersion = undefined
           capturedOrderPageCursors = undefined
+          capturedHistoryHash = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
           if (
@@ -326,14 +359,16 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
                 previous?.history,
                 paperActivities,
                 lastOrderPageCursors,
+                previous?.historyHash,
               ),
               configuration: fresh.accountConfiguration,
               openOrders: fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize }),
             },
             { concurrency: 3 },
           )
-          const { orderPageCursors, ...capture } = value.capture
+          const { orderPageCursors, historyHash, ...capture } = value.capture
           capturedOrderPageCursors = orderPageCursors
+          capturedHistoryHash = historyHash
           const openOrders = yield* completeOpenOrders(
             value.openOrders,
             capture.snapshot.history.orders,
@@ -364,9 +399,10 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
               }
               // A completed full after-read brackets the next account read. Never retain a partial or failed cut.
               previous =
-                Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0
+                Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0 && capturedHistoryHash !== undefined
                   ? {
                       history: exit.value.snapshot.history,
+                      historyHash: capturedHistoryHash,
                       completedAt: exit.value.completedAt,
                       generation: ticket.generation,
                       latestFillId: exit.value.recentFills.value.items[0]?.activityId ?? null,

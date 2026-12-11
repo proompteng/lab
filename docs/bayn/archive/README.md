@@ -2,16 +2,12 @@
 
 These documents preserve dated observations, experiment recipes, and source provenance. Their commands and status
 apply to the recorded revisions and environments, not today's runtime. Start from the [Bayn index](../README.md) for
-current source, runbooks, and research evidence.
+current source, runbooks, and research evidence. Superseded plans and development reports remain in Git history.
 
 ## CosmosAlpha and paper research
 
-- [November 7 paper-edge campaign](paper-edge-research-2026-11-07.md) and
-  [duration-aware flow development](duration-flow-development-2026-11-07.md)
-- [CosmosAlpha input sources](cosmosalpha-input-sources-2026-11-07.md) and
-  [reference budget](cosmosalpha-reference-budget-2026-11-07.md)
-- [CosmosAlpha reproduction contract](cosmosalpha-reproduction-contract.md),
-  [calendar targets](cosmosalpha-calendar-targets.md), [frozen experiment](cosmosalpha-frozen-experiment.md), and
+- [November 7 paper-edge campaign](paper-edge-research-2026-11-07.md)
+- [CosmosAlpha calendar targets](cosmosalpha-calendar-targets.md), [frozen experiment](cosmosalpha-frozen-experiment.md), and
   [input reconstruction](cosmosalpha-reconstruction.md)
 
 ## October research and replay

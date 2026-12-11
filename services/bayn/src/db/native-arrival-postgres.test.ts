@@ -7,6 +7,7 @@ import { TestClock } from 'effect/testing'
 
 import { canonicalJsonV1Result } from '../hash'
 import {
+  decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
   nativeArrival,
   NativeArrivalCaptureError,
@@ -102,7 +103,7 @@ test.each([
   },
 )
 
-test('native pages decode only consumed chunks and reject corruption when reached', async () => {
+test('native pages retrieve headers lazily and leave payload/epoch verification to the explicit decoder', async () => {
   const first = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [nativeArrival(epoch, observation(1))]))
   const second = Result.getOrThrow(
     makeNativeArrivalChunk(epoch, 1, first.contentHash, [nativeArrival(epoch, observation(2))]),
@@ -115,7 +116,7 @@ test('native pages decode only consumed chunks and reject corruption when reache
           compiler: PgClient.makeCompiler(undefined, false),
           spanAttributes: [],
         })
-        const sql = new Proxy(client, {
+        const corruptBodySql = new Proxy(client, {
           apply() {
             return Effect.succeed(
               [first, second].map((chunk, index) => ({
@@ -126,20 +127,61 @@ test('native pages decode only consumed chunks and reject corruption when reache
             )
           },
         })
-        const page = streamNativeArrivalChunkPage(sql, epoch, -1)
+        const page = streamNativeArrivalChunkPage(corruptBodySql, epoch, -1)
         const consumed = yield* page.pipe(Stream.take(1), Stream.runCollect)
-        expect(consumed).toEqual([{ ...first, records: [nativeArrival(epoch, observation(1))] }])
-        expect(Result.isFailure(yield* page.pipe(Stream.runCollect, Effect.result))).toBe(true)
-        const wrongEpoch = { ...epoch, bootstrap: { ...epoch.bootstrap, epoch: 'different-consumer' } }
+        expect(consumed).toEqual([first])
+        const firstChunk = consumed[0] ?? expect.unreachable()
+        expect(Result.getOrThrow(decodeNativeArrivalChunk(firstChunk, epoch))).toEqual([
+          nativeArrival(epoch, observation(1)),
+        ])
         expect(
           Result.isFailure(
-            yield* streamNativeArrivalChunkPage(sql, wrongEpoch, -1).pipe(
-              Stream.take(1),
+            yield* page.pipe(
+              Stream.mapEffect((chunk) => Effect.fromResult(decodeNativeArrivalChunk(chunk, epoch))),
               Stream.runCollect,
               Effect.result,
             ),
           ),
         ).toBe(true)
+        const wrongEpoch = { ...epoch, bootstrap: { ...epoch.bootstrap, epoch: 'different-consumer' } }
+        expect(Result.isFailure(decodeNativeArrivalChunk(firstChunk, wrongEpoch))).toBe(true)
+
+        for (const badRow of [
+          {
+            content_hash: '0'.repeat(64),
+            header: Result.getOrThrow(canonicalJsonV1Result(second.header)),
+            compressed: second.compressed,
+          },
+          {
+            content_hash: first.contentHash,
+            header: Result.getOrThrow(canonicalJsonV1Result(first.header)),
+            compressed: first.compressed,
+          },
+        ]) {
+          const badHeaderSql = new Proxy(client, {
+            apply() {
+              return Effect.succeed([
+                {
+                  content_hash: first.contentHash,
+                  header: Result.getOrThrow(canonicalJsonV1Result(first.header)),
+                  compressed: first.compressed,
+                },
+                badRow,
+              ])
+            },
+          })
+          const lazyPage = streamNativeArrivalChunkPage(badHeaderSql, epoch, -1)
+          expect(yield* lazyPage.pipe(Stream.take(1), Stream.runCollect)).toEqual([first])
+          const failed =
+            badRow.content_hash === first.contentHash
+              ? yield* streamNativeArrivalChunkPage(badHeaderSql, epoch, 0).pipe(
+                  Stream.take(1),
+                  Stream.runCollect,
+                  Effect.result,
+                )
+              : yield* lazyPage.pipe(Stream.runCollect, Effect.result)
+          expect(Result.isFailure(failed)).toBe(true)
+        }
       }),
     ).pipe(Effect.provide(Reactivity.layer)),
   )
