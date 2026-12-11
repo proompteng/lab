@@ -21,7 +21,143 @@ import {
 import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
 import { ReconciliationStoreError } from './reconciliation'
 import { readOpeningCash } from './account-baseline'
-import { readFeeAccruals, postFeeAccruals, type FeeAccrualRecords } from './fee-accruals'
+import { readFeeAccruals, postFeeAccrualsTracked, type FeeAccrualRecords } from './fee-accruals'
+import {
+  createBoundedLruMap,
+  MAX_ACCOUNT_CACHE_ENTRIES,
+  MAX_ROW_CACHE_ENTRIES,
+  observedFeeMatchesStored,
+  valuesDeepEqual,
+  type BoundedLruMap,
+  type ReconciliationTableFingerprints,
+} from './reconciliation-cache'
+
+type Identity = { readonly clusterId: bigint; readonly ledger: number }
+type ResultValue<R> = R extends Result.Result<infer A, infer _E> ? A : never
+type VerifiedBrokerFee = ResultValue<ReturnType<typeof verifyBrokerFeeRecord>>
+
+const verifiedFeeRowCache = createBoundedLruMap<
+  string,
+  { readonly record: StoredBrokerFee; readonly verified: VerifiedBrokerFee }
+>(MAX_ROW_CACHE_ENTRIES)
+
+const freezeLedgerPlan = (plan: LedgerPlan): LedgerPlan => {
+  plan.accounts.forEach(Object.freeze)
+  plan.transfers.forEach(Object.freeze)
+  Object.freeze(plan.accounts)
+  Object.freeze(plan.transfers)
+  return Object.freeze(plan)
+}
+
+const freezeVerifiedBrokerFee = (verified: VerifiedBrokerFee): VerifiedBrokerFee => {
+  freezeLedgerPlan(verified.originalPlan)
+  for (const correction of verified.corrections) {
+    freezeLedgerPlan(correction.plan)
+    Object.freeze(correction.record.data.readEvidence)
+    Object.freeze(correction.record.data)
+    Object.freeze(correction.record)
+    Object.freeze(correction)
+  }
+  Object.freeze(verified.corrections)
+  return Object.freeze(verified)
+}
+
+const verifyBrokerFeeRecordCached = (
+  record: StoredBrokerFee,
+  accountId: string,
+  identity: Identity,
+): ReturnType<typeof verifyBrokerFeeRecord> => {
+  const key = `${accountId}\0${identity.clusterId.toString()}\0${identity.ledger}\0${record.data.activityId}`
+  const cached = verifiedFeeRowCache.get(key)
+  if (cached !== undefined && valuesDeepEqual(record, cached.record)) {
+    return Result.succeed(cached.verified)
+  }
+  const result = verifyBrokerFeeRecord(record, accountId, identity)
+  if (Result.isSuccess(result)) {
+    const frozen = freezeVerifiedBrokerFee(result.success)
+    verifiedFeeRowCache.set(key, {
+      record: {
+        ...record,
+        data: {
+          ...record.data,
+          ...(record.data.coinDebit === undefined ? {} : { coinDebit: { ...record.data.coinDebit } }),
+        },
+        read_evidence: { ...record.read_evidence },
+        cash_match_corrections: record.cash_match_corrections.map((correction) => ({
+          ...correction,
+          data: { ...correction.data, readEvidence: { ...correction.data.readEvidence } },
+        })),
+      },
+      verified: frozen,
+    })
+    return Result.succeed(frozen)
+  }
+  return result
+}
+
+interface CachedPreparedFees {
+  readonly key: string
+  readonly storedById: ReadonlyMap<string, StoredBrokerFee>
+  readonly storedCount: number
+}
+
+interface BrokerFeeClientCache {
+  readonly preparedFees: BoundedLruMap<string, CachedPreparedFees>
+  readonly postedFees: BoundedLruMap<string, { readonly key: string; readonly result: BrokerFeeAccounting }>
+}
+
+const brokerFeeClientCaches = new WeakMap<PgClient.PgClient, BrokerFeeClientCache>()
+
+const getBrokerFeeClientCache = (sql: PgClient.PgClient): BrokerFeeClientCache => {
+  let cache = brokerFeeClientCaches.get(sql)
+  if (cache === undefined) {
+    cache = {
+      preparedFees: createBoundedLruMap<string, CachedPreparedFees>(MAX_ACCOUNT_CACHE_ENTRIES),
+      postedFees: createBoundedLruMap<string, { readonly key: string; readonly result: BrokerFeeAccounting }>(
+        MAX_ACCOUNT_CACHE_ENTRIES,
+      ),
+    }
+    brokerFeeClientCaches.set(sql, cache)
+  }
+  return cache
+}
+
+const readStoredBrokerFees = (sql: PgClient.PgClient, accountId: string) =>
+  sql<Record<string, unknown>>`
+    WITH matches AS (
+      SELECT activity_id, sum(accrual_cash_micros) AS matched_cash_micros
+      FROM broker_fee_accrual_matches
+      WHERE account_id = ${accountId}
+      GROUP BY activity_id
+    ), corrections AS (
+      SELECT activity_id,
+        jsonb_agg(jsonb_build_object(
+          'correction_id', c.correction_id,
+          'data', c.data,
+          'content_hash', c.content_hash,
+          'ledger_plan_hash', c.ledger_plan_hash,
+          'tigerbeetle_cluster_id', c.tigerbeetle_cluster_id::text,
+          'tigerbeetle_ledger', c.tigerbeetle_ledger::integer,
+          'posted', c.posted_at IS NOT NULL
+        ) ORDER BY c.correction_id) AS cash_match_corrections
+      FROM broker_fee_match_corrections c
+      WHERE c.account_id = ${accountId}
+      GROUP BY activity_id
+    )
+    SELECT f.data,
+      COALESCE(c.cash_match_corrections, '[]'::jsonb) AS cash_match_corrections,
+      COALESCE(m.matched_cash_micros, 0)::text AS matched_cash_micros,
+      f.coin_cost_basis_micros::text AS coin_cost_basis_micros,
+      f.read_evidence, f.content_hash, f.ledger_plan_hash,
+      f.tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
+      f.tigerbeetle_ledger::integer AS tigerbeetle_ledger,
+      f.posted_at IS NOT NULL AS posted
+    FROM broker_fee_accounting f
+    LEFT JOIN matches m ON m.activity_id = f.activity_id
+    LEFT JOIN corrections c ON c.activity_id = f.activity_id
+    WHERE f.account_id = ${accountId}
+    ORDER BY f.activity_id COLLATE "C"
+  `
 
 const invariant = (message: string, cause?: unknown) =>
   new ReconciliationStoreError({
@@ -45,10 +181,11 @@ const prepareCashMatchCorrections = (
   accountId: string,
   observed: readonly Observed<FeeActivity>[],
   stored: readonly StoredBrokerFee[],
-  identity: { readonly clusterId: bigint; readonly ledger: number },
+  identity: Identity,
 ) =>
   Effect.gen(function* () {
-    if (!stored.some((row) => row.posted && row.data.coinDebit === undefined && row.matched_cash_micros !== '0')) return
+    if (!stored.some((row) => row.posted && row.data.coinDebit === undefined && row.matched_cash_micros !== '0'))
+      return false
     const matches = yield* fromResult(
       Schema.decodeUnknownResult(
         Schema.Array(
@@ -69,6 +206,7 @@ const prepareCashMatchCorrections = (
         ORDER BY m.activity_id COLLATE "C",m.accrual_id COLLATE "C"`,
       ),
     )
+    if (matches.length === 0) return false
     const byId = new Map(stored.map((row) => [row.data.activityId, row]))
     const observations = new Map(observed.map((row) => [row.value.activityId, row]))
     for (const { activityId, ...match } of matches) {
@@ -91,7 +229,7 @@ const prepareCashMatchCorrections = (
       const hash = yield* fromResult(canonicalHashV1Result({ schemaVersion: 'bayn.broker-fee.v1', ...fee }))
       if (hash !== existing.content_hash || fee.accountId !== accountId || fee.coinDebit !== undefined)
         return yield* invariant('fee correction provider content differs from the original fee')
-      yield* fromResult(verifyBrokerFeeRecord(existing, accountId, identity))
+      yield* fromResult(verifyBrokerFeeRecordCached(existing, accountId, identity))
       const prepared = yield* fromResult(
         prepareFeeMatchCorrection(
           {
@@ -111,33 +249,75 @@ const prepareCashMatchCorrections = (
         VALUES(${prepared.correctionId},${accountId},${activityId},${match.accrualId},${prepared.cashDebitMicros},
           ${sql.json(prepared.data)},${prepared.contentHash},${planHash},${identity.clusterId.toString()},${identity.ledger})`
     }
+    return true
   })
 
+export interface PrepareFeeActivitiesOptions {
+  readonly openingCash?: { readonly cash_micros: string; readonly observed_at: string } | undefined
+  readonly fingerprints?: ReconciliationTableFingerprints | undefined
+}
+
+const observedMatchesCachedFees = (
+  observed: readonly Observed<FeeActivity>[],
+  cached: CachedPreparedFees,
+  accountId: string,
+): boolean => {
+  if (observed.length !== cached.storedCount) return false
+  const seen = new Set<string>()
+  for (const observation of observed) {
+    const activityId = observation.value.activityId
+    if (seen.has(activityId)) return false
+    const existing = cached.storedById.get(activityId)
+    if (existing === undefined) return false
+    if (!observedFeeMatchesStored(observation, existing.data, existing.read_evidence.sourceCreatedAt, accountId))
+      return false
+    seen.add(activityId)
+  }
+  return seen.size === cached.storedCount
+}
+
 /** Called inside the account writer fence and reconciliation transaction. */
-export const prepareFeeActivities = (
+export const prepareFeeActivitiesTracked = (
   sql: PgClient.PgClient,
   accountId: string,
   observed: readonly Observed<FeeActivity>[],
-  identity: { readonly clusterId: bigint; readonly ledger: number },
-): Effect.Effect<void, ReconciliationStoreError> =>
+  identity: Identity,
+  options?: PrepareFeeActivitiesOptions,
+): Effect.Effect<boolean, ReconciliationStoreError> =>
   Effect.gen(function* () {
-    const assignedCoinQuantities = new Map<string, bigint>()
-    const assignedCashAmounts = new Map<string, bigint>()
-    const opening = observed.length === 0 ? undefined : yield* readOpeningCash(sql, accountId)
+    const opening =
+      observed.length === 0 ? undefined : (options?.openingCash ?? (yield* readOpeningCash(sql, accountId)))
     if (opening !== undefined && observed.some(({ value }) => brokerFeePredatesOpeningCash(value, opening.observed_at)))
       return yield* invariant(
         'broker fee history predates the opening cash baseline; earlier baseline evidence is required',
       )
-    const rows = yield* sql<Record<string, unknown>>`
-    SELECT data,cash_match_corrections, COALESCE((SELECT sum(m.accrual_cash_micros) FROM broker_fee_accrual_matches m WHERE m.account_id=broker_fee_accounting.account_id AND m.activity_id=broker_fee_accounting.activity_id),0)::text AS matched_cash_micros, coin_cost_basis_micros::text AS coin_cost_basis_micros, read_evidence, content_hash, ledger_plan_hash, tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
-      tigerbeetle_ledger::integer AS tigerbeetle_ledger, posted_at IS NOT NULL AS posted
-    FROM broker_fee_accounting_evidence AS broker_fee_accounting WHERE account_id = ${accountId} ORDER BY activity_id COLLATE "C"
-  `
+
+    const fingerprints = options?.fingerprints
+    const clientCache = fingerprints === undefined ? undefined : getBrokerFeeClientCache(sql)
+    const preparedKey =
+      fingerprints === undefined
+        ? undefined
+        : `${fingerprints.feesFp}|${fingerprints.accrualsFp}|${fingerprints.matchesFp}|${fingerprints.correctionsFp}|${fingerprints.txFp}|${fingerprints.intentsFp}|${identity.clusterId.toString()}|${identity.ledger}`
+
+    if (clientCache !== undefined && preparedKey !== undefined) {
+      const cached = clientCache.preparedFees.get(accountId)
+      if (
+        cached !== undefined &&
+        cached.key === preparedKey &&
+        observedMatchesCachedFees(observed, cached, accountId)
+      ) {
+        return false
+      }
+    }
+
+    const assignedCoinQuantities = new Map<string, bigint>()
+    const assignedCashAmounts = new Map<string, bigint>()
+    const rows = yield* readStoredBrokerFees(sql, accountId)
     const stored = yield* fromResult(
       Schema.decodeUnknownResult(Schema.Array(StoredFeeSchema), strictParseOptions)(rows),
     )
-    yield* prepareCashMatchCorrections(sql, accountId, observed, stored, identity)
-    const accruals = yield* readFeeAccruals(sql, accountId, identity)
+    const insertedCorrections = yield* prepareCashMatchCorrections(sql, accountId, observed, stored, identity)
+    const accruals = yield* readFeeAccruals(sql, accountId, identity, insertedCorrections ? undefined : fingerprints)
     const byId = new Map(stored.map((row) => [row.data.activityId, row]))
     const seen = new Set<string>()
     const coinAdjustments = new Map<string, { quantity: bigint; cost: bigint }>()
@@ -172,15 +352,35 @@ export const prepareFeeActivities = (
             existing.read_evidence.sourceCreatedAt !== sourceCreatedAt
           )
             return yield* invariant('broker fee source timestamp changed')
+          if (existing !== undefined) {
+            yield* fromResult(verifyBrokerFeeRecordCached(existing, accountId, identity))
+            if (existing.content_hash !== contentHash)
+              return yield* invariant('durable broker fee changed its economic content')
+            return {
+              fee,
+              coinCostBasisMicros: existing.coin_cost_basis_micros,
+              readEvidence,
+              planHash: existing.ledger_plan_hash,
+              contentHash,
+              existing,
+              matches: [] as readonly {
+                readonly accrualId: string
+                readonly coinQuantityAtoms: string | null
+                readonly activityCashMicros: string | null
+                readonly accrualCashMicros: string | null
+              }[],
+            }
+          }
+
           const matches: {
             readonly accrualId: string
             readonly coinQuantityAtoms: string | null
             readonly activityCashMicros: string | null
             readonly accrualCashMicros: string | null
           }[] = []
-          let ledgerCashDelta = BigInt(fee.netAmountMicros) + BigInt(existing?.matched_cash_micros ?? '0')
-          let coinCostBasisMicros: string | null = existing?.coin_cost_basis_micros ?? null
-          if (fee.coinDebit !== undefined && existing === undefined) {
+          let ledgerCashDelta = BigInt(fee.netAmountMicros)
+          let coinCostBasisMicros: string | null = null
+          if (fee.coinDebit !== undefined) {
             if (fee.netAmountMicros !== '0') return yield* invariant('coin fee cannot change cash')
             const coin = fee.coinDebit
             let debit = BigInt(coin.quantityAtoms)
@@ -212,12 +412,29 @@ export const prepareFeeActivities = (
             coinCostBasisMicros = '0'
             if (debit > 0n) {
               const balances = yield* sql<Record<string, unknown>>`
-              SELECT
-                COALESCE((SELECT sum(quantity_delta_atoms) FROM accounting_transactions WHERE account_id = ${accountId} AND symbol = ${coin.symbol}), 0)::text AS quantity,
-                COALESCE((SELECT sum(cost_basis_delta_micros) FROM accounting_transactions WHERE account_id = ${accountId} AND symbol = ${coin.symbol}), 0)::text AS cost,
-                COALESCE((SELECT sum(quantity_atoms) FROM broker_inventory_debits WHERE account_id = ${accountId} AND symbol = ${coin.symbol}), 0)::text AS deducted_quantity,
-                COALESCE((SELECT sum(cost_basis_micros) FROM broker_inventory_debits WHERE account_id = ${accountId} AND symbol = ${coin.symbol}), 0)::text AS deducted_cost
-            `
+                WITH fee_matches AS (
+                  SELECT activity_id, sum(coin_quantity_atoms) AS matched_qty
+                  FROM broker_fee_accrual_matches
+                  WHERE account_id = ${accountId}
+                  GROUP BY activity_id
+                ), debits AS (
+                  SELECT
+                    ((f.data->'coinDebit'->>'quantityAtoms')::numeric - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
+                    f.coin_cost_basis_micros AS cost_basis_micros
+                  FROM broker_fee_accounting f
+                  LEFT JOIN fee_matches m ON m.activity_id = f.activity_id
+                  WHERE f.account_id = ${accountId} AND f.data ? 'coinDebit' AND (f.data->'coinDebit'->>'symbol') = ${coin.symbol}
+                  UNION ALL
+                  SELECT coin_quantity_atoms AS quantity_atoms, expense_micros AS cost_basis_micros
+                  FROM broker_fee_accruals
+                  WHERE account_id = ${accountId} AND kind = 'COIN' AND symbol = ${coin.symbol}
+                )
+                SELECT
+                  COALESCE((SELECT sum(quantity_delta_atoms) FROM accounting_transactions WHERE account_id = ${accountId} AND symbol = ${coin.symbol}), 0)::text AS quantity,
+                  COALESCE((SELECT sum(cost_basis_delta_micros) FROM accounting_transactions WHERE account_id = ${accountId} AND symbol = ${coin.symbol}), 0)::text AS cost,
+                  COALESCE((SELECT sum(quantity_atoms) FROM debits), 0)::text AS deducted_quantity,
+                  COALESCE((SELECT sum(cost_basis_micros) FROM debits), 0)::text AS deducted_cost
+              `
               const [balance] = yield* fromResult(
                 Schema.decodeUnknownResult(
                   Schema.Tuple([
@@ -243,7 +460,7 @@ export const prepareFeeActivities = (
               })
             }
           }
-          if (fee.cryptoCashFee === true && existing === undefined && ledgerCashDelta < 0n) {
+          if (fee.cryptoCashFee === true && ledgerCashDelta < 0n) {
             let remaining = -ledgerCashDelta
             for (const accrual of accruals) {
               if (accrual.data.kind !== 'CASH' || accrual.settlement_date !== sourceDate) continue
@@ -275,18 +492,15 @@ export const prepareFeeActivities = (
                   identity.ledger,
                 )
           const planHash = yield* fromResult(hashLedgerPlanResult(plan))
-          if (existing !== undefined) {
-            yield* fromResult(verifyBrokerFeeRecord(existing, accountId, identity))
-            if (existing.content_hash !== contentHash)
-              return yield* invariant('durable broker fee changed its economic content')
-          }
-          return { fee, coinCostBasisMicros, readEvidence, plan, planHash, contentHash, existing, matches }
+          return { fee, coinCostBasisMicros, readEvidence, planHash, contentHash, existing, matches }
         }),
     )
     if (stored.some((row) => !seen.has(row.data.activityId)))
       return yield* invariant('broker fee history omitted previously accounted activity')
+    let insertedFees = false
     for (const { fee, coinCostBasisMicros, readEvidence, planHash, contentHash, existing, matches } of prepared) {
       if (existing === undefined) {
+        insertedFees = true
         yield* sql`
         INSERT INTO broker_fee_accounting(account_id,activity_id,fee_date,net_amount_micros,coin_cost_basis_micros,data,read_evidence,content_hash,
           ledger_plan_hash,tigerbeetle_cluster_id,tigerbeetle_ledger,first_observed_at)
@@ -298,6 +512,15 @@ export const prepareFeeActivities = (
           VALUES(${match.accrualId},${accountId},${fee.activityId},${match.coinQuantityAtoms},${match.activityCashMicros},${match.accrualCashMicros})`
       }
     }
+    const mutated = insertedCorrections || insertedFees
+    if (!mutated && clientCache !== undefined && preparedKey !== undefined) {
+      clientCache.preparedFees.set(accountId, {
+        key: preparedKey,
+        storedById: byId,
+        storedCount: stored.length,
+      })
+    }
+    return mutated
   }).pipe(
     Effect.mapError((cause) =>
       cause instanceof ReconciliationStoreError
@@ -311,35 +534,62 @@ export const prepareFeeActivities = (
     ),
   )
 
+export const prepareFeeActivities = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  observed: readonly Observed<FeeActivity>[],
+  identity: Identity,
+): Effect.Effect<void, ReconciliationStoreError> =>
+  prepareFeeActivitiesTracked(sql, accountId, observed, identity).pipe(Effect.asVoid)
+
 /** Prepared rows and receipt matches must commit before this phase posts ledger transfers. */
 export const postBrokerFeePlans = (
   sql: PgClient.PgClient,
   journal: JournalService,
   accountId: string,
-  identity: { readonly clusterId: bigint; readonly ledger: number },
+  identity: Identity,
   mode: 'post' | 'verify-only' = 'post',
+  fingerprints?: ReconciliationTableFingerprints,
 ): Effect.Effect<BrokerFeeAccounting, ReconciliationStoreError> =>
   Effect.gen(function* () {
-    const accruals = yield* postFeeAccruals(sql, journal, accountId, identity, mode)
+    const clientCache = fingerprints === undefined ? undefined : getBrokerFeeClientCache(sql)
+    const cacheKey =
+      fingerprints === undefined
+        ? undefined
+        : `${fingerprints.feesFp}|${fingerprints.accrualsFp}|${fingerprints.matchesFp}|${fingerprints.correctionsFp}|${fingerprints.acksFp}|${fingerprints.txFp}|${fingerprints.intentsFp}|${identity.clusterId.toString()}|${identity.ledger}`
+    if (clientCache !== undefined && cacheKey !== undefined) {
+      const cached = clientCache.postedFees.get(accountId)
+      if (cached !== undefined && cached.key === cacheKey) {
+        return {
+          accruals: [...cached.result.accruals],
+          fees: [...cached.result.fees],
+          plans: [...cached.result.plans],
+          cashDeltaMicros: cached.result.cashDeltaMicros,
+        }
+      }
+    }
+
+    const { records: accruals, mutated: accrualsMutated } = yield* postFeeAccrualsTracked(
+      sql,
+      journal,
+      accountId,
+      identity,
+      mode,
+      fingerprints,
+    )
     const rows = yield* fromResult(
       Schema.decodeUnknownResult(
         Schema.Array(StoredFeeSchema),
         strictParseOptions,
-      )(
-        yield* sql`
-    SELECT f.data,f.cash_match_corrections,f.coin_cost_basis_micros::text AS coin_cost_basis_micros,f.read_evidence,f.content_hash,f.ledger_plan_hash,
-      f.tigerbeetle_cluster_id::text,f.tigerbeetle_ledger::integer,f.posted_at IS NOT NULL AS posted,
-      COALESCE((SELECT sum(m.accrual_cash_micros) FROM broker_fee_accrual_matches m WHERE m.account_id=f.account_id AND m.activity_id=f.activity_id),0)::text AS matched_cash_micros
-    FROM broker_fee_accounting_evidence f WHERE f.account_id=${accountId} ORDER BY f.activity_id COLLATE "C"
-  `,
-      ),
+      )(yield* readStoredBrokerFees(sql, accountId)),
     )
     const acknowledged = yield* readAcknowledgedFeePostings(sql, accountId, FeePostingKind.Activity)
     const fees: FeeActivity[] = []
     const plans: LedgerPlan[] = []
     let cashDelta = 0n
+    let postedAny = false
     for (const row of rows) {
-      const verified = yield* fromResult(verifyBrokerFeeRecord(row, accountId, identity))
+      const verified = yield* fromResult(verifyBrokerFeeRecordCached(row, accountId, identity))
       const plan = verified.originalPlan
       if (!row.posted || !acknowledged.has(row.data.activityId)) {
         if (mode === 'verify-only')
@@ -359,6 +609,7 @@ export const postBrokerFeePlans = (
         if (!row.posted)
           yield* sql`UPDATE broker_fee_accounting SET posted_at=clock_timestamp() WHERE account_id=${accountId} AND activity_id=${row.data.activityId}`
         yield* acknowledgeFeePosting(sql, accountId, FeePostingKind.Activity, row.data.activityId, row.ledger_plan_hash)
+        postedAny = true
       }
       for (const correction of verified.corrections) {
         if (!correction.record.posted) {
@@ -376,6 +627,7 @@ export const postBrokerFeePlans = (
             ),
           )
           yield* sql`UPDATE broker_fee_match_corrections SET posted_at=clock_timestamp() WHERE correction_id=${correction.record.correction_id}`
+          postedAny = true
         }
         plans.push(correction.plan)
       }
@@ -383,7 +635,19 @@ export const postBrokerFeePlans = (
       plans.push(plan)
       cashDelta += BigInt(verified.cashDeltaMicros)
     }
-    return { accruals, fees, plans, cashDeltaMicros: cashDelta.toString() }
+    const result: BrokerFeeAccounting = { accruals, fees, plans, cashDeltaMicros: cashDelta.toString() }
+    if (clientCache !== undefined && cacheKey !== undefined && !postedAny && !accrualsMutated) {
+      clientCache.postedFees.set(accountId, {
+        key: cacheKey,
+        result: {
+          accruals: Object.freeze([...result.accruals]),
+          fees: Object.freeze([...result.fees]),
+          plans: Object.freeze([...result.plans]),
+          cashDeltaMicros: result.cashDeltaMicros,
+        },
+      })
+    }
+    return result
   }).pipe(
     Effect.mapError((cause) =>
       cause instanceof ReconciliationStoreError
