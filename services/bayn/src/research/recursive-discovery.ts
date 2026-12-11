@@ -1,6 +1,6 @@
 import { Data, Result, Schema } from 'effect'
 
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../hash'
 import {
   PositiveFiniteSchema,
   PositiveIntegerSchema,
@@ -354,7 +354,10 @@ export const hashCandidateBirthManifest = (
   manifest: CandidateBirthManifest,
 ): Result.Result<string, RecursiveDiscoveryError> =>
   canonicalHashV1Result(manifest).pipe(
-    Result.mapError((error) => new RecursiveDiscoveryError({ message: `Manifest hashing failed: ${String(error)}` })),
+    Result.mapError(
+      (error) =>
+        new RecursiveDiscoveryError({ message: `Manifest hashing failed: ${renderCanonicalJsonFailure(error)}` }),
+    ),
   )
 
 /** Deterministic programmatic hypothesis grid over typed parameters (replaces ungrounded LLM prose mutation). */
