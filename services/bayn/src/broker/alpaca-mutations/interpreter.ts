@@ -6,6 +6,7 @@ import type { Intent } from '../../execution/contracts'
 import { currentUtcInstant } from '../../time'
 import type { BrokerSessionShape } from '../alpaca/session'
 import { ResponseHeadersSchema, redactedHeaders, responseParseOptions } from '../alpaca/model'
+import { replaceOrder, type ReplaceStopOrderInput } from '../alpaca/client'
 import { cancelOrderUrl, submitOrderUrl } from '../alpaca/requests'
 import { withBrokerTransportDiagnostics } from '../alpaca/transport-diagnostics'
 import {
@@ -337,9 +338,13 @@ export const makeMutation = (
       (effect) => effect.pipe(Effect.provideService(Headers.CurrentRedactedNames, redactedHeaders)),
     )
 
+    const replaceStopOrder = (input: ReplaceStopOrderInput) =>
+      replaceOrder(runtime.connection, client, input).pipe(withMutation)
+
     return {
       submit,
       cancel,
+      replaceStopOrder,
       orderById: session.read.orderById,
       orderByClientId: session.read.orderByClientId,
     }
