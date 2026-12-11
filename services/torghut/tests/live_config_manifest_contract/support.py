@@ -52,7 +52,16 @@ _WEBSOCKET_BAR_UNIVERSE = (
     "TSLA",
     "WDC",
 )
-_WEBSOCKET_QUOTE_TRADE_UNIVERSE = ("AAPL", "AMZN", "NVDA", "TSLA")
+_WEBSOCKET_QUOTE_UNIVERSE = (
+    "AAPL",
+    "AMZN",
+    "GOOGL",
+    "META",
+    "MSFT",
+    "NVDA",
+    "TSLA",
+)
+_WEBSOCKET_TRADE_UNIVERSE = ("NVDA",)
 _CHIP_UNIVERSE_SYMBOLS = set(_RESEARCHED_CHIP_TECH_UNIVERSE)
 _LIVE_EXECUTION_CHIP_UNIVERSE_SYMBOLS = set(_LIVE_EXECUTION_CHIP_TECH_UNIVERSE)
 
@@ -336,7 +345,10 @@ def _assert_exact_shared_market_data_universes(
     shared_symbols = _csv_symbols(data.get("SYMBOLS"))
     streamed_bars = _csv_symbols(data.get("ALPACA_MARKET_DATA_BARS_SYMBOLS"))
     rest_bars = _csv_symbols(data.get("ALPACA_LATEST_BAR_SYMBOLS"))
-    latest_symbols = _csv_symbols(data.get("ALPACA_LATEST_SYMBOLS"))
+    test_case.assertIsNone(
+        data.get("ALPACA_LATEST_SYMBOLS"),
+        "split quote/trade REST lists must not be combined with ALPACA_LATEST_SYMBOLS",
+    )
     test_case.assertEqual(
         tuple(streamed_bars),
         _WEBSOCKET_BAR_UNIVERSE,
@@ -359,11 +371,15 @@ def _assert_exact_shared_market_data_universes(
         "only the reviewed WS channels may consume subscription units",
     )
     subscription_units = len(streamed_bars)
-    for channel in ("QUOTES", "TRADES"):
+    for channel, expected_streamed, latest_env in (
+        ("QUOTES", _WEBSOCKET_QUOTE_UNIVERSE, "ALPACA_LATEST_QUOTE_SYMBOLS"),
+        ("TRADES", _WEBSOCKET_TRADE_UNIVERSE, "ALPACA_LATEST_TRADE_SYMBOLS"),
+    ):
         streamed = _csv_symbols(data.get(f"ALPACA_MARKET_DATA_{channel}_SYMBOLS"))
+        latest_symbols = _csv_symbols(data.get(latest_env))
         test_case.assertEqual(
             tuple(streamed),
-            _WEBSOCKET_QUOTE_TRADE_UNIVERSE,
+            expected_streamed,
             f"WebSocket {channel.lower()} must preserve its exact admitted universe",
         )
         test_case.assertEqual(

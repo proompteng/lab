@@ -1143,7 +1143,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     })
     expect(result.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
     if (result.document?.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(result.document.strategyDecision.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v44')
+      expect(result.document.strategyDecision.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v45')
       expect(
         Object.keys(result.document.strategyDecision.evidence.observation.equityShortEligibility ?? {}).sort(),
       ).toEqual([...v44EquityProfile.candidateSymbols].sort())
@@ -1784,7 +1784,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
 
     test('pre-close max-hold exit executes with zero entry feature probes and zero broker eligibility reads', async () => {
       const setup = await prepareBoundV44Position()
-      const maxHoldAt = '2026-09-04T14:51:02.000Z'
+      const maxHoldAt = '2026-09-04T15:21:02.000Z'
       const maxHoldQuery = Result.getOrThrow(
         jevPricingQuery(
           setup.cycle,

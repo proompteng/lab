@@ -171,7 +171,7 @@ const assumptions = {
 const modelDelayMs = 5000
 
 const quoteAt = (symbol: string, atMs: number) => {
-  const terminal = atMs >= observedAt + 15 * 60_000
+  const terminal = atMs >= observedAt + fixture.protocol.maximumHoldingMinutes * 60_000
   const bid =
     symbol === 'AAPL' ? (terminal ? 102 : atMs >= observedAt + modelDelayMs ? 101 : 100) : terminal ? 101.6 : 100.4
   const value = {
@@ -199,8 +199,8 @@ const replay = (symbol: string, decidedAtMs: number, missingPoll = false) => {
     assumptions,
     entryBudgetMicros: matchedEntryDefinition.budgetMicros,
     decidedAtMs,
-    cutoffMs: observedAt + 30 * 60_000,
-    closeMs: observedAt + 35 * 60_000,
+    cutoffMs: observedAt + 60 * 60_000,
+    closeMs: observedAt + 65 * 60_000,
   }
   let state = Result.getOrThrow(createMatchedLifecycle(terms.entryBudgetMicros))
   const apply = (kind: MatchedEvent, atMs: number, absent = false) => {
@@ -214,7 +214,7 @@ const replay = (symbol: string, decidedAtMs: number, missingPoll = false) => {
   }
   apply(MatchedEvent.EntryDecision, decidedAtMs)
   apply(MatchedEvent.EntryArrival, decidedAtMs + assumptions.latencyMs)
-  for (let elapsed = 5000; elapsed <= 15 * 60_000; elapsed += 5000) {
+  for (let elapsed = 5000; elapsed <= fixture.protocol.maximumHoldingMinutes * 60_000; elapsed += 5000) {
     const atMs = decidedAtMs + assumptions.latencyMs + elapsed
     apply(MatchedEvent.Poll, atMs, missingPoll && elapsed === 5000)
     if (state.exit !== null) apply(MatchedEvent.ExitArrival, atMs + assumptions.latencyMs)

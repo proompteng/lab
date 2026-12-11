@@ -41,6 +41,7 @@ const fixture = (short: boolean, levels: readonly [number, number] = [103, 103],
     bidMicros: 100_000_000n,
     askMicros: 100_020_000n,
     capitalMicros: '100000000000',
+    displayedBidQuantityAtoms: 250_000_000_000n,
     assessments: {
       schemaVersion: 'bayn.chart-assessments.v4' as const,
       symbol: chart.symbol,

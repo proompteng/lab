@@ -5,6 +5,7 @@ import type { ExecutionModel } from '../execution-model-contract'
 import { quantityScale, quantityFromNumber } from '../quantity'
 import { desiredQuantityAtoms } from '../strategy/execution-model/fixed-point'
 import type { FundedEntryExitPlan } from '../strategy/funded-exit-plan'
+import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from './alpha-gates'
 import { JevContractError } from './contract'
 
 const isShortFundedExitPlan = (plan: FundedEntryExitPlan): boolean =>
@@ -79,6 +80,7 @@ export const maximumFundedSellQuantities = (input: {
   readonly precision: ExecutionModel['precision']
   readonly plans: Readonly<Record<string, FundedEntryExitPlan>>
   readonly ignoreDisplayedBidSize?: boolean
+  readonly minimumBidDepthCoverageBps?: number
 }) =>
   Result.gen(function* () {
     const allocated = yield* maximumAllocatedBuyQuantities({
@@ -92,14 +94,27 @@ export const maximumFundedSellQuantities = (input: {
     for (const [symbol, plan] of Object.entries(input.plans).sort(([a], [b]) => a.localeCompare(b))) {
       const quantity = BigInt(allocated[symbol] ?? '0')
       const maximum = isShortFundedExitPlan(plan) ? BigInt(plan.maximumQuantityAtoms) : 0n
+      const untruncated = quantity < maximum ? quantity : maximum
       if (input.ignoreDisplayedBidSize === true) {
-        quantities[symbol] = (quantity < maximum ? quantity : maximum).toString()
+        quantities[symbol] = untruncated.toString()
         continue
       }
       const displayed = yield* quantityFromNumber(input.bidSize[symbol] ?? 0).pipe(
         Result.mapError((cause) => new JevContractError({ message: 'Short displayed bid quantity is invalid', cause })),
       )
-      quantities[symbol] = [quantity, maximum, (displayed / quantityScale) * quantityScale]
+      if (input.minimumBidDepthCoverageBps !== undefined && untruncated > 0n) {
+        const bidDepthGate = evaluateShortDisplayedBidDepthGate({
+          side: AlphaGateSide.Short,
+          plannedTargetQuantityAtoms: untruncated,
+          displayedBidQuantityAtoms: displayed,
+          minimumShortBidDepthCoverageBps: input.minimumBidDepthCoverageBps,
+        })
+        if (!bidDepthGate.admitted) {
+          quantities[symbol] = '0'
+          continue
+        }
+      }
+      quantities[symbol] = [untruncated, (displayed / quantityScale) * quantityScale]
         .reduce((a, b) => (a < b ? a : b))
         .toString()
     }

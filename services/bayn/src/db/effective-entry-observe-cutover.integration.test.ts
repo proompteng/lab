@@ -12,8 +12,12 @@ import v43ObserveCutover from '../../migrations/0218_v43_paper_settlement'
 import v44ObserveCutover from '../../migrations/0221_v44_paper_settlement'
 import v2PaperSettlement from '../../migrations/0229_intraday_alpha_v2_paper_settlement'
 import v3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_settlement'
-import { loadPureEtfPolicy, loadSharedJevProtocol } from '../strategy'
-import { intradayAlphaStrategyIdentity, makeIntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
+import { decodeJevProtocol, retainedJevProtocolV44Document } from '../jev/protocol'
+import {
+  intradayAlphaStrategyIdentity,
+  makeIntradayAlphaPolicy,
+  makePureEtfPolicy,
+} from '../strategy/intraday-alpha/policy'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { Authority } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
@@ -24,10 +28,9 @@ import { migrationLoader } from './migrations'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
-const retainedV2 = Result.getOrThrow(
-  intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(Result.getOrThrow(loadSharedJevProtocol()))),
-)
-const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(Result.getOrThrow(loadPureEtfPolicy())))
+const retainedV44Protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
+const retainedV2 = Result.getOrThrow(intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(retainedV44Protocol)))
+const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(makePureEtfPolicy(retainedV44Protocol)))
 for (const {
   behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
   schemaVersion,

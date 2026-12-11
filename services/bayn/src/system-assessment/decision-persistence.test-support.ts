@@ -11,18 +11,23 @@ import { makeCycleExecutionPolicyFromModel } from '../cycle/construction'
 import { makeIntradayCycleDraft } from '../cycle/runner/calendar-decisions'
 import { continuousExecutionPolicy, continuousMarketHours, tradingWindow } from '../market-hours'
 import { makeStrategyProtocolHashResult } from '../contracts'
-import { jevBehaviorHash } from '../jev/protocol'
+import { defaultJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
 import { canonicalHashV1Result } from '../hash'
 import { makeJevObservation } from '../jev/observation'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
 
-export const makePersistenceDocumentFixture = (accountId: string, authorityVersion = 1, short = false) =>
+export const makePersistenceDocumentFixture = (
+  accountId: string,
+  authorityVersion = 1,
+  short = false,
+  protocolDocument: unknown = defaultJevProtocolDocument,
+) =>
   Effect.gen(function* () {
-    const shortFixture = short ? Result.getOrThrow(shortNativeEntryFixture(accountId)) : undefined
+    const shortFixture = short ? Result.getOrThrow(shortNativeEntryFixture(accountId, protocolDocument)) : undefined
     const native =
       shortFixture === undefined
-        ? nativeJevFixture(JevPurpose.Entry, undefined, accountId)
+        ? nativeJevFixture(JevPurpose.Entry, undefined, accountId, protocolDocument)
         : {
             ...shortFixture,
             observation: {

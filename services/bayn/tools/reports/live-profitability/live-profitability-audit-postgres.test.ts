@@ -82,7 +82,7 @@ test.each([OrderSide.Buy, OrderSide.Sell])(
     const document = await Effect.runPromise(makePersistenceDocumentFixture(account, 1, side === OrderSide.Sell))
     const target = document.strategyDecision
     if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a native Jev entry fixture')
-    expect(target.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v44')
+    expect(target.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v45')
     const [leg] = document.targetPlan.intentTargets
     if (leg === undefined) throw new Error('Expected a planned entry leg')
     const date = target.sessionDate
