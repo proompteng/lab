@@ -1012,4 +1012,137 @@ describe('runtime configuration loading', () => {
     )
     expect(expiredWorker.nativeArrivalCapture).toBeUndefined()
   })
+
+  test('loads bounded multi-window native arrival capture schedule without altering qualification or controller hashes', async () => {
+    const streaming = new Map(runtimeEnvironment)
+    streaming.set('BAYN_POSTGRES_URL', postgresUrl)
+    streaming.set('BAYN_KAFKA_BROKERS', 'one:9092')
+    streaming.set('BAYN_KAFKA_USERNAME', 'bayn-market-data')
+    streaming.set('BAYN_KAFKA_PASSWORD', 'never-print-kafka-secret')
+    streaming.set('BAYN_KAFKA_TIMESTAMP_POLICY', 'dorvud.producer-clock.v1')
+
+    const windowsRaw = [
+      '2026-12-10T06:00:00.000Z/2026-12-10T22:05:00.000Z',
+      '2026-12-14T12:45:00.000Z/2026-12-14T22:05:00.000Z',
+      '2026-12-24T12:45:00.000Z/2026-12-24T22:05:00.000Z',
+    ].join(', ')
+
+    // Fails closed without BAYN_NATIVE_ARRIVAL_CAPTURE=true.
+    expect(
+      await Effect.runPromise(
+        Effect.flip(
+          provideEnvironment(
+            loadConfig(buildMetadata),
+            new Map(streaming).set('BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS', windowsRaw),
+          ),
+        ),
+      ),
+    ).toMatchObject({
+      component: 'config',
+      operation: 'market-data',
+      retryable: false,
+      cause: { _tag: 'NativeArrivalCaptureWindowsRequiresCapture' },
+    })
+
+    // Fails closed when both UNTIL and WINDOWS are configured.
+    expect(
+      await Effect.runPromise(
+        Effect.flip(
+          provideEnvironment(
+            loadConfig(buildMetadata),
+            new Map(streaming)
+              .set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true')
+              .set('BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL', '2026-12-10T22:05:00.000Z')
+              .set('BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS', windowsRaw),
+          ),
+        ),
+      ),
+    ).toMatchObject({
+      component: 'config',
+      operation: 'market-data',
+      retryable: false,
+      cause: { _tag: 'NativeArrivalCaptureBoundaryConflict' },
+    })
+
+    // Fails closed on continuous >24h windows, overlapping windows, or malformed input.
+    for (const invalidWindows of [
+      ' ',
+      '2026-12-14T12:45:00.000Z/2027-01-12T22:05:00.000Z',
+      '2026-12-14T12:45:00.000Z/2026-12-14T22:05:00.000Z,2026-12-14T22:05:00.000Z/2026-12-15T22:05:00.000Z',
+      '2026-12-15T12:45:00.000Z/2026-12-15T22:05:00.000Z,2026-12-14T12:45:00.000Z/2026-12-14T22:05:00.000Z',
+    ]) {
+      expect(
+        Result.isFailure(
+          await Effect.runPromise(
+            Effect.result(
+              provideEnvironment(
+                loadConfig(buildMetadata),
+                new Map(streaming)
+                  .set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true')
+                  .set('BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS', invalidWindows),
+              ),
+            ),
+          ),
+        ),
+      ).toBe(true)
+    }
+
+    const disabledStreaming = await Effect.runPromise(provideEnvironment(loadConfig(buildMetadata), streaming))
+    const scheduledStreaming = await Effect.runPromise(
+      provideEnvironment(
+        loadConfig(buildMetadata),
+        new Map(streaming)
+          .set('BAYN_NATIVE_ARRIVAL_CAPTURE', 'true')
+          .set('BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS', windowsRaw),
+      ),
+    )
+    expect(scheduledStreaming.nativeArrivalCapture).toBe(true)
+    expect(scheduledStreaming.nativeArrivalCaptureUntil).toBeUndefined()
+    const expectedWindows = [
+      { startAt: '2026-12-10T06:00:00.000Z', until: '2026-12-10T22:05:00.000Z' },
+      { startAt: '2026-12-14T12:45:00.000Z', until: '2026-12-14T22:05:00.000Z' },
+      { startAt: '2026-12-24T12:45:00.000Z', until: '2026-12-24T22:05:00.000Z' },
+    ]
+    expect(scheduledStreaming.nativeArrivalCaptureWindows).toEqual(expectedWindows)
+
+    const protocol = Result.getOrThrow(loadSharedJevProtocol())
+    expect(qualificationRuntime(scheduledStreaming, protocol)).toEqual(
+      qualificationRuntime(disabledStreaming, protocol),
+    )
+    const makePlan = (config: typeof disabledStreaming) =>
+      makeApplicationPlan({
+        config,
+        parameterHash: buildMetadata.strategyParameterHash,
+        strategy: {} as never,
+        strategyProtocolHash: '7'.repeat(64),
+      })
+    expect(Result.getOrThrow(executionControllerConfig(makePlan(scheduledStreaming)))).toEqual(
+      Result.getOrThrow(executionControllerConfig(makePlan(disabledStreaming))),
+    )
+
+    // Pre-window, active, overnight/holiday gap, and post-final-window selection.
+    expect(selectWorkerNativeArrivalCapture(scheduledStreaming, Date.parse('2026-12-11T12:00:00.000Z'))).toEqual({
+      database: scheduledStreaming,
+      build: scheduledStreaming.build,
+      windows: expectedWindows,
+    })
+    expect(selectWorkerNativeArrivalCapture(scheduledStreaming, Date.parse('2026-12-24T22:04:59.999Z'))).toEqual({
+      database: scheduledStreaming,
+      build: scheduledStreaming.build,
+      windows: expectedWindows,
+    })
+    expect(selectWorkerNativeArrivalCapture(scheduledStreaming, Date.parse('2026-12-24T22:05:00.000Z'))).toBeUndefined()
+    expect(selectWorkerNativeArrivalCapture(scheduledStreaming, Date.parse('2026-12-25T15:00:00.000Z'))).toBeUndefined()
+
+    const kafka = scheduledStreaming.kafka
+    if (kafka === undefined) throw new Error('Expected configured Kafka market data')
+    const scheduledWorker = projectionWorkerOptions(
+      kafka,
+      nativeArrivalEpochFixture.sources,
+      scheduledStreaming.build.sourceRevision,
+      selectWorkerNativeArrivalCapture(scheduledStreaming, Date.parse('2026-12-11T12:00:00.000Z')),
+    )
+    expect(scheduledWorker.nativeArrivalCapture?.windows).toEqual(scheduledStreaming.nativeArrivalCaptureWindows)
+    expect(scheduledWorker.nativeArrivalCapture?.until).toBeUndefined()
+  })
 })
