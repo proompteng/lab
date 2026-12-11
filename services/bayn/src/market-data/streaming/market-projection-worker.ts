@@ -264,7 +264,7 @@ export const projectionWorkerProgram = (
             }
             return yield* makeNativeArrivalJournal(epoch, makeNativeArrivalStore(sql), {
               chunkBytes: 256 * 1024,
-              queueBytes: 64 * 1024 * 1024,
+              queueBytes: 128 * 1024 * 1024,
               overflow: 'fail-incomplete',
             })
           })

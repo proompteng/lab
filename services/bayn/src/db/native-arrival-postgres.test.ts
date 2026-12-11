@@ -1,4 +1,4 @@
-import { makePostgresFixture } from '../testing/postgres-fixture.test-support'
+import { makePostgresFixture, postgresQueryFixture } from '../testing/postgres-fixture.test-support'
 import { expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Effect, Exit, Fiber, Result, Stream } from 'effect'
@@ -143,4 +143,204 @@ test('native pages decode only consumed chunks and reject corruption when reache
       }),
     ).pipe(Effect.provide(Reactivity.layer)),
   )
+})
+
+const makeChunk = (ordinal: number, previousHash: string | null) =>
+  Result.getOrThrow(
+    makeNativeArrivalChunk(epoch, ordinal, previousHash, [nativeArrival(epoch, observation(ordinal + 1))]),
+  )
+
+const makeInMemoryArrivalSql = () => {
+  type StoredRow = {
+    readonly capture_id: string
+    readonly ordinal: number
+    readonly content_hash: string
+    readonly header: string
+    readonly compressed: Uint8Array
+  }
+  const table = new Map<string, StoredRow>()
+  const queries: string[] = []
+  const insertBatchSizes: number[] = []
+  const selectOrdinals: (readonly bigint[])[] = []
+  let logicalEmitCount = 0
+
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
+        const statement = parts.join('?').replace(/\s+/g, ' ').trim()
+        queries.push(statement)
+        if (statement.startsWith('SELECT pg_advisory_xact_lock')) return Effect.succeed([])
+        if (statement.startsWith('INSERT INTO native_arrival_chunks')) {
+          expect(statement).toContain('ON CONFLICT (capture_id, ordinal) DO NOTHING RETURNING ordinal::text')
+          const batch = values[0] as readonly StoredRow[]
+          insertBatchSizes.push(batch.length)
+          const inserted: { ordinal: string }[] = []
+          for (const row of batch) {
+            const key = `${row.capture_id}:${row.ordinal}`
+            if (!table.has(key)) {
+              table.set(key, row)
+              inserted.push({ ordinal: String(row.ordinal) })
+            }
+          }
+          return Effect.succeed(inserted)
+        }
+        if (statement.startsWith('SELECT ordinal::text,content_hash,header FROM native_arrival_chunks')) {
+          const captureId = String(values[0])
+          const ordinals = values[1] as readonly bigint[]
+          selectOrdinals.push(ordinals)
+          return Effect.succeed(
+            ordinals.flatMap((ordinal) => {
+              const row = table.get(`${captureId}:${ordinal}`)
+              return row === undefined
+                ? []
+                : [{ ordinal: String(row.ordinal), content_hash: row.content_hash, header: row.header }]
+            }),
+          )
+        }
+        if (statement.startsWith('SELECT pg_logical_emit_message')) {
+          logicalEmitCount++
+          return Effect.succeed([{ matches: true }])
+        }
+        return Effect.die(`Unexpected native-arrival query: ${statement}`)
+      },
+      {
+        withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+        insert: (rows: readonly StoredRow[]) => rows,
+      },
+    ),
+  )
+
+  return {
+    sql,
+    table,
+    queries,
+    insertBatchSizes,
+    selectOrdinals,
+    getLogicalEmitCount: () => logicalEmitCount,
+    resetMetrics: () => {
+      queries.length = 0
+      insertBatchSizes.length = 0
+      selectOrdinals.length = 0
+      logicalEmitCount = 0
+    },
+  }
+}
+
+test('fast-path append inserts all new chunks without pre-select or WAL ack barrier', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const c0 = makeChunk(0, null)
+  const c1 = makeChunk(1, c0.contentHash)
+  const c2 = makeChunk(2, c1.contentHash)
+
+  await Effect.runPromise(store.append([c0, c1, c2]))
+  expect(db.insertBatchSizes).toEqual([3])
+  expect(db.selectOrdinals).toEqual([])
+  expect(db.getLogicalEmitCount()).toBe(0)
+  expect(db.table.size).toBe(3)
+})
+
+test('partial overlap verifies only non-inserted ordinals and rejects content or header mismatches', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const c0 = makeChunk(0, null)
+  const c1 = makeChunk(1, c0.contentHash)
+  const c2 = makeChunk(2, c1.contentHash)
+
+  await Effect.runPromise(store.append([c0]))
+  db.resetMetrics()
+
+  // Partial overlap: c0 already exists identically, c1 is new.
+  await Effect.runPromise(store.append([c0, c1]))
+  expect(db.insertBatchSizes).toEqual([2])
+  expect(db.selectOrdinals).toEqual([[0n]])
+  expect(db.getLogicalEmitCount()).toBe(0)
+  expect(db.table.size).toBe(2)
+
+  // Tamper stored content_hash for c0 -> mismatch must fail closed.
+  const stored0 = db.table.get(`${epoch.captureId}:0`)
+  if (stored0 === undefined) throw new Error('expected stored ordinal 0')
+  db.table.set(`${epoch.captureId}:0`, { ...stored0, content_hash: 'f'.repeat(64) })
+  const hashMismatch = await Effect.runPromise(Effect.result(store.append([c0, c2])))
+  expect(Result.isFailure(hashMismatch)).toBe(true)
+  if (Result.isFailure(hashMismatch)) {
+    expect(hashMismatch.failure).toMatchObject({
+      _tag: 'NativeArrivalCaptureError',
+      cause: {
+        _tag: 'NativeArrivalCaptureError',
+        cause: 'Existing native arrival ordinal differs from its exact content',
+      },
+    })
+  }
+
+  // Restore content_hash, tamper stored header -> mismatch must also fail closed.
+  db.table.set(`${epoch.captureId}:0`, { ...stored0, header: '{"tampered":true}' })
+  const headerMismatch = await Effect.runPromise(Effect.result(store.append([c0])))
+  expect(Result.isFailure(headerMismatch)).toBe(true)
+  if (Result.isFailure(headerMismatch)) {
+    expect(headerMismatch.failure).toMatchObject({
+      _tag: 'NativeArrivalCaptureError',
+      cause: {
+        _tag: 'NativeArrivalCaptureError',
+        cause: 'Existing native arrival ordinal differs from its exact content',
+      },
+    })
+  }
+})
+
+test('full overlap retry verifies every ordinal and emits the synchronous WAL durability barrier', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const c0 = makeChunk(0, null)
+  const c1 = makeChunk(1, c0.contentHash)
+
+  await Effect.runPromise(store.append([c0, c1]))
+  db.resetMetrics()
+
+  await Effect.runPromise(store.append([c0, c1]))
+  expect(db.insertBatchSizes).toEqual([2])
+  expect(db.selectOrdinals).toEqual([[0n, 1n]])
+  expect(db.getLogicalEmitCount()).toBe(1)
+})
+
+test('splits INSERT batches at 48 chunks or 4 MiB and rejects duplicate ordinals before SQL writes', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const chunks = []
+  let prev: string | null = null
+  for (let ordinal = 0; ordinal < 100; ordinal++) {
+    const next = makeChunk(ordinal, prev)
+    chunks.push(next)
+    prev = next.contentHash
+  }
+
+  await Effect.runPromise(store.append(chunks))
+  expect(db.insertBatchSizes).toEqual([48, 48, 4])
+  expect(db.selectOrdinals).toEqual([])
+
+  // Verify 4 MiB byte cap: two 1.5 MiB chunks batch together (3 MiB <= 4 MiB), third forces a new batch.
+  const byteDb = makeInMemoryArrivalSql()
+  const byteStore = makeNativeArrivalStore(byteDb.sql)
+  const big = new Uint8Array(1_536 * 1024)
+  const b0 = { ...makeChunk(0, null), compressed: big }
+  const b1 = { ...makeChunk(1, b0.contentHash), compressed: big }
+  const b2 = { ...makeChunk(2, b1.contentHash), compressed: big }
+  await Effect.runPromise(byteStore.append([b0, b1, b2]))
+  expect(byteDb.insertBatchSizes).toEqual([2, 1])
+
+  // Duplicate ordinal within a single append call fails closed before any SQL statement executes.
+  const dupDb = makeInMemoryArrivalSql()
+  const dupStore = makeNativeArrivalStore(dupDb.sql)
+  const dupResult = await Effect.runPromise(Effect.result(dupStore.append([chunks[0], chunks[0]])))
+  expect(Result.isFailure(dupResult)).toBe(true)
+  if (Result.isFailure(dupResult)) {
+    expect(dupResult.failure).toMatchObject({
+      _tag: 'NativeArrivalCaptureError',
+      cause: {
+        _tag: 'NativeArrivalCaptureError',
+        cause: 'Arrival batch contains duplicate ordinal',
+      },
+    })
+  }
+  expect(dupDb.queries).toEqual([])
 })

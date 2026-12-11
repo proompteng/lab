@@ -41,6 +41,12 @@ const matches = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ matches: Schema.Literal(true) })]),
   strictParseOptions,
 )
+const InsertedOrdinals = Schema.Array(Schema.Struct({ ordinal: Schema.String }))
+const ExistingChunks = Schema.Array(
+  Schema.Struct({ ordinal: Schema.String, content_hash: Sha256Schema, header: Schema.String }),
+)
+const maxInsertBatchChunks = 48
+const maxInsertBatchBytes = 4 * 1024 * 1024
 
 export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalStore => ({
   begin: (input) =>
@@ -67,58 +73,74 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
       if (first === undefined || chunks.some((chunk) => chunk.header.captureId !== first.header.captureId))
         return yield* error('Arrival batch spans more than one epoch')
       const material: { readonly chunk: NativeArrivalChunk; readonly header: string }[] = []
+      const seenOrdinals = new Set<number>()
       for (const chunk of chunks) {
+        if (seenOrdinals.has(chunk.header.ordinal)) return yield* error('Arrival batch contains duplicate ordinal')
+        seenOrdinals.add(chunk.header.ordinal)
         material.push({ chunk, header: yield* Effect.fromResult(canonicalJsonV1Result(chunk.header)) })
       }
       yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* sql`SELECT pg_advisory_xact_lock(hashtextextended(${first.header.captureId},49181))`
-          const ordinals = material.map(({ chunk }) => BigInt(chunk.header.ordinal))
-          const prior = yield* Schema.decodeUnknownEffect(
-            Schema.Array(Schema.Struct({ ordinal: Schema.String, content_hash: Sha256Schema, header: Schema.String })),
-            strictParseOptions,
-          )(
-            yield* sql`SELECT ordinal::text,content_hash,header FROM native_arrival_chunks
-            WHERE capture_id=${first.header.captureId} AND ordinal = ANY(${ordinals}::bigint[])`,
-          )
-          const existing = new Map(prior.map((row) => [row.ordinal, row]))
-          const additions: {
+          type AdditionRow = {
             capture_id: string
             ordinal: number
             content_hash: string
             header: string
             compressed: Uint8Array
-          }[] = []
-          for (const { chunk, header } of material) {
-            const stored = existing.get(String(chunk.header.ordinal))
-            if (stored !== undefined) {
-              if (stored.content_hash !== chunk.contentHash || stored.header !== header)
-                return yield* error('Existing native arrival ordinal differs from its exact content')
-            } else
-              additions.push({
-                capture_id: chunk.header.captureId,
-                ordinal: chunk.header.ordinal,
-                content_hash: chunk.contentHash,
-                header,
-                compressed: chunk.compressed,
-              })
           }
-          let batch: typeof additions = []
+          const inserted = new Set<string>()
+          const flushInsertBatch = (batch: readonly [AdditionRow, ...AdditionRow[]]) =>
+            Effect.gen(function* () {
+              const rows = yield* Schema.decodeUnknownEffect(
+                InsertedOrdinals,
+                strictParseOptions,
+              )(
+                yield* sql`INSERT INTO native_arrival_chunks ${sql.insert(batch)}
+                  ON CONFLICT (capture_id, ordinal) DO NOTHING RETURNING ordinal::text`,
+              )
+              for (const row of rows) inserted.add(row.ordinal)
+            })
+          let batch: AdditionRow[] = []
           let bytes = 0
-          for (const addition of additions) {
+          for (const { chunk, header } of material) {
+            const addition: AdditionRow = {
+              capture_id: chunk.header.captureId,
+              ordinal: chunk.header.ordinal,
+              content_hash: chunk.contentHash,
+              header,
+              compressed: chunk.compressed,
+            }
             if (
               Arr.isArrayNonEmpty(batch) &&
-              (batch.length >= 16 || bytes + addition.compressed.byteLength > 1024 * 1024)
+              (batch.length >= maxInsertBatchChunks || bytes + addition.compressed.byteLength > maxInsertBatchBytes)
             ) {
-              yield* sql`INSERT INTO native_arrival_chunks ${sql.insert(batch)}`
+              yield* flushInsertBatch(batch)
               batch = []
               bytes = 0
             }
             batch.push(addition)
             bytes += addition.compressed.byteLength
           }
-          if (Arr.isArrayNonEmpty(batch)) yield* sql`INSERT INTO native_arrival_chunks ${sql.insert(batch)}`
-          if (additions.length === 0) {
+          if (Arr.isArrayNonEmpty(batch)) yield* flushInsertBatch(batch)
+          const existingCandidates = material.filter(({ chunk }) => !inserted.has(String(chunk.header.ordinal)))
+          if (existingCandidates.length > 0) {
+            const ordinals = existingCandidates.map(({ chunk }) => BigInt(chunk.header.ordinal))
+            const prior = yield* Schema.decodeUnknownEffect(
+              ExistingChunks,
+              strictParseOptions,
+            )(
+              yield* sql`SELECT ordinal::text,content_hash,header FROM native_arrival_chunks
+              WHERE capture_id=${first.header.captureId} AND ordinal = ANY(${ordinals}::bigint[])`,
+            )
+            const existing = new Map(prior.map((row) => [row.ordinal, row]))
+            for (const { chunk, header } of existingCandidates) {
+              const stored = existing.get(String(chunk.header.ordinal))
+              if (stored === undefined || stored.content_hash !== chunk.contentHash || stored.header !== header)
+                return yield* error('Existing native arrival ordinal differs from its exact content')
+            }
+          }
+          if (inserted.size === 0) {
             // A visible prior COMMIT may still be waiting for its synchronous standby. Transactional WAL
             // makes this acknowledgement wait for the configured durability even when no rows are new.
             yield* matches(
