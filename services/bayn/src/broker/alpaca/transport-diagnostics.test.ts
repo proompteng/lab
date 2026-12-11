@@ -190,15 +190,19 @@ test.each([-3_600_000, 3_600_000])(
         Effect.gen(function* () {
           const span = yield* Effect.currentSpan
           const clock = yield* Clock.Clock
+          const adjust = (duration: number) =>
+            TestClock.adjust(duration).pipe(Effect.provideService(Clock.Clock, clock))
           let wallOffset = 0
           const wallMillis = () => clock.currentTimeMillisUnsafe() + wallOffset
           const wallNanos = () => clock.currentTimeNanosUnsafe() + BigInt(wallOffset) * 1_000_000n
           const correctedClock: Clock.Clock = {
-            ...clock,
             currentTimeMillisUnsafe: wallMillis,
             currentTimeMillis: Effect.sync(wallMillis),
             currentTimeNanosUnsafe: wallNanos,
             currentTimeNanos: Effect.sync(wallNanos),
+            monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+            monotonicTimeNanos: clock.monotonicTimeNanos,
+            sleep: (duration) => clock.sleep(duration),
           }
           let observed: Undici.Dispatcher.DispatchHandler = {}
           const dispatch = readTransportInterceptor((_options, handler) => {
@@ -207,14 +211,14 @@ test.each([-3_600_000, 3_600_000])(
           })
           yield* Effect.gen(function* () {
             dispatch({ ...options, ...(yield* NodeHttpClient.UndiciOptions) }, {})
-            yield* TestClock.adjust(200)
+            yield* adjust(200)
             wallOffset = correction
             expect(yield* Clock.currentTimeMillis).toBe(200 + correction)
             if (phase !== 'before_dispatch') observed.onRequestStart?.(controller, null)
-            yield* TestClock.adjust(300)
+            yield* adjust(300)
             wallOffset = 2 * correction
             if (phase === 'headers_received') observed.onResponseStart?.(controller, 200, {})
-            yield* TestClock.adjust(75)
+            yield* adjust(75)
             wallOffset = 3 * correction
           }).pipe(withReadTransportDiagnostics('account'), Effect.provideService(Clock.Clock, correctedClock))
           expect(annotations(span)).toEqual({

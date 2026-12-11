@@ -467,7 +467,7 @@ describe('BaynDailySleeves virtual object', () => {
       v3: unusedOps,
       runScorecard: async () => ({ ok: false, ranAt: scheduledFor, error: 'unused' }),
     })
-    await expect(handlers.runScheduled(ctx as unknown as restate.ObjectContext, { scheduledFor })).rejects.toThrow(
+    expect(handlers.runScheduled(ctx as unknown as restate.ObjectContext, { scheduledFor })).rejects.toThrow(
       'simulated terminal Restate step failure',
     )
     expect(sends).toEqual([
@@ -640,9 +640,7 @@ describe('versioned schedule bootstrap', () => {
         ctx.genericSend(call)
       },
     }
-    await expect(handlers.ensureScheduled(failing as unknown as restate.ObjectContext)).rejects.toThrow(
-      'Recovery failed',
-    )
+    expect(handlers.ensureScheduled(failing as unknown as restate.ObjectContext)).rejects.toThrow('Recovery failed')
   })
 
   test('interruption aborts the in-flight bootstrap request without another attempt', async () => {

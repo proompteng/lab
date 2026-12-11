@@ -87,7 +87,7 @@ export const decodeSelectedBaseStartStageResponse = (
     return { requestHash: stage.requestHash, predecessor: stage.predecessor, ...decoded }
   })
 
-export const stagedChartAssessments = (source: ChartDecisionSource, initial: unknown, baseStart: unknown | null) =>
+export const stagedChartAssessments = (source: ChartDecisionSource, initial: unknown, baseStart: unknown) =>
   Result.gen(function* () {
     const prepared = yield* makeInitialChartStageRequest(source)
     const chartResponse = yield* decodeBoundStageResponse(prepared, initial)
