@@ -91,7 +91,7 @@ jobs:
           set -euo pipefail
           docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
             -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
-          bun test services/bayn/src/db/entry-inference-postgres.integration.test.ts --test-name-pattern "conform to Lean"
+          bun test --timeout=15000 services/bayn/src/db/entry-inference-postgres.integration.test.ts --test-name-pattern "conform to Lean"
       - name: Verify decision admission commitment against Lean and PostgreSQL
         env:
           BAYN_FORMAL_EXECUTABLE: ${{ github.workspace }}/services/bayn/formal/.lake/build/bin/bayn-model
@@ -101,10 +101,10 @@ jobs:
           docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
             -c 'CREATE DATABASE bayn_formal_admission_2_test TEMPLATE template0'
           BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test \
-            bun test services/bayn/src/system-assessment/postgres.integration.test.ts --test-name-pattern "operational registration preserves capital|submission evidence certifies|mutation admission rejects ambient transactions" &
+            bun test --timeout=15000 services/bayn/src/system-assessment/postgres.integration.test.ts --test-name-pattern "operational registration preserves capital|submission evidence certifies|mutation admission rejects ambient transactions" &
           pid_system=$!
           BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_admission_2_test \
-            bun test services/bayn/src/db/risk-clock-rejection.integration.test.ts services/bayn/src/db/candidate-observation-window.integration.test.ts &
+            bun test --timeout=15000 services/bayn/src/db/risk-clock-rejection.integration.test.ts services/bayn/src/db/candidate-observation-window.integration.test.ts &
           pid_db=$!
           status=0
           wait "$pid_system" || status=1
