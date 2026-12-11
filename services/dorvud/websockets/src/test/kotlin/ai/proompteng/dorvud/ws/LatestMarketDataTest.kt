@@ -421,4 +421,12 @@ class LatestMarketDataTest {
         client.close()
       }
     }
+
+  @Test
+  fun `fixed-rate poll delay subtracts pass elapsed time and clamps overruns and clock skew`() {
+    assertEquals(1_250L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 10_750L))
+    assertEquals(0L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 12_000L))
+    assertEquals(0L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 13_500L))
+    assertEquals(2_000L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 9_500L))
+  }
 }
