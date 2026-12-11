@@ -17,6 +17,7 @@ import type { BrokerSnapshot, ReconciliationReport } from '../db/reconciliation'
 import type { WriterFenceError } from '../execution/writer-fence'
 import type { CanonicalHashFailure } from '../hash'
 import type { ReconciledBrokerState, ReconciliationRiskContext } from './broker-model'
+import type { SessionStoppedSide } from '../jev/session-stop-cooldown'
 
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
 
@@ -61,6 +62,8 @@ export interface ReconciliationPassResult {
   readonly riskContext: ReconciliationRiskContext
   /** Absent in retained/synthetic passes: active orders remain unavailable for another submission. */
   readonly protectionGroups?: readonly ReconciledProtectionGroup[]
+  /** Protective stop-out `(symbol, side)` pairs observed earlier in the current ET trading session. */
+  readonly sessionStoppedSides?: readonly SessionStoppedSide[]
 }
 
 export type PaginationFailureReason =

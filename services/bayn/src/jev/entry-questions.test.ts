@@ -94,7 +94,8 @@ const fixture = (
       includeEquityObstruction:
         protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v44',
+        protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v45',
     }),
   )
   if (prepared === null) throw new Error('Expected proposal questions')

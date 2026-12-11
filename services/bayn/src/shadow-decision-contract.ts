@@ -46,18 +46,21 @@ import {
 
 import { quantityFromNumber } from './quantity'
 import { makeStrategyProtocolHashResult } from './contracts'
+import { defaultFreePlanAlphaGatePolicy } from './jev/alpha-gates'
 import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './jev/decision'
 import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './jev/entry-sizing'
 import { jevEntryPriceAllowances, jevMaximumEntryAskMicros } from './jev/entry-economics'
 import {
   decodeJevProtocol,
   defaultJevProtocolDocument,
+  isJevProtocolV45,
   retainedJevProtocolV38Document,
   retainedJevProtocolV39Document,
   retainedJevProtocolV40Document,
   retainedJevProtocolV41Document,
   retainedJevProtocolV42Document,
   retainedJevProtocolV43Document,
+  retainedJevProtocolV44Document,
   jevBehaviorHash,
   type JevProtocol,
   type RetainedVisualJevProtocolSchema,
@@ -1364,19 +1367,21 @@ const recordedJevProtocolIdentityMatches = (
 }
 
 const retainedExpectedProtocolDocument = (protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type) =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v44'
+  protocol.schemaVersion === 'bayn.jev.protocol.v45'
     ? defaultJevProtocolDocument
-    : protocol.schemaVersion === 'bayn.jev.protocol.v43'
-      ? retainedJevProtocolV43Document
-      : protocol.schemaVersion === 'bayn.jev.protocol.v42'
-        ? retainedJevProtocolV42Document
-        : protocol.schemaVersion === 'bayn.jev.protocol.v41'
-          ? retainedJevProtocolV41Document
-          : protocol.schemaVersion === 'bayn.jev.protocol.v40'
-            ? retainedJevProtocolV40Document
-            : protocol.schemaVersion === 'bayn.jev.protocol.v39'
-              ? retainedJevProtocolV39Document
-              : retainedJevProtocolV38Document
+    : protocol.schemaVersion === 'bayn.jev.protocol.v44'
+      ? retainedJevProtocolV44Document
+      : protocol.schemaVersion === 'bayn.jev.protocol.v43'
+        ? retainedJevProtocolV43Document
+        : protocol.schemaVersion === 'bayn.jev.protocol.v42'
+          ? retainedJevProtocolV42Document
+          : protocol.schemaVersion === 'bayn.jev.protocol.v41'
+            ? retainedJevProtocolV41Document
+            : protocol.schemaVersion === 'bayn.jev.protocol.v40'
+              ? retainedJevProtocolV40Document
+              : protocol.schemaVersion === 'bayn.jev.protocol.v39'
+                ? retainedJevProtocolV39Document
+                : retainedJevProtocolV38Document
 
 const ablationProtocolIdentityMatches = (
   policy: Omit<EntryAblationPolicy, 'sharedProtocol' | 'questionPolicyHash'> & {
@@ -1478,6 +1483,9 @@ const jevEntryEvidenceIssues = (
             capitalMicros: observation.portfolio.brokerState.account.equityMicros,
             precision: observation.protocol.executionModel.precision,
             ...(isIntradayAlphaTarget(target) ? { ignoreDisplayedBidSize: true } : {}),
+            ...(isJevProtocolV45(observation.protocol) && !isIntradayAlphaTarget(target)
+              ? { minimumBidDepthCoverageBps: defaultFreePlanAlphaGatePolicy.minimumShortBidDepthCoverageBps }
+              : {}),
           }),
           equityShortEntries: protectedEntryShortEligibility(target),
         }

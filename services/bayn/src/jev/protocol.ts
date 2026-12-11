@@ -202,6 +202,7 @@ export const JevProtocolSchema = Schema.Struct({
     'bayn.jev.protocol.v42',
     'bayn.jev.protocol.v43',
     'bayn.jev.protocol.v44',
+    'bayn.jev.protocol.v45',
   ]),
   maximumEntryQuoteDriftBps: Schema.Literals([5, 10]),
   maximumEntryLimitSlippageBps: Schema.Literals([5, 10]),
@@ -216,7 +217,9 @@ export const JevProtocolSchema = Schema.Struct({
   Schema.makeFilter((protocol) => [
     ...validateProtocol(
       protocol,
-      Math.min(protocol.lookbackMinutes.equity, protocol.lookbackMinutes.crypto),
+      protocol.schemaVersion === 'bayn.jev.protocol.v45'
+        ? 60
+        : Math.min(protocol.lookbackMinutes.equity, protocol.lookbackMinutes.crypto),
       IntradayCandidateEvidencePolicy.MarketQuotesV2,
       true,
       protocol.schemaVersion === 'bayn.jev.protocol.v40' ? jevUniverse : currentJevUniverse,
@@ -459,10 +462,14 @@ export type JevProtocolMaterial =
         | 'bayn.jev.protocol.v29'
     })
 
+export const isJevProtocolV45 = (protocol: { readonly schemaVersion: string }): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v45'
+
 export const hasRiskSymmetryProtocol = (protocol: { readonly schemaVersion: string }): boolean =>
   protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
   protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-  protocol.schemaVersion === 'bayn.jev.protocol.v44'
+  protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+  protocol.schemaVersion === 'bayn.jev.protocol.v45'
 
 export const usesJevOnlyInference = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>) =>
   hasRiskSymmetryProtocol(protocol) ||
@@ -532,9 +539,16 @@ export const retainedJevProtocolV43Document = Object.freeze({
   schemaVersion: 'bayn.jev.protocol.v43',
 } as const)
 
-export const defaultJevProtocolDocument = Object.freeze({
+export const retainedJevProtocolV44Document = Object.freeze({
   ...retainedJevProtocolV43Document,
   schemaVersion: 'bayn.jev.protocol.v44',
+} as const)
+
+export const defaultJevProtocolDocument = Object.freeze({
+  ...retainedJevProtocolV44Document,
+  schemaVersion: 'bayn.jev.protocol.v45',
+  horizonMinutes: 45,
+  maximumHoldingMinutes: 45,
 } as const)
 
 export const retainedJevProtocolV39Document = Object.freeze({

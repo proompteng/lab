@@ -1,3 +1,4 @@
+import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import nativeArrivalWriteThroughput from '../../migrations/0239_native_arrival_write_throughput'
 import researchWriterGrants from '../../migrations/0238_research_writer_grants'
 import mutationEventExecutionBuild from '../../migrations/0237_mutation_event_execution_build'
@@ -240,6 +241,7 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '240_v45_protocol_cutover': v45ProtocolCutover,
   '239_native_arrival_write_throughput': nativeArrivalWriteThroughput,
   '238_research_writer_grants': researchWriterGrants,
   '237_mutation_event_execution_build': mutationEventExecutionBuild,

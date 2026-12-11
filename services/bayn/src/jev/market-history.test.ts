@@ -31,8 +31,8 @@ test('crypto sees two hours of completed history while equity retains thirty min
     expect(query.rangeEndAt).toBe('2026-09-04T16:00:00.000Z')
     expect(query.maximumQuoteAgeMs).toBe(10_000)
   }
-  expect(defaultJevProtocolDocument.maximumHoldingMinutes).toBe(15)
-  expect(defaultJevProtocolDocument.horizonMinutes).toBe(15)
+  expect(defaultJevProtocolDocument.maximumHoldingMinutes).toBe(45)
+  expect(defaultJevProtocolDocument.horizonMinutes).toBe(45)
 })
 
 test('extended crypto evidence reproduces real sparse history without padding missing bars', () => {

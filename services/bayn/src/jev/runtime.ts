@@ -1,6 +1,7 @@
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import { defaultFreePlanAlphaGatePolicy } from './alpha-gates'
 import { jevProfitTargetCrossed } from './profit-target'
 import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './entry-sizing'
 import { isShortExitPlan } from '../strategy/funded-exit-plan'
@@ -79,7 +80,7 @@ import {
 import { JevPositionStore, JevPurpose, jevManagedExitPlan } from './portfolio'
 import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
-import { type JevProtocol } from './protocol'
+import { isJevProtocolV45, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
@@ -523,6 +524,7 @@ export const compileJevEntry = (
         precision: decision.evidence.observation.protocol.executionModel.precision,
       })),
     }
+    const enforceV45ShortBidDepth = !isIntradayAlpha && isJevProtocolV45(decision.evidence.observation.protocol)
     const maximumSellQuantityAtoms = yield* maximumFundedSellQuantities({
       bidPriceMicros: quotePrices.bidPriceMicros,
       bidSize: Object.fromEntries(
@@ -533,6 +535,9 @@ export const compileJevEntry = (
       precision: decision.evidence.observation.protocol.executionModel.precision,
       plans: decision.exitPolicy.plans,
       ...(isIntradayAlpha ? { ignoreDisplayedBidSize: true } : {}),
+      ...(enforceV45ShortBidDepth
+        ? { minimumBidDepthCoverageBps: defaultFreePlanAlphaGatePolicy.minimumShortBidDepthCoverageBps }
+        : {}),
     })
     const entryQuotes: Record<string, EntryQuoteFreshness> = {}
     for (const symbol of symbols) {

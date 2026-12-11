@@ -199,26 +199,26 @@ describe('entry-bound native position exits', () => {
     },
   )
   test('partial entry fills retain the deadline of the first actual fill', async () => {
-    const check = scenario({ firstFillAt: '2026-09-04T14:15:39.000Z', laterFillAt: '2026-09-04T14:27:32.000Z' })
+    const check = scenario({ firstFillAt: '2026-09-04T13:45:39.000Z', laterFillAt: '2026-09-04T14:27:32.000Z' })
     expect(await check.run()).toMatchObject({
       _tag: 'Wait',
       details: { maximumHoldDueAt: '2026-09-04T14:30:39.000Z', maximumHoldEvaluatedAt: '2026-09-04T14:30:32.000Z' },
     })
   })
   test('a missing price does not lose the entry-bound deadline', async () => {
-    const check = scenario({ pricingUnavailable: true, firstFillAt: '2026-09-04T14:15:39.000Z' })
+    const check = scenario({ pricingUnavailable: true, firstFillAt: '2026-09-04T13:45:39.000Z' })
     expect(await check.run()).toMatchObject({
       _tag: 'Wait',
       details: { maximumHoldDueAt: '2026-09-04T14:30:39.000Z', readiness: { reason: 'SNAPSHOT_UNAVAILABLE' } },
     })
   })
   test('the maximum hold exits without price history or any model dependency', async () => {
-    const check = scenario({ firstFillAt: '2026-09-04T14:15:32.000Z', pricingUnavailable: true })
+    const check = scenario({ firstFillAt: '2026-09-04T13:45:32.000Z', pricingUnavailable: true })
     expect(await check.run()).toMatchObject({ _tag: 'Exit', target: { reason: JevExitReason.MaximumHold } })
     expect(check.pricingCalls()).toBe(0)
   })
   test('an overdue position with stale broker evidence awaits reconciliation', async () => {
-    const check = scenario({ firstFillAt: '2026-09-04T14:15:32.000Z', brokerEvidenceAgeMs: 60_000 })
+    const check = scenario({ firstFillAt: '2026-09-04T13:45:32.000Z', brokerEvidenceAgeMs: 60_000 })
     expect(await check.run()).toMatchObject({
       _tag: 'Wait',
       details: { waitReason: 'JEV_POSITION_AWAITING_RECONCILIATION' },
@@ -226,7 +226,7 @@ describe('entry-bound native position exits', () => {
     expect(check.pricingCalls()).toBe(0)
   })
   test('the holding deadline interrupts stalled pricing and still closes', async () => {
-    const check = scenario({ stalledPricing: true, firstFillAt: '2026-09-04T14:15:39.000Z', advanceMs: 7_000 })
+    const check = scenario({ stalledPricing: true, firstFillAt: '2026-09-04T13:45:39.000Z', advanceMs: 7_000 })
     expect(await check.run()).toMatchObject({
       _tag: 'Exit',
       target: { reason: JevExitReason.MaximumHold, observedAt: '2026-09-04T14:30:39.000Z' },
@@ -245,7 +245,7 @@ describe('entry-bound native position exits', () => {
     const check = scenario({
       stalledPricing: true,
       pricingCleanupDelayMs: 60_000,
-      firstFillAt: '2026-09-04T14:15:39.000Z',
+      firstFillAt: '2026-09-04T13:45:39.000Z',
       advanceMs: 7_000,
     })
     expect(await check.run()).toMatchObject({
@@ -258,7 +258,7 @@ describe('entry-bound native position exits', () => {
     expect(check.interruptions()).toBe(1)
   })
   test('the completed-minute boundary preserves the holding deadline', async () => {
-    const check = scenario({ observedAt: '2026-09-04T14:30:00.000Z', firstFillAt: '2026-09-04T14:15:07.000Z' })
+    const check = scenario({ observedAt: '2026-09-04T14:30:00.000Z', firstFillAt: '2026-09-04T13:45:07.000Z' })
     expect(await check.run()).toMatchObject({
       _tag: 'Wait',
       details: { maximumHoldDueAt: '2026-09-04T14:30:07.000Z', readiness: { reason: 'LOOKBACK_WARMUP' } },

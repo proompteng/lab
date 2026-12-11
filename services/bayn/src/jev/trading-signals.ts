@@ -18,6 +18,7 @@ import {
 } from '../market-data/intraday/model'
 import { intradayAgeNanos } from '../market-data/intraday/time'
 import { canonicalHashV1Result } from '../hash'
+import { quantityFromNumber } from '../quantity'
 import { strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
 import { EntryAblationSelection, prepareEntryInferenceInput } from './entry-inference-input'
@@ -36,8 +37,9 @@ import {
 import { prepareJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import { isOwnedJevObservation, reproduceJevCandidateObservation, type OwnedJevObservation } from './observation'
 import { JevPurpose, type JevPortfolio } from './portfolio'
-import type { JevProtocol, RetainedVisualJevProtocolSchema } from './protocol'
+import { isJevProtocolV45, type JevProtocol, type RetainedVisualJevProtocolSchema } from './protocol'
 import { jevEntryEconomics } from './entry-economics'
+import { symbolPostStopCooldownSides } from './session-stop-cooldown'
 import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-context'
 import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
@@ -539,6 +541,30 @@ export const jevTradingSignalRequestMaterial = (
       askMicros: candidate.prices.ask,
       capitalMicros: native.portfolio.brokerState.account.equityMicros,
     })
+    const v45 = isJevProtocolV45(native.protocol)
+    const cooldownSides = v45 ? symbolPostStopCooldownSides(native.portfolio.sessionStoppedSides, symbol) : []
+    const shortEligible =
+      (native.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
+        native.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
+        native.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+        native.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+        v45) &&
+      !cooldownSides.includes('SHORT') &&
+      equityClockSession(snapshot.manifest.observedAt) === 'regular' &&
+      equityShortIsEligible(
+        native.equityShortEligibility?.[symbol],
+        native.portfolio.brokerState.account.accountId,
+        symbol,
+        snapshot.manifest.observedAt,
+      )
+    const displayedBidQuantityAtoms =
+      v45 && shortEligible
+        ? (yield* quantityFromNumber(candidate.state.quote.bidSize).pipe(
+            Result.mapError(
+              (cause) => new JevContractError({ message: 'Short displayed bid quantity is invalid', cause }),
+            ),
+          )).toString()
+        : undefined
     const webullContext = yield* indexedWebullEntryContext(snapshot, index, symbol)
     return {
       ...(selectionPolicy === null
@@ -562,22 +588,14 @@ export const jevTradingSignalRequestMaterial = (
         askMicros: candidate.prices.ask.toString(),
         capitalMicros: native.portfolio.brokerState.account.equityMicros,
         cryptoFeeTier,
-        ...((native.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-          native.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-          native.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-          native.protocol.schemaVersion === 'bayn.jev.protocol.v44') &&
-        equityClockSession(snapshot.manifest.observedAt) === 'regular' &&
-        equityShortIsEligible(
-          native.equityShortEligibility?.[symbol],
-          native.portfolio.brokerState.account.accountId,
-          symbol,
-          snapshot.manifest.observedAt,
-        )
+        ...(shortEligible
           ? {
               accountId: native.portfolio.brokerState.account.accountId,
               equityShortEligibility: native.equityShortEligibility?.[symbol],
+              ...(displayedBidQuantityAtoms === undefined ? {} : { displayedBidQuantityAtoms }),
             }
           : {}),
+        ...(cooldownSides.length > 0 ? { postStopCooldownSides: cooldownSides } : {}),
       },
       numericalState: {
         schemaVersion: native.protocol.inputDefinition,
@@ -715,6 +733,28 @@ const batchFromObservation = (
         planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
       )
       if (observation.portfolio.purpose === JevPurpose.Entry) {
+        if (isJevProtocolV45(protocol)) {
+          const cooldownSides = symbolPostStopCooldownSides(observation.portfolio.sessionStoppedSides, symbol)
+          const longBlocked = cooldownSides.includes('LONG')
+          const shortAvailable =
+            !cooldownSides.includes('SHORT') &&
+            equityClockSession(snapshot.manifest.observedAt) === 'regular' &&
+            equityShortIsEligible(
+              observation.equityShortEligibility?.[symbol],
+              observation.portfolio.brokerState.account.accountId,
+              symbol,
+              snapshot.manifest.observedAt,
+            )
+          if (longBlocked && !shortAvailable) {
+            candidates.push({
+              symbol,
+              status: JevCandidatePlanStatus.Excluded,
+              reason: JevEntryExclusion.PostStopCooldown,
+              message: 'Symbol already experienced a protective stop-out in this session for all eligible directions',
+            })
+            continue
+          }
+        }
         const quote = snapshot.latestQuotes[symbol]
         if (quote !== undefined) {
           const entryExclusion = yield* jevEntryQuoteExclusion(quote)
