@@ -38,11 +38,171 @@ import { isOwnedJevObservation, reproduceJevCandidateObservation, type OwnedJevO
 import { JevPurpose, type JevPortfolio } from './portfolio'
 import type { JevProtocol, RetainedVisualJevProtocolSchema } from './protocol'
 import { jevEntryEconomics } from './entry-economics'
-import { webullEntryContext } from './webull-entry-context'
+import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-context'
+import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
 import { equityClockSession } from '../equity-hours'
 
 const unavailable = (message: string) => Result.fail(new JevContractError({ message }))
+const decodeCandidateExclusion = Schema.decodeUnknownResult(JevCandidateExclusionSchema, strictParseOptions)
+const decodeBatchPlan = Schema.decodeUnknownResult(JevBatchPlanSchema, strictParseOptions)
+
+type SnapshotBar = StrategyMarketSnapshot['bars'][number]
+type SnapshotTrade = StrategyMarketSnapshot['trades'][number]
+type SnapshotFeature = StrategyMarketSnapshot['manifest']['streaming']['features'][number]
+type SnapshotTechnicalFeature = NonNullable<
+  StrategyMarketSnapshot['manifest']['streaming']['technical']
+>['features'][number]
+type SnapshotCandidateExclusion = NonNullable<StrategyMarketSnapshot['manifest']['candidateExclusions']>[number]
+
+interface SymbolBarSeries {
+  readonly bars: readonly SnapshotBar[]
+  readonly eventMs: readonly number[]
+  readonly byEventAt: ReadonlyMap<string, SnapshotBar>
+  readonly byEventMs: ReadonlyMap<number, SnapshotBar>
+}
+
+interface SnapshotSignalIndex {
+  readonly barsRef: StrategyMarketSnapshot['bars']
+  readonly barsLength: number
+  readonly tradesRef: StrategyMarketSnapshot['trades']
+  readonly tradesLength: number
+  readonly manifestRef: StrategyMarketSnapshot['manifest']
+  readonly symbols: ReadonlySet<string>
+  readonly exclusionsBySymbol: ReadonlyMap<string, SnapshotCandidateExclusion>
+  readonly featuresBySymbol: ReadonlyMap<string, SnapshotFeature>
+  readonly technicalBySymbol: ReadonlyMap<string, SnapshotTechnicalFeature>
+  readonly rangeStartMs: number
+  readonly rangeEndMs: number
+  readonly observedMs: number
+  barsBySymbol: ReadonlyMap<string, SymbolBarSeries> | undefined
+  latestTradeBySymbol: ReadonlyMap<string, SnapshotTrade> | undefined
+  webullBarsResult: Result.Result<ReadonlyMap<string, ObservedWebullBar> | null, JevContractError> | undefined
+}
+
+const snapshotSignalIndexes = new WeakMap<StrategyMarketSnapshot, SnapshotSignalIndex>()
+
+const buildSnapshotSignalIndex = (snapshot: StrategyMarketSnapshot): SnapshotSignalIndex => {
+  const { manifest } = snapshot
+  const symbols = new Set(manifest.symbols)
+  const exclusionsBySymbol = new Map<string, SnapshotCandidateExclusion>()
+  for (const entry of manifest.candidateExclusions ?? []) {
+    if (!exclusionsBySymbol.has(entry.symbol)) exclusionsBySymbol.set(entry.symbol, entry)
+  }
+  const featuresBySymbol = new Map<string, SnapshotFeature>()
+  for (const entry of manifest.streaming.features) {
+    const symbol = entry.value.material.symbol
+    if (!featuresBySymbol.has(symbol)) featuresBySymbol.set(symbol, entry)
+  }
+  const technicalBySymbol = new Map<string, SnapshotTechnicalFeature>()
+  for (const entry of manifest.streaming.technical?.features ?? []) {
+    const symbol = entry.value.material.symbol
+    if (!technicalBySymbol.has(symbol)) technicalBySymbol.set(symbol, entry)
+  }
+  return {
+    barsRef: snapshot.bars,
+    barsLength: snapshot.bars.length,
+    tradesRef: snapshot.trades,
+    tradesLength: snapshot.trades.length,
+    manifestRef: manifest,
+    symbols,
+    exclusionsBySymbol,
+    featuresBySymbol,
+    technicalBySymbol,
+    rangeStartMs: Date.parse(manifest.rangeStartAt),
+    rangeEndMs: Date.parse(manifest.rangeEndAt),
+    observedMs: Date.parse(manifest.observedAt),
+    barsBySymbol: undefined,
+    latestTradeBySymbol: undefined,
+    webullBarsResult: undefined,
+  }
+}
+
+const indexedBarsBySymbol = (
+  snapshot: StrategyMarketSnapshot,
+  index: SnapshotSignalIndex,
+): ReadonlyMap<string, SymbolBarSeries> => {
+  if (index.barsBySymbol !== undefined) return index.barsBySymbol
+  const groupedBars = new Map<string, SnapshotBar[]>()
+  for (const bar of snapshot.bars) {
+    let list = groupedBars.get(bar.symbol)
+    if (list === undefined) {
+      list = []
+      groupedBars.set(bar.symbol, list)
+    }
+    list.push(bar)
+  }
+  const barsBySymbol = new Map<string, SymbolBarSeries>()
+  for (const [symbol, list] of groupedBars) {
+    let alreadySorted = true
+    for (let i = 1; i < list.length; i += 1) {
+      if (list[i - 1]!.eventAt > list[i]!.eventAt) {
+        alreadySorted = false
+        break
+      }
+    }
+    if (!alreadySorted) list.sort((a, b) => a.eventAt.localeCompare(b.eventAt))
+    const eventMs: number[] = Array.from({ length: list.length })
+    const byEventAt = new Map<string, SnapshotBar>()
+    const byEventMs = new Map<number, SnapshotBar>()
+    for (let i = 0; i < list.length; i += 1) {
+      const bar = list[i]!
+      const ms = Date.parse(bar.eventAt)
+      eventMs[i] = ms
+      if (!byEventAt.has(bar.eventAt)) byEventAt.set(bar.eventAt, bar)
+      if (!byEventMs.has(ms)) byEventMs.set(ms, bar)
+    }
+    barsBySymbol.set(symbol, { bars: list, eventMs, byEventAt, byEventMs })
+  }
+  index.barsBySymbol = barsBySymbol
+  return barsBySymbol
+}
+
+const indexedLatestTrades = (
+  snapshot: StrategyMarketSnapshot,
+  index: SnapshotSignalIndex,
+): ReadonlyMap<string, SnapshotTrade> => {
+  if (index.latestTradeBySymbol !== undefined) return index.latestTradeBySymbol
+  const latestTradeBySymbol = new Map<string, SnapshotTrade>()
+  for (const trade of snapshot.trades) {
+    const current = latestTradeBySymbol.get(trade.symbol)
+    if (current === undefined || current.eventAt <= trade.eventAt) {
+      latestTradeBySymbol.set(trade.symbol, trade)
+    }
+  }
+  index.latestTradeBySymbol = latestTradeBySymbol
+  return latestTradeBySymbol
+}
+
+const signalIndexFor = (snapshot: StrategyMarketSnapshot): SnapshotSignalIndex => {
+  const cached = snapshotSignalIndexes.get(snapshot)
+  if (
+    cached !== undefined &&
+    cached.barsRef === snapshot.bars &&
+    cached.barsLength === snapshot.bars.length &&
+    cached.tradesRef === snapshot.trades &&
+    cached.tradesLength === snapshot.trades.length &&
+    cached.manifestRef === snapshot.manifest
+  ) {
+    return cached
+  }
+  const built = buildSnapshotSignalIndex(snapshot)
+  snapshotSignalIndexes.set(snapshot, built)
+  return built
+}
+
+const indexedWebullEntryContext = (snapshot: StrategyMarketSnapshot, index: SnapshotSignalIndex, symbol: string) => {
+  if (index.webullBarsResult === undefined) {
+    index.webullBarsResult = indexWebullEntryBars(snapshot, index.rangeEndMs, index.observedMs)
+  }
+  return index.webullBarsResult.pipe(
+    Result.map((bySymbol) =>
+      bySymbol === null
+        ? null
+        : formatWebullEntryContext(bySymbol.get(symbol), symbol, snapshot.manifest.rangeEndAt, index.rangeEndMs),
+    ),
+  )
+}
 
 const signalPriceMicros = (value: number, field: string) =>
   Result.gen(function* () {
@@ -64,37 +224,37 @@ export const jevEntryQuoteExclusion = (
     return null
   })
 
-const latestSignalTrade = (snapshot: StrategyMarketSnapshot, symbol: string) =>
-  snapshot.trades
-    .filter((entry) => entry.symbol === symbol)
-    .toSorted((a, b) => a.eventAt.localeCompare(b.eventAt))
-    .at(-1)
-
 const pricingAgeMs = (snapshot: StrategyMarketSnapshot, eventAt: string) =>
   Number(intradayAgeNanos(snapshot.manifest.observedAt, eventAt)) / 1_000_000
 
-export const jevStalePricingSymbols = (snapshot: VerifiedStrategyMarketSnapshot) =>
-  snapshot.manifest.symbols.filter((symbol) => {
-    if (snapshot.manifest.candidateExclusions?.some((entry) => entry.symbol === symbol) === true) return false
+export const jevStalePricingSymbols = (snapshot: VerifiedStrategyMarketSnapshot) => {
+  const index = signalIndexFor(snapshot)
+  const latestTrades = indexedLatestTrades(snapshot, index)
+  return snapshot.manifest.symbols.filter((symbol) => {
+    if (index.exclusionsBySymbol.has(symbol)) return false
     if (usesCompletedBarBenchmark(snapshot.manifest, symbol)) return false
     const quote = snapshot.latestQuotes[symbol]
-    const trade = latestSignalTrade(snapshot, symbol)
+    const trade = latestTrades.get(symbol)
     const pricingEvidence = usesWindowTradeEvidence(snapshot.manifest, symbol) ? [quote] : [quote, trade]
     return pricingEvidence.some(
       (entry) => entry !== undefined && pricingAgeMs(snapshot, entry.eventAt) > snapshot.manifest.maximumQuoteAgeMs,
     )
   })
+}
 
-const jevBarSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
+const jevBarSignalFor = (
+  snapshot: StrategyMarketSnapshot,
+  symbol: string,
+  index: SnapshotSignalIndex = signalIndexFor(snapshot),
+) =>
   Result.gen(function* () {
     const manifest = snapshot.manifest
-    const rolling = manifest.streaming.features.find((entry) => entry.value.material.symbol === symbol)
-    const bars = snapshot.bars
-      .filter((bar) => bar.symbol === symbol)
-      .toSorted((a, b) => a.eventAt.localeCompare(b.eventAt))
-    if (!manifest.symbols.includes(symbol) || rolling === undefined || bars.length === 0)
+    const rolling = index.featuresBySymbol.get(symbol)
+    const series = indexedBarsBySymbol(snapshot, index).get(symbol)
+    if (!index.symbols.has(symbol) || rolling === undefined || series === undefined || series.bars.length === 0)
       return yield* unavailable('Jev benchmark requires verified rolling features and completed bars')
-    const technical = manifest.streaming.technical?.features.find((entry) => entry.value.material.symbol === symbol)
+    const { bars, eventMs, byEventMs } = series
+    const technical = index.technicalBySymbol.get(symbol)
     const recordedTechnicalValues = isCryptoMarketFeature(rolling.value)
       ? rolling.value.material.technical
       : technical?.value.material.values
@@ -111,41 +271,73 @@ const jevBarSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
             ]),
           )
     const first = bars[0]
-    const last = bars.at(-1)
+    const last = bars[bars.length - 1]
     if (first === undefined || last === undefined) return yield* unavailable('Jev rolling signal window is empty')
-    if (Date.parse(last.eventAt) !== Date.parse(manifest.rangeEndAt) - 60_000)
+    const rangeEndMs = index.rangeEndMs
+    if (eventMs[bars.length - 1] !== rangeEndMs - 60_000)
       return yield* unavailable('Jev signals require the latest completed minute')
-    const returnsBps = Object.fromEntries(
-      [1, 5, 15, 30].map((minutes) => {
-        const referenceAt = Date.parse(manifest.rangeEndAt) - minutes * 60_000
-        const reference = bars.find((bar) => Date.parse(bar.eventAt) === referenceAt)
-        return [String(minutes), reference === undefined ? null : (last.close / reference.open - 1) * 10_000]
-      }),
-    )
-    const midpoint = Date.parse(manifest.rangeEndAt) - 15 * 60_000
-    const earlyBars = bars.filter(
-      (bar) => Date.parse(bar.eventAt) >= midpoint - 15 * 60_000 && Date.parse(bar.eventAt) < midpoint,
-    )
-    const recentBars = bars.filter((bar) => Date.parse(bar.eventAt) >= midpoint)
-    const earlyVolume = earlyBars.reduce((total, bar) => total + bar.volume, 0)
-    const recentVolume = recentBars.reduce((total, bar) => total + bar.volume, 0)
-    const minuteReturns = bars.flatMap((bar, index) => {
-      const previous = bars[index - 1]
-      return previous !== undefined && Date.parse(bar.eventAt) - Date.parse(previous.eventAt) === 60_000
-        ? [Math.log(bar.close / previous.close)]
-        : []
+    const returnsBps: Record<string, number | null> = {}
+    for (const minutes of [1, 5, 15, 30]) {
+      const reference = byEventMs.get(rangeEndMs - minutes * 60_000)
+      returnsBps[String(minutes)] = reference === undefined ? null : (last.close / reference.open - 1) * 10_000
+    }
+    const midpoint = rangeEndMs - 15 * 60_000
+    const earlyStart = midpoint - 15 * 60_000
+    let earlyCount = 0
+    let earlyVolume = 0
+    let recentCount = 0
+    let recentVolume = 0
+    const minuteReturns: number[] = []
+    let minuteReturnSum = 0
+    const isCrypto = isCryptoMarketFeature(rolling.value)
+    let cryptoHigh = -Infinity
+    let cryptoLow = Infinity
+    let cryptoVolume = 0
+    const bars1m = Array.from({ length: bars.length }, (_, i) => {
+      const bar = bars[i]!
+      const ms = eventMs[i]!
+      if (ms >= earlyStart && ms < midpoint) {
+        earlyCount += 1
+        earlyVolume += bar.volume
+      }
+      if (ms >= midpoint) {
+        recentCount += 1
+        recentVolume += bar.volume
+      }
+      if (i > 0 && ms - eventMs[i - 1]! === 60_000) {
+        const ret = Math.log(bar.close / bars[i - 1]!.close)
+        minuteReturns.push(ret)
+        minuteReturnSum += ret
+      }
+      if (isCrypto) {
+        if (bar.high > cryptoHigh) cryptoHigh = bar.high
+        if (bar.low < cryptoLow) cryptoLow = bar.low
+        cryptoVolume += bar.volume
+      }
+      return {
+        minuteBeforeWindowEnd: (rangeEndMs - ms) / 60_000,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+        vwap: bar.vwap,
+        tradeCount: bar.tradeCount,
+      }
     })
-    const mean = minuteReturns.reduce((sum, value) => sum + value, 0) / minuteReturns.length
-    const volatilityBps =
-      minuteReturns.length === 0
-        ? null
-        : Math.sqrt(minuteReturns.reduce((sum, value) => sum + (value - mean) ** 2, 0) / minuteReturns.length) * 10_000
-    const values = isCryptoMarketFeature(rolling.value)
+    let volatilityBps: number | null = null
+    if (minuteReturns.length > 0) {
+      const mean = minuteReturnSum / minuteReturns.length
+      let sqSum = 0
+      for (const value of minuteReturns) sqSum += (value - mean) ** 2
+      volatilityBps = Math.sqrt(sqSum / minuteReturns.length) * 10_000
+    }
+    const values = isCrypto
       ? {
           reference: first.open,
-          high: Math.max(...bars.map((bar) => bar.high)),
-          low: Math.min(...bars.map((bar) => bar.low)),
-          volume: bars.reduce((total, bar) => total + bar.volume, 0),
+          high: cryptoHigh,
+          low: cryptoLow,
+          volume: cryptoVolume,
         }
       : rollingValues(rolling.value)
     return {
@@ -157,23 +349,13 @@ const jevBarSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
       close: yield* signalPriceMicros(last.close, 'signal close'),
       state: {
         symbol,
-        bars1m: bars.map(({ open, high, low, close, volume, vwap, tradeCount }, index) => ({
-          minuteBeforeWindowEnd:
-            (Date.parse(manifest.rangeEndAt) - Date.parse(bars[index]?.eventAt ?? first.eventAt)) / 60_000,
-          open,
-          high,
-          low,
-          close,
-          volume,
-          vwap,
-          tradeCount,
-        })),
+        bars1m,
         priceWindow: {
           contextStartAt: manifest.rangeStartAt,
           contextEndAt: manifest.rangeEndAt,
           referenceAt: first.eventAt,
           observedBarCount: bars.length,
-          expectedBarCount: (Date.parse(manifest.rangeEndAt) - Date.parse(manifest.rangeStartAt)) / 60_000,
+          expectedBarCount: (rangeEndMs - index.rangeStartMs) / 60_000,
           missingMinuteAt: missingMinuteBars(bars, manifest.rangeStartAt, manifest.rangeEndAt),
           referencePrice: values.reference,
           rangeHigh: values.high,
@@ -183,21 +365,22 @@ const jevBarSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
         returnsBps,
         minuteLogReturnVolatilityBps: volatilityBps,
         recent15mVolumeToPrior15m:
-          earlyBars.length !== 15 || recentBars.length !== 15 || earlyVolume === 0 ? null : recentVolume / earlyVolume,
+          earlyCount !== 15 || recentCount !== 15 || earlyVolume === 0 ? null : recentVolume / earlyVolume,
         technicalIndicators: technicalValues,
         technicalAvailability: recordedTechnicalValues === undefined ? 'UNAVAILABLE' : 'RECORDED',
       },
     }
   })
 
-export const jevSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
-  Result.gen(function* () {
+export const jevSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) => {
+  const index = signalIndexFor(snapshot)
+  return Result.gen(function* () {
     const manifest = snapshot.manifest
-    if (manifest.candidateExclusions?.some((entry) => entry.symbol === symbol) === true)
+    if (index.exclusionsBySymbol.has(symbol))
       return yield* unavailable('Jev signal subject is excluded or outside the verified snapshot')
-    const base = yield* jevBarSignalFor(snapshot, symbol)
+    const base = yield* jevBarSignalFor(snapshot, symbol, index)
     const quote = snapshot.latestQuotes[symbol]
-    const trade = latestSignalTrade(snapshot, symbol)
+    const trade = indexedLatestTrades(snapshot, index).get(symbol)
     if (quote === undefined || (trade === undefined && !usesOptionalTradeEvidence(manifest, symbol)))
       return yield* unavailable('Jev signals require the verified rolling window, quote and trade')
     const quoteAgeMs = pricingAgeMs(snapshot, quote.eventAt)
@@ -228,6 +411,7 @@ export const jevSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =
       },
     }
   })
+}
 
 export const jevBenchmarkSignalFor = (snapshot: StrategyMarketSnapshot, symbol: string) =>
   Result.gen(function* () {
@@ -253,12 +437,22 @@ export const commonMomentumPrices = (
   benchmark: Result.Result.Success<ReturnType<typeof jevBenchmarkSignalFor>>,
 ) =>
   Result.gen(function* () {
-    const candidateBars = snapshot.bars
-      .filter((bar) => bar.symbol === symbol)
-      .toSorted((a, b) => a.eventAt.localeCompare(b.eventAt))
-    const benchmarkBars = snapshot.bars.filter((bar) => bar.symbol === benchmarkSymbol)
-    const reference = candidateBars.find((bar) => benchmarkBars.some((entry) => entry.eventAt === bar.eventAt))
-    const benchmarkReference = benchmarkBars.find((bar) => bar.eventAt === reference?.eventAt)
+    const index = signalIndexFor(snapshot)
+    const barsBySymbol = indexedBarsBySymbol(snapshot, index)
+    const candidateSeries = barsBySymbol.get(symbol)
+    const benchmarkSeries = barsBySymbol.get(benchmarkSymbol)
+    let reference: SnapshotBar | undefined
+    let benchmarkReference: SnapshotBar | undefined
+    if (candidateSeries !== undefined && benchmarkSeries !== undefined) {
+      for (const bar of candidateSeries.bars) {
+        const matched = benchmarkSeries.byEventAt.get(bar.eventAt)
+        if (matched !== undefined) {
+          reference = bar
+          benchmarkReference = matched
+          break
+        }
+      }
+    }
     if (reference === undefined || benchmarkReference === undefined)
       return yield* unavailable('Relative momentum requires a common actual observed minute')
     const completedBars = snapshot.manifest.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars
@@ -278,9 +472,9 @@ export const commonMomentumPrices = (
         candidate: candidatePrices,
         benchmark: benchmarkPrices,
       }
-    const latestMinute = Date.parse(snapshot.manifest.rangeEndAt) - 60_000
-    const candidateClose = candidateBars.find((bar) => Date.parse(bar.eventAt) === latestMinute)
-    const benchmarkClose = benchmarkBars.find((bar) => Date.parse(bar.eventAt) === latestMinute)
+    const latestMinute = index.rangeEndMs - 60_000
+    const candidateClose = candidateSeries?.byEventMs.get(latestMinute)
+    const benchmarkClose = benchmarkSeries?.byEventMs.get(latestMinute)
     if (candidateClose === undefined || benchmarkClose === undefined)
       return yield* unavailable('Relative momentum requires the same completed ending minute')
     const candidateClosingPrice = yield* signalPriceMicros(candidateClose.close, 'relative candidate close')
@@ -319,6 +513,7 @@ export const jevTradingSignalRequestMaterial = (
       return yield* unavailable(
         'Model inference is restricted to flat entry observations; held positions use their bound exit policy',
       )
+    const index = signalIndexFor(snapshot)
     const candidate = yield* jevSignalFor(snapshot, symbol)
     const continuous = isContinuousMarket(snapshot.manifest.calendar)
     const session = continuous
@@ -326,7 +521,7 @@ export const jevTradingSignalRequestMaterial = (
       : exchangeSessions(snapshot.manifest.calendar).find((entry) => entry.date === snapshot.manifest.sessionDate)
     if (!continuous && session === undefined)
       return yield* unavailable('Jev signal snapshot has no matching market session')
-    const observed = Date.parse(snapshot.manifest.observedAt)
+    const observed = index.observedMs
     const cryptoFeeTier =
       instrumentMarket(symbol) === MarketKind.Crypto
         ? effectiveCryptoFeeTier(
@@ -344,7 +539,7 @@ export const jevTradingSignalRequestMaterial = (
       askMicros: candidate.prices.ask,
       capitalMicros: native.portfolio.brokerState.account.equityMicros,
     })
-    const webullContext = yield* webullEntryContext(snapshot, symbol)
+    const webullContext = yield* indexedWebullEntryContext(snapshot, index, symbol)
     return {
       ...(selectionPolicy === null
         ? { schemaVersion: 'bayn.entry-inference-input.v8' }
@@ -428,7 +623,7 @@ export const jevTradingSignalRequestMaterial = (
         session: {
           observedAt: snapshot.manifest.observedAt,
           completedBarWindowEndsAt: snapshot.manifest.rangeEndAt,
-          completedBarWindowAgeMs: observed - Date.parse(snapshot.manifest.rangeEndAt),
+          completedBarWindowAgeMs: observed - index.rangeEndMs,
           schedule: continuous ? 'CONTINUOUS' : 'SESSIONS',
           minutesSinceOpen: session === undefined ? null : (observed - Date.parse(session.openAt)) / 60_000,
           minutesUntilClose: session === undefined ? null : (Date.parse(session.closeAt) - observed) / 60_000,
@@ -501,14 +696,12 @@ const batchFromObservation = (
       return yield* unavailable('Jev batch deadline must equal its source-controlled validity interval')
     if (manifest.candidateSymbols === undefined || manifest.candidateSymbols.length === 0)
       return yield* unavailable('Jev batch requires the complete recorded candidate universe')
+    const index = signalIndexFor(snapshot)
     const candidates: PreparedJevBatchCandidate[] = []
     for (const symbol of manifest.candidateSymbols) {
-      const excluded = manifest.candidateExclusions?.find((candidate) => candidate.symbol === symbol)
+      const excluded = index.exclusionsBySymbol.get(symbol)
       if (excluded !== undefined) {
-        const candidate = yield* Schema.decodeUnknownResult(
-          JevCandidateExclusionSchema,
-          strictParseOptions,
-        )({
+        const candidate = yield* decodeCandidateExclusion({
           ...excluded,
           status: JevCandidatePlanStatus.Excluded,
         })
@@ -614,7 +807,7 @@ export const prepareJevTradingSignalBatch = (
 
 export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown, input: unknown) =>
   Result.gen(function* () {
-    const { batchId, ...material } = yield* Schema.decodeUnknownResult(JevBatchPlanSchema, strictParseOptions)(input)
+    const { batchId, ...material } = yield* decodeBatchPlan(input)
     if ((yield* canonicalHashV1Result(material)) !== batchId)
       return yield* unavailable('Stored Jev batch identity differs')
     // The matching rebuilt plan verifies the supplied requests through the original observation.

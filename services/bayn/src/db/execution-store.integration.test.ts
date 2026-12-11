@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 
 import { NodeServices } from '@effect/platform-node'
 import { PgClient, PgMigrator } from '@effect/sql-pg'
@@ -6,6 +6,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, 
 import type { Statement } from 'effect/sql/Statement'
 
 import {
+  orderObservation,
   orderSourceContentHashResult,
   sourceTimestamp,
   type BrokerEventInput,
@@ -60,7 +61,12 @@ import { brokerFeeLedgerPlan } from '../accounting/domain'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import type { LedgerPlan } from '../ledger-plan'
 import { reportedCashMicros } from '../broker/alpaca/cash-reporting'
-import { BrokerRead, type BrokerReadShape, type FeeActivity } from '../broker/alpaca/model'
+import {
+  BrokerRead,
+  OrderStatus as AlpacaOrderStatus,
+  type BrokerReadShape,
+  type FeeActivity,
+} from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
 import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
@@ -218,6 +224,16 @@ const orderEvent = (): Extract<BrokerEventInput, { readonly _tag: 'Order' }> => 
     order: observedOrder,
   }
 }
+
+const versionedOrderEvent = (updatedAt: string, value: ReturnType<typeof orderEvent>['order'] = order()) => ({
+  ...orderEvent(),
+  sourceEventId: `order:${value.brokerOrderId}:${updatedAt}`,
+  sourceTimestamp: Result.getOrThrow(sourceTimestamp(updatedAt)),
+  contentHash: Result.getOrThrow(orderSourceContentHashResult(value, updatedAt)),
+  occurredAt: `${updatedAt.slice(0, 23)}Z`,
+  observedAt: value.observedAt,
+  order: value,
+})
 
 const positionEvent = (
   sourceHash: string,
@@ -635,52 +651,126 @@ describePostgres('PostgreSQL execution persistence', () => {
   })
 
   test.each([
-    { name: 'with a nonzero nanosecond tail', retainedTimestamp: '2026-08-28T14:31:01.000900123Z' },
-    { name: 'with a zero nanosecond tail', retainedTimestamp: '2026-08-28T14:31:01.000900000Z' },
+    { name: 'with a nonzero nanosecond tail', retainedTimestamp: '2026-08-28T14:30:59.000900123Z' },
+    { name: 'with a zero nanosecond tail', retainedTimestamp: '2026-08-28T14:30:59.000900000Z' },
   ])('treats a matching REST microsecond order as the retained stream nanosecond version $name', async (fixture) => {
+    const restTimestamp = '2026-08-28T14:30:59.000900Z'
+    const retainedOrder = { ...order(), orderType: OrderType.Limit, limitPriceMicros: '100000000' }
+    const retained = versionedOrderEvent(fixture.retainedTimestamp, retainedOrder)
+    const rest = versionedOrderEvent(restTimestamp, retainedOrder)
     const result = await runtime.runPromise(
       Effect.gen(function* () {
         const events = yield* BrokerEventStore
         const sql = yield* PgClient.PgClient
-        const restTimestamp = '2026-08-28T14:31:01.000900Z'
-        const retainedOrder = { ...order(), observedAt: '2026-08-28T14:31:01.000Z' }
-        const retained = {
-          ...orderEvent(),
-          sourceEventId: `order:${retainedOrder.brokerOrderId}:${fixture.retainedTimestamp}`,
-          sourceTimestamp: fixture.retainedTimestamp,
-          contentHash: Result.getOrThrow(orderSourceContentHashResult(retainedOrder, fixture.retainedTimestamp)),
-          occurredAt: retainedOrder.observedAt,
-          observedAt: retainedOrder.observedAt,
-          order: retainedOrder,
-        }
-        const rest = {
-          ...retained,
-          sourceEventId: `order:${retainedOrder.brokerOrderId}:${restTimestamp}`,
-          sourceTimestamp: '2026-08-28T14:31:01.000900000Z',
-          contentHash: Result.getOrThrow(orderSourceContentHashResult(retainedOrder, restTimestamp)),
-        }
         const receipt = yield* events.ingest(retained)
         const complete = yield* events.completeHistory([rest])
         const replay = yield* events.ingest(rest)
-        const conflict = yield* events
-          .completeHistory([{ ...rest, order: { ...rest.order, status: OrderStatus.Canceled } }])
-          .pipe(Effect.flip)
+        const conflicts = yield* Effect.forEach(
+          [{ status: OrderStatus.Canceled }, { quantityAtoms: '4000000000' }, { limitPriceMicros: '101000000' }],
+          (change) =>
+            events
+              .completeHistory([versionedOrderEvent(restTimestamp, { ...retainedOrder, ...change })])
+              .pipe(Effect.flip),
+        )
         const rows = yield* sql`
           SELECT observed.status, observed.broker_updated_at
           FROM orders AS observed JOIN broker_events AS event USING (event_id)
           WHERE observed.account_id = ${accountId} AND observed.broker_order_id = ${retainedOrder.brokerOrderId}
           ORDER BY event.source_sequence
         `
-        return { receipt, complete, replay, conflict, rows }
+        return { receipt, complete, replay, conflicts, rows }
       }),
     )
-    expect(result.complete.size).toBe(0)
+    expect(result.complete).toEqual(new Set([rest.sourceEventId]))
     expect(result.replay).toEqual({ ...result.receipt, deduplicated: true, superseded: true })
-    expect(result.conflict).toMatchObject({
-      operation: 'ingest',
-      failure: 'conflict',
-    })
+    for (const conflict of result.conflicts)
+      expect(conflict).toMatchObject({ operation: 'ingest', failure: 'conflict' })
     expect(result.rows).toEqual([{ status: OrderStatus.New, broker_updated_at: fixture.retainedTimestamp }])
+  })
+
+  test('skips precision-equivalent order ingests when persisting a stable REST snapshot', async () => {
+    const { snapshot: base } = observedBrokerSnapshotFixture(accountId, observedAt, '2026-08-28T14:30:59.000900Z')
+    const orders = base.history.orders.rows.flatMap((row) =>
+      [0, 1].map((index) => ({
+        ...row,
+        value: {
+          ...row.value,
+          brokerOrderId: `order-${index}`,
+          clientOrderId: `client-order-${index}`,
+          filledQuantityAtoms: '0',
+          limitPriceMicros: '200000000',
+          status: AlpacaOrderStatus.Canceled,
+        },
+      })),
+    )
+    const snapshot = { ...base, history: { ...base.history, orders: { rows: orders, observedAt }, fills: [] } }
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const store = yield* makeExecutionPersistence(config)
+        const initialize = store.authorityGeneration.readOrInitializeObserveAuthority
+        if (initialize === undefined) throw new Error('Missing authority initializer')
+        yield* initialize({ generationHash: hash('precision-reconciliation'), maximum: Authority.Observe })
+        for (const { value, evidence } of orders) {
+          yield* store.events.ingest(
+            Result.getOrThrow(orderObservation({ ...value, updatedAt: '2026-08-28T14:30:59.000900123Z' }, evidence)),
+          )
+        }
+        const ingest = spyOn(store.events, 'ingest')
+        for (let pass = 0; pass < 2; pass++) {
+          const result = yield* persistStableSnapshot(store, snapshot, Effect.succeed(observedAt))
+          // These fixture orders have no strategy intents. Reconciliation still records them as discrepancies.
+          expect(result.report.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
+          expect(result.report.metrics.discrepancyCount).toBe(orders.length)
+          expect(result.brokerState.orders.map((order) => order.brokerOrderId)).toEqual(['order-0', 'order-1'])
+        }
+        expect(ingest.mock.calls.map(([input]) => input._tag)).toEqual(['Account', 'Account'])
+      }),
+    )
+  })
+
+  test('checks non-latest order versions without requiring a source row for precision equivalents', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const events = yield* BrokerEventStore
+        const history = versionedOrderEvent('2026-08-28T14:30:59.000100Z')
+        const retained = versionedOrderEvent('2026-08-28T14:30:59.000900123Z')
+        const restTimestamp = '2026-08-28T14:30:59.000900Z'
+        const rest = versionedOrderEvent(restTimestamp)
+        yield* events.ingest(history)
+        yield* events.ingest(retained)
+        const batch = [retained, history, rest]
+        expect(yield* events.completeHistory(batch)).toEqual(new Set(batch.map((input) => input.sourceEventId)))
+        const olderConflict = versionedOrderEvent(restTimestamp, { ...order(), quantityAtoms: '4000000000' })
+        const historyConflict = { ...history, contentHash: hash('conflicting historical order') }
+        const fillCollision = fillEvent(rest.sourceEventId, OrderSide.Buy, '1000000000', '100000000')
+        for (const conflictingBatch of [
+          [retained, olderConflict],
+          [retained, rest, olderConflict],
+          [retained, historyConflict],
+          [rest, fillCollision],
+        ]) {
+          const failure = yield* events.completeHistory(conflictingBatch).pipe(Effect.flip)
+          expect(failure).toMatchObject({ operation: 'ingest', failure: 'conflict' })
+        }
+      }),
+    )
+  })
+
+  test('rejects a reused REST source identity even when it matches the latest stream version', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const events = yield* BrokerEventStore
+        const restTimestamp = '2026-08-28T14:30:59.000900Z'
+        yield* events.ingest(versionedOrderEvent(restTimestamp, { ...order(), quantityAtoms: '4000000000' }))
+        yield* events.ingest(versionedOrderEvent('2026-08-28T14:30:59.000900123Z'))
+        const failure = yield* events.completeHistory([versionedOrderEvent(restTimestamp)]).pipe(Effect.flip)
+        expect(failure).toMatchObject({
+          operation: 'ingest',
+          failure: 'conflict',
+          message: expect.stringContaining('source identity was reused'),
+        })
+      }),
+    )
   })
 
   test('rejects an ambient transaction before running reconciliation ingestion', async () => {

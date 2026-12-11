@@ -7,6 +7,7 @@ import { marketHintRecoverySchedule } from './readiness'
 import { observeWorkerMemory, RuntimeIsolate, type RuntimeMemorySample } from '../../telemetry-memory'
 import type { LoadedRuntimeConfig } from '../../config/model'
 import type { NativeArrivalEpoch } from './native-arrival'
+import type { NativeArrivalCaptureWindow } from './native-arrival-schedule'
 import type { MarketSources } from './raw-events'
 import {
   KafkaMarketFailure,
@@ -24,6 +25,8 @@ export interface ProjectionWorkerNativeArrivalCaptureOptions {
     readonly postgres: { readonly url: string; readonly tls: boolean; readonly caPath: string }
   }
   readonly build: NativeArrivalEpoch['build']
+  readonly until?: string | undefined
+  readonly windows?: readonly NativeArrivalCaptureWindow[] | undefined
 }
 
 export interface ProjectionWorkerOptions {
@@ -36,6 +39,7 @@ export interface ProjectionWorkerOptions {
 type ProjectionWorkerOperation =
   | { readonly operation: 'check' | 'status' | 'stop' }
   | { readonly operation: 'cancel' }
+  | { readonly operation: 'entry-feature'; readonly query: IntradaySnapshotQuery }
   | { readonly operation: 'read'; readonly query: IntradaySnapshotQuery }
 export type ProjectionWorkerRequest =
   | (ProjectionWorkerOperation & { readonly id: number })
@@ -53,6 +57,7 @@ export type ProjectionWorkerResponse =
       readonly status: ProjectionStatus
     }
   | { readonly _tag: 'Checked'; readonly id: number; readonly status: ProjectionStatus }
+  | { readonly _tag: 'EntryFeature'; readonly id: number; readonly available: boolean }
   | { readonly _tag: 'Status'; readonly id: number; readonly value: ProjectionStatus }
   | { readonly _tag: 'Stopped'; readonly id: number }
   | {
@@ -81,6 +86,8 @@ export const projectionWorkerOptions = (
   nativeArrivalCapture?: {
     readonly database: Pick<LoadedRuntimeConfig, 'postgres' | 'operationTimeoutMs'>
     readonly build: NativeArrivalEpoch['build']
+    readonly until?: string | undefined
+    readonly windows?: readonly NativeArrivalCaptureWindow[] | undefined
   },
 ): ProjectionWorkerOptions => ({
   kafka: { ...kafka, password: Redacted.value(kafka.password) },
@@ -91,6 +98,8 @@ export const projectionWorkerOptions = (
     : {
         nativeArrivalCapture: {
           build: nativeArrivalCapture.build,
+          ...(nativeArrivalCapture.until === undefined ? {} : { until: nativeArrivalCapture.until }),
+          ...(nativeArrivalCapture.windows === undefined ? {} : { windows: nativeArrivalCapture.windows }),
           database: {
             operationTimeoutMs: nativeArrivalCapture.database.operationTimeoutMs,
             postgres: {
@@ -131,14 +140,17 @@ export const makeThreadedKafkaProjection = (
     let active: Connection | undefined
     const unavailable = (message: string, cause?: unknown) =>
       new KafkaMarketFailure({ operation: 'read', message, cause })
+    const failPending = (failure: KafkaMarketFailure) => {
+      for (const resume of pending.values()) resume(Effect.fail(failure))
+      pending.clear()
+    }
     const fail = (connection: Connection, failure: KafkaMarketFailure) => {
       if (active !== connection || connection.failed) return
       connection.failed = true
       memory.clear()
       terminal = failure
       Deferred.doneUnsafe(connection.ready, Exit.fail(failure))
-      for (const resume of pending.values()) resume(Effect.fail(failure))
-      pending.clear()
+      failPending(failure)
       if (established && !stopping) Queue.offerUnsafe(restart, undefined)
     }
     const open = Effect.gen(function* () {
@@ -172,7 +184,9 @@ export const makeThreadedKafkaProjection = (
           memory.receive(reply.memory)
           try {
             worker.postMessage({ operation: 'memory-ack' } satisfies ProjectionWorkerRequest)
-          } catch {}
+          } catch {
+            // Worker already terminated; ignore best-effort memory acknowledgement failure.
+          }
           return
         }
         if (reply._tag === 'Ready') {
@@ -218,6 +232,7 @@ export const makeThreadedKafkaProjection = (
     const close = (connection: Connection) =>
       Effect.gen(function* () {
         connection.detach()
+        failPending(terminal ?? unavailable('Kafka projection thread is stopped'))
         yield* Effect.promise(() => connection.worker.terminate())
         memory.clear()
       })
@@ -232,7 +247,7 @@ export const makeThreadedKafkaProjection = (
     const request = (message: Exclude<ProjectionWorkerOperation, { readonly operation: 'cancel' }>) =>
       Effect.callback<Reply, KafkaMarketFailure>((resume) => {
         const connection = active
-        if (connection === undefined || connection.failed || stopped) {
+        if (connection === undefined || connection.failed || stopped || (stopping && message.operation !== 'stop')) {
           resume(Effect.fail(terminal ?? unavailable('Kafka projection thread is stopped')))
           return
         }
@@ -261,6 +276,7 @@ export const makeThreadedKafkaProjection = (
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         stopping = true
+        failPending(terminal ?? unavailable('Kafka projection thread is stopped'))
         yield* request({ operation: 'stop' }).pipe(
           Effect.catchCause((cause) => Effect.logError('Kafka projection thread did not acknowledge shutdown', cause)),
           Effect.ensuring(Effect.suspend(() => (active === undefined ? Effect.void : close(active)))),
@@ -385,6 +401,14 @@ export const makeThreadedKafkaProjection = (
             : Effect.fail(unavailable('Kafka projection returned the wrong readiness response')),
         ),
       ),
+      hasEntryFeature: (query: IntradaySnapshotQuery) =>
+        request({ operation: 'entry-feature', query }).pipe(
+          Effect.flatMap((reply) =>
+            reply._tag === 'EntryFeature'
+              ? Effect.succeed(reply.available)
+              : Effect.fail(unavailable('Kafka projection returned the wrong entry feature response')),
+          ),
+        ),
       read,
       status: request({ operation: 'status' }).pipe(
         Effect.flatMap((reply) =>

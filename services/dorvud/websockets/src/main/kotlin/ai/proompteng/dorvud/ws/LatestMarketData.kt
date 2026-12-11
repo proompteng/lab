@@ -47,6 +47,18 @@ data class LatestMarketDataCoverage(
   val barSymbols: List<String> = emptyList(),
 )
 
+private val latestMarketDataJson = Json { ignoreUnknownKeys = true }
+private val utcInstantRegex = Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?Z$")
+
+internal fun latestPollDelayMs(
+  pollIntervalMs: Long,
+  startedAtMs: Long,
+  completedAtMs: Long,
+): Long {
+  val elapsedMs = (completedAtMs - startedAtMs).coerceAtLeast(0L)
+  return (pollIntervalMs - elapsedMs).coerceAtLeast(0L)
+}
+
 internal fun decodeLatestMarketData(
   body: String,
   channel: LatestMarketDataChannel,
@@ -54,8 +66,7 @@ internal fun decodeLatestMarketData(
   observedAt: Instant,
   maximumAgeMs: Long,
 ): List<AlpacaMessage> {
-  val json = Json { ignoreUnknownKeys = true }
-  val root = json.parseToJsonElement(body) as? JsonObject ?: error("latest response must be an object")
+  val root = latestMarketDataJson.parseToJsonElement(body) as? JsonObject ?: error("latest response must be an object")
   val values = root[channel.id] as? JsonObject ?: error("latest response lacks ${channel.id}")
   require(values.keys.all { it in symbols }) { "latest response contains an unrequested symbol" }
   return values.mapNotNull { (symbol, value) ->
@@ -67,7 +78,7 @@ internal fun decodeLatestMarketData(
     val timestamp: String
     when (channel) {
       LatestMarketDataChannel.Quotes -> {
-        val quote = json.decodeFromJsonElement(AlpacaQuote.serializer(), normalized)
+        val quote = latestMarketDataJson.decodeFromJsonElement(AlpacaQuote.serializer(), normalized)
         require(listOf(quote.bidPrice, quote.askPrice, quote.bidSize, quote.askSize).all { it.isFinite() && it >= 0 }) {
           "latest response has invalid quote prices or sizes"
         }
@@ -75,7 +86,7 @@ internal fun decodeLatestMarketData(
         timestamp = quote.timestamp
       }
       LatestMarketDataChannel.Trades -> {
-        val trade = json.decodeFromJsonElement(AlpacaTrade.serializer(), normalized)
+        val trade = latestMarketDataJson.decodeFromJsonElement(AlpacaTrade.serializer(), normalized)
         require(trade.price.isFinite() && trade.price > 0 && trade.size.isFinite() && trade.size > 0) {
           "latest response has an invalid trade"
         }
@@ -83,7 +94,7 @@ internal fun decodeLatestMarketData(
         timestamp = trade.timestamp
       }
       LatestMarketDataChannel.Bars -> {
-        val bar = json.decodeFromJsonElement(AlpacaBar.serializer(), normalized)
+        val bar = latestMarketDataJson.decodeFromJsonElement(AlpacaBar.serializer(), normalized)
         require(
           listOf(bar.open, bar.high, bar.low, bar.close).all { it.isFinite() && it > 0 } &&
             bar.volume.isFinite() && bar.volume >= 0 && bar.low <= minOf(bar.open, bar.close) &&
@@ -95,7 +106,7 @@ internal fun decodeLatestMarketData(
         timestamp = bar.timestamp
       }
     }
-    require(Regex("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?Z$").matches(timestamp)) {
+    require(utcInstantRegex.matches(timestamp)) {
       "latest timestamp must be a UTC instant"
     }
     val eventAt = Instant.parse(timestamp)
@@ -151,6 +162,16 @@ internal class LatestMarketDataPoller(
   suspend fun poll(
     sequence: (String) -> Long,
     publish: suspend (Envelope<JsonElement>) -> Unit,
+  ) = pollBatch(sequence) { envelopes, onAcknowledged ->
+    for (envelope in envelopes) {
+      publish(envelope)
+      onAcknowledged(envelope)
+    }
+  }
+
+  suspend fun pollBatch(
+    sequence: (String) -> Long,
+    publishBatch: suspend (List<Envelope<JsonElement>>, (Envelope<JsonElement>) -> Unit) -> Unit,
   ) {
     val errors = ConcurrentHashMap<String, String>()
     coroutineScope {
@@ -167,15 +188,23 @@ internal class LatestMarketDataPoller(
                     }
                   val observedAt = Instant.ofEpochMilli(nowMs())
                   val messages = decodeLatestMarketData(body, channel, symbols(channel).toSet(), observedAt, config.maximumAgeMs)
-                  for (message in messages) {
-                    val envelope =
-                      requireNotNull(AlpacaMapper.toEnvelope(message, AlpacaMarketType.EQUITY, "iex", EquityFeed.Iex, sequence))
-                        .copy(ingestTs = observedAt, source = LATEST_REST_SOURCE)
-                    val key = channel.id to envelope.symbol
-                    val previous = acknowledged[key]
-                    if (previous != null && (envelope.eventTs.isBefore(previous.eventTs) || envelope.payload == previous.payload)) continue
-                    publish(envelope)
-                    acknowledged[key] = envelope
+                  val pending =
+                    messages.mapNotNull { message ->
+                      val envelope =
+                        requireNotNull(AlpacaMapper.toEnvelope(message, AlpacaMarketType.EQUITY, "iex", EquityFeed.Iex, sequence))
+                          .copy(ingestTs = observedAt, source = LATEST_REST_SOURCE)
+                      val key = channel.id to envelope.symbol
+                      val previous = acknowledged[key]
+                      if (previous != null && (envelope.eventTs.isBefore(previous.eventTs) || envelope.payload == previous.payload)) {
+                        null
+                      } else {
+                        envelope
+                      }
+                    }
+                  if (pending.isNotEmpty()) {
+                    publishBatch(pending) { envelope ->
+                      acknowledged[channel.id to envelope.symbol] = envelope
+                    }
                   }
                   true
                 }
