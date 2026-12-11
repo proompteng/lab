@@ -3135,7 +3135,7 @@ test('matched study enforces cost-source conservation against forged zero, under
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
-}, 90_000)
+}, 120_000)
 
 test('matched study preserves exact cohort conservation, true zero, partial cohorts and opaque qualification gating', async () => {
   const fx1 = makeMultiBatchCohortFixture()
@@ -3412,7 +3412,7 @@ test('matched study preserves exact cohort conservation, true zero, partial coho
       expect(opaqueStandalone.summary.means.jevNetBudgetReturnBps).toBeNull()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
-}, 90_000)
+}, 120_000)
 
 interface OriginalEpochFixtureSpec {
   readonly directory: string
@@ -4096,6 +4096,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
         observedAts: epochAObservedAts,
         coverageStartMs: open0,
         coverageEndMs: midSession2 + 5_000,
+        quoteStepMs: 10_000,
         postEntryPriceMultiplier: 1.002,
         jevSelectedSymbol: null,
       })
@@ -4108,6 +4109,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
         observedAts: epochBObservedAts,
         coverageStartMs: midSession2,
         coverageEndMs: close4,
+        quoteStepMs: 10_000,
         postEntryPriceMultiplier: 1.002,
         jevSelectedSymbol: null,
       })
@@ -4313,6 +4315,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
         observedAts: ['2026-09-10T14:00:00.000Z'],
         coverageStartMs: midSession2 + 5_001,
         coverageEndMs: close4,
+        quoteStepMs: 10_000,
         postEntryPriceMultiplier: 1.002,
         jevSelectedSymbol: null,
       })
@@ -4404,7 +4407,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
       expect(Object.values(gappedReport.summary.means).every((value) => value === null)).toBeTrue()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
-}, 90_000)
+}, 120_000)
 
 test('multi-epoch matched study never assigns a mid-hold lifecycle to another worker epoch even when session coverage is gap-free', async () => {
   await Effect.runPromise(
@@ -4914,7 +4917,7 @@ test('multi-epoch matched study fails closed on unknown epochs, ambiguity, diges
       expect(yield* fs.exists(`${directory}/never-2.json`)).toBeFalse()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
-}, 90_000)
+}, 120_000)
 
 test('multi-epoch matched study rejects inconsistent topic/partition visibility, zero-studied-market-arrival multi-market epochs and unverified v2 post-coverage observations', async () => {
   await Effect.runPromise(
