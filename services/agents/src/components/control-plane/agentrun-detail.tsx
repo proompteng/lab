@@ -1,6 +1,5 @@
 import { Link } from '@tanstack/react-router'
 import {
-  AlertCircleIcon,
   BoxesIcon,
   CalendarClockIcon,
   CheckCircle2Icon,
@@ -10,7 +9,6 @@ import {
   FileArchiveIcon,
   FileJsonIcon,
   FileTextIcon,
-  GitBranchIcon,
   HistoryIcon,
   ListChecksIcon,
   LoaderCircleIcon,
@@ -30,7 +28,6 @@ import {
   badgeVariantForPhase,
   extractAgentRunDetail,
   formatDateTime,
-  formatRelativeAge,
   type AgentRunConditionSummary,
   type AgentRunDetailModel,
   type AgentRunRuntimeLink,
