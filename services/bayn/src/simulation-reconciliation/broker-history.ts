@@ -1,4 +1,4 @@
-import { Chunk, Effect, HashSet, Result, Schedule, pipe } from 'effect'
+import { Effect, HashSet, Result, Schedule, pipe } from 'effect'
 
 import {
   OrderCollection,
@@ -15,6 +15,7 @@ import type { AccountActivityCut } from '../broker/activities'
 import { type BrokerReadError } from '../broker/alpaca/failures'
 import { canonicalHashV1Result } from '../hash'
 import {
+  compareText,
   fillsPageSize,
   historyHashFailure,
   normalizeTimestamp,
@@ -52,119 +53,99 @@ type FillPageDecision =
   | { readonly _tag: 'Continue'; readonly state: FillPaginationState }
   | { readonly _tag: 'Complete'; readonly rows: readonly Observed<FillActivity>[] }
 
-interface OrderPageAccumulator {
-  readonly rows: Chunk.Chunk<Observed<BrokerOrder>>
-  readonly ids: HashSet.HashSet<string>
-  readonly previousSubmittedAt: string | undefined
-  readonly oldestGroupStart: number
+interface ValidatedOrderPage {
+  readonly rows: readonly Observed<BrokerOrder>[]
+  readonly retainedCount: number
+  readonly complete: boolean
+  readonly nextCursor: string | undefined
+  readonly observedAt: string
 }
 
-interface FillPageAccumulator {
-  readonly rows: Chunk.Chunk<Observed<FillActivity>>
-  readonly ids: HashSet.HashSet<string>
-}
-
-const initialOrderPaginationState = (): OrderPaginationState => ({
-  rows: [],
-  ids: HashSet.empty(),
-  cursor: undefined,
-  previousSubmittedAt: undefined,
-  observedAt: undefined,
-})
-
-const initialFillPaginationState = (): FillPaginationState => ({ rows: [], ids: HashSet.empty(), cursor: undefined })
-
-export const decideOrderPage = (
-  state: OrderPaginationState,
+const validateOrderPage = (
+  hasId: (id: string) => boolean,
+  cursor: string | undefined,
+  previousSubmittedAt: string | undefined,
+  stateObservedAt: string | undefined,
   limit: number,
   page: ReadResult<readonly BrokerOrder[]>,
-): Result.Result<OrderPageDecision, ReconciliationError> => {
+): Result.Result<ValidatedOrderPage, ReconciliationError> => {
   const observedAt =
-    state.observedAt === undefined || page.evidence.observedAt > state.observedAt
+    stateObservedAt === undefined || page.evidence.observedAt > stateObservedAt
       ? page.evidence.observedAt
-      : state.observedAt
+      : stateObservedAt
   if (page.value.length > limit) {
     return Result.fail(paginationFailure('OrderPageTooLarge', 'Alpaca returned more orders than requested'))
   }
   if (page.value.length === 0) {
-    return Result.succeed({ _tag: 'Complete', read: { rows: state.rows, observedAt: state.observedAt ?? observedAt } })
+    return Result.succeed({
+      rows: [],
+      retainedCount: 0,
+      complete: true,
+      nextCursor: undefined,
+      observedAt: stateObservedAt ?? observedAt,
+    })
   }
-  const pageResult = page.value.reduce<Result.Result<OrderPageAccumulator, ReconciliationError>>(
-    (result, order) => {
-      if (Result.isFailure(result)) return result
-      const submittedAt = order.submittedAt
-      if (submittedAt === undefined) {
-        return Result.fail(
-          paginationFailure('OrderSubmittedAtMissing', `Alpaca order ${order.brokerOrderId} is missing submitted_at`),
-        )
+  const pageRows: Observed<BrokerOrder>[] = []
+  const pageIds = new Set<string>()
+  let normalizedPrevious: string | undefined
+  let normalizedCursor: string | undefined
+  let oldestGroupStart = 0
+  let pageOrderCount = 0
+  for (let index = 0; index < page.value.length; index += 1) {
+    const order = page.value[index]!
+    const submittedAt = order.submittedAt
+    if (submittedAt === undefined) {
+      return Result.fail(
+        paginationFailure('OrderSubmittedAtMissing', `Alpaca order ${order.brokerOrderId} is missing submitted_at`),
+      )
+    }
+    const normalizedSubmittedAt = normalizeTimestamp('order-timestamp', order.brokerOrderId, submittedAt)
+    if (Result.isFailure(normalizedSubmittedAt)) return Result.fail(normalizedSubmittedAt.failure)
+    if (index === 0) {
+      if (previousSubmittedAt !== undefined) {
+        const parsedPrevious = normalizeTimestamp('order-timestamp', order.brokerOrderId, previousSubmittedAt)
+        if (Result.isFailure(parsedPrevious)) return Result.fail(parsedPrevious.failure)
+        normalizedPrevious = parsedPrevious.success
       }
-      const previousSubmittedAt = result.success.previousSubmittedAt
-      const normalizedSubmittedAt = normalizeTimestamp('order-timestamp', order.brokerOrderId, submittedAt)
-      if (Result.isFailure(normalizedSubmittedAt)) return Result.fail(normalizedSubmittedAt.failure)
-      const normalizedPrevious =
-        previousSubmittedAt === undefined
-          ? undefined
-          : normalizeTimestamp('order-timestamp', order.brokerOrderId, previousSubmittedAt)
-      if (normalizedPrevious !== undefined && Result.isFailure(normalizedPrevious)) {
-        return Result.fail(normalizedPrevious.failure)
+      if (cursor !== undefined) {
+        const parsedCursor = normalizeTimestamp('order-timestamp', order.brokerOrderId, cursor)
+        if (Result.isFailure(parsedCursor)) return Result.fail(parsedCursor.failure)
+        normalizedCursor = parsedCursor.success
       }
-      const normalizedCursor =
-        state.cursor === undefined
-          ? undefined
-          : normalizeTimestamp('order-timestamp', order.brokerOrderId, state.cursor)
-      if (normalizedCursor !== undefined && Result.isFailure(normalizedCursor)) {
-        return Result.fail(normalizedCursor.failure)
-      }
-      if (
-        normalizedPrevious !== undefined &&
-        Result.isSuccess(normalizedPrevious) &&
-        normalizedSubmittedAt.success > normalizedPrevious.success
-      ) {
-        return Result.fail(paginationFailure('OrderHistoryNotDescending', 'Alpaca order history is not descending'))
-      }
-      if (
-        normalizedCursor !== undefined &&
-        Result.isSuccess(normalizedCursor) &&
-        normalizedSubmittedAt.success >= normalizedCursor.success
-      ) {
-        return Result.fail(
-          paginationFailure('OrderTimestampCursorDidNotAdvance', 'Alpaca order timestamp cursor did not advance'),
-        )
-      }
-      if (HashSet.has(result.success.ids, order.brokerOrderId)) {
-        return Result.fail(paginationFailure('DuplicateOrder', `duplicate Alpaca order ${order.brokerOrderId}`))
-      }
-      const rows = Chunk.append(result.success.rows, { value: order, evidence: page.evidence })
-      return Result.succeed({
-        rows,
-        ids: HashSet.add(result.success.ids, order.brokerOrderId),
-        previousSubmittedAt: submittedAt,
-        oldestGroupStart:
-          normalizedPrevious !== undefined &&
-          Result.isSuccess(normalizedPrevious) &&
-          normalizedSubmittedAt.success === normalizedPrevious.success
-            ? result.success.oldestGroupStart
-            : Chunk.size(result.success.rows),
-      })
-    },
-    Result.succeed({
-      rows: Chunk.empty(),
-      ids: state.ids,
-      previousSubmittedAt: state.previousSubmittedAt,
-      oldestGroupStart: 0,
-    }),
-  )
-  if (Result.isFailure(pageResult)) return Result.fail(pageResult.failure)
-  const pageRows = Chunk.toReadonlyArray(pageResult.success.rows)
-  const pageOrderCount = page.value.reduce((count, order) => count + 1 + (order.legs?.length ?? 0), 0)
-  if (pageOrderCount < limit)
-    return Result.succeed({ _tag: 'Complete', read: { rows: [...state.rows, ...pageRows], observedAt } })
+    }
+    if (normalizedPrevious !== undefined && normalizedSubmittedAt.success > normalizedPrevious) {
+      return Result.fail(paginationFailure('OrderHistoryNotDescending', 'Alpaca order history is not descending'))
+    }
+    if (normalizedCursor !== undefined && normalizedSubmittedAt.success >= normalizedCursor) {
+      return Result.fail(
+        paginationFailure('OrderTimestampCursorDidNotAdvance', 'Alpaca order timestamp cursor did not advance'),
+      )
+    }
+    if (hasId(order.brokerOrderId) || pageIds.has(order.brokerOrderId)) {
+      return Result.fail(paginationFailure('DuplicateOrder', `duplicate Alpaca order ${order.brokerOrderId}`))
+    }
+    if (normalizedPrevious === undefined || normalizedSubmittedAt.success !== normalizedPrevious) {
+      oldestGroupStart = pageRows.length
+    }
+    pageIds.add(order.brokerOrderId)
+    pageRows.push({ value: order, evidence: page.evidence })
+    normalizedPrevious = normalizedSubmittedAt.success
+    pageOrderCount += 1 + (order.legs?.length ?? 0)
+  }
+  if (pageOrderCount < limit) {
+    return Result.succeed({
+      rows: pageRows,
+      retainedCount: pageRows.length,
+      complete: true,
+      nextCursor: undefined,
+      observedAt,
+    })
+  }
   // Alpaca orders pages descend by submission time; exclusive `until` excludes every sibling at its timestamp.
   // Defer the entire oldest group so the next page can enumerate hidden siblings before retaining that group.
   // Unique timestamps reread one boundary row per full page. A full one-timestamp page cannot prove completeness.
-  const retained = pageRows.slice(0, pageResult.success.oldestGroupStart)
-  const next = retained.at(-1)?.value.submittedAt
-  if (next === undefined || next === state.cursor) {
+  const next = oldestGroupStart > 0 ? pageRows[oldestGroupStart - 1]?.value.submittedAt : undefined
+  if (next === undefined || next === cursor) {
     return Result.fail(
       paginationFailure(
         'OrderCursorDidNotAdvance',
@@ -172,19 +153,81 @@ export const decideOrderPage = (
       ),
     )
   }
-  let ids = pageResult.success.ids
-  for (const deferred of pageRows.slice(pageResult.success.oldestGroupStart))
-    ids = HashSet.remove(ids, deferred.value.brokerOrderId)
+  return Result.succeed({
+    rows: pageRows,
+    retainedCount: oldestGroupStart,
+    complete: false,
+    nextCursor: next,
+    observedAt,
+  })
+}
+
+export const decideOrderPage = (
+  state: OrderPaginationState,
+  limit: number,
+  page: ReadResult<readonly BrokerOrder[]>,
+): Result.Result<OrderPageDecision, ReconciliationError> => {
+  const validated = validateOrderPage(
+    (id) => HashSet.has(state.ids, id),
+    state.cursor,
+    state.previousSubmittedAt,
+    state.observedAt,
+    limit,
+    page,
+  )
+  if (Result.isFailure(validated)) return Result.fail(validated.failure)
+  const { rows: pageRows, retainedCount, complete, nextCursor, observedAt } = validated.success
+  if (complete) {
+    return Result.succeed({
+      _tag: 'Complete',
+      read: { rows: pageRows.length === 0 ? state.rows : [...state.rows, ...pageRows], observedAt },
+    })
+  }
+  const retained = pageRows.slice(0, retainedCount)
+  let ids = state.ids
+  for (const row of retained) ids = HashSet.add(ids, row.value.brokerOrderId)
   return Result.succeed({
     _tag: 'Continue',
     state: {
       rows: [...state.rows, ...retained],
       ids,
-      cursor: next,
-      previousSubmittedAt: next,
+      cursor: nextCursor,
+      previousSubmittedAt: nextCursor,
       observedAt,
     },
   })
+}
+
+interface ValidatedFillPage {
+  readonly rows: readonly Observed<FillActivity>[]
+  readonly nextCursor: string | undefined
+}
+
+const validateFillPage = (
+  hasId: (id: string) => boolean,
+  cursor: string | undefined,
+  pageSize: number,
+  page: ReadResult<{ readonly items: readonly FillActivity[]; readonly nextPageToken?: string }>,
+): Result.Result<ValidatedFillPage, ReconciliationError> => {
+  if (page.value.items.length > pageSize) {
+    return Result.fail(paginationFailure('FillPageTooLarge', 'Alpaca returned more fills than requested'))
+  }
+  const pageRows: Observed<FillActivity>[] = []
+  const pageIds = new Set<string>()
+  for (const fill of page.value.items) {
+    if (hasId(fill.activityId) || pageIds.has(fill.activityId)) {
+      return Result.fail(paginationFailure('DuplicateFill', `duplicate Alpaca fill ${fill.activityId}`))
+    }
+    pageIds.add(fill.activityId)
+    pageRows.push({ value: fill, evidence: page.evidence })
+  }
+  const next = page.value.nextPageToken
+  if (next === undefined) return Result.succeed({ rows: pageRows, nextCursor: undefined })
+  const last = page.value.items[page.value.items.length - 1]?.activityId
+  if (page.value.items.length === 0 || next === cursor || next !== last) {
+    return Result.fail(paginationFailure('FillCursorDidNotAdvance', 'Alpaca fill cursor did not advance'))
+  }
+  return Result.succeed({ rows: pageRows, nextCursor: next })
 }
 
 export const decideFillPage = (
@@ -192,35 +235,20 @@ export const decideFillPage = (
   pageSize: number,
   page: ReadResult<{ readonly items: readonly FillActivity[]; readonly nextPageToken?: string }>,
 ): Result.Result<FillPageDecision, ReconciliationError> => {
-  if (page.value.items.length > pageSize) {
-    return Result.fail(paginationFailure('FillPageTooLarge', 'Alpaca returned more fills than requested'))
-  }
-  const pageResult = page.value.items.reduce<Result.Result<FillPageAccumulator, ReconciliationError>>(
-    (result, fill) => {
-      if (Result.isFailure(result)) return result
-      if (HashSet.has(result.success.ids, fill.activityId)) {
-        return Result.fail(paginationFailure('DuplicateFill', `duplicate Alpaca fill ${fill.activityId}`))
-      }
-      const rows = Chunk.append(result.success.rows, { value: fill, evidence: page.evidence })
-      return Result.succeed({ rows, ids: HashSet.add(result.success.ids, fill.activityId) })
-    },
-    Result.succeed({ rows: Chunk.empty(), ids: state.ids }),
-  )
-  if (Result.isFailure(pageResult)) return Result.fail(pageResult.failure)
-  const rows = [...state.rows, ...Chunk.toReadonlyArray(pageResult.success.rows)]
-  const next = page.value.nextPageToken
-  if (next === undefined) return Result.succeed({ _tag: 'Complete', rows })
-  const last = page.value.items[page.value.items.length - 1]?.activityId
-  if (page.value.items.length === 0 || next === state.cursor || next !== last) {
-    return Result.fail(paginationFailure('FillCursorDidNotAdvance', 'Alpaca fill cursor did not advance'))
-  }
+  const validated = validateFillPage((id) => HashSet.has(state.ids, id), state.cursor, pageSize, page)
+  if (Result.isFailure(validated)) return Result.fail(validated.failure)
+  const { rows: pageRows, nextCursor } = validated.success
+  const rows = [...state.rows, ...pageRows]
+  if (nextCursor === undefined) return Result.succeed({ _tag: 'Complete', rows })
+  let ids = state.ids
+  for (const row of pageRows) ids = HashSet.add(ids, row.value.activityId)
   return Result.succeed({
     _tag: 'Continue',
-    state: { rows, ids: pageResult.success.ids, cursor: next },
+    state: { rows, ids, cursor: nextCursor },
   })
 }
 
-const orderPageConcurrency = 4
+const orderPageConcurrency = 8
 
 const readOrderPages = (
   read: BrokerReadShape,
@@ -244,77 +272,97 @@ const readOrderPages = (
         until: pageUntil,
       })
 
+    const rows: Observed<BrokerOrder>[] = []
+    const ids = new Set<string>()
+    let cursor: string | undefined
+    let previousSubmittedAt: string | undefined
+    let observedAt: string | undefined
+    const cursors: string[] = []
+
+    const applyPage = (page: ReadResult<readonly BrokerOrder[]>) =>
+      Effect.fromResult(
+        validateOrderPage((id) => ids.has(id), cursor, previousSubmittedAt, observedAt, limit, page),
+      ).pipe(
+        Effect.map((validated) => {
+          observedAt = validated.observedAt
+          for (let index = 0; index < validated.retainedCount; index += 1) {
+            const row = validated.rows[index]!
+            rows.push(row)
+            ids.add(row.value.brokerOrderId)
+          }
+          if (validated.complete) return true
+          cursor = validated.nextCursor
+          previousSubmittedAt = validated.nextCursor
+          if (cursor !== undefined) cursors.push(cursor)
+          return false
+        }),
+      )
+
     const firstPage = yield* fetchPage(until)
     const recentOrders: ReadResult<readonly BrokerOrder[]> = {
       value: firstPage.value.slice(0, 1),
       evidence: firstPage.evidence,
     }
-    const firstDecision = yield* Effect.fromResult(decideOrderPage(initialOrderPaginationState(), limit, firstPage))
-    if (firstDecision._tag === 'Complete') {
-      return { history: firstDecision.read, recentOrders, cursors: [] }
+    if (yield* applyPage(firstPage)) {
+      return { history: { rows, observedAt: observedAt ?? firstPage.evidence.observedAt }, recentOrders, cursors: [] }
     }
 
-    let state = firstDecision.state
-    const cursors: string[] = state.cursor === undefined ? [] : [state.cursor]
-
-    if (cursorHints.length > 0 && state.cursor === cursorHints[0]) {
+    if (cursorHints.length > 0 && cursor === cursorHints[0]) {
       const prefetched = yield* Effect.forEach(cursorHints, fetchPage, { concurrency: orderPageConcurrency })
       for (const [index, page] of prefetched.entries()) {
-        if (state.cursor !== cursorHints[index]) break
-        const decision = yield* Effect.fromResult(decideOrderPage(state, limit, page))
-        if (decision._tag === 'Complete') {
-          return { history: decision.read, recentOrders, cursors }
+        if (cursor !== cursorHints[index]) break
+        if (yield* applyPage(page)) {
+          return { history: { rows, observedAt: observedAt ?? page.evidence.observedAt }, recentOrders, cursors }
         }
-        state = decision.state
-        if (state.cursor !== undefined) cursors.push(state.cursor)
       }
     }
 
     while (true) {
-      const page = yield* fetchPage(state.cursor ?? until)
-      const decision = yield* Effect.fromResult(decideOrderPage(state, limit, page))
-      if (decision._tag === 'Complete') {
-        return { history: decision.read, recentOrders, cursors }
+      const page = yield* fetchPage(cursor ?? until)
+      if (yield* applyPage(page)) {
+        return { history: { rows, observedAt: observedAt ?? page.evidence.observedAt }, recentOrders, cursors }
       }
-      state = decision.state
-      if (state.cursor !== undefined) cursors.push(state.cursor)
     }
   })
 
 const readFillPages = (
   read: BrokerReadShape,
   until: string,
-  state: FillPaginationState,
 ): Effect.Effect<
   { readonly rows: readonly Observed<FillActivity>[]; readonly recentFills: ReadResult<FillActivityPage> },
   BrokerReadError | ReconciliationError
-> => {
-  const pageSize = fillsPageSize
-  return Effect.suspend(() =>
-    read.fillActivities({
-      direction: SortDirection.Ascending,
-      pageSize,
-      until,
-      ...(state.cursor === undefined ? {} : { pageToken: state.cursor }),
-    }),
-  ).pipe(
-    Effect.flatMap((page) =>
-      Effect.gen(function* () {
-        const decision = yield* Effect.fromResult(decideFillPage(state, pageSize, page))
-        if (decision._tag === 'Continue') return yield* readFillPages(read, until, decision.state)
-        const latest = decision.rows.at(-1)
+> =>
+  Effect.gen(function* () {
+    const pageSize = fillsPageSize
+    const rows: Observed<FillActivity>[] = []
+    const ids = new Set<string>()
+    let cursor: string | undefined
+    while (true) {
+      const page = yield* read.fillActivities({
+        direction: SortDirection.Ascending,
+        pageSize,
+        until,
+        ...(cursor === undefined ? {} : { pageToken: cursor }),
+      })
+      const validated = yield* Effect.fromResult(validateFillPage((id) => ids.has(id), cursor, pageSize, page))
+      for (const row of validated.rows) {
+        rows.push(row)
+        ids.add(row.value.activityId)
+      }
+      if (validated.nextCursor === undefined) {
+        const latest = rows.at(-1)
         return {
-          rows: decision.rows,
+          rows,
           recentFills: {
             value:
               latest === undefined ? { items: [] } : { items: [latest.value], nextPageToken: latest.value.activityId },
             evidence: latest?.evidence ?? page.evidence,
           },
         }
-      }),
-    ),
-  )
-}
+      }
+      cursor = validated.nextCursor
+    }
+  })
 
 export const readFeePages = (
   read: BrokerReadShape,
@@ -381,15 +429,11 @@ const readHistory = (
       orders: readOrderPages(read, until, orderCursorHints),
       activities:
         paperActivities === undefined
-          ? Effect.all(
-              { fills: readFillPages(read, until, initialFillPaginationState()), fees: readFeePages(read) },
-              { concurrency: 2 },
-            ).pipe(Effect.map((activities) => ({ ...activities, pendingCashFeeCount: 0 })))
+          ? Effect.all({ fills: readFillPages(read, until), fees: readFeePages(read) }, { concurrency: 2 }).pipe(
+              Effect.map((activities) => ({ ...activities, pendingCashFeeCount: 0 })),
+            )
           : paperActivities._tag === 'RetainedFees'
-            ? Effect.all(
-                { fills: readFillPages(read, until, initialFillPaginationState()), fees: paperActivities.read },
-                { concurrency: 2 },
-              ).pipe(
+            ? Effect.all({ fills: readFillPages(read, until), fees: paperActivities.read }, { concurrency: 2 }).pipe(
                 Effect.map(({ fills, fees: { fees, pendingCashFeeCount } }) => ({
                   fills,
                   fees,
@@ -428,7 +472,7 @@ const historyHashResult = (history: BrokerHistory): Result.Result<string, Histor
         schemaVersion: 'bayn.paper-broker-history.v2',
         fees: history.fees
           .map(({ value }) => value)
-          .sort((left, right) => left.activityId.localeCompare(right.activityId)),
+          .sort((left, right) => compareText(left.activityId, right.activityId)),
         orders: history.orders.rows
           .map(({ value }) => {
             const { observedAt: _observedAt, legs, ...material } = value
@@ -437,10 +481,10 @@ const historyHashResult = (history: BrokerHistory): Result.Result<string, Histor
               ...(legs === undefined ? {} : { legs: legs.map(({ observedAt: _legObservedAt, ...leg }) => leg) }),
             }
           })
-          .sort((left, right) => left.brokerOrderId.localeCompare(right.brokerOrderId)),
+          .sort((left, right) => compareText(left.brokerOrderId, right.brokerOrderId)),
         fills: history.fills
           .map(({ value }) => value)
-          .sort((left, right) => left.activityId.localeCompare(right.activityId)),
+          .sort((left, right) => compareText(left.activityId, right.activityId)),
       }),
       catch: (cause): HistoryHashFailure => ({ _tag: 'HistoryMaterializationFailed', cause }),
     }),
@@ -452,15 +496,18 @@ const historyHashResult = (history: BrokerHistory): Result.Result<string, Histor
     ),
   )
 
-export const decideStableHistory = (
+const decideStableHistoryWithHash = (
   before: BrokerHistory,
   after: BrokerHistory,
-): Result.Result<BrokerHistory, ReconciliationError> =>
+  knownBeforeHash?: string,
+): Result.Result<{ readonly history: BrokerHistory; readonly historyHash: string }, ReconciliationError> =>
   Result.gen(function* () {
-    const beforeHash = yield* pipe(
-      historyHashResult(before),
-      Result.mapError((error) => historyHashFailure('before', error)),
-    )
+    const beforeHash =
+      knownBeforeHash ??
+      (yield* pipe(
+        historyHashResult(before),
+        Result.mapError((error) => historyHashFailure('before', error)),
+      ))
     const afterHash = yield* pipe(
       historyHashResult(after),
       Result.mapError((error) => historyHashFailure('after', error)),
@@ -473,11 +520,11 @@ export const decideStableHistory = (
       filledByOrder.set(fill.brokerOrderId, (filledByOrder.get(fill.brokerOrderId) ?? 0n) + BigInt(fill.quantityAtoms))
     }
     for (const { value: order } of after.orders.rows) {
-      for (const [index, member] of [order, ...(order.legs ?? [])].entries()) {
+      const checkMember = (member: BrokerOrder, isLeg: boolean): Result.Result<void, ReconciliationError> => {
         const orderQuantity = BigInt(member.filledQuantityAtoms)
         const fillQuantity = filledByOrder.get(member.brokerOrderId) ?? 0n
         if (orderQuantity !== fillQuantity) {
-          return yield* Result.fail(
+          return Result.fail(
             new ReconciliationError({
               operation: 'snapshot',
               message: 'broker order quantities and fill activities have not converged',
@@ -490,17 +537,28 @@ export const decideStableHistory = (
                     : fillQuantity < orderQuantity
                       ? FillActivityRelation.BelowOrder
                       : FillActivityRelation.AboveOrder,
-                  orderRole: index === 0 ? FillMismatchOrderRole.Order : FillMismatchOrderRole.Leg,
+                  orderRole: isLeg ? FillMismatchOrderRole.Leg : FillMismatchOrderRole.Order,
                   orderStatus: member.status,
                 },
               },
             }),
           )
         }
+        return Result.succeed(undefined)
+      }
+      yield* checkMember(order, false)
+      if (order.legs !== undefined) {
+        for (const leg of order.legs) yield* checkMember(leg, true)
       }
     }
-    return after
+    return { history: after, historyHash: afterHash }
   })
+
+export const decideStableHistory = (
+  before: BrokerHistory,
+  after: BrokerHistory,
+): Result.Result<BrokerHistory, ReconciliationError> =>
+  Result.map(decideStableHistoryWithHash(before, after), ({ history }) => history)
 
 export const readBrokerSnapshotOnce = (
   read: BrokerReadShape,
@@ -508,6 +566,7 @@ export const readBrokerSnapshotOnce = (
   previous: BrokerHistory | undefined,
   paperActivities?: ReadPaperActivities,
   orderCursorHints: readonly string[] = [],
+  previousHistoryHash?: string,
 ): Effect.Effect<
   {
     readonly snapshot: StableBrokerSnapshot
@@ -515,6 +574,7 @@ export const readBrokerSnapshotOnce = (
     readonly recentFills: ReadResult<FillActivityPage>
     readonly pendingCashFeeCount: number
     readonly orderPageCursors: readonly string[]
+    readonly historyHash: string
   },
   BrokerReadError | ReconciliationError
 > =>
@@ -522,9 +582,11 @@ export const readBrokerSnapshotOnce = (
     const beforeUntil = yield* now
     let before: BrokerHistory
     let afterCursorHints: readonly string[]
+    let beforeHash: string | undefined
     if (previous !== undefined) {
       before = previous
       afterCursorHints = orderCursorHints
+      beforeHash = previousHistoryHash
     } else {
       const beforeRead = yield* readHistory(read, beforeUntil, paperActivities, orderCursorHints)
       before = beforeRead.history
@@ -533,7 +595,9 @@ export const readBrokerSnapshotOnce = (
     const [account, positions] = yield* Effect.all([read.account, read.positions], { concurrency: 2 })
     const afterUntil = yield* now
     const after = yield* readHistory(read, afterUntil, paperActivities, afterCursorHints)
-    const history = yield* Effect.fromResult(decideStableHistory(before, after.history))
+    const { history, historyHash } = yield* Effect.fromResult(
+      decideStableHistoryWithHash(before, after.history, beforeHash),
+    )
     // Project recent-history probes only from the complete, verified after-cut. Retain the actual page's
     // response evidence, including empty history, instead of issuing independent overlapping HTTP reads.
     return {
@@ -542,6 +606,7 @@ export const readBrokerSnapshotOnce = (
       recentFills: after.recentFills,
       pendingCashFeeCount: after.pendingCashFeeCount,
       orderPageCursors: after.orderPageCursors,
+      historyHash,
     }
   })
 
