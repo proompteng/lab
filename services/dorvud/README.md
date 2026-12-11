@@ -271,10 +271,11 @@ discriminator and complete provider payload. Preserve the original Kafka envelop
 required beyond Kafka's configured retention period.
 
 Roll out the TA sample exclusions and the producer implementation first. Verify the deployed TA image contains the
-exclusion before adding `ALPACA_LATEST_SYMBOLS` through GitOps. The shared IEX plan streams completed bars for all
-22 source symbols, plus quotes and trades for `AAPL,AMZN,NVDA,TSLA`, within the existing 30-unit admission budget.
-The remaining 18 symbols (including benchmark `SPY`) use 1,000 ms latest REST quotes and trades. Bayn's entry candidates
-and the retained Torghut candidate configuration keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
+exclusion before adding latest REST observation settings through GitOps. The shared IEX plan streams completed bars for all
+22 source symbols, plus live WebSocket quotes for `AAPL,AMZN,GOOGL,META,MSFT,NVDA,TSLA` and WebSocket trades for `NVDA`,
+within the existing 30-unit admission budget (`22 bars + 7 quotes + 1 trade = 30`). The remaining 15 quote symbols and 21
+trade symbols (including benchmark `SPY`) use 1,000 ms split latest REST polling (`ALPACA_LATEST_QUOTE_SYMBOLS` and
+`ALPACA_LATEST_TRADE_SYMBOLS`). Bayn's entry candidates and the retained Torghut candidate configuration keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
 their trade-derived microbars are no longer populated from the stream, so do not admit them to an execution universe
 requiring tick-volume evidence without reviewing this source allocation.
 
