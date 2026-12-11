@@ -521,7 +521,7 @@ test('chronological controls reuse flat cash, respect full decision and route la
   expect(report.completion).toBe('COMPLETE')
   expect(report.allCostNetPnlMicros).not.toBeNull()
   expect(report.allCostNetPnlMicros).toBe(report.netPnlAfterKnownCostsMicros)
-  expect(report.completedEpisodes).toBeGreaterThanOrEqual(3)
+  expect(report.completedEpisodes).toBeGreaterThanOrEqual(2)
   expect(report.ledger.positions).toHaveLength(0)
   expect(snapshots).toBe(report.orders.filter((order) => order.side === OrderSide.Buy).length)
   for (const [index, episode] of report.episodes.entries()) {

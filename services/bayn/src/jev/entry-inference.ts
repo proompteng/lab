@@ -28,6 +28,7 @@ import {
 } from './entry-inference-input'
 import { makeEntrySourceCandidates, makeEntryProposals, EntrySetup, ProposalRejection } from './entry-proposals'
 import { makeEntryJudgmentRequest } from './entry-questions'
+import { isJevProtocolV45 } from './protocol'
 import type { JevProviderDiagnostics } from './provider-diagnostics'
 
 export type VisualFailureEvidence = {
@@ -223,25 +224,35 @@ export const evaluateEntrySourceFeasibility = (
         resistanceBarCount: 0,
         baseWindowCount: 0,
       } satisfies EntrySourceFeasibility
-    const candidates = yield* makeEntrySourceCandidates({
-      chart,
-      economics,
-      protocol: input.protocol,
-      bidMicros: BigInt(input.funding.bidMicros),
-    })
+    const v45 = isJevProtocolV45(input.protocol)
+    const cooldownSides = v45 ? (input.funding.postStopCooldownSides ?? []) : []
+    const longBlocked = cooldownSides.includes('LONG')
+    const shortBlocked = cooldownSides.includes('SHORT')
+    const candidates = longBlocked
+      ? { supportBarIds: [] as readonly string[], resistanceBarIds: [] as readonly string[], baseWindows: [] as const }
+      : yield* makeEntrySourceCandidates({
+          chart,
+          economics,
+          protocol: input.protocol,
+          bidMicros: BigInt(input.funding.bidMicros),
+        })
     const shortEnabled =
       input.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
       input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
       input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+      v45
     const shortFeasible =
-      shortEnabled && input.funding.equityShortEligibility !== undefined
+      shortEnabled && !shortBlocked && input.funding.equityShortEligibility !== undefined
         ? yield* mayHaveFundableShortSource({
             chart,
             protocol: input.protocol,
             bidMicros: BigInt(input.funding.bidMicros),
             askMicros: BigInt(input.funding.askMicros),
             capitalMicros: input.funding.capitalMicros,
+            ...(input.funding.displayedBidQuantityAtoms === undefined
+              ? {}
+              : { displayedBidQuantityAtoms: BigInt(input.funding.displayedBidQuantityAtoms) }),
           })
         : false
     const feasible =
@@ -305,8 +316,19 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
       capitalMicros: input.funding.capitalMicros,
       cryptoFeeTier: input.funding.cryptoFeeTier,
     })
-    const evaluation =
-      economics === null
+    const v45 = isJevProtocolV45(input.protocol)
+    const cooldownSides = v45 ? (input.funding.postStopCooldownSides ?? []) : []
+    const longBlocked = cooldownSides.includes('LONG')
+    const shortBlocked = cooldownSides.includes('SHORT')
+    const evaluation = longBlocked
+      ? {
+          proposals: [],
+          rejections: [EntrySetup.SupportRecovery, EntrySetup.BaseBreakout].map((setup) => ({
+            setup,
+            reason: ProposalRejection.PostStopCooldown,
+          })),
+        }
+      : economics === null
         ? {
             proposals: [],
             rejections: [EntrySetup.SupportRecovery, EntrySetup.BaseBreakout].map((setup) => ({
@@ -324,10 +346,11 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
     const symmetric =
       input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
       input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+      v45
     const shortEnabled = input.protocol.schemaVersion === 'bayn.jev.protocol.v41' || symmetric
     const shortProposals =
-      shortEnabled && input.funding.equityShortEligibility !== undefined
+      shortEnabled && !shortBlocked && input.funding.equityShortEligibility !== undefined
         ? yield* makeShortEntryProposals({
             chart,
             assessments,
@@ -335,6 +358,9 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
             bidMicros: BigInt(input.funding.bidMicros),
             askMicros: BigInt(input.funding.askMicros),
             capitalMicros: input.funding.capitalMicros,
+            ...(input.funding.displayedBidQuantityAtoms === undefined
+              ? {}
+              : { displayedBidQuantityAtoms: BigInt(input.funding.displayedBidQuantityAtoms) }),
           })
         : []
     const nativeEvaluation = { ...evaluation, proposals: [...evaluation.proposals, ...shortProposals] }

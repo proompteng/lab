@@ -80,6 +80,7 @@ export enum ProposalRejection {
   IncoherentStructure = 'SOURCE_STRUCTURE_INCOHERENT',
   InvalidPrices = 'INVALID_PROTECTIVE_PRICES',
   Unfunded = 'TARGET_DOES_NOT_COVER_COSTS',
+  PostStopCooldown = 'POST_STOP_SESSION_COOLDOWN',
 }
 
 const sourcePrice = (value: number) =>
@@ -100,7 +101,11 @@ type ProposalFundingInput = {
 }
 
 export const minimumProtectiveStopDistanceBps = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>): bigint =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v43' || protocol.schemaVersion === 'bayn.jev.protocol.v44' ? 15n : 0n
+  protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+  protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+  protocol.schemaVersion === 'bayn.jev.protocol.v45'
+    ? 15n
+    : 0n
 
 export const meetsMinimumProtectiveStopDistance = (input: {
   readonly protocol: Pick<JevProtocolMaterial, 'schemaVersion'>
@@ -123,10 +128,12 @@ export const hasRequiredRewardRiskRatio = (
   market: MarketKind,
   modeledGainMicros: bigint,
   modeledLossMicros: bigint,
+  side: 'long' | 'short' = 'long',
 ): boolean => {
   if (
     protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-    (protocol.schemaVersion === 'bayn.jev.protocol.v44' && market === MarketKind.Crypto)
+    (protocol.schemaVersion === 'bayn.jev.protocol.v44' && market === MarketKind.Crypto) ||
+    (protocol.schemaVersion === 'bayn.jev.protocol.v45' && (market === MarketKind.Crypto || side === 'short'))
   )
     return modeledGainMicros * 5n >= modeledLossMicros * 6n
   if (protocol.schemaVersion === 'bayn.jev.protocol.v42') return modeledGainMicros >= modeledLossMicros

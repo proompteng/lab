@@ -44,7 +44,7 @@ test('crypto funding binds the inference ask instead of spending the adverse-pri
   expect(economics.maximumExitTakerFeeBps).toBe(25)
   expect(defaultJevProtocolDocument.maximumEntryQuoteDriftBps).toBe(5)
   expect(defaultJevProtocolDocument.maximumEntryLimitSlippageBps).toBe(5)
-  expect(defaultJevProtocolDocument.maximumHoldingMinutes).toBe(15)
+  expect(defaultJevProtocolDocument.maximumHoldingMinutes).toBe(45)
 })
 
 test('the equity inference-ask ceiling uses the same broker tick as its funded buy limit', () => {

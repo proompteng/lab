@@ -78,13 +78,15 @@ export const withObservedEntryBars = <
               bar.high,
               (protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
                 protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v44') &&
+                protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+                protocol.schemaVersion === 'bayn.jev.protocol.v45') &&
                 quote !== undefined
                 ? quote.askPrice *
                     (shortFavored
                       ? 1.04
                       : protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-                          protocol.schemaVersion === 'bayn.jev.protocol.v44'
+                          protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+                          protocol.schemaVersion === 'bayn.jev.protocol.v45'
                         ? 1.045
                         : 1.035)
                 : bar.open * 1.05,
@@ -93,7 +95,8 @@ export const withObservedEntryBars = <
               bar.low,
               (protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
                 protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v44') &&
+                protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+                protocol.schemaVersion === 'bayn.jev.protocol.v45') &&
                 quote !== undefined
                 ? quote.bidPrice * (shortFavored ? 0.94 : 0.97)
                 : bar.open * 0.95,
@@ -211,7 +214,13 @@ export const nativeJevFixture = (
     snapshot,
   } = streamingFixtureFromRaw(
     (() => {
-      const raw = makeIntradayMomentumTestSnapshot(protocol, query, returns)
+      const raw = makeIntradayMomentumTestSnapshot(
+        protocol,
+        query,
+        returns,
+        undefined,
+        shortFavored ? { AAPL: 250 } : {},
+      )
       return observedPriceChoices ? withObservedEntryBars(raw, protocol, shortFavored) : raw
     })(),
     query,

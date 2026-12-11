@@ -18,6 +18,7 @@ import {
 } from '../schemas'
 import { calculateSessionFees } from '../strategy/execution-model/fees'
 import { priceNumberToMicros, desiredQuantityAtoms } from '../strategy/execution-model/fixed-point'
+import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from './alpha-gates'
 import type { NativeChartEvidence } from './chart-evidence'
 import type { ChartAssessmentsMaterial } from './chart-assessments'
 import { JevContractError } from './contract'
@@ -99,6 +100,9 @@ export const ShortEntryProposalSchema = Schema.Struct({
 )
 export type ShortEntryProposal = typeof ShortEntryProposalSchema.Type
 
+export const allowsShortBaseBreakdown = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>): boolean =>
+  protocol.schemaVersion !== 'bayn.jev.protocol.v45'
+
 export const isShortPayoffFunded = (
   protocol: Pick<JevProtocolMaterial, 'schemaVersion'>,
   targetPnlMicros: bigint,
@@ -106,7 +110,7 @@ export const isShortPayoffFunded = (
 ): boolean =>
   stopPnlMicros < 0n &&
   targetPnlMicros > 0n &&
-  hasRequiredRewardRiskRatio(protocol, MarketKind.Equity, targetPnlMicros, -stopPnlMicros)
+  hasRequiredRewardRiskRatio(protocol, MarketKind.Equity, targetPnlMicros, -stopPnlMicros, 'short')
 
 export const jevShortEntryEconomics = (input: {
   readonly protocol: JevProtocolMaterial
@@ -114,6 +118,7 @@ export const jevShortEntryEconomics = (input: {
   readonly feeAt: string
   readonly bidMicros: bigint
   readonly capitalMicros: string
+  readonly displayedBidQuantityAtoms?: bigint
 }) =>
   Result.gen(function* () {
     if (instrumentMarket(input.symbol) !== MarketKind.Equity || input.bidMicros <= 0n)
@@ -148,6 +153,14 @@ export const jevShortEntryEconomics = (input: {
     const shares = sharesByGross < sharesByCollateral ? sharesByGross : sharesByCollateral
     if (shares <= 0n) return null
     const quantityAtoms = shares * quantityScale
+    if (input.protocol.schemaVersion === 'bayn.jev.protocol.v45') {
+      const bidDepthGate = evaluateShortDisplayedBidDepthGate({
+        side: AlphaGateSide.Short,
+        plannedTargetQuantityAtoms: quantityAtoms,
+        displayedBidQuantityAtoms: input.displayedBidQuantityAtoms ?? -1n,
+      })
+      if (!bidDepthGate.admitted) return null
+    }
     const notional = shares * minimumEntryPrice
     const fees = yield* calculateSessionFees(
       [{ symbol: input.symbol, side: 'sell', quantityAtoms, notionalMicros: notional }],
@@ -238,6 +251,7 @@ export const mayHaveFundableShortSource = (input: {
   readonly bidMicros: bigint
   readonly askMicros: bigint
   readonly capitalMicros: string
+  readonly displayedBidQuantityAtoms?: bigint
 }) =>
   Result.gen(function* () {
     const economics = yield* jevShortEntryEconomics({
@@ -272,6 +286,7 @@ export const mayHaveFundableShortSource = (input: {
           return true
       }
     }
+    if (!allowsShortBaseBreakdown(input.protocol)) return false
     for (let first = 0; first < prices.length - 2; first++) {
       const initial = prices[first]
       if (initial === undefined) continue
@@ -315,6 +330,7 @@ export const makeShortEntryProposals = (input: {
   readonly bidMicros: bigint
   readonly askMicros: bigint
   readonly capitalMicros: string
+  readonly displayedBidQuantityAtoms?: bigint
 }) =>
   Result.gen(function* () {
     const { chart, assessments, protocol } = input
@@ -409,6 +425,7 @@ export const makeShortEntryProposals = (input: {
     }
     const base = assessments.base
     if (
+      allowsShortBaseBreakdown(protocol) &&
       base.presence.status === 'ASSESSED' &&
       !chartPresenceIsAbsent(protocol, base.presence.probability) &&
       base.first.status === 'ASSESSED' &&

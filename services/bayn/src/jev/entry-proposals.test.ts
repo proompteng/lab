@@ -103,11 +103,11 @@ describe('source-anchored complete entry proposals', () => {
   }
 
   test('retained v38 proposals preserve negative presence and selected anchors as original evidence', () => {
-    const input = fixture()
+    const input = fixture(source, retainedJevProtocolV38Document)
     input.assessments.support.presence.probability = 0.1
     input.assessments.resistance.presence.probability = 0.25
     input.assessments.base.presence.probability = 0.1
-    const result = Result.getOrThrow(makeEntryProposals({ ...input, protocol: retainedJevProtocolV38Document }))
+    const result = Result.getOrThrow(makeEntryProposals(input))
     expect(result.proposals.map((proposal) => proposal.source.setup)).toEqual([
       EntrySetup.SupportRecovery,
       EntrySetup.BaseBreakout,
