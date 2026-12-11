@@ -64,11 +64,16 @@ Quote size units, source timing and executable capacity need separate evidence; 
 
 ## Private input
 
-`MatchedStudyInputSchema` defines `bayn.matched-entry-input.v2`:
+`MatchedStudyInputSchema` defines single-source `bayn.matched-entry-input.v2`. For multi-replica or multi-session
+original-capture studies spanning distinct native consumer epochs, `MatchedMultiEpochStudyInputSchema` defines
+`bayn.matched-entry-input.v3`, where `study` (`bayn.jev-matched-multi-epoch-study.v1`) lists each epoch's immutable
+`original-capture` `source.json` manifest in `sources` instead of a single `source`, and the CLI binds the separate
+`arrivals.ndjson.gz` paths and independently pinned `source-receipt.json` hashes through a separately hashed
+`bayn.matched-entry-epoch-sources.v1` manifest (`--epoch-sources` / `--epoch-sources-sha256`).
 
 | Field       | Evidence                                                                                                                                                                                                                                                                                                         |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `study`     | Existing `SignalStudyInputSchema`: run ID, complete source manifest, execution assumptions, every original batch including missing results and management batches.                                                                                                                                               |
+| `study`     | Single-source `SignalStudyInputSchema` (`v2`) or multi-epoch `MatchedMultiEpochStudySchema` (`v3`): run ID, complete source manifest(s), execution assumptions, every original batch including missing results and management batches.                                                                           |
 | `inventory` | One read-only database inventory per session: `sessionDate`, all `entryBatchIds`, `evidenceHash`. Zero-batch sessions need witnesses too.                                                                                                                                                                        |
 | `timings`   | Per entry `batchId`, a native timing witness or explicit `null`. The witness contains input readiness, deterministic completion, batch completion, decision commitment, selected momentum symbol, the timing file SHA-256 `evidenceHash`, and the native execution-decision file SHA-256 `decisionEvidenceHash`. |
 | `costs`     | Per entry `batchId`, `inference` and `sharedOperating`. Each is `null` or `{ costMicros, evidenceHash, unresolvedCount }`.                                                                                                                                                                                       |
@@ -142,7 +147,15 @@ Reconstructed/REST sources remain development diagnostics and cannot complete th
 availability is unobserved. The full source is hash/cut/order validated and consumed before writing a report.
 Native observations need the original worker capture from the same consumer epoch. The study advances to the
 retained projection sequence and checks the next offsets of the snapshot's partitions, including untouched partitions
-at their bootstrap offsets. It records which consumer sequence reproduced each original cut. An ordinary replay poll
+at their bootstrap offsets. It records which consumer epoch, capture identity, source manifest, source receipt,
+consumer sequence, and projection sequence reproduced each original cut. Under multi-replica execution or per-session
+restarts, each epoch archive remains separately hash-bound and independently preflighted, replayed, and drained without
+concatenating tapes or assigning any observation or lifecycle event to another worker's projections. Every native entry
+batch routes exclusively by its retained `manifest.streaming.bootstrap.epoch`; unknown epochs, duplicate or ambiguous
+epochs, mismatched digests or observations, missing observation/decision bindings within the responsible epoch,
+inconsistent topic or partition visibility across epochs, epochs with no incorporated arrivals for the studied market,
+and foreign-market archives fail closed. Session coverage checks gap-free interval coverage across the registered session
+schedule; any session gap keeps qualification `INCOMPLETE` and withholds all headline means. An ordinary replay poll
 can consume later arrivals from the same millisecond. Native observation checks run before those polls. A partition
 watermark that advanced beyond what the journal can prove leaves the cut unresolved. Other captured sources can
 still support diagnostics when the native frontier is unavailable.
@@ -150,11 +163,13 @@ Candidate exclusions remain in the report; omitted entire batches fail the indep
 
 ### Timing and report versions
 
-Definition and report are `bayn.matched-entry-definition.v11` and `bayn.matched-entry-study.v11`. Input and
-registration are v2. Freeze the new definition hash and reviewed source revision before evaluating a new study.
-Historical reports retain their original identities and must not be relabeled as prospective evidence.
-Version 11 binds each non-null cost to its allocation receipt and source bytes. It preserves version 10's
-reproducible native observation cuts and original consumer sequences, and does not change qualification policy.
+Definition and report are `bayn.matched-entry-definition.v12` and `bayn.matched-entry-study.v12`. Registration remains
+v2; single-source inputs remain v2 and multi-epoch original-capture inputs use v3 with `bayn.matched-entry-epoch-sources.v1`.
+Freeze the new definition hash and reviewed source revision before evaluating a new study. Historical reports retain
+their original identities and must not be relabeled as prospective evidence. Version 12 adds separately hash-bound
+multi-epoch original-arrival inputs, records per-epoch provenance in `sourceEpochs` and `originalCuts`, enforces
+gap-free session schedule coverage and exact per-epoch decision binding, and leaves qualification and comparison
+semantics intact.
 
 The in-process recorder and its interval replay API have been removed. Producing new timing witnesses through that
 path is unavailable. The [market-data archive boundary](market-data-archive.md) keeps its replacement outside trading;
@@ -291,11 +306,19 @@ those witnesses or make an invalidated legacy capture eligible. From the reviewe
 
 ```sh
 bun run --filter @proompteng/bayn build:research
+# Single-source input (bayn.matched-entry-input.v2):
 node services/bayn/dist/research/matched-entry-study.js \
   --input /private/matched-input.json --input-sha256 <pinned-input-sha256> \
   --registration /private/registration.json --registration-sha256 <independently-pinned-registration-sha256> \
   --arrivals /private/arrivals.ndjson.gz \
   --source-receipt /private/source-receipt.json --source-receipt-sha256 <pinned-receipt-sha256> \
+  --output /private/new-report.json
+
+# Separately hash-bound multi-epoch original-capture input (bayn.matched-entry-input.v3):
+node services/bayn/dist/research/matched-entry-study.js \
+  --input /private/matched-input-v3.json --input-sha256 <pinned-input-sha256> \
+  --registration /private/registration.json --registration-sha256 <independently-pinned-registration-sha256> \
+  --epoch-sources /private/epoch-sources.json --epoch-sources-sha256 <independently-pinned-epoch-sources-sha256> \
   --output /private/new-report.json
 ```
 
