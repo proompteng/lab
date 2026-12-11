@@ -308,6 +308,27 @@ describe('ExecutionStore decisions', () => {
         ),
       ),
     ).toMatchObject({ failure: 'conflict' })
+
+    // Repeated precision-equivalent checks with refreshed observedAt stay valid while any semantic drift fails closed.
+    const refreshedTruncated = {
+      ...truncated,
+      observedAt: '2026-07-22T15:35:00.000Z',
+      order: { ...truncated.order, observedAt: '2026-07-22T15:35:00.000Z' },
+    }
+    expect(value(decideOrderVersion(refreshedTruncated, retained))).toMatchObject({
+      _tag: 'RetainEquivalentOrderVersion',
+    })
+    expect(
+      value(
+        decideOrderVersion(
+          { ...refreshedTruncated, order: { ...refreshedTruncated.order, quantityAtoms: '2000000000' } },
+          retained,
+        ),
+      ),
+    ).toMatchObject({ _tag: 'SupersedeOrderVersion' })
+    expect(value(decideOrderVersion(refreshedTruncated, { ...retained, content_hash: 'f'.repeat(64) }))).toMatchObject({
+      _tag: 'SupersedeOrderVersion',
+    })
   })
 
   test('derives source sequences without a hidden partial bigint conversion', () => {

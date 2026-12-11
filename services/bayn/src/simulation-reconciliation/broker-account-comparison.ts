@@ -1,4 +1,4 @@
-import { HashMap, HashSet, Option, Result, pipe } from 'effect'
+import { Result, pipe } from 'effect'
 
 import { AccountStatus, DiscrepancyKind, type Position } from '../execution/contracts'
 import { reportedPositionBasis } from '../reconciliation/position-cost-reporting'
@@ -6,7 +6,7 @@ import {
   absolute,
   compareValue,
   fail,
-  indexUnique,
+  indexUniqueMap,
   instant,
   integer,
   type DiscrepancyInput,
@@ -42,12 +42,12 @@ const matchesReportedBasis = (input: {
 
 const comparePosition = (
   snapshot: ReconciliationSnapshot,
-  observed: HashMap.HashMap<string, Position>,
-  projected: HashMap.HashMap<string, ProjectedPosition>,
+  observed: ReadonlyMap<string, Position>,
+  projected: ReadonlyMap<string, ProjectedPosition>,
   symbol: string,
 ): ReconciliationDecision<PositionComparison> => {
-  const expectedPosition = Option.getOrUndefined(HashMap.get(projected, symbol))
-  const observedPosition = Option.getOrUndefined(HashMap.get(observed, symbol))
+  const expectedPosition = projected.get(symbol)
+  const observedPosition = observed.get(symbol)
   const expectedQuantityText = expectedPosition?.quantityAtoms ?? '0'
   const observedQuantityText = observedPosition?.quantityAtoms ?? '0'
   const expectedCostText = expectedPosition?.costBasisMicros ?? '0'
@@ -131,25 +131,24 @@ const comparePosition = (
   )
 }
 
-export const comparePositions = (snapshot: ReconciliationSnapshot): ReconciliationDecision<PositionComparison> =>
-  pipe(
-    Result.all({
-      observed: indexUnique(snapshot.positions, (position) => position.symbol, 'broker-position'),
-      projected: indexUnique(snapshot.projectedPositions, (position) => position.symbol, 'projected-position'),
-    }),
-    Result.flatMap(({ observed, projected }) => {
-      const symbols = [
-        ...HashSet.union(HashSet.fromIterable(HashMap.keys(observed)), HashSet.fromIterable(HashMap.keys(projected))),
-      ].sort()
-      return pipe(
-        Result.all(symbols.map((symbol) => comparePosition(snapshot, observed, projected, symbol))),
-        Result.map((comparisons) => ({
-          difference: comparisons.reduce((total, comparison) => total + comparison.difference, 0n),
-          discrepancies: comparisons.flatMap((comparison) => comparison.discrepancies),
-        })),
-      )
-    }),
-  )
+export const comparePositions = (snapshot: ReconciliationSnapshot): ReconciliationDecision<PositionComparison> => {
+  const observed = indexUniqueMap(snapshot.positions, (position) => position.symbol, 'broker-position')
+  if (Result.isFailure(observed)) return Result.fail(observed.failure)
+  const projected = indexUniqueMap(snapshot.projectedPositions, (position) => position.symbol, 'projected-position')
+  if (Result.isFailure(projected)) return Result.fail(projected.failure)
+  const symbolSet = new Set<string>(observed.success.keys())
+  for (const symbol of projected.success.keys()) symbolSet.add(symbol)
+  const symbols = [...symbolSet].sort()
+  let difference = 0n
+  const discrepancies: DiscrepancyInput[] = []
+  for (const symbol of symbols) {
+    const comparison = comparePosition(snapshot, observed.success, projected.success, symbol)
+    if (Result.isFailure(comparison)) return Result.fail(comparison.failure)
+    difference += comparison.success.difference
+    for (const item of comparison.success.discrepancies) discrepancies.push(item)
+  }
+  return Result.succeed({ difference, discrepancies })
+}
 
 const accountBinding = (
   source: ReconciliationAccountSource,
@@ -161,21 +160,33 @@ const accountBinding = (
     ? Result.succeed(undefined)
     : fail({ _tag: 'AccountBindingMismatch', source, identity, expectedAccountId, observedAccountId })
 
-export const validateAccountBindings = (snapshot: ReconciliationSnapshot): ReconciliationDecision<void> =>
-  pipe(
-    Result.all([
-      accountBinding('account', snapshot.account.accountId, snapshot.accountId, snapshot.account.accountId),
-      accountBinding('valuation', snapshot.valuation.valuationId, snapshot.accountId, snapshot.valuation.accountId),
-      ...snapshot.positions.map((position) =>
-        accountBinding('position', position.symbol, snapshot.accountId, position.accountId),
-      ),
-      ...snapshot.orders.map((order) =>
-        accountBinding('order', order.brokerOrderId, snapshot.accountId, order.accountId),
-      ),
-      ...snapshot.fills.map((fill) => accountBinding('fill', fill.fillId, snapshot.accountId, fill.accountId)),
-    ]),
-    Result.map(() => undefined),
+export const validateAccountBindings = (snapshot: ReconciliationSnapshot): ReconciliationDecision<void> => {
+  const account = accountBinding('account', snapshot.account.accountId, snapshot.accountId, snapshot.account.accountId)
+  if (Result.isFailure(account)) return account
+  const valuation = accountBinding(
+    'valuation',
+    snapshot.valuation.valuationId,
+    snapshot.accountId,
+    snapshot.valuation.accountId,
   )
+  if (Result.isFailure(valuation)) return valuation
+  for (const position of snapshot.positions) {
+    if (position.accountId !== snapshot.accountId) {
+      return accountBinding('position', position.symbol, snapshot.accountId, position.accountId)
+    }
+  }
+  for (const order of snapshot.orders) {
+    if (order.accountId !== snapshot.accountId) {
+      return accountBinding('order', order.brokerOrderId, snapshot.accountId, order.accountId)
+    }
+  }
+  for (const fill of snapshot.fills) {
+    if (fill.accountId !== snapshot.accountId) {
+      return accountBinding('fill', fill.fillId, snapshot.accountId, fill.accountId)
+    }
+  }
+  return Result.succeed(undefined)
+}
 
 export interface ScalarComparison {
   readonly difference: bigint
@@ -252,26 +263,33 @@ export interface TemporalMetrics {
   readonly oldestUnknownMutationAgeMs: number
 }
 
-export const temporalMetrics = (snapshot: ReconciliationSnapshot): ReconciliationDecision<TemporalMetrics> =>
-  pipe(
-    Result.all({
-      reconciledAt: instant('reconciledAt', snapshot.accountId, snapshot.reconciledAt),
-      brokerTimes: Result.all([
-        instant('account.observedAt', snapshot.account.accountId, snapshot.account.observedAt),
-        instant('valuation.asOf', snapshot.valuation.valuationId, snapshot.valuation.asOf),
-        ...snapshot.positions.map((position) => instant('position.observedAt', position.symbol, position.observedAt)),
-        ...snapshot.orders.map((order) => instant('order.observedAt', order.brokerOrderId, order.observedAt)),
-      ]),
-      unknownTimes: Result.all(
-        snapshot.intents.flatMap((intent) =>
-          intent.unknownSince === undefined
-            ? []
-            : [instant('intent.unknownSince', intent.intentId, intent.unknownSince)],
-        ),
-      ),
-    }),
-    Result.map(({ brokerTimes, reconciledAt, unknownTimes }) => ({
-      brokerPollAgeMs: Math.max(0, reconciledAt - (brokerTimes.length === 0 ? reconciledAt : Math.min(...brokerTimes))),
-      oldestUnknownMutationAgeMs: unknownTimes.length === 0 ? 0 : Math.max(0, reconciledAt - Math.min(...unknownTimes)),
-    })),
-  )
+export const temporalMetrics = (snapshot: ReconciliationSnapshot): ReconciliationDecision<TemporalMetrics> => {
+  const reconciledAt = instant('reconciledAt', snapshot.accountId, snapshot.reconciledAt)
+  if (Result.isFailure(reconciledAt)) return Result.fail(reconciledAt.failure)
+  const accountObservedAt = instant('account.observedAt', snapshot.account.accountId, snapshot.account.observedAt)
+  if (Result.isFailure(accountObservedAt)) return Result.fail(accountObservedAt.failure)
+  const valuationAsOf = instant('valuation.asOf', snapshot.valuation.valuationId, snapshot.valuation.asOf)
+  if (Result.isFailure(valuationAsOf)) return Result.fail(valuationAsOf.failure)
+  let minBrokerTime = Math.min(accountObservedAt.success, valuationAsOf.success)
+  for (const position of snapshot.positions) {
+    const parsed = instant('position.observedAt', position.symbol, position.observedAt)
+    if (Result.isFailure(parsed)) return Result.fail(parsed.failure)
+    if (parsed.success < minBrokerTime) minBrokerTime = parsed.success
+  }
+  for (const order of snapshot.orders) {
+    const parsed = instant('order.observedAt', order.brokerOrderId, order.observedAt)
+    if (Result.isFailure(parsed)) return Result.fail(parsed.failure)
+    if (parsed.success < minBrokerTime) minBrokerTime = parsed.success
+  }
+  let minUnknownTime: number | undefined
+  for (const intent of snapshot.intents) {
+    if (intent.unknownSince === undefined) continue
+    const parsed = instant('intent.unknownSince', intent.intentId, intent.unknownSince)
+    if (Result.isFailure(parsed)) return Result.fail(parsed.failure)
+    if (minUnknownTime === undefined || parsed.success < minUnknownTime) minUnknownTime = parsed.success
+  }
+  return Result.succeed({
+    brokerPollAgeMs: Math.max(0, reconciledAt.success - minBrokerTime),
+    oldestUnknownMutationAgeMs: minUnknownTime === undefined ? 0 : Math.max(0, reconciledAt.success - minUnknownTime),
+  })
+}
