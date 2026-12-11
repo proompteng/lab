@@ -185,7 +185,6 @@ export const submitPullRequestReview = async (
   const actor = auditContext.actor ?? null
   const requestId = auditContext.requestId ?? auditContext.correlationId ?? null
   const receivedAt = new Date().toISOString()
-  let riskClass: string | null = null
 
   try {
     const response = await github.submitReview({
