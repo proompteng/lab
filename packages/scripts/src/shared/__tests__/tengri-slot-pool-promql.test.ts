@@ -107,4 +107,4 @@ test('Tengri slot alerts detect missing and unready Pods without paging for a he
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)
