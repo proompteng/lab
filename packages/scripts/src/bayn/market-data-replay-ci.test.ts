@@ -236,12 +236,9 @@ test('native replay cases run in isolated required groups without extending thei
   expect(ledger?.strategy?.matrix?.group).toEqual([
     'runtime',
     'backtest',
-    'latency-jev',
-    'latency-ablation',
-    'latency-momentum',
+    'latency-non-trading',
     'latency-momentum-trading',
     'frozen-control',
-    'restart',
     'inference',
   ])
   expect(ledger?.strategy?.['fail-fast']).toBe(false)
@@ -249,6 +246,15 @@ test('native replay cases run in isolated required groups without extending thei
   expect(
     ledger?.steps.find((step) => step.name === 'Verify replay accounting with PostgreSQL and TigerBeetle')?.run,
   ).toBe('bun run --cwd services/bayn test:ledger ${{ matrix.group }}')
+  const ledgerScript = readFileSync(join(import.meta.dir, '../../../../services/bayn/tools/ci/test-ledger.ts'), 'utf8')
+  for (const file of [
+    'src/intraday-replay/latency-cli-jev.integration.test.ts',
+    'src/intraday-replay/latency-cli-ablation.integration.test.ts',
+    'src/intraday-replay/latency-cli-momentum.integration.test.ts',
+    'src/intraday-replay/latency-cli-momentum-trading.integration.test.ts',
+    'src/intraday-replay/restart.integration.test.ts',
+  ])
+    expect(ledgerScript).toContain(file)
   expect(required.needs).toContain('ledger-integration')
   expect(gate.env?.LEDGER_RESULT).toBe('${{ needs.ledger-integration.result }}')
 })
