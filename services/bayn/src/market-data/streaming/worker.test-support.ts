@@ -14,6 +14,7 @@ import { makeNativeArrivalJournal } from './native-arrival-journal'
 import { nativeArrivalCaptureId } from './native-arrival'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
 import { serveProjectionWorker } from './market-projection-worker'
+import { hasObservedEntryFeature } from './inputs'
 import { sha256 } from '../../hash'
 import { MarketChangeReason, marketChangedEventId } from '../../execution/events'
 import { CaptureDisposition } from './transport-evidence'
@@ -80,6 +81,7 @@ const program = Effect.gen(function* () {
       {
         startWakeups: () => Effect.void,
         check: Effect.void,
+        hasEntryFeature: (query) => Effect.succeed(hasObservedEntryFeature(cut.projection, query)),
         read: Effect.sync(() => {
           read = true
           return cut
@@ -237,7 +239,15 @@ const program = Effect.gen(function* () {
   }).pipe(Effect.forkIn(scope))
   const exposed =
     mode === 'hang'
-      ? { ...projection, read: Effect.never.pipe(Effect.ensuring(Effect.sync(() => Atomics.add(signals, 5, 1)))) }
+      ? {
+          ...projection,
+          hasEntryFeature: () =>
+            Effect.sync(() => Atomics.store(signals, 6, 1)).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() => Effect.sync(() => Atomics.add(signals, 5, 1))),
+            ),
+          read: Effect.never.pipe(Effect.ensuring(Effect.sync(() => Atomics.add(signals, 5, 1)))),
+        }
       : projection
   if (mode === 'fail') throw new Error('Synthetic projection startup failure')
   return yield* serveProjectionWorker(exposed, Scope.close(scope, Exit.void), port)
