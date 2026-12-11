@@ -8,6 +8,7 @@ import fc from 'fast-check'
 import { sha256, canonicalHashV1Result } from '../../hash'
 import {
   compressEncodedNativeArrivalPayloadAsync,
+  compressNativeArrivalPayloadAsync,
   decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
   makeNativeArrivalChunkAsync,
@@ -1220,3 +1221,105 @@ test('interrupting a fail-incomplete journal mid-pipelined compression seals the
     },
   ])
 })
+
+test('fail-incomplete drains a bounded burst under delayed durable acknowledgements in larger bounded batches without blocking observe', async () => {
+  const { chunks, ends, store } = memoryStore()
+  const batchSizes: number[] = []
+  const batchBytes: number[] = []
+  const firstAppend = await Effect.runPromise(Deferred.make<void>())
+  const releaseFirstAppend = await Effect.runPromise(Deferred.make<void>())
+  const allAppended = await Effect.runPromise(Deferred.make<void>())
+  const totalRecords = 600
+  const { capture, observedBeforeFirstDurable } = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const expectedQueuedBytes = yield* Effect.forEach(
+          Array.from({ length: totalRecords }, (_, index) => index + 1),
+          (sequence) =>
+            compressNativeArrivalPayloadAsync([nativeArrival(epoch, observation(sequence))]).pipe(
+              Effect.map((payload) => payload.compressed.byteLength),
+            ),
+          { concurrency: 4 },
+        ).pipe(Effect.map((sizes) => sizes.reduce((sum, size) => sum + size, 0)))
+        let appendIndex = 0
+        let firstDurableSnapshot = 0
+        const capture = yield* makeNativeArrivalJournal(
+          epoch,
+          {
+            ...store,
+            append: (batch) =>
+              Effect.gen(function* () {
+                const call = ++appendIndex
+                batchSizes.push(batch.length)
+                batchBytes.push(batch.reduce((sum, chunk) => sum + chunk.compressed.byteLength, 0))
+                if (call === 1) {
+                  yield* Deferred.succeed(firstAppend, undefined)
+                  yield* Deferred.await(releaseFirstAppend)
+                }
+                yield* store.append(batch)
+                if (batch.at(-1)?.header.lastConsumerSequence === totalRecords) {
+                  yield* Deferred.succeed(allAppended, undefined)
+                }
+              }),
+          },
+          { chunkBytes: 1, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
+        )
+        yield* capture.observe(observation(1))
+        yield* Deferred.await(firstAppend)
+        for (let sequence = 2; sequence <= totalRecords; sequence++) {
+          yield* capture.observe(observation(sequence))
+        }
+        firstDurableSnapshot = capture.status().durableConsumerSequence
+        // Wait until all 600 single-record chunks finish compressing and seal into pending
+        // before releasing the delayed first commit; staged is empty once queuedCompressedBytes
+        // reaches the exact sum of all compressed chunks.
+        while (
+          capture.status().status === 'RECORDING' &&
+          capture.status().queuedCompressedBytes < expectedQueuedBytes
+        ) {
+          yield* Effect.sleep('5 millis')
+        }
+        expect(capture.status().queuedCompressedBytes).toBe(expectedQueuedBytes)
+        yield* Deferred.succeed(releaseFirstAppend, undefined)
+        yield* Deferred.await(allAppended)
+        return { capture, observedBeforeFirstDurable: firstDurableSnapshot }
+      }),
+    ),
+  )
+  expect(observedBeforeFirstDurable).toBe(0)
+  expect(capture.status()).toMatchObject({
+    status: 'STOPPED',
+    observedConsumerSequence: totalRecords,
+    durableConsumerSequence: totalRecords,
+    queuedCompressedBytes: 0,
+    failure: null,
+  })
+  expect(batchSizes).toEqual([1, 512, totalRecords - 1 - 512])
+  expect(Math.max(...batchSizes)).toBeGreaterThan(256)
+  expect(Math.max(...batchSizes)).toBeLessThanOrEqual(512)
+  expect(Math.max(...batchBytes)).toBeLessThanOrEqual(16 * 1024 * 1024)
+  expect(ends).toEqual([
+    {
+      captureId: epoch.captureId,
+      status: 'STOPPED',
+      observedConsumerSequence: totalRecords,
+      durableConsumerSequence: totalRecords,
+      lastChunkHash: chunks.at(-1)?.contentHash ?? null,
+      reason: null,
+      consumerScopeCompleted: true,
+    },
+  ])
+  let expectedSequence = 1
+  let previousHash: string | null = null
+  for (const [ordinal, chunk] of chunks.entries()) {
+    expect(chunk.header.ordinal).toBe(ordinal)
+    expect(chunk.header.previousHash).toBe(previousHash)
+    const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk))
+    for (const record of decoded) {
+      expect(record.receipt.consumerSequence).toBe(expectedSequence)
+      expectedSequence++
+    }
+    previousHash = chunk.contentHash
+  }
+  expect(expectedSequence - 1).toBe(totalRecords)
+}, 15_000)
