@@ -22,7 +22,7 @@ spec:
         app.kubernetes.io/name: torghut-ws
       annotations:
         kubectl.kubernetes.io/restartedAt: 2026-05-01T01:25:51.190Z
-        torghut.proompteng.ai/market-data-subscription-plan: iex-all-bars-v1
+        torghut.proompteng.ai/market-data-subscription-plan: iex-all-bars-v2
     spec:
       automountServiceAccountToken: false
       securityContext:

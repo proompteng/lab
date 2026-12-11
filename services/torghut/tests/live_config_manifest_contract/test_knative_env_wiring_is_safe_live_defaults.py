@@ -376,7 +376,7 @@ class TestKnativeEnvWiringIsSafeLiveDefaults(_TestLiveConfigManifestContractBase
                 "twenty-two-symbol",
             ),
             (
-                {"ALPACA_MARKET_DATA_QUOTES_SYMBOLS": "AAPL,AMZN,IWM,NVDA,SPY"},
+                {"ALPACA_MARKET_DATA_QUOTES_SYMBOLS": "AAPL,AMZN,IWM,NVDA,TSLA"},
                 "WebSocket quotes",
             ),
             (
@@ -386,13 +386,13 @@ class TestKnativeEnvWiringIsSafeLiveDefaults(_TestLiveConfigManifestContractBase
             (
                 {
                     "ALPACA_LATEST_SYMBOLS": str(data["ALPACA_LATEST_SYMBOLS"]).replace(
-                        "TSLA,", ""
+                        "SPY,", ""
                     )
                 },
                 "remaining quotes symbols",
             ),
             (
-                {"ALPACA_MARKET_DATA_TRADES_SYMBOLS": "AAPL,AMZN,SPY"},
+                {"ALPACA_MARKET_DATA_TRADES_SYMBOLS": "AAPL,AMZN,TSLA"},
                 "WebSocket trades",
             ),
             (
