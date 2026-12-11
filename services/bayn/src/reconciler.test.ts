@@ -53,6 +53,7 @@ import {
   decideFillPage,
   decideOrderPage,
   decideStableHistory,
+  readBrokerSnapshotOnce,
   readStableBrokerSnapshot,
 } from './simulation-reconciliation/broker-history'
 import { decideAccountBaseline } from './simulation-reconciliation/broker-normalization'
@@ -1995,5 +1996,209 @@ describe('execution reconciliation loop', () => {
     await Effect.runPromise(program)
     expect(control.writes).toBe(0)
     expect(control.restrictions).toEqual([])
+  })
+})
+
+describe('cursor-hint parallel order pagination', () => {
+  const makeOrderList = (count: number, baseMs = Date.parse('2026-12-10T21:00:00.000Z'), prefix = 'ord') =>
+    Array.from({ length: count }, (_, index): BrokerOrder => {
+      const submittedAt = new Date(baseMs - index * 1_000).toISOString()
+      return {
+        accountId: account.id,
+        brokerOrderId: `${prefix}-${index}`,
+        clientOrderId: `client-${prefix}-${index}`,
+        createdAt: submittedAt,
+        submittedAt,
+        assetId: 'asset-aapl',
+        symbol: 'AAPL',
+        assetClass: AssetClass.UsEquity,
+        quantityAtoms: '1000000000',
+        filledQuantityAtoms: '0',
+        orderClass: OrderClass.Simple,
+        orderType: BrokerOrderType.Limit,
+        side: BrokerSide.Buy,
+        timeInForce: BrokerTimeInForce.Day,
+        limitPriceMicros: '100000000',
+        status: BrokerOrderStatus.Canceled,
+        extendedHours: false,
+        observedAt: submittedAt,
+      }
+    })
+
+  const makePaginatedRead = (
+    getOrders: () => readonly BrokerOrder[],
+    delayMs = 0,
+  ): {
+    readonly read: BrokerReadShape
+    readonly stats: {
+      inFlight: number
+      maxInFlight: number
+      requestedUntils: Array<string | undefined>
+      reset: () => void
+    }
+  } => {
+    const stats = {
+      inFlight: 0,
+      maxInFlight: 0,
+      requestedUntils: [] as Array<string | undefined>,
+      reset: () => {
+        stats.inFlight = 0
+        stats.maxInFlight = 0
+        stats.requestedUntils = []
+      },
+    }
+    const read: BrokerReadShape = {
+      ...emptyRead(),
+      orders: (query = {}) =>
+        Effect.gen(function* () {
+          stats.inFlight += 1
+          stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight)
+          stats.requestedUntils.push(query.until)
+          if (delayMs > 0) yield* Effect.sleep(delayMs)
+          const rows = getOrders()
+            .filter((row) => query.until === undefined || (row.submittedAt ?? '') < query.until)
+            .slice(0, query.limit ?? 500)
+          stats.inFlight -= 1
+          return { value: rows, evidence: evidence(`orders-${stats.requestedUntils.length}`) }
+        }),
+    }
+    return { read, stats }
+  }
+
+  test('prefetches pages 1..N concurrently when cursor hints match and matches sequential order set', async () => {
+    const orders = makeOrderList(2_100)
+    const { read, stats } = makePaginatedRead(() => orders, 100)
+    const runWithClock = <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* effect.pipe(Effect.forkChild({ startImmediately: true }))
+          for (let step = 0; step < 20; step++) yield* TestClock.adjust(100)
+          return yield* Fiber.join(fiber)
+        }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+      )
+
+    const cold = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined)),
+      ),
+    )
+    expect(cold.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      orders.map((order) => order.brokerOrderId),
+    )
+    expect(cold.orderPageCursors).toHaveLength(4)
+    // `after` in the cold capture already parallelized pages 1..4 using `before`'s cursors.
+    expect(stats.maxInFlight).toBe(4)
+
+    stats.reset()
+    const warm = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, cold.orderPageCursors)),
+      ),
+    )
+    expect(warm.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      orders.map((order) => order.brokerOrderId),
+    )
+    expect(warm.orderPageCursors).toEqual(cold.orderPageCursors)
+    expect(stats.maxInFlight).toBe(4)
+    // 5 pages for before + 5 pages for after = 10 total requests (zero speculative waste).
+    expect(stats.requestedUntils).toHaveLength(10)
+  })
+
+  test('issues zero speculative requests when page 0 boundary shifts, then parallelizes after-cut', async () => {
+    const initialOrders = makeOrderList(2_100)
+    let activeOrders = initialOrders
+    const { read, stats } = makePaginatedRead(() => activeOrders, 50)
+    const runWithClock = <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* effect.pipe(Effect.forkChild({ startImmediately: true }))
+          for (let step = 0; step < 25; step++) yield* TestClock.adjust(50)
+          return yield* Fiber.join(fiber)
+        }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+      )
+
+    const baseline = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined)),
+      ),
+    )
+
+    // Prepend a new order so page 0's cursor shifts away from baseline.orderPageCursors[0].
+    const newestOrder: BrokerOrder = {
+      ...initialOrders[0],
+      brokerOrderId: 'ord-newest',
+      clientOrderId: 'client-ord-newest',
+      createdAt: '2026-12-10T21:05:00.000Z',
+      submittedAt: '2026-12-10T21:05:00.000Z',
+      observedAt: '2026-12-10T21:05:00.000Z',
+    }
+    activeOrders = [newestOrder, ...initialOrders]
+    stats.reset()
+
+    const shifted = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(
+          readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, baseline.orderPageCursors),
+        ),
+      ),
+    )
+    expect(shifted.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      activeOrders.map((order) => order.brokerOrderId),
+    )
+    expect(shifted.orderPageCursors[0]).not.toBe(baseline.orderPageCursors[0])
+    // Exact 5 pages for before + 5 pages for after = 10 total requests (0 wasted speculative calls).
+    expect(stats.requestedUntils).toHaveLength(10)
+    expect(stats.requestedUntils).not.toContain(baseline.orderPageCursors[0])
+    // `after` still ran concurrently using `before`'s newly discovered cursors.
+    expect(stats.maxInFlight).toBe(4)
+  })
+
+  test('falls back sequentially on mid-list cursor divergence and tail continuation beyond hint length', async () => {
+    const initialOrders = makeOrderList(2_100)
+    let activeOrders = initialOrders
+    const { read } = makePaginatedRead(() => activeOrders)
+
+    const baseline = await Effect.runPromise(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined)),
+        (self) => provideTestLayer(self, TestClock.layer()),
+      ),
+    )
+    expect(baseline.orderPageCursors).toHaveLength(4)
+
+    // Keep page 0 identical (same cursorHints[0]), insert an order inside page 1 to shift cursor 2,
+    // and append 600 older tail orders so total spans 6 pages (beyond 4 cursor hints).
+    const anchorOrder = initialOrders[600]
+    const lastOrder = initialOrders.at(-1)
+    if (anchorOrder?.submittedAt === undefined || lastOrder?.submittedAt === undefined) {
+      throw new Error('expected anchor and tail orders with submittedAt')
+    }
+    const insertedAt = new Date(Date.parse(anchorOrder.submittedAt) + 500).toISOString()
+    const insertedMidOrder: BrokerOrder = {
+      ...anchorOrder,
+      brokerOrderId: 'ord-mid-inserted',
+      clientOrderId: 'client-ord-mid-inserted',
+      createdAt: insertedAt,
+      submittedAt: insertedAt,
+      observedAt: insertedAt,
+    }
+    const tailBaseMs = Date.parse(lastOrder.submittedAt) - 1_000
+    const tailOrders = makeOrderList(600, tailBaseMs, 'tail')
+    activeOrders = [...initialOrders.slice(0, 600), insertedMidOrder, ...initialOrders.slice(600), ...tailOrders]
+
+    const recovered = await Effect.runPromise(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(
+          readBrokerSnapshotOnce(read, currentUtcInstant, undefined, undefined, baseline.orderPageCursors),
+        ),
+        (self) => provideTestLayer(self, TestClock.layer()),
+      ),
+    )
+    expect(recovered.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      activeOrders.map((order) => order.brokerOrderId),
+    )
+    expect(recovered.orderPageCursors[0]).toBe(baseline.orderPageCursors[0])
+    expect(recovered.orderPageCursors[1]).not.toBe(baseline.orderPageCursors[1])
+    expect(recovered.orderPageCursors).toHaveLength(5)
   })
 })
