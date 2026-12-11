@@ -190,7 +190,8 @@ const seedExecutionAuthority = (
     | 'bayn.jev.protocol.v42'
     | 'bayn.jev.protocol.v43'
     | 'bayn.jev.protocol.v44'
-    | 'bayn.jev.protocol.v45' = defaultJevProtocolDocument.schemaVersion,
+    | 'bayn.jev.protocol.v45'
+    | 'bayn.jev.protocol.v46' = defaultJevProtocolDocument.schemaVersion,
 ) => {
   const observeGenerationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'observe' }))
   const executionGenerationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'execution' }))

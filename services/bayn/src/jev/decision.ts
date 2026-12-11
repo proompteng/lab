@@ -5,6 +5,7 @@ import { Result, Schema } from 'effect'
 import { freezeEvidence } from '../immutable-evidence'
 
 import { canonicalHashV1Result } from '../hash'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import type { StrategyDefinition } from '../strategy/core'
@@ -13,11 +14,12 @@ import { JevContractError } from './contract'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { JevObservationSchema } from './observation-contract'
 import { JevPurpose, type JevPortfolio } from './portfolio'
-import { isJevProtocolV45, type JevProtocol, type JevProtocolMaterial } from './protocol'
-import { isSideInPostStopCooldown } from './session-stop-cooldown'
+import { hasPostStopCooldownProtocol, isJevProtocolV46, type JevProtocol, type JevProtocolMaterial } from './protocol'
+import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import {
   isPreparedJevBatch,
   jevEntryQuoteExclusion,
+  jevTradeAnchoredQuoteExclusion,
   reproduceJevTradingSignalBatchEvidence,
   type PreparedJevBatch,
 } from './trading-signals'
@@ -186,16 +188,21 @@ export const selectJevEntryCandidates = (
         entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
         continue
       }
-      if ((yield* jevEntryQuoteExclusion(quote)) !== null) continue
+      const quoteExclusion =
+        isJevProtocolV46(observation.protocol) && instrumentMarket(symbol) === MarketKind.Equity
+          ? yield* jevTradeAnchoredQuoteExclusion({ snapshot: observation.snapshot, symbol })
+          : yield* jevEntryQuoteExclusion(quote)
+      if (quoteExclusion !== null) continue
       for (const { proposal, structuralSupport, modeledGainMicros, modeledLossMicros } of evaluation.supported) {
         if (proposal.symbol !== symbol) return yield* unavailable('Supported proposal belongs to another symbol')
         if (
-          isJevProtocolV45(observation.protocol) &&
+          hasPostStopCooldownProtocol(observation.protocol) &&
           observation.portfolio?.purpose === JevPurpose.Entry &&
           isSideInPostStopCooldown(
             observation.portfolio.sessionStoppedSides,
             symbol,
             isShortEntryProposal(proposal) ? 'SHORT' : 'LONG',
+            postStopCooldownWindowForProtocol(observation.protocol, observation.snapshot.manifest.observedAt),
           )
         )
           continue
@@ -217,7 +224,8 @@ export const selectJevEntryCandidates = (
         observation.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
           observation.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
           observation.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-          observation.protocol.schemaVersion === 'bayn.jev.protocol.v45',
+          observation.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+          observation.protocol.schemaVersion === 'bayn.jev.protocol.v46',
       ).map(({ symbol, proposal }) => ({
         symbol,
         weight: proposal.funding.maximumTargetWeight * (isShortEntryProposal(proposal) ? -1 : 1),

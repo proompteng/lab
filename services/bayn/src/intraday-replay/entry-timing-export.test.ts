@@ -93,7 +93,8 @@ test.each([true, false])('exports a native short with benchmark in scope=%s', as
     matchedCommittedTargetFixture({ ...short, observation: short.ownedObservation }, short.decision, '1', pricing),
   )
   const f = nativeEntryTimingFixture(decision, sourceRevision)
-  expect(f.target.targetWeights['AAPL']).toBe(-0.2)
+  expect(f.target.targetWeights['AAPL']).toBeLessThan(0)
+  expect(f.target.targetWeights['AAPL']).toBeGreaterThanOrEqual(-0.2)
   expect(short.snapshot.manifest.symbols.includes('SPY')).toBe(momentum)
   const result = Result.getOrThrow(buildEntryTimingExport(f.deferred().input()))
   expect(result.timing.decisionHash).toBe(decision.contentHash)

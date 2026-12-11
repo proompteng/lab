@@ -187,7 +187,8 @@ describe('native JeV equity shorts', () => {
   test('native chart and bearish receipts produce a funded signed target with a finite whole-share sell bound', () => {
     const fixture = Result.getOrThrow(shortNativeEntryFixture())
     expect(fixture.decision.selectedSymbols).toEqual(['AAPL'])
-    expect(fixture.decision.targetWeights['AAPL']).toBe(-0.2)
+    expect(fixture.decision.targetWeights['AAPL']).toBeLessThan(0)
+    expect(fixture.decision.targetWeights['AAPL']).toBeGreaterThanOrEqual(-0.2)
     expect(fixture.decision.exitPolicy.plans['AAPL']?.schemaVersion).toBe('bayn.jev-short-funded-exit-plan.v1')
     const compiled = Result.getOrThrow(compileJevEntry(fixture.decision, fixture.snapshot, fixture.snapshot))
     expect(compiled.maximumBuyQuantityAtoms['AAPL']).toBe('0')

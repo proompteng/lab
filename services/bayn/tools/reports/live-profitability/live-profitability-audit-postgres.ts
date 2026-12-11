@@ -192,7 +192,8 @@ const readDecisions = (
         if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
           if (
             target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
-            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v45'
+            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
+            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v46'
           )
             continue
           sleeve = jevV44Sleeve
