@@ -44,6 +44,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -449,7 +450,7 @@ class ForwarderApp(
                 val startedAtMs = nowMs()
                 pollLatestMarketData(producer)
                 val remainingMs = latestPollDelayMs(latest.pollIntervalMs, startedAtMs, nowMs())
-                if (remainingMs > 0) delay(remainingMs)
+                if (remainingMs > 0) delay(remainingMs) else yield()
               }
             }
         }
@@ -1305,6 +1306,7 @@ class ForwarderApp(
       // in a single linger window instead of paying KAFKA_LINGER_MS serially per symbol.
       val deliveries = ArrayList<Pair<Envelope<JsonElement>, CompletableDeferred<Unit>>>(envelopes.size)
       for (envelope in envelopes) {
+        currentCoroutineContext().ensureActive()
         val topic = requireNotNull(coreMarketDataFeed.config.topicFor(envelope.channel))
         recordLag(envelope, coreMarketDataFeed)
         val delivered = CompletableDeferred<Unit>()
@@ -1313,6 +1315,7 @@ class ForwarderApp(
             if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
           })
         }
+        currentCoroutineContext().ensureActive()
         deliveries += envelope to delivered
       }
       var firstFailure: Throwable? = null

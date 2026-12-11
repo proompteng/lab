@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -25,6 +26,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.time.Instant
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -220,13 +223,13 @@ class LatestMarketDataTest {
   @Test
   fun `HTTP failures remain unavailable and cancellation interrupts an in-flight request`() =
     runBlocking {
-      var fail = true
+      val fail = AtomicBoolean(true)
       val entered = CompletableDeferred<Unit>()
       val canceled = CompletableDeferred<Unit>()
       val client =
         HttpClient(
           MockEngine {
-            if (fail) {
+            if (fail.get()) {
               respond("unavailable", HttpStatusCode.ServiceUnavailable)
             } else {
               entered.complete(Unit)
@@ -246,11 +249,13 @@ class LatestMarketDataTest {
         poller.poll(SeqTracker()::next) { error("must not publish") }
         assertEquals(setOf("quotes", "trades"), poller.coverage().errors.keys)
         assertTrue(poller.coverage().acknowledgedEventAtMs.isEmpty())
-        fail = false
+        fail.set(false)
         val job = async { poller.poll(SeqTracker()::next) { error("must not publish") } }
-        entered.await()
-        job.cancelAndJoin()
-        canceled.await()
+        withTimeout(10_000) {
+          entered.await()
+          job.cancelAndJoin()
+          canceled.await()
+        }
         assertTrue(job.isCancelled)
       } finally {
         client.close()
@@ -363,12 +368,11 @@ class LatestMarketDataTest {
   fun `an HTTP deadline remains retryable without canceling its recovery caller`() =
     runBlocking {
       val canceled = CompletableDeferred<Unit>()
-      var requests = 0
+      val requests = AtomicInteger(0)
       val client =
         HttpClient(
           MockEngine {
-            requests++
-            if (requests == 1) {
+            if (requests.incrementAndGet() == 1) {
               try {
                 awaitCancellation()
               } finally {
@@ -382,10 +386,10 @@ class LatestMarketDataTest {
       try {
         val rest = AlpacaRestClient(config, client)
         assertFailsWith<TimeoutException> { rest.get("https://data.alpaca.markets/v2/stocks/bars") {} }
-        canceled.await()
+        withTimeout(5_000) { canceled.await() }
         assertTrue(isActive)
         assertEquals("{}", rest.get("https://data.alpaca.markets/v2/stocks/bars") {})
-        assertEquals(2, requests)
+        assertEquals(2, requests.get())
       } finally {
         client.close()
       }

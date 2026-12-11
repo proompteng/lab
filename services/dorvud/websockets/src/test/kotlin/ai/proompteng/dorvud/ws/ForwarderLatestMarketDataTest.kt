@@ -24,6 +24,7 @@ import java.io.File
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -169,30 +170,37 @@ class ForwarderLatestMarketDataTest {
           },
         )
       val metadata = mockk<RecordMetadata>()
+      val quoteLock = Any()
       val pendingQuotes = mutableListOf<Pair<String, Callback>>()
       val sentQuotes = mutableListOf<String>()
-      var failAaplQuote = true
+      val failAaplQuote = AtomicBoolean(true)
       val producer = mockk<KafkaProducer<String, String>>(relaxed = true)
       every { producer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
         val record = firstArg<ProducerRecord<String, String>>()
         val callback = secondArg<Callback>()
         if (record.topic() == config.topics.quotes) {
-          sentQuotes += record.key()
-          if (failAaplQuote) {
-            pendingQuotes += record.key() to callback
-            // Complete both callbacks only after both symbols have been enqueued into Kafka.
-            if (pendingQuotes.size == 2) {
-              for ((symbol, cb) in pendingQuotes) {
-                if (symbol == "AAPL") {
-                  cb.onCompletion(null, RuntimeException("transient broker error"))
+          val shouldFailAapl = failAaplQuote.get()
+          val toComplete =
+            synchronized(quoteLock) {
+              sentQuotes += record.key()
+              if (shouldFailAapl) {
+                pendingQuotes += record.key() to callback
+                // Complete both callbacks only after both symbols have been enqueued into Kafka.
+                if (pendingQuotes.size == 2) {
+                  pendingQuotes.toList().also { pendingQuotes.clear() }
                 } else {
-                  cb.onCompletion(metadata, null)
+                  emptyList()
                 }
+              } else {
+                listOf(record.key() to callback)
               }
-              pendingQuotes.clear()
             }
-          } else {
-            callback.onCompletion(metadata, null)
+          for ((symbol, cb) in toComplete) {
+            if (shouldFailAapl && symbol == "AAPL") {
+              cb.onCompletion(null, RuntimeException("transient broker error"))
+            } else {
+              cb.onCompletion(metadata, null)
+            }
           }
         } else {
           callback.onCompletion(metadata, null)
@@ -201,20 +209,22 @@ class ForwarderLatestMarketDataTest {
       }
       val app = ForwarderApp(config, nowMs = { observedAt }, httpClient = client)
       try {
-        app.pollLatestMarketData(producer)
-        assertEquals(listOf("AAPL", "AMD"), sentQuotes)
-        val afterPartialFailure = requireNotNull(app.readinessInfo().latestRestObservations)
-        assertEquals(listOf("AAPL"), afterPartialFailure.unavailableSymbols["quotes"])
-        assertTrue(afterPartialFailure.errors.containsKey("quotes"))
-        assertEquals(emptyList(), afterPartialFailure.unavailableSymbols["trades"])
+        withTimeout(15_000) {
+          app.pollLatestMarketData(producer)
+          assertEquals(listOf("AAPL", "AMD"), synchronized(quoteLock) { sentQuotes.toList() })
+          val afterPartialFailure = requireNotNull(app.readinessInfo().latestRestObservations)
+          assertEquals(listOf("AAPL"), afterPartialFailure.unavailableSymbols["quotes"])
+          assertTrue(afterPartialFailure.errors.containsKey("quotes"))
+          assertEquals(emptyList(), afterPartialFailure.unavailableSymbols["trades"])
 
-        failAaplQuote = false
-        app.pollLatestMarketData(producer)
-        // AMD was already broker-acknowledged on pass 1 and must not be re-emitted; only AAPL retries.
-        assertEquals(listOf("AAPL", "AMD", "AAPL"), sentQuotes)
-        val afterRetry = requireNotNull(app.readinessInfo().latestRestObservations)
-        assertEquals(emptyList(), afterRetry.unavailableSymbols["quotes"])
-        assertEquals(emptyMap(), afterRetry.errors)
+          failAaplQuote.set(false)
+          app.pollLatestMarketData(producer)
+          // AMD was already broker-acknowledged on pass 1 and must not be re-emitted; only AAPL retries.
+          assertEquals(listOf("AAPL", "AMD", "AAPL"), synchronized(quoteLock) { sentQuotes.toList() })
+          val afterRetry = requireNotNull(app.readinessInfo().latestRestObservations)
+          assertEquals(emptyList(), afterRetry.unavailableSymbols["quotes"])
+          assertEquals(emptyMap(), afterRetry.errors)
+        }
       } finally {
         app.stop()
         client.close()
