@@ -2623,3 +2623,526 @@ test('reads multiple omitted held stops via orderById with bounded concurrency w
     }),
   )
 })
+
+describe('replaced stop-leg lineage reconciliation in completeOpenOrders', () => {
+  const checkedAt = '2026-12-10T16:30:00.000Z'
+  const confirmedAt = '2026-12-10T16:30:00.001Z'
+  const createdAt = '2026-12-10T15:30:00.28267Z'
+  const replacedAt = '2026-12-10T16:05:00.123456Z'
+
+  const buildBracketOrders = (mode: 'nested-replacement' | 'nested-prior', tipStatus: OrderStatus) => {
+    const template = observedBrokerSnapshotFixture(accountId, checkedAt, createdAt)
+    const baseParent = template.snapshot.history.orders.rows[0]?.value
+    const baseFill = template.snapshot.history.fills[0]?.value
+    if (baseParent === undefined || baseFill === undefined) throw new Error('Expected broker fixture')
+    const { filledAt: _filledAt, filledAveragePriceMicros: _filledPrice, ...openBase } = baseParent
+
+    const profit: Order = {
+      ...openBase,
+      brokerOrderId: 'ratchet-profit',
+      parentBrokerOrderId: baseParent.brokerOrderId,
+      clientOrderId: 'ratchet-profit-client',
+      symbol: 'AAPL',
+      side: OrderSide.Sell,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.Simple,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.New,
+      limitPriceMicros: '205000000',
+      createdAt,
+      submittedAt: createdAt,
+      updatedAt: createdAt,
+    }
+    const priorStopBase: Order = {
+      ...profit,
+      brokerOrderId: 'ratchet-stop-0',
+      clientOrderId: 'ratchet-stop-0-client',
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.Replaced,
+      stopPriceMicros: '198000000',
+      limitPriceMicros: '197800000',
+      replacedAt,
+      replacedBy: 'ratchet-stop-1',
+      updatedAt: replacedAt,
+    }
+    const replacementStopBase: Order = {
+      ...profit,
+      brokerOrderId: 'ratchet-stop-1',
+      clientOrderId: 'b1r_ratchet-stop-1-client',
+      orderType: OrderType.StopLimit,
+      status: tipStatus,
+      stopPriceMicros: '200100000',
+      limitPriceMicros: '199900000',
+      replaces: 'ratchet-stop-0',
+      createdAt: replacedAt,
+      submittedAt: replacedAt,
+      updatedAt: replacedAt,
+    }
+
+    const { parentBrokerOrderId: _p0, ...standalonePriorStop } = priorStopBase
+    const { parentBrokerOrderId: _p1, ...standaloneReplacementStop } = replacementStopBase
+    const { parentBrokerOrderId: _pp, ...standaloneProfit } = profit
+
+    const parent: Order = {
+      ...baseParent,
+      symbol: 'AAPL',
+      orderClass: OrderClass.Bracket,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.Filled,
+      createdAt,
+      submittedAt: createdAt,
+      updatedAt: createdAt,
+      legs: mode === 'nested-replacement' ? [profit, replacementStopBase] : [profit, priorStopBase],
+    }
+    const historyOrders: readonly Order[] =
+      mode === 'nested-replacement' ? [parent, standalonePriorStop] : [standaloneReplacementStop, parent]
+
+    return {
+      parent,
+      profit,
+      priorStopNested: priorStopBase,
+      replacementStopNested: replacementStopBase,
+      standaloneProfit,
+      standalonePriorStop,
+      standaloneReplacementStop,
+      historyOrders,
+      fills: [baseFill],
+    }
+  }
+
+  test.each(['nested-replacement', 'nested-prior'] as const)(
+    'reconciles an active ratcheted bracket stop without blackout (%s)',
+    async (mode) => {
+      const f = buildBracketOrders(mode, OrderStatus.New)
+      const source = fixture({ orders: f.historyOrders, fills: f.fills })
+      const openRows: readonly Order[] = [f.standaloneProfit, f.standaloneReplacementStop]
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) =>
+          source.read.orders(query).pipe(
+            Effect.map((response) =>
+              query?.status !== OrderCollection.Open
+                ? response
+                : {
+                    value: openRows,
+                    evidence: { ...response.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(openRows)) },
+                  },
+            ),
+          ),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(checkedAt))
+          const capture = yield* makeBrokerObservationCapture
+          const snapshot = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000)
+          expect(snapshot.openOrders.value).toEqual([f.profit, f.replacementStopNested])
+          expect(Result.isSuccess(decodeObservedBrokerSnapshot(snapshot))).toBe(true)
+        }),
+      )
+    },
+  )
+
+  test.each(['nested-replacement', 'nested-prior'] as const)(
+    'reconciles an omitted HELD ratcheted bracket stop via exact orderById readback (%s)',
+    async (mode) => {
+      const f = buildBracketOrders(mode, OrderStatus.Held)
+      const source = fixture({ orders: f.historyOrders, fills: f.fills })
+      const openRows: readonly Order[] = [f.standaloneProfit]
+      const directStop: Order = {
+        ...f.standaloneReplacementStop,
+        createdAt: '2026-12-10T16:05:00.123456027Z',
+        submittedAt: '2026-12-10T16:05:00.123456027Z',
+        updatedAt: '2026-12-10T16:05:00.123456027Z',
+        observedAt: confirmedAt,
+      }
+      const requested: string[] = []
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) =>
+          source.read.orders(query).pipe(
+            Effect.map((response) =>
+              query?.status !== OrderCollection.Open
+                ? response
+                : {
+                    value: openRows,
+                    evidence: { ...response.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(openRows)) },
+                  },
+            ),
+          ),
+        orderById: (id) =>
+          Effect.gen(function* () {
+            requested.push(id)
+            yield* TestClock.setTime(Date.parse(confirmedAt))
+            return {
+              value: directStop,
+              evidence: {
+                requestId: 'confirmed-ratcheted-held-stop',
+                status: 200,
+                observedAt: confirmedAt,
+                contentHash: Result.getOrThrow(canonicalHashV1Result(directStop)),
+              },
+            }
+          }),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(checkedAt))
+          const capture = yield* makeBrokerObservationCapture
+          const snapshot = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000)
+          expect(requested).toEqual([f.replacementStopNested.brokerOrderId])
+          expect(snapshot.openOrders.value).toEqual([
+            f.profit,
+            { ...directStop, parentBrokerOrderId: f.parent.brokerOrderId },
+          ])
+          expect(Result.isSuccess(decodeObservedBrokerSnapshot(snapshot))).toBe(true)
+        }),
+      )
+    },
+  )
+
+  test('reconciles a multi-hop SHORT (RESISTANCE_REJECTION) OCO ratcheted held stop and post-exit closed history', async () => {
+    const template = observedBrokerSnapshotFixture(accountId, checkedAt, createdAt)
+    const baseOrder = template.snapshot.history.orders.rows[0]?.value
+    if (baseOrder === undefined) throw new Error('Expected broker fixture')
+    const { filledAt: _filledAt, filledAveragePriceMicros: _filledPrice, ...openBase } = baseOrder
+
+    const stop0: Order = {
+      ...openBase,
+      brokerOrderId: 'short-oco-stop-0',
+      parentBrokerOrderId: 'short-oco-tp',
+      clientOrderId: 'short-oco-stop-0-client',
+      symbol: 'GOOGL',
+      side: OrderSide.Buy,
+      quantityAtoms: '5000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.OneCancelsOther,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.Replaced,
+      stopPriceMicros: '275000000',
+      limitPriceMicros: '275550000',
+      replacedAt,
+      replacedBy: 'short-oco-stop-1',
+      createdAt,
+      submittedAt: createdAt,
+      updatedAt: replacedAt,
+    }
+    const stop1: Order = {
+      ...stop0,
+      brokerOrderId: 'short-oco-stop-1',
+      clientOrderId: 'b1r_short-oco-stop-1',
+      stopPriceMicros: '270900000',
+      limitPriceMicros: '271440000',
+      replaces: 'short-oco-stop-0',
+      replacedBy: 'short-oco-stop-2',
+      status: OrderStatus.Replaced,
+    }
+    const { parentBrokerOrderId: _p1, ...flatStop1 } = stop1
+    const stop2: Order = {
+      ...openBase,
+      brokerOrderId: 'short-oco-stop-2',
+      clientOrderId: 'b1r_short-oco-stop-2',
+      symbol: 'GOOGL',
+      side: OrderSide.Buy,
+      quantityAtoms: '5000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.OneCancelsOther,
+      orderType: OrderType.StopLimit,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.Held,
+      stopPriceMicros: '266500000',
+      limitPriceMicros: '267030000',
+      replaces: 'short-oco-stop-1',
+      createdAt: replacedAt,
+      submittedAt: replacedAt,
+      updatedAt: replacedAt,
+    }
+    const ocoParent: Order = {
+      ...openBase,
+      brokerOrderId: 'short-oco-tp',
+      clientOrderId: 'short-oco-tp-client',
+      symbol: 'GOOGL',
+      side: OrderSide.Buy,
+      quantityAtoms: '5000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.OneCancelsOther,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.New,
+      limitPriceMicros: '262000000',
+      createdAt,
+      submittedAt: createdAt,
+      updatedAt: createdAt,
+      legs: [stop0],
+    }
+    const { legs: _legs, ...flatParent } = ocoParent
+
+    const source = fixture({ orders: [stop2, flatStop1, ocoParent], fills: [] })
+    const directStop2: Order = { ...stop2, observedAt: confirmedAt }
+    const requested: string[] = []
+    const read: BrokerReadShape = {
+      ...source.read,
+      orders: (query) =>
+        source.read.orders(query).pipe(
+          Effect.map((response) =>
+            query?.status !== OrderCollection.Open
+              ? response
+              : {
+                  value: [flatParent],
+                  evidence: {
+                    ...response.evidence,
+                    contentHash: Result.getOrThrow(canonicalHashV1Result([flatParent])),
+                  },
+                },
+          ),
+        ),
+      orderById: (id) =>
+        Effect.gen(function* () {
+          requested.push(id)
+          yield* TestClock.setTime(Date.parse(confirmedAt))
+          return {
+            value: directStop2,
+            evidence: {
+              requestId: 'confirmed-short-oco-stop-2',
+              status: 200,
+              observedAt: confirmedAt,
+              contentHash: Result.getOrThrow(canonicalHashV1Result(directStop2)),
+            },
+          }
+        }),
+    }
+
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture
+        const snapshot = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000)
+        expect(requested).toEqual(['short-oco-stop-2'])
+        expect(snapshot.openOrders.value).toEqual([flatParent, { ...directStop2, parentBrokerOrderId: 'short-oco-tp' }])
+      }),
+    )
+
+    // Post-exit: stop2 filled and TP parent canceled -> zero open orders, history remains valid.
+    const baseFill = template.snapshot.history.fills[0]?.value
+    if (baseFill === undefined) throw new Error('Expected fill fixture')
+    const closedParent: Order = { ...ocoParent, status: OrderStatus.Canceled, canceledAt: checkedAt }
+    const filledStop2: Order = {
+      ...stop2,
+      status: OrderStatus.Filled,
+      filledQuantityAtoms: '5000000000',
+      filledAt: checkedAt,
+    }
+    const stop2Fill: FillActivity = {
+      ...baseFill,
+      activityId: '20261210163000::short-oco-stop-2-fill',
+      brokerOrderId: filledStop2.brokerOrderId,
+      symbol: 'GOOGL',
+      side: OrderSide.Buy,
+      quantityAtoms: '5000000000',
+      cumulativeQuantityAtoms: '5000000000',
+      leavesQuantityAtoms: '0',
+      priceAtoms: '266500000000',
+      transactionTime: checkedAt,
+    }
+    const closedSource = fixture({ orders: [filledStop2, flatStop1, closedParent], fills: [stop2Fill] })
+    const closedRead: BrokerReadShape = {
+      ...closedSource.read,
+      orders: (query) =>
+        closedSource.read.orders(query).pipe(
+          Effect.map((response) =>
+            query?.status !== OrderCollection.Open
+              ? response
+              : {
+                  value: [],
+                  evidence: { ...response.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result([])) },
+                },
+          ),
+        ),
+    }
+    await run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt))
+        const capture = yield* makeBrokerObservationCapture
+        const closedSnapshot = yield* capture(closedRead, { generation: 1, startedAt: checkedAt }, 15_000)
+        expect(closedSnapshot.openOrders.value).toEqual([])
+      }),
+    )
+  })
+
+  test('fails closed on missing, broken, cyclic, loosened, TP-crossing, or tampered replaced stop lineage', async () => {
+    const expectRejected = async (
+      historyOrders: readonly Order[],
+      openRows: readonly Order[],
+      expectedMessage: string,
+      directReadback?: Order,
+    ) => {
+      const template = observedBrokerSnapshotFixture(accountId, checkedAt, createdAt)
+      const baseFill = template.snapshot.history.fills[0]?.value
+      if (baseFill === undefined) throw new Error('Expected fill fixture')
+      const source = fixture({ orders: historyOrders, fills: [baseFill] })
+      const read: BrokerReadShape = {
+        ...source.read,
+        orders: (query) =>
+          source.read.orders(query).pipe(
+            Effect.map((response) =>
+              query?.status !== OrderCollection.Open
+                ? response
+                : {
+                    value: openRows,
+                    evidence: { ...response.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(openRows)) },
+                  },
+            ),
+          ),
+        ...(directReadback === undefined
+          ? {}
+          : {
+              orderById: () =>
+                Effect.succeed({
+                  value: directReadback,
+                  evidence: {
+                    requestId: 'tampered-readback',
+                    status: 200,
+                    observedAt: confirmedAt,
+                    contentHash: Result.getOrThrow(canonicalHashV1Result(directReadback)),
+                  },
+                }),
+            }),
+      }
+      await run(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(checkedAt))
+          const capture = yield* makeBrokerObservationCapture
+          const result = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(Effect.result)
+          expect(Result.isFailure(result)).toBe(true)
+          if (Result.isFailure(result)) {
+            expect(result.failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+            expect(result.failure.message).toBe(expectedMessage)
+          }
+        }),
+      )
+    }
+
+    // 1. Missing replacement order in history (dangling replacedBy)
+    const missing = buildBracketOrders('nested-prior', OrderStatus.New)
+    await expectRejected(
+      [missing.parent],
+      [missing.standaloneProfit],
+      'Replaced broker stop leg is missing its replacement order in broker history',
+    )
+
+    // 2. Broken replaces back-link
+    const brokenBack = buildBracketOrders('nested-prior', OrderStatus.New)
+    await expectRejected(
+      [{ ...brokenBack.standaloneReplacementStop, replaces: 'wrong-prior-id' }, brokenBack.parent],
+      [brokenBack.standaloneProfit, { ...brokenBack.standaloneReplacementStop, replaces: 'wrong-prior-id' }],
+      'Replacement broker stop leg is missing or disagrees with its replaced prior order',
+    )
+
+    // 3. Loosened LONG stop (198 -> 197)
+    const loosened = buildBracketOrders('nested-replacement', OrderStatus.New)
+    const looserStop: Order = {
+      ...loosened.replacementStopNested,
+      stopPriceMicros: '197000000',
+      limitPriceMicros: '196800000',
+    }
+    const { parentBrokerOrderId: _pL, ...flatLooserStop } = looserStop
+    await expectRejected(
+      [{ ...loosened.parent, legs: [loosened.profit, looserStop] }, loosened.standalonePriorStop],
+      [loosened.standaloneProfit, flatLooserStop],
+      'Replaced broker stop leg loosened protection or inverted stop-limit collar',
+    )
+
+    // 4. Crossed take-profit (LONG stop 205 >= TP 205)
+    const crossed = buildBracketOrders('nested-replacement', OrderStatus.New)
+    const crossedStop: Order = {
+      ...crossed.replacementStopNested,
+      stopPriceMicros: '205000000',
+      limitPriceMicros: '204800000',
+    }
+    const { parentBrokerOrderId: _pC, ...flatCrossedStop } = crossedStop
+    await expectRejected(
+      [{ ...crossed.parent, legs: [crossed.profit, crossedStop] }, crossed.standalonePriorStop],
+      [crossed.standaloneProfit, flatCrossedStop],
+      'Replaced broker stop leg crosses or touches take-profit limit price',
+    )
+
+    // 5. Quantity inflation tampering (1000000000 -> 2000000000)
+    const inflated = buildBracketOrders('nested-replacement', OrderStatus.New)
+    const inflatedStop: Order = { ...inflated.replacementStopNested, quantityAtoms: '2000000000' }
+    const { parentBrokerOrderId: _pI, ...flatInflatedStop } = inflatedStop
+    await expectRejected(
+      [{ ...inflated.parent, legs: [inflated.profit, inflatedStop] }, inflated.standalonePriorStop],
+      [inflated.standaloneProfit, flatInflatedStop],
+      'Replaced broker stop leg has tampered replacement terms',
+    )
+
+    // 6. Cyclic replaced_by lineage
+    const cyclic = buildBracketOrders('nested-prior', OrderStatus.Replaced)
+    await expectRejected(
+      [
+        {
+          ...cyclic.standaloneReplacementStop,
+          status: OrderStatus.Replaced,
+          replaces: 'ratchet-stop-0',
+          replacedBy: 'ratchet-stop-0',
+        },
+        {
+          ...cyclic.parent,
+          legs: [
+            cyclic.profit,
+            { ...cyclic.priorStopNested, replaces: 'ratchet-stop-1', replacedBy: 'ratchet-stop-1' },
+          ],
+        },
+      ],
+      [cyclic.standaloneProfit],
+      'Replaced broker stop leg loosened protection or inverted stop-limit collar',
+    )
+
+    // 6b. Equal-price cyclic replaced_by lineage (passes monotonic price check, caught by cycle detector)
+    const equalCyclic = buildBracketOrders('nested-prior', OrderStatus.Replaced)
+    await expectRejected(
+      [
+        {
+          ...equalCyclic.standaloneReplacementStop,
+          status: OrderStatus.Replaced,
+          stopPriceMicros: '198000000',
+          limitPriceMicros: '197800000',
+          replaces: 'ratchet-stop-0',
+          replacedBy: 'ratchet-stop-0',
+        },
+        {
+          ...equalCyclic.parent,
+          legs: [
+            equalCyclic.profit,
+            { ...equalCyclic.priorStopNested, replaces: 'ratchet-stop-1', replacedBy: 'ratchet-stop-1' },
+          ],
+        },
+      ],
+      [equalCyclic.standaloneProfit],
+      'Broker history contains cyclic stop replacement lineage',
+    )
+
+    // 7. Omitted HELD replacement stop readback mismatch (tampered stopPriceMicros)
+    const readbackMismatch = buildBracketOrders('nested-replacement', OrderStatus.Held)
+    await expectRejected(
+      readbackMismatch.historyOrders,
+      [readbackMismatch.standaloneProfit],
+      'Held broker stop differs from the complete broker history',
+      { ...readbackMismatch.standaloneReplacementStop, stopPriceMicros: '200200000', observedAt: confirmedAt },
+    )
+
+    // 8. Omitted HELD replacement stop when sibling take-profit is also missing
+    const missingSibling = buildBracketOrders('nested-prior', OrderStatus.Held)
+    await expectRejected(missingSibling.historyOrders, [], 'Open broker orders differ from the complete broker history')
+
+    // 9. Stale status=open still reporting prior replaced stop as New
+    const staleOpen = buildBracketOrders('nested-replacement', OrderStatus.New)
+    await expectRejected(
+      staleOpen.historyOrders,
+      [staleOpen.standaloneProfit, { ...staleOpen.standalonePriorStop, status: OrderStatus.New }],
+      'Open broker orders differ from the complete broker history',
+    )
+  })
+})
