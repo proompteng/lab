@@ -7,10 +7,39 @@ import { desiredQuantityAtoms } from '../strategy/execution-model/fixed-point'
 import type { FundedEntryExitPlan } from '../strategy/funded-exit-plan'
 import { AlphaGateSide, evaluateShortDisplayedBidDepthGate } from './alpha-gates'
 import { JevContractError } from './contract'
+import {
+  defaultRiskParitySizingPolicy,
+  evaluateRiskParityEntrySizing,
+  RiskParitySide,
+  type EntrySizingMode,
+  type RiskParitySizingDecision,
+} from './risk-parity-sizing'
 
-const isShortFundedExitPlan = (plan: FundedEntryExitPlan): boolean =>
+export interface RiskParitySizingWiringOptions {
+  /** Explicit opt-in sizing mode. Defaults to v45 equal-notional sizing when unset or `'equal-notional'`. */
+  readonly sizingMode?: EntrySizingMode
+  /** Original planned entry price per symbol for post-drift stop-floor evaluation; defaults to plan entry price. */
+  readonly plannedEntryPriceMicros?: Readonly<Record<string, string>>
+  /** Optional remaining gross exposure budget in micros for portfolio-level capping. */
+  readonly remainingGrossExposureMicros?: string
+}
+
+export interface FundedSizingEvaluation {
+  readonly quantities: Readonly<Record<string, string>>
+  readonly riskParityDecisions: Readonly<Record<string, RiskParitySizingDecision>>
+}
+
+const isShortFundedExitPlan = (
+  plan: FundedEntryExitPlan,
+): plan is Extract<
+  FundedEntryExitPlan,
+  { readonly schemaVersion: 'bayn.jev-short-funded-exit-plan.v1' | 'bayn.intraday-alpha-short-funded-exit-plan.v1' }
+> =>
   plan.schemaVersion === 'bayn.jev-short-funded-exit-plan.v1' ||
   plan.schemaVersion === 'bayn.intraday-alpha-short-funded-exit-plan.v1'
+
+const fundedPlanEntryPriceMicros = (plan: FundedEntryExitPlan): string =>
+  isShortFundedExitPlan(plan) ? plan.levels.minimumEntryPriceMicros : plan.levels.maximumEntryPriceMicros
 
 export const maximumAllocatedBuyQuantities = (input: {
   readonly askPriceMicros: Readonly<Record<string, string>>
@@ -47,58 +76,208 @@ export const maximumAllocatedBuyQuantities = (input: {
     return Object.freeze(quantities)
   })
 
-export const maximumFundedBuyQuantities = (
-  input: Parameters<typeof maximumAllocatedBuyQuantities>[0] & {
-    readonly plans: Readonly<Record<string, FundedEntryExitPlan>>
-  },
-) =>
+export const evaluateFundedBuySizing = (
+  input: Parameters<typeof maximumAllocatedBuyQuantities>[0] &
+    RiskParitySizingWiringOptions & {
+      readonly plans: Readonly<Record<string, FundedEntryExitPlan>>
+    },
+): Result.Result<FundedSizingEvaluation, JevContractError> =>
   Result.gen(function* () {
-    const allocated = yield* maximumAllocatedBuyQuantities(input)
+    if (input.sizingMode?.mode !== 'risk-parity') {
+      const allocated = yield* maximumAllocatedBuyQuantities(input)
+      const quantities: Record<string, string> = {}
+      for (const [symbol, quantity] of Object.entries(allocated)) {
+        if (quantity === '0') {
+          quantities[symbol] = '0'
+          continue
+        }
+        const plan = input.plans[symbol]
+        if (plan === undefined)
+          return yield* Result.fail(
+            new JevContractError({ message: `Entry quantity for ${symbol} has no funded strategy plan` }),
+          )
+        const ceiling = BigInt(plan.maximumQuantityAtoms)
+        quantities[symbol] = (BigInt(quantity) < ceiling ? BigInt(quantity) : ceiling).toString()
+      }
+      return {
+        quantities: Object.freeze(quantities),
+        riskParityDecisions: Object.freeze({}),
+      }
+    }
+
+    const policy = input.sizingMode.policy ?? defaultRiskParitySizingPolicy
     const quantities: Record<string, string> = {}
-    for (const [symbol, quantity] of Object.entries(allocated)) {
-      if (quantity === '0') {
+    const riskParityDecisions: Record<string, RiskParitySizingDecision> = {}
+
+    for (const [symbol, weight] of Object.entries(input.targetWeights).sort(([a], [b]) => a.localeCompare(b))) {
+      if (weight <= 0) {
         quantities[symbol] = '0'
         continue
       }
       const plan = input.plans[symbol]
-      if (plan === undefined)
+      if (plan === undefined) {
         return yield* Result.fail(
           new JevContractError({ message: `Entry quantity for ${symbol} has no funded strategy plan` }),
         )
+      }
+      if (isShortFundedExitPlan(plan)) {
+        return yield* Result.fail(
+          new JevContractError({ message: `Long risk-parity entry quantity for ${symbol} cannot use a short plan` }),
+        )
+      }
+      const effectiveEntryPriceMicros = input.askPriceMicros[symbol]
+      if (effectiveEntryPriceMicros === undefined) {
+        return yield* Result.fail(
+          new JevContractError({ message: `Risk-parity buy sizing for ${symbol} lacks executable ask price` }),
+        )
+      }
+      const plannedEntryPriceMicros = input.plannedEntryPriceMicros?.[symbol] ?? fundedPlanEntryPriceMicros(plan)
+      const quantityIncrementAtoms =
+        instrumentMarket(symbol) === MarketKind.Equity
+          ? quantityScale.toString()
+          : input.precision.quantityIncrementAtoms
+
+      const decision = yield* evaluateRiskParityEntrySizing(
+        {
+          side: RiskParitySide.Long,
+          equityMicros: input.capitalMicros,
+          plannedEntryPriceMicros,
+          effectiveEntryPriceMicros,
+          stopPriceMicros: plan.levels.stopPriceMicros,
+          quantityIncrementAtoms,
+          ...(input.remainingGrossExposureMicros === undefined
+            ? {}
+            : { remainingGrossExposureMicros: input.remainingGrossExposureMicros }),
+        },
+        policy,
+      )
+      riskParityDecisions[symbol] = decision
+      if (!decision.admitted) {
+        quantities[symbol] = '0'
+        continue
+      }
+      const target = BigInt(decision.targetQuantityAtoms)
       const ceiling = BigInt(plan.maximumQuantityAtoms)
-      quantities[symbol] = (BigInt(quantity) < ceiling ? BigInt(quantity) : ceiling).toString()
+      quantities[symbol] = (target < ceiling ? target : ceiling).toString()
     }
-    return Object.freeze(quantities)
+
+    return {
+      quantities: Object.freeze(quantities),
+      riskParityDecisions: Object.freeze(riskParityDecisions),
+    }
   })
 
-/** Short quantities use the executable sale bid and the original funded whole-share ceiling. */
-export const maximumFundedSellQuantities = (input: {
-  readonly bidPriceMicros: Readonly<Record<string, string>>
-  readonly bidSize: Readonly<Record<string, number>>
-  readonly targetWeights: Readonly<Record<string, number>>
-  readonly capitalMicros: string
-  readonly precision: ExecutionModel['precision']
-  readonly plans: Readonly<Record<string, FundedEntryExitPlan>>
-  readonly ignoreDisplayedBidSize?: boolean
-  readonly minimumBidDepthCoverageBps?: number
-}) =>
+export const maximumFundedBuyQuantities = (
+  input: Parameters<typeof evaluateFundedBuySizing>[0],
+): Result.Result<Readonly<Record<string, string>>, JevContractError> =>
+  evaluateFundedBuySizing(input).pipe(Result.map((evaluated) => evaluated.quantities))
+
+export const evaluateFundedSellSizing = (
+  input: RiskParitySizingWiringOptions & {
+    readonly bidPriceMicros: Readonly<Record<string, string>>
+    readonly bidSize: Readonly<Record<string, number>>
+    readonly targetWeights: Readonly<Record<string, number>>
+    readonly capitalMicros: string
+    readonly precision: ExecutionModel['precision']
+    readonly plans: Readonly<Record<string, FundedEntryExitPlan>>
+    readonly ignoreDisplayedBidSize?: boolean
+    readonly minimumBidDepthCoverageBps?: number
+  },
+): Result.Result<FundedSizingEvaluation, JevContractError> =>
   Result.gen(function* () {
-    const allocated = yield* maximumAllocatedBuyQuantities({
-      ...input,
-      askPriceMicros: input.bidPriceMicros,
-      targetWeights: Object.fromEntries(
-        Object.entries(input.targetWeights).map(([symbol, weight]) => [symbol, Math.max(0, -weight)]),
-      ),
-    })
+    if (input.sizingMode?.mode !== 'risk-parity') {
+      const allocated = yield* maximumAllocatedBuyQuantities({
+        ...input,
+        askPriceMicros: input.bidPriceMicros,
+        targetWeights: Object.fromEntries(
+          Object.entries(input.targetWeights).map(([symbol, weight]) => [symbol, Math.max(0, -weight)]),
+        ),
+      })
+      const quantities: Record<string, string> = {}
+      for (const [symbol, plan] of Object.entries(input.plans).sort(([a], [b]) => a.localeCompare(b))) {
+        const quantity = BigInt(allocated[symbol] ?? '0')
+        const maximum = isShortFundedExitPlan(plan) ? BigInt(plan.maximumQuantityAtoms) : 0n
+        const untruncated = quantity < maximum ? quantity : maximum
+        if (input.ignoreDisplayedBidSize === true) {
+          quantities[symbol] = untruncated.toString()
+          continue
+        }
+        const displayed = yield* quantityFromNumber(input.bidSize[symbol] ?? 0).pipe(
+          Result.mapError(
+            (cause) => new JevContractError({ message: 'Short displayed bid quantity is invalid', cause }),
+          ),
+        )
+        if (input.minimumBidDepthCoverageBps !== undefined && untruncated > 0n) {
+          const bidDepthGate = evaluateShortDisplayedBidDepthGate({
+            side: AlphaGateSide.Short,
+            plannedTargetQuantityAtoms: untruncated,
+            displayedBidQuantityAtoms: displayed,
+            minimumShortBidDepthCoverageBps: input.minimumBidDepthCoverageBps,
+          })
+          if (!bidDepthGate.admitted) {
+            quantities[symbol] = '0'
+            continue
+          }
+        }
+        quantities[symbol] = [untruncated, (displayed / quantityScale) * quantityScale]
+          .reduce((a, b) => (a < b ? a : b))
+          .toString()
+      }
+      return {
+        quantities,
+        riskParityDecisions: Object.freeze({}),
+      }
+    }
+
+    const policy = input.sizingMode.policy ?? defaultRiskParitySizingPolicy
     const quantities: Record<string, string> = {}
+    const riskParityDecisions: Record<string, RiskParitySizingDecision> = {}
+
     for (const [symbol, plan] of Object.entries(input.plans).sort(([a], [b]) => a.localeCompare(b))) {
-      const quantity = BigInt(allocated[symbol] ?? '0')
-      const maximum = isShortFundedExitPlan(plan) ? BigInt(plan.maximumQuantityAtoms) : 0n
-      const untruncated = quantity < maximum ? quantity : maximum
+      const shortWeight = Math.max(0, -(input.targetWeights[symbol] ?? 0))
+      if (!isShortFundedExitPlan(plan) || shortWeight <= 0) {
+        quantities[symbol] = '0'
+        continue
+      }
+      const effectiveEntryPriceMicros = input.bidPriceMicros[symbol]
+      if (effectiveEntryPriceMicros === undefined) {
+        return yield* Result.fail(
+          new JevContractError({ message: `Risk-parity short sizing for ${symbol} lacks executable bid price` }),
+        )
+      }
+      const plannedEntryPriceMicros = input.plannedEntryPriceMicros?.[symbol] ?? fundedPlanEntryPriceMicros(plan)
+      const baseCandidate = {
+        side: RiskParitySide.Short,
+        equityMicros: input.capitalMicros,
+        plannedEntryPriceMicros,
+        effectiveEntryPriceMicros,
+        stopPriceMicros: plan.levels.stopPriceMicros,
+        quantityIncrementAtoms: quantityScale.toString(),
+        ...(input.remainingGrossExposureMicros === undefined
+          ? {}
+          : { remainingGrossExposureMicros: input.remainingGrossExposureMicros }),
+      }
+
+      const untruncatedDecision = yield* evaluateRiskParityEntrySizing(baseCandidate, policy)
+      if (!untruncatedDecision.admitted) {
+        riskParityDecisions[symbol] = untruncatedDecision
+        quantities[symbol] = '0'
+        continue
+      }
+
+      const maximum = BigInt(plan.maximumQuantityAtoms)
+      const collateralCeilingAtoms =
+        ((BigInt(input.capitalMicros) * 2n) / (BigInt(effectiveEntryPriceMicros) * 3n)) * quantityScale
+      let untruncated = BigInt(untruncatedDecision.targetQuantityAtoms)
+      if (maximum < untruncated) untruncated = maximum
+      if (collateralCeilingAtoms < untruncated) untruncated = collateralCeilingAtoms
+
       if (input.ignoreDisplayedBidSize === true) {
+        riskParityDecisions[symbol] = untruncatedDecision
         quantities[symbol] = untruncated.toString()
         continue
       }
+
       const displayed = yield* quantityFromNumber(input.bidSize[symbol] ?? 0).pipe(
         Result.mapError((cause) => new JevContractError({ message: 'Short displayed bid quantity is invalid', cause })),
       )
@@ -110,13 +289,36 @@ export const maximumFundedSellQuantities = (input: {
           minimumShortBidDepthCoverageBps: input.minimumBidDepthCoverageBps,
         })
         if (!bidDepthGate.admitted) {
+          riskParityDecisions[symbol] = untruncatedDecision
           quantities[symbol] = '0'
           continue
         }
       }
-      quantities[symbol] = [untruncated, (displayed / quantityScale) * quantityScale]
-        .reduce((a, b) => (a < b ? a : b))
-        .toString()
+
+      const depthAwareDecision = yield* evaluateRiskParityEntrySizing(
+        {
+          ...baseCandidate,
+          displayedBidQuantityAtoms: displayed.toString(),
+        },
+        policy,
+      )
+      riskParityDecisions[symbol] = depthAwareDecision
+      if (!depthAwareDecision.admitted) {
+        quantities[symbol] = '0'
+        continue
+      }
+      const depthTarget = BigInt(depthAwareDecision.targetQuantityAtoms)
+      quantities[symbol] = (depthTarget < untruncated ? depthTarget : untruncated).toString()
     }
-    return quantities
+
+    return {
+      quantities: Object.freeze(quantities),
+      riskParityDecisions: Object.freeze(riskParityDecisions),
+    }
   })
+
+/** Short quantities use the executable sale bid and the original funded whole-share ceiling. */
+export const maximumFundedSellQuantities = (
+  input: Parameters<typeof evaluateFundedSellSizing>[0],
+): Result.Result<Readonly<Record<string, string>>, JevContractError> =>
+  evaluateFundedSellSizing(input).pipe(Result.map((evaluated) => evaluated.quantities))

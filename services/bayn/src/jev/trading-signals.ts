@@ -44,6 +44,11 @@ import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-c
 import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
 import { equityClockSession } from '../equity-hours'
+import {
+  evaluateTradeAnchoredQuoteAnchor,
+  type EntryPricingMode,
+  type TradeAnchoredEntryPolicy,
+} from './trade-anchored-entry'
 
 const unavailable = (message: string) => Result.fail(new JevContractError({ message }))
 const decodeCandidateExclusion = Schema.decodeUnknownResult(JevCandidateExclusionSchema, strictParseOptions)
@@ -224,6 +229,60 @@ export const jevEntryQuoteExclusion = (
     if ((ask - bid) * 20_000n > BigInt(spreadCap) * (ask + bid)) return JevEntryExclusion.Spread
     if (quote.bidSize <= 0 || quote.askSize <= 0) return JevEntryExclusion.DisplayedSize
     return null
+  })
+
+/**
+ * Opt-in free-plan IEX trade-anchored quote screening used when `pricingMode.mode === 'trade-anchored'`.
+ * Recovers wide IEX spreads up to `policy.maximumDisplayedIexSpreadBps` (50 bps) when a fresh executed
+ * trade sits inside `[bid, ask]` and agrees with the completed 1m bar close within `maximumTradeToBarCloseDriftBps`.
+ */
+export const jevTradeAnchoredQuoteExclusion = (input: {
+  readonly snapshot: StrategyMarketSnapshot
+  readonly symbol: string
+  readonly policy?: TradeAnchoredEntryPolicy
+}) =>
+  Result.gen(function* () {
+    const { snapshot, symbol, policy } = input
+    const quote = snapshot.latestQuotes[symbol]
+    if (quote === undefined) return JevEntryExclusion.Spread
+    if (quote.bidSize <= 0 || quote.askSize <= 0) return JevEntryExclusion.DisplayedSize
+    const index = signalIndexFor(snapshot)
+    const latestTrade = indexedLatestTrades(snapshot, index).get(symbol)
+    if (latestTrade === undefined) return JevEntryExclusion.Spread
+    const latestBar = indexedBarsBySymbol(snapshot, index)
+      .get(symbol)
+      ?.byEventMs.get(index.rangeEndMs - 60_000)
+    if (latestBar === undefined) return JevEntryExclusion.Spread
+    const bid = yield* priceNumberToMicros(quote.bidPrice, 'bid', 'DOWN')
+    const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
+    const trade = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
+    const barClose = yield* priceNumberToMicros(latestBar.close, 'bar close', 'NEAREST')
+    const decision = yield* Result.try({
+      try: () =>
+        evaluateTradeAnchoredQuoteAnchor({
+          observation: {
+            symbol,
+            feed: snapshot.manifest.feed,
+            observedAt: snapshot.manifest.observedAt,
+            quote: {
+              bidPriceMicros: bid.toString(),
+              askPriceMicros: ask.toString(),
+              eventAt: quote.eventAt,
+              ...(quote.ingestedAt === undefined ? {} : { ingestedAt: quote.ingestedAt }),
+            },
+            freshTrade: {
+              priceMicros: trade.toString(),
+              eventAt: latestTrade.eventAt,
+              ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+            },
+            completedBarClosePriceMicros: barClose.toString(),
+          },
+          ...(policy === undefined ? {} : { policy }),
+        }),
+      catch: (cause) =>
+        new JevContractError({ message: `Trade-anchored quote anchor evaluation failed for ${symbol}`, cause }),
+    })
+    return decision.admitted ? null : JevEntryExclusion.Spread
   })
 
 const pricingAgeMs = (snapshot: StrategyMarketSnapshot, eventAt: string) =>
@@ -706,6 +765,7 @@ const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
+  pricingMode?: EntryPricingMode,
 ) =>
   Result.gen(function* () {
     const { snapshot, protocol } = observation
@@ -757,7 +817,14 @@ const batchFromObservation = (
         }
         const quote = snapshot.latestQuotes[symbol]
         if (quote !== undefined) {
-          const entryExclusion = yield* jevEntryQuoteExclusion(quote)
+          const entryExclusion =
+            pricingMode?.mode === 'trade-anchored' && instrumentMarket(symbol) === MarketKind.Equity
+              ? yield* jevTradeAnchoredQuoteExclusion({
+                  snapshot,
+                  symbol,
+                  ...(pricingMode.policy === undefined ? {} : { policy: pricingMode.policy }),
+                })
+              : yield* jevEntryQuoteExclusion(quote)
           if (entryExclusion !== null) {
             candidates.push({
               symbol,
@@ -807,9 +874,13 @@ export const makeJevTradingSignalBatch = (input: {
   readonly observation: unknown
   readonly expiresAt: string
   readonly planVersion: JevBatchPlanVersion
+  /** Explicit opt-in pricing mode. Defaults to v45 quote spread gate when unset. */
+  readonly pricingMode?: EntryPricingMode
 }) =>
   reproduceJevCandidateObservation(input.observation).pipe(
-    Result.flatMap((observation) => batchFromObservation(observation, input.expiresAt, input.planVersion)),
+    Result.flatMap((observation) =>
+      batchFromObservation(observation, input.expiresAt, input.planVersion, input.pricingMode),
+    ),
     Result.map(({ plan }) => plan),
   )
 
