@@ -228,9 +228,12 @@ the derived path.
 
 The producer can supply missing IEX quotes and trades with Alpaca's bulk
 [latest-quotes](https://docs.alpaca.markets/us/reference/stocklatestquotes-1) and
-[latest-trades](https://docs.alpaca.markets/us/reference/stocklatesttrades-1) endpoints. Enable it with
-`ALPACA_LATEST_SYMBOLS`, listing static equity symbols that have neither quote nor trade WebSocket subscriptions.
-The configuration requires one shard and the existing IEX feed. An absent symbol list disables polling.
+[latest-trades](https://docs.alpaca.markets/us/reference/stocklatesttrades-1) endpoints. Enable it either with
+`ALPACA_LATEST_SYMBOLS` (shared quote/trade list for static equity symbols that have neither quote nor trade WebSocket
+subscriptions) or independently with `ALPACA_LATEST_QUOTE_SYMBOLS` and/or `ALPACA_LATEST_TRADE_SYMBOLS` (mutually
+exclusive with `ALPACA_LATEST_SYMBOLS`, allowing asymmetric WebSocket quote and trade channel allocations such as 22
+bars + 7 quotes + 1 trade within the 30-unit IEX Basic limit). The configuration requires one shard and the existing
+IEX feed. Absent symbol lists disable polling.
 
 `ALPACA_LATEST_POLL_INTERVAL_MS` defaults to 2,000 ms and accepts values from 1,000 to 60,000 ms. Each pass requests both
 channels and pipelines Kafka sends per channel before awaiting broker acknowledgements; the next pass starts after the
