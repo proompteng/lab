@@ -1010,7 +1010,7 @@ test('rejects publishing a backup after SQLite falls back to a raw copy', async 
   files.backupPolicy = files.backupPolicy.replace('*"SQLite safe copy failed"*|', '')
 
   expect(validateProductionContent(files)).toContain(
-    `${productionPaths.backupPolicy}: missing production invariant "*\\\"SQLite safe copy failed\\\"*|*\\\"Raw copy also failed\\\"*)"`,
+    `${productionPaths.backupPolicy}: missing production invariant "*\\"SQLite safe copy failed\\"*|*\\"Raw copy also failed\\"*)"`,
   )
 })
 
@@ -1049,7 +1049,7 @@ test('rejects a backup without archived SQLite integrity checks', async () => {
   files.backupScript = files.backupScript.replace('connection.execute("PRAGMA quick_check")', '[("ok",)]')
 
   expect(validateProductionContent(files)).toContain(
-    `${productionPaths.backupScript}: missing production invariant "connection.execute(\\\"PRAGMA quick_check\\\")"`,
+    `${productionPaths.backupScript}: missing production invariant "connection.execute(\\"PRAGMA quick_check\\")"`,
   )
 })
 

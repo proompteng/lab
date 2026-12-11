@@ -587,14 +587,14 @@ describe('createWebhookHandler', () => {
     setup?.()
     const config: WebhookConfig = {
       ...baseConfig,
-      ...(configOverride ?? {}),
-      idempotency: { ...baseConfig.idempotency, ...(configOverride?.idempotency ?? {}) },
-      atlas: { ...baseConfig.atlas, ...(configOverride?.atlas ?? {}) },
-      agents: { ...baseConfig.agents, ...(configOverride?.agents ?? {}) },
-      codebase: { ...baseConfig.codebase, ...(configOverride?.codebase ?? {}) },
-      github: { ...baseConfig.github, ...(configOverride?.github ?? {}) },
-      topics: { ...baseConfig.topics, ...(configOverride?.topics ?? {}) },
-      discord: { ...baseConfig.discord, ...(configOverride?.discord ?? {}) },
+      ...configOverride,
+      idempotency: { ...baseConfig.idempotency, ...configOverride?.idempotency },
+      atlas: { ...baseConfig.atlas, ...configOverride?.atlas },
+      agents: { ...baseConfig.agents, ...configOverride?.agents },
+      codebase: { ...baseConfig.codebase, ...configOverride?.codebase },
+      github: { ...baseConfig.github, ...configOverride?.github },
+      topics: { ...baseConfig.topics, ...configOverride?.topics },
+      discord: { ...baseConfig.discord, ...configOverride?.discord },
     }
     const handler = createWebhookHandler({ runtime, webhooks: webhooks as never, config })
 

@@ -11,12 +11,13 @@ import {
   LegacyQuoteLotSizesSchema,
   matchesLegacyQuoteLotSizes,
 } from '../market-data/alpaca-history/model'
-import { MarketSourcesSchema, marketSourceForTopic, type MarketSource } from '../market-data/streaming/raw-events'
+import { MarketSourcesSchema, type MarketSource } from '../market-data/streaming/raw-events'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import type { ObservedMarketValue } from '../market-data/streaming/projection'
 import {
   HistoricalMarketArrivalSchema,
   advanceHistoricalMarketCursor,
+  advanceHistoricalMarketCursorWithQuote,
   arrivalPosition,
   compareArrivalPositions,
   createHistoricalMarketCursor,
@@ -582,18 +583,12 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
             while (beforeCut()) {
               const next = yield* peekNext
               if (next === undefined || next.availableAtMs > atMs) break
-              const previous = cursor.projection
-              cursor = yield* Effect.fromResult(advanceHistoricalMarketCursor(cursor, next))
+              const advanced = yield* Effect.fromResult(advanceHistoricalMarketCursorWithQuote(cursor, next))
+              cursor = advanced.cursor
               pendingIndex++
               arrivalRevision++
               if (publishBroker && brokerObserver !== undefined) {
-                const quote =
-                  next.record.topic === marketSourceForTopic(manifest.marketSources, next.record.topic)?.topics.quotes
-                    ? [...cursor.projection.quotes.values()].find(
-                        (entry) => previous.quotes.get(entry.value.symbol) !== entry,
-                      )
-                    : undefined
-                yield* brokerObserver(next.availableAtMs, quote ?? null)
+                yield* brokerObserver(next.availableAtMs, advanced.acceptedQuote)
               }
             }
           })

@@ -249,14 +249,16 @@ export const selectLatestOrderVersions = (
   inputs: readonly Extract<BrokerEventInput, { readonly _tag: 'Order' }>[],
 ): Result.Result<readonly Extract<BrokerEventInput, { readonly _tag: 'Order' }>[], ExecutionStoreDecisionFailure> => {
   const latest = new Map<string, Extract<BrokerEventInput, { readonly _tag: 'Order' }>>()
+  const sourceIdsByVersion = new Map<string, string>()
   for (const input of inputs) {
-    const current = latest.get(input.order.brokerOrderId)
-    if (current === undefined || current.sourceTimestamp < input.sourceTimestamp) {
-      latest.set(input.order.brokerOrderId, input)
-      continue
-    }
-    if (current.sourceTimestamp === input.sourceTimestamp && current.sourceEventId !== input.sourceEventId)
+    const { brokerOrderId } = input.order
+    const key = `${input.sourceTimestamp}/${brokerOrderId}`
+    const previousSourceId = sourceIdsByVersion.get(key)
+    if (previousSourceId !== undefined && previousSourceId !== input.sourceEventId)
       return fail('conflict', 'broker order provider version was reused with a different source identity')
+    sourceIdsByVersion.set(key, input.sourceEventId)
+    const current = latest.get(brokerOrderId)
+    if (current === undefined || current.sourceTimestamp < input.sourceTimestamp) latest.set(brokerOrderId, input)
   }
   return Result.succeed([...latest.values()])
 }

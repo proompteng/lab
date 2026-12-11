@@ -98,12 +98,6 @@ type WebhookStatus = {
 
 const nowIso = () => new Date().toISOString()
 
-const parseOptionalNumber = (value: string | undefined) => {
-  if (!value) return null
-  const parsed = Number.parseInt(value, 10)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
 const resolveWebhookQueueSettings = (): WebhookQueueSettings => {
   const config = resolveImplementationSourceWebhookConfig(process.env)
   const maxSize = config.queueSize ?? DEFAULT_WEBHOOK_QUEUE_SIZE
@@ -132,7 +126,7 @@ export const createWebhookQueue = (
     ...overrides,
     retry: {
       ...baseSettings.retry,
-      ...(overrides.retry ?? {}),
+      ...overrides.retry,
     },
   }
 
