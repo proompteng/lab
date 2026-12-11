@@ -2,6 +2,7 @@ import { NodeHttpClient } from '@effect/platform-node'
 import type * as Undici from '@effect/platform-node/Undici'
 import { Cause, Clock, Effect, Exit } from 'effect'
 
+import type { MutationOperation } from '../alpaca-mutations/model'
 import type { BrokerReadOperation } from './failures'
 
 enum TransportPhase {
@@ -23,7 +24,7 @@ interface Observation {
   headersAt?: bigint | undefined
 }
 
-// Only a private, request-local opaque token opts a read in. No global Undici subscribers or request values.
+// Only a private, request-local opaque token opts a request in. No global Undici subscribers or request values.
 const observations = new WeakMap<object, Observation>()
 const note = (observation: Observation, update: () => void) => {
   if (!observation.active) return
@@ -34,7 +35,7 @@ const note = (observation: Observation, update: () => void) => {
   }
 }
 
-export const readTransportInterceptor: Undici.Dispatcher.DispatchInterceptor = (dispatch) => (options, handler) => {
+export const brokerTransportInterceptor: Undici.Dispatcher.DispatchInterceptor = (dispatch) => (options, handler) => {
   const opaque: unknown = Object.getOwnPropertyDescriptor(options, 'opaque')?.value
   const observation = typeof opaque === 'object' && opaque !== null ? observations.get(opaque) : undefined
   if (observation === undefined) return dispatch(options, handler)
@@ -76,7 +77,7 @@ export const readTransportInterceptor: Undici.Dispatcher.DispatchInterceptor = (
 }
 
 /** Acquisition coverage is separate from whether this request reached the interceptor. */
-export const withReadTransportCoverage =
+export const withBrokerTransportCoverage =
   (interceptorInstalled: boolean) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.gen(function* () {
@@ -96,8 +97,8 @@ const elapsed = (start: bigint | undefined, end: bigint) =>
   start === undefined ? 0 : Math.max(0, Number(end - start) / 1_000_000)
 
 /** Pre-dispatch includes pool wait and connection setup; it is not a DNS, CONNECT or TLS latency measurement. */
-export const withReadTransportDiagnostics =
-  (operation: BrokerReadOperation) =>
+export const withBrokerTransportDiagnostics =
+  (operation: BrokerReadOperation | MutationOperation) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.gen(function* () {
       const clock = yield* Clock.Clock
@@ -135,7 +136,7 @@ export const withReadTransportDiagnostics =
             }
             yield* Effect.annotateCurrentSpan(attributes)
             if (Exit.isFailure(exit))
-              yield* Effect.logWarning('Broker read transport observation').pipe(
+              yield* Effect.logWarning('Broker transport observation').pipe(
                 Effect.annotateLogs({ operation, ...attributes }),
               )
           }).pipe(Effect.ignoreCause),

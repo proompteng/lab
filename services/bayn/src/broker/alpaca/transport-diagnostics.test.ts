@@ -8,9 +8,9 @@ import { Cause, Clock, Config, Deferred, Effect, Exit, Fiber, Logger, Option } f
 import { TestClock } from 'effect/testing'
 
 import {
-  readTransportInterceptor,
-  withReadTransportCoverage,
-  withReadTransportDiagnostics,
+  brokerTransportInterceptor,
+  withBrokerTransportCoverage,
+  withBrokerTransportDiagnostics,
 } from './transport-diagnostics'
 
 const controller: Undici.Dispatcher.DispatchController = {
@@ -31,7 +31,7 @@ const run = <A, E>(effect: Effect.Effect<A, E>) =>
 
 test('unobserved dispatch preserves the exact options, handler and return value', () => {
   const handler = {}
-  const dispatch = readTransportInterceptor((actualOptions, actualHandler) => {
+  const dispatch = brokerTransportInterceptor((actualOptions, actualHandler) => {
     expect(actualOptions).toBe(options)
     expect(actualHandler).toBe(handler)
     return false
@@ -46,8 +46,8 @@ test.each([true, false])(
       Effect.gen(function* () {
         const span = yield* Effect.currentSpan
         const exit = yield* Effect.interrupt.pipe(
-          withReadTransportCoverage(installed),
-          withReadTransportDiagnostics('market-calendar'),
+          withBrokerTransportCoverage(installed),
+          withBrokerTransportDiagnostics('market-calendar'),
           Effect.exit,
         )
         assertInterrupted(exit)
@@ -105,7 +105,7 @@ test('request-local timing forwards every callback and excludes all request valu
           seen.push('sent')
         },
       }
-      const dispatch = readTransportInterceptor((actualOptions, handler) => {
+      const dispatch = brokerTransportInterceptor((actualOptions, handler) => {
         expect(actualOptions.headers).toEqual({ authorization: 'private-token' })
         observed = handler
         return false
@@ -123,7 +123,7 @@ test('request-local timing forwards every callback and excludes all request valu
         observed.onResponseData?.(controller, Buffer.from('private-body'))
         observed.onResponseEnd?.(controller, {})
         return 'original-result'
-      }).pipe(withReadTransportDiagnostics('positions'))
+      }).pipe(withBrokerTransportDiagnostics('positions'))
       expect(result).toBe('original-result')
       expect(seen).toEqual(['start', 'body-sent', 'sent', 'response-started', 'headers', 'data', 'end'])
       expect(annotations(span)).toEqual({
@@ -145,7 +145,7 @@ test.each([false, true])('deadline preserves cancellation and distinguishes disp
       const entered = yield* Deferred.make<void>()
       let finalized = 0
       let observed: Undici.Dispatcher.DispatchHandler = {}
-      const dispatch = readTransportInterceptor((_options, handler) => {
+      const dispatch = brokerTransportInterceptor((_options, handler) => {
         observed = handler
         return true
       })
@@ -159,7 +159,7 @@ test.each([false, true])('deadline preserves cancellation and distinguishes disp
         return yield* Effect.never
       }).pipe(
         Effect.ensuring(Effect.sync(() => finalized++)),
-        withReadTransportDiagnostics('account'),
+        withBrokerTransportDiagnostics('account'),
         Effect.timeout('1 second'),
       )
       const fiber = yield* effect.pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
@@ -201,7 +201,7 @@ test.each([-3_600_000, 3_600_000])(
             currentTimeNanos: Effect.sync(wallNanos),
           }
           let observed: Undici.Dispatcher.DispatchHandler = {}
-          const dispatch = readTransportInterceptor((_options, handler) => {
+          const dispatch = brokerTransportInterceptor((_options, handler) => {
             observed = handler
             return true
           })
@@ -216,7 +216,7 @@ test.each([-3_600_000, 3_600_000])(
             if (phase === 'headers_received') observed.onResponseStart?.(controller, 200, {})
             yield* TestClock.adjust(75)
             wallOffset = 3 * correction
-          }).pipe(withReadTransportDiagnostics('account'), Effect.provideService(Clock.Clock, correctedClock))
+          }).pipe(withBrokerTransportDiagnostics('account'), Effect.provideService(Clock.Clock, correctedClock))
           expect(annotations(span)).toEqual({
             'broker.transport.phase': phase,
             'broker.transport.attempts': 1,
@@ -236,7 +236,7 @@ test('late prior-attempt callbacks cannot overwrite the latest retry observation
     Effect.gen(function* () {
       const span = yield* Effect.currentSpan
       const handlers: Undici.Dispatcher.DispatchHandler[] = []
-      const dispatch = readTransportInterceptor((_options, handler) => {
+      const dispatch = brokerTransportInterceptor((_options, handler) => {
         handlers.push(handler)
         return true
       })
@@ -248,7 +248,7 @@ test('late prior-attempt callbacks cannot overwrite the latest retry observation
         handlers[0]?.onRequestStart?.(controller, null)
         handlers[0]?.onResponseStart?.(controller, 200, {})
         yield* TestClock.adjust(100)
-      }).pipe(withReadTransportDiagnostics('account'))
+      }).pipe(withBrokerTransportDiagnostics('account'))
       expect(annotations(span)).toEqual({
         'broker.transport.phase': 'before_dispatch',
         'broker.transport.attempts': 2,
@@ -266,7 +266,7 @@ test('nested reads have independent tokens and release them after observation', 
       const span = yield* Effect.currentSpan
       let retained: Undici.Dispatcher.DispatchOptions = options
       let forwarded: Undici.Dispatcher.DispatchHandler = {}
-      const dispatch = readTransportInterceptor((request, handler) => {
+      const dispatch = brokerTransportInterceptor((request, handler) => {
         retained = request
         forwarded = handler
         return true
@@ -280,12 +280,12 @@ test('nested reads have independent tokens and release them after observation', 
           dispatch({ ...options, ...inner }, {})
           forwarded.onRequestStart?.(controller, null)
           forwarded.onResponseStart?.(controller, 200, {})
-        }).pipe(withReadTransportDiagnostics('positions'))
+        }).pipe(withBrokerTransportDiagnostics('positions'))
         expect(annotations(span)['broker.transport.phase']).toBe('headers_received')
         const untouched = {}
         dispatch(retained, untouched)
         expect(forwarded).toBe(untouched)
-      }).pipe(withReadTransportDiagnostics('account'))
+      }).pipe(withBrokerTransportDiagnostics('account'))
       expect(annotations(span)['broker.transport.phase']).toBe('before_dispatch')
       expect(annotations(span)['broker.transport.attempts']).toBe(1)
     }),
@@ -297,7 +297,7 @@ test('informational headers do not claim the final broker response arrived', asy
     Effect.gen(function* () {
       const span = yield* Effect.currentSpan
       let forwarded = 0
-      const dispatch = readTransportInterceptor((_options, handler) => {
+      const dispatch = brokerTransportInterceptor((_options, handler) => {
         handler.onRequestStart?.(controller, null)
         handler.onResponseStart?.(controller, 103, { link: 'private-hint' })
         return true
@@ -312,7 +312,7 @@ test('informational headers do not claim the final broker response arrived', asy
             },
           },
         )
-      }).pipe(withReadTransportDiagnostics('account'))
+      }).pipe(withBrokerTransportDiagnostics('account'))
       expect(forwarded).toBe(1)
       expect(annotations(span)['broker.transport.phase']).toBe('waiting_response')
     }),
@@ -328,7 +328,7 @@ test.each(['failure', 'defect', 'interrupt'] as const)(
         const effect =
           kind === 'failure' ? Effect.fail(failure) : kind === 'defect' ? Effect.die(failure) : Effect.interrupt
         const exit = yield* effect.pipe(
-          withReadTransportDiagnostics('account'),
+          withBrokerTransportDiagnostics('account'),
           Effect.provide(
             Logger.layer([
               Logger.make(() => {
