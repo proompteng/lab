@@ -1,5 +1,6 @@
 import * as restate from '@restatedev/restate-sdk'
 
+import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 import type { OrderRequest } from '@/tools/macro-canary-runner/alpaca'
 import type { PaperOpeningWindow } from '@/tools/macro-canary-runner/paper-rebalance'
 import type { Snapshot } from '@/tools/macro-canary-runner/planner'
@@ -229,6 +230,7 @@ export interface DailySleevesRuntime {
   readonly v3: PaperSleeveRuntimeOps
   readonly runScorecard: (
     receipts: {
+      readonly sessionDate?: string
       readonly core?: unknown
       readonly canary?: unknown
       readonly v3?: unknown
@@ -703,6 +705,7 @@ const executeDailySession = async (
   ctx: restate.ObjectContext,
   runtime: DailySleevesRuntime,
   bootstrapEmptyBook: boolean,
+  sessionDate: string,
 ) => {
   const signal = ctx.request().attemptCompletedSignal
   const priorCore = (await ctx.get<SleeveReceiptRecord>(stateKeys.latestCore)) ?? null
@@ -718,6 +721,7 @@ const executeDailySession = async (
     () =>
       runtime.runScorecard(
         {
+          sessionDate,
           ...(latestCore.receipt === undefined ? {} : { core: latestCore.receipt }),
           ...(latestCanary.receipt === undefined ? {} : { canary: latestCanary.receipt }),
           ...(latestV3.receipt === undefined ? {} : { v3: latestV3.receipt }),
@@ -773,7 +777,8 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
   runSession: async (ctx: restate.ObjectContext, input?: RunSessionInput) => {
     const bootstrapEmptyBook = input?.bootstrapEmptyBook ?? true
     const next = await armNextWeekdayRun(ctx)
-    const session = await executeDailySession(ctx, runtime, bootstrapEmptyBook)
+    const sessionDate = accountTradingDate(utcInstantFromEpochMillis(await ctx.date.now()))
+    const session = await executeDailySession(ctx, runtime, bootstrapEmptyBook, sessionDate)
     return { ...session, next }
   },
   ensureScheduled: async (ctx: restate.ObjectContext) => {
@@ -909,7 +914,10 @@ export const makeBaynDailySleevesHandlers = (runtime: DailySleevesRuntime) => ({
     const next = await armNextWeekdayRun(ctx)
     if (lastScheduledRun === input.scheduledFor) return { skipped: true, scheduledFor: input.scheduledFor, next }
     ctx.set(stateKeys.lastScheduledRun, input.scheduledFor)
-    const result = await executeDailySession(ctx, runtime, true)
+    const sessionDate = Number.isNaN(Date.parse(input.scheduledFor))
+      ? accountTradingDate(utcInstantFromEpochMillis(await ctx.date.now()))
+      : accountTradingDate(input.scheduledFor)
+    const result = await executeDailySession(ctx, runtime, true, sessionDate)
     return { skipped: false, scheduledFor: input.scheduledFor, result, next }
   },
   status: restate.handlers.object.shared(

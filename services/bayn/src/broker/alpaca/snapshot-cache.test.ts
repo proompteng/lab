@@ -2278,3 +2278,87 @@ test('the unchanged capture deadline cancels an endlessly advancing history curs
     }),
   )
 })
+
+test('retains order cursor hints for concurrent pagination even when pending cash fees clear previous history', async () => {
+  const at = '2026-11-13T18:00:00.000Z'
+  const template = observedBrokerSnapshotFixture(accountId, at, '2026-11-12T18:00:00.000Z')
+  const baseOrder = template.snapshot.history.orders.rows[0]?.value
+  if (baseOrder === undefined) throw new Error('missing order fixture')
+  const orders = Array.from({ length: 1_600 }, (_, i) => ({
+    ...baseOrder,
+    brokerOrderId: `pending-fee-order-${i}`,
+    clientOrderId: `pending-fee-client-${i}`,
+    submittedAt: new Date(Date.parse('2026-11-12T18:00:00.000Z') - i * 1_000).toISOString(),
+    filledQuantityAtoms: '0',
+    quantityAtoms: '1000000000',
+    status: OrderStatus.Canceled,
+  }))
+  const source = fixture({ orders, fills: [], fees: [] })
+  let allOrdersInFlight = 0
+  let maxAllOrdersInFlight = 0
+  let allOrdersCalls = 0
+  const feeCounts = new Map([['["FEE","2026-11-12","-1","0"]', 1]])
+  const read: BrokerReadShape = {
+    ...source.read,
+    orders: (query) =>
+      Effect.gen(function* () {
+        const isAllHistory = query?.status === OrderCollection.All
+        if (isAllHistory) {
+          allOrdersCalls += 1
+          allOrdersInFlight += 1
+          maxAllOrdersInFlight = Math.max(maxAllOrdersInFlight, allOrdersInFlight)
+          yield* Effect.sleep(50)
+        }
+        const result = yield* source.read.orders(query)
+        if (isAllHistory) allOrdersInFlight -= 1
+        const filtered = result.value
+          .filter((row) => query?.until === undefined || (row.submittedAt ?? '') < query.until)
+          .slice(0, query?.limit)
+          .map((row) => ({ ...row, observedAt: result.evidence.observedAt }))
+        return {
+          value: filtered,
+          evidence: { ...result.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(filtered)) },
+        }
+      }),
+    accountActivity: currentUtcInstant.pipe(
+      Effect.map((observedAt) => ({
+        version: '0:pending-fee',
+        feeVersion: 'pending-fee',
+        fills: [],
+        feeCounts,
+        evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+      })),
+    ),
+  }
+
+  await run(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(at))
+      const capture = yield* makeBrokerObservationCapture
+      const runCapture = (generation: number) =>
+        Effect.gen(function* () {
+          const fiber = yield* capture(read, { generation, startedAt: yield* currentUtcInstant }, 15_000).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          )
+          for (let step = 0; step < 12; step++) yield* TestClock.adjust(50)
+          return yield* Fiber.join(fiber)
+        })
+
+      const first = yield* runCapture(1)
+      expect(first.pendingCashFeeCount).toBe(1)
+      expect(first.snapshot.history.orders.rows).toHaveLength(1_600)
+      expect(Result.isSuccess(decodeObservedBrokerSnapshot(first))).toBe(true)
+
+      // Reset counters before capture 2: previous history was NOT cached because pendingCashFeeCount === 1,
+      // so both `before` and `after` read full orders — and both parallelize pages 1..3 via retained cursor hints.
+      allOrdersCalls = 0
+      maxAllOrdersInFlight = 0
+      yield* TestClock.adjust(10_000)
+      const second = yield* runCapture(2)
+      expect(second.pendingCashFeeCount).toBe(1)
+      expect(second.snapshot.history.orders.rows).toHaveLength(1_600)
+      expect(allOrdersCalls).toBe(8)
+      expect(maxAllOrdersInFlight).toBe(3)
+    }),
+  )
+})
