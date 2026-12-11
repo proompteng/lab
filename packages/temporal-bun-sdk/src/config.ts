@@ -650,7 +650,7 @@ const buildTlsConfig = async (
   }
 
   const reader = options.fs?.readFile ?? readFile
-  const tls: TLSConfig = { ...(options.defaults?.tls ?? {}) }
+  const tls: TLSConfig = { ...options.defaults?.tls }
 
   if (caPath) {
     const caBuffer = await readTlsFile(caPath, 'TEMPORAL_TLS_CA_PATH', reader)

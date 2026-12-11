@@ -85,6 +85,10 @@ class ForwarderConfigTest {
     assertEquals(null, ForwarderConfig.fromEnv(base).latestMarketData)
     val enabled = base + ("ALPACA_LATEST_SYMBOLS" to "AMD")
     assertEquals(LatestMarketDataConfig(listOf("AMD"), 2000, 10_000), ForwarderConfig.fromEnv(enabled).latestMarketData)
+    assertEquals(
+      LatestMarketDataConfig(listOf("AMD"), 1000, 10_000),
+      ForwarderConfig.fromEnv(enabled + ("ALPACA_LATEST_POLL_INTERVAL_MS" to "1000")).latestMarketData,
+    )
     for (invalid in listOf(
       mapOf("ALPACA_LATEST_SYMBOLS" to ""),
       mapOf("ALPACA_LATEST_SYMBOLS" to "AMD,AMD"),
@@ -93,6 +97,7 @@ class ForwarderConfigTest {
       mapOf("ALPACA_FEED" to "sip"),
       mapOf("SHARD_COUNT" to "2"),
       mapOf("JANGAR_SYMBOLS_URL" to "https://example.test"),
+      mapOf("ALPACA_LATEST_POLL_INTERVAL_MS" to "999"),
       mapOf("ALPACA_LATEST_POLL_INTERVAL_MS" to "100"),
       mapOf("ALPACA_LATEST_POLL_INTERVAL_MS" to "bad"),
       mapOf("ALPACA_LATEST_MAX_AGE_MS" to "10001"),

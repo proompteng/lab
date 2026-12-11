@@ -283,7 +283,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -304,7 +304,7 @@ jobs:
           env -u BAYN_ALPACA_ACCOUNT_ID
           -u BAYN_ALPACA_KEY_ID
           -u BAYN_ALPACA_SECRET_KEY
-          bun test src tools --parallel=2 --shard=${{ matrix.shard }}/4 --timeout=15000
+          bun test src tools --parallel=3 --shard=${{ matrix.shard }}/3 --timeout=15000
           --timings=tools/ci/ci-unit-timings.json --update-timings
           --reporter=junit --reporter-outfile=unit-results.xml
       - name: Retain test durations and results
@@ -408,7 +408,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test -c 'ALTER ROLE bayn SET jit TO off'
+          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
           bun run --cwd services/bayn test:postgres "$SHARD/4"
       - name: Record PostgreSQL test file durations
         uses: actions/upload-artifact@v4
@@ -506,12 +506,9 @@ jobs:
         group:
           - runtime
           - backtest
-          - latency-jev
-          - latency-ablation
-          - latency-momentum
+          - latency-non-trading
           - latency-momentum-trading
           - frozen-control
-          - restart
           - inference
     services:
       postgres:
@@ -584,6 +581,8 @@ jobs:
           }
           primary_address="$(start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb")"
           echo "BAYN_TEST_TIGERBEETLE_ADDRESS=$primary_address" >> "$GITHUB_ENV"
+          docker exec "$PRIMARY_POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test \
+            -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
           if [[ "$LEDGER_GROUP" == runtime ]]; then
             postgres_image="$(docker inspect --format '{{.Image}}' "$PRIMARY_POSTGRES_CONTAINER")"
             second_postgres_container="${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second"
@@ -592,6 +591,8 @@ jobs:
             second_tigerbeetle="$(start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second")"
             for _attempt in {1..30}; do
               if docker exec "$second_postgres_container" pg_isready -h 127.0.0.1 -U bayn -d bayn_test; then
+                docker exec "$second_postgres_container" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test \
+                  -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
                 second_postgres="$(docker port "$second_postgres_container" 5432/tcp)"
                 [[ "$second_postgres" =~ ^127[.]0[.]0[.]1:[1-9][0-9]{0,4}$ ]]
                 {

@@ -2278,3 +2278,348 @@ test('the unchanged capture deadline cancels an endlessly advancing history curs
     }),
   )
 })
+
+test('retains order cursor hints for concurrent pagination even when pending cash fees clear previous history', async () => {
+  const at = '2026-11-13T18:00:00.000Z'
+  const template = observedBrokerSnapshotFixture(accountId, at, '2026-11-12T18:00:00.000Z')
+  const baseOrder = template.snapshot.history.orders.rows[0]?.value
+  if (baseOrder === undefined) throw new Error('missing order fixture')
+  const orders = Array.from({ length: 1_600 }, (_, i) => ({
+    ...baseOrder,
+    brokerOrderId: `pending-fee-order-${i}`,
+    clientOrderId: `pending-fee-client-${i}`,
+    submittedAt: new Date(Date.parse('2026-11-12T18:00:00.000Z') - i * 1_000).toISOString(),
+    filledQuantityAtoms: '0',
+    quantityAtoms: '1000000000',
+    status: OrderStatus.Canceled,
+  }))
+  const source = fixture({ orders, fills: [], fees: [] })
+  let allOrdersInFlight = 0
+  let maxAllOrdersInFlight = 0
+  let allOrdersCalls = 0
+  const feeCounts = new Map([['["FEE","2026-11-12","-1","0"]', 1]])
+  const read: BrokerReadShape = {
+    ...source.read,
+    orders: (query) =>
+      Effect.gen(function* () {
+        const isAllHistory = query?.status === OrderCollection.All
+        if (isAllHistory) {
+          allOrdersCalls += 1
+          allOrdersInFlight += 1
+          maxAllOrdersInFlight = Math.max(maxAllOrdersInFlight, allOrdersInFlight)
+          yield* Effect.sleep(50)
+        }
+        const result = yield* source.read.orders(query)
+        if (isAllHistory) allOrdersInFlight -= 1
+        const filtered = result.value
+          .filter((row) => query?.until === undefined || (row.submittedAt ?? '') < query.until)
+          .slice(0, query?.limit)
+          .map((row) => ({ ...row, observedAt: result.evidence.observedAt }))
+        return {
+          value: filtered,
+          evidence: { ...result.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(filtered)) },
+        }
+      }),
+    accountActivity: currentUtcInstant.pipe(
+      Effect.map((observedAt) => ({
+        version: '0:pending-fee',
+        feeVersion: 'pending-fee',
+        fills: [],
+        feeCounts,
+        evidence: { status: 200, requestId: 'stream', contentHash: '0'.repeat(64), observedAt },
+      })),
+    ),
+  }
+
+  await run(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(at))
+      const capture = yield* makeBrokerObservationCapture
+      const runCapture = (generation: number) =>
+        Effect.gen(function* () {
+          const fiber = yield* capture(read, { generation, startedAt: yield* currentUtcInstant }, 15_000).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          )
+          for (let step = 0; step < 12; step++) yield* TestClock.adjust(50)
+          return yield* Fiber.join(fiber)
+        })
+
+      const first = yield* runCapture(1)
+      expect(first.pendingCashFeeCount).toBe(1)
+      expect(first.snapshot.history.orders.rows).toHaveLength(1_600)
+      expect(Result.isSuccess(decodeObservedBrokerSnapshot(first))).toBe(true)
+
+      // Reset counters before capture 2: previous history was NOT cached because pendingCashFeeCount === 1,
+      // so both `before` and `after` read full orders — and both parallelize pages 1..3 via retained cursor hints.
+      allOrdersCalls = 0
+      maxAllOrdersInFlight = 0
+      yield* TestClock.adjust(10_000)
+      const second = yield* runCapture(2)
+      expect(second.pendingCashFeeCount).toBe(1)
+      expect(second.snapshot.history.orders.rows).toHaveLength(1_600)
+      expect(allOrdersCalls).toBe(8)
+      expect(maxAllOrdersInFlight).toBe(3)
+    }),
+  )
+})
+
+test('reconciles a standalone OCO held stop via orderById and rejects when parent profit is missing or readback differs', async () => {
+  const checkedAt = '2026-12-07T15:25:15.000Z'
+  const confirmedAt = '2026-12-07T15:25:15.001Z'
+  const template = observedBrokerSnapshotFixture(accountId, checkedAt, '2026-12-07T15:25:09.28267Z')
+  const baseOrder = template.snapshot.history.orders.rows[0]?.value
+  if (baseOrder === undefined) throw new Error('Expected broker order fixture')
+  const { filledAt: _filledAt, filledAveragePriceMicros: _filledPrice, ...openBase } = baseOrder
+  const ocoStop: Order = {
+    ...openBase,
+    brokerOrderId: 'oco-stop',
+    parentBrokerOrderId: 'oco-profit',
+    clientOrderId: 'oco-stop-client',
+    symbol: 'INTC',
+    side: OrderSide.Sell,
+    quantityAtoms: '100000000000',
+    filledQuantityAtoms: '0',
+    orderClass: OrderClass.OneCancelsOther,
+    orderType: OrderType.StopLimit,
+    timeInForce: TimeInForce.Day,
+    status: OrderStatus.Held,
+    stopPriceMicros: '20500000',
+    limitPriceMicros: '20480000',
+    createdAt: '2026-12-07T15:25:09.28267Z',
+    submittedAt: '2026-12-07T15:25:09.319038Z',
+    updatedAt: '2026-12-07T15:25:12.894626Z',
+  }
+  const ocoParent: Order = {
+    ...openBase,
+    brokerOrderId: 'oco-profit',
+    clientOrderId: 'oco-profit-client',
+    symbol: 'INTC',
+    side: OrderSide.Sell,
+    quantityAtoms: '100000000000',
+    filledQuantityAtoms: '0',
+    orderClass: OrderClass.OneCancelsOther,
+    orderType: OrderType.Limit,
+    timeInForce: TimeInForce.Day,
+    status: OrderStatus.New,
+    limitPriceMicros: '21500000',
+    createdAt: '2026-12-07T15:25:09.28267Z',
+    submittedAt: '2026-12-07T15:25:09.319038Z',
+    updatedAt: '2026-12-07T15:25:12.894626Z',
+    legs: [ocoStop],
+  }
+  const { legs: _legs, ...flatParent } = ocoParent
+  const { parentBrokerOrderId: _parentId, ...directStopBase } = ocoStop
+  const directStop: Order = {
+    ...directStopBase,
+    createdAt: '2026-12-07T15:25:09.28267039Z',
+    submittedAt: '2026-12-07T15:25:09.319038113Z',
+    updatedAt: '2026-12-07T15:25:12.894626027Z',
+    observedAt: confirmedAt,
+  }
+  const source = fixture({ orders: [ocoParent], fills: [] })
+  let openRows: readonly Order[] = [flatParent]
+  let directStopResponse: Order = directStop
+  const requested: string[] = []
+  const read: BrokerReadShape = {
+    ...source.read,
+    orders: (query) =>
+      source.read.orders(query).pipe(
+        Effect.map((response) =>
+          query?.status !== OrderCollection.Open
+            ? response
+            : {
+                value: openRows,
+                evidence: { ...response.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(openRows)) },
+              },
+        ),
+      ),
+    orderById: (id) =>
+      Effect.gen(function* () {
+        requested.push(id)
+        yield* TestClock.setTime(Date.parse(confirmedAt))
+        return {
+          value: directStopResponse,
+          evidence: {
+            requestId: 'confirmed-oco-held-stop',
+            status: 200,
+            observedAt: confirmedAt,
+            contentHash: Result.getOrThrow(canonicalHashV1Result(directStopResponse)),
+          },
+        }
+      }),
+  }
+
+  await run(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(checkedAt))
+      const capture = yield* makeBrokerObservationCapture
+      const accepted = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000)
+      expect(requested).toEqual([ocoStop.brokerOrderId])
+      expect(accepted.openOrders.value).toEqual([
+        flatParent,
+        { ...directStop, parentBrokerOrderId: ocoParent.brokerOrderId },
+      ])
+      expect(Result.isSuccess(decodeObservedBrokerSnapshot(accepted))).toBe(true)
+
+      // Missing parent limit order must fail closed without invoking orderById.
+      requested.length = 0
+      openRows = []
+      const captureMissingParent = yield* makeBrokerObservationCapture
+      yield* TestClock.setTime(Date.parse(checkedAt))
+      const missingParent = yield* captureMissingParent(read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(
+        Effect.result,
+      )
+      expect(Result.isFailure(missingParent)).toBe(true)
+      if (Result.isFailure(missingParent)) {
+        expect(missingParent.failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+      }
+      expect(requested).toEqual([])
+
+      // Mutated stop readback must fail closed.
+      openRows = [flatParent]
+      directStopResponse = { ...directStop, stopPriceMicros: '20490000' }
+      const captureMutated = yield* makeBrokerObservationCapture
+      yield* TestClock.setTime(Date.parse(checkedAt))
+      const mutated = yield* captureMutated(read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(Effect.result)
+      expect(Result.isFailure(mutated)).toBe(true)
+      if (Result.isFailure(mutated)) {
+        expect(mutated.failure.pollFailureReason).toBe(BrokerPollFailureReason.SnapshotRejected)
+        expect(mutated.failure.message).toBe('Held broker stop differs from the complete broker history')
+      }
+    }),
+  )
+})
+
+test('reads multiple omitted held stops via orderById with bounded concurrency while preserving order', async () => {
+  const checkedAt = '2026-12-07T15:25:15.000Z'
+  const template = observedBrokerSnapshotFixture(accountId, checkedAt, '2026-12-07T15:25:09.000Z')
+  const baseParent = template.snapshot.history.orders.rows[0]?.value
+  const baseFill = template.snapshot.history.fills[0]?.value
+  if (baseParent === undefined || baseFill === undefined) throw new Error('Expected broker fixture')
+  const { filledAt: _filledAt, filledAveragePriceMicros: _filledPrice, ...openBase } = baseParent
+
+  const parents: Order[] = []
+  const fills: FillActivity[] = []
+  const openRows: Order[] = []
+  const directStops = new Map<string, Order>()
+  for (let i = 0; i < 5; i += 1) {
+    const ts = new Date(Date.parse('2026-12-07T15:25:09.000Z') - i * 1_000).toISOString()
+    const parentId = `multi-parent-${i}`
+    const profit: Order = {
+      ...openBase,
+      brokerOrderId: `multi-profit-${i}`,
+      parentBrokerOrderId: parentId,
+      clientOrderId: `multi-profit-client-${i}`,
+      side: OrderSide.Sell,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '0',
+      orderClass: OrderClass.Bracket,
+      orderType: OrderType.Limit,
+      timeInForce: TimeInForce.Day,
+      status: OrderStatus.New,
+      limitPriceMicros: '21500000',
+      createdAt: ts,
+      submittedAt: ts,
+      updatedAt: ts,
+    }
+    const stop: Order = {
+      ...profit,
+      brokerOrderId: `multi-stop-${i}`,
+      clientOrderId: `multi-stop-client-${i}`,
+      orderType: OrderType.StopLimit,
+      status: OrderStatus.Held,
+      stopPriceMicros: '20500000',
+      limitPriceMicros: '20480000',
+    }
+    parents.push({
+      ...baseParent,
+      brokerOrderId: parentId,
+      clientOrderId: `multi-parent-client-${i}`,
+      quantityAtoms: '1000000000',
+      filledQuantityAtoms: '1000000000',
+      orderClass: OrderClass.Bracket,
+      status: OrderStatus.Filled,
+      createdAt: ts,
+      submittedAt: ts,
+      updatedAt: ts,
+      filledAt: ts,
+      legs: [profit, stop],
+    })
+    fills.push({
+      ...baseFill,
+      activityId: `20261207102509::multi-${i}`,
+      brokerOrderId: parentId,
+      quantityAtoms: '1000000000',
+      cumulativeQuantityAtoms: '1000000000',
+      leavesQuantityAtoms: '0',
+      transactionTime: ts,
+    })
+    const { parentBrokerOrderId: _p1, ...flatProfit } = profit
+    openRows.push(flatProfit)
+    const { parentBrokerOrderId: _p2, ...flatStop } = stop
+    directStops.set(stop.brokerOrderId, flatStop)
+  }
+
+  const source = fixture({ orders: parents, fills })
+  let inFlight = 0
+  let maxInFlight = 0
+  const read: BrokerReadShape = {
+    ...source.read,
+    orders: (query) =>
+      source.read.orders(query).pipe(
+        Effect.map((response) =>
+          query?.status !== OrderCollection.Open
+            ? response
+            : {
+                value: openRows.map((row) => ({ ...row, observedAt: response.evidence.observedAt })),
+                evidence: { ...response.evidence, contentHash: Result.getOrThrow(canonicalHashV1Result(openRows)) },
+              },
+        ),
+      ),
+    orderById: (id) =>
+      Effect.gen(function* () {
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        yield* Effect.sleep(50)
+        inFlight -= 1
+        const stop = directStops.get(id)
+        if (stop === undefined) return yield* Effect.die(`unexpected stop ${id}`)
+        const observedAt = yield* currentUtcInstant
+        const value = { ...stop, observedAt }
+        return {
+          value,
+          evidence: {
+            requestId: `confirm-${id}`,
+            status: 200,
+            observedAt,
+            contentHash: Result.getOrThrow(canonicalHashV1Result(value)),
+          },
+        }
+      }),
+  }
+
+  await run(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(checkedAt))
+      const capture = yield* makeBrokerObservationCapture
+      const fiber = yield* capture(read, { generation: 1, startedAt: checkedAt }, 15_000).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
+      for (let step = 0; step < 5; step += 1) yield* TestClock.adjust(50)
+      const result = yield* Fiber.join(fiber)
+      expect(maxInFlight).toBe(4)
+      expect(result.openOrders.value.map((order) => order.brokerOrderId)).toEqual([
+        'multi-profit-0',
+        'multi-profit-1',
+        'multi-profit-2',
+        'multi-profit-3',
+        'multi-profit-4',
+        'multi-stop-0',
+        'multi-stop-1',
+        'multi-stop-2',
+        'multi-stop-3',
+        'multi-stop-4',
+      ])
+    }),
+  )
+})

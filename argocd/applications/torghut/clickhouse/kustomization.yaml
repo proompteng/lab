@@ -35,5 +35,5 @@ configMapGenerator:
 images:
   - name: registry.ide-newton.ts.net/lab/signal-publisher
     newName: registry.ide-newton.ts.net/lab/signal-publisher
-    newTag: kargo-sha-c04ce22dde350f13a75a527c21ea238f2a3a25e0
-    digest: sha256:e4505dda4fa11518e7a22e074b751f45cb08b5db29acf26850c82987087109f9
+    newTag: kargo-sha-1044bf8da2222032263ab9fdc7a8880e1a0817b7
+    digest: sha256:e09bc25738a4e4d73e6df08280d60ba9022acc8ced00c68011faef0386a96366
