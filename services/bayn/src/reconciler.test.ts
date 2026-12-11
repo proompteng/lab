@@ -2201,4 +2201,72 @@ describe('cursor-hint parallel order pagination', () => {
     expect(recovered.orderPageCursors[1]).not.toBe(baseline.orderPageCursors[1])
     expect(recovered.orderPageCursors).toHaveLength(5)
   })
+
+  test('fetches all six hinted production order pages in one concurrent wave and enforces previousHistoryHash', async () => {
+    const orders = makeOrderList(3_029)
+    const { read, stats } = makePaginatedRead(() => orders, 50)
+    const runWithClock = <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* effect.pipe(Effect.forkChild({ startImmediately: true }))
+          for (let step = 0; step < 30; step += 1) yield* TestClock.adjust(50)
+          return yield* Fiber.join(fiber)
+        }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+      )
+
+    const cold = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(readBrokerSnapshotOnce(read, currentUtcInstant, undefined)),
+      ),
+    )
+    expect(cold.orderPageCursors).toHaveLength(6)
+    expect(cold.historyHash).toMatch(/^[a-f0-9]{64}$/)
+    stats.reset()
+
+    const warm = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(
+          readBrokerSnapshotOnce(
+            read,
+            currentUtcInstant,
+            cold.snapshot.history,
+            undefined,
+            cold.orderPageCursors,
+            cold.historyHash,
+          ),
+        ),
+      ),
+    )
+    expect(warm.snapshot.history.orders.rows.map(({ value }) => value.brokerOrderId)).toEqual(
+      orders.map((order) => order.brokerOrderId),
+    )
+    expect(warm.historyHash).toBe(cold.historyHash)
+    // 1 first page + 6 hinted pages fetched together in a single wave.
+    expect(stats.requestedUntils).toHaveLength(7)
+    expect(stats.maxInFlight).toBe(6)
+
+    // A mismatched prior hash must still fail closed with HistoryChanged.
+    const tampered = await runWithClock(
+      TestClock.setTime(Date.parse('2026-12-10T22:00:00.000Z')).pipe(
+        Effect.andThen(
+          readBrokerSnapshotOnce(
+            read,
+            currentUtcInstant,
+            cold.snapshot.history,
+            undefined,
+            cold.orderPageCursors,
+            '0'.repeat(64),
+          ).pipe(Effect.result),
+        ),
+      ),
+    )
+    expect(Result.isFailure(tampered)).toBe(true)
+    if (Result.isFailure(tampered)) {
+      expect(tampered.failure).toMatchObject({
+        _tag: 'ReconciliationError',
+        operation: 'snapshot',
+        failure: { _tag: 'Snapshot', reason: 'HistoryChanged' },
+      })
+    }
+  })
 })

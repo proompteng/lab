@@ -6,10 +6,29 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
-import { Chunk, ConfigProvider, Effect, FileSystem, Layer, Redacted, Result } from 'effect'
+import {
+  Cause,
+  Chunk,
+  ConfigProvider,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Path,
+  PlatformError,
+  Redacted,
+  Result,
+  Schema,
+  Stream,
+} from 'effect'
 import { HttpClient } from 'effect/http'
 import {
+  BacktestCommandFailure,
+  BacktestFailureSchema,
   compressBacktestPass,
+  executeBacktestOutcome,
   hashBacktestPassLog,
   makeBacktestPassAppender,
   parseBacktestArgs,
@@ -17,6 +36,7 @@ import {
 } from './backtest-command'
 import { canonicalHashV1Result, sha256 } from './hash'
 import { nativeReplayPolicyIdentity } from './intraday-replay/native-policy'
+import { strictParseOptions } from './schemas'
 import { JevResearchPolicy } from './jev/acceptance'
 import { JevClient } from './jev/client'
 import { jevModel } from './jev/contract'
@@ -501,3 +521,243 @@ test('compiled native backtest-command accepts valid v13 entrySizingControl and 
     await rm(directory, { recursive: true, force: true })
   }
 }, 45_000)
+
+const outcomeIdentity = {
+  runId: 'a'.repeat(64),
+  sourceManifestHash: 'b'.repeat(64),
+  inputText: '{"schemaVersion":"bayn.backtest.v14"}\n',
+  sourceReceiptText: '{"schemaVersion":"bayn.alpaca-rest-replay-receipt.v4"}\n',
+} as const
+
+const makeV13Report = (executionCount: number) => ({
+  schemaVersion: 'bayn.backtest-report.v13' as const,
+  runId: outcomeIdentity.runId,
+  completion: 'COMPLETE',
+  reportHash: '0'.repeat(64),
+  jevInstructions: { contentHash: 'c'.repeat(64) },
+  inference: { providerDispatchCount: 0, retainedCallCount: 0 },
+  schedule: { passCount: 1 },
+  brokerState: { orders: [{ order: { brokerOrderId: 'order-1' }, executionCount }] },
+})
+
+const decodeFailureFile = (outputPath: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const path = yield* Path.Path
+    return yield* fs
+      .readFileString(path.join(outputPath, 'failure.json'))
+      .pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(BacktestFailureSchema), strictParseOptions)),
+      )
+  })
+
+test('output scope publishes atomic report.json with verified pass and report hashes on normal completion', async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        const root = yield* fs.makeTempDirectoryScoped()
+        const outputPath = path.join(root, 'run')
+        const executablePath = path.join(root, 'backtest-command.js')
+        yield* fs.writeFileString(executablePath, '// synthetic replay executable\n')
+
+        const summary = yield* executeBacktestOutcome(
+          { ...outcomeIdentity, outputPath, executablePath },
+          ({ recordPass }) =>
+            Effect.gen(function* () {
+              yield* recordPass({
+                brokerState: {
+                  orders: [
+                    { order: { brokerOrderId: 'order-1' }, executions: Chunk.fromIterable([{ quoteId: 'q1' }]) },
+                  ],
+                },
+              })
+              return makeV13Report(1)
+            }),
+        )
+
+        expect((yield* fs.readDirectory(outputPath)).toSorted()).toEqual([
+          'input.json',
+          'passes.ndjson.gz',
+          'report.json',
+          'source-receipt.json',
+        ])
+        expect(summary).toEqual({
+          runId: outcomeIdentity.runId,
+          completion: 'COMPLETE',
+          instructionsHash: 'c'.repeat(64),
+          providerDispatchCount: 0,
+          retainedCallCount: 0,
+          reportPath: path.join(outputPath, 'report.json'),
+        })
+        const report = JSON.parse(yield* fs.readFileString(summary.reportPath)) as Record<string, unknown> & {
+          reportHash: string
+          executableSha256: string
+          passLog: { file: string; sha256: string; records: number }
+        }
+        const { reportHash, ...body } = report
+        expect(reportHash).toBe(Result.getOrThrow(canonicalHashV1Result(body)))
+        expect(report.executableSha256).toBe(sha256(yield* fs.readFile(executablePath)))
+        expect(report.passLog.sha256).toBe(yield* hashBacktestPassLog(path.join(outputPath, 'passes.ndjson.gz')))
+        expect(report.passLog.records).toBe(1)
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  )
+})
+
+test('terminal order mismatch or pass-log failure after replay returns leaves cold-readable failure.json and no report.json', async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        const root = yield* fs.makeTempDirectoryScoped()
+        const executablePath = path.join(root, 'backtest-command.js')
+        yield* fs.writeFileString(executablePath, '// synthetic replay executable\n')
+
+        const mismatchPath = path.join(root, 'mismatch')
+        const mismatchExit = yield* executeBacktestOutcome(
+          { ...outcomeIdentity, outputPath: mismatchPath, executablePath },
+          ({ recordPass }) =>
+            Effect.gen(function* () {
+              yield* recordPass({
+                brokerState: {
+                  orders: [
+                    { order: { brokerOrderId: 'order-1' }, executions: Chunk.fromIterable([{ quoteId: 'q1' }]) },
+                  ],
+                },
+              })
+              return makeV13Report(2)
+            }),
+        ).pipe(Effect.exit)
+        expect(Exit.isFailure(mismatchExit)).toBe(true)
+        if (Exit.isFailure(mismatchExit)) {
+          const error = Cause.findErrorOption(mismatchExit.cause)
+          expect(error._tag === 'Some' && error.value instanceof BacktestCommandFailure).toBe(true)
+        }
+        expect((yield* fs.readDirectory(mismatchPath)).toSorted()).toEqual([
+          'failure.json',
+          'input.json',
+          'passes.ndjson.gz',
+          'source-receipt.json',
+        ])
+        const mismatchFailure = yield* decodeFailureFile(mismatchPath)
+        expect(mismatchFailure).toMatchObject({
+          schemaVersion: 'bayn.backtest-failure.v1',
+          completion: 'INCOMPLETE',
+          profitability: 'UNPROVEN',
+          runId: outcomeIdentity.runId,
+          sourceManifestHash: outcomeIdentity.sourceManifestHash,
+        })
+        expect(mismatchFailure.reason).toContain('Terminal order evidence disagrees with the pass journal for order-1')
+
+        const missingPassPath = path.join(root, 'missing-pass-log')
+        const missingPassExit = yield* executeBacktestOutcome(
+          { ...outcomeIdentity, outputPath: missingPassPath, executablePath },
+          () => Effect.succeed(makeV13Report(0)),
+        ).pipe(Effect.exit)
+        expect(Exit.isFailure(missingPassExit)).toBe(true)
+        expect((yield* fs.readDirectory(missingPassPath)).toSorted()).toEqual([
+          'failure.json',
+          'input.json',
+          'source-receipt.json',
+        ])
+        expect((yield* decodeFailureFile(missingPassPath)).reason).toContain('passes.ndjson.gz')
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  )
+})
+
+test('report-write failure, finalization interruption, and existing output directory preserve atomic failure ownership', async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        const root = yield* baseFs.makeTempDirectoryScoped()
+        const executablePath = path.join(root, 'backtest-command.js')
+        yield* baseFs.writeFileString(executablePath, '// synthetic replay executable\n')
+
+        // Atomic write failure removes report.json.pending and records failure.json without report.json.
+        const writeErrorPath = path.join(root, 'write-error')
+        const failingReportFs = FileSystem.make({
+          ...baseFs,
+          open: (targetPath, options) =>
+            Effect.gen(function* () {
+              const file = yield* baseFs.open(targetPath, options)
+              if (!targetPath.endsWith('report.json.pending')) return file
+              return {
+                ...file,
+                writeAll: () =>
+                  Effect.fail(
+                    PlatformError.systemError({
+                      _tag: 'Unknown',
+                      module: 'FileSystem',
+                      method: 'writeAll',
+                      pathOrDescriptor: targetPath,
+                      description: 'synthetic report write error',
+                    }),
+                  ),
+              }
+            }),
+        })
+        const writeErrorExit = yield* executeBacktestOutcome(
+          { ...outcomeIdentity, outputPath: writeErrorPath, executablePath },
+          ({ recordPass }) => recordPass({ brokerState: { orders: [] } }).pipe(Effect.as(makeV13Report(0))),
+        ).pipe(Effect.provideService(FileSystem.FileSystem, failingReportFs), Effect.exit)
+        expect(Exit.isFailure(writeErrorExit)).toBe(true)
+        expect((yield* baseFs.readDirectory(writeErrorPath)).toSorted()).toEqual([
+          'failure.json',
+          'input.json',
+          'passes.ndjson.gz',
+          'source-receipt.json',
+        ])
+        expect((yield* decodeFailureFile(writeErrorPath)).reason).toContain('synthetic report write error')
+
+        // Interruption during post-replay pass hashing preserves interruption exit and writes failure.json.
+        const interruptPath = path.join(root, 'interrupted')
+        const started = yield* Deferred.make<void>()
+        const stallingPassFs: FileSystem.FileSystem = {
+          ...baseFs,
+          stream: (targetPath, options) =>
+            targetPath.endsWith('passes.ndjson.gz')
+              ? Stream.fromEffect(Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)))
+              : baseFs.stream(targetPath, options),
+        }
+        const fiber = yield* executeBacktestOutcome(
+          { ...outcomeIdentity, outputPath: interruptPath, executablePath },
+          ({ recordPass }) => recordPass({ brokerState: { orders: [] } }).pipe(Effect.as(makeV13Report(0))),
+        ).pipe(Effect.provideService(FileSystem.FileSystem, stallingPassFs), Effect.forkScoped)
+        yield* Deferred.await(started)
+        yield* Fiber.interrupt(fiber)
+        const interruptedExit = yield* Fiber.await(fiber)
+        expect(Exit.isFailure(interruptedExit) && Cause.hasInterruptsOnly(interruptedExit.cause)).toBe(true)
+        expect((yield* baseFs.readDirectory(interruptPath)).toSorted()).toEqual([
+          'failure.json',
+          'input.json',
+          'passes.ndjson.gz',
+          'source-receipt.json',
+        ])
+        expect((yield* decodeFailureFile(interruptPath)).completion).toBe('INCOMPLETE')
+
+        // Existing output directory fails exclusive mkdir without running replay or writing failure.json.
+        const existingPath = path.join(root, 'existing')
+        yield* baseFs.makeDirectory(existingPath, { mode: 0o700 })
+        yield* baseFs.writeFileString(path.join(existingPath, 'keep.txt'), 'untouched\n')
+        let ran = false
+        const existingExit = yield* executeBacktestOutcome(
+          { ...outcomeIdentity, outputPath: existingPath, executablePath },
+          () =>
+            Effect.sync(() => {
+              ran = true
+              return makeV13Report(0)
+            }),
+        ).pipe(Effect.exit)
+        expect(Exit.isFailure(existingExit)).toBe(true)
+        expect(ran).toBe(false)
+        expect((yield* baseFs.readDirectory(existingPath)).toSorted()).toEqual(['keep.txt'])
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  )
+})
