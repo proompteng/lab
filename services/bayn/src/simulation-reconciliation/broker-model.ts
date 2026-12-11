@@ -283,24 +283,26 @@ export const instant = (
     : fail({ _tag: 'InvalidInstant', field, identity, value })
 }
 
+export const indexUniqueMap = <A>(
+  values: readonly A[],
+  identity: (value: A) => string,
+  collection: ReconciliationIdentityCollection,
+): ReconciliationDecision<ReadonlyMap<string, A>> => {
+  const indexed = new Map<string, A>()
+  for (const value of values) {
+    const key = identity(value)
+    if (indexed.has(key)) return fail({ _tag: 'DuplicateIdentity', collection, identity: key })
+    indexed.set(key, value)
+  }
+  return Result.succeed(indexed)
+}
+
 export const indexUnique = <A>(
   values: readonly A[],
   identity: (value: A) => string,
   collection: ReconciliationIdentityCollection,
 ): ReconciliationDecision<HashMap.HashMap<string, A>> =>
-  values.reduce<ReconciliationDecision<HashMap.HashMap<string, A>>>(
-    (indexed, value) =>
-      pipe(
-        indexed,
-        Result.flatMap((current) => {
-          const key = identity(value)
-          return HashMap.has(current, key)
-            ? fail({ _tag: 'DuplicateIdentity', collection, identity: key })
-            : Result.succeed(HashMap.set(current, key, value))
-        }),
-      ),
-    Result.succeed(HashMap.empty()),
-  )
+  Result.map(indexUniqueMap(values, identity, collection), (indexed) => HashMap.fromIterable(indexed))
 
 const discrepancy = (
   accountId: string,
