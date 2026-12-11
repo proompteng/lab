@@ -232,8 +232,9 @@ The producer can supply missing IEX quotes and trades with Alpaca's bulk
 `ALPACA_LATEST_SYMBOLS`, listing static equity symbols that have neither quote nor trade WebSocket subscriptions.
 The configuration requires one shard and the existing IEX feed. An absent symbol list disables polling.
 
-`ALPACA_LATEST_POLL_INTERVAL_MS` defaults to 2,000 ms and accepts values from 2,000 to 60,000 ms. Each pass requests both
-channels; the next pass starts after the current pass finishes and the interval elapses. `ALPACA_LATEST_MAX_AGE_MS`
+`ALPACA_LATEST_POLL_INTERVAL_MS` defaults to 2,000 ms and accepts values from 1,000 to 60,000 ms. Each pass requests both
+channels and pipelines Kafka sends per channel before awaiting broker acknowledgements; the next pass starts after the
+current pass finishes and any remaining interval from pass start elapses. `ALPACA_LATEST_MAX_AGE_MS`
 defaults to 10,000 ms and accepts values from 1,000 to 10,000 ms. A five-second deadline bounds each channel's request
 and Kafka acknowledgements, including interruption of a blocking Kafka send. The shared REST client waits at least
 500 ms after each HTTP request completes before starting another, including every historical recovery page, and

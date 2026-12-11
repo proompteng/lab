@@ -166,6 +166,7 @@ const incorporateDecodedRecord = (
   decodedEvent?: RawMarketEvent,
   featureRecordedAtMs = availableAtMs,
   technicalRecordedAtMs = availableAtMs,
+  acceptedQuote?: { quote: ObservedMarketValue<IntradayQuote> | null },
 ): StreamingProjection => {
   if (universe.topics.webullBars !== undefined && record.topic === universe.topics.webullBars)
     return incorporateWebullRecord(previous, record, universe, availableAtMs)
@@ -348,7 +349,8 @@ const incorporateDecodedRecord = (
     case RawMarketEventKind.Quote: {
       const current = state.quotes.get(event.value.symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
-      const entry = { value: event.value, availableAtMs, sequence, recordHash }
+      const entry: ObservedMarketValue<IntradayQuote> = { value: event.value, availableAtMs, sequence, recordHash }
+      if (acceptedQuote !== undefined) acceptedQuote.quote = entry
       const previousHistory = state.quoteHistory.get(event.value.symbol) ?? []
       const evicted = previousHistory.length >= 512 ? previousHistory[previousHistory.length - 512] : undefined
       const history = previousHistory.slice(-511)
@@ -364,12 +366,7 @@ const incorporateDecodedRecord = (
                 event.value.symbol,
                 Math.max(state.minimumQuoteObservationMs.get(event.value.symbol) ?? 0, evicted.availableAtMs),
               ),
-        quotes: new Map(state.quotes).set(event.value.symbol, {
-          value: event.value,
-          availableAtMs,
-          sequence,
-          recordHash,
-        }),
+        quotes: new Map(state.quotes).set(event.value.symbol, entry),
       }
     }
     case RawMarketEventKind.Trade: {
@@ -418,6 +415,32 @@ export const incorporateSimulatedMarketRecord = (
     featureRecordedAtMs,
     technicalRecordedAtMs,
   )
+
+/** Expose the single accepted quote entry from the reducer without enlarging StreamingProjection. */
+export const incorporateSimulatedMarketRecordWithQuote = (
+  previous: StreamingProjection,
+  record: KafkaMarketRecord,
+  universe: StreamingUniverse,
+  availableAtMs: number,
+  featureRecordedAtMs = availableAtMs,
+  technicalRecordedAtMs = availableAtMs,
+): {
+  readonly projection: StreamingProjection
+  readonly acceptedQuote: ObservedMarketValue<IntradayQuote> | null
+} => {
+  const accepted: { quote: ObservedMarketValue<IntradayQuote> | null } = { quote: null }
+  const projection = incorporateDecodedRecord(
+    { ...previous, availabilityMode: 'simulated' },
+    record,
+    universe,
+    availableAtMs,
+    undefined,
+    featureRecordedAtMs,
+    technicalRecordedAtMs,
+    accepted,
+  )
+  return { projection, acceptedQuote: accepted.quote }
+}
 
 /** Recorded-decision replay passes decoded archived rows through the same reducer without re-encoding binary64 values. */
 export const incorporateRecordedMarketValue = (

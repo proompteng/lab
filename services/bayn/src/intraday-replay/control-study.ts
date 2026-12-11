@@ -83,9 +83,14 @@ export type ControlStudyManagement =
     }
 
 export const mechanicalReplaySourceCheck = Schema.makeFilter(
-  (input: Pick<typeof BacktestInputSchema.Type, 'equityExecutionTape' | 'entrySizingControl'>) =>
-    input.equityExecutionTape === undefined && input.entrySizingControl === undefined,
-  { expected: 'a mechanical replay without a separate equity execution tape or replay entry sizing control' },
+  (input: Pick<typeof BacktestInputSchema.Type, 'equityExecutionTape' | 'entrySizingControl' | 'freshAnchorControl'>) =>
+    input.equityExecutionTape === undefined &&
+    input.entrySizingControl === undefined &&
+    input.freshAnchorControl === undefined,
+  {
+    expected:
+      'a mechanical replay without a separate equity execution tape, replay entry sizing control or replay fresh-anchor control',
+  },
 )
 
 export const ControlStudyInputSchema = Schema.Struct({

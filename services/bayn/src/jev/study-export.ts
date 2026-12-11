@@ -120,11 +120,18 @@ export const exportJevStudySession = (
         Effect.gen(function* () {
           yield* sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`
           yield* sql`SET LOCAL statement_timeout = '5s'`
+          // Attest visibility after acquiring the repeatable-read snapshot and round the upper bound up to milliseconds.
           const [cut] = yield* Schema.decodeUnknownEffect(
             Schema.Tuple([Schema.Struct({ asOf: UtcInstantSchema })]),
             strictParseOptions,
           )(
-            yield* sql`SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "asOf"`,
+            yield* sql`
+              WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS at FROM pg_current_snapshot())
+              SELECT to_char((date_trunc('milliseconds', at) +
+                CASE WHEN at > date_trunc('milliseconds', at) THEN interval '1 millisecond' ELSE interval '0' END)
+                AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "asOf"
+              FROM observed
+            `,
           )
           const cycles = yield* Schema.decodeUnknownEffect(
             Schema.Array(JevStudyCycleSchema),
