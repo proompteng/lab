@@ -18,6 +18,10 @@ on:
       - '.oxfmtrc.json'
       - '.github/workflows/auto-ontology-validate.yml'
 
+concurrency:
+  group: auto-ontology-validate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
