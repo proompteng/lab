@@ -37,7 +37,7 @@ const readNativeArrivalChunks = (sql: PgClient.PgClient, captureId: string, afte
   Effect.gen(function* () {
     const epoch = yield* readNativeArrivalEpoch(sql, captureId)
     return yield* streamNativeArrivalChunkPage(sql, epoch, afterOrdinal).pipe(
-      Stream.map(({ records: _, ...chunk }) => chunk),
+      Stream.mapEffect((chunk) => Effect.fromResult(decodeNativeArrivalChunk(chunk, epoch)).pipe(Effect.as(chunk))),
       Stream.runCollect,
     )
   })
@@ -163,6 +163,63 @@ describePostgres('PostgreSQL native arrival retention', () => {
         })
         expect(quotes.get(equalFrontier)?.get('BTC/USD')).toBeUndefined()
         expect(quotes.get(afterFrontier)?.get('BTC/USD')).toBeUndefined()
+      }),
+    )
+  })
+
+  test('valuation decodes only chunks needed for its frontiers and rejects foreign consumer epochs when reached', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const store = makeNativeArrivalStore(sql)
+        yield* store.begin(epoch)
+        const sourceTime = new Date(900).toISOString()
+        const quoteRecord = (sequence: number, bid: number, availableAtMs: number) =>
+          nativeArrival(epoch, {
+            ...observation(
+              sequence,
+              JSON.stringify({
+                version: 2,
+                provider: 'alpaca',
+                feed: 'us',
+                delayClass: 'real_time_crypto',
+                marketSession: 'continuous',
+                symbol: 'BTC/USD',
+                channel: 'quotes',
+                seq: sequence,
+                eventTs: sourceTime,
+                ingestTs: sourceTime,
+                payload: { T: 'q', S: 'BTC/USD', bp: bid, ap: bid + 1, bs: 1, as: 1, t: sourceTime },
+              }),
+            ),
+            availableAtMs,
+          })
+        const first = yield* Effect.fromResult(
+          makeNativeArrivalChunk(epoch, 0, null, [quoteRecord(1, 100, 1_001), quoteRecord(2, 99, 1_004)]),
+        )
+        const foreignSecond = yield* Effect.fromResult(
+          makeNativeArrivalChunk(epoch, 1, first.contentHash, [
+            {
+              ...quoteRecord(3, 98, 1_010),
+              receipt: { ...quoteRecord(3, 98, 1_010).receipt, consumerEpoch: 'different-consumer' },
+            },
+          ]),
+        )
+        yield* store.append([first, foreignSecond])
+        const definition = {
+          ...registrationFixture().policies[0]!,
+          sourceRevision: epoch.build.sourceRevision,
+          imageDigest: epoch.build.imageDigest.slice('sha256:'.length),
+          strategyHash: epoch.build.strategyBehaviorHash,
+          parametersHash: epoch.build.strategyParameterHash,
+        }
+        const coveredMark = new Date(1_002).toISOString()
+        const covered = yield* readValuationQuotes(definition, [{ at: coveredMark, symbols: ['BTC/USD'] }])
+        expect(covered.get(coveredMark)?.get('BTC/USD')?.value.bidPrice).toBe(100)
+        const unreachedForeign = yield* Effect.exit(
+          readValuationQuotes(definition, [{ at: new Date(1_006).toISOString(), symbols: ['BTC/USD'] }]),
+        )
+        expect(Exit.isFailure(unreachedForeign)).toBe(true)
       }),
     )
   })
@@ -739,7 +796,7 @@ describePostgres('PostgreSQL native arrival retention', () => {
             expect(page.length).toBeGreaterThan(0)
             retained.push(...page)
           }
-          expect(retained.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual(
+          expect(retained.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
             inputs.map((input) => nativeArrival(epoch, input)),
           )
           expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_chunks`).toEqual([
@@ -1036,7 +1093,7 @@ describePostgres('PostgreSQL native arrival retention', () => {
           retained.push(...page)
           afterOrdinal = page.at(-1)!.header.ordinal
         }
-        const decoded = retained.flatMap((item) => Result.getOrThrow(decodeNativeArrivalChunk(item)))
+        const decoded = retained.flatMap((item) => Result.getOrThrow(decodeNativeArrivalChunk(item, epoch)))
         expect(decoded).toHaveLength(totalRecords)
         expect(decoded.map((record) => record.receipt.consumerSequence)).toEqual(
           Array.from({ length: totalRecords }, (_, index) => index + 1),

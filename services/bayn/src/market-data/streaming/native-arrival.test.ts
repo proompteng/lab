@@ -55,7 +55,7 @@ test('native chunks preserve exact non-ASCII bytes, equal arrival times and exce
     }),
   ]
   const chunk = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
-  expect(Result.getOrThrow(decodeNativeArrivalChunk(chunk))).toEqual(records)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))).toEqual(records)
   expect(chunk.header.lastConsumerSequence).toBe(4)
   expect(chunk.header.recordsHash).toBe(sha256(records.map((record) => JSON.stringify(record) + '\n').join('')))
 })
@@ -67,11 +67,12 @@ test('native chunk validation rejects changed bytes, missing deliveries and rewr
   const original = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
   const changedBytes = Uint8Array.from(original.compressed)
   changedBytes[0] = 0
-  expect(Result.isFailure(decodeNativeArrivalChunk({ ...original, compressed: changedBytes }))).toBe(true)
+  expect(Result.isFailure(decodeNativeArrivalChunk({ ...original, compressed: changedBytes }, epoch))).toBe(true)
   for (const changed of [
     [second],
     [first, { ...second, receipt: { ...second.receipt, consumerSequence: 3 } }],
     [first, { ...second, rawValueBase64: Buffer.from('forged').toString('base64') }],
+    [first, { ...second, receipt: { ...second.receipt, consumerEpoch: 'foreign-consumer' } }],
   ]) {
     const text = changed.map((record) => JSON.stringify(record) + '\n').join('')
     const compressed = gzipSync(text)
@@ -83,10 +84,35 @@ test('native chunk validation rejects changed bytes, missing deliveries and rewr
     }
     expect(
       Result.isFailure(
-        decodeNativeArrivalChunk({ header, contentHash: Result.getOrThrow(canonicalHashV1Result(header)), compressed }),
+        decodeNativeArrivalChunk(
+          { header, contentHash: Result.getOrThrow(canonicalHashV1Result(header)), compressed },
+          epoch,
+        ),
       ),
     ).toBe(true)
   }
+})
+
+test('epoch-bound chunk decode rejects mismatched capture IDs, consumer epochs, content hashes and truncated bytes', () => {
+  const records = [nativeArrival(epoch, observation(1)), nativeArrival(epoch, observation(2))]
+  const raw = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, records))
+
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(raw, epoch))).toEqual(records)
+  expect(Result.isFailure(decodeNativeArrivalChunk(raw, { ...epoch, captureId: '0'.repeat(64) }))).toBe(true)
+  expect(
+    Result.isFailure(
+      decodeNativeArrivalChunk(raw, { ...epoch, bootstrap: { ...epoch.bootstrap, epoch: 'different-consumer' } }),
+    ),
+  ).toBe(true)
+  expect(Result.isFailure(decodeNativeArrivalChunk({ ...raw, contentHash: '0'.repeat(64) }, epoch))).toBe(true)
+  expect(Result.isFailure(decodeNativeArrivalChunk({ ...raw, compressed: raw.compressed.subarray(0, 8) }, epoch))).toBe(
+    true,
+  )
+
+  const mutableCompressed = Uint8Array.from(raw.compressed)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk({ ...raw, compressed: mutableCompressed }, epoch))).toEqual(records)
+  mutableCompressed[0] = (mutableCompressed[0] ?? 0) ^ 0xff
+  expect(Result.isFailure(decodeNativeArrivalChunk({ ...raw, compressed: mutableCompressed }, epoch))).toBe(true)
 })
 
 test('a clock regression recovered within one chunk cannot be sealed as complete retained evidence', async () => {
@@ -145,7 +171,7 @@ test('scope finalization flushes the last short chunk and confirms its exact dur
     ),
   )
   expect(chunks).toHaveLength(1)
-  expect(Result.getOrThrow(decodeNativeArrivalChunk(chunks[0] ?? expect.unreachable()))).toHaveLength(2)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(chunks[0] ?? expect.unreachable(), epoch))).toHaveLength(2)
   expect(ends).toEqual([
     {
       captureId: epoch.captureId,
@@ -198,7 +224,7 @@ test('a full compressed queue backpressures deliveries and resumes the exact pre
   )
   expect(chunks).toHaveLength(100)
   expect(chunks.map((chunk) => chunk.header.firstConsumerSequence)).toEqual(chunks.map((_, index) => index + 1))
-  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual(
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
     Array.from({ length: 100 }, (_, index) =>
       nativeArrival(epoch, observation(index + 1, sha256(String(index + 1)).repeat(4))),
     ),
@@ -265,7 +291,7 @@ test.each([
   })
   expect(ends).toHaveLength(1)
   expect(ends[0]).toMatchObject({ status: 'STOPPED', observedConsumerSequence: count, durableConsumerSequence: count })
-  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual(
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
     inputs.map((input) => nativeArrival(epoch, input)),
   )
   expect(chunks.map((chunk) => chunk.header.previousHash)).toEqual(
@@ -291,7 +317,7 @@ test('a valid large individual chunk still persists whole', async () => {
   expect(capture.status()).toMatchObject({ status: 'STOPPED', durableConsumerSequence: 1, queuedCompressedBytes: 0 })
   expect(chunks).toHaveLength(1)
   expect(chunks[0]?.contentHash).toBe(expected.contentHash)
-  expect(Result.getOrThrow(decodeNativeArrivalChunk(chunks[0] ?? expect.unreachable()))).toEqual([
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(chunks[0] ?? expect.unreachable(), epoch))).toEqual([
     nativeArrival(epoch, input),
   ])
   expect(ends[0]).toMatchObject({ status: 'STOPPED', observedConsumerSequence: 1, durableConsumerSequence: 1 })
@@ -379,7 +405,7 @@ test('interrupting a backpressured owner drains and seals only its actually obse
   expect(Exit.hasInterrupts(exit)).toBe(true)
   expect(observed).toBeGreaterThan(0)
   expect(observed).toBeLessThan(100)
-  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual(
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
     Array.from({ length: observed }, (_, index) => nativeArrival(epoch, observation(index + 1))),
   )
   expect(ends).toHaveLength(1)
@@ -428,7 +454,7 @@ test('property: delayed persistence keeps randomized original deliveries ordered
             }),
           ),
         )
-        expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual(
+        expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
           inputs.map((input) => nativeArrival(epoch, input)),
         )
         expect(chunks.map((chunk) => chunk.header.previousHash)).toEqual(
@@ -547,7 +573,7 @@ test('a delivery waiting behind the ticker remains observed when shutdown interr
   )
   expect(Exit.hasInterrupts(exit)).toBe(true)
   expect(delivered).toBe(3)
-  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual([
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual([
     nativeArrival(epoch, firstInput),
     nativeArrival(epoch, observation(2)),
   ])
@@ -673,7 +699,7 @@ for (const termination of ['defect', 'interruption'] as const) {
     )
     expect(during).toMatchObject({ status: 'INCOMPLETE', observedConsumerSequence: 2, durableConsumerSequence: 0 })
     expect(chunks).toHaveLength(1)
-    expect(Result.getOrThrow(decodeNativeArrivalChunk(chunks[0] ?? expect.unreachable()))).toEqual([
+    expect(Result.getOrThrow(decodeNativeArrivalChunk(chunks[0] ?? expect.unreachable(), epoch))).toEqual([
       nativeArrival(epoch, observation(1)),
     ])
     expect(capture.status()).toMatchObject({ status: 'INCOMPLETE', durableConsumerSequence: 1 })
@@ -751,12 +777,12 @@ test('property: original bytes and delivered sequence survive chunking while com
           const chunk: NativeArrivalChunk = Result.getOrThrow(
             makeNativeArrivalChunk(epoch, index / width, previous, subset),
           )
-          expect(Result.getOrThrow(decodeNativeArrivalChunk(chunk))).toEqual(subset)
+          expect(Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))).toEqual(subset)
           expect(chunk.header.firstConsumerSequence).toBe(index + 1)
           expect(chunk.header.previousHash).toBe(previous)
           const changed = Uint8Array.from(chunk.compressed)
           changed[0] = (changed[0] ?? 0) ^ 1
-          expect(Result.isFailure(decodeNativeArrivalChunk({ ...chunk, compressed: changed }))).toBe(true)
+          expect(Result.isFailure(decodeNativeArrivalChunk({ ...chunk, compressed: changed }, epoch))).toBe(true)
           previous = chunk.contentHash
         }
       },
@@ -783,8 +809,8 @@ test('async chunk compression decodes identically to synchronous output and reje
   )
   expect(asyncPreencoded).toEqual(asyncDefault)
   expect(Buffer.compare(asyncPreencoded.compressed, asyncDefault.compressed)).toBe(0)
-  expect(Result.getOrThrow(decodeNativeArrivalChunk(asyncDefault))).toEqual(records)
-  expect(Result.getOrThrow(decodeNativeArrivalChunk(asyncPreencoded))).toEqual(records)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(asyncDefault, epoch))).toEqual(records)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(asyncPreencoded, epoch))).toEqual(records)
   expect(asyncDefault.header.recordsHash).toBe(syncChunk.header.recordsHash)
   expect(asyncDefault.header.uncompressedBytes).toBe(syncChunk.header.uncompressedBytes)
   expect(asyncDefault.header.firstConsumerSequence).toBe(syncChunk.header.firstConsumerSequence)
@@ -893,7 +919,7 @@ test('fail-incomplete overflow never blocks observe on a stalled store, frees qu
   expect(whileStalled.failure).not.toBeNull()
   expect(chunks.length).toBeGreaterThanOrEqual(1)
   expect(chunks.length).toBeLessThan(100)
-  const committed = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+  const committed = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))
   expect(committed.map((record) => record.receipt.consumerSequence)).toEqual(
     Array.from({ length: committed.length }, (_, index) => index + 1),
   )
@@ -937,7 +963,7 @@ test('fail-incomplete seals the complete prefix as STOPPED when persistence keep
     queuedCompressedBytes: 0,
     failure: null,
   })
-  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual(
+  expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual(
     inputs.map((input) => nativeArrival(epoch, input)),
   )
   expect(ends).toEqual([
@@ -968,7 +994,7 @@ test('fail-incomplete seals the complete prefix as STOPPED when persistence keep
     ),
   )
   expect(Exit.hasInterrupts(exit)).toBe(true)
-  expect(interrupted.chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual([
+  expect(interrupted.chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual([
     nativeArrival(epoch, observation(1)),
     nativeArrival(epoch, observation(2)),
   ])
@@ -1047,7 +1073,7 @@ test.each(['fail-incomplete', 'backpressure'] as const)(
         }),
       ),
     )
-    expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))).toEqual([
+    expect(chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))).toEqual([
       nativeArrival(epoch, observation(1)),
       nativeArrival(epoch, observation(2)),
     ])
@@ -1090,7 +1116,7 @@ test('compressEncodedNativeArrivalPayloadAsync rejects invalid bounds and matche
   expect(Buffer.compare(sealed.compressed, asyncChunk.compressed)).toBe(0)
   expect(sealed.header.recordsHash).toBe(syncChunk.header.recordsHash)
   expect(sealed.header.uncompressedBytes).toBe(syncChunk.header.uncompressedBytes)
-  expect(Result.getOrThrow(decodeNativeArrivalChunk(sealed))).toEqual(records)
+  expect(Result.getOrThrow(decodeNativeArrivalChunk(sealed, epoch))).toEqual(records)
 
   const invalidCases = [
     compressEncodedNativeArrivalPayloadAsync(
@@ -1170,7 +1196,7 @@ test('fail-incomplete sustains high-entropy bursts and a large head record witho
   for (const [ordinal, chunk] of chunks.entries()) {
     expect(chunk.header.ordinal).toBe(ordinal)
     expect(chunk.header.previousHash).toBe(previousHash)
-    const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk))
+    const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))
     for (const record of decoded) {
       expect(record.receipt.consumerSequence).toBe(expectedSequence)
       expectedSequence++
@@ -1202,7 +1228,7 @@ test('interrupting a fail-incomplete journal mid-pipelined compression seals the
   )
   expect(Exit.hasInterrupts(exit)).toBe(true)
   expect(observed).toBe(128)
-  const decoded = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+  const decoded = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch)))
   expect(decoded.map((record) => record.receipt.consumerSequence)).toEqual(
     Array.from({ length: observed }, (_, index) => index + 1),
   )
@@ -1314,7 +1340,7 @@ test('fail-incomplete drains a bounded burst under delayed durable acknowledgeme
   for (const [ordinal, chunk] of chunks.entries()) {
     expect(chunk.header.ordinal).toBe(ordinal)
     expect(chunk.header.previousHash).toBe(previousHash)
-    const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk))
+    const decoded = Result.getOrThrow(decodeNativeArrivalChunk(chunk, epoch))
     for (const record of decoded) {
       expect(record.receipt.consumerSequence).toBe(expectedSequence)
       expectedSequence++
