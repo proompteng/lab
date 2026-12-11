@@ -595,7 +595,6 @@ export class WorkerRuntime {
       config,
       workflowService,
       dataConverter,
-      registry,
       executor,
       activities,
       logger,
@@ -633,7 +632,6 @@ export class WorkerRuntime {
   readonly #config: TemporalConfig
   readonly #workflowService: ReturnType<typeof createClient<typeof WorkflowService>>
   readonly #dataConverter: DataConverter
-  readonly #registry: WorkflowRegistry
   readonly #executor: WorkflowExecutor
   readonly #activities: Record<string, ActivityHandler>
   readonly #logger: Logger
@@ -677,7 +675,6 @@ export class WorkerRuntime {
     config: TemporalConfig
     workflowService: ReturnType<typeof createClient<typeof WorkflowService>>
     dataConverter: DataConverter
-    registry: WorkflowRegistry
     executor: WorkflowExecutor
     activities: Record<string, ActivityHandler>
     logger: Logger
@@ -713,7 +710,6 @@ export class WorkerRuntime {
     this.#config = params.config
     this.#workflowService = params.workflowService
     this.#dataConverter = params.dataConverter
-    this.#registry = params.registry
     this.#executor = params.executor
     this.#activities = params.activities
     this.#logger = params.logger
@@ -922,45 +918,44 @@ export class WorkerRuntime {
   }
 
   #buildRuntimeEffect(): Effect.Effect<void> {
-    const runtime = this
-    const workflowPollers = Array.from({ length: runtime.#workflowPollerCount }, () =>
-      runtime.#workflowPollerEffect(runtime.#taskQueue),
+    const workflowPollers = Array.from({ length: this.#workflowPollerCount }, () =>
+      this.#workflowPollerEffect(this.#taskQueue),
     )
-    const stickyPollers = runtime.#stickySchedulingEnabled
-      ? Array.from({ length: runtime.#workflowPollerCount }, () => runtime.#workflowPollerEffect(runtime.#stickyQueue))
+    const stickyPollers = this.#stickySchedulingEnabled
+      ? Array.from({ length: this.#workflowPollerCount }, () => this.#workflowPollerEffect(this.#stickyQueue))
       : []
-    const activityPollers = runtime.#hasActivities() ? [runtime.#activityPollerEffect()] : []
+    const activityPollers = this.#hasActivities() ? [this.#activityPollerEffect()] : []
     const pollerLoops = [...workflowPollers, ...stickyPollers, ...activityPollers]
 
     return Effect.scoped(
-      Effect.gen(function* () {
-        yield* Effect.promise(() => runtime.#runPluginHooks('start'))
-        yield* Effect.addFinalizer(() => Effect.promise(() => runtime.#runPluginHooks('stop')))
-        if (runtime.#tuner?.subscribe) {
-          const unsubscribe = runtime.#tuner.subscribe((next) => {
-            void runtime.#applyTunerUpdate(next)
+      Effect.gen({ self: this }, function* () {
+        yield* Effect.promise(() => this.#runPluginHooks('start'))
+        yield* Effect.addFinalizer(() => Effect.promise(() => this.#runPluginHooks('stop')))
+        if (this.#tuner?.subscribe) {
+          const unsubscribe = this.#tuner.subscribe((next) => {
+            void this.#applyTunerUpdate(next)
           })
-          runtime.#tunerUnsubscribe = unsubscribe
+          this.#tunerUnsubscribe = unsubscribe
           yield* Effect.addFinalizer(() =>
             Effect.sync(() => {
               unsubscribe()
-              runtime.#tunerUnsubscribe = null
+              this.#tunerUnsubscribe = null
             }),
           )
         }
-        yield* Effect.promise(() => runtime.#startScheduler())
-        runtime.#log(
+        yield* Effect.promise(() => this.#startScheduler())
+        this.#log(
           'info',
           'temporal worker runtime started',
-          runtime.#runtimeLogFields({
-            workflowPollers: runtime.#workflowPollerCount,
-            stickySchedulingEnabled: runtime.#stickySchedulingEnabled,
+          this.#runtimeLogFields({
+            workflowPollers: this.#workflowPollerCount,
+            stickySchedulingEnabled: this.#stickySchedulingEnabled,
           }),
         )
-        if (runtime.#metricsFlushIntervalMs > 0) {
+        if (this.#metricsFlushIntervalMs > 0) {
           const flushLoop = Effect.repeat(
-            Effect.promise(() => runtime.#flushMetrics()),
-            Schedule.spaced(Duration.millis(runtime.#metricsFlushIntervalMs)),
+            Effect.promise(() => this.#flushMetrics()),
+            Schedule.spaced(Duration.millis(this.#metricsFlushIntervalMs)),
           )
           yield* Effect.forkScoped(flushLoop)
         }
@@ -972,10 +967,10 @@ export class WorkerRuntime {
     ).pipe(
       Effect.ensuring(
         Effect.promise(async () => {
-          await runtime.#stopScheduler()
-          await runtime.#flushMetrics()
-          await runtime.#shutdownOpenTelemetry()
-          runtime.#log('info', 'temporal worker runtime stopped', runtime.#runtimeLogFields())
+          await this.#stopScheduler()
+          await this.#flushMetrics()
+          await this.#shutdownOpenTelemetry()
+          this.#log('info', 'temporal worker runtime stopped', this.#runtimeLogFields())
         }),
       ),
     )
@@ -2957,7 +2952,7 @@ export class WorkerRuntime {
       workflowId: execution.workflowId,
       runId: execution.runId,
       workflowType,
-      ...(extra ?? {}),
+      ...extra,
     }
   }
 
@@ -2966,7 +2961,7 @@ export class WorkerRuntime {
       namespace: this.#namespace,
       taskQueue: this.#taskQueue,
       identity: this.#identity,
-      ...(extra ?? {}),
+      ...extra,
     }
   }
 
@@ -3100,7 +3095,7 @@ export class WorkerRuntime {
       return error
     }
     const details = {
-      ...(error.details ?? {}),
+      ...error.details,
       mismatches,
       workflow: {
         namespace: this.#namespace,

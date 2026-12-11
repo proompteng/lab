@@ -55,7 +55,7 @@ test('rejects a late commit that adds a decision before the original session cut
         if (statement.startsWith('WITH bounds'))
           return Effect.succeed([{ startAt: new Date(`${date}T05:00:00.000Z`), endAt }])
         if (!statement.startsWith('WITH cycles')) return Effect.die('The audit accepted different decision inventories')
-        expect(values.slice(2)).toEqual([endAt, endAt, endAt])
+        expect(values.slice(2)).toEqual([endAt, endAt, endAt, endAt])
         return Effect.succeed(
           reads++ === 0
             ? []
@@ -310,7 +310,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     bidMicros: '271080000',
     askMicros: '271090000',
   }
-  const observations = ['one', 'two', 'three', 'four', 'five']
+  const observations = Array.from({ length: 17 }, (_, index) => `obs-${index + 1}`)
   let marketReads = 0
   const controllerRefs = Array.from({ length: 513 }, (_, index) => ({ id: String(index + 1), version: '1' }))
   const receipt = {
@@ -363,7 +363,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
         if (statement.includes('count(*)::integer AS count FROM intraday_candidate_observations'))
           return Effect.succeed([{ count: Array.isArray(values[0]) ? values[0].length : 0 }])
         if (statement.includes("'{rows,quotes}'")) {
-          expect(values[0]).toEqual(marketReads++ === 0 ? observations.slice(0, 4) : observations.slice(4))
+          expect(values[0]).toEqual(marketReads++ === 0 ? observations.slice(0, 16) : observations.slice(16))
           return Effect.succeed([quote])
         }
         if (
@@ -396,4 +396,38 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     roundTrip: { samples: 1, meanBps: 1 },
     unmeasuredRoundTrips: 0,
   })
+})
+
+test('readDecisionRefs excludes NO_TRADE shadow cycles unless falling back to one row for calendar discovery', async () => {
+  const date = '2026-12-10'
+  const queries: string[] = []
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray) => {
+        const statement = parts.join('?').trimStart()
+        queries.push(statement)
+        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (statement.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (statement.startsWith('WITH bounds'))
+          return Effect.succeed([
+            {
+              startAt: new Date(`${date}T05:00:00.000Z`),
+              endAt: new Date('2026-12-11T05:00:00.000Z'),
+            },
+          ])
+        if (statement.startsWith('WITH cycles')) return Effect.succeed([])
+        if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  await Effect.runPromise(readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox))
+  const decisionRefQuery = queries.find((statement) => statement.startsWith('WITH cycles'))
+  expect(decisionRefQuery).toBeDefined()
+  expect(decisionRefQuery).toContain("WHERE c.state<>'NO_TRADE'")
+  expect(decisionRefQuery).toContain('fallback_entry AS')
+  expect(decisionRefQuery).toContain("WHERE c.state='NO_TRADE'")
+  expect(decisionRefQuery).toContain('AND NOT EXISTS (SELECT 1 FROM actionable_entries)')
+  expect(decisionRefQuery).toContain('LIMIT 1')
 })

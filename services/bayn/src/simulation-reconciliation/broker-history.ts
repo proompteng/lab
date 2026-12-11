@@ -220,35 +220,66 @@ export const decideFillPage = (
   })
 }
 
+const orderPageConcurrency = 4
+
 const readOrderPages = (
   read: BrokerReadShape,
   until: string,
-  state: OrderPaginationState,
-  firstPage?: ReadResult<readonly BrokerOrder[]>,
+  cursorHints: readonly string[] = [],
 ): Effect.Effect<
-  { readonly history: OrderRead; readonly recentOrders: ReadResult<readonly BrokerOrder[]> },
+  {
+    readonly history: OrderRead
+    readonly recentOrders: ReadResult<readonly BrokerOrder[]>
+    readonly cursors: readonly string[]
+  },
   BrokerReadError | ReconciliationError
-> => {
-  const limit = ordersPageSize
-  return Effect.suspend(() =>
-    read.orders({
-      status: OrderCollection.All,
-      direction: SortDirection.Descending,
-      limit,
-      until: state.cursor ?? until,
-    }),
-  ).pipe(
-    Effect.flatMap((page) =>
-      Effect.gen(function* () {
-        const first = firstPage ?? page
+> =>
+  Effect.gen(function* () {
+    const limit = ordersPageSize
+    const fetchPage = (pageUntil: string) =>
+      read.orders({
+        status: OrderCollection.All,
+        direction: SortDirection.Descending,
+        limit,
+        until: pageUntil,
+      })
+
+    const firstPage = yield* fetchPage(until)
+    const recentOrders: ReadResult<readonly BrokerOrder[]> = {
+      value: firstPage.value.slice(0, 1),
+      evidence: firstPage.evidence,
+    }
+    const firstDecision = yield* Effect.fromResult(decideOrderPage(initialOrderPaginationState(), limit, firstPage))
+    if (firstDecision._tag === 'Complete') {
+      return { history: firstDecision.read, recentOrders, cursors: [] }
+    }
+
+    let state = firstDecision.state
+    const cursors: string[] = state.cursor === undefined ? [] : [state.cursor]
+
+    if (cursorHints.length > 0 && state.cursor === cursorHints[0]) {
+      const prefetched = yield* Effect.forEach(cursorHints, fetchPage, { concurrency: orderPageConcurrency })
+      for (const [index, page] of prefetched.entries()) {
+        if (state.cursor !== cursorHints[index]) break
         const decision = yield* Effect.fromResult(decideOrderPage(state, limit, page))
-        return decision._tag === 'Complete'
-          ? { history: decision.read, recentOrders: { value: first.value.slice(0, 1), evidence: first.evidence } }
-          : yield* readOrderPages(read, until, decision.state, first)
-      }),
-    ),
-  )
-}
+        if (decision._tag === 'Complete') {
+          return { history: decision.read, recentOrders, cursors }
+        }
+        state = decision.state
+        if (state.cursor !== undefined) cursors.push(state.cursor)
+      }
+    }
+
+    while (true) {
+      const page = yield* fetchPage(state.cursor ?? until)
+      const decision = yield* Effect.fromResult(decideOrderPage(state, limit, page))
+      if (decision._tag === 'Complete') {
+        return { history: decision.read, recentOrders, cursors }
+      }
+      state = decision.state
+      if (state.cursor !== undefined) cursors.push(state.cursor)
+    }
+  })
 
 const readFillPages = (
   read: BrokerReadShape,
@@ -339,10 +370,15 @@ type ReadPaperActivities =
       >
     }
 
-const readHistory = (read: BrokerReadShape, until: string, paperActivities: ReadPaperActivities | undefined) =>
+const readHistory = (
+  read: BrokerReadShape,
+  until: string,
+  paperActivities: ReadPaperActivities | undefined,
+  orderCursorHints: readonly string[] = [],
+) =>
   Effect.all(
     {
-      orders: readOrderPages(read, until, initialOrderPaginationState()),
+      orders: readOrderPages(read, until, orderCursorHints),
       activities:
         paperActivities === undefined
           ? Effect.all(
@@ -381,6 +417,7 @@ const readHistory = (read: BrokerReadShape, until: string, paperActivities: Read
       recentOrders: orders.recentOrders,
       recentFills: fills.recentFills,
       pendingCashFeeCount,
+      orderPageCursors: orders.cursors,
     })),
   )
 
@@ -470,21 +507,32 @@ export const readBrokerSnapshotOnce = (
   now: Effect.Effect<string, ReconciliationError>,
   previous: BrokerHistory | undefined,
   paperActivities?: ReadPaperActivities,
+  orderCursorHints: readonly string[] = [],
 ): Effect.Effect<
   {
     readonly snapshot: StableBrokerSnapshot
     readonly recentOrders: ReadResult<readonly BrokerOrder[]>
     readonly recentFills: ReadResult<FillActivityPage>
     readonly pendingCashFeeCount: number
+    readonly orderPageCursors: readonly string[]
   },
   BrokerReadError | ReconciliationError
 > =>
   Effect.gen(function* () {
     const beforeUntil = yield* now
-    const before = previous ?? (yield* readHistory(read, beforeUntil, paperActivities)).history
+    let before: BrokerHistory
+    let afterCursorHints: readonly string[]
+    if (previous !== undefined) {
+      before = previous
+      afterCursorHints = orderCursorHints
+    } else {
+      const beforeRead = yield* readHistory(read, beforeUntil, paperActivities, orderCursorHints)
+      before = beforeRead.history
+      afterCursorHints = beforeRead.orderPageCursors
+    }
     const [account, positions] = yield* Effect.all([read.account, read.positions], { concurrency: 2 })
     const afterUntil = yield* now
-    const after = yield* readHistory(read, afterUntil, paperActivities)
+    const after = yield* readHistory(read, afterUntil, paperActivities, afterCursorHints)
     const history = yield* Effect.fromResult(decideStableHistory(before, after.history))
     // Project recent-history probes only from the complete, verified after-cut. Retain the actual page's
     // response evidence, including empty history, instead of issuing independent overlapping HTTP reads.
@@ -493,6 +541,7 @@ export const readBrokerSnapshotOnce = (
       recentOrders: after.recentOrders,
       recentFills: after.recentFills,
       pendingCashFeeCount: after.pendingCashFeeCount,
+      orderPageCursors: after.orderPageCursors,
     }
   })
 

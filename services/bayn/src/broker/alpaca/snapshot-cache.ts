@@ -218,16 +218,19 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
       }
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
+  let lastOrderPageCursors: readonly string[] = []
   return (
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
   ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
     let capturedRetainedFeeVersion: string | undefined
+    let capturedOrderPageCursors: readonly string[] | undefined
     return permit
       .withPermit(
         Effect.gen(function* () {
           capturedRetainedFeeVersion = undefined
+          capturedOrderPageCursors = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
           if (
@@ -317,20 +320,28 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
             {
               // Restart unstable cuts through the owner, with a new durable ticket and the existing quota wait.
               // Retrying under a ticket invalidated by that mutation only adds unusable history reads and debt.
-              capture: readBrokerSnapshotOnce(fresh, currentUtcInstant, previous?.history, paperActivities),
+              capture: readBrokerSnapshotOnce(
+                fresh,
+                currentUtcInstant,
+                previous?.history,
+                paperActivities,
+                lastOrderPageCursors,
+              ),
               configuration: fresh.accountConfiguration,
               openOrders: fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize }),
             },
-            { concurrency: 2 },
+            { concurrency: 3 },
           )
+          const { orderPageCursors, ...capture } = value.capture
+          capturedOrderPageCursors = orderPageCursors
           const openOrders = yield* completeOpenOrders(
             value.openOrders,
-            value.capture.snapshot.history.orders,
+            capture.snapshot.history.orders,
             fresh.orderById,
           )
           const completedAt = yield* currentUtcInstant
           const candidate = {
-            ...value.capture,
+            ...capture,
             configuration: value.configuration,
             openOrders,
             startedAt,
@@ -348,6 +359,9 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
         }).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
+              if (Exit.isSuccess(exit) && capturedOrderPageCursors !== undefined) {
+                lastOrderPageCursors = capturedOrderPageCursors
+              }
               // A completed full after-read brackets the next account read. Never retain a partial or failed cut.
               previous =
                 Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0
