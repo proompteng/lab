@@ -297,10 +297,13 @@ export const makeNativeArrivalChunkAsync = (
     Effect.flatMap((payload) => Effect.fromResult(sealNativeArrivalChunk(epoch, ordinal, previousHash, payload))),
   )
 
-export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk) =>
+export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk, epoch: NativeArrivalEpoch) =>
   Result.gen(function* () {
+    if (!(chunk.compressed instanceof Uint8Array))
+      return yield* Result.fail(new NativeArrivalCaptureError({ message: 'Native arrival chunk bytes are invalid' }))
     const header = yield* Schema.decodeUnknownResult(NativeArrivalChunkHeaderSchema, strictParseOptions)(chunk.header)
     if (
+      header.captureId !== epoch.captureId ||
       (yield* canonicalHashV1Result(header)) !== chunk.contentHash ||
       sha256(chunk.compressed) !== header.compressedHash ||
       header.uncompressedBytes > 4 * 1024 * 1024
@@ -329,12 +332,11 @@ export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk) =>
       const rawBytes = record.rawValueBase64 === null ? null : Buffer.from(record.rawValueBase64, 'base64')
       if (
         record.receipt.captureId !== header.captureId ||
+        record.receipt.consumerEpoch !== epoch.bootstrap.epoch ||
         record.receipt.consumerSequence !== header.firstConsumerSequence + records.length ||
         record.receipt.sequence !== record.receipt.consumerSequence ||
         record.record.timestampMs !== undefined ||
-        (previous !== undefined &&
-          (record.availableAtMs < previous.availableAtMs ||
-            record.receipt.consumerEpoch !== previous.receipt.consumerEpoch)) ||
+        (previous !== undefined && record.availableAtMs < previous.availableAtMs) ||
         (rawBytes === null
           ? !record.receipt.tombstone ||
             record.record.value !== '' ||
