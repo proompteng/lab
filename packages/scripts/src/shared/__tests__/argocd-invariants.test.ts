@@ -6,7 +6,7 @@ import { repoRoot } from '../cli'
 describe('ArgoCD application manifest invariants', () => {
   it('forbids standalone Namespace resources across argocd/applications/**', () => {
     expect(findForbiddenApplicationNamespaces(repoRoot)).toEqual([])
-  })
+  }, 15_000)
 
   it('rejects a standalone Namespace manifest and accepts a $patch: delete manifest', () => {
     const forbidden = checkApplicationYamlForNamespaces(

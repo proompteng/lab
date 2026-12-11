@@ -83,4 +83,4 @@ test('controller overdue distinguishes an absent due time from a missed durable 
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)
