@@ -1914,6 +1914,12 @@ The status process opens without a live broker HTTP preflight. Its health passes
 broker projection each time, so an unavailable broker remains visible as degraded status and can recover without a
 process restart. Execution workers retain their verified broker session and all existing order-admission checks.
 
+The status projection checks trusted position-snapshot clock regression using the account, observation time and
+ingestion sequence of the same latest eligible snapshot. PostgreSQL can use the existing account/time index to
+search only observations newer than that snapshot and no later than the query clock. Durable ingestion order,
+future exclusion, legacy ambiguity and rejection on clock regression are unchanged. The separate legacy maximum
+can still scan the trusted tail, so this does not bound the whole status query. No schema or setting changes are required.
+
 Status [economics](src/cycle/observability.ts) labels cumulative accounting `ACCOUNT_HISTORY`, spanning authority
 generations. `realizedCloseCount` counts closing accounting transactions: SELL for long inventory and BUY for the
 short-accounting schema, including partial fills. Use the report's balanced `positionEpisodes` for entry-to-flat
