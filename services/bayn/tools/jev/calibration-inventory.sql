@@ -61,16 +61,14 @@ SET LOCAL timezone = 'UTC';
   END $$;
 \endif
 
+-- Validate and compare canonical YYYY-MM-DD strings before any ::date cast:
+-- PostgreSQL coerces psql-interpolated literal casts during parse analysis ahead of CASE.
 SELECT (
   length(:'account_id') > 0
   AND :'account_id' = btrim(:'account_id')
   AND :'session_date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-  AND CASE
-    WHEN :'session_date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-     AND pg_input_is_valid(:'session_date', 'date')
-      THEN :'session_date'::date < DATE '2026-12-07'
-    ELSE false
-  END
+  AND pg_input_is_valid(:'session_date', 'date')
+  AND :'session_date'::text COLLATE "C" < '2026-12-07'::text COLLATE "C"
 ) AS valid_scope \gset
 \if :valid_scope
 \else
