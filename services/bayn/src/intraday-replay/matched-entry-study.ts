@@ -44,7 +44,14 @@ import {
   type MatchedTerms,
 } from './matched-entry-lifecycle'
 import { prepareSignalStudyBatch, SignalScreenRule, SignalStudyFailure, SignalStudyInputSchema } from './signal-study'
-import { openBacktestSource, type BacktestSourceManifest, type BacktestSourceReceipt } from './source'
+import {
+  BacktestSourceManifestSchema,
+  openBacktestSource,
+  validateBacktestSourceCuts,
+  validateBacktestSourceManifest,
+  type BacktestSourceManifest,
+  type BacktestSourceReceipt,
+} from './source'
 
 export enum MatchedDataRole {
   Development = 'DEVELOPMENT',
@@ -58,12 +65,13 @@ export enum MatchedRecommendation {
 }
 
 export const matchedEntryDefinition = {
-  schemaVersion: 'bayn.matched-entry-definition.v11',
+  schemaVersion: 'bayn.matched-entry-definition.v12',
   timing: 'bayn.jev-entry-timing.v2: explicit native millisecond clock; conservative post-COMMIT bucket upper bound.',
   cryptoFees: cryptoTakerFeeSchedule,
   inventory:
     'bayn.jev-study-inventory.v1: complete native cycle and batch cut, including management and pending results. Cycle protocol hashes bind the native strategy identity derived from the frozen behavior, registered parameter hash and protocol schema version.',
-  sourceComparison: 'bayn.matched-model-input-material.v2 with native epoch, projection sequence and partition offsets',
+  sourceComparison:
+    'bayn.matched-model-input-material.v2 with separately hash-bound original-capture epoch archives, native consumer epoch routing, projection sequence and partition offsets; session schedule coverage requires gap-free epoch intervals and exact per-epoch decision binding.',
   sessions: 5,
   minimumDifferentSelections: 20,
   budgetMicros: '10000000000',
@@ -137,7 +145,9 @@ enum WitnessRole {
 const forbiddenNonCostStudySchemaPrefixes = [
   'bayn.matched-entry-registration.',
   'bayn.matched-entry-input.',
+  'bayn.matched-entry-epoch-sources.',
   'bayn.matched-entry-study.',
+  'bayn.jev-matched-multi-epoch-study.',
   'bayn.jev-study-inventory.',
   'bayn.jev-study-export.',
   'bayn.jev-entry-timing.',
@@ -148,6 +158,9 @@ const forbiddenNonCostStudySchemaPrefixes = [
   'bayn.archive-reconstruction-receipt.',
   'bayn.alpaca-rest-replay-receipt.',
   'bayn.backtest-source.',
+  'bayn.native-arrival-export.',
+  'bayn.native-arrival-export-interval.',
+  'bayn.native-arrival-epoch.',
   'bayn.paper-cycle-decision.',
   'bayn.observe-shadow-decision.',
 ] as const
@@ -631,11 +644,9 @@ export enum MatchedArm {
   ImmediateMomentum = 'IMMEDIATE_MOMENTUM',
 }
 
-export const MatchedStudyInputSchema = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.matched-entry-input.v2'),
+const MatchedStudySharedFields = {
   timings: Schema.Array(Schema.Struct({ batchId: Sha256Schema, witness: Schema.NullOr(MatchedEntryTimingSchema) })),
   witnesses: Schema.Array(Schema.Struct({ sha256: Sha256Schema, path: StrictNonEmptyStringSchema })),
-  study: SignalStudyInputSchema,
   inventory: Schema.Array(
     Schema.Struct({
       sessionDate: IsoDateSchema,
@@ -650,7 +661,52 @@ export const MatchedStudyInputSchema = Schema.Struct({
       sharedOperating: WitnessedCost,
     }),
   ),
+}
+
+export const MatchedStudyInputSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.matched-entry-input.v2'),
+  ...MatchedStudySharedFields,
+  study: SignalStudyInputSchema,
 })
+
+export const MatchedEpochSourceDescriptorSchema = Schema.Struct({
+  captureId: Sha256Schema,
+  consumerEpoch: StrictNonEmptyStringSchema,
+  arrivalsPath: StrictNonEmptyStringSchema,
+  arrivalsSha256: Sha256Schema,
+  receiptPath: StrictNonEmptyStringSchema,
+  receiptSha256: Sha256Schema,
+})
+
+export const MatchedEpochSourcesManifestSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.matched-entry-epoch-sources.v1'),
+  epochs: Schema.Array(MatchedEpochSourceDescriptorSchema).check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+})
+
+export const MatchedMultiEpochStudySchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.jev-matched-multi-epoch-study.v1'),
+  runId: Sha256Schema,
+  sources: Schema.Array(BacktestSourceManifestSchema).check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+  assumptions: SignalStudyInputSchema.fields.assumptions,
+  batches: SignalStudyInputSchema.fields.batches,
+})
+
+export const MatchedMultiEpochStudyInputSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.matched-entry-input.v3'),
+  ...MatchedStudySharedFields,
+  study: MatchedMultiEpochStudySchema,
+})
+
+export const MatchedStudyInputUnionSchema = Schema.Union([MatchedStudyInputSchema, MatchedMultiEpochStudyInputSchema])
+
+export interface MatchedEpochSourceBinding {
+  readonly captureId: string
+  readonly consumerEpoch: string
+  readonly arrivalsPath: string
+  readonly arrivalsSha256: string
+  readonly receipt: BacktestSourceReceipt
+}
+
 export type MatchedRegistration = typeof MatchedRegistrationSchema.Type
 
 export const matchedCalendarSessions = (registration: MatchedRegistration, calendars: readonly MarketHours[]) =>
@@ -929,15 +985,70 @@ export const matchedSourceCompletenessProblems = (source: BacktestSourceManifest
   return problems
 }
 
-export const runMatchedEntryStudy = (
-  raw: unknown,
-  registered: unknown,
-  arrivalsPath: string,
-  receipt: BacktestSourceReceipt,
-) =>
+export const matchedSourcesCoverInterval = (
+  sources: readonly Pick<BacktestSourceManifest, 'coverageStartMs' | 'coverageEndMs'>[],
+  startMs: number,
+  endMs: number,
+): boolean => {
+  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) || startMs > endMs) return false
+  const ordered = [...sources].sort(
+    (a, b) => a.coverageStartMs - b.coverageStartMs || a.coverageEndMs - b.coverageEndMs,
+  )
+  let started = false
+  let coveredUntilMs = startMs
+  for (const source of ordered) {
+    if (source.coverageStartMs > source.coverageEndMs) return false
+    if (source.coverageEndMs < startMs) continue
+    if (!started) {
+      if (source.coverageStartMs > startMs) return false
+      started = true
+      coveredUntilMs = Math.max(startMs, source.coverageEndMs)
+    } else {
+      if (source.coverageStartMs > coveredUntilMs) return false
+      coveredUntilMs = Math.max(coveredUntilMs, source.coverageEndMs)
+    }
+    if (coveredUntilMs >= endMs) return true
+  }
+  return started && coveredUntilMs >= endMs
+}
+
+const MatchedEpochSourceBindingFieldsSchema = Schema.Struct({
+  captureId: Sha256Schema,
+  consumerEpoch: StrictNonEmptyStringSchema,
+  arrivalsPath: StrictNonEmptyStringSchema,
+  arrivalsSha256: Sha256Schema,
+})
+
+interface ResolvedMatchedSource {
+  readonly manifest: BacktestSourceManifest
+  readonly sourceManifestHash: string
+  readonly arrivalsPath: string
+  readonly receipt: BacktestSourceReceipt
+  readonly consumerEpoch: string | null
+  readonly captureId: string | null
+}
+
+type MatchedStudySourceInput =
+  | { readonly mode: 'single'; readonly arrivalsPath: string; readonly receipt: BacktestSourceReceipt }
+  | { readonly mode: 'original-epochs'; readonly epochs: readonly MatchedEpochSourceBinding[] }
+
+const evaluateMatchedEntryStudy = (raw: unknown, registered: unknown, sourceInput: MatchedStudySourceInput) =>
   Effect.gen(function* () {
     const registration = yield* Schema.decodeUnknownEffect(MatchedRegistrationSchema, strictParseOptions)(registered)
-    const input = yield* Schema.decodeUnknownEffect(MatchedStudyInputSchema, strictParseOptions)(raw)
+    const decoded =
+      sourceInput.mode === 'single'
+        ? {
+            mode: 'single' as const,
+            input: yield* Schema.decodeUnknownEffect(MatchedStudyInputSchema, strictParseOptions)(raw),
+            arrivalsPath: sourceInput.arrivalsPath,
+            receipt: sourceInput.receipt,
+          }
+        : {
+            mode: 'original-epochs' as const,
+            input: yield* Schema.decodeUnknownEffect(MatchedMultiEpochStudyInputSchema, strictParseOptions)(raw),
+            epochs: sourceInput.epochs,
+          }
+    const { input } = decoded
     const definitionHash = yield* Effect.fromResult(canonicalHashV1Result(matchedEntryDefinition))
     if (
       registration.executionAssumptionsHash !==
@@ -953,10 +1064,174 @@ export const runMatchedEntryStudy = (
       return Effect.void
     }
     const roleCollisionMessage = 'Private witness hashes must stay disjoint across study roles'
-    yield* bindWitnessRole(input.study.source.dataSha256, WitnessRole.ArrivalsArchive, roleCollisionMessage)
-    if ('sourceDataSha256' in receipt.value)
-      yield* bindWitnessRole(receipt.value.sourceDataSha256, WitnessRole.ArrivalsArchive, roleCollisionMessage)
-    yield* bindWitnessRole(receipt.contentHash, WitnessRole.SourceReceipt, roleCollisionMessage)
+    const resolvedSources: ResolvedMatchedSource[] = []
+    const sourcesByConsumerEpoch = new Map<string, ResolvedMatchedSource>()
+    if (decoded.mode === 'single') {
+      const sourceManifest = yield* Effect.fromResult(validateBacktestSourceManifest(decoded.input.study.source)).pipe(
+        Effect.mapError((cause) => new SignalStudyFailure({ message: 'Invalid study source manifest', cause })),
+      )
+      yield* Effect.fromResult(validateBacktestSourceCuts(sourceManifest, decoded.receipt)).pipe(
+        Effect.mapError(
+          (cause) =>
+            new SignalStudyFailure({
+              message: 'Study source manifest differs from its independently pinned receipt',
+              cause,
+            }),
+        ),
+      )
+      const sourceManifestHash = yield* Effect.fromResult(canonicalHashV1Result(sourceManifest))
+      yield* bindWitnessRole(sourceManifest.dataSha256, WitnessRole.ArrivalsArchive, roleCollisionMessage)
+      if ('sourceDataSha256' in decoded.receipt.value)
+        yield* bindWitnessRole(
+          decoded.receipt.value.sourceDataSha256,
+          WitnessRole.ArrivalsArchive,
+          roleCollisionMessage,
+        )
+      yield* bindWitnessRole(decoded.receipt.contentHash, WitnessRole.SourceReceipt, roleCollisionMessage)
+      const originalDelivery =
+        sourceManifest.transport === 'original-capture' &&
+        sourceManifest.deliveryModel.schemaVersion === 'bayn.original-capture-arrivals.v1'
+          ? sourceManifest.deliveryModel
+          : null
+      const resolved: ResolvedMatchedSource = {
+        manifest: sourceManifest,
+        sourceManifestHash,
+        arrivalsPath: decoded.arrivalsPath,
+        receipt: decoded.receipt,
+        consumerEpoch: originalDelivery?.consumerEpoch ?? null,
+        captureId: originalDelivery?.captureId ?? null,
+      }
+      resolvedSources.push(resolved)
+      if (originalDelivery !== null) sourcesByConsumerEpoch.set(originalDelivery.consumerEpoch, resolved)
+    } else {
+      if (decoded.epochs.length === 0 || decoded.epochs.length !== decoded.input.study.sources.length)
+        return yield* new SignalStudyFailure({
+          message: 'Original-capture epoch bindings must match study source manifests one-to-one',
+        })
+      const manifestsByEpoch = new Map<
+        string,
+        {
+          readonly manifest: BacktestSourceManifest
+          readonly sourceManifestHash: string
+          readonly captureId: string
+          readonly consumerEpoch: string
+        }
+      >()
+      const seenManifestCaptureIds = new Set<string>()
+      const seenManifestDataHashes = new Set<string>()
+      const seenManifestHashes = new Set<string>()
+      for (const rawManifest of decoded.input.study.sources) {
+        const manifest = yield* Effect.fromResult(validateBacktestSourceManifest(rawManifest)).pipe(
+          Effect.mapError(
+            (cause) => new SignalStudyFailure({ message: 'Invalid original-capture source manifest', cause }),
+          ),
+        )
+        if (
+          manifest.transport !== 'original-capture' ||
+          manifest.deliveryModel.schemaVersion !== 'bayn.original-capture-arrivals.v1'
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Multi-epoch matched study admits only original-capture epoch archives',
+          })
+        const { captureId, consumerEpoch } = manifest.deliveryModel
+        const sourceManifestHash = yield* Effect.fromResult(canonicalHashV1Result(manifest))
+        if (
+          manifestsByEpoch.has(consumerEpoch) ||
+          seenManifestCaptureIds.has(captureId) ||
+          seenManifestDataHashes.has(manifest.dataSha256) ||
+          seenManifestHashes.has(sourceManifestHash)
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Duplicate or ambiguous original-capture epoch in study sources',
+          })
+        seenManifestCaptureIds.add(captureId)
+        seenManifestDataHashes.add(manifest.dataSha256)
+        seenManifestHashes.add(sourceManifestHash)
+        yield* bindWitnessRole(manifest.dataSha256, WitnessRole.ArrivalsArchive, roleCollisionMessage)
+        manifestsByEpoch.set(consumerEpoch, { manifest, sourceManifestHash, captureId, consumerEpoch })
+      }
+      const seenBindingEpochs = new Set<string>()
+      const seenBindingCaptureIds = new Set<string>()
+      const seenBindingDataHashes = new Set<string>()
+      const seenReceiptHashes = new Set<string>()
+      for (const binding of decoded.epochs) {
+        const meta = yield* Schema.decodeUnknownEffect(
+          MatchedEpochSourceBindingFieldsSchema,
+          strictParseOptions,
+        )({
+          captureId: binding.captureId,
+          consumerEpoch: binding.consumerEpoch,
+          arrivalsPath: binding.arrivalsPath,
+          arrivalsSha256: binding.arrivalsSha256,
+        })
+        if (binding.receipt.value.schemaVersion !== 'bayn.original-capture-replay-receipt.v2')
+          return yield* new SignalStudyFailure({
+            message: 'Multi-epoch matched study requires original-capture replay receipts',
+          })
+        if (
+          binding.receipt.value.deliveryModel.captureId !== meta.captureId ||
+          binding.receipt.value.deliveryModel.consumerEpoch !== meta.consumerEpoch ||
+          binding.receipt.value.sourceDataSha256 !== meta.arrivalsSha256
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Original-capture epoch binding differs from its independently pinned receipt',
+          })
+        if (
+          seenBindingEpochs.has(meta.consumerEpoch) ||
+          seenBindingCaptureIds.has(meta.captureId) ||
+          seenBindingDataHashes.has(meta.arrivalsSha256) ||
+          seenReceiptHashes.has(binding.receipt.contentHash)
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Duplicate or ambiguous original-capture epoch binding',
+          })
+        seenBindingEpochs.add(meta.consumerEpoch)
+        seenBindingCaptureIds.add(meta.captureId)
+        seenBindingDataHashes.add(meta.arrivalsSha256)
+        seenReceiptHashes.add(binding.receipt.contentHash)
+        yield* bindWitnessRole(meta.arrivalsSha256, WitnessRole.ArrivalsArchive, roleCollisionMessage)
+        yield* bindWitnessRole(binding.receipt.contentHash, WitnessRole.SourceReceipt, roleCollisionMessage)
+        const matchedManifest = manifestsByEpoch.get(meta.consumerEpoch)
+        if (
+          matchedManifest === undefined ||
+          matchedManifest.captureId !== meta.captureId ||
+          matchedManifest.manifest.dataSha256 !== meta.arrivalsSha256
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Original-capture epoch binding does not match a declared study source manifest',
+          })
+        yield* Effect.fromResult(validateBacktestSourceCuts(matchedManifest.manifest, binding.receipt)).pipe(
+          Effect.mapError(
+            (cause) =>
+              new SignalStudyFailure({
+                message: 'Original-capture epoch manifest differs from its independently pinned receipt',
+                cause,
+              }),
+          ),
+        )
+        const resolved: ResolvedMatchedSource = {
+          manifest: matchedManifest.manifest,
+          sourceManifestHash: matchedManifest.sourceManifestHash,
+          arrivalsPath: meta.arrivalsPath,
+          receipt: binding.receipt,
+          consumerEpoch: meta.consumerEpoch,
+          captureId: meta.captureId,
+        }
+        resolvedSources.push(resolved)
+        sourcesByConsumerEpoch.set(meta.consumerEpoch, resolved)
+      }
+      if (sourcesByConsumerEpoch.size !== manifestsByEpoch.size)
+        return yield* new SignalStudyFailure({
+          message: 'Original-capture epoch bindings must match study source manifests one-to-one',
+        })
+      resolvedSources.sort(
+        (a, b) =>
+          a.manifest.coverageStartMs - b.manifest.coverageStartMs ||
+          a.manifest.coverageEndMs - b.manifest.coverageEndMs ||
+          (a.consumerEpoch ?? '').localeCompare(b.consumerEpoch ?? '') ||
+          (a.captureId ?? '').localeCompare(b.captureId ?? ''),
+      )
+    }
     yield* bindWitnessRole(registration.latencyEvidenceHash, WitnessRole.LatencyCalibration, roleCollisionMessage)
     yield* bindWitnessRole(registration.capacityEvidenceHash, WitnessRole.CapacityCalibration, roleCollisionMessage)
     for (const entry of input.inventory)
@@ -1009,14 +1284,25 @@ export const runMatchedEntryStudy = (
     if (registration.definitionHash !== definitionHash || registration.latencyMs !== input.study.assumptions.latencyMs)
       return yield* new SignalStudyFailure({ message: 'Frozen definition or routing assumptions differ' })
     const dates = registration.sessionDates
-    const sourceHash = yield* Effect.fromResult(canonicalHashV1Result(input.study.source))
+    const singleSource = sourceInput.mode === 'single' ? (resolvedSources[0] ?? null) : null
     const batches = yield* Effect.forEach(input.study.batches, (b) => Effect.fromResult(prepareSignalStudyBatch(b)))
     const batchResultHashes = new Map(
       input.study.batches.map((batch) => [batch.batchPlan.batchId, batch.batchResult?.resultHash ?? null]),
     )
-    const problems = matchedSourceCompletenessProblems(input.study.source)
+    const batchResultsById = new Map(input.study.batches.map((batch) => [batch.batchPlan.batchId, batch.batchResult]))
+    const problems = resolvedSources.flatMap((entry) => matchedSourceCompletenessProblems(entry.manifest))
     const ids = new Set<string>()
     const strategyProtocolHashes = new Set<string>()
+    const studiedMarkets = new Map<
+      string,
+      {
+        readonly universeId: string
+        readonly universeSymbolHash: string
+        readonly feed: Parameters<typeof jevMarketForFeed>[0]
+        technicalTopic: string | undefined
+        webullBarsTopic: string | undefined
+      }
+    >()
     for (const batch of batches) {
       const manifest = batch.snapshot.manifest
       if (ids.has(batch.plan.batchId)) return yield* new SignalStudyFailure({ message: 'Duplicate retained batch' })
@@ -1043,11 +1329,110 @@ export const runMatchedEntryStudy = (
         return yield* new SignalStudyFailure({ message: 'Matched lifecycle requires the frozen protective protocol' })
       if (!dates.includes(manifest.sessionDate))
         return yield* new SignalStudyFailure({ message: 'Observation outside registered sessions' })
-      if (
-        manifest.schemaVersion === 'bayn.simulated-market-snapshot.v2' &&
-        (manifest.streaming.runId !== input.study.runId || manifest.streaming.sourceManifestHash !== sourceHash)
-      )
-        return yield* new SignalStudyFailure({ message: 'Observation belongs to another source or run' })
+      if (manifest.schemaVersion === 'bayn.simulated-market-snapshot.v2') {
+        if (
+          singleSource === null ||
+          manifest.streaming.runId !== input.study.runId ||
+          manifest.streaming.sourceManifestHash !== singleSource.sourceManifestHash
+        )
+          return yield* new SignalStudyFailure({ message: 'Observation belongs to another source or run' })
+      }
+      const marketKey = `${manifest.universeId}:${manifest.universeSymbolHash}:${manifest.feed}`
+      const existingMarket = studiedMarkets.get(marketKey) ?? {
+        universeId: manifest.universeId,
+        universeSymbolHash: manifest.universeSymbolHash,
+        feed: manifest.feed,
+        technicalTopic: undefined,
+        webullBarsTopic: undefined,
+      }
+      if (manifest.streaming.technical !== undefined) {
+        if (
+          existingMarket.technicalTopic !== undefined &&
+          existingMarket.technicalTopic !== manifest.streaming.technical.topic
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Retained observations disagree on the studied technical feature topic',
+          })
+        existingMarket.technicalTopic = manifest.streaming.technical.topic
+      }
+      if (manifest.streaming.webull !== undefined) {
+        if (
+          existingMarket.webullBarsTopic !== undefined &&
+          existingMarket.webullBarsTopic !== manifest.streaming.webull.topic
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Retained observations disagree on the studied Webull bars topic',
+          })
+        existingMarket.webullBarsTopic = manifest.streaming.webull.topic
+      }
+      studiedMarkets.set(marketKey, existingMarket)
+    }
+    const originalCaptureSources = resolvedSources.filter((entry) => entry.manifest.transport === 'original-capture')
+    if (originalCaptureSources.length > 0) {
+      for (const [marketKey, market] of studiedMarkets) {
+        const profile = jevMarketForFeed(market.feed, market.universeId)
+        const requiredTopics = new Set<string>([
+          profile.sourceTopics.bars,
+          profile.sourceTopics.quotes,
+          profile.sourceTopics.trades,
+          profile.streamingInput.featureTopic,
+          ...(market.technicalTopic === undefined ? [] : [market.technicalTopic]),
+          ...(market.webullBarsTopic === undefined ? [] : [market.webullBarsTopic]),
+        ])
+        const canonicalPartitions = (partitions: readonly { readonly topic: string; readonly partition: number }[]) =>
+          partitions
+            .filter((partition) => requiredTopics.has(partition.topic))
+            .map((partition) => `${partition.topic}:${partition.partition}`)
+            .sort()
+            .join(',')
+        let expectedPartitions: string | null = null
+        for (const batch of batches) {
+          const manifest = batch.snapshot.manifest
+          if (
+            manifest.schemaVersion !== 'bayn.streaming-market-snapshot.v1' ||
+            `${manifest.universeId}:${manifest.universeSymbolHash}:${manifest.feed}` !== marketKey
+          )
+            continue
+          const batchPartitions = canonicalPartitions(manifest.streaming.bootstrap.partitions)
+          if (batchPartitions === '' || (expectedPartitions !== null && expectedPartitions !== batchPartitions))
+            return yield* new SignalStudyFailure({
+              message: 'Original-capture epoch source has inconsistent partition visibility for the studied market',
+            })
+          expectedPartitions = batchPartitions
+        }
+        for (const epoch of originalCaptureSources) {
+          const matchedMarket = epoch.manifest.marketSources.find(
+            (candidate) =>
+              candidate.universeId === market.universeId &&
+              candidate.universeSymbolHash === market.universeSymbolHash &&
+              candidate.symbols.join(',') === profile.universe.join(',') &&
+              candidate.topics.bars === profile.sourceTopics.bars &&
+              candidate.topics.quotes === profile.sourceTopics.quotes &&
+              candidate.topics.trades === profile.sourceTopics.trades &&
+              candidate.topics.features === profile.streamingInput.featureTopic &&
+              (market.technicalTopic === undefined || candidate.topics.technicalFeatures === market.technicalTopic) &&
+              (market.webullBarsTopic === undefined || candidate.topics.webullBars === market.webullBarsTopic),
+          )
+          if (matchedMarket === undefined)
+            return yield* new SignalStudyFailure({
+              message: 'Original-capture epoch source does not cover the studied market universe',
+            })
+          const visiblePartitions = canonicalPartitions(epoch.manifest.nativeVisiblePartitions ?? [])
+          if (visiblePartitions === '' || (expectedPartitions !== null && visiblePartitions !== expectedPartitions))
+            return yield* new SignalStudyFailure({
+              message: 'Original-capture epoch source has inconsistent partition visibility for the studied market',
+            })
+          expectedPartitions = visiblePartitions
+          const hasStudiedMarketArrival = epoch.manifest.positions.some(
+            (position) =>
+              requiredTopics.has(position.topic) && BigInt(position.endOffsetExclusive) > BigInt(position.startOffset),
+          )
+          if (!hasStudiedMarketArrival)
+            return yield* new SignalStudyFailure({
+              message: 'Original-capture epoch source has no arrivals for the studied market',
+            })
+        }
+      }
     }
     const scheduled = yield* Effect.fromResult(
       matchedCalendarSessions(
@@ -1137,12 +1522,10 @@ export const runMatchedEntryStudy = (
           problems.push(`inventory-cut-before-session-close:${inventory.sessionDate}`)
       }
     }
+    const sourceManifests = resolvedSources.map((entry) => entry.manifest)
     for (const session of scheduled) {
       if (!inventories.has(session.date)) problems.push(`missing-session-inventory:${session.date}`)
-      if (
-        input.study.source.coverageStartMs > Date.parse(session.openAt) ||
-        input.study.source.coverageEndMs < Date.parse(session.closeAt)
-      )
+      if (!matchedSourcesCoverInterval(sourceManifests, Date.parse(session.openAt), Date.parse(session.closeAt)))
         problems.push(`source-does-not-cover-session:${session.date}`)
     }
     const timings = new Map<string, typeof MatchedEntryTimingSchema.Type>()
@@ -1168,7 +1551,7 @@ export const runMatchedEntryStudy = (
         strictParseOptions,
       )(new TextDecoder().decode(decisionBytes))
       const native = decision.strategyDecision
-      const studied = input.study.batches.find((candidate) => candidate.batchPlan.batchId === batch.plan.batchId)
+      const studiedResult = batchResultsById.get(batch.plan.batchId)
       if (
         decision.contentHash !== retained.decisionHash ||
         native?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
@@ -1177,7 +1560,7 @@ export const runMatchedEntryStudy = (
         decision.bindings.snapshotContentHash !== batch.snapshot.manifest.contentHash ||
         intradayInstantNanos(decision.createdAt) > intradayInstantNanos(retained.decisionCommittedAt) ||
         (yield* Effect.fromResult(canonicalHashV1Result(native.evidence.batchResult))) !==
-          (yield* Effect.fromResult(canonicalHashV1Result(studied?.batchResult)))
+          (yield* Effect.fromResult(canonicalHashV1Result(studiedResult)))
       )
         return yield* new SignalStudyFailure({
           message: 'Timing receipt does not bind the committed native entry decision',
@@ -1211,9 +1594,7 @@ export const runMatchedEntryStudy = (
       ].map(intradayInstantNanos)
       if (
         times.some((time, index) => index > 0 && time < (times[index - 1] ?? 0n)) ||
-        timing.batchCompletedAt !==
-          input.study.batches.find((entry) => entry.batchPlan.batchId === batch.plan.batchId)?.batchResult
-            ?.completedAt ||
+        timing.batchCompletedAt !== studiedResult?.completedAt ||
         timing.deterministicSymbol !== batch.selected[SignalScreenRule.RelativeMomentum]
       )
         return yield* new SignalStudyFailure({ message: 'Timing witness differs from the frozen selection or batch' })
@@ -1272,144 +1653,276 @@ export const runMatchedEntryStudy = (
         reconcileMatchedCostAllocations(dates, entries, input.inventory, problems, validatedCostReceipts),
       )),
     )
-    const source = yield* openBacktestSource(arrivalsPath, input.study.source, input.study.runId, receipt)
-    type NativeCut = Parameters<typeof source.advanceToNativeCut>[1]
-    const tasks: { atMs: number; run: Effect.Effect<void, SignalStudyFailure>; cut?: NativeCut }[] = []
-    const originalCuts: { batchId: string; consumerSequence: number; projectionSequence: number }[] = []
-    const results = new Map<string, Map<string, MatchedLifecycle>>()
-    const add = (atMs: number, run: Effect.Effect<void, SignalStudyFailure>, cut?: NativeCut) => {
-      if (atMs > input.study.source.coverageEndMs) return
-      tasks.push({ atMs, run, ...(cut === undefined ? {} : { cut }) })
-    }
+    const entriesBySource = new Map<ResolvedMatchedSource, (typeof entries)[number][]>(
+      resolvedSources.map((entry) => [entry, []]),
+    )
     for (const batch of entries) {
       const manifest = batch.snapshot.manifest
       const native = manifest.schemaVersion === 'bayn.streaming-market-snapshot.v1'
-      const cut = native && source.manifest.transport === 'original-capture' ? manifest.streaming : undefined
-      if (native && cut === undefined) problems.push(`original-native-cut-not-observed:${batch.plan.batchId}`)
-      add(
-        Date.parse(batch.observation.observedAt),
-        Effect.gen(function* () {
-          const cursor = yield* source.cursor
-          const reproduced = yield* Effect.fromResult(
-            constructSimulatedSnapshot(cursor, source.source, {
-              ...manifest,
-              universe: jevMarketForFeed(manifest.feed, manifest.universeId).universe,
-            }),
-          )
-          const expected = yield* Effect.fromResult(canonicalHashV1Result(matchedObservationMaterial(batch.snapshot)))
-          const actual = yield* Effect.fromResult(canonicalHashV1Result(matchedObservationMaterial(reproduced)))
-          if (expected !== actual)
-            return yield* new SignalStudyFailure({
-              message: 'Frozen arrivals do not reproduce retained market material',
-            })
-          if (cut !== undefined)
-            originalCuts.push({
-              batchId: batch.plan.batchId,
-              consumerSequence: cursor.processedRecords,
-              projectionSequence: cursor.projection.sequence,
-            })
-        }).pipe(
-          Effect.mapError((cause) => new SignalStudyFailure({ message: 'Matched source reproduction failed', cause })),
-        ),
-        cut,
-      )
-      const session = scheduled.find((s) => s.date === manifest.sessionDate)
-      if (session === undefined) return yield* new SignalStudyFailure({ message: 'Missing matched session' })
-      const states = new Map<string, MatchedLifecycle>()
-      results.set(batch.plan.batchId, states)
-      const timing = timings.get(batch.plan.batchId)
-      const arms = [
-        {
-          arm: MatchedArm.Jev,
-          symbol: batch.selected[SignalScreenRule.Jev],
-          at: timing?.decisionCommittedAt ?? batch.decidedAt,
-        },
-        {
-          arm: MatchedArm.DelayedMomentum,
-          symbol: batch.selected[SignalScreenRule.RelativeMomentum],
-          at: timing?.decisionCommittedAt ?? batch.decidedAt,
-        },
-        ...(timing === undefined
-          ? []
-          : [
-              {
-                arm: MatchedArm.ImmediateMomentum,
-                symbol: timing.deterministicSymbol,
-                at: timing.deterministicSelectedAt,
-              },
-            ]),
-      ]
-      for (const { arm, symbol, at } of arms) {
-        if (symbol === null) continue
-        states.set(arm, yield* Effect.fromResult(createMatchedLifecycle(matchedEntryDefinition.budgetMicros)))
-        const terms: MatchedTerms = {
-          symbol,
-          protocol: batch.observation.protocol,
-          assumptions: input.study.assumptions,
-          entryBudgetMicros: matchedEntryDefinition.budgetMicros,
-          decidedAtMs: Date.parse(at),
-          cutoffMs: isContinuousMarket(manifest.calendar)
-            ? Number.POSITIVE_INFINITY
-            : Date.parse(session.closeAt) - 5 * 60_000,
-          closeMs: isContinuousMarket(manifest.calendar)
-            ? Date.parse(at) +
-              registration.latencyMs +
-              batch.observation.protocol.maximumHoldingMinutes * 60_000 +
-              continuousExecutionPolicy.closeRecoveryMs
-            : Date.parse(session.closeAt),
-        }
-        const event = (kind: MatchedEvent, atMs: number) =>
-          add(
-            atMs,
-            Effect.gen(function* () {
-              const state = states.get(arm)
-              if (state === undefined)
-                return yield* new SignalStudyFailure({ message: 'Missing matched lifecycle state' })
-              if (kind === MatchedEvent.Poll && state.exit !== null) return
-              // Each poll has a possible arrival task; only an actual pending route may consume it.
-              if (
-                kind === MatchedEvent.ExitArrival &&
-                (state.exit === null || state.exit.atMs + registration.latencyMs !== atMs)
-              )
-                return
-              states.set(
-                arm,
-                yield* Effect.fromResult(
-                  stepMatchedLifecycle(state, terms, {
-                    kind,
-                    atMs,
-                    quote: observedQuoteAt((yield* source.cursor).projection, symbol, atMs),
-                  }),
-                ),
-              )
-            }).pipe(Effect.mapError((cause) => new SignalStudyFailure({ message: 'Matched lifecycle failed', cause }))),
-          )
-        event(MatchedEvent.EntryDecision, terms.decidedAtMs)
-        const entryAt = terms.decidedAtMs + registration.latencyMs
-        event(MatchedEvent.EntryArrival, entryAt)
-        for (
-          let at = entryAt + matchedEntryDefinition.pollIntervalMs;
-          at + registration.latencyMs < terms.closeMs;
-          at += matchedEntryDefinition.pollIntervalMs
-        ) {
-          event(MatchedEvent.Poll, at)
-          event(MatchedEvent.ExitArrival, at + registration.latencyMs)
-        }
+      let targetSource: ResolvedMatchedSource
+      if (sourceInput.mode === 'original-epochs') {
+        if (!native)
+          return yield* new SignalStudyFailure({
+            message: 'Multi-epoch original-capture study requires native streaming observations',
+          })
+        const matched = sourcesByConsumerEpoch.get(manifest.streaming.bootstrap.epoch)
+        if (matched === undefined)
+          return yield* new SignalStudyFailure({
+            message: 'Native observation epoch is missing from the supplied original-capture sources',
+          })
+        targetSource = matched
+      } else {
+        if (singleSource === null) return yield* new SignalStudyFailure({ message: 'Missing single study source' })
+        targetSource = singleSource
       }
+      const observedAtMs = Date.parse(batch.observation.observedAt)
+      if (
+        !Number.isSafeInteger(observedAtMs) ||
+        observedAtMs < targetSource.manifest.coverageStartMs ||
+        observedAtMs > targetSource.manifest.coverageEndMs
+      )
+        return yield* new SignalStudyFailure({
+          message:
+            native && targetSource.manifest.transport === 'original-capture'
+              ? 'Responsible epoch archive does not cover the retained native observation'
+              : 'Source archive does not cover the retained observation',
+        })
+      if (native && targetSource.manifest.transport === 'original-capture') {
+        if (targetSource.consumerEpoch !== manifest.streaming.bootstrap.epoch)
+          return yield* new SignalStudyFailure({
+            message: 'Native observation epoch differs from the supplied original-capture source',
+          })
+        const timing = timings.get(batch.plan.batchId)
+        const studiedResult = batchResultsById.get(batch.plan.batchId)
+        const bindingTimestamps = [
+          ...(studiedResult == null ? [] : [Date.parse(studiedResult.completedAt)]),
+          ...(timing === undefined
+            ? []
+            : [
+                Date.parse(timing.inputAvailableAt),
+                Date.parse(timing.deterministicSelectedAt),
+                Date.parse(timing.batchCompletedAt),
+                Date.parse(timing.decisionCommittedAt),
+              ]),
+        ]
+        if (
+          bindingTimestamps.some(
+            (atMs) =>
+              !Number.isSafeInteger(atMs) ||
+              atMs < targetSource.manifest.coverageStartMs ||
+              atMs > targetSource.manifest.coverageEndMs,
+          )
+        )
+          return yield* new SignalStudyFailure({
+            message: 'Responsible epoch archive does not cover the retained decision binding',
+          })
+      }
+      entriesBySource.get(targetSource)?.push(batch)
     }
-    // Native observations in a shared millisecond precede polls at the wall-clock boundary.
-    tasks.sort(
-      (a, b) =>
-        a.atMs - b.atMs ||
-        Number(a.cut === undefined) - Number(b.cut === undefined) ||
-        (a.cut?.sequence ?? 0) - (b.cut?.sequence ?? 0),
-    )
-    for (const task of tasks) {
-      if (task.cut === undefined) yield* source.advanceTo(task.atMs, (work) => work)
-      else yield* source.advanceToNativeCut(task.atMs, task.cut)
-      yield* task.run
+    const originalCuts: {
+      readonly observedAtMs: number
+      readonly batchId: string
+      readonly consumerEpoch: string
+      readonly captureId: string
+      readonly sourceManifestHash: string
+      readonly sourceReceiptHash: string
+      readonly consumerSequence: number
+      readonly projectionSequence: number
+    }[] = []
+    const results = new Map<string, Map<string, MatchedLifecycle>>()
+    for (const resolvedSource of resolvedSources) {
+      const assignedEntries = entriesBySource.get(resolvedSource) ?? []
+      // Each epoch archive is opened, preflighted, replayed for its own routed cuts/lifecycles, and fully drained in isolation.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const source = yield* openBacktestSource(
+            resolvedSource.arrivalsPath,
+            resolvedSource.manifest,
+            input.study.runId,
+            resolvedSource.receipt,
+          )
+          type NativeCut = Parameters<typeof source.advanceToNativeCut>[1]
+          const tasks: {
+            readonly atMs: number
+            readonly batchId: string
+            readonly run: Effect.Effect<void, SignalStudyFailure>
+            readonly cut?: NativeCut
+          }[] = []
+          const addLifecycleTask = (atMs: number, batchId: string, run: Effect.Effect<void, SignalStudyFailure>) => {
+            if (atMs > resolvedSource.manifest.coverageEndMs) return
+            tasks.push({ atMs, batchId, run })
+          }
+          for (const batch of assignedEntries) {
+            const manifest = batch.snapshot.manifest
+            const native = manifest.schemaVersion === 'bayn.streaming-market-snapshot.v1'
+            const cut = native && source.manifest.transport === 'original-capture' ? manifest.streaming : undefined
+            if (native && cut === undefined) problems.push(`original-native-cut-not-observed:${batch.plan.batchId}`)
+            const observedAtMs = Date.parse(batch.observation.observedAt)
+            tasks.push({
+              atMs: observedAtMs,
+              batchId: batch.plan.batchId,
+              run: Effect.gen(function* () {
+                const cursor = yield* source.cursor
+                const reproduced = yield* Effect.fromResult(
+                  constructSimulatedSnapshot(cursor, source.source, {
+                    ...manifest,
+                    universe: jevMarketForFeed(manifest.feed, manifest.universeId).universe,
+                  }),
+                )
+                const expected = yield* Effect.fromResult(
+                  canonicalHashV1Result(matchedObservationMaterial(batch.snapshot)),
+                )
+                const actual = yield* Effect.fromResult(canonicalHashV1Result(matchedObservationMaterial(reproduced)))
+                if (expected !== actual)
+                  return yield* new SignalStudyFailure({
+                    message: 'Frozen arrivals do not reproduce retained market material',
+                  })
+                if (cut !== undefined) {
+                  if (resolvedSource.consumerEpoch === null || resolvedSource.captureId === null)
+                    return yield* new SignalStudyFailure({
+                      message: 'Original-capture cut is missing its verified epoch provenance',
+                    })
+                  originalCuts.push({
+                    observedAtMs,
+                    batchId: batch.plan.batchId,
+                    consumerEpoch: resolvedSource.consumerEpoch,
+                    captureId: resolvedSource.captureId,
+                    sourceManifestHash: resolvedSource.sourceManifestHash,
+                    sourceReceiptHash: resolvedSource.receipt.contentHash,
+                    consumerSequence: cursor.processedRecords,
+                    projectionSequence: cursor.projection.sequence,
+                  })
+                }
+              }).pipe(
+                Effect.mapError(
+                  (cause) => new SignalStudyFailure({ message: 'Matched source reproduction failed', cause }),
+                ),
+              ),
+              ...(cut === undefined ? {} : { cut }),
+            })
+            const session = scheduled.find((s) => s.date === manifest.sessionDate)
+            if (session === undefined) return yield* new SignalStudyFailure({ message: 'Missing matched session' })
+            const states = new Map<string, MatchedLifecycle>()
+            results.set(batch.plan.batchId, states)
+            const timing = timings.get(batch.plan.batchId)
+            const arms = [
+              {
+                arm: MatchedArm.Jev,
+                symbol: batch.selected[SignalScreenRule.Jev],
+                at: timing?.decisionCommittedAt ?? batch.decidedAt,
+              },
+              {
+                arm: MatchedArm.DelayedMomentum,
+                symbol: batch.selected[SignalScreenRule.RelativeMomentum],
+                at: timing?.decisionCommittedAt ?? batch.decidedAt,
+              },
+              ...(timing === undefined
+                ? []
+                : [
+                    {
+                      arm: MatchedArm.ImmediateMomentum,
+                      symbol: timing.deterministicSymbol,
+                      at: timing.deterministicSelectedAt,
+                    },
+                  ]),
+            ]
+            for (const { arm, symbol, at } of arms) {
+              if (symbol === null) continue
+              states.set(arm, yield* Effect.fromResult(createMatchedLifecycle(matchedEntryDefinition.budgetMicros)))
+              const terms: MatchedTerms = {
+                symbol,
+                protocol: batch.observation.protocol,
+                assumptions: input.study.assumptions,
+                entryBudgetMicros: matchedEntryDefinition.budgetMicros,
+                decidedAtMs: Date.parse(at),
+                cutoffMs: isContinuousMarket(manifest.calendar)
+                  ? Number.POSITIVE_INFINITY
+                  : Date.parse(session.closeAt) - 5 * 60_000,
+                closeMs: isContinuousMarket(manifest.calendar)
+                  ? Date.parse(at) +
+                    registration.latencyMs +
+                    batch.observation.protocol.maximumHoldingMinutes * 60_000 +
+                    continuousExecutionPolicy.closeRecoveryMs
+                  : Date.parse(session.closeAt),
+              }
+              const event = (kind: MatchedEvent, atMs: number) =>
+                addLifecycleTask(
+                  atMs,
+                  batch.plan.batchId,
+                  Effect.gen(function* () {
+                    const state = states.get(arm)
+                    if (state === undefined)
+                      return yield* new SignalStudyFailure({ message: 'Missing matched lifecycle state' })
+                    if (kind === MatchedEvent.Poll && state.exit !== null) return
+                    // Each poll has a possible arrival task; only an actual pending route may consume it.
+                    if (
+                      kind === MatchedEvent.ExitArrival &&
+                      (state.exit === null || state.exit.atMs + registration.latencyMs !== atMs)
+                    )
+                      return
+                    states.set(
+                      arm,
+                      yield* Effect.fromResult(
+                        stepMatchedLifecycle(state, terms, {
+                          kind,
+                          atMs,
+                          quote: observedQuoteAt((yield* source.cursor).projection, symbol, atMs),
+                        }),
+                      ),
+                    )
+                  }).pipe(
+                    Effect.mapError((cause) => new SignalStudyFailure({ message: 'Matched lifecycle failed', cause })),
+                  ),
+                )
+              event(MatchedEvent.EntryDecision, terms.decidedAtMs)
+              const entryAt = terms.decidedAtMs + registration.latencyMs
+              event(MatchedEvent.EntryArrival, entryAt)
+              for (
+                let at = entryAt + matchedEntryDefinition.pollIntervalMs;
+                at + registration.latencyMs < terms.closeMs;
+                at += matchedEntryDefinition.pollIntervalMs
+              ) {
+                event(MatchedEvent.Poll, at)
+                event(MatchedEvent.ExitArrival, at + registration.latencyMs)
+              }
+            }
+          }
+          // Native observations in a shared millisecond precede polls at the wall-clock boundary.
+          tasks.sort(
+            (a, b) =>
+              a.atMs - b.atMs ||
+              Number(a.cut === undefined) - Number(b.cut === undefined) ||
+              (a.cut?.sequence ?? 0) - (b.cut?.sequence ?? 0) ||
+              a.batchId.localeCompare(b.batchId),
+          )
+          for (const task of tasks) {
+            if (task.cut === undefined) yield* source.advanceTo(task.atMs, (work) => work)
+            else yield* source.advanceToNativeCut(task.atMs, task.cut)
+            yield* task.run
+          }
+          yield* source.finish
+          if (resolvedSource.manifest.transport === 'original-capture') {
+            const finalCursor = yield* source.cursor
+            for (const market of studiedMarkets.values()) {
+              const profile = jevMarketForFeed(market.feed, market.universeId)
+              const incorporated =
+                finalCursor.projection.sources.has(market.universeId) &&
+                profile.universe.some(
+                  (symbol) =>
+                    finalCursor.projection.quotes.has(symbol) ||
+                    finalCursor.projection.bars.has(symbol) ||
+                    finalCursor.projection.trades.has(symbol) ||
+                    finalCursor.projection.features.has(symbol),
+                )
+              if (!incorporated)
+                return yield* new SignalStudyFailure({
+                  message: 'Original-capture epoch source incorporated no arrivals for the studied market',
+                })
+            }
+          }
+        }),
+      )
     }
-    yield* source.finish
     const pairs: MatchedPair[] = entries.map((batch) => {
       const states = results.get(batch.plan.batchId)
       const jevSymbol = batch.selected[SignalScreenRule.Jev]
@@ -1438,17 +1951,59 @@ export const runMatchedEntryStudy = (
           cost?.sharedOperating?.unresolvedCount === 0 ? cost.sharedOperating.costMicros : null,
       }
     })
+    const sourceEpochs = resolvedSources
+      .flatMap((entry) => {
+        if (
+          entry.manifest.transport !== 'original-capture' ||
+          entry.manifest.deliveryModel.schemaVersion !== 'bayn.original-capture-arrivals.v1'
+        )
+          return []
+        return [
+          {
+            captureId: entry.manifest.deliveryModel.captureId,
+            consumerEpoch: entry.manifest.deliveryModel.consumerEpoch,
+            sourceManifestHash: entry.sourceManifestHash,
+            sourceReceiptHash: entry.receipt.contentHash,
+            dataSha256: entry.manifest.dataSha256,
+            exportManifestHash: entry.manifest.deliveryModel.exportManifestHash,
+            intervalReceiptHash: entry.manifest.deliveryModel.intervalReceiptHash,
+            coverageStartMs: entry.manifest.coverageStartMs,
+            coverageEndMs: entry.manifest.coverageEndMs,
+            firstAvailableAtMs: entry.manifest.firstAvailableAtMs,
+            lastAvailableAtMs: entry.manifest.lastAvailableAtMs,
+            finalConsumerSequence: entry.manifest.deliveryModel.finalConsumerSequence,
+            recordCount: entry.manifest.recordCount,
+          },
+        ]
+      })
+      .sort(
+        (a, b) =>
+          a.coverageStartMs - b.coverageStartMs ||
+          a.coverageEndMs - b.coverageEndMs ||
+          a.consumerEpoch.localeCompare(b.consumerEpoch) ||
+          a.captureId.localeCompare(b.captureId),
+      )
+    const orderedCuts = [...originalCuts]
+      .sort(
+        (a, b) =>
+          a.observedAtMs - b.observedAtMs ||
+          a.projectionSequence - b.projectionSequence ||
+          a.consumerEpoch.localeCompare(b.consumerEpoch) ||
+          a.batchId.localeCompare(b.batchId),
+      )
+      .map(({ observedAtMs: _observedAtMs, ...cut }) => cut)
     const report = {
-      schemaVersion: 'bayn.matched-entry-study.v11',
+      schemaVersion: 'bayn.matched-entry-study.v12',
       definition: matchedEntryDefinition,
       definitionHash,
       registration,
       registrationHash: yield* Effect.fromResult(canonicalHashV1Result(registration)),
       inputHash: yield* Effect.fromResult(canonicalHashV1Result(input)),
-      sourceReceiptHash: receipt.contentHash,
-      sourceManifestHash: sourceHash,
-      sourceRecordCount: input.study.source.recordCount,
-      originalCuts,
+      sourceReceiptHash: singleSource === null ? null : singleSource.receipt.contentHash,
+      sourceManifestHash: singleSource === null ? null : singleSource.sourceManifestHash,
+      sourceRecordCount: resolvedSources.reduce((total, entry) => total + entry.manifest.recordCount, 0),
+      sourceEpochs,
+      originalCuts: orderedCuts,
       strategyProtocolHashes: [...strategyProtocolHashes].sort(),
       inventories: verifiedInventories,
       costReceipts: costReceipts.sort((a, b) => a.batchId.localeCompare(b.batchId) || a.kind.localeCompare(b.kind)),
@@ -1465,3 +2020,16 @@ export const runMatchedEntryStudy = (
     }
     return { ...report, reportHash: yield* Effect.fromResult(canonicalHashV1Result(report)) }
   })
+
+export const runMatchedEntryStudy = (
+  raw: unknown,
+  registered: unknown,
+  arrivalsPath: string,
+  receipt: BacktestSourceReceipt,
+) => evaluateMatchedEntryStudy(raw, registered, { mode: 'single', arrivalsPath, receipt })
+
+export const runMatchedEntryStudyMultiEpoch = (
+  raw: unknown,
+  registered: unknown,
+  epochs: readonly MatchedEpochSourceBinding[],
+) => evaluateMatchedEntryStudy(raw, registered, { mode: 'original-epochs', epochs })

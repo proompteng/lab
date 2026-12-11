@@ -28,6 +28,7 @@ import {
   type NativeArrivalObservation,
 } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalCapture, type NativeArrivalEnd } from './native-arrival-journal'
+import { advanceHistoricalMarketCursor, createHistoricalMarketCursor, type HistoricalMarketCursor } from './historical'
 import { nativeArrivalEpochFixture } from './native-arrival.test-support'
 import { persistIntradayRecordRows } from '../intraday/verification'
 import { reproduceStreamingSnapshot } from './replay'
@@ -1523,6 +1524,306 @@ describe('bounded native arrival capture deadline', () => {
     )
     expect(ends).toHaveLength(0)
     expect(expiredNotifications).toBe(1)
+  })
+
+  test('rotates off-session epochs across early-close, overnight, holiday, and off-window reconnect without restarting or fabricating mid-stream journals', async () => {
+    const rawSelections: Array<{ readonly captureRawIdentity: boolean; readonly captureRawValues: boolean }> = []
+    const transports: FakeTransport[] = []
+    const openedEpochs: Array<{ readonly captureId: string; readonly epoch: string; readonly observedAtMs: number }> =
+      []
+    const chunksByCapture = new Map<string, NativeArrivalChunk[]>()
+    const ends: NativeArrivalEnd[] = []
+    let windowClosedCount = 0
+    let allExpiredCount = 0
+
+    const bootMs = Date.parse('2026-12-24T12:30:00.000Z')
+    const dec24StartMs = Date.parse('2026-12-24T12:45:00.000Z')
+    const dec24RthEarlyCloseMs = Date.parse('2026-12-24T18:00:00.000Z')
+    const dec24UntilMs = Date.parse('2026-12-24T22:05:00.000Z')
+    const dec25HolidayMs = Date.parse('2026-12-25T15:00:00.000Z')
+    const dec28StartMs = Date.parse('2026-12-28T12:45:00.000Z')
+    const dec28UntilMs = Date.parse('2026-12-28T22:05:00.000Z')
+
+    await program(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(bootMs)
+        const allExpired = yield* Deferred.make<void>()
+        const market = yield* makeKafkaMarketProjection(
+          config,
+          [universe],
+          (_config, _epoch, captureRawIdentity = false, captureRawValues = false) => {
+            rawSelections.push({ captureRawIdentity, captureRawValues })
+            const transport = new FakeTransport()
+            transports.push(transport)
+            return transport
+          },
+          undefined,
+          (bootstrap, sources) =>
+            Effect.gen(function* () {
+              const build = nativeArrivalEpochFixture.build
+              const captureId = Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources))
+              openedEpochs.push({ captureId, epoch: bootstrap.epoch, observedAtMs: bootstrap.observedAtMs })
+              chunksByCapture.set(captureId, [])
+              return yield* makeNativeArrivalJournal(
+                { ...nativeArrivalEpochFixture, captureId, bootstrap, sources },
+                {
+                  begin: () => Effect.void,
+                  append: (batch) => Effect.sync(() => void chunksByCapture.get(captureId)?.push(...batch)),
+                  end: (end) => Effect.sync(() => void ends.push(end)),
+                },
+                { chunkBytes: 256 * 1024, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
+              )
+            }),
+          undefined,
+          {
+            windows: [
+              { startMs: dec24StartMs, untilMs: dec24UntilMs },
+              { startMs: dec28StartMs, untilMs: dec28UntilMs },
+            ],
+            onWindowClosed: Effect.sync(() => {
+              windowClosedCount += 1
+            }),
+            onAllExpired: Effect.sync(() => {
+              allExpiredCount += 1
+            }).pipe(Effect.andThen(Deferred.succeed(allExpired, undefined)), Effect.asVoid),
+          },
+        ).pipe(Effect.provide(Logger.layer([])))
+
+        // 1. Off-window boot before Dec 24 lead-in: zero capture, zero raw-byte hashing, live reads work.
+        while (!(yield* market.status).ready) yield* Effect.yieldNow
+        expect(rawSelections).toEqual([{ captureRawIdentity: false, captureRawValues: false }])
+        expect(openedEpochs).toHaveLength(0)
+        const preWindowTransport = transports[0]
+        if (preWindowTransport === undefined) throw new Error('missing initial off-window transport')
+        preWindowTransport.send(makeQuote(0, bootMs + 1_000, false))
+        while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+        expect(openedEpochs).toHaveLength(0)
+
+        // 2. Dec 24 lead-in (12:45Z): clean off-session epoch rotation into fresh original-capture epoch.
+        yield* TestClock.adjust(`${dec24StartMs - bootMs} millis`)
+        while (openedEpochs.length < 1 || !(yield* market.status).ready) yield* Effect.yieldNow
+        expect(rawSelections).toEqual([
+          { captureRawIdentity: false, captureRawValues: false },
+          { captureRawIdentity: true, captureRawValues: true },
+        ])
+        const dec24Epoch = openedEpochs[0]
+        const dec24Transport = transports[1]
+        if (dec24Epoch === undefined || dec24Transport === undefined) throw new Error('missing Dec 24 epoch')
+        expect(dec24Epoch.observedAtMs).toBe(dec24StartMs)
+        expect((yield* market.status).epoch).toBe(dec24Epoch.epoch)
+
+        // Deliver across native open (13:00Z), RTH early close (18:00Z — still capturing!), and native close (22:00Z).
+        yield* TestClock.adjust(`${15 * 60_000} millis`)
+        dec24Transport.send(makeQuote(10, Date.parse('2026-12-24T13:00:00.000Z')))
+        yield* TestClock.adjust(`${dec24RthEarlyCloseMs - Date.parse('2026-12-24T13:00:00.000Z')} millis`)
+        dec24Transport.send(makeQuote(11, dec24RthEarlyCloseMs))
+        yield* TestClock.adjust(`${4 * 60 * 60_000} millis`)
+        dec24Transport.send(makeQuote(12, Date.parse('2026-12-24T22:00:00.000Z')))
+        while ((yield* market.read).consumerSequence < 3) yield* Effect.yieldNow
+        expect(ends).toHaveLength(0)
+
+        // 3. Dec 24 completion guard (22:05Z): seals Dec 24 STOPPED without rotating or stopping live projection.
+        yield* TestClock.adjust(`${5 * 60_000} millis`)
+        while (ends.length < 1) yield* Effect.yieldNow
+        expect(ends[0]).toMatchObject({
+          captureId: dec24Epoch.captureId,
+          status: 'STOPPED',
+          observedConsumerSequence: 3,
+          durableConsumerSequence: 3,
+          reason: null,
+          consumerScopeCompleted: true,
+        })
+        expect(windowClosedCount).toBe(1)
+        expect(allExpiredCount).toBe(0)
+
+        // 4. Overnight + Christmas holiday (Dec 25): zero capture even across deliveries and an off-window reconnect.
+        yield* TestClock.adjust(`${dec25HolidayMs - dec24UntilMs} millis`)
+        dec24Transport.send(makeQuote(13, dec25HolidayMs))
+        while ((yield* market.read).consumerSequence < 4) yield* Effect.yieldNow
+        expect(openedEpochs).toHaveLength(1)
+        dec24Transport.invalidated?.(new Error('holiday broker bounce'))
+        yield* TestClock.adjust('2 seconds')
+        while (transports.length < 3 || !(yield* market.status).ready) yield* Effect.yieldNow
+        expect(rawSelections[2]).toEqual({ captureRawIdentity: false, captureRawValues: false })
+        expect(openedEpochs).toHaveLength(1)
+        const holidayTransport = transports[2]
+        if (holidayTransport === undefined) throw new Error('missing holiday replacement transport')
+        holidayTransport.send(makeQuote(14, dec25HolidayMs + 2_000, false))
+        while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+        expect(openedEpochs).toHaveLength(1)
+
+        // 5. Mon Dec 28 lead-in (12:45Z): clean off-session rotation into a brand-new independent epoch.
+        const remainingToDec28 = dec28StartMs - (yield* Clock.currentTimeMillis)
+        yield* TestClock.adjust(`${remainingToDec28} millis`)
+        while (openedEpochs.length < 2 || !(yield* market.status).ready) yield* Effect.yieldNow
+        expect(rawSelections[3]).toEqual({ captureRawIdentity: true, captureRawValues: true })
+        const dec28Epoch = openedEpochs[1]
+        const dec28Transport = transports[3]
+        if (dec28Epoch === undefined || dec28Transport === undefined) throw new Error('missing Dec 28 epoch')
+        expect(dec28Epoch.epoch).not.toBe(dec24Epoch.epoch)
+        expect(dec28Epoch.captureId).not.toBe(dec24Epoch.captureId)
+        expect(dec28Epoch.observedAtMs).toBe(dec28StartMs)
+
+        yield* TestClock.adjust(`${15 * 60_000} millis`)
+        dec28Transport.send(makeQuote(20, Date.parse('2026-12-28T13:00:00.000Z')))
+        yield* TestClock.adjust(`${9 * 60 * 60_000} millis`)
+        dec28Transport.send(makeQuote(21, Date.parse('2026-12-28T22:00:00.000Z')))
+        while ((yield* market.read).consumerSequence < 2) yield* Effect.yieldNow
+
+        // 6. Final window expiry (Dec 28 22:05Z): seals STOPPED and fires onAllExpired once.
+        yield* TestClock.adjust(`${5 * 60_000} millis`)
+        yield* Deferred.await(allExpired)
+        expect(ends).toHaveLength(2)
+        expect(ends[1]).toMatchObject({
+          captureId: dec28Epoch.captureId,
+          status: 'STOPPED',
+          observedConsumerSequence: 2,
+          durableConsumerSequence: 2,
+          reason: null,
+          consumerScopeCompleted: true,
+        })
+        expect(allExpiredCount).toBe(1)
+
+        // 7. Verify cache provenance on both sealed epochs: each replays from an empty projection with exact sequences.
+        for (const [index, expectedCount] of [
+          [0, 3],
+          [1, 2],
+        ] as const) {
+          const epochMeta = openedEpochs[index]!
+          const records = (chunksByCapture.get(epochMeta.captureId) ?? []).flatMap((chunk) =>
+            Result.getOrThrow(decodeNativeArrivalChunk(chunk)),
+          )
+          expect(records).toHaveLength(expectedCount)
+          expect(records[0]?.receipt.consumerSequence).toBe(1)
+          let cursor: HistoricalMarketCursor = Result.getOrThrow(
+            createHistoricalMarketCursor('a'.repeat(64), [universe], undefined, {
+              runId: 'a'.repeat(64),
+              sourceManifestHash: 'b'.repeat(64),
+              deliveryModel: {
+                schemaVersion: 'bayn.original-capture-arrivals.v1',
+                description: 'test',
+                tieBreak: 'availability-receipt-sequence',
+                captureId: epochMeta.captureId,
+                consumerEpoch: epochMeta.epoch,
+                exportManifestHash: 'c'.repeat(64),
+                intervalReceiptHash: 'd'.repeat(64),
+                finalConsumerSequence: records.length,
+              },
+              marketSources: [universe],
+            }),
+          )
+          for (const record of records) {
+            cursor = Result.getOrThrow(advanceHistoricalMarketCursor(cursor, record))
+          }
+          expect(cursor.processedRecords).toBe(expectedCount)
+        }
+      }),
+    )
+    expect(allExpiredCount).toBe(1)
+  })
+
+  test('mid-session reconnect inside an active window seals its pre-reconnect epoch, opens a fresh epoch for the remainder, and still rotates for the next session', async () => {
+    const transports: FakeTransport[] = []
+    const openedEpochs: Array<{ readonly captureId: string; readonly epoch: string }> = []
+    const chunksByCapture = new Map<string, NativeArrivalChunk[]>()
+    const ends: NativeArrivalEnd[] = []
+    const baseMs = Date.parse('2026-12-14T12:45:00.000Z')
+    const w1UntilMs = Date.parse('2026-12-14T22:05:00.000Z')
+    const w2StartMs = Date.parse('2026-12-15T12:45:00.000Z')
+    const w2UntilMs = Date.parse('2026-12-15T22:05:00.000Z')
+
+    await program(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(baseMs)
+        const allExpired = yield* Deferred.make<void>()
+        const market = yield* makeKafkaMarketProjection(
+          config,
+          [universe],
+          () => {
+            const transport = new FakeTransport()
+            transports.push(transport)
+            return transport
+          },
+          undefined,
+          (bootstrap, sources) =>
+            Effect.gen(function* () {
+              const build = nativeArrivalEpochFixture.build
+              const captureId = Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources))
+              openedEpochs.push({ captureId, epoch: bootstrap.epoch })
+              chunksByCapture.set(captureId, [])
+              return yield* makeNativeArrivalJournal(
+                { ...nativeArrivalEpochFixture, captureId, bootstrap, sources },
+                {
+                  begin: () => Effect.void,
+                  append: (batch) => Effect.sync(() => void chunksByCapture.get(captureId)?.push(...batch)),
+                  end: (end) => Effect.sync(() => void ends.push(end)),
+                },
+                { chunkBytes: 256 * 1024, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
+              )
+            }),
+          undefined,
+          {
+            windows: [
+              { startMs: baseMs, untilMs: w1UntilMs },
+              { startMs: w2StartMs, untilMs: w2UntilMs },
+            ],
+            onAllExpired: Deferred.succeed(allExpired, undefined).pipe(Effect.asVoid),
+          },
+        ).pipe(Effect.provide(Logger.layer([])))
+
+        while (openedEpochs.length < 1 || !(yield* market.status).ready) yield* Effect.yieldNow
+        transports[0]!.send(makeQuote(0, baseMs + 1_000))
+        while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+
+        // Mid-session disconnect inside window 1 seals pre-reconnect epoch and recovers with a fresh capturing epoch.
+        transports[0]!.invalidated?.(new Error('mid-session broker disconnect'))
+        while (ends.length < 1) yield* Effect.yieldNow
+        yield* TestClock.adjust('2 seconds')
+        while (openedEpochs.length < 2 || !(yield* market.status).ready) yield* Effect.yieldNow
+        expect(ends).toHaveLength(1)
+        expect(ends[0]).toMatchObject({
+          captureId: openedEpochs[0]!.captureId,
+          status: 'STOPPED',
+          observedConsumerSequence: 1,
+          durableConsumerSequence: 1,
+          consumerScopeCompleted: false,
+        })
+        expect(openedEpochs[1]!.captureId).not.toBe(openedEpochs[0]!.captureId)
+
+        transports[1]!.send(makeQuote(1, baseMs + 5_000))
+        while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+
+        // Close window 1 cleanly at 22:05Z.
+        yield* TestClock.adjust(`${w1UntilMs - (yield* Clock.currentTimeMillis)} millis`)
+        while (ends.length < 2) yield* Effect.yieldNow
+        expect(ends[1]).toMatchObject({
+          captureId: openedEpochs[1]!.captureId,
+          status: 'STOPPED',
+          observedConsumerSequence: 1,
+          durableConsumerSequence: 1,
+          consumerScopeCompleted: true,
+        })
+
+        // Advance overnight to window 2 (Dec 15 12:45Z): rotates cleanly into a 3rd independent epoch.
+        yield* TestClock.adjust(`${w2StartMs - (yield* Clock.currentTimeMillis)} millis`)
+        while (openedEpochs.length < 3 || !(yield* market.status).ready) yield* Effect.yieldNow
+        transports[2]!.send(makeQuote(2, w2StartMs + 1_000))
+        while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
+
+        // Close window 2 cleanly at Dec 15 22:05Z.
+        yield* TestClock.adjust(`${w2UntilMs - (yield* Clock.currentTimeMillis)} millis`)
+        yield* Deferred.await(allExpired)
+        expect(ends).toHaveLength(3)
+        expect(ends[2]).toMatchObject({
+          captureId: openedEpochs[2]!.captureId,
+          status: 'STOPPED',
+          observedConsumerSequence: 1,
+          durableConsumerSequence: 1,
+          consumerScopeCompleted: true,
+        })
+        expect(new Set(openedEpochs.map((entry) => entry.captureId)).size).toBe(3)
+      }),
+    )
   })
 })
 
