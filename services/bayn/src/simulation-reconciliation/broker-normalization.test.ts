@@ -241,3 +241,118 @@ test('rejects a broker child claimed by two separately valid protection groups',
     detail: 'broker child belongs to multiple protection groups',
   })
 })
+
+test('reuses validated order and fill observations across refreshed poll timestamps while invalidating any semantic or timestamp defect', () => {
+  const { snapshot, bindings } = normalizationFixture(1)
+  const parent = snapshot.history.orders.rows[0]!
+  const fixture = observedBrokerSnapshotFixture(
+    snapshot.account.value.id,
+    parent.value.observedAt,
+    parent.value.createdAt,
+  )
+  const fill = fixture.snapshot.history.fills[0]!
+  const base = {
+    ...snapshot,
+    history: {
+      ...snapshot.history,
+      fills: [{ ...fill, value: { ...fill.value, brokerOrderId: parent.value.brokerOrderId } }],
+    },
+  }
+  const first = Result.getOrThrow(normalizeSnapshot(base, bindings))
+  // Mutating returned objects must never corrupt cached observations.
+  ;(first.orderEvents[0] as { contentHash: string }).contentHash = 'corrupted'
+  ;(first.fillEvents[0]!.fill as { priceAtoms: string }).priceAtoms = 'corrupted'
+
+  const refreshedAt = '2026-10-25T00:05:00.000Z'
+  const refreshed = {
+    ...base,
+    account: {
+      ...base.account,
+      evidence: { ...base.account.evidence, observedAt: refreshedAt },
+      value: { ...base.account.value, observedAt: refreshedAt },
+    },
+    positions: {
+      ...base.positions,
+      evidence: { ...base.positions.evidence, observedAt: refreshedAt },
+      value: base.positions.value.map((position) => ({ ...position, observedAt: refreshedAt })),
+    },
+    history: {
+      ...base.history,
+      orders: {
+        observedAt: refreshedAt,
+        rows: base.history.orders.rows.map((row) => ({
+          evidence: { ...row.evidence, observedAt: refreshedAt },
+          value: {
+            ...row.value,
+            observedAt: refreshedAt,
+            ...(row.value.legs === undefined
+              ? {}
+              : { legs: row.value.legs.map((leg) => ({ ...leg, observedAt: refreshedAt })) }),
+          },
+        })),
+      },
+      fills: base.history.fills.map((row) => ({
+        evidence: { ...row.evidence, observedAt: refreshedAt },
+        value: { ...row.value, observedAt: refreshedAt },
+      })),
+    },
+  }
+  const second = Result.getOrThrow(normalizeSnapshot(refreshed, bindings))
+  expect(second.orderEvents[0]!.observedAt).toBe(refreshedAt)
+  expect(second.orderEvents[0]!.order.observedAt).toBe(refreshedAt)
+  expect(second.orderEvents[0]!.contentHash).not.toBe('corrupted')
+  expect(second.fillEvents[0]!.observedAt).toBe(refreshedAt)
+  expect(second.fillEvents[0]!.fill.priceAtoms).toBe(fill.value.priceAtoms)
+
+  // Updating a fill field or order binding must recompute instead of serving stale cached output.
+  const repricedFill = {
+    ...refreshed,
+    history: {
+      ...refreshed.history,
+      fills: refreshed.history.fills.map((row) => ({
+        ...row,
+        value: { ...row.value, priceAtoms: '123456789000000' },
+      })),
+    },
+  }
+  const repriced = Result.getOrThrow(normalizeSnapshot(repricedFill, bindings))
+  expect(repriced.fillEvents[0]!.fill.priceAtoms).toBe('123456789000000')
+  expect(repriced.fillEvents[0]!.contentHash).not.toBe(second.fillEvents[0]!.contentHash)
+
+  // Invalid refreshed observedAt and mismatched evidence timestamps must still fail closed.
+  const badObservedAt = {
+    ...refreshed,
+    history: {
+      ...refreshed.history,
+      orders: {
+        ...refreshed.history.orders,
+        rows: refreshed.history.orders.rows.map((row) => ({
+          ...row,
+          evidence: { ...row.evidence, observedAt: 'not-a-timestamp' },
+          value: { ...row.value, observedAt: 'not-a-timestamp' },
+        })),
+      },
+    },
+  }
+  expect(Result.isFailure(normalizeSnapshot(badObservedAt, bindings))).toBe(true)
+
+  const mismatchedEvidence = {
+    ...refreshed,
+    history: {
+      ...refreshed.history,
+      orders: {
+        ...refreshed.history.orders,
+        rows: refreshed.history.orders.rows.map((row) => ({
+          ...row,
+          evidence: { ...row.evidence, observedAt: '2026-10-25T00:05:01.000Z' },
+        })),
+      },
+    },
+  }
+  const mismatchResult = normalizeSnapshot(mismatchedEvidence, bindings)
+  expect(Result.isFailure(mismatchResult) && mismatchResult.failure.failure).toMatchObject({
+    _tag: 'Normalization',
+    stage: 'order',
+    error: { _tag: 'ObservationTimeMismatch' },
+  })
+})

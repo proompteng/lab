@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect } from 'effect'
+import { Effect, Result } from 'effect'
 
 import type { BrokerEventInput, PositionSnapshotInput } from '../../broker/observations'
 import { Broker } from '../../execution/contracts'
@@ -7,6 +7,7 @@ import type { WriterFenceService } from '../../execution/writer-fence'
 import type { EventReceipt, ExecutionStoreError, HistoryEventInput, PositionSnapshotReceipt } from './contract'
 import {
   decideBrokerEventAppend,
+  decideBrokerEventAppendSingle,
   decideNextSourceSequence,
   decideOrderVersion,
   decidePositionSnapshotInsert,
@@ -28,6 +29,7 @@ import {
   decodePositionSnapshotInput,
   decodePositionSnapshotRows,
   decodeSnapshotIdRows,
+  type HistoryEventRow,
 } from './rows'
 
 export interface BrokerEventInterpreter {
@@ -52,14 +54,29 @@ export const makeBrokerEventInterpreter = (
     brokerOrderIds.length === 0
       ? Effect.succeed([])
       : sql<Record<string, unknown>>`
+          WITH ranked_orders AS (
+            SELECT
+              observed_order.event_id,
+              observed_order.broker_order_id,
+              observed_order.broker_updated_at,
+              dense_rank() OVER (
+                PARTITION BY observed_order.broker_order_id
+                ORDER BY observed_order.broker_updated_at COLLATE "C" DESC
+              ) AS version_rank
+            FROM orders AS observed_order
+            WHERE observed_order.account_id = ${accountId}
+              AND observed_order.broker_order_id = ANY(${brokerOrderIds}::text[])
+          )
           SELECT DISTINCT ON (observed_order.broker_order_id)
             event.event_id, event.normalized_content_hash AS content_hash,
             observed_order.broker_order_id, event.source_event_id,
             event.source_sequence::text AS source_sequence, observed_order.broker_updated_at
-          FROM broker_events AS event
-          JOIN orders AS observed_order USING (event_id)
-          WHERE event.broker = ${broker} AND event.account_id = ${accountId}
-            AND observed_order.broker_order_id IN ${sql.in(brokerOrderIds)}
+          FROM ranked_orders AS observed_order
+          JOIN broker_events AS event ON event.event_id = observed_order.event_id
+          WHERE observed_order.version_rank = 1
+            AND event.broker = ${broker}
+            AND event.account_id = ${accountId}
+            AND event.event_kind = 'ORDER'
           ORDER BY observed_order.broker_order_id, observed_order.broker_updated_at COLLATE "C" DESC,
             event.source_sequence DESC, event.event_id COLLATE "C" DESC
         `.pipe(Effect.flatMap(decodeCurrentOrderVersionRows))
@@ -104,62 +121,70 @@ export const makeBrokerEventInterpreter = (
             )
             const latest = new Set<HistoryEventInput>(latestOrderInputs)
             const orderVersions = new Map<HistoryEventInput, OrderVersionDecision['_tag']>()
-            const sourceIds = new Set<string>()
-            const equivalentSourceIds = new Set<string>()
+            const bySourceId = new Map<string, HistoryEventRow>()
+            const remainingSourceIds = new Set<string>()
             for (const input of inputs) {
               if (input._tag === 'Order') {
-                const version = yield* liftStoreDecision(
-                  'ingest',
-                  decideOrderVersion(input, currentOrders.get(input.order.brokerOrderId)),
-                )
+                const current = currentOrders.get(input.order.brokerOrderId)
+                const versionResult = decideOrderVersion(input, current)
+                if (Result.isFailure(versionResult)) {
+                  return yield* liftStoreDecision('ingest', Result.fail(versionResult.failure))
+                }
+                const version = versionResult.success
                 orderVersions.set(input, version._tag)
                 if (version._tag === 'RetainEquivalentOrderVersion') {
-                  equivalentSourceIds.add(input.sourceEventId)
+                  // The retained version proves order contents but cannot rule out reuse of the exact REST source ID.
+                  remainingSourceIds.add(input.sourceEventId)
+                  continue
+                }
+                if (
+                  version._tag === 'AcceptOrderVersion' &&
+                  current !== undefined &&
+                  current.source_event_id === input.sourceEventId
+                ) {
+                  // Query 1 joined orders with broker_events (event_kind = 'ORDER'), proving the unique source row
+                  // and payload presence without re-reading it in Query 2.
+                  bySourceId.set(current.source_event_id, {
+                    event_id: current.event_id,
+                    event_kind: 'ORDER',
+                    content_hash: current.content_hash,
+                    source_event_id: current.source_event_id,
+                    source_sequence: current.source_sequence,
+                    payload_exists: true,
+                    accounting_complete: false,
+                  })
                   continue
                 }
               }
-              sourceIds.add(input.sourceEventId)
+              remainingSourceIds.add(input.sourceEventId)
             }
 
-            // The retained version proves order contents but cannot rule out reuse of the exact REST source ID.
-            const aliasIds = [...equivalentSourceIds].filter((id) => !sourceIds.has(id))
-            const existingAliasRows =
-              aliasIds.length === 0
-                ? sql``
-                : sql`
-                  UNION ALL
-                  SELECT event.event_id, event.event_kind, event.normalized_content_hash AS content_hash,
-                    event.source_event_id, event.source_sequence::text AS source_sequence,
-                    historical_order.event_id IS NOT NULL AS payload_exists, false AS accounting_complete
-                  FROM broker_events AS event
-                  LEFT JOIN orders AS historical_order ON historical_order.event_id = event.event_id
-                  WHERE event.broker = ${first.broker}
-                    AND event.account_id = ${first.accountId}
-                    AND event.source_event_id IN ${sql.in(aliasIds)}
-                `
-            const rows = yield* sql<Record<string, unknown>>`
-              SELECT event.event_id, event.event_kind, event.normalized_content_hash AS content_hash,
-                event.source_event_id, event.source_sequence::text AS source_sequence,
-                CASE event.event_kind
-                  WHEN 'ORDER' THEN historical_order.event_id IS NOT NULL
-                  WHEN 'FILL' THEN historical_fill.event_id IS NOT NULL
-                  ELSE false
-                END AS payload_exists,
-                (historical_transaction.transaction_id IS NOT NULL
-                  AND historical_receipt.receipt_id IS NOT NULL) AS accounting_complete
-              FROM broker_events AS event
-              LEFT JOIN orders AS historical_order ON historical_order.event_id = event.event_id
-              LEFT JOIN fills AS historical_fill ON historical_fill.event_id = event.event_id
-              LEFT JOIN accounting_transactions AS historical_transaction
-                ON historical_transaction.broker_event_id = event.event_id
-              LEFT JOIN accounting_receipts AS historical_receipt
-                ON historical_receipt.broker_event_id = event.event_id
-              WHERE event.broker = ${first.broker}
-                AND event.account_id = ${first.accountId}
-                AND event.source_event_id IN ${sql.in([...sourceIds])}
-              ${existingAliasRows}
-            `.pipe(Effect.flatMap(decodeHistoryEventRows))
-            const bySourceId = new Map(rows.map((row) => [row.source_event_id, row]))
+            const querySourceIds = [...remainingSourceIds]
+            if (querySourceIds.length > 0) {
+              const rows = yield* sql<Record<string, unknown>>`
+                SELECT event.event_id, event.event_kind, event.normalized_content_hash AS content_hash,
+                  event.source_event_id, event.source_sequence::text AS source_sequence,
+                  CASE event.event_kind
+                    WHEN 'ORDER' THEN historical_order.event_id IS NOT NULL
+                    WHEN 'FILL' THEN historical_fill.event_id IS NOT NULL
+                    ELSE false
+                  END AS payload_exists,
+                  (historical_transaction.transaction_id IS NOT NULL
+                    AND historical_receipt.receipt_id IS NOT NULL) AS accounting_complete
+                FROM broker_events AS event
+                LEFT JOIN orders AS historical_order ON historical_order.event_id = event.event_id
+                LEFT JOIN fills AS historical_fill ON historical_fill.event_id = event.event_id
+                LEFT JOIN accounting_transactions AS historical_transaction
+                  ON historical_transaction.broker_event_id = event.event_id
+                LEFT JOIN accounting_receipts AS historical_receipt
+                  ON historical_receipt.broker_event_id = event.event_id
+                WHERE event.broker = ${first.broker}
+                  AND event.account_id = ${first.accountId}
+                  AND event.source_event_id = ANY(${querySourceIds}::text[])
+              `.pipe(Effect.flatMap(decodeHistoryEventRows))
+              for (const row of rows) bySourceId.set(row.source_event_id, row)
+            }
+
             const complete = new Set<string>()
             for (const input of inputs) {
               const row = bySourceId.get(input.sourceEventId)
@@ -176,11 +201,11 @@ export const makeBrokerEventInterpreter = (
                 complete.add(input.sourceEventId)
                 continue
               }
-              const decision = yield* liftStoreDecision(
-                'ingest',
-                decideBrokerEventAppend(input, row === undefined ? [] : [row]),
-              )
-              if (decision._tag !== 'ReplayBrokerEvent') continue
+              const decisionResult = decideBrokerEventAppendSingle(input, row)
+              if (Result.isFailure(decisionResult)) {
+                return yield* liftStoreDecision('ingest', Result.fail(decisionResult.failure))
+              }
+              if (decisionResult.success._tag !== 'ReplayBrokerEvent') continue
               if (row === undefined || !row.payload_exists) {
                 return yield* failExecutionStore('ingest', 'invariant', 'stored broker history payload is missing')
               }
