@@ -184,9 +184,9 @@ const serializeArray = (
   return `[${entries.join(',')}]`
 }
 
-// Most evidence keys and scalar values need no JSON escaping.
+// JSON escapes quotes, backslashes, and code points below U+0020 in well-formed strings.
 const quoteCanonicalString = (value: string): string =>
-  /["\\\u0000-\u001f]/u.test(value) ? JSON.stringify(value) : `"${value}"`
+  /["\\[^\u0020-\u{10ffff}]]/v.test(value) ? JSON.stringify(value) : `"${value}"`
 
 const serializeObject = (
   value: object,

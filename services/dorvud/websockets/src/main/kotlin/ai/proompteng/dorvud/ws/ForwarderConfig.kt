@@ -230,7 +230,7 @@ data class ForwarderConfig(
           val maximumAge =
             mergedEnv["ALPACA_LATEST_MAX_AGE_MS"]?.let { requireNotNull(it.toLongOrNull()) { "invalid ALPACA_LATEST_MAX_AGE_MS" } }
               ?: 10_000
-          require(interval in 2_000..60_000) { "ALPACA_LATEST_POLL_INTERVAL_MS must be within [2000, 60000]" }
+          require(interval in 1_000..60_000) { "ALPACA_LATEST_POLL_INTERVAL_MS must be within [1000, 60000]" }
           require(maximumAge in 1_000..10_000) { "ALPACA_LATEST_MAX_AGE_MS must be within [1000, 10000]" }
           val barSymbols = mergedEnv["ALPACA_LATEST_BAR_SYMBOLS"]?.split(",")?.map { it.trim().uppercase() } ?: emptyList()
           if ("ALPACA_LATEST_BAR_SYMBOLS" in mergedEnv) {
