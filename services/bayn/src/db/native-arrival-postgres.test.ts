@@ -171,18 +171,21 @@ const makeInMemoryArrivalSql = () => {
         queries.push(statement)
         if (statement.startsWith('SELECT pg_advisory_xact_lock')) return Effect.succeed([])
         if (statement.startsWith('INSERT INTO native_arrival_chunks')) {
-          expect(statement).toContain('ON CONFLICT (capture_id, ordinal) DO NOTHING RETURNING ordinal::text')
+          expect(statement).toBe('INSERT INTO native_arrival_chunks ?')
           const batch = values[0] as readonly StoredRow[]
           insertBatchSizes.push(batch.length)
-          const inserted: { ordinal: string }[] = []
           for (const row of batch) {
             const key = `${row.capture_id}:${row.ordinal}`
-            if (!table.has(key)) {
-              table.set(key, row)
-              inserted.push({ ordinal: String(row.ordinal) })
+            if (table.has(key)) {
+              // Mirrors the BEFORE INSERT native_arrival_append_guard() trigger (SQLSTATE 23514).
+              return Effect.fail({
+                code: '23514',
+                message: 'native arrival chunk does not extend the exact ordered prefix',
+              })
             }
+            table.set(key, row)
           }
-          return Effect.succeed(inserted)
+          return Effect.succeed([])
         }
         if (statement.startsWith('SELECT ordinal::text,content_hash,header FROM native_arrival_chunks')) {
           const captureId = String(values[0])
@@ -226,7 +229,7 @@ const makeInMemoryArrivalSql = () => {
   }
 }
 
-test('fast-path append inserts all new chunks without pre-select or WAL ack barrier', async () => {
+test('append inserts all new chunks in one batch without WAL ack barrier', async () => {
   const db = makeInMemoryArrivalSql()
   const store = makeNativeArrivalStore(db.sql)
   const c0 = makeChunk(0, null)
@@ -234,13 +237,13 @@ test('fast-path append inserts all new chunks without pre-select or WAL ack barr
   const c2 = makeChunk(2, c1.contentHash)
 
   await Effect.runPromise(store.append([c0, c1, c2]))
+  expect(db.selectOrdinals).toEqual([[0n, 1n, 2n]])
   expect(db.insertBatchSizes).toEqual([3])
-  expect(db.selectOrdinals).toEqual([])
   expect(db.getLogicalEmitCount()).toBe(0)
   expect(db.table.size).toBe(3)
 })
 
-test('partial overlap verifies only non-inserted ordinals and rejects content or header mismatches', async () => {
+test('partial overlap filters persisted ordinals before insert trigger and rejects content or header mismatches', async () => {
   const db = makeInMemoryArrivalSql()
   const store = makeNativeArrivalStore(db.sql)
   const c0 = makeChunk(0, null)
@@ -250,18 +253,20 @@ test('partial overlap verifies only non-inserted ordinals and rejects content or
   await Effect.runPromise(store.append([c0]))
   db.resetMetrics()
 
-  // Partial overlap: c0 already exists identically, c1 is new.
+  // Partial overlap: c0 already exists identically, so only c1 is passed to INSERT.
   await Effect.runPromise(store.append([c0, c1]))
-  expect(db.insertBatchSizes).toEqual([2])
-  expect(db.selectOrdinals).toEqual([[0n]])
+  expect(db.selectOrdinals).toEqual([[0n, 1n]])
+  expect(db.insertBatchSizes).toEqual([1])
   expect(db.getLogicalEmitCount()).toBe(0)
   expect(db.table.size).toBe(2)
 
-  // Tamper stored content_hash for c0 -> mismatch must fail closed.
+  // Tamper stored content_hash for c0 -> mismatch must fail closed before any INSERT.
+  db.resetMetrics()
   const stored0 = db.table.get(`${epoch.captureId}:0`)
   if (stored0 === undefined) throw new Error('expected stored ordinal 0')
   db.table.set(`${epoch.captureId}:0`, { ...stored0, content_hash: 'f'.repeat(64) })
   const hashMismatch = await Effect.runPromise(Effect.result(store.append([c0, c2])))
+  expect(db.insertBatchSizes).toEqual([])
   expect(Result.isFailure(hashMismatch)).toBe(true)
   if (Result.isFailure(hashMismatch)) {
     expect(hashMismatch.failure).toMatchObject({
@@ -273,9 +278,11 @@ test('partial overlap verifies only non-inserted ordinals and rejects content or
     })
   }
 
-  // Restore content_hash, tamper stored header -> mismatch must also fail closed.
+  // Restore content_hash, tamper stored header -> mismatch must also fail closed before any INSERT.
+  db.resetMetrics()
   db.table.set(`${epoch.captureId}:0`, { ...stored0, header: '{"tampered":true}' })
   const headerMismatch = await Effect.runPromise(Effect.result(store.append([c0])))
+  expect(db.insertBatchSizes).toEqual([])
   expect(Result.isFailure(headerMismatch)).toBe(true)
   if (Result.isFailure(headerMismatch)) {
     expect(headerMismatch.failure).toMatchObject({
@@ -288,7 +295,7 @@ test('partial overlap verifies only non-inserted ordinals and rejects content or
   }
 })
 
-test('full overlap retry verifies every ordinal and emits the synchronous WAL durability barrier', async () => {
+test('full overlap retry skips insert trigger, verifies every ordinal, and emits the synchronous WAL durability barrier', async () => {
   const db = makeInMemoryArrivalSql()
   const store = makeNativeArrivalStore(db.sql)
   const c0 = makeChunk(0, null)
@@ -298,8 +305,8 @@ test('full overlap retry verifies every ordinal and emits the synchronous WAL du
   db.resetMetrics()
 
   await Effect.runPromise(store.append([c0, c1]))
-  expect(db.insertBatchSizes).toEqual([2])
   expect(db.selectOrdinals).toEqual([[0n, 1n]])
+  expect(db.insertBatchSizes).toEqual([])
   expect(db.getLogicalEmitCount()).toBe(1)
 })
 
@@ -316,7 +323,8 @@ test('splits INSERT batches at 48 chunks or 4 MiB and rejects duplicate ordinals
 
   await Effect.runPromise(store.append(chunks))
   expect(db.insertBatchSizes).toEqual([48, 48, 4])
-  expect(db.selectOrdinals).toEqual([])
+  expect(db.selectOrdinals).toHaveLength(1)
+  expect(db.selectOrdinals[0]).toHaveLength(100)
 
   // Verify 4 MiB byte cap: two 1.5 MiB chunks batch together (3 MiB <= 4 MiB), third forces a new batch.
   const byteDb = makeInMemoryArrivalSql()
