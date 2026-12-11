@@ -190,10 +190,17 @@ test('PAPER execution-controller GitOps windows match Bayn native calendar bound
     startAt: '2026-12-10T06:00:00.000Z',
     until: '2026-12-10T22:05:00.000Z',
   })
-  expect(configured).toHaveLength(21)
+  // Window 1 is an operational recorder rehearsal, not an economic evaluation session.
+  expect(configured[1]).toEqual({
+    startAt: '2026-12-11T12:45:00.000Z',
+    until: '2026-12-11T22:05:00.000Z',
+  })
+  expect(configured).toHaveLength(22)
+  expect(activeNativeArrivalCaptureWindow(resolved, Date.parse('2026-12-11T12:45:00.000Z'))).toBeDefined()
+  expect(activeNativeArrivalCaptureWindow(resolved, Date.parse('2026-12-11T22:04:59.999Z'))).toBeDefined()
 
-  // Windows 1..20 match all 20 enrolled native sessions with exact 15m lead-in and 5m completion guard.
-  const studyWindows = configured.slice(1)
+  // Windows 2..21 match all 20 enrolled native sessions with exact 15m lead-in and 5m completion guard.
+  const studyWindows = configured.slice(2)
   expect(studyWindows).toHaveLength(20)
   for (const [index, session] of native.sessions.entries()) {
     const window = studyWindows[index]
@@ -202,10 +209,11 @@ test('PAPER execution-controller GitOps windows match Bayn native calendar bound
     expect(window).toEqual({ startAt: expectedStart, until: expectedUntil })
   }
 
-  // Verify zero capture during off-session hours, Fri Dec 11, weekends, Christmas (Dec 25), New Year (Jan 1), and post-cohort.
+  // Verify zero capture during off-session hours, rehearsal boundaries, weekends, Christmas (Dec 25), New Year (Jan 1), and post-cohort.
   for (const excludedInstant of [
     '2026-12-10T22:05:00.000Z', // Dec 10 pilot exact cutoff
-    '2026-12-11T15:00:00.000Z', // Friday Dec 11 (un-enrolled)
+    '2026-12-11T12:44:59.999Z', // 1ms before recorder-only rehearsal
+    '2026-12-11T22:05:00.000Z', // Recorder-only rehearsal exact cutoff
     '2026-12-12T15:00:00.000Z', // Saturday
     '2026-12-13T15:00:00.000Z', // Sunday
     '2026-12-14T12:44:59.999Z', // 1ms before Mon Dec 14 lead-in

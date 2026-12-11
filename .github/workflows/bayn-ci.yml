@@ -466,11 +466,18 @@ jobs:
       - name: Verify Bayn ClickHouse Date query semantics
         run: bun test services/bayn/src/market-data.clickhouse.integration.test.ts services/bayn/src/market-data/crypto-archive.integration.test.ts
       - name: Set up Java 25 for shared Dorvud features
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 25
           cache: gradle
+          cache-dependency-path: |
+            services/dorvud/settings.gradle.kts
+            services/dorvud/build.gradle.kts
+            services/dorvud/gradle/wrapper/gradle-wrapper.properties
+            services/dorvud/platform/build.gradle.kts
+            services/dorvud/technical-analysis/build.gradle.kts
+            services/dorvud/technical-analysis-flink/build.gradle.kts
       - name: Build the production Dorvud feature jar
         working-directory: services/dorvud
         run: ./gradlew :technical-analysis-flink:uberJar

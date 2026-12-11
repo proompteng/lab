@@ -230,4 +230,47 @@ class ForwarderLatestMarketDataTest {
         client.close()
       }
     }
+
+  @Test
+  fun `asymmetric latest quote and trade channels publish independently to native Kafka topics`() =
+    runBlocking {
+      val splitConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_QUOTE_SYMBOLS" to "AMD",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val amdQuoteBody =
+        """{"quotes":{"AMD":${fixture.getValue("quotesResponse").jsonObject.getValue("quotes").jsonObject.getValue("AMD")}}}"""
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            respond(if (channel == "quotes") amdQuoteBody else fixture.getValue("tradesResponse").toString())
+          },
+        )
+      val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val app = ForwarderApp(splitConfig, nowMs = { observedAt }, httpClient = client)
+      try {
+        app.pollLatestMarketData(producer(records))
+        assertEquals(
+          listOf(splitConfig.topics.quotes to "AMD", splitConfig.topics.trades to "AAPL", splitConfig.topics.trades to "AMD"),
+          records.map { it.topic() to it.key() }.sortedWith(compareBy({ it.first }, { it.second })),
+        )
+        val coverage = requireNotNull(app.readinessInfo().latestRestObservations)
+        assertEquals(listOf("AMD"), coverage.quoteSymbols)
+        assertEquals(listOf("AAPL", "AMD"), coverage.tradeSymbols)
+        assertEquals(emptyList(), coverage.unavailableSymbols["quotes"])
+        assertEquals(emptyList(), coverage.unavailableSymbols["trades"])
+      } finally {
+        app.stop()
+        client.close()
+      }
+    }
 }
