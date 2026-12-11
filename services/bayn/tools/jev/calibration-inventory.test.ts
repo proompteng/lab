@@ -148,8 +148,10 @@ test('accepts development dates strictly before 2026-12-07 and rejects Dec 7-8, 
     { accountId: 'paper-acct', sessionDate: calibrationInventoryDevelopmentCutoffDate },
     { accountId: 'paper-acct', sessionDate: '2026-12-08' },
     { accountId: 'paper-acct', sessionDate: '2026-12-09' },
+    { accountId: 'paper-acct', sessionDate: '2026-02-29' },
     { accountId: 'paper-acct', sessionDate: '2026-02-30' },
     { accountId: 'paper-acct', sessionDate: '2026-11-31' },
+    { accountId: 'paper-acct', sessionDate: '2026-11-24 ' },
     { accountId: 'paper-acct', sessionDate: 'not-a-date' },
     { accountId: 'paper-acct', sessionDate: '2026-11-24', extra: true },
   ]) {
@@ -786,22 +788,44 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
   )
 })
 
-test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-8 dates and sets read-only bounds on valid dates', async () => {
+test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-8 or malformed dates and sets read-only bounds on valid dates', async () => {
   let called = false
   const forbiddenSql = postgresQueryFixture(
     Object.assign(
       () => {
         called = true
-        return Effect.die('Database must not be queried for excluded dates')
+        return Effect.die('Database must not be queried for excluded or malformed dates')
       },
-      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+      {
+        withTransaction: () => {
+          called = true
+          return Effect.die('Transaction must not start for excluded or malformed dates')
+        },
+      },
     ),
   )
 
-  for (const excluded of ['2026-12-07', '2026-12-08'] as const) {
+  for (const rejectedDate of ['2026-12-07', '2026-12-08', '2026-11-31', '2026-02-29', '2026-02-30'] as const) {
     const failure = await Effect.runPromise(
       provideTestLayer(
-        Effect.flip(readJevCalibrationInventory(forbiddenSql, { accountId: 'paper-acct', sessionDate: excluded })),
+        Effect.flip(readJevCalibrationInventory(forbiddenSql, { accountId: 'paper-acct', sessionDate: rejectedDate })),
+        NodeServices.layer,
+      ),
+    )
+    expect(failure._tag).toBe('CalibrationInventoryError')
+    expect(failure.operation).toBe('scope')
+    expect(called).toBe(false)
+  }
+
+  for (const malformedDate of ['not-a-date', '2026-11-24 ', ' 2026-11-24', '']) {
+    const failure = await Effect.runPromise(
+      provideTestLayer(
+        Effect.flip(
+          readJevCalibrationInventory(forbiddenSql, {
+            accountId: 'paper-acct',
+            sessionDate: malformedDate as `${number}-${number}-${number}`,
+          }),
+        ),
         NodeServices.layer,
       ),
     )

@@ -964,6 +964,7 @@ const compileObserveStrategyDecision = <R>(
       sessionDate: input.cycle.identity.executionSessionDate,
       observedAt: initialFacts.evaluatedAt,
       admissionExpiresAt,
+      ...(marketData.hasEntryFeature === undefined ? {} : { hasEntryFeature: marketData.hasEntryFeature }),
       loadSnapshot,
     })
     const hasCoHeldPositions =

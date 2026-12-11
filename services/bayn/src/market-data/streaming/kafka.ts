@@ -71,6 +71,7 @@ import {
   type MarketSources,
 } from './raw-events'
 import type { IntradaySnapshotFailure, IntradaySnapshotQuery } from '../intraday/model'
+import { hasObservedEntryFeature } from './inputs'
 
 export interface KafkaMarketConfig {
   readonly webullBarsTopic?: string | undefined
@@ -363,6 +364,7 @@ export class KafkaMarketProjection extends Context.Service<
   KafkaMarketProjection,
   {
     readonly check: Effect.Effect<void, KafkaMarketFailure>
+    readonly hasEntryFeature: (query: IntradaySnapshotQuery) => Effect.Effect<boolean, KafkaMarketFailure>
     readonly read: (
       query: IntradaySnapshotQuery,
     ) => Effect.Effect<KafkaProjectionRead, KafkaMarketFailure | IntradaySnapshotFailure>
@@ -600,6 +602,7 @@ export const makeKafkaMarketProjection = (
     let bootstrap: KafkaBootstrapEvidence | undefined
     let positions: readonly KafkaPartitionPosition[] = []
     let ready = false
+    let closed = false
     let bootstrapDeadlineAtMs: number | null = null
     let lastFailure: KafkaMarketFailure | undefined
     let closeFailure: KafkaMarketFailure | undefined
@@ -1164,6 +1167,9 @@ export const makeKafkaMarketProjection = (
       owner,
       Effect.sync(() => {
         ownerClosing = true
+        closed = true
+        ready = false
+        lastFailure ??= failure('read', 'Kafka projection is stopped')
       }),
     )
     let memoPositions = positions
@@ -1176,7 +1182,7 @@ export const makeKafkaMarketProjection = (
           offsetMemo = []
         }
         offsetMemo.length = positions.length
-        return (!requireHistory || ready) && bootstrap !== undefined && lastFailure === undefined
+        return !closed && (!requireHistory || ready) && bootstrap !== undefined && lastFailure === undefined
           ? Effect.succeed({
               projection,
               consumerSequence: projectionConsumerSequence,
@@ -1202,7 +1208,13 @@ export const makeKafkaMarketProjection = (
                 return result
               }),
             })
-          : Effect.fail(lastFailure ?? failure('read', 'Kafka projection is rebuilding required history'))
+          : Effect.fail(
+              lastFailure ??
+                failure(
+                  'read',
+                  closed ? 'Kafka projection is stopped' : 'Kafka projection is rebuilding required history',
+                ),
+            )
       })
     return {
       startWakeups: (
@@ -1210,11 +1222,31 @@ export const makeKafkaMarketProjection = (
       ): Effect.Effect<void, KafkaMarketFailure, Scope.Scope> =>
         Effect.fail(failure('read', 'Market wakeups require the durable projection worker')),
       check: readCut(true).pipe(Effect.asVoid),
+      hasEntryFeature: (query: IntradaySnapshotQuery) =>
+        Effect.suspend(() => {
+          if (closed || !ready || bootstrap === undefined || lastFailure !== undefined)
+            return Effect.fail(
+              lastFailure ??
+                failure(
+                  'read',
+                  closed ? 'Kafka projection is stopped' : 'Kafka projection is rebuilding required history',
+                ),
+            )
+          const source = projection.sources.get(query.universeId)
+          if (
+            source === undefined ||
+            projection.availabilityMode !== 'observed' ||
+            bootstrap.epoch !== projection.epoch ||
+            bootstrap.observedAtMs > Date.parse(query.observedAt)
+          )
+            return Effect.succeed(false)
+          return Effect.succeed(hasObservedEntryFeature(projection, query))
+        }),
       read: readCut(true),
       readForLiquidation: readCut(false),
       status: Effect.sync(() => ({
         epoch: projection.epoch,
-        ready: ready && lastFailure === undefined,
+        ready: !closed && ready && lastFailure === undefined,
         sequence: projection.sequence,
         bootstrapDeadlineAtMs,
         ...(lastFailure === undefined ? {} : { failure: lastFailure.message }),
