@@ -461,10 +461,17 @@ jobs:
             pyrightconfig.scripts.strict.json
           )
           pids=()
-          for profile in "${profiles[@]}"; do
-            uv run --no-sync pyright --project "${profile}" > "${log_dir}/${profile}.log" 2>&1 &
-            pids+=($!)
-          done
+
+          uv run --no-sync pyright --project pyrightconfig.json > "${log_dir}/pyrightconfig.json.log" 2>&1 &
+          pids+=($!)
+          uv run --no-sync pyright --project pyrightconfig.alpha.json > "${log_dir}/pyrightconfig.alpha.json.log" 2>&1 &
+          pids+=($!)
+          uv run --no-sync pyright --project pyrightconfig.scripts.json > "${log_dir}/pyrightconfig.scripts.json.log" 2>&1 &
+          pids+=($!)
+          uv run --no-sync pyright --project pyrightconfig.alpha.strict.json > "${log_dir}/pyrightconfig.alpha.strict.json.log" 2>&1 &
+          pids+=($!)
+          uv run --no-sync pyright --project pyrightconfig.scripts.strict.json > "${log_dir}/pyrightconfig.scripts.strict.json.log" 2>&1 &
+          pids+=($!)
 
           failed=0
           for i in "${!profiles[@]}"; do

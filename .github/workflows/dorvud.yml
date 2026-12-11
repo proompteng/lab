@@ -39,16 +39,37 @@ jobs:
           cache: gradle
 
       - name: Run ktlint and Dorvud tests
-        run: >-
-          ./gradlew
-          --parallel
-          --build-cache
-          -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
-          ktlintCheck
-          :platform:test
-          :websockets:test
-          :technical-analysis:test
-          :technical-analysis-flink:test
-          :hyperliquid-feed:test
-          :webull-feed:test
+        shell: bash
         working-directory: services/dorvud
+        run: |
+          set -euo pipefail
+          log_file="$(mktemp "${RUNNER_TEMP:-/tmp}/dorvud-gradle.XXXXXX.log")"
+          trap 'rm -f "${log_file}"' EXIT
+
+          for attempt in 1 2 3; do
+            rc=0
+            ./gradlew \
+              --parallel \
+              --build-cache \
+              --max-workers=4 \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000 \
+              -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+              ktlintCheck \
+              :platform:test \
+              :websockets:test \
+              :technical-analysis:test \
+              :technical-analysis-flink:test \
+              :hyperliquid-feed:test \
+              :webull-feed:test 2>&1 | tee "${log_file}" || rc=$?
+            if [[ "${rc}" -eq 0 ]]; then
+              exit 0
+            fi
+            if [[ "${attempt}" -lt 3 ]] && grep -Eq 'Received status code (429|502|503|504) from server' "${log_file}"; then
+              backoff=$((attempt * 15))
+              echo "Gradle hit a transient repository HTTP error on attempt ${attempt}; retrying in ${backoff}s..." >&2
+              sleep "${backoff}"
+              continue
+            fi
+            exit "${rc}"
+          done
