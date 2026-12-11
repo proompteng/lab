@@ -14,6 +14,7 @@ import {
   planPositionSnapshot,
   selectLatestOrderVersions,
   validateStoredPositionSnapshot,
+  type OrderVersionDecision,
 } from './decisions'
 import { failExecutionStore, liftStoreDecision, runExecutionOperation } from './errors'
 import {
@@ -74,6 +75,18 @@ export const makeBrokerEventInterpreter = (
         if (inputs.some((input) => input.broker !== first.broker || input.accountId !== first.accountId)) {
           return yield* failExecutionStore('ingest', 'invariant', 'broker history spans multiple accounts')
         }
+        const inputSources = new Map<string, HistoryEventInput>()
+        for (const input of inputs) {
+          const previous = inputSources.get(input.sourceEventId)
+          if (previous !== undefined && (previous._tag !== input._tag || previous.contentHash !== input.contentHash)) {
+            return yield* failExecutionStore(
+              'ingest',
+              'conflict',
+              'broker source identity was reused with different content',
+            )
+          }
+          inputSources.set(input.sourceEventId, input)
+        }
 
         return yield* writerFence.transaction(
           Effect.gen(function* () {
@@ -89,19 +102,41 @@ export const makeBrokerEventInterpreter = (
                 row,
               ]),
             )
-            for (const input of latestOrderInputs) {
-              const version = yield* liftStoreDecision(
-                'ingest',
-                decideOrderVersion(input, currentOrders.get(input.order.brokerOrderId)),
-              )
-              if (version._tag === 'SupersedeOrderVersion')
-                return yield* failExecutionStore(
+            const latest = new Set<HistoryEventInput>(latestOrderInputs)
+            const orderVersions = new Map<HistoryEventInput, OrderVersionDecision['_tag']>()
+            const sourceIds = new Set<string>()
+            const equivalentSourceIds = new Set<string>()
+            for (const input of inputs) {
+              if (input._tag === 'Order') {
+                const version = yield* liftStoreDecision(
                   'ingest',
-                  'conflict',
-                  'broker history order is older than the retained provider version',
+                  decideOrderVersion(input, currentOrders.get(input.order.brokerOrderId)),
                 )
+                orderVersions.set(input, version._tag)
+                if (version._tag === 'RetainEquivalentOrderVersion') {
+                  equivalentSourceIds.add(input.sourceEventId)
+                  continue
+                }
+              }
+              sourceIds.add(input.sourceEventId)
             }
-            const sourceIds = [...new Set(inputs.map((input) => input.sourceEventId))]
+
+            // The retained version proves order contents but cannot rule out reuse of the exact REST source ID.
+            const aliasIds = [...equivalentSourceIds].filter((id) => !sourceIds.has(id))
+            const existingAliasRows =
+              aliasIds.length === 0
+                ? sql``
+                : sql`
+                  UNION ALL
+                  SELECT event.event_id, event.event_kind, event.normalized_content_hash AS content_hash,
+                    event.source_event_id, event.source_sequence::text AS source_sequence,
+                    historical_order.event_id IS NOT NULL AS payload_exists, false AS accounting_complete
+                  FROM broker_events AS event
+                  LEFT JOIN orders AS historical_order ON historical_order.event_id = event.event_id
+                  WHERE event.broker = ${first.broker}
+                    AND event.account_id = ${first.accountId}
+                    AND event.source_event_id IN ${sql.in(aliasIds)}
+                `
             const rows = yield* sql<Record<string, unknown>>`
               SELECT event.event_id, event.event_kind, event.normalized_content_hash AS content_hash,
                 event.source_event_id, event.source_sequence::text AS source_sequence,
@@ -121,12 +156,26 @@ export const makeBrokerEventInterpreter = (
                 ON historical_receipt.broker_event_id = event.event_id
               WHERE event.broker = ${first.broker}
                 AND event.account_id = ${first.accountId}
-                AND event.source_event_id IN ${sql.in(sourceIds)}
+                AND event.source_event_id IN ${sql.in([...sourceIds])}
+              ${existingAliasRows}
             `.pipe(Effect.flatMap(decodeHistoryEventRows))
             const bySourceId = new Map(rows.map((row) => [row.source_event_id, row]))
             const complete = new Set<string>()
             for (const input of inputs) {
               const row = bySourceId.get(input.sourceEventId)
+              const version = orderVersions.get(input)
+              // A stale non-latest input can only replay an exact durable row.
+              if (version === 'SupersedeOrderVersion' && (row === undefined || latest.has(input))) {
+                return yield* failExecutionStore(
+                  'ingest',
+                  'conflict',
+                  'broker history order is older than the retained provider version',
+                )
+              }
+              if (version === 'RetainEquivalentOrderVersion' && row === undefined) {
+                complete.add(input.sourceEventId)
+                continue
+              }
               const decision = yield* liftStoreDecision(
                 'ingest',
                 decideBrokerEventAppend(input, row === undefined ? [] : [row]),

@@ -30,6 +30,7 @@ import {
   ObservedStageOutcome,
   observedStageOutcomeAttribute,
   telemetryRuntimeConfig,
+  traceResourceAttributes,
   withObservedSpan,
   withObservedStage,
 } from './telemetry'
@@ -304,6 +305,141 @@ describe('Bayn telemetry', () => {
       podUid: '30593454-a2df-4b21-a94b-f97d0b89305b',
       instanceId: 'bayn-test-0',
     })
+  })
+
+  test('loads valid ExecutionBuild provenance onto trace resources only and omits partial or conflicting builds', async () => {
+    const sourceRevision = 'a'.repeat(40)
+    const imageRepository = 'registry.ide-newton.ts.net/lab/bayn'
+    const imageDigest = `sha256:${'b'.repeat(64)}`
+    const full = await Effect.runPromise(
+      telemetryRuntimeConfig('bayn-execution-controller').pipe(
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromUnknown({
+            BAYN_CODE_REVISION: ` ${sourceRevision} `,
+            BAYN_IMAGE_REPOSITORY: ` ${imageRepository} `,
+            BAYN_IMAGE_DIGEST: ` ${imageDigest} `,
+            POD_NAME: 'bayn-execution-controller-0',
+          }),
+        ),
+      ),
+    )
+    expect(full.executionBuild).toEqual({ sourceRevision, imageRepository, imageDigest })
+    expect(traceResourceAttributes(full)).toMatchObject({
+      'service.namespace': 'bayn',
+      'k8s.pod.name': 'bayn-execution-controller-0',
+      'bayn.execution_build.source_revision': sourceRevision,
+      'bayn.execution_build.image_repository': imageRepository,
+      'bayn.execution_build.image_digest': imageDigest,
+    })
+
+    const partial = await Effect.runPromise(
+      telemetryRuntimeConfig('bayn-execution-controller').pipe(
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromUnknown({
+            BAYN_CODE_REVISION: sourceRevision,
+            BAYN_IMAGE_REPOSITORY: imageRepository,
+            BAYN_IMAGE_DIGEST: 'not-a-digest',
+          }),
+        ),
+      ),
+    )
+    expect(partial.executionBuild).toBeUndefined()
+    expect(traceResourceAttributes(partial)).not.toHaveProperty('bayn.execution_build.image_digest')
+
+    expect(
+      traceResourceAttributes({
+        serviceName: 'bayn-execution-controller',
+        serviceVersion: 'c'.repeat(40),
+        executionBuild: { sourceRevision, imageRepository, imageDigest },
+      }),
+    ).not.toHaveProperty('bayn.execution_build.image_digest')
+
+    const directory = await mkdtemp(join(import.meta.dir, '.telemetry-exec-build-'))
+    try {
+      const built = await Bun.build({
+        entrypoints: [join(import.meta.dir, 'telemetry.ts')],
+        outdir: directory,
+        target: 'bun',
+        packages: 'external',
+        define: {
+          __BAYN_BUILD_SOURCE_REVISION__: JSON.stringify(sourceRevision),
+          __BAYN_BUILD_IMAGE_REPOSITORY__: JSON.stringify(imageRepository),
+        },
+      })
+      expect(built.success).toBe(true)
+      const published: typeof import('./telemetry') = await import(pathToFileURL(join(directory, 'telemetry.js')).href)
+      const config = await Effect.runPromise(
+        published.telemetryRuntimeConfig('bayn-execution-controller').pipe(
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromUnknown({
+              BAYN_CODE_REVISION: 'f'.repeat(40),
+              BAYN_IMAGE_REPOSITORY: 'registry.spoof.example/bayn',
+              BAYN_IMAGE_DIGEST: imageDigest,
+            }),
+          ),
+        ),
+      )
+      expect(config.executionBuild).toEqual({ sourceRevision, imageRepository, imageDigest })
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('exports ExecutionBuild provenance in OTLP trace protobuf without adding image digest to metric labels', async () => {
+    const sourceRevision = 'a'.repeat(40)
+    const imageRepository = 'registry.ide-newton.ts.net/lab/bayn'
+    const imageDigest = `sha256:${'d'.repeat(64)}`
+    const received = new Map<string, Buffer>()
+    const server = createServer((request, response) => {
+      const chunks: Uint8Array[] = []
+      request.on('data', (chunk: Uint8Array) => chunks.push(chunk))
+      request.on('end', () => {
+        received.set(request.url ?? '', Buffer.concat(chunks))
+        response.writeHead(200).end()
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('telemetry test server did not bind TCP')
+    const options = {
+      serviceName: 'bayn-execution-controller',
+      serviceVersion: sourceRevision,
+      executionBuild: { sourceRevision, imageRepository, imageDigest },
+      endpoint: `http://127.0.0.1:${address.port}/v1/traces`,
+      metricsEndpoint: `http://127.0.0.1:${address.port}/otlp/v1/metrics`,
+    }
+    try {
+      await Effect.runPromise(
+        Effect.void.pipe(
+          withObservedStage('bayn.alpaca.mutation'),
+          Effect.provide(Layer.mergeAll(makeTelemetryRuntimeLayer(options), makeMetricsRuntimeLayer(options))),
+          Effect.provideService(Metric.MetricRegistry, new Map()),
+        ),
+      )
+      const traceBody = received.get('/v1/traces')
+      const metricsBody = received.get('/otlp/v1/metrics')
+      expect(traceBody).toBeDefined()
+      expect(metricsBody).toBeDefined()
+      for (const field of [
+        'bayn.execution_build.source_revision',
+        'bayn.execution_build.image_repository',
+        'bayn.execution_build.image_digest',
+        sourceRevision,
+        imageRepository,
+        imageDigest,
+      ]) {
+        expect(traceBody?.includes(Buffer.from(field)), field).toBe(true)
+      }
+      expect(metricsBody?.includes(Buffer.from('bayn.execution_build.image_digest'))).toBe(false)
+      expect(metricsBody?.includes(Buffer.from(imageDigest))).toBe(false)
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((cause) => (cause === undefined ? resolve() : reject(cause))),
+      )
+    }
   })
 
   test('accepts only an uncredentialed HTTP(S) OTLP traces endpoint', () => {

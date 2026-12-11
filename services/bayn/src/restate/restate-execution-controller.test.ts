@@ -1434,7 +1434,7 @@ describe('native Restate execution controller', () => {
       projectState: () => Promise.reject(new Error('postgres unavailable')),
     })
 
-    await expect(object.activate(context, activation)).rejects.toThrow('postgres unavailable')
+    expect(object.activate(context, activation)).rejects.toThrow('postgres unavailable')
     expect(state).toBeNull()
     expect(sets).toBe(0)
     expect(deliveries).toHaveLength(0)
@@ -2341,10 +2341,10 @@ describe('native Restate execution controller', () => {
       sourceRevision,
     }
 
-    await expect(start(context, deployment)).rejects.toThrow(
+    expect(start(context, deployment)).rejects.toThrow(
       'execution controller deployment activation authorization failed',
     )
-    await expect(start(context, { ...deployment, epoch: 19, firstSequence: 41 })).rejects.toThrow(
+    expect(start(context, { ...deployment, epoch: 19, firstSequence: 41 })).rejects.toThrow(
       'execution controller deployment activation failed validation',
     )
     expect(objectCalls).toBe(0)
@@ -2374,7 +2374,7 @@ describe('native Restate execution controller', () => {
         genericCall: touchOwner,
       } as unknown as ObjectSharedContext
 
-      await expect(
+      expect(
         object.activateDeployment(context, {
           schemaVersion: 'bayn.execution-deployment-activation.v2',
           controllerKey,

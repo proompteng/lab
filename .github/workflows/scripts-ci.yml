@@ -51,6 +51,18 @@ on:
       - 'docs/agents/leader-election-design.md'
       - 'docs/agents/agentctl-cli-design.md'
       - 'docs/documentation-authority.md'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'skills/**'
+      - '.agents/skills/**'
+      - 'package.json'
+      - '**/package.json'
+      - 'packages/schematic/src/docker/index.ts'
+      - 'docs/repository-cleanup-todo.md'
+      - 'docs/jangar/self-hosted-model-kubevirt-talos.md'
+      - 'docs/bayn/archive/README.md'
+      - 'devices/galactic/omni/**'
+      - 'services/bayn/src/**'
       - 'docs/runbooks/rook-ceph-client-ops-performance.md'
       - 'docs/nix-enabled-app-build-performance-rollout-plan.md'
       - 'devices/galactic/docs/bootstrap-argocd.md'
@@ -120,6 +132,18 @@ on:
       - 'docs/agents/leader-election-design.md'
       - 'docs/agents/agentctl-cli-design.md'
       - 'docs/documentation-authority.md'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'skills/**'
+      - '.agents/skills/**'
+      - 'package.json'
+      - '**/package.json'
+      - 'packages/schematic/src/docker/index.ts'
+      - 'docs/repository-cleanup-todo.md'
+      - 'docs/jangar/self-hosted-model-kubevirt-talos.md'
+      - 'docs/bayn/archive/README.md'
+      - 'devices/galactic/omni/**'
+      - 'services/bayn/src/**'
       - 'docs/runbooks/rook-ceph-client-ops-performance.md'
       - 'docs/nix-enabled-app-build-performance-rollout-plan.md'
       - 'devices/galactic/docs/bootstrap-argocd.md'
@@ -152,18 +176,38 @@ jobs:
       node-version: 24.11.1
       install-command: |
         set -euo pipefail
-        sudo apt-get update
-        sudo apt-get install --yes lua5.4
-        curl --fail --location --silent --show-error --retry 3 https://github.com/prometheus/prometheus/releases/download/v3.5.0/prometheus-3.5.0.linux-amd64.tar.gz --output "${RUNNER_TEMP}/prometheus.tar.gz"
-        echo "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  ${RUNNER_TEMP}/prometheus.tar.gz" | sha256sum --check --strict
-        tar --extract --gzip --file "${RUNNER_TEMP}/prometheus.tar.gz" --directory "${RUNNER_TEMP}" prometheus-3.5.0.linux-amd64/promtool
+        (
+          sudo apt-get update -qq
+          sudo apt-get install --yes --no-install-recommends lua5.4
+        ) &
+        pid_apt=$!
+        (
+          curl --fail --location --silent --show-error --retry 3 https://github.com/prometheus/prometheus/releases/download/v3.5.0/prometheus-3.5.0.linux-amd64.tar.gz --output "${RUNNER_TEMP}/prometheus.tar.gz"
+          echo "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  ${RUNNER_TEMP}/prometheus.tar.gz" | sha256sum --check --strict
+          tar --extract --gzip --file "${RUNNER_TEMP}/prometheus.tar.gz" --directory "${RUNNER_TEMP}" prometheus-3.5.0.linux-amd64/promtool
+        ) &
+        pid_prom=$!
+        (
+          curl --fail --location --silent --show-error --retry 3 https://github.com/grafana/alloy/releases/download/v1.22.0/alloy-linux-amd64.zip --output "${RUNNER_TEMP}/alloy.zip"
+          echo "62d177feb18c9b6ffd636c8273aa82a6afc75a507d096ff951749df23c3176f9  ${RUNNER_TEMP}/alloy.zip" | sha256sum --check --strict
+          unzip -q "${RUNNER_TEMP}/alloy.zip" -d "${RUNNER_TEMP}/alloy"
+        ) &
+        pid_alloy=$!
+        (
+          bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/scripts --filter @proompteng/agents --filter @proompteng/bumba --filter @proompteng/temporal-bun-sdk
+          bun run --filter @proompteng/temporal-bun-sdk build
+        ) &
+        pid_bun=$!
+        status=0
+        wait "${pid_apt}" || status=1
+        wait "${pid_prom}" || status=1
+        wait "${pid_alloy}" || status=1
+        wait "${pid_bun}" || status=1
+        if [[ "${status}" -ne 0 ]]; then
+          exit "${status}"
+        fi
         sudo install "${RUNNER_TEMP}/prometheus-3.5.0.linux-amd64/promtool" /usr/local/bin/promtool
-        curl --fail --location --silent --show-error --retry 3 https://github.com/grafana/alloy/releases/download/v1.22.0/alloy-linux-amd64.zip --output "${RUNNER_TEMP}/alloy.zip"
-        echo "62d177feb18c9b6ffd636c8273aa82a6afc75a507d096ff951749df23c3176f9  ${RUNNER_TEMP}/alloy.zip" | sha256sum --check --strict
-        unzip -q "${RUNNER_TEMP}/alloy.zip" -d "${RUNNER_TEMP}/alloy"
         sudo install "${RUNNER_TEMP}/alloy/alloy-linux-amd64" /usr/local/bin/alloy
-        bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/scripts --filter @proompteng/agents --filter @proompteng/bumba --filter @proompteng/temporal-bun-sdk
-        bun run --filter @proompteng/temporal-bun-sdk build
       lint-command: bun run --filter @proompteng/scripts lint
       oxlint-command: bun run --cwd packages/scripts lint:oxlint
       oxlint-type-command: bun run --cwd packages/scripts lint:oxlint:type

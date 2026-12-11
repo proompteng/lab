@@ -1,3 +1,4 @@
+import nativeArrivalWriteThroughput from '../../migrations/0239_native_arrival_write_throughput'
 import researchWriterGrants from '../../migrations/0238_research_writer_grants'
 import mutationEventExecutionBuild from '../../migrations/0237_mutation_event_execution_build'
 import intradayAlphaV3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_settlement'
@@ -239,6 +240,7 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '239_native_arrival_write_throughput': nativeArrivalWriteThroughput,
   '238_research_writer_grants': researchWriterGrants,
   '237_mutation_event_execution_build': mutationEventExecutionBuild,
   '235_alpha_baseline_regular_session': alphaBaselineRegularSession,

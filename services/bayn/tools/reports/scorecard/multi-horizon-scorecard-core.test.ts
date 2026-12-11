@@ -1743,3 +1743,57 @@ test('bundled bayn-daily-scorecard executes only its own CLI entrypoint without 
     await rm(root, { force: true, recursive: true })
   }
 })
+
+test('CLI --session requires --postgres and validates ISO dates', async () => {
+  const run = (argv: string[]) =>
+    Effect.runPromise(
+      runScorecard(argv).pipe(
+        // @effect-diagnostics-next-line strictEffectProvide:off -- test runtime boundary
+        Effect.provide(Layer.merge(NodeFileSystem.layer, ConfigProvider.layer(ConfigProvider.fromUnknown({})))),
+        Effect.result,
+      ),
+    )
+
+  const withoutPostgres = await run([
+    '--intraday-dir',
+    '/tmp/intraday',
+    '--session',
+    '2026-12-10',
+    '--macro-core-dir',
+    '/tmp/core',
+    '--macro-canary-dir',
+    '/tmp/canary',
+  ])
+  expect(Result.isFailure(withoutPostgres)).toBe(true)
+  if (Result.isFailure(withoutPostgres)) {
+    expect(Redacted.value(withoutPostgres.failure.cause)).toEqual({ _tag: 'InvalidSessionOption' })
+  }
+
+  const invalidDate = await run([
+    '--postgres',
+    '--session',
+    'not-a-date',
+    '--macro-core-dir',
+    '/tmp/core',
+    '--macro-canary-dir',
+    '/tmp/canary',
+  ])
+  expect(Result.isFailure(invalidDate)).toBe(true)
+  if (Result.isFailure(invalidDate)) {
+    expect(invalidDate.failure.message).toContain('--postgres [--session YYYY-MM-DD]')
+  }
+
+  const validPostgresSession = await run([
+    '--postgres',
+    '--session',
+    '2026-12-10',
+    '--macro-core-dir',
+    '/tmp/core',
+    '--macro-canary-dir',
+    '/tmp/canary',
+  ])
+  expect(Result.isFailure(validPostgresSession)).toBe(true)
+  if (Result.isFailure(validPostgresSession)) {
+    expect(validPostgresSession.failure.message).toBe('Invalid PAPER audit account binding')
+  }
+})
