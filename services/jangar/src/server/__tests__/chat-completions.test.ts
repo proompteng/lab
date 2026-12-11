@@ -970,8 +970,8 @@ describe('chat completions handler', () => {
         turnId: 'turn-1',
         threadId: 'thread-1',
         stream: (async function* () {
-          await new Promise<void>((resolve) => {
-            releaseStream = resolve
+          yield* await new Promise<[]>((resolve) => {
+            releaseStream = () => resolve([])
           })
         })(),
       })),
