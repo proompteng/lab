@@ -135,7 +135,11 @@ const inventoryFor = (data: ReturnType<typeof fixture>, sessionDate = data.input
   }
 }
 
-const fixture = (transientStopAfterMs?: number, partialExitAfterMs?: number, maximumHoldingMinutes = 15) => {
+const fixture = (
+  transientStopAfterMs?: number,
+  partialExitAfterMs?: number,
+  maximumHoldingMinutes: number = defaultJevProtocolDocument.maximumHoldingMinutes,
+) => {
   const base = nativeJevFixture(JevPurpose.Entry, undefined, 'jev-native-test', {
     ...defaultJevProtocolDocument,
     maximumHoldingMinutes,
@@ -187,7 +191,7 @@ const fixture = (transientStopAfterMs?: number, partialExitAfterMs?: number, max
   let offset = events
     .filter((e) => e.record.topic === original.sourceTopic && e.record.partition === original.sourcePartition)
     .reduce((maximum, e) => (BigInt(e.record.offset) > maximum ? BigInt(e.record.offset) : maximum), 0n)
-  for (let t = at + 100; t < at + 16 * 60_000; t += 5000) {
+  for (let t = at + 100; t < at + (maximumHoldingMinutes + 1) * 60_000; t += 5000) {
     const quote = {
       ...original,
       sourceOffset: String(++offset),
@@ -1195,7 +1199,10 @@ test('offline command reproduces native observations, prices shared lifecycle on
       expect(report.pairs[0]?.jev?.fills[0]?.observedAt).toBe(report.pairs[0]?.delayedMomentum?.fills[0]?.observedAt)
       expect(report.pairs[0]?.jev?.status).toBe('RESOLVED')
       expect(report.pairs[0]?.jev?.episodes[0]?.exitedAtMs).toBe(
-        Date.parse(report.observations[0]?.decidedAt ?? '') + 100 + 15 * 60_000 + 100,
+        Date.parse(report.observations[0]?.decidedAt ?? '') +
+          100 +
+          defaultJevProtocolDocument.maximumHoldingMinutes * 60_000 +
+          100,
       )
       expect(report.summary.completion).toBe('INCOMPLETE')
       expect(report.summary.means.selectionBudgetReturnBps).toBeNull()
@@ -3755,8 +3762,9 @@ const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
       const nextObserved = observedAts[index + 1]
       const nextObservedMs = nextObserved === undefined ? undefined : Date.parse(nextObserved)
       if (nextObservedMs !== at) {
+        const holdTailMs = (defaultJevProtocolDocument.maximumHoldingMinutes + 1) * 60_000
         const nextBatchAt =
-          nextObservedMs === undefined ? at + 16 * 60_000 : Math.min(at + 16 * 60_000, nextObservedMs - 60_000)
+          nextObservedMs === undefined ? at + holdTailMs : Math.min(at + holdTailMs, nextObservedMs - 60_000)
         const tailLimit = spec.coverageEndMs === undefined ? nextBatchAt : Math.min(nextBatchAt, spec.coverageEndMs)
         if (spec.sameMsPostCutArrival !== false && at <= tailLimit) {
           appendQuote(at, 1, at)

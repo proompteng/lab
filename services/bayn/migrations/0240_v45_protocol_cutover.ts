@@ -131,5 +131,21 @@ export default Effect.gen(function* () {
           CASE WHEN guard='enforce_staged_dispatch_claim()'::regprocedure THEN quote_literal(successor)
           ELSE quote_literal(predecessor) || ', ' || quote_literal(successor) END);
       END LOOP;
+
+      SELECT pg_get_functiondef('system_strategy_bound_registration_valid(json)'::regprocedure) INTO STRICT definition;
+      IF strpos(definition, $old$AND binding #>> '{parameters,schemaVersion}'=expected_schema$old$) = 0
+          OR strpos(definition, $old$AND binding #>> '{strategy,parameterSchemaVersion}'=expected_schema$old$) = 0 THEN
+        RAISE EXCEPTION 'unexpected strategy-bound registration validator predecessor' USING ERRCODE='55000';
+      END IF;
+      definition := replace(
+        definition,
+        $old$AND binding #>> '{parameters,schemaVersion}'=expected_schema$old$,
+        $new$AND ((engine='JEV_V44' AND binding #>> '{parameters,schemaVersion}' IN ('bayn.jev.protocol.v44','bayn.jev.protocol.v45')) OR binding #>> '{parameters,schemaVersion}'=expected_schema)$new$
+      );
+      EXECUTE replace(
+        definition,
+        $old$AND binding #>> '{strategy,parameterSchemaVersion}'=expected_schema$old$,
+        $new$AND binding #>> '{strategy,parameterSchemaVersion}'=binding #>> '{parameters,schemaVersion}'$new$
+      );
     END $migration$`
 })

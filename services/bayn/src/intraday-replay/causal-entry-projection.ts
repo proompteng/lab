@@ -1249,7 +1249,8 @@ export const runCausalEntryProjection = (raw: unknown, arrivalsPath: string, cap
       )
       const manifest = native.snapshot.manifest
       if (
-        native.protocol.schemaVersion !== 'bayn.jev.protocol.v44' ||
+        (native.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
+          native.protocol.schemaVersion !== 'bayn.jev.protocol.v45') ||
         manifest.schemaVersion !== 'bayn.streaming-market-snapshot.v1' ||
         manifest.feed !== 'iex' ||
         manifest.delayClass !== 'real_time_exchange_only' ||
@@ -1260,7 +1261,7 @@ export const runCausalEntryProjection = (raw: unknown, arrivalsPath: string, cap
       )
         return yield* fail(
           CausalProjectionFailureCode.DecisionEvidenceMismatch,
-          'Causal projection request does not bind a unique v44 IEX equity observation',
+          'Causal projection request does not bind a unique v44 or v45 IEX equity observation',
         )
       seenBatches.add(batchPlan.batchId)
 
