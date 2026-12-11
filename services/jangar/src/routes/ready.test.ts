@@ -453,7 +453,7 @@ const buildAgentsControlPlaneStatusSnapshot = (overrides: Record<string, unknown
     },
     rollout_health: rolloutHealth,
     namespaces: [{ namespace, status: 'healthy', degraded_components: [] }],
-    ...((overrides.controlPlaneStatus as Record<string, unknown> | undefined) ?? {}),
+    ...(overrides.controlPlaneStatus as Record<string, unknown> | undefined),
   }
 
   return {
