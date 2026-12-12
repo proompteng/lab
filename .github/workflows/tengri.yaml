@@ -6,7 +6,6 @@ on:
       - main
     paths:
       - 'apps/landing/**'
-      - 'packages/backend/**'
       - 'packages/design/**'
       - 'services/nanoagent/**'
       - 'services/tengri/**'
@@ -41,7 +40,7 @@ jobs:
           workflow: .github/workflows/tengri.yaml
           dependency-aware-push: 'true'
           workspaces: |
-            desktop: ['', 'apps/landing', 'packages/backend', 'packages/design']
+            desktop: ['', 'apps/landing', 'packages/design']
 
   browser:
     needs: changes
@@ -65,7 +64,6 @@ jobs:
           bun install --frozen-lockfile --ignore-scripts
           --filter @proompteng/source
           --filter landing
-          --filter @proompteng/backend
           --filter @proompteng/design
 
       - name: Install Chromium
