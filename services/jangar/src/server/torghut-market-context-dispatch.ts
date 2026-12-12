@@ -24,7 +24,6 @@ export type MarketContextDispatchSettings = {
   onDemandDispatchPriorityClassName: string
   onDemandDispatchCallbackUrl: string
   onDemandDispatchTtlSeconds: number
-  batchTradingStatusUrl: string
   onDemandDispatchRepository: string
   onDemandDispatchBaseBranch: string
   onDemandDispatchHeadBranch: string

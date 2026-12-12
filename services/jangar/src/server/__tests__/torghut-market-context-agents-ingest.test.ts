@@ -343,7 +343,7 @@ describe('ingestMarketContextProviderResult', () => {
       clearMarketContextCache,
     }))
 
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ market_session_open: true }) }))
+    vi.stubEnv('JANGAR_MARKET_CONTEXT_BATCH_REQUIRE_OPEN_SESSION', 'false')
 
     const { ingestMarketContextProviderResult } = await import('../torghut-market-context-agents')
     const result = await ingestMarketContextProviderResult({
@@ -559,67 +559,67 @@ describe('ingestMarketContextProviderResult', () => {
     ).rejects.toThrow('items[0].riskFlags[1] must be a non-empty string')
   })
 
-  it.each([
-    ['closed', false, false],
-    ['unknown', null, false],
-    ['retired', true, true],
-  ] as const)('skips batch persistence when the market session is %s', async (_name, marketOpen, retired) => {
-    const tracker = buildInsertTracker()
-    const clearMarketContextCache = vi.fn()
-    const recordBatchRun = vi.fn()
-    const recordBatchRunDurationMs = vi.fn()
-    const recordBatchRunSymbols = vi.fn()
+  it.each(['false', 'true'])(
+    'blocks batches with no active session source even with retirement set to %s',
+    async (retired) => {
+      const tracker = buildInsertTracker()
+      const clearMarketContextCache = vi.fn()
+      const recordBatchRun = vi.fn()
+      const recordBatchRunDurationMs = vi.fn()
+      const recordBatchRunSymbols = vi.fn()
 
-    vi.doMock('~/server/db', () => ({
-      getDb: () => tracker.db,
-    }))
-    vi.doMock('~/server/kysely-migrations', () => ({
-      ensureMigrations: async () => undefined,
-    }))
-    vi.doMock('~/server/torghut-market-context', () => ({
-      clearMarketContextCache,
-    }))
-    vi.doMock('~/server/metrics', () => ({
-      recordTorghutMarketContextBatchFreshnessLagSeconds: vi.fn(),
-      recordTorghutMarketContextBatchRun: recordBatchRun,
-      recordTorghutMarketContextBatchRunDurationMs: recordBatchRunDurationMs,
-      recordTorghutMarketContextBatchRunSymbols: recordBatchRunSymbols,
-    }))
-    vi.stubEnv('JANGAR_TORGHUT_LEGACY_RETIRED', String(retired))
-    const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ market_session_open: marketOpen }) })
-    vi.stubGlobal('fetch', fetch)
-    const skipped = marketOpen === false ? 'market_closed' : 'market_session_unavailable'
+      vi.doMock('~/server/db', () => ({
+        getDb: () => tracker.db,
+      }))
+      vi.doMock('~/server/kysely-migrations', () => ({
+        ensureMigrations: async () => undefined,
+      }))
+      vi.doMock('~/server/torghut-market-context', () => ({
+        clearMarketContextCache,
+      }))
+      vi.doMock('~/server/metrics', () => ({
+        recordTorghutMarketContextBatchFreshnessLagSeconds: vi.fn(),
+        recordTorghutMarketContextBatchRun: recordBatchRun,
+        recordTorghutMarketContextBatchRunDurationMs: recordBatchRunDurationMs,
+        recordTorghutMarketContextBatchRunSymbols: recordBatchRunSymbols,
+      }))
+      vi.stubEnv('JANGAR_TORGHUT_LEGACY_RETIRED', String(retired))
+      vi.stubEnv('JANGAR_MARKET_CONTEXT_BATCH_TRADING_STATUS_URL', 'http://retired.invalid/trading/status')
+      const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ market_session_open: true }) })
+      vi.stubGlobal('fetch', fetch)
+      const skipped = 'market_session_unavailable'
 
-    const { ingestMarketContextProviderResult } = await import('../torghut-market-context-agents')
-    const result = await ingestMarketContextProviderResult({
-      domain: 'news',
-      runStatus: 'succeeded',
-      requestId: 'batch-closed-1',
-      items: [
-        {
-          symbol: 'AAPL',
-          asOfUtc: '2026-02-26T12:00:00.000Z',
-          sourceCount: 0,
-          qualityScore: 0,
-          payload: { summary: 'noop' },
-        },
-      ],
-    })
+      const { ingestMarketContextProviderResult } = await import('../torghut-market-context-agents')
+      const result = await ingestMarketContextProviderResult({
+        domain: 'news',
+        runStatus: 'succeeded',
+        requestId: 'batch-closed-1',
+        items: [
+          {
+            symbol: 'AAPL',
+            asOfUtc: '2026-02-26T12:00:00.000Z',
+            sourceCount: 0,
+            qualityScore: 0,
+            payload: { summary: 'noop' },
+          },
+        ],
+      })
 
-    expect(result).toMatchObject({
-      ok: true,
-      domain: 'news',
-      requestId: 'batch-closed-1',
-      skipped,
-    })
-    expect(tracker.tableCalls).toEqual(['torghut_market_context_runs', 'torghut_market_context_run_events'])
-    expect(clearMarketContextCache).not.toHaveBeenCalled()
-    if (retired) expect(fetch).not.toHaveBeenCalled()
-    expect(recordBatchRun).toHaveBeenCalledWith({
-      domain: 'news',
-      outcome: `skipped_${skipped}`,
-    })
-    expect(recordBatchRunDurationMs).toHaveBeenCalledOnce()
-    expect(recordBatchRunSymbols).toHaveBeenCalledTimes(3)
-  })
+      expect(result).toMatchObject({
+        ok: true,
+        domain: 'news',
+        requestId: 'batch-closed-1',
+        skipped,
+      })
+      expect(tracker.tableCalls).toEqual(['torghut_market_context_runs', 'torghut_market_context_run_events'])
+      expect(clearMarketContextCache).not.toHaveBeenCalled()
+      expect(fetch).not.toHaveBeenCalled()
+      expect(recordBatchRun).toHaveBeenCalledWith({
+        domain: 'news',
+        outcome: `skipped_${skipped}`,
+      })
+      expect(recordBatchRunDurationMs).toHaveBeenCalledOnce()
+      expect(recordBatchRunSymbols).toHaveBeenCalledTimes(3)
+    },
+  )
 })
