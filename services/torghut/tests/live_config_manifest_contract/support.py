@@ -11,8 +11,6 @@ from yaml import safe_load, safe_load_all
 
 from app.config import Settings
 from app.trading.llm.dspy_programs.runtime import DSPyReviewRuntime
-from app.trading.tigerbeetle_journal import SOURCE_TYPE_EXECUTION_ORDER_EVENT
-from scripts import run_tigerbeetle_journal_cron as tigerbeetle_journal_runner
 
 _RESEARCHED_CHIP_TECH_UNIVERSE = (
     "NVDA",
@@ -103,51 +101,13 @@ def _load_yaml_mappings(relative_path: str) -> list[dict[str, object]]:
     return manifests
 
 
-def _load_torghut_knative_manifest() -> dict[str, object]:
-    return _load_yaml_mapping("argocd/applications/torghut/knative-service.yaml")
-
-
 def _load_torghut_clickhouse_manifest() -> dict[str, object]:
     return _load_yaml_mapping(
         "argocd/applications/torghut/clickhouse/clickhouse-cluster.yaml"
     )
 
 
-def _load_knative_env(relative_path: str) -> dict[str, object]:
-    manifest = _load_yaml_mapping(relative_path)
-    containers = (
-        manifest.get("spec", {})
-        .get("template", {})
-        .get("spec", {})
-        .get("containers", [])
-    )
-    if not containers:
-        raise AssertionError(f"{relative_path} missing spec.template.spec.containers")
-
-    first_container = containers[0]
-    env_entries = first_container.get("env", [])
-    env: dict[str, object] = {}
-    for item in env_entries:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name")
-        if not isinstance(name, str):
-            continue
-        if "value" in item:
-            raw_value = item["value"]
-            env[name] = (
-                raw_value
-                if isinstance(raw_value, str)
-                else ""
-                if raw_value is None
-                else str(raw_value)
-            )
-        elif "valueFrom" not in item:
-            env[name] = ""
-    return env
-
-
-def _load_knative_template_spec(relative_path: str) -> Mapping[str, object]:
+def _load_pod_template_spec(relative_path: str) -> Mapping[str, object]:
     manifest = _load_yaml_mapping(relative_path)
     return cast(
         Mapping[str, object],
@@ -155,16 +115,12 @@ def _load_knative_template_spec(relative_path: str) -> Mapping[str, object]:
     )
 
 
-def _load_knative_container(relative_path: str) -> Mapping[str, object]:
-    template_spec = _load_knative_template_spec(relative_path)
+def load_pod_container(relative_path: str) -> Mapping[str, object]:
+    template_spec = _load_pod_template_spec(relative_path)
     containers = cast(list[Mapping[str, object]], template_spec.get("containers", []))
     if not containers:
         raise AssertionError(f"{relative_path} missing spec.template.spec.containers")
     return containers[0]
-
-
-def _load_torghut_knative_env() -> dict[str, object]:
-    return _load_knative_env("argocd/applications/torghut/knative-service.yaml")
 
 
 def _load_torghut_feature_flags() -> dict[str, object]:
@@ -216,21 +172,6 @@ def _load_torghut_strategy_catalog() -> list[dict[str, object]]:
         for item in strategies
         if isinstance(item, Mapping)
     ]
-
-
-def _load_cronjob_container(
-    relative_path: str,
-) -> tuple[Mapping[str, object], Mapping[str, object]]:
-    manifest = _load_yaml_mapping(relative_path)
-    spec = cast(Mapping[str, object], manifest.get("spec", {}))
-    job_template = cast(Mapping[str, object], spec.get("jobTemplate", {}))
-    job_spec = cast(Mapping[str, object], job_template.get("spec", {}))
-    template = cast(Mapping[str, object], job_spec.get("template", {}))
-    pod_spec = cast(Mapping[str, object], template.get("spec", {}))
-    containers = cast(list[Mapping[str, object]], pod_spec.get("containers", []))
-    if not containers:
-        raise AssertionError(f"{relative_path} missing job container")
-    return spec, containers[0]
 
 
 def _load_job_container(
@@ -409,7 +350,6 @@ __all__: tuple[str, ...] = (
     "Iterable",
     "Mapping",
     "Path",
-    "SOURCE_TYPE_EXECUTION_ORDER_EVENT",
     "Settings",
     "TestCase",
     "ValidationError",
@@ -426,15 +366,11 @@ __all__: tuple[str, ...] = (
     "_container_env",
     "_csv_symbols",
     "_csv_values",
-    "_load_cronjob_container",
     "_load_job_container",
-    "_load_knative_container",
-    "_load_knative_env",
-    "_load_knative_template_spec",
+    "load_pod_container",
+    "_load_pod_template_spec",
     "_load_torghut_clickhouse_manifest",
     "_load_torghut_feature_flags",
-    "_load_torghut_knative_env",
-    "_load_torghut_knative_manifest",
     "_load_torghut_strategy_catalog",
     "_load_yaml_mapping",
     "_load_yaml_mappings",
@@ -447,5 +383,4 @@ __all__: tuple[str, ...] = (
     "load_yaml_mapping",
     "safe_load",
     "safe_load_all",
-    "tigerbeetle_journal_runner",
 )
