@@ -352,7 +352,7 @@ test('full overlap retry skips insert trigger, verifies every ordinal, and emits
   expect(db.getLogicalEmitCount()).toBe(1)
 })
 
-test('splits INSERT batches at 48 chunks or 4 MiB and rejects duplicate ordinals before SQL writes', async () => {
+test('splits INSERT batches at 32 chunks or 4 MiB and rejects duplicate ordinals before SQL writes', async () => {
   const db = makeInMemoryArrivalSql()
   const store = makeNativeArrivalStore(db.sql)
   const chunks = []
@@ -364,7 +364,7 @@ test('splits INSERT batches at 48 chunks or 4 MiB and rejects duplicate ordinals
   }
 
   await Effect.runPromise(store.append(chunks))
-  expect(db.insertBatchSizes).toEqual([48, 48, 4])
+  expect(db.insertBatchSizes).toEqual([32, 32, 32, 4])
   expect(db.selectOrdinals).toHaveLength(1)
   expect(db.selectOrdinals[0]).toHaveLength(100)
 
