@@ -787,6 +787,11 @@ build lineage. It has no calendar expiry and does not need a daily rotation. Eve
 separate durable cycle with its own entry cutoff, forced-flatten window, risk budget, reconciliation gate, and terminal
 state. Rotate the mandate only when one of its bound identities changes.
 
+Derive `riskPolicyHash` from the approved policy for the exact sandbox account and strategy universe.
+The image's `executionRiskPolicyHash` uses the synthetic account `build-contract` for reproducible builds.
+Copying it into a mandate fails account binding with `build-contract-risk-policy`. Keep existing restrictions
+in place and verify the request through the held OBSERVE validator before proposing any rotation.
+
 Rotate the sealed request and its identity annotation together. Kargo derives the build lineage and activation
 generation from the reviewed Secret and the promoted build. Argo replaces the Secret in wave `-2`, rolls the controller in wave `-1`, and runs the idempotent activation hook in
 wave `0` alongside the broker feed. The read-only status service rolls in wave `1`. If the previous revision still owns
