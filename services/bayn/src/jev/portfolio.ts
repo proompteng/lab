@@ -21,6 +21,7 @@ import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
 import { actualAlphaProtectionPrices } from '../strategy/intraday-alpha/exit-plan'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
+import { SessionStoppedSidesSchema } from './session-stop-cooldown'
 import {
   isIntradayAlphaExitPlan,
   isShortExitPlan,
@@ -56,6 +57,7 @@ const Base = Schema.Union([
     purpose: Schema.Literal(JevPurpose.Entry),
     brokerState: ReconciledStateSchema,
     concurrentDisjointPositions: Schema.optionalKey(Schema.Literal(true)),
+    sessionStoppedSides: Schema.optionalKey(SessionStoppedSidesSchema),
   }),
   Schema.Struct({
     purpose: Schema.Literal(JevPurpose.Manage),

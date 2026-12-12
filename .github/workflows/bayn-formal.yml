@@ -7,40 +7,6 @@ permissions:
   contents: read
 
 jobs:
-  tla:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - name: Download pinned Temurin 21.0.9 archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --fail --location --retry 3 \
-            --output "$RUNNER_TEMP/temurin-21.0.9.tar.gz" \
-            https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.9%2B10/OpenJDK21U-jdk_x64_linux_hotspot_21.0.9_10.tar.gz
-          echo "810d3773df7e0d6c4394e4e244b264c8b30e0b05a0acf542d065fd78a6b65c2f  $RUNNER_TEMP/temurin-21.0.9.tar.gz" | sha256sum --check
-      - uses: actions/setup-java@v5
-        with:
-          distribution: jdkfile
-          jdk-file: ${{ runner.temp }}/temurin-21.0.9.tar.gz
-          java-version: 21.0.9
-          architecture: x64
-      - name: Install TypeScript dependencies
-        run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
-      - name: Check TLA+ safety, liveness, fault detection and production conformance
-        env:
-          BAYN_TLA_OUTPUT_DIR: ${{ runner.temp }}/bayn-tla
-        run: bun run --filter @proompteng/bayn verify:tla
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: bayn-tla-${{ github.sha }}
-          path: ${{ runner.temp }}/bayn-tla
-          if-no-files-found: error
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -75,7 +41,11 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y bubblewrap zstd
+          if command -v zstd >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          else
+            sudo apt-get install -y --no-install-recommends bubblewrap zstd
+          fi
           sudo chmod u+s "$(command -v bwrap)"
           toolchain="lean-${LEAN_VERSION}-linux"
           archive="$RUNNER_TEMP/$toolchain.tar.zst"
@@ -86,7 +56,8 @@ jobs:
           echo "$LEAN_SHA256  $archive" | sha256sum -c -
           tar --zstd -xf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$toolchain/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
+      - id: lake-cache
+        uses: actions/cache@v4
         with:
           path: services/bayn/formal/.lake
           key: bayn-lean-linux-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-${{ hashFiles('services/bayn/formal/**/*.lean') }}
@@ -103,24 +74,89 @@ jobs:
           bun ../../node_modules/oxlint/bin/oxlint --config ../../.oxlintrc.json formal/conformance formal/verify-tla.ts
       - name: Build, independently recheck proofs, and verify production conformance
         working-directory: services/bayn/formal
+        env:
+          LAKE_CACHE_HIT: ${{ steps.lake-cache.outputs.cache-hit }}
         run: |
-          lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
+          set -euo pipefail
+          if [[ "${LAKE_CACHE_HIT}" != 'true' ]]; then
+            lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
+          fi
           bun run --filter @proompteng/bayn verify:formal
       - name: Verify committed visual stage claims and inference handoffs against Lean
         env:
           BAYN_FORMAL_EXECUTABLE: ${{ github.workspace }}/services/bayn/formal/.lake/build/bin/bayn-model
           BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test
-        run: bun test services/bayn/src/db/entry-inference-postgres.integration.test.ts --test-name-pattern "conform to Lean"
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
+            -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
+          bun test --timeout=15000 services/bayn/src/db/entry-inference-postgres.integration.test.ts --test-name-pattern "conform to Lean"
       - name: Verify decision admission commitment against Lean and PostgreSQL
         env:
           BAYN_FORMAL_EXECUTABLE: ${{ github.workspace }}/services/bayn/formal/.lake/build/bin/bayn-model
-          BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          bun test services/bayn/src/system-assessment/postgres.integration.test.ts --test-name-pattern "operational registration preserves capital|submission evidence certifies|mutation admission rejects ambient transactions"
-          bun test services/bayn/src/db/risk-clock-rejection.integration.test.ts services/bayn/src/db/candidate-observation-window.integration.test.ts
+          set -euo pipefail
+          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
+            -c 'CREATE DATABASE bayn_formal_admission_2_test TEMPLATE template0'
+          BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test \
+            bun test --timeout=15000 services/bayn/src/system-assessment/postgres.integration.test.ts --test-name-pattern "operational registration preserves capital|submission evidence certifies|mutation admission rejects ambient transactions" &
+          pid_system=$!
+          BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_admission_2_test \
+            bun test --timeout=15000 services/bayn/src/db/risk-clock-rejection.integration.test.ts services/bayn/src/db/candidate-observation-window.integration.test.ts &
+          pid_db=$!
+          status=0
+          wait "$pid_system" || status=1
+          wait "$pid_db" || status=1
+          exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: bayn-proof-scope-${{ github.sha }}
           path: services/bayn/formal/.lake/bayn-proof-scope.json
           if-no-files-found: ignore
+  tla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TEMURIN_VERSION: 21.0.9
+      TEMURIN_SHA256: 810d3773df7e0d6c4394e4e244b264c8b30e0b05a0acf542d065fd78a6b65c2f
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/temurin-${{ env.TEMURIN_VERSION }}.tar.gz
+          key: bayn-temurin-linux-${{ env.TEMURIN_VERSION }}-${{ env.TEMURIN_SHA256 }}
+      - name: Download pinned Temurin 21.0.9 archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/temurin-${TEMURIN_VERSION}.tar.gz"
+          if [[ ! -f "$archive" ]]; then
+            curl --fail --location --retry 3 \
+              --output "$archive" \
+              https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.9%2B10/OpenJDK21U-jdk_x64_linux_hotspot_21.0.9_10.tar.gz
+          fi
+          echo "$TEMURIN_SHA256  $archive" | sha256sum -c -
+      - uses: actions/setup-java@v5
+        with:
+          distribution: jdkfile
+          jdk-file: ${{ runner.temp }}/temurin-${{ env.TEMURIN_VERSION }}.tar.gz
+          java-version: 21.0.9
+          architecture: x64
+      - name: Install TypeScript dependencies
+        run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
+      - name: Check TLA+ safety, liveness, fault detection and production conformance
+        env:
+          BAYN_TLA_OUTPUT_DIR: ${{ runner.temp }}/bayn-tla
+        run: bun run --filter @proompteng/bayn verify:tla
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bayn-tla-${{ github.sha }}
+          path: ${{ runner.temp }}/bayn-tla
+          if-no-files-found: error

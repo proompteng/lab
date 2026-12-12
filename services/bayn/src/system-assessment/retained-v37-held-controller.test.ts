@@ -322,9 +322,17 @@ test('resealing a valid current short cannot create a historical long-only v37 h
     },
     retainedQuery,
   ).snapshot
+  if (current.evidence.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio evidence')
   const forged = Result.getOrThrow(
     deriveJevPositionHoldMaterial({
       ...current.evidence,
+      portfolio: {
+        ...current.evidence.portfolio,
+        exitPolicy: {
+          ...current.evidence.portfolio.exitPolicy,
+          maximumHoldingMinutes: protocol.maximumHoldingMinutes,
+        },
+      },
       protocol,
       source: {
         manifest: retainedSnapshot.manifest,

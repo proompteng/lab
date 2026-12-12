@@ -13,6 +13,7 @@ import { constructSimulatedSnapshot, constructStreamingSnapshot } from '../marke
 import { jevStreamingFixture as streamingFixture } from '../testing/streaming-market-fixture'
 import { simulationFixture } from '../testing/simulated-streaming-fixture'
 import { decodeJevResponse, jevModel, prepareJevRequest } from './contract'
+import { commonMomentumPrices, jevBenchmarkSignalFor, jevSignalFor, jevStalePricingSymbols } from './trading-signals'
 
 const snapshotWithTechnical = (candidateTradeMissing = false) => {
   const { snapshot, cut, query, protocol } = streamingFixture()
@@ -263,5 +264,49 @@ describe('Jev trading signal input', () => {
       { ...answer, probabilities: { '0': 0.1, '1': 0.5, '2': 0.3 } },
     ])
       expect(Result.isFailure(decodeJevResponse(prepared.request, response(changed)))).toBe(true)
+  })
+
+  test('indexed signal and momentum paths match unsorted bars and equal-timestamp trade tie-breaking', () => {
+    const { snapshot } = streamingFixture()
+    const aaplTrades = snapshot.trades.filter((trade) => trade.symbol === 'AAPL')
+    const baseTrade = aaplTrades.at(-1)
+    if (baseTrade === undefined) throw new Error('Expected AAPL trade fixture')
+    const tieTradeEarlier = { ...baseTrade, price: baseTrade.price + 0.11 }
+    const tieTradeLater = { ...baseTrade, price: baseTrade.price + 0.22 }
+    const unsorted = {
+      ...snapshot,
+      bars: [...snapshot.bars].reverse(),
+      trades: [
+        ...snapshot.trades.filter((trade) => trade.symbol !== 'AAPL'),
+        tieTradeEarlier,
+        tieTradeLater,
+        ...aaplTrades.slice(0, -1),
+      ],
+    }
+
+    const sortedAapl = Result.getOrThrow(jevSignalFor(snapshot, 'AAPL'))
+    const unsortedAapl = Result.getOrThrow(jevSignalFor(unsorted, 'AAPL'))
+    expect(unsortedAapl.state.bars1m).toEqual(sortedAapl.state.bars1m)
+    expect(unsortedAapl.state.returnsBps).toEqual(sortedAapl.state.returnsBps)
+    expect(unsortedAapl.state.minuteLogReturnVolatilityBps).toBe(sortedAapl.state.minuteLogReturnVolatilityBps)
+    expect(unsortedAapl.state.recent15mVolumeToPrior15m).toBe(sortedAapl.state.recent15mVolumeToPrior15m)
+    // Equal eventAt trades preserve last-seen stability matching Array.prototype.toSorted().at(-1).
+    expect(unsortedAapl.state.latestTrade?.price).toBe(tieTradeLater.price)
+
+    const benchmarkSymbol = snapshot.manifest.symbols.find((symbol) => symbol !== 'AAPL')
+    if (benchmarkSymbol === undefined) throw new Error('Expected secondary benchmark symbol in fixture')
+    const sortedBench = Result.getOrThrow(jevBenchmarkSignalFor(snapshot, benchmarkSymbol))
+    const unsortedBench = Result.getOrThrow(jevBenchmarkSignalFor(unsorted, benchmarkSymbol))
+    const sortedCommon = Result.getOrThrow(
+      commonMomentumPrices(snapshot, 'AAPL', benchmarkSymbol, sortedAapl, sortedBench),
+    )
+    expect(
+      Result.getOrThrow(commonMomentumPrices(unsorted, 'AAPL', benchmarkSymbol, unsortedAapl, unsortedBench)),
+    ).toEqual(
+      sortedCommon.pricingBasis === 'CURRENT_QUOTES'
+        ? { ...sortedCommon, candidate: { ...sortedCommon.candidate, trade: unsortedAapl.prices.trade } }
+        : sortedCommon,
+    )
+    expect(jevStalePricingSymbols(unsorted)).toEqual(jevStalePricingSymbols(snapshot))
   })
 })

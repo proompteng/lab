@@ -1914,6 +1914,12 @@ The status process opens without a live broker HTTP preflight. Its health passes
 broker projection each time, so an unavailable broker remains visible as degraded status and can recover without a
 process restart. Execution workers retain their verified broker session and all existing order-admission checks.
 
+The status projection checks trusted position-snapshot clock regression using the account, observation time and
+ingestion sequence of the same latest eligible snapshot. PostgreSQL can use the existing account/time index to
+search only observations newer than that snapshot and no later than the query clock. Durable ingestion order,
+future exclusion, legacy ambiguity and rejection on clock regression are unchanged. The separate legacy maximum
+can still scan the trusted tail, so this does not bound the whole status query. No schema or setting changes are required.
+
 Status [economics](src/cycle/observability.ts) labels cumulative accounting `ACCOUNT_HISTORY`, spanning authority
 generations. `realizedCloseCount` counts closing accounting transactions: SELL for long inventory and BUY for the
 short-accounting schema, including partial fills. Use the report's balanced `positionEpisodes` for entry-to-flat
@@ -2656,9 +2662,11 @@ read-only ClickHouse access. See `tools/market-data/history.ts` for the strict j
    bars for every completed broker-calendar session and quotes/trades for each execution session. It follows all
    pagination, caches original response bytes and receipts, and resumes identical requests. Quote and trade queries
    use disjoint windows of at most one hour, with the inclusive end set to the final nanosecond before the next
-   window. Coverage combines those windows per symbol and session. This bounds the capture size before canonical
-   hashing and JSON retention. Changed requests require a new immutable dataset. Missing minutes remain missing and
-   appear in per-symbol/session coverage.
+   window. This bounds capture size before hashing and retention. Up to three queries per session run concurrently,
+   sharing one limit of 180 historical data attempts per rolling minute, including retries. Use one acquisition per
+   output directory. On restart, the tool verifies and reuses committed pages and chunks. It publishes the manifest
+   last, with chunks listed in planned order. Coverage combines the windows per symbol and session. Changed requests
+   require a new immutable dataset. Missing minutes remain missing and appear in per-symbol/session coverage.
    One-sided quotes retain the provider's zero price and size, including an absent ask. Native replay records these
    quotes as rejected input, so they cannot supply executable prices or qualify an affected observation window.
 2. **Publish:** provide `operation: "publish"`, `datasetDirectory`, pinned `datasetId`, and `receiptPath`.

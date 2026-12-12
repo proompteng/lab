@@ -59,11 +59,13 @@ const configuredTelemetry = (options: TelemetryRuntimeOptions, endpoint: string)
     scheduledDelayMillis: 1_000,
     exportTimeoutMillis: 3_000,
   })
+  const resourceAttributes = traceResourceAttributes(options)
+  const serviceVersion = options.serviceVersion ?? resourceAttributes['bayn.execution_build.source_revision']
   const provider = new NodeTracerProvider({
     resource: resourceFromAttributes({
-      ...traceResourceAttributes(options),
+      ...resourceAttributes,
       'service.name': options.serviceName,
-      ...(options.serviceVersion === undefined ? {} : { 'service.version': options.serviceVersion }),
+      ...(serviceVersion === undefined ? {} : { 'service.version': serviceVersion }),
     }),
     spanProcessors: [processor],
   })
@@ -71,7 +73,7 @@ const configuredTelemetry = (options: TelemetryRuntimeOptions, endpoint: string)
   return {
     hooks: [
       openTelemetryHook({
-        tracer: provider.getTracer('bayn-restate-execution', options.serviceVersion),
+        tracer: provider.getTracer('bayn-restate-execution', serviceVersion),
         runSpans: true,
         suppressSpanEventsDuringReplay: true,
         additionalAttemptAttributes: { 'service.namespace': 'bayn' },

@@ -7,7 +7,7 @@ import { provideTestLayer } from '@/src/effect-test-support'
 import { Authority, OrderSide, OrderType, TimeInForce, intentPlanSchemaVersion } from '@/src/execution/contracts'
 import { makeExecutionIntentFromDecodedPlan } from '@/src/execution/intents/domain'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
-import { defaultJevProtocolDocument, jevBehaviorHash } from '@/src/jev/protocol'
+import { retainedJevProtocolV44Document, jevBehaviorHash } from '@/src/jev/protocol'
 import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import {
@@ -31,13 +31,13 @@ import {
 } from '@/tools/jev/calibration-inventory'
 
 const scriptText = await Bun.file(calibrationInventorySqlPath).text()
-const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument))
+const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV44Document))
 const v44ProtocolHash = Result.getOrThrow(
   makeStrategyProtocolHashResult({
     name: 'jev',
     behaviorHash: jevBehaviorHash,
     parameterHash: v44ParameterHash,
-    parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+    parameterSchemaVersion: retainedJevProtocolV44Document.schemaVersion,
   }),
 )
 
@@ -148,8 +148,10 @@ test('accepts development dates strictly before 2026-12-07 and rejects Dec 7-8, 
     { accountId: 'paper-acct', sessionDate: calibrationInventoryDevelopmentCutoffDate },
     { accountId: 'paper-acct', sessionDate: '2026-12-08' },
     { accountId: 'paper-acct', sessionDate: '2026-12-09' },
+    { accountId: 'paper-acct', sessionDate: '2026-02-29' },
     { accountId: 'paper-acct', sessionDate: '2026-02-30' },
     { accountId: 'paper-acct', sessionDate: '2026-11-31' },
+    { accountId: 'paper-acct', sessionDate: '2026-11-24 ' },
     { accountId: 'paper-acct', sessionDate: 'not-a-date' },
     { accountId: 'paper-acct', sessionDate: '2026-11-24', extra: true },
   ]) {
@@ -188,7 +190,9 @@ test('extracts a parameterized WITH query from calibration-inventory.sql and rej
 
 test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions and rejects tampered hash, lineage, or closure evidence', async () => {
   const accountId = 'paper-unit-canonical'
-  const doc = await Effect.runPromise(makePersistenceDocumentFixture(accountId, 1, false))
+  const doc = await Effect.runPromise(
+    makePersistenceDocumentFixture(accountId, 1, false, retainedJevProtocolV44Document),
+  )
   const target = doc.targetPlan.intentTargets[0]
   const risk = doc.deltaRisk[0]
   const intentId = doc.orderedIntentIds[0]
@@ -243,7 +247,7 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
     generation_protocol_hash: v44ProtocolHash,
     generation_parameter_hash: v44ParameterHash,
     generation_behavior_hash: jevBehaviorHash,
-    generation_parameter_schema_version: defaultJevProtocolDocument.schemaVersion,
+    generation_parameter_schema_version: retainedJevProtocolV44Document.schemaVersion,
     generation_activated_at: '2026-09-04T13:30:00.000Z',
     generation_retired_at: null,
   }
@@ -786,22 +790,44 @@ test('verifyCalibrationInventoryDecisions upgrades valid compiled v44 decisions 
   )
 })
 
-test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-8 dates and sets read-only bounds on valid dates', async () => {
+test('readJevCalibrationInventory fails closed before hitting Postgres on Dec 7-8 or malformed dates and sets read-only bounds on valid dates', async () => {
   let called = false
   const forbiddenSql = postgresQueryFixture(
     Object.assign(
       () => {
         called = true
-        return Effect.die('Database must not be queried for excluded dates')
+        return Effect.die('Database must not be queried for excluded or malformed dates')
       },
-      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+      {
+        withTransaction: () => {
+          called = true
+          return Effect.die('Transaction must not start for excluded or malformed dates')
+        },
+      },
     ),
   )
 
-  for (const excluded of ['2026-12-07', '2026-12-08'] as const) {
+  for (const rejectedDate of ['2026-12-07', '2026-12-08', '2026-11-31', '2026-02-29', '2026-02-30'] as const) {
     const failure = await Effect.runPromise(
       provideTestLayer(
-        Effect.flip(readJevCalibrationInventory(forbiddenSql, { accountId: 'paper-acct', sessionDate: excluded })),
+        Effect.flip(readJevCalibrationInventory(forbiddenSql, { accountId: 'paper-acct', sessionDate: rejectedDate })),
+        NodeServices.layer,
+      ),
+    )
+    expect(failure._tag).toBe('CalibrationInventoryError')
+    expect(failure.operation).toBe('scope')
+    expect(called).toBe(false)
+  }
+
+  for (const malformedDate of ['not-a-date', '2026-11-24 ', ' 2026-11-24', '']) {
+    const failure = await Effect.runPromise(
+      provideTestLayer(
+        Effect.flip(
+          readJevCalibrationInventory(forbiddenSql, {
+            accountId: 'paper-acct',
+            sessionDate: malformedDate as `${number}-${number}-${number}`,
+          }),
+        ),
         NodeServices.layer,
       ),
     )

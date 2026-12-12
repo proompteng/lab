@@ -19,7 +19,7 @@ import { legacyExecutionAuthorityToken } from '@/src/execution/legacy-wire'
 import { CycleDecisionJsonRow } from '@/src/forward-performance/postgres/model'
 import { verifyPerformanceDecisionJson } from '@/src/forward-performance/postgres/projection'
 import { canonicalHashV1Result } from '@/src/hash'
-import { defaultJevProtocolDocument, jevBehaviorHash } from '@/src/jev/protocol'
+import { retainedJevProtocolV44Document, jevBehaviorHash } from '@/src/jev/protocol'
 import { isContinuousMarket } from '@/src/market-hours'
 import {
   IsoDateSchema,
@@ -43,13 +43,13 @@ export const calibrationInventoryDevelopmentCutoffDate = '2026-12-07' as const
 export const calibrationInventoryDevelopmentCutoffUtc = '2026-12-07T00:00:00.000Z' as const
 export const calibrationInventorySqlPath = fileURLToPath(new URL('./calibration-inventory.sql', import.meta.url))
 
-const expectedParameterHash = Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument))
+const expectedParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV44Document))
 const expectedProtocolHash = Result.getOrThrow(
   makeStrategyProtocolHashResult({
     name: 'jev',
     behaviorHash: jevBehaviorHash,
     parameterHash: expectedParameterHash,
-    parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+    parameterSchemaVersion: retainedJevProtocolV44Document.schemaVersion,
   }),
 )
 
@@ -567,7 +567,8 @@ const extractVerifiedJevEntryDetails = (
 const isExecutionDecision = (document: RecordedExecutionDecisionDocument): document is ExecutionDecisionDocument =>
   document.strategyDecision === undefined ||
   (document.strategyDecision.schemaVersion === 'bayn.jev-entry-target.v7' &&
-    document.strategyDecision.evidence.observation.protocol.schemaVersion === defaultJevProtocolDocument.schemaVersion)
+    document.strategyDecision.evidence.observation.protocol.schemaVersion ===
+      retainedJevProtocolV44Document.schemaVersion)
 
 const verifyEntryIntentBinding = (
   document: ExecutionDecisionDocument,
@@ -778,7 +779,7 @@ export const verifyCalibrationInventoryDecisions = (input: {
           lineage.generation_protocol_hash !== expectedProtocolHash ||
           lineage.generation_parameter_hash !== expectedParameterHash ||
           lineage.generation_behavior_hash !== jevBehaviorHash ||
-          lineage.generation_parameter_schema_version !== defaultJevProtocolDocument.schemaVersion
+          lineage.generation_parameter_schema_version !== retainedJevProtocolV44Document.schemaVersion
         ) {
           reasons.add(CalibrationV44FailureReason.NonV44AuthorityGeneration)
         }
@@ -830,7 +831,8 @@ export const verifyCalibrationInventoryDecisions = (input: {
         if (
           strategyDecision?.schemaVersion !== 'bayn.jev-entry-target.v7' ||
           strategyDecision.sessionDate !== scope.sessionDate ||
-          strategyDecision.evidence.observation.protocol.schemaVersion !== defaultJevProtocolDocument.schemaVersion ||
+          strategyDecision.evidence.observation.protocol.schemaVersion !==
+            retainedJevProtocolV44Document.schemaVersion ||
           strategyDecision.evidence.batchPlan.protocolHash !== expectedParameterHash ||
           document.executionSession === undefined ||
           isContinuousMarket(document.executionSession.calendar) ||

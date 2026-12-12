@@ -25,6 +25,7 @@ import {
   decodeNativeArrivalChunk,
   nativeArrivalCaptureId,
   type NativeArrivalChunk,
+  type NativeArrivalEpoch,
   type NativeArrivalObservation,
 } from './native-arrival'
 import { makeNativeArrivalJournal, type NativeArrivalCapture, type NativeArrivalEnd } from './native-arrival-journal'
@@ -1069,6 +1070,7 @@ describe('bounded native arrival capture deadline', () => {
     const rawSelections: Array<{ readonly captureRawIdentity: boolean; readonly captureRawValues: boolean }> = []
     const transports: FakeTransport[] = []
     const captures: NativeArrivalCapture[] = []
+    const epochs: NativeArrivalEpoch[] = []
     const chunks: NativeArrivalChunk[] = []
     const ends: NativeArrivalEnd[] = []
     let expiredNotifications = 0
@@ -1093,13 +1095,14 @@ describe('bounded native arrival capture deadline', () => {
           (bootstrap, sources) =>
             Effect.gen(function* () {
               const build = nativeArrivalEpochFixture.build
+              const epoch: NativeArrivalEpoch = {
+                ...nativeArrivalEpochFixture,
+                captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                bootstrap,
+                sources,
+              }
               const journal = yield* makeNativeArrivalJournal(
-                {
-                  ...nativeArrivalEpochFixture,
-                  captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
-                  bootstrap,
-                  sources,
-                },
+                epoch,
                 {
                   begin: () => Effect.void,
                   append: (batch) => Effect.sync(() => void chunks.push(...batch)),
@@ -1108,6 +1111,7 @@ describe('bounded native arrival capture deadline', () => {
                 { chunkBytes: 256 * 1024, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
               )
               captures.push(journal)
+              epochs.push(epoch)
               return journal
             }),
           {
@@ -1126,7 +1130,9 @@ describe('bounded native arrival capture deadline', () => {
         yield* TestClock.adjust('1 second')
         const first = transports[0]
         const capture = captures[0]
-        if (first === undefined || capture === undefined) throw new Error('missing initial transport or capture')
+        const captureEpoch = epochs[0]
+        if (first === undefined || capture === undefined || captureEpoch === undefined)
+          throw new Error('missing initial transport or capture')
         expect(rawSelections).toEqual([{ captureRawIdentity: true, captureRawValues: true }])
 
         first.send(makeQuote(0, now + 1_000))
@@ -1157,7 +1163,9 @@ describe('bounded native arrival capture deadline', () => {
           queuedCompressedBytes: 0,
           failure: null,
         })
-        const sealedRecords = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+        const sealedRecords = chunks.flatMap((chunk) =>
+          Result.getOrThrow(decodeNativeArrivalChunk(chunk, captureEpoch)),
+        )
         expect(sealedRecords.map((record) => record.receipt.consumerSequence)).toEqual([1, 2, 3])
         expect(sealedRecords.every((record) => record.availableAtMs < untilMs)).toBe(true)
 
@@ -1206,6 +1214,7 @@ describe('bounded native arrival capture deadline', () => {
     const ends: NativeArrivalEnd[] = []
     let transport: FakeTransport | undefined
     let capture: NativeArrivalCapture | undefined
+    let captureEpoch: NativeArrivalEpoch | undefined
     let expiredNotifications = 0
     const now = Date.parse(fixture.query.observedAt)
     const untilMs = now + 5_000
@@ -1235,13 +1244,14 @@ describe('bounded native arrival capture deadline', () => {
             (bootstrap, sources) =>
               Effect.gen(function* () {
                 const build = nativeArrivalEpochFixture.build
+                const epoch: NativeArrivalEpoch = {
+                  ...nativeArrivalEpochFixture,
+                  captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
+                  bootstrap,
+                  sources,
+                }
                 const journal = yield* makeNativeArrivalJournal(
-                  {
-                    ...nativeArrivalEpochFixture,
-                    captureId: Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources)),
-                    bootstrap,
-                    sources,
-                  },
+                  epoch,
                   {
                     begin: () => Effect.void,
                     append: (batch) => Effect.sync(() => void chunks.push(...batch)),
@@ -1250,6 +1260,7 @@ describe('bounded native arrival capture deadline', () => {
                   { chunkBytes: 256 * 1024, queueBytes: 64 * 1024 * 1024, overflow: 'fail-incomplete' },
                 )
                 capture = journal
+                captureEpoch = epoch
                 return journal
               }),
             undefined,
@@ -1262,7 +1273,9 @@ describe('bounded native arrival capture deadline', () => {
           ).pipe(Effect.provideService(Clock.Clock, steppedClock))
 
           while (!(yield* market.status).ready) yield* Effect.yieldNow
-          if (transport === undefined || capture === undefined) throw new Error('missing transport or capture')
+          if (transport === undefined || capture === undefined || captureEpoch === undefined)
+            throw new Error('missing transport or capture')
+          const activeEpoch = captureEpoch
           transport.send(makeQuote(0, currentUnsafeMs))
           while ((yield* market.read).consumerSequence < 1) yield* Effect.yieldNow
           expect(capture.status()).toMatchObject({ status: 'RECORDING', observedConsumerSequence: 1 })
@@ -1283,7 +1296,9 @@ describe('bounded native arrival capture deadline', () => {
             consumerScopeCompleted: true,
           })
           expect(expiredNotifications).toBe(1)
-          const sealedRecords = chunks.flatMap((chunk) => Result.getOrThrow(decodeNativeArrivalChunk(chunk)))
+          const sealedRecords = chunks.flatMap((chunk) =>
+            Result.getOrThrow(decodeNativeArrivalChunk(chunk, activeEpoch)),
+          )
           expect(sealedRecords.map((record) => record.receipt.consumerSequence)).toEqual([1])
         }),
       ),
@@ -1529,8 +1544,12 @@ describe('bounded native arrival capture deadline', () => {
   test('rotates off-session epochs across early-close, overnight, holiday, and off-window reconnect without restarting or fabricating mid-stream journals', async () => {
     const rawSelections: Array<{ readonly captureRawIdentity: boolean; readonly captureRawValues: boolean }> = []
     const transports: FakeTransport[] = []
-    const openedEpochs: Array<{ readonly captureId: string; readonly epoch: string; readonly observedAtMs: number }> =
-      []
+    const openedEpochs: Array<{
+      readonly captureId: string
+      readonly epoch: string
+      readonly observedAtMs: number
+      readonly captureEpoch: NativeArrivalEpoch
+    }> = []
     const chunksByCapture = new Map<string, NativeArrivalChunk[]>()
     const ends: NativeArrivalEnd[] = []
     let windowClosedCount = 0
@@ -1562,10 +1581,16 @@ describe('bounded native arrival capture deadline', () => {
             Effect.gen(function* () {
               const build = nativeArrivalEpochFixture.build
               const captureId = Result.getOrThrow(nativeArrivalCaptureId(build, bootstrap, sources))
-              openedEpochs.push({ captureId, epoch: bootstrap.epoch, observedAtMs: bootstrap.observedAtMs })
+              const captureEpoch: NativeArrivalEpoch = { ...nativeArrivalEpochFixture, captureId, bootstrap, sources }
+              openedEpochs.push({
+                captureId,
+                epoch: bootstrap.epoch,
+                observedAtMs: bootstrap.observedAtMs,
+                captureEpoch,
+              })
               chunksByCapture.set(captureId, [])
               return yield* makeNativeArrivalJournal(
-                { ...nativeArrivalEpochFixture, captureId, bootstrap, sources },
+                captureEpoch,
                 {
                   begin: () => Effect.void,
                   append: (batch) => Effect.sync(() => void chunksByCapture.get(captureId)?.push(...batch)),
@@ -1691,7 +1716,7 @@ describe('bounded native arrival capture deadline', () => {
         ] as const) {
           const epochMeta = openedEpochs[index]!
           const records = (chunksByCapture.get(epochMeta.captureId) ?? []).flatMap((chunk) =>
-            Result.getOrThrow(decodeNativeArrivalChunk(chunk)),
+            Result.getOrThrow(decodeNativeArrivalChunk(chunk, epochMeta.captureEpoch)),
           )
           expect(records).toHaveLength(expectedCount)
           expect(records[0]?.receipt.consumerSequence).toBe(1)
@@ -2928,6 +2953,34 @@ describe('Kafka bootstrap and scoped consumption', () => {
       }),
     )
     expect(attempts).toBe(3)
+  })
+
+  test('scope shutdown revokes entry feature readiness, status, check and cuts immediately', async () => {
+    const transport = new RetainedLogTransport([...retainedLog], Object.values(source.topics))
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(fixture.query.observedAt))
+        const scope = yield* Scope.make()
+        const projection = yield* readyLogProjection(transport, source).pipe(Effect.provideService(Scope.Scope, scope))
+        expect(yield* projection.hasEntryFeature(fixture.query)).toBe(true)
+        expect((yield* projection.status).ready).toBe(true)
+        yield* Scope.close(scope, Exit.void)
+        expect((yield* projection.status).ready).toBe(false)
+        expect((yield* projection.status).failure).toBe('Kafka projection is stopped')
+        expect(yield* projection.hasEntryFeature(fixture.query).pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection is stopped' },
+        })
+        expect(yield* projection.read.pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection is stopped' },
+        })
+        expect(yield* projection.check.pipe(Effect.result)).toMatchObject({
+          _tag: 'Failure',
+          failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection is stopped' },
+        })
+      }).pipe(Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
+    )
   })
 
   test('startup timeout cancels the client and retries only within the configured bound', async () => {

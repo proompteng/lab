@@ -1,10 +1,17 @@
-import { prepareSubmit } from './alpaca-mutations/decisions'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { prepareCancel, prepareSubmit } from './alpaca-mutations/decisions'
+import { NodeHttpClient } from '@effect/platform-node'
+import type * as Undici from '@effect/platform-node/Undici'
 import { describe, expect, test } from 'bun:test'
 
-import { Cause, Deferred, Effect, Exit, Fiber, Redacted, Ref, Result } from 'effect'
+import { Cause, Clock, Config, Deferred, Effect, Exit, Fiber, Logger, Redacted, Ref, Result, Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
+import type { ExecutionBuild } from '../build'
 import { provideTestLayer } from '../effect-test-support'
 import { canonicalHashV1Result } from '../hash'
 import {
@@ -18,6 +25,15 @@ import {
   type ExecutionAuthority,
 } from '../execution/authority'
 import { IntentState, MutationOutcome, OrderSide, OrderType, TimeInForce, type Intent } from '../execution/contracts'
+import {
+  makeEventResult,
+  makeMutationExecutionBuildAttributionResult,
+  matchedMutationExecutionBuild,
+  mutationIdResult,
+  verifyMutationEventWithExecutionBuild,
+} from '../execution/mutations/decisions'
+import { MutationEventType } from '../execution/mutations/model'
+import { ObservedStageOutcome, observedStageOutcomeAttribute } from '../telemetry'
 import {
   BrokerMutationError,
   MutationFailure,
@@ -34,6 +50,7 @@ import { makeMutation } from './alpaca-mutations/interpreter'
 import { AccountStatus, OrderStatus, type BrokerReadShape, type ReadPreflight } from './alpaca/model'
 import { BrokerProvider, alpacaLiveBaseUrl, alpacaSandboxBaseUrl, decodeBrokerConnection } from './connection'
 import { type BrokerSessionShape } from './alpaca/session'
+import { brokerTransportInterceptor, withBrokerTransportCoverage } from './alpaca/transport-diagnostics'
 import { unusedAssetBySymbol, unusedMarketCalendar } from './alpaca-test-support'
 import { decodeOrder } from './alpaca/model'
 import { normalizeOrderResult } from './alpaca/normalizers'
@@ -253,6 +270,46 @@ const assertFailure = <A, E>(result: Result.Result<A, E>): E => {
   if (Result.isSuccess(result)) throw new Error('expected request encoding failure')
   return result.failure
 }
+
+const captureSpans = (spans: Tracer.Span[]) =>
+  Tracer.make({
+    span(options) {
+      const span = Tracer.nativeTracer.span(options)
+      spans.push(span)
+      return span
+    },
+  })
+
+const dispatchController: Undici.Dispatcher.DispatchController = {
+  aborted: false,
+  paused: false,
+  reason: null,
+  abort: () => {},
+  pause: () => {},
+  resume: () => {},
+}
+
+const instrumentedClient = (
+  execute: (
+    request: Parameters<HttpClient.HttpClient['execute']>[0],
+    handler: Undici.Dispatcher.DispatchHandler,
+  ) => Effect.Effect<HttpClientResponse.HttpClientResponse>,
+) =>
+  HttpClient.transformResponse(
+    HttpClient.make((request) =>
+      Effect.gen(function* () {
+        const options = yield* NodeHttpClient.UndiciOptions
+        let handler: Undici.Dispatcher.DispatchHandler = {}
+        const dispatch = brokerTransportInterceptor((_options, observed) => {
+          handler = observed
+          return true
+        })
+        dispatch({ ...options, origin: alpacaSandboxBaseUrl, path: '/v2/orders', method: request.method }, {})
+        return yield* execute(request, handler)
+      }),
+    ),
+    withBrokerTransportCoverage(true),
+  )
 
 describe('Alpaca broker mutations', () => {
   test.each([
@@ -836,30 +893,64 @@ describe('Alpaca broker mutations', () => {
     expect(receipt.order.observedAt).toBe('1970-01-01T00:00:02.000Z')
   })
 
-  test('routing includes guard and finalizer time while dispatch identifies entry to the HTTP client', async () => {
-    const session = projectedSession((phase) => Effect.sleep(phase === 'begin' ? '10 millis' : '2 millis'))
-    const client = HttpClient.make((request) => Effect.succeed(response(request, orderResponse)))
-    const receipt = await Effect.runPromise(
-      makeMutation(session, submitAuthority, client).pipe(
-        Effect.flatMap((mutation) =>
-          Effect.gen(function* () {
-            const fiber = yield* mutation.submit(intent).pipe(Effect.forkChild)
-            yield* Effect.yieldNow
-            yield* TestClock.adjust(10)
-            yield* TestClock.adjust(2)
-            return yield* Fiber.join(fiber)
-          }),
+  test.each([MutationOperation.Submit, MutationOperation.Cancel])(
+    'traces dispatch, response and cleanup separately from the retained %s receipt',
+    async (operation) => {
+      const spans: Tracer.Span[] = []
+      const status = operation === MutationOperation.Submit ? 200 : 204
+      const session = projectedSession((phase) => Effect.sleep(phase === 'begin' ? '10 millis' : '2 millis'))
+      const client = instrumentedClient((request, handler) =>
+        Effect.gen(function* () {
+          yield* Effect.sleep('4 millis')
+          handler.onRequestStart?.(dispatchController, undefined)
+          yield* Effect.sleep('6 millis')
+          handler.onResponseStart?.(dispatchController, status, responseHeaders)
+          return response(request, orderResponse, status)
+        }),
+      )
+      const receipt = await Effect.runPromise(
+        makeMutation(session, submitAuthority, client).pipe(
+          Effect.flatMap((mutation) =>
+            Effect.gen(function* () {
+              const request =
+                operation === MutationOperation.Submit ? mutation.submit(intent) : mutation.cancel(orderId)
+              const fiber = yield* request.pipe(Effect.forkChild)
+              yield* Effect.yieldNow
+              yield* TestClock.adjust(22)
+              return yield* Fiber.join(fiber)
+            }),
+          ),
+          (self) => provideTestLayer(self, TestClock.layer()),
+          Effect.provideService(Tracer.Tracer, captureSpans(spans)),
         ),
-        (self) => provideTestLayer(self, TestClock.layer()),
-      ),
-    )
-    expect(receipt.evidence.routing).toEqual({
-      startedAt: '1970-01-01T00:00:00.000Z',
-      requestDispatchedAt: '1970-01-01T00:00:00.010Z',
-      completedAt: '1970-01-01T00:00:00.012Z',
-    })
-    expect(receipt.evidence.observedAt).toBe('1970-01-01T00:00:00.012Z')
-  })
+      )
+      const headers = spans.find((span) => span.name === 'bayn.alpaca.mutation.headers')
+      expect(Object.fromEntries(headers?.attributes ?? [])).toMatchObject({
+        'broker.transport.interceptor_installed': true,
+        'broker.transport.phase': 'headers_received',
+        'broker.transport.last_pre_dispatch_ms': 4,
+        'broker.transport.last_response_wait_ms': 6,
+      })
+      expect(spans.some((span) => span.name === 'bayn.alpaca.mutation.body')).toBe(true)
+      const mutation = spans.find((span) => span.name === 'bayn.alpaca.mutation')
+      expect(Object.fromEntries(mutation?.attributes ?? [])).toMatchObject({
+        'broker.operation': operation,
+        'broker.mutation.request_hash': receipt.requestHash,
+        'broker.status': status,
+        'broker.request_id': receipt.evidence.requestId,
+        'broker.content_hash': receipt.evidence.contentHash,
+        'broker.mutation.response_observed_at': '1970-01-01T00:00:00.020Z',
+        'broker.mutation.after_response_ms': 2,
+      })
+      expect(receipt.evidence.routing).toEqual({
+        startedAt: '1970-01-01T00:00:00.000Z',
+        requestDispatchedAt: '1970-01-01T00:00:00.010Z',
+        completedAt: '1970-01-01T00:00:00.022Z',
+      })
+      if ('order' in receipt) expect(receipt.order.observedAt).toBe('1970-01-01T00:00:00.020Z')
+      expect(receipt.evidence.observedAt).toBe('1970-01-01T00:00:00.022Z')
+    },
+  )
 
   test('preserves the broker order ID when Alpaca accepts a mismatched order', async () => {
     const mismatched = { ...orderResponse, symbol: 'NVDA' }
@@ -972,55 +1063,75 @@ describe('Alpaca broker mutations', () => {
     expect(calls).toBe(1)
   })
 
-  test('interrupts a timed-out submit and reports UNKNOWN without retry', async () => {
-    let calls = 0
-    let interrupted = false
-    let invalidations = 0
-    const session = projectedSession(
-      () =>
-        Effect.sync(() => {
-          invalidations += 1
-        }),
-      10,
-    )
-    const client = HttpClient.make(() => {
-      calls += 1
-      return Effect.never.pipe(
-        Effect.onInterrupt(() =>
+  test.each([false, true])(
+    'interrupts a timed-out submit and reports UNKNOWN with dispatch started=%s',
+    async (started) => {
+      const spans: Tracer.Span[] = []
+      let calls = 0
+      let interrupted = false
+      let invalidations = 0
+      const session = projectedSession(
+        () =>
           Effect.sync(() => {
-            interrupted = true
+            invalidations += 1
+          }),
+        10,
+      )
+      const client = instrumentedClient((_request, handler) => {
+        calls += 1
+        if (started) handler.onRequestStart?.(dispatchController, undefined)
+        return Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true
+            }),
+          ),
+        )
+      })
+
+      const program = makeMutation(session, submitAuthority, client).pipe(
+        Effect.flatMap((mutation) =>
+          Effect.gen(function* () {
+            const fiber = yield* Effect.flip(mutation.submit(intent)).pipe(Effect.forkChild)
+            yield* Effect.yieldNow
+            yield* TestClock.adjust(10)
+            return yield* Fiber.join(fiber)
           }),
         ),
+        (self) => provideTestLayer(self, TestClock.layer()),
+        Effect.provideService(Tracer.Tracer, captureSpans(spans)),
       )
-    })
 
-    const program = makeMutation(session, submitAuthority, client).pipe(
-      Effect.flatMap((mutation) =>
-        Effect.gen(function* () {
-          const fiber = yield* Effect.flip(mutation.submit(intent)).pipe(Effect.forkChild)
-          yield* Effect.yieldNow
-          yield* TestClock.adjust(10)
-          return yield* Fiber.join(fiber)
-        }),
-      ),
-      (self) => provideTestLayer(self, TestClock.layer()),
-    )
-
-    const failure = await Effect.runPromise(program)
-    expect(failure).toMatchObject({
-      operation: MutationOperation.Submit,
-      failure: MutationFailure.Unknown,
-      outcome: MutationOutcome.Unknown,
-    })
-    expect(calls).toBe(1)
-    expect(interrupted).toBe(true)
-    expect(failure.evidence?.routing).toEqual({
-      startedAt: '1970-01-01T00:00:00.000Z',
-      requestDispatchedAt: '1970-01-01T00:00:00.000Z',
-      completedAt: '1970-01-01T00:00:00.010Z',
-    })
-    expect(invalidations).toBe(2)
-  })
+      const failure = await Effect.runPromise(program)
+      expect(failure).toMatchObject({
+        operation: MutationOperation.Submit,
+        failure: MutationFailure.Unknown,
+        outcome: MutationOutcome.Unknown,
+      })
+      expect(calls).toBe(1)
+      expect(interrupted).toBe(true)
+      expect(failure.evidence?.routing).toEqual({
+        startedAt: '1970-01-01T00:00:00.000Z',
+        requestDispatchedAt: '1970-01-01T00:00:00.000Z',
+        completedAt: '1970-01-01T00:00:00.010Z',
+      })
+      expect(invalidations).toBe(2)
+      const headers = spans.find((span) => span.name === 'bayn.alpaca.mutation.headers')
+      expect(Object.fromEntries(headers?.attributes ?? [])).toMatchObject({
+        'broker.transport.interceptor_installed': true,
+        'broker.transport.phase': started ? 'waiting_response' : 'before_dispatch',
+        'broker.transport.started': started ? 1 : 0,
+      })
+      const mutation = spans.find((span) => span.name === 'bayn.alpaca.mutation')
+      expect(mutation?.attributes.get('broker.operation')).toBe(MutationOperation.Submit)
+      expect(mutation?.attributes.get('broker.mutation.request_hash')).toBe(failure.requestHash)
+      expect(mutation?.attributes.has('broker.status')).toBe(false)
+      expect(mutation?.attributes.has('broker.request_id')).toBe(false)
+      expect(mutation?.attributes.has('broker.content_hash')).toBe(false)
+      expect(mutation?.attributes.has('broker.mutation.response_observed_at')).toBe(false)
+      expect(mutation?.attributes.has('broker.mutation.after_response_ms')).toBe(false)
+    },
+  )
 
   test('redacts credentials from an ambiguous submit transport failure', async () => {
     let calls = 0
@@ -1275,4 +1386,547 @@ describe('Alpaca broker mutations', () => {
       },
     })
   })
+
+  test.each([MutationOperation.Submit, MutationOperation.Cancel])(
+    'retains observed %s response identity and after_response_ms when post-response invalidate dies',
+    async (operation) => {
+      const spans: Tracer.Span[] = []
+      const status = operation === MutationOperation.Submit ? 200 : 204
+      const expectedRequestHash =
+        operation === MutationOperation.Submit
+          ? Result.getOrThrow(prepareSubmit(intent, accountId)).requestHash
+          : Result.getOrThrow(prepareCancel(orderId)).requestHash
+      const expectedContentHash = Result.getOrThrow(
+        canonicalHashV1Result(operation === MutationOperation.Submit ? orderResponse : null),
+      )
+      const pgFailover = new Error('postgres failover during post-response broker_observations invalidate')
+      let calls = 0
+      let invalidations = 0
+      const base = verifiedSession()
+      const session: BrokerSessionShape = {
+        ...base,
+        read: {
+          ...base.read,
+          projection: {
+            fresh: base.read,
+            reconciliationSnapshot: unexpectedRead('cached snapshot'),
+            submissionSnapshot: () => unexpectedRead('unused submit projection'),
+            invalidate: unexpectedRead('unguarded cache invalidation'),
+            withMutation: (effect) =>
+              Effect.sync(() => {
+                invalidations += 1
+              }).pipe(
+                Effect.andThen(Effect.sleep('10 millis')),
+                Effect.andThen(effect),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    invalidations += 1
+                  }).pipe(
+                    Effect.andThen(Effect.sleep('5 millis')),
+                    Effect.andThen(Effect.fail(pgFailover)),
+                    Effect.orDie,
+                  ),
+                ),
+              ),
+          },
+        },
+      }
+      const client = instrumentedClient((request, handler) =>
+        Effect.gen(function* () {
+          calls += 1
+          yield* Effect.sleep('4 millis')
+          handler.onRequestStart?.(dispatchController, undefined)
+          yield* Effect.sleep('6 millis')
+          handler.onResponseStart?.(dispatchController, status, responseHeaders)
+          return response(request, orderResponse, status)
+        }),
+      )
+      const exit = await Effect.runPromise(
+        makeMutation(session, submitAuthority, client).pipe(
+          Effect.flatMap((mutation) =>
+            Effect.gen(function* () {
+              const request: Effect.Effect<void, BrokerMutationError> =
+                operation === MutationOperation.Submit
+                  ? mutation.submit(intent).pipe(Effect.asVoid)
+                  : mutation.cancel(orderId).pipe(Effect.asVoid)
+              const fiber = yield* request.pipe(Effect.exit, Effect.forkChild)
+              yield* Effect.yieldNow
+              yield* TestClock.adjust(25)
+              return yield* Fiber.join(fiber)
+            }),
+          ),
+          (self) => provideTestLayer(self, TestClock.layer()),
+          Effect.provideService(Tracer.Tracer, captureSpans(spans)),
+          Effect.provide(Logger.layer([])),
+        ),
+      )
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBe(pgFailover)
+      expect(calls).toBe(1)
+      expect(invalidations).toBe(2)
+      const mutation = spans.find((span) => span.name === 'bayn.alpaca.mutation')
+      expect(Object.fromEntries(mutation?.attributes ?? [])).toMatchObject({
+        [observedStageOutcomeAttribute]: ObservedStageOutcome.Failed,
+        'broker.operation': operation,
+        'broker.mutation.request_hash': expectedRequestHash,
+        'broker.status': status,
+        'broker.request_id': 'req-123',
+        'broker.content_hash': expectedContentHash,
+        'broker.mutation.response_observed_at': '1970-01-01T00:00:00.020Z',
+        'broker.mutation.after_response_ms': 5,
+      })
+    },
+  )
+
+  test.each([MutationOperation.Submit, MutationOperation.Cancel])(
+    'retains observed %s response identity and after_response_ms under external interruption during post-response cleanup',
+    async (operation) => {
+      const spans: Tracer.Span[] = []
+      const status = operation === MutationOperation.Submit ? 200 : 204
+      const expectedRequestHash =
+        operation === MutationOperation.Submit
+          ? Result.getOrThrow(prepareSubmit(intent, accountId)).requestHash
+          : Result.getOrThrow(prepareCancel(orderId)).requestHash
+      const expectedContentHash = Result.getOrThrow(
+        canonicalHashV1Result(operation === MutationOperation.Submit ? orderResponse : null),
+      )
+      let calls = 0
+      let invalidations = 0
+      const exit = await Effect.runPromise(
+        Effect.gen(function* () {
+          const enteredCleanup = yield* Deferred.make<void>()
+          const releaseCleanup = yield* Deferred.make<void>()
+          const base = verifiedSession()
+          const session: BrokerSessionShape = {
+            ...base,
+            read: {
+              ...base.read,
+              projection: {
+                fresh: base.read,
+                reconciliationSnapshot: unexpectedRead('cached snapshot'),
+                submissionSnapshot: () => unexpectedRead('unused submit projection'),
+                invalidate: unexpectedRead('unguarded cache invalidation'),
+                withMutation: (effect) =>
+                  Effect.sync(() => {
+                    invalidations += 1
+                  }).pipe(
+                    Effect.andThen(Effect.sleep('10 millis')),
+                    Effect.andThen(effect),
+                    Effect.ensuring(
+                      Effect.sync(() => {
+                        invalidations += 1
+                      }).pipe(
+                        Effect.andThen(Deferred.succeed(enteredCleanup, undefined)),
+                        Effect.andThen(Deferred.await(releaseCleanup)),
+                      ),
+                    ),
+                  ),
+              },
+            },
+          }
+          const client = instrumentedClient((request, handler) =>
+            Effect.gen(function* () {
+              calls += 1
+              yield* Effect.sleep('4 millis')
+              handler.onRequestStart?.(dispatchController, undefined)
+              yield* Effect.sleep('6 millis')
+              handler.onResponseStart?.(dispatchController, status, responseHeaders)
+              return response(request, orderResponse, status)
+            }),
+          )
+          const mutation = yield* makeMutation(session, submitAuthority, client)
+          const request: Effect.Effect<void, BrokerMutationError> =
+            operation === MutationOperation.Submit
+              ? mutation.submit(intent).pipe(Effect.asVoid)
+              : mutation.cancel(orderId).pipe(Effect.asVoid)
+          const fiber = yield* request.pipe(Effect.forkChild({ startImmediately: true }))
+          yield* TestClock.adjust(20)
+          yield* Deferred.await(enteredCleanup)
+          const interrupting = yield* Fiber.interrupt(fiber).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* TestClock.adjust(7)
+          yield* Deferred.succeed(releaseCleanup, undefined)
+          yield* Fiber.join(interrupting)
+          return yield* Fiber.await(fiber)
+        }).pipe(
+          (self) => provideTestLayer(self, TestClock.layer()),
+          Effect.provideService(Tracer.Tracer, captureSpans(spans)),
+          Effect.provide(Logger.layer([])),
+        ),
+      )
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      expect(calls).toBe(1)
+      expect(invalidations).toBe(2)
+      const mutation = spans.find((span) => span.name === 'bayn.alpaca.mutation')
+      expect(Object.fromEntries(mutation?.attributes ?? [])).toMatchObject({
+        [observedStageOutcomeAttribute]: ObservedStageOutcome.Interrupted,
+        'broker.operation': operation,
+        'broker.mutation.request_hash': expectedRequestHash,
+        'broker.status': status,
+        'broker.request_id': 'req-123',
+        'broker.content_hash': expectedContentHash,
+        'broker.mutation.response_observed_at': '1970-01-01T00:00:00.020Z',
+        'broker.mutation.after_response_ms': 7,
+      })
+    },
+  )
+
+  test.each(['success', 'failure', 'defect', 'interrupt'] as const)(
+    'isolates %s exit when onExit response span annotation throws',
+    async (kind) => {
+      const defect = new Error('post-response defect')
+      const throwingTracer = Tracer.make({
+        span(options) {
+          const span = Tracer.nativeTracer.span(options)
+          if (options.name !== 'bayn.alpaca.mutation') return span
+          const originalAttribute = span.attribute.bind(span)
+          span.attribute = (key, value) => {
+            if (key === 'broker.mutation.after_response_ms') throw new Error('diagnostic annotation failure')
+            return originalAttribute(key, value)
+          }
+          return span
+        },
+      })
+      const base = verifiedSession()
+      const session: BrokerSessionShape =
+        kind === 'defect'
+          ? {
+              ...base,
+              read: {
+                ...base.read,
+                projection: {
+                  fresh: base.read,
+                  reconciliationSnapshot: unexpectedRead('cached snapshot'),
+                  submissionSnapshot: () => unexpectedRead('unused submit projection'),
+                  invalidate: unexpectedRead('unguarded cache invalidation'),
+                  withMutation: (effect) => effect.pipe(Effect.ensuring(Effect.die(defect))),
+                },
+              },
+            }
+          : base
+      const client = HttpClient.make((request) =>
+        kind === 'failure'
+          ? Effect.succeed(response(request, { code: 40310000, message: 'rejected' }, 422))
+          : Effect.succeed(response(request, orderResponse, 200)),
+      )
+      const exit = await Effect.runPromise(
+        Effect.gen(function* () {
+          if (kind === 'interrupt') {
+            const entered = yield* Deferred.make<void>()
+            const release = yield* Deferred.make<void>()
+            const interruptSession: BrokerSessionShape = {
+              ...base,
+              read: {
+                ...base.read,
+                projection: {
+                  fresh: base.read,
+                  reconciliationSnapshot: unexpectedRead('cached snapshot'),
+                  submissionSnapshot: () => unexpectedRead('unused submit projection'),
+                  invalidate: unexpectedRead('unguarded cache invalidation'),
+                  withMutation: (effect) =>
+                    effect.pipe(
+                      Effect.ensuring(
+                        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+                      ),
+                    ),
+                },
+              },
+            }
+            const mutation = yield* makeMutation(interruptSession, submitAuthority, client)
+            const fiber = yield* mutation.submit(intent).pipe(Effect.forkChild({ startImmediately: true }))
+            yield* Deferred.await(entered)
+            const interrupting = yield* Fiber.interrupt(fiber).pipe(Effect.forkChild({ startImmediately: true }))
+            yield* Deferred.succeed(release, undefined)
+            yield* Fiber.join(interrupting)
+            return yield* Fiber.await(fiber)
+          }
+          const mutation = yield* makeMutation(session, submitAuthority, client)
+          return yield* mutation.submit(intent).pipe(Effect.exit)
+        }).pipe(Effect.provideService(Tracer.Tracer, throwingTracer), Effect.provide(Logger.layer([]))),
+      )
+      if (kind === 'success') expect(Exit.isSuccess(exit)).toBe(true)
+      else {
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          if (kind === 'failure') expect(Cause.squash(exit.cause)).toBeInstanceOf(BrokerMutationError)
+          else if (kind === 'defect') expect(Cause.squash(exit.cause)).toBe(defect)
+          else expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        }
+      }
+    },
+  )
+
+  test('uniquely joins repeated CANCEL hashes to exact receipts and #16961 execution build witnesses', async () => {
+    const spans: Tracer.Span[] = []
+    const responses = [
+      { status: 500, requestId: 'cancel-req-1', body: { code: 50010000, message: 'temporary' } },
+      { status: 204, requestId: 'cancel-req-2', body: null },
+      { status: 204, requestId: 'cancel-req-3', body: null },
+    ] as const
+    let index = 0
+    const client = HttpClient.make((request) => {
+      const next = responses[index++]
+      if (next === undefined) return Effect.die(new Error('unexpected extra cancel request'))
+      return Effect.succeed(
+        response(request, next.body, next.status, {
+          'content-type': 'application/json',
+          'x-request-id': next.requestId,
+        }),
+      )
+    })
+    const [firstFailure, secondReceipt, thirdReceipt] = await Effect.runPromise(
+      makeMutation(verifiedSession(), submitAuthority, client).pipe(
+        Effect.flatMap((mutation) =>
+          Effect.gen(function* () {
+            const first = yield* Effect.flip(mutation.cancel(orderId))
+            yield* TestClock.adjust(10)
+            const second = yield* mutation.cancel(orderId)
+            yield* TestClock.adjust(10)
+            const third = yield* mutation.cancel(orderId)
+            return [first, second, third] as const
+          }),
+        ),
+        (self) => provideTestLayer(self, TestClock.layer()),
+        Effect.provideService(Tracer.Tracer, captureSpans(spans)),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    const mutationSpans = spans.filter((span) => span.name === 'bayn.alpaca.mutation')
+    expect(mutationSpans).toHaveLength(3)
+    expect(firstFailure.requestHash).toBe(secondReceipt.requestHash)
+    expect(secondReceipt.requestHash).toBe(thirdReceipt.requestHash)
+    expect(secondReceipt.evidence.contentHash).toBe(thirdReceipt.evidence.contentHash)
+    // request_hash alone is ambiguous across repeated cancels on the same brokerOrderId.
+    expect(
+      mutationSpans.filter((span) => span.attributes.get('broker.mutation.request_hash') === secondReceipt.requestHash),
+    ).toHaveLength(3)
+    const exactReceipts = [
+      {
+        requestHash: firstFailure.requestHash,
+        requestId: firstFailure.evidence?.requestId,
+        status: firstFailure.evidence?.status,
+        contentHash: firstFailure.evidence?.contentHash,
+      },
+      {
+        requestHash: secondReceipt.requestHash,
+        requestId: secondReceipt.evidence.requestId,
+        status: secondReceipt.evidence.status,
+        contentHash: secondReceipt.evidence.contentHash,
+      },
+      {
+        requestHash: thirdReceipt.requestHash,
+        requestId: thirdReceipt.evidence.requestId,
+        status: thirdReceipt.evidence.status,
+        contentHash: thirdReceipt.evidence.contentHash,
+      },
+    ]
+    for (const receipt of exactReceipts) {
+      const matched = mutationSpans.filter(
+        (span) =>
+          span.attributes.get('broker.operation') === MutationOperation.Cancel &&
+          span.attributes.get('broker.mutation.request_hash') === receipt.requestHash &&
+          span.attributes.get('broker.request_id') === receipt.requestId &&
+          span.attributes.get('broker.status') === receipt.status &&
+          span.attributes.get('broker.content_hash') === receipt.contentHash,
+      )
+      expect(matched).toHaveLength(1)
+    }
+    const executionBuild: ExecutionBuild = {
+      sourceRevision: 'a'.repeat(40),
+      imageRepository: 'registry.ide-newton.ts.net/lab/bayn',
+      imageDigest: `sha256:${'7'.repeat(64)}`,
+    }
+    const cancelMutationId = Result.getOrThrow(mutationIdResult(intent.intentId, MutationOperation.Cancel))
+    const startEvent = Result.getOrThrow(
+      makeEventResult('begin-cancel', {
+        mutationId: cancelMutationId,
+        intentId: intent.intentId,
+        sequence: 1,
+        operation: MutationOperation.Cancel,
+        eventType: MutationEventType.CancelStarted,
+        requestHash: thirdReceipt.requestHash,
+        brokerOrderId: orderId,
+        consistencyDelayMs: 1_000,
+        occurredAt: thirdReceipt.evidence.routing?.startedAt ?? thirdReceipt.evidence.observedAt,
+      }),
+    )
+    const acceptedEvent = Result.getOrThrow(
+      makeEventResult('record-cancel', {
+        mutationId: cancelMutationId,
+        intentId: intent.intentId,
+        sequence: 2,
+        operation: MutationOperation.Cancel,
+        eventType: MutationEventType.CancelAccepted,
+        requestHash: thirdReceipt.requestHash,
+        brokerOrderId: orderId,
+        requestId: thirdReceipt.evidence.requestId,
+        responseStatus: thirdReceipt.evidence.status,
+        responseContentHash: thirdReceipt.evidence.contentHash,
+        ...(thirdReceipt.evidence.routing === undefined ? {} : { routing: thirdReceipt.evidence.routing }),
+        consistencyDelayMs: 1_000,
+        occurredAt: thirdReceipt.evidence.observedAt,
+      }),
+    )
+    const startAttribution = Result.getOrThrow(
+      makeMutationExecutionBuildAttributionResult('begin-cancel', startEvent.eventId, executionBuild),
+    )
+    const acceptedAttribution = Result.getOrThrow(
+      makeMutationExecutionBuildAttributionResult('record-cancel', acceptedEvent.eventId, executionBuild),
+    )
+    const startWitness = Result.getOrThrow(
+      verifyMutationEventWithExecutionBuild(startEvent, startAttribution.executionBuild, startAttribution.digest),
+    )
+    const acceptedWitness = Result.getOrThrow(
+      verifyMutationEventWithExecutionBuild(
+        acceptedEvent,
+        acceptedAttribution.executionBuild,
+        acceptedAttribution.digest,
+      ),
+    )
+    expect(matchedMutationExecutionBuild(startWitness, acceptedWitness)).toEqual(executionBuild)
+    const unattributedStart = Result.getOrThrow(verifyMutationEventWithExecutionBuild(startEvent, null, null))
+    expect(matchedMutationExecutionBuild(unattributedStart, acceptedWitness)).toBeNull()
+  })
+
+  test('preserves partial capture terminal missingness across missing headers, stalled body, and rejected response', async () => {
+    const missingHeaderSpans: Tracer.Span[] = []
+    const missingHeaderClient = HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify(orderResponse), { status: 200, headers: { 'content-type': 'application/json' } }),
+        ),
+      ),
+    )
+    await Effect.runPromise(
+      Effect.flip(withMutation(missingHeaderClient, (mutation) => mutation.submit(intent))).pipe(
+        Effect.provideService(Tracer.Tracer, captureSpans(missingHeaderSpans)),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    const missingHeaderSpan = missingHeaderSpans.find((span) => span.name === 'bayn.alpaca.mutation')
+    expect(missingHeaderSpan?.attributes.get('broker.status')).toBe(200)
+    expect(missingHeaderSpan?.attributes.has('broker.request_id')).toBe(false)
+    expect(missingHeaderSpan?.attributes.has('broker.content_hash')).toBe(false)
+    expect(missingHeaderSpan?.attributes.has('broker.mutation.response_observed_at')).toBe(false)
+    expect(missingHeaderSpan?.attributes.has('broker.mutation.after_response_ms')).toBe(false)
+
+    const stalledBodySpans: Tracer.Span[] = []
+    const stalledBodyClient = HttpClient.make((request) => {
+      const body = new ReadableStream<Uint8Array>({ start: () => undefined })
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(body, { status: 200, headers: responseHeaders })),
+      )
+    })
+    await Effect.runPromise(
+      makeMutation(verifiedSession({ operationTimeoutMs: 10 }), submitAuthority, stalledBodyClient).pipe(
+        Effect.flatMap((mutation) =>
+          Effect.gen(function* () {
+            const fiber = yield* Effect.flip(mutation.submit(intent)).pipe(Effect.forkChild)
+            yield* Effect.yieldNow
+            yield* TestClock.adjust(10)
+            return yield* Fiber.join(fiber)
+          }),
+        ),
+        (self) => provideTestLayer(self, TestClock.layer()),
+        Effect.provideService(Tracer.Tracer, captureSpans(stalledBodySpans)),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    const stalledBodySpan = stalledBodySpans.find((span) => span.name === 'bayn.alpaca.mutation')
+    expect(stalledBodySpan?.attributes.get('broker.status')).toBe(200)
+    expect(stalledBodySpan?.attributes.get('broker.request_id')).toBe('req-123')
+    expect(stalledBodySpan?.attributes.has('broker.content_hash')).toBe(false)
+    expect(stalledBodySpan?.attributes.has('broker.mutation.response_observed_at')).toBe(false)
+    expect(stalledBodySpan?.attributes.has('broker.mutation.after_response_ms')).toBe(false)
+
+    const rejectedSpans: Tracer.Span[] = []
+    const rejectedBody = { code: 40310000, message: 'insufficient buying power' }
+    const rejectedClient = HttpClient.make((request) => Effect.succeed(response(request, rejectedBody, 422)))
+    await Effect.runPromise(
+      Effect.flip(withMutation(rejectedClient, (mutation) => mutation.submit(intent))).pipe(
+        Effect.provideService(Tracer.Tracer, captureSpans(rejectedSpans)),
+        Effect.provide(Logger.layer([])),
+      ),
+    )
+    const rejectedSpan = rejectedSpans.find((span) => span.name === 'bayn.alpaca.mutation')
+    expect(Object.fromEntries(rejectedSpan?.attributes ?? [])).toMatchObject({
+      'broker.status': 422,
+      'broker.request_id': 'req-123',
+      'broker.content_hash': Result.getOrThrow(canonicalHashV1Result(rejectedBody)),
+    })
+    expect(typeof rejectedSpan?.attributes.get('broker.mutation.response_observed_at')).toBe('string')
+    expect(typeof rejectedSpan?.attributes.get('broker.mutation.after_response_ms')).toBe('number')
+  })
+
+  test.each([-3_600_000, 3_600_000])(
+    'wall-clock correction %sms does not alter monotonic broker.mutation.after_response_ms',
+    async (correction) => {
+      const spans: Tracer.Span[] = []
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const baseClock = yield* Clock.Clock
+          let wallOffset = 0
+          const wallMillis = () => baseClock.currentTimeMillisUnsafe() + wallOffset
+          const wallNanos = () => BigInt(wallMillis()) * 1_000_000n
+          const correctedClock: Clock.Clock = {
+            currentTimeMillisUnsafe: wallMillis,
+            currentTimeMillis: Effect.sync(wallMillis),
+            currentTimeNanosUnsafe: wallNanos,
+            currentTimeNanos: Effect.sync(wallNanos),
+            monotonicTimeNanosUnsafe: () => baseClock.monotonicTimeNanosUnsafe(),
+            monotonicTimeNanos: baseClock.monotonicTimeNanos,
+            sleep: (duration) => baseClock.sleep(duration),
+          }
+          const session = projectedSession((phase) =>
+            phase === 'begin'
+              ? Effect.sleep('10 millis')
+              : Effect.sync(() => {
+                  wallOffset = correction
+                }).pipe(Effect.andThen(Effect.sleep('2 millis'))),
+          )
+          const client = HttpClient.make((request) => Effect.succeed(response(request, orderResponse, 200)))
+          const mutation = yield* makeMutation(session, submitAuthority, client)
+          const fiber = yield* mutation
+            .submit(intent)
+            .pipe(Effect.provideService(Clock.Clock, correctedClock), Effect.forkChild)
+          yield* Effect.yieldNow
+          yield* TestClock.adjust(12)
+          return yield* Fiber.join(fiber)
+        }).pipe(
+          (self) => provideTestLayer(self, TestClock.layer()),
+          Effect.provideService(Tracer.Tracer, captureSpans(spans)),
+          Effect.provide(Logger.layer([])),
+        ),
+      )
+      const mutationSpan = spans.find((span) => span.name === 'bayn.alpaca.mutation')
+      expect(mutationSpan?.attributes.get('broker.mutation.after_response_ms')).toBe(2)
+    },
+  )
+
+  test('production Node Undici loopback broker mutation fixture', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'bayn-broker-mutation-'))
+    try {
+      const built = await Bun.build({
+        entrypoints: [join(import.meta.dir, '../testing/broker-mutation-node-test-support.ts')],
+        target: 'node',
+        outdir: directory,
+      })
+      expect(built.success).toBe(true)
+      const node = Effect.runSync(Config.String('BAYN_TEST_NODE_BINARY').pipe(Config.withDefault('node')))
+      const child = Bun.spawn([node, join(directory, 'broker-mutation-node-test-support.js')], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ])
+      expect({ code, stderr }).toEqual({ code: 0, stderr: '' })
+      expect(stdout).toContain('broker mutation node loopback passed')
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  }, 30000)
 })
