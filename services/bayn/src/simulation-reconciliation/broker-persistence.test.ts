@@ -8,7 +8,7 @@ import { provideTestLayer } from '../effect-test-support'
 import { AccountStatus, type Account, type ReadEvidence } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { freezeVerifiedBrokerObservation } from '../broker/alpaca/observed-snapshot'
-import type { ReconciliationPersistence } from '../db/execution-store/contract'
+import { ExecutionStoreError, type ReconciliationPersistence } from '../db/execution-store/contract'
 import { readIntentBindings } from '../db/intent-bindings'
 import type { BrokerSnapshot, ReconciliationWriteResult } from '../db/reconciliation'
 import { canonicalHashV1Result } from '../hash'
@@ -146,6 +146,30 @@ const store: ReconciliationPersistence = {
 }
 
 describe('simulation reconciliation persistence logging', () => {
+  test('rejects conflicting precision before posting a newly observed fill', async () => {
+    const { snapshot: cut } = observedBrokerSnapshotFixture(accountId, observedAt, '2026-07-30T10:07:59.000000Z')
+    Object.assign(cut.history.orders.rows[0]!.value, { limitPriceMicros: '200000000' })
+    const conflict = new ExecutionStoreError({
+      operation: 'reconciliation',
+      failure: 'invariant',
+      message: 'conflicting precision',
+    })
+    const failure = await Effect.runPromise(
+      Effect.flip(
+        persistStableSnapshot(
+          {
+            ...store,
+            valuation: { ...store.valuation, hasAccountBaseline: () => Effect.succeed(true) },
+            reconciliation: { ...store.reconciliation, retainCashReporting: () => Effect.fail(conflict) },
+          },
+          cut,
+          Effect.succeed(observedAt),
+        ),
+      ),
+    )
+    expect(failure).toBe(conflict)
+  })
+
   test('keeps raw broker identity internal while excluding it from the successful reconciliation log', async () => {
     const logs: Array<{
       readonly message: unknown

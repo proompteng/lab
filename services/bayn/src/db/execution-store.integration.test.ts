@@ -344,13 +344,15 @@ const ingestReconciliationCut = (openPosition: boolean, ledgerPostingRequired: b
 
 const tracePostgresCommits = () => {
   const commits: string[] = []
+  const leaseChecks: string[] = []
   const tracer = Tracer.make({
     span(options) {
       if (options.name === 'bayn.postgres.commit') commits.push(options.name)
+      if (options.name === 'bayn.postgres.writer-lease.check') leaseChecks.push(options.name)
       return new Tracer.NativeSpan(options)
     },
   })
-  return { commits, tracer }
+  return { commits, leaseChecks, tracer }
 }
 
 const committedPreparationCounts = Effect.scoped(
@@ -800,16 +802,18 @@ describePostgres('PostgreSQL execution persistence', () => {
   })
 
   test('reconciles a stable broker cut in one durable transaction when no posting is needed, including replay', async () => {
-    const { commits, tracer } = tracePostgresCommits()
+    const { commits, leaseChecks, tracer } = tracePostgresCommits()
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         let accrualReads = 0
+        let precisionWrites = 0
         const monitored = new Proxy(sql, {
           apply(target, receiver, argumentsList) {
             const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
-            if (statement.compile()[0].includes('FROM broker_fee_accruals a JOIN broker_fee_accrual_cohorts'))
-              accrualReads += 1
+            const [text] = statement.compile()
+            if (text.includes('FROM broker_fee_accruals a JOIN broker_fee_accrual_cohorts')) accrualReads += 1
+            if (text.includes('INSERT INTO account_cash_reporting')) precisionWrites += 1
             return statement
           },
         })
@@ -837,13 +841,17 @@ describePostgres('PostgreSQL execution persistence', () => {
         }
         for (const replay of [false, true]) {
           commits.length = 0
+          leaseChecks.length = 0
           accrualReads = 0
+          precisionWrites = 0
           const result = yield* persistStableSnapshot(store, snapshot, Effect.succeed(observedAt)).pipe(
             Effect.provideService(Tracer.Tracer, tracer),
           )
           expect(result.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
           expect(result.brokerState.positions).toEqual([])
           expect(commits, `replay=${replay}`).toHaveLength(1)
+          expect(leaseChecks, `replay=${replay}`).toHaveLength(1)
+          expect(precisionWrites, `replay=${replay}`).toBe(1)
           expect(accrualReads, `replay=${replay}`).toBe(replay ? 0 : 1)
         }
         const [counts] = yield* sql<{ accounts: number; snapshots: number; reconciliations: number }>`
@@ -1073,6 +1081,37 @@ describePostgres('PostgreSQL execution persistence', () => {
     expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 1, 1, 0]])
     delete journalControl.verifyAccount
     await runtime.runPromise(Effect.flatMap(WriterFence, (fence) => fence.check))
+  })
+
+  test('a failed discrepancy read cancels concurrent ledger verification and commits only preparation', async () => {
+    let interrupted = false
+    const failure = await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const started = yield* Deferred.make<void>()
+        journalControl.verifyAccount = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true
+            }),
+          ),
+        )
+        const monitored = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            if (statement.compile()[0].includes('SELECT discrepancies'))
+              return Deferred.await(started).pipe(Effect.andThen(sql`SELECT 1 / 0`))
+            return statement
+          },
+        })
+        const reconciliation = makeReconciliation(monitored, journal(journalControl), config, yield* WriterFence)
+        return yield* Effect.flip(reconciliation.reconcile(accountId, ingestReconciliationCut(true, false)))
+      }),
+    )
+    expect(failure).toMatchObject({ operation: 'reconcile', failure: 'query' })
+    expect(interrupted).toBe(true)
+    expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 1, 1, 0]])
   })
 
   test('a failed post-preparation eligibility query retains the complete prepared cut', async () => {
