@@ -228,9 +228,10 @@ func (supervisor *codexSupervisor) run() {
 
 func (supervisor *codexSupervisor) runProcess() error {
 	arguments := []string{
-		"--model", "gpt-6.2-sol",
+		"--model", "gpt-6.3-astra",
 		"--sandbox", "danger-full-access",
 		"--ask-for-approval", "on-request",
+		"-c", `approvals_reviewer="user"`,
 		"-c", "features.apps=false",
 	}
 	if supervisor.browserMCP {
