@@ -146,17 +146,6 @@ webhook live checks. Do not edit an image tag or digest, create a release/deploy
 production manifest directly. Follow [`docs/release-automation.md`](../../docs/release-automation.md) for evidence and
 rollback.
 
-### Local-only deploy helper
-
-- `bun packages/scripts/src/froussard/deploy-service.ts` is retained only for an isolated local environment. It builds and
-  applies a local manifest; never point it at the Kargo-managed production cluster or use it as a release mechanism. The
-  helper reads version/commit from `git describe --tags --always` / `git rev-parse HEAD` unless you override them via env vars.
-- Useful overrides:
-  - `FROUSSARD_IMAGE_REGISTRY`, `FROUSSARD_IMAGE_REPOSITORY`, `FROUSSARD_IMAGE_TAG`, `FROUSSARD_PLATFORMS` (defaults to `linux/arm64`), `FROUSSARD_DOCKERFILE`, and `FROUSSARD_BUILD_CONTEXT` control the Docker build.
-  - `FROUSSARD_KNATIVE_MANIFEST` points to the local manifest to rewrite/apply (defaults to `argocd/applications/froussard/knative-service.yaml`).
-  - `FROUSSARD_VERSION` / `FROUSSARD_COMMIT` let you pin the metadata injected into the deployment env without touching git state.
-  - Append `--dry-run` (and optionally point `FROUSSARD_KNATIVE_MANIFEST` at a scratch copy) to preview the manifest edits without building/pushing or calling `kubectl`.
-
 ## Verification Checklist
 
 1. Create a GitHub issue in `proompteng/lab` as the Codex trigger user using the **Codex Task** issue template so summary, scope, and validation fields are present.

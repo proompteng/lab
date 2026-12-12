@@ -1,4 +1,4 @@
-import { bootRuntimeProfile } from './runtime-boot'
+import { validateRuntimeProfileConfiguration } from './runtime-validation'
 import { resolveRuntimeServiceName } from './runtime-identity'
 import { resolveJangarRuntimeProfile } from './runtime-profile'
 import { resolveHttpServerListenConfig } from './runtime-entry-config'
@@ -6,7 +6,7 @@ import { resolveHttpServerListenConfig } from './runtime-entry-config'
 const { port, hostname, idleTimeoutSeconds } = resolveHttpServerListenConfig()
 const runtimeProfile = resolveJangarRuntimeProfile()
 
-bootRuntimeProfile(runtimeProfile)
+validateRuntimeProfileConfiguration(runtimeProfile)
 
 const { createJangarRuntime } = await import('./app')
 const runtime = await createJangarRuntime({ serveClient: runtimeProfile.serveClient })

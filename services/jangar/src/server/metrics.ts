@@ -21,10 +21,6 @@ type JangarMetrics = {
   githubReviewsSubmitted: Counter
   githubMergeAttempts: Counter
   githubMergeFailures: Counter
-  torghutQuantFrames: Counter
-  torghutQuantStaleFrames: Counter
-  torghutQuantComputeErrors: Counter
-  torghutQuantComputeDurationMs: Histogram
   torghutMarketContextIngestRequests: Counter
   torghutMarketContextRunEvents: Counter
   torghutMarketContextBatchRuns: Counter
@@ -44,8 +40,6 @@ type MetricsState = {
   otlpEndpoint?: string | null
   initError?: string | null
 }
-
-type SseStream = 'chat' | 'torghut-quant' | 'torghut-decision'
 
 type MetricsAttributes = Record<string, string>
 
@@ -68,14 +62,14 @@ const normalizeWatchLabel = (value: string) => {
   return trimmed ? trimmed : 'unknown'
 }
 
-export const recordSseConnection = (stream: SseStream, state: 'opened' | 'closed') => {
+export const recordSseConnection = (state: 'opened' | 'closed') => {
   if (!metricsState.enabled) return
-  recordCounter(metricsState.metrics?.sseConnections, 1, { stream, state })
+  recordCounter(metricsState.metrics?.sseConnections, 1, { stream: 'chat', state })
 }
 
-export const recordSseError = (stream: SseStream, reason: string) => {
+export const recordSseError = (reason: string) => {
   if (!metricsState.enabled) return
-  recordCounter(metricsState.metrics?.sseErrors, 1, { stream, reason })
+  recordCounter(metricsState.metrics?.sseErrors, 1, { stream: 'chat', reason })
 }
 
 export const recordOpenWebUIDetailTurn = (mode: 'enabled' | 'text_only' | 'disabled') => {
@@ -137,26 +131,6 @@ export const recordGithubMergeFailure = () => {
   recordCounter(metricsState.metrics?.githubMergeFailures, 1)
 }
 
-export const recordTorghutQuantFrame = (window: string, freshnessSeconds: number, maxStalenessSeconds: number) => {
-  if (!metricsState.enabled) return
-  recordCounter(metricsState.metrics?.torghutQuantFrames, 1, { window })
-  if (freshnessSeconds > maxStalenessSeconds) {
-    recordCounter(metricsState.metrics?.torghutQuantStaleFrames, 1, { window })
-  }
-}
-
-export const recordTorghutQuantComputeError = (stage: string) => {
-  if (!metricsState.enabled) return
-  recordCounter(metricsState.metrics?.torghutQuantComputeErrors, 1, { stage })
-}
-
-export const recordTorghutQuantComputeDurationMs = (durationMs: number, attributes?: MetricsAttributes) => {
-  if (!metricsState.enabled) return
-  if (Number.isFinite(durationMs) && durationMs >= 0) {
-    recordHistogram(metricsState.metrics?.torghutQuantComputeDurationMs, durationMs, attributes)
-  }
-}
-
 export const recordTorghutMarketContextIngestRequest = (params: {
   outcome: 'accepted' | 'unauthorized' | 'invalid_payload' | 'ingest_error'
   domain?: string
@@ -185,7 +159,7 @@ export const recordTorghutMarketContextRunEvent = (params: {
 
 export const recordTorghutMarketContextBatchRun = (params: {
   domain: 'news'
-  outcome: 'succeeded' | 'partial' | 'failed' | 'skipped_market_closed' | 'skipped_market_session_unavailable'
+  outcome: 'succeeded' | 'partial' | 'failed' | 'skipped_market_session_unavailable'
 }) => {
   if (!metricsState.enabled) return
   recordCounter(metricsState.metrics?.torghutMarketContextBatchRuns, 1, params)
@@ -404,19 +378,6 @@ const createMetricsState = (): MetricsState => {
       }),
       githubMergeFailures: meter.createCounter('jangar_github_merge_failures_total', {
         description: 'Count of GitHub merge attempts that failed.',
-      }),
-      torghutQuantFrames: meter.createCounter('jangar_torghut_quant_frames_total', {
-        description: 'Count of torghut quant control-plane frames computed (per window).',
-      }),
-      torghutQuantStaleFrames: meter.createCounter('jangar_torghut_quant_stale_frames_total', {
-        description: 'Count of torghut quant frames that were stale according to max staleness threshold.',
-      }),
-      torghutQuantComputeErrors: meter.createCounter('jangar_torghut_quant_compute_errors_total', {
-        description: 'Count of torghut quant compute errors.',
-      }),
-      torghutQuantComputeDurationMs: meter.createHistogram('jangar_torghut_quant_compute_duration_ms', {
-        description: 'Time spent computing torghut quant control-plane frames.',
-        unit: 'ms',
       }),
       torghutMarketContextIngestRequests: meter.createCounter('jangar_torghut_market_context_ingest_requests_total', {
         description: 'Count of market-context ingest callback requests by outcome/domain.',

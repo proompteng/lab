@@ -271,7 +271,11 @@ const refreshAgentRecordFromResourceEffect = (
     if (decision.kind === 'Retain') return { agentRun: record, resource }
     const kubernetes = yield* RunReadKubernetesService
     const observed =
-      resource && telemetry ? yield* kubernetes.readTelemetry(telemetry.kube, resource, telemetry.namespace) : resource
+      decision.kind === 'StatusOnly'
+        ? null
+        : resource && telemetry
+          ? yield* kubernetes.readTelemetry(telemetry.kube, resource, telemetry.namespace)
+          : resource
     const phase = decision.status
     const payload = observed ? { ...record.payload, resource: observed } : record.payload
     if (phase === record.status && JSON.stringify(payload) === JSON.stringify(record.payload))

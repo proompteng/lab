@@ -1,8 +1,3 @@
-type EnvSource = Record<string, string | undefined>
-
-export const isTorghutLegacyRetired = (env: EnvSource = process.env) =>
-  env.JANGAR_TORGHUT_LEGACY_RETIRED?.trim().toLowerCase() === 'true'
-
 const retiredRoutePrefixes = [
   '/api/torghut/trading',
   '/api/torghut/decision-engine',
@@ -10,8 +5,7 @@ const retiredRoutePrefixes = [
   '/api/whitepapers',
 ]
 
-export const guardRetiredTorghutRoute = (routePath: string, env: EnvSource = process.env) => {
-  if (!isTorghutLegacyRetired(env)) return undefined
+export const guardRetiredTorghutRoute = (routePath: string) => {
   if (!retiredRoutePrefixes.some((prefix) => routePath === prefix || routePath.startsWith(`${prefix}/`))) {
     return undefined
   }
