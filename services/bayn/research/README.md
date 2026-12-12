@@ -88,6 +88,48 @@ not promotion or capital authority. Only an approved Galactic scorer may open th
 after registering the selected strategy and claiming that scorer's exclusive lock. The playground has no holdout
 command.
 
+### Flat-overnight US equity studies
+
+Use `bayn_research.intraday` for physically separate Dev and OOS panels, not for a playground daily pack.
+Local scoring requires PyTorch. Use the runner's CPU build or install the `gpu` extra. Keep data, scripts and
+receipts in private scratch space outside the checkout. From the checkout root:
+
+```sh
+intraday() { uv run --directory services/bayn/research python -m bayn_research.intraday.cli "$@"; }
+intraday validate-dataset "$DEV" --sha256 "$DEV_SHA"
+intraday eval-local "$DEV" "$WORK/weights.npy" --sha256 "$DEV_SHA" --device cpu
+# On an authorized Colab provider only:
+intraday run-colab "$WORK/study.py" --npz "$DEV" "$DEV_SHA" --fetch freeze.json "$WORK/freeze.json"
+```
+
+Use an absolute path or a pinned `s3://bucket/key` for `DEV`. The compact NPZ stores strictly increasing
+`dates[T]` (YYYY-MM-DD), unique `symbols[N]`, scheduled `max_bars[T]` (int16), `open_px[T,N]` (float32),
+`rel_ohlcvw[T,N,B,5]` (float16, open/high/low/close/VWAP divided by the session open **minus one**) and
+`log1p_vol[T,N,B]` (float16). Use NaN for absent prices, including all bars from `max_bars` onward.
+For five-minute bars the scheduled counts are 78 and 42. Do not derive them from observed prints.
+
+`gates.evaluate(panel, weights)` takes finite close decisions of shape `[T,N,B]`. An order fills at the next open.
+The last scheduled close liquidates the book. Set targets to zero from `max_bars - 1` through padding.
+Daily turnover is the full sum of absolute target changes. Each leg costs half the modeled 1/2/3/5 bp round-trip
+rate. These are sensitivity cases, not measured spreads. A reversal starts another trade, but resizing does not.
+The three-channel budget counts simultaneous positions, not extra watchlist subscriptions.
+
+1. Load Dev with `dataset.load_dataset(path, sha256, device="cuda")`. Check each deterministic signal with
+   `gates.verify_signal_causality(signal_fn, panel)` on a small panel or pass explicit `cuts=[(day, bar), ...]`.
+2. Pass every ordered Dev specification and corresponding evaluation to
+   `freeze.write_freeze(path, specs, evaluations, selected)`. It computes purged CSCV and the joint block-sign
+   null over the full family, plus the selected arm's circular bootstrap. Pin the returned SHA-256 independently.
+3. Only in an authorized OOS step, call `u = freeze.unlock_oos_after_freeze(path, freeze_sha, oos_path, oos_sha)`.
+   Evaluate `u.candidate` once on `u.panel`. Call `freeze.write_receipt(directory, u, u.candidate, result)` for
+   `intraday_receipt.json` and `oos_returns.json`. The latter pairs `dates` with decimal net `returns["2"]`, etc.
+   Verify the returned hashes on private storage readback. A passing gate confers no trading authority.
+
+`run-colab` transfers only the script, digest-verified NPZ files and intraday scoring modules. Repeat
+`--npz PATH SHA256` for multiple inputs. The script receives their basenames as arguments in order unless you
+override them with repeated `--arg`. Do not include a sealed input in a Dev run. The default GPU order is L4,
+T4 HighMem, T4. Use `--accelerator auto` for all eligible GPUs. The runner returns stdout, stderr and device
+evidence. Request each output with `--fetch NAME LOCAL_PATH` before the runner deletes the runtime.
+
 ### Runner and cache behavior
 
 The standard Agents runner image supplies a Nix-pinned CPU environment with NumPy, SciPy, scikit-learn, statsmodels,
