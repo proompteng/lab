@@ -3,8 +3,10 @@ import { Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import { brokerFeeLedgerPlan } from './domain'
+import { overnightFees } from '../testing/overnight-fees.test-support'
 import {
   brokerFeePredatesOpeningCash,
+  pendingPostedCashFeeCount,
   verifyBrokerFeeRecord,
   prepareFeeMatchCorrection,
   type StoredBrokerFee,
@@ -38,6 +40,47 @@ const record: StoredBrokerFee = {
   tigerbeetle_ledger: 7001,
   posted: true,
 }
+
+describe('posted cash fee settlement', () => {
+  test.each([...overnightFees])('only the full unreflected $date cohort can explain the surplus', (scenario) => {
+    const fees = scenario.debits.map((netAmountMicros, index) => ({
+      ...data,
+      date: scenario.date,
+      activityId: `${scenario.date}::fee-${index}`,
+      netAmountMicros,
+    }))
+    const postings = fees.map(({ activityId }) => ({ activityId, confirmed: true }))
+    const delta = BigInt(scenario.before) - BigInt(scenario.after)
+    expect(pendingPostedCashFeeCount([data, ...fees], postings.toReversed(), delta.toString())).toBe(2)
+    for (const drift of [1n, -1n, 10_000n, -10_000n, -40_000n]) {
+      expect(pendingPostedCashFeeCount(fees, postings, (delta + drift).toString())).toBe(0)
+    }
+    expect(pendingPostedCashFeeCount(fees, postings, (-delta).toString())).toBe(0)
+    expect(pendingPostedCashFeeCount(fees, postings, '0')).toBe(0)
+    expect(pendingPostedCashFeeCount(fees, [], delta.toString())).toBe(0)
+  })
+
+  test('rejects ambiguous identities, missing proof, crypto, credits and matches rather than cherry-picking debits', () => {
+    const posting = { activityId: data.activityId, confirmed: true }
+    const count = pendingPostedCashFeeCount
+    expect(count([data], [{ ...posting, confirmed: false }], '230000')).toBe(0)
+    expect(count([data], [{ ...posting, activityId: 'unknown' }], '230000')).toBe(0)
+    expect(count([data], [posting, posting], '460000')).toBe(0)
+    expect(count([data, data], [posting], '230000')).toBe(0)
+    expect(count([{ ...data, cryptoCashFee: true }], [posting], '230000')).toBe(0)
+    const second = { activityId: 'other', confirmed: true }
+    for (const other of [
+      { netAmountMicros: '-1' },
+      { netAmountMicros: '1' },
+      { netAmountMicros: '0', coinDebit: { symbol: 'BTC/USD', quantityAtoms: '1', priceAtoms: '1' } },
+    ]) {
+      const fees = [data, { ...data, ...other, activityId: second.activityId }]
+      expect(count(fees, [posting, second], '230000')).toBe(0)
+      expect(count(fees, [posting, { ...second, confirmed: false }], '230000')).toBe(0)
+    }
+    expect(count([{ ...data, netAmountMicros: '230000' }], [posting], '-230000')).toBe(0)
+  })
+})
 
 describe('broker fee evidence verification', () => {
   test('compares fee trading dates with the opening baseline in New York', () => {

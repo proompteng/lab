@@ -19,13 +19,13 @@ export const steeringMcpDefinitions = [
   {
     name: 'inspect_agent_run',
     description:
-      'Inspect an AgentRun’s phase, tool age, workspace diff summary, usage, recent events, and steering acknowledgements.',
+      'Inspect AgentRun phase, tool errors and latency, retry loops, disk pressure, workspace diff, usage, events, and steering acknowledgements.',
     inputSchema: z.toJSONSchema(inspectSchema),
   },
   {
     name: 'steer_agent_run',
     description:
-      'Enqueue a directive for a running AgentRun. Pause takes effect between turns; interrupt corrects the run in its existing workspace.',
+      'Steer or interrupt with a message, reasoning effort, or both. Change Codex effort mid-run without restarting. Pause applies between turns.',
     inputSchema: z.toJSONSchema(steerSchema),
   },
 ]

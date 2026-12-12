@@ -1,6 +1,7 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect } from 'effect'
 import { databaseUtcInstant } from '../clock'
+import { feeActivitiesCovered } from '../fee-posting'
 
 import { BrokerEnvironment } from '../../broker/identity'
 import {
@@ -92,13 +93,14 @@ export const makeCapitalGrantInterpreter = (
 
   const readLatestExactReconciliation = (binding: Pick<ResearchCapitalGrantRuntimeBinding, 'accountId'>) =>
     sql<Record<string, unknown>>`
-      SELECT
-        reconciliation_id, account_id, content_hash, status, reconciled_at
-      FROM reconciliations
-      WHERE account_id = ${binding.accountId}
-      ORDER BY reconciled_at DESC, reconciliation_id DESC
-      LIMIT 1
-      FOR SHARE
+      SELECT * FROM (
+        SELECT reconciliation_id, account_id, content_hash, status, reconciled_at
+        FROM reconciliations
+        WHERE account_id = ${binding.accountId}
+        ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
+        LIMIT 1 FOR SHARE
+      ) latest
+      WHERE ${feeActivitiesCovered(sql, binding.accountId, sql`latest.reconciled_at`)}
     `.pipe(
       Effect.flatMap(decodeActivationReconciliationRows),
       Effect.map((rows) => (rows[0] === undefined ? undefined : reconciliationFacts(rows[0]))),

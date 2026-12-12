@@ -20,7 +20,6 @@ RUN bun install --frozen-lockfile --ignore-scripts
 FROM deps AS builder
 WORKDIR /app
 COPY . .
-RUN bun install --filter @proompteng/backend --frozen-lockfile --ignore-scripts
 RUN bun run build:landing
 
 FROM node:lts-alpine AS runner

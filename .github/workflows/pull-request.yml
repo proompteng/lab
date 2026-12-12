@@ -62,7 +62,7 @@ jobs:
             froussard: ['', 'apps/froussard']
             oirat: ['', 'services/oirat']
             signal-publisher: ['', 'services/signal-publisher', 'packages/scripts']
-            ofz: ['', 'apps/landing', 'packages/backend', 'packages/design']
+            ofz: ['', 'apps/landing', 'packages/design']
           filters: |
             jangar:
               - 'services/jangar/**'
@@ -257,7 +257,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter landing --filter @proompteng/backend --filter @proompteng/design
+          bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter landing --filter @proompteng/design
           node .github/scripts/install-tengri-chromium.mjs
           bun run --cwd apps/landing test
           PLATFORM_UI_SCREENSHOT_DIR=/tmp/admin-portal-screenshots bun run --cwd apps/landing test:admin

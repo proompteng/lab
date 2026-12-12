@@ -25,8 +25,8 @@ notebooks, and Alloy. The shared runtime ServiceAccount and RBAC remain
 because websocket and Flink workloads use them. Backup and checkpoint buckets, recovery objects,
 credentials, and notebook volumes remain. Bayn's PostgreSQL and ledger in namespace `bayn` are unchanged.
 
-The legacy `deploy:torghut` command exits with a retirement message before any build, migration, or cluster action,
-including when `TORGHUT_SKIP_MIGRATIONS=true`. Retained workloads use normal CI, Kargo, and Argo delivery.
+Ship retained workloads through CI, Kargo and Argo CD. The market-data smoke check reads the WebSocket feed
+in `bayn` and the TA pipeline in `torghut`. It never calls the retired trading service.
 
 Inactive workload manifests remain available for recovery and existing Kargo image metadata updates.
 Only the root Kustomization resource list determines which of those manifests are deployed. Restoring an
@@ -114,7 +114,7 @@ pipeline, the workflow requires ready JobManager and TaskManager Pods running th
 from the verified Argo revision in Git, including manual runs checked out on another branch. It rejects a
 healthy job left on an older image, accounts for every task
 as running or successfully finished, and requires a completed checkpoint, then runs the existing Kafka,
-websocket, and TA freshness check with `TORGHUT_SCHEDULER_EXPECTED=false`.
+websocket, and TA freshness checks.
 
 References: [Kubernetes retained volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#retain)
 and [CloudNativePG snapshot recovery](https://cloudnative-pg.io/documentation/current/recovery/).

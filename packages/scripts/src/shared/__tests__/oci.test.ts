@@ -110,8 +110,6 @@ const torghutImageBuildersScript = readRepoFile('packages/scripts/src/torghut/im
 const torghutWsBuildScript = readRepoFile('packages/scripts/src/torghut/build-ws-image.ts')
 const torghutTaBuildScript = readRepoFile('packages/scripts/src/torghut/build-ta-image.ts')
 const torghutHyperliquidFeedBuildScript = readRepoFile('packages/scripts/src/torghut/build-hyperliquid-feed-image.ts')
-const torghutDeployScript = readRepoFile('packages/scripts/src/torghut/deploy-service.ts')
-const torghutTaDeployScript = readRepoFile('packages/scripts/src/torghut/deploy-ta.ts')
 const torghutUpdateScripts = [
   readRepoFile('packages/scripts/src/torghut/update-manifests.ts'),
   readRepoFile('packages/scripts/src/torghut/update-ta-manifest.ts'),
@@ -1702,6 +1700,9 @@ ${prepare}`,
     expect(agentsDeployScript).toContain('runnerRepository')
     expect(agentsDeployScript).toContain('agents-codex-runner-image')
     expect(agentsDeployScript).not.toContain('readRunnerImagePin')
+    for (const command of ['deploy-service', 'deploy-ta', 'deploy-agentruns']) {
+      expect(repoFileExists(`packages/scripts/src/torghut/${command}.ts`)).toBe(false)
+    }
     expect(torghutBuildScript).toContain("from './image-builders'")
     expect(torghutWsBuildScript).toContain("from './image-builders'")
     expect(torghutWsBuildScript).toContain("buildTorghutImage('ws'")
@@ -1709,17 +1710,6 @@ ${prepare}`,
     expect(torghutTaBuildScript).toContain("buildTorghutImage('ta'")
     expect(torghutHyperliquidFeedBuildScript).toContain("from './image-builders'")
     expect(torghutHyperliquidFeedBuildScript).toContain("buildTorghutImage('hyperliquid-feed'")
-    expect(torghutDeployScript).toContain('deploy:torghut has been retired')
-    expect(torghutDeployScript).not.toContain("from '../shared/docker'")
-    expect(torghutDeployScript).not.toContain('buildAndPushDockerImage')
-    expect(torghutDeployScript).not.toContain("from '../shared/nix-oci-deploy'")
-    expect(torghutDeployScript).not.toContain("from './build-image'")
-    expect(torghutDeployScript).not.toContain("from './build-ws-image'")
-    expect(torghutDeployScript).not.toContain("from './build-ta-image'")
-    expect(torghutTaDeployScript).not.toContain("from '../shared/docker'")
-    expect(torghutTaDeployScript).not.toContain('buildAndPushDockerImage')
-    expect(torghutTaDeployScript).not.toContain("from '../shared/nix-oci-deploy'")
-    expect(torghutTaDeployScript).toContain("from './build-ta-image'")
 
     for (const script of torghutUpdateScripts) {
       expect(script).not.toContain("from '../shared/docker'")
