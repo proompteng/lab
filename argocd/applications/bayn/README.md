@@ -621,7 +621,9 @@ observations and liquidation during later source recovery. Entry reads retain th
 The shared `prepareActivation` handler waits for current history without blocking predecessor ticks, using the
 consumer's original bootstrap deadline. It then performs the existing authority preflight. Before an OBSERVE successor
 can retire its predecessor, a bounded read-only preflight rejects untransitioned PAPER authority and unrelated holds.
-Absent or existing OBSERVE authority and recognized restricted-generation recovery remain admissible; the existing
+With a configured mandate and held OBSERVE authority, preflight checks the same account-bound policy and build
+as the held driver before rotating the controller. The driver checks again against current authority after handoff.
+Absent or clear OBSERVE authority and recognized restricted-generation recovery remain admissible. The existing
 native settlement, reconciliation, identity and capital checks still apply afterward. The preflight does not rotate
 authority, restore a mandate or prove broker exposure. A pinned stale coordinator
 cannot stop a newer owner. The authenticated handoff verifies fresh broker publication, then commits the active

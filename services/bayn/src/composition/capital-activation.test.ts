@@ -1,4 +1,5 @@
 import { retainedJevProtocolV39Document } from '../jev/protocol'
+import { PgClient } from '@effect/sql-pg'
 import { expect, test } from 'bun:test'
 import { Effect, Redacted, Result } from 'effect'
 
@@ -40,6 +41,7 @@ import {
   validateResearchCapitalRiskPolicy,
   validateHeldObserveCapitalConfiguration,
 } from './capital-activation'
+import { nativeActivationPreflight } from './native-activation-preflight'
 
 const accountId = '123e4567-e89b-42d3-a456-426614174000'
 const identity = Result.getOrThrow(
@@ -241,6 +243,42 @@ test('validates both exact sandbox mandate policies while rejecting an unknown h
   expect(Result.isFailure(unknown) && unknown.failure.message).toBe('source-controlled capital risk policy is invalid')
 })
 
+const heldRow = {
+  schema_version: 'bayn.paper-authority.v1',
+  generation_hash: 'a'.repeat(64),
+  maximum: 'OBSERVE',
+  effective: 'OBSERVE',
+  kill_state: 'ACTIVE',
+  reason: 'manual hold',
+  version: '1',
+  updated_at: '2026-11-05T18:00:00.000Z',
+  observed_at: new Date('2026-11-05T18:01:00.000Z'),
+  replaces_account: false,
+}
+
+const preflight = (current: ApplicationPlan, row = heldRow, handoff = true) => {
+  const sql = (() => Effect.succeed([row])) as unknown as PgClient.PgClient
+  return Effect.runPromise(
+    nativeActivationPreflight(current, handoff).pipe(Effect.provideService(PgClient.PgClient, sql), Effect.result),
+  )
+}
+
+test('held deployment preflight accepts an account-bound policy and keeps prefixed sleeve isolation', async () => {
+  const policy = Result.getOrThrow(
+    makeExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe, BrokerEnvironment.Sandbox),
+  )
+  const current = plan(JSON.stringify(request({}, Result.getOrThrow(canonicalHashV1Result(policy)))))
+  expect(Result.isSuccess(await preflight(current))).toBe(true)
+  expect(Result.isSuccess(await preflight(current, heldRow, false))).toBe(true)
+  expect(Result.isFailure(await preflight(current, { ...heldRow, replaces_account: true }, false))).toBe(true)
+})
+
+test('configured PAPER recovery does not require a fresh held OBSERVE policy', async () => {
+  const current = plan(JSON.stringify(request()))
+  const row = { ...heldRow, maximum: 'PAPER', reason: 'reconciliation pass incomplete' }
+  expect(Result.isSuccess(await preflight(current, row))).toBe(true)
+})
+
 test('held OBSERVE rejects the image build contract used as a broker policy', async () => {
   const placeholder = Result.getOrThrow(
     makeExecutionRiskPolicy(
@@ -259,6 +297,15 @@ test('held OBSERVE rejects the image build contract used as a broker policy', as
   expect(Result.isFailure(result) && result.failure.message).toBe(
     'research capital request uses the image build contract risk policy',
   )
+  for (const handoff of [true, false]) {
+    expect(await preflight(current, heldRow, handoff)).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        message: 'native deployment authority preflight failed; predecessor was not deactivated',
+        cause: { message: 'research capital request uses the image build contract risk policy' },
+      },
+    })
+  }
 })
 
 test('rejects malformed sealed content with its configuration reason', () => {
