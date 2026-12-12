@@ -3,9 +3,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { StreamDelta, ThreadGoal, Turn } from '@proompteng/codex'
+import type { CodexAppServerOptions, StreamDelta, ThreadGoal, Turn } from '@proompteng/codex'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import type { RunnerTelemetry } from '../runner-telemetry'
 import type { AgentRunSteeringDirective, SteeringInput } from '../steering/schema'
 import { runAgyCliAdapter } from './agy-cli'
 import { runCodexAppServerAdapter, type CodexAppServerRunnerClient } from './codex-app-server'
@@ -13,7 +14,13 @@ import type { SteeringTransport } from './steering'
 import { createWorkspaceDiffReader } from './workspace-diff'
 import { runProcessCommand } from './process-command'
 
-const systemEnv = ['CODEX_SYSTEM_PROMPT_PATH', 'CODEX_SYSTEM_PROMPT_REQUIRED', 'CODEX_SYSTEM_PROMPT_EXPECTED_HASH']
+const systemEnv = [
+  'CODEX_SYSTEM_PROMPT_PATH',
+  'CODEX_SYSTEM_PROMPT_REQUIRED',
+  'CODEX_SYSTEM_PROMPT_EXPECTED_HASH',
+  'OTEL_EXPORTER_OTLP_ENDPOINT',
+  'AGENTS_RUNNER_DISK_SCRATCH',
+]
 const originalEnv = Object.fromEntries(systemEnv.map((key) => [key, process.env[key]]))
 beforeEach(() => {
   for (const key of systemEnv) delete process.env[key]
@@ -43,10 +50,10 @@ const fixture = async () => {
   const directives: AgentRunSteeringDirective[] = []
   const transport: SteeringTransport = {
     list: async (after) => structuredClone(directives.filter((directive) => directive.seq > after)),
-    ack: vi.fn(async (id, { status }) => {
+    ack: vi.fn(async (id, ack) => {
       const directive = directives.find((entry) => entry.id === id)
       if (!directive) throw new Error('Unknown directive')
-      directive.status = status
+      Object.assign(directive, ack)
       return { ...directive }
     }),
   }
@@ -86,7 +93,9 @@ const codexFixture = async (native: boolean, enableGoal = false) => {
   const first = new Promise<Turn['status']>((resolve) => {
     finishFirst = resolve
   })
-  const starts: Array<{ prompt: string; threadId?: string }> = []
+  const starts: Array<{ prompt: string; threadId?: string; effort?: string; cwd?: string | null }> = []
+  const snapshots: RunnerTelemetry[] = []
+  let notify: CodexAppServerOptions['onNotification']
   let goal: ThreadGoal = {
     threadId: 'same-thread',
     objective: 'complete the task',
@@ -98,20 +107,28 @@ const codexFixture = async (native: boolean, enableGoal = false) => {
     updatedAt: 0,
   }
   const steerTurn = vi.fn(async () => (native ? ('applied' as const) : ('unsupported' as const)))
+  const updateThreadSettings = vi
+    .fn<NonNullable<CodexAppServerRunnerClient['updateThreadSettings']>>()
+    .mockResolvedValue('applied')
+  const interruptTurn = vi.fn(async () => {})
+  const waitForThreadIdle = vi.fn(async () => ({ lastTurn: null }))
   const goalStatuses: string[] = []
   const client: CodexAppServerRunnerClient = {
     runTurnStream: async (prompt, options) => {
-      const number = starts.push({ prompt, threadId: options?.threadId })
+      const number = starts.push({ prompt, threadId: options?.threadId, effort: options?.effort, cwd: options?.cwd })
       const id = 'turn-' + number
+      notify?.({ method: 'turn/started', params: { threadId: 'same-thread', turn: { id } } })
       const stream = async function* (): AsyncGenerator<StreamDelta, Turn, void> {
         yield { type: 'message', delta: 'step ' + number }
+        const status = number === 1 ? await first : 'completed'
+        notify?.({ method: 'turn/completed', params: { threadId: 'same-thread', turn: { id, status } } })
         return {
           id,
           clientTurnId: null,
           rootTurnId: null,
           items: [],
           itemsView: 'full',
-          status: number === 1 ? await first : 'completed',
+          status,
           error: null,
           startedAt: 1,
           completedAt: 2,
@@ -121,7 +138,9 @@ const codexFixture = async (native: boolean, enableGoal = false) => {
       return { stream: stream(), threadId: 'same-thread', turnId: id }
     },
     steerTurn,
-    interruptTurn: vi.fn(async () => {}),
+    updateThreadSettings,
+    interruptTurn,
+    waitForThreadIdle,
     stopAndWait: vi.fn(async () => {}),
     ...(enableGoal
       ? ({
@@ -136,10 +155,25 @@ const codexFixture = async (native: boolean, enableGoal = false) => {
         } satisfies Partial<CodexAppServerRunnerClient>)
       : {}),
   }
+  const createClient = vi.fn((options: CodexAppServerOptions) => {
+    notify = options.onNotification
+    return client
+  })
   const execution = runCodexAppServerAdapter(
     f.spec,
-    { cwd: f.cwd, prompt: 'Original task', ...(enableGoal ? { goal: { objective: goal.objective } } : {}) },
-    { ...f.options, createClient: () => client },
+    {
+      cwd: f.cwd,
+      prompt: 'Original task',
+      effort: 'high',
+      ...(enableGoal ? { goal: { objective: goal.objective } } : {}),
+    },
+    {
+      ...f.options,
+      createClient,
+      publishTelemetry: async (snapshot) => {
+        snapshots.push(snapshot)
+      },
+    },
   )
   void execution.catch(() => {})
   onTestFinished(async () => {
@@ -148,10 +182,149 @@ const codexFixture = async (native: boolean, enableGoal = false) => {
     await execution.catch(() => undefined)
   })
   await eventually(() => starts.length === 1, 'the first Codex turn')
-  return { ...f, client, execution, starts, finishFirst, steerTurn, goalStatuses }
+  return {
+    ...f,
+    client,
+    createClient,
+    notify,
+    execution,
+    starts,
+    finishFirst,
+    steerTurn,
+    interruptTurn,
+    waitForThreadIdle,
+    updateThreadSettings,
+    goalStatuses,
+    snapshots,
+  }
 }
 
 describe('live Codex steering', () => {
+  it('applies effort without sending text or restarting and publishes it while the turn is live', async () => {
+    const f = await codexFixture(true)
+    f.notify?.({
+      method: 'turn/started',
+      params: { threadId: 'child-thread', turn: { id: 'child-turn' } },
+    })
+    const directive = f.enqueue({ mode: 'steer', effort: 'max' })
+    await eventually(() => directive.status === 'applied', 'settings acknowledgement')
+    expect(directive.note).toBe('Updated reasoning effort to max for subsequent turns')
+    expect(f.updateThreadSettings).toHaveBeenCalledExactlyOnceWith('same-thread', { effort: 'max' })
+    expect(f.steerTurn).not.toHaveBeenCalled()
+    expect(f.client.interruptTurn).not.toHaveBeenCalled()
+    expect(f.client.stopAndWait).not.toHaveBeenCalled()
+    await eventually(() => f.snapshots.at(-1)?.effort === 'max', 'live effort snapshot')
+    expect(f.snapshots.at(-1)).toMatchObject({ state: 'running', threadId: 'same-thread', turnId: 'turn-1' })
+    f.finishFirst('completed')
+    expect(await f.execution).toBe(0)
+    expect(f.starts).toHaveLength(1)
+    expect(JSON.parse(await readFile(f.status, 'utf8'))).toMatchObject({
+      effort: 'max',
+      telemetry: { state: 'finished', effort: 'max' },
+    })
+  })
+
+  it('steers a message with effort and carries the setting to a later follow-up', async () => {
+    const f = await codexFixture(true)
+    const directive = f.enqueue({ mode: 'steer', effort: 'ultra', message: 'Use plan B.' })
+    await eventually(() => directive.status === 'applied', 'combined steering')
+    expect(f.updateThreadSettings).toHaveBeenCalledExactlyOnceWith('same-thread', { effort: 'ultra' })
+    expect(f.steerTurn).toHaveBeenCalledExactlyOnceWith(
+      'same-thread',
+      'turn-1',
+      '[SUPERVISOR STEERING #1]: Use plan B.',
+    )
+    f.steerTurn.mockResolvedValueOnce('unsupported')
+    f.enqueue({ mode: 'steer', message: 'Check the result.' })
+    await eventually(() => f.steerTurn.mock.calls.length === 2, 'second steer')
+    f.finishFirst('completed')
+    expect(await f.execution).toBe(0)
+    expect(f.starts[1]).toEqual({
+      threadId: 'same-thread',
+      cwd: f.cwd,
+      effort: 'ultra',
+      prompt: '[SUPERVISOR STEERING #2]: Check the result.',
+    })
+  })
+
+  it('interrupts and continues with a new effort on the same thread, client and workspace', async () => {
+    const f = await codexFixture(true)
+    const progress = join(f.cwd, 'workspace-progress')
+    await writeFile(progress, 'saved')
+    const directive = f.enqueue({ mode: 'interrupt', effort: 'persistent' })
+    await eventually(() => f.interruptTurn.mock.calls.length === 1, 'the interrupt')
+    expect(f.updateThreadSettings).toHaveBeenCalledWith('same-thread', { effort: 'persistent' })
+    expect(f.client.interruptTurn).toHaveBeenCalledWith('turn-1', 'same-thread', { keepStream: true })
+    expect(f.client.stopAndWait).not.toHaveBeenCalled()
+    expect(directive.status).toBe('delivered')
+    f.finishFirst('interrupted')
+    expect(await f.execution).toBe(0)
+    expect(f.createClient).toHaveBeenCalledTimes(1)
+    expect(f.waitForThreadIdle).toHaveBeenNthCalledWith(1, 'same-thread', expect.objectContaining({ quietMs: 0 }))
+    expect(f.updateThreadSettings).toHaveBeenCalledTimes(1)
+    expect(f.starts).toHaveLength(2)
+    expect(f.starts[1]).toEqual({
+      threadId: 'same-thread',
+      cwd: f.cwd,
+      effort: 'persistent',
+      prompt: 'Continue the task from your current workspace state with updated reasoning effort (persistent).',
+    })
+    expect(await readFile(progress, 'utf8')).toBe('saved')
+    expect(directive.status).toBe('applied')
+  })
+
+  it('keeps an interrupt and its message if a later queued effort cannot be applied', async () => {
+    const f = await codexFixture(true)
+    f.updateThreadSettings.mockResolvedValueOnce('unsupported').mockRejectedValueOnce(new Error('Settings failed'))
+    const interrupt = f.enqueue({ mode: 'interrupt', effort: 'max', message: 'Check the saved edit.' })
+    const later = f.enqueue({ mode: 'steer', effort: 'low' })
+    await eventually(() => later.status === 'delivered', 'second directive')
+    f.finishFirst('interrupted')
+    expect(await f.execution).toBe(0)
+    expect(f.interruptTurn).toHaveBeenCalledTimes(1)
+    expect(interrupt.status).toBe('applied')
+    expect(later.status).toBe('rejected')
+    expect(f.starts[1]).toEqual({
+      threadId: 'same-thread',
+      cwd: f.cwd,
+      effort: 'max',
+      prompt: '[SUPERVISOR STEERING #1]: Check the saved edit.',
+    })
+  })
+
+  it('continues once with turn/start when the settings method is unsupported', async () => {
+    const f = await codexFixture(true)
+    f.updateThreadSettings.mockResolvedValue('unsupported')
+    const directive = f.enqueue({ mode: 'steer', effort: 'medium' })
+    await eventually(() => f.updateThreadSettings.mock.calls.length > 0, 'unsupported settings')
+    expect(directive.status).toBe('delivered')
+    expect(f.steerTurn).not.toHaveBeenCalled()
+    expect(f.client.interruptTurn).not.toHaveBeenCalled()
+    f.finishFirst('completed')
+    expect(await f.execution).toBe(0)
+    expect(f.updateThreadSettings).toHaveBeenCalledTimes(1)
+    expect(f.starts).toHaveLength(2)
+    expect(f.starts[1]).toEqual({
+      threadId: 'same-thread',
+      cwd: f.cwd,
+      effort: 'medium',
+      prompt: 'Continue the task using updated reasoning effort (medium).',
+    })
+    expect(directive.status).toBe('applied')
+  })
+
+  it('rejects a failed settings RPC without interrupting work or reporting a false update', async () => {
+    const f = await codexFixture(true)
+    f.updateThreadSettings.mockRejectedValueOnce(new Error('Invalid effort'))
+    const directive = f.enqueue({ mode: 'interrupt', effort: 'max' })
+    await eventually(() => directive.status === 'rejected', 'settings rejection')
+    expect(f.client.interruptTurn).not.toHaveBeenCalled()
+    f.finishFirst('completed')
+    expect(await f.execution).toBe(0)
+    expect(f.starts).toHaveLength(1)
+    expect(f.snapshots.at(-1)?.effort).toBe('high')
+  })
+
   it('steers the actual active turn while it is still running', async () => {
     const f = await codexFixture(true)
     const directive = f.enqueue({ mode: 'steer', message: 'Use plan B.' })
@@ -190,7 +363,12 @@ describe('live Codex steering', () => {
     expect(f.starts).toHaveLength(1)
     f.finishFirst('completed')
     expect(await f.execution).toBe(0)
-    expect(f.starts[1]).toEqual({ threadId: 'same-thread', prompt: '[SUPERVISOR STEERING #1]: Switch approaches.' })
+    expect(f.starts[1]).toEqual({
+      threadId: 'same-thread',
+      cwd: f.cwd,
+      effort: 'high',
+      prompt: '[SUPERVISOR STEERING #1]: Switch approaches.',
+    })
     expect(directive.status).toBe('applied')
   })
 
@@ -214,6 +392,8 @@ describe('live Codex steering', () => {
     expect(correction.status).toBe('applied')
     expect(f.starts[1]).toEqual({
       threadId: 'same-thread',
+      cwd: f.cwd,
+      effort: 'high',
       prompt: '[SUPERVISOR STEERING #1]: Use the current workspace.',
     })
     expect(await readFile(f.log, 'utf8')).toContain('"paused":true')
@@ -267,6 +447,16 @@ const agyFixture = async () => {
 }
 
 describe('live agy-cli steering', () => {
+  it('rejects unsupported effort changes without interrupting the child', async () => {
+    const f = await agyFixture()
+    const directive = f.enqueue({ mode: 'interrupt', effort: 'persistent' })
+    await eventually(() => directive.status === 'rejected', 'unsupported effort acknowledgement')
+    await writeFile(join(f.cwd, 'finish-first'), '')
+    expect(await f.execution).toBe(0)
+    expect(existsSync(join(f.cwd, 'interrupted'))).toBe(false)
+    expect(await f.inputs()).toHaveLength(1)
+  })
+
   it('uses the next resumed session and holds it while paused', async () => {
     const f = await agyFixture()
     const correction = f.enqueue({ mode: 'steer', message: 'Apply the review feedback.' })

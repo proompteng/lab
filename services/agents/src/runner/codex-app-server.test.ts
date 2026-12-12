@@ -17,6 +17,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { observeJobRunner } from '../server/agents-controller/runner-status'
 import { RUNNER_STATUS_EVENT, RUNNER_TERMINATION_BYTES } from '../runner-status'
+import type { AgentRunSteeringDirective, SteeringInput } from '../steering/schema'
 import { resolveWorkspaceMirrorPath } from '../workspace-cache'
 
 import {
@@ -404,6 +405,67 @@ describe('codex app-server runner adapter', () => {
     expect(kube.logs).toHaveBeenCalledWith(
       expect.objectContaining({ pod: 'pod', namespace: 'agents', container: 'agent-runner', limitBytes: 1_048_576 }),
     )
+  })
+
+  it('uses the latest effort at each boundary without adding an empty prompt or an extra turn', async () => {
+    const { runPath, statusPath } = await makeRunFiles()
+    await writeFile(runPath, '{}')
+    const queue: AgentRunSteeringDirective[] = []
+    const enqueue = (input: SteeringInput) => {
+      queue.push({
+        ...input,
+        id: crypto.randomUUID(),
+        seq: queue.length + 1,
+        createdAt: new Date().toISOString(),
+        sender: 'supervisor',
+        status: 'queued',
+      })
+    }
+    enqueue({ mode: 'steer', effort: 'low' })
+    enqueue({ mode: 'interrupt', effort: 'max' })
+    const updateThreadSettings = vi
+      .fn<NonNullable<CodexAppServerRunnerClient['updateThreadSettings']>>()
+      .mockResolvedValue('applied')
+    const turns: Array<{ prompt: string; options?: CodexAppServerTurnOptions }> = []
+    const exitCode = await runCodexAppServerAdapter(
+      { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { statusPath } },
+      { prompt: NORMALIZED_PROMPT, effort: 'persistent' },
+      {
+        steeringTransport: {
+          list: async (after) => queue.filter((directive) => directive.seq > after),
+          ack: async (id, ack) => Object.assign(queue.find((entry) => entry.id === id)!, ack),
+        },
+        createClient: () => ({
+          updateThreadSettings,
+          runTurnStream: async (prompt, options) => {
+            turns.push({ prompt, options })
+            if (turns.length === 1) {
+              enqueue({ mode: 'steer', message: 'Check this.', effort: 'medium' })
+              enqueue({ mode: 'steer', effort: 'xhigh' })
+            } else if (turns.length === 2) {
+              enqueue({ mode: 'steer', effort: 'persistent' })
+            }
+            return { threadId: 'thread', turnId: `turn-${turns.length}`, stream: makeStream() }
+          },
+        }),
+      },
+    )
+    expect(exitCode).toBe(0)
+    expect(turns).toMatchObject([
+      { prompt: NORMALIZED_PROMPT, options: { effort: 'max' } },
+      { prompt: '[SUPERVISOR STEERING #3]: Check this.', options: { threadId: 'thread', effort: 'xhigh' } },
+    ])
+    expect(updateThreadSettings.mock.calls).toEqual([
+      ['thread', { effort: 'xhigh' }],
+      ['thread', { effort: 'persistent' }],
+    ])
+    expect(queue.map(({ status }) => status)).toEqual(['applied', 'applied', 'applied', 'applied', 'applied'])
+    expect(JSON.parse(await readFile(statusPath, 'utf8'))).toMatchObject({
+      threadId: 'thread',
+      turnId: 'turn-2',
+      effort: 'persistent',
+      telemetry: { effort: 'persistent' },
+    })
   })
 
   it('does not turn a transient steering poll failure into an execution error', async () => {
