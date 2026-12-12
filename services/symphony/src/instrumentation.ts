@@ -290,9 +290,8 @@ export const initializeSymphonyInstrumentation = () => initializeSdk()
 export const startSymphonySpan = (
   name: string,
   attributes: MetricAttributes = {},
-  options: { parentSpan?: Span } = {},
-) =>
-  ensureTelemetryState().tracer.startSpan(name, { attributes: spanAttrs(attributes), parentSpan: options.parentSpan })
+  options: { parentSpan?: Span; startTime?: number } = {},
+) => ensureTelemetryState().tracer.startSpan(name, { attributes: spanAttrs(attributes), ...options })
 
 export const finishSymphonySpan = (span: Span, error?: unknown) => {
   if (error) {

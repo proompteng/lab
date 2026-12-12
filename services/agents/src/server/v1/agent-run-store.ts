@@ -17,6 +17,7 @@ export type AgentRunIdempotencyReservation = {
 }
 
 export type AgentRunRecord = {
+  receiptPhase?: string
   id: string
   agentName: string
   deliveryId: string
