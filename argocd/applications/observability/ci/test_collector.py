@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 from collector import (
     NONTERMINAL_JOB_GRACE_SECONDS,
+    TODAY_CATCHUP_BUDGET_SECONDS,
     Collector,
     GitHub,
     Store,
@@ -1888,17 +1889,20 @@ class CollectorTests(unittest.TestCase):
         )
         now = timestamp("2026-10-25T21:00:00Z")
 
+        elapsed = 0.0
+
         def fake_get(path, conditional=False):
+            nonlocal elapsed
             if "created=2026-10-25T00%3A00%3A00Z" not in path:
                 return {"total_count": 0, "workflow_runs": []}
             if "&page=1" in path:
-                time.sleep(0.11)
+                elapsed += TODAY_CATCHUP_BUDGET_SECONDS + 1
                 return {
                     "total_count": 101,
                     "workflow_runs": [run() | {"id": 950001}],
                 }
             if "&page=2" in path:
-                time.sleep(0.11)
+                elapsed += TODAY_CATCHUP_BUDGET_SECONDS + 1
                 return {
                     "total_count": 101,
                     "workflow_runs": [run() | {"id": 950002}],
@@ -1906,7 +1910,7 @@ class CollectorTests(unittest.TestCase):
             return {"total_count": 0, "workflow_runs": []}
 
         with (
-            patch("collector.TODAY_CATCHUP_BUDGET_SECONDS", 0.1),
+            patch("time.monotonic", side_effect=lambda: elapsed),
             patch.object(api, "pages", return_value=iter([])),
             patch.object(api, "get", side_effect=fake_get),
         ):
@@ -1919,6 +1923,7 @@ class CollectorTests(unittest.TestCase):
             )
             with patch("time.time", return_value=now + 60):
                 observer.poll(now + 60)
+            self.assertIsNotNone(observer.today_catchup_runs)
             with patch("time.time", return_value=now + 120):
                 observer.poll(now + 120)
         self.assertIsNone(observer.today_catchup_runs)
