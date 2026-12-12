@@ -103,6 +103,13 @@ describe('Colab lease expiry', () => {
     )
   })
 
+  it('keeps the original Bayn lease deadline independent of a failed owner check', async () => {
+    const { sweep, get, deletions } = fixture([{ name: owned }, { name: expired }])
+    get.mockRejectedValueOnce(new Error('getaddrinfo ENOTFOUND'))
+    await expect(sweep(signal, now)).rejects.toThrow(/runtime owners/)
+    expect(deletions()).toEqual([{ name: expired, allowMissing: true }])
+  })
+
   it('bounds age from provider creation or first complete observation, never for personal runtimes', async () => {
     const day = 24 * 60 * 60 * 1000
     const createTime = new Date(now - day).toISOString()

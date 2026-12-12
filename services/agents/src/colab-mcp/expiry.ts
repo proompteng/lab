@@ -127,10 +127,10 @@ export const createColabRuntimeReaper = (upstream: ColabUpstream, kube: Pick<Kub
     return phase === 'Succeeded' || phase === 'Failed' || phase === 'Cancelled' ? 'owner_terminal' : null
   }
   return {
-    rememberOwner(identity: McpRunIdentity, seenAt = Date.now()) {
+    rememberOwner: (identity: McpRunIdentity, seenAt = Date.now()) => {
       owners.set(ownerPrefix(colabCaller(identity)), { identity, seenAt })
     },
-    sweep(signal: AbortSignal, now = Date.now()) {
+    sweep: (signal: AbortSignal, now = Date.now()) => {
       for (const [prefix, owner] of owners) if (now - owner.seenAt > MAX_RUNTIME_AGE_MS) owners.delete(prefix)
       return expireBaynColabLeases(upstream, signal, now, { firstSeen, checkOwner })
     },
