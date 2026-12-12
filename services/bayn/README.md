@@ -547,11 +547,19 @@ and coin quantity. REST supplies the existing ledger IDs, crypto symbols and exa
 
 A stable stream that is ahead only by USD fee debits may publish current broker observations with a pending cash
 fee count. The gap stays pending across UTC rollover and capture restart. Full reconciliation, trading readiness,
-and ordinary submission wait for the matching REST records. Pending fees create no ledger postings. Canonical REST
+and ordinary submission wait for the matching REST records. Unconfirmed stream fees create no ledger postings. Canonical REST
 supplies recovery evidence while the Activity projection is unavailable. An unresolved source or coverage contradiction
 blocks ordinary submission. The separate
 protective close still needs the exact fenced cancel, filled inventory and reducing-order proof. Extra REST fees,
 missing crypto fees and unmatched fees with future booking dates reject publication.
+
+Alpaca can also report a REST fee before it debits account cash. Bayn posts the verified fee once and keeps the
+debit in expected cash. It waits only if the latest reconciliation was exact, account cash is unchanged, and the
+only discrepancy is a surplus equal to **all** fee debits first observed since that reconciliation. Each must be
+an acknowledged, unmatched USD fee, not a crypto fee or credit. No subset, tolerance or time window applies.
+The wait survives restart, blocks trading readiness and ordinary submission, and produces no reconciliation or
+spendable balance. Each new capture still runs the full comparison. A settled balance can reconcile exactly;
+any unexplained difference trips the kill switch. An exact pass does not clear an existing kill.
 
 The capture uses REST for complete order history, account state, positions and fresh open-order eligibility. It
 compares complete histories around the account read and checks the filled quantity for every order and leg.
@@ -1909,7 +1917,7 @@ lineage. Image publication alone does not authorize the revised strategy.
 - `GET /v1/status`: bounded controller, strategy, authority, cycle, reconciliation, accounting, build, and blocker
   state.
 
-When Activity SSE contains cash fees whose authoritative REST records are still pending, the broker projection
+When cash fees are waiting for REST records or posted debits are waiting for account cash, the broker projection
 reports `BROKER_CASH_FEES_PENDING`. This retains the typed observation failure without exposing provider payloads.
 Trading readiness and ordinary submission continue to wait for settlement; other broker failures remain distinct.
 

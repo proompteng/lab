@@ -528,11 +528,11 @@ spec:
             - name: TA_CLICKHOUSE_CONN_TIMEOUT_SECONDS
               value: "10"
             - name: TORGHUT_VERSION
-              value: kargo-sha-23d70da05e8ad587177b26b0b73b7fe3f4ba210d
+              value: kargo-sha-6c85941f8eb68d2b438f31eecf95ba2dd2bc69cb
             - name: TORGHUT_COMMIT
-              value: 23d70da05e8ad587177b26b0b73b7fe3f4ba210d
+              value: 6c85941f8eb68d2b438f31eecf95ba2dd2bc69cb
             - name: TORGHUT_IMAGE_DIGEST
-              value: sha256:2eeaedd4541ef48524fceeb8600e3c76dcaa6c5425ef5ae26c70021b5fd25fed
+              value: sha256:5bde4d319883ef7e8e804655076eea361d6eb208c526f06a34e20c598e8cd97b
             - name: TORGHUT_REQUIRED_IMAGE_PLATFORMS
               value: linux/amd64,linux/arm64
             - name: TORGHUT_OBSERVED_IMAGE_PLATFORMS

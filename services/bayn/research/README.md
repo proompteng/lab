@@ -330,6 +330,50 @@ fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical e
 the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
 retrospective, not capital authority. Do not open the sealed holdout.
 
+## Reproduce the Wave 4 IEX capacity audit
+
+This standalone historical study does not replay Jev or use the sealed archive. The private report indexes the
+normalized Alpaca extract, request metadata, CUDA packets, frozen selection, evaluation and independent checks.
+
+- URI: `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve8-universe-expansion/report/e1da92f765073c08a3051dd99d3559374680dd2acbd3e6f999a62dd11e6baa9a.md`
+- SHA-256: `e1da92f765073c08a3051dd99d3559374680dd2acbd3e6f999a62dd11e6baa9a`
+
+Verify each digest before use. Extract the input ZIP outside Git. Run
+[`iex_panel.pack`](src/bayn_research/studies/iex_panel.py) separately with `frozen=False` and `frozen=True`.
+On CUDA, call [`develop`](src/bayn_research/studies/iex_capacity.py) with the development path and digest.
+Save and hash its result before transferring the frozen packet. Pass the returned weights and history unchanged
+to `evaluate`, then compare the two receipts with `gates`. A rerun is a reproduction, not a new holdout.
+
+## Wave 5 W5-5: frozen macro swing growth parity
+
+Sleeve 7B remains **NO_PROMOTION**. It missed equal-weight Calmar at both 1 and 5 bp round trip. This check
+replays only `growth [0.70, 0.65]` and grants no execution authority. The fractional research fills do not
+model the whole-share planner's deadband, limit collars, or settlement constraints.
+
+Verify these private objects by SHA-256 outside the checkout:
+
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7-macro-swing/sleeve7-evidence.tar.gz`
+  `6ea1dc6b4b196e2b00f6ce853fe51391c9b8a9d1722b580c64ed46da3667235a`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/sleeve7b-continuation.tar.gz`
+  `e69de05ff8840ef9bb88e8cc70dd967d19765e95ffe8911165dc457ee10233cd`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/oos_returns.json`
+  `47ac9b0dcfeb36da67dc5bc92268a6922fe3cf114f1b3802bd6f48d245ad1eab`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave5/w5-5-sleeve7b-production/cuda-parity-receipt.json`
+  `82ecfd8847303ae5d1c761a4708ea6cfc2147d6f2bd9b1745f78091e198430c4`
+
+From the repository root, replay the signed CUDA vectors against TypeScript:
+
+```sh
+BAYN_MACRO_SWING_PARITY_RECEIPT=/tmp/w5-5/cuda-parity-receipt.json \
+  bun test services/bayn/src/strategy/macro-swing-growth/parity.test.ts
+```
+
+The receipt includes the normalized inputs and CUDA FP64 outputs. The test checks every weight and daily return
+at 1, 5, 10, 2 and 20 bp with absolute error below `1e-12`. Signals keep their history. Accounts start in cash and
+liquidate separately for 2,264 development and 488 sealed sessions. Without the receipt, CI checks the synthetic
+CUDA fixture only. To verify provenance, check each archive's `SHA256SUMS` and the continuation's signed
+`binding.json` against `verify.npz`. Its `cuda.py` runs that frozen model only. Do not rerun selection.
+
 ## Experiment storage
 
 Store generated results in private content-addressed S3. Hash the final report bytes and verify the uploaded

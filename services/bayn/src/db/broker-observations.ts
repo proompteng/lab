@@ -34,6 +34,7 @@ import { acquireExecutionWriterFence } from '../execution/writer-fence'
 import type { BrokerStateVersion } from '../execution/broker-state-cache'
 import { brokerActivitySourceContentIsConsistent } from './broker-activity-conflicts'
 import { brokerReconciliationVersionMatches } from './reconciliation'
+import { unreconciledCashFeeCount } from './fee-posting'
 import {
   BrokerSourceProjectionReceiptSchema,
   type BrokerSourceProjectionReceipt,
@@ -209,6 +210,7 @@ export const makeBrokerObservationStore = (
         snapshot_hash: Schema.String,
         state_hash: Schema.String,
         observedAt: UtcInstantSchema,
+        postedCashFeeCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
       }),
     ),
     strictParseOptions,
@@ -1412,11 +1414,12 @@ export const makeBrokerObservationStore = (
               AND event_type = 'SUBMIT_STARTED')
         ))`
 
-  const readProjection = (intentId: string | null) =>
+  const readProjection = (intentId: string | null, mode: 'history' | 'state') =>
     run(
       Effect.gen(function* () {
         const rows = yield* sql`
       SELECT generation, snapshot_hash, state_hash,
+        ${mode === 'state' ? unreconciledCashFeeCount(sql, accountId) : sql`0`} AS "postedCashFeeCount",
         to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt"
       FROM broker_observations
       WHERE ${availableProjection(intentId)}
@@ -1485,6 +1488,7 @@ export const makeBrokerObservationStore = (
             snapshot_hash: pending.snapshot_hash,
             state_hash: pending.state_hash,
             observedAt: pending.observedAt,
+            postedCashFeeCount: 0,
             pending: true,
           }
         }
@@ -1533,7 +1537,7 @@ export const makeBrokerObservationStore = (
   const readObservation = run(
     Effect.gen(function* () {
       const epoch = materializationEpoch
-      const row = yield* readProjection(null)
+      const row = yield* readProjection(null, 'history')
       const value = yield* snapshotPayload.read(row.snapshot_hash, epoch)
       const validated = yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
       yield* requireSettled(row.pending)
@@ -1562,7 +1566,7 @@ export const makeBrokerObservationStore = (
     run(
       Effect.gen(function* () {
         const epoch = materializationEpoch
-        const row = yield* readProjection(intentId)
+        const row = yield* readProjection(intentId, 'state')
         const value = yield* statePayload.read(row.state_hash, epoch)
         if (value.snapshotHash !== row.snapshot_hash)
           return yield* observationUnavailable('Broker state does not belong to the fenced snapshot')
@@ -1573,8 +1577,17 @@ export const makeBrokerObservationStore = (
           maximumAgeMs,
         )
         yield* requireSettled(row.pending)
-        if (intentId !== null) yield* requireSettledCashFees(validated)
-        return validated
+        // Keep the hashed capture unchanged. Only readiness and submission wait for posted debits:
+        // full reconciliation must still read each new cash observation to detect drift or settlement.
+        const state =
+          row.postedCashFeeCount === 0
+            ? validated
+            : {
+                ...validated,
+                pendingCashFeeCount: validated.pendingCashFeeCount + row.postedCashFeeCount,
+              }
+        if (intentId !== null) yield* requireSettledCashFees(state)
+        return state
       }),
     )
   return {
