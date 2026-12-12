@@ -157,9 +157,9 @@ the feed's `DORVUD_SOURCE_REVISION` from the selected image. Use the
 Rollout order and acceptance:
 
 1. Verify successful immutable publication of all three images, matching source/run annotations, the selected Freight,
-   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. The feed
-   starts with the execution endpoint after the execution activation hook succeeds. Unavailable Restate keeps the
-   stream unproven.
+   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. After the
+   controller registers, Argo starts the feed and activation hook in the same sync wave. If the hook stalls after
+   binding broker ownership, the feed can still deliver to the new revision. Feed readiness does not prove activation.
 2. After the streaming endpoint registers, retire any obsolete broker polling invocations using the procedure below.
    A removed handler can hold the account object lock and block activation even though the replacement pod is healthy.
 3. Observe the feed's verified ready state and `dorvud_broker_feed_publications_total` increasing. Correlate an accepted
@@ -709,7 +709,7 @@ be `Synced` and `Healthy`, and verify the Restate request-identity foundation de
 `argocd/applications/restate/README.md`. The bootstrap `SealedSecret` uses sync wave `-2` and the repository's
 current-generation health gate; its name remains `bayn-execution-bootstrap` to preserve the existing credential
 identity and ciphertext. Both callers read it through `BAYN_EXECUTION_ACTIVATION_TOKEN`. The `RestateDeployment`
-follows in wave `-1`, activation runs in wave `0`, and the
+follows in wave `-1`, activation and the broker feed run in wave `0`, and the
 read-only status deployment follows in wave `1`. A missing Secret, unregistered worker, native-binding mismatch, or
 activation-verification failure blocks the sync before the public status rollout.
 
@@ -789,8 +789,9 @@ state. Rotate the mandate only when one of its bound identities changes.
 
 Rotate the sealed request and its identity annotation together. Kargo derives the build lineage and activation
 generation from the reviewed Secret and the promoted build. Argo replaces the Secret in wave `-2`, rolls the controller in wave `-1`, and runs the idempotent activation hook in
-wave `0`. The broker feed and read-only status service roll in wave `1`. The activation hook binds the broker observation
-owner before the feed can persist Activity events and pass readiness. The hook itself cannot reach the broker.
+wave `0` alongside the broker feed. The read-only status service rolls in wave `1`. If the previous revision still owns
+broker observations, Bayn rejects Activity writes. The feed must reconnect and prove a matching heartbeat before
+it can pass readiness. The hook itself cannot reach the broker.
 
 The SealedSecret's `proompteng.ai/bayn.mandate-identity` annotation records the request hash, strategy identity, authored
 build, and ciphertext hash without exposing the broker account. The manifest check compares it with the compiled
