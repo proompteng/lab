@@ -157,8 +157,7 @@ describe('Nix rollout report', () => {
           repoImages: [`registry.ide-newton.ts.net/lab/torghut@${digest}`],
           nixImageAttr: 'torghut-image',
           buildScriptPath: 'packages/scripts/src/torghut/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/torghut/deploy-service.ts',
-          workflowPaths: ['.github/workflows/torghut-build-push.yaml'],
+          workflowPaths: ['.github/workflows/torghut-build-push.yaml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [
@@ -186,8 +185,7 @@ describe('Nix rollout report', () => {
           repoImages: [`registry.ide-newton.ts.net/lab/torghut@${deployedDigest}`],
           nixImageAttr: 'torghut-image',
           buildScriptPath: 'packages/scripts/src/torghut/build-image.ts',
-          deployScriptPath: 'packages/scripts/src/torghut/deploy-service.ts',
-          workflowPaths: ['.github/workflows/torghut-build-push.yaml'],
+          workflowPaths: ['.github/workflows/torghut-build-push.yaml', 'argocd/applications/kargo'],
         }),
       ]),
       releaseContracts: [
