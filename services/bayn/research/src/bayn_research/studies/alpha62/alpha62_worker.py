@@ -14,7 +14,6 @@ import torch
 
 from bayn_research.data.alpha32_sip import digest
 from bayn_research.experiments.alpha44_worker import bootstrap, paired_growth
-from bayn_research.kernels.opening_batch import replay_cuda
 from bayn_research.playground.dev_pack import DevPack
 from bayn_research.playground.evaluate import evaluate
 from bayn_research.studies.alpha62.alpha62_fit import Calibrator, embed, fit_mask, opening_inputs, train
@@ -194,6 +193,8 @@ def sharpe(x):
 
 
 def study(review, data, binding, root):
+    from bayn_research.kernels.opening_batch import replay_cuda
+
     n, device = review.n, review.device
     dates = data.dates[WARMUP:]
     replay = OpeningReplay(dates, data.bars[WARMUP:])

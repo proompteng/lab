@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from bayn_research.data.alpha32_sip import (
@@ -19,6 +20,7 @@ from bayn_research.data.alpha32_sip import (
     encode_dollars,
     encode_moves,
     load_tape,
+    sip_epoch_seconds,
     verify_tape,
 )
 from bayn_research.experiments import alpha32_canonical, alpha32_colab
@@ -179,6 +181,20 @@ def test_active_listing_uses_only_sixty_consecutive_completed_sessions():
     assert eligible[80, 0] and not eligible[81:141, 0].any() and eligible[141, 0]
     observed[77:, 1] = False
     assert listing_mask(observed)[:78].tobytes() == eligible[:78].tobytes()
+
+
+def test_sip_timestamp_normalizes_utc_and_numeric_offsets():
+    times = pa.array(["2020-09-16T13:30:00Z", "2020-09-16T09:30:00-0400", "2020-09-16T15:30:00+02:00"])
+    expected = np.datetime64("2020-09-16T13:30:00", "s").astype(np.int64)
+    assert sip_epoch_seconds(times).tolist() == [expected] * 3
+
+
+@pytest.mark.parametrize(
+    "stamp", [None, "2020-09-16T13:30:00", "2020-09-16T13:30:00.1Z", "2020-09-16T09:30:00-0460", "2020-13-16T13:30:00Z"]
+)
+def test_sip_timestamp_refuses_ambiguous_or_invalid_bars(stamp):
+    with pytest.raises(ValueError):
+        sip_epoch_seconds(pa.array([stamp], type=pa.string()))
 
 
 def test_pre_ipo_snow_history_is_not_admitted_as_snowflake(tmp_path):

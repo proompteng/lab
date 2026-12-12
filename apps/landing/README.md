@@ -377,13 +377,14 @@ Editor launches retain the backend's cold-start budget. Completed transient fail
 seconds using the same window identity. Closing the window cancels its pending request through the editor RPC and
 clears its retry timer; authorization denials
 surface immediately, and exhausted retries expose the normal Retry control.
-Code and Chrome renew their 30-minute preview leases halfway through the server-confirmed lifetime. A hidden
-authenticated bootstrap refreshes the HttpOnly cookie on the existing window origin. Code remains mounted with its
-unsaved buffers; Chrome keeps its display, form contents and takeover state. Existing sockets retain fresh Ofz
+The [app preview](../../docs/tengri/agent-chat.md#preview-an-app-while-codex-builds-it), Code and Chrome renew their
+30-minute leases halfway through the server-confirmed lifetime. A hidden authenticated bootstrap refreshes the
+HttpOnly cookie on the existing window origin. The app keeps its running document and live updates, Code retains
+unsaved buffers and Chrome keeps its display, form contents and takeover state. Existing sockets retain fresh Ofz
 checks and the current bound lease. Rotated credentials cannot open new sockets. A renewal failure remains visible and
 retry uses the same origin. Renewal neither launches guest processes nor bypasses a fresh Ofz decision.
 Recoverable drafts from the previous editor remain available as downloads and never overwrite workspace files.
-Sign-out first revokes the user's editor sessions, including those opened in other desktop tabs. If revocation fails,
+Sign-out first revokes app, Code and Chrome previews for the current login, including those in other desktop tabs. If revocation fails,
 the desktop keeps the user signed in and shows the error so they can retry.
 
 Run the real integration test from the repository root:

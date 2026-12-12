@@ -13,7 +13,7 @@ import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { AuditInput, jevV44Sleeve } from '@/tools/reports/live-profitability/evidence'
+import { AuditInput, jevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 
 const Session = AuditInput.fields.sessions.value
 const Calendar = Session.fields.calendar
@@ -190,13 +190,9 @@ const readDecisions = (
           continue
         let sleeve: typeof Entry.fields.sleeve.Type
         if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          if (
-            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
-            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
-            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v46'
-          )
-            continue
-          sleeve = jevV44Sleeve
+          const version = jevAuditSleeve(target.evidence.observation.protocol.schemaVersion)
+          if (version === undefined) continue
+          sleeve = version
         } else {
           if (
             !('phase' in target) ||

@@ -72,10 +72,9 @@ const fixture = (snapshot = observedBrokerSnapshotFixture(accountId, at, at)) =>
           fence = 'rejected'
           return []
         }
-        if (query.includes('AS "foreignRevision"')) return [{ foreignRevision: false }]
         if (query.includes('AS "newerMutation"'))
           return fence === 'pending'
-            ? [{ ...row, newerMutation: true, newerBrokerEvent: false, newerNotification: false }]
+            ? [{ ...row, status: 'available', newerMutation: true, newerBrokerEvent: false, newerNotification: false }]
             : []
         if (query.includes('SELECT generation, snapshot_hash, state_hash,'))
           return fence === 'admitted' ? [{ ...row, postedCashFeeCount: 0 }] : []
@@ -232,7 +231,7 @@ describe('Broker snapshot materialization reuse', () => {
         expect(error.kind).toBe(
           fence === 'pending' ? BrokerReadErrorKind.ObservationPending : BrokerReadErrorKind.Timeout,
         )
-        expect(f.counts()).toEqual({ queries: fence === 'pending' ? 3 : 4, reads: fence === 'pending' ? 2 : 1 })
+        expect(f.counts()).toEqual({ queries: 3, reads: fence === 'pending' ? 2 : 1 })
       }),
     )
   })
