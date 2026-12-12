@@ -238,43 +238,45 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
       const rows = yield* sql<Record<string, unknown>>`
       WITH decision_read AS MATERIALIZED (
         SELECT
-          stored.decision_hash,
-          tv.tuple_version,
+          decision_hash,
+          guard.tuple_version,
           CASE
-            WHEN ${tupleGuardEnabled}::boolean
-              AND stored.cycle_id = ${retainedTupleCycleId}::text
-              AND stored.decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
-              AND tv.tuple_version = ${retainedTupleVersion}::text
-            THEN ${retainedTupleDigest}::text
-            ELSE encode(sha256(convert_to(stored.document::text, 'UTF8')), 'hex')
+            WHEN guard.tuple_matches THEN ${retainedTupleDigest}::text
+            ELSE encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
           END AS document_digest,
           CASE
-            WHEN ${tupleGuardEnabled}::boolean
-              AND stored.cycle_id = ${retainedTupleCycleId}::text
-              AND stored.decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
-              AND tv.tuple_version = ${retainedTupleVersion}::text
-            THEN NULL
-            ELSE stored.document
+            WHEN guard.tuple_matches THEN NULL
+            ELSE document
           END AS document,
           paper_cycle_completion_evidence_matches(
-            stored.cycle_id,
-            stored.decision_hash,
+            cycle_id,
+            decision_hash,
             ${databaseClock.now}
           ) AS execution_completion_evidence_matches,
           paper_cycle_generation_is_superseded(
-            stored.cycle_id,
-            stored.decision_hash
+            cycle_id,
+            decision_hash
           ) AS execution_generation_is_superseded
-        FROM autonomous_cycle_shadow_decisions AS stored
+        FROM autonomous_cycle_shadow_decisions
         CROSS JOIN LATERAL (
           SELECT
-            stored.tableoid::text || ':' ||
-            pg_relation_filenode(stored.tableoid)::text || ':' ||
-            stored.ctid::text || ':' ||
-            stored.xmin::text || ':' ||
-            stored.cmin::text AS tuple_version
-        ) AS tv
-        WHERE stored.cycle_id = ${cycleId}
+            tv.tuple_version,
+            (
+              ${tupleGuardEnabled}::boolean
+              AND cycle_id = ${retainedTupleCycleId}::text
+              AND decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
+              AND tv.tuple_version = ${retainedTupleVersion}::text
+            ) AS tuple_matches
+          FROM (
+            SELECT
+              tableoid::text || ':' ||
+              pg_relation_filenode(tableoid)::text || ':' ||
+              ctid::text || ':' ||
+              xmin::text || ':' ||
+              cmin::text AS tuple_version
+          ) AS tv
+        ) AS guard
+        WHERE cycle_id = ${cycleId}
       )
       SELECT
         CASE WHEN document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,

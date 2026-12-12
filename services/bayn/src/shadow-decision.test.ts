@@ -722,13 +722,15 @@ describe('intraday shadow decision', () => {
                   return Effect.succeed([{ cycle_id: input.cycle.identity.cycleId }])
                 if (missing) return Effect.succeed([])
                 const currentDigest = sha256(JSON.stringify(stored))
-                const matches = parameters[1] === currentDigest
+                const matches = parameters.at(-1) === currentDigest
                 matchedReads.push(matches)
                 return Effect.succeed([
                   {
                     document: matches ? null : JSON.parse(JSON.stringify(stored)),
                     matches_retained_document: matches,
                     document_digest: currentDigest,
+                    decision_hash: persisted.contentHash,
+                    tuple_version: '1:1:(0,1):1:0',
                     execution_completion_evidence_matches: completion,
                     execution_generation_is_superseded: superseded,
                   },
@@ -980,7 +982,7 @@ describe('intraday shadow decision', () => {
               expect(query).toContain("sha256(convert_to(document::text, 'UTF8'))")
               expect(query).toContain('paper_cycle_completion_evidence_matches')
               expect(query).toContain('paper_cycle_generation_is_superseded')
-              const supplied = parameters[1]
+              const supplied = parameters.at(-1)
               suppliedDocuments.push(supplied)
               const digest = sha256(JSON.stringify(stored))
               const matches = supplied === digest
@@ -995,6 +997,8 @@ describe('intraday shadow decision', () => {
                         document: matches ? null : stored,
                         matches_retained_document: matches,
                         document_digest: digest,
+                        decision_hash: persisted.contentHash,
+                        tuple_version: '1:1:(0,1):1:0',
                         execution_completion_evidence_matches: completion,
                         execution_generation_is_superseded: superseded,
                       },
@@ -1094,13 +1098,15 @@ describe('intraday shadow decision', () => {
                   const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
                   const [query, parameters] = statement.compile()
                   if (query === 'clock_timestamp()') return statement
-                  const supplied = parameters[1]
+                  const supplied = parameters.at(-1)
                   hasRetainedBody.push(supplied !== null)
                   return Effect.succeed([
                     {
                       document: supplied === null ? document : null,
                       matches_retained_document: supplied !== null,
                       document_digest: digest,
+                      decision_hash: document.contentHash,
+                      tuple_version: '1:1:(0,1):1:0',
                       execution_completion_evidence_matches: false,
                       execution_generation_is_superseded: false,
                     },
@@ -1146,10 +1152,13 @@ describe('intraday shadow decision', () => {
               if (mode === 'failure') return Effect.fail(failure)
               if (mode === 'defect') return Effect.die(defect)
               if (mode === 'wait') return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+              const supplied = parameters.at(-1)
               const row = {
-                document: parameters[1] === null ? document : null,
-                matches_retained_document: parameters[1] !== null,
+                document: supplied === null ? document : null,
+                matches_retained_document: supplied !== null,
                 document_digest: sha256(JSON.stringify(document)),
+                decision_hash: document.contentHash,
+                tuple_version: '1:1:(0,1):1:0',
                 execution_completion_evidence_matches: false,
                 execution_generation_is_superseded: false,
               }
@@ -1458,7 +1467,7 @@ describe('intraday shadow decision', () => {
           expect(warmStatement).toBeDefined()
           if (warmStatement !== undefined) {
             const [warmQuery, warmParams] = warmStatement.compile()
-            expect(warmParams[0]).toBe(true)
+            expect(warmParams[1]).toBe(true)
             expect(warmQuery).toContain('pg_relation_filenode')
           }
           expect(yield* queries.selectDecisionDocuments(hash('0'))).toEqual([])
