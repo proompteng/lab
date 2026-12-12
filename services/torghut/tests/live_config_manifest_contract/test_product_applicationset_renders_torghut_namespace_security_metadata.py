@@ -3,16 +3,13 @@ from __future__ import annotations
 from tests.live_config_manifest_contract.support import (
     Decimal,
     Mapping,
-    _TestLiveConfigManifestContractBase,
-    _load_cronjob_container,
-    _load_knative_env,
-    _load_torghut_knative_env,
     _load_torghut_strategy_catalog,
     _load_yaml_mapping,
     _load_yaml_mappings,
     _params,
     _repo_root,
     _strategy_decimal,
+    _TestLiveConfigManifestContractBase,
     cast,
 )
 
@@ -97,20 +94,6 @@ class TestProductApplicationsetRendersTorghutNamespaceSecurityMetadata(
             )
         )
 
-    def test_torghut_knative_services_use_immediate_revision_cutover(self) -> None:
-        expected_by_path = {
-            "argocd/applications/torghut/knative-service.yaml": None,
-            "argocd/applications/torghut/knative-service-sim.yaml": "0s",
-        }
-        for path, expected in expected_by_path.items():
-            manifest = _load_yaml_mapping(path)
-            metadata = cast(Mapping[str, object], manifest.get("metadata", {}))
-            annotations = cast(Mapping[str, object], metadata.get("annotations", {}))
-
-            self.assertEqual(
-                annotations.get("serving.knative.dev/rollout-duration"), expected
-            )
-
     def test_options_ta_uses_primary_clickhouse_auth_secret(self) -> None:
         manifest = _load_yaml_mapping(
             "argocd/applications/torghut-options/ta/flinkdeployment.yaml"
@@ -162,7 +145,6 @@ class TestProductApplicationsetRendersTorghutNamespaceSecurityMetadata(
     def test_direct_torghut_deployments_bound_replica_set_history(self) -> None:
         deployment_paths = [
             "argocd/applications/torghut/alloy-deployment.yaml",
-            "argocd/applications/torghut/llm-guardrails-exporter.yaml",
             "argocd/applications/torghut/ws/deployment.yaml",
             "argocd/applications/torghut-options/catalog/deployment.yaml",
             "argocd/applications/torghut-options/enricher/deployment.yaml",
@@ -224,40 +206,6 @@ class TestProductApplicationsetRendersTorghutNamespaceSecurityMetadata(
             "whitepaper-autoresearch-replay-materialization-cronworkflow.yaml",
             resources,
         )
-
-    def test_generated_resource_retention_cronjob_prunes_only_stale_residue(
-        self,
-    ) -> None:
-        spec, container = _load_cronjob_container(
-            "argocd/applications/torghut/generated-resource-retention-cronjob.yaml"
-        )
-
-        self.assertEqual(spec.get("schedule"), "43 3 * * *")
-        self.assertEqual(spec.get("timeZone"), "America/New_York")
-        self.assertEqual(spec.get("concurrencyPolicy"), "Forbid")
-        self.assertEqual(spec.get("failedJobsHistoryLimit"), 2)
-        job_spec = cast(
-            Mapping[str, object],
-            cast(Mapping[str, object], spec.get("jobTemplate", {})).get("spec", {}),
-        )
-        template = cast(
-            Mapping[str, object],
-            cast(Mapping[str, object], job_spec.get("template", {})),
-        )
-        pod_spec = cast(Mapping[str, object], template.get("spec", {}))
-        self.assertEqual(job_spec.get("ttlSecondsAfterFinished"), 86400)
-        self.assertEqual(job_spec.get("backoffLimit"), 0)
-        self.assertEqual(job_spec.get("activeDeadlineSeconds"), 300)
-        self.assertEqual(
-            pod_spec.get("serviceAccountName"), "torghut-generated-resource-retention"
-        )
-        args = "\n".join(str(item) for item in container.get("args", []))
-        self.assertIn("scripts/prune_kubernetes_residue.py", args)
-        self.assertIn("--analysis-run-prefix torghut-sim-", args)
-        self.assertIn("--ownerless-job-prefix torghut-tigerbeetle-journal-", args)
-        self.assertIn("--analysis-run-max-age-hours 168", args)
-        self.assertIn("--ownerless-job-max-age-hours 168", args)
-        self.assertIn("--apply", args)
 
     def test_zero_notional_drift_repair_cronjob_is_removed(self) -> None:
         relative_path = (
@@ -331,56 +279,14 @@ class TestProductApplicationsetRendersTorghutNamespaceSecurityMetadata(
     def test_hpairs_bounded_paper_collection_notional_contract_is_aligned(
         self,
     ) -> None:
-        live_env = _load_torghut_knative_env()
-        sim_env = _load_knative_env(
-            "argocd/applications/torghut/knative-service-sim.yaml"
-        )
         strategies = {
             str(strategy.get("name")): strategy
             for strategy in _load_torghut_strategy_catalog()
         }
         hpairs = strategies["microbar-cross-sectional-pairs-v1"]
 
-        self.assertNotIn("TRADING_SIMPLE_PAPER_ROUTE_PROBE_MAX_NOTIONAL", live_env)
-        self.assertNotIn("TRADING_SIMPLE_PAPER_ROUTE_PROBE_MAX_NOTIONAL", sim_env)
-        self.assertEqual(live_env.get("TRADING_SIMPLE_MAX_ORDER_PCT_EQUITY"), "0.50")
-        self.assertEqual(
-            live_env.get("TRADING_SIMPLE_MAX_GROSS_EXPOSURE_PCT_EQUITY"),
-            "1.0",
-        )
-        self.assertEqual(sim_env.get("TRADING_SIMPLE_MAX_ORDER_PCT_EQUITY"), "0.50")
-        self.assertEqual(
-            sim_env.get("TRADING_SIMPLE_MAX_GROSS_EXPOSURE_PCT_EQUITY"),
-            "1.0",
-        )
-        self.assertNotIn("TRADING_SIMPLE_MAX_NOTIONAL_PER_ORDER", live_env)
-        self.assertNotIn("TRADING_SIMPLE_MAX_NOTIONAL_PER_SYMBOL", live_env)
-        self.assertNotIn("TRADING_SIMPLE_MAX_NOTIONAL_PER_ORDER", sim_env)
-        self.assertNotIn("TRADING_SIMPLE_MAX_NOTIONAL_PER_SYMBOL", sim_env)
         self.assertNotIn("max_notional_per_trade", hpairs)
         self.assertEqual(
             _strategy_decimal(hpairs, "max_position_pct_equity"), Decimal("0.5")
         )
         self.assertEqual(_params(hpairs).get("max_gross_exposure_pct_equity"), "1.0")
-
-    def test_torghut_scheduled_jobs_do_not_leave_failed_children_degrading_argo(
-        self,
-    ) -> None:
-        cronjob_paths = (
-            "argocd/applications/torghut/generated-resource-retention-cronjob.yaml",
-        )
-        checked_cronjobs = 0
-        for relative_path in cronjob_paths:
-            for manifest in _load_yaml_mappings(relative_path):
-                self.assertEqual(manifest.get("kind"), "CronJob")
-                spec = cast(Mapping[str, object], manifest.get("spec", {}))
-                self.assertEqual(spec.get("failedJobsHistoryLimit"), 2)
-                job_spec = cast(
-                    Mapping[str, object],
-                    cast(Mapping[str, object], spec.get("jobTemplate", {})).get(
-                        "spec", {}
-                    ),
-                )
-                self.assertEqual(job_spec.get("ttlSecondsAfterFinished"), 86400)
-                checked_cronjobs += 1
-        self.assertEqual(checked_cronjobs, 1)

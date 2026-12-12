@@ -24,8 +24,8 @@ resources:
 - notebooks
 images:
 - name: registry.ide-newton.ts.net/lab/signal-publisher
-  digest: sha256:840d36ada48428bbe1d9afa424ab69f6154ecab6317eeca32111140ba45fe89d
+  digest: sha256:0f0944a7da53d8489d84641fa41e059a76b66267f152578665f6f1f68c6f6807
 - name: registry.ide-newton.ts.net/lab/torghut-ta
-  digest: sha256:f4a9462fb0afb156b15e32f8a8d542f23bfdff7e260c6a2ecb56da040512c69f
+  digest: sha256:323f6d0b32160f455592e376c4338246b827312f2c355c65e8072f09063713da
 - name: registry.ide-newton.ts.net/lab/torghut-ws
-  digest: sha256:9b01ba9ec177c3c1a26effa2be62239df6cc5baa7eda3e3bf6b2ddabf0fd77cc
+  digest: sha256:c0400f7ae0100ad9a5af174ced0fdbcfaf9aa4793ca45ee783de9ba159a347ce
