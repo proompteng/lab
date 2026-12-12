@@ -12,7 +12,7 @@ import {
   isUtcSourceTimestamp,
   strictParseOptions,
 } from '../../schemas'
-import { BrokerReadError, BrokerReadErrorKind, type BrokerPollFailureReason } from './failures'
+import { BrokerReadError, BrokerReadErrorKind, cashFeesPending, type BrokerPollFailureReason } from './failures'
 import { CashReportingQuantumSchema } from './cash-reporting'
 import { CryptoFeeTierSchema } from '../crypto-fees'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
@@ -667,15 +667,7 @@ export const requireSettledCashFees = ({
 }: Pick<ObservedBrokerState, 'pendingCashFeeCount'>): Effect.Effect<void, BrokerReadError> =>
   pendingCashFeeCount === 0
     ? Effect.void
-    : Effect.fail(
-        new BrokerReadError({
-          operation: 'preflight',
-          kind: BrokerReadErrorKind.ObservationPending,
-          observationFailure: 'CASH_FEES_PENDING',
-          retryable: true,
-          message: 'Broker observation is awaiting authoritative cash fee records',
-        }),
-      )
+    : Effect.fail(cashFeesPending('Broker observation is awaiting cash fee settlement'))
 
 export const observationUnavailable = (
   message: string,

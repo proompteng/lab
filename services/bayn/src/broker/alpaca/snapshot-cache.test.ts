@@ -475,6 +475,7 @@ describe('durable broker observations', () => {
                 state_hash: snapshotHash,
                 snapshot_hash: Result.getOrThrow(canonicalHashV1Result(value)),
                 observedAt: value.observedAt,
+                postedCashFeeCount: 0,
               },
             ]
           })) as unknown as PgClient.PgClient

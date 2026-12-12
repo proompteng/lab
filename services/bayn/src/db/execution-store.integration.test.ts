@@ -15,6 +15,7 @@ import {
   type PositionSnapshotInput,
 } from '../broker/observations'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { makeStrategyProtocolHashResult } from '../contracts'
 import type { RuntimeConfig } from '../config/model'
 import { operationalError, type OperationalError } from '../errors'
 import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
@@ -43,7 +44,8 @@ import {
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
-import { config as fixtureConfig } from '../testing/runtime-fixtures'
+import { config as fixtureConfig, provenance } from '../testing/runtime-fixtures'
+import { overnightFees } from '../testing/overnight-fees.test-support'
 import {
   AuthorityGenerationStore,
   AuthorityRestrictionStore,
@@ -71,7 +73,7 @@ import {
   type FeeActivity,
 } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
-import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
+import type { Observed, StableBrokerSnapshot } from '../simulation-reconciliation/broker-reconciler-model'
 import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
@@ -196,6 +198,106 @@ const flatAccountEvent = (): Extract<BrokerEventInput, { readonly _tag: 'Account
     contentHash: Result.getOrThrow(canonicalHashV1Result({ sourceEventId: event.sourceEventId, account })),
     account,
   }
+}
+
+const overnightGrant = (config: RuntimeConfig, at: string) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const generationHash = hash('overnight-fees')
+    const store = yield* makeExecutionPersistence(
+      { ...config, alpaca: { expectedAccountId: accountId, authorityGenerationHash: generationHash } },
+      { now: sql`${at}::timestamptz` },
+    )
+    const observe = yield* store.authorityGeneration.readOrInitializeObserveAuthority({
+      generationHash,
+      maximum: Authority.Observe,
+    })
+    const planHash = hash('research-plan')
+    const { strategy } = provenance
+    const activate = store.capitalGrantLifecycle.activateResearchCapitalGrant(
+      {
+        schemaVersion: 'bayn.research-paper-grant-proof.v1',
+        grant: { _tag: 'Research', planHash },
+        activationSourceRevision: provenance.sourceRevision,
+        activationImageRepository: provenance.image.repository,
+        activationImageDigest: provenance.image.digest,
+        strategyName: strategy.name,
+        strategyBehaviorHash: strategy.behaviorHash,
+        strategyParameterHash: strategy.parameterHash,
+        strategyParameterSchemaVersion: strategy.parameterSchemaVersion,
+        strategyProtocolHash: Result.getOrThrow(makeStrategyProtocolHashResult(strategy)),
+        accountId,
+        brokerIdentityHash: brokerIdentity.identityHash,
+        riskPolicyHash: hash('risk'),
+        proofPlanHash: planHash,
+      },
+      generationHash,
+    )
+    return { observe, activate }
+  })
+
+const overnightFeePass = (
+  scenario: (typeof overnightFees)[number],
+  at: string,
+  cashMicros: string,
+  complete = Effect.void,
+) => {
+  const { snapshot } = observedBrokerSnapshotFixture(accountId, at)
+  const first = at === scenario.accountAt
+  const evidence = (name: string, observedAt = at) => ({
+    requestId: name,
+    contentHash: hash(`${name}:${observedAt}`),
+    observedAt,
+    status: 200,
+  })
+  const fees =
+    at < scenario.accountAt
+      ? []
+      : scenario.debits.map((netAmountMicros, index) => ({
+          value: { accountId, activityId: `${scenario.date}::fee-${index}`, date: scenario.date, netAmountMicros },
+          evidence: evidence('fees', first ? scenario.firstSeen : at),
+        }))
+  const cut: StableBrokerSnapshot = {
+    ...snapshot,
+    account: {
+      value: {
+        ...snapshot.account.value,
+        cashReportingQuantumMicros: cashMicros.endsWith('0000') ? '10000' : '1',
+        cashMicros,
+        buyingPowerMicros: cashMicros,
+        equityMicros: cashMicros,
+      },
+      evidence: evidence('account'),
+    },
+    positions: { ...snapshot.positions, evidence: evidence('positions') },
+    history: { ...snapshot.history, fees },
+  }
+  const unexpected = Effect.die('unexpected read outside the projected fee cut')
+  const fresh: BrokerReadShape = {
+    account: unexpected,
+    positions: unexpected,
+    orders: () => unexpected,
+    feeActivities: () => unexpected,
+    fillActivities: () => unexpected,
+    accountConfiguration: unexpected,
+    assetBySymbol: () => unexpected,
+    orderById: () => unexpected,
+    orderByClientId: () => unexpected,
+    marketCalendar: () => unexpected,
+  }
+  return runOnce.pipe(
+    Effect.provideService(BrokerRead, {
+      ...fresh,
+      projection: {
+        fresh,
+        invalidate: unexpected,
+        reconciliationSnapshot: Effect.succeed({ snapshot: cut, complete }),
+        submissionSnapshot: () => unexpected,
+        withMutation: (effect) => effect,
+      },
+    }),
+    Effect.provideService(ReconciliationClock, Effect.succeed(first ? scenario.passAt : at)),
+  )
 }
 
 const order = () => ({
@@ -1193,6 +1295,193 @@ describePostgres('PostgreSQL execution persistence', () => {
     expect(result.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
     expect(commits).toHaveLength(2)
     expect(result.snapshot).not.toHaveProperty('ledgerPostingRequired')
+  })
+
+  test.each([...overnightFees])(
+    'overnight fees for $date wait for cash without certifying a cut or killing authority',
+    async (scenario) => {
+      let completed = 0
+      const complete = Effect.sync(() => {
+        completed++
+      })
+      const pass = (at: string, cash: string) =>
+        runtime.runPromise(overnightFeePass(scenario, at, cash, complete).pipe(Effect.result))
+      const grant = await runtime.runPromise(overnightGrant(config, scenario.prior))
+      const baseline = Result.getOrThrow(await pass(scenario.prior, scenario.before))
+      expect(baseline.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
+      const initial = await runtime.runPromise(grant.activate)
+      expect(initial).toMatchObject({ effective: Authority.Execution, kill: KillState.Clear })
+      const version = (result: typeof baseline) => ({
+        reconciliationId: result.report.reconciliation.reconciliationId,
+        reconciledAt: result.report.reconciliation.reconciledAt,
+        authorityGenerationHash: initial.generationHash,
+        authorityVersion: initial.version,
+      })
+      const verify = (result: typeof baseline) =>
+        runtime.runPromise(
+          Effect.flatMap(PgClient.PgClient, (sql) =>
+            verifyBrokerStateVersion(sql, accountId, version(result), hash('submit'), false).pipe(Effect.result),
+          ),
+        )
+      expect(Result.isSuccess(await verify(baseline))).toBe(true)
+      const day = scenario.firstSeen.slice(0, 10)
+      for (const at of [scenario.accountAt, `${day}T08:21:00.000Z`, `${day}T08:22:40.000Z`]) {
+        const pending = await pass(at, scenario.before)
+        expect(pending).toMatchObject({
+          _tag: 'Failure',
+          failure: {
+            _tag: 'BrokerReadError',
+            kind: 'OBSERVATION_PENDING',
+            observationFailure: 'CASH_FEES_PENDING',
+            retryable: true,
+          },
+        })
+        expect(completed).toBe(1)
+        expect(journalControl.postCount).toBe(2)
+        expect(Result.isFailure(await verify(baseline))).toBe(true)
+        await runtime.runPromise(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            expect(yield* (yield* AuthorityGenerationStore).readAuthorityState).toEqual(initial)
+            expect(
+              yield* sql`
+                SELECT count(*)::int AS posted, sum(f.net_amount_micros)::text AS debits,
+                  (SELECT count(*)::int FROM broker_fee_accruals) AS accruals,
+                  (SELECT count(*)::int FROM reconciliations) AS reconciliations
+                FROM broker_fee_accounting f JOIN broker_fee_posting_acknowledgements p
+                  ON p.source_kind='ACTIVITY' AND p.source_id=f.activity_id AND p.account_id=f.account_id
+                  AND p.ledger_plan_hash=f.ledger_plan_hash
+                WHERE f.posted_at IS NOT NULL AND f.first_observed_at=${scenario.firstSeen}::timestamptz`,
+            ).toEqual([
+              {
+                posted: 2,
+                debits: (BigInt(scenario.after) - BigInt(scenario.before)).toString(),
+                accruals: 0,
+                reconciliations: 1,
+              },
+            ])
+          }),
+        )
+        if (at === scenario.accountAt) {
+          await runtime.dispose()
+          runtime = makeRuntime(config, journalControl)
+        }
+      }
+      const settled = Result.getOrThrow(await pass(`${day}T08:23:08.182Z`, scenario.after))
+      expect(settled.report.reconciliation).toMatchObject({ status: ReconciliationStatus.Exact, discrepancies: [] })
+      expect(settled.report.metrics.cashDifferenceMicros).toBe('0')
+      expect(settled.brokerState.account).toMatchObject({
+        cashMicros: scenario.after,
+        buyingPowerMicros: scenario.after,
+      })
+      expect(completed).toBe(2)
+      expect(Result.isSuccess(await verify(settled))).toBe(true)
+      const reversal = Result.getOrThrow(await pass(`${day}T08:24:00.000Z`, scenario.before))
+      expect(reversal.report.reconciliation).toMatchObject({
+        status: ReconciliationStatus.Discrepancy,
+        discrepancies: [{ kind: DiscrepancyKind.Cash, expected: scenario.after, observed: scenario.before }],
+      })
+      expect(journalControl.postCount).toBe(2)
+      expect(completed).toBe(2)
+      expect(
+        await runtime.runPromise(Effect.flatMap(AuthorityGenerationStore, (store) => store.readAuthorityState)),
+      ).toMatchObject({
+        effective: Authority.Observe,
+        kill: KillState.Active,
+        version: initial.version + 1,
+      })
+    },
+  )
+
+  test('overnight fees fence PAPER activation even when the prior exact cut is still fresh', async () => {
+    const scenario = overnightFees[0]
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const grant = yield* overnightGrant(config, scenario.passAt)
+        yield* overnightFeePass(scenario, scenario.prior, scenario.before)
+        yield* overnightFeePass(scenario, '2026-12-11T07:53:20.000Z', scenario.before)
+        expect(yield* overnightFeePass(scenario, scenario.accountAt, scenario.before).pipe(Effect.flip)).toMatchObject({
+          observationFailure: 'CASH_FEES_PENDING',
+        })
+        expect(yield* grant.activate.pipe(Effect.flip)).toMatchObject({
+          failure: 'invariant',
+          message: 'capital grant generation requires the latest fresh exact account reconciliation',
+        })
+        expect(yield* (yield* AuthorityGenerationStore).readAuthorityState).toEqual(grant.observe)
+      }),
+    )
+  })
+
+  test.each([
+    { drift: 1n, settled: false },
+    { drift: -1n, settled: false },
+    { drift: 10_000n, settled: false },
+    { drift: -10_000n, settled: false },
+    { drift: -40_000n, settled: false },
+    { drift: 1n, settled: true },
+    { drift: -1n, settled: true },
+    { drift: 10_000n, settled: true },
+    { drift: -10_000n, settled: true },
+  ])('overnight fees never cover drift of $drift micros against settled=$settled cash', async ({ drift, settled }) => {
+    const scenario = overnightFees[1]
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const authority = yield* AuthorityGenerationStore
+        const grant = yield* overnightGrant(config, scenario.prior)
+        yield* overnightFeePass(scenario, scenario.prior, scenario.before)
+        const initial = yield* grant.activate
+        expect(initial.effective).toBe(Authority.Execution)
+        expect(yield* overnightFeePass(scenario, scenario.accountAt, scenario.before).pipe(Effect.flip)).toMatchObject({
+          observationFailure: 'CASH_FEES_PENDING',
+        })
+        const cash = (BigInt(settled ? scenario.after : scenario.before) + drift).toString()
+        const { report } = yield* overnightFeePass(scenario, '2026-12-12T07:54:00.000Z', cash)
+        expect(report.reconciliation).toMatchObject({
+          status: ReconciliationStatus.Discrepancy,
+          discrepancies: [{ kind: DiscrepancyKind.Cash, expected: scenario.after, observed: cash }],
+        })
+        expect(report.metrics.cashDifferenceMicros).toBe((BigInt(cash) - BigInt(scenario.after)).toString())
+        const killed = yield* authority.readAuthorityState
+        expect(killed).toMatchObject({
+          effective: Authority.Observe,
+          kill: KillState.Active,
+          reason: `reconciliation discrepancy ${report.reconciliation.reconciliationId}`,
+          version: initial.version + 1,
+        })
+        const recovered = yield* overnightFeePass(scenario, '2026-12-12T08:23:00.000Z', scenario.after)
+        expect(recovered.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(yield* authority.readAuthorityState).toEqual(killed)
+        expect(journalControl.postCount).toBe(2)
+      }),
+    )
+  })
+
+  test('overnight fees cannot mask a concurrent ledger mismatch', async () => {
+    const scenario = overnightFees[0]
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const authority = yield* AuthorityGenerationStore
+        yield* authority.readOrInitializeObserveAuthority({
+          generationHash: hash('overnight-ledger'),
+          maximum: Authority.Observe,
+        })
+        yield* overnightFeePass(scenario, scenario.prior, scenario.before)
+        journalControl.verifyAccount = Effect.succeed(false)
+        const { report } = yield* overnightFeePass(scenario, scenario.accountAt, scenario.before)
+        expect(report.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
+        expect(report.reconciliation.discrepancies.map(({ kind }) => kind).sort()).toEqual([
+          DiscrepancyKind.Accounting,
+          DiscrepancyKind.Cash,
+        ])
+        journalControl.verifyAccount = Effect.succeed(true)
+        const retry = yield* overnightFeePass(scenario, '2026-12-11T07:54:00.000Z', scenario.before)
+        expect(retry.report.reconciliation).toMatchObject({
+          status: ReconciliationStatus.Discrepancy,
+          discrepancies: [{ kind: DiscrepancyKind.Cash, expected: scenario.after, observed: scenario.before }],
+        })
+        expect((yield* authority.readAuthorityState).kill).toBe(KillState.Active)
+      }),
+    )
   })
 
   test('commits fee preparation with its source cut before posting and recovers it before replaying ingestion', async () => {
@@ -2378,8 +2667,8 @@ describePostgres('PostgreSQL execution persistence', () => {
         }
         expect(
           (yield* readFeeAccruals(sql, accountId, config.tigerBeetle))
-            .map((row) => [row.data.kind, row.expenseMicros, row.posted])
-            .sort(),
+            .toSorted((left, right) => left.data.kind.localeCompare(right.data.kind))
+            .map((row) => [row.data.kind, row.expenseMicros, row.posted]),
         ).toEqual([
           ['CASH', '200000', true],
           ['COIN', '200392', true],

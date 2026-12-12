@@ -77,7 +77,8 @@ const fixture = (snapshot = observedBrokerSnapshotFixture(accountId, at, at)) =>
           return fence === 'pending'
             ? [{ ...row, newerMutation: true, newerBrokerEvent: false, newerNotification: false }]
             : []
-        if (query.includes('SELECT generation, snapshot_hash, state_hash,')) return fence === 'admitted' ? [row] : []
+        if (query.includes('SELECT generation, snapshot_hash, state_hash,'))
+          return fence === 'admitted' ? [{ ...row, postedCashFeeCount: 0 }] : []
         throw new Error('Unexpected broker observation query in materialization fixture')
       })) as unknown as PgClient.PgClient
     const cache = {
