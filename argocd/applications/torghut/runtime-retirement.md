@@ -28,9 +28,10 @@ credentials, and notebook volumes remain. Bayn's PostgreSQL and ledger in namesp
 Ship retained workloads through CI, Kargo and Argo CD. The market-data smoke check reads the WebSocket feed
 in `bayn` and the TA pipeline in `torghut`. It never calls the retired trading service.
 
-Inactive workload manifests remain available for recovery and existing Kargo image metadata updates.
-Only the root Kustomization resource list determines which of those manifests are deployed. Restoring an
-inactive manifest to that list is an operational change requiring a reviewed recovery plan.
+The retired API, scheduler, simulation, reconciliation and migration manifests are removed.
+[Historical manifests](https://github.com/proompteng/lab/tree/2fc1227aea32936692b839b5921b51fca2a27933/argocd/applications/torghut)
+are available for investigation. Restoring any consumer requires a reviewed recovery plan.
+The database and ledger recovery definitions remain inactive. Kargo updates the retained workloads.
 
 ## ClickHouse exporter removal
 

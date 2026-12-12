@@ -11,9 +11,6 @@ const clickhouseDirectory = resolve(root, 'argocd/applications/torghut/clickhous
 const read = (path: string) => readFileSync(resolve(clickhouseDirectory, path), 'utf8')
 const readWsConfig = () => readFileSync(resolve(root, 'argocd/applications/torghut/ws/configmap.yaml'), 'utf8')
 const readWsDeployment = () => readFileSync(resolve(root, 'argocd/applications/torghut/ws/deployment.yaml'), 'utf8')
-const readSchedulerDeployment = () =>
-  readFileSync(resolve(root, 'argocd/applications/torghut/scheduler-deployment.yaml'), 'utf8')
-
 const csv = (value: string): string[] => value.split(',').map((item) => item.trim())
 const environment = (container: { env: Array<{ name: string }> }) =>
   new Map(container.env.map((entry) => [entry.name, entry]))
@@ -68,15 +65,12 @@ describe('Signal publisher GitOps authority contract', () => {
     const universe = parse(read('bayn-universe-v2-configmap.yaml'))
     const websocketConfig = parse(readWsConfig())
     const websocketDeployment = parse(readWsDeployment())
-    const schedulerDeployment = parse(readSchedulerDeployment())
     const cronJob = parse(read('signal-publisher-cronjob.yaml'))
     const selected = csv(universe.data.UNIVERSE_SYMBOLS)
     const expectedHash = createHash('sha256').update(selected.join(',')).digest('hex')
     const websocketVariables = environment(websocketDeployment.spec.template.spec.containers[0])
-    const schedulerVariables = environment(schedulerDeployment.spec.template.spec.containers[0])
     const cronVariables = environment(cronJob.spec.jobTemplate.spec.template.spec.containers[0])
     const coreSymbols = csv(websocketConfig.data.SYMBOLS)
-    const schedulerSymbols = csv(schedulerVariables.get('TRADING_UNIVERSE_SYMBOL_ALLOWLIST')?.value ?? '')
     const quoteStreamSymbols = ['AAPL', 'AMZN', 'GOOGL', 'META', 'MSFT', 'NVDA', 'TSLA']
     const tradeStreamSymbols = ['NVDA']
     const channels = csv(websocketConfig.data.ALPACA_MARKET_DATA_CHANNELS)
@@ -94,7 +88,6 @@ describe('Signal publisher GitOps authority contract', () => {
       HISTORY_START_DATE: '2016-01-04',
       HISTORY_FEED: 'sip',
     })
-    expect(schedulerSymbols.every((symbol) => coreSymbols.includes(symbol))).toBe(true)
     expect(csv(websocketConfig.data.SYMBOLS_ALLOWLIST)).toEqual(coreSymbols)
     expect(symbolsByChannel.bars).toEqual(coreSymbols)
     expect(symbolsByChannel.bars).toHaveLength(22)

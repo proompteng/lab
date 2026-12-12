@@ -263,7 +263,7 @@ describe('torghut build-push workflow', () => {
 
     expect(releaseManifestJob).toBeGreaterThan(-1)
     expect(releaseManifestJobBody).toContain('name: Verify source image digest contract')
-    expect(releaseManifestJobBody).toContain('TORGHUT_COMMIT')
+    expect(releaseManifestJobBody).not.toContain('TORGHUT_COMMIT')
     expect(releaseManifestJobBody).toContain('TORGHUT_TA_COMMIT')
     expect(releaseManifestJobBody).toContain('TORGHUT_WS_COMMIT')
     expect(releaseManifestJobBody).not.toContain('oven-sh/setup-bun')
@@ -353,8 +353,8 @@ describe('torghut build-push workflow', () => {
     expect(releaseManifestJobBody).toContain('runs-on: arc-amd64')
     expect(releaseManifestJobBody).not.toContain('runs-on: arc-arm64')
     expect(releaseManifestJobBody).toContain('registry.ide-newton.ts.net, which is only')
-    expect(releaseManifestJobBody).toContain('argocd/applications/torghut/knative-service.yaml')
-    expect(releaseManifestJobBody).toContain('torghut/(knative-service(-sim)?|scheduler-deployment|db-migrations-job')
+    expect(releaseManifestJobBody).not.toContain('knative-service')
+    expect(releaseManifestJobBody).not.toContain('scheduler-deployment')
     expect(releaseManifestJobBody).toContain('argocd/applications/torghut/ta/flinkdeployment.yaml')
     expect(releaseManifestJobBody).toContain('argocd/applications/torghut/ws/deployment.yaml')
     expect(releaseManifestJobBody).toContain('registry.ide-newton.ts.net/lab/torghut')
@@ -417,62 +417,34 @@ describe('torghut build-push workflow', () => {
     }
   })
 
-  it('verifies every core Torghut runtime manifest directly when the runtime manifest group changes', () => {
-    const releaseManifestJob = ciWorkflow.indexOf('release-manifests:')
+  it('checks the live TA and archive image receipts and enforces parity', () => {
     const releaseManifestJobBody = ciWorkflow.slice(
-      releaseManifestJob,
-      ciWorkflow.indexOf('\n  pyright:', releaseManifestJob),
+      ciWorkflow.indexOf('release-manifests:'),
+      ciWorkflow.indexOf('\n  pyright:'),
     )
-    const runtimeGroupStart = releaseManifestJobBody.indexOf(
-      "if matches_changed '^argocd/applications/(torghut/(knative-service(-sim)?|scheduler-deployment",
-    )
-    const runtimeGroupEnd = releaseManifestJobBody.indexOf('verified_any=true', runtimeGroupStart)
-    const runtimeGroupBody = releaseManifestJobBody.slice(runtimeGroupStart, runtimeGroupEnd)
-    const runtimeGroupLines = runtimeGroupBody.split('\n').map((line) => line.trim())
-    const runtimeCalls = runtimeGroupLines.reduce<string[][]>((calls, line) => {
-      if (line === 'verify_image_contract \\') {
-        calls.push([line])
-      } else if (calls.length > 0 && calls.at(-1)!.length < 5) {
-        calls.at(-1)!.push(line)
-      }
-      return calls
-    }, [])
-
-    expect(runtimeGroupStart).toBeGreaterThan(-1)
-    expect(runtimeGroupEnd).toBeGreaterThan(runtimeGroupStart)
-    expect(runtimeCalls).toEqual([
-      [
-        'verify_image_contract \\',
-        '"Torghut" \\',
-        'argocd/applications/torghut/knative-service.yaml \\',
-        'TORGHUT_COMMIT \\',
-        'registry.ide-newton.ts.net/lab/torghut',
-      ],
-      [
-        'verify_image_contract \\',
-        '"Torghut simulation" \\',
-        'argocd/applications/torghut/knative-service-sim.yaml \\',
-        'TORGHUT_COMMIT \\',
-        'registry.ide-newton.ts.net/lab/torghut',
-      ],
-      [
-        'verify_image_contract \\',
-        '"Torghut scheduler" \\',
-        'argocd/applications/torghut/scheduler-deployment.yaml \\',
-        'TORGHUT_COMMIT \\',
-        'registry.ide-newton.ts.net/lab/torghut',
-      ],
-    ])
-    const parityCall = runtimeGroupLines.indexOf('assert_image_contract_parity \\')
-    expect(runtimeGroupLines.slice(parityCall, parityCall + 8)).toEqual([
-      'assert_image_contract_parity \\',
-      'TORGHUT_COMMIT \\',
-      'registry.ide-newton.ts.net/lab/torghut \\',
-      'argocd/applications/torghut/knative-service.yaml \\',
-      'argocd/applications/torghut/knative-service-sim.yaml \\',
-      'argocd/applications/torghut/scheduler-deployment.yaml \\',
-      'argocd/applications/torghut/broker-economic-ledger-reconciliation-cronjob.yaml \\',
-      'argocd/applications/torghut/order-lineage-reconciliation-cronjob.yaml',
+    expect(releaseManifestJobBody).not.toContain('ta-sim')
+    const cohort = releaseManifestJobBody.slice(releaseManifestJobBody.indexOf('torghut/(ta|market-data-archive)'))
+    const checks = cohort.split('\n').map((line) => line.trim().replace(/\s*\\$/, ''))
+    for (const [label, directory] of [
+      ['Torghut TA', 'ta'],
+      ['Bayn market-data archive', 'market-data-archive'],
+    ]) {
+      const start = checks.indexOf('"' + label + '"')
+      expect(checks.slice(start - 1, start + 4)).toEqual([
+        'verify_image_contract',
+        '"' + label + '"',
+        'argocd/applications/torghut/' + directory + '/flinkdeployment.yaml',
+        'TORGHUT_TA_COMMIT',
+        'registry.ide-newton.ts.net/lab/torghut-ta',
+      ])
+    }
+    const parity = checks.indexOf('assert_image_contract_parity')
+    expect(checks.slice(parity, parity + 5)).toEqual([
+      'assert_image_contract_parity',
+      'TORGHUT_TA_COMMIT',
+      'registry.ide-newton.ts.net/lab/torghut-ta',
+      'argocd/applications/torghut/ta/flinkdeployment.yaml',
+      'argocd/applications/torghut/market-data-archive/flinkdeployment.yaml',
     ])
     expect(releaseManifestJobBody).toContain('if [ "${source_sha}" != "${reference_source_sha}" ]; then')
     expect(releaseManifestJobBody).toContain('if [ "${image_ref}" != "${reference_image_ref}" ]; then')
