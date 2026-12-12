@@ -41,7 +41,7 @@ const check = (symbol: string, values: readonly { high: number; low: number }[],
     }),
   )
   if (economics === null) return
-  const input = { chart, economics, protocol: request.request.protocol, bidMicros: BigInt(bid) }
+  const input = { chart, economics, protocol: request.request.protocol, bidMicros: BigInt(bid), capitalMicros: capital }
   const feasible = Result.getOrThrow(sourceIsFeasible(input))
   const first = chart.bars[0]
   if (first === undefined) throw new Error('Expected source bars')
@@ -139,6 +139,7 @@ describe('pre-chart source feasibility', () => {
         economics,
         protocol: request.request.protocol,
         bidMicros: 104_000_000n,
+        capitalMicros: '100000000000',
         assessments: {
           schemaVersion: 'bayn.chart-assessments.v1',
           symbol: chart.symbol,
@@ -159,6 +160,7 @@ describe('pre-chart source feasibility', () => {
           economics,
           protocol: request.request.protocol,
           bidMicros: 104_000_000n,
+          capitalMicros: '100000000000',
         }),
       ),
     ).toBe(true)

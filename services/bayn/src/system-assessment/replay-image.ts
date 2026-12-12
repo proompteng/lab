@@ -16,6 +16,7 @@ import {
   ResearchStrategyEngine,
   researchStrategyEngineMatchesRole,
   validateResearchStrategyBinding,
+  type ResearchStrategyBinding,
 } from './strategy-binding'
 
 import { ReplayImagePlatform } from './replay-image-platform'
@@ -87,9 +88,24 @@ export const ReplayImageReceiptSchema = Schema.Struct({
 })
 
 const failure = (message: string, cause?: unknown) => new SystemAssessmentError({ message, cause })
-type Policy = SystemRegistration['policies'][number]
+export type ReplayImagePolicy =
+  | SystemRegistration['policies'][number]
+  | {
+      readonly policy: JevResearchPolicy.Candidate | JevResearchPolicy.Incumbent
+      readonly sourceRevision: string
+      readonly imageDigest: string
+      readonly strategyHash: string
+      readonly parametersHash: string
+      readonly protocolHash: string
+      readonly strategyBinding: ResearchStrategyBinding
+    }
+type Policy = ReplayImagePolicy
 
-export const bindFrozenReplayImagePolicy = (raw: unknown, policy: Policy, executableSha256: string) =>
+export const bindFrozenReplayImagePolicy = (
+  raw: unknown,
+  policy: SystemRegistration['policies'][number],
+  executableSha256: string,
+) =>
   Result.gen(function* () {
     const compiler = yield* Schema.decodeUnknownResult(FrozenCompiler)(raw)
     if (
@@ -203,10 +219,15 @@ export const verifiedManifestBytes = (bytes: Uint8Array, digest: string, size?: 
     : Result.succeed(matched)
 }
 
-export const runReplayEvidenceCommand = (executable: string, args: readonly string[], limit = 4 * 1024 * 1024) =>
+export const runReplayEvidenceCommand = (
+  executable: string,
+  args: readonly string[],
+  env?: ChildProcess.CommandOptions['env'],
+) =>
   Effect.gen(function* () {
+    const limit = 4 * 1024 * 1024
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-    const child = yield* spawner.spawn(ChildProcess.make(executable, args, { stdin: 'ignore' }))
+    const child = yield* spawner.spawn(ChildProcess.make(executable, args, { stdin: 'ignore', env, extendEnv: true }))
     let size = 0
     const output = child.stdout.pipe(
       Stream.runFoldEffect(
@@ -346,6 +367,8 @@ export class VerifiedReplayImage {
       if (members.executableSha256 !== executableSha256)
         return yield* failure('Replay executable or compiler dependency receipt differs from the registered image')
       if (policy.policy === JevResearchPolicy.Deployed) {
+        if (!('executionModelHash' in policy))
+          return yield* failure('Frozen control policy lacks its registered execution model hash')
         yield* Effect.fromResult(bindFrozenReplayImagePolicy(members.dependencies, policy, executableSha256))
       } else {
         const dependencies = yield* Schema.decodeUnknownEffect(JevCompilerDependencyReceiptSchema)(members.dependencies)

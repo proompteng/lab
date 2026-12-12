@@ -12,7 +12,13 @@ import {
   UnsignedMicrosSchema,
   strictParseOptions,
 } from '../../schemas'
-import { emptyStreamingProjection, incorporateSimulatedMarketRecord, topicPartitionKey } from './projection'
+import type { IntradayQuote } from '../intraday/model'
+import {
+  emptyStreamingProjection,
+  incorporateSimulatedMarketRecordWithQuote,
+  topicPartitionKey,
+  type ObservedMarketValue,
+} from './projection'
 import { MarketSourcesSchema, marketSourceForTopic, type MarketSources } from './raw-events'
 
 const ArrivalFields = {
@@ -226,7 +232,7 @@ export const createHistoricalMarketCursor = (
     } satisfies HistoricalMarketCursor
   })
 
-export const advanceHistoricalMarketCursor = (cursor: HistoricalMarketCursor, input: unknown) =>
+export const advanceHistoricalMarketCursorWithQuote = (cursor: HistoricalMarketCursor, input: unknown) =>
   Result.gen(function* () {
     const event = yield* decodeHistoricalMarketArrival(input)
     const { record } = event
@@ -272,6 +278,7 @@ export const advanceHistoricalMarketCursor = (cursor: HistoricalMarketCursor, in
         }),
       )
     let projection = cursor.projection
+    let acceptedQuote: ObservedMarketValue<IntradayQuote> | null = null
     const universe = marketSourceForTopic(cursor.marketSources, record.topic)
     if (universe === undefined)
       return yield* Result.fail(
@@ -311,12 +318,14 @@ export const advanceHistoricalMarketCursor = (cursor: HistoricalMarketCursor, in
         )
       if (!original.receipt.tombstone && original.receipt.reason !== 'assignment-invalidated') {
         const timestampMs = restoreKafkaTransportTimestamp(original.originalTransport)
-        projection = incorporateSimulatedMarketRecord(
+        const incorporated = incorporateSimulatedMarketRecordWithQuote(
           cursor.projection,
           { ...record, ...(timestampMs === undefined ? {} : { timestampMs }) },
           universe,
           event.availableAtMs,
         )
+        projection = incorporated.projection
+        acceptedQuote = incorporated.acceptedQuote
       }
       const disposition = original.receipt.tombstone
         ? CaptureDisposition.Rejected
@@ -332,8 +341,8 @@ export const advanceHistoricalMarketCursor = (cursor: HistoricalMarketCursor, in
             offset: record.offset,
           }),
         )
-    } else
-      projection = incorporateSimulatedMarketRecord(
+    } else {
+      const incorporated = incorporateSimulatedMarketRecordWithQuote(
         cursor.projection,
         record,
         universe,
@@ -341,11 +350,20 @@ export const advanceHistoricalMarketCursor = (cursor: HistoricalMarketCursor, in
         cursor.regeneratedFeaturesRecordedAtMs ?? event.availableAtMs,
         cursor.regeneratedTechnicalFeaturesRecordedAtMs ?? event.availableAtMs,
       )
+      projection = incorporated.projection
+      acceptedQuote = incorporated.acceptedQuote
+    }
     return {
-      ...cursor,
-      projection,
-      processedRecords: cursor.processedRecords + 1,
-      suppliedOffsets: new Map(cursor.suppliedOffsets).set(partitionKey, record.offset),
-      lastArrival: position,
-    } satisfies HistoricalMarketCursor
+      cursor: {
+        ...cursor,
+        projection,
+        processedRecords: cursor.processedRecords + 1,
+        suppliedOffsets: new Map(cursor.suppliedOffsets).set(partitionKey, record.offset),
+        lastArrival: position,
+      } satisfies HistoricalMarketCursor,
+      acceptedQuote,
+    }
   })
+
+export const advanceHistoricalMarketCursor = (cursor: HistoricalMarketCursor, input: unknown) =>
+  Result.map(advanceHistoricalMarketCursorWithQuote(cursor, input), ({ cursor: nextCursor }) => nextCursor)

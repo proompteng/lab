@@ -18,7 +18,7 @@ import {
   type DeclaredOutputArtifact,
   type RunArtifactScope,
 } from '../../runner-artifacts'
-import { STEERING_AUDIENCE, STEERING_TOKEN_PATH } from '../../steering/schema'
+import { STEERING_AUDIENCE, STEERING_TOKEN_PATH, steeringReasoningEffortSchema } from '../../steering/schema'
 import { addSwarmRunnerFiles, projectSwarmAdapter, SWARM_BRIDGE_ENV } from '../../swarm/projection'
 import { validateSwarmLaunch } from '../../swarm/resources'
 import {
@@ -536,7 +536,7 @@ const sanitizeProviderAdapterForRunner = (adapter: Record<string, unknown>) => {
   }
 }
 
-const DEFAULT_CODEX_APP_SERVER_MODEL = 'gpt-6.2-sol'
+const DEFAULT_CODEX_APP_SERVER_MODEL = 'gpt-6.3-astra'
 const DEFAULT_CODEX_APP_SERVER_EFFORT = 'high'
 const DEFAULT_CODEX_APP_SERVER_SANDBOX = 'danger-full-access'
 const DEFAULT_CODEX_APP_SERVER_APPROVAL = 'never'
@@ -610,6 +610,11 @@ const buildCodexAppServerAdapterForRunner = (
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
   const codex = asRecord(explicitAdapter.codex) ?? {}
   const context = buildRunnerTemplateContext(runSpec, parameters)
+  const effortKey = parameters.reasoningEffort === undefined ? 'effort' : 'reasoningEffort'
+  const effort = steeringReasoningEffortSchema.optional().safeParse(parameters[effortKey])
+  if (!effort.success) {
+    throw new Error(`parameters.${effortKey} must be one of: ${steeringReasoningEffortSchema.options.join(', ')}`)
+  }
   const renderedBaseInstructions = renderOptionalString(codex.baseInstructions, context)
   const bootstrapTimeoutMs = parseOptionalNumber(codex.bootstrapTimeoutMs)
   const threadConfig = resolveCodexThreadConfig(codex.threadConfig)
@@ -622,7 +627,7 @@ const buildCodexAppServerAdapterForRunner = (
       cliConfigOverrides: renderOptionalStringArray(codex.cliConfigOverrides, context),
       cwd: renderOptionalString(codex.cwd, context),
       model: renderOptionalString(codex.model, context) ?? DEFAULT_CODEX_APP_SERVER_MODEL,
-      effort: renderOptionalString(codex.effort, context) ?? DEFAULT_CODEX_APP_SERVER_EFFORT,
+      effort: effort.data ?? renderOptionalString(codex.effort, context) ?? DEFAULT_CODEX_APP_SERVER_EFFORT,
       sandbox: renderOptionalString(codex.sandbox, context) ?? DEFAULT_CODEX_APP_SERVER_SANDBOX,
       approval: renderOptionalString(codex.approval, context) ?? DEFAULT_CODEX_APP_SERVER_APPROVAL,
       threadId: renderOptionalString(codex.threadId, context),

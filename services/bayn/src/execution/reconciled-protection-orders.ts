@@ -2,10 +2,18 @@ import { isDeepStrictEqual } from 'node:util'
 import { Result } from 'effect'
 
 import { OrderClass, OrderStatus as BrokerOrderStatus, type Order as BrokerOrder } from '../broker/alpaca/model'
-import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
+import { verifyProtectionGroup, type RatchetedStopLineage } from '../broker/alpaca/protection-group'
 import { orderObservation } from '../broker/observations'
 import type { ReconciliationPassResult } from '../reconciler'
 import { isBracketProtection, isEquityShortProtection, OrderStatus, type Order } from './contracts'
+
+export interface ReconciledProtectionOrdersOptions {
+  /**
+   * Optional opt-in audited stop-ratchet lineages keyed by parent brokerOrderId or intentId.
+   * When omitted (v45 default), every group must match its original unratcheted entry stop terms.
+   */
+  readonly ratchetedStopLineages?: ReadonlyMap<string, RatchetedStopLineage>
+}
 
 const pending = (order: Order) =>
   order.status === OrderStatus.New ||
@@ -17,7 +25,10 @@ const pending = (order: Order) =>
  * Reproduce every admitted order against that same reconciled state before carrying its actual raw
  * exposure into the existing fresh-snapshot and capital checks. Unknown or incomplete groups stay blocked.
  */
-export const reconciledOpenProtectionOrders = (result: ReconciliationPassResult): readonly BrokerOrder[] | null => {
+export const reconciledOpenProtectionOrders = (
+  result: ReconciliationPassResult,
+  options?: ReconciledProtectionOrdersOptions,
+): readonly BrokerOrder[] | null => {
   const { brokerState } = result
   const active = brokerState.orders.filter(pending)
   if (active.length === 0) return []
@@ -32,7 +43,12 @@ export const reconciledOpenProtectionOrders = (result: ReconciliationPassResult)
     const parent = group.parent.value
     const children = parent.legs ?? []
     if (!children.some((child) => activeIds.has(child.brokerOrderId))) continue
-    const verified = verifyProtectionGroup(parent, group)
+    const ratchetedStopLineage =
+      options?.ratchetedStopLineages?.get(parent.brokerOrderId) ?? options?.ratchetedStopLineages?.get(group.intentId)
+    const verified = verifyProtectionGroup(
+      parent,
+      ratchetedStopLineage === undefined ? group : { ...group, ratchetedStopLineage },
+    )
     if (
       Result.isFailure(verified) ||
       !isBracketProtection(group.protection) ||
@@ -51,6 +67,12 @@ export const reconciledOpenProtectionOrders = (result: ReconciliationPassResult)
       )
     )
       return null
+    if (ratchetedStopLineage !== undefined) {
+      for (const step of ratchetedStopLineage.steps) {
+        if (activeIds.has(step.priorStop.brokerOrderId) || clients.has(step.priorStop.clientOrderId)) return null
+        clients.add(step.priorStop.clientOrderId)
+      }
+    }
     parents.add(parent.brokerOrderId)
     for (const order of [parent, ...children]) {
       const normalized = orderObservation(order, group.parent.evidence, group.intentId)

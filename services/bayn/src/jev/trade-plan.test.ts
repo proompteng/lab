@@ -58,7 +58,7 @@ test('selected prices, source anchors and funded size reproduce the sealed propo
   expect(plan.maximumQuantityAtoms).toBe(proposal.funding.maximumQuantityAtoms)
   expect(BigInt(plan.estimatedTargetNetMicros)).toBeGreaterThan(BigInt(plan.acquisitionCostMicros))
   expect(BigInt(plan.estimatedStopNetMicros)).toBeLessThan(BigInt(plan.acquisitionCostMicros))
-  expect(target.exitPolicy.maximumHoldingMinutes).toBe(15)
+  expect(target.exitPolicy.maximumHoldingMinutes).toBe(45)
   expect(Result.isSuccess(Schema.decodeUnknownResult(JevEntryTargetSchema)(target))).toBe(true)
   const altered = {
     ...target,

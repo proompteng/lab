@@ -216,6 +216,7 @@ export type MarketSnapshotReference = StreamingVerifiedSnapshotReference | Simul
 
 export interface IntradayMarketDataService {
   readonly check: Effect.Effect<void, OperationalError>
+  readonly hasEntryFeature?: (query: IntradaySnapshotQuery) => Effect.Effect<boolean, OperationalError>
   readonly loadSnapshot: (query: IntradaySnapshotQuery) => Effect.Effect<VerifiedMarketSnapshot, OperationalError>
   readonly verifyReference: (
     snapshot: StreamingMarketSnapshot | SimulatedMarketSnapshot,

@@ -216,6 +216,8 @@ integration('native equity short PostgreSQL execution', () => {
                             native.protocol,
                             { ...query, archiveWatermarks: [] },
                             { AAPL: 0.02 },
+                            undefined,
+                            { AAPL: 250 },
                           ),
                           query,
                         ).snapshot

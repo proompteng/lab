@@ -55,6 +55,18 @@ export class BrokerReadError extends Data.TaggedError('BrokerReadError')<{
   readonly cause?: unknown
 }> {}
 
+export const cashFeesPending = (message: string) =>
+  new BrokerReadError({
+    operation: 'preflight',
+    kind: BrokerReadErrorKind.ObservationPending,
+    observationFailure: 'CASH_FEES_PENDING',
+    retryable: true,
+    message,
+  })
+
+export const isBrokerObservationPending = (error: unknown): boolean =>
+  error instanceof BrokerReadError && error.kind === BrokerReadErrorKind.ObservationPending
+
 export type BrokerReadContractFailureReason =
   | 'ACCOUNT_BINDING'
   | 'ASSET_BINDING'

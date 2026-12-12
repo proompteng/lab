@@ -1,4 +1,4 @@
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, types } from 'node:util'
 import { submittedOrderEvidence } from '../execution/submission-evidence'
 import { Result, Schema } from 'effect'
 
@@ -474,6 +474,196 @@ export const makeAccountingReceiptVerifier = (config: AccountingLedgerIdentity) 
     })
 }
 
+const MAX_CACHED_ACCOUNTING_STATES = 32
+const verifiedDeeplyFrozen = new WeakSet<object>()
+
+const isDeeplyFrozenPlain = (value: unknown): boolean => {
+  if (typeof value !== 'object' || value === null) return true
+  if (types.isProxy(value) || !Object.isFrozen(value)) return false
+  if (verifiedDeeplyFrozen.has(value)) return true
+  if (Array.isArray(value)) {
+    if (
+      Object.getOwnPropertySymbols(value).length !== 0 ||
+      Object.getOwnPropertyNames(value).length !== value.length + 1
+    ) {
+      return false
+    }
+    for (let index = 0; index < value.length; index++) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, index)
+      if (descriptor?.enumerable !== true || !('value' in descriptor) || !isDeeplyFrozenPlain(descriptor.value)) {
+        return false
+      }
+    }
+    verifiedDeeplyFrozen.add(value)
+    return true
+  }
+  const proto: unknown = Object.getPrototypeOf(value)
+  if ((proto !== Object.prototype && proto !== null) || Object.getOwnPropertySymbols(value).length !== 0) {
+    return false
+  }
+  const names = Object.getOwnPropertyNames(value)
+  for (let index = 0; index < names.length; index++) {
+    const key = names[index]
+    if (key === undefined) continue
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (descriptor?.enumerable !== true || !('value' in descriptor) || !isDeeplyFrozenPlain(descriptor.value)) {
+      return false
+    }
+  }
+  verifiedDeeplyFrozen.add(value)
+  return true
+}
+
+const isPlainDataRecord = (value: unknown, expectedKeys: number): value is Record<string, unknown> => {
+  if (typeof value !== 'object' || value === null || types.isProxy(value) || Array.isArray(value)) return false
+  const proto: unknown = Object.getPrototypeOf(value)
+  if ((proto !== Object.prototype && proto !== null) || Object.getOwnPropertySymbols(value).length !== 0) {
+    return false
+  }
+  const names = Object.getOwnPropertyNames(value)
+  if (names.length !== expectedKeys) return false
+  for (let index = 0; index < names.length; index++) {
+    const key = names[index]
+    if (key === undefined) continue
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (descriptor?.enumerable !== true || !('value' in descriptor)) return false
+  }
+  return true
+}
+
+interface ClonedFeeActivity {
+  readonly accountId: string
+  readonly activityId: string
+  readonly date: string
+  readonly netAmountMicros: string
+  readonly cryptoCashFee: true | undefined
+  readonly coinDebit:
+    | { readonly symbol: string; readonly quantityAtoms: string; readonly priceAtoms: string }
+    | undefined
+}
+
+const clonePlainFeeActivity = (fee: import('../broker/alpaca/model').FeeActivity): ClonedFeeActivity | undefined => {
+  let expectedKeys = 4
+  const hasCryptoCashFee = Object.hasOwn(fee, 'cryptoCashFee')
+  if (hasCryptoCashFee) {
+    if (fee.cryptoCashFee !== true) return undefined
+    expectedKeys++
+  }
+  const hasCoinDebit = Object.hasOwn(fee, 'coinDebit')
+  if (hasCoinDebit) {
+    if (fee.coinDebit === undefined || !isPlainDataRecord(fee.coinDebit, 3)) return undefined
+    expectedKeys++
+  }
+  if (!isPlainDataRecord(fee, expectedKeys)) return undefined
+  return {
+    accountId: fee.accountId,
+    activityId: fee.activityId,
+    date: fee.date,
+    netAmountMicros: fee.netAmountMicros,
+    cryptoCashFee: hasCryptoCashFee ? true : undefined,
+    coinDebit:
+      hasCoinDebit && fee.coinDebit !== undefined
+        ? {
+            symbol: fee.coinDebit.symbol,
+            quantityAtoms: fee.coinDebit.quantityAtoms,
+            priceAtoms: fee.coinDebit.priceAtoms,
+          }
+        : undefined,
+  }
+}
+
+const isDenseNonProxyArray = (value: readonly unknown[]): boolean =>
+  Array.isArray(value) &&
+  !types.isProxy(value) &&
+  Object.getOwnPropertySymbols(value).length === 0 &&
+  Object.getOwnPropertyNames(value).length === value.length + 1
+
+const sameFeeActivities = (
+  fees: readonly import('../broker/alpaca/model').FeeActivity[] | undefined,
+  cached: readonly ClonedFeeActivity[],
+): boolean => {
+  if (fees === undefined) return cached.length === 0
+  if (!isDenseNonProxyArray(fees)) return false
+  if (fees.length === 0) return cached.length === 0
+  if (fees.length !== cached.length) return false
+  for (let index = 0; index < fees.length; index++) {
+    const current = fees[index]
+    const prior = cached[index]
+    if (current === undefined || prior === undefined) return false
+    const expectedKeys = 4 + (prior.cryptoCashFee === true ? 1 : 0) + (prior.coinDebit !== undefined ? 1 : 0)
+    if (!isPlainDataRecord(current, expectedKeys)) return false
+    if (
+      current.accountId !== prior.accountId ||
+      current.activityId !== prior.activityId ||
+      current.date !== prior.date ||
+      current.netAmountMicros !== prior.netAmountMicros ||
+      current.cryptoCashFee !== prior.cryptoCashFee
+    ) {
+      return false
+    }
+    if (prior.coinDebit !== undefined) {
+      const debit = current.coinDebit
+      if (
+        debit === undefined ||
+        !isPlainDataRecord(debit, 3) ||
+        debit.symbol !== prior.coinDebit.symbol ||
+        debit.quantityAtoms !== prior.coinDebit.quantityAtoms ||
+        debit.priceAtoms !== prior.coinDebit.priceAtoms
+      ) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+const allElementsDeeplyFrozen = (items: readonly unknown[]): boolean => {
+  if (!isDenseNonProxyArray(items)) return false
+  if (Object.isFrozen(items) && isDeeplyFrozenPlain(items)) return true
+  for (let index = 0; index < items.length; index++) {
+    if (!isDeeplyFrozenPlain(items[index])) return false
+  }
+  return true
+}
+
+const sameFrozenElementReferences = <A>(current: readonly A[], cached: readonly A[]): boolean => {
+  if (current === cached && Object.isFrozen(current) && verifiedDeeplyFrozen.has(current)) return true
+  if (!isDenseNonProxyArray(current) || current.length !== cached.length) return false
+  for (let index = 0; index < current.length; index++) {
+    if (current[index] !== cached[index]) return false
+  }
+  return true
+}
+
+interface CachedAccountingState {
+  readonly openingCashMicros: string
+  readonly openingObservedAt: string
+  readonly transactions: readonly AccountingTransaction[]
+  readonly fees: readonly ClonedFeeActivity[]
+  readonly brokerFeeAccruals: readonly FeeAccrual[]
+  readonly brokerFeeCashDeltaMicros: string
+  readonly cashReportingQuantumMicros: CashReportingQuantum
+  readonly cashReportingOffsetMicros: string
+  readonly cashSettlementDeltaMicros: string
+  readonly brokerCashSettlements: readonly import('../accounting/cash-settlement').CashSettlementData[]
+  readonly receipts: readonly AccountingReceipt[]
+  readonly ledgerExact: boolean
+  readonly expectedCashMicros: string
+  readonly accountingHash: string
+}
+
+const accountingStateCache = new Map<string, CachedAccountingState>()
+
+const touchAccountingStateCache = (accountId: string, entry: CachedAccountingState): void => {
+  if (accountingStateCache.has(accountId)) {
+    accountingStateCache.delete(accountId)
+  } else if (accountingStateCache.size >= MAX_CACHED_ACCOUNTING_STATES) {
+    const oldest = accountingStateCache.keys().next().value
+    if (oldest !== undefined) accountingStateCache.delete(oldest)
+  }
+  accountingStateCache.set(accountId, entry)
+}
+
 export const compareOpeningCash = (input: {
   readonly accountId: string
   readonly openingCash: OpeningCashRow
@@ -493,54 +683,121 @@ export const compareOpeningCash = (input: {
   readonly projectedPositions: readonly Omit<ProjectedPosition, 'costBasisAnchor'>[]
 }): Result.Result<AccountingComparison, ReconciliationAlgebraFailure> =>
   Result.gen(function* () {
-    const predecessor = input.transactions.find((transaction) => transaction.occurredAt < input.openingCash.observed_at)
-    if (predecessor !== undefined) {
-      return yield* fail({
-        _tag: 'AccountingPredatesOpeningCash',
-        transactionId: predecessor.transactionId,
-        transactionOccurredAt: predecessor.occurredAt,
-        openingObservedAt: input.openingCash.observed_at,
-      })
-    }
-    let expectedCash = yield* parseAccountingAmount('opening-cash', input.openingCash.cash_micros)
-    for (const transaction of input.transactions) {
-      expectedCash += yield* parseAccountingAmount(
-        'transaction-cash-delta',
-        transaction.cashDeltaMicros,
-        transaction.transactionId,
+    const cached = accountingStateCache.get(input.accountId)
+    let expectedCashMicros: string
+    let accountingHashValue: string
+    if (
+      cached !== undefined &&
+      isPlainDataRecord(input.openingCash, 2) &&
+      input.openingCash.cash_micros === cached.openingCashMicros &&
+      input.openingCash.observed_at === cached.openingObservedAt &&
+      input.brokerFeeCashDeltaMicros === cached.brokerFeeCashDeltaMicros &&
+      input.snapshot.cashReportingQuantumMicros === cached.cashReportingQuantumMicros &&
+      input.cashReportingOffsetMicros === cached.cashReportingOffsetMicros &&
+      input.cashSettlementDeltaMicros === cached.cashSettlementDeltaMicros &&
+      input.ledgerExact === cached.ledgerExact &&
+      sameFrozenElementReferences(input.receipts, cached.receipts) &&
+      sameFrozenElementReferences(input.transactions, cached.transactions) &&
+      sameFrozenElementReferences(input.brokerFeeAccruals, cached.brokerFeeAccruals) &&
+      sameFrozenElementReferences(input.brokerCashSettlements, cached.brokerCashSettlements) &&
+      sameFeeActivities(input.fees, cached.fees)
+    ) {
+      touchAccountingStateCache(input.accountId, cached)
+      expectedCashMicros = cached.expectedCashMicros
+      accountingHashValue = cached.accountingHash
+    } else {
+      const predecessor = input.transactions.find(
+        (transaction) => transaction.occurredAt < input.openingCash.observed_at,
       )
-    }
-    for (const fee of input.fees ?? []) {
-      if (brokerFeePredatesOpeningCash(fee, input.openingCash.observed_at))
+      if (predecessor !== undefined) {
         return yield* fail({
-          _tag: 'BrokerFeePredatesOpeningCash',
-          activityId: fee.activityId,
-          feeDate: fee.date,
+          _tag: 'AccountingPredatesOpeningCash',
+          transactionId: predecessor.transactionId,
+          transactionOccurredAt: predecessor.occurredAt,
           openingObservedAt: input.openingCash.observed_at,
         })
+      }
+      let expectedCash = yield* parseAccountingAmount('opening-cash', input.openingCash.cash_micros)
+      for (const transaction of input.transactions) {
+        expectedCash += yield* parseAccountingAmount(
+          'transaction-cash-delta',
+          transaction.cashDeltaMicros,
+          transaction.transactionId,
+        )
+      }
+      for (const fee of input.fees ?? []) {
+        if (brokerFeePredatesOpeningCash(fee, input.openingCash.observed_at))
+          return yield* fail({
+            _tag: 'BrokerFeePredatesOpeningCash',
+            activityId: fee.activityId,
+            feeDate: fee.date,
+            openingObservedAt: input.openingCash.observed_at,
+          })
+      }
+      expectedCash += yield* parseAccountingAmount('transaction-cash-delta', input.brokerFeeCashDeltaMicros)
+      expectedCash += yield* parseAccountingAmount('transaction-cash-delta', input.cashSettlementDeltaMicros)
+      const reportingOffset = yield* parseAccountingAmount('transaction-cash-delta', input.cashReportingOffsetMicros)
+      expectedCashMicros = reportedCashMicros(
+        (expectedCash + reportingOffset).toString(),
+        input.snapshot.cashReportingQuantumMicros,
+      )
+      accountingHashValue = yield* accountingHash({
+        schemaVersion: 'bayn.accounting-state.v4',
+        accountId: input.accountId,
+        openingCash: input.openingCash,
+        transactions: input.transactions,
+        ...(input.fees === undefined || input.fees.length === 0 ? {} : { brokerFees: input.fees }),
+        brokerFeeAccruals: input.brokerFeeAccruals,
+        brokerFeeCashDeltaMicros: input.brokerFeeCashDeltaMicros,
+        cashReportingQuantumMicros: input.snapshot.cashReportingQuantumMicros,
+        cashReportingOffsetMicros: input.cashReportingOffsetMicros,
+        cashSettlementDeltaMicros: input.cashSettlementDeltaMicros,
+        brokerCashSettlements: input.brokerCashSettlements,
+        receipts: input.receipts,
+        ledgerExact: input.ledgerExact,
+      })
+
+      if (
+        isPlainDataRecord(input.openingCash, 2) &&
+        allElementsDeeplyFrozen(input.receipts) &&
+        allElementsDeeplyFrozen(input.transactions) &&
+        allElementsDeeplyFrozen(input.brokerFeeAccruals) &&
+        allElementsDeeplyFrozen(input.brokerCashSettlements)
+      ) {
+        const clonedFees: ClonedFeeActivity[] = []
+        let feesCacheable = true
+        for (const fee of input.fees ?? []) {
+          const cloned = clonePlainFeeActivity(fee)
+          if (cloned === undefined) {
+            feesCacheable = false
+            break
+          }
+          clonedFees.push(cloned)
+        }
+        if (feesCacheable) {
+          touchAccountingStateCache(input.accountId, {
+            openingCashMicros: input.openingCash.cash_micros,
+            openingObservedAt: input.openingCash.observed_at,
+            transactions: Object.isFrozen(input.transactions) ? input.transactions : [...input.transactions],
+            fees: clonedFees,
+            brokerFeeAccruals: Object.isFrozen(input.brokerFeeAccruals)
+              ? input.brokerFeeAccruals
+              : [...input.brokerFeeAccruals],
+            brokerFeeCashDeltaMicros: input.brokerFeeCashDeltaMicros,
+            cashReportingQuantumMicros: input.snapshot.cashReportingQuantumMicros,
+            cashReportingOffsetMicros: input.cashReportingOffsetMicros,
+            cashSettlementDeltaMicros: input.cashSettlementDeltaMicros,
+            brokerCashSettlements: Object.isFrozen(input.brokerCashSettlements)
+              ? input.brokerCashSettlements
+              : [...input.brokerCashSettlements],
+            receipts: Object.isFrozen(input.receipts) ? input.receipts : [...input.receipts],
+            ledgerExact: input.ledgerExact,
+            expectedCashMicros,
+            accountingHash: accountingHashValue,
+          })
+        }
+      }
     }
-    expectedCash += yield* parseAccountingAmount('transaction-cash-delta', input.brokerFeeCashDeltaMicros)
-    expectedCash += yield* parseAccountingAmount('transaction-cash-delta', input.cashSettlementDeltaMicros)
-    const reportingOffset = yield* parseAccountingAmount('transaction-cash-delta', input.cashReportingOffsetMicros)
-    const expectedCashMicros = reportedCashMicros(
-      (expectedCash + reportingOffset).toString(),
-      input.snapshot.cashReportingQuantumMicros,
-    )
-    const accountingHashValue = yield* accountingHash({
-      schemaVersion: 'bayn.accounting-state.v4',
-      accountId: input.accountId,
-      openingCash: input.openingCash,
-      transactions: input.transactions,
-      ...(input.fees === undefined || input.fees.length === 0 ? {} : { brokerFees: input.fees }),
-      brokerFeeAccruals: input.brokerFeeAccruals,
-      brokerFeeCashDeltaMicros: input.brokerFeeCashDeltaMicros,
-      cashReportingQuantumMicros: input.snapshot.cashReportingQuantumMicros,
-      cashReportingOffsetMicros: input.cashReportingOffsetMicros,
-      cashSettlementDeltaMicros: input.cashSettlementDeltaMicros,
-      brokerCashSettlements: input.brokerCashSettlements,
-      receipts: input.receipts,
-      ledgerExact: input.ledgerExact,
-    })
     const stateHash = yield* Result.mapError(
       reconciledStateHash({
         account: input.snapshot.account,

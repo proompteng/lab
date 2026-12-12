@@ -74,6 +74,7 @@ const fixture = (
       economics,
       protocol,
       bidMicros: 104_000_000n,
+      capitalMicros: '100000000000',
     }),
   )
   const input = {
@@ -94,7 +95,9 @@ const fixture = (
       includeEquityObstruction:
         protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v44',
+        protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v46',
     }),
   )
   if (prepared === null) throw new Error('Expected proposal questions')

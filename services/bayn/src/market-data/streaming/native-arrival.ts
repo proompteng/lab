@@ -120,27 +120,59 @@ const validateChunkRecords = (records: readonly NativeArrival[]) =>
     return { first, last }
   })
 
+export interface NativeArrivalChunkBounds {
+  readonly firstConsumerSequence: number
+  readonly lastConsumerSequence: number
+  readonly firstAvailableAtMs: number
+  readonly lastAvailableAtMs: number
+}
+
+const maxChunkUncompressedBytes = 4 * 1024 * 1024
+const minGzipChunkSize = 64 * 1024
+
+// Node's default 16 KiB zlib chunkSize splits a single 256 KiB chunk into 3-12 sequential libuv
+// round-trips through the main event loop; sizing chunkSize to the chunk completes compression
+// in one libuv turn while staying bounded by maxChunkUncompressedBytes.
+const gzipChunkSize = (uncompressedBytes: number): number =>
+  Math.min(maxChunkUncompressedBytes, Math.max(minGzipChunkSize, uncompressedBytes + 1024))
+
+const validateChunkBounds = (bounds: NativeArrivalChunkBounds, uncompressedBytes: number) =>
+  !Number.isSafeInteger(bounds.firstConsumerSequence) ||
+  bounds.firstConsumerSequence < 1 ||
+  !Number.isSafeInteger(bounds.lastConsumerSequence) ||
+  bounds.lastConsumerSequence < bounds.firstConsumerSequence ||
+  !Number.isSafeInteger(bounds.firstAvailableAtMs) ||
+  bounds.firstAvailableAtMs < 0 ||
+  !Number.isSafeInteger(bounds.lastAvailableAtMs) ||
+  bounds.lastAvailableAtMs < bounds.firstAvailableAtMs ||
+  !Number.isSafeInteger(uncompressedBytes) ||
+  uncompressedBytes < 1 ||
+  uncompressedBytes > maxChunkUncompressedBytes
+    ? Result.fail(new NativeArrivalCaptureError({ message: 'Native arrival chunk is not an ordered consumer prefix' }))
+    : Result.succeed(bounds)
+
 const finalizeNativeArrivalChunk = (
   epoch: NativeArrivalEpoch,
   ordinal: number,
   previousHash: string | null,
-  first: NativeArrival,
-  last: NativeArrival,
-  text: string,
+  bounds: NativeArrivalChunkBounds,
+  uncompressedBytes: number,
+  recordsHash: string,
   compressed: Uint8Array,
 ): Result.Result<NativeArrivalChunk, NativeArrivalCaptureError> =>
   Result.gen(function* () {
+    yield* validateChunkBounds(bounds, uncompressedBytes)
     const header: NativeArrivalChunkHeader = {
       schemaVersion: 'bayn.native-arrival-chunk.v1',
       captureId: epoch.captureId,
       ordinal,
       previousHash,
-      firstConsumerSequence: first.receipt.consumerSequence,
-      lastConsumerSequence: last.receipt.consumerSequence,
-      firstAvailableAtMs: first.availableAtMs,
-      lastAvailableAtMs: last.availableAtMs,
-      uncompressedBytes: Buffer.byteLength(text),
-      recordsHash: sha256(text),
+      firstConsumerSequence: bounds.firstConsumerSequence,
+      lastConsumerSequence: bounds.lastConsumerSequence,
+      firstAvailableAtMs: bounds.firstAvailableAtMs,
+      lastAvailableAtMs: bounds.lastAvailableAtMs,
+      uncompressedBytes,
+      recordsHash,
       compressedHash: sha256(compressed),
     }
     const contentHash = yield* canonicalHashV1Result(header)
@@ -155,20 +187,57 @@ export const makeNativeArrivalChunk = (
 ): Result.Result<NativeArrivalChunk, NativeArrivalCaptureError> =>
   Result.gen(function* () {
     const { first, last } = yield* validateChunkRecords(records)
-    const text = records.map((record) => JSON.stringify(record) + '\n').join('')
+    const utf8 = Buffer.from(records.map((record) => JSON.stringify(record) + '\n').join(''), 'utf8')
     const compressed = yield* Result.try({
-      try: () => gzipSync(text, { level: 1 }),
+      try: () => gzipSync(utf8, { level: 1 }),
       catch: (cause) => new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause }),
     })
-    return yield* finalizeNativeArrivalChunk(epoch, ordinal, previousHash, first, last, text, compressed)
+    return yield* finalizeNativeArrivalChunk(
+      epoch,
+      ordinal,
+      previousHash,
+      {
+        firstConsumerSequence: first.receipt.consumerSequence,
+        lastConsumerSequence: last.receipt.consumerSequence,
+        firstAvailableAtMs: first.availableAtMs,
+        lastAvailableAtMs: last.availableAtMs,
+      },
+      utf8.byteLength,
+      sha256(utf8),
+      compressed,
+    )
   }).pipe(Result.mapError((cause) => new NativeArrivalCaptureError({ message: 'Invalid native arrival chunk', cause })))
 
 export interface CompressedNativeArrivalPayload {
-  readonly first: NativeArrival
-  readonly last: NativeArrival
-  readonly text: string
+  readonly bounds: NativeArrivalChunkBounds
+  readonly uncompressedBytes: number
+  readonly recordsHash: string
   readonly compressed: Uint8Array
 }
+
+export const compressEncodedNativeArrivalPayloadAsync = (
+  bounds: NativeArrivalChunkBounds,
+  utf8: Uint8Array,
+): Effect.Effect<CompressedNativeArrivalPayload, NativeArrivalCaptureError> =>
+  Effect.gen(function* () {
+    const uncompressedBytes = utf8.byteLength
+    yield* Effect.fromResult(validateChunkBounds(bounds, uncompressedBytes))
+    const recordsHash = sha256(utf8)
+    const compressed = yield* Effect.callback<Buffer, NativeArrivalCaptureError>((resume) => {
+      gzip(utf8, { level: 1, chunkSize: gzipChunkSize(uncompressedBytes) }, (cause, result) => {
+        if (cause !== null)
+          resume(Effect.fail(new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause })))
+        else resume(Effect.succeed(result))
+      })
+    })
+    return { bounds, uncompressedBytes, recordsHash, compressed }
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause instanceof NativeArrivalCaptureError
+        ? cause
+        : new NativeArrivalCaptureError({ message: 'Invalid native arrival chunk', cause }),
+    ),
+  )
 
 export const compressNativeArrivalPayloadAsync = (
   records: readonly NativeArrival[],
@@ -184,14 +253,15 @@ export const compressNativeArrivalPayloadAsync = (
       encodedLines !== undefined
         ? encodedLines.join('')
         : records.map((record) => JSON.stringify(record) + '\n').join('')
-    const compressed = yield* Effect.callback<Buffer, NativeArrivalCaptureError>((resume) => {
-      gzip(text, { level: 1 }, (cause, result) => {
-        if (cause !== null)
-          resume(Effect.fail(new NativeArrivalCaptureError({ message: 'Native arrival compression failed', cause })))
-        else resume(Effect.succeed(result))
-      })
-    })
-    return { first, last, text, compressed }
+    return yield* compressEncodedNativeArrivalPayloadAsync(
+      {
+        firstConsumerSequence: first.receipt.consumerSequence,
+        lastConsumerSequence: last.receipt.consumerSequence,
+        firstAvailableAtMs: first.availableAtMs,
+        lastAvailableAtMs: last.availableAtMs,
+      },
+      Buffer.from(text, 'utf8'),
+    )
   }).pipe(
     Effect.mapError((cause) =>
       cause instanceof NativeArrivalCaptureError
@@ -210,9 +280,9 @@ export const sealNativeArrivalChunk = (
     epoch,
     ordinal,
     previousHash,
-    payload.first,
-    payload.last,
-    payload.text,
+    payload.bounds,
+    payload.uncompressedBytes,
+    payload.recordsHash,
     payload.compressed,
   )
 
@@ -227,10 +297,13 @@ export const makeNativeArrivalChunkAsync = (
     Effect.flatMap((payload) => Effect.fromResult(sealNativeArrivalChunk(epoch, ordinal, previousHash, payload))),
   )
 
-export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk) =>
+export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk, epoch: NativeArrivalEpoch) =>
   Result.gen(function* () {
+    if (!(chunk.compressed instanceof Uint8Array))
+      return yield* Result.fail(new NativeArrivalCaptureError({ message: 'Native arrival chunk bytes are invalid' }))
     const header = yield* Schema.decodeUnknownResult(NativeArrivalChunkHeaderSchema, strictParseOptions)(chunk.header)
     if (
+      header.captureId !== epoch.captureId ||
       (yield* canonicalHashV1Result(header)) !== chunk.contentHash ||
       sha256(chunk.compressed) !== header.compressedHash ||
       header.uncompressedBytes > 4 * 1024 * 1024
@@ -259,12 +332,11 @@ export const decodeNativeArrivalChunk = (chunk: NativeArrivalChunk) =>
       const rawBytes = record.rawValueBase64 === null ? null : Buffer.from(record.rawValueBase64, 'base64')
       if (
         record.receipt.captureId !== header.captureId ||
+        record.receipt.consumerEpoch !== epoch.bootstrap.epoch ||
         record.receipt.consumerSequence !== header.firstConsumerSequence + records.length ||
         record.receipt.sequence !== record.receipt.consumerSequence ||
         record.record.timestampMs !== undefined ||
-        (previous !== undefined &&
-          (record.availableAtMs < previous.availableAtMs ||
-            record.receipt.consumerEpoch !== previous.receipt.consumerEpoch)) ||
+        (previous !== undefined && record.availableAtMs < previous.availableAtMs) ||
         (rawBytes === null
           ? !record.receipt.tombstone ||
             record.record.value !== '' ||

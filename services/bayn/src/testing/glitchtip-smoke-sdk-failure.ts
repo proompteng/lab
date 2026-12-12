@@ -1,6 +1,6 @@
 import { mock } from 'bun:test'
 
-mock.module('@sentry/node', () => ({
+await mock.module('@sentry/node', () => ({
   init: () => undefined,
   getClient: () => ({ getDsn: () => ({}) }),
   setTag: () => undefined,

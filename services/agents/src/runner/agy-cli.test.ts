@@ -224,6 +224,11 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-n
       threadId: 'conv-neon-1',
       responseText: 'OK from Gemini 4 Neon\n',
       responseTruncated: false,
+      trajectory: expect.objectContaining({
+        stuckReason: null,
+        commandTotal: 1,
+        toolStats: [{ tool: 'run_command', calls: 1, errors: 0, maxDurationMs: 120, lastErrorCode: null }],
+      }),
     })
 
     const status = JSON.parse(await readFile(statusPath, 'utf8'))
@@ -239,6 +244,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-n
       telemetry: {
         state: 'finished',
         threadId: 'conv-neon-1',
+        trajectory: result.trajectory,
         usage: {
           inputTokens: 120,
           cachedInputTokens: 40,
