@@ -518,7 +518,8 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
         CallToolResultSchema,
       )
       expect(result).toMatchObject({ isError: true, structuredContent: { error: 'upstream_timeout' } })
-      expect(observeQuestionCall).toHaveBeenCalledExactlyOnceWith({
+      expect(observeQuestionCall).toHaveBeenCalledTimes(1)
+      expect(observeQuestionCall).toHaveBeenCalledWith({
         tool: 'ask_question',
         outcome: 'timeout',
         durationMs: expect.any(Number),
