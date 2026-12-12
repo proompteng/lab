@@ -38,6 +38,10 @@ import { config as runtimeConfig, provenance as runtimeProvenance } from '../tes
 import { BrokerReadErrorKind, type BrokerReadError } from '../broker/alpaca/failures'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { Authority, KillState, ReconciliationStatus } from '../execution/contracts'
+import { WriterFenceLive } from '../execution/writer-fence'
+import { Journal } from '../ledger'
+import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
+import { makeExecutionPersistence } from './execution-store/postgres'
 import type { BrokerNotification } from '../broker/notifications'
 import {
   brokerActivityVersion,
@@ -2467,6 +2471,99 @@ describePostgres('Durable per-account broker observations', () => {
         observationFailure: 'CASH_FEES_PENDING',
       })
     }))
+
+  test.each(['submit', 'settle'])(
+    'posted fees fence readiness without blocking the next reconciliation: %s',
+    async (action) =>
+      run(function* (sql, store) {
+        yield* store.activate(0)
+        const ticket = yield* claim(store)
+        yield* advanceToTicket(ticket)
+        const persistence = yield* makeExecutionPersistence(runtimeConfig).pipe(
+          Effect.provideService(Journal, {
+            post: () => Effect.void,
+            verifyAccount: () => Effect.succeed(true),
+            check: Effect.void,
+            checkRun: () => Effect.void,
+            journalAndReconcile: () => Effect.die('unexpected simulation journal call'),
+          }),
+          Effect.provide(WriterFenceLive),
+          Effect.provideService(PgClient.PgClient, sql),
+        )
+        const before = utcInstantFromEpochMillis(Date.parse(ticket.startedAt) - 1000)
+        const baseline = observedBrokerSnapshotFixture(accountId, before)
+        yield* persistStableSnapshot(persistence, baseline.snapshot, Effect.succeed(before))
+        const captured = snapshot(ticket)
+        const fee = {
+          value: { accountId, activityId: 'posted', date: ticket.startedAt.slice(0, 10), netAmountMicros: '-40000' },
+          evidence: captured.snapshot.account.evidence,
+        }
+        const cut = {
+          ...captured,
+          snapshot: { ...captured.snapshot, history: { ...captured.snapshot.history, fees: [fee] } },
+        }
+        expect(yield* store.publish(ticket, cut, 0)).toBeDefined()
+        const read = yield* store.readForReconciliation
+        const pending = yield* Effect.flip(
+          persistStableSnapshot(persistence, read.observation.snapshot, Effect.succeed(ticket.startedAt)),
+        )
+        expect(pending).toMatchObject({ observationFailure: 'CASH_FEES_PENDING' })
+        const restarted = observationStore(sql)
+        expect((yield* restarted.readForReconciliation).observation).toEqual(cut)
+        expect(yield* restarted.readState).toEqual({ ...observedBrokerState(cut), pendingCashFeeCount: 1 })
+        const readiness = yield* rolloutReadiness(sql, restarted)
+        expect(readiness.trading.status).toBe(503)
+        expect(readiness.current.broker?.observationFailure).toBe('CASH_FEES_PENDING')
+        const intentId = 'd'.repeat(64)
+        if (action === 'submit') {
+          yield* reserve(sql, intentId, utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 1))
+          yield* advanceToTicket(ticket, 2)
+          expect(yield* Effect.flip(restarted.readForSubmit(intentId))).toMatchObject({
+            kind: BrokerReadErrorKind.ObservationPending,
+            observationFailure: 'CASH_FEES_PENDING',
+          })
+          return
+        }
+
+        const next = yield* claim(store)
+        yield* advanceToTicket(next)
+        const fresh = snapshot(next)
+        const cashMicros = (
+          BigInt(fresh.snapshot.account.value.cashMicros) + BigInt(fee.value.netAmountMicros)
+        ).toString()
+        const value = {
+          ...fresh.snapshot.account.value,
+          cashMicros,
+          equityMicros: cashMicros,
+          buyingPowerMicros: cashMicros,
+        }
+        const settled = {
+          ...fresh,
+          snapshot: {
+            ...fresh.snapshot,
+            account: {
+              value,
+              evidence: { ...fresh.snapshot.account.evidence, contentHash: sha256(JSON.stringify(value)) },
+            },
+            history: { ...fresh.snapshot.history, fees: [fee] },
+          },
+        }
+        expect(yield* store.publish(next, settled, 0)).toBeDefined()
+        expect((yield* restarted.readState).pendingCashFeeCount).toBe(1)
+        const current = yield* restarted.readForReconciliation
+        const result = yield* persistStableSnapshot(
+          persistence,
+          current.observation.snapshot,
+          Effect.succeed(next.startedAt),
+        )
+        expect(result.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        yield* current.complete
+        expect(yield* restarted.readState).toEqual(observedBrokerState(settled))
+        yield* reserve(sql, intentId, utcInstantFromEpochMillis(Date.parse(next.startedAt) + 1))
+        yield* advanceToTicket(next, 2)
+        expect(yield* restarted.readForSubmit(intentId)).toEqual(observedBrokerState(settled))
+      }),
+  )
 
   test('source-wait reuse requires the same reconciled observation and current durable broker facts', async () =>
     run(function* (sql, store) {

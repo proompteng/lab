@@ -44,7 +44,7 @@ const projectedRead = (fences: readonly PendingFences[], admitted = false, broke
       Effect.gen(function* () {
         if (publishing) return [{ account_id: accountId }]
         reads++
-        if (reads === 1) return admitted ? [row] : []
+        if (reads === 1) return admitted ? [{ ...row, postedCashFeeCount: 0 }] : []
         span = yield* Effect.currentSpan.pipe(Effect.orDie)
         if (brokenDiagnostic) {
           const attribute = span.attribute.bind(span)
