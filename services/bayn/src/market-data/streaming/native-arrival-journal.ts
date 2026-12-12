@@ -33,6 +33,16 @@ export interface NativeArrivalStore {
   readonly end: (end: NativeArrivalEnd) => Effect.Effect<void, NativeArrivalCaptureError>
 }
 
+export interface NativeArrivalFailureSnapshot {
+  readonly observedConsumerSequence: number
+  readonly durableConsumerSequence: number
+  readonly queuedCompressedBytes: number
+  readonly compressedQueueByteLimit: number
+  readonly stagedUncompressedBytes: number
+  readonly pendingChunks: number
+  readonly inFlightChunks: number
+}
+
 export interface NativeArrivalCapture {
   readonly observe: (input: NativeArrivalObservation) => Effect.Effect<void>
   readonly flush: Effect.Effect<void>
@@ -43,6 +53,7 @@ export interface NativeArrivalCapture {
     readonly durableConsumerSequence: number
     readonly queuedCompressedBytes: number
     readonly failure: string | null
+    readonly failureSnapshot: NativeArrivalFailureSnapshot | null
   }
 }
 
@@ -95,6 +106,7 @@ export const makeNativeArrivalJournal = (
     const buffer = yield* Semaphore.make(1)
     let state: 'RECORDING' | 'INCOMPLETE' | 'STOPPED' = 'RECORDING'
     let failure: NativeArrivalCaptureError | undefined
+    let failureSnapshot: NativeArrivalFailureSnapshot | null = null
     let records: NativeArrival[] = []
     let lines: string[] = []
     let lineBounds: {
@@ -119,6 +131,17 @@ export const makeNativeArrivalJournal = (
     const pending: NativeArrivalChunk[] = []
     const fail = (cause: NativeArrivalCaptureError) => {
       if (failure !== undefined) return
+      // Preserve the first loss boundary before releasing buffers. Projection continues after failure,
+      // and an already in-flight append may still advance the durable prefix.
+      failureSnapshot = Object.freeze({
+        observedConsumerSequence: observedSequence,
+        durableConsumerSequence: durableSequence,
+        queuedCompressedBytes: queuedBytes + stagedCompressedBytes,
+        compressedQueueByteLimit: bounds.queueBytes,
+        stagedUncompressedBytes: stagedBytes + recordBytes,
+        pendingChunks: pending.length,
+        inFlightChunks: inFlightCount,
+      })
       failure = cause
       state = 'INCOMPLETE'
       records = []
@@ -146,7 +169,11 @@ export const makeNativeArrivalJournal = (
         reportedFailure = true
         return Effect.logError('Native market arrival retention is incomplete', cause).pipe(
           Effect.andThen(reportNativeArrivalFailure(cause)),
-          Effect.annotateLogs({ captureId: epoch.captureId, consumerEpoch: epoch.bootstrap.epoch }),
+          Effect.annotateLogs({
+            captureId: epoch.captureId,
+            consumerEpoch: epoch.bootstrap.epoch,
+            nativeArrivalFailure: failureSnapshot,
+          }),
         )
       })
     const stageRecords = (): NativeArrivalCaptureError | undefined => {
@@ -526,6 +553,7 @@ export const makeNativeArrivalJournal = (
         durableConsumerSequence: durableSequence,
         queuedCompressedBytes: queuedBytes + stagedCompressedBytes,
         failure: failure?.message ?? null,
+        failureSnapshot,
       }),
     }
   })

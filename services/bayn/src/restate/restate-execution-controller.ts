@@ -148,6 +148,64 @@ const ExecutionAdvanceFailureDiagnosticSchema = Schema.fromJsonString(
   }),
 )
 
+// Capital activation may wrap a private broker/database error. Classify only exact, source-owned
+// rejection messages; never retain the nested message, payload, stack, or arbitrary cause text.
+const capitalActivationFailureCategory = (
+  cause:
+    | {
+        readonly _tag?: unknown
+        readonly operation?: unknown
+        readonly message?: unknown
+      }
+    | undefined,
+): string | undefined => {
+  if (cause?._tag !== 'OperationalError' || cause.operation !== 'capital-activation') return undefined
+  switch (cause.message) {
+    case 'capital activation request strategy protocol does not match the current strategy':
+      return 'strategy-protocol-mismatch'
+    case 'capital activation request strategy identity does not match the current strategy':
+      return 'strategy-identity-mismatch'
+    case 'research capital request image repository does not match the current runtime':
+      return 'image-repository-mismatch'
+    case 'research capital request broker identity does not match the configured sandbox account':
+      return 'sandbox-broker-identity-mismatch'
+    case 'capital activation request is not bound to the current activation build':
+      return 'activation-build-mismatch'
+    case 'research capital preflight requires the exact empty sandbox account':
+      return 'sandbox-preflight-not-exact-empty'
+    case 'research capital request is not bound to the current risk policy':
+      return 'risk-policy-mismatch'
+    case 'research capital pre-activation reconciliation was not exact':
+      return 'pre-activation-reconciliation-not-exact'
+    case 'research capital pre-activation reconciliation timed out':
+      return 'pre-activation-reconciliation-timeout'
+    case 'research capital pre-activation reconciliation failed':
+      return 'pre-activation-reconciliation-failed'
+    case 'research capital authority does not match this mandate':
+      return 'authority-mandate-mismatch'
+    case 'research capital current OBSERVE generation validation failed':
+      return 'observe-generation-validation-failed'
+    case 'research capital current OBSERVE generation changed during validation':
+      return 'observe-generation-changed'
+    case 'research capital source authority rearm failed':
+      return 'source-authority-rearm-failed'
+    case 'research capital source authority rearm did not return clear OBSERVE':
+      return 'source-authority-not-clear-observe'
+    case 'durable research capital history is missing':
+      return 'durable-capital-history-missing'
+    case 'durable capital recovery requires mutation-capable authority':
+      return 'durable-capital-authority-not-mutation-capable'
+    case 'research capital generation activation failed':
+      return 'generation-activation-failed'
+    case 'research capital activation did not return clear effective mutation authority':
+      return 'activation-authority-not-clear'
+    case 'execution generation preparation timed out':
+      return 'generation-preparation-timeout'
+    default:
+      return 'unclassified-capital-activation'
+  }
+}
+
 const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFailureDiagnostic => {
   if (cause instanceof restate.TerminalError) {
     const retained = Schema.decodeUnknownResult(
@@ -172,6 +230,7 @@ const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFail
       ? (candidate.cause as {
           readonly _tag?: unknown
           readonly failure?: unknown
+          readonly message?: unknown
           readonly operation?: unknown
         })
       : undefined
@@ -198,12 +257,16 @@ const executionAdvanceFailureDiagnostic = (cause: unknown): ExecutionAdvanceFail
     cause instanceof Error
       ? `${cause.name}:${cause.message}:${cause.stack ?? ''}`
       : `${typeof cause}:${Object.prototype.toString.call(cause)}:${String(cause)}`
+  const failureCauseCategory =
+    capitalActivationFailureCategory(nestedCause) ??
+    capitalActivationFailureCategory(candidate) ??
+    (typeof nestedCause?.failure === 'string' ? nestedCause.failure.slice(0, 80) : undefined)
   return {
     ...(typeof nestedCause?._tag === 'string' ? { failureCauseTag: nestedCause._tag.slice(0, 80) } : {}),
     ...(typeof nestedCause?.operation === 'string'
       ? { failureCauseOperation: nestedCause.operation.slice(0, 80) }
       : {}),
-    ...(typeof nestedCause?.failure === 'string' ? { failureCauseCategory: nestedCause.failure.slice(0, 80) } : {}),
+    ...(failureCauseCategory === undefined ? {} : { failureCauseCategory }),
     failureFingerprint: sha256(fingerprintMaterial),
     failureMessage,
     failureOperation,

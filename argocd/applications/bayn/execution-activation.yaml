@@ -1,11 +1,11 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: bayn-execution-activate-aff7d79a7cd4
+  name: bayn-execution-activate-67914cdedd86
   labels:
     app.kubernetes.io/name: bayn-execution-activate
     app.kubernetes.io/part-of: bayn
-    app.kubernetes.io/version: sha-aff7d79a7cd4
+    app.kubernetes.io/version: sha-67914cdedd86
   annotations:
     argocd.argoproj.io/hook: Sync
     argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
@@ -19,7 +19,7 @@ spec:
       labels:
         app.kubernetes.io/name: bayn-execution-activate
         app.kubernetes.io/part-of: bayn
-        app.kubernetes.io/version: sha-aff7d79a7cd4
+        app.kubernetes.io/version: sha-67914cdedd86
     spec:
       nodeSelector:
         network.proompteng.ai/100g: "true"
@@ -35,16 +35,16 @@ spec:
           type: RuntimeDefault
       containers:
         - name: activate
-          image: registry.ide-newton.ts.net/lab/bayn@sha256:f7def4c5ea0340163f19bffc61750cca1a23ff6a4a3fd585a038f567c762dba8
+          image: registry.ide-newton.ts.net/lab/bayn@sha256:6691eeb5ce4d10323a10984784af61ac5d09cb7157264ee6779a9ee01c87bccc
           imagePullPolicy: IfNotPresent
           command:
             - node
             - dist/restate-execution-activate.js
           env:
             - name: BAYN_EXECUTION_ACTIVATION_GENERATION
-              value: f7def4c5ea0340163f19bffc61750cca1a23ff6a4a3fd585a038f567c762dba8
+              value: 6691eeb5ce4d10323a10984784af61ac5d09cb7157264ee6779a9ee01c87bccc
             - name: BAYN_CODE_REVISION
-              value: aff7d79a7cd4920e7c1c11db993950a54065a9cf
+              value: 67914cdedd864a2c8072a2d4f8f8baa4b4c278fd
             - name: BAYN_GLITCHTIP_DSN
               valueFrom:
                 configMapKeyRef:
@@ -53,7 +53,7 @@ spec:
             - name: BAYN_IMAGE_REPOSITORY
               value: registry.ide-newton.ts.net/lab/bayn
             - name: BAYN_IMAGE_DIGEST
-              value: sha256:f7def4c5ea0340163f19bffc61750cca1a23ff6a4a3fd585a038f567c762dba8
+              value: sha256:6691eeb5ce4d10323a10984784af61ac5d09cb7157264ee6779a9ee01c87bccc
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67"
             - name: BAYN_STRATEGY_PARAMETER_HASH
@@ -69,7 +69,7 @@ spec:
                   key: capital-activation-request
                   optional: true
             - name: BAYN_RESEARCH_CAPITAL_BUILD_LINEAGE
-              value: "{\n  \"activation\": {\n    \"imageDigest\": \"sha256:f7def4c5ea0340163f19bffc61750cca1a23ff6a4a3fd585a038f567c762dba8\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"aff7d79a7cd4920e7c1c11db993950a54065a9cf\"\n  },\n  \"authoredActivation\": {\n    \"imageDigest\": \"sha256:058c83d36ca958cedf88a0a1216b90689d13d04c846d6466a650d8f36e5ac381\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"769f2fe260b5c0771dff21ceaf7fa80ff5e39f38\"\n  },\n  \"requestHash\": \"c0924a2b417749bbab9a3527a073116310154f05ac94e27fbd49222254e09565\",\n  \"schemaVersion\": \"bayn.research-capital-build-lineage.v1\"\n}\n"
+              value: "{\n  \"activation\": {\n    \"imageDigest\": \"sha256:6691eeb5ce4d10323a10984784af61ac5d09cb7157264ee6779a9ee01c87bccc\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"67914cdedd864a2c8072a2d4f8f8baa4b4c278fd\"\n  },\n  \"authoredActivation\": {\n    \"imageDigest\": \"sha256:058c83d36ca958cedf88a0a1216b90689d13d04c846d6466a650d8f36e5ac381\",\n    \"imageRepository\": \"registry.ide-newton.ts.net/lab/bayn\",\n    \"sourceRevision\": \"769f2fe260b5c0771dff21ceaf7fa80ff5e39f38\"\n  },\n  \"requestHash\": \"c0924a2b417749bbab9a3527a073116310154f05ac94e27fbd49222254e09565\",\n  \"schemaVersion\": \"bayn.research-capital-build-lineage.v1\"\n}\n"
             - name: BAYN_BROKER_PROVIDER
               value: alpaca
             - name: BAYN_BROKER_ENVIRONMENT
