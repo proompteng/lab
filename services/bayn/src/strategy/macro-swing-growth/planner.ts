@@ -168,10 +168,21 @@ export const planMacroSwingGrowthRebalance = (policy: unknown, signalInput: unkn
       rows.push({ i, symbol, held, weight, stock, price, high, buy, sell })
     }
     if (equity <= 0n) return yield* failure('Unfunded macro swing account')
-    // Even at the buy collar, charges and adverse fills reduce the capital backing all exposure limits.
+    const max = (a: bigint, b: bigint) => (a > b ? a : b)
+    // Reserve worst-case charges and adverse collar fills for whichever single phase (buy or sell) executes.
     const spend = min(settledCashMicros, grossCapMicros)
-    const reserve = ceilDiv(spend * (2n * collar + BigInt(roundTripBps)), 20_000n) + BigInt(rows.length)
-    const capital = equity - min(reserve, spend)
+    const buyReserve =
+      spend === 0n
+        ? 0n
+        : min(spend, ceilDiv(spend * (2n * collar + BigInt(roundTripBps)), 20_000n) + BigInt(rows.length))
+    const sellReserve = rows.reduce((sum, { held, price, sell }) => {
+      if (held === 0n) return sum
+      const adverse = price > sell ? held * (price - sell) : 0n
+      const feeBase = max(price, sell)
+      return sum + adverse + ceilDiv(held * feeBase * BigInt(roundTripBps), 20_000n)
+    }, 0n)
+    const reserve = max(buyReserve, sellReserve)
+    const capital = equity > reserve ? equity - reserve : 0n
     const cap = (weight: number) => (capital * fixed(weight)) / WEIGHT_SCALE
     const grossLimit = min(grossCapMicros, cap(parameters.grossCap))
     const stockLimit = cap(parameters.growthCap)

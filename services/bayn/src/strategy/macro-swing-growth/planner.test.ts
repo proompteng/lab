@@ -101,6 +101,27 @@ test('a binding weight cap is funded after charges even with a zero collar', () 
   expect(result.orders[0].shares).toBe(449n)
 })
 
+test('reserves sell-side losses independently of settled cash before sizing retained holdings', () => {
+  const result = Result.getOrThrow(
+    plan(target({ NVDA: 0.05 }), {
+      cashMicros: 0n,
+      settledCashMicros: 0n,
+      limitCollarBps: 0,
+      roundTripBps: 10,
+      positions: [{ symbol: 'NVDA', shares: 1_000n }],
+    }),
+  )
+  expect(result.phase).toBe('reduce')
+  expect(result.orders).toEqual([
+    { symbol: 'NVDA', side: OrderSide.Sell, shares: 951n, limitPriceMicros: 100n * dollar },
+  ])
+  const soldNotional = result.orders[0].shares * result.orders[0].limitPriceMicros
+  const sellCharge = (soldNotional * 10n + 19_999n) / 20_000n
+  const retainedValue = (1_000n - result.orders[0].shares) * (100n * dollar)
+  const postEquity = 1_000n * (100n * dollar) - sellCharge
+  expect(retainedValue * 100n).toBeLessThanOrEqual(postEquity * 5n)
+})
+
 test('prior drift cannot hide a hard stock or aggregate growth cap violation inside the band', () => {
   const stocks = { NVDA: 0.05, AVGO: 0.05, AMD: 0.05, MU: 0.05, MRVL: 0.04 }
   const result = Result.getOrThrow(
