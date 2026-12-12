@@ -11,12 +11,14 @@ import {
 } from '../broker/crypto-fees'
 
 import type { AccountingTransaction } from '../accounting/schema'
+import { cashFeesPending, type BrokerReadError } from '../broker/alpaca/failures'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import type { RuntimeConfig } from '../config/model'
 import { WriterFenceError, type WriterFenceService } from '../execution/writer-fence'
 import type { JournalService } from '../ledger'
 import {
   Authority,
+  DiscrepancyKind,
   DiscrepancySchema,
   IntentState,
   KillState,
@@ -87,6 +89,7 @@ import { firstSessionEquityQuery, peakEquityQuery } from './risk-valuation-query
 import { postCashSettlements, prepareCashSettlementsTracked, type CashSettlementAccounting } from './cash-settlements'
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
 import { prepareFeeActivitiesTracked, postBrokerFeePlans, type BrokerFeeAccounting } from './broker-fees'
+import { feeActivitiesCovered, readPendingPostedCashFeeCount } from './fee-posting'
 import {
   cashAccrualReportingOffsetMicros,
   prepareObservedCoinFeesTracked,
@@ -139,6 +142,8 @@ export interface ReconciliationWriteResult extends ReconciliationReport {
   readonly accountingHash: string
   readonly riskContext: ReconciliationRiskContext
 }
+
+type ReconciliationFinalization = ReconciliationWriteResult | { readonly pendingCashFeeCount: number }
 
 export interface ReconciledBrokerSnapshot {
   readonly snapshot: BrokerSnapshot
@@ -587,7 +592,7 @@ export const readFinalExecutionRiskContext = (
 
 export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: string, reconciledAt: string) =>
   sql`NOT EXISTS (SELECT 1 FROM broker_fee_accruals WHERE account_id = ${accountId} AND posted_at IS NULL)
-      AND NOT EXISTS (SELECT 1 FROM broker_fee_accounting WHERE account_id = ${accountId} AND posted_at IS NULL)
+      AND ${feeActivitiesCovered(sql, accountId, sql`${reconciledAt}::timestamptz`)}
       AND NOT EXISTS (SELECT 1 FROM broker_cash_settlements WHERE account_id = ${accountId}
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz))
       AND NOT EXISTS (SELECT 1 FROM broker_fee_match_corrections WHERE account_id = ${accountId}
@@ -1589,7 +1594,7 @@ export const makeReconciliation = (
     snapshot: BrokerSnapshot,
     mode: 'post' | 'verify-only' = 'post',
     preReadFingerprints?: ReconciliationTableFingerprints,
-  ): Effect.Effect<ReconciliationWriteResult, ReconciliationStoreError> =>
+  ): Effect.Effect<ReconciliationFinalization, ReconciliationStoreError> =>
     runStore(
       'reconcile',
       Effect.gen(function* () {
@@ -1613,6 +1618,8 @@ export const makeReconciliation = (
           mode,
           postingFingerprints,
         ).pipe(withObservedStage('bayn.reconciliation.fee-posting'))
+        if (snapshot.fees.length !== feeAccounting.fees.length)
+          return yield* storeError('reconcile', 'invariant', 'Broker fee history changed after preparation')
         const fingerprints = postingFingerprints ?? (yield* readReconciliationFingerprints(sql, accountId))
         const accounting = yield* readAccountingPhase(snapshot, feeAccounting, cashSettlements, fingerprints).pipe(
           withObservedStage('bayn.reconciliation.accounting-verify'),
@@ -1623,6 +1630,19 @@ export const makeReconciliation = (
           accounting,
           fingerprints,
         ).pipe(withObservedStage('bayn.reconciliation.compare'))
+        if (
+          comparison.discrepancies.length === 1 &&
+          comparison.discrepancies[0]?.kind === DiscrepancyKind.Cash &&
+          BigInt(comparison.metrics.cashDifferenceMicros) > 0n
+        ) {
+          const pendingCashFeeCount = yield* readPendingPostedCashFeeCount(
+            sql,
+            snapshot,
+            feeAccounting.fees,
+            comparison.metrics.cashDifferenceMicros,
+          )
+          if (pendingCashFeeCount > 0) return { pendingCashFeeCount }
+        }
         const reconciliation = yield* writeReconciliationPhase(
           snapshot,
           comparison,
@@ -1681,7 +1701,7 @@ export const makeReconciliation = (
   const reconcile = <E, R>(
     accountId: string,
     ingestSnapshot: Effect.Effect<ReconciliationIngestion, E, R>,
-  ): Effect.Effect<ReconciledBrokerSnapshot, E | ReconciliationStoreError, R> =>
+  ): Effect.Effect<ReconciledBrokerSnapshot, E | ReconciliationStoreError | BrokerReadError, R> =>
     Effect.gen(function* () {
       yield* requireAutocommit
       type Phase =
@@ -1691,7 +1711,11 @@ export const makeReconciliation = (
             readonly inline: boolean
             readonly fingerprints?: ReconciliationTableFingerprints | undefined
           }
-        | { readonly _tag: 'Completed'; readonly result: ReconciledBrokerSnapshot }
+        | {
+            readonly _tag: 'Completed'
+            readonly snapshot: BrokerSnapshot
+            readonly persisted: ReconciliationFinalization
+          }
       const preparation: Effect.Effect<Phase, E | ReconciliationStoreError, R> = Effect.gen(function* () {
         yield* runStore('reconcile', sql`SELECT pg_advisory_xact_lock(hashtextextended(${`ALPACA:${accountId}`}, 0))`)
         const recoveryRequired = yield* hasPendingPosting(accountId)
@@ -1704,6 +1728,8 @@ export const makeReconciliation = (
         const { ledgerPostingRequired, ...snapshot } = yield* ingestSnapshot
         if (snapshot.account.accountId !== accountId)
           return yield* storeError('reconcile', 'invariant', 'Reconciliation snapshot account binding changed')
+        if (snapshot.fees.some(({ evidence }) => evidence.observedAt > snapshot.reconciledAt))
+          return yield* storeError('reconcile', 'invariant', 'Broker fee evidence postdates the reconciliation cut')
         const inline = !recoveryRequired && !ledgerPostingRequired
         const reusedFingerprints = yield* runStore(
           'reconcile',
@@ -1753,7 +1779,7 @@ export const makeReconciliation = (
                 // This added read belongs to finalization: a failed query must not erase prepared broker facts.
                 if (yield* hasPendingPosting(accountId)) return prepared
                 const persisted = yield* reconcileTransaction(prepared.snapshot, 'verify-only', prepared.fingerprints)
-                return { _tag: 'Completed', result: { snapshot: prepared.snapshot, persisted } }
+                return { _tag: 'Completed', snapshot: prepared.snapshot, persisted }
               })
             : undefined,
         )
@@ -1769,8 +1795,15 @@ export const makeReconciliation = (
               : cause,
           ),
         )
-      if (phase._tag === 'Completed') return phase.result
-      const persisted = yield* runStore('reconcile', writerFence.transaction(reconcileTransaction(phase.snapshot)))
+      const persisted =
+        phase._tag === 'Completed'
+          ? phase.persisted
+          : yield* runStore('reconcile', writerFence.transaction(reconcileTransaction(phase.snapshot)))
+      // Commit the posts and acknowledgements first. A wait must not publish an exact cut or roll back the ledger evidence.
+      if ('pendingCashFeeCount' in persisted)
+        return yield* cashFeesPending(
+          `Awaiting account cash settlement of ${persisted.pendingCashFeeCount} posted fees`,
+        )
       return { snapshot: phase.snapshot, persisted }
     })
 
