@@ -12,6 +12,10 @@ import {
   type DynamicExitSnapshot,
 } from '../../src/execution/dynamic-exit-policy'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../../src/hash'
+import {
+  evaluateTimedPostStopCooldownGate,
+  timedCooldownIntradayAlphaFilterPolicy,
+} from '../../src/jev/intraday-alpha-filter'
 import { intradayInstantNanos, millisecondsAsNanos } from '../../src/market-data/intraday/time'
 import { quantityScale } from '../../src/quantity'
 import {
@@ -43,6 +47,7 @@ const Episode = Schema.Struct({
   sessionDate: IsoDateSchema,
   symbol: SymbolSchema,
   side: Schema.Literals(['LONG', 'SHORT']),
+  observedAt: UtcSourceTimestampSchema,
   entryAt: UtcSourceTimestampSchema,
   entryMinute: Schema.NullOr(
     Schema.Struct({
@@ -63,7 +68,7 @@ const Episode = Schema.Struct({
 })
 
 export type DynamicExitStudyEpisode = typeof Episode.Type
-export const dynamicExitStudyInputVersion = 'bayn.dynamic-exit-study-input.v2'
+export const dynamicExitStudyInputVersion = 'bayn.dynamic-exit-study-input.v3'
 const Tape = Schema.Struct({
   schemaVersion: Schema.Literal(dynamicExitStudyInputVersion),
   sessionDates: Schema.Array(IsoDateSchema).check(Schema.isMinLength(2)),
@@ -71,6 +76,7 @@ const Tape = Schema.Struct({
   exitSlippageBps: SlippageBps,
 })
 
+const { postStopCooldownMs } = timedCooldownIntradayAlphaFilterPolicy
 const base = { maximumHoldingMinutes: 45, maximumEvidenceAgeMs: 1_000, stall: null }
 const rLadder = (firstTriggerRMilliples: number): DynamicExitPolicy['ratchet'] => ({
   kind: 'R_MULTIPLE',
@@ -102,6 +108,7 @@ const challengers: readonly TrialDefinition[] = [
     id: 'R075_R150_TIME_DECAY',
     policy: { ...base, ratchet: rLadder(750), stall: { ...stall, action: 'TIME_DECAY_EXIT' } },
   },
+  { id: 'HOLD15', policy: { ...base, maximumHoldingMinutes: 15, ratchet: { kind: 'R_MULTIPLE', tiers: [] } } },
 ]
 
 const decodeTape = Schema.decodeUnknownSync(Tape, strictParseOptions)
@@ -112,6 +119,10 @@ const prepare = (episode: DynamicExitStudyEpisode) => {
   const entryMs = Date.parse(episode.entryAt)
   const flattenMs = Date.parse(episode.flattenAt)
   const entryNs = intradayInstantNanos(episode.entryAt)
+  const observedNs = intradayInstantNanos(episode.observedAt)
+  if (observedNs > entryNs || nyDate(Date.parse(episode.observedAt)) !== episode.sessionDate) {
+    throw new Error(`${episode.id}: expected same-session observation at or before the fill`)
+  }
   const minute = Math.floor(entryMs / MINUTE_MS) * MINUTE_MS
   const partial = entryNs !== millisecondsAsNanos(minute)
   const firstFullMinute = partial ? minute + MINUTE_MS : minute
@@ -164,6 +175,7 @@ const prepare = (episode: DynamicExitStudyEpisode) => {
   return {
     ...episode,
     entryMs,
+    observedNs,
     flattenMs,
     firstFullMinute,
     prints,
@@ -329,24 +341,78 @@ const trial = (
   ...definition,
   sessions: Array.from(sessions, ([sessionDate, episodes]) => {
     let netPnlMicros = 0n
+    let isolatedNetPnlMicros = 0n
+    let availableAt: bigint | null = null
+    const stopped = new Map<string, string>()
+    let admitted = 0
+    let occupied = 0
+    let cooldown = 0
     let stopTightens = 0
     let refusedTightens = 0
     const exitCounts = emptyExitCounts()
     let entryMinuteExits = 0
     for (const episode of episodes) {
+      // Score the isolated control even for blocked observations. Only admitted exits change the book.
       const outcome = replay(episode, definition.policy, exitSlippageBps)
+      isolatedNetPnlMicros += outcome.netPnlMicros
+      if (availableAt !== null && episode.observedNs < availableAt) {
+        occupied += 1
+        continue
+      }
+      const key = `${episode.symbol}|${episode.side}`
+      const gate = evaluateTimedPostStopCooldownGate({
+        evaluatedAt: episode.observedAt,
+        lastSameSideStopAt: stopped.get(key) ?? null,
+        cooldownMs: postStopCooldownMs,
+      })
+      if (!gate.admitted) {
+        cooldown += 1
+        continue
+      }
+      const releasedAt = outcome.exitPrintAt ?? new Date(Date.parse(outcome.exitBarStartAt) + MINUTE_MS).toISOString()
+      availableAt = intradayInstantNanos(releasedAt)
+      if (outcome.reason === 'STOP') stopped.set(key, releasedAt)
+      admitted += 1
       netPnlMicros += outcome.netPnlMicros
       stopTightens += outcome.stopTightens
       refusedTightens += outcome.refusedTightens
       exitCounts[outcome.reason] += 1
       if (outcome.exitPrintAt !== null) entryMinuteExits += 1
     }
-    return { sessionDate, netPnlMicros, exitCounts, entryMinuteExits, stopTightens, refusedTightens }
+    return {
+      sessionDate,
+      netPnlMicros,
+      isolatedNetPnlMicros: isolatedNetPnlMicros.toString(),
+      admitted,
+      occupied,
+      cooldown,
+      exitCounts,
+      entryMinuteExits,
+      stopTightens,
+      refusedTightens,
+    }
   }),
 })
 
 type Trial = ReturnType<typeof trial>
 type Trials = readonly [Trial, ...Trial[]]
+const pairedImpact = (run: Trial, baseline: Trial) => {
+  const deltas = run.sessions.map((row, index) => {
+    const ref = baseline.sessions[index]
+    if (row.sessionDate !== ref?.sessionDate) throw new Error('unmatched comparison sessions')
+    return row.netPnlMicros - ref.netPnlMicros
+  })
+  const total = sum(deltas)
+  return {
+    deltaNetPnlMicros: total.toString(),
+    betterSessions: deltas.filter((d) => d > 0n).length,
+    worseSessions: deltas.filter((d) => d < 0n).length,
+    tiedSessions: deltas.filter((d) => d === 0n).length,
+    minimumLeaveOneSessionDeltaMicros: (total - deltas.reduce((a, b) => (a > b ? a : b))).toString(),
+    maximumLeaveOneSessionDeltaMicros: (total - deltas.reduce((a, b) => (a < b ? a : b))).toString(),
+  }
+}
+
 const score = (run: Trial, dates: ReadonlySet<string>) =>
   run.sessions.reduce((total, row) => (dates.has(row.sessionDate) ? total + row.netPnlMicros : total), 0n)
 const select = (runs: Trials, trainDates: readonly string[]) => {
@@ -449,18 +515,25 @@ export const evaluateDynamicExitStudy = (input: unknown) => {
     if (session === undefined) throw new Error(`${row.id}: missing from the session manifest`)
     session.push(prepare(row))
   }
+  for (const session of sessions.values()) {
+    session.sort((a, b) => (a.observedNs < b.observedNs ? -1 : a.observedNs > b.observedNs ? 1 : 0))
+    if (session.some((row, index) => row.observedNs === session[index - 1]?.observedNs)) {
+      throw new Error('cannot infer priority for simultaneous observations')
+    }
+  }
   const runs: Trials = [
     trial(reference, sessions, tape.exitSlippageBps),
     ...challengers.map((definition) => trial(definition, sessions, tape.exitSlippageBps)),
   ]
   const report = {
-    schemaVersion: 'bayn.dynamic-exit-study-report.v2',
+    schemaVersion: 'bayn.dynamic-exit-study-report.v3',
     inputHash: Result.getOrThrow(canonicalHashV1Result(tape)),
     episodeCount: tape.episodes.length,
     entryMinuteEpisodes: tape.episodes.filter((row) => row.entryMinute !== null).length,
     entryMinuteFillModel: 'ORDERED_POST_FILL_PRINTS_RESTING_PROTECTION_ONLY',
     researchOnly: true,
-    selectionMetric: 'MAXIMIZE_TOTAL_NET_PNL_MICROS',
+    admission: { maximumPositions: 1, postStopCooldownMs, reserveFrom: 'OBSERVATION', releaseAt: 'PRINT_OR_BAR_END' },
+    selectionMetric: 'MAXIMIZE_ADMITTED_NET_PNL_MICROS',
     selectionTiebreak: 'REPORT_POLICY_ORDER',
     stopFillModel: 'STOP_TRIGGER_MARKET_PROXY',
     exitSlippageBps: tape.exitSlippageBps,
@@ -468,6 +541,7 @@ export const evaluateDynamicExitStudy = (input: unknown) => {
     policies: runs.map((run) => ({
       id: run.id,
       policy: run.policy,
+      pairedVsReference: pairedImpact(run, runs[0]),
       totalNetPnlMicros: sum(run.sessions.map((row) => row.netPnlMicros)).toString(),
       positiveSessionCount: run.sessions.filter((row) => row.netPnlMicros > 0n).length,
       sessions: run.sessions.map((row) => ({ ...row, netPnlMicros: row.netPnlMicros.toString() })),
@@ -483,15 +557,18 @@ const usage = `Usage: bun services/bayn/tools/research/dynamic-exit-study.ts <ta
 Use paths outside the checkout. Without --out the canonical report goes to stdout.
 Tape: { schemaVersion: "${dynamicExitStudyInputVersion}", sessionDates, exitSlippageBps, episodes }.
 List every New York session in the cohort, including any confirmed zero-episode sessions. Use a matched
-cohort of fully filled isolated episodes with fixed entry, sizing and protection terms across policies.
-This CLI neither re-selects entries nor re-sizes or reuses capital based on the simulated exits.
+cohort of fully filled opportunities with fixed entry, sizing and protection terms across policies.
+Each policy reserves one position at observedAt until its exit print or the end of its exit bar. A stop
+blocks the same symbol and side for 15 minutes. Simultaneous observations have no inferred priority.
+Rankings use admitted trades. The isolated total includes blocked opportunities for comparison. A shorter
+hold cannot recover proposals missing from the supplied tape. This study does not re-size or generate entries.
 
-Episode fields: id, sessionDate, symbol, side ("LONG" or "SHORT"), entryAt, entryMinute, flattenAt, entryPriceMicros,
+Episode fields: id, sessionDate, symbol, side ("LONG" or "SHORT"), observedAt, entryAt, entryMinute, flattenAt, entryPriceMicros,
 initialStopPriceMicros, initialStopLimitPriceMicros, targetPriceMicros, entryOrderQuantityAtoms,
 quantityAtoms (observed fill, which must match the order quantity, both in 10^-9 shares),
 feeSlippageBufferMicros (per share, sealed at entry), regulatoryFeesMicros (fixed per episode), and bars
 [{ startAt, openMicros, highMicros, lowMicros, closeMicros }]. Use base-10 integer strings for money
-and quantities, UTC timestamps with milliseconds and minute-aligned flattenAt. The final fill (entryAt)
+and quantities, UTC timestamps with milliseconds and minute-aligned flattenAt. The observation, final fill (entryAt)
 and trade prints (at) accept up to nine fractional digits. For a fill on a minute boundary set entryMinute
 to null. Otherwise provide { throughAt, prints: [{ at, priceMicros }] } with throughAt the next minute
 boundary and every trade strictly between entryAt and throughAt in increasing order. Exclude episodes

@@ -51,34 +51,7 @@ mod terminal_rpc;
 const PREVIEW_BOOTSTRAP_SCRIPT: &str = include_str!("preview_bootstrap.js");
 const OPEN_PREVIEW_BOOTSTRAP_SCRIPT: &str = include_str!("open_preview_bootstrap.js");
 const PREVIEW_DESKTOP_ORIGIN_MARKER: &str = "__TENGRI_DESKTOP_ORIGIN_JSON__";
-const PREVIEW_BRIDGE_SCRIPT_TEMPLATE: &str = r#"(() => {
-  const channel = 'tengri-preview-v1';
-  const desktopOrigin = __TENGRI_DESKTOP_ORIGIN_JSON__;
-  const match = window.location.hostname.match(/^tengri-([a-z0-9]{24})\./);
-  if (!match || window.parent === window) return;
-  const sessionId = match[1];
-  const send = (message) => window.parent.postMessage({ channel, sessionId, ...message }, desktopOrigin);
-  const notify = (mode) => send({ type: 'navigation', mode, url: window.location.href });
-  for (const [method, mode] of [['pushState', 'push'], ['replaceState', 'replace']]) {
-    const original = window.history[method];
-    window.history[method] = function (...args) {
-      const result = Reflect.apply(original, this, args);
-      queueMicrotask(() => notify(mode));
-      return result;
-    };
-  }
-  window.addEventListener('pageshow', () => notify('load'));
-  window.addEventListener('popstate', () => notify('load'));
-  window.addEventListener('hashchange', () => notify('load'));
-  window.addEventListener('keydown', (event) => {
-    const key = event.key.toLowerCase();
-    if (!event.metaKey || event.altKey || event.ctrlKey || event.shiftKey || !['l', 'r', 't', 'w'].includes(key)) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    send({ type: 'shortcut', key });
-  }, true);
-})();
-"#;
+const PREVIEW_BRIDGE_SCRIPT_TEMPLATE: &str = include_str!("preview_bridge.js");
 
 #[derive(Clone)]
 pub struct GatewayState {
@@ -1956,6 +1929,7 @@ mod tests {
                 4321,
                 "/app?mode=dev",
                 "#editor",
+                "app-preview-window",
             )
             .await
             .expect("preview ticket");
@@ -2100,7 +2074,14 @@ mod tests {
                 .store(mode, std::sync::atomic::Ordering::SeqCst);
             let ticket = state
                 .tickets
-                .issue_preview(&preview_principal(), "agent-fixture", 3000, "/", "")
+                .issue_preview(
+                    &preview_principal(),
+                    "agent-fixture",
+                    3000,
+                    "/",
+                    "",
+                    "app-preview-window",
+                )
                 .await
                 .unwrap();
             let session = state.tickets.consume_preview(&ticket.token).await.unwrap();

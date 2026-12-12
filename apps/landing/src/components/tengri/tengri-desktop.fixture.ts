@@ -62,6 +62,7 @@ export type ThreadStore = { threads: Array<TengriCodexThreadSummary & { archived
 const runEventHandlers = new WeakMap<Page, (event: Record<string, unknown>) => void>()
 
 export type MockOptions = {
+  previewGatewayOrigin?: string
   savedThread?: string
   threadStore?: ThreadStore
   durableRun?: TengriCodexRun
@@ -266,7 +267,7 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
         json: {
           authConfigured: true,
           controlPlaneConfigured: true,
-          previewGatewayOrigin: 'https://tengri.proompteng.ai',
+          previewGatewayOrigin: options.previewGatewayOrigin ?? 'https://tengri.proompteng.ai',
           authenticated,
           user: authenticated ? { ...user, id: options.userId ?? user.id } : null,
           agents: authenticated && agent ? [agent] : [],
