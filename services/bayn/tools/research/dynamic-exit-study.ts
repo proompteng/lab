@@ -12,6 +12,7 @@ import {
   type DynamicExitSnapshot,
 } from '../../src/execution/dynamic-exit-policy'
 import { canonicalHashV1Result, canonicalJsonV1Result } from '../../src/hash'
+import { intradayInstantNanos, millisecondsAsNanos } from '../../src/market-data/intraday/time'
 import { quantityScale } from '../../src/quantity'
 import {
   IsoDateSchema,
@@ -21,6 +22,7 @@ import {
   SymbolSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
+  UtcSourceTimestampSchema,
   strictParseOptions,
 } from '../../src/schemas'
 
@@ -41,7 +43,13 @@ const Episode = Schema.Struct({
   sessionDate: IsoDateSchema,
   symbol: SymbolSchema,
   side: Schema.Literals(['LONG', 'SHORT']),
-  entryAt: UtcInstantSchema,
+  entryAt: UtcSourceTimestampSchema,
+  entryMinute: Schema.NullOr(
+    Schema.Struct({
+      throughAt: UtcInstantSchema,
+      prints: Schema.NonEmptyArray(Schema.Struct({ at: UtcSourceTimestampSchema, priceMicros: PositiveAtoms })),
+    }),
+  ),
   flattenAt: UtcInstantSchema,
   entryPriceMicros: PositiveAtoms,
   initialStopPriceMicros: PositiveAtoms,
@@ -55,7 +63,7 @@ const Episode = Schema.Struct({
 })
 
 export type DynamicExitStudyEpisode = typeof Episode.Type
-export const dynamicExitStudyInputVersion = 'bayn.dynamic-exit-study-input.v1'
+export const dynamicExitStudyInputVersion = 'bayn.dynamic-exit-study-input.v2'
 const Tape = Schema.Struct({
   schemaVersion: Schema.Literal(dynamicExitStudyInputVersion),
   sessionDates: Schema.Array(IsoDateSchema).check(Schema.isMinLength(2)),
@@ -103,7 +111,10 @@ const nyDate = (ms: number) => DateTime.formatIsoDate(DateTime.makeZonedUnsafe(m
 const prepare = (episode: DynamicExitStudyEpisode) => {
   const entryMs = Date.parse(episode.entryAt)
   const flattenMs = Date.parse(episode.flattenAt)
-  const firstFullMinute = Math.ceil(entryMs / MINUTE_MS) * MINUTE_MS
+  const entryNs = intradayInstantNanos(episode.entryAt)
+  const minute = Math.floor(entryMs / MINUTE_MS) * MINUTE_MS
+  const partial = entryNs !== millisecondsAsNanos(minute)
+  const firstFullMinute = partial ? minute + MINUTE_MS : minute
   if (
     nyDate(entryMs) !== episode.sessionDate ||
     nyDate(flattenMs) !== episode.sessionDate ||
@@ -117,6 +128,25 @@ const prepare = (episode: DynamicExitStudyEpisode) => {
     if (decoded > U128_MAX) throw new Error(`${episode.id}: price or quantity exceeds u128`)
     return decoded
   }
+  const { entryMinute } = episode
+  if (
+    partial !== (entryMinute !== null) ||
+    (entryMinute !== null && Date.parse(entryMinute.throughAt) !== firstFullMinute)
+  ) {
+    throw new Error(
+      `${episode.id}: expected entry minute evidence exactly from the fill to the next minute for off-minute fills`,
+    )
+  }
+  const endNs = millisecondsAsNanos(firstFullMinute)
+  let previousNs = entryNs
+  const prints = (entryMinute?.prints ?? []).map(({ at, priceMicros }) => {
+    const ns = intradayInstantNanos(at)
+    if (ns <= previousNs || ns >= endNs) {
+      throw new Error(`${episode.id}: expected strictly ordered post-fill prints inside the entry minute`)
+    }
+    previousNs = ns
+    return { at, price: atoms(priceMicros) }
+  })
   const bars = episode.bars.map((bar, index) => {
     const startMs = Date.parse(bar.startAt)
     const open = atoms(bar.openMicros)
@@ -136,6 +166,7 @@ const prepare = (episode: DynamicExitStudyEpisode) => {
     entryMs,
     flattenMs,
     firstFullMinute,
+    prints,
     bars,
     entryPriceMicros: atoms(episode.entryPriceMicros),
     initialStopPriceMicros: atoms(episode.initialStopPriceMicros),
@@ -214,25 +245,38 @@ const replay = (episode: PreparedEpisode, policy: DynamicExitPolicy, exitSlippag
     throw new Error(`${id}: missing full minute coverage through the modeled deadline`)
   }
 
-  for (const bar of episode.bars) {
-    const exit = (reason: ExitReason, exitPriceMicros: bigint) => {
-      // Stops use a stop-trigger market-exit proxy, not a claim of a native stop-limit fill.
-      const haircut = reason === 'TARGET' ? 0n : (exitPriceMicros * BigInt(exitSlippageBps) + BPS - 1n) / BPS
-      const slippedPriceMicros = exitPriceMicros - direction * haircut
-      if (slippedPriceMicros <= 0n) throw new Error(`${id}: nonpositive modeled exit price after slippage`)
-      const numerator = direction * (slippedPriceMicros - entryPriceMicros) * quantityAtoms
-      const pnlMicros = (numerator < 0n ? numerator - quantityScale + 1n : numerator) / quantityScale
-      return {
-        reason,
-        exitBarStartAt: bar.startAt,
-        exitPriceMicros,
-        slippedPriceMicros,
-        activeStopPriceMicros: stopPriceMicros,
-        netPnlMicros: pnlMicros - episode.regulatoryFeesMicros,
-        stopTightens,
-        refusedTightens,
-      }
+  const settle = (
+    reason: ExitReason,
+    exitPriceMicros: bigint,
+    time: { exitPrintAt: string; exitBarStartAt: null } | { exitPrintAt: null; exitBarStartAt: string },
+  ) => {
+    // Stops use a stop-trigger market-exit proxy, not a claim of a native stop-limit fill.
+    const haircut = reason === 'TARGET' ? 0n : (exitPriceMicros * BigInt(exitSlippageBps) + BPS - 1n) / BPS
+    const slippedPriceMicros = exitPriceMicros - direction * haircut
+    if (slippedPriceMicros <= 0n) throw new Error(`${id}: nonpositive modeled exit price after slippage`)
+    const numerator = direction * (slippedPriceMicros - entryPriceMicros) * quantityAtoms
+    const pnlMicros = (numerator < 0n ? numerator - quantityScale + 1n : numerator) / quantityScale
+    return {
+      reason,
+      ...time,
+      exitPriceMicros,
+      slippedPriceMicros,
+      activeStopPriceMicros: stopPriceMicros,
+      netPnlMicros: pnlMicros - episode.regulatoryFeesMicros,
+      stopTightens,
+      refusedTightens,
     }
+  }
+
+  // Only resting protection can act before the first full bar. These prints never contribute to completed-bar MFE.
+  for (const { at, price } of episode.prints) {
+    const time = { exitPrintAt: at, exitBarStartAt: null }
+    if (direction * (price - stopPriceMicros) <= 0n) return settle('STOP', price, time)
+    if (direction * (price - targetPriceMicros) >= 0n) return settle('TARGET', targetPriceMicros, time)
+  }
+  for (const bar of episode.bars) {
+    const exit = (reason: ExitReason, price: bigint) =>
+      settle(reason, price, { exitPrintAt: null, exitBarStartAt: bar.startAt })
     const stopAtOpen = direction * (bar.open - stopPriceMicros) <= 0n
     if (scheduledExit) {
       // An open execution cannot inspect the later high or low. Resting protection gets priority at the open.
@@ -288,14 +332,16 @@ const trial = (
     let stopTightens = 0
     let refusedTightens = 0
     const exitCounts = emptyExitCounts()
+    let entryMinuteExits = 0
     for (const episode of episodes) {
       const outcome = replay(episode, definition.policy, exitSlippageBps)
       netPnlMicros += outcome.netPnlMicros
       stopTightens += outcome.stopTightens
       refusedTightens += outcome.refusedTightens
       exitCounts[outcome.reason] += 1
+      if (outcome.exitPrintAt !== null) entryMinuteExits += 1
     }
-    return { sessionDate, netPnlMicros, exitCounts, stopTightens, refusedTightens }
+    return { sessionDate, netPnlMicros, exitCounts, entryMinuteExits, stopTightens, refusedTightens }
   }),
 })
 
@@ -408,9 +454,11 @@ export const evaluateDynamicExitStudy = (input: unknown) => {
     ...challengers.map((definition) => trial(definition, sessions, tape.exitSlippageBps)),
   ]
   const report = {
-    schemaVersion: 'bayn.dynamic-exit-study-report.v1',
+    schemaVersion: 'bayn.dynamic-exit-study-report.v2',
     inputHash: Result.getOrThrow(canonicalHashV1Result(tape)),
     episodeCount: tape.episodes.length,
+    entryMinuteEpisodes: tape.episodes.filter((row) => row.entryMinute !== null).length,
+    entryMinuteFillModel: 'ORDERED_POST_FILL_PRINTS_RESTING_PROTECTION_ONLY',
     researchOnly: true,
     selectionMetric: 'MAXIMIZE_TOTAL_NET_PNL_MICROS',
     selectionTiebreak: 'REPORT_POLICY_ORDER',
@@ -438,14 +486,18 @@ List every New York session in the cohort, including any confirmed zero-episode 
 cohort of fully filled isolated episodes with fixed entry, sizing and protection terms across policies.
 This CLI neither re-selects entries nor re-sizes or reuses capital based on the simulated exits.
 
-Episode fields: id, sessionDate, symbol, side ("LONG" or "SHORT"), entryAt, flattenAt, entryPriceMicros,
+Episode fields: id, sessionDate, symbol, side ("LONG" or "SHORT"), entryAt, entryMinute, flattenAt, entryPriceMicros,
 initialStopPriceMicros, initialStopLimitPriceMicros, targetPriceMicros, entryOrderQuantityAtoms,
 quantityAtoms (observed fill, which must match the order quantity, both in 10^-9 shares),
 feeSlippageBufferMicros (per share, sealed at entry), regulatoryFeesMicros (fixed per episode), and bars
 [{ startAt, openMicros, highMicros, lowMicros, closeMicros }]. Use base-10 integer strings for money
-and quantities, UTC timestamps with milliseconds, and a minute-aligned flattenAt. Supply contiguous
-full minutes starting at or after entryAt, through the earlier of the 45m hold (rounded down to the minute)
-and flattenAt. Profits and losses are in micro-dollars. Slippage applies to non-target exits.
+and quantities, UTC timestamps with milliseconds and minute-aligned flattenAt. The final fill (entryAt)
+and trade prints (at) accept up to nine fractional digits. For a fill on a minute boundary set entryMinute
+to null. Otherwise provide { throughAt, prints: [{ at, priceMicros }] } with throughAt the next minute
+boundary and every trade strictly between entryAt and throughAt in increasing order. Exclude episodes
+without complete evidence or with no intervening trades. Only resting stops and targets react to those
+prints. Supply contiguous full bars from the first minute boundary at or after entryAt through the earlier
+of the 45m hold (rounded down to the minute) and flattenAt. Slippage applies to non-target exits.
 
 Bars cannot prove broker fills or queue position. Stops model trigger-to-market exits with adverse gaps and
 the completed close proxies the quote. Session LOSO is not a chronological holdout. CSCV requires an even
