@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { createTemporalClient, type TemporalClient, temporalCallOptions } from '../client'
 import type { TemporalConfig } from '../config'
 import { RoutingConfigUpdateState } from '../proto/temporal/api/enums/v1/task_queue_pb'
@@ -12,6 +13,7 @@ type DeploymentClient = Pick<
 >
 
 export type WorkerRoutingAlignmentOptions = {
+  signal?: AbortSignal
   deployments?: DeploymentClient
   now?: () => number
   sleep?: (milliseconds: number) => Promise<void>
@@ -83,8 +85,6 @@ export const isTransientRoutingAlignmentError = (error: unknown) => {
   ].some((pattern) => normalized.includes(pattern))
 }
 
-const defaultSleep = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds))
-
 export const alignWorkerDeploymentRouting = async (
   temporalConfig: TemporalConfig,
   options: WorkerRoutingAlignmentOptions = {},
@@ -105,7 +105,10 @@ export const alignWorkerDeploymentRouting = async (
     parsePositiveInt(process.env.TEMPORAL_ROUTING_ALIGNMENT_RPC_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT_MS)
   const identity = options.identity ?? `worker-routing/${process.pid}`
   const now = options.now ?? Date.now
-  const sleep = options.sleep ?? defaultSleep
+  const { signal } = options
+  signal?.throwIfAborted()
+  const sleep = options.sleep ?? ((milliseconds: number) => delay(milliseconds, undefined, { signal }))
+  const callOptions = temporalCallOptions({ timeoutMs: rpcTimeoutMs, ...(signal ? { signal } : {}) })
   const deadline = now() + timeoutMs
 
   const temporal = options.deployments ? null : await createTemporalClient({ config: temporalConfig })
@@ -121,11 +124,10 @@ export const alignWorkerDeploymentRouting = async (
 
   try {
     while (now() < deadline) {
+      signal?.throwIfAborted()
       try {
-        const deployment = await deployments.describeWorkerDeployment(
-          { deploymentName },
-          temporalCallOptions({ timeoutMs: rpcTimeoutMs }),
-        )
+        const deployment = await deployments.describeWorkerDeployment({ deploymentName }, callOptions)
+        signal?.throwIfAborted()
         const currentBuildId = extractCurrentDeploymentBuildId(deployment, deploymentName) ?? null
         if (!previousResolved) {
           previousBuildId = currentBuildId
@@ -151,7 +153,7 @@ export const alignWorkerDeploymentRouting = async (
               ignoreMissingTaskQueues: false,
               identity,
             },
-            temporalCallOptions({ timeoutMs: rpcTimeoutMs }),
+            callOptions,
           )
           changed = true
         }
@@ -165,6 +167,10 @@ export const alignWorkerDeploymentRouting = async (
 
       await sleep(Math.min(pollIntervalMs, Math.max(deadline - now(), 0)))
     }
+    signal?.throwIfAborted()
+  } catch (error) {
+    signal?.throwIfAborted()
+    throw error
   } finally {
     await temporal?.client.shutdown().catch(() => undefined)
   }

@@ -26,7 +26,6 @@ export type EnabledAppInventoryEntry = {
   hasHelmChart: boolean
   repoImages: string[]
   buildScriptPath?: string
-  deployScriptPath?: string
   workflowPaths: string[]
   nixImageAttr?: string
   deferredReason?: string
@@ -66,12 +65,8 @@ const earlyNixImageApps = new Set([
   'sag',
   'symphony',
   'symphony-jangar',
-  'symphony-torghut',
   'synthesis',
   'torghut',
-  'torghut-hyperliquid-feed',
-  'torghut-hyperliquid-runtime',
-  'torghut-options',
 ])
 
 const appToNixAttr = new Map<string, string>([
@@ -92,29 +87,13 @@ const appToNixAttr = new Map<string, string>([
   ['sag', 'sag-image'],
   ['symphony', 'symphony-image'],
   ['symphony-jangar', 'symphony-image'],
-  ['symphony-torghut', 'symphony-image'],
   ['synthesis', 'synthesis-image'],
   ['agents', 'agents-codex-runner-image'],
   ['torghut', 'torghut-image'],
-  ['torghut-hyperliquid-feed', 'torghut-hyperliquid-feed-image'],
-  ['torghut-hyperliquid-runtime', 'torghut-image'],
-  ['torghut-options', 'torghut-image'],
 ])
 
 const appToBuildScriptPath = new Map<string, string>([
   ['symphony-jangar', 'packages/scripts/src/symphony/build-image.ts'],
-  ['symphony-torghut', 'packages/scripts/src/symphony/build-image.ts'],
-  ['torghut-hyperliquid-feed', 'packages/scripts/src/torghut/build-hyperliquid-feed-image.ts'],
-  ['torghut-hyperliquid-runtime', 'packages/scripts/src/torghut/build-image.ts'],
-  ['torghut-options', 'packages/scripts/src/torghut/build-image.ts'],
-])
-
-const appToDeployScriptPath = new Map<string, string>([
-  ['symphony-jangar', 'packages/scripts/src/symphony/deploy-service.ts'],
-  ['symphony-torghut', 'packages/scripts/src/symphony/deploy-service.ts'],
-  ['torghut-hyperliquid-feed', 'packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts'],
-  ['torghut-hyperliquid-runtime', 'packages/scripts/src/torghut/update-manifests.ts'],
-  ['torghut-options', 'packages/scripts/src/torghut/update-manifests.ts'],
 ])
 
 const appToWorkflowPaths = new Map<string, string[]>([
@@ -125,30 +104,18 @@ const appToWorkflowPaths = new Map<string, string[]>([
       '.github/workflows/torghut-ta-build-push.yaml',
       '.github/workflows/torghut-ws-build-push.yaml',
       '.github/workflows/torghut-notebook-build-push.yaml',
-      'argocd/applications/kargo',
     ],
   ],
-  ['torghut-webull-feed', ['.github/workflows/torghut-webull-feed-build-push.yaml', 'argocd/applications/kargo']],
-  ['app', ['.github/workflows/product-nix-images.yml', 'argocd/applications/kargo']],
-  ['arc', ['.github/workflows/arc-runner-build-push.yml', 'argocd/applications/kargo']],
-  ['ofz', ['.github/workflows/ofz.yaml', 'argocd/applications/kargo']],
-  ['devbox', ['.github/workflows/codex-devbox.yml', 'argocd/applications/kargo']],
-  ['bayn', ['.github/workflows/bayn-build-push.yml', 'argocd/applications/kargo']],
-  ['opencode', ['.github/workflows/opencode-build-push.yml', 'argocd/applications/kargo']],
-  ['relay', ['.github/workflows/relay.yml', 'argocd/applications/kargo']],
-  ['tengri', ['.github/workflows/tengri-images.yml', 'argocd/applications/kargo']],
+  ['torghut-webull-feed', ['.github/workflows/torghut-webull-feed-build-push.yaml']],
+  ['app', ['.github/workflows/product-nix-images.yml']],
+  ['arc', ['.github/workflows/arc-runner-build-push.yml']],
+  ['ofz', ['.github/workflows/ofz.yaml']],
+  ['devbox', ['.github/workflows/codex-devbox.yml']],
+  ['bayn', ['.github/workflows/bayn-build-push.yml']],
+  ['opencode', ['.github/workflows/opencode-build-push.yml']],
+  ['relay', ['.github/workflows/relay.yml']],
+  ['tengri', ['.github/workflows/tengri-images.yml']],
   ['symphony-jangar', ['.github/workflows/symphony-build-push.yaml']],
-  ['symphony-torghut', ['.github/workflows/symphony-build-push.yaml']],
-  ['torghut-hyperliquid-feed', ['.github/workflows/torghut-hyperliquid-feed-build-push.yaml']],
-  ['torghut-hyperliquid-runtime', ['.github/workflows/torghut-build-push.yaml']],
-  [
-    'torghut-options',
-    [
-      '.github/workflows/torghut-build-push.yaml',
-      '.github/workflows/torghut-ta-build-push.yaml',
-      '.github/workflows/torghut-ws-build-push.yaml',
-    ],
-  ],
 ])
 
 const manifestOnlyRepoImageApps = new Map<string, string>([
@@ -471,7 +438,27 @@ const hasCompleteKargoImageOwnership = (entry: EnabledAppInventoryEntry, contrac
   )
 }
 
-const inspectApplicationPath = (root: string, entry: EnabledAppInventoryEntry): EnabledAppInventoryEntry => {
+const loadPromotionTargets = (root: string) => {
+  const stages = resolve(root, 'argocd/applications/kargo/stages.yaml')
+  const targets = new Set<string>()
+  if (!existsSync(stages)) return targets
+  for (const stage of readYamlDocuments(stages)) {
+    if (!isRecord(stage) || stage.kind !== 'Stage') continue
+    walk(stage.spec, (step) => {
+      if (step.uses !== 'argocd-update' || !isRecord(step.config) || !Array.isArray(step.config.apps)) return
+      for (const app of step.config.apps) {
+        if (isRecord(app) && app.namespace === 'argocd' && typeof app.name === 'string') targets.add(app.name)
+      }
+    })
+  }
+  return targets
+}
+
+const inspectApplicationPath = (
+  root: string,
+  entry: EnabledAppInventoryEntry,
+  targets: ReadonlySet<string>,
+): EnabledAppInventoryEntry => {
   if (entry.repoURL !== labRepoURL) {
     return entry
   }
@@ -493,8 +480,6 @@ const inspectApplicationPath = (root: string, entry: EnabledAppInventoryEntry): 
   }
 
   const buildScriptPath = appToBuildScriptPath.get(entry.name) ?? `packages/scripts/src/${entry.name}/build-image.ts`
-  const deployScriptPath =
-    appToDeployScriptPath.get(entry.name) ?? `packages/scripts/src/${entry.name}/deploy-service.ts`
   const detectedWorkflowPaths = listYamlFiles(resolve(root, '.github/workflows')).filter((path) => {
     const workflow = readFileSync(path, 'utf8')
     return (
@@ -503,6 +488,7 @@ const inspectApplicationPath = (root: string, entry: EnabledAppInventoryEntry): 
     )
   })
   const workflowPaths = uniqueSorted([
+    ...(targets.has(entry.name) ? ['argocd/applications/kargo'] : []),
     ...detectedWorkflowPaths.map((path) => relative(root, path)),
     ...(appToWorkflowPaths.get(entry.name) ?? []).filter((path) => existsSync(resolve(root, path))),
   ])
@@ -512,7 +498,6 @@ const inspectApplicationPath = (root: string, entry: EnabledAppInventoryEntry): 
     hasHelmChart,
     repoImages: normalizeRepoImages(repoImages),
     buildScriptPath: existsSync(resolve(root, buildScriptPath)) ? buildScriptPath : undefined,
-    deployScriptPath: existsSync(resolve(root, deployScriptPath)) ? deployScriptPath : undefined,
     workflowPaths,
     nixImageAttr: appToNixAttr.get(entry.name),
   }
@@ -564,13 +549,14 @@ export const loadEnabledAppInventory = (root = repoRoot): EnabledAppInventory =>
     }
   }
 
+  const targets = loadPromotionTargets(root)
   const deduped = new Map<string, EnabledAppInventoryEntry>()
   for (const entry of rawEntries) {
     deduped.set(`${entry.sourceKind}:${entry.name}:${entry.path}:${entry.repoURL}`, entry)
   }
 
   const entries = [...deduped.values()]
-    .map((entry) => classifyEnabledApp(inspectApplicationPath(root, entry)))
+    .map((entry) => classifyEnabledApp(inspectApplicationPath(root, entry, targets)))
     .sort((a, b) => a.name.localeCompare(b.name))
 
   return {

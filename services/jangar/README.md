@@ -1,16 +1,9 @@
 Jangar
 
-Production sets `JANGAR_TORGHUT_LEGACY_RETIRED=true` before removing the legacy Torghut API,
-simulation, and PostgreSQL workloads. Jangar returns HTTP 410 for their trading, decision-engine,
-simulation, and whitepaper routes, and stops quant background work and whitepaper finalization.
-The flag overrides legacy enablement flags and prevents opening the Torghut database connection.
-Market-context batches retain their open-session requirement and stop querying the retired trading
-status endpoint; an unknown session does not authorize a batch. Symbol management, TA/ClickHouse
-readers, and the other Jangar services remain available.
-
-Roll out this Jangar change through its normal Kargo stage and verify the retired routes return 410
-before pruning the Torghut workloads. Keep the flag enabled while they are absent. Recovery requires
-restoring the Torghut services and database before restoring their Jangar connection configuration.
+Jangar returns HTTP 410 for retired Torghut trading, decision-engine, simulation and whitepaper APIs.
+Trading and research handlers, database clients, session probes and background workers have been removed.
+Required open-session batches stay blocked without session evidence. Symbols, charts, market context and
+TA/ClickHouse readers remain available.
 
 OpenAI-compatible chat completions endpoint, operator UI, and control-plane surface backed by the Codex app-server.
 
@@ -178,21 +171,6 @@ Schedule/ConfigMap/CronJob resources.
 Historical stage-clearance, passport, and proof-surface design notes remain under `docs/agents/designs/` for audit
 context. Active rollout and verifier behavior must be changed in `services/agents`, `charts/agents`, or the Agents
 GitOps app, then consumed from Jangar through the typed Agents clients.
-
-## Account-scoped quant witness
-
-Jangar exposes `/api/torghut/trading/control-plane/quant/account-witness` from
-`docs/agents/designs/189-jangar-account-scoped-quant-witness-custody-and-route-reentry-2026-05-13.md`. The route
-returns `jangar.quant-account-witness.v1` for a required `account` and `window`, with optional `strategy_id` and
-account aliases. It separates aggregate latest-store health from the account/window latest store, classifies required
-pipeline stages, and emits explicit `current`, `empty`, `stale`, or `timeout` route-warrant usability.
-
-The route uses cached latest-store and pipeline-health rows only; it does not trigger on-demand materialization or start
-the quant runtime. A slow account/window read returns a timeout witness inside the service budget so repair dispatch can
-act on `quant_account_witness_timeout` without mistaking aggregate freshness for routeable account proof. The witness is
-zero-notional evidence only: `capital_safety.max_notional` remains `0`, and Torghut must still clear proof floor, TCA,
-source-serving, routeability, and live submission gates before capital can widen. Rollback is to stop consuming the
-witness route and retain existing `/quant/health` diagnostics.
 
 ## Source rollout truth exchange
 
@@ -606,9 +584,7 @@ branch and syncs the configured renderer; verify the rendered digest, rollout, `
 Do not edit image tags or digests, create a release/deployment PR, use Image Updater, or run a manual Argo sync for an
 image release. The CI/CD source of truth is [`docs/jangar/build-contract.md`](../../docs/jangar/build-contract.md).
 
-For isolated local development only, `bun run packages/scripts/src/jangar/build-image.ts` and
-`bun run packages/scripts/src/jangar/deploy-service.ts` may build/apply a local service. Never point those helpers at the
-Kargo-managed production cluster.
+For isolated image builds use `bun run packages/scripts/src/jangar/build-image.ts`.
 
 The Temporal worker starts polling, aligns its Worker Deployment to its exact configured build ID, and waits for routing
 propagation to report `COMPLETED` before readiness becomes true. The post-deploy verifier reads the worker-selected current

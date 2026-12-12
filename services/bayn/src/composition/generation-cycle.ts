@@ -6,27 +6,13 @@ import {
   recognizeRestrictedGenerationRebind,
   type TerminalGenerationRolloverReceipt,
 } from '../blocked-generation-recovery'
-import { Authority, KillState, type AuthorityState } from '../execution/contracts'
-import { reconciliationIncompleteRestrictionReason } from '../execution/authority'
-import { isExecutionMandateRecoveryRestriction } from '../execution/mandate'
+import type { AuthorityState } from '../execution/contracts'
+import { executionAuthorityDisposition } from '../execution/mandate'
 import { OperationalError } from '../errors'
 import type { RecoveryFirstCycleAdvance, RecoveryFirstCycleDriver } from '../observe-composition/model'
 import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { runRestateAdvanceWithinTimeout } from '../observe-composition/recovery-driver'
-
-export const executionGenerationNeedsRecovery = (authority: AuthorityState): boolean =>
-  authority.maximum === Authority.Execution &&
-  authority.effective === Authority.Observe &&
-  authority.kill === KillState.Active &&
-  isExecutionMandateRecoveryRestriction(authority.reason)
-
-// Incomplete reconciliation keeps its established exact-settlement recovery path.
-export const requiresHeldObserveReconciliation = (authority: AuthorityState): boolean =>
-  authority.maximum === Authority.Observe &&
-  authority.effective === Authority.Observe &&
-  authority.kill === KillState.Active &&
-  authority.reason !== reconciliationIncompleteRestrictionReason
 
 interface HeldObserveCycleInput {
   readonly authority: AuthorityState
@@ -39,7 +25,7 @@ interface HeldObserveCycleInput {
 /** A held OBSERVE account can reconcile without acquiring a capital grant or a mutation cycle. */
 export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
   Effect.gen(function* () {
-    if (!requiresHeldObserveReconciliation(input.authority))
+    if (executionAuthorityDisposition(input.authority) !== 'ObserveHeld')
       return yield* new OperationalError({
         component: 'strategy',
         operation: 'capital-activation',
@@ -49,7 +35,7 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
     let rebind = false
     const permit = yield* Semaphore.make(1)
     const matches = (authority: AuthorityState): boolean =>
-      requiresHeldObserveReconciliation(authority) &&
+      executionAuthorityDisposition(authority) === 'ObserveHeld' &&
       authority.generationHash === input.authority.generationHash &&
       authority.version === input.authority.version &&
       authority.reason === input.authority.reason &&
@@ -126,13 +112,9 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
     )
     const disposition = (authority: AuthorityState): 'Continue' | 'Rebind' | 'Hold' => {
       if (authority.generationHash !== input.generationHash) return 'Rebind'
-      if (executionGenerationNeedsRecovery(authority)) return input.mode === 'CloseOnly' ? 'Continue' : 'Rebind'
-      if (
-        authority.maximum === Authority.Execution &&
-        authority.effective === Authority.Execution &&
-        authority.kill === KillState.Clear
-      )
-        return input.mode === 'Mutation' ? 'Continue' : 'Rebind'
+      const disposition = executionAuthorityDisposition(authority)
+      if (disposition === 'ExecutionRecovery') return input.mode === 'CloseOnly' ? 'Continue' : 'Rebind'
+      if (disposition === 'ExecutionClear') return input.mode === 'Mutation' ? 'Continue' : 'Rebind'
       return 'Hold'
     }
     const settle = Effect.gen(function* () {
