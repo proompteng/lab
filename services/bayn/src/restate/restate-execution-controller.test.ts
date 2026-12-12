@@ -431,29 +431,42 @@ test('the authenticated market gateway awaits only its small private wake and re
   expect(deliveries).toHaveLength(1)
 })
 
-describe.each(['reconcile', 'containment', 'build-decision'] as const)('a failed %s pass', (operation) => {
-  test.each(['broker', 'inference', 'Startup', 'Ready', 'Recovery', 'market-boundary'] as const)(
-    'retains market backoff and releases on %s',
-    async (recovery) => {
-      let now = Date.parse('2026-08-13T18:00:01.000Z')
-      let state: ExecutionControllerState = controllerStateFixture()
-      const deliveries: unknown[] = []
-      const missing = new BrokerReadError({
-        operation: 'preflight',
-        kind: BrokerReadErrorKind.Timeout,
-        retryable: true,
-        observationFailure: 'NO_ADMISSIBLE_CUT',
-        message: 'A differently worded local projection failure',
-      })
-      const reconciliationFailure =
-        operation === 'containment'
-          ? new ReconciliationError({
-              operation: 'containment',
-              message: 'authority restriction failed after reconciliation failure',
-            })
-          : missing
-      const error =
-        operation === 'build-decision'
+describe.each(['reconcile', 'containment', 'build-decision', 'authority'] as const)('a failed %s pass', (operation) => {
+  test.each([
+    'broker',
+    'broker-event',
+    'protection-release',
+    'inference',
+    'Startup',
+    'Ready',
+    'Recovery',
+    'market-boundary',
+  ] as const)('retains market backoff and releases on %s', async (recovery) => {
+    let now = Date.parse('2026-08-13T18:00:01.000Z')
+    let state: ExecutionControllerState = controllerStateFixture()
+    const deliveries: unknown[] = []
+    const missing = new BrokerReadError({
+      operation: 'preflight',
+      kind: BrokerReadErrorKind.Timeout,
+      retryable: true,
+      observationFailure: 'NO_ADMISSIBLE_CUT',
+      message: 'A differently worded local projection failure',
+    })
+    const reconciliationFailure =
+      operation === 'containment'
+        ? new ReconciliationError({
+            operation: 'containment',
+            message: 'authority restriction failed after reconciliation failure',
+          })
+        : missing
+    const error =
+      operation === 'authority'
+        ? new CycleRunnerError({
+            operation: 'read-authority-slot',
+            failure: 'context',
+            message: 'A differently worded authority restriction',
+          })
+        : operation === 'build-decision'
           ? new CycleRunnerError({
               operation,
               failure: 'market-data',
@@ -469,161 +482,184 @@ describe.each(['reconcile', 'containment', 'build-decision'] as const)('a failed
               ),
             })
           : reconciliationRunnerError(reconciliationFailure)
-      const object = controllerFixture(config, {
-        advance: async () => ({
-          completedAt: '2026-08-13T18:00:00.000Z',
-          observation: retainAutonomousCyclePassObservation({
-            outcome: 'FAILED',
-            observedAt: '2026-08-13T18:00:00.000Z',
-            error,
-          }),
-          outcome: {
-            _tag: ExecutionControllerOutcome.Blocked,
-            receiptHash: 'd'.repeat(64),
-            nextDelayMs: 30_000,
-            nextWakeAt: '2026-08-13T18:00:30.000Z',
-          },
+    const object = controllerFixture(config, {
+      advance: async () => ({
+        completedAt: '2026-08-13T18:00:00.000Z',
+        observation: retainAutonomousCyclePassObservation({
+          outcome: 'FAILED',
+          observedAt: '2026-08-13T18:00:00.000Z',
+          error,
         }),
-      })
-      const context = mutableControllerContext(
-        () => state,
-        (next) => (state = next),
-        {
-          run: async <A>(_name: string, action: () => Promise<A>) => action(),
-          genericSend: (delivery: unknown) => deliveries.push(delivery),
-          request: () => ({ id: 'broker-retry-eligibility', attemptCompletedSignal: new AbortController().signal }),
-          date: { now: async () => now },
+        outcome: {
+          _tag: ExecutionControllerOutcome.Blocked,
+          receiptHash: 'd'.repeat(64),
+          nextDelayMs: 30_000,
+          nextWakeAt: '2026-08-13T18:00:30.000Z',
         },
-      )
-      await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 })
-      expect(state.marketEligibleAt).toBe('2026-08-13T18:00:30.000Z')
-      expect(state.nextDueAt).toBe(state.marketEligibleAt)
-      state = Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(state))))
-      for (let sequence = 1; sequence <= 100; sequence++) await object.wake(context, marketChange(sequence))
-      expect(deliveries).toHaveLength(1)
-      expect(state.marketFrontier?.sequence).toBe(100)
-      if (recovery === 'market-boundary') {
-        now = Date.parse('2026-08-13T18:00:30.000Z')
-        await object.wake(context, marketChange(101))
-      } else if (recovery === 'broker')
-        await object.wake(context, {
-          schemaVersion: 'bayn.execution-wakeup.v1',
-          _tag: 'BrokerObservation',
-          sourceRevision,
-          eventId: 'a'.repeat(64),
-          snapshotHash: 'b'.repeat(64),
-          observedAt: '2026-08-13T18:00:01.000Z',
-        })
-      else if (recovery === 'inference')
-        await object.wake(context, {
-          schemaVersion: 'bayn.execution-wakeup.v1',
-          _tag: 'InferenceCompleted',
-          sourceRevision,
-          eventId: 'a'.repeat(64),
-          epoch: 1,
-          jobId: '1'.repeat(64),
-          batchId: '2'.repeat(64),
-          cycleId: '3'.repeat(64),
-          authorityGenerationHash: '4'.repeat(64),
-          expiresAt: '2026-08-13T18:00:10.000Z',
-          completedAt: '2026-08-13T18:00:01.000Z',
-        })
-      else await object.wake(context, { ...marketChange(101), reason: MarketChangeReason[recovery] })
-      expect(deliveries).toHaveLength(2)
-      expect(state.wakeScheduledSequence).toBe(5)
-      expect(state.nextDueAt).toBe('2026-08-13T18:00:30.000Z')
-    },
-  )
+      }),
+    })
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        genericSend: (delivery: unknown) => deliveries.push(delivery),
+        request: () => ({ id: 'broker-retry-eligibility', attemptCompletedSignal: new AbortController().signal }),
+        date: { now: async () => now },
+      },
+    )
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 })
+    expect(state.marketEligibleAt).toBe('2026-08-13T18:00:30.000Z')
+    expect(state.nextDueAt).toBe(state.marketEligibleAt)
+    state = Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(state))))
+    for (let sequence = 1; sequence <= 100; sequence++) await object.wake(context, marketChange(sequence))
+    expect(deliveries).toHaveLength(1)
+    expect(state.marketFrontier?.sequence).toBe(100)
+    now = Date.parse('2026-08-13T18:00:29.999Z')
+    await object.wake(context, marketChange(101))
+    expect(deliveries).toHaveLength(1)
+    if (recovery === 'market-boundary') {
+      now = Date.parse('2026-08-13T18:00:30.000Z')
+      await object.wake(context, marketChange(102))
+    } else if (recovery === 'broker')
+      await object.wake(context, {
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'BrokerObservation',
+        sourceRevision,
+        eventId: 'a'.repeat(64),
+        snapshotHash: 'b'.repeat(64),
+        observedAt: '2026-08-13T18:00:01.000Z',
+      })
+    else if (recovery === 'broker-event')
+      await object.wake(context, {
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'BrokerEvent',
+        sourceRevision,
+        eventId: 'a'.repeat(64),
+        observedAt: '2026-08-13T18:00:01.000Z',
+      })
+    else if (recovery === 'protection-release')
+      await object.wake(context, {
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'ProtectionRelease',
+        sourceRevision,
+        eventId: 'a'.repeat(64),
+        proofId: 'a'.repeat(64),
+        cycleId: 'b'.repeat(64),
+        checkedAt: '2026-08-13T18:00:01.000Z',
+      })
+    else if (recovery === 'inference')
+      await object.wake(context, {
+        schemaVersion: 'bayn.execution-wakeup.v1',
+        _tag: 'InferenceCompleted',
+        sourceRevision,
+        eventId: 'a'.repeat(64),
+        epoch: 1,
+        jobId: '1'.repeat(64),
+        batchId: '2'.repeat(64),
+        cycleId: '3'.repeat(64),
+        authorityGenerationHash: '4'.repeat(64),
+        expiresAt: '2026-08-13T18:01:00.000Z',
+        completedAt: '2026-08-13T18:00:01.000Z',
+      })
+    else await object.wake(context, { ...marketChange(102), reason: MarketChangeReason[recovery] })
+    expect(deliveries).toHaveLength(2)
+    expect(state.wakeScheduledSequence).toBe(5)
+    expect(state.nextDueAt).toBe('2026-08-13T18:00:30.000Z')
+  })
 })
 
-test('an early broker publication failure retains the original recovery deadline', async () => {
-  let now = Date.parse('2026-08-13T18:00:00.000Z')
-  let state: ExecutionControllerState = controllerStateFixture()
-  let invocationId = 'inv_initial'
-  let advances = 0
-  const deliveries: Delivery[] = []
-  const cancelled: string[] = []
-  const object = controllerFixture(
-    config,
-    {
-      advance: async () => {
-        advances++
-        const completedAt = new Date(now).toISOString()
-        return {
-          completedAt,
-          observation: {
-            result: 'FAILURE',
-            observedAt: completedAt,
-            operation: 'reconcile',
-            failure: 'market-data',
-            message: 'Broker observation is unavailable or invalidated by a mutation',
-          },
-          outcome: {
-            _tag: ExecutionControllerOutcome.Blocked,
-            receiptHash: 'd'.repeat(64),
-            nextDelayMs: 30_000,
-            nextWakeAt: new Date(now + 30_000).toISOString(),
-          },
-        }
+test.each(['reconcile', 'read-authority-slot'] as const)(
+  'an early %s retry retains the original recovery deadline',
+  async (operation) => {
+    let now = Date.parse('2026-08-13T18:00:00.000Z')
+    let state: ExecutionControllerState = controllerStateFixture()
+    let invocationId = 'inv_initial'
+    let advances = 0
+    const deliveries: Delivery[] = []
+    const cancelled: string[] = []
+    const object = controllerFixture(
+      config,
+      {
+        advance: async () => {
+          advances++
+          const completedAt = new Date(now).toISOString()
+          return {
+            completedAt,
+            observation: {
+              result: 'FAILURE',
+              observedAt: completedAt,
+              operation,
+              failure: operation === 'read-authority-slot' ? 'context' : 'market-data',
+              message: 'The recovery obligation remains unchanged',
+            },
+            outcome: {
+              _tag: ExecutionControllerOutcome.Blocked,
+              receiptHash: 'd'.repeat(64),
+              nextDelayMs: 30_000,
+              nextWakeAt: new Date(now + 30_000).toISOString(),
+            },
+          }
+        },
       },
-    },
-    [],
-    { currentTimeMillisUnsafe: () => now },
-  )
-  const context = mutableControllerContext(
-    () => state,
-    (next) => (state = next),
-    {
-      run: async <A>(_name: string, action: () => Promise<A>) => action(),
-      genericSend: (delivery: Delivery) => {
-        deliveries.push(delivery)
-        return { invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_sent${deliveries.length}`)) }
+      [],
+      { currentTimeMillisUnsafe: () => now },
+    )
+    const context = mutableControllerContext(
+      () => state,
+      (next) => (state = next),
+      {
+        run: async <A>(_name: string, action: () => Promise<A>) => action(),
+        genericSend: (delivery: Delivery) => {
+          deliveries.push(delivery)
+          return { invocationId: Promise.resolve(InvocationIdParser.fromString(`inv_sent${deliveries.length}`)) }
+        },
+        invocation: (id: string) => ({ cancel: () => cancelled.push(id) }),
+        request: () => ({ id: invocationId, attemptCompletedSignal: new AbortController().signal }),
+        date: { now: async () => now },
       },
-      invocation: (id: string) => ({ cancel: () => cancelled.push(id) }),
-      request: () => ({ id: invocationId, attemptCompletedSignal: new AbortController().signal }),
-      date: { now: async () => now },
-    },
-  )
+    )
 
-  await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 })
-  expect(deliveries).toHaveLength(1)
-  expect(deliveries[0]?.delay).toBe(30_000)
-  now += 12_000
-  await object.wake(context, {
-    schemaVersion: 'bayn.execution-wakeup.v1',
-    _tag: 'BrokerObservation',
-    sourceRevision,
-    eventId: 'a'.repeat(64),
-    snapshotHash: 'b'.repeat(64),
-    observedAt: new Date(now).toISOString(),
-  })
-  expect(deliveries).toHaveLength(2)
-  invocationId = 'inv_sent2'
-  await object.tick(context, deliveries[1]?.parameter)
-  expect(advances).toBe(2)
-  expect(cancelled).toEqual(['inv_sent1'])
-  expect(state.nextDueAt).toBe('2026-08-13T18:00:30.000Z')
-  expect(state.marketEligibleAt).toBe(state.nextDueAt)
-  expect(deliveries).toHaveLength(3)
-  expect(deliveries[2]).toMatchObject({
-    delay: 18_000,
-    parameter: { epoch: 1, sequence: 6, attempt: 0 },
-    idempotencyKey: executionControllerTickIdempotencyKey(1, 6, 0),
-  })
-  state = Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(state))))
-  await object.tick(context, deliveries[1]?.parameter)
-  await object.tick(context, deliveries[0]?.parameter)
-  expect(advances).toBe(2)
-  expect(deliveries).toHaveLength(3)
+    await object.tick(context, { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 4 })
+    expect(deliveries).toHaveLength(1)
+    expect(deliveries[0]?.delay).toBe(30_000)
+    now += 12_000
+    await object.wake(context, {
+      schemaVersion: 'bayn.execution-wakeup.v1',
+      _tag: 'BrokerObservation',
+      sourceRevision,
+      eventId: 'a'.repeat(64),
+      snapshotHash: 'b'.repeat(64),
+      observedAt: new Date(now).toISOString(),
+    })
+    expect(deliveries).toHaveLength(2)
+    invocationId = 'inv_sent2'
+    await object.tick(context, deliveries[1]?.parameter)
+    expect(advances).toBe(2)
+    expect(cancelled).toEqual(['inv_sent1'])
+    expect(state.nextDueAt).toBe('2026-08-13T18:00:30.000Z')
+    expect(state.marketEligibleAt).toBe(state.nextDueAt)
+    expect(deliveries).toHaveLength(3)
+    expect(deliveries[2]).toMatchObject({
+      delay: 18_000,
+      parameter: { epoch: 1, sequence: 6, attempt: 0 },
+      idempotencyKey: executionControllerTickIdempotencyKey(1, 6, 0),
+    })
+    state = Result.getOrThrow(decodeExecutionControllerState(JSON.parse(JSON.stringify(state))))
+    await object.tick(context, deliveries[1]?.parameter)
+    await object.tick(context, deliveries[0]?.parameter)
+    expect(advances).toBe(2)
+    expect(deliveries).toHaveLength(3)
 
-  now += 18_000
-  invocationId = 'inv_sent3'
-  await object.tick(context, deliveries[2]?.parameter)
-  expect(advances).toBe(3)
-  expect(state.nextDueAt).toBe('2026-08-13T18:01:00.000Z')
-  expect(deliveries[3]?.delay).toBe(30_000)
-  expect(cancelled).toEqual(['inv_sent1'])
-})
+    now += 18_000
+    invocationId = 'inv_sent3'
+    await object.tick(context, deliveries[2]?.parameter)
+    expect(advances).toBe(3)
+    expect(state.nextDueAt).toBe('2026-08-13T18:01:00.000Z')
+    expect(deliveries[3]?.delay).toBe(30_000)
+    expect(cancelled).toEqual(['inv_sent1'])
+  },
+)
 
 test.each(['broker', 'inference', 'Startup', 'Ready', 'Recovery'] as const)(
   'a closed owner without a deadline ignores quote bursts until %s supplies relevant work',
@@ -1703,99 +1739,114 @@ describe('native Restate execution controller', () => {
     expect(activations).toBe(0)
   })
 
-  test('reactivation wakes a deferred controller on the same source revision', async () => {
-    let state: ExecutionControllerState = controllerStateFixture({
-      nextSequence: 10,
-      lastCompletion: {
-        sequence: 9,
-        outcome: ExecutionControllerOutcome.Blocked,
-        receiptHash: 'f'.repeat(64),
-        completedAt: '2026-08-12T18:00:00.000Z',
-      },
-    })
-    const deferred: Delivery = {
-      delay: 8 * 60 * 60 * 1_000,
-      idempotencyKey: executionControllerTickIdempotencyKey(1, 10, 0),
-      parameter: { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 10, attempt: 0 },
-    }
-    const deliveries = [deferred]
-    const calls: number[] = []
-    const object = controllerFixture(config, {
-      advance: async (command) => {
-        calls.push(command.sequence)
-        return {
-          completedAt: '2026-08-13T18:00:01.000Z',
-          outcome: {
-            _tag: ExecutionControllerOutcome.Blocked,
-            receiptHash: 'e'.repeat(64),
-            nextDelayMs: 30_000,
-            nextWakeAt: '2026-08-13T18:00:31.000Z',
-          },
-        }
-      },
-    })
-    const controllerContext = mutableControllerContext(
-      () => state,
-      (next) => (state = next),
-      {
-        genericSend: (delivery: Delivery) => deliveries.push(delivery),
-        run: async <A>(_name: string, action: () => Promise<A>) => action(),
-        date: { toJSON: async () => '2026-08-13T18:00:00.000Z' },
-        request: () => ({ id: 'fresh-recovery-controller', attemptCompletedSignal: new AbortController().signal }),
-      },
-    )
-    const context = {
-      key: controllerKey,
-      request: () => ({
-        id: 'fresh-recovery-deployment',
-        headers: new Map([['authorization', `Bearer ${Buffer.alloc(32, 7).toString('base64url')}`]]),
-        attemptCompletedSignal: new AbortController().signal,
-      }),
-      objectClient: () => ({
-        prepareActivation: async () => state,
-        status: async () => state,
-        activate: (request: unknown) => object.activate(controllerContext, request),
-      }),
-      genericCall: async () => ({
-        sourceRevision,
+  test.each([false, true])(
+    'reactivation wakes a deferred controller on the same source revision with held deadline %s',
+    async (held) => {
+      let state: ExecutionControllerState = controllerStateFixture({
+        nextSequence: 10,
+        ...(held ? { nextDueAt: '2026-08-13T18:00:30.000Z', marketEligibleAt: '2026-08-13T18:00:30.000Z' } : {}),
+        lastCompletion: {
+          sequence: 9,
+          outcome: ExecutionControllerOutcome.Blocked,
+          receiptHash: 'f'.repeat(64),
+          completedAt: '2026-08-12T18:00:00.000Z',
+        },
+      })
+      const deferred: Delivery = {
+        delay: 8 * 60 * 60 * 1_000,
+        idempotencyKey: executionControllerTickIdempotencyKey(1, 10, 0),
+        parameter: { schemaVersion: 'bayn.execution-controller-tick.v1', epoch: 1, sequence: 10, attempt: 0 },
+      }
+      const deliveries = [deferred]
+      const calls: number[] = []
+      const object = controllerFixture(config, {
+        advance: async (command) => {
+          calls.push(command.sequence)
+          return {
+            completedAt: '2026-08-13T18:00:01.000Z',
+            ...(held
+              ? {
+                  observation: {
+                    result: 'FAILURE' as const,
+                    observedAt: '2026-08-13T18:00:01.000Z',
+                    operation: 'read-authority-slot' as const,
+                    failure: 'context' as const,
+                    message: 'Authority remains held after a control wake',
+                  },
+                }
+              : {}),
+            outcome: {
+              _tag: ExecutionControllerOutcome.Blocked,
+              receiptHash: 'e'.repeat(64),
+              nextDelayMs: 30_000,
+              nextWakeAt: '2026-08-13T18:00:31.000Z',
+            },
+          }
+        },
+      })
+      const controllerContext = mutableControllerContext(
+        () => state,
+        (next) => (state = next),
+        {
+          genericSend: (delivery: Delivery) => deliveries.push(delivery),
+          run: async <A>(_name: string, action: () => Promise<A>) => action(),
+          date: { toJSON: async () => '2026-08-13T18:00:00.000Z' },
+          request: () => ({ id: 'fresh-recovery-controller', attemptCompletedSignal: new AbortController().signal }),
+        },
+      )
+      const context = {
+        key: controllerKey,
+        request: () => ({
+          id: 'fresh-recovery-deployment',
+          headers: new Map([['authorization', `Bearer ${Buffer.alloc(32, 7).toString('base64url')}`]]),
+          attemptCompletedSignal: new AbortController().signal,
+        }),
+        objectClient: () => ({
+          prepareActivation: async () => state,
+          status: async () => state,
+          activate: (request: unknown) => object.activate(controllerContext, request),
+        }),
+        genericCall: async () => ({
+          sourceRevision,
+          epoch: 1,
+          sequence: 1,
+          captureScheduled: false,
+          nextCaptureNotBeforeMs: 0,
+          lastSnapshotHash: 'a'.repeat(64),
+        }),
+        sleep: async () => {
+          const index = deliveries.findIndex((delivery) => delivery !== deferred)
+          if (index === -1) throw new Error('reactivation did not wake the deferred controller')
+          const delivery = deliveries.splice(index, 1)[0]
+          if (delivery === undefined) throw new Error('missing recovery delivery')
+          await object.tick(controllerContext, delivery.parameter)
+        },
+      } as unknown as ObjectSharedContext
+
+      expect(
+        await object.activateDeployment(context, {
+          schemaVersion: 'bayn.execution-deployment-activation.v2',
+          controllerKey,
+          planHash,
+          sourceRevision,
+        }),
+      ).toMatchObject({
+        active: true,
         epoch: 1,
-        sequence: 1,
-        captureScheduled: false,
-        nextCaptureNotBeforeMs: 0,
-        lastSnapshotHash: 'a'.repeat(64),
-      }),
-      sleep: async () => {
-        const index = deliveries.findIndex((delivery) => delivery !== deferred)
-        if (index === -1) throw new Error('reactivation did not wake the deferred controller')
-        const delivery = deliveries.splice(index, 1)[0]
-        if (delivery === undefined) throw new Error('missing recovery delivery')
-        await object.tick(controllerContext, delivery.parameter)
-      },
-    } as unknown as ObjectSharedContext
-
-    expect(
-      await object.activateDeployment(context, {
-        schemaVersion: 'bayn.execution-deployment-activation.v2',
-        controllerKey,
-        planHash,
+        initialSequence: 4,
         sourceRevision,
-      }),
-    ).toMatchObject({
-      active: true,
-      epoch: 1,
-      initialSequence: 4,
-      sourceRevision,
-      nextSequence: 11,
-      lastCompletion: { sequence: 10 },
-    })
-    expect(calls).toEqual([10])
-    expect(deliveries).toHaveLength(2)
-    expect(deliveries[1]).toMatchObject({ delay: 31_000, parameter: { epoch: 1, sequence: 11 } })
+        nextSequence: 11,
+        lastCompletion: { sequence: 10 },
+      })
+      expect(calls).toEqual([10])
+      expect(deliveries).toHaveLength(2)
+      expect(deliveries[1]).toMatchObject({ delay: held ? 30_000 : 31_000, parameter: { epoch: 1, sequence: 11 } })
 
-    await object.tick(controllerContext, deferred.parameter)
-    expect(calls).toEqual([10])
-    expect(deliveries).toHaveLength(2)
-  })
+      await object.tick(controllerContext, deferred.parameter)
+      expect(calls).toEqual([10])
+      expect(deliveries).toHaveLength(2)
+    },
+  )
 
   test('rotates a same-plan source revision and ignores the predecessor tick', async () => {
     const token = Buffer.alloc(32, 7).toString('base64url')

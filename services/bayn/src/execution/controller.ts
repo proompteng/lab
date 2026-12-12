@@ -394,10 +394,11 @@ export const executionControllerSuccessorSchedule = (
   Pick<ExecutionControllerState, 'nextDueAt' | 'marketEligibleAt' | 'marketDataWakeSuppressed'>,
   ExecutionControllerDecisionError
 > => {
-  const brokerReconciliationRetry =
+  const reconciliationOrAuthorityRetry =
     result.outcome._tag === ExecutionControllerOutcome.Blocked &&
     result.observation?.result === 'FAILURE' &&
     (result.observation.operation === 'reconcile' ||
+      (result.observation.operation === 'read-authority-slot' && result.observation.failure === 'context') ||
       (result.observation.operation === 'build-decision' &&
         result.observation.failure === 'market-data' &&
         result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT'))
@@ -427,19 +428,19 @@ export const executionControllerSuccessorSchedule = (
   }
   const brokerObservationPending =
     result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'BROKER_OBSERVATION_PENDING'
-  // An early broker wake can revalidate and still wait. Keep its existing future obligation instead
+  // An early broker or control wake can revalidate and still wait. Keep its existing future obligation instead
   // of restarting the backoff; a pass completing at or after that deadline establishes a new one.
   const dueAt =
-    (brokerReconciliationRetry || brokerObservationPending) &&
+    (reconciliationOrAuthorityRetry || brokerObservationPending) &&
     state.nextDueAt !== undefined &&
     state.nextDueAt > result.completedAt &&
     decodedNextDueAt.success !== undefined &&
     state.nextDueAt < decodedNextDueAt.success
       ? state.nextDueAt
       : decodedNextDueAt.success
-  // Market bursts cannot repair failed broker reconciliation. Honor its existing retry deadline,
-  // without inventing polling from a legacy delay; broker observations can still wake promptly.
-  const availableAt = brokerReconciliationRetry
+  // Market data cannot repair broker reconciliation or an authority-context restriction. Honor its deadline
+  // without inventing polling from a legacy delay; broker and control events can still wake promptly.
+  const availableAt = reconciliationOrAuthorityRetry
     ? dueAt
     : result.observation?.result !== 'SUCCESS'
       ? undefined
