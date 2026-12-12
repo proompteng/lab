@@ -770,7 +770,7 @@ describe('agents controller job-runtime module', () => {
       adapter: {
         type: 'codex-app-server',
         codex: {
-          model: 'gpt-6.2-sol',
+          model: 'gpt-6.3-astra',
           effort: 'high',
           sandbox: 'danger-full-access',
           approval: 'never',
@@ -1152,16 +1152,16 @@ describe('agents controller job-runtime module', () => {
 
   it('renders the private Ultra session and scoped MCP tokens without Kubernetes or Google credentials', async () => {
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
-    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'agents-ultra')
+    const namespace = 'agents'
+    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', namespace)
     const { kube, applied } = captureJobManifests()
     const manifests = readFileSync(
-      new URL('../../../../../argocd/applications/agents-ultra/agent.yaml', import.meta.url),
+      new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
       'utf8',
     )
     const provider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
-    const namespace = 'agents-ultra'
     await submitJobRun(
       kube as never,
       { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
@@ -1429,6 +1429,227 @@ describe('agents controller job-runtime module', () => {
       const job = applied.find((resource) => resource.kind === 'Job')
       const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
       expect(podSpec?.runtimeClassName).toBeUndefined()
+    }
+  })
+
+  it('propagates merged per-run outputArtifacts into explicit exec adapter configs including blank arrays and preserves owning precedence', async () => {
+    const { buildTemplateContext, renderOutputArtifacts, resolveAdapter } = await import('../../runner/spec')
+    const { resolveRunOutputArtifacts } = await import('./job-runtime')
+
+    // Case 1: explicit blank adapter.exec.outputArtifacts overrides top-level provider outputArtifacts
+    // while still propagating per-run outputArtifacts to both adapter.exec and providerSpec.
+    {
+      const { kube, applied } = captureJobManifests()
+      const parameters = {
+        outputArtifacts: JSON.stringify([{ name: 'scores', path: '/tmp/handoff/scores.json', key: 'scores.json' }]),
+      }
+      const agentRun = {
+        metadata: { name: 'exec-blank-run', uid: 'uid-blank', namespace: 'agents' },
+        spec: { agentRef: { name: 'exec-agent' }, parameters },
+      }
+      const providerSpec = {
+        binary: '/usr/local/bin/agent-runner',
+        outputArtifacts: [{ name: 'top-only', path: '/tmp/top.json', key: 'top.json' }],
+        adapter: {
+          type: 'exec',
+          exec: {
+            binary: '/bin/sh',
+            argsTemplate: ['-c', 'true'],
+            outputArtifacts: [],
+          },
+        },
+      }
+      await submitJobRun(
+        kube as never,
+        agentRun,
+        { metadata: { name: 'exec-agent' }, spec: {} },
+        { metadata: { name: 'exec-provider' }, spec: providerSpec },
+        { text: 'run exec blank' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+        { parameters },
+      )
+
+      const specConfigMap = applied.find(
+        (resource) =>
+          resource.kind === 'ConfigMap' &&
+          typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+      )
+      const data = specConfigMap?.data as Record<string, string>
+      const runSpec = JSON.parse(data['run.json']) as { artifacts: unknown[] }
+      const runnerSpec = JSON.parse(data['agent-runner.json']) as Record<string, unknown>
+      const expectedMerged = [
+        {
+          name: 'scores',
+          path: '/tmp/handoff/scores.json',
+          key: 'agentruns/agents/exec-blank-run/uid-blank/scores.json',
+        },
+      ]
+
+      expect(runSpec.artifacts).toEqual(expectedMerged)
+      expect(runnerSpec.providerSpec).toEqual({ outputArtifacts: expectedMerged })
+      expect((runnerSpec.adapter as { exec?: { outputArtifacts?: unknown[] } }).exec?.outputArtifacts).toEqual(
+        expectedMerged,
+      )
+      const resolved = resolveAdapter(runnerSpec as never)
+      expect(resolved.type).toBe('exec')
+      if (resolved.type !== 'exec') throw new Error('expected exec adapter')
+      expect(
+        renderOutputArtifacts(resolved.provider.outputArtifacts, buildTemplateContext(runnerSpec as never)),
+      ).toEqual(expectedMerged)
+    }
+
+    // Case 2: explicit non-empty adapter.exec.outputArtifacts overrides top-level provider outputArtifacts,
+    // preserves explicit keys/templates, and merges per-run overrides/additions consistently with resolveRunOutputArtifacts.
+    {
+      const { kube, applied } = captureJobManifests()
+      const parameters = {
+        stage: 'verify',
+        explicitKey: 'agentruns/agents/exec-explicit-run/uid-explicit/explicit.json',
+        outputArtifacts: JSON.stringify([
+          { name: 'shared', path: '/tmp/handoff/shared-override.json', key: 'shared-override.json' },
+          { name: 'per-run', path: '/tmp/handoff/per-run.json', key: 'per-run.json' },
+        ]),
+      }
+      const agentRun = {
+        metadata: { name: 'exec-explicit-run', uid: 'uid-explicit', namespace: 'agents' },
+        spec: { agentRef: { name: 'exec-agent' }, parameters },
+      }
+      const providerSpec = {
+        binary: '/usr/local/bin/agent-runner',
+        outputArtifacts: [{ name: 'top-only', path: '/tmp/top.json', key: 'top.json' }],
+        adapter: {
+          type: 'exec',
+          exec: {
+            binary: '/bin/sh',
+            argsTemplate: ['-c', 'true'],
+            outputArtifacts: [
+              { name: 'explicit-only', path: '/tmp/{{ inputs.stage }}/explicit.json', key: '{{ inputs.explicitKey }}' },
+              { name: 'shared', path: '/tmp/explicit-shared.json', key: 'explicit-shared.json' },
+            ],
+          },
+        },
+      }
+      await submitJobRun(
+        kube as never,
+        agentRun,
+        { metadata: { name: 'exec-agent' }, spec: {} },
+        { metadata: { name: 'exec-provider' }, spec: providerSpec },
+        { text: 'run exec explicit' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+        { parameters },
+      )
+
+      const specConfigMap = applied.find(
+        (resource) =>
+          resource.kind === 'ConfigMap' &&
+          typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+      )
+      const data = specConfigMap?.data as Record<string, string>
+      const runSpec = JSON.parse(data['run.json']) as { artifacts: unknown[] }
+      const runnerSpec = JSON.parse(data['agent-runner.json']) as Record<string, unknown>
+      const expectedRendered = [
+        {
+          name: 'explicit-only',
+          path: '/tmp/verify/explicit.json',
+          key: 'agentruns/agents/exec-explicit-run/uid-explicit/explicit.json',
+        },
+        {
+          name: 'shared',
+          path: '/tmp/handoff/shared-override.json',
+          key: 'agentruns/agents/exec-explicit-run/uid-explicit/shared-override.json',
+        },
+        {
+          name: 'per-run',
+          path: '/tmp/handoff/per-run.json',
+          key: 'agentruns/agents/exec-explicit-run/uid-explicit/per-run.json',
+        },
+      ]
+      const expectedRunnerMerged = [
+        {
+          name: 'explicit-only',
+          path: '/tmp/{{ inputs.stage }}/explicit.json',
+          key: '{{ inputs.explicitKey }}',
+        },
+        expectedRendered[1],
+        expectedRendered[2],
+      ]
+
+      expect(runSpec.artifacts).toEqual(expectedRendered)
+      expect(runnerSpec.providerSpec).toEqual({ outputArtifacts: expectedRunnerMerged })
+      expect((runnerSpec.adapter as { exec?: { outputArtifacts?: unknown[] } }).exec?.outputArtifacts).toEqual(
+        expectedRunnerMerged,
+      )
+      const { declaredArtifacts } = resolveRunOutputArtifacts(
+        providerSpec,
+        buildRunSpecContext(agentRun, { metadata: { name: 'exec-agent' }, spec: {} }, {}, parameters, null, null),
+        parameters,
+      )
+      expect(declaredArtifacts).toEqual(expectedRendered)
+
+      const resolved = resolveAdapter(runnerSpec as never)
+      expect(resolved.type).toBe('exec')
+      if (resolved.type !== 'exec') throw new Error('expected exec adapter')
+      expect(
+        renderOutputArtifacts(resolved.provider.outputArtifacts, buildTemplateContext(runnerSpec as never)),
+      ).toEqual(expectedRendered)
+    }
+
+    // Case 3: default exec adapter (no explicit adapter object) propagates merged declarations consistently.
+    {
+      const { kube, applied } = captureJobManifests()
+      const parameters = {
+        outputArtifacts: JSON.stringify([{ name: 'per-run', path: '/tmp/handoff/per-run.json', key: 'per-run.json' }]),
+      }
+      const agentRun = {
+        metadata: { name: 'exec-default-run', uid: 'uid-default', namespace: 'agents' },
+        spec: { agentRef: { name: 'exec-agent' }, parameters },
+      }
+      await submitJobRun(
+        kube as never,
+        agentRun,
+        { metadata: { name: 'exec-agent' }, spec: {} },
+        {
+          metadata: { name: 'exec-default-provider' },
+          spec: {
+            binary: '/usr/local/bin/custom-exec',
+            outputArtifacts: [{ name: 'provider-default', path: '/tmp/default.json', key: 'default.json' }],
+          },
+        },
+        { text: 'run exec default' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+        { parameters },
+      )
+
+      const specConfigMap = applied.find(
+        (resource) =>
+          resource.kind === 'ConfigMap' &&
+          typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+      )
+      const data = specConfigMap?.data as Record<string, string>
+      const runnerSpec = JSON.parse(data['agent-runner.json']) as Record<string, unknown>
+      const expected = [
+        { name: 'provider-default', path: '/tmp/default.json', key: 'default.json' },
+        {
+          name: 'per-run',
+          path: '/tmp/handoff/per-run.json',
+          key: 'agentruns/agents/exec-default-run/uid-default/per-run.json',
+        },
+      ]
+      expect(runnerSpec.providerSpec).toEqual({ outputArtifacts: expected })
+      expect((runnerSpec.adapter as { exec?: { outputArtifacts?: unknown[] } }).exec?.outputArtifacts).toEqual(expected)
+      const resolved = resolveAdapter(runnerSpec as never)
+      expect(resolved.type).toBe('exec')
+      if (resolved.type !== 'exec') throw new Error('expected exec adapter')
+      expect(resolved.provider.outputArtifacts).toEqual(expected)
     }
   })
 })

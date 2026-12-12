@@ -85,14 +85,6 @@
       "sources": ["https://github.com/proompteng/lab/pull/16358", "https://github.com/proompteng/lab/pull/16394"]
     },
     {
-      "name": "CNPG",
-      "description": "CloudNativePG manages bayn-db PostgreSQL. The reviewed cluster specifies 2 instances and requires 1 synchronous standby. bayn-db-ro selects replicas only; do not substitute the primary-only bayn-db-rw service for an evidence read.",
-      "sources": [
-        "https://github.com/proompteng/lab/blob/1894542123c9254e1703c8ee3b082f2c91415f49/argocd/applications/bayn/postgres-cluster.yaml",
-        "https://github.com/proompteng/lab/pull/16392"
-      ]
-    },
-    {
       "name": "OrderChurn",
       "description": "Counts distinct broker orders at their latest retained status, grouped by the New York date of their first retained update. Cancel ratio is canceled divided by filled plus canceled. Orders per filled intent divides intent-bound orders by distinct bound intents with any broker-reported execution. No eligible denominator means unknown.",
       "sources": [
@@ -201,7 +193,7 @@
     },
     {
       "key": "standby-only",
-      "description": "Auto Ontology may read only bayn-db-ro on TCP 5432 with an approved SELECT-only audit identity. Require pg_is_in_recovery() = true. Never fall back to bayn-db-rw, reuse the execution secret, or write Bayn data.",
+      "description": "CloudNativePG runs bayn-db with two instances and requires one synchronous standby. Auto Ontology may read only bayn-db-ro on TCP 5432 with an approved SELECT-only audit identity. Require pg_is_in_recovery() = true. Never fall back to bayn-db-rw, reuse the execution secret, or write Bayn data.",
       "searchTerm": "position_snapshots",
       "sources": [
         "https://github.com/proompteng/lab/pull/16392",
@@ -295,6 +287,16 @@
         "https://github.com/proompteng/lab/blob/262ef0239e1893dd1aa221fa177139a9090290ec/services/bayn/src/market-data/streaming/snapshot.ts#L117-L127",
         "https://github.com/proompteng/lab/blob/262ef0239e1893dd1aa221fa177139a9090290ec/services/bayn/src/cycle/store/observability.ts#L566-L581",
         "https://github.com/proompteng/lab/pull/16326"
+      ]
+    },
+    {
+      "key": "verified-inference-cost-coverage",
+      "description": "Verify the posted inference ledger prefix, coverage of every inference stage, and the reconciled provider invoice independently. Report missing metering as unknown. Bind invoices and allocations to the account and session being evaluated. Keep fully costed P&L unresolved until each operating cost category has complete evidence.",
+      "searchTerm": "research_experiments",
+      "sources": [
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/inference-cost-command.ts#L109-L139",
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/inference-expense.ts#L758-L772",
+        "https://github.com/proompteng/lab/blob/e840eb215c76c8c05c754d8da365de36a4f195bb/services/bayn/src/operating-costs.ts#L274-L314"
       ]
     }
   ],

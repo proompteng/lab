@@ -23,12 +23,6 @@ type KeycloakClientRepresentation = {
   attributes?: Record<string, string>
 }
 
-const requireEnv = (key: string): string => {
-  const value = process.env[key]?.trim()
-  if (!value) throw new Error(`Missing required env var ${key}`)
-  return value
-}
-
 const run = async (cmd: string[], stdin?: string): Promise<string> => {
   const proc = Bun.spawn(cmd, {
     stdin: 'pipe',
@@ -183,9 +177,7 @@ export const main = async () => {
   existing.publicClient = false
   existing.enabled = true
   existing.protocol = 'openid-connect'
-  existing.attributes = {
-    ...(existing.attributes ?? {}),
-  }
+  existing.attributes = { ...existing.attributes }
   // Explicitly disable PKCE for this client.
   existing.attributes['pkce.code.challenge.required'] = 'false'
   existing.attributes['pkce.code.challenge.method'] = ''

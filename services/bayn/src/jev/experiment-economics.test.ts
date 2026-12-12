@@ -13,6 +13,13 @@ import { calculateReplayInferenceCosts } from '../intraday-replay/inference-cost
 import { applyReplayFill, createReplayLedger } from '../intraday-replay/ledger'
 import { retainedReplayFixture } from '../testing/retained-replay-fixture'
 import { BacktestComparisonInputSchema, BacktestIssue } from '../intraday-replay/backtest'
+import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
+import {
+  frozenFreshAnchorDefinitionSha256,
+  frozenFreshAnchorEffectiveFromLocalTime,
+  frozenFreshAnchorTimeZone,
+  replayFreshAnchorControlSchemaVersion,
+} from '../target-planner/fresh-anchor-control'
 import { replayTestInstruments } from '../testing/replay-instruments'
 import { nativeJevFixture, nativeJevInference } from './native.test-support'
 import { makeJevTradingSignalRequest } from './trading-signals'
@@ -901,3 +908,47 @@ test('comparison command reads complete digest-bound native files above 256 MiB 
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 }, 15_000)
+
+test('instruction-variant economics reject native reports bound to replay entrySizingControl', () => {
+  const baseline = nativeReportFixture()
+  expect(Result.isSuccess(project(baseline))).toBe(true)
+  const { reportHash: _reportHash, comparisonInputHash: _comparisonHash, comparisonInput, ...rest } = baseline
+  const controlledComparisonInput = Schema.decodeUnknownSync(BacktestComparisonInputSchema)({
+    ...comparisonInput,
+    entrySizingControl: {
+      schemaVersion: replayEntrySizingControlSchemaVersion,
+      timeZone: 'America/New_York',
+      sessions: [{ sessionDate: '2026-09-04', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+    },
+  })
+  const controlledMaterial = {
+    ...rest,
+    comparisonInput: controlledComparisonInput,
+    comparisonInputHash: hash(controlledComparisonInput),
+  }
+  const controlledReport = { ...controlledMaterial, reportHash: hash(controlledMaterial) }
+  expect(Result.isFailure(project(controlledReport))).toBe(true)
+})
+
+test('instruction-variant economics reject native reports bound to replay freshAnchorControl', () => {
+  const baseline = nativeReportFixture()
+  expect(Result.isSuccess(project(baseline))).toBe(true)
+  const { reportHash: _reportHash, comparisonInputHash: _comparisonHash, comparisonInput, ...rest } = baseline
+  const controlledComparisonInput = Schema.decodeUnknownSync(BacktestComparisonInputSchema)({
+    ...comparisonInput,
+    freshAnchorControl: {
+      schemaVersion: replayFreshAnchorControlSchemaVersion,
+      definitionSha256: frozenFreshAnchorDefinitionSha256,
+      timeZone: frozenFreshAnchorTimeZone,
+      effectiveFromLocalTime: frozenFreshAnchorEffectiveFromLocalTime,
+      sessions: ['2026-09-04'],
+    },
+  })
+  const controlledMaterial = {
+    ...rest,
+    comparisonInput: controlledComparisonInput,
+    comparisonInputHash: hash(controlledComparisonInput),
+  }
+  const controlledReport = { ...controlledMaterial, reportHash: hash(controlledMaterial) }
+  expect(Result.isFailure(project(controlledReport))).toBe(true)
+})

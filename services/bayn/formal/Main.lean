@@ -684,6 +684,7 @@ def evaluate (json : Json) : Except String Json := do
     return toJson (sourceWaitReconciliationReusable
       (← json.getObjValAs? Bool "exact") (← json.getObjValAs? Bool "accounting")
       (← json.getObjValAs? Bool "sameGeneration") (← json.getObjValAs? Bool "sameVersion")
+      (← json.getObjValAs? Bool "sameCut") (← json.getObjValAs? Bool "sameReconciliation")
       (← json.getObjValAs? Bool "flat") (← json.getObjValAs? Bool "clearMutations")
       (← json.getObjValAs? Bool "clearOrders") (← readInteger json "oldest")
       (← readInteger json "newest") (← readInteger json "now") (← readInteger json "maximumAge"))

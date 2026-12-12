@@ -36,7 +36,8 @@ import { Cause, Context, Data, Effect, Exit, Layer, ManagedRuntime, Option } fro
 import { ensureFileDirectory } from '../../scripts/codex/lib/fs'
 import { AGENT_RUNNER_RESULT_PREVIEW_CHARS, type AgentRunnerResultPreview } from '../runner-result'
 
-import { RUNNER_LOG_SUFFIX, type RunnerTelemetry } from '../runner-telemetry'
+import { withDerivedRunnerLogKey } from '../runner-artifacts'
+import { type RunnerTelemetry } from '../runner-telemetry'
 import { encodeRunnerStatus } from '../runner-status'
 import {
   isGitHubCloneBaseUrl,
@@ -944,16 +945,6 @@ export const resolveCodexBinaryPath = (
   )
 }
 
-const renderOptionalTemplate = (
-  template: string | undefined,
-  spec: AgentRunnerSpec,
-  runPayload: AgentRunPayload,
-): string | null => {
-  if (!template) return null
-  const rendered = renderTemplate(template, buildRuntimeTemplateContext(spec, runPayload))
-  return nonBlankStringPreserve(rendered)
-}
-
 const buildRuntimeTemplateContext = (spec: AgentRunnerSpec, runPayload: AgentRunPayload) => ({
   ...buildTemplateContext(spec),
   run: runPayload,
@@ -982,12 +973,8 @@ const renderThreadConfig = (
   return isRecord(rendered) ? rendered : threadConfig
 }
 
-const resolvePrompt = (
-  spec: AgentRunnerSpec,
-  adapter: CodexAppServerAdapterConfig,
-  runPayload: AgentRunPayload,
-): string => {
-  const adapterPrompt = renderOptionalTemplate(adapter.prompt, spec, runPayload)
+const resolvePrompt = (adapter: CodexAppServerAdapterConfig): string => {
+  const adapterPrompt = nonBlankStringPreserve(adapter.prompt)
   if (adapterPrompt) return adapterPrompt
 
   throw new CodexRunnerInputError({
@@ -996,13 +983,9 @@ const resolvePrompt = (
   })
 }
 
-const resolvePromptEffect = (
-  spec: AgentRunnerSpec,
-  adapter: CodexAppServerAdapterConfig,
-  runPayload: AgentRunPayload,
-) =>
+const resolvePromptEffect = (adapter: CodexAppServerAdapterConfig) =>
   Effect.try({
-    try: () => resolvePrompt(spec, adapter, runPayload),
+    try: () => resolvePrompt(adapter),
     catch: (cause) =>
       cause instanceof CodexRunnerInputError
         ? cause
@@ -1036,14 +1019,14 @@ const assertSystemPromptHash = (contents: string, adapter: CodexAppServerAdapter
 
 export const readRunnerSystemPrompt = async (
   adapter: Pick<CodexAppServerAdapterConfig, 'baseInstructions' | 'systemPromptPath' | 'systemPromptExpectedHash'>,
-  spec: AgentRunnerSpec,
+  _spec: AgentRunnerSpec,
   runPayload: AgentRunPayload,
   signal?: AbortSignal,
 ): Promise<string | null> => {
-  const rendered = renderOptionalTemplate(adapter.baseInstructions, spec, runPayload)
-  if (rendered) {
-    assertSystemPromptHash(rendered, adapter, 'adapter.baseInstructions')
-    return rendered
+  const baseInstructions = nonBlankStringPreserve(adapter.baseInstructions)
+  if (baseInstructions) {
+    assertSystemPromptHash(baseInstructions, adapter, 'adapter.baseInstructions')
+    return baseInstructions
   }
 
   const systemPromptPath = resolveSystemPromptPath(adapter)
@@ -1341,9 +1324,9 @@ const runCodexAppServerAdapterEffect = ({
     })
     yield* throwIfCancelledEffect(options.abortSignal)
 
-    const prompt = yield* resolvePromptEffect(spec, adapter, runPayload)
+    const prompt = yield* resolvePromptEffect(adapter)
     const baseInstructions = yield* readSystemPromptInstructionsEffect(adapter, spec, runPayload, options.abortSignal)
-    const developerInstructions = renderOptionalTemplate(adapter.developerInstructions, spec, runPayload)
+    const developerInstructions = nonBlankStringPreserve(adapter.developerInstructions)
     const goal = mergeGoals(normalizeGoal(runPayload.goal), spec.goal, adapter.goal)
     const binaryPath = resolveCodexBinaryPath(adapter)
 
@@ -1718,12 +1701,7 @@ export const runCodexAppServerAdapter = async (
           return new CodexRunnerLogError({ operation: 'close-log', path: logPath, cause })
         }
       }
-      const resultKey = state.outputArtifacts.find((artifact) => artifact.name === 'runner-result')?.key
-      if (resultKey && logPath) {
-        state.outputArtifacts = state.outputArtifacts.map((artifact) =>
-          artifact.name === 'runner-log' ? { ...artifact, key: `${resultKey}${RUNNER_LOG_SUFFIX}` } : artifact,
-        )
-      }
+      state.outputArtifacts = withDerivedRunnerLogKey(state.outputArtifacts, Boolean(logPath))
       const upload = options.uploadArtifacts ?? uploadOutputArtifacts
       const uploadMatching = async (isLog: boolean, uploadSignal: AbortSignal) => {
         const artifacts = state.outputArtifacts.filter((artifact) => (artifact.name === 'runner-log') === isLog)

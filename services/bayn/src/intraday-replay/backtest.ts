@@ -3,9 +3,12 @@ import { InferenceRateCardSchema } from '../inference-costs'
 import { ReplayInstrumentsSchema } from './execution-core'
 import { currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { alpacaRestReplayReceiptVersion } from '../market-data/alpaca-history/model'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { defaultJevProtocolDocument, type JevProtocol } from '../jev/protocol'
 import { jevInstructions } from '../jev/instructions'
 import { decodeJevBatchPlan, decodeJevBatchResult } from '../jev/batch'
+import { ReplayEntrySizingControlSchema } from '../target-planner/entry-sizing-control'
+import { ReplayFreshAnchorControlSchema } from '../target-planner/fresh-anchor-control'
+import { readReplayFreshAnchorReportEvidence } from './fresh-anchor-witness'
 import type { ReplayBrokerEvidenceConfig } from './broker-checkpoint'
 
 import { OperationDeadlineClock, operationTimeoutOrElse } from '../operation-timeout'
@@ -23,7 +26,11 @@ import { normalizeMarketCalendarResult, normalizeRetainedAssetResult } from '../
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { EmbeddedBuildMetadataSchema, embeddedBuildMetadata } from '../build'
 import { BrokerAccess, ExecutionStrategyIdentitySchema, noCapitalAuthority } from '../execution/authority'
-import { resolveExecutionRiskPolicy } from '../execution/risk-policy'
+import { resolveExecutionRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
+import { researchCapitalGrantGenerationFromRow } from '../db/execution-store/authority-shared'
+import { decodeAuthorityGenerationRows } from '../db/execution-store/rows'
+import { readSystemDecisionAdmissions, readSystemMutationEvidence } from '../system-assessment/capture-queries'
+import { readSystemProtectionIntents } from '../system-assessment/execution-capture'
 import { causeSummary } from '../broker/alpaca-mutations/model'
 import { makeRuntimeProvenanceResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
@@ -206,7 +213,7 @@ const inferenceFields = {
   maximumCalls: PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(1_000_000)),
 }
 
-const RetainedReplayOpeningRiskSchema = Schema.Struct({
+export const RetainedReplayOpeningRiskSchema = Schema.Struct({
   accountId: StrictNonEmptyStringSchema,
   policyHash: Sha256Schema,
   evidenceSha256: Sha256Schema,
@@ -215,6 +222,7 @@ const RetainedReplayOpeningRiskSchema = Schema.Struct({
   peakEquityMicros: PositiveMicrosSchema,
   dailyTradedNotionalMicros: Schema.Literal('0'),
 })
+export type RetainedReplayOpeningRisk = typeof RetainedReplayOpeningRiskSchema.Type
 
 export const BacktestInputV11Schema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest.v11'),
@@ -237,6 +245,8 @@ export const BacktestInputV11Schema = Schema.Struct({
   equityExecutionTape: Schema.optionalKey(EquityExecutionTapeReferenceSchema),
   openingCashMicros: PositiveMicrosSchema,
   retainedOpeningRisk: Schema.optionalKey(RetainedReplayOpeningRiskSchema),
+  entrySizingControl: Schema.optionalKey(ReplayEntrySizingControlSchema),
+  freshAnchorControl: Schema.optionalKey(ReplayFreshAnchorControlSchema),
   fractionalTrading: Schema.Boolean,
   equityShortAccount: Schema.optionalKey(
     Schema.Struct({
@@ -278,6 +288,7 @@ export const BacktestInputV13Schema = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.backtest.v13'),
   strategyBinding: ResearchStrategyBindingSchema,
   alphaBaselinePreparations: Schema.Array(PreparedAlphaBaselineSourceSchema),
+  regularSessionReporting: Schema.optionalKey(Schema.Literal(true)),
 })
 const BacktestInputV14Schema = Schema.Struct({
   ...BacktestInputV11Schema.fields,
@@ -327,10 +338,10 @@ export const backtestComparisonInput = (input: typeof BacktestInputSchema.Type) 
   return comparison
 }
 
-export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
+const prepareReplayInput = (input: unknown, sourceReceipt: BacktestSourceReceipt, registeredProtocol?: JevProtocol) =>
   Result.gen(function* () {
     const supplied = yield* Schema.decodeUnknownResult(BacktestInputSchema, strictParseOptions)(input)
-    const baselineProtocol = yield* loadSharedJevProtocol()
+    const baselineProtocol = registeredProtocol ?? (yield* loadSharedJevProtocol())
     const strategyBinding =
       supplied.schemaVersion !== 'bayn.backtest.v11'
         ? yield* validateResearchStrategyBinding(supplied.strategyBinding)
@@ -398,50 +409,16 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
           new ReplayBrokerFailure({ message: 'Retained inference differs from the replay source, policy or interval' }),
         )
     }
-    const activePolicy = yield* loadActiveStrategyProtocol()
-    const activeParameterHash = yield* canonicalHashV1Result(activePolicy)
     if (decoded.jevInstructionsHash !== (yield* canonicalHashV1Result(jevInstructions)))
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Replay instructions differ from its compiled executable' }),
       )
-    const executableIdentity =
-      supplied.schemaVersion === 'bayn.backtest.v11'
-        ? yield* nativeReplayPolicyIdentity(JevResearchPolicy.Candidate, baselineProtocol)
-        : yield* nativeReplayStrategyIdentity(
-            JevResearchPolicy.Candidate,
-            yield* makeResearchStrategyBinding({
-              engine: ResearchStrategyEngine.PureEtf,
-              parameters: yield* loadPureEtfPolicy(),
-            }),
-            baselineProtocol,
-          )
     if (
       decoded.build.strategyBehaviorHash !== policyIdentity.strategy.behaviorHash ||
       decoded.build.strategyParameterHash !== policyIdentity.strategy.parameterHash
     )
       return yield* Result.fail(
         new ReplayBrokerFailure({ message: 'Replay must use the unchanged source-controlled strategy' }),
-      )
-    const allowedEmbeddedBuilds = [
-      yield* canonicalHashV1Result({
-        sourceRevision: decoded.build.sourceRevision,
-        imageRepository: decoded.build.imageRepository,
-        strategyBehaviorHash: activeStrategyBehaviorHash,
-        strategyParameterHash: activeParameterHash,
-      }),
-      yield* canonicalHashV1Result({
-        sourceRevision: decoded.build.sourceRevision,
-        imageRepository: decoded.build.imageRepository,
-        strategyBehaviorHash: executableIdentity.strategy.behaviorHash,
-        strategyParameterHash: executableIdentity.strategy.parameterHash,
-      }),
-    ]
-    if (
-      embeddedBuildMetadata !== undefined &&
-      !allowedEmbeddedBuilds.includes(yield* canonicalHashV1Result(embeddedBuildMetadata))
-    )
-      return yield* Result.fail(
-        new ReplayBrokerFailure({ message: 'Replay build differs from the executable embedded build' }),
       )
     const protocol = baselineProtocol
     const parameterHash = policyIdentity.strategy.parameterHash
@@ -562,6 +539,57 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       .flatMap((day) => day.providerSessions)
       .map((session) => ({ date: session.date, openAt: session.regularOpenAt, closeAt: session.regularCloseAt }))
       .filter((session) => Date.parse(session.openAt) >= openMs && Date.parse(session.closeAt) <= closeMs)
+    const regularSessionReporting =
+      decoded.schemaVersion === 'bayn.backtest.v13' && decoded.regularSessionReporting === true
+    if (
+      regularSessionReporting &&
+      (latencyStress !== null ||
+        brokerSessions[0]?.openAt !== decoded.interval.startAt ||
+        brokerSessions.at(-1)?.closeAt !== decoded.interval.endAt)
+    )
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Regular-session reporting requires the complete native equity window' }),
+      )
+    const entrySizingControl = decoded.entrySizingControl
+    const freshAnchorControl = decoded.freshAnchorControl
+    if (entrySizingControl !== undefined && freshAnchorControl !== undefined)
+      return yield* Result.fail(
+        new ReplayBrokerFailure({
+          message: 'Replay cannot combine entrySizingControl and freshAnchorControl',
+        }),
+      )
+    if (entrySizingControl !== undefined) {
+      const replaySessionDates = new Set(brokerSessions.map((session) => session.date))
+      if (
+        decoded.latencyStress !== null ||
+        decoded.schemaVersion === 'bayn.backtest.v14' ||
+        (decoded.policy !== JevResearchPolicy.Candidate && decoded.policy !== JevResearchPolicy.Incumbent) ||
+        (strategyBinding !== null && strategyBinding.engine !== ResearchStrategyEngine.Jev) ||
+        entrySizingControl.sessions.some((rule) => !replaySessionDates.has(rule.sessionDate))
+      )
+        return yield* Result.fail(
+          new ReplayBrokerFailure({
+            message:
+              'Replay entry sizing control requires an unregistered Jev replay and session rules inside its broker sessions',
+          }),
+        )
+    }
+    if (freshAnchorControl !== undefined) {
+      const replaySessionDates = new Set(brokerSessions.map((session) => session.date))
+      if (
+        decoded.latencyStress !== null ||
+        decoded.schemaVersion === 'bayn.backtest.v14' ||
+        decoded.policy !== JevResearchPolicy.Candidate ||
+        (strategyBinding !== null && strategyBinding.engine !== ResearchStrategyEngine.Jev) ||
+        freshAnchorControl.sessions.some((sessionDate) => !replaySessionDates.has(sessionDate))
+      )
+        return yield* Result.fail(
+          new ReplayBrokerFailure({
+            message:
+              'Replay fresh-anchor control requires an unregistered Candidate Jev replay and sessions inside its broker sessions',
+          }),
+        )
+    }
     const modeledAlpha =
       supplied.schemaVersion === 'bayn.backtest.v14'
         ? yield* prepareModeledReplayAlphaBaselines(supplied.strategyBinding, sourceReceipt, brokerSessions)
@@ -618,7 +646,8 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       assets,
       identity,
       openingRisk,
-      reportingWindows: registeredWindows ?? sessions,
+      reportingWindows: regularSessionReporting ? brokerSessions : (registeredWindows ?? sessions),
+      regularSessionReporting,
       latencyStress,
       strategyBinding,
       alphaBaselineSources,
@@ -628,34 +657,114 @@ export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceRec
       brokerSessions,
       openMs,
       closeMs,
-      buildEvidence: {
-        sourceRevision: decoded.build.sourceRevision,
-        imageRepository: decoded.build.imageRepository,
-        declaredImageDigest: decoded.build.imageDigest,
-        imageDigestVerification: 'unverified-input' as const,
-        strategyBehaviorHash: decoded.build.strategyBehaviorHash,
-        strategyParameterHash: decoded.build.strategyParameterHash,
-        executableStrategy: executableIdentity.strategy,
-        sourceAndStrategyVerification:
-          embeddedBuildMetadata === undefined ? ('configured' as const) : ('embedded' as const),
-      },
       runtimeBuild: {
         ...decoded.build,
         strategyParameterHash: parameterHash,
         verification: embeddedBuildMetadata === undefined ? ('development-configured' as const) : ('embedded' as const),
       },
+      provenance,
+    }
+  })
+
+export const prepareBacktest = (input: unknown, sourceReceipt: BacktestSourceReceipt) =>
+  Result.gen(function* () {
+    const { provenance, ...prepared } = yield* prepareReplayInput(input, sourceReceipt)
+    const {
+      protocol,
+      strategyBinding,
+      input: { policy, build, schemaVersion },
+    } = prepared
+    const executableIdentity =
+      schemaVersion === 'bayn.backtest.v11'
+        ? yield* nativeReplayPolicyIdentity(JevResearchPolicy.Candidate, protocol)
+        : yield* nativeReplayStrategyIdentity(
+            JevResearchPolicy.Candidate,
+            yield* makeResearchStrategyBinding({
+              engine: ResearchStrategyEngine.PureEtf,
+              parameters: yield* loadPureEtfPolicy(),
+            }),
+            protocol,
+          )
+    const allowedEmbeddedBuilds = [
+      yield* canonicalHashV1Result({
+        sourceRevision: build.sourceRevision,
+        imageRepository: build.imageRepository,
+        strategyBehaviorHash: activeStrategyBehaviorHash,
+        strategyParameterHash: yield* canonicalHashV1Result(yield* loadActiveStrategyProtocol()),
+      }),
+      yield* canonicalHashV1Result({
+        sourceRevision: build.sourceRevision,
+        imageRepository: build.imageRepository,
+        strategyBehaviorHash: executableIdentity.strategy.behaviorHash,
+        strategyParameterHash: executableIdentity.strategy.parameterHash,
+      }),
+    ]
+    if (
+      embeddedBuildMetadata !== undefined &&
+      !allowedEmbeddedBuilds.includes(yield* canonicalHashV1Result(embeddedBuildMetadata))
+    )
+      return yield* Result.fail(
+        new ReplayBrokerFailure({ message: 'Replay build differs from the executable embedded build' }),
+      )
+    return {
+      ...prepared,
+      buildEvidence: {
+        sourceRevision: build.sourceRevision,
+        imageRepository: build.imageRepository,
+        declaredImageDigest: build.imageDigest,
+        imageDigestVerification: 'unverified-input' as const,
+        strategyBehaviorHash: build.strategyBehaviorHash,
+        strategyParameterHash: build.strategyParameterHash,
+        executableStrategy: executableIdentity.strategy,
+        sourceAndStrategyVerification:
+          embeddedBuildMetadata === undefined ? ('configured' as const) : ('embedded' as const),
+      },
       strategy: isAlphaBinding(strategyBinding)
         ? makeIntradayAlphaRuntime(strategyBinding.parameters, provenance)
-        : decoded.policy === JevResearchPolicy.Ablation
+        : policy === JevResearchPolicy.Ablation
           ? makeEntryAblationRuntime(makeEntryAblationPolicy(protocol), provenance)
-          : decoded.policy === JevResearchPolicy.Momentum
+          : policy === JevResearchPolicy.Momentum
             ? makeRepeatedMomentumRuntime(makeRepeatedMomentumPolicy(protocol), provenance)
             : makeJevStrategyRuntime(protocol, provenance),
     }
   })
 export type PreparedBacktest = Result.Result.Success<ReturnType<typeof prepareBacktest>>
 
-export const backtestBrokerEvidenceConfig = (prepared: PreparedBacktest) =>
+type BacktestBrokerInput = Pick<PreparedBacktest, 'input' | 'runId' | 'protocol' | 'assets'>
+
+/** Reconstruct the producer's state from a preregistered Jev protocol without enabling a replay runtime. */
+export const reproduceRegisteredJevBacktest = (
+  input: typeof BacktestInputV13Schema.Type,
+  sourceReceipt: BacktestSourceReceipt,
+  registeredProtocol: JevProtocol,
+) =>
+  prepareReplayInput(input, sourceReceipt, registeredProtocol).pipe(
+    Result.map(
+      ({
+        input,
+        runId,
+        protocol,
+        assets,
+        identity,
+        openingRisk,
+        policyIdentity,
+        equityExecutionTapeScope,
+        reportingWindows,
+      }) => ({
+        input,
+        runId,
+        protocol,
+        assets,
+        identity,
+        openingRisk,
+        policyIdentity,
+        equityExecutionTapeScope,
+        reportingWindows,
+      }),
+    ),
+  )
+
+export const backtestBrokerEvidenceConfig = (prepared: BacktestBrokerInput) =>
   canonicalHashV1Result(prepared.input.source).pipe(
     Result.map(
       (sourceManifestHash): ReplayBrokerEvidenceConfig => ({
@@ -869,6 +978,12 @@ export const runBacktest = (
     const runtime = yield* makeReplayExecutionRuntime({
       decisionTrigger: prepared.input.schemaVersion === 'bayn.backtest.v11' ? 'polling' : 'streaming',
       ...(prepared.openingRisk === undefined ? {} : { openingRisk: prepared.openingRisk }),
+      ...(prepared.input.entrySizingControl === undefined
+        ? {}
+        : { entrySizingControl: prepared.input.entrySizingControl }),
+      ...(prepared.input.freshAnchorControl === undefined
+        ? {}
+        : { freshAnchorControl: prepared.input.freshAnchorControl }),
       ...(strategyBinding === null
         ? {}
         : {
@@ -1009,6 +1124,10 @@ export const runBacktest = (
       prepared.reportingWindows,
       (session) =>
         Effect.gen(function* () {
+          const finalWindow =
+            prepared.regularSessionReporting === true ||
+            prepared.latencyStress !== null ||
+            session === prepared.reportingWindows.at(-1)
           let valuationFailureCount = 0
           const firstCallIndex = inferenceCalls.length
           if (allocatedDataCost !== null) accruedKnownDataCost += BigInt(allocatedDataCost)
@@ -1049,7 +1168,7 @@ export const runBacktest = (
             advanceTo,
             Math.max(nextPollAtMs, Date.parse(session.openAt), yield* Clock.currentTimeMillis),
             Date.parse(session.closeAt),
-            prepared.latencyStress !== null || session === prepared.reportingWindows.at(-1),
+            finalWindow,
           )
           nextPollAtMs = schedule.nextPollAtMs
           const closingEquity = yield* broker.valuationAt(session.closeAt)
@@ -1065,7 +1184,7 @@ export const runBacktest = (
             prepared.input.inference.costs,
           )
           const assessed = assessBacktestSession({
-            finalWindow: prepared.latencyStress !== null || session === prepared.reportingWindows.at(-1),
+            finalWindow,
             failedPassCount: schedule.failedPassCount,
             unavailableDecisionPassCount: schedule.unavailableDecisionPassCount,
             valuationFailureCount,
@@ -1150,6 +1269,41 @@ export const runBacktest = (
       const closingDecisions = yield* Effect.forEach(closingRows, ({ document }) =>
         Effect.fromResult(decodeExecutionCycleClosureResult(document)),
       )
+      const generationRows = yield* sql<Record<string, unknown>>`
+        SELECT
+          generation_hash, activation_schema_version, previous_generation_hash, maximum,
+          authority_version::text AS authority_version,
+          broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment,
+          qualification_run_id,
+          qualification_lock_id, qualification_result_hash, protocol_hash,
+          qualification_execution_policy_hash, qualification_source_revision,
+          qualification_image_repository, qualification_image_digest,
+          activation_source_revision, activation_image_repository, activation_image_digest,
+          strategy_name, strategy_behavior_hash, strategy_parameter_hash,
+          strategy_parameter_schema_version, account_id, risk_policy_hash, proof_plan_hash,
+          reconciliation_id, reconciliation_content_hash, research_plan_hash, strategy_protocol_hash, activated_at
+        FROM authority_generations
+        WHERE account_id = ${broker.accountId} AND maximum = 'PAPER'
+        ORDER BY authority_version ASC, generation_hash ASC
+      `.pipe(Effect.flatMap(decodeAuthorityGenerationRows))
+      const authorityGenerations = yield* Effect.forEach(generationRows, researchCapitalGrantGenerationFromRow)
+      const riskPolicy = yield* Effect.fromResult(
+        strategyExecutionRiskPolicy(
+          prepared.identity.accountId,
+          prepared.strategy,
+          prepared.identity.environment,
+          prepared.openingRisk?.riskPolicyHash,
+        ),
+      )
+      const admissionClockRows = yield* Schema.decodeUnknownEffect(
+        Schema.Array(Schema.Struct({ asOf: UtcInstantSchema })),
+      )(
+        yield* sql`SELECT to_char((date_trunc('milliseconds', clock_timestamp()) + interval '1 millisecond') AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "asOf"`,
+      )
+      const admissionAsOf = admissionClockRows[0]?.asOf
+      if (admissionAsOf === undefined)
+        return yield* new ReplayBrokerFailure({ message: 'Replay database admission clock is unavailable' })
       // Preserve PostgreSQL numeric text, including 128-bit TigerBeetle IDs, without binary64 conversion.
       const accountingTransactions = yield* sql<{ json: string }>`
       SELECT row_to_json(txn)::text AS json FROM accounting_transactions AS txn
@@ -1281,6 +1435,39 @@ export const runBacktest = (
               schemaVersion: 'bayn.backtest-report.v13' as const,
               brokerState: summarizeReplayBrokerState(brokerState),
             }
+      const simulatedAsOf =
+        brokerEvidence.schemaVersion === 'bayn.backtest-report.v13'
+          ? utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
+          : brokerEvidence.brokerCheckpoint.observedAt
+      const protectionIntents = (yield* Effect.forEach(authorityGenerations, (generation) =>
+        readSystemProtectionIntents(
+          {
+            accountId: broker.accountId,
+            generationHash: generation.generationHash,
+            firstSession: '1970-01-01',
+            lastSession: '9999-12-31',
+            asOf: simulatedAsOf,
+          },
+          riskPolicy.maxBrokerStateAgeMs,
+        ),
+      )).flat()
+      const mutations = (yield* Effect.forEach(authorityGenerations, (generation) =>
+        readSystemMutationEvidence(broker.accountId, generation.generationHash, brokerState.createdAt),
+      )).flat()
+      const decisionAdmissions = (yield* Effect.forEach(authorityGenerations, (generation) =>
+        readSystemDecisionAdmissions({
+          accountId: broker.accountId,
+          generationHash: generation.generationHash,
+          openAt: brokerState.createdAt,
+          firstSession: '1970-01-01',
+          lastSession: '9999-12-31',
+          asOf: admissionAsOf,
+        }),
+      )).flat()
+      const freshAnchorEvidence =
+        prepared.input.freshAnchorControl === undefined
+          ? undefined
+          : yield* readReplayFreshAnchorReportEvidence(sql, broker.accountId)
       const report = {
         ...brokerEvidence,
         latencyStress:
@@ -1294,6 +1481,7 @@ export const runBacktest = (
               },
         comparisonInput,
         comparisonInputHash: yield* Effect.fromResult(canonicalHashV1Result(comparisonInput)),
+        ...(prepared.regularSessionReporting ? { replayReplicate: prepared.input.replicate } : {}),
         jevInstructions: { document: jevInstructions, contentHash: prepared.input.jevInstructionsHash },
         evidenceMode: 'simulated-production-execution' as const,
         profitability: 'UNPROVEN' as const,
@@ -1338,8 +1526,13 @@ export const runBacktest = (
         momentumObservations,
         ...(prepared.input.schemaVersion !== 'bayn.backtest.v11' ? { alphaObservations, alphaBaselineGaps } : {}),
         durableCounts: rows[0],
+        authorityGenerations,
         decisions,
         closingDecisions,
+        protectionIntents,
+        mutations,
+        decisionAdmissions,
+        ...(freshAnchorEvidence === undefined ? {} : { freshAnchorEvidence }),
         accountingEvidence: {
           encoding: 'postgres-json-text-preserving-numeric-precision',
           transactions: accountingTransactions.map(({ json }) => json),

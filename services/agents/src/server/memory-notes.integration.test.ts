@@ -16,6 +16,7 @@ import { Pool } from 'pg'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { memoryIdentityFixture } from '../memory-mcp/__tests__/identity'
+import { MEMORY_ACCESS_ANNOTATION } from '../memory-mcp/config'
 import { createMemoryMcpHandler } from '../memory-mcp/server'
 import {
   AgentsShellRunner,
@@ -159,6 +160,54 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
       tags: ['bayn'],
       metadata: { repository, noteModel: 'test-model', commit: 'test-commit' },
     })
+
+  it('finds a strong text match for a zero-vector note without recording access', async () => {
+    const namespace = 'invalid-vector-evaluation'
+    const note = await store.persist({
+      namespace,
+      content: 'Grafana trace receipt verifies workload attribution.',
+    })
+    await sql`UPDATE memories.entries SET embedding = '[0,0,0]'::vector WHERE id = ${note.id}::uuid`.execute(db)
+
+    const search = (query: string) => store.retrieve({ namespace, query }, undefined, { readOnly: true })
+    const matches = await search('Grafana trace receipt verifies workload attribution')
+    expect(matches.map(({ id }) => id)).toEqual([note.id])
+    expect(matches[0]?.distance).toBeUndefined()
+    expect(await search('Grafana notebook export configuration')).toEqual([])
+    const row = await db
+      .selectFrom('memories.entries')
+      .select('last_accessed_at')
+      .where('id', '=', note.id)
+      .executeTakeFirstOrThrow()
+    expect(row.last_accessed_at).toBeNull()
+  })
+
+  it('searches read-only by text during an embedding outage', async () => {
+    const namespace = 'embedding-outage-evaluation'
+    const note = await store.persist({
+      namespace,
+      content: 'Kargo promotion links its image digest to the rollout receipt.',
+    })
+    const offline = createPostgresMemoriesStore({
+      url,
+      createDb: () => db,
+      embedText: async () => {
+        throw new Error('embeddings offline')
+      },
+    })
+    const args = { namespace, query: 'Kargo image digest rollout receipt' }
+    await expect(offline.retrieve(args, undefined, { readOnly: true })).rejects.toThrow('embeddings offline')
+
+    const matches = await offline.retrieve(args, undefined, { readOnly: true, mode: 'lexical' })
+    expect(matches.map(({ id }) => id)).toEqual([note.id])
+    expect(matches[0]?.distance).toBeUndefined()
+    const row = await db
+      .selectFrom('memories.entries')
+      .select('last_accessed_at')
+      .where('id', '=', note.id)
+      .executeTakeFirstOrThrow()
+    expect(row.last_accessed_at).toBeNull()
+  })
 
   it('returns useful matches, empty negatives, and latest scoped notes through the Bun CLI', async () => {
     const correct = await seed(
@@ -497,7 +546,7 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
     },
   )
   it('authenticates the read/write compounding cycle against the same pgvector notes and save keys', async () => {
-    const { verify, rotate } = memoryIdentityFixture()
+    const { verify, rotate, job } = memoryIdentityFixture()
     const handler = createMemoryMcpHandler({ verify, store })
     const client = new Client({ name: 'memory-gateway-integration', version: '1' })
     let token = 'test-projected-token'
@@ -579,10 +628,23 @@ describe.skipIf(!url)('Memory notes on PostgreSQL through API, CLI and MCP', () 
       token = 'next-projected-token'
       const latest = await save({ content: 'MCTS candidate verification uses a pinned artifact and replay window.' })
       expect((await retire(corrected, latest)).structuredContent).toMatchObject({ replacementId: latest })
-      expect(
-        (await call('retrieve_memory', { query: 'MCTS candidate', namespace: input.namespace, tags: ['bayn'] }))
-          .structuredContent,
-      ).toMatchObject({ memories: [{ id: latest, commit: input.commit }] })
+      const search = () =>
+        call('retrieve_memory', { query: 'MCTS candidate', namespace: input.namespace, tags: ['bayn'] })
+      const lastAccessed = async () =>
+        (
+          await db
+            .selectFrom('memories.entries')
+            .select('last_accessed_at')
+            .where('id', '=', latest)
+            .executeTakeFirstOrThrow()
+        ).last_accessed_at
+      const annotation = { [MEMORY_ACCESS_ANNOTATION]: 'read-only' }
+      Object.assign(job.metadata, { annotations: annotation })
+      expect((await search()).structuredContent).toMatchObject({ memories: [{ id: latest, commit: input.commit }] })
+      expect(await lastAccessed()).toBeNull()
+      Object.assign(job.metadata, { annotations: {} })
+      expect((await search()).structuredContent).toMatchObject({ memories: [{ id: latest, commit: input.commit }] })
+      expect(await lastAccessed()).toEqual(expect.any(Date))
       const history = await call('memory_list', {
         namespace: input.namespace,
         tags: ['mcts'],

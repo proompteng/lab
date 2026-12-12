@@ -4,12 +4,19 @@ import { readFileSync } from 'node:fs'
 import { validateBaynEgressProxy } from './validate-egress-proxy'
 
 const deployedConfig = readFileSync('argocd/applications/bayn/squid.conf', 'utf8')
+const replaceTradingTypeSafe = (replacement: string): string =>
+  deployedConfig.replace(
+    'trading_api dstdomain paper-api.alpaca.markets api.alpaca.markets data.alpaca.markets api.typesafe.ai',
+    `trading_api dstdomain paper-api.alpaca.markets api.alpaca.markets data.alpaca.markets ${replacement}`,
+  )
 
 describe('Bayn egress proxy contract', () => {
-  test('allows only the exact trading, decision API and official public-source hosts over TLS CONNECT', () => {
+  test('allows only exact per-listener hosts over TLS CONNECT including isolated Jev replay on 3131', () => {
     expect(validateBaynEgressProxy(deployedConfig)).toEqual({
       aclName: 'trading_api',
       openCodeAllowedHosts: ['opencode.ai'],
+      marketDataAllowedHosts: ['data.alpaca.markets', 'stream.data.alpaca.markets'],
+      jevReplayAllowedHosts: ['api.typesafe.ai'],
       allowedHosts: [
         'api.alpaca.markets',
         'api.typesafe.ai',
@@ -25,7 +32,10 @@ describe('Bayn egress proxy contract', () => {
 
   test('silences empty TCP probe disconnects without dropping request access logs', () => {
     expect(deployedConfig).toContain('acl has_request has request')
-    expect(deployedConfig).toContain('access_log stdio:/dev/stdout squid has_request')
+    expect(deployedConfig).toContain('access_log stdio:/dev/stdout bayn has_request')
+    expect(deployedConfig).toContain(
+      'logformat bayn %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt error=%err_code dns_ms=%dt',
+    )
   })
 
   test.each([
@@ -35,15 +45,49 @@ describe('Bayn egress proxy contract', () => {
       deployedConfig.replace('acl trading_api dstdomain ', 'acl trading_api dstdomain opencode.ai '),
     ],
     ['OpenCode listener bypass', deployedConfig.replace('http_access deny opencode_listener !opencode_api\n', '')],
+    [
+      'Jev replay listener bypass',
+      deployedConfig.replace('http_access deny jev_replay_listener !jev_replay_api\n', ''),
+    ],
+    [
+      'Jev replay fallthrough into trading denylist',
+      deployedConfig.replace(
+        'http_access deny !marketdata_listener !opencode_listener !jev_replay_listener !trading_api',
+        'http_access deny !marketdata_listener !opencode_listener !trading_api',
+      ),
+    ],
+    [
+      'Jev replay fallthrough into trading allowlist',
+      deployedConfig.replace(
+        'http_access allow CONNECT !marketdata_listener !opencode_listener !jev_replay_listener trading_api',
+        'http_access allow CONNECT !marketdata_listener !opencode_listener trading_api',
+      ),
+    ],
+    [
+      'broker access on the Jev replay listener',
+      deployedConfig.replace(
+        'acl jev_replay_api dstdomain api.typesafe.ai',
+        'acl jev_replay_api dstdomain api.typesafe.ai paper-api.alpaca.markets',
+      ),
+    ],
+    [
+      'wildcard TypeSafe domain on the Jev replay listener',
+      deployedConfig.replace(
+        'acl jev_replay_api dstdomain api.typesafe.ai',
+        'acl jev_replay_api dstdomain .typesafe.ai',
+      ),
+    ],
     ['unrelated domain', deployedConfig.replace('api.alpaca.markets', 'example.com')],
-    ['wildcard TypeSafe domain', deployedConfig.replace('api.typesafe.ai', '.typesafe.ai')],
+    ['wildcard TypeSafe domain', replaceTradingTypeSafe('.typesafe.ai')],
     ['wildcard OpenCode domain', deployedConfig.replace('opencode.ai', '.opencode.ai')],
     ['unlisted OpenCode host', deployedConfig.replace('opencode.ai', 'console.opencode.ai')],
-    ['wildcard OpenAI domain', deployedConfig.replace('api.typesafe.ai', '.openai.com')],
-    ['unrelated OpenAI frontend', deployedConfig.replace('api.typesafe.ai', 'api.openai.com')],
-    ['duplicate replacing TypeSafe', deployedConfig.replace('api.typesafe.ai', 'api.alpaca.markets')],
+    ['wildcard OpenAI domain', replaceTradingTypeSafe('.openai.com')],
+    ['unrelated OpenAI frontend', replaceTradingTypeSafe('api.openai.com')],
+    ['duplicate replacing TypeSafe', replaceTradingTypeSafe('api.alpaca.markets')],
     ['wildcard SEC domain', deployedConfig.replace('www.sec.gov', '.sec.gov')],
     ['unrelated research domain', deployedConfig.replace('www.bls.gov', 'example.com')],
+    ['weakened private IPv4 ACL', deployedConfig.replace(' 169.254.0.0/16', '')],
+    ['weakened private IPv6 ACL', deployedConfig.replace(' fe80::/10', '')],
     [
       'additional allow rule',
       deployedConfig.replace('http_access deny all', 'http_access allow all\nhttp_access deny all'),
@@ -55,10 +99,13 @@ describe('Bayn egress proxy contract', () => {
     [
       'allow before deny',
       deployedConfig
-        .replace('http_access allow CONNECT !marketdata_listener !opencode_listener trading_api\n', '')
+        .replace(
+          'http_access allow CONNECT !marketdata_listener !opencode_listener !jev_replay_listener trading_api\n',
+          '',
+        )
         .replace(
           'http_access deny !CONNECT',
-          'http_access allow CONNECT !marketdata_listener !opencode_listener trading_api\nhttp_access deny !CONNECT',
+          'http_access allow CONNECT !marketdata_listener !opencode_listener !jev_replay_listener trading_api\nhttp_access deny !CONNECT',
         ),
     ],
   ])('rejects %s expansion', (_name, config) => {

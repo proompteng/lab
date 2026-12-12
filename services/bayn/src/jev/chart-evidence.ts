@@ -1,7 +1,7 @@
 import { deflateSync } from 'node:zlib'
 import { Result, Schema } from 'effect'
 
-import { canonicalHashV1Result, sha256 } from '../hash'
+import { sha256 } from '../hash'
 import { SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { JevContractError } from './contract'
 import { candleProjection } from './chart-projection'
@@ -21,21 +21,19 @@ export const ChartSourceSchema = Schema.Struct({
   windowEndAt: UtcInstantSchema,
   bars: Schema.Array(Bar).check(Schema.isMinLength(1), Schema.isMaxLength(120)),
 })
+const decodeSource = Schema.decodeUnknownResult(ChartSourceSchema, strictParseOptions)
+const canonicalSourceKeys = [...Object.keys(ChartSourceSchema.fields), ...Object.keys(Bar.fields)].sort()
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
 
 export const decodeChartSource = (input: unknown) =>
   Result.gen(function* () {
-    const source = yield* Schema.decodeUnknownResult(
-      ChartSourceSchema,
-      strictParseOptions,
-    )(input).pipe(
+    const source = yield* decodeSource(input).pipe(
       Result.mapError(() => new JevContractError({ message: 'Chart source requires identified completed OHLCV bars' })),
     )
     const { bars } = source
     let previousMinute = Number.POSITIVE_INFINITY
     for (const bar of bars) {
       if (
-        !Object.values(bar).every(Number.isFinite) ||
         !Number.isInteger(bar.minuteBeforeWindowEnd) ||
         bar.minuteBeforeWindowEnd < 1 ||
         bar.minuteBeforeWindowEnd > 120 ||
@@ -90,16 +88,25 @@ const renderCandlesPng = (bars: readonly VisualBar[], minimumVolume: number): Bu
   if (first === undefined || last === undefined) throw new RangeError('Cannot render empty OHLCV')
   const projection = candleProjection(bars)
   const { width, height, bodyWidth } = projection
-  const pixels = Buffer.alloc(width * height * 4, 255)
+  const stride = width * 4 + 1
+  // Draw directly into the unfiltered PNG scanlines, with one filter byte per row.
+  const raw = Buffer.alloc(stride * height, 255)
+  for (let y = 0; y < height; y++) raw[y * stride] = 0
   const pixel = (x: number, y: number, color: readonly [number, number, number]) => {
     if (x < 0 || x >= width || y < 0 || y >= height) return
-    const i = (y * width + x) * 4
-    pixels[i] = color[0]
-    pixels[i + 1] = color[1]
-    pixels[i + 2] = color[2]
+    const i = y * stride + x * 4 + 1
+    raw[i] = color[0]
+    raw[i + 1] = color[1]
+    raw[i + 2] = color[2]
   }
   const vertical = (x: number, top: number, bottom: number, color: readonly [number, number, number]) => {
-    for (let y = Math.max(0, top); y <= Math.min(height - 1, bottom); y++) pixel(x, y, color)
+    if (x < 0 || x >= width) return
+    const last = Math.min(height - 1, bottom)
+    for (let y = Math.max(0, top), i = y * stride + x * 4 + 1; y <= last; y++, i += stride) {
+      raw[i] = color[0]
+      raw[i + 1] = color[1]
+      raw[i + 2] = color[2]
+    }
   }
   const number = (value: number, x: number, y: number, color: readonly [number, number, number]) => {
     const text = String(value)
@@ -119,6 +126,7 @@ const renderCandlesPng = (bars: readonly VisualBar[], minimumVolume: number): Bu
   const ink: readonly [number, number, number] = [83, 94, 103]
   const up: readonly [number, number, number] = [22, 136, 109]
   const down: readonly [number, number, number] = [190, 64, 69]
+  const labelEvery = Math.max(1, Math.ceil(bars.length / 20))
   for (let x = 8; x < width - 8; x++) pixel(x, 273, ink)
   for (const [index, projected] of projection.bars.entries()) {
     const { source: bar, x } = projected
@@ -130,11 +138,9 @@ const renderCandlesPng = (bars: readonly VisualBar[], minimumVolume: number): Bu
       vertical(column, top, bottom, color)
       vertical(column, 349 - Math.round((bar.volume / volumeMax) * 67), 349, color)
     }
-    if (index % Math.max(1, Math.ceil(bars.length / 20)) === 0 || index === bars.length - 1)
+    if (index % labelEvery === 0 || index === bars.length - 1)
       number(bar.minuteBeforeWindowEnd, Math.max(0, x - String(bar.minuteBeforeWindowEnd).length * 4), 365, ink)
   }
-  const raw = Buffer.alloc(height * (width * 4 + 1))
-  for (let y = 0; y < height; y++) pixels.copy(raw, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4)
   const header = Buffer.alloc(13)
   header.writeUInt32BE(width, 0)
   header.writeUInt32BE(height, 4)
@@ -171,11 +177,15 @@ const makeChartEvidence = (input: unknown, volumeScale: VolumeScale) =>
     Result.flatMap((source) =>
       Result.gen(function* () {
         const { symbol, bars, windowEndAt } = source
-        const barsHash = yield* canonicalHashV1Result(source).pipe(
-          Result.mapError((cause) => new JevContractError({ message: 'Chart source cannot be hashed', cause })),
-        )
+        // Strict decoding builds plain records with ASCII strings and finite numbers.
+        // Sorting the schema keys gives the same bytes as canonical JSON v1.
+        const barsHash = yield* Result.try({
+          try: () => sha256(JSON.stringify(source, canonicalSourceKeys)),
+          catch: (cause) => new JevContractError({ message: 'Chart source cannot be hashed', cause }),
+        })
+        const windowEndMs = Date.parse(windowEndAt)
         const identifiedBars = bars.map((bar) => {
-          const timestamp = new Date(Date.parse(windowEndAt) - bar.minuteBeforeWindowEnd * 60_000).toISOString()
+          const timestamp = new Date(windowEndMs - bar.minuteBeforeWindowEnd * 60_000).toISOString()
           return { ...bar, id: `bar_${timestamp}`, timestamp, chartLabel: String(bar.minuteBeforeWindowEnd) }
         })
         return {

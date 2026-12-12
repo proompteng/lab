@@ -83,7 +83,6 @@ const buildImplementationPrompt = ({
     '- Large PRs use the same gate as small PRs unless a human explicitly asks for review.',
     '- You are permitted to merge the PR once CI is green, merge conflicts are resolved, and all existing review comments are resolved.',
     '- Do not stop until the PR is opened and in a mergeable state; resolve merge conflicts, address all review comments from anyone, and keep CI checks green.',
-    '- Use relevant repo skills in `skills/` when applicable; do not restate their instructions.',
     '',
     'Memory:',
     '- Retrieve relevant memories before and during work.',

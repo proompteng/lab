@@ -12,6 +12,7 @@ import { failureDetails } from './control-study'
 import { prepareRidgeTraining, runRidgeTraining } from './ridge-training'
 import { ridgeTrainingFixture } from './ridge-training.test-support'
 import { RidgeTrainingOutcome } from './ridge-training-selection'
+import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
 
 test('the CLI fits causal labels from partial fills with serial cash and turnover', async () => {
   await Effect.runPromise(
@@ -195,6 +196,24 @@ test('pinned calendar rejects an omitted middle training day and source reaching
   expect(
     Result.isFailure(
       prepareRidgeTraining({ ...fixture.input, fitCutoffAt: '2026-09-02T13:45:00.000Z' }, fixture.receipt),
+    ),
+  ).toBeTrue()
+  expect(
+    Result.isFailure(
+      prepareRidgeTraining(
+        {
+          ...fixture.input,
+          backtest: {
+            ...fixture.input.backtest,
+            entrySizingControl: {
+              schemaVersion: replayEntrySizingControlSchemaVersion,
+              timeZone: 'America/New_York',
+              sessions: [{ sessionDate: '2026-09-01', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+            },
+          },
+        },
+        fixture.receipt,
+      ),
     ),
   ).toBeTrue()
 })

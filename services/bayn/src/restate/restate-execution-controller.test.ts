@@ -25,6 +25,7 @@ import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { decisionBuildError, reconciliationRunnerError } from '../observe-composition/decision-builder'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import { OperationalError } from '../errors'
+import { ReconciliationError } from '../simulation-reconciliation/broker-reconciler-model'
 import {
   executionControllerAdvanceRunOptions,
   executionControllerAdvanceMaximumAttempts,
@@ -430,7 +431,7 @@ test('the authenticated market gateway awaits only its small private wake and re
   expect(deliveries).toHaveLength(1)
 })
 
-describe.each(['reconcile', 'build-decision'] as const)('a typed %s broker absence', (operation) => {
+describe.each(['reconcile', 'containment', 'build-decision'] as const)('a failed %s pass', (operation) => {
   test.each(['broker', 'inference', 'Startup', 'Ready', 'Recovery', 'market-boundary'] as const)(
     'retains market backoff and releases on %s',
     async (recovery) => {
@@ -444,10 +445,16 @@ describe.each(['reconcile', 'build-decision'] as const)('a typed %s broker absen
         observationFailure: 'NO_ADMISSIBLE_CUT',
         message: 'A differently worded local projection failure',
       })
+      const reconciliationFailure =
+        operation === 'containment'
+          ? new ReconciliationError({
+              operation: 'containment',
+              message: 'authority restriction failed after reconciliation failure',
+            })
+          : missing
       const error =
-        operation === 'reconcile'
-          ? reconciliationRunnerError(missing)
-          : new CycleRunnerError({
+        operation === 'build-decision'
+          ? new CycleRunnerError({
               operation,
               failure: 'market-data',
               message: 'Decision construction failed',
@@ -461,6 +468,7 @@ describe.each(['reconcile', 'build-decision'] as const)('a typed %s broker absen
                 }),
               ),
             })
+          : reconciliationRunnerError(reconciliationFailure)
       const object = controllerFixture(config, {
         advance: async () => ({
           completedAt: '2026-08-13T18:00:00.000Z',
@@ -1426,7 +1434,7 @@ describe('native Restate execution controller', () => {
       projectState: () => Promise.reject(new Error('postgres unavailable')),
     })
 
-    await expect(object.activate(context, activation)).rejects.toThrow('postgres unavailable')
+    expect(object.activate(context, activation)).rejects.toThrow('postgres unavailable')
     expect(state).toBeNull()
     expect(sets).toBe(0)
     expect(deliveries).toHaveLength(0)
@@ -2333,10 +2341,10 @@ describe('native Restate execution controller', () => {
       sourceRevision,
     }
 
-    await expect(start(context, deployment)).rejects.toThrow(
+    expect(start(context, deployment)).rejects.toThrow(
       'execution controller deployment activation authorization failed',
     )
-    await expect(start(context, { ...deployment, epoch: 19, firstSequence: 41 })).rejects.toThrow(
+    expect(start(context, { ...deployment, epoch: 19, firstSequence: 41 })).rejects.toThrow(
       'execution controller deployment activation failed validation',
     )
     expect(objectCalls).toBe(0)
@@ -2366,7 +2374,7 @@ describe('native Restate execution controller', () => {
         genericCall: touchOwner,
       } as unknown as ObjectSharedContext
 
-      await expect(
+      expect(
         object.activateDeployment(context, {
           schemaVersion: 'bayn.execution-deployment-activation.v2',
           controllerKey,

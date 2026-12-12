@@ -7,7 +7,9 @@ import {
   type MutationEvidence,
   type PartialMutationEvidence,
 } from '../../broker/alpaca-mutations/model'
+import { ExecutionBuildSchema } from '../../build'
 import type { CanonicalHashFailure } from '../../hash'
+import type { Order } from '../../broker/alpaca/model'
 import { Authority, IntentState, KillState, OrderSide, TerminalOutcome } from '../contracts'
 import { legacyMutationEventSchemaVersion } from '../legacy-wire'
 import {
@@ -58,6 +60,30 @@ export const MutationEventSchema = Schema.Struct({
 })
 export type MutationEvent = typeof MutationEventSchema.Type
 
+export const mutationExecutionBuildSchemaVersion = 'bayn.mutation-execution-build.v1' as const
+
+export const MutationExecutionBuildAttributionSchema = Schema.Struct({
+  schemaVersion: Schema.Literal(mutationExecutionBuildSchemaVersion),
+  eventId: Sha256,
+  executionBuild: ExecutionBuildSchema,
+  digest: Sha256,
+})
+export type MutationExecutionBuildAttribution = typeof MutationExecutionBuildAttributionSchema.Type
+
+export const MutationExecutionBuildWitnessSchema = Schema.Struct({
+  event: MutationEventSchema,
+  attribution: Schema.NullOr(MutationExecutionBuildAttributionSchema),
+})
+export type MutationExecutionBuildWitness = typeof MutationExecutionBuildWitnessSchema.Type
+
+export const ScopedMutationExecutionBuildWitnessSchema = Schema.Struct({
+  authorityGenerationHash: Sha256,
+  strategyDecisionHash: Sha256,
+  event: MutationEventSchema,
+  attribution: Schema.NullOr(MutationExecutionBuildAttributionSchema),
+})
+export type ScopedMutationExecutionBuildWitness = typeof ScopedMutationExecutionBuildWitnessSchema.Type
+
 /** Evidence for the isolated expired-entry path, checked again at durable cancellation admission. */
 export const ExpiredEntryCancellationAdmissionSchema = Schema.Struct({
   accountId: NonEmptyString,
@@ -97,6 +123,7 @@ export const StartInputSchema = Schema.Struct({
   closeOnly: Schema.optionalKey(Schema.Literal(true)),
   protectionProofId: Schema.optionalKey(Sha256),
   expiredEntryCancellation: Schema.optionalKey(ExpiredEntryCancellationAdmissionSchema),
+  executionBuild: Schema.optionalKey(ExecutionBuildSchema),
 })
 export const OutcomeInputSchema = Schema.Struct({
   intentId: Sha256,
@@ -106,6 +133,7 @@ export const OutcomeInputSchema = Schema.Struct({
   evidence: Schema.optionalKey(MutationEvidenceSchema),
   routing: Schema.optionalKey(MutationRoutingSchema),
   denialReason: Schema.optionalKey(SubmissionDenialReasonSchema),
+  executionBuild: Schema.optionalKey(ExecutionBuildSchema),
 })
 
 export type MutationCanonicalizationFact =
@@ -120,6 +148,10 @@ export type MutationCanonicalizationFact =
       readonly operation: MutationOperation
       readonly sequence: number
       readonly eventType: MutationEventType
+    }
+  | {
+      readonly _tag: 'MutationExecutionBuildAttribution'
+      readonly eventId: string
     }
 
 export interface MutationCanonicalizationFailure {
@@ -169,7 +201,7 @@ export interface MutationStoreShape {
   readonly submitAccepted: (
     intentId: string,
     requestHash: string,
-    brokerOrderId: string,
+    order: Order,
     evidence: MutationEvidence,
     terminalOutcome?: TerminalOutcome,
   ) => Effect.Effect<MutationEvent, MutationStoreError | WriterFenceError>
@@ -219,6 +251,7 @@ export interface MutationStoreShape {
     brokerOrderId: string,
     evidence: MutationEvidence,
     terminalOutcome?: TerminalOutcome,
+    order?: Order,
   ) => Effect.Effect<MutationEvent, MutationStoreError | WriterFenceError>
   readonly recoveryNotFound: (
     intentId: string,
@@ -281,6 +314,7 @@ export type MutationStartReplayDecision =
 
 export type MutationStartDecision = {
   readonly event: MutationEvent
+  readonly executionBuildAttribution?: MutationExecutionBuildAttribution
   readonly intentTransition?: MutationIntentWrite
 }
 
@@ -327,6 +361,7 @@ export type MutationOutcomeDecision =
   | {
       readonly _tag: 'AppendMutation'
       readonly event: MutationEvent
+      readonly executionBuildAttribution?: MutationExecutionBuildAttribution
       readonly intentWrites: readonly MutationIntentWrite[]
       readonly cancelFirst: MutationCancelFirstDecision
     }

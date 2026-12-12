@@ -45,7 +45,7 @@ const context = (
     }),
   )
   if (economics === null) throw new Error('Expected funded fixture quantity')
-  return { chart, economics, protocol, bidMicros, funding }
+  return { chart, economics, protocol, bidMicros, capitalMicros: funding.capitalMicros, funding }
 }
 const assessments = (chart: NativeChartEvidence) => ({
   schemaVersion: 'bayn.chart-assessments.v4' as const,

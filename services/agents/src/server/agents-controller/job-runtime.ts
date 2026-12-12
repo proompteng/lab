@@ -11,6 +11,13 @@ import {
   memoryMcpUrl,
 } from '../../memory-mcp/config'
 import { memoryMcpBridge, memoryMcpDescriptor, withMemoryProtocol } from '../../memory-mcp/projection'
+import {
+  mergeDeclaredOutputArtifacts,
+  parseDeclaredOutputArtifactsParameter,
+  RUNNER_ARTIFACT_PARAM_KEY,
+  type DeclaredOutputArtifact,
+  type RunArtifactScope,
+} from '../../runner-artifacts'
 import { STEERING_AUDIENCE, STEERING_TOKEN_PATH } from '../../steering/schema'
 import { addSwarmRunnerFiles, projectSwarmAdapter, SWARM_BRIDGE_ENV } from '../../swarm/projection'
 import { validateSwarmLaunch } from '../../swarm/resources'
@@ -270,13 +277,35 @@ const buildProviderSecretEnv = (providerSpec: Record<string, unknown>): EnvVar[]
 
 const { buildEventPayload } = createImplementationContractTools(resolveParam)
 
-export const renderProviderOutputArtifacts = (
+const isAgentRunnerBinary = (binary: string | null) =>
+  !binary || binary === '/usr/local/bin/agent-runner' || binary.endsWith('/agent-runner')
+
+const resolveProviderAdapterType = (providerSpec: Record<string, unknown>): 'codex-app-server' | 'agy-cli' | 'exec' => {
+  const explicitType = asString(readNested(providerSpec, ['adapter', 'type']))
+  if (explicitType === 'exec') return 'exec'
+  if (explicitType === 'agy-cli') return 'agy-cli'
+  if (explicitType === 'codex-app-server') return 'codex-app-server'
+  return isAgentRunnerBinary(asString(providerSpec.binary)) ? 'codex-app-server' : 'exec'
+}
+
+const resolveEffectiveProviderOutputArtifacts = (providerSpec: Record<string, unknown>): unknown[] => {
+  if (resolveProviderAdapterType(providerSpec) === 'exec') {
+    const explicitExecArtifacts = readNested(providerSpec, ['adapter', 'exec', 'outputArtifacts'])
+    if (Array.isArray(explicitExecArtifacts)) {
+      return explicitExecArtifacts
+    }
+  }
+  return Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+}
+
+const normalizeProviderOutputArtifacts = (
   providerSpec: Record<string, unknown>,
-  context: Record<string, unknown>,
-): Array<Record<string, unknown>> => {
-  const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+  context?: Record<string, unknown>,
+): DeclaredOutputArtifact[] => {
+  const outputArtifacts = resolveEffectiveProviderOutputArtifacts(providerSpec)
+  const render = (value: string) => (context ? renderTemplate(value, context) : value)
   return outputArtifacts
-    .map((artifact): Record<string, unknown> | null => {
+    .map((artifact): DeclaredOutputArtifact | null => {
       const record = asRecord(artifact)
       const name = asString(record?.name)?.trim()
       if (!name) return null
@@ -285,12 +314,45 @@ export const renderProviderOutputArtifacts = (
       const url = asString(record?.url)
       return {
         name,
-        ...(path ? { path: renderTemplate(path, context) } : {}),
-        ...(key ? { key: renderTemplate(key, context) } : {}),
-        ...(url ? { url: renderTemplate(url, context) } : {}),
+        ...(path ? { path: render(path) } : {}),
+        ...(key ? { key: render(key) } : {}),
+        ...(url ? { url: render(url) } : {}),
       }
     })
-    .filter((artifact): artifact is Record<string, unknown> => artifact !== null)
+    .filter((artifact): artifact is DeclaredOutputArtifact => artifact !== null)
+}
+
+export const renderProviderOutputArtifacts = (
+  providerSpec: Record<string, unknown>,
+  context: Record<string, unknown>,
+): Array<Record<string, unknown>> => normalizeProviderOutputArtifacts(providerSpec, context)
+
+const runScopeFromContext = (context: Record<string, unknown>): RunArtifactScope | null => {
+  const agentRun = asRecord(context.agentRun)
+  const namespace = asString(agentRun?.namespace)?.trim() ?? ''
+  const name = asString(agentRun?.name)?.trim() ?? ''
+  const uid = asString(agentRun?.uid)?.trim() ?? ''
+  if (!namespace || !name || !uid) return null
+  return { namespace, name, uid }
+}
+
+export const resolveRunOutputArtifacts = (
+  providerSpec: Record<string, unknown>,
+  context: Record<string, unknown>,
+  parameters: Record<string, string>,
+) => {
+  const renderedProvider = normalizeProviderOutputArtifacts(providerSpec, context)
+  const rawProvider = normalizeProviderOutputArtifacts(providerSpec)
+  const parameterArtifacts = parseDeclaredOutputArtifactsParameter(
+    parameters[RUNNER_ARTIFACT_PARAM_KEY],
+    runScopeFromContext(context),
+  )
+  return {
+    declaredArtifacts: mergeDeclaredOutputArtifacts(renderedProvider, parameterArtifacts) as Array<
+      Record<string, unknown>
+    >,
+    runnerProviderOutputArtifacts: mergeDeclaredOutputArtifacts(rawProvider, parameterArtifacts),
+  }
 }
 
 export const buildRunSpec = (
@@ -463,17 +525,6 @@ const createRunSpecConfigMap = async (
   return configName
 }
 
-const isAgentRunnerBinary = (binary: string | null) =>
-  !binary || binary === '/usr/local/bin/agent-runner' || binary.endsWith('/agent-runner')
-
-const resolveProviderAdapterType = (providerSpec: Record<string, unknown>): 'codex-app-server' | 'agy-cli' | 'exec' => {
-  const explicitType = asString(readNested(providerSpec, ['adapter', 'type']))
-  if (explicitType === 'exec') return 'exec'
-  if (explicitType === 'agy-cli') return 'agy-cli'
-  if (explicitType === 'codex-app-server') return 'codex-app-server'
-  return isAgentRunnerBinary(asString(providerSpec.binary)) ? 'codex-app-server' : 'exec'
-}
-
 const sanitizeProviderAdapterForRunner = (adapter: Record<string, unknown>) => {
   const { secretEnv: _secretEnv, codex, agy, ...rest } = adapter
   const codexRecord = asRecord(codex)
@@ -485,7 +536,7 @@ const sanitizeProviderAdapterForRunner = (adapter: Record<string, unknown>) => {
   }
 }
 
-const DEFAULT_CODEX_APP_SERVER_MODEL = 'gpt-6.2-sol'
+const DEFAULT_CODEX_APP_SERVER_MODEL = 'gpt-6.3-astra'
 const DEFAULT_CODEX_APP_SERVER_EFFORT = 'high'
 const DEFAULT_CODEX_APP_SERVER_SANDBOX = 'danger-full-access'
 const DEFAULT_CODEX_APP_SERVER_APPROVAL = 'never'
@@ -648,6 +699,37 @@ const buildAgyCliAdapterForRunner = (
   }
 }
 
+const buildExecAdapterForRunner = (
+  providerSpec: Record<string, unknown>,
+  outputArtifacts: readonly DeclaredOutputArtifact[],
+) => {
+  const explicitAdapter = asRecord(providerSpec.adapter)
+  if (!explicitAdapter) {
+    const binary = asString(providerSpec.binary)
+    return {
+      type: 'exec',
+      exec: {
+        binary,
+        ...(Array.isArray(providerSpec.argsTemplate) ? { argsTemplate: providerSpec.argsTemplate } : {}),
+        ...(asRecord(providerSpec.envTemplate) ? { envTemplate: providerSpec.envTemplate } : {}),
+        ...(Array.isArray(providerSpec.inputFiles) ? { inputFiles: providerSpec.inputFiles } : {}),
+        ...(outputArtifacts.length > 0 ? { outputArtifacts } : {}),
+      },
+    }
+  }
+  const sanitized: Record<string, unknown> = sanitizeProviderAdapterForRunner(explicitAdapter)
+  const explicitExec = asRecord(sanitized.exec)
+  if (!explicitExec) return sanitized
+  const { outputArtifacts: _ignoredExplicitArtifacts, ...execRest } = explicitExec
+  return {
+    ...sanitized,
+    exec: {
+      ...execRest,
+      ...(outputArtifacts.length > 0 ? { outputArtifacts } : {}),
+    },
+  }
+}
+
 const buildAgentRunnerSpec = (
   runSpec: Record<string, unknown>,
   parameters: Record<string, string>,
@@ -659,35 +741,17 @@ const buildAgentRunnerSpec = (
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
     memoryReadOnly?: boolean
+    outputArtifacts?: DeclaredOutputArtifact[]
   } = {},
 ) => {
-  const explicitAdapter = asRecord(providerSpec.adapter)
-  const binary = asString(providerSpec.binary)
-  const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+  const outputArtifacts = options.outputArtifacts ?? normalizeProviderOutputArtifacts(providerSpec)
   const adapterType = resolveProviderAdapterType(providerSpec)
-  const defaultAdapter =
-    adapterType === 'exec'
-      ? {
-          type: 'exec',
-          exec: {
-            binary,
-            ...(Array.isArray(providerSpec.argsTemplate) ? { argsTemplate: providerSpec.argsTemplate } : {}),
-            ...(asRecord(providerSpec.envTemplate) ? { envTemplate: providerSpec.envTemplate } : {}),
-            ...(Array.isArray(providerSpec.inputFiles) ? { inputFiles: providerSpec.inputFiles } : {}),
-            ...(Array.isArray(providerSpec.outputArtifacts) ? { outputArtifacts: providerSpec.outputArtifacts } : {}),
-          },
-        }
-      : adapterType === 'agy-cli'
-        ? buildAgyCliAdapterForRunner(runSpec, parameters, providerSpec, options)
-        : buildCodexAppServerAdapterForRunner(runSpec, parameters, providerSpec, options)
   const adapter =
     adapterType === 'codex-app-server'
       ? buildCodexAppServerAdapterForRunner(runSpec, parameters, providerSpec, options)
       : adapterType === 'agy-cli'
         ? buildAgyCliAdapterForRunner(runSpec, parameters, providerSpec, options)
-        : explicitAdapter
-          ? sanitizeProviderAdapterForRunner(explicitAdapter)
-          : defaultAdapter
+        : buildExecAdapterForRunner(providerSpec, outputArtifacts)
 
   return {
     schemaVersion: 'agents.proompteng.ai/runner/v1',
@@ -864,7 +928,11 @@ export const submitJobRun = async (
   const vcsContext = options.vcs?.context ?? null
   const vcsRuntime = options.vcs?.runtime ?? null
   const context = buildRunSpecContext(agentRun, agent, implementation, parameters, memory, vcsContext)
-  const outputArtifacts = renderProviderOutputArtifacts(providerSpec, context)
+  const { declaredArtifacts: outputArtifacts, runnerProviderOutputArtifacts } = resolveRunOutputArtifacts(
+    providerSpec,
+    context,
+    parameters,
+  )
 
   const argsTemplate = Array.isArray(providerSpec.argsTemplate) ? providerSpec.argsTemplate : []
   const args = argsTemplate.map((arg) => renderTemplate(String(arg), context))
@@ -965,6 +1033,7 @@ export const submitJobRun = async (
         systemPromptExpectedHash: options.systemPromptHash,
         memoryMcpUrl: memoryUrl,
         memoryReadOnly,
+        outputArtifacts: runnerProviderOutputArtifacts,
       })
     : null
   const serviceAccount = resolveRunnerServiceAccount(runtimeConfig, provider)

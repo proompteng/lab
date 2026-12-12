@@ -13,11 +13,54 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   const cluster = readManifest('argocd/applications/bayn/postgres-cluster.yaml')
 
   expect(cluster.metadata.name).toBe('bayn-db')
+  expect(cluster.metadata.annotations['argocd.argoproj.io/sync-wave']).toBe('-5')
   expect(cluster.metadata.annotations['argocd.argoproj.io/sync-options']).toBe('Prune=false,Delete=false')
   expect(cluster.spec).toMatchObject({
     instances: 2,
     enablePDB: true,
     enableSuperuserAccess: false,
+    managed: {
+      roles: [
+        {
+          name: 'bayn_research',
+          ensure: 'present',
+          login: true,
+          inherit: false,
+          superuser: false,
+          createdb: false,
+          createrole: false,
+          replication: false,
+          bypassrls: false,
+          connectionLimit: 2,
+          passwordSecret: { name: 'bayn-research-db' },
+        },
+        {
+          name: 'bayn_audit_ro',
+          ensure: 'present',
+          login: true,
+          inherit: false,
+          superuser: false,
+          createdb: false,
+          createrole: false,
+          replication: false,
+          bypassrls: false,
+          passwordSecret: { name: 'bayn-audit-ro-db' },
+        },
+        {
+          name: 'bayn_research_writer',
+          ensure: 'present',
+          login: true,
+          inherit: false,
+          superuser: false,
+          createdb: false,
+          createrole: false,
+          replication: false,
+          bypassrls: false,
+          connectionLimit: 6,
+          passwordSecret: { name: 'bayn-research-writer-db' },
+        },
+      ],
+    },
     postgresql: { synchronous: { method: 'any', number: 1, dataDurability: 'required' } },
     walStorage: { storageClass: 'local-path', size: '32Gi', resizeInUseVolumes: false },
     primaryUpdateMethod: 'switchover',
@@ -55,6 +98,53 @@ test('Bayn owns a protected two-instance synchronous CNPG cluster', () => {
   })
   expect(cluster.spec.minSyncReplicas).toBeUndefined()
   expect(cluster.spec.maxSyncReplicas).toBeUndefined()
+  expect(cluster.spec.managed.roles).toHaveLength(3)
+  const writerRole = cluster.spec.managed.roles.find((role: { name: string }) => role.name === 'bayn_research_writer')
+  expect(writerRole).toBeDefined()
+  expect(writerRole.inRoles).toBeUndefined()
+  const writerSecret = readManifest('argocd/applications/bayn/bayn-research-writer-db-sealedsecret.yaml')
+  expect(writerSecret).toMatchObject({
+    apiVersion: 'bitnami.com/v1alpha1',
+    kind: 'SealedSecret',
+    metadata: {
+      name: 'bayn-research-writer-db',
+      namespace: 'bayn',
+      annotations: {
+        'argocd.argoproj.io/sync-wave': '-6',
+        'argocd.proompteng.ai/wait-for-sealed-secret': 'true',
+      },
+    },
+    spec: {
+      template: {
+        metadata: {
+          labels: { 'cnpg.io/reload': 'true' },
+          name: 'bayn-research-writer-db',
+          namespace: 'bayn',
+        },
+        type: 'kubernetes.io/basic-auth',
+      },
+    },
+  })
+  expect(Number(writerSecret.metadata.annotations['argocd.argoproj.io/sync-wave'])).toBeLessThan(
+    Number(cluster.metadata.annotations['argocd.argoproj.io/sync-wave']),
+  )
+  expect(Object.keys(writerSecret.spec.encryptedData).sort()).toEqual(['password', 'username'])
+  expect(writerSecret.spec.encryptedData.username.length).toBeGreaterThan(100)
+  expect(writerSecret.spec.encryptedData.password.length).toBeGreaterThan(100)
+  expect(writerSecret.spec.template.data).toBeUndefined()
+  expect(readManifest('argocd/applications/bayn/kustomization.yaml').resources).toContain(
+    'bayn-research-writer-db-sealedsecret.yaml',
+  )
+  for (const manifest of [
+    'argocd/applications/bayn/deployment.yaml',
+    'argocd/applications/bayn/execution-controller.yaml',
+    'argocd/applications/bayn/execution-activation.yaml',
+    'argocd/applications/bayn/research-worker.yaml',
+    'argocd/applications/bayn/daily-sleeves-worker.yaml',
+    'argocd/applications/bayn/broker-feed.yaml',
+  ]) {
+    expect(readRepoFile(manifest)).not.toContain('bayn-research-writer-db')
+  }
   const localPath = readManifest('argocd/applications/local-path/patches/local-path-config.patch.yaml')
   const paths = JSON.parse(localPath.data['config.json']).storageClassConfigs[cluster.spec.storage.storageClass]
     .nodePathMap
@@ -174,6 +264,7 @@ test('Bayn keeps the read plane and serialized execution service tolerant of one
     (document) => document.toJSON(),
   )
   const egressProxy = egressProxyResources.find((manifest) => manifest.kind === 'Deployment')
+  const egressProxyService = egressProxyResources.find((manifest) => manifest.kind === 'Service')
   const egressProxyDisruptionBudget = egressProxyResources.find((manifest) => manifest.kind === 'PodDisruptionBudget')
   const controller = readManifest('argocd/applications/bayn/execution-controller.yaml')
   const controllerDisruptionBudget = readManifest('argocd/applications/bayn/execution-controller-pdb.yaml')
@@ -221,6 +312,22 @@ test('Bayn keeps the read plane and serialized execution service tolerant of one
       rollingUpdate: { maxSurge: 1, maxUnavailable: 0 },
     },
   })
+  const egressProxySquid = egressProxy.spec.template.spec.containers.find(
+    (container: { name: string }) => container.name === 'squid',
+  )
+  expect(egressProxy.spec.template.spec.automountServiceAccountToken).toBe(false)
+  expect(egressProxySquid.ports).toEqual([
+    { name: 'proxy', containerPort: 3128, protocol: 'TCP' },
+    { name: 'marketdata', containerPort: 3130, protocol: 'TCP' },
+    { name: 'opencode', containerPort: 3129, protocol: 'TCP' },
+    { name: 'jev-replay', containerPort: 3131, protocol: 'TCP' },
+  ])
+  expect(egressProxyService.spec.ports).toEqual([
+    { name: 'proxy', port: 3128, targetPort: 'proxy', protocol: 'TCP' },
+    { name: 'marketdata', port: 3130, targetPort: 'marketdata', protocol: 'TCP' },
+    { name: 'opencode', port: 3129, targetPort: 'opencode', protocol: 'TCP' },
+    { name: 'jev-replay', port: 3131, targetPort: 'jev-replay', protocol: 'TCP' },
+  ])
   expect(egressProxy.spec.template.spec.nodeSelector).toEqual({ 'network.proompteng.ai/100g': 'true' })
   expect(egressProxy.spec.template.spec.topologySpreadConstraints).toEqual([
     {
@@ -429,6 +536,17 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
       },
     ]),
   )
+  expect(egressProxyPolicy.spec.ingress).toHaveLength(4)
+  expect(egressProxyPolicy.spec.ingress).toContainEqual({
+    from: [
+      {
+        podSelector: {
+          matchExpressions: [{ key: 'app', operator: 'In', values: ['torghut-ws', 'torghut-ws-sip'] }],
+        },
+      },
+    ],
+    ports: [{ port: 3130, protocol: 'TCP' }],
+  })
   expect(egressProxyPolicy.spec.ingress).toContainEqual({
     from: [
       { podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn' } } },
@@ -448,9 +566,54 @@ test('Bayn and its database have explicit network paths and existing CNPG teleme
     ],
     ports: [{ port: 3129, protocol: 'TCP' }],
   })
-  const researchPolicy = YAML.parseAllDocuments(readRepoFile('argocd/applications/bayn/research-networkpolicy.yaml'))
-    .map((document) => document.toJSON())
-    .find((policy) => policy.metadata.name === 'bayn-research')
+  expect(egressProxyPolicy.spec.ingress).toContainEqual({
+    from: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-jev-replay' } } }],
+    ports: [{ port: 3131, protocol: 'TCP' }],
+  })
+  const researchPolicies = YAML.parseAllDocuments(
+    readRepoFile('argocd/applications/bayn/research-networkpolicy.yaml'),
+  ).map((document) => document.toJSON())
+  expect(researchPolicies.map((policy) => policy.metadata.name)).toEqual([
+    'bayn-research',
+    'bayn-db-research-ingress',
+    'bayn-jev-replay',
+  ])
+  const researchPolicy = researchPolicies.find((policy) => policy.metadata.name === 'bayn-research')
+  const jevReplayPolicy = researchPolicies.find((policy) => policy.metadata.name === 'bayn-jev-replay')
+  expect(jevReplayPolicy).toEqual({
+    apiVersion: 'networking.k8s.io/v1',
+    kind: 'NetworkPolicy',
+    metadata: {
+      name: 'bayn-jev-replay',
+      labels: {
+        'app.kubernetes.io/name': 'bayn-jev-replay',
+        'app.kubernetes.io/part-of': 'bayn',
+      },
+    },
+    spec: {
+      podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-jev-replay' } },
+      policyTypes: ['Ingress', 'Egress'],
+      ingress: [],
+      egress: [
+        {
+          to: [
+            {
+              namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } },
+              podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } },
+            },
+          ],
+          ports: [
+            { port: 53, protocol: 'UDP' },
+            { port: 53, protocol: 'TCP' },
+          ],
+        },
+        {
+          to: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'bayn-egress-proxy' } } }],
+          ports: [{ port: 3131, protocol: 'TCP' }],
+        },
+      ],
+    },
+  })
   expect(researchPolicy.spec.egress).toContainEqual({
     to: [
       {

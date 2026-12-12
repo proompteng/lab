@@ -5,18 +5,21 @@ import { Result, Schema } from 'effect'
 import { freezeEvidence } from '../immutable-evidence'
 
 import { canonicalHashV1Result } from '../hash'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { IsoDateSchema, Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import type { StrategyDefinition } from '../strategy/core'
-import { JevBatchPlanSchema, JevBatchResultSchema, usableEntryBatchInferences } from './batch'
+import { JevBatchPlanSchema, JevBatchResultSchema, usablePreparedJevBatchInferences } from './batch'
 import { JevContractError } from './contract'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { JevObservationSchema } from './observation-contract'
-import { JevPurpose } from './portfolio'
-import type { JevProtocol, JevProtocolMaterial } from './protocol'
+import { JevPurpose, type JevPortfolio } from './portfolio'
+import { hasPostStopCooldownProtocol, isJevProtocolV46, type JevProtocol, type JevProtocolMaterial } from './protocol'
+import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import {
   isPreparedJevBatch,
   jevEntryQuoteExclusion,
+  jevTradeAnchoredQuoteExclusion,
   reproduceJevTradingSignalBatchEvidence,
   type PreparedJevBatch,
 } from './trading-signals'
@@ -121,14 +124,14 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
     const prepared = typeof input === 'object' && input !== null ? decisionPreparations.get(input) : undefined
     const evidence =
       prepared?.evidence ?? (yield* Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(input))
-    const { observation, plan } =
+    const { observation, preparedPlan } =
       prepared === undefined
         ? yield* reproduceJevTradingSignalBatchEvidence(evidence.observation, evidence.batchPlan)
-        : { observation: prepared.batch.source.verified, plan: prepared.batch.plan }
+        : { observation: prepared.batch.source.verified, preparedPlan: prepared.batch.preparedPlan }
     if (observation.schemaVersion !== 'bayn.jev-observation.v1')
       return yield* unavailable('Native Jev decisions require native observations')
-    const inferences = yield* usableEntryBatchInferences(
-      plan,
+    const inferences = yield* usablePreparedJevBatchInferences(
+      preparedPlan,
       evidence.batchResult,
       Date.parse(evidence.decidedAt),
       expectedVersion,
@@ -153,6 +156,7 @@ export const reproduceDecisionEvidence = (input: unknown, expectedVersion: JevBa
 export const selectJevEntryCandidates = (
   observation: Pick<Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['observation'], 'snapshot'> & {
     readonly protocol: Pick<JevProtocolMaterial, 'schemaVersion' | 'maximumPositions'>
+    readonly portfolio?: JevPortfolio
   },
   inferences: Result.Result.Success<ReturnType<typeof reproduceDecisionEvidence>>['inferences'],
   requests: readonly {
@@ -184,9 +188,24 @@ export const selectJevEntryCandidates = (
         entryPlanRejections[symbol] = 'UNSUPPORTED_OR_UNCERTAIN_JUDGMENTS'
         continue
       }
-      if ((yield* jevEntryQuoteExclusion(quote)) !== null) continue
+      const quoteExclusion =
+        isJevProtocolV46(observation.protocol) && instrumentMarket(symbol) === MarketKind.Equity
+          ? yield* jevTradeAnchoredQuoteExclusion({ snapshot: observation.snapshot, symbol })
+          : yield* jevEntryQuoteExclusion(quote)
+      if (quoteExclusion !== null) continue
       for (const { proposal, structuralSupport, modeledGainMicros, modeledLossMicros } of evaluation.supported) {
         if (proposal.symbol !== symbol) return yield* unavailable('Supported proposal belongs to another symbol')
+        if (
+          hasPostStopCooldownProtocol(observation.protocol) &&
+          observation.portfolio?.purpose === JevPurpose.Entry &&
+          isSideInPostStopCooldown(
+            observation.portfolio.sessionStoppedSides,
+            symbol,
+            isShortEntryProposal(proposal) ? 'SHORT' : 'LONG',
+            postStopCooldownWindowForProtocol(observation.protocol, observation.snapshot.manifest.observedAt),
+          )
+        )
+          continue
         eligible.push({
           symbol,
           proposalId: proposal.proposalId,
@@ -204,7 +223,9 @@ export const selectJevEntryCandidates = (
         observation.protocol.maximumPositions,
         observation.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
           observation.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-          observation.protocol.schemaVersion === 'bayn.jev.protocol.v44',
+          observation.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+          observation.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+          observation.protocol.schemaVersion === 'bayn.jev.protocol.v46',
       ).map(({ symbol, proposal }) => ({
         symbol,
         weight: proposal.funding.maximumTargetWeight * (isShortEntryProposal(proposal) ? -1 : 1),

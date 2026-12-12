@@ -53,8 +53,9 @@ describe('Tengri BFF action schema', () => {
         text: 'Read the workspace',
       },
     ]) {
-      accepts({ ...action, model: 'gpt-6.2-sol', reasoningEffort: 'high' })
-      rejects({ ...action, model: 'gpt-6.2-sol\n' })
+      accepts({ ...action, model: 'gpt-6.3-astra', reasoningEffort: 'high' })
+      accepts({ ...action, model: 'gpt-6.3-astra', reasoningEffort: 'persistent' })
+      rejects({ ...action, model: 'gpt-6.3-astra\n' })
       rejects({ ...action, reasoningEffort: 'unbounded' })
     }
   })
@@ -62,7 +63,7 @@ describe('Tengri BFF action schema', () => {
   test('history reads accept only the conversation identity', () => {
     const action = { action: 'resume-thread', agentId: 'agent-test', threadId: 'thread-test' }
     accepts(action)
-    rejects({ ...action, model: 'gpt-6.2-sol' })
+    rejects({ ...action, model: 'gpt-6.3-astra' })
     rejects({ ...action, reasoningEffort: 'high' })
   })
 

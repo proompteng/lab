@@ -12,11 +12,24 @@ import v43ObserveCutover from '../../migrations/0218_v43_paper_settlement'
 import v44ObserveCutover from '../../migrations/0221_v44_paper_settlement'
 import v2PaperSettlement from '../../migrations/0229_intraday_alpha_v2_paper_settlement'
 import v3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_settlement'
-import { loadPureEtfPolicy, loadSharedJevProtocol } from '../strategy'
-import { intradayAlphaStrategyIdentity, makeIntradayAlphaPolicy } from '../strategy/intraday-alpha/policy'
+import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
+import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
+import {
+  decodeJevProtocol,
+  defaultJevProtocolDocument,
+  jevBehaviorHash,
+  retainedJevProtocolV44Document,
+  retainedJevProtocolV45Document,
+} from '../jev/protocol'
+import { makeStrategyProtocolHashResult } from '../contracts'
+import {
+  intradayAlphaStrategyIdentity,
+  makeIntradayAlphaPolicy,
+  makePureEtfPolicy,
+} from '../strategy/intraday-alpha/policy'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { Authority } from '../execution/contracts'
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, canonicalJsonV1Result } from '../hash'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
@@ -24,10 +37,9 @@ import { migrationLoader } from './migrations'
 
 const integration = baynTestPostgresUrl === undefined ? describe.skip : describe
 const url = baynTestPostgresUrl ?? 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_test'
-const retainedV2 = Result.getOrThrow(
-  intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(Result.getOrThrow(loadSharedJevProtocol()))),
-)
-const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(Result.getOrThrow(loadPureEtfPolicy())))
+const retainedV44Protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
+const retainedV2 = Result.getOrThrow(intradayAlphaStrategyIdentity(makeIntradayAlphaPolicy(retainedV44Protocol)))
+const retainedV3 = Result.getOrThrow(intradayAlphaStrategyIdentity(makePureEtfPolicy(retainedV44Protocol)))
 for (const {
   behaviorHash = '76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67',
   schemaVersion,
@@ -573,3 +585,404 @@ for (const {
     }, 30_000)
   })
 }
+
+integration('bayn.jev.protocol.v46 migration 0241 cutover', () => {
+  const hash = (value: string) => Result.getOrThrow(canonicalHashV1Result({ value }))
+  const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV44Document))
+  const v44ProtocolHash = Result.getOrThrow(
+    makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: v44ParameterHash,
+      parameterSchemaVersion: retainedJevProtocolV44Document.schemaVersion,
+    }),
+  )
+  const v45ParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV45Document))
+  const v45ProtocolHash = Result.getOrThrow(
+    makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: v45ParameterHash,
+      parameterSchemaVersion: retainedJevProtocolV45Document.schemaVersion,
+    }),
+  )
+  const v46ParameterHash = Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument))
+  const v46ProtocolHash = Result.getOrThrow(
+    makeStrategyProtocolHashResult({
+      name: 'jev',
+      behaviorHash: jevBehaviorHash,
+      parameterHash: v46ParameterHash,
+      parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+    }),
+  )
+
+  const postgres = PgClient.layer({ url: Redacted.make(url), maxConnections: 1 }).pipe(
+    Layer.provideMerge(NodeServices.layer),
+  )
+
+  const migrateTo240 = Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    yield* sql`DROP SCHEMA public CASCADE`
+    yield* sql`CREATE SCHEMA public`
+    yield* PgMigrator.run({
+      loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 241))),
+      table: 'schema_migrations',
+    })
+  })
+
+  const makeBroker = (accountId: string) =>
+    Result.getOrThrow(
+      makeBrokerIdentity({
+        schemaVersion: 'bayn.broker-identity.v2',
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        accountId,
+      }),
+    )
+
+  const seedObserveAndReconcile = (accountId: string, rootGenerationHash: string) =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      const broker = makeBroker(accountId)
+      const authority = makeAuthorityPostgres(sql)
+      const { ensureAuthorityGeneration } = makeObserveAuthorityInterpreter(sql, authority, broker)
+      yield* ensureAuthorityGeneration({ generationHash: rootGenerationHash, maximum: Authority.Observe })
+      const reconcile = (label: string) =>
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO position_snapshots(snapshot_id,schema_version,account_id,source_hash,content_hash,position_count,observed_at)
+            VALUES(${hash(`${label}-positions`)},'bayn.paper-position-snapshot.v1',${broker.accountId},${hash(label)},${hash(label)},0,clock_timestamp())`
+          yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
+            VALUES(${hash(label)},'bayn.paper-reconciliation.v1',${broker.accountId},${hash(label)},${hash(label)},${hash(label)},'EXACT','[]'::jsonb,clock_timestamp())`
+        })
+      yield* reconcile(`${accountId}-initial`)
+      return { broker, ensureAuthorityGeneration, reconcile }
+    })
+
+  const insertPaperGeneration = (input: {
+    readonly generationHash: string
+    readonly previousGenerationHash: string
+    readonly broker: ReturnType<typeof makeBroker>
+    readonly reconciliationId: string
+    readonly schemaVersion: string
+    readonly parameterHash: string
+    readonly protocolHash: string
+    readonly version?: number
+  }) =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      yield* sql`INSERT INTO authority_generations(generation_hash,schema_version,activation_schema_version,
+        previous_generation_hash,maximum,authority_version,broker_identity_schema_version,broker_identity_hash,
+        broker_provider,broker_environment,activation_source_revision,activation_image_repository,
+        activation_image_digest,strategy_name,strategy_behavior_hash,strategy_parameter_hash,
+        strategy_parameter_schema_version,account_id,risk_policy_hash,proof_plan_hash,reconciliation_id,
+        reconciliation_content_hash,research_plan_hash,strategy_protocol_hash,activated_at)
+        VALUES(${input.generationHash},'bayn.authority-generation-history.v1','bayn.paper-authority-generation.v3',
+          ${input.previousGenerationHash},'PAPER',${input.version ?? 2},${input.broker.schemaVersion},
+          ${input.broker.identityHash},${input.broker.provider},${input.broker.environment},
+          ${'1'.repeat(40)},'registry.example/bayn',${`sha256:${'2'.repeat(64)}`},'jev',${jevBehaviorHash},
+          ${input.parameterHash},${input.schemaVersion},${input.broker.accountId},${hash('risk')},${hash('plan')},
+          ${input.reconciliationId},${input.reconciliationId},${hash('research')},${input.protocolHash},clock_timestamp())`
+    })
+
+  const readAuthorityState = Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const rows = yield* sql<{
+      readonly generationHash: string
+      readonly maximum: string
+      readonly effective: string
+      readonly kill: string
+      readonly reason: string | null
+      readonly version: string
+    }>`SELECT generation_hash AS "generationHash",maximum,effective,kill_state AS kill,reason,version::text AS version
+      FROM authority_state`
+    expect(rows).toHaveLength(1)
+    const row = rows[0]
+    if (row === undefined) throw new Error('Missing authority_state row')
+    return row
+  })
+
+  const verifyV46SchemaGuardsAdmitted = (broker: ReturnType<typeof makeBroker>, parentHash: string, reconId: string) =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.PgClient
+      const v46Gen = hash(`${broker.accountId}-v46-paper`)
+      yield* insertPaperGeneration({
+        generationHash: v46Gen,
+        previousGenerationHash: parentHash,
+        broker,
+        reconciliationId: reconId,
+        schemaVersion: defaultJevProtocolDocument.schemaVersion,
+        parameterHash: v46ParameterHash,
+        protocolHash: v46ProtocolHash,
+        version: 9,
+      })
+      const canonicalParameters = Result.getOrThrow(canonicalJsonV1Result(defaultJevProtocolDocument))
+      const registrationJson = JSON.stringify({
+        obligations: {
+          configuration: {
+            schemaVersion: 'bayn.qualification-runtime.v3',
+            protocol: JSON.parse(canonicalParameters),
+            strategyBinding: {
+              schemaVersion: 'bayn.research-strategy-binding.v1',
+              engine: 'JEV_V44',
+              parameters: JSON.parse(canonicalParameters),
+              strategy: {
+                name: 'jev',
+                behaviorHash: jevBehaviorHash,
+                parameterHash: v46ParameterHash,
+                parameterSchemaVersion: 'bayn.jev.protocol.v46',
+              },
+              protocolHash: v46ProtocolHash,
+            },
+          },
+        },
+        policies: [
+          {
+            policy: 'JEV',
+            strategyHash: jevBehaviorHash,
+            parametersHash: v46ParameterHash,
+            protocolHash: v46ProtocolHash,
+            strategyBinding: {
+              schemaVersion: 'bayn.research-strategy-binding.v1',
+              engine: 'JEV_V44',
+              parameters: JSON.parse(canonicalParameters),
+              strategy: {
+                name: 'jev',
+                behaviorHash: jevBehaviorHash,
+                parameterHash: v46ParameterHash,
+                parameterSchemaVersion: 'bayn.jev.protocol.v46',
+              },
+              protocolHash: v46ProtocolHash,
+            },
+          },
+        ],
+      })
+      const [regCheck] = yield* sql<{ readonly valid: boolean }>`SELECT system_strategy_bound_registration_valid(
+        ${registrationJson}::json
+      ) AS valid`
+      expect(regCheck?.valid).toBe(true)
+    })
+
+  beforeAll(() => {
+    const parsed = new URL(url)
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !parsed.pathname.endsWith('_test'))
+      throw new Error('v46 protocol cutover tests require an isolated local _test database')
+  })
+
+  test('transitions cleanly from 0240 BLOCKED_STRATEGY_PROTOCOL_CUTOVER state (exact live bayn-db-1 state) and admits v46', async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* sql`DROP SCHEMA public CASCADE`
+        yield* sql`CREATE SCHEMA public`
+        yield* PgMigrator.run({
+          loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id < 240))),
+          table: 'schema_migrations',
+        })
+        const root = hash('v46-live-root')
+        const v44Paper = hash('v46-live-v44-paper')
+        const { broker } = yield* seedObserveAndReconcile('v46-cutover-blocked-live', root)
+        const reconId = hash('v46-cutover-blocked-live-initial')
+        yield* insertPaperGeneration({
+          generationHash: v44Paper,
+          previousGenerationHash: root,
+          broker,
+          reconciliationId: reconId,
+          schemaVersion: retainedJevProtocolV44Document.schemaVersion,
+          parameterHash: v44ParameterHash,
+          protocolHash: v44ProtocolHash,
+          version: 2,
+        })
+        yield* sql`UPDATE authority_state SET generation_hash=${v44Paper},maximum='PAPER',effective='PAPER',
+          kill_state='CLEAR',reason=NULL,version=2,
+          updated_at=(SELECT activated_at FROM authority_generations WHERE generation_hash=${v44Paper}) WHERE singleton`
+
+        // Apply real 0240_v45_protocol_cutover to reproduce the exact live bayn-db-1 state
+        yield* sql.withTransaction(v45ProtocolCutover)
+        expect(yield* readAuthorityState).toEqual({
+          generationHash: v44Paper,
+          maximum: 'PAPER',
+          effective: 'OBSERVE',
+          kill: 'ACTIVE',
+          reason: 'BLOCKED_STRATEGY_PROTOCOL_CUTOVER',
+          version: '3',
+        })
+
+        // Operational blockers still fail closed even when already cutover-blocked
+        const discrepancyFailure = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* sql`INSERT INTO reconciliations(reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,status,discrepancies,reconciled_at)
+                VALUES(${hash('v46-live-discrepancy')},'bayn.paper-reconciliation.v1',${broker.accountId},${hash('d1')},${hash('d2')},${hash('d3')},'DISCREPANCY','[{"code":"CASH_MISMATCH"}]'::jsonb,clock_timestamp())`
+              yield* v46ProtocolCutover
+            }),
+          )
+          .pipe(Effect.result)
+        expect(Result.isFailure(discrepancyFailure)).toBe(true)
+        if (Result.isFailure(discrepancyFailure))
+          expect(discrepancyFailure.failure).toMatchObject({
+            reason: {
+              cause: {
+                code: '55000',
+                message: expect.stringContaining('v46 protocol cutover requires terminal cycles'),
+              },
+            },
+          })
+
+        const openPosFailure = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* sql`INSERT INTO position_snapshots(snapshot_id,schema_version,account_id,source_hash,content_hash,position_count,observed_at)
+                VALUES(${hash('v46-live-open-pos')},'bayn.paper-position-snapshot.v1',${broker.accountId},${hash('p1')},${hash('p2')},1,clock_timestamp()+interval '1 millisecond')`
+              yield* v46ProtocolCutover
+            }),
+          )
+          .pipe(Effect.result)
+        expect(Result.isFailure(openPosFailure)).toBe(true)
+        if (Result.isFailure(openPosFailure))
+          expect(openPosFailure.failure).toMatchObject({
+            reason: {
+              cause: {
+                code: '55000',
+                message: expect.stringContaining('v46 protocol cutover requires terminal cycles'),
+              },
+            },
+          })
+
+        // Run real 0241_v46_protocol_cutover directly from 0240's cutover-blocked OBSERVE state
+        yield* sql.withTransaction(v46ProtocolCutover)
+        expect(yield* readAuthorityState).toEqual({
+          generationHash: v44Paper,
+          maximum: 'PAPER',
+          effective: 'OBSERVE',
+          kill: 'ACTIVE',
+          reason: 'BLOCKED_STRATEGY_PROTOCOL_CUTOVER',
+          version: '3',
+        })
+        yield* verifyV46SchemaGuardsAdmitted(broker, v44Paper, reconId)
+      }).pipe(Effect.provide(postgres)),
+    )
+  }, 30_000)
+
+  test('transitions cleanly from clear OBSERVE and rejects non-cutover kills or wrong PAPER generations', async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* migrateTo240
+        const root = hash('v46-observe-root')
+        const v44Paper = hash('v46-wrong-v44-paper')
+        const { broker } = yield* seedObserveAndReconcile('v46-cutover-clear-observe', root)
+        const reconId = hash('v46-cutover-clear-observe-initial')
+        yield* insertPaperGeneration({
+          generationHash: v44Paper,
+          previousGenerationHash: root,
+          broker,
+          reconciliationId: reconId,
+          schemaVersion: retainedJevProtocolV44Document.schemaVersion,
+          parameterHash: v44ParameterHash,
+          protocolHash: v44ProtocolHash,
+          version: 2,
+        })
+
+        // Reject operator hold, unrelated system block, and clear v44 PAPER
+        for (const badStateSql of [
+          `UPDATE authority_state SET effective='OBSERVE',kill_state='ACTIVE',reason='OPERATOR_HOLD',version=version+1,updated_at=greatest(clock_timestamp(),updated_at+interval '1 millisecond') WHERE singleton`,
+          `UPDATE authority_state SET effective='OBSERVE',kill_state='ACTIVE',reason='BLOCKED_RECONCILIATION_DISCREPANCY',version=version+1,updated_at=greatest(clock_timestamp(),updated_at+interval '1 millisecond') WHERE singleton`,
+          `UPDATE authority_state SET generation_hash='${v44Paper}',maximum='PAPER',effective='PAPER',kill_state='CLEAR',reason=NULL,version=2,updated_at=(SELECT activated_at FROM authority_generations WHERE generation_hash='${v44Paper}') WHERE singleton`,
+        ]) {
+          const rejected = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* sql.unsafe(badStateSql)
+                yield* v46ProtocolCutover
+              }),
+            )
+            .pipe(Effect.result)
+          expect(Result.isFailure(rejected)).toBe(true)
+          if (Result.isFailure(rejected))
+            expect(rejected.failure).toMatchObject({
+              reason: {
+                cause: {
+                  code: '55000',
+                  message:
+                    'v46 protocol cutover requires clear OBSERVE authority, cutover-blocked OBSERVE authority, or an exact clear v45 PAPER generation',
+                },
+              },
+            })
+        }
+
+        // Clear OBSERVE succeeds and admits v46
+        yield* sql.withTransaction(v46ProtocolCutover)
+        expect(yield* readAuthorityState).toEqual({
+          generationHash: root,
+          maximum: 'OBSERVE',
+          effective: 'OBSERVE',
+          kill: 'CLEAR',
+          reason: null,
+          version: '1',
+        })
+        yield* verifyV46SchemaGuardsAdmitted(broker, root, reconId)
+      }).pipe(Effect.provide(postgres)),
+    )
+  }, 30_000)
+
+  test('settles an exact clear v45 PAPER generation to cutover-blocked OBSERVE and recovers after fresh reconciliation', async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        yield* migrateTo240
+        const root = hash('v46-v45paper-root')
+        const v45Paper = hash('v46-v45paper-active')
+        const successor = hash('v46-v45paper-successor')
+        const { broker, ensureAuthorityGeneration, reconcile } = yield* seedObserveAndReconcile(
+          'v46-cutover-v45-paper',
+          root,
+        )
+        const reconId = hash('v46-cutover-v45-paper-initial')
+        yield* insertPaperGeneration({
+          generationHash: v45Paper,
+          previousGenerationHash: root,
+          broker,
+          reconciliationId: reconId,
+          schemaVersion: retainedJevProtocolV45Document.schemaVersion,
+          parameterHash: v45ParameterHash,
+          protocolHash: v45ProtocolHash,
+          version: 2,
+        })
+        yield* sql`UPDATE authority_state SET generation_hash=${v45Paper},maximum='PAPER',effective='PAPER',
+          kill_state='CLEAR',reason=NULL,version=2,
+          updated_at=(SELECT activated_at FROM authority_generations WHERE generation_hash=${v45Paper}) WHERE singleton`
+
+        yield* sql.withTransaction(v46ProtocolCutover)
+        const settled = yield* readAuthorityState
+        expect(settled).toEqual({
+          generationHash: v45Paper,
+          maximum: 'PAPER',
+          effective: 'OBSERVE',
+          kill: 'ACTIVE',
+          reason: 'BLOCKED_STRATEGY_PROTOCOL_CUTOVER',
+          version: '3',
+        })
+        yield* verifyV46SchemaGuardsAdmitted(broker, v45Paper, reconId)
+
+        // Premature recovery fails until a fresh reconciliation arrives
+        const premature = yield* ensureAuthorityGeneration({
+          generationHash: successor,
+          maximum: Authority.Observe,
+        }).pipe(Effect.result)
+        expect(Result.isFailure(premature)).toBe(true)
+        yield* reconcile('v46-v45paper-after')
+        const recovered = yield* ensureAuthorityGeneration({
+          generationHash: successor,
+          maximum: Authority.Observe,
+        })
+        expect(recovered).toMatchObject({
+          generationHash: successor,
+          maximum: Authority.Observe,
+          effective: Authority.Observe,
+          kill: 'CLEAR',
+          version: 4,
+        })
+      }).pipe(Effect.provide(postgres)),
+    )
+  }, 30_000)
+})

@@ -3,15 +3,19 @@ import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effec
 
 import { readBrokerSnapshotOnce, readFeePages } from '../../simulation-reconciliation/broker-history'
 import { ordersPageSize } from '../../simulation-reconciliation/broker-reconciler-model'
+import { intradayInstantNanos } from '../../market-data/intraday/time'
+import { UtcSourceTimestampSchema } from '../../schemas'
 import { currentUtcInstant } from '../../time'
 import { pendingCashFees } from './activity-fees'
 import { BrokerPollFailureReason, BrokerReadError, configurationError } from './failures'
 import {
   OrderClass,
   OrderCollection,
+  OrderSide,
   OrderStatus,
   OrderType,
   SortDirection,
+  U128_MAX,
   type BrokerHistory,
   type BrokerReadShape,
   type FeeActivity,
@@ -42,11 +46,267 @@ export const brokerSnapshotCacheConfig: Effect.Effect<BrokerSnapshotCacheConfig,
   ),
 )
 
-const openOrder = (order: Order) =>
-  ![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status)
+const openOrder = (order: Order): boolean =>
+  order.status !== OrderStatus.Filled &&
+  order.status !== OrderStatus.Canceled &&
+  order.status !== OrderStatus.Expired &&
+  order.status !== OrderStatus.Rejected &&
+  order.status !== OrderStatus.Replaced
+const parsePositiveOrderMicros = (value: string | undefined): bigint | undefined => {
+  if (value === undefined || !/^[1-9][0-9]*$/.test(value)) return undefined
+  const parsed = BigInt(value)
+  return parsed > 0n && parsed <= U128_MAX ? parsed : undefined
+}
 const orderContent = ({ observedAt: _readClock, legs: _nested, ...order }: Order) => order
+const heldStopReadbackConcurrency = 4
+const isValidUtcSourceTimestamp = Schema.is(UtcSourceTimestampSchema)
+const nanosPerMicrosecond = 1_000n
+const halfMicrosecondNanos = 500n
+
+const fractionalDigits = (timestamp: string): number => {
+  const separator = timestamp.lastIndexOf('.')
+  return separator === -1 ? 0 : timestamp.length - separator - 2
+}
+
+const roundHalfUpToMicrosecondNanos = (nanos: bigint): bigint =>
+  ((nanos + halfMicrosecondNanos) / nanosPerMicrosecond) * nanosPerMicrosecond
+
+/** Nested Alpaca order history rounds legs to microseconds while direct GET /v2/orders/{id} retains nanoseconds. */
+const sameHeldStopTimestamp = (history: string | undefined, direct: string | undefined): boolean => {
+  if (history === undefined || direct === undefined) return history === direct
+  if (!isValidUtcSourceTimestamp(history) || !isValidUtcSourceTimestamp(direct)) return false
+  const historyNanos = intradayInstantNanos(history)
+  const directNanos = intradayInstantNanos(direct)
+  if (historyNanos === directNanos) return true
+  return (
+    historyNanos >= 0n &&
+    directNanos >= 0n &&
+    fractionalDigits(history) <= 6 &&
+    fractionalDigits(direct) > 6 &&
+    roundHalfUpToMicrosecondNanos(directNanos) === historyNanos
+  )
+}
+
+const heldStopMaterial = ({
+  observedAt: _readClock,
+  legs: _nested,
+  createdAt: _createdAt,
+  updatedAt: _updatedAt,
+  submittedAt: _submittedAt,
+  filledAt: _filledAt,
+  expiredAt: _expiredAt,
+  canceledAt: _canceledAt,
+  failedAt: _failedAt,
+  replacedAt: _replacedAt,
+  ...material
+}: Order) => material
+
+const sameHeldStop = (history: Order, direct: Order): boolean =>
+  isDeepStrictEqual(heldStopMaterial(history), heldStopMaterial(direct)) &&
+  sameHeldStopTimestamp(history.createdAt, direct.createdAt) &&
+  sameHeldStopTimestamp(history.updatedAt, direct.updatedAt) &&
+  sameHeldStopTimestamp(history.submittedAt, direct.submittedAt) &&
+  sameHeldStopTimestamp(history.filledAt, direct.filledAt) &&
+  sameHeldStopTimestamp(history.expiredAt, direct.expiredAt) &&
+  sameHeldStopTimestamp(history.canceledAt, direct.canceledAt) &&
+  sameHeldStopTimestamp(history.failedAt, direct.failedAt) &&
+  sameHeldStopTimestamp(history.replacedAt, direct.replacedAt)
+
 const unavailableOpenOrders = (message: string) =>
   Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
+
+interface ResolvedReplacedStopLineage {
+  readonly chainParents: ReadonlyMap<string, string>
+  readonly chainTips: ReadonlyMap<string, string>
+}
+
+/**
+ * Validates every replaced -> replaced_by / replaces stop-limit chain in complete broker history.
+ * Fails closed on broken links, cycles, non-stop replacements, loosened stops, crossed take-profits,
+ * or missing replacement orders while resolving bracket/OCO parent lineage to the active chain tip.
+ */
+const resolveReplacedStopLineage = (
+  historyOrders: ReadonlyMap<string, Order>,
+  historyAll: ReadonlyMap<string, Order>,
+): Result.Result<ResolvedReplacedStopLineage, BrokerReadError> => {
+  let hasReplacement = false
+  for (const order of historyAll.values()) {
+    if (order.status === OrderStatus.Replaced || order.replacedBy !== undefined || order.replaces !== undefined) {
+      hasReplacement = true
+      break
+    }
+  }
+  if (!hasReplacement) return Result.succeed({ chainParents: new Map(), chainTips: new Map() })
+
+  const predecessors = new Map<string, string>()
+  const replacedIds = new Set<string>()
+  for (const order of historyAll.values()) {
+    if (order.status !== OrderStatus.Replaced && order.replacedBy !== undefined) {
+      return unavailableOpenOrders('Broker order carries replacedBy without replaced status')
+    }
+    if (order.replaces !== undefined) {
+      if (order.replaces === order.brokerOrderId) {
+        return unavailableOpenOrders('Replacement broker stop leg references itself')
+      }
+      const prior = historyAll.get(order.replaces)
+      if (prior === undefined || prior.status !== OrderStatus.Replaced || prior.replacedBy !== order.brokerOrderId) {
+        return unavailableOpenOrders(
+          'Replacement broker stop leg is missing or disagrees with its replaced prior order',
+        )
+      }
+    }
+    if (order.status !== OrderStatus.Replaced) continue
+
+    replacedIds.add(order.brokerOrderId)
+    if (order.replacedBy === undefined || order.replacedBy === order.brokerOrderId) {
+      return unavailableOpenOrders('Replaced broker order has invalid replacedBy lineage')
+    }
+    const next = historyAll.get(order.replacedBy)
+    if (next === undefined) {
+      return unavailableOpenOrders('Replaced broker stop leg is missing its replacement order in broker history')
+    }
+    if (next.replaces !== order.brokerOrderId) {
+      return unavailableOpenOrders('Replaced broker stop lineage has mismatched replaces reference')
+    }
+    if (predecessors.has(next.brokerOrderId)) {
+      return unavailableOpenOrders('Broker history contains conflicting stop replacement lineage')
+    }
+    predecessors.set(next.brokerOrderId, order.brokerOrderId)
+
+    const priorQty = parsePositiveOrderMicros(order.quantityAtoms)
+    const nextQty = parsePositiveOrderMicros(next.quantityAtoms)
+    const priorStopMicros = parsePositiveOrderMicros(order.stopPriceMicros)
+    const nextStopMicros = parsePositiveOrderMicros(next.stopPriceMicros)
+    const nextLimitMicros = parsePositiveOrderMicros(next.limitPriceMicros)
+    if (
+      order.orderType !== OrderType.StopLimit ||
+      next.orderType !== OrderType.StopLimit ||
+      next.accountId !== order.accountId ||
+      next.assetId !== order.assetId ||
+      next.assetClass !== order.assetClass ||
+      next.symbol !== order.symbol ||
+      next.side !== order.side ||
+      next.timeInForce !== order.timeInForce ||
+      next.extendedHours !== order.extendedHours ||
+      order.notionalMicros !== undefined ||
+      next.notionalMicros !== undefined ||
+      order.filledQuantityAtoms !== '0' ||
+      priorQty === undefined ||
+      nextQty === undefined ||
+      nextQty > priorQty ||
+      priorStopMicros === undefined ||
+      nextStopMicros === undefined ||
+      nextLimitMicros === undefined ||
+      (order.parentBrokerOrderId !== undefined &&
+        next.parentBrokerOrderId !== undefined &&
+        order.parentBrokerOrderId !== next.parentBrokerOrderId)
+    ) {
+      return unavailableOpenOrders('Replaced broker stop leg has tampered replacement terms')
+    }
+
+    const longStop = order.side === OrderSide.Sell
+    if (
+      longStop
+        ? nextStopMicros < priorStopMicros || nextLimitMicros > nextStopMicros
+        : nextStopMicros > priorStopMicros || nextLimitMicros < nextStopMicros
+    ) {
+      return unavailableOpenOrders('Replaced broker stop leg loosened protection or inverted stop-limit collar')
+    }
+  }
+
+  const visitedReplaced = new Set<string>()
+  const chainParents = new Map<string, string>()
+  const chainTips = new Map<string, string>()
+
+  for (const order of historyAll.values()) {
+    if (order.status !== OrderStatus.Replaced || order.replaces !== undefined) continue
+    const chain: Order[] = []
+    const seenInChain = new Set<string>()
+    let current: Order = order
+    for (;;) {
+      if (seenInChain.has(current.brokerOrderId)) {
+        return unavailableOpenOrders('Broker history contains cyclic stop replacement lineage')
+      }
+      seenInChain.add(current.brokerOrderId)
+      chain.push(current)
+      if (current.status !== OrderStatus.Replaced) break
+      visitedReplaced.add(current.brokerOrderId)
+      const nextId = current.replacedBy
+      const next = nextId === undefined ? undefined : historyAll.get(nextId)
+      if (next === undefined) {
+        return unavailableOpenOrders('Replaced broker stop leg is missing its replacement order in broker history')
+      }
+      current = next
+    }
+
+    const tip = chain[chain.length - 1]
+    const anchor = chain[0]
+    if (tip === undefined || anchor === undefined) {
+      return unavailableOpenOrders('Replaced broker stop chain is empty')
+    }
+
+    const parentIds = new Set<string>()
+    for (const node of chain) {
+      if (node.parentBrokerOrderId !== undefined) parentIds.add(node.parentBrokerOrderId)
+    }
+    if (parentIds.size > 1) {
+      return unavailableOpenOrders('Replaced broker stop chain spans multiple protection parents')
+    }
+
+    const [parentId] = parentIds
+    if (parentId !== undefined) {
+      const parent = historyOrders.get(parentId)
+      if (
+        parent === undefined ||
+        (parent.orderClass !== OrderClass.Bracket && parent.orderClass !== OrderClass.OneCancelsOther)
+      ) {
+        return unavailableOpenOrders('Replaced broker stop chain references an invalid protection parent')
+      }
+      const chainIds = new Set(chain.map((node) => node.brokerOrderId))
+      const legsInChain = (parent.legs ?? []).filter((leg) => chainIds.has(leg.brokerOrderId))
+      if (
+        legsInChain.length !== 1 ||
+        (legsInChain[0]?.brokerOrderId !== anchor.brokerOrderId && legsInChain[0]?.brokerOrderId !== tip.brokerOrderId)
+      ) {
+        return unavailableOpenOrders('Replaced broker stop chain does not match its protection parent legs')
+      }
+      const tpLeg =
+        parent.orderClass === OrderClass.Bracket
+          ? parent.legs?.length === 2
+            ? parent.legs.find((leg) => leg.orderType === OrderType.Limit)
+            : undefined
+          : parent.orderType === OrderType.Limit && parent.legs?.length === 1
+            ? parent
+            : undefined
+      const tpLimitMicros = parsePositiveOrderMicros(tpLeg?.limitPriceMicros)
+      if (
+        tpLeg === undefined ||
+        tpLimitMicros === undefined ||
+        tpLeg.status === OrderStatus.Replaced ||
+        tpLeg.replacedBy !== undefined ||
+        tpLeg.replaces !== undefined
+      ) {
+        return unavailableOpenOrders('Replaced broker stop parent is missing an untouched take-profit leg')
+      }
+      const longStop = anchor.side === OrderSide.Sell
+      for (let index = 1; index < chain.length; index += 1) {
+        const node = chain[index]
+        const stopMicros = parsePositiveOrderMicros(node?.stopPriceMicros)
+        if (stopMicros === undefined || (longStop ? stopMicros >= tpLimitMicros : stopMicros <= tpLimitMicros)) {
+          return unavailableOpenOrders('Replaced broker stop leg crosses or touches take-profit limit price')
+        }
+      }
+      chainParents.set(tip.brokerOrderId, parentId)
+      for (const node of chain) chainTips.set(node.brokerOrderId, tip.brokerOrderId)
+    }
+  }
+
+  if (visitedReplaced.size !== replacedIds.size) {
+    return unavailableOpenOrders('Broker history contains cyclic stop replacement lineage')
+  }
+
+  return Result.succeed({ chainParents, chainTips })
+}
 
 /** The full history supplies lineage. A held stop omitted by the open filter requires an individual readback. */
 const completeOpenOrders = (
@@ -70,83 +330,137 @@ const completeOpenOrders = (
         historyChildren.set(child.brokerOrderId, child)
       }
     }
-    const index = (rows: readonly Order[]) =>
+    const index = (
+      rows: Iterable<Order>,
+      options: { readonly rejectStandaloneReplaced: boolean; readonly chainParents?: ReadonlyMap<string, string> },
+    ) =>
       Result.gen(function* () {
         const indexed = new Map<string, { readonly order: Order; readonly nested: boolean }>()
+        const openIndexed = new Map<string, Order>()
         const topIds = new Set<string>()
         const clients = new Map<string, string>()
+        const visit = (parent: Order, candidate: Order, nested: boolean) => {
+          if (nested && (candidate.parentBrokerOrderId !== parent.brokerOrderId || candidate.legs !== undefined))
+            return unavailableOpenOrders('Broker order response contains invalid nested protection lineage')
+          if (options.rejectStandaloneReplaced && !nested && candidate.status === OrderStatus.Replaced)
+            return unavailableOpenOrders('Open broker orders differ from the complete broker history')
+          const known = historyChildren.get(candidate.brokerOrderId)
+          let leaf = candidate
+          if (candidate.legs !== undefined) {
+            const { legs: _children, ...stripped } = candidate
+            leaf = stripped
+          }
+          const resolvedParentId = known?.parentBrokerOrderId ?? options.chainParents?.get(leaf.brokerOrderId)
+          const order =
+            resolvedParentId !== undefined && leaf.parentBrokerOrderId === undefined
+              ? { ...leaf, parentBrokerOrderId: resolvedParentId }
+              : leaf
+          if (known !== undefined && !isDeepStrictEqual(orderContent(known), orderContent(order)))
+            return unavailableOpenOrders('Open protection child differs from the complete broker history')
+          const previous = indexed.get(order.brokerOrderId)
+          if (
+            previous !== undefined &&
+            (previous.nested === nested || !isDeepStrictEqual(orderContent(previous.order), orderContent(order)))
+          )
+            return unavailableOpenOrders('Broker order response contains duplicate or conflicting identities')
+          const clientOwner = clients.get(order.clientOrderId)
+          if (clientOwner !== undefined && clientOwner !== order.brokerOrderId)
+            return unavailableOpenOrders('Broker order response repeats a client identity')
+          clients.set(order.clientOrderId, order.brokerOrderId)
+          indexed.set(order.brokerOrderId, { order, nested })
+          if (openOrder(order)) openIndexed.set(order.brokerOrderId, order)
+          return Result.succeed(undefined)
+        }
         for (const parent of rows) {
           if (topIds.has(parent.brokerOrderId))
             return yield* unavailableOpenOrders('Broker order response repeats a top-level identity')
           topIds.add(parent.brokerOrderId)
-          for (const [position, candidate] of [parent, ...(parent.legs ?? [])].entries()) {
-            const nested = position > 0
-            if (nested && (candidate.parentBrokerOrderId !== parent.brokerOrderId || candidate.legs !== undefined))
-              return yield* unavailableOpenOrders('Broker order response contains invalid nested protection lineage')
-            const known = historyChildren.get(candidate.brokerOrderId)
-            const { legs: _children, ...leaf } = candidate
-            const order =
-              known?.parentBrokerOrderId !== undefined && leaf.parentBrokerOrderId === undefined
-                ? { ...leaf, parentBrokerOrderId: known.parentBrokerOrderId }
-                : leaf
-            if (known !== undefined && !isDeepStrictEqual(orderContent(known), orderContent(order)))
-              return yield* unavailableOpenOrders('Open protection child differs from the complete broker history')
-            const previous = indexed.get(order.brokerOrderId)
-            if (
-              previous !== undefined &&
-              (previous.nested === nested || !isDeepStrictEqual(orderContent(previous.order), orderContent(order)))
-            )
-              return yield* unavailableOpenOrders('Broker order response contains duplicate or conflicting identities')
-            const clientOwner = clients.get(order.clientOrderId)
-            if (clientOwner !== undefined && clientOwner !== order.brokerOrderId)
-              return yield* unavailableOpenOrders('Broker order response repeats a client identity')
-            clients.set(order.clientOrderId, order.brokerOrderId)
-            indexed.set(order.brokerOrderId, { order, nested })
+          yield* visit(parent, parent, false)
+          if (parent.legs !== undefined) {
+            for (const leg of parent.legs) yield* visit(parent, leg, true)
           }
         }
-        return new Map([...indexed].filter(([, { order }]) => openOrder(order)).map(([id, { order }]) => [id, order]))
+        const allIndexed = new Map<string, Order>()
+        for (const [id, entry] of indexed) allIndexed.set(id, entry.order)
+        return { allIndexed, openIndexed }
       })
-    const expected = yield* Effect.fromResult(index(history.rows.map(({ value }) => value)))
-    const observed = yield* Effect.fromResult(index(read.value))
-    if (
-      [...observed].some(([id, order]) => {
-        const known = expected.get(id)
-        return known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order))
-      })
+    function* historyOrderValues() {
+      for (const { value } of history.rows) yield value
+    }
+    const indexedHistory = yield* Effect.fromResult(index(historyOrderValues(), { rejectStandaloneReplaced: false }))
+    const { chainParents, chainTips } = yield* Effect.fromResult(
+      resolveReplacedStopLineage(historyOrders, indexedHistory.allIndexed),
     )
-      return yield* Effect.fromResult(
-        unavailableOpenOrders('Open broker orders differ from the complete broker history'),
+    const expected = new Map<string, Order>()
+    for (const [id, order] of indexedHistory.openIndexed) {
+      const resolvedParentId = order.parentBrokerOrderId ?? chainParents.get(id)
+      expected.set(
+        id,
+        resolvedParentId !== undefined && order.parentBrokerOrderId === undefined
+          ? { ...order, parentBrokerOrderId: resolvedParentId }
+          : order,
       )
+    }
+    const { openIndexed: observed } = yield* Effect.fromResult(
+      index(read.value, { rejectStandaloneReplaced: true, chainParents }),
+    )
+    for (const [id, order] of observed) {
+      const known = expected.get(id)
+      if (known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order)))
+        return yield* Effect.fromResult(
+          unavailableOpenOrders('Open broker orders differ from the complete broker history'),
+        )
+    }
     const missingStops: { readonly id: string; readonly order: Order; readonly parentId: string }[] = []
     for (const [id, order] of expected) {
       if (observed.has(id)) continue
       const parent = order.parentBrokerOrderId === undefined ? undefined : historyOrders.get(order.parentBrokerOrderId)
+      const matchesLegOrTip = (leg: Order): boolean =>
+        leg.brokerOrderId === id || chainTips.get(leg.brokerOrderId) === id
+      const bracketHeldStop =
+        parent?.status === OrderStatus.Filled &&
+        parent.orderClass === OrderClass.Bracket &&
+        parent.legs?.length === 2 &&
+        parent.legs.some((leg) => leg.orderType === OrderType.Limit && observed.has(leg.brokerOrderId)) &&
+        parent.legs.some((leg) => leg.orderType === OrderType.StopLimit && matchesLegOrTip(leg))
+      const ocoHeldStop =
+        parent?.orderClass === OrderClass.OneCancelsOther &&
+        parent.orderType === OrderType.Limit &&
+        parent.legs?.length === 1 &&
+        parent.legs[0] !== undefined &&
+        matchesLegOrTip(parent.legs[0]) &&
+        observed.has(parent.brokerOrderId)
       if (
         order.status !== OrderStatus.Held ||
         order.orderType !== OrderType.StopLimit ||
-        parent?.status !== OrderStatus.Filled ||
-        parent.orderClass !== OrderClass.Bracket ||
-        parent.legs?.length !== 2 ||
-        !parent.legs.some((leg) => leg.orderType === OrderType.Limit && observed.has(leg.brokerOrderId))
+        order.updatedAt === undefined ||
+        parent === undefined ||
+        (!bracketHeldStop && !ocoHeldStop)
       )
         return yield* Effect.fromResult(
           unavailableOpenOrders('Open broker orders differ from the complete broker history'),
         )
       missingStops.push({ id, order, parentId: parent.brokerOrderId })
     }
-    for (const { id, order, parentId } of missingStops) {
-      const confirmed = yield* orderById(id)
-      const value = { ...confirmed.value, parentBrokerOrderId: parentId }
-      if (
-        confirmed.value.legs !== undefined ||
-        (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
-        !isDeepStrictEqual(orderContent(order), orderContent(value))
-      )
-        return yield* Effect.fromResult(
-          unavailableOpenOrders('Held broker stop differs from the complete broker history'),
-        )
-      observed.set(id, value)
-    }
+    const confirmedStops = yield* Effect.forEach(
+      missingStops,
+      ({ id, order, parentId }) =>
+        Effect.gen(function* () {
+          const confirmed = yield* orderById(id)
+          const value = { ...confirmed.value, parentBrokerOrderId: parentId }
+          if (
+            confirmed.value.legs !== undefined ||
+            (confirmed.value.parentBrokerOrderId !== undefined && confirmed.value.parentBrokerOrderId !== parentId) ||
+            !sameHeldStop(order, value)
+          )
+            return yield* Effect.fromResult(
+              unavailableOpenOrders('Held broker stop differs from the complete broker history'),
+            )
+          return { id, value } as const
+        }),
+      { concurrency: heldStopReadbackConcurrency },
+    )
+    for (const { id, value } of confirmedStops) observed.set(id, value)
     return { ...read, value: [...observed.values()] }
   })
 
@@ -155,20 +469,29 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
   let previous:
     | {
         readonly history: BrokerHistory
+        readonly historyHash: string
         readonly completedAt: string
         readonly generation: number
         readonly latestFillId: string | null
+        readonly retainedFeeVersion?: string
       }
     | undefined
   let verifiedFees: { readonly feeVersion: string; readonly rows: readonly Observed<FeeActivity>[] } | undefined
+  let lastOrderPageCursors: readonly string[] = []
   return (
     fresh: BrokerReadShape,
     ticket: BrokerObservationTicket,
     timeoutMs: number,
-  ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> =>
-    permit
+  ): Effect.Effect<ObservedBrokerSnapshot, BrokerReadError> => {
+    let capturedRetainedFeeVersion: string | undefined
+    let capturedOrderPageCursors: readonly string[] | undefined
+    let capturedHistoryHash: string | undefined
+    return permit
       .withPermit(
         Effect.gen(function* () {
+          capturedRetainedFeeVersion = undefined
+          capturedOrderPageCursors = undefined
+          capturedHistoryHash = undefined
           const { startedAt } = ticket
           const now = yield* currentUtcInstant
           if (
@@ -179,6 +502,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
           )
             previous = undefined
           const accountActivity = fresh.accountActivity
+          const retainedFeeWitnesses = accountActivity === undefined ? fresh.retainedFeeWitnesses : undefined
           let sampledFees:
             | {
                 readonly feeVersion: string
@@ -187,30 +511,62 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
               }
             | undefined
           const paperActivities =
-            accountActivity === undefined
-              ? undefined
-              : Effect.gen(function* () {
-                  const cut = yield* accountActivity
-                  if (verifiedFees?.feeVersion === cut.feeVersion)
-                    return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
-                  if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
-                  const fees = yield* readFeePages(fresh)
-                  const confirmed = yield* accountActivity
-                  const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
-                  if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
-                    return yield* observationUnavailable(
-                      'Alpaca Activity SSE and fee authority have not converged',
-                      undefined,
-                      BrokerPollFailureReason.SnapshotRejected,
-                    )
-                  if (pendingCashFeeCount === 0) verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
-                  sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
-                  return { cut: confirmed, ...sampledFees }
-                })
+            accountActivity !== undefined
+              ? ({
+                  _tag: 'Complete',
+                  read: Effect.gen(function* () {
+                    const cut = yield* accountActivity
+                    if (verifiedFees?.feeVersion === cut.feeVersion)
+                      return { cut, fees: verifiedFees.rows, pendingCashFeeCount: 0 }
+                    if (sampledFees?.feeVersion === cut.feeVersion) return { cut, ...sampledFees }
+                    const fees = yield* readFeePages(fresh)
+                    const confirmed = yield* accountActivity
+                    const pendingCashFeeCount = pendingCashFees(cut.feeCounts, fees, startedAt)
+                    if (confirmed.version !== cut.version || pendingCashFeeCount === undefined)
+                      return yield* observationUnavailable(
+                        'Alpaca Activity SSE and fee authority have not converged',
+                        undefined,
+                        BrokerPollFailureReason.SnapshotRejected,
+                      )
+                    if (pendingCashFeeCount === 0) verifiedFees = { feeVersion: cut.feeVersion, rows: fees }
+                    sampledFees = { feeVersion: cut.feeVersion, fees, pendingCashFeeCount }
+                    return { cut: confirmed, ...sampledFees }
+                  }),
+                } as const)
+              : retainedFeeWitnesses !== undefined
+                ? ({
+                    _tag: 'RetainedFees',
+                    read: Effect.gen(function* () {
+                      const witnesses = yield* retainedFeeWitnesses
+                      const fees = yield* readFeePages(fresh)
+                      const confirmed = yield* retainedFeeWitnesses
+                      const pendingCashFeeCount = pendingCashFees(witnesses.feeCounts, fees, startedAt, {
+                        allowUnwitnessedRows: true,
+                      })
+                      if (
+                        confirmed.feeVersion !== witnesses.feeVersion ||
+                        (capturedRetainedFeeVersion !== undefined &&
+                          capturedRetainedFeeVersion !== witnesses.feeVersion) ||
+                        pendingCashFeeCount === undefined
+                      )
+                        return yield* observationUnavailable(
+                          'Alpaca Activity SSE and fee authority have not converged',
+                          undefined,
+                          BrokerPollFailureReason.SnapshotRejected,
+                        )
+                      capturedRetainedFeeVersion = witnesses.feeVersion
+                      return { fees, pendingCashFeeCount }
+                    }),
+                  } as const)
+                : undefined
           if (previous !== undefined) {
             if (accountActivity === undefined) {
               const latest = yield* fresh.fillActivities({ pageSize: 1, direction: SortDirection.Descending })
               if (previous.latestFillId !== (latest.value.items[0]?.activityId ?? null)) previous = undefined
+              else if (retainedFeeWitnesses !== undefined) {
+                const witnesses = yield* retainedFeeWitnesses
+                if (previous.retainedFeeVersion !== witnesses.feeVersion) previous = undefined
+              }
             } else {
               const cut = yield* accountActivity
               if (
@@ -225,20 +581,30 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
             {
               // Restart unstable cuts through the owner, with a new durable ticket and the existing quota wait.
               // Retrying under a ticket invalidated by that mutation only adds unusable history reads and debt.
-              capture: readBrokerSnapshotOnce(fresh, currentUtcInstant, previous?.history, paperActivities),
+              capture: readBrokerSnapshotOnce(
+                fresh,
+                currentUtcInstant,
+                previous?.history,
+                paperActivities,
+                lastOrderPageCursors,
+                previous?.historyHash,
+              ),
               configuration: fresh.accountConfiguration,
               openOrders: fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize }),
             },
-            { concurrency: 2 },
+            { concurrency: 3 },
           )
+          const { orderPageCursors, historyHash, ...capture } = value.capture
+          capturedOrderPageCursors = orderPageCursors
+          capturedHistoryHash = historyHash
           const openOrders = yield* completeOpenOrders(
             value.openOrders,
-            value.capture.snapshot.history.orders,
+            capture.snapshot.history.orders,
             fresh.orderById,
           )
           const completedAt = yield* currentUtcInstant
           const candidate = {
-            ...value.capture,
+            ...capture,
             configuration: value.configuration,
             openOrders,
             startedAt,
@@ -256,14 +622,21 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
         }).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
+              if (Exit.isSuccess(exit) && capturedOrderPageCursors !== undefined) {
+                lastOrderPageCursors = capturedOrderPageCursors
+              }
               // A completed full after-read brackets the next account read. Never retain a partial or failed cut.
               previous =
-                Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0
+                Exit.isSuccess(exit) && exit.value.pendingCashFeeCount === 0 && capturedHistoryHash !== undefined
                   ? {
                       history: exit.value.snapshot.history,
+                      historyHash: capturedHistoryHash,
                       completedAt: exit.value.completedAt,
                       generation: ticket.generation,
                       latestFillId: exit.value.recentFills.value.items[0]?.activityId ?? null,
+                      ...(capturedRetainedFeeVersion === undefined
+                        ? {}
+                        : { retainedFeeVersion: capturedRetainedFeeVersion }),
                     }
                   : undefined
             }),
@@ -293,6 +666,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
         }),
         Effect.withSpan('broker.observation.poll'),
       )
+  }
 })
 
 export const makeProjectedBrokerRead = (
@@ -308,8 +682,12 @@ export const makeProjectedBrokerRead = (
         fresh,
         invalidate,
         reconciliationSnapshot: observations.readForReconciliation.pipe(
-          Effect.map(({ observation, complete }) => ({ snapshot: observation.snapshot, complete })),
+          Effect.map(({ observation, ...cut }) => ({ snapshot: observation.snapshot, ...cut })),
         ),
+        isReconciliationCurrent: (cut, version) =>
+          typeof cut === 'symbol'
+            ? Effect.succeed(false)
+            : (observations.isReconciliationCurrent?.(cut, version) ?? Effect.succeed(false)),
         submissionSnapshot: (intentId) =>
           observations.readForSubmit(intentId).pipe(
             Effect.map((value) => ({

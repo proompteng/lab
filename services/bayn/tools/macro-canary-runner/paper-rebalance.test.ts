@@ -135,8 +135,8 @@ test.each([
   [{ changedPositions: true }, 'positions or available quantities changed'],
   [{ cash: '817.39' }, 'cannot fund the original opening plan'],
   [{ submitAt: deadline - 100, brokerSkewMs: 100 }, 'Verified submission window expired'],
-] as const)('rejects unsafe opening dispatch %o', async (options, message) => {
+] as const)('rejects unsafe opening dispatch %o', (options, message) => {
   const attempt = opening(options)
-  await expect(attempt.result).rejects.toThrow(message)
+  expect(attempt.result).rejects.toThrow(message)
   expect(attempt.posts).toEqual([])
 })

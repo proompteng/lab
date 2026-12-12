@@ -76,7 +76,7 @@ export const decodeSelectedBaseStartStageResponse = (
     return { requestHash: stage.requestHash, predecessor: stage.predecessor, ...decoded }
   })
 
-export const stagedChartAssessments = (source: ChartDecisionSource, initial: unknown, baseStart: unknown | null) =>
+export const stagedChartAssessments = (source: ChartDecisionSource, initial: unknown, baseStart: unknown) =>
   Result.gen(function* () {
     const prepared = yield* makeInitialChartStageRequest(source)
     const chartResponse = yield* decodeBoundStageResponse(prepared, initial)
@@ -89,7 +89,7 @@ const assessmentsFromPreparedStages = (
   prepared: Result.Result.Success<ReturnType<typeof makeInitialChartStageRequest>>,
   chartResponse: Result.Result.Success<ReturnType<typeof decodeBoundStageResponse>>,
   next: Result.Result.Success<ReturnType<typeof selectedBaseStartFromChart>>,
-  baseStart: unknown | null,
+  baseStart: unknown,
 ) =>
   Result.gen(function* () {
     if (next.status === 'NOT_REQUESTED') {
@@ -154,7 +154,7 @@ export const makeFinancialChartStageReplay = () => {
     makeInitialChartStageRequest: initial,
     makeSelectedBaseStartStageRequest: (source: ChartDecisionSource, response: unknown) =>
       selected(source, response).pipe(Result.map(({ next }) => next)),
-    stagedChartAssessments: (source: ChartDecisionSource, response: unknown, baseStart: unknown | null) =>
+    stagedChartAssessments: (source: ChartDecisionSource, response: unknown, baseStart: unknown) =>
       selected(source, response).pipe(
         Result.flatMap(({ prepared, chartResponse, next }) =>
           assessmentsFromPreparedStages(source, prepared, chartResponse, next, baseStart),

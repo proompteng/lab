@@ -31,7 +31,7 @@ Download `data.zip` from [Zenodo record 23857833](https://zenodo.org/records/238
 | Publisher MD5 | `2453b7658b82a7ac208c4a739350c437`                                 |
 | SHA-256       | `fbe16e9e555562a6d9d4943628aa1dcddd87afcb0be545d7891b08f9cb8882c7` |
 
-Reject absolute archive paths and parent-directory traversal. Check every member's CRC before extraction. The verified archive has 120,263 members under `qlib_bin`, `qlib_exposure_bin` and `qlib_mask_bin`. Preserve their bytes and metadata; sparse fields and unknown industries retain their original values. The [input-source contract](cosmosalpha-input-sources-2026-11-07.md) explains their scientific limits and attribution.
+Reject absolute archive paths and parent-directory traversal. Check every member's CRC before extraction. The verified archive has 120,263 members under `qlib_bin`, `qlib_exposure_bin` and `qlib_mask_bin`. Preserve their bytes and metadata; sparse fields and unknown industries retain their original values. The [authors' configuration guide](https://github.com/wzhmtldswz/CosmosAlpha/blob/237f0a56895fd295542e202be8f62be48d6e9995/docs/configuration.md) does not certify strict point-in-time industry history.
 
 Store the raw bundle, providers, requests and experiment outputs in a retained research directory outside disposable managed worktrees. Keep the source checkout and installed environment owned by the executing session. Do not inspect another subject's managed worktree to recover old inputs.
 

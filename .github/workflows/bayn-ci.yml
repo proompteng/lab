@@ -304,7 +304,7 @@ jobs:
           env -u BAYN_ALPACA_ACCOUNT_ID
           -u BAYN_ALPACA_KEY_ID
           -u BAYN_ALPACA_SECRET_KEY
-          bun test src tools --parallel=2 --shard=${{ matrix.shard }}/4 --timeout=15000
+          bun test src tools --parallel=3 --shard=${{ matrix.shard }}/4 --timeout=15000
           --timings=tools/ci/ci-unit-timings.json --update-timings
           --reporter=junit --reporter-outfile=unit-results.xml
       - name: Retain test durations and results
@@ -408,7 +408,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test -c 'ALTER ROLE bayn SET jit TO off'
+          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
           bun run --cwd services/bayn test:postgres "$SHARD/4"
       - name: Record PostgreSQL test file durations
         uses: actions/upload-artifact@v4
@@ -466,11 +466,18 @@ jobs:
       - name: Verify Bayn ClickHouse Date query semantics
         run: bun test services/bayn/src/market-data.clickhouse.integration.test.ts services/bayn/src/market-data/crypto-archive.integration.test.ts
       - name: Set up Java 25 for shared Dorvud features
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 25
           cache: gradle
+          cache-dependency-path: |
+            services/dorvud/settings.gradle.kts
+            services/dorvud/build.gradle.kts
+            services/dorvud/gradle/wrapper/gradle-wrapper.properties
+            services/dorvud/platform/build.gradle.kts
+            services/dorvud/technical-analysis/build.gradle.kts
+            services/dorvud/technical-analysis-flink/build.gradle.kts
       - name: Build the production Dorvud feature jar
         working-directory: services/dorvud
         run: ./gradlew :technical-analysis-flink:uberJar
@@ -506,12 +513,9 @@ jobs:
         group:
           - runtime
           - backtest
-          - latency-jev
-          - latency-ablation
-          - latency-momentum
+          - latency-non-trading
           - latency-momentum-trading
           - frozen-control
-          - restart
           - inference
     services:
       postgres:
@@ -584,6 +588,8 @@ jobs:
           }
           primary_address="$(start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb")"
           echo "BAYN_TEST_TIGERBEETLE_ADDRESS=$primary_address" >> "$GITHUB_ENV"
+          docker exec "$PRIMARY_POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test \
+            -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
           if [[ "$LEDGER_GROUP" == runtime ]]; then
             postgres_image="$(docker inspect --format '{{.Image}}' "$PRIMARY_POSTGRES_CONTAINER")"
             second_postgres_container="${BAYN_LEDGER_CONTAINER_PREFIX}-pg-second"
@@ -592,6 +598,8 @@ jobs:
             second_tigerbeetle="$(start_tigerbeetle "${BAYN_LEDGER_CONTAINER_PREFIX}-tb-second")"
             for _attempt in {1..30}; do
               if docker exec "$second_postgres_container" pg_isready -h 127.0.0.1 -U bayn -d bayn_test; then
+                docker exec "$second_postgres_container" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_test \
+                  -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
                 second_postgres="$(docker port "$second_postgres_container" 5432/tcp)"
                 [[ "$second_postgres" =~ ^127[.]0[.]0[.]1:[1-9][0-9]{0,4}$ ]]
                 {

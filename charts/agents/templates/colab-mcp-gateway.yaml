@@ -55,7 +55,7 @@ rules:
     verbs: ["get"]
   - apiGroups: ["agents.proompteng.ai"]
     resources: ["agentproviders"]
-    resourceNames: ["codex", "google"]
+    resourceNames: {{ concat (list "codex" "google") (keys (get .Values.mcpAdditionalRunnerBindings $namespace | default dict) | sortAlpha) | uniq | toJson }}
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

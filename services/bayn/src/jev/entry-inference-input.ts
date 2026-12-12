@@ -2,12 +2,20 @@ import { Result, Schema } from 'effect'
 
 import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { freezeEvidence } from '../immutable-evidence'
 import { canonicalHashV1Result, canonicalJsonWithHashV1Result } from '../hash'
-import { SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { SymbolSchema, UnsignedMicrosSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { ChartSourceSchema, decodeChartSource } from './chart-evidence'
 import { JevContractError } from './contract'
 import { jevEntryPriceAllowances } from './entry-economics'
-import { JevProtocolSchema, type JevProtocolMaterial } from './protocol'
+import {
+  hasPostStopCooldownProtocol,
+  hasShortBidDepthGateProtocol,
+  isJevProtocolV46,
+  JevProtocolSchema,
+  type JevProtocolMaterial,
+} from './protocol'
+import { TradeAnchoredProposalContextSchema } from './trade-anchored-entry'
 import { WebullEntryContextSchema, verifyWebullEntryContext } from './webull-entry-context'
 import { EquityShortEligibilitySchema, equityShortIsEligible } from '../execution/equity-short'
 import { equityClockSession } from '../equity-hours'
@@ -25,6 +33,11 @@ export const CandidateEntryInferenceInputSchema = Schema.Struct({
     cryptoFeeTier: Schema.NullOr(CryptoFeeTierSchema),
     equityShortEligibility: Schema.optionalKey(EquityShortEligibilitySchema),
     accountId: Schema.optionalKey(Schema.NonEmptyString),
+    displayedBidQuantityAtoms: Schema.optionalKey(UnsignedMicrosSchema),
+    postStopCooldownSides: Schema.optionalKey(
+      Schema.Array(Schema.Literals(['LONG', 'SHORT'])).check(Schema.isUnique()),
+    ),
+    tradeAnchoredContext: Schema.optionalKey(TradeAnchoredProposalContextSchema),
   }),
 })
 export enum EntryAblationSelection {
@@ -73,6 +86,33 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     const session = yield* Schema.decodeUnknownResult(Schema.Struct({ completedBarWindowEndsAt: UtcInstantSchema }))(
       value.numericalState['session'],
     )
+    if (
+      (value.funding.displayedBidQuantityAtoms !== undefined || value.funding.postStopCooldownSides !== undefined) &&
+      !hasPostStopCooldownProtocol(value.protocol)
+    )
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Bid-depth and post-stop cooldown funding fields require v45 or v46 protocol',
+        }),
+      )
+    if (value.funding.tradeAnchoredContext !== undefined) {
+      const sessionMeta = yield* Schema.decodeUnknownResult(
+        Schema.Struct({ observedAt: UtcInstantSchema, feed: Schema.String }),
+      )(value.numericalState['session'])
+      if (
+        !isJevProtocolV46(value.protocol) ||
+        instrumentMarket(source.symbol) !== MarketKind.Equity ||
+        value.funding.tradeAnchoredContext.feed !== sessionMeta.feed ||
+        value.funding.tradeAnchoredContext.observedAt !== sessionMeta.observedAt ||
+        value.funding.tradeAnchoredContext.quote.bidPriceMicros !== value.funding.bidMicros ||
+        value.funding.tradeAnchoredContext.quote.askPriceMicros !== value.funding.askMicros
+      )
+        return yield* Result.fail(
+          new JevContractError({
+            message: 'Trade-anchored funding context requires v46 equity protocol matching the observed quote',
+          }),
+        )
+    }
     if (value.funding.equityShortEligibility !== undefined) {
       const timing = yield* Schema.decodeUnknownResult(Schema.Struct({ observedAt: UtcInstantSchema }))(
         value.numericalState['session'],
@@ -81,7 +121,10 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
         (value.protocol.schemaVersion !== 'bayn.jev.protocol.v41' &&
           value.protocol.schemaVersion !== 'bayn.jev.protocol.v42' &&
           value.protocol.schemaVersion !== 'bayn.jev.protocol.v43' &&
-          value.protocol.schemaVersion !== 'bayn.jev.protocol.v44') ||
+          value.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
+          value.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
+          value.protocol.schemaVersion !== 'bayn.jev.protocol.v46') ||
+        (hasShortBidDepthGateProtocol(value.protocol) && value.funding.displayedBidQuantityAtoms === undefined) ||
         equityClockSession(timing.observedAt) !== 'regular' ||
         !equityShortIsEligible(
           value.funding.equityShortEligibility,
@@ -126,7 +169,9 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     if (
       value.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
       value.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      value.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+      value.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+      value.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+      value.protocol.schemaVersion === 'bayn.jev.protocol.v46'
     ) {
       const allowances = jevEntryPriceAllowances(value.protocol, source.symbol)
       yield* Schema.decodeUnknownResult(
@@ -159,6 +204,39 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     return { body, requestHash }
   })
 
+const PreparedEntryInferenceInputTypeId: unique symbol = Symbol('PreparedEntryInferenceInput')
+
+export interface PreparedEntryInferenceInput {
+  readonly [PreparedEntryInferenceInputTypeId]: true
+  readonly input: EntryInferenceInput
+  readonly body: string
+  readonly requestHash: string
+}
+
+export type PreparedEntryInferenceSource = Omit<PreparedEntryInferenceInput, 'body'>
+
+// Authenticate prepared values at runtime so callers cannot forge skipped input verification.
+const preparedEntryInferenceInputs = new WeakSet<object>()
+const preparedEntryInferenceSources = new WeakSet<object>()
+
+export const isPreparedEntryInferenceInput = (value: unknown): value is PreparedEntryInferenceInput =>
+  typeof value === 'object' && value !== null && preparedEntryInferenceInputs.has(value)
+
+export const isPreparedEntryInferenceSource = (value: unknown): value is PreparedEntryInferenceSource =>
+  typeof value === 'object' && value !== null && preparedEntryInferenceSources.has(value)
+
+export const preparedEntryInferenceSource = (prepared: PreparedEntryInferenceInput) => {
+  if (!isPreparedEntryInferenceInput(prepared))
+    return Result.fail(new JevContractError({ message: 'Entry inference source requires a prepared input' }))
+  const source = Object.freeze({
+    [PreparedEntryInferenceInputTypeId]: true,
+    input: prepared.input,
+    requestHash: prepared.requestHash,
+  } satisfies PreparedEntryInferenceSource)
+  preparedEntryInferenceSources.add(source)
+  return Result.succeed(source)
+}
+
 export const prepareEntryInferenceInput = (input: unknown) =>
   Result.gen(function* () {
     const value = yield* Schema.decodeUnknownResult(EntryInferenceInputSchema, strictParseOptions)(input)
@@ -166,7 +244,14 @@ export const prepareEntryInferenceInput = (input: unknown) =>
       return yield* Result.fail(new JevContractError({ message: 'Equity funding cannot carry a crypto fee tier' }))
     const prepared = yield* verifyEntryInferenceSource(value)
     const detached = yield* Schema.decodeUnknownResult(Schema.fromJsonString(EntryInferenceInputSchema))(prepared.body)
-    return { input: detached, ...prepared }
+    const sealed = freezeEvidence({
+      [PreparedEntryInferenceInputTypeId]: true,
+      input: detached,
+      ...prepared,
+    } satisfies PreparedEntryInferenceInput)
+    preparedEntryInferenceInputs.add(sealed)
+    preparedEntryInferenceSources.add(sealed)
+    return sealed
   }).pipe(
     Result.mapError(
       (cause) => new JevContractError({ message: 'Entry inference input violates its source-bound contract', cause }),
