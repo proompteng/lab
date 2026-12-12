@@ -2529,6 +2529,47 @@ describe('native Restate execution controller', () => {
         failureTag: 'OperationalError',
         failureOperation: 'capital-activation',
         failureCauseTag: 'CapitalActivationPreparationRejected',
+        failureCauseCategory: 'pre-activation-reconciliation-not-exact',
+      },
+    },
+    {
+      failure: Object.assign(new Error('native execution runtime preparation failed'), {
+        _tag: 'NativeExecutionRuntimeError',
+        operation: 'initialize',
+        cause: new OperationalError({
+          component: 'strategy',
+          operation: 'capital-activation',
+          message: 'capital activation request strategy protocol does not match the current strategy',
+          retryable: false,
+          cause: { _tag: 'CapitalActivationPreparationRejected' },
+        }),
+      }),
+      expected: {
+        failureTag: 'NativeExecutionRuntimeError',
+        failureOperation: 'initialize',
+        failureCauseTag: 'OperationalError',
+        failureCauseOperation: 'capital-activation',
+        failureCauseCategory: 'strategy-protocol-mismatch',
+      },
+    },
+    {
+      failure: Object.assign(new Error('native execution runtime preparation failed'), {
+        _tag: 'NativeExecutionRuntimeError',
+        operation: 'initialize',
+        cause: new OperationalError({
+          component: 'strategy',
+          operation: 'capital-activation',
+          message: 'database-secret-must-not-be-logged',
+          retryable: false,
+          cause: new Error('database-secret-must-not-be-logged'),
+        }),
+      }),
+      expected: {
+        failureTag: 'NativeExecutionRuntimeError',
+        failureOperation: 'initialize',
+        failureCauseTag: 'OperationalError',
+        failureCauseOperation: 'capital-activation',
+        failureCauseCategory: 'unclassified-capital-activation',
       },
     },
     {
