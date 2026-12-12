@@ -91,20 +91,13 @@ const openaiCodexCliModule = readRepoFile('nix/images/openai-codex-cli.nix')
 const oiratBuildScript = readRepoFile('packages/scripts/src/oirat/build-image.ts')
 const bumbaBuildScript = readRepoFile('packages/scripts/src/bumba/build-image.ts')
 const atticBuildScript = readRepoFile('packages/scripts/src/attic/build-image.ts')
-const atticDeployScript = readRepoFile('packages/scripts/src/attic/deploy-service.ts')
 const froussardBuildScript = readRepoFile('packages/scripts/src/froussard/build-image.ts')
-const froussardDeployScript = readRepoFile('packages/scripts/src/froussard/deploy-service.ts')
 const headlampBuildScript = readRepoFile('packages/scripts/src/headlamp/build-image.ts')
-const headlampDeployScript = readRepoFile('packages/scripts/src/headlamp/deploy-service.ts')
 const symphonyBuildScript = readRepoFile('packages/scripts/src/symphony/build-image.ts')
-const symphonyDeployScript = readRepoFile('packages/scripts/src/symphony/deploy-service.ts')
 const sagBuildScript = readRepoFile('packages/scripts/src/sag/build-image.ts')
-const sagDeployScript = readRepoFile('packages/scripts/src/sag/deploy-service.ts')
 const jangarBuildScript = readRepoFile('packages/scripts/src/jangar/build-image.ts')
-const jangarDeployScript = readRepoFile('packages/scripts/src/jangar/deploy-service.ts')
 const jangarUpdateScript = readRepoFile('packages/scripts/src/jangar/update-manifests.ts')
 const agentsBuildScript = readRepoFile('packages/scripts/src/agents/build-image.ts')
-const agentsDeployScript = readRepoFile('packages/scripts/src/agents/deploy-service.ts')
 const torghutBuildScript = readRepoFile('packages/scripts/src/torghut/build-image.ts')
 const torghutImageBuildersScript = readRepoFile('packages/scripts/src/torghut/image-builders.ts')
 const torghutWsBuildScript = readRepoFile('packages/scripts/src/torghut/build-ws-image.ts')
@@ -116,12 +109,6 @@ const productBuildScripts = [
   readRepoFile('packages/scripts/src/proompteng/build-image.ts'),
   readRepoFile('packages/scripts/src/olden/build-image.ts'),
   readRepoFile('packages/scripts/src/synthesis/build-image.ts'),
-]
-const productDeployScripts = [
-  readRepoFile('packages/scripts/src/docs/deploy-service.ts'),
-  readRepoFile('packages/scripts/src/proompteng/deploy-service.ts'),
-  readRepoFile('packages/scripts/src/olden/deploy-service.ts'),
-  readRepoFile('packages/scripts/src/synthesis/deploy-service.ts'),
 ]
 const nixOciDeployScript = readRepoFile('packages/scripts/src/shared/nix-oci-deploy.ts')
 const nixOciPlanScript = readRepoFile('packages/scripts/src/shared/nix-oci.ts')
@@ -1622,7 +1609,7 @@ ${prepare}`,
     expect(headlampWorkflow).toContain("'argocd/applications/headlamp/**'")
   })
 
-  it('keeps manual migrated app deploy scripts on the shared Nix image helper', () => {
+  it('keeps migrated app builds on the shared Nix image helper', () => {
     for (const script of [
       oiratBuildScript,
       bumbaBuildScript,
@@ -1633,7 +1620,6 @@ ${prepare}`,
       sagBuildScript,
       jangarBuildScript,
       agentsBuildScript,
-      agentsDeployScript,
       torghutImageBuildersScript,
       ...productBuildScripts,
     ]) {
@@ -1642,58 +1628,9 @@ ${prepare}`,
       expect(script).not.toContain('buildAndPushDockerImage')
       expect(script).not.toContain('inspectImageDigest')
     }
-    for (const script of productDeployScripts) {
-      expect(script).not.toContain("from '../shared/docker'")
-      expect(script).not.toContain('inspectImageDigest')
-      expect(script).toContain('dryRun')
-      expect(script).toContain('noApply')
-      expect(script).toContain('digest:')
-    }
-    expect(atticDeployScript).not.toContain("from '../shared/docker'")
-    expect(atticDeployScript).not.toContain('inspectImageDigest')
-    expect(atticDeployScript).toContain("from './build-image'")
-    expect(atticDeployScript).toContain('dryRun')
-    expect(atticDeployScript).toContain('no-apply')
-    expect(atticDeployScript).toContain('@sha256:<64 hex>')
-    expect(atticDeployScript).toContain('Non-dry attic:deploy requires --image-digest')
-    expect(atticDeployScript).toContain('assertDeployImagePlatforms(imageDigest)')
-    expect(atticDeployScript).toContain('gc-cronjob.yaml')
-    expect(froussardDeployScript).not.toContain("from '../shared/docker'")
-    expect(froussardDeployScript).not.toContain('buildAndPushDockerImage')
-    expect(froussardDeployScript).not.toContain('inspectImageDigest')
-    expect(froussardDeployScript).toContain("from './build-image'")
-    expect(headlampDeployScript).not.toContain("from '../shared/docker'")
-    expect(headlampDeployScript).not.toContain('inspectImageDigest')
-    expect(headlampDeployScript).toContain("from './build-image'")
-    expect(headlampDeployScript).toContain('dryRun')
-    expect(headlampDeployScript).toContain('no-apply')
-    expect(headlampDeployScript).toContain('registry.ide-newton.ts.net/lab/headlamp@sha256:<64 hex>')
-    expect(headlampDeployScript).toContain('values.yaml')
-    expect(symphonyDeployScript).not.toContain("from '../shared/docker'")
-    expect(symphonyDeployScript).not.toContain('inspectImageDigest')
-    expect(symphonyDeployScript).toContain('dryRun')
-    expect(symphonyDeployScript).toContain('noApply')
-    expect(symphonyDeployScript).toContain('digest:')
-    expect(sagDeployScript).not.toContain("from '../shared/docker'")
-    expect(sagDeployScript).not.toContain('inspectImageDigest')
-    expect(sagDeployScript).toContain('dryRun')
-    expect(sagDeployScript).toContain('noApply')
-    expect(sagDeployScript).toContain('digest:')
-    expect(jangarDeployScript).not.toContain("from '../shared/docker'")
-    expect(jangarDeployScript).not.toContain('inspectImageDigest')
-    expect(jangarDeployScript).toContain('dryRun')
-    expect(jangarDeployScript).toContain('noApply')
-    expect(jangarDeployScript).toContain('digest:')
     expect(jangarUpdateScript).not.toContain("from '../shared/docker'")
     expect(jangarUpdateScript).not.toContain('inspectImageDigest')
     expect(jangarUpdateScript).toContain('requireDigest')
-    expect(agentsDeployScript).not.toContain("from '../shared/docker'")
-    expect(agentsDeployScript).not.toContain('inspectImageDigest')
-    expect(agentsDeployScript).toContain("from '../shared/nix-oci-deploy'")
-    expect(agentsDeployScript).toContain('dryRun')
-    expect(agentsDeployScript).toContain('runnerRepository')
-    expect(agentsDeployScript).toContain('agents-codex-runner-image')
-    expect(agentsDeployScript).not.toContain('readRunnerImagePin')
     for (const command of [
       'deploy-service',
       'deploy-ta',

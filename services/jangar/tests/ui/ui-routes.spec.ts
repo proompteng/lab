@@ -191,6 +191,7 @@ const githubPullsSearchResponse = {
 const githubPullDetailResponse = {
   ok: true,
   pull: githubPullsResponse.items[0],
+  judgeRuns: [],
   review: githubPullsResponse.items[0].review,
   checks: githubPullsResponse.items[0].checks,
   issueComments: [
@@ -238,10 +239,6 @@ const githubPullChecksResponse = {
     },
   ],
 }
-const githubPullJudgeRunsResponse = {
-  ok: true,
-  runs: [],
-}
 const githubPullRefreshFilesResponse = {
   ok: true,
   commitSha: 'abc123',
@@ -280,141 +277,6 @@ const githubPullThreadsResponse = {
     },
   ],
 }
-const tradingStrategiesResponse = {
-  ok: true,
-  items: [
-    {
-      id: 'strategy-1',
-      name: 'Momentum',
-      enabled: true,
-      baseTimeframe: '1D',
-      universeSymbols: ['AAPL', 'MSFT'],
-    },
-  ],
-}
-const tradingSummaryResponse = {
-  ok: true,
-  summary: {
-    interval: {
-      tz: 'America/New_York',
-      day: '2024-01-03',
-      startUtc: '2024-01-03T14:30:00.000Z',
-      endUtc: '2024-01-03T21:00:00.000Z',
-    },
-    strategy: {
-      id: 'strategy-1',
-      name: 'Momentum',
-    },
-    realizedPnl: {
-      value: 1234.56,
-      closedQty: 10,
-      winRate: 0.6,
-      winCount: 6,
-      lossCount: 4,
-      series: [
-        { ts: '2024-01-03T15:00:00.000Z', realizedPnl: 0 },
-        { ts: '2024-01-03T20:45:00.000Z', realizedPnl: 1234.56 },
-      ],
-      warnings: [],
-    },
-    executions: {
-      filledCount: 10,
-    },
-    decisions: {
-      generatedCount: 10,
-      plannedCount: 8,
-      blockedCount: 2,
-      stalePlannedCount: 0,
-      executionSubmitAttempts: 8,
-      topBlockedReasons: [{ reason: 'risk', count: 2 }],
-      submissionFunnel: {
-        generatedCount: 10,
-        blockedCount: 2,
-        submittedCount: 8,
-        filledCount: 6,
-        rejectedCount: 2,
-      },
-    },
-    rejections: {
-      rejectedCount: 2,
-      topReasons: [{ reason: 'risk', count: 2 }],
-    },
-    equity: {
-      available: true,
-      byAccount: [
-        {
-          alpacaAccountLabel: 'paper',
-          delta: 321.12,
-          series: [
-            { ts: '2024-01-03T15:00:00.000Z', equity: 100000 },
-            { ts: '2024-01-03T20:45:00.000Z', equity: 100321.12 },
-          ],
-        },
-      ],
-    },
-    runtime: {
-      profitability: {
-        available: true,
-        schemaVersion: 'v1',
-        lookbackHours: 24,
-        decisionCount: 10,
-        executionCount: 6,
-        tcaSampleCount: 6,
-        realizedPnlProxyNotional: 120.5,
-        avgAbsSlippageBps: 3.4,
-        caveatCodes: [],
-        error: null,
-      },
-      controlPlane: {
-        available: true,
-        activeRevision: 'abc1234',
-        capitalStage: 'paper',
-        capitalStageTotals: [{ stage: 'paper', count: 1 }],
-        criticalToggleParity: {
-          status: 'ok',
-          mismatches: [],
-        },
-        error: null,
-      },
-    },
-  },
-}
-const tradingExecutionsResponse = {
-  ok: true,
-  items: [
-    {
-      executionId: 'exec-1',
-      tradeDecisionId: 'decision-1',
-      strategyId: 'strategy-1',
-      strategyName: 'Momentum',
-      createdAt: '2024-01-03T20:30:00.000Z',
-      symbol: 'AAPL',
-      side: 'buy',
-      filledQty: 10,
-      avgFillPrice: 191.23,
-      timeframe: '1D',
-      alpacaAccountLabel: 'paper',
-    },
-  ],
-}
-const tradingDecisionsResponse = {
-  ok: true,
-  items: [
-    {
-      id: 'decision-2',
-      createdAt: '2024-01-03T16:00:00.000Z',
-      alpacaAccountLabel: 'paper',
-      symbol: 'MSFT',
-      timeframe: '1D',
-      status: 'blocked',
-      rationale: 'Risk limits exceeded',
-      riskReasons: ['max position'],
-      strategyId: 'strategy-1',
-      strategyName: 'Momentum',
-    },
-  ],
-}
-
 const disableMotionStyles = `
   *, *::before, *::after {
     animation: none !important;
@@ -440,13 +302,8 @@ test.beforeEach(async ({ page }) => {
       githubPullDetailResponseValue,
       githubPullFilesResponseValue,
       githubPullChecksResponseValue,
-      githubPullJudgeRunsResponseValue,
       githubPullRefreshFilesResponseValue,
       githubPullThreadsResponseValue,
-      tradingStrategiesResponseValue,
-      tradingSummaryResponseValue,
-      tradingExecutionsResponseValue,
-      tradingDecisionsResponseValue,
     }) => {
       const originalFetch = window.fetch.bind(window)
       window.fetch = async (input, init) => {
@@ -484,16 +341,14 @@ test.beforeEach(async ({ page }) => {
         if (pathname === '/api/github/pulls/proompteng/lab/42/files') return jsonResponse(githubPullFilesResponseValue)
         if (pathname === '/api/github/pulls/proompteng/lab/42/checks')
           return jsonResponse(githubPullChecksResponseValue)
-        if (pathname === '/api/github/pulls/proompteng/lab/42/judge-runs')
-          return jsonResponse(githubPullJudgeRunsResponseValue)
+        if (pathname === '/api/github/pulls/proompteng/lab/42/write-actions')
+          return jsonResponse({ ok: true, audits: [] })
+        if (pathname === '/api/github/pulls/proompteng/lab/42/deployment')
+          return jsonResponse({ ok: true, deployment: { rollout: null, rollback: null } })
         if (pathname === '/api/github/pulls/proompteng/lab/42/refresh-files')
           return jsonResponse(githubPullRefreshFilesResponseValue)
         if (pathname === '/api/github/pulls/proompteng/lab/42/threads')
           return jsonResponse(githubPullThreadsResponseValue)
-        if (pathname === '/api/torghut/trading/strategies') return jsonResponse(tradingStrategiesResponseValue)
-        if (pathname === '/api/torghut/trading/summary') return jsonResponse(tradingSummaryResponseValue)
-        if (pathname === '/api/torghut/trading/executions') return jsonResponse(tradingExecutionsResponseValue)
-        if (pathname === '/api/torghut/trading/decisions') return jsonResponse(tradingDecisionsResponseValue)
 
         return originalFetch(input, init)
       }
@@ -511,13 +366,8 @@ test.beforeEach(async ({ page }) => {
       githubPullDetailResponseValue: githubPullDetailResponse,
       githubPullFilesResponseValue: githubPullFilesResponse,
       githubPullChecksResponseValue: githubPullChecksResponse,
-      githubPullJudgeRunsResponseValue: githubPullJudgeRunsResponse,
       githubPullRefreshFilesResponseValue: githubPullRefreshFilesResponse,
       githubPullThreadsResponseValue: githubPullThreadsResponse,
-      tradingStrategiesResponseValue: tradingStrategiesResponse,
-      tradingSummaryResponseValue: tradingSummaryResponse,
-      tradingExecutionsResponseValue: tradingExecutionsResponse,
-      tradingDecisionsResponseValue: tradingDecisionsResponse,
     },
   )
 
@@ -526,8 +376,9 @@ test.beforeEach(async ({ page }) => {
 
 test('home route screenshot', async ({ page }) => {
   await page.goto('/')
-  await expect(page.getByText('PR reviews')).toBeVisible()
-  await expect(page.getByText('Atlas search')).toBeVisible()
+  await expect(page.locator('a[href^="/torghut/trading"],a[href^="/torghut/control-plane"]')).toHaveCount(0)
+  await expect(page.getByRole('main').getByRole('link', { name: /^PR reviews/ })).toBeVisible()
+  await expect(page.getByRole('main').getByRole('link', { name: /^Atlas search/ })).toBeVisible()
   await expect(page).toHaveScreenshot('home.png', { fullPage: true, animations: 'disabled' })
 })
 
@@ -547,20 +398,24 @@ test('atlas indexed route screenshot', async ({ page }) => {
 
 test('atlas enrich route screenshot', async ({ page }) => {
   await page.goto('/atlas/enrich')
-  await expect(page.getByRole('heading', { name: 'Enrichment', level: 1 })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Reconcile Atlas', level: 1 })).toBeVisible()
   await expect(page.getByLabel('Repository')).toHaveValue('proompteng/lab')
   await expect(page).toHaveScreenshot('atlas-enrich.png', { fullPage: true, animations: 'disabled' })
 })
 
 test('api models route screenshot', async ({ page }) => {
-  await page.goto('/api/models')
+  await page.goto('/')
+  await page.getByRole('link', { name: 'Models', exact: true }).click()
+  await expect(page).toHaveURL(/\/api\/models$/)
   await expect(page.getByRole('heading', { name: 'Models' })).toBeVisible()
   await expect(page.getByText('gpt-6.3-astra')).toBeVisible()
   await expect(page).toHaveScreenshot('api-models.png', { fullPage: true, animations: 'disabled' })
 })
 
 test('api health route screenshot', async ({ page }) => {
-  await page.goto('/api/health')
+  await page.goto('/')
+  await page.getByRole('link', { name: 'Health', exact: true }).click()
+  await expect(page).toHaveURL(/\/api\/health$/)
   await expect(page.getByRole('heading', { name: 'Health' })).toBeVisible()
   await expect(page.getByText('"service": "jangar"')).toBeVisible()
   await expect(page).toHaveScreenshot('api-health.png', { fullPage: true, animations: 'disabled' })
@@ -611,12 +466,4 @@ test('github pull detail route screenshot', async ({ page }) => {
   await expect(page.getByText('Merge controls')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Submit review' })).toBeEnabled()
   await expect(page).toHaveScreenshot('github-pull-detail.png', { fullPage: true, animations: 'disabled' })
-})
-
-test('torghut trading route loads trading summary data', async ({ page }) => {
-  await page.goto('/torghut/trading')
-  await expect(page.getByRole('heading', { name: 'Trading' })).toBeVisible()
-  await expect(page.getByRole('combobox', { name: 'Strategy' })).toContainText('Momentum')
-  await expect(page.getByText('$1,234.56')).toBeVisible()
-  await expect(page.getByText('paper:')).toBeVisible()
 })
