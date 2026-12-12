@@ -1,8 +1,3 @@
-type EnvSource = Record<string, string | undefined>
-
-export const isTorghutLegacyRetired = (env: EnvSource = process.env) =>
-  env.JANGAR_TORGHUT_LEGACY_RETIRED?.trim().toLowerCase() === 'true'
-
 const retiredRoutePrefixes = [
   '/api/torghut/trading',
   '/api/torghut/decision-engine',
