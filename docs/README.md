@@ -7,7 +7,7 @@ Start here when deciding which documentation to trust.
 ## Authority
 
 - Documentation authority model: `documentation-authority.md`
-- Root repo operating guidance: `../README.md`, `../AGENTS.md`, `../CLAUDE.md`
+- Root repo operating guidance: `../README.md`, `../AGENTS.md`
 
 ## Current Operational Maps
 

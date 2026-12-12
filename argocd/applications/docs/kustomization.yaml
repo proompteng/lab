@@ -4,4 +4,4 @@ resources:
 - generated
 images:
 - name: registry.ide-newton.ts.net/lab/docs
-  digest: sha256:3703cfcb4ca76044571803ce8614bfccb00645f28eaaac40056dc03c5d47a857
+  digest: sha256:485ddc93b83664d63133d76e6ab7fe17923631c9258e2ce0ee66011d0b8bd53a

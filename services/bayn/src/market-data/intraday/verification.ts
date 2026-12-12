@@ -8,7 +8,6 @@ import { InstrumentSymbolSchema, MarketKind } from '../../instruments'
 import { equitySessionHistoryMinutes, marketHistoryMinutes } from '../history'
 import { maximumBarPublicationDelayMs } from './bar-publication'
 import { Result, Schema } from 'effect'
-import { equityClockSession } from '../../equity-hours'
 
 import { canonicalHashV1Result, sha256 } from '../../hash'
 import { marketCalendarSchemaVersion, marketCalendarSource } from '../../broker/alpaca/model'
@@ -40,12 +39,19 @@ import {
 } from './model'
 import type { IntradayArchiveWatermarkRow, IntradayBarRow, IntradayQuoteRow, IntradayTradeRow } from './rows'
 import {
+  decodeGeneratedIntradayBarRows,
   decodeIntradayArchiveWatermarkRows,
   decodeIntradayBarRows,
   decodeIntradayQuoteRows,
   decodeIntradayTradeRows,
 } from './rows'
-import { compareIntradayInstants, intradayAgeNanos, intradayInstantNanos, millisecondsAsNanos } from './time'
+import {
+  compareIntradayInstants,
+  intradayAgeNanos,
+  intradayEquityClockSession,
+  intradayInstantNanos,
+  millisecondsAsNanos,
+} from './time'
 
 const minuteMs = 60_000
 export const maximumIntradayObservationLagMs = 20 * minuteMs
@@ -641,6 +647,7 @@ export const validateIdentity = (
   const start = intradayInstantNanos(request.rangeStartAt)
   const eventEnd = intradayInstantNanos(eventWindowEndAt)
   const observed = intradayInstantNanos(request.observedAt)
+  let skew: bigint | undefined
   for (const record of records) {
     if (
       record.universeId !== request.universeId ||
@@ -650,7 +657,7 @@ export const validateIdentity = (
         (request.feed === 'us'
           ? 'continuous'
           : request.feed === 'iex'
-            ? equityClockSession(record.eventAt)
+            ? intradayEquityClockSession(record.eventAt)
             : 'regular') ||
       record.delayClass !== request.delayClass ||
       !symbols.has(record.symbol)
@@ -667,12 +674,15 @@ export const validateIdentity = (
     const eventAt = intradayInstantNanos(record.eventAt)
     const ingestedAt = intradayInstantNanos(record.ingestedAt)
     const eventAfterWindow = inclusiveEnd ? eventAt > eventEnd : eventAt >= eventEnd
-    const watermark = watermarkByPartition.get(`${record.sourceTopic}\u0000${record.sourcePartition}`)
+    const watermark =
+      sourceWatermarks === undefined
+        ? undefined
+        : watermarkByPartition.get(`${record.sourceTopic}\u0000${record.sourcePartition}`)
     if (
       eventAt < start ||
       eventAfterWindow ||
-      ingestedAt + millisecondsAsNanos(clockSkewMs) < eventAt ||
-      ingestedAt > observed + millisecondsAsNanos(clockSkewMs) ||
+      ingestedAt + (skew ??= millisecondsAsNanos(clockSkewMs)) < eventAt ||
+      ingestedAt > observed + skew ||
       (sourceWatermarks !== undefined && (watermark === undefined || BigInt(record.sourceOffset) > watermark))
     ) {
       return Result.fail(
@@ -703,7 +713,7 @@ export const validateBarStructure = (
   const minimumAvailabilityDelay = millisecondsAsNanos(
     (request.delayClass === 'delayed_15m_consolidated' ? 15 * minuteMs : 0) + minuteMs - clockSkewMs,
   )
-  const observed = new Set<string>()
+  const observed = new Map<string, Set<bigint>>()
   for (const bar of bars) {
     if (!bar.final) {
       return Result.fail(
@@ -714,7 +724,10 @@ export const validateBarStructure = (
         }),
       )
     }
-    if (intradayAgeNanos(bar.ingestedAt, bar.eventAt) < minimumAvailabilityDelay) {
+    const ingestedAt = intradayInstantNanos(bar.ingestedAt)
+    const eventAt = intradayInstantNanos(bar.eventAt)
+    const publicationDelay = ingestedAt - eventAt
+    if (publicationDelay < minimumAvailabilityDelay) {
       return Result.fail(
         new IntradaySnapshotFailure({
           reason: 'freshness',
@@ -726,13 +739,12 @@ export const validateBarStructure = (
             delayClass: request.delayClass,
             eventAt: bar.eventAt,
             ingestedAt: bar.ingestedAt,
-            publicationDelayMs: Number(intradayAgeNanos(bar.ingestedAt, bar.eventAt)) / 1_000_000,
+            publicationDelayMs: Number(publicationDelay) / 1_000_000,
             minimumPublicationDelayMs: Number(minimumAvailabilityDelay) / 1_000_000,
           },
         }),
       )
     }
-    const eventAt = intradayInstantNanos(bar.eventAt)
     if ((eventAt - rangeStart) % minuteNanos !== 0n) {
       return Result.fail(
         failure('coverage', 'intraday bar is not aligned to the requested one-minute grid', {
@@ -741,8 +753,12 @@ export const validateBarStructure = (
         }),
       )
     }
-    const key = `${bar.symbol}\u0000${eventAt}`
-    if (observed.has(key)) {
+    let observedMinutes = observed.get(bar.symbol)
+    if (observedMinutes === undefined) {
+      observedMinutes = new Set()
+      observed.set(bar.symbol, observedMinutes)
+    }
+    if (observedMinutes.has(eventAt)) {
       return Result.fail(
         failure('coverage', 'intraday snapshot duplicates a one-minute bar', {
           symbol: bar.symbol,
@@ -750,7 +766,7 @@ export const validateBarStructure = (
         }),
       )
     }
-    observed.add(key)
+    observedMinutes.add(eventAt)
   }
   if (bars.length > maximumCount) {
     return Result.fail(
@@ -768,12 +784,17 @@ export const validateBarCoverage = (
   bars: readonly IntradayBar[],
   clockSkewMs = 0,
 ): Result.Result<void, IntradaySnapshotFailure> => {
+  const completedSymbols = new Set<string>()
+  let completionEventAt: bigint | undefined
   for (const bar of bars) {
     // Historical inputs retain their actual recovery time. Only the current completed
     // minute needs timely publication; executable quote freshness is checked separately.
-    if (intradayInstantNanos(bar.eventAt) < intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n) continue
+    const eventAt = intradayInstantNanos(bar.eventAt)
+    completionEventAt ??= intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n
+    if (eventAt < completionEventAt) continue
     const maximumAvailabilityDelay = millisecondsAsNanos(maximumBarPublicationDelayMs(bar) + clockSkewMs)
-    if (intradayAgeNanos(bar.ingestedAt, bar.eventAt) > maximumAvailabilityDelay) {
+    const publicationDelay = intradayInstantNanos(bar.ingestedAt) - eventAt
+    if (publicationDelay > maximumAvailabilityDelay) {
       return Result.fail(
         new IntradaySnapshotFailure({
           reason: 'freshness',
@@ -785,17 +806,18 @@ export const validateBarCoverage = (
             delayClass: request.delayClass,
             eventAt: bar.eventAt,
             ingestedAt: bar.ingestedAt,
-            publicationDelayMs: Number(intradayAgeNanos(bar.ingestedAt, bar.eventAt)) / 1_000_000,
+            publicationDelayMs: Number(publicationDelay) / 1_000_000,
             maximumPublicationDelayMs: Number(maximumAvailabilityDelay) / 1_000_000,
           },
         }),
       )
     }
+    if (eventAt === completionEventAt) completedSymbols.add(bar.symbol)
   }
   if (request.purpose === undefined) {
-    const completionEventAt = intradayInstantNanos(request.rangeEndAt) - millisecondsAsNanos(minuteMs)
+    completionEventAt ??= intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n
     for (const symbol of intradaySnapshotSymbols(request)) {
-      if (!bars.some((bar) => bar.symbol === symbol && intradayInstantNanos(bar.eventAt) === completionEventAt)) {
+      if (!completedSymbols.has(symbol)) {
         return Result.fail(
           failure('not-ready', 'intraday snapshot lacks a per-symbol range-completion bar', {
             symbol,
@@ -814,11 +836,10 @@ export const validateSourceTopics = (
   quotes: readonly IntradayQuote[],
   trades: readonly IntradayTrade[],
 ): Result.Result<void, IntradaySnapshotFailure> => {
-  const mismatched = [
-    ...bars.filter((record) => record.sourceTopic !== request.sourceTopics.bars),
-    ...quotes.filter((record) => record.sourceTopic !== request.sourceTopics.quotes),
-    ...trades.filter((record) => record.sourceTopic !== request.sourceTopics.trades),
-  ][0]
+  const mismatched =
+    bars.find((record) => record.sourceTopic !== request.sourceTopics.bars) ??
+    quotes.find((record) => record.sourceTopic !== request.sourceTopics.quotes) ??
+    trades.find((record) => record.sourceTopic !== request.sourceTopics.trades)
   return mismatched === undefined
     ? Result.succeed(undefined)
     : Result.fail(
@@ -981,7 +1002,7 @@ export const latestQuotes = (
 export const lineageOf = (
   records: readonly (IntradayBar | IntradayQuote | IntradayTrade)[],
 ): Result.Result<readonly IntradayLineage[], IntradaySnapshotFailure> => {
-  const groups = new Map<string, { topic: string; partition: number; offsets: bigint[] }>()
+  const groups = new Map<string, { topic: string; partition: number; first: bigint; last: bigint; count: number }>()
   const seen = new Set<string>()
   for (const record of records) {
     const identity = `${record.sourceTopic}\u0000${record.sourcePartition}\u0000${record.sourceOffset}`
@@ -990,27 +1011,33 @@ export const lineageOf = (
     }
     seen.add(identity)
     const key = `${record.sourceTopic}\u0000${record.sourcePartition}`
-    const group = groups.get(key) ?? { topic: record.sourceTopic, partition: record.sourcePartition, offsets: [] }
-    group.offsets.push(BigInt(record.sourceOffset))
-    groups.set(key, group)
+    const offset = BigInt(record.sourceOffset)
+    const group = groups.get(key)
+    if (group === undefined) {
+      groups.set(key, {
+        topic: record.sourceTopic,
+        partition: record.sourcePartition,
+        first: offset,
+        last: offset,
+        count: 1,
+      })
+    } else {
+      if (offset < group.first) group.first = offset
+      if (offset > group.last) group.last = offset
+      group.count++
+    }
   }
   const lineage: IntradayLineage[] = []
   for (const group of [...groups.values()].sort(
     (left, right) => compareCanonicalText(left.topic, right.topic) || left.partition - right.partition,
   )) {
-    const offsets = group.offsets.toSorted((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-    const firstOffset = offsets[0]
-    const lastOffset = offsets.at(-1)
-    if (firstOffset === undefined || lastOffset === undefined) {
-      return Result.fail(failure('lineage', 'intraday lineage group cannot be empty'))
-    }
     lineage.push(
       Object.freeze({
         sourceTopic: group.topic,
         sourcePartition: group.partition,
-        firstOffset: String(firstOffset),
-        lastOffset: String(lastOffset),
-        recordCount: offsets.length,
+        firstOffset: String(group.first),
+        lastOffset: String(group.last),
+        recordCount: group.count,
       }),
     )
   }
@@ -1046,18 +1073,17 @@ export const candidateAvailability = (
 > =>
   Result.gen(function* () {
     const candidates = new Set(request.candidateSymbols)
+    const barsBySymbol = Map.groupBy(bars, (bar) => bar.symbol)
+    const quotesBySymbol = Map.groupBy(quotes, (quote) => quote.symbol)
+    const tradesBySymbol = Map.groupBy(trades, (trade) => trade.symbol)
     const exclusions: IntradayCandidateExclusion[] = []
     const latest: Record<string, IntradayQuote> = {}
     for (const quote of quotes) latest[quote.symbol] = quote
     for (const symbol of intradaySnapshotSymbols(request)) {
       const symbolRequest = { ...request, symbols: [symbol] }
-      const symbolQuotes = quotes.filter((quote) => quote.symbol === symbol)
-      const symbolTrades = trades.filter((trade) => trade.symbol === symbol)
-      const coverage = validateBarCoverage(
-        symbolRequest,
-        bars.filter((bar) => bar.symbol === symbol),
-        clockSkewMs,
-      )
+      const symbolQuotes = quotesBySymbol.get(symbol) ?? []
+      const symbolTrades = tradesBySymbol.get(symbol) ?? []
+      const coverage = validateBarCoverage(symbolRequest, barsBySymbol.get(symbol) ?? [], clockSkewMs)
       if (request.benchmarkSymbols?.includes(symbol) === true && Result.isFailure(coverage))
         return yield* Result.fail(coverage.failure)
       const available = Result.flatMap(coverage, () =>
@@ -1290,7 +1316,7 @@ const replaySnapshotEnvelope = (snapshot: unknown): Result.Result<IntradayMarket
 export const replayedBarRow = (bar: IntradayBar): Result.Result<IntradayBarRow, IntradaySnapshotFailure> =>
   Result.gen(function* () {
     const candidate = yield* Result.try({
-      try: () => ({
+      try: (): IntradayBarRow => ({
         ...archiveIdentityRow(bar),
         channel: bar.channel,
         is_final: bar.final ? 1 : 0,
@@ -1304,7 +1330,7 @@ export const replayedBarRow = (bar: IntradayBar): Result.Result<IntradayBarRow, 
       }),
       catch: (cause) => failure('rows', 'intraday replayed bar does not match the archive contract', undefined, cause),
     })
-    const decoded = yield* decodeIntradayBarRows([candidate]).pipe(
+    const decoded = yield* decodeGeneratedIntradayBarRows([candidate]).pipe(
       Result.mapError((cause) =>
         failure('rows', 'intraday replayed bar does not match the archive contract', undefined, cause),
       ),

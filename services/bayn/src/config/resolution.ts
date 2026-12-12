@@ -4,7 +4,8 @@ import { decodeBrokerConnection, type BrokerConnection } from '../broker/connect
 import { EmbeddedBuildMetadataSchema, type EmbeddedBuildMetadata } from '../build'
 import { BrokerAccess } from '../execution/authority'
 import { CapitalAuthoritySelection, resolveExecutionPolicy, type ExecutionPolicy } from '../execution/configuration'
-import { strictParseOptions as StrictParseOptions } from '../schemas'
+import { strictParseOptions as StrictParseOptions, UtcInstantSchema } from '../schemas'
+import { validateNativeArrivalCaptureWindows } from '../market-data/streaming/native-arrival-schedule'
 import {
   type AlpacaCredentialPresence,
   type AlpacaRuntimeConfig,
@@ -125,10 +126,33 @@ const validatePostgresTls = (parsed: ParsedRuntimeConfig): Result.Result<void, R
 
 const validateNativeArrivalCapture = (
   parsed: ParsedRuntimeConfig,
-): Result.Result<void, RuntimeConfigResolutionFailure> =>
-  parsed.nativeArrivalCapture === true && parsed.kafka === undefined
-    ? fail({ _tag: 'NativeArrivalCaptureRequiresKafka' })
-    : Result.succeed(undefined)
+): Result.Result<void, RuntimeConfigResolutionFailure> => {
+  if (parsed.nativeArrivalCapture === true && parsed.kafka === undefined) {
+    return fail({ _tag: 'NativeArrivalCaptureRequiresKafka' })
+  }
+  if (parsed.nativeArrivalCaptureUntil !== undefined && parsed.nativeArrivalCapture !== true) {
+    return fail({ _tag: 'NativeArrivalCaptureUntilRequiresCapture' })
+  }
+  if (parsed.nativeArrivalCaptureWindows !== undefined && parsed.nativeArrivalCapture !== true) {
+    return fail({ _tag: 'NativeArrivalCaptureWindowsRequiresCapture' })
+  }
+  if (parsed.nativeArrivalCaptureUntil !== undefined && parsed.nativeArrivalCaptureWindows !== undefined) {
+    return fail({ _tag: 'NativeArrivalCaptureBoundaryConflict' })
+  }
+  if (
+    parsed.nativeArrivalCaptureUntil !== undefined &&
+    !Schema.is(UtcInstantSchema)(parsed.nativeArrivalCaptureUntil)
+  ) {
+    return fail({ _tag: 'InvalidNativeArrivalCaptureUntil', value: parsed.nativeArrivalCaptureUntil })
+  }
+  if (parsed.nativeArrivalCaptureWindows !== undefined) {
+    const validated = validateNativeArrivalCaptureWindows(parsed.nativeArrivalCaptureWindows)
+    if (Result.isFailure(validated)) {
+      return fail({ _tag: 'InvalidNativeArrivalCaptureWindows', message: validated.failure })
+    }
+  }
+  return Result.succeed(undefined)
+}
 
 const runtimeBuildMetadata = (
   parsed: ParsedRuntimeConfig,
@@ -199,6 +223,8 @@ const baseConfig = (
   alpaca,
   kafka: parsed.kafka,
   nativeArrivalCapture: parsed.nativeArrivalCapture ?? false,
+  nativeArrivalCaptureUntil: parsed.nativeArrivalCaptureUntil,
+  nativeArrivalCaptureWindows: parsed.nativeArrivalCaptureWindows,
   jevKey: parsed.jevKey,
   clickhouse: parsed.clickhouse,
   postgres: parsed.postgres,

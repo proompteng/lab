@@ -11,12 +11,13 @@ import {
   LegacyQuoteLotSizesSchema,
   matchesLegacyQuoteLotSizes,
 } from '../market-data/alpaca-history/model'
-import { MarketSourcesSchema, marketSourceForTopic, type MarketSource } from '../market-data/streaming/raw-events'
+import { MarketSourcesSchema, type MarketSource } from '../market-data/streaming/raw-events'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import type { ObservedMarketValue } from '../market-data/streaming/projection'
 import {
   HistoricalMarketArrivalSchema,
   advanceHistoricalMarketCursor,
+  advanceHistoricalMarketCursorWithQuote,
   arrivalPosition,
   compareArrivalPositions,
   createHistoricalMarketCursor,
@@ -553,6 +554,7 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
       readSource: <E>(work: Effect.Effect<void, E>) => Effect.Effect<void, E | ReplaySourceFailure>,
       cut?: NativeCut,
       inferenceCompletedAtMs?: number,
+      onVisibleArrival?: (arrival: HistoricalMarketArrival, current: HistoricalMarketCursor) => void,
     ) =>
       permit.withPermit(
         Effect.gen(function* () {
@@ -582,19 +584,14 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
             while (beforeCut()) {
               const next = yield* peekNext
               if (next === undefined || next.availableAtMs > atMs) break
-              const previous = cursor.projection
-              cursor = yield* Effect.fromResult(advanceHistoricalMarketCursor(cursor, next))
+              const advanced = yield* Effect.fromResult(advanceHistoricalMarketCursorWithQuote(cursor, next))
+              cursor = advanced.cursor
               pendingIndex++
               arrivalRevision++
               if (publishBroker && brokerObserver !== undefined) {
-                const quote =
-                  next.record.topic === marketSourceForTopic(manifest.marketSources, next.record.topic)?.topics.quotes
-                    ? [...cursor.projection.quotes.values()].find(
-                        (entry) => previous.quotes.get(entry.value.symbol) !== entry,
-                      )
-                    : undefined
-                yield* brokerObserver(next.availableAtMs, quote ?? null)
+                yield* brokerObserver(next.availableAtMs, advanced.acceptedQuote)
               }
+              if (onVisibleArrival !== undefined) onVisibleArrival(next, cursor)
             }
           })
           // Empty time advances do no fixture I/O. Broker deadline work still runs on the measured clock.
@@ -647,8 +644,12 @@ export const openBacktestSource = (path: string, input: unknown, runId: string, 
         advanceTo(atMs, true, readSource).pipe(Effect.asVoid),
       advanceToNativeCut: (atMs: number, cut: NativeCut) =>
         advanceTo(atMs, false, (work) => work, cut).pipe(Effect.asVoid),
-      advanceToBenchmarkCut: (atMs: number, cut: NativeCut, inferenceCompletedAtMs: number) =>
-        advanceTo(atMs, false, (work) => work, cut, inferenceCompletedAtMs),
+      advanceToBenchmarkCut: (
+        atMs: number,
+        cut: NativeCut,
+        inferenceCompletedAtMs: number,
+        onVisibleArrival?: (arrival: HistoricalMarketArrival, current: HistoricalMarketCursor) => void,
+      ) => advanceTo(atMs, false, (work) => work, cut, inferenceCompletedAtMs, onVisibleArrival),
       observeBroker: (observer: NonNullable<typeof brokerObserver>) =>
         Effect.acquireRelease(
           Effect.gen(function* () {

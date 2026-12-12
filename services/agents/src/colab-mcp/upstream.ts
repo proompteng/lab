@@ -5,8 +5,9 @@ import { CallToolResultSchema, JSONRPCResponseSchema, type CallToolResult } from
 
 import { readBoundedText } from '../auto-ontology-mcp/body'
 import { asRecord, asString } from '../server/primitives'
-import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
-import { classifyColabUpstreamError, ColabError, type ColabErrorCode } from './errors'
+import { retryAfterSeconds } from '../server/retry-after'
+import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_RATE_WINDOW_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
+import { classifyColabUpstreamError, ColabError, type ColabErrorCode, ColabThrottleError } from './errors'
 import type { createColabTokenProvider } from './oauth'
 
 const ENDPOINT = 'https://colaboratory.googleapis.com/mcp'
@@ -56,9 +57,15 @@ const REJECTED_TEXT_PATTERNS = [
 export const upstreamErrorStatus = (result: unknown) =>
   asString(asRecord(asRecord(result)?.error)?.status) ?? asString(asRecord(result)?.status)
 
+export const colabRetryAfterSeconds = (payload?: unknown) => {
+  const record = asRecord(payload)
+  const hint = record?.retryAfterSeconds ?? asRecord(record?.error)?.retryAfterSeconds
+  return typeof hint === 'number' && Number.isSafeInteger(hint) && hint > 0 ? hint : COLAB_RATE_WINDOW_MS / 1000
+}
+
 const errorFromPayload = (payload: unknown) =>
   classifyColabUpstreamError(
-    upstreamErrorStatus(payload),
+    upstreamErrorStatus(payload) ?? asString(asRecord(payload)?.errorCode),
     asString(asRecord(asRecord(payload)?.error)?.message) ?? asString(asRecord(payload)?.message) ?? undefined,
   )
 
@@ -172,7 +179,12 @@ export const createColabUpstream = (options: {
     method: 'initialize' | 'tools/list' | 'tools/call',
     params: Record<string, unknown>,
     token: string | undefined,
-    { signal, protocolVersion, timeoutMs = COLAB_DISCOVERY_TIMEOUT_MS }: UpstreamContext & { timeoutMs?: number },
+    {
+      signal,
+      protocolVersion,
+      onHttp429,
+      timeoutMs = COLAB_DISCOVERY_TIMEOUT_MS,
+    }: UpstreamContext & { timeoutMs?: number },
   ) => {
     const id = randomUUID()
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
@@ -196,12 +208,19 @@ export const createColabUpstream = (options: {
       const response = await fetchImpl(ENDPOINT, init)
       if (!response.ok) {
         if (token && response.status === 401) options.tokens.invalidate(token)
-        const rejected = [400, 401, 403, 404, 429].includes(response.status)
+        const errorCode = await classifyHttpError(response, deadline)
+        const retry = Math.max(1, retryAfterSeconds(response.headers) ?? colabRetryAfterSeconds())
+        if (response.status === 429) {
+          onHttp429?.()
+          throw new ColabThrottleError(errorCode, retry)
+        }
+        const rejected = [400, 401, 403, 404].includes(response.status)
         throw new ColabError(
           'colab_upstream_error',
           `Colab returned HTTP ${response.status}.`,
           rejected,
-          await classifyHttpError(response, deadline),
+          errorCode,
+          errorCode === 'RATE_LIMITED' ? retry : undefined,
         )
       }
       const body = await readBoundedText(response, MAX_RESPONSE_BYTES, deadline)
@@ -212,7 +231,13 @@ export const createColabUpstream = (options: {
           errorFromPayload(result.error.data) ??
           classifyColabUpstreamError(null, result.error.message) ??
           ([-32600, -32601, -32602].includes(result.error.code) ? 'INVALID_ARGUMENT' : 'UPSTREAM_ERROR')
-        throw new ColabError('colab_upstream_error', 'Colab rejected the MCP request.', rejected, errorCode)
+        throw new ColabError(
+          'colab_upstream_error',
+          'Colab rejected the MCP request.',
+          rejected,
+          errorCode,
+          errorCode === 'RATE_LIMITED' ? colabRetryAfterSeconds(result.error.data) : undefined,
+        )
       }
       return result.result
     } catch (error) {
@@ -250,5 +275,5 @@ export const createColabUpstream = (options: {
   }
 }
 
-export type UpstreamContext = { signal: AbortSignal; protocolVersion?: string }
+export type UpstreamContext = { signal: AbortSignal; protocolVersion?: string; onHttp429?: () => void }
 export type ColabUpstream = ReturnType<typeof createColabUpstream>

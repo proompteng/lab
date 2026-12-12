@@ -1,4 +1,4 @@
-import { Socket } from 'node:net'
+import { isIP, Socket } from 'node:net'
 
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, Exit, FileSystem, Layer, Redacted, Schedule, Schema, Scope } from 'effect'
@@ -6,7 +6,18 @@ import { Statement } from 'effect/sql'
 import { isSqlError, type SqlError } from 'effect/sql/SqlError'
 
 import type { RuntimeConfig } from '../config/model'
+import { StrictNonEmptyStringSchema } from '../schemas'
 import { classifyDatabaseError, databaseError, runDatabase } from './database-error'
+
+export const PostgresTlsServerNameSchema = StrictNonEmptyStringSchema.check(
+  Schema.makeFilter((value: string) => isIP(value) === 0 && isIP(value.replace(/^\[|\]$/g, '')) === 0, {
+    expected: 'a non-empty DNS servername rather than an IP address',
+  }),
+)
+
+export type PostgresClientConfig = Pick<RuntimeConfig, 'operationTimeoutMs' | 'alpaca'> & {
+  readonly postgres: RuntimeConfig['postgres'] & { readonly servername?: string | undefined }
+}
 
 export const postgresHealthCheck = (sql: PgClient.PgClient) => runDatabase('health', sql`SELECT 1`.pipe(Effect.asVoid))
 
@@ -37,7 +48,7 @@ export const connectPostgresWithStartupRetry = <A, R>(open: Effect.Effect<A, Sql
   })
 
 export const PostgresClientLive = (
-  config: Pick<RuntimeConfig, 'operationTimeoutMs' | 'postgres' | 'alpaca'>,
+  config: PostgresClientConfig,
   options: { readonly maxConnections: number; readonly applicationName: string; readonly readOnly?: boolean } = {
     maxConnections: 8,
     applicationName: 'bayn',
@@ -73,24 +84,38 @@ export const PostgresClientLive = (
     catch: () =>
       databaseError({ failure: 'invariant', operation: 'connect', message: 'invalid PostgreSQL connection URL' }),
   })
-  const readCertificate = Effect.gen(function* () {
+  const servername = config.postgres.tls ? config.postgres.servername : undefined
+  const readTlsOptions = Effect.gen(function* () {
     if (!config.postgres.tls) return undefined
+    if (servername !== undefined && !Schema.is(PostgresTlsServerNameSchema)(servername)) {
+      return yield* databaseError({
+        failure: 'invariant',
+        operation: 'tls',
+        message: 'invalid PostgreSQL TLS servername',
+      })
+    }
     const fileSystem = yield* FileSystem.FileSystem
-    return yield* fileSystem.readFileString(config.postgres.caPath)
+    const ca = yield* fileSystem.readFileString(config.postgres.caPath).pipe(
+      Effect.mapError((cause) =>
+        databaseError({
+          failure: 'unavailable',
+          operation: 'tls',
+          message: 'failed to read PostgreSQL CA certificate',
+          cause,
+        }),
+      ),
+    )
+    return {
+      ca,
+      rejectUnauthorized: true,
+      ...(servername === undefined ? {} : { servername }),
+    } as const
   })
   return Layer.merge(
     Layer.succeed(Statement.SpanPropagationEnabled, true),
     Layer.unwrap(
-      readCertificate.pipe(
-        Effect.mapError((cause) =>
-          databaseError({
-            failure: 'unavailable',
-            operation: 'tls',
-            message: 'failed to read PostgreSQL CA certificate',
-            cause,
-          }),
-        ),
-        Effect.flatMap((ca) =>
+      readTlsOptions.pipe(
+        Effect.flatMap((ssl) =>
           sessionConnection.pipe(
             Effect.map(({ url, host, port, username, database }) =>
               PgClient.layerFrom(
@@ -100,7 +125,7 @@ export const PostgresClientLive = (
                   port,
                   username,
                   database,
-                  ssl: ca === undefined ? undefined : { ca, rejectUnauthorized: true },
+                  ssl,
                   applicationName: options.applicationName,
                   connectTimeout: statementTimeoutMs,
                   stream: () => {

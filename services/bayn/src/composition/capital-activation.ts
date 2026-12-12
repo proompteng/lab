@@ -314,6 +314,22 @@ export const validateResearchCapitalRiskPolicy = (
     ),
   )
 
+/** A read-only held driver proves the configured contract without authorizing or continuing a capital grant. */
+export const validateHeldObserveCapitalConfiguration = (
+  plan: ApplicationPlan,
+  configured: ConfiguredCapitalActivation,
+): Effect.Effect<void, OperationalError> =>
+  Effect.gen(function* () {
+    if (configured.buildContinuation !== null)
+      return yield* capitalActivationOperationalError(
+        'research capital build continuation requires the exact active generation',
+      )
+    yield* Effect.fromResult(researchCapitalActivationRequestIsCurrent(configured.request, plan, configured)).pipe(
+      Effect.mapError((message) => capitalActivationOperationalError(message)),
+    )
+    yield* validateResearchCapitalRiskPolicy(plan, configured.request)
+  })
+
 export const validateActivatedResearchAuthority = (authority: AuthorityState): Result.Result<void, string> =>
   authority.maximum === Authority.Execution &&
   authority.effective === Authority.Execution &&

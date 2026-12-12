@@ -19,7 +19,7 @@ rebuilt from Git during maintenance; retries continue in the same tables and nev
 - Jangar search and MCP surface: `../../services/jangar/README.md`
 - Bumba ingestion worker: `../../services/bumba/README.md`
 - Repository documentation authority: `../documentation-authority.md`
-- Temporal operating contract: `../../skills/temporal/SKILL.md`
+- Temporal operating runbook: `../runbooks/bumba-temporal-failure-modes.md`
 
 ## Current Authority
 

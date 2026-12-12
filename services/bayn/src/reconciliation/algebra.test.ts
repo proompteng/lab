@@ -1089,4 +1089,73 @@ describe('PostgreSQL reconciliation algebra', () => {
       cause: invalidTimestamp,
     })
   })
+
+  test('compareOpeningCash frozen accounting cache preserves exact hashes and invalidates on any input change', () => {
+    const deepFreeze = <T>(value: T): T => {
+      if (typeof value === 'object' && value !== null) {
+        for (const entry of Object.values(value)) deepFreeze(entry)
+        Object.freeze(value)
+      }
+      return value
+    }
+
+    const base = comparisonInput()
+    const frozenTransactions = deepFreeze(structuredClone(base.transactions))
+    const frozenReceipts = deepFreeze(structuredClone(base.receipts))
+    const fees = [
+      { accountId, activityId: 'cache-fee-1', date: '2026-07-22', netAmountMicros: '-10000' },
+      { accountId, activityId: 'cache-fee-2', date: '2026-07-22', netAmountMicros: '-20000' },
+    ]
+    const cashAfterFees = (BigInt(base.snapshot.account.cashMicros) - 30000n).toString()
+    const snapshot = {
+      ...base.snapshot,
+      account: { ...base.snapshot.account, cashMicros: cashAfterFees },
+      valuation: { ...base.snapshot.valuation, cashMicros: cashAfterFees },
+    }
+    const input = {
+      ...base,
+      snapshot,
+      transactions: [...frozenTransactions],
+      receipts: frozenReceipts,
+      fees,
+      brokerFeeCashDeltaMicros: '-30000',
+    }
+
+    const first = successOf(compareOpeningCash(input))
+    const second = successOf(compareOpeningCash({ ...input, transactions: [...frozenTransactions] }))
+    const uncachedReference = successOf(
+      compareOpeningCash({
+        ...input,
+        transactions: structuredClone(base.transactions),
+        receipts: structuredClone(base.receipts),
+      }),
+    )
+    expect(first).toEqual(uncachedReference)
+    expect(second).toEqual(uncachedReference)
+    expect(second.accountingHash).toBe(uncachedReference.accountingHash)
+
+    // Mutating an unfrozen fee in-place must recompute and never return the stale cached hash.
+    fees[0]!.netAmountMicros = '-15000'
+    const afterFeeMutation = successOf(compareOpeningCash(input))
+    expect(afterFeeMutation.accountingHash).not.toBe(first.accountingHash)
+
+    // Changing ledgerExact, openingCash, or adding an extra property must never hit the cache.
+    const ledgerDiscrepant = successOf(compareOpeningCash({ ...input, ledgerExact: false }))
+    expect(ledgerDiscrepant.accountingHash).not.toBe(afterFeeMutation.accountingHash)
+
+    const shiftedOpening = successOf(
+      compareOpeningCash({
+        ...input,
+        openingCash: { ...input.openingCash, cash_micros: (BigInt(input.openingCash.cash_micros) + 1n).toString() },
+      }),
+    )
+    expect(shiftedOpening.accountingHash).not.toBe(afterFeeMutation.accountingHash)
+
+    // Mutating an unfrozen transaction array element must never hit the frozen cache.
+    const unfrozenTxs = structuredClone(base.transactions)
+    const unfrozenFirst = successOf(compareOpeningCash({ ...input, transactions: unfrozenTxs }))
+    Object.assign(unfrozenTxs[0]!, { feeMicros: '999' })
+    const unfrozenSecond = successOf(compareOpeningCash({ ...input, transactions: unfrozenTxs }))
+    expect(unfrozenSecond.accountingHash).not.toBe(unfrozenFirst.accountingHash)
+  })
 })

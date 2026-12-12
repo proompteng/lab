@@ -8,7 +8,7 @@ import { AccountStatus, OrderSide, OrderType, ReconciliationStatus, TimeInForce 
 import type { EquityShortEligibility } from '@/src/execution/equity-short'
 import { canonicalHashV1Result } from '@/src/hash'
 import { decodeJevPortfolio, JevPurpose } from '@/src/jev/portfolio'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { decodeJevProtocol, retainedJevProtocolV44Document } from '@/src/jev/protocol'
 import {
   IntradayBenchmarkEvidencePolicy,
   IntradayCandidateEvidencePolicy,
@@ -170,7 +170,7 @@ interface ActiveSimulatedPosition {
 }
 
 const allowedSymbols = new Set<string>([...intradayAlphaCandidateSymbols, intradayAlphaBenchmarkSymbol])
-const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+const protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 const v2Policy = makeIntradayAlphaPolicy(protocol)
 type ReplayPolicy = IntradayAlphaV2PolicyMaterial | IntradayAlphaPolicyV21
 const ReplayPolicyOption = Schema.Literals(['v2', 'v2_1'])

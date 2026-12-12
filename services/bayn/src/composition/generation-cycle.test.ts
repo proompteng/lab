@@ -3,12 +3,14 @@ import { Cause, Deferred, Effect, Exit, Fiber, Ref, Semaphore } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { Authority, KillState, type AuthorityState } from '../execution/contracts'
+import { reconciliationIncompleteRestrictionReason } from '../execution/authority'
+import { advanceExecutionOnce } from '../execution/advance'
 import type { TerminalGenerationRolloverReceipt } from '../blocked-generation-recovery'
 import { OperationalError } from '../errors'
 import { CycleRunnerError } from '../cycle/runner/model'
 import { runRestateAdvanceWithinTimeout } from '../observe-composition/recovery-driver'
 import { ExecutionStageTimings, type ExecutionStageTiming } from '../telemetry'
-import { makeGenerationCycleDriver, makeRebindingCycleDriver } from './generation-cycle'
+import { makeGenerationCycleDriver, makeHeldObserveCycleDriver, makeRebindingCycleDriver } from './generation-cycle'
 
 const generationHash = 'a'.repeat(64)
 const deadline = { timeoutMs: 30_000, onTimeout: (error: CycleRunnerError) => Effect.fail(error) }
@@ -38,6 +40,205 @@ const advanced = {
     message: 'mutation autonomous cycle pass did not complete or reconcile within 30000ms',
   },
 }
+
+const heldObserve: AuthorityState = {
+  ...authority,
+  maximum: Authority.Observe,
+  effective: Authority.Observe,
+  kill: KillState.Active,
+  reason: `reconciliation discrepancy ${'f'.repeat(64)}`,
+}
+
+test.each([`reconciliation discrepancy ${'f'.repeat(64)}`, 'operator emergency stop'])(
+  'held OBSERVE reconciles repeatedly while retaining its hold and a truthful blocked receipt (%s)',
+  async (reason) => {
+    let reconciliations = 0
+    const initial = { ...heldObserve, reason }
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const state = yield* Ref.make(initial)
+        const owned = yield* makeHeldObserveCycleDriver({
+          authority: initial,
+          readAuthority: Ref.get(state),
+          reconcile: Effect.sync(() => {
+            reconciliations += 1
+          }),
+          timeoutMs: 30_000,
+          reconciliationIntervalMs: 30_000,
+        })
+        const driver = yield* makeRebindingCycleDriver(
+          owned,
+          Effect.die('held OBSERVE must not prepare capital, settle a generation, or acquire a mutation driver'),
+        )
+        for (const sequence of [1, 2]) {
+          const receipt = yield* advanceExecutionOnce(
+            {
+              controllerKey: 'a'.repeat(64),
+              epoch: 1,
+              sequence,
+              issuedAt: '2026-12-12T08:00:00.000Z',
+              sourceRevision: 'c'.repeat(40),
+            },
+            driver,
+          )
+          expect(receipt).toMatchObject({
+            _tag: 'Blocked',
+            reason: { _tag: 'PassFailure', operation: 'read-authority-slot', failure: 'context' },
+            nextWakeAt: '1970-01-01T00:00:30.000Z',
+            observation: { result: 'FAILURE' },
+          })
+          expect(receipt.receiptHash).toMatch(/^[0-9a-f]{64}$/)
+        }
+        expect(yield* owned.needsRebind).toBe(false)
+        expect(yield* Ref.get(state)).toEqual(initial)
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(reconciliations).toBe(2)
+  },
+)
+
+test.each([
+  authority,
+  restriction,
+  { ...heldObserve, kill: KillState.Clear },
+  { ...heldObserve, reason: reconciliationIncompleteRestrictionReason },
+])('held OBSERVE initialization preserves existing non-held and incomplete-recovery paths (%j)', async (candidate) => {
+  const exit = await Effect.runPromiseExit(
+    makeHeldObserveCycleDriver({
+      authority: candidate,
+      readAuthority: Effect.die('must reject before reading authority'),
+      reconcile: Effect.die('must reject before reconciling'),
+      timeoutMs: 30_000,
+      reconciliationIntervalMs: 30_000,
+    }),
+  )
+  expect(Exit.isFailure(exit)).toBe(true)
+})
+
+test.each(['before', 'during'] as const)(
+  'held OBSERVE rebinds after authority changes %s reconciliation and never runs capital preparation itself',
+  async (when) => {
+    let reconciliations = 0
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const state = yield* Ref.make(heldObserve)
+        const changed = { ...heldObserve, generationHash: 'b'.repeat(64), version: heldObserve.version + 1 }
+        const owned = yield* makeHeldObserveCycleDriver({
+          authority: heldObserve,
+          readAuthority: Ref.get(state),
+          reconcile: Effect.sync(() => {
+            reconciliations += 1
+          }).pipe(Effect.andThen(Ref.set(state, changed))),
+          timeoutMs: 30_000,
+          reconciliationIntervalMs: 30_000,
+        })
+        if (when === 'before') yield* Ref.set(state, changed)
+        const result = yield* owned.driver.advance
+        expect(result).toMatchObject({
+          observation: {
+            result: 'FAILURE',
+            message: 'OBSERVE authority changed; preparing the current authority driver',
+          },
+          nextWakeAt: '1970-01-01T00:00:00.001Z',
+        })
+        expect(yield* owned.needsRebind).toBe(true)
+        expect(yield* Ref.get(state)).toEqual(changed)
+        yield* owned.driver.advance
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(reconciliations).toBe(when === 'before' ? 0 : 1)
+  },
+)
+
+test.each([
+  { maximum: Authority.Execution },
+  { effective: Authority.Execution },
+  { kill: KillState.Clear },
+  { version: heldObserve.version + 1 },
+  { reason: 'operator emergency stop' },
+  { updatedAt: '2026-12-12T08:00:00.000Z' },
+])('held OBSERVE rebinds a changed authority field before reconciling (%j)', async (change) => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const changed = { ...heldObserve, ...change }
+      const owned = yield* makeHeldObserveCycleDriver({
+        authority: heldObserve,
+        readAuthority: Effect.succeed(changed),
+        reconcile: Effect.die('a changed hold must be rebound before reconciliation'),
+        timeoutMs: 30_000,
+        reconciliationIntervalMs: 30_000,
+      })
+      expect((yield* owned.driver.advance).observation.result).toBe('FAILURE')
+      expect(yield* owned.needsRebind).toBe(true)
+    }),
+  )
+})
+
+test.each(['authority', 'reconciliation'] as const)(
+  'held OBSERVE leaves a stalled %s incomplete, releases its permit, and can retry without clearing the hold',
+  async (stage) => {
+    let finalized = false
+    let retry = false
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>()
+        const stalled = Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.ensuring(
+            Effect.sync(() => {
+              finalized = true
+            }),
+          ),
+        )
+        const owned = yield* makeHeldObserveCycleDriver({
+          authority: heldObserve,
+          readAuthority: Effect.suspend(() =>
+            stage === 'authority' && !retry ? stalled : Effect.succeed(heldObserve),
+          ),
+          reconcile: Effect.suspend(() => (stage === 'reconciliation' && !retry ? stalled : Effect.void)),
+          timeoutMs: 100,
+          reconciliationIntervalMs: 30_000,
+        })
+        const fiber = yield* owned.driver.advance.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(entered)
+        yield* TestClock.adjust(100)
+        expect(Exit.isFailure(yield* Fiber.await(fiber))).toBe(true)
+        expect(finalized).toBe(true)
+        expect(yield* owned.needsRebind).toBe(false)
+        retry = true
+        expect((yield* owned.driver.advance).observation.result).toBe('FAILURE')
+      }).pipe(Effect.provide(TestClock.layer())),
+    )
+  },
+)
+
+test('held OBSERVE retries pending authoritative cash fees without fabricating a completed pass', async () => {
+  let attempts = 0
+  const failure = new OperationalError({
+    component: 'strategy',
+    operation: 'capital-activation',
+    message: 'restricted authority reconciliation failed',
+    cause: { _tag: 'BrokerObservationUnavailable', reason: 'CASH_FEES_PENDING' },
+    retryable: true,
+  })
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const owned = yield* makeHeldObserveCycleDriver({
+        authority: heldObserve,
+        readAuthority: Effect.succeed(heldObserve),
+        reconcile: Effect.suspend(() => (++attempts === 1 ? Effect.fail(failure) : Effect.void)),
+        timeoutMs: 30_000,
+        reconciliationIntervalMs: 30_000,
+      })
+      const exit = yield* Effect.exit(owned.driver.advance)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain('restricted authority reconciliation failed')
+      expect((yield* owned.driver.advance).observation.result).toBe('FAILURE')
+      expect(yield* owned.needsRebind).toBe(false)
+    }),
+  )
+  expect(attempts).toBe(2)
+})
 
 test.each(['success', 'failure', 'held'] as const)(
   'generation and cycle deadlines record distinct operation samples for %s',

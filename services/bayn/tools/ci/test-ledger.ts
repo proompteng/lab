@@ -6,12 +6,13 @@ const runtimeSecond = 'src/intraday-replay/runtime-part-2.integration.test.ts'
 const groups = {
   runtime: [durableBroker, runtimeFirst, runtimeSecond],
   backtest: ['src/intraday-replay/backtest.integration.test.ts'],
-  'latency-jev': ['src/intraday-replay/latency-cli-jev.integration.test.ts'],
-  'latency-ablation': ['src/intraday-replay/latency-cli-ablation.integration.test.ts'],
-  'latency-momentum': ['src/intraday-replay/latency-cli-momentum.integration.test.ts'],
+  'latency-non-trading': [
+    'src/intraday-replay/latency-cli-jev.integration.test.ts',
+    'src/intraday-replay/latency-cli-ablation.integration.test.ts',
+    'src/intraday-replay/latency-cli-momentum.integration.test.ts',
+  ],
   'latency-momentum-trading': ['src/intraday-replay/latency-cli-momentum-trading.integration.test.ts'],
   'frozen-control': [],
-  restart: ['src/intraday-replay/restart.integration.test.ts'],
   inference: [
     'src/db/native-equity-short.integration.test.ts',
     'src/accounting/equity-short-tigerbeetle.integration.test.ts',
@@ -19,6 +20,7 @@ const groups = {
     'src/inference-expense-postgres.integration.test.ts',
     'src/inference-expense-tigerbeetle.integration.test.ts',
     'src/research-inference/store.integration.test.ts',
+    'src/intraday-replay/restart.integration.test.ts',
   ],
 }
 const [group = 'all', ...extra] = process.argv.slice(2)
