@@ -25,7 +25,7 @@ export const steeringMcpDefinitions = [
   {
     name: 'steer_agent_run',
     description:
-      'Enqueue a directive for a running AgentRun. Pause takes effect between turns; interrupt corrects the run in its existing workspace.',
+      'Steer or interrupt with a message, reasoning effort, or both. Change Codex effort mid-run without restarting. Pause applies between turns.',
     inputSchema: z.toJSONSchema(steerSchema),
   },
 ]

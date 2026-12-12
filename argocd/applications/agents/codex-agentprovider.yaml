@@ -22,7 +22,7 @@ spec:
     type: codex-app-server
     codex:
       model: gpt-6.3-astra
-      effort: max
+      effort: persistent
       sandbox: danger-full-access
       approval: never
       cwd: /workspace/lab
@@ -62,7 +62,7 @@ spec:
       content: |-
         model = "gpt-6.3-astra"
         model_reasoning_summary = "detailed"
-        model_reasoning_effort = "max"
+        model_reasoning_effort = "persistent"
         model_verbosity = "medium"
         approval_policy = "never"
         sandbox_mode = "danger-full-access"

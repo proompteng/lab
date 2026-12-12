@@ -9,6 +9,7 @@ import { waitWithSignal } from './shutdown'
 const MAX_SPANS = 256
 const EXPORT_TIMEOUT_MS = 750
 const TURN_SPAN = 'codex.turn'
+const EFFORT_ATTRIBUTE = 'agentrun.reasoning_effort'
 
 export type TrajectoryRun = { name: string; provider: string; namespace?: string; uid?: string }
 type Usage = RunnerTelemetry['usage']
@@ -45,14 +46,15 @@ export const startTrajectoryTrace = (tracer: Tracer, run: TrajectoryRun, startTi
   }
   const root = tracer.startSpan('agent.run.start', { startTime, attributes })
   root.end(startTime)
-  const summary = tracer.startSpan('agents.agentrun', { parentSpan: root, startTime, attributes })
+  const summary = tracer.startSpan('agents.agentrun', { parentSpan: root, startTime, attributes: { ...attributes } })
   const { traceId } = root.spanContext()
   let turnIndex = 0
   return {
     traceId,
-    startTurn: (turnId: string, startedAt: number, baseline: Usage) => {
+    startTurn: (turnId: string, startedAt: number, baseline: Usage, effort: string | null) => {
       const attributesForTurn = {
         ...attributes,
+        ...(effort ? { [EFFORT_ATTRIBUTE]: effort } : {}),
         'agent.run.trace_id': traceId,
         'agent.turn.index': ++turnIndex,
         'turn.id': turnId,
@@ -63,7 +65,7 @@ export const startTrajectoryTrace = (tracer: Tracer, run: TrajectoryRun, startTi
       const duration = tracer.startSpan(TURN_SPAN, {
         parentSpan: anchor,
         startTime: startedAt,
-        attributes: attributesForTurn,
+        attributes: { ...attributesForTurn },
       })
       let usage: Usage = null
       let toolFailures = 0
@@ -73,6 +75,7 @@ export const startTrajectoryTrace = (tracer: Tracer, run: TrajectoryRun, startTi
         turnId,
         root: anchor,
         traceId: anchor.spanContext().traceId,
+        setEffort: (next: string) => duration.setAttribute(EFFORT_ATTRIBUTE, next),
         recordUsage: (totals: Usage) => {
           usage = totals
         },
@@ -93,9 +96,10 @@ export const startTrajectoryTrace = (tracer: Tracer, run: TrajectoryRun, startTi
         },
       }
     },
-    finish: (at: number, outcome: string, usage: Usage, trajectory: Trajectory) => {
+    finish: (at: number, outcome: string, usage: Usage, trajectory: Trajectory, effort: string | null) => {
       setUsage(summary, usage)
       setProgress(summary, trajectory)
+      if (effort) summary.setAttribute(EFFORT_ATTRIBUTE, effort)
       summary.setAttribute('agent.run.outcome', outcome)
       if (outcome === 'failed') summary.setStatus({ code: SpanStatusCode.ERROR })
       summary.end(at)
