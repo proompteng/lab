@@ -4,6 +4,8 @@ import { Schema } from 'effect'
 
 export const provider = 'alpaca' as const
 export const adjustment = 'all' as const
+export const dailyTimeframe = '1Day' as const
+export const basicHistoricalDelayMinutes = 15
 export const calendarTimeZone = 'America/New_York' as const
 export const manifestSchemaVersion = 'signal.adjusted-daily-snapshot.v2' as const
 
@@ -214,15 +216,70 @@ const validateSymbols = (symbols: readonly string[]): readonly string[] => {
 export const canonicalSymbolHash = (symbols: readonly string[]): string =>
   createHash('sha256').update(validateSymbols(symbols).join(',')).digest('hex')
 
+const macroSwingSymbols = Object.freeze([
+  'AMD',
+  'AVGO',
+  'COHR',
+  'CRDO',
+  'DBC',
+  'EEM',
+  'EFA',
+  'GLD',
+  'IEF',
+  'LITE',
+  'MRVL',
+  'MU',
+  'NVDA',
+  'SPY',
+  'TLT',
+  'VNQ',
+  'WDC',
+])
+
+export const macroSwingGrowthV1 = Object.freeze({
+  id: 'macro-swing-growth-v1',
+  symbols: macroSwingSymbols,
+  symbolHash: canonicalSymbolHash(macroSwingSymbols),
+  startDate: '2022-01-27',
+  feed: 'sip',
+})
+
+// Alpaca specifies adjustment and timeframe on the request. Never discard a conflicting response label.
+const dailyBarMetadata = {
+  adjustment: Schema.optionalKey(Schema.Literal(adjustment)),
+  timeframe: Schema.optionalKey(Schema.Literal(dailyTimeframe)),
+  feed: Schema.optionalKey(Schema.Literal(macroSwingGrowthV1.feed)),
+}
+const AdjustedDailyBarSchema = Schema.Struct({ ...AlpacaBarSchema.fields, ...dailyBarMetadata })
+const isAdjustedDailyBar = Schema.is(AdjustedDailyBarSchema)
+export const MacroSwingGrowthBarsResponseSchema = Schema.Struct({
+  ...AlpacaBarsResponseSchema.fields,
+  ...dailyBarMetadata,
+  bars: Schema.Record(Schema.String, Schema.Array(AdjustedDailyBarSchema)),
+})
+
+export const validateDailyProfile = (
+  input: Pick<BuildPublicationInput, 'universeId' | 'symbols' | 'universeSymbolHash' | 'feed' | 'requestedStart'>,
+  hashMismatch = 'universe symbol hash does not match canonical symbols',
+): void => {
+  if (input.universeSymbolHash !== canonicalSymbolHash(input.symbols)) reject(hashMismatch)
+  if (input.universeId !== macroSwingGrowthV1.id) return
+  if (input.universeSymbolHash !== macroSwingGrowthV1.symbolHash) {
+    reject(`${input.universeId} requires its frozen 17-symbol roster`)
+  }
+  if (input.feed !== macroSwingGrowthV1.feed) reject(`${input.universeId} requires historical SIGNAL_ALPACA_FEED=sip`)
+  if (!isIsoDate(input.requestedStart) || input.requestedStart < macroSwingGrowthV1.startDate) {
+    reject(`${input.universeId} requires SIGNAL_START_DATE or --start on or after ${macroSwingGrowthV1.startDate}`)
+  }
+}
+
 const manifestHash = (manifest: Omit<ManifestRow, 'manifest_content_hash'>): string =>
   hashJson(manifest as unknown as Json)
 
 export const buildPublication = (input: BuildPublicationInput): Publication => {
   const symbols = validateSymbols(input.symbols)
   if (!/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/.test(input.universeId)) reject('universe ID is invalid')
-  if (input.universeSymbolHash !== canonicalSymbolHash(symbols)) {
-    reject('universe symbol hash does not match canonical symbols')
-  }
+  validateDailyProfile(input)
   if (input.requestedStart > input.publicationAsOf) reject('requested start must not be after publication as-of')
   if (
     !/^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}$/.test(input.finalizedAt) ||
@@ -256,6 +313,9 @@ export const buildPublication = (input: BuildPublicationInput): Publication => {
   for (const symbol of symbols) {
     const sourceBars = input.barsBySymbol[symbol] ?? []
     for (const sourceBar of sourceBars) {
+      if (input.universeId === macroSwingGrowthV1.id && !isAdjustedDailyBar(sourceBar)) {
+        reject(`${symbol} requires a valid adjusted daily SIP bar`)
+      }
       const row = normalizeBar('', symbol, sourceBar, input.feed, input.publicationAsOf)
       if (row.session_date < input.requestedStart || row.session_date > input.publicationAsOf) {
         reject(`${symbol} ${row.session_date} is outside requested bounds`)
