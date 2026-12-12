@@ -107,6 +107,7 @@ const codexFixture = async (native: boolean, enableGoal = false) => {
         yield { type: 'message', delta: 'step ' + number }
         return {
           id,
+          clientTurnId: null,
           rootTurnId: null,
           items: [],
           itemsView: 'full',

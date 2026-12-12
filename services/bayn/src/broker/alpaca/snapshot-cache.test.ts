@@ -2,20 +2,7 @@ import { ValkeyCache } from '../../valkey-cache'
 import { observedBrokerState } from './observed-snapshot'
 import { describe, expect, test } from 'bun:test'
 import type { PgClient } from '@effect/sql-pg'
-import {
-  Cause,
-  Option,
-  Clock,
-  ConfigProvider,
-  Deferred,
-  Effect,
-  Fiber,
-  Logger,
-  Ref,
-  Result,
-  Exit,
-  Redacted,
-} from 'effect'
+import { Cause, Clock, ConfigProvider, Deferred, Effect, Fiber, Logger, Ref, Result, Exit, Redacted } from 'effect'
 import {
   BrokerObservations,
   decodeObservedBrokerSnapshot,
@@ -497,9 +484,10 @@ describe('durable broker observations', () => {
           'a'.repeat(40),
           60_000,
           ValkeyCache.of({
-            get: (key) => {
+            get: () => Effect.die('unexpected raw read'),
+            getVersioned: (key) => {
               expect(key.startsWith('bayn:broker:state:')).toBe(true)
-              return Effect.succeed(Option.some(JSON.stringify(payload)))
+              return Effect.succeed({ _tag: 'Value', value: JSON.stringify(payload), version: Symbol() })
             },
             put: () => Effect.die('read-only probe'),
             putAll: () => Effect.die('read-only probe'),
@@ -2350,7 +2338,7 @@ test('retains order cursor hints for concurrent pagination even when pending cas
       expect(Result.isSuccess(decodeObservedBrokerSnapshot(first))).toBe(true)
 
       // Reset counters before capture 2: previous history was NOT cached because pendingCashFeeCount === 1,
-      // so both `before` and `after` read full orders — and both parallelize pages 1..3 via retained cursor hints.
+      // Both sides reread full history. The freshly confirmed after cursors can overlap the head as well.
       allOrdersCalls = 0
       maxAllOrdersInFlight = 0
       yield* TestClock.adjust(10_000)
@@ -2358,7 +2346,7 @@ test('retains order cursor hints for concurrent pagination even when pending cas
       expect(second.pendingCashFeeCount).toBe(1)
       expect(second.snapshot.history.orders.rows).toHaveLength(1_600)
       expect(allOrdersCalls).toBe(8)
-      expect(maxAllOrdersInFlight).toBe(3)
+      expect(maxAllOrdersInFlight).toBe(4)
     }),
   )
 })
