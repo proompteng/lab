@@ -95,6 +95,7 @@ import {
   defaultJevProtocolDocument,
   retainedJevProtocolV40Document,
   retainedJevProtocolV44Document,
+  retainedJevProtocolV45Document,
 } from '../jev/protocol'
 import { qualificationDeadlines } from './configuration'
 import { ExecutionControllerOutcome, ExecutionControllerStatusStore } from '../execution/controller-status'
@@ -1550,7 +1551,11 @@ postgres('PostgreSQL prospective system qualification', () => {
       const base = retainedRegistration(
         4,
         version,
-        prior < 240 ? retainedJevProtocolV44Document : defaultJevProtocolDocument,
+        prior < 240
+          ? retainedJevProtocolV44Document
+          : prior < 241
+            ? retainedJevProtocolV45Document
+            : defaultJevProtocolDocument,
       )
       const retained =
         schema === 'bayn.system-registration.v6'

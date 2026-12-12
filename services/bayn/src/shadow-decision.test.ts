@@ -448,6 +448,10 @@ const makeFixture = (
                 targetWeights: jevPlanningTargetWeights(compiledDecision),
                 capitalMicros: broker.account.equityMicros,
                 precision: jevProtocol.executionModel.precision,
+                ...(jevProtocol.schemaVersion === 'bayn.jev.protocol.v46' &&
+                (pricingStopOffsetMicros === undefined || pricingStopOffsetMicros > 0)
+                  ? { sizingMode: { mode: 'risk-parity' as const } }
+                  : {}),
               }),
             )
           : {},
@@ -869,8 +873,8 @@ describe('intraday shadow decision', () => {
     if (Result.isFailure(result)) expect(result.failure.failure).toBe('contract')
   })
 
-  test('durable Jev entry accepts a verified quote one price tick above its stop', async () => {
-    const input = fixture({ AAPL: 0.02 }, false, accountId, 10000)
+  test('durable Jev entry accepts a verified quote above its v46 effective stop floor', async () => {
+    const input = fixture({ AAPL: 0.02 }, false, accountId, 200_000)
     expect(input.targetPlan.intentTargets.length).toBeGreaterThan(0)
     const document = await Effect.runPromise(buildExecutionDecision(executionFixtureInput(input)))
     expect(Result.isSuccess(decodeExecutionDecisionDocument(document))).toBe(true)

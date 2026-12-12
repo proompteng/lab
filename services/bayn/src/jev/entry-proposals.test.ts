@@ -72,7 +72,7 @@ const fixture = (input = source, protocol: JevProtocolMaterial = defaultJevProto
     }),
   )
   if (economics === null) throw new Error('Expected funded test quantity')
-  return { chart, assessments, economics, protocol, bidMicros: 104_000_000n }
+  return { chart, assessments, economics, protocol, bidMicros: 104_000_000n, capitalMicros: '100000000000' }
 }
 
 describe('source-anchored complete entry proposals', () => {
@@ -287,6 +287,7 @@ describe('source-anchored complete entry proposals', () => {
         economics,
         protocol: defaultJevProtocolDocument,
         bidMicros: 100_000_000n,
+        capitalMicros: '100000000000',
       }),
     )
     expect(tightResult.proposals).toEqual([])
@@ -301,6 +302,7 @@ describe('source-anchored complete entry proposals', () => {
           economics,
           protocol: defaultJevProtocolDocument,
           bidMicros: 100_000_000n,
+          capitalMicros: '100000000000',
         }),
       ).supportBarIds,
     ).toEqual([])
@@ -336,6 +338,7 @@ describe('source-anchored complete entry proposals', () => {
         economics,
         protocol: defaultJevProtocolDocument,
         bidMicros: 100_000_000n,
+        capitalMicros: '100000000000',
       }),
     )
     expect(validResult.proposals.map((proposal) => proposal.source.setup)).toEqual([EntrySetup.SupportRecovery])
@@ -347,6 +350,7 @@ describe('source-anchored complete entry proposals', () => {
           economics,
           protocol: defaultJevProtocolDocument,
           bidMicros: 100_000_000n,
+          capitalMicros: '100000000000',
         }),
       ).supportBarIds,
     ).toEqual([validChart.bars[0]!.id])

@@ -1143,7 +1143,7 @@ describe('PR #16955 exact v44 controlled cycle feature-readiness-before-broker',
     })
     expect(result.document?.strategyDecision?.schemaVersion).toBe('bayn.jev-entry-target.v7')
     if (result.document?.strategyDecision?.schemaVersion === 'bayn.jev-entry-target.v7') {
-      expect(result.document.strategyDecision.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v45')
+      expect(result.document.strategyDecision.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v46')
       expect(
         Object.keys(result.document.strategyDecision.evidence.observation.equityShortEligibility ?? {}).sort(),
       ).toEqual([...v44EquityProfile.candidateSymbols].sort())

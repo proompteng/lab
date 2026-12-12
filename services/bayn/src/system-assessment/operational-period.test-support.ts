@@ -101,6 +101,7 @@ export const operationalRegistrationFixture = (
     'bayn.jev.protocol.v43',
     'bayn.jev.protocol.v44',
     'bayn.jev.protocol.v45',
+    'bayn.jev.protocol.v46',
   ].includes(sourceConfiguration.protocol.schemaVersion)
     ? {
         ...common,

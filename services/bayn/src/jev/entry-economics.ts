@@ -33,7 +33,8 @@ export const jevEntryPriceAllowances = (protocol: JevProtocolMaterial, symbol: s
     protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
     protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
     protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-    protocol.schemaVersion === 'bayn.jev.protocol.v45') &&
+    protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+    protocol.schemaVersion === 'bayn.jev.protocol.v46') &&
     instrumentMarket(symbol) === MarketKind.Crypto)
     ? { quoteDriftBps: 0, limitSlippageBps: 0 }
     : {
@@ -47,7 +48,8 @@ export const jevMaximumEntryAskMicros = (
   observedAsk: bigint,
 ): bigint => {
   const maximumAsk = (observedAsk * BigInt(10_000 + jevEntryPriceAllowances(protocol, symbol).quoteDriftBps)) / 10_000n
-  return protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+  return protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
+    protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
     protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
     protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
     protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
@@ -149,6 +151,7 @@ export const jevEntryEconomics = (input: {
       // v38 and earlier retain their emitted bytes. v39 describes the effective entry cap;
       // shared protocol allowances still bind exit and proposal economics.
       maximumEntryQuoteDriftBps:
+        protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
@@ -159,6 +162,7 @@ export const jevEntryEconomics = (input: {
           ? entryAllowances.quoteDriftBps
           : protocol.maximumEntryQuoteDriftBps,
       maximumEntryLimitSlippageBps:
+        protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v43' ||

@@ -10,8 +10,9 @@ import {
   maximumFundedSellQuantities,
 } from './entry-sizing'
 import { entryPlanPriceMicros, isShortExitPlan } from '../strategy/funded-exit-plan'
-import type { EntrySizingMode, RiskParitySizingDecision } from './risk-parity-sizing'
+import { defaultEntrySizingMode, type EntrySizingMode, type RiskParitySizingDecision } from './risk-parity-sizing'
 import {
+  defaultEntryPricingMode,
   evaluateTradeAnchoredEntryPrice,
   TradeAnchoredEntryRejectionReason,
   TradeAnchoredEntrySide,
@@ -20,7 +21,7 @@ import {
 } from './trade-anchored-entry'
 import { jevMaximumEntryAskMicros } from './entry-economics'
 import { jevMarketForSymbol } from './markets'
-import { MarketKind } from '../instruments'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { jevMarketForCycle, jevCycleCandidates } from './markets'
 import { isContinuousMarket, type MarketHours } from '../market-hours'
 import {
@@ -65,6 +66,7 @@ import { withObservedStage } from '../telemetry'
 import {
   JevBatchPlanVersion,
   JevCandidatePlanStatus,
+  JevEntryExclusion,
   JevSourceExclusion,
   decodeJevBatchPlan,
   decodeJevBatchResult,
@@ -93,7 +95,7 @@ import {
 import { JevPositionStore, JevPurpose, jevManagedExitPlan } from './portfolio'
 import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
-import { isJevProtocolV45, type JevProtocol } from './protocol'
+import { hasShortBidDepthGateProtocol, isJevProtocolV46, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
@@ -474,9 +476,9 @@ export const evaluateJevObservation = (input: Parameters<typeof makeOwnedJevObse
   ).pipe(Effect.map(({ evidence }) => evidence))
 
 export interface CompileJevEntryOptions {
-  /** Explicit opt-in sizing mode. Defaults to v45 equal-notional sizing when unset or `'equal-notional'`. */
+  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46 equity and `'equal-notional'` otherwise. */
   readonly sizingMode?: EntrySizingMode
-  /** Explicit opt-in pricing mode. Defaults to v45 quote pricing when unset or `'quote'`. */
+  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46 equity and `'quote'` otherwise. */
   readonly pricingMode?: EntryPricingMode
   /** Optional remaining portfolio gross exposure budget in micros for risk-parity sizing. */
   readonly remainingGrossExposureMicros?: string
@@ -502,8 +504,17 @@ export const compileJevEntry = (
     const symbols = [...decision.selectedSymbols].sort()
     const planningTargetWeights = jevPlanningTargetWeights(decision)
     const isIntradayAlpha = isIntradayAlphaTarget(decision)
-    const useTradeAnchored = !isIntradayAlpha && options?.pricingMode?.mode === 'trade-anchored'
-    const useRiskParity = options?.sizingMode?.mode === 'risk-parity'
+    const protocol = decision.evidence.observation.protocol
+    const isV46Equity =
+      !isIntradayAlpha &&
+      isJevProtocolV46(protocol) &&
+      symbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
+    const effectivePricingMode: EntryPricingMode =
+      options?.pricingMode ?? (isV46Equity ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
+    const effectiveSizingMode: EntrySizingMode =
+      options?.sizingMode ?? (isV46Equity ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+    const useTradeAnchored = !isIntradayAlpha && effectivePricingMode.mode === 'trade-anchored'
+    const useRiskParity = !isIntradayAlpha && effectiveSizingMode.mode === 'risk-parity'
     const tradeAnchoredDecisions: Record<string, TradeAnchoredEntryDecision> = {}
 
     const baseQuotePrices = isIntradayAlpha
@@ -548,7 +559,7 @@ export const compileJevEntry = (
       : yield* adverseQuotePrices(pricingSnapshot, symbols)
 
     let quotePrices = baseQuotePrices
-    if (useTradeAnchored && options?.pricingMode?.mode === 'trade-anchored') {
+    if (useTradeAnchored && effectivePricingMode.mode === 'trade-anchored') {
       const bidPriceMicros: Record<string, string> = { ...baseQuotePrices.bidPriceMicros }
       const askPriceMicros: Record<string, string> = { ...baseQuotePrices.askPriceMicros }
       const expectedPricingBarMs = Date.parse(pricingSnapshot.manifest.rangeEndAt) - 60_000
@@ -560,6 +571,11 @@ export const compileJevEntry = (
         if (plan === undefined || quote === undefined) {
           return yield* Result.fail(new JevContractError({ message: `Jev target ${symbol} lacks execution pricing` }))
         }
+        const policy = effectivePricingMode.policy
+        const flatExclusion = yield* jevEntryQuoteExclusion(quote, policy?.baselineFlatSpreadCapBps)
+        // Tight quotes within the normal flat spread cap pass natively without requiring a fresh trade print;
+        // zero displayed size fails closed through the standard eligibility guard below.
+        if (flatExclusion === null || flatExclusion === JevEntryExclusion.DisplayedSize) continue
         let latestTrade: StrategyMarketSnapshot['trades'][number] | undefined
         const candidateTrades = pricingSnapshot.trades.length > 0 ? pricingSnapshot.trades : decisionSnapshot.trades
         for (const trade of candidateTrades) {
@@ -593,7 +609,6 @@ export const compileJevEntry = (
         const ask = yield* priceNumberToMicros(quote.askPrice, 'ask', 'UP')
         const tradeMicros = yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')
         const barCloseMicros = yield* priceNumberToMicros(bar.close, `bar close for ${symbol}`, 'NEAREST')
-        const policy = options.pricingMode.policy
         const anchored = yield* Result.try({
           try: () =>
             evaluateTradeAnchoredEntryPrice({
@@ -653,7 +668,7 @@ export const compileJevEntry = (
       }
     }
 
-    const enforceV45ShortBidDepth = !isIntradayAlpha && isJevProtocolV45(decision.evidence.observation.protocol)
+    const enforceShortBidDepth = !isIntradayAlpha && hasShortBidDepthGateProtocol(protocol)
     const buySizingInput = {
       plans: decision.exitPolicy.plans,
       askPriceMicros: quotePrices.askPriceMicros,
@@ -661,12 +676,12 @@ export const compileJevEntry = (
         Object.entries(planningTargetWeights).map(([symbol, weight]) => [symbol, Math.max(0, weight)]),
       ),
       capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
-      precision: decision.evidence.observation.protocol.executionModel.precision,
-      ...(useRiskParity && options?.sizingMode !== undefined
+      precision: protocol.executionModel.precision,
+      ...(useRiskParity
         ? {
-            sizingMode: options.sizingMode,
+            sizingMode: effectiveSizingMode,
             plannedEntryPriceMicros,
-            ...(options.remainingGrossExposureMicros === undefined
+            ...(options?.remainingGrossExposureMicros === undefined
               ? {}
               : { remainingGrossExposureMicros: options.remainingGrossExposureMicros }),
           }
@@ -679,17 +694,17 @@ export const compileJevEntry = (
       ),
       targetWeights: planningTargetWeights,
       capitalMicros: decision.evidence.observation.portfolio.brokerState.account.equityMicros,
-      precision: decision.evidence.observation.protocol.executionModel.precision,
+      precision: protocol.executionModel.precision,
       plans: decision.exitPolicy.plans,
       ...(isIntradayAlpha ? { ignoreDisplayedBidSize: true } : {}),
-      ...(enforceV45ShortBidDepth
+      ...(enforceShortBidDepth
         ? { minimumBidDepthCoverageBps: defaultFreePlanAlphaGatePolicy.minimumShortBidDepthCoverageBps }
         : {}),
-      ...(useRiskParity && options?.sizingMode !== undefined
+      ...(useRiskParity
         ? {
-            sizingMode: options.sizingMode,
+            sizingMode: effectiveSizingMode,
             plannedEntryPriceMicros,
-            ...(options.remainingGrossExposureMicros === undefined
+            ...(options?.remainingGrossExposureMicros === undefined
               ? {}
               : { remainingGrossExposureMicros: options.remainingGrossExposureMicros }),
           }
@@ -819,7 +834,9 @@ export const compileJevEntry = (
       maximumBuyQuantityAtoms,
       maximumSellQuantityAtoms,
       planningTargetWeights,
-      ...(useTradeAnchored ? { tradeAnchoredDecisions: Object.freeze(tradeAnchoredDecisions) } : {}),
+      ...(useTradeAnchored && Object.keys(tradeAnchoredDecisions).length > 0
+        ? { tradeAnchoredDecisions: Object.freeze(tradeAnchoredDecisions) }
+        : {}),
       ...(riskParityDecisions === undefined ? {} : { riskParityDecisions }),
       ...(dedicated
         ? {
