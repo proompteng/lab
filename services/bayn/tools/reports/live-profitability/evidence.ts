@@ -28,12 +28,19 @@ const Side = Schema.Enum(OrderSide)
 const Feed = Schema.Literals(['iex', 'sip'])
 
 const Calendar = Schema.Struct({ openAt: At, closeAt: At })
-export const jevV44Sleeve = 'JEV_V44' as const
+const jevSleeves = {
+  'bayn.jev.protocol.v44': 'JEV_V44',
+  'bayn.jev.protocol.v45': 'JEV_V45',
+  'bayn.jev.protocol.v46': 'JEV_V46',
+} as const
+const jevByProtocol = new Map(Object.entries(jevSleeves))
+export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)
+
 const Entry = Schema.Struct({
   id: Id,
   sleeve: Schema.Union([
     Schema.Enum(IntradayAlphaPhase).check(Schema.makeFilter((phase) => phase !== IntradayAlphaPhase.OutsideWindow)),
-    Schema.Literal(jevV44Sleeve),
+    Schema.Enum(jevSleeves),
   ]),
   symbol: SymbolSchema,
   side: Side,
