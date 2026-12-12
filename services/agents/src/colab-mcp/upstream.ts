@@ -5,8 +5,9 @@ import { CallToolResultSchema, JSONRPCResponseSchema, type CallToolResult } from
 
 import { readBoundedText } from '../auto-ontology-mcp/body'
 import { asRecord, asString } from '../server/primitives'
-import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
-import { classifyColabUpstreamError, ColabError, type ColabErrorCode } from './errors'
+import { retryAfterSeconds } from '../server/retry-after'
+import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_RATE_WINDOW_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
+import { classifyColabUpstreamError, ColabError, type ColabErrorCode, ColabThrottleError } from './errors'
 import type { createColabTokenProvider } from './oauth'
 
 const ENDPOINT = 'https://colaboratory.googleapis.com/mcp'
@@ -172,7 +173,12 @@ export const createColabUpstream = (options: {
     method: 'initialize' | 'tools/list' | 'tools/call',
     params: Record<string, unknown>,
     token: string | undefined,
-    { signal, protocolVersion, timeoutMs = COLAB_DISCOVERY_TIMEOUT_MS }: UpstreamContext & { timeoutMs?: number },
+    {
+      signal,
+      protocolVersion,
+      onHttp429,
+      timeoutMs = COLAB_DISCOVERY_TIMEOUT_MS,
+    }: UpstreamContext & { timeoutMs?: number },
   ) => {
     const id = randomUUID()
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
@@ -196,13 +202,16 @@ export const createColabUpstream = (options: {
       const response = await fetchImpl(ENDPOINT, init)
       if (!response.ok) {
         if (token && response.status === 401) options.tokens.invalidate(token)
-        const rejected = [400, 401, 403, 404, 429].includes(response.status)
-        throw new ColabError(
-          'colab_upstream_error',
-          `Colab returned HTTP ${response.status}.`,
-          rejected,
-          await classifyHttpError(response, deadline),
-        )
+        const errorCode = await classifyHttpError(response, deadline)
+        if (response.status === 429) {
+          onHttp429?.()
+          throw new ColabThrottleError(
+            errorCode,
+            Math.max(1, retryAfterSeconds(response.headers) ?? COLAB_RATE_WINDOW_MS / 1000),
+          )
+        }
+        const rejected = [400, 401, 403, 404].includes(response.status)
+        throw new ColabError('colab_upstream_error', `Colab returned HTTP ${response.status}.`, rejected, errorCode)
       }
       const body = await readBoundedText(response, MAX_RESPONSE_BYTES, deadline)
       const result = responseFor(body, response.headers.get('content-type')?.split(';', 1)[0]?.trim(), id)
@@ -250,5 +259,5 @@ export const createColabUpstream = (options: {
   }
 }
 
-export type UpstreamContext = { signal: AbortSignal; protocolVersion?: string }
+export type UpstreamContext = { signal: AbortSignal; protocolVersion?: string; onHttp429?: () => void }
 export type ColabUpstream = ReturnType<typeof createColabUpstream>
