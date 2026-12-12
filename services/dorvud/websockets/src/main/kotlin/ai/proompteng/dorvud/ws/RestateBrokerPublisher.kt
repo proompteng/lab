@@ -10,9 +10,10 @@ import io.ktor.http.contentType
 import kotlinx.coroutines.delay
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.IOException
 
@@ -21,6 +22,11 @@ private val sourceRevisionPattern = Regex("[a-f0-9]{40}")
 private val publisherJson = Json { encodeDefaults = true }
 internal const val RESTATE_IDEMPOTENCY_HEADER = "idempotency-key"
 internal const val BROKER_SOURCE_PROJECTION_CONTRACT = "bayn.broker-source-projection.v1"
+
+internal class BrokerIngressUnavailable(
+  val stage: BrokerFeedStage,
+  val status: Int,
+) : IOException("Restate broker ingress unavailable: $stage ($status)")
 
 internal data class BrokerDeliveryIdentity(
   val eventId: String,
@@ -77,25 +83,25 @@ internal class RestateBrokerPublisher(
     key: String,
     delivery: BrokerDeliveryIdentity,
     activity: SignedBrokerActivity,
-  ): BrokerActivityCursorReceipt = publishActivityMessage(key, delivery, activity, "ingest")
+  ): BrokerActivityCursorReceipt = publishActivityMessage(key, delivery, activity, BrokerFeedStage.INGEST)
 
   suspend fun completeActivityCatchup(
     key: String,
     delivery: BrokerDeliveryIdentity,
     activity: SignedBrokerActivity,
-  ): BrokerActivityCursorReceipt = publishActivityMessage(key, delivery, activity, "catchup")
+  ): BrokerActivityCursorReceipt = publishActivityMessage(key, delivery, activity, BrokerFeedStage.CATCHUP)
 
   suspend fun publishActivityHeartbeat(
     key: String,
     delivery: BrokerDeliveryIdentity,
     activity: SignedBrokerActivity,
-  ): BrokerActivityCursorReceipt = publishActivityMessage(key, delivery, activity, "heartbeat")
+  ): BrokerActivityCursorReceipt = publishActivityMessage(key, delivery, activity, BrokerFeedStage.HEARTBEAT)
 
   private suspend fun publishActivityMessage(
     key: String,
     delivery: BrokerDeliveryIdentity,
     activity: SignedBrokerActivity,
-    handler: String,
+    handler: BrokerFeedStage,
   ): BrokerActivityCursorReceipt {
     require(key.matches(brokerIdentityPattern)) { "broker activity key is not a canonical identity hash" }
     requireDelivery(delivery)
@@ -125,24 +131,7 @@ internal class RestateBrokerPublisher(
         header(RESTATE_IDEMPOTENCY_HEADER, delivery.deliveryId)
         setBody(publisherJson.encodeToString(notification))
       }
-    val responseBody = response.bodyAsText()
-    if (response.status.value == 408 || response.status.value == 429 || response.status.value >= 500) {
-      throw IOException("Restate broker ingress is temporarily unavailable (${response.status.value})")
-    }
-    check(response.status.value in 200..299) {
-      "Restate broker ingress rejected the notification (${response.status.value})"
-    }
-    val receipt =
-      runCatching { Json.parseToJsonElement(responseBody).jsonObject }
-        .getOrElse { throw IllegalStateException("Restate broker ingress returned an invalid receipt", it) }
-    check(
-      receipt["accepted"]?.jsonPrimitive?.booleanOrNull == true &&
-        receipt["eventId"]?.jsonPrimitive?.content == delivery.eventId &&
-        receipt["sourceRevision"]?.jsonPrimitive?.content == sourceRevision &&
-        receipt["projectionContract"]?.jsonPrimitive?.content == BROKER_SOURCE_PROJECTION_CONTRACT,
-    ) {
-      "Restate broker ingress returned a mismatched receipt"
-    }
+    verifyReceipt(BrokerFeedStage.NOTIFY, response.status.value, response.bodyAsText(), delivery.eventId)
   }
 
   private suspend fun postActivityCursor(key: String): BrokerActivityCursorReceipt {
@@ -151,58 +140,71 @@ internal class RestateBrokerPublisher(
         contentType(ContentType.Application.Json)
         setBody("{}")
       }
-    return activityReceipt(response.status.value, response.bodyAsText(), null)
+    return activityReceipt(BrokerFeedStage.CURSOR, response.status.value, response.bodyAsText(), null)
   }
 
   private suspend fun postActivity(
     key: String,
     delivery: BrokerDeliveryIdentity,
     activity: SignedBrokerActivity,
-    handler: String,
+    handler: BrokerFeedStage,
   ): BrokerActivityCursorReceipt {
     val response =
-      client.post("$ingressUrl/BaynBrokerActivities/$key/$handler") {
+      client.post("$ingressUrl/BaynBrokerActivities/$key/${handler.name.lowercase()}") {
         contentType(ContentType.Application.Json)
         header(RESTATE_IDEMPOTENCY_HEADER, delivery.deliveryId)
         setBody(publisherJson.encodeToString(activity))
       }
-    return activityReceipt(response.status.value, response.bodyAsText(), delivery.eventId)
+    return activityReceipt(handler, response.status.value, response.bodyAsText(), delivery.eventId)
+  }
+
+  private fun verifyReceipt(
+    stage: BrokerFeedStage,
+    status: Int,
+    body: String,
+    expectedEventId: String?,
+  ): JsonObject {
+    fun reject(reason: BrokerFeedReason): Nothing = throw BrokerFeedRejection(stage, reason, status)
+    if (status == 408 || status == 429 || status >= 500) {
+      throw BrokerIngressUnavailable(stage, status)
+    }
+    if (status !in 200..299) reject(BrokerFeedReason.HTTP_REJECTED)
+    val receipt =
+      try {
+        Json.parseToJsonElement(body) as? JsonObject ?: reject(BrokerFeedReason.INVALID_RECEIPT)
+      } catch (_: IllegalArgumentException) {
+        reject(BrokerFeedReason.INVALID_RECEIPT)
+      }
+    if (receipt["sourceRevision"] != JsonPrimitive(sourceRevision)) reject(BrokerFeedReason.SOURCE_REVISION_MISMATCH)
+    val contract =
+      if (stage == BrokerFeedStage.NOTIFY) BROKER_SOURCE_PROJECTION_CONTRACT else BROKER_ACTIVITY_PROJECTION_CONTRACT
+    if (receipt["projectionContract"] != JsonPrimitive(contract)) reject(BrokerFeedReason.PROJECTION_CONTRACT_MISMATCH)
+    if (expectedEventId != null &&
+      (receipt["accepted"] != JsonPrimitive(true) || receipt["eventId"] != JsonPrimitive(expectedEventId))
+    ) {
+      reject(BrokerFeedReason.EVENT_MISMATCH)
+    }
+    return receipt
   }
 
   private fun activityReceipt(
+    stage: BrokerFeedStage,
     status: Int,
     body: String,
     expectedEventId: String?,
   ): BrokerActivityCursorReceipt {
-    if (status == 408 || status == 429 || status >= 500) {
-      throw IOException("Restate broker activity ingress is unavailable ($status)")
-    }
-    check(status in 200..299) { "Restate broker activity ingress rejected the request ($status)" }
-    val receipt =
-      runCatching { Json.parseToJsonElement(body).jsonObject }
-        .getOrElse { throw IllegalStateException("Restate broker activity ingress returned an invalid receipt", it) }
-    check(
-      receipt["sourceRevision"]?.jsonPrimitive?.content == sourceRevision &&
-        receipt["projectionContract"]?.jsonPrimitive?.content == BROKER_ACTIVITY_PROJECTION_CONTRACT &&
-        (
-          expectedEventId == null ||
-            (
-              receipt["accepted"]?.jsonPrimitive?.booleanOrNull == true &&
-                receipt["eventId"]?.jsonPrimitive?.content == expectedEventId
-            )
-        ),
-    ) { "Restate broker activity ingress returned a mismatched receipt" }
+    val receipt = verifyReceipt(stage, status, body, expectedEventId)
     return BrokerActivityCursorReceipt(
       cursor = receipt["cursor"]?.jsonPrimitive?.contentOrNull,
       caughtUp =
         receipt["caughtUp"]?.jsonPrimitive?.booleanOrNull
-          ?: error("Restate broker activity receipt omitted catchup state"),
+          ?: throw BrokerFeedRejection(stage, BrokerFeedReason.INVALID_RECEIPT, status),
       replayFromId = receipt["replayFromId"]?.jsonPrimitive?.contentOrNull,
       replayUntilId = receipt["replayUntilId"]?.jsonPrimitive?.contentOrNull,
       completionHash = receipt["completionHash"]?.jsonPrimitive?.contentOrNull,
       fillFeeComplete =
         receipt["fillFeeComplete"]?.jsonPrimitive?.booleanOrNull
-          ?: error("Restate broker activity receipt omitted fill and fee completeness"),
+          ?: throw BrokerFeedRejection(stage, BrokerFeedReason.INVALID_RECEIPT, status),
       sourceRevision = sourceRevision,
     )
   }

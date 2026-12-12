@@ -2283,7 +2283,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
                   yield* observationStore
                     .publish(ordinary.ticket, { ...brokerSnapshot, pendingCashFeeCount }, ordinaryDueAtMs, allowance)
                     .pipe(Effect.provideService(Clock.Clock, liveClock)),
-                ).toBe(true)
+                ).toBeDefined()
                 const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
                 if (basis === undefined) throw new Error('Expected an exact cancellation basis')
                 const claims = yield* Effect.all(

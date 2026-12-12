@@ -330,6 +330,20 @@ fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical e
 the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
 retrospective, not capital authority. Do not open the sealed holdout.
 
+## Reproduce the Wave 4 IEX capacity audit
+
+This standalone historical study does not replay Jev or use the sealed archive. The private report indexes the
+normalized Alpaca extract, request metadata, CUDA packets, frozen selection, evaluation and independent checks.
+
+- URI: `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve8-universe-expansion/report/e1da92f765073c08a3051dd99d3559374680dd2acbd3e6f999a62dd11e6baa9a.md`
+- SHA-256: `e1da92f765073c08a3051dd99d3559374680dd2acbd3e6f999a62dd11e6baa9a`
+
+Verify each digest before use. Extract the input ZIP outside Git. Run
+[`iex_panel.pack`](src/bayn_research/studies/iex_panel.py) separately with `frozen=False` and `frozen=True`.
+On CUDA, call [`develop`](src/bayn_research/studies/iex_capacity.py) with the development path and digest.
+Save and hash its result before transferring the frozen packet. Pass the returned weights and history unchanged
+to `evaluate`, then compare the two receipts with `gates`. A rerun is a reproduction, not a new holdout.
+
 ## Experiment storage
 
 Store generated results in private content-addressed S3. Hash the final report bytes and verify the uploaded

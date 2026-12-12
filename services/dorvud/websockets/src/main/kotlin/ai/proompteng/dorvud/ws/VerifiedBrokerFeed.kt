@@ -10,8 +10,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.security.MessageDigest
 import java.time.Instant
@@ -36,7 +36,23 @@ internal class BrokerFeedConnection(
   val accountUrl: String = "https://paper-api.alpaca.markets/v2/account",
   val streamUrl: String = "wss://paper-api.alpaca.markets/stream",
   val activityUrl: String = "https://paper-api.alpaca.markets/v2beta1/events/activities",
-)
+) {
+  suspend fun verifyAccount(client: HttpClient): JsonObject {
+    val response =
+      client.get(accountUrl) {
+        header("APCA-API-KEY-ID", keyId)
+        header("APCA-API-SECRET-KEY", secretKey)
+      }
+    if (response.status != HttpStatusCode.OK) {
+      throw BrokerFeedRejection(BrokerFeedStage.ACCOUNT, BrokerFeedReason.HTTP_REJECTED, response.status.value)
+    }
+    val account = Json.parseToJsonElement(response.body<String>()) as? JsonObject
+    if (account?.get("id") != JsonPrimitive(accountId)) {
+      throw BrokerFeedRejection(BrokerFeedStage.ACCOUNT, BrokerFeedReason.ACCOUNT_MISMATCH, response.status.value)
+    }
+    return account
+  }
+}
 
 @Serializable
 internal data class VerifiedBrokerSession(
@@ -122,14 +138,7 @@ internal class VerifiedBrokerFeed(
   private val onReady: () -> Unit = {},
 ) {
   suspend fun collect() {
-    val response =
-      client.get(connection.accountUrl) {
-        header("APCA-API-KEY-ID", connection.keyId)
-        header("APCA-API-SECRET-KEY", connection.secretKey)
-      }
-    check(response.status == HttpStatusCode.OK) { "broker session account verification failed" }
-    val account = Json.parseToJsonElement(response.body<String>()) as? JsonObject
-    check(account?.get("id")?.jsonPrimitive?.content == connection.accountId) { "broker session account mismatch" }
+    connection.verifyAccount(client)
     val verifiedAt = now()
     val identityHash = brokerFeedIdentityHash(connection.accountId)
     val sessionId = newSessionId()

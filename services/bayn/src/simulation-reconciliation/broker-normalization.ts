@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { Effect, Result } from 'effect'
 
 import type { FillActivity, Order as BrokerOrder } from '../broker/alpaca/model'
+import { freezeMaterialization, isVerifiedImmutableBrokerSnapshot } from '../broker/alpaca/observed-snapshot'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
 import {
   accountObservation,
@@ -530,12 +531,31 @@ export const decideAccountBaseline = (hasAccountBaseline: boolean): Result.Resul
         ),
       )
 
+const normalizedSnapshots = new WeakMap<
+  StableBrokerSnapshot,
+  { readonly bindings: readonly IntentBinding[]; readonly normalized: NormalizedBrokerSnapshot }
+>()
+
 export const prepareNormalizedSnapshot = (store: ReconciliationPersistence, snapshot: StableBrokerSnapshot) =>
   Effect.gen(function* () {
     const bindings = yield* store.reconciliation.bindings(snapshot.account.value.id)
     if (snapshot.history.fills.length > 0 || snapshot.history.fees.length > 0) {
       const hasAccountBaseline = yield* store.valuation.hasAccountBaseline(snapshot.account.value.id)
       yield* Effect.fromResult(decideAccountBaseline(hasAccountBaseline))
+    }
+    // Only reuse results for hash-verified materializations and the current PostgreSQL-fenced bindings.
+    // This does not cache the account baseline, the trading date check or any durable reconciliation work.
+    if (isVerifiedImmutableBrokerSnapshot(snapshot)) {
+      const retained = normalizedSnapshots.get(snapshot)
+      if (retained !== undefined && isDeepStrictEqual(retained.bindings, bindings)) return retained.normalized
+      const copiedBindings = bindings.map((binding) => ({
+        ...binding,
+        ...(binding.protection === undefined ? {} : { protection: { ...binding.protection } }),
+      }))
+      const normalized = yield* Effect.fromResult(normalizeSnapshot(snapshot, copiedBindings))
+      freezeMaterialization(normalized)
+      normalizedSnapshots.set(snapshot, { bindings: copiedBindings, normalized })
+      return normalized
     }
     return yield* Effect.fromResult(normalizeSnapshot(snapshot, bindings))
   })
