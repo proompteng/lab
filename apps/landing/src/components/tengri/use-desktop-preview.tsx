@@ -7,6 +7,8 @@ import { reportBrowserFailure } from '@/lib/observability/client'
 import { runTengriAction, TengriRequestError } from './client'
 import { safePreviewLaunchUrl, safePreviewSessionOrigin } from './preview-session'
 
+const ACTIVITY_INTERVAL_MS = 30_000
+
 export function useDesktopPreview({
   action,
   target,
@@ -32,6 +34,7 @@ export function useDesktopPreview({
   const [renewal, setRenewal] = useState<{ launchUrl: string; nonce: string } | null>(null)
   const renewalFrame = useRef<HTMLIFrameElement>(null)
   const retry = useRef(() => {})
+  const recordActivity = useRef(() => {})
 
   useEffect(() => {
     const controller = new AbortController()
@@ -46,6 +49,7 @@ export function useDesktopPreview({
     let acknowledged = false
     let leaseId: string | null = null
     let issuedAt = 0
+    let lastActivity = 0
     let expiresAtMs = 0
     let renewAtMs = 0
     let reconnect = false
@@ -84,10 +88,10 @@ export function useDesktopPreview({
       setError(cause instanceof Error ? cause.message : 'Workspace connection failed')
     }
     async function start({
-      ensureRunning = false,
+      interaction = false,
       forceReconnect = false,
     }: {
-      ensureRunning?: boolean
+      interaction?: boolean
       forceReconnect?: boolean
     } = {}) {
       if (disposed || inFlight || pendingNonce) return
@@ -96,7 +100,8 @@ export function useDesktopPreview({
       inFlight = true
       try {
         issuedAt = performance.now()
-        const params = { agentId, windowId, renewal: acknowledged && !ensureRunning }
+        const params = { agentId, windowId, renewal: acknowledged && !interaction }
+        if (!params.renewal) lastActivity = issuedAt
         const value = await runTengriAction<TengriPreviewSession>(
           action === 'preview-session' ? { action, ...params, ...target } : { action, ...params },
           controller.signal,
@@ -118,7 +123,7 @@ export function useDesktopPreview({
           current = { ...value, launchUrl, previewOrigin }
           setSession(current)
         } else {
-          reconnect = ensureRunning || forceReconnect
+          reconnect = forceReconnect
           pendingNonce = crypto.randomUUID()
           const url = new URL(launchUrl)
           url.searchParams.set('__tengri_renew', pendingNonce)
@@ -193,7 +198,13 @@ export function useDesktopPreview({
     }
     retry.current = () => {
       failures = 0
-      void start({ ensureRunning: true, forceReconnect: true })
+      void start({ interaction: true, forceReconnect: true })
+    }
+    recordActivity.current = () => {
+      if (action !== 'preview-session' || !acknowledged || performance.now() - lastActivity < ACTIVITY_INTERVAL_MS)
+        return
+      // Reauthorize as an interaction using the hidden frame. Preserve the live app.
+      void start({ interaction: true })
     }
     setSession(null)
     setRenewal(null)
@@ -221,6 +232,7 @@ export function useDesktopPreview({
     session,
     error,
     retry: () => retry.current(),
+    recordActivity: () => recordActivity.current(),
     connectionGeneration,
     renewalFrame: renewal ? (
       <iframe

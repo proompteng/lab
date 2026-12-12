@@ -343,8 +343,9 @@ that silently drops selected settings. Existing history and active turns can sti
 The Tengri chat pane requests `IssuePreviewSession` with a validated guest port, path, fragment, window ID and
 renewal flag. App origins bind the owner, sign-in session, workspace UID, runtime epoch, desktop origin, agent,
 port and window ID. A fresh window or port gets a distinct origin. The initial request admits an interaction.
-Each renewal checks current access as an observation and rotates the cookie in a hidden frame. Navigating within
-the app, resizing it, and returning to chat keep its document and development WebSocket alive.
+While the app is visible and focused, trusted clicks and key presses with browser user activation request another
+interaction at most once every 30 seconds. Timed renewals check current access as observations. Both paths rotate
+the cookie in a hidden frame and preserve the app document and development WebSocket.
 
 The gateway injects a nonce-authorized bridge into uncompressed app HTML. The desktop checks the exact origin,
 iframe and session ID of every message. Element selection also needs a pending user request with a matching nonce.
@@ -472,7 +473,7 @@ admission result is cached.
 Admission and automatic sleep contend on the same resource version: an admitted control invalidates the idle decision, while a
 reserved sleep rejects new controls even through cached connections. Guest authority expires within five seconds of
 admission so delayed requests cannot outlive that activity interval. Preview and existing-terminal ticket issuance also
-perform admission even when no guest control RPC is sent. Metadata work probes and background editor/browser renewals
+perform admission even when no guest control RPC is sent. Metadata work probes and background app, editor and browser renewals
 do not perform admission. Manual sleep remains explicit.
 Retained homes have no expiry or automatic deletion deadline.
 

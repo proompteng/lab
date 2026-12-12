@@ -86,7 +86,7 @@ async function setup(page: Page) {
         nonce,
         type: 'renewed',
         leaseId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-        expiresInMs: 60_000,
+        expiresInMs: 180_000,
       }
       return route.fulfill({
         contentType: 'text/html',
@@ -198,6 +198,48 @@ test('opens only a successful app tool result and keeps the app live while chang
   expect(messagingErrors).toEqual([])
 })
 
+test('renews activity for app input without reloading or counting passive refreshes as input', async ({ page }) => {
+  await page.clock.install()
+  const { window, frame, requests } = await setup(page)
+  const rotations = () => requests.map((request) => request.renewal)
+  const rotated = () => page.waitForEvent('framedetached', (child) => child.url().includes('__tengri_renew'))
+  const address = window.getByRole('textbox', { name: 'App address' })
+  await announce(page)
+  const cart = frame.getByRole('button')
+  await expect(cart).toBeVisible()
+  await composerInput(window).focus()
+  await page.clock.fastForward(31_000)
+  // The app knows the bridge protocol. A message from a background frame is insufficient.
+  await cart.evaluate((_, origin) => {
+    parent.postMessage({ channel: 'tengri-preview-v1', sessionId: 'a'.repeat(24), type: 'activity' }, origin)
+    history.pushState(null, '', '/menu')
+  }, desktopOrigin)
+  await expect(address).toHaveValue('localhost:5173/menu')
+  expect(rotations()).toEqual([false])
+
+  await Promise.all([rotated(), cart.click()])
+  expect(rotations()).toEqual([false, false])
+  await cart.press('Enter')
+  await cart.click()
+  // Wait for the queued frame messages before advancing the activity clock.
+  await cart.evaluate(() => history.pushState(null, '', '/review'))
+  await expect(address).toHaveValue('localhost:5173/review')
+  expect(rotations()).toEqual([false, false])
+  await page.clock.fastForward(31_000)
+  await cart.dispatchEvent('keydown', { key: 'a' })
+  await cart.dispatchEvent('click')
+  await cart.evaluate(() => history.pushState(null, '', '/order'))
+  await expect(address).toHaveValue('localhost:5173/order')
+  expect(rotations()).toEqual([false, false])
+  await Promise.all([rotated(), cart.press('a')])
+  expect(rotations()).toEqual([false, false, false])
+  await Promise.all([rotated(), page.clock.fastForward(91_000)])
+  expect(rotations()).toEqual([false, false, false, true])
+  expect(new Set(requests.map((request) => request.windowId)).size).toBe(1)
+  await expect(cart).toHaveText('Added')
+  await expect(address).toHaveValue('localhost:5173/order')
+})
+
 test('attaches an element only on send and keeps the selection when sending fails', async ({ page }) => {
   const { window, frame } = await setup(page)
   const sent: string[] = []
@@ -284,9 +326,10 @@ test('accepts local addresses and keeps a phone preview alive while returning to
 
 test.describe('compact touch controls', () => {
   test.use({ hasTouch: true, viewport: { width: 320, height: 740 } })
-  test('shows the entire host and port on a phone without scrolling', async ({ page }) => {
+  test('shows the entire host and port on a phone and counts taps as app activity', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 })
-    const { window, frame } = await setup(page)
+    await page.clock.install()
+    const { window, frame, requests } = await setup(page)
     await announce(page, {
       ...previewItem,
       result: { ...previewItem.result, structuredContent: { port: 65535, path: '/' } },
@@ -295,6 +338,10 @@ test.describe('compact touch controls', () => {
     const address = window.getByRole('textbox', { name: 'App address' })
     await expect(address).toHaveValue('localhost:65535')
     expect(await address.evaluate((input) => input.scrollWidth - input.clientWidth)).toBe(0)
+    await page.clock.fastForward(31_000)
+    await frame.getByRole('button').tap()
+    await expect.poll(() => requests.map((request) => request.renewal)).toEqual([false, false])
+    await expect(frame.getByRole('button')).toHaveText('Added')
   })
 
   test('keeps controls in reach with a long URL, large text and no space for a second pane', async ({ page }) => {

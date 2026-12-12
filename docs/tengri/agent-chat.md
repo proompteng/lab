@@ -58,6 +58,8 @@ available for you to open. URLs in ordinary messages and command output do not l
   Describe the change and send when ready. The selection includes no page text or form values.
 - Hide the preview or return to chat to keep the page mounted. Closing the preview, switching conversations or
   signing out releases its browser session. Closing the pane leaves the development server running.
+- Clicking, tapping and typing in the app count as workspace activity. Automatic preview refreshes and background
+  connection renewals leave the idle timer unchanged.
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
   If the server stops, restart it in the workspace and choose **Retry preview**.
 

@@ -430,7 +430,15 @@ function LivePreview({
       if ('mode' in msg && msg.mode === 'load') setInspect('')
     } else if (!visible || !ready) return
     else if (msg.type === 'focus') onFocus()
-    else if (msg.type === 'shortcut' && 'key' in msg) {
+    else if (msg.type === 'activity') {
+      // App scripts can post bridge messages too. Require browser-confirmed input in the visible frame.
+      if (
+        document.visibilityState === 'visible' &&
+        document.activeElement === frame.current &&
+        navigator.userActivation?.isActive
+      )
+        preview.recordActivity()
+    } else if (msg.type === 'shortcut' && 'key' in msg) {
       if (msg.key === 'l') addressRef.current?.focus()
       if (msg.key === 'r') navigate(current)
       if (msg.key === 'w') onClose()

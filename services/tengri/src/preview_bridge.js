@@ -86,7 +86,9 @@
   window.addEventListener(
     'click',
     (event) => {
-      if (!selection || !event.isTrusted) return
+      if (!event.isTrusted) return
+      send({ type: 'activity' })
+      if (!selection) return
       event.preventDefault()
       event.stopImmediatePropagation()
       const path = []
@@ -127,6 +129,7 @@
     'keydown',
     (event) => {
       if (!event.isTrusted) return
+      if (!event.repeat) send({ type: 'activity' })
       if (selection && event.key === 'Escape') {
         event.preventDefault()
         event.stopImmediatePropagation()
