@@ -265,6 +265,63 @@ it.each([
   expect(JSON.stringify(audit.mock.calls) + metrics).not.toContain(privateProxy)
 })
 
+it('requeues an HTTP 429 with the identical owned session, execution ID and upload, not a new tool call', async () => {
+  const attempts: GoogleRequest[] = []
+  const { call, audit } = fixture({
+    callTool: async (rpc) => {
+      attempts.push(rpc)
+      if (attempts.length === 1) return new Response(privateProxy, { status: 429, headers: { 'retry-after': '1' } })
+      return toolResult({ stdout: 'ok' })
+    },
+  })
+  const args = {
+    session: `${ownedRuntime('gpu')}/sessions/s1`,
+    executionId: crypto.randomUUID(),
+    code: 'a'.repeat(240 * 1024),
+  }
+  const started = performance.now()
+  expect(await call('execute_code', args)).toMatchObject({ result: { structuredContent: { stdout: 'ok' } } })
+  expect(performance.now() - started).toBeGreaterThanOrEqual(990)
+  expect(attempts.map((rpc) => rpc.params.arguments)).toEqual([args, args])
+  expect(audit).toHaveBeenCalledTimes(1)
+  expect(audit).toHaveBeenCalledWith(expect.objectContaining({ status: 'ok', upstream429s: 1 }))
+  expect(JSON.stringify(audit.mock.calls)).not.toContain(privateProxy)
+})
+
+it('passes through long Retry-After hints in the HTTP and JSON-RPC responses without replay', async () => {
+  const { call, rpc, google } = fixture({
+    callTool: async () => new Response(privateProxy, { status: 429, headers: { 'retry-after': '1200' } }),
+  })
+  const response = await rpc('tools/call', {
+    name: 'execute_code',
+    arguments: { runtime: ownedRuntime('gpu'), code: 'private' },
+  })
+  expect(response.status).toBe(200)
+  expect(response.headers.get('retry-after')).toBe('1200')
+  const payload = await response.json()
+  expect(payload).toMatchObject({
+    error: { data: { code: 'colab_upstream_error', errorCode: 'RATE_LIMITED', retryAfterSeconds: 1200 } },
+  })
+  expect(JSON.stringify(payload)).not.toContain('private')
+  // No other run needs to spend its entire wait budget on a known twenty-minute pause.
+  expect(await call('execute_code', { runtime: ownedRuntime('gpu'), code: '2' })).toMatchObject({
+    error: { data: { errorCode: 'RATE_LIMITED', retryAfterSeconds: expect.any(Number) } },
+  })
+  expect(google).toHaveBeenCalledTimes(1)
+})
+
+it('does not replay ambiguous execute failures or a kernel error mentioning throttling', async () => {
+  for (const result of [
+    new Response(null, { status: 503 }),
+    { isError: true, content: [{ type: 'text' as const, text: 'rate limit exceeded' }] },
+    toolResult({ executionError: { name: 'Error', message: 'HTTP 429' } }),
+  ]) {
+    const { call, google } = fixture({ callTool: async () => result })
+    await call('execute_code', { session: `${ownedRuntime('gpu')}/sessions/s1`, code: 'private' })
+    expect(google).toHaveBeenCalledTimes(1)
+  }
+})
+
 it('accepts multi-megabyte execute_code payloads up to 4 MiB and rejects payloads above 4 MiB with 413', async () => {
   const { rpc } = fixture({
     callTool: async ({ params }) => {

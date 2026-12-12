@@ -4,8 +4,8 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
 import { asRecord } from '../server/primitives'
-import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_QUOTA_WAIT_TIMEOUT_MS } from './config'
-import { ColabError } from './errors'
+import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_QUOTA_WAIT_TIMEOUT_MS, COLAB_RATE_WINDOW_MS } from './config'
+import { ColabError, ColabThrottleError } from './errors'
 import {
   colabToolErrorCode,
   creationRejectedResult,
@@ -84,8 +84,6 @@ export type ColabRuntimePolicyOptions = {
   rateLimits?: ColabRateLimitOptions
 }
 
-const DEFAULT_RATE_WINDOW_MS = 62_000
-
 const abortableSleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     if (signal.aborted) {
@@ -105,94 +103,111 @@ const abortableSleep = (ms: number, signal: AbortSignal) =>
 
 type LimiterWaiter = {
   signal: AbortSignal
-  beforeDispatch?: () => Promise<unknown>
-  resolve: (value: unknown) => void
+  resolve: (token: string) => void
   reject: (reason: unknown) => void
   onAbort: () => void
 }
 
-type SlidingWindowLimiter = <T = void>(signal: AbortSignal, beforeDispatch?: () => Promise<T>) => Promise<T>
+const quotaTimeout = (delay: number) =>
+  new ColabError(
+    'colab_rate_limit_timeout',
+    'Colab quota is unavailable within the wait budget.',
+    true,
+    'RATE_LIMITED',
+    Math.max(1, Math.ceil(delay / 1000)),
+  )
 
+// One upstream identity, one sliding window. Rotate nonempty AgentRun queues after
+// each dispatch; neither a second runtime nor a second session buys another turn.
 const createSlidingWindowLimiter = (
   limit: number | undefined,
-  windowMs: number,
+  getToken: () => Promise<string>,
   now: () => number,
-  sleep: (ms: number, signal: AbortSignal) => Promise<void>,
-): SlidingWindowLimiter => {
-  if (!limit || limit <= 0) {
-    return async <T = void>(signal: AbortSignal, beforeDispatch?: () => Promise<T>): Promise<T> => {
-      signal.throwIfAborted()
-      return (beforeDispatch ? await beforeDispatch() : undefined) as T
-    }
-  }
+  options: ColabRateLimitOptions = {},
+) => {
+  const windowMs = options.windowMs ?? COLAB_RATE_WINDOW_MS
+  const waitTimeoutMs = options.waitTimeoutMs ?? COLAB_QUOTA_WAIT_TIMEOUT_MS
+  const sleep = options.sleep ?? abortableSleep
   const timestamps: number[] = []
-  const waiters: LimiterWaiter[] = []
-  let active = false
+  const queues = new Map<string, Set<LimiterWaiter>>()
+  let busy = false
+  let pausedUntil = 0
 
-  const drain = () => {
-    while (!active && waiters.length > 0) {
-      const next = waiters.shift()!
-      next.signal.removeEventListener('abort', next.onAbort)
-      if (next.signal.aborted) {
-        next.reject(next.signal.reason)
-        continue
-      }
-      active = true
-      void (async () => {
-        try {
-          for (;;) {
-            next.signal.throwIfAborted()
-            const current = now()
-            while (timestamps.length > 0 && current - timestamps[0]! >= windowMs) {
-              timestamps.shift()
-            }
-            if (timestamps.length < limit) {
-              const value = next.beforeDispatch ? await next.beforeDispatch() : undefined
-              next.signal.throwIfAborted()
-              const dispatchedAt = now()
-              while (timestamps.length > 0 && dispatchedAt - timestamps[0]! >= windowMs) {
-                timestamps.shift()
-              }
-              timestamps.push(dispatchedAt)
-              next.resolve(value)
-              return
-            }
-            const waitMs = Math.max(1, timestamps[0]! + windowMs - current)
-            await sleep(waitMs, next.signal)
-          }
-        } catch (error) {
-          next.reject(error)
-        } finally {
-          active = false
-          drain()
-        }
-      })()
-    }
+  const waitMs = () => {
+    const current = now()
+    while (timestamps.length && current - timestamps[0]! >= windowMs) timestamps.shift()
+    const availableAt = limit && timestamps.length >= limit ? timestamps[0]! + windowMs : 0
+    return Math.max(0, availableAt - current, pausedUntil - current)
   }
 
-  return <T = void>(signal: AbortSignal, beforeDispatch?: () => Promise<T>) =>
-    new Promise<T>((resolve, reject) => {
-      if (signal.aborted) {
-        reject(signal.reason)
-        return
+  const drain = async () => {
+    if (busy) return
+    busy = true
+    while (queues.size) {
+      const [caller, queue] = queues.entries().next().value!
+      const next = queue.values().next().value!
+      next.signal.removeEventListener('abort', next.onAbort)
+      try {
+        for (;;) {
+          next.signal.throwIfAborted()
+          const delay = waitMs()
+          if (pausedUntil - now() >= waitTimeoutMs) throw quotaTimeout(delay)
+          if (delay > 0) {
+            await sleep(delay, next.signal)
+            continue
+          }
+          const token = await getToken()
+          next.signal.throwIfAborted()
+          // A different in-flight call can receive a 429 during OAuth refresh.
+          if (waitMs() > 0) continue
+          if (limit) timestamps.push(now())
+          next.resolve(token)
+          break
+        }
+      } catch (error) {
+        next.reject(error)
       }
+      queue.delete(next)
+      queues.delete(caller)
+      if (queue.size) queues.set(caller, queue)
+    }
+    busy = false
+  }
+
+  const enqueue = (caller: string, signal: AbortSignal) =>
+    new Promise<string>((resolve, reject) => {
+      signal.throwIfAborted()
+      const queue = queues.get(caller) ?? new Set<LimiterWaiter>()
       const waiter: LimiterWaiter = {
         signal,
-        beforeDispatch,
-        resolve: resolve as (value: unknown) => void,
+        resolve,
         reject,
         onAbort: () => {
-          const index = waiters.indexOf(waiter)
-          if (index !== -1) {
-            waiters.splice(index, 1)
-            reject(signal.reason)
-          }
+          queue.delete(waiter)
+          if (!queue.size) queues.delete(caller)
+          reject(signal.reason)
         },
       }
       signal.addEventListener('abort', waiter.onAbort, { once: true })
-      waiters.push(waiter)
-      drain()
+      queue.add(waiter)
+      queues.set(caller, queue)
+      void drain()
     })
+
+  return {
+    async acquire(caller: string, signal: AbortSignal, deadline = AbortSignal.timeout(waitTimeoutMs)) {
+      try {
+        return await enqueue(caller, AbortSignal.any([signal, deadline]))
+      } catch (error) {
+        if (deadline.aborted && !signal.aborted) throw quotaTimeout(waitMs())
+        throw error
+      }
+    },
+    waitMs,
+    pause(seconds: number) {
+      pausedUntil = Math.max(pausedUntil, now() + seconds * 1000)
+    },
+  }
 }
 
 const forbidden = () =>
@@ -510,42 +525,26 @@ export const createColabRuntimePolicy = (
 ) => {
   const unobservedTtlMs = options.unobservedTtlMs ?? DEFAULT_UNOBSERVED_RESERVATION_TTL_MS
   const now = options.now ?? Date.now
-  const rateWindowMs = options.rateLimits?.windowMs ?? DEFAULT_RATE_WINDOW_MS
   const quotaWaitTimeoutMs = options.rateLimits?.waitTimeoutMs ?? COLAB_QUOTA_WAIT_TIMEOUT_MS
-  const rateSleep = options.rateLimits?.sleep ?? abortableSleep
-  const createLimiter = createSlidingWindowLimiter(
-    options.rateLimits?.createRuntimePerMinute,
-    rateWindowMs,
-    now,
-    rateSleep,
-  )
-  const executeLimiter = createSlidingWindowLimiter(
-    options.rateLimits?.executeCodePerMinute,
-    rateWindowMs,
-    now,
-    rateSleep,
-  )
-  const acquireRateSlot = async <T>(
-    limiter: SlidingWindowLimiter,
-    signal: AbortSignal,
-    beforeDispatch: () => Promise<T>,
-  ): Promise<T> => {
+  const limiter = (limit?: number) => createSlidingWindowLimiter(limit, upstream.getToken, now, options.rateLimits)
+  const createLimiter = limiter(options.rateLimits?.createRuntimePerMinute)
+  const executeLimiter = limiter(options.rateLimits?.executeCodePerMinute)
+
+  const executeCode = async (args: Record<string, unknown>, context: UpstreamContext, caller: string) => {
     const waitDeadline = AbortSignal.timeout(quotaWaitTimeoutMs)
-    const waitSignal = AbortSignal.any([signal, waitDeadline])
-    try {
-      return await limiter(waitSignal, beforeDispatch)
-    } catch (error) {
-      if (waitDeadline.aborted && !signal.aborted) {
-        throw new ColabError(
-          'colab_rate_limit_timeout',
-          'Timed out waiting for Colab per-minute request quota.',
-          true,
-          'RATE_LIMITED',
-        )
+    const expiresAt = now() + quotaWaitTimeoutMs
+    for (let attempt = 1; ; attempt++) {
+      const token = await executeLimiter.acquire(caller, context.signal, waitDeadline)
+      try {
+        return await upstream.callTool('execute_code', args, token, context)
+      } catch (error) {
+        if (!(error instanceof ColabThrottleError)) throw error
+        executeLimiter.pause(error.retryAfterSeconds)
+        if (attempt === 3 || now() + executeLimiter.waitMs() >= expiresAt) throw error
       }
-      throw error
     }
   }
+
   // Keep reservations after the call returns until Google lists the runtime, confirms a rejection, or the
   // unobserved grace window expires without the runtime ever appearing in a non-paginated list_runtimes check.
   const reservations = new Map<string, Reservation>()
@@ -654,11 +653,8 @@ export const createColabRuntimePolicy = (
 
     if (name === 'delete_session' || name === 'execute_code') {
       validateSessionToolArgs(args, normalizedCaller, { requireSession: name === 'delete_session' })
-      const token =
-        name === 'execute_code'
-          ? await acquireRateSlot(executeLimiter, context.signal, () => upstream.getToken())
-          : await upstream.getToken()
-      return upstream.callTool(name, args, token, context)
+      if (name === 'execute_code') return executeCode(args, context, normalizedCaller)
+      return upstream.callTool(name, args, await upstream.getToken(), context)
     }
 
     if (name !== 'create_runtime') {
@@ -747,7 +743,7 @@ export const createColabRuntimePolicy = (
     let upstreamInvoked = false
     let result: CallToolResult
     try {
-      const createToken = await acquireRateSlot(createLimiter, context.signal, () => upstream.getToken())
+      const createToken = await createLimiter.acquire(normalizedCaller, context.signal)
       upstreamInvoked = true
       result = await upstream.callTool(name, { ...parsed.data, requestId, runtimeId: id }, createToken, context)
       // A retry rejection (e.g. HTTP 429/401 or error) does not cancel an original in-flight creation at Google;
@@ -772,6 +768,7 @@ export const createColabRuntimePolicy = (
         rejected = !isRetry
         throw error
       }
+      if (error instanceof ColabThrottleError) createLimiter.pause(error.retryAfterSeconds)
       if (error instanceof ColabError && error.creationRejected) {
         rejected = !isRetry
         throw error
