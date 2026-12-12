@@ -63,6 +63,7 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [240, 'v45_protocol_cutover'],
     [241, 'v46_protocol_cutover'],
     [242, 'controller_order_evidence'],
+    [243, 'paper_fee_recovery'],
   ])
 })
 

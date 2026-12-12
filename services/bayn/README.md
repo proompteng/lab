@@ -1274,6 +1274,12 @@ Invalid strategy, account, build lineage, or grant continuation still fails init
 policy remains an explicit blocked-pass diagnostic while this held driver reconciles; it grants no trading capability.
 Every fresh activation or rearm still requires strict risk-policy validation before reconciliation or successor-authority
 changes.
+Migration 0243 admits a single reviewed exception for Jev v46 PAPER. Only the corrected account-bound request
+can select the successor of the OBSERVE cash hold at version 2006. PostgreSQL checks the original discrepancy,
+the two acknowledged fee postings totaling $8.14, the matching cash decrease and fresh exact flat snapshots within
+60 seconds. The settlement checks below still apply. The migration writes no authority state. The normal controller
+must reconcile, rotate to clear OBSERVE and pass the PAPER activation checks. A different hold cannot use this route.
+
 Migration 0086 permits recovery of an OBSERVE successor restricted by an incomplete reconciliation after earlier
 research trading has settled. It requires matching sandbox research ancestry, a fresh exact flat account cut after
 the restriction, terminal intents, no bound active cycle, and no unresolved mutations or open orders. Both the

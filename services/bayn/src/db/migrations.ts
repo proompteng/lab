@@ -1,3 +1,4 @@
+import paperFeeRecovery from '../../migrations/0243_paper_fee_recovery'
 import controllerOrderEvidence from '../../migrations/0242_controller_order_evidence'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
@@ -243,6 +244,7 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '243_paper_fee_recovery': paperFeeRecovery,
   '242_controller_order_evidence': controllerOrderEvidence,
   '241_v46_protocol_cutover': v46ProtocolCutover,
   '240_v45_protocol_cutover': v45ProtocolCutover,

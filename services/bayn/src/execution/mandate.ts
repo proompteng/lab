@@ -1,4 +1,5 @@
 import { Result, Schema } from 'effect'
+import { sha256 } from '../hash'
 
 import { notionalMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import { WEIGHT_SCALE } from '../strategy/execution-model/model'
@@ -303,6 +304,8 @@ export type ExecutionMandateFailure = { readonly _tag: 'IdentityDrift' }
 
 export interface ExecutionMandateAuthorityFacts {
   readonly generationHash: string
+  readonly version?: number
+  readonly requestHash?: string
   readonly sourceGenerationHash: string
   readonly currentGenerationMatchesRequest: boolean
   readonly maximum: 'OBSERVE' | 'PAPER'
@@ -362,11 +365,33 @@ export const isRetiredOneShotMandateRestriction = (reason: string | undefined): 
   reason === executionActivationExpiredRestrictionReason ||
   reason === legacyExecutionActivationExpiredRestrictionReason
 
+// This approval is consumed by rotating out of the exact held generation. Migration 0243 verifies the fee settlement.
+const feeHold = {
+  generationHash: 'e5c4f69f351df391be18f300567f1eaa1dede32b28a01894231adb1213edb7d7',
+  discrepancy: 'cf9a4fb90ac94c80dadf4d702be8e6fd9e557e19c799fd4595b97337a9097f80',
+  requestHash: 'e9cdb9e2063adc8804b3d7bebfa90a86d960168426c035cc22fbabcef542b8dc',
+} as const
+
+export const feeRecoveryGenerationHash = sha256(
+  ['bayn.paper-fee-recovery.v1', '2006', feeHold.generationHash, feeHold.discrepancy, feeHold.requestHash].join(':'),
+)
+
 export const executionAuthorityDisposition = (
-  facts: Pick<ExecutionMandateAuthorityFacts, 'maximum' | 'effective' | 'kill' | 'reason'>,
+  facts: Pick<
+    ExecutionMandateAuthorityFacts,
+    'maximum' | 'effective' | 'kill' | 'reason' | 'requestHash' | 'version'
+  > & { readonly generationHash?: string },
 ) => {
   if (facts.maximum === 'OBSERVE' && facts.effective === 'OBSERVE') {
     if (facts.kill === 'CLEAR') return 'ObserveClear'
+    if (
+      facts.kill === 'ACTIVE' &&
+      facts.version === 2006 &&
+      facts.generationHash === feeHold.generationHash &&
+      facts.reason === `reconciliation discrepancy ${feeHold.discrepancy}` &&
+      facts.requestHash === feeHold.requestHash
+    )
+      return 'ObserveFeeRecovery'
     return facts.reason === reconciliationIncompleteRestrictionReason ? 'ObserveIncomplete' : 'ObserveHeld'
   }
   if (facts.maximum !== 'PAPER') return 'Unbound'
@@ -379,7 +404,7 @@ export const executionAuthorityDisposition = (
 
 export type ExecutionMandateAuthorityDecision =
   | { readonly _tag: 'Activate' }
-  | { readonly _tag: 'Rearm' }
+  | { readonly _tag: 'Rearm'; readonly feeRecoveryGenerationHash?: string }
   | { readonly _tag: 'Resume' }
   | { readonly _tag: 'ResumeRestricted' }
 
@@ -393,6 +418,9 @@ export const decideExecutionMandateAuthority = (
       break
     case 'ObserveIncomplete':
       if (atSource) return Result.succeed({ _tag: 'Rearm' })
+      break
+    case 'ObserveFeeRecovery':
+      if (atSource) return Result.succeed({ _tag: 'Rearm', feeRecoveryGenerationHash })
       break
     case 'ExecutionClear':
       if (facts.currentGenerationMatchesRequest) return Result.succeed({ _tag: 'Resume' })

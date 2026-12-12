@@ -493,6 +493,8 @@ export const prepareOrRecoverResearchCapitalActivation = (
     const decision = yield* Effect.fromResult(
       decideExecutionMandateAuthority({
         generationHash: authority.generationHash,
+        version: authority.version,
+        requestHash: request.requestHash,
         sourceGenerationHash: currentSourceGenerationHash,
         currentGenerationMatchesRequest,
         maximum: authority.maximum,
@@ -542,26 +544,32 @@ export const prepareOrRecoverResearchCapitalActivation = (
       // Reject a stale policy before reconciliation or any successor-authority rearm can change the hold.
       yield* validateResearchCapitalRiskPolicy(plan, request)
     }
-    const activationSourceGenerationHash =
-      decision._tag === 'Rearm'
-        ? yield* Effect.fromResult(
-            executionObserveSuccessorGenerationHash({
-              previousExecutionGenerationHash: authority.generationHash,
-            }),
-          ).pipe(
-            Effect.mapError((cause) =>
-              capitalActivationOperationalError('research capital OBSERVE successor hashing failed', cause),
-            ),
-          )
-        : currentSourceGenerationHash
+    let activationSourceGenerationHash = currentSourceGenerationHash
     const activationReconciliation = activationRequired
       ? yield* refreshResearchCapitalActivationReconciliation(reconcile, operationTimeoutMs)
       : undefined
     if (decision._tag === 'Rearm') {
+      if (decision.feeRecoveryGenerationHash !== undefined) {
+        activationSourceGenerationHash = decision.feeRecoveryGenerationHash
+        if (activationReconciliation === undefined)
+          return yield* capitalActivationOperationalError('fee recovery requires fresh reconciliation')
+        yield* Effect.fromResult(validateResearchCapitalPreflight(request, activationReconciliation.brokerState)).pipe(
+          Effect.mapError((message) => capitalActivationOperationalError(message)),
+        )
+      } else {
+        activationSourceGenerationHash = yield* Effect.fromResult(
+          executionObserveSuccessorGenerationHash({ previousExecutionGenerationHash: authority.generationHash }),
+        ).pipe(
+          Effect.mapError((cause) =>
+            capitalActivationOperationalError('research capital OBSERVE successor hashing failed', cause),
+          ),
+        )
+      }
       const rearmResolution = yield* authorityStore
         .ensureAuthorityGeneration({
           generationHash: activationSourceGenerationHash,
           maximum: Authority.Observe,
+          ...(decision.feeRecoveryGenerationHash === undefined ? {} : { feeRecoveryRequestHash: request.requestHash }),
           ...(currentRestrictedSourceRecovery && currentGeneration !== undefined
             ? { preserveCyclePlanHash: currentGeneration.proofPlanHash }
             : {}),
