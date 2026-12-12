@@ -3,6 +3,7 @@ import type { IsoDate } from '../schemas'
 import type { IntradaySnapshotManifest, IntradaySnapshotRequest } from '../market-data/intraday/model'
 import type { StreamingSnapshotManifest } from '../market-data/streaming/snapshot'
 import type { AccountingTransaction } from '../accounting/schema'
+import type { Be30Command } from '../execution/be30'
 import type { NativeProtection, Order, OrderSide, OrderType, TimeInForce } from '../execution/contracts'
 
 export const FORWARD_PERFORMANCE_SCHEMA_VERSION = 'bayn.forward-performance-receipt.v4' as const
@@ -187,7 +188,12 @@ export interface ForwardPerformanceExecutionEvidence {
     readonly limitPriceMicros: string
     readonly protection: NativeProtection
     readonly authorityGenerationHash: string
-    readonly orders: readonly { readonly eventId: string; readonly occurredAt: string; readonly order: Order }[]
+    readonly orders: readonly {
+      readonly eventId: string
+      readonly occurredAt: string
+      readonly order: Order
+      readonly be30?: Be30Command
+    }[]
     readonly fills: readonly ForwardPerformanceExecutionFillEvidence[]
   }
   readonly terminalReferencePrice?: {

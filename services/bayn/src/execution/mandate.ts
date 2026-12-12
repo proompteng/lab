@@ -104,6 +104,7 @@ const currentSignedNetExposureMicros = (facts: ExecutionMandateAllocationFacts):
 
 // Keep a type-only import of OrderStatus so mandate.ts and contracts.ts never form a runtime ESM cycle.
 const TERMINAL_ORDER_STATUSES = new Set<string>([
+  'REPLACED',
   'FILLED',
   'CANCELED',
   'REJECTED',

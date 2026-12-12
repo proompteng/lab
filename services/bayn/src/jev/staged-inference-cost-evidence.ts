@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { hasBoxChartProtocol } from './protocol-features'
 import { canonicalHashV1Result } from '../hash'
 import { JevContractError, JevFailure } from './contract'
 import { decodeStagedEntryHandoff, verifyEntryCompletion } from './entry-inference-evidence'
@@ -325,16 +326,9 @@ export const readStagedInferenceCostEvidence = (row: {
     )
     if (undispatchedChart !== undefined && (handoff !== null || receipt !== null))
       return yield* invalid('Undispatched visual evidence conflicts with a provider handoff or evaluation receipt')
-    const stageNames: readonly ('CHART' | 'BASE_START')[] =
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v40'
-        ? ['CHART']
-        : ['CHART', 'BASE_START']
+    const stageNames: readonly ('CHART' | 'BASE_START')[] = hasBoxChartProtocol(request.request.protocol)
+      ? ['CHART']
+      : ['CHART', 'BASE_START']
     const visualStages = stageNames.map((stage): VisualCostStage => {
       const claim = checkpoint.claims.find((value) => value.stage === stage)
       const terminal = checkpoint.terminals.find((value) => value.stage === stage)

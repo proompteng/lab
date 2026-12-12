@@ -28,7 +28,7 @@ import { makeJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import {
   decodeJevProtocol,
-  defaultJevProtocolDocument,
+  retainedJevProtocolV46Document,
   jevBehaviorHash,
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
@@ -220,7 +220,7 @@ const makeV46CompiledEntryFixture = (overrides: {
   readonly askSize?: number
   readonly quoteEventAt?: string
 }) => {
-  const protocolDoc = overrides.protocol ?? defaultJevProtocolDocument
+  const protocolDoc = overrides.protocol ?? retainedJevProtocolV46Document
   const fixture = nativeJevFixture(undefined, undefined, undefined, {
     ...protocolDoc,
     candidateSymbols: ['AAPL'],
@@ -289,7 +289,7 @@ const makeV46CompiledEntryFixture = (overrides: {
 
 describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', () => {
   test('Rule 1 & Identity: v46 compiles deterministic hashes, sets 45m hold, and retains v44 & v45 immutable', () => {
-    const v46 = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+    const v46 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV46Document))
     const v45 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV45Document))
     const v44 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 
@@ -329,12 +329,12 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     // Holding invariants fail closed
     expect(
       Result.isFailure(
-        decodeJevProtocol({ ...defaultJevProtocolDocument, horizonMinutes: 61, maximumHoldingMinutes: 61 }),
+        decodeJevProtocol({ ...retainedJevProtocolV46Document, horizonMinutes: 61, maximumHoldingMinutes: 61 }),
       ),
     ).toBe(true)
     expect(
       Result.isFailure(
-        decodeJevProtocol({ ...defaultJevProtocolDocument, horizonMinutes: 15, maximumHoldingMinutes: 45 }),
+        decodeJevProtocol({ ...retainedJevProtocolV46Document, horizonMinutes: 15, maximumHoldingMinutes: 45 }),
       ),
     ).toBe(true)
   })
@@ -342,37 +342,37 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
   test('Rule 2A: v46 replaces v45 SHORT modeled_rr >= 1.20 starvation with exact-BigInt [0.25, 0.50) dead-zone exclusion on both LONG & SHORT', () => {
     // Exact BigInt boundaries: [2500, 5000) bps rejected, < 2500 and >= 5000 admitted for equity LONG and SHORT
     for (const side of ['long', 'short'] as const) {
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 24_999n, 100_000n, side)).toBe(
-        true,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 25_000n, 100_000n, side)).toBe(
-        false,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 45_810n, 100_000n, side)).toBe(
-        false,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 49_999n, 100_000n, side)).toBe(
-        false,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 50_000n, 100_000n, side)).toBe(
-        true,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 57_000n, 100_000n, side)).toBe(
-        true,
-      )
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 24_999n, 100_000n, side),
+      ).toBe(true)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 25_000n, 100_000n, side),
+      ).toBe(false)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 45_810n, 100_000n, side),
+      ).toBe(false)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 49_999n, 100_000n, side),
+      ).toBe(false)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 50_000n, 100_000n, side),
+      ).toBe(true)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 57_000n, 100_000n, side),
+      ).toBe(true)
     }
 
     // Crypto retains >= 1.20 floor
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Crypto, 119_999n, 100_000n, 'long')).toBe(
-      false,
-    )
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Crypto, 120_000n, 100_000n, 'long')).toBe(
-      true,
-    )
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Crypto, 119_999n, 100_000n, 'long'),
+    ).toBe(false)
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Crypto, 120_000n, 100_000n, 'long'),
+    ).toBe(true)
 
     // Retained v45 still enforces SHORT >= 1.20, whereas v46 admits healthy 0.57 modeled_rr short!
     expect(isShortPayoffFunded(retainedJevProtocolV45Document, 57_000n, -100_000n)).toBe(false)
-    expect(isShortPayoffFunded(defaultJevProtocolDocument, 57_000n, -100_000n)).toBe(true)
+    expect(isShortPayoffFunded(retainedJevProtocolV46Document, 57_000n, -100_000n)).toBe(true)
 
     // Real proposal proof: healthy plan_rr ≈ 1.50 / modeled_rr ≈ 0.57 short (bid=100.00, ask=100.02, stop=100.20, target=99.70)
     // After 5bp drift + 5bp entry slip + 5bp stop-limit slip (~15 bps buffer):
@@ -398,7 +398,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
       makeShortEntryProposals({
         chart: healthyShortChart.chart,
         assessments: healthyShortChart.assessments,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         bidMicros: 100_000_000n,
         askMicros: 100_020_000n,
         capitalMicros,
@@ -425,7 +425,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         makeShortEntryProposals({
           chart: deadZoneShortChart.chart,
           assessments: deadZoneShortChart.assessments,
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV46Document,
           bidMicros: 100_000_000n,
           askMicros: 100_020_000n,
           capitalMicros,
@@ -443,7 +443,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     const longEconV46 = Result.getOrThrow(
       jevEntryEconomics({
         feeAt: deadZoneLongChart.chart.windowEndAt,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         symbol: 'AAPL',
         bidMicros: 100_000_000n,
         askMicros: 100_000_000n,
@@ -467,7 +467,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         chart: deadZoneLongChart.chart,
         assessments: deadZoneLongChart.assessments,
         economics: longEconV46,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         bidMicros: 100_000_000n,
         capitalMicros,
       }),
@@ -489,13 +489,13 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     expect(v45DeadZoneLong.proposals.map((p) => p.source.setup)).toEqual([EntrySetup.SupportRecovery])
 
     // BASE_BREAKDOWN remains excluded in v46 and G1 >= 90% short bid-depth gate remains enforced
-    expect(allowsShortBaseBreakdown(defaultJevProtocolDocument)).toBe(false)
+    expect(allowsShortBaseBreakdown(retainedJevProtocolV46Document)).toBe(false)
     expect(
       Result.getOrThrow(
         makeShortEntryProposals({
           chart: healthyShortChart.chart,
           assessments: healthyShortChart.assessments,
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV46Document,
           bidMicros: 100_000_000n,
           askMicros: 100_020_000n,
           capitalMicros,
@@ -509,7 +509,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         makeShortEntryProposals({
           chart: healthyShortChart.chart,
           assessments: healthyShortChart.assessments,
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV46Document,
           bidMicros: 100_000_000n,
           askMicros: 100_020_000n,
           capitalMicros,
@@ -589,13 +589,16 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     expect(stopped).toEqual([{ symbol: 'INTC', side: 'LONG', stoppedAt: '2026-12-11T15:20:00.000Z' }])
 
     // 1ms before 15m expiry (15:34:59.999Z) -> BLOCKED in v46
-    const beforeExpiryWindow = postStopCooldownWindowForProtocol(defaultJevProtocolDocument, '2026-12-11T15:34:59.999Z')
+    const beforeExpiryWindow = postStopCooldownWindowForProtocol(
+      retainedJevProtocolV46Document,
+      '2026-12-11T15:34:59.999Z',
+    )
     expect(isSideInPostStopCooldown(stopped, 'INTC', 'LONG', beforeExpiryWindow)).toBe(true)
     expect(isSideInPostStopCooldown(stopped, 'INTC', 'SHORT', beforeExpiryWindow)).toBe(false)
     expect(symbolPostStopCooldownSides(stopped, 'INTC', beforeExpiryWindow)).toEqual(['LONG'])
 
     // Exact 15m expiry (900_000ms -> 15:35:00.000Z) -> ADMITTED in v46!
-    const atExpiryWindow = postStopCooldownWindowForProtocol(defaultJevProtocolDocument, '2026-12-11T15:35:00.000Z')
+    const atExpiryWindow = postStopCooldownWindowForProtocol(retainedJevProtocolV46Document, '2026-12-11T15:35:00.000Z')
     expect(isSideInPostStopCooldown(stopped, 'INTC', 'LONG', atExpiryWindow)).toBe(false)
     expect(symbolPostStopCooldownSides(stopped, 'INTC', atExpiryWindow)).toEqual([])
 
@@ -607,7 +610,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     // Fail-closed in v46 when stoppedAt is missing or future-dated
     const missingStoppedAt = [{ symbol: 'INTC', side: 'LONG' as const }]
     expect(isSideInPostStopCooldown(missingStoppedAt, 'INTC', 'LONG', atExpiryWindow)).toBe(true)
-    const futureWindow = postStopCooldownWindowForProtocol(defaultJevProtocolDocument, '2026-12-11T15:19:59.999Z')
+    const futureWindow = postStopCooldownWindowForProtocol(retainedJevProtocolV46Document, '2026-12-11T15:19:59.999Z')
     expect(isSideInPostStopCooldown(stopped, 'INTC', 'LONG', futureWindow)).toBe(true)
 
     // End-to-end batch & selectJevEntryCandidates proof: within 15m excludes AAPL; at >= 15m admits AAPL!
@@ -615,7 +618,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
       JevPurpose.Entry,
       undefined,
       accountId,
-      defaultJevProtocolDocument,
+      retainedJevProtocolV46Document,
       undefined,
       undefined,
       undefined,
@@ -674,7 +677,9 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     })
 
     // Defense-in-depth in selectJevEntryCandidates also honors 15m boundary on SHORT
-    const shortOpening = Result.getOrThrow(shortNativeEntryFixture('jev-v46-cooldown-defense'))
+    const shortOpening = Result.getOrThrow(
+      shortNativeEntryFixture('jev-v46-cooldown-defense', retainedJevProtocolV46Document),
+    )
     const shortObsMs = Date.parse(shortOpening.snapshot.manifest.observedAt)
     const shortActivePortfolio = Result.getOrThrow(
       decodeJevPortfolio({
@@ -727,7 +732,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     const econV46 = Result.getOrThrow(
       jevEntryEconomics({
         feeAt: wideLong.chart.windowEndAt,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         symbol: 'AAPL',
         bidMicros: 100_000_000n,
         askMicros: 100_020_000n,
@@ -753,7 +758,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         chart: wideLong.chart,
         assessments: wideLong.assessments,
         economics: econV46,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         bidMicros: 100_000_000n,
         capitalMicros,
       }),
@@ -824,7 +829,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
 
     // 2. Wide 25 bps IEX spread recovers AUTOMATICALLY on v46 (without opt-in options) through batch, request, inference, decision, and compileJevEntry!
     const baseFixture = nativeJevFixture(undefined, undefined, undefined, {
-      ...defaultJevProtocolDocument,
+      ...retainedJevProtocolV46Document,
       candidateSymbols: ['AAPL'],
     })
     const latestBar = baseFixture.snapshot.bars
@@ -949,7 +954,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     const longEcon = Result.getOrThrow(
       jevEntryEconomics({
         feeAt: longChart.chart.windowEndAt,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         symbol: 'AAPL',
         bidMicros: 99_880_000n,
         askMicros: 100_130_000n,
@@ -962,7 +967,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         chart: longChart.chart,
         assessments: longChart.assessments,
         economics: longEcon,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         bidMicros: 99_880_000n,
         capitalMicros: '100000000000',
         tradeAnchoredContext: tradeContext,

@@ -164,7 +164,13 @@ export const readProtectionRelease = (
       !state.orders.some(
         (order) =>
           order.intentId !== command.intentId &&
-          ![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status),
+          ![
+            OrderStatus.Filled,
+            OrderStatus.Canceled,
+            OrderStatus.Expired,
+            OrderStatus.Rejected,
+            OrderStatus.Replaced,
+          ].includes(order.status),
       ) &&
       known.some(({ brokerOrderId }) => brokerOrderId === command.brokerOrderId)
     const basisChecked = getNextSnapshot(protectionReleaseMachine, initialTransition(protectionReleaseMachine)[0], {

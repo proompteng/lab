@@ -1,3 +1,5 @@
+import { decodeBe30Command } from '../execution/be30'
+import { canonicalJsonEqualV1 } from '../hash'
 import { JevPositionExitPolicySchema } from '../jev/exit-policy'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Layer, Schema } from 'effect'
@@ -39,9 +41,13 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
         state.orders
           .filter(
             (order) =>
-              ![OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(
-                order.status,
-              ) &&
+              ![
+                OrderStatus.Filled,
+                OrderStatus.Canceled,
+                OrderStatus.Expired,
+                OrderStatus.Rejected,
+                OrderStatus.Replaced,
+              ].includes(order.status) &&
               (portfolio.purpose === JevPurpose.Entry || portfolio.exitPolicy.plans[order.symbol] === undefined),
           )
           .map((order) => order.intentId),
@@ -103,6 +109,7 @@ export const verifyJevPortfolioSources = (sql: PgClient.PgClient, cycleId: strin
       portfolio.managedSymbol,
     )
     if (
+      !canonicalJsonEqualV1(protection.be30Command ?? null, portfolio.be30Command ?? null) ||
       JSON.stringify(protection.protectionIntentIds) !== JSON.stringify(portfolio.protectionIntentIds) ||
       protection.exitRequestedAt !== portfolio.exitRequestedAt ||
       protection.profitExitRequested !== portfolio.profitExitRequested ||
@@ -197,6 +204,27 @@ export const readProtectionEvidence = (
     ORDER BY intent_id COLLATE "C"
   `,
     )
+    const replacements =
+      cutoff === null
+        ? []
+        : yield* sql<{ command: unknown; command_hash: string }>`
+      SELECT b.command,b.command_hash FROM jev_be30_commands b JOIN intents i USING(intent_id,account_id)
+      WHERE i.cycle_id=${cycleId} AND b.command->>'entryDecisionHash'=${entryDecisionHash}
+        AND b.admitted_at <= ${cutoff}::timestamptz
+        AND EXISTS (SELECT 1 FROM orders o JOIN broker_events e USING (event_id)
+          WHERE o.intent_id=i.intent_id AND o.client_order_id=b.command->>'replacementClientOrderId'
+          AND e.observed_at <= ${cutoff}::timestamptz)`
+    if (replacements.length > 1)
+      return yield* operationalError({
+        component: 'database',
+        operation: 'jev-position',
+        message: 'Ambiguous BE30 stop replacement',
+      })
+    const replacement = replacements[0]
+    const be30Command =
+      replacement === undefined
+        ? undefined
+        : yield* Effect.fromResult(decodeBe30Command(replacement.command, replacement.command_hash))
     // Untagged retained portfolios reproduce the original all-disposal latch. New evidence keeps a
     // verified native take-profit as inventory disposal; stop fills and unproven child roles still exit.
     const [latch] = yield* Schema.decodeUnknownEffect(
@@ -230,8 +258,13 @@ export const readProtectionEvidence = (
           AND f.quantity_atoms = t.quantity_atoms AND f.price_atoms = t.price_atoms
           AND stop.symbol = t.symbol AND stop.side = t.side AND stop.order_type = 'STOP_LIMIT'
           AND stop.time_in_force = 'DAY'
-          AND stop.stop_price_micros = (i.protection ->> 'stopPriceMicros')::numeric
-          AND stop.limit_price_micros = (i.protection ->> 'stopLimitPriceMicros')::numeric
+          AND ((stop.stop_price_micros = (i.protection ->> 'stopPriceMicros')::numeric
+              AND stop.limit_price_micros = (i.protection ->> 'stopLimitPriceMicros')::numeric)
+            OR (stop.intent_id = ${be30Command?.intentId ?? null}
+              AND stop.parent_broker_order_id = ${be30Command?.parentBrokerOrderId ?? null}
+              AND stop.client_order_id = ${be30Command?.replacementClientOrderId ?? null}
+              AND stop.stop_price_micros = ${be30Command?.stopPriceMicros ?? null}::numeric
+              AND stop.limit_price_micros = ${be30Command?.stopLimitPriceMicros ?? null}::numeric))
           AND stop.quantity_atoms > 0 AND stop.quantity_atoms <= i.quantity_atoms
           AND stop.filled_quantity_atoms >= t.quantity_atoms AND stop.filled_quantity_atoms <= stop.quantity_atoms
           AND order_event.observed_at <= ${cutoff}::timestamptz AND order_event.occurred_at <= ${cutoff}::timestamptz
@@ -357,6 +390,7 @@ export const readProtectionEvidence = (
   `,
     )
     return {
+      ...(be30Command === undefined ? {} : { be30Command }),
       protectionIntentIds: rows.map((row) => row.intentId),
       exitRequestedAt: latch.exitRequestedAt,
       profitExitRequested:

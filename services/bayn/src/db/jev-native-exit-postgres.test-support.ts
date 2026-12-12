@@ -1,3 +1,4 @@
+import { verifyBe30Dispatch } from './be30.test-support'
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { chartProviderFixture } from '../jev/entry-inference.test-support'
@@ -210,7 +211,9 @@ export const nativeExitPersistence = async (postgres: NativeJevPostgres, scenari
         entryDocument: document,
         observedAt: new Date(Date.parse(document.createdAt) + 3 * 60_000 + 2000).toISOString(),
         ...(scenario.startsWith('protection-') ? { nativeProtection: 'strategy' as const, settleEntry: true } : {}),
-        ...(scenario === 'protection-native-tp-keeps-coverage' ? { completeNativeEntry: true } : {}),
+        ...(scenario === 'protection-native-tp-keeps-coverage' || scenario === 'protection-be30'
+          ? { completeNativeEntry: true }
+          : {}),
       })
       if (scenario === 'fee-source') {
         const sql = yield* PgClient.PgClient
@@ -293,6 +296,10 @@ export const nativeExitPersistence = async (postgres: NativeJevPostgres, scenari
                   query,
                 ).snapshot,
           ),
+      }
+      if (scenario === 'protection-be30') {
+        yield* verifyBe30Dispatch({ document, cycle, portfolio, broker, reconciliation })
+        return
       }
       const management = yield* evaluateJevPositionManagement({
         cycle,

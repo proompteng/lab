@@ -14,7 +14,7 @@ import { decodeEntryHandoff, decodeEntryInferenceCompletion } from './entry-infe
 import { EntryAblationSelection, prepareEntryInferenceInput, type EntryInferenceInput } from './entry-inference-input'
 import { entryEvaluationRequestFixture } from './entry-inference.test-support'
 import { JevOutcome, makeJevEvaluationRequest, makeJevEvaluationReceipt, entryInferenceAvailableAt } from './evidence'
-import { defaultJevProtocolDocument } from './protocol'
+import { retainedJevProtocolV46Document } from './protocol'
 import { EntrySetup } from './entry-proposals'
 import type { StagedDispatchClaim, StagedTerminalReceipt } from './staged-checkpoint'
 
@@ -34,7 +34,7 @@ const fixture = () => {
     input: {
       schemaVersion: 'bayn.entry-inference-input.v8' as const,
       numericalState: {
-        schemaVersion: defaultJevProtocolDocument.inputDefinition,
+        schemaVersion: retainedJevProtocolV46Document.inputDefinition,
         webullContext: null,
         entryEconomics: { maximumEntryQuoteDriftBps: 5, maximumEntryLimitSlippageBps: 5 },
         task: { decisionPurpose: 'ENTRY' },
@@ -44,7 +44,7 @@ const fixture = () => {
         session: { completedBarWindowEndsAt: '2026-10-25T07:00:00.000Z' },
       },
       chartSource: { symbol: 'AAPL', windowEndAt: '2026-10-25T07:00:00.000Z', bars },
-      protocol: defaultJevProtocolDocument,
+      protocol: retainedJevProtocolV46Document,
       funding: { bidMicros: '104000000', askMicros: '104020000', capitalMicros: '100000000000', cryptoFeeTier: null },
     },
   }
