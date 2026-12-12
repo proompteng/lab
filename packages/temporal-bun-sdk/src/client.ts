@@ -2789,7 +2789,7 @@ class TemporalClientImpl implements TemporalClient {
     callOptions?: BrandedTemporalClientCallOptions,
   ): Promise<Uint8Array> {
     return this.#instrumentOperation(
-      'workflow.describe',
+      'namespace.describe',
       async () => {
         this.ensureOpen()
         const request: DescribeNamespaceRequest = create(DescribeNamespaceRequestSchema, {
@@ -3161,7 +3161,7 @@ class TemporalClientImpl implements TemporalClient {
       taskQueue: this.defaultTaskQueue,
       identity: this.defaultIdentity,
       headers,
-      metadata: { retryPolicy },
+      metadata: { retryPolicy, operation },
     }
 
     const baseEffect = () =>
