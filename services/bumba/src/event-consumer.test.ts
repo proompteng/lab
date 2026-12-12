@@ -914,5 +914,5 @@ test('start fails fast when event consumer is enabled and DATABASE_URL is missin
   } as TemporalConfig)
 
   await expect(consumer.start()).rejects.toThrow('DATABASE_URL is required')
-  expect(consumer.isRunning()).toBe(false)
+  expect(consumer.state()).toBe('stopped')
 })
