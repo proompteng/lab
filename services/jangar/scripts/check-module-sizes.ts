@@ -11,7 +11,6 @@ const LEGACY_OVERSIZED_LINE_CAPS: Record<string, number> = {
   'src/server/torghut-simulation-control-plane.ts': 1741,
   'src/server/chat.ts': 1537,
   'src/server/github-review-store.ts': 1459,
-  'src/server/torghut-whitepapers.ts': 1328,
   'src/server/terminals.ts': 1029,
   'src/routes/github/pulls/$owner/$repo/$number.tsx': 1028,
   'src/server/db.ts': 1017,

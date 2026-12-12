@@ -1195,44 +1195,46 @@ describe('Kargo direct-push GitOps contract', () => {
     expectYamlUpdate('bumba', './out/argocd/applications/bumba/deployment.yaml', [
       'spec.template.spec.containers.0.env.6.value',
     ])
-    expectYamlUpdate('jangar', './out/argocd/applications/jangar/deployment.yaml', [
-      'spec.template.spec.containers.0.env.129.value',
-      'spec.template.spec.containers.0.env.130.value',
-      'spec.template.spec.containers.0.env.131.value',
-      'spec.template.spec.containers.0.env.132.value',
-      'spec.template.spec.containers.0.env.133.value',
-    ])
     const jangarSteps = stageMap.get('jangar')?.spec?.promotionTemplate?.spec?.steps as Array<Record<string, any>>
-    const jangarProofUpdate = jangarSteps.find(
+    const readEnv = jangarSteps.find((step) => step.uses === 'yaml-parse' && step.as === 'jangarDeployment')
+    const writeEnv = jangarSteps.find(
       (step) => step.uses === 'yaml-update' && step.config?.path === './out/argocd/applications/jangar/deployment.yaml',
     )
-    const jangarProofValues = Object.fromEntries(
-      (jangarProofUpdate?.config?.updates ?? []).map((update: Record<string, any>) => [update.key, update.value]),
-    )
-    expect(jangarProofValues['spec.template.spec.containers.0.env.129.value']).toBe(
-      "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-run-id']) }}",
-    )
-    expect(jangarProofValues['spec.template.spec.containers.0.env.130.value']).toBe(
-      "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-build-conclusion']) }}",
-    )
-    for (const key of [
-      'spec.template.spec.containers.0.env.2.value',
-      'spec.template.spec.containers.0.env.3.value',
-      'spec.template.spec.containers.0.env.132.value',
-    ]) {
-      expect(jangarProofValues[key]).toBe('${{ commitFrom(vars.gitRepo).ID }}')
+    expect(readEnv?.config?.path).toBe('./src/argocd/applications/jangar/deployment.yaml')
+    expect(jangarSteps.indexOf(readEnv!)).toBeLessThan(jangarSteps.indexOf(writeEnv!))
+    const jangar = YAML.parse(readRepoFile('argocd/applications/jangar/deployment.yaml')) as Manifest
+    const env = jangar.spec?.template.spec.containers[0].env as Array<{ name: string }>
+    const commit = '${{ commitFrom(vars.gitRepo).ID }}'
+    const digest = '${{ imageFrom(vars.imageRepo).Digest }}'
+    const proof = [
+      ['sourceHead', 'JANGAR_SOURCE_HEAD_SHA', commit],
+      ['gitopsRevision', 'JANGAR_GITOPS_REVISION', commit],
+      [
+        'sourceRun',
+        'JANGAR_SOURCE_CI_RUN_ID',
+        "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-run-id']) }}",
+      ],
+      [
+        'sourceConclusion',
+        'JANGAR_SOURCE_CI_CONCLUSION',
+        "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-build-conclusion']) }}",
+      ],
+      ['manifestDigest', 'JANGAR_MANIFEST_IMAGE_DIGEST', digest],
+      ['servingCommit', 'JANGAR_SERVING_BUILD_COMMIT', commit],
+      ['servingDigest', 'JANGAR_SERVING_IMAGE_DIGEST', digest],
+    ] as const
+    for (const [index, name, value] of proof) {
+      expect(env.filter((entry) => entry.name === name)).toHaveLength(1)
+      expect(readEnv?.config.outputs).toContainEqual({
+        name: index,
+        fromExpression: `string(findIndex(spec.template.spec.containers[0].env, .name == '${name}'))`,
+      })
+      expect(writeEnv?.config.updates).toContainEqual({
+        key: `\${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.${index}) + '.value' }}`,
+        value,
+      })
     }
-    const jangarDeployment = YAML.parse(readRepoFile('argocd/applications/jangar/deployment.yaml')) as Manifest
-    const jangarEnv = jangarDeployment.spec?.template.spec.containers[0].env as Array<{ name: string }>
-    expect(Object.keys(jangarProofValues).map((key) => jangarEnv[Number(key.split('.')[6])]?.name)).toEqual([
-      'JANGAR_SOURCE_HEAD_SHA',
-      'JANGAR_GITOPS_REVISION',
-      'JANGAR_SOURCE_CI_RUN_ID',
-      'JANGAR_SOURCE_CI_CONCLUSION',
-      'JANGAR_MANIFEST_IMAGE_DIGEST',
-      'JANGAR_SERVING_BUILD_COMMIT',
-      'JANGAR_SERVING_IMAGE_DIGEST',
-    ])
+    expect(writeEnv?.config.updates).toHaveLength(proof.length)
     expectYamlUpdate('agents', './out/argocd/applications/agents/values.yaml', [
       'controllers.image.repository',
       'controllers.image.tag',
