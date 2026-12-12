@@ -1,3 +1,4 @@
+import type { Be30Command } from '../be30'
 import { intentIdentitySchemaVersion } from '../contracts'
 import { executionIntentSchemaVersion, intentPlanSchemaVersion, referenceIntentSchemaVersion } from '../contracts'
 import { Context, Data, Effect, Option, Result, Schema } from 'effect'
@@ -367,6 +368,10 @@ export interface IntentStoreService {
   ) => Effect.Effect<IntentReceipt, IntentStoreError | WriterFenceError>
   readonly read: (intentId: string) => Effect.Effect<Option.Option<StoredIntent>, IntentStoreError>
   readonly protectionForCycle: (cycleId: string) => Effect.Effect<readonly StoredIntent[], IntentStoreError>
+  readonly transmitBe30?: <A, E>(
+    command: Be30Command,
+    transmit: Effect.Effect<A, E>,
+  ) => Effect.Effect<A | undefined, E | IntentStoreError | WriterFenceError>
   readonly beginProtectionCancel: (
     intentId: string,
     brokerOrderId: string,

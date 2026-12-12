@@ -1,3 +1,4 @@
+import { Be30CommandSchema } from '../execution/be30'
 import { AccountMarkSchema } from './valuation'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
@@ -109,6 +110,7 @@ export const RetainedSystemSourceCutSchema = Schema.Struct({
       sourceHash: Sha256Schema,
       eventId: Sha256Schema,
       order: OrderSchema,
+      be30: Schema.optionalKey(Be30CommandSchema),
       occurredAt: UtcInstantSchema,
     }),
   ),

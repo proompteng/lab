@@ -32,6 +32,11 @@ type JevPositionHoldEvidenceMaterial = Omit<typeof JevPositionHoldEvidenceSchema
 export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEvidenceMaterial>(evidence: Evidence) =>
   Result.gen(function* () {
     const { portfolio, position, firstFill, entryPlan, now } = yield* validateJevPositionEvidence(evidence)
+    if (
+      portfolio.be30Command !== undefined &&
+      portfolio.be30Command.authorityGenerationHash !== evidence.authorityGenerationHash
+    )
+      return yield* Result.fail(new JevContractError({ message: 'BE30 protection belongs to a different generation' }))
     const holdDue = jevMaximumHoldDueAt(firstFill.occurredAt, entryPlan.levels.maximumHoldingMinutes)
     if (portfolio.exitRequestedAt !== null || now >= Date.parse(holdDue))
       return yield* Result.fail(
@@ -44,7 +49,7 @@ export const deriveJevPositionHoldMaterial = <Evidence extends JevPositionHoldEv
     )
     const exitPrice = short ? ask : bid
     if (
-      jevProtectiveStopCrossed(exitPrice, entryPlan.levels) ||
+      jevProtectiveStopCrossed(exitPrice, entryPlan.levels, portfolio) ||
       (yield* jevProfitTargetCrossed(portfolio, exitPrice, position.symbol))
     )
       return yield* Result.fail(new JevContractError({ message: 'An executable exit threshold forbids a hold' }))

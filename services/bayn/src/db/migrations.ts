@@ -1,3 +1,5 @@
+import be30Protection from '../../migrations/0246_be30_protection'
+import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
 import paperFeeRecovery from '../../migrations/0244_paper_fee_recovery'
 import mutationObservationFence from '../../migrations/0243_mutation_observation_fence'
 import controllerOrderEvidence from '../../migrations/0242_controller_order_evidence'
@@ -245,6 +247,8 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '246_be30_protection': be30Protection,
+  '245_v47_protocol_cutover': v47ProtocolCutover,
   '244_paper_fee_recovery': paperFeeRecovery,
   '243_mutation_observation_fence': mutationObservationFence,
   '242_controller_order_evidence': controllerOrderEvidence,

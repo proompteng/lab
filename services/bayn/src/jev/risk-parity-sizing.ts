@@ -128,6 +128,7 @@ export type EntrySizingMode =
   | {
       readonly mode: 'risk-parity'
       readonly policy?: RiskParitySizingPolicy
+      readonly positionMultiplierBps?: number
     }
 
 export const defaultEntrySizingMode: EntrySizingMode = Object.freeze({ mode: 'equal-notional' })

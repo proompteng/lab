@@ -1,5 +1,6 @@
 import { Result } from 'effect'
 
+import { hasEquityShortProtocol, isJevProtocolV47 } from './protocol-features'
 import { decodeJevResponse, jevModel, prepareJevRequest } from './contract'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
@@ -46,16 +47,83 @@ export const chartQuestionPolicy = {
   definitions,
   absenceAtMost: entryJudgmentThresholds.negativeAtMost,
 }
-export const buildChartQuestions = () =>
+export const compositeChartQuestionPolicy = {
+  ...chartQuestionPolicy,
+  transport: 'jev-image-only-presence-and-source-bound-box.v1',
+  instructions:
+    'Read completed one-minute candles from left to right. The bid guide names a vertical band in the upper price plot. The lower histogram is volume. Include wicks when boxing a structure.',
+  priceBands: ['TOP_EDGE', 'UPPER', 'UPPER_MIDDLE', 'MIDDLE', 'LOWER_MIDDLE', 'LOWER', 'BOTTOM_EDGE'],
+  definitions: {
+    support: {
+      presence: 'Is a defended floor visible below the bid guide?',
+      criteria: { true: 'A visible rebound marks support.', false: 'There is no defended floor.' },
+      region: 'Box the candle group that most recently defended support below the bid guide.',
+    },
+    resistance: {
+      presence: 'Is a rejection shelf visible above the bid guide?',
+      criteria: { true: 'A visible rejection marks resistance.', false: 'There is no rejected ceiling.' },
+      region: 'Box the candle group that established the nearest resistance above the bid guide.',
+    },
+    base: {
+      presence: 'Is the latest directional move emerging from a completed consolidation?',
+      criteria: { true: 'Overlapping candles form a bounded range.', false: 'The move lacks a distinct base.' },
+      region: 'Box the most recent completed consolidation excluding the directional move.',
+    },
+  },
+} as const
+
+export const chartPolicyFor = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>) =>
+  isJevProtocolV47(protocol) ? compositeChartQuestionPolicy : chartQuestionPolicy
+
+export const buildChartQuestions = (policy: ReturnType<typeof chartPolicyFor> = chartQuestionPolicy) =>
   Object.fromEntries(
-    Object.entries(definitions).flatMap(([name, definition]) => [
-      [`${name}_present`, { type: 'noul', instructions: definition.presence }],
+    Object.entries(policy.definitions).flatMap(([name, definition]) => [
+      [
+        `${name}_present`,
+        {
+          type: 'noul',
+          instructions: definition.presence,
+          ...('criteria' in definition ? { criteria: definition.criteria } : {}),
+        },
+      ],
       [`${name}_region`, { type: 'box', instructions: definition.region }],
     ]),
   )
 
-export const buildChartJevRequest = ({ chart, protocol, funding }: ChartDecisionSource) => {
+export const chartImageAsset = (chart: NativeChartEvidence) => {
   const reference = `bayn_chart_image_${chart.pngHash}`
+  return {
+    reference,
+    assets: {
+      [reference]: { type: 'image', format: 'png', data_base64: chart.image.slice('data:image/png;base64,'.length) },
+    },
+  }
+}
+
+export const imagePriceGuide = (projection: ReturnType<typeof candleProjection>, priceMicros: string) => {
+  const y = projection.priceY(Number(priceMicros) / 1_000_000)
+  if (y < projection.plot.top) return 'ABOVE_CHART'
+  if (y > projection.plot.bottom) return 'BELOW_CHART'
+  const { priceBands } = compositeChartQuestionPolicy
+  const { top, bottom } = projection.plot
+  return priceBands[Math.floor(((y - top) * priceBands.length) / (bottom - top + 1))]!
+}
+
+export const buildChartJevRequest = ({ chart, protocol, funding }: ChartDecisionSource) => {
+  const { reference, assets } = chartImageAsset(chart)
+  const policy = chartPolicyFor(protocol)
+  if (isJevProtocolV47(protocol))
+    return prepareJevRequest({
+      model: protocol.model,
+      state: {
+        source: { symbol: chart.symbol },
+        chart: reference,
+        instructions: policy.instructions,
+        bidGuide: imagePriceGuide(candleProjection(chart.bars), funding.bidMicros),
+      },
+      assets,
+      questions: buildChartQuestions(policy),
+    })
   return prepareJevRequest({
     model: protocol.model,
     state: {
@@ -70,9 +138,7 @@ export const buildChartJevRequest = ({ chart, protocol, funding }: ChartDecision
         bidUsd: Number(BigInt(funding.bidMicros)) / 1_000_000,
       },
     },
-    assets: {
-      [reference]: { type: 'image', format: 'png', data_base64: chart.image.slice('data:image/png;base64,'.length) },
-    },
+    assets,
     questions: buildChartQuestions(),
   })
 }
@@ -93,13 +159,7 @@ export const chartAssessmentsFromBoxes = (
     const candidates = makeChartSourceCandidates({
       chart,
       bidMicros: BigInt(funding.bidMicros),
-      allowShort:
-        source.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-        source.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-        source.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-        source.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        source.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-        source.protocol.schemaVersion === 'bayn.jev.protocol.v46',
+      allowShort: hasEquityShortProtocol(source.protocol),
     })
     const absent = { status: 'NOT_IDENTIFIED' as const }
     const presence = (name: string) => {

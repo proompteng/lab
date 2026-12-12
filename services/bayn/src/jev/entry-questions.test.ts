@@ -9,7 +9,7 @@ import { EntrySetup, makeEntryProposals } from './entry-proposals'
 import { evaluateSupportedEntryProposals, makeEntryJudgmentRequest } from './entry-questions'
 import { selectJevEntryCandidatesFromSupported } from './decision'
 import {
-  defaultJevProtocolDocument,
+  retainedJevProtocolV46Document,
   retainedJevProtocolV41Document,
   retainedJevProtocolV42Document,
   type JevProtocolMaterial,
@@ -22,7 +22,7 @@ const fixture = (
   latestClose = 104,
   structureHigh = 103,
   webullContext: WebullEntryContext = null,
-  protocol: JevProtocolMaterial = defaultJevProtocolDocument,
+  protocol: JevProtocolMaterial = retainedJevProtocolV46Document,
   resistanceHigh = 113,
 ) => {
   const chart = Result.getOrThrow(

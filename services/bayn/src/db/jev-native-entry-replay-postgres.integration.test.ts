@@ -84,7 +84,24 @@ describeNativeJevPostgres((postgres) => {
         expect(result.batchPlan.candidates.filter((candidate) => candidate.status === 'EXCLUDED')).toHaveLength(0)
         expect(Result.getOrThrow(decideJevEntry(result)).selectedSymbols).toEqual(['AAPL'])
         const store = yield* JevBatchStore
-        expect((yield* store.read(result.batchPlan.batchId))?.plan).toEqual(result.batchPlan)
+        const recorded = yield* store.read(result.batchPlan.batchId)
+        expect(recorded?.plan).toEqual(result.batchPlan)
+        expect(recorded?.result).toEqual(result.batchResult)
+        const candidateResult = recorded?.result?.candidates.find((row) => row.symbol === 'AAPL')
+        if (
+          candidateResult?.status !== 'RESOLVED' ||
+          candidateResult.receipt?.outcome.status !== 'COMPLETED' ||
+          candidateResult.receipt.outcome.completion.jev.status !== 'RECEIVED'
+        )
+          throw new Error('Expected complete composite receipt')
+        const { answers } = candidateResult.receipt.outcome.completion.jev.inference.response
+        expect(answers['intraday_regime']).toMatchObject({ type: 'choice', probabilities: { exhaustion_reversal: 0 } })
+        expect(answers['equity_support_recovery_setup_cleanliness']).toMatchObject({
+          type: 'score',
+          score: 4,
+          probabilities: { '4': 1 },
+          legend: { '4': 'Crisp acceptance or rejection' },
+        })
         const [row] =
           yield* sql`SELECT payload FROM intraday_candidate_observations WHERE content_hash = ${result.batchPlan.observationHash}`
         expect(row?.['payload']).toEqual(result.observation)
