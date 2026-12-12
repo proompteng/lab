@@ -3,11 +3,14 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
+import type { McpRunIdentity } from '../server/mcp-run-identity'
+import { recordColabQueueDepth } from '../server/metrics'
 import { asRecord } from '../server/primitives'
 import { COLAB_DISCOVERY_TIMEOUT_MS, COLAB_QUOTA_WAIT_TIMEOUT_MS, COLAB_RATE_WINDOW_MS } from './config'
 import { ColabError, ColabThrottleError } from './errors'
 import {
   colabToolErrorCode,
+  colabRetryAfterSeconds,
   creationRejectedResult,
   isNotFoundResult,
   toolPayload,
@@ -19,7 +22,7 @@ const DEFAULT_UNOBSERVED_RESERVATION_TTL_MS = 120_000
 
 const MAX_RUNTIME_ID_LENGTH = 63
 const OWNER_PREFIX_RE = /^run-[0-9a-f]{12}-/
-const OWNED_RUNTIME_SUFFIX_RE = /^[a-z0-9][a-z0-9-]*$/
+const OWNED_RUNTIME_RE = /^runtimes\/(run-[a-f0-9]{12}-)[a-z0-9][a-z0-9-]*$/
 const SESSION_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 const runtimeIdSchema = z.string().regex(/^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/)
@@ -32,10 +35,10 @@ const createArgsSchema = z.strictObject({
   runtimeId: runtimeIdSchema.optional(),
   requestId: z.uuidv4().optional(),
 })
-const admissionRuntimeListSchema = z.union([
-  z.strictObject({ runtimes: z.array(z.object({ name: runtimeNameSchema })) }),
-  z.strictObject({}), // Protobuf JSON may omit an empty repeated field.
-])
+// Protobuf JSON may omit an empty repeated field. Never reconcile absence from a partial list.
+const admissionRuntimeListSchema = z.strictObject({
+  runtimes: z.array(z.object({ name: runtimeNameSchema })).optional(),
+})
 
 const GLOBAL_READ_TOOLS = new Set(['list_runtime_specs', 'get_subscription'])
 const RUNTIME_TARGET_KEYS = ['name', 'runtime', 'runtimeName', 'runtime_name'] as const
@@ -120,6 +123,7 @@ const quotaTimeout = (delay: number) =>
 // One upstream identity, one sliding window. Rotate nonempty AgentRun queues after
 // each dispatch; neither a second runtime nor a second session buys another turn.
 const createSlidingWindowLimiter = (
+  tool: 'create_runtime' | 'execute_code',
   limit: number | undefined,
   getToken: () => Promise<string>,
   now: () => number,
@@ -132,6 +136,8 @@ const createSlidingWindowLimiter = (
   const queues = new Map<string, Set<LimiterWaiter>>()
   let busy = false
   let pausedUntil = 0
+  let depth = 0
+  recordColabQueueDepth(tool, depth)
 
   const waitMs = () => {
     const current = now()
@@ -196,11 +202,14 @@ const createSlidingWindowLimiter = (
 
   return {
     async acquire(caller: string, signal: AbortSignal, deadline = AbortSignal.timeout(waitTimeoutMs)) {
+      recordColabQueueDepth(tool, ++depth)
       try {
         return await enqueue(caller, AbortSignal.any([signal, deadline]))
       } catch (error) {
         if (deadline.aborted && !signal.aborted) throw quotaTimeout(waitMs())
         throw error
+      } finally {
+        recordColabQueueDepth(tool, --depth)
       }
     },
     waitMs,
@@ -227,13 +236,15 @@ export const ownerPrefix = (caller: string): string => {
   return `run-${digest}-`
 }
 
-export const isOwnedRuntimeName = (resourceName: string, caller: string): boolean => {
-  const normalized = caller.trim()
-  if (!normalized) return false
-  const prefix = `runtimes/${ownerPrefix(normalized)}`
-  if (!resourceName.startsWith(prefix)) return false
-  return OWNED_RUNTIME_SUFFIX_RE.test(resourceName.slice(prefix.length))
+export const colabCaller = (identity: McpRunIdentity) => {
+  const parts = [identity.namespace.trim(), identity.agentRun.trim(), identity.agentRunUid.trim()]
+  return parts.every(Boolean) ? parts.join('/') : ''
 }
+
+export const runtimeOwnerPrefix = (name: string) => OWNED_RUNTIME_RE.exec(name)?.[1]
+
+export const isOwnedRuntimeName = (resourceName: string, caller: string): boolean =>
+  Boolean(caller.trim()) && runtimeOwnerPrefix(resourceName) === ownerPrefix(caller)
 
 const isSafeSessionSegment = (segment: string): boolean => SESSION_SEGMENT_RE.test(segment) && !segment.includes('..')
 
@@ -526,9 +537,10 @@ export const createColabRuntimePolicy = (
   const unobservedTtlMs = options.unobservedTtlMs ?? DEFAULT_UNOBSERVED_RESERVATION_TTL_MS
   const now = options.now ?? Date.now
   const quotaWaitTimeoutMs = options.rateLimits?.waitTimeoutMs ?? COLAB_QUOTA_WAIT_TIMEOUT_MS
-  const limiter = (limit?: number) => createSlidingWindowLimiter(limit, upstream.getToken, now, options.rateLimits)
-  const createLimiter = limiter(options.rateLimits?.createRuntimePerMinute)
-  const executeLimiter = limiter(options.rateLimits?.executeCodePerMinute)
+  const limiter = (tool: 'create_runtime' | 'execute_code', limit?: number) =>
+    createSlidingWindowLimiter(tool, limit, upstream.getToken, now, options.rateLimits)
+  const createLimiter = limiter('create_runtime', options.rateLimits?.createRuntimePerMinute)
+  const executeLimiter = limiter('execute_code', options.rateLimits?.executeCodePerMinute)
 
   const executeCode = async (args: Record<string, unknown>, context: UpstreamContext, caller: string) => {
     const waitDeadline = AbortSignal.timeout(quotaWaitTimeoutMs)
@@ -568,39 +580,20 @@ export const createColabRuntimePolicy = (
       }
       const token = await upstream.getToken()
       const result = await upstream.callTool(name, args, token, context)
-      if (!result.isError) {
-        const rawPayload = asRecord(toolPayload(result))
-        if (rawPayload) {
-          const rawRuntimes = rawPayload.runtimes
-          const listed = new Set<string>()
-          let validList = rawRuntimes === undefined
-          if (Array.isArray(rawRuntimes)) {
-            validList = true
-            for (const item of rawRuntimes) {
-              const runtimeName = asRecord(item)?.name
-              if (typeof runtimeName === 'string' && runtimeNameSchema.safeParse(runtimeName).success) {
-                listed.add(runtimeName)
-              } else {
-                validList = false
-                break
+      if (!result.isError && !args.pageToken && !args.page_token) {
+        const payload = admissionRuntimeListSchema.safeParse(toolPayload(result))
+        if (payload.success) {
+          const listed = new Set(payload.data.runtimes?.map((runtime) => runtime.name))
+          for (const [reserved, entry] of reservations) {
+            if (listed.has(reserved)) {
+              if (entry.phase === 'unobserved') {
+                reservations.set(reserved, { ...entry, phase: 'observed', updatedAt: now() })
               }
-            }
-          }
-          if (validList) {
-            const paginated = Boolean(
-              args.pageToken || args.page_token || rawPayload.nextPageToken || rawPayload.next_page_token,
-            )
-            for (const [reserved, entry] of reservations) {
-              if (listed.has(reserved)) {
-                if (entry.phase === 'unobserved') {
-                  reservations.set(reserved, { ...entry, phase: 'observed', updatedAt: now() })
-                }
-              } else if (
-                !paginated &&
-                (entry.phase === 'observed' || (priorUnobserved.get(reserved) === entry && isExpiredUnobserved(entry)))
-              ) {
-                reservations.delete(reserved)
-              }
+            } else if (
+              entry.phase === 'observed' ||
+              (priorUnobserved.get(reserved) === entry && isExpiredUnobserved(entry))
+            ) {
+              reservations.delete(reserved)
             }
           }
         }
@@ -678,14 +671,16 @@ export const createColabRuntimePolicy = (
       const list = await upstream.callTool('list_runtimes', {}, token, context, COLAB_DISCOVERY_TIMEOUT_MS)
       const payload = admissionRuntimeListSchema.safeParse(toolPayload(list))
       if (list.isError || !payload.success) {
+        const errorCode = list.isError ? colabToolErrorCode(list) : undefined
         throw new ColabError(
           'colab_runtime_count_unavailable',
           'Could not verify the current Colab runtime count.',
           false,
-          list.isError ? colabToolErrorCode(list) : undefined,
+          errorCode,
+          errorCode === 'RATE_LIMITED' ? colabRetryAfterSeconds(toolPayload(list)) : undefined,
         )
       }
-      const active = new Set('runtimes' in payload.data ? payload.data.runtimes.map((runtime) => runtime.name) : [])
+      const active = new Set(payload.data.runtimes?.map((runtime) => runtime.name))
       const existing = reservations.get(resource)
       const matchingRetry =
         existing !== undefined &&
@@ -778,6 +773,7 @@ export const createColabRuntimePolicy = (
         `Colab did not confirm creation of ${resource}. Check list_runtimes before trying again.`,
         false,
         error instanceof ColabError ? error.errorCode : undefined,
+        error instanceof ColabError ? error.retryAfterSeconds : undefined,
       )
     } finally {
       if (rejected) reservations.delete(resource)

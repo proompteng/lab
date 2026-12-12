@@ -12,7 +12,12 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 
 import { BodyTooLargeError, readBoundedText } from '../auto-ontology-mcp/body'
-import { recordColabMcpToolCall, renderAgentsPrometheusMetrics } from '../server/metrics'
+import {
+  colabReapReasons,
+  recordColabMcpToolCall,
+  recordColabRuntimeReaped,
+  renderAgentsPrometheusMetrics,
+} from '../server/metrics'
 import { McpRunIdentityError, type McpRunIdentity } from '../server/mcp-run-identity'
 import { COLAB_GATEWAY_NAME, COLAB_QUOTA_WAIT_TIMEOUT_MS, COLAB_TOOL_TIMEOUT_MS } from './config'
 import {
@@ -22,8 +27,8 @@ import {
   colabToolErrorCodes,
   type ColabToolCallStatus,
 } from './errors'
-import { createColabRuntimePolicy, type ColabRateLimitOptions } from './policy'
-import { COLAB_TOOLS, colabToolErrorCode, type ColabUpstream } from './upstream'
+import { colabCaller, createColabRuntimePolicy, type ColabRateLimitOptions } from './policy'
+import { COLAB_TOOLS, colabRetryAfterSeconds, colabToolErrorCode, toolPayload, type ColabUpstream } from './upstream'
 
 export const COLAB_MAX_REQUEST_BYTES = 4 * 1024 * 1024
 
@@ -55,6 +60,7 @@ const rpcError = (
 
 export const createColabGatewayHandler = (options: {
   verify: (token: string) => Promise<McpRunIdentity>
+  rememberOwner?: (identity: McpRunIdentity) => void
   upstream: ColabUpstream
   credentialsReady: () => Promise<boolean>
   maxConcurrentRuntimes: number
@@ -67,6 +73,7 @@ export const createColabGatewayHandler = (options: {
     options.rateLimits ? { rateLimits: options.rateLimits } : undefined,
   )
   // Seed only the fixed labels so Prometheus can measure the first occurrence of each failure.
+  for (const reason of colabReapReasons) recordColabRuntimeReaped(reason, 0)
   recordColabMcpToolCall('tools/call', 'invalid_params', 'INVALID_ARGUMENT', 0)
   for (const tool of COLAB_TOOLS) {
     recordColabMcpToolCall(tool, 'ok', 'NONE', 0)
@@ -140,7 +147,8 @@ export const createColabGatewayHandler = (options: {
           : request.signal,
       protocolVersion,
     }
-    const reply = (result: unknown) => json({ jsonrpc: '2.0', id, result })
+    const reply = (result: unknown, headers?: Record<string, string>) =>
+      json({ jsonrpc: '2.0', id, result }, 200, headers)
     if (method === 'ping') return reply({})
     if (method !== 'initialize' && method !== 'tools/list' && method !== 'tools/call') {
       return rpcError(id, ErrorCode.MethodNotFound, 'Method is not exposed by the Colab gateway')
@@ -190,14 +198,19 @@ export const createColabGatewayHandler = (options: {
         return rpcError(id, ErrorCode.InvalidParams, 'Tool or parameters are not exposed by the Colab gateway')
       }
       tool = input.data.params.name
-      const callerNamespace = identity.namespace.trim()
-      const callerRun = identity.agentRun.trim()
-      const callerUid = identity.agentRunUid.trim()
-      const caller = callerNamespace && callerRun && callerUid ? `${callerNamespace}/${callerRun}/${callerUid}` : ''
+      const caller = colabCaller(identity)
+      if (caller) options.rememberOwner?.(identity)
       const result = await callTool(tool, input.data.params.arguments ?? {}, context, caller)
       if (result.isError) {
         status = 'tool_error'
         errorCode = colabToolErrorCode(result)
+        if (errorCode === 'RATE_LIMITED') {
+          const retryAfterSeconds = colabRetryAfterSeconds(toolPayload(result))
+          return reply(
+            { ...result, structuredContent: { ...result.structuredContent, errorCode, retryAfterSeconds } },
+            { 'retry-after': String(retryAfterSeconds) },
+          )
+        }
       }
       return reply(result)
     } catch (error) {
@@ -207,7 +220,8 @@ export const createColabGatewayHandler = (options: {
         return rpcError(id, -32000, error.message, {
           code: error.code,
           errorCode: error.errorCode,
-          retryAfterSeconds: error.retryAfterSeconds,
+          retryAfterSeconds:
+            error.retryAfterSeconds ?? (errorCode === 'RATE_LIMITED' ? colabRetryAfterSeconds() : undefined),
         })
       }
       errorCode = context.signal.aborted

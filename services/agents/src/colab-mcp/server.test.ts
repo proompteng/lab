@@ -13,7 +13,7 @@ import { __private } from '../server/metrics'
 import { connectColabBridge } from './bridge'
 import { resolveColabGatewayConfig } from './config'
 import { createColabTokenProvider } from './oauth'
-import { ownerPrefix } from './policy'
+import { type ColabRateLimitOptions, ownerPrefix } from './policy'
 import { COLAB_MAX_REQUEST_BYTES, createColabGatewayHandler } from './server'
 import { COLAB_TOOLS, createColabUpstream } from './upstream'
 
@@ -40,7 +40,12 @@ type GoogleRequest = {
 }
 
 const fixture = (
-  options: { credentials?: boolean; callTool?: (rpc: GoogleRequest) => Promise<CallToolResult | Response> } = {},
+  options: {
+    credentials?: boolean
+    callTool?: (rpc: GoogleRequest) => Promise<CallToolResult | Response>
+    rateLimits?: ColabRateLimitOptions
+    rememberOwner?: (owner: typeof identity) => void
+  } = {},
 ) => {
   let projectedToken = 'projected-runner-token'
   const readAdc = vi.fn(async () => {
@@ -100,6 +105,8 @@ const fixture = (
   })
   const handle = createColabGatewayHandler({
     verify,
+    rateLimits: options.rateLimits,
+    rememberOwner: options.rememberOwner,
     upstream: createColabUpstream({ quotaProject: config.quotaProject, tokens, fetch: google }),
     credentialsReady: tokens.credentialsReady,
     maxConcurrentRuntimes: config.maxConcurrentRuntimes,
@@ -320,6 +327,60 @@ it('does not replay ambiguous execute failures or a kernel error mentioning thro
     await call('execute_code', { session: `${ownedRuntime('gpu')}/sessions/s1`, code: 'private' })
     expect(google).toHaveBeenCalledTimes(1)
   }
+})
+
+it.each(['create_runtime', 'execute_code'])(
+  'reports %s waiters, then drains the gauge on quota timeout',
+  async (tool) => {
+    const rememberOwner = vi.fn()
+    const { call, rpc, getMetrics } = fixture({
+      rememberOwner,
+      rateLimits: { createRuntimePerMinute: 1, executeCodePerMinute: 1, waitTimeoutMs: 300 },
+      callTool: async ({ params }) => (params.name === 'list_runtimes' ? toolResult({ runtimes: [] }) : toolResult({})),
+    })
+    const args = tool === 'execute_code' ? { runtime: ownedRuntime('gpu'), code: 'private' } : { runtime: {} }
+    const series = `agents_colab_mcp_queue_depth{tool="${tool}"}`
+    expect(await call(tool, args)).toHaveProperty('result')
+    expect(rememberOwner).toHaveBeenCalledWith(identity)
+    expect(await getMetrics()).toContain(`${series} 0\n`)
+    const queued = rpc('tools/call', { name: tool, arguments: args })
+    await vi.waitFor(async () => expect(await getMetrics()).toContain(`${series} 1\n`))
+    const response = await queued
+    const seconds = Number(response.headers.get('retry-after'))
+    expect(seconds).toBeGreaterThan(0)
+    expect(await response.json()).toMatchObject({
+      error: { data: { code: 'colab_rate_limit_timeout', errorCode: 'RATE_LIMITED', retryAfterSeconds: seconds } },
+    })
+    const metrics = await getMetrics()
+    expect(metrics).toContain(`${series} 0\n`)
+    expect(metrics).not.toContain(identity.agentRunUid)
+  },
+)
+
+it('adds structured backoff to tool and JSON-RPC rate limits without replaying tool errors', async () => {
+  const { rpc, google } = fixture({
+    callTool: async ({ id, params }) =>
+      params.name === 'create_runtime'
+        ? Response.json({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32000, message: 'busy', data: { errorCode: 'RATE_LIMITED', retryAfterSeconds: 89 } },
+          })
+        : params.name === 'list_runtimes'
+          ? toolResult({ runtimes: [] })
+          : { isError: true, content: [{ type: 'text', text: 'Too many requests' }] },
+  })
+  const response = await rpc('tools/call', { name: 'execute_code', arguments: { runtime: ownedRuntime('gpu') } })
+  expect(response.headers.get('retry-after')).toBe('62')
+  expect(await response.json()).toMatchObject({
+    result: { isError: true, structuredContent: { errorCode: 'RATE_LIMITED', retryAfterSeconds: 62 } },
+  })
+  expect(google).toHaveBeenCalledOnce()
+  const rejected = await rpc('tools/call', { name: 'create_runtime', arguments: { runtime: {} } })
+  expect(rejected.headers.get('retry-after')).toBe('89')
+  expect(await rejected.json()).toMatchObject({
+    error: { data: { code: 'colab_runtime_creation_unconfirmed', errorCode: 'RATE_LIMITED', retryAfterSeconds: 89 } },
+  })
 })
 
 it('accepts multi-megabyte execute_code payloads up to 4 MiB and rejects payloads above 4 MiB with 413', async () => {
