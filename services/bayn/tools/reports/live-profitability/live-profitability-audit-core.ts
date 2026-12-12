@@ -45,17 +45,26 @@ const presentBps = ({ samples, meanBps, medianBps }: ReturnType<typeof summarize
 })
 const distribution = (values: readonly number[]) => presentBps(summarizeBps(values))
 
-const slippage = (fills: readonly Fill[], benchmark: (fill: Fill) => string | null) => {
+const benchmarkFills = (fills: readonly Fill[], benchmark: (fill: Fill) => string | null) => {
+  let coveredFills = 0
+  let traded = 0n
   let reference = 0n
   let adverse = 0n
   for (const fill of fills) {
     const micros = benchmark(fill)
-    if (micros === null) return null
+    if (micros === null) continue
+    coveredFills++
+    traded += fillNotional(fill)
     const expected = BigInt(micros) * 1_000n * BigInt(fill.quantityAtoms)
     reference += expected
     adverse += sign(fill.side) * (fillNotional(fill) - expected)
   }
-  return reference === 0n ? null : (Number(adverse) / Number(reference)) * 10_000
+  return { coveredFills, traded, reference, adverse }
+}
+
+const slippage = (fills: readonly Fill[], benchmark: (fill: Fill) => string | null) => {
+  const { coveredFills, reference, adverse } = benchmarkFills(fills, benchmark)
+  return coveredFills !== fills.length || reference === 0n ? null : (Number(adverse) / Number(reference)) * 10_000
 }
 
 const group = <A>(rows: readonly A[], key: (row: A) => string) => {
@@ -518,6 +527,22 @@ const auditSession = (session: Session) => {
     session.missingFillEvents > 0 ||
     fills.some(({ id }) => !sleevesByFill.has(id)) ||
     priorSessionCarry.length > 0
+  const { coveredFills, traded, adverse } = benchmarkFills(fills, (fill) => {
+    const order = boundOrder(fill)
+    if (order === undefined || order.parentId !== null || order.protective) return null
+    return order.entryId === null ? order.exitReferenceMicros : (entryFor(order)?.referenceMicros ?? null)
+  })
+  const referenceSlippage = coveredFills === 0 ? null : usdMicros(adverse)
+  const settledFlat =
+    eodEvidence &&
+    reconciliation.exact &&
+    priorSessionCarry.length === 0 &&
+    eodNonFlat.length === 0 &&
+    !brokerInventoryMismatch &&
+    unresolvedFills === 0 &&
+    unresolvedOrders === 0 &&
+    session.unverifiedDecisions === 0 &&
+    session.pendingFees === 0
   const losses = all.netRealizedMicros !== null && BigInt(all.netRealizedMicros) < 0n
   return {
     date: session.date,
@@ -530,6 +555,15 @@ const auditSession = (session: Session) => {
           ? 'INSUFFICIENT_EVIDENCE'
           : 'PASS',
     metrics: all,
+    decisionPriceSensitivity: {
+      coveredFills,
+      coveredTradedNotionalMicros: usdMicros(traded).toString(),
+      referenceSlippageMicros: referenceSlippage?.toString() ?? null,
+      repricedNetRealizedMicros:
+        settledFlat && all.netRealizedMicros !== null && referenceSlippage !== null
+          ? (BigInt(all.netRealizedMicros) + referenceSlippage).toString()
+          : null,
+    },
     bySleeve: [
       ...new Set([
         ...entryReports.map(({ sleeve }) => sleeve),
@@ -577,6 +611,6 @@ const auditSession = (session: Session) => {
 }
 
 export const analyzeProfitability = ({ sessions }: AuditInput) => ({
-  schemaVersion: 'bayn.live-profitability-audit.v1' as const,
+  schemaVersion: 'bayn.live-profitability-audit.v2' as const,
   sessions: sessions.toSorted((a, b) => byKey(a.date, b.date)).map(auditSession),
 })
