@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import math
+import sys
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 
 import numpy as np
 import pytest
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
+from bayn_research.intraday.cli import main
+from bayn_research.intraday.colab_intraday import ColabFailure, run_colab
 from bayn_research.validation.cpcv import generate_cpcv_splits
 
 torch = pytest.importorskip("torch")
@@ -23,6 +31,8 @@ from bayn_research.intraday.gates import (  # noqa: E402
     verify_signal_causality,
     wave7_gates,
 )
+
+DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 
 
 def _sha(path):
@@ -47,9 +57,9 @@ def _pack(lengths=(4, 2), n=1, start="2024-01-02"):
     }
 
 
-def _load(path, pack):
+def _load(path, pack, device="cpu"):
     np.savez_compressed(path, **pack)
-    return load_dataset(path, _sha(path))
+    return load_dataset(path, _sha(path), device=device)
 
 
 @pytest.mark.parametrize(("regular", "half"), [(78, 42), (390, 210), (13, 7)])
@@ -112,23 +122,26 @@ def test_s3_requires_a_pin_and_verifies_staged_bytes(monkeypatch):
     assert load_dataset(uri, hashlib.sha256(raw).hexdigest()).max_bars.tolist() == [4, 2]
 
 
-def test_next_open_to_next_open_or_scheduled_close_and_costs(tmp_path):
+@pytest.mark.parametrize("device", DEVICES)
+def test_next_open_to_next_open_or_scheduled_close_and_costs(tmp_path, device):
     data = _pack()
     data["open_px"][1, 0] = 512
     data["rel_ohlcvw"][0, 0, 2, 0] = 0.125
     data["rel_ohlcvw"][0, 0, 3, 3] = -0.25
     data["rel_ohlcvw"][1, 0, 1, 3] = -0.125
-    panel = _load(tmp_path / "bars.npz", data)
+    panel = _load(tmp_path / "bars.npz", data, device)
+    assert panel.open.device.type == device
     w = torch.tensor([[[1.0, 0, -0.5, 0]], [[0.5, 0, 0, 0]]])
     result = evaluate(panel, w)
     # Exit the long at 144, sell short at 128, cover at 96. Ignore the overnight jump to 512.
     assert result.daily_turnover.tolist() == [3, 1]
     assert result.total_round_trips == 3 and result.rt_per_year == 378
     assert result.summary()["flat_overnight"] is True
+    assert result.nonzero_close_targets == 0
     assert set(result.net_returns) == {1, 2, 3, 5}
     for bp in (1, 2, 3, 5):
         expected = np.array([1.125**2 - 1, -0.0625]) - bp * np.array([1.5, 0.5]) / 10_000
-        np.testing.assert_allclose(result.net_returns[bp], expected, atol=1e-14, rtol=0)
+        np.testing.assert_allclose(result.net_returns[bp].cpu(), expected, atol=1e-14, rtol=0)
         growth = np.prod(1 + expected)
         assert result.metrics[bp] == pytest.approx(
             {
@@ -177,7 +190,7 @@ def test_canary_rejects_future_price_volume_and_session_leakage(tmp_path):
             verify_signal_causality(leaky, panel)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"])
+@pytest.mark.parametrize("device", DEVICES)
 def test_exact_full_family_statistics_against_independent_reference(device):
     rng = np.random.default_rng(53)
     x = rng.normal(size=(7, 103)) * 0.01
@@ -301,3 +314,193 @@ def test_wave7_checks_strict_and_inclusive_cutoffs(tmp_path):
         "max_active_symbols",
         "rt_per_year",
     }
+
+
+def test_local_cli(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "bars.npz"
+    _load(path, _pack())
+    monkeypatch.setattr(sys, "argv", ["cli", "validate-dataset", str(path), "--sha256", _sha(path)])
+    main()
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["shape"] == [2, 1, 4, 5] and summary["short_sessions"] == 1
+    weights = tmp_path / "weights.npz"
+    np.savez(weights, weights=[[[1, 0, 0, 0]], [[0, 0, 0, 0]]])
+    monkeypatch.setattr(sys, "argv", ["cli", "eval-local", str(path), str(weights)])
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["returns"]["2"] == [-0.0002, 0.0]
+    assert result["daily_turnover"] == [2, 0]
+
+
+class _Colab:
+    """Execute the actual runner cells in a local kernel. Only GPU discovery and MCP are simulated."""
+
+    def __init__(self):
+        self.calls = []
+        self.attempts = []
+        self.delays = []
+        self.runtime = None
+        self.kernel = {}
+
+    async def sleep(self, seconds):
+        self.delays.append(seconds)
+
+    async def call(self, name, args):
+        self.calls.append(name)
+        if name == "list_runtimes":
+            return {"runtimes": [{"name": self.runtime}] if self.runtime else []}
+        if name == "list_runtime_specs":
+            return {
+                "runtimeSpecs": [
+                    {"eligible": True, "key": {"variant": "VARIANT_GPU", "shape": f"SHAPE_{shape}", "accelerator": gpu}}
+                    for gpu, shape in (("T4", "STANDARD"), ("A100", "HIGHMEM"), ("T4", "HIGHMEM"), ("L4", "STANDARD"))
+                ]
+            }
+        if name == "create_runtime":
+            spec = args["runtime"]["runtimeSpec"]
+            self.attempts.append((spec["accelerator"], spec["shape"]))
+            if self.attempts[-1] in (("L4", "SHAPE_STANDARD"), ("T4", "SHAPE_HIGHMEM")):
+                raise ColabFailure("FAILED_PRECONDITION")
+            self.runtime = "runtimes/run-test-" + args["runtimeId"]
+            return {"name": self.runtime}
+        if name == "create_session":
+            assert args["parent"] == self.runtime
+            self.session = self.runtime + "/sessions/" + args["sessionId"]
+            return {"name": self.session}
+        if name == "delete_session":
+            assert args["name"] == self.session
+            return {}
+        if name == "delete_runtime":
+            assert args["name"] == self.runtime
+            self.runtime = None
+            return {}
+        assert name == "execute_code" and args["session"] == self.session
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                exec(args["code"], self.kernel)
+            except Exception as exc:
+                return {"executionError": {"name": type(exc).__name__, "value": str(exc)}}
+        return {"stdout": stdout.getvalue(), "stderr": stderr.getvalue()}
+
+    def assert_clean(self):
+        assert self.runtime is None
+        assert self.calls[-3:] == ["delete_session", "delete_runtime", "list_runtimes"]
+
+
+@pytest.fixture
+def colab(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: "Tesla T4" if i == 0 else "")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    script = tmp_path / "study.py"
+    script.write_text("""
+import sys
+from pathlib import Path
+import numpy as np
+from bayn_research.intraday import gates
+assert Path(gates.__file__).is_relative_to(Path.cwd())
+with np.load(sys.argv[1], allow_pickle=False) as data:
+    Path("out.bin").write_bytes(data["x"][:50000].tobytes())
+print(" ".join(sys.argv[1:]))
+""")
+    a, b = tmp_path / "a.npz", tmp_path / "b.npz"
+    np.savez(a, x=np.random.default_rng(5).integers(0, 256, size=700000, dtype=np.uint8))
+    np.savez(b, anything=[1, 2, 3])
+    return _Colab(), script, [(a, _sha(a)), (b, _sha(b))]
+
+
+def test_colab_replays_seeked_upload_and_halves_only_rejected_chunks(colab, tmp_path):
+    fake, script, inputs = colab
+    uploads = []
+
+    async def transport(name, args):
+        if name == "execute_code" and "b64decode" in args["code"]:
+            uploads.append(args)
+            if len(uploads) == 1:
+                await fake.call(name, args)  # A lost acknowledgement after the write.
+                raise McpError(
+                    ErrorData(
+                        code=-32000, message="HTTP 429", data={"errorCode": "RATE_LIMITED", "retryAfterSeconds": 73}
+                    )
+                )
+            if len(uploads) == 2:
+                raise ColabFailure("RATE_LIMITED", "Retry-After: 19")
+            if len(uploads) == 3:
+                raise ColabFailure("RATE_LIMITED")
+            if len(uploads) == 5:
+                raise ColabFailure("colab_upstream_error", "HTTP 413 Payload Too Large")
+        return await fake.call(name, args)
+
+    output = tmp_path / "received.bin"
+    result = asyncio.run(run_colab(script, inputs, call=transport, fetch=[("out.bin", output)], sleep=fake.sleep))
+    assert fake.attempts == [("L4", "SHAPE_STANDARD"), ("T4", "SHAPE_HIGHMEM"), ("T4", "SHAPE_STANDARD")]
+    assert fake.delays == [2, 2, 73, 19, 60]
+    assert uploads[:4] == [uploads[0]] * 4  # Same seek, bytes and executionId.
+    assert uploads[4]["executionId"] != uploads[5]["executionId"]
+    assert result["chunk_bytes"] == 128 * 1024
+    assert result["stdout"] == "a.npz b.npz\n"
+    assert result["device"] == "Tesla T4" and result["runtimes_after_cleanup"] == []
+    assert result["files"] == {path.name: _sha(path) for path in (script, inputs[0][0], inputs[1][0])}
+    assert result["bundle_sha256"] == _sha(fake.kernel["bundle"])
+    assert result["outputs"] == {"out.bin": _sha(output)}
+    with np.load(inputs[0][0]) as data:
+        assert output.read_bytes() == data["x"][:50000].tobytes()
+    fake.assert_clean()
+
+
+@pytest.mark.parametrize("failure", ["script", "exception", "digest", "floor", "no_cuda", "throttle"])
+def test_colab_cleanup_on_failure(colab, monkeypatch, failure):
+    fake, script, inputs = colab
+    script.write_text("raise RuntimeError('deliberate failure')")
+    if failure == "no_cuda":
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    async def transport(name, args):
+        code = args.get("code", "")
+        if failure == "exception" and "subprocess.run" in code:
+            raise RuntimeError("execution transport broke")
+        if "b64decode" in code:
+            if failure == "floor":
+                raise ColabFailure("PAYLOAD_TOO_LARGE")
+            if failure == "throttle":
+                raise ColabFailure("RATE_LIMITED")
+        reply = await fake.call(name, args)
+        if failure == "digest" and "b64decode" in code:
+            with fake.kernel["bundle"].open("r+b") as bundle:
+                bundle.write(b"!")
+        return reply
+
+    errors = {
+        "script": "CalledProcessError",
+        "exception": "execution transport broke",
+        "digest": "ValueError",
+        "floor": "payload_too_large",
+        "no_cuda": "RuntimeError",
+        "throttle": "rate_limit_exhausted",
+    }
+    with pytest.raises(RuntimeError, match=errors[failure]):
+        asyncio.run(run_colab(script, inputs, call=transport, accelerator="auto", sleep=fake.sleep))
+    assert fake.attempts == [("A100", "SHAPE_HIGHMEM")]
+    if failure == "throttle":
+        assert fake.delays == [15, 30, 60]
+    if failure != "script":
+        assert "process" not in fake.kernel
+    fake.assert_clean()
+
+
+def test_colab_local_pins_and_cleanup_readback_are_mandatory(colab):
+    fake, script, inputs = colab
+    with pytest.raises(ValueError, match="SHA-256"):
+        asyncio.run(run_colab(script, [(inputs[0][0], "0" * 64)], call=fake.call))
+    assert not fake.calls
+
+    async def leftover(name, args):
+        if name == "delete_runtime":
+            return {}  # Accepted but still listed.
+        return await fake.call(name, args)
+
+    script.write_text("print('done')")
+    with pytest.raises(ColabFailure, match="cleanup_unconfirmed"):
+        asyncio.run(run_colab(script, inputs, call=leftover, sleep=fake.sleep))
+    assert "delete_session" in fake.calls and fake.calls[-1] == "list_runtimes"

@@ -28,6 +28,7 @@ class Evaluation:
     daily_turnover: torch.Tensor
     total_round_trips: int
     max_active_symbols: int
+    nonzero_close_targets: int
 
     @property
     def rt_per_year(self) -> float:
@@ -45,7 +46,8 @@ class Evaluation:
             "mean_daily_turnover": self.daily_turnover.mean().item(),
             "max_active_symbols": self.max_active_symbols,
             "max_ws_channels": 3 * self.max_active_symbols,
-            "flat_overnight": True,
+            "nonzero_close_targets": self.nonzero_close_targets,
+            "flat_overnight": self.nonzero_close_targets == 0,
         }
 
 
@@ -89,7 +91,8 @@ def evaluate(panel: Panel, weights: torch.Tensor) -> Evaluation:
         raise ValueError("expected finite weights (T, N, B)")
     bar = torch.arange(w.size(-1), device=w.device)
     last = panel.max_bars[:, None, None] - 1
-    if ((w != 0) & (bar >= last)).any():
+    nonzero_close_targets = int(((w != 0) & (bar >= last)).sum())
+    if nonzero_close_targets:
         raise ValueError("not flat overnight: weights must be zero from max_bars - 1 onward")
     active = int((w != 0).sum(1).amax())
     if active > MAX_ACTIVE or 3 * active > MAX_CHANNELS:
@@ -113,7 +116,14 @@ def evaluate(panel: Panel, weights: torch.Tensor) -> Evaluation:
     costs = w.new_tensor(COST_BPS)[:, None] * turnover / 20_000
     net = gross - costs
     return Evaluation(
-        panel.sha256, panel.dates, dict(zip(COST_BPS, net, strict=True)), _metrics(net), turnover, trips, active
+        panel.sha256,
+        panel.dates,
+        dict(zip(COST_BPS, net, strict=True)),
+        _metrics(net),
+        turnover,
+        trips,
+        active,
+        nonzero_close_targets,
     )
 
 
@@ -132,7 +142,7 @@ def verify_signal_causality(
             raise ValueError("expected finite signal (T, N, B)")
         return result.double()
 
-    original = signal(panel)
+    original = signal(panel).clone()
     lengths = panel.max_bars.tolist()
     if cuts is None:
         cuts = ((d, b) for d, length in enumerate(lengths) for b in range(length - 1))
