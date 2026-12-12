@@ -1,3 +1,4 @@
+import { appPreviewResult, type AppPreviewTarget } from '@/lib/tengri/app-preview'
 import { parseAgentRunView } from '@/lib/tengri/agent-runs'
 import { isCodexDiagnosticLogWarning } from '@/lib/tengri/codex-diagnostics'
 import { codexToolText } from './codex-tool-text'
@@ -50,6 +51,7 @@ export type CodexTranscriptItem = {
   activityTitle?: string
   questionRequest?: QuestionRequest
   imageGeneration?: CodexImageGeneration
+  appPreview?: AppPreviewTarget
 }
 
 export type CodexApprovalDecision = (typeof CODEX_APPROVAL_DECISION_ORDER)[number]
@@ -203,6 +205,7 @@ export function appendCodexEvent(
   const imageGeneration = CODEX_ITEM_LIFECYCLE_METHODS.has(event.method.toLowerCase())
     ? codexEventImageGeneration(event)
     : undefined
+  const preview = codexEventAppPreview(event)
   const itemIndex = event.itemId
     ? current.findIndex((candidate) => {
         if (
@@ -211,6 +214,9 @@ export function appendCodexEvent(
           candidate.itemId !== event.itemId
         )
           return false
+        // A single native tool call owns one preview link, including when
+        // completion arrives again after stream recovery.
+        if (preview && CODEX_ITEM_LIFECYCLE_METHODS.has(candidate.method.toLowerCase())) return true
         if (
           imageGeneration &&
           CODEX_ITEM_LIFECYCLE_METHODS.has(candidate.method.toLowerCase()) &&
@@ -330,6 +336,14 @@ export function parseCodexEvent(data: string): TengriCodexEvent | null {
 export function codexEventActivityTitle(event: TengriCodexEvent) {
   if (event.kind !== 'tool-call' && event.kind !== 'tool-output') return undefined
   return codexItemActivityTitle(record(record(parseRawEvent(event.rawJson).params).item))
+}
+
+export function codexEventAppPreview(event: TengriCodexEvent) {
+  if (event.kind !== 'tool-output' || event.method !== 'item/completed' || !event.threadId) return null
+  const params = record(parseRawEvent(event.rawJson).params)
+  const item = record(params.item)
+  if (params.threadId !== event.threadId || !event.itemId || item.id !== event.itemId) return null
+  return appPreviewResult(item)
 }
 
 export function codexEventImageGeneration(event: TengriCodexEvent) {
@@ -656,6 +670,8 @@ export function codexTranscriptFromThread(
         if (transcriptItem && !seen.has(transcriptItem.id)) {
           const activityTitle = codexItemActivityTitle(item)
           if (activityTitle) transcriptItem.activityTitle = activityTitle
+          const appPreview = appPreviewResult(item)
+          if (appPreview) transcriptItem.appPreview = appPreview
           const imageGeneration = codexGeneratedImageState(item)
           if (imageGeneration) transcriptItem.imageGeneration = imageGeneration
           if (Object.hasOwn(itemEventSequences, transcriptItem.id)) {

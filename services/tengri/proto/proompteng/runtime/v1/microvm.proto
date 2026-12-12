@@ -330,6 +330,8 @@ message IssuePreviewSessionRequest {
   uint32 port = 2;
   string path = 3;
   string fragment = 4;
+  string window_id = 5;
+  bool renewal = 6;
 }
 message PreviewSession {
   string id = 1;

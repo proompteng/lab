@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
 
+import { canonicalHashV1Result } from './hash'
 import { makeInferenceExpenseQuote } from './inference-expense'
 import { decodeInferenceExpenseSessionRows } from './inference-expense-postgres'
 import { expenseRateFixture, expenseSourceFixture } from './inference-expense.test-support'
@@ -41,3 +42,28 @@ test('retains every valid cost record in a session beyond ten thousand quotes', 
   expect(Result.isFailure(tampered)).toBe(true)
   if (Result.isFailure(tampered)) expect(tampered.failure.message).toContain('identity differs')
 }, 15_000)
+
+test('repeated session rates do not bypass strict decoding, quote hashes or usage pricing', async () => {
+  const quote = Result.getOrThrow(makeInferenceExpenseQuote(expenseSourceFixture(), expenseRateFixture))
+  const row = { quoteHash: quote.quoteHash, payload: quote, verifiedAt: null }
+  const failureMessage = async (payload: { readonly quoteHash: string }) => {
+    const next = { ...row, payload, quoteHash: payload.quoteHash }
+    const error = await Effect.runPromise(
+      Effect.flip(decodeInferenceExpenseSessionRows([row, next], quote.sessionDate)),
+    )
+    return error.message
+  }
+
+  for (const payload of [
+    { ...quote, extra: true },
+    { ...quote, line: { ...quote.line, extra: true } },
+    { ...quote, rate: { ...quote.rate, extra: true } },
+  ])
+    expect(await failureMessage(payload)).toContain('malformed')
+
+  const { quoteHash: _, ...material } = quote
+  const changed = { ...material, line: { ...quote.line, inputTokens: '2' } }
+  expect(await failureMessage({ ...changed, quoteHash: quote.quoteHash })).toContain('quote hash differs')
+  const quoteHash = Result.getOrThrow(canonicalHashV1Result(changed))
+  expect(await failureMessage({ ...changed, quoteHash })).toContain('price differs')
+})
