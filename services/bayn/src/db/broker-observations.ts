@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Layer, Metric, Option, Result, Schema } from 'effect'
+import { Effect, Layer, Metric, Result, Schema } from 'effect'
 
 import {
   BrokerObservations,
@@ -7,6 +7,8 @@ import {
   ObservedBrokerStateSchema,
   isValidObservedBrokerSnapshot,
   isValidObservedBrokerState,
+  freezeMaterialization,
+  freezeVerifiedBrokerObservation,
   observedBrokerState,
   validateObservedBrokerState,
   decodeObservedBrokerSnapshot,
@@ -154,18 +156,6 @@ const parseJsonSafely = (raw: string): { readonly ok: true; readonly value: unkn
   }
 }
 
-const freezeMaterialization = (value: unknown): void => {
-  if (typeof value !== 'object' || value === null) return
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index++) freezeMaterialization(value[index])
-  } else {
-    for (const key in value) {
-      if (Object.hasOwn(value, key)) freezeMaterialization(Reflect.get(value, key))
-    }
-  }
-  Object.freeze(value)
-}
-
 export enum BrokerObservationClaimStatus {
   Reserved = 'RESERVED',
   QuotaWait = 'QUOTA_WAIT',
@@ -255,62 +245,80 @@ export const makeBrokerObservationStore = (
     kind: 'snapshot' | 'state',
     schema: Schema.Codec<A, unknown>,
     fastValidate: (value: unknown) => value is A,
+    freeze: (value: A) => void = freezeMaterialization,
   ) => {
     const decode = Schema.decodeUnknownResult(Schema.fromJsonString(schema), strictParseOptions)
     // One slot per payload reader, scoped to this store's expected account and source revision.
-    let retained: { readonly hash: string; readonly encoded: string; readonly value: A } | undefined
+    let retained:
+      | { readonly hash: string; readonly version: symbol; readonly bytes: number; readonly value: A }
+      | undefined
     const clear = () => {
       retained = undefined
     }
     const read = (hash: string, epoch: number) =>
       Effect.gen(function* () {
         const key = yield* Effect.fromResult(payloadKey(kind, hash))
-        const encoded = yield* cache.get(key)
+        const previous = epoch === materializationEpoch && retained?.hash === hash ? retained : undefined
+        let payload = yield* cache.getVersioned(key, previous?.version)
+        if (payload._tag === 'Unchanged' && epoch !== materializationEpoch) {
+          // The local invalidation raced the presence check. Reverify the bytes without refilling the slot.
+          payload = yield* cache.getVersioned(key)
+        }
         const canRetain = epoch === materializationEpoch
-        if (Option.isNone(encoded)) {
+        if (payload._tag === 'Missing') {
           if (canRetain) clear()
           return yield* observationUnavailable('Required Valkey broker materialization is absent')
         }
-        const bytes = Buffer.byteLength(encoded.value)
-        const previous = canRetain ? retained : undefined
-        const reused = previous !== undefined && previous.hash === hash && previous.encoded === encoded.value
+        const reused = payload._tag === 'Unchanged'
+        let bytes: number
         let value: A
-        if (reused) {
+        if (payload._tag === 'Unchanged') {
+          if (previous === undefined || !canRetain)
+            return yield* observationUnavailable('Valkey reported unchanged materialization without a retained version')
+          bytes = previous.bytes
           value = previous.value
         } else {
           if (canRetain) clear()
-          const parsed = parseJsonSafely(encoded.value)
+          const encoded = payload.value
+          bytes = Buffer.byteLength(encoded)
+          const parsed = parseJsonSafely(encoded)
           if (parsed.ok && fastValidate(parsed.value)) {
             value = parsed.value
           } else {
-            const decoded = decode(encoded.value)
+            const decoded = decode(encoded)
             if (Result.isFailure(decoded)) return yield* decoded.failure
             value = decoded.success
           }
-          // When publish() stored canonical JSON, sha256(encoded.value) equals the PostgreSQL-fenced
+          // When publish() stored canonical JSON, sha256(encoded) equals the PostgreSQL-fenced
           // canonical hash directly. Non-canonical JSON falls through to full canonical hashing.
-          if (sha256(encoded.value) !== hash) {
+          if (sha256(encoded) !== hash) {
             const contentHash = canonicalHashV1Result(value)
             if (Result.isFailure(contentHash)) return yield* Effect.fail(contentHash.failure)
             if (contentHash.success !== hash)
               return yield* observationUnavailable('Valkey broker materialization content hash changed')
           }
           if (canRetain && bytes <= maximumValkeyValueLength) {
-            freezeMaterialization(value)
-            retained = { hash, encoded: encoded.value, value }
+            freeze(value)
+            retained = { hash, version: payload.version, bytes, value }
           }
         }
         yield* Metric.update(materializationBytes.pipe(Metric.withAttributes({ namespace: 'bayn', kind })), bytes)
         yield* Effect.annotateCurrentSpan({
           'bayn.broker.payload_kind': kind,
           'bayn.broker.payload_bytes': bytes,
+          'bayn.broker.payload_transferred_bytes': reused ? 0 : bytes,
           'bayn.broker.payload_decode_reused': reused,
         })
         return value
       }).pipe(withObservedStage('bayn.broker.observation.materialization', { dependency: 'valkey', operation: kind }))
     return { read, clear }
   }
-  const snapshotPayload = makePayloadReader('snapshot', ObservedBrokerSnapshotSchema, isValidObservedBrokerSnapshot)
+  const snapshotPayload = makePayloadReader(
+    'snapshot',
+    ObservedBrokerSnapshotSchema,
+    isValidObservedBrokerSnapshot,
+    freezeVerifiedBrokerObservation,
+  )
   const statePayload = makePayloadReader('state', StateMaterialization, isValidStateMaterialization)
 
   const activate = (nextPollNotBeforeMs: number) =>

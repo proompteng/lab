@@ -94,7 +94,7 @@ const cacheReadFixture = (sql: PgClient.PgClient) => {
   const store = observationStore(sql, {
     cache: {
       ...cache,
-      get: (key) => Effect.sync(() => reads++).pipe(Effect.andThen(cache.get(key))),
+      getVersioned: (key, version) => Effect.sync(() => reads++).pipe(Effect.andThen(cache.getVersioned(key, version))),
     },
   })
   return { store, reads: () => reads }

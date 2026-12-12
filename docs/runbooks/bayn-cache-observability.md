@@ -56,22 +56,25 @@ are excluded from metric labels.
 
 - `bayn.valkey.put` includes queueing, connection readiness, SET and the complete required replica acknowledgement.
   `bayn.valkey.queue` ends when the single connection permit is acquired; `bayn.valkey.connect` covers checking
-  the existing connection and connecting when closed. Their bounded `operation` label distinguishes get/put/remove.
+  the existing connection and connecting when closed. Their bounded `operation` label distinguishes get/exists/put/remove.
   An interrupted queue phase with no connect phase means the command never owned the connection. An interrupted
   connect phase with no SET means connection readiness did not finish, not a slow SET or replica acknowledgement.
   An already-open connection still records a successful readiness check; it is not a reconnect count.
   The `bayn.valkey.set` and `bayn.valkey.replica-ack` child spans/histograms separate the write components. The original single
   one-second command deadline, cancellation and one-replica requirement remain in force.
-- `bayn_valkey_reads_total` counts successful GET results as `hit` or `miss`. A required materialization miss still
+- `bayn_valkey_reads_total` counts successful reads as `hit` or `miss`, including tracked reads that use
+  `bayn.valkey.exists` without fetching the body. A required materialization miss still
   fails closed. Transport failures are counted separately in `bayn_valkey_failures_total` by bounded category.
 - `bayn_valkey_last_failure_timestamp_seconds` records the failure's wall-clock time with the same bounded labels.
   It is created only by a command failure, never by startup, success or invalid input. This catches a first failure
   whose counter is already one at its first export; preinitializing zero cannot cover failures before that export.
 - `bayn_valkey_unacknowledged_waits_total` counts WAIT replies below one acknowledgement, including eventual
   successful retries. It is not a count of failed publications.
-- Materialization latency includes GET, JSON decoding, schema checks and content hashing; payload-byte histograms
-  distinguish full snapshots from compact state. Writer fencing, commit, broker publication and reconciliation
-  retain separate measurements. Parent and child timings overlap and must not be summed.
+- Materialization latency includes the Valkey presence check or GET, plus decoding, schema checks and hashing when a
+  body is read. Payload-byte histograms distinguish full snapshots from compact state. Use the materialization span's
+  `bayn.broker.payload_transferred_bytes` to distinguish a payload fetched over the network from a reused decode.
+  Writer fencing, commit, broker publication and reconciliation retain separate measurements. Parent and child timings
+  overlap and must not be summed.
 - `bayn.postgres.generation-settlement` measures the actual named SQL statement outside the surrounding commit.
   CNPG's read-only catalog query exports validity, readiness and cumulative activity for the exact generation
   expression index. Zero scans can be correct when no eligible restricted generation exists. An index scan counter

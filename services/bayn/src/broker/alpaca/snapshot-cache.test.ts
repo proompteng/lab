@@ -2,20 +2,7 @@ import { ValkeyCache } from '../../valkey-cache'
 import { observedBrokerState } from './observed-snapshot'
 import { describe, expect, test } from 'bun:test'
 import type { PgClient } from '@effect/sql-pg'
-import {
-  Cause,
-  Option,
-  Clock,
-  ConfigProvider,
-  Deferred,
-  Effect,
-  Fiber,
-  Logger,
-  Ref,
-  Result,
-  Exit,
-  Redacted,
-} from 'effect'
+import { Cause, Clock, ConfigProvider, Deferred, Effect, Fiber, Logger, Ref, Result, Exit, Redacted } from 'effect'
 import {
   BrokerObservations,
   decodeObservedBrokerSnapshot,
@@ -497,9 +484,10 @@ describe('durable broker observations', () => {
           'a'.repeat(40),
           60_000,
           ValkeyCache.of({
-            get: (key) => {
+            get: () => Effect.die('unexpected raw read'),
+            getVersioned: (key) => {
               expect(key.startsWith('bayn:broker:state:')).toBe(true)
-              return Effect.succeed(Option.some(JSON.stringify(payload)))
+              return Effect.succeed({ _tag: 'Value', value: JSON.stringify(payload), version: Symbol() })
             },
             put: () => Effect.die('read-only probe'),
             putAll: () => Effect.die('read-only probe'),
