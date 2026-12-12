@@ -79,9 +79,10 @@ export const makeExecutionCycleDriver = (
       if (configured !== null) {
         const authority = yield* readAuthority
         if (executionAuthorityDisposition(authority) === 'ObserveHeld') {
-          yield* validateHeldObserveCapitalConfiguration(plan, configured)
+          const riskPolicyStatus = yield* validateHeldObserveCapitalConfiguration(plan, configured)
           return yield* makeHeldObserveCycleDriver({
             authority,
+            riskPolicyStatus,
             readAuthority,
             reconcile: reconcileWhenHeld,
             timeoutMs: plan.config.operationTimeoutMs,
