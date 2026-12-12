@@ -4,6 +4,7 @@ import { Effect, Result } from 'effect'
 import type { BrokerEventInput, PositionSnapshotInput } from '../../broker/observations'
 import { Broker } from '../../execution/contracts'
 import type { WriterFenceService } from '../../execution/writer-fence'
+import { isSha256, isStrictNonEmptyString, isUtcSourceTimestamp } from '../../schemas'
 import type { EventReceipt, ExecutionStoreError, HistoryEventInput, PositionSnapshotReceipt } from './contract'
 import {
   decideBrokerEventAppend,
@@ -20,6 +21,8 @@ import {
 import { failExecutionStore, liftStoreDecision, runExecutionOperation } from './errors'
 import {
   decodeBrokerEvent,
+  decodeCompleteHistoryFingerprintRows,
+  decodeCompleteHistorySteadyStateRows,
   decodeCurrentOrderVersionRows,
   decodeEventIdRows,
   decodeEventInput,
@@ -29,8 +32,39 @@ import {
   decodePositionSnapshotInput,
   decodePositionSnapshotRows,
   decodeSnapshotIdRows,
+  type CompleteHistoryFingerprintRow,
   type HistoryEventRow,
 } from './rows'
+
+const COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS = 32
+const MAX_COMPLETE_HISTORY_CACHE_ACCOUNTS = 32
+
+type OrderHistoryInput = Extract<BrokerEventInput, { readonly _tag: 'Order' }>
+type FillHistoryInput = Extract<BrokerEventInput, { readonly _tag: 'Fill' }>
+
+interface VerifiedOrderHistoryEntry {
+  readonly sourceEventId: string
+  readonly contentHash: string
+  readonly sourceTimestamp: string
+}
+
+interface CachedCompleteHistory {
+  readonly fps: CompleteHistoryFingerprintRow
+  readonly ordersByBrokerOrderId: ReadonlyMap<string, VerifiedOrderHistoryEntry>
+  readonly fillsBySourceEventId: ReadonlyMap<string, string>
+  readonly sourceEventIds: readonly string[]
+}
+
+const completeHistoryFingerprintsMatch = (
+  left: CompleteHistoryFingerprintRow,
+  right: CompleteHistoryFingerprintRow,
+): boolean =>
+  left.tables_fp === right.tables_fp &&
+  left.orders_fp === right.orders_fp &&
+  left.fills_fp === right.fills_fp &&
+  left.tx_fp === right.tx_fp &&
+  left.rcpt_fp === right.rcpt_fp &&
+  left.events_fp === right.events_fp
 
 export interface BrokerEventInterpreter {
   readonly completeHistory: (
@@ -50,6 +84,25 @@ export const makeBrokerEventInterpreter = (
   sql: PgClient.PgClient,
   writerFence: WriterFenceService,
 ): BrokerEventInterpreter => {
+  const completeHistoryCache = new Map<string, CachedCompleteHistory>()
+
+  const getCachedCompleteHistory = (key: string): CachedCompleteHistory | undefined => {
+    const entry = completeHistoryCache.get(key)
+    if (entry === undefined) return undefined
+    completeHistoryCache.delete(key)
+    completeHistoryCache.set(key, entry)
+    return entry
+  }
+
+  const setCachedCompleteHistory = (key: string, entry: CachedCompleteHistory): void => {
+    if (completeHistoryCache.has(key)) completeHistoryCache.delete(key)
+    completeHistoryCache.set(key, entry)
+    if (completeHistoryCache.size > MAX_COMPLETE_HISTORY_CACHE_ACCOUNTS) {
+      const oldest = completeHistoryCache.keys().next()
+      if (oldest.done !== true) completeHistoryCache.delete(oldest.value)
+    }
+  }
+
   const readCurrentOrderVersions = (broker: Broker, accountId: string, brokerOrderIds: readonly string[]) =>
     brokerOrderIds.length === 0
       ? Effect.succeed([])
@@ -81,6 +134,166 @@ export const makeBrokerEventInterpreter = (
             event.source_sequence DESC, event.event_id COLLATE "C" DESC
         `.pipe(Effect.flatMap(decodeCurrentOrderVersionRows))
 
+  const readCompleteHistoryFingerprints = (broker: Broker, accountId: string, sourceEventIds: readonly string[]) =>
+    sql<Record<string, unknown>>`
+      WITH acct_tx AS MATERIALIZED (
+        SELECT ctid, xmin, cmin, broker_event_id
+        FROM accounting_transactions
+        WHERE account_id = ${accountId}
+      )
+      SELECT
+        'orders'::regclass::oid::text || ':' ||
+        'fills'::regclass::oid::text || ':' ||
+        'broker_events'::regclass::oid::text || ':' ||
+        'accounting_transactions'::regclass::oid::text || ':' ||
+        'accounting_receipts'::regclass::oid::text AS tables_fp,
+        (
+          SELECT count(*)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
+          FROM orders
+          WHERE account_id = ${accountId}
+        ) AS orders_fp,
+        (
+          SELECT count(*)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
+          FROM fills
+          WHERE account_id = ${accountId}
+        ) AS fills_fp,
+        (
+          SELECT count(*)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
+          FROM acct_tx
+        ) AS tx_fp,
+        (
+          SELECT count(*)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(r.ctid, r.xmin::text::bigint)), 0)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(r.ctid, r.cmin::text::bigint + 1)), 0)::text
+          FROM accounting_receipts AS r
+          JOIN acct_tx AS t ON t.broker_event_id = r.broker_event_id
+        ) AS rcpt_fp,
+        (
+          SELECT count(*)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(e.ctid, e.xmin::text::bigint)), 0)::text || ':' ||
+            COALESCE(bit_xor(hashtidextended(e.ctid, e.cmin::text::bigint + 1)), 0)::text
+          FROM broker_events AS e
+          WHERE e.broker = ${broker}
+            AND e.account_id = ${accountId}
+            AND e.source_event_id = ANY(${sourceEventIds}::text[])
+        ) AS events_fp
+    `.pipe(
+      Effect.flatMap(decodeCompleteHistoryFingerprintRows),
+      Effect.map(([row]) => row),
+    )
+
+  const completeHistorySubset = (
+    broker: Broker,
+    accountId: string,
+    subsetInputs: readonly HistoryEventInput[],
+    subsetLatestOrderInputs: readonly OrderHistoryInput[],
+    complete: Set<string>,
+  ) =>
+    Effect.gen(function* () {
+      if (subsetInputs.length === 0) return
+      const brokerOrderIds = subsetLatestOrderInputs.map((input) => input.order.brokerOrderId)
+      const currentOrders = new Map(
+        (yield* readCurrentOrderVersions(broker, accountId, brokerOrderIds)).map((row) => [row.broker_order_id, row]),
+      )
+      const latest = new Set<HistoryEventInput>(subsetLatestOrderInputs)
+      const orderVersions = new Map<HistoryEventInput, OrderVersionDecision['_tag']>()
+      const bySourceId = new Map<string, HistoryEventRow>()
+      const remainingSourceIds = new Set<string>()
+      for (const input of subsetInputs) {
+        if (input._tag === 'Order') {
+          const current = currentOrders.get(input.order.brokerOrderId)
+          const versionResult = decideOrderVersion(input, current)
+          if (Result.isFailure(versionResult)) {
+            return yield* liftStoreDecision('ingest', Result.fail(versionResult.failure))
+          }
+          const version = versionResult.success
+          orderVersions.set(input, version._tag)
+          if (version._tag === 'RetainEquivalentOrderVersion') {
+            // The retained version proves order contents but cannot rule out reuse of the exact REST source ID.
+            remainingSourceIds.add(input.sourceEventId)
+            continue
+          }
+          if (
+            version._tag === 'AcceptOrderVersion' &&
+            current !== undefined &&
+            current.source_event_id === input.sourceEventId
+          ) {
+            // Query 1 joined orders with broker_events (event_kind = 'ORDER'), proving the unique source row
+            // and payload presence without re-reading it in Query 2.
+            bySourceId.set(current.source_event_id, {
+              event_id: current.event_id,
+              event_kind: 'ORDER',
+              content_hash: current.content_hash,
+              source_event_id: current.source_event_id,
+              source_sequence: current.source_sequence,
+              payload_exists: true,
+              accounting_complete: false,
+            })
+            continue
+          }
+        }
+        remainingSourceIds.add(input.sourceEventId)
+      }
+
+      const querySourceIds = [...remainingSourceIds]
+      if (querySourceIds.length > 0) {
+        const rows = yield* sql<Record<string, unknown>>`
+          SELECT event.event_id, event.event_kind, event.normalized_content_hash AS content_hash,
+            event.source_event_id, event.source_sequence::text AS source_sequence,
+            CASE event.event_kind
+              WHEN 'ORDER' THEN historical_order.event_id IS NOT NULL
+              WHEN 'FILL' THEN historical_fill.event_id IS NOT NULL
+              ELSE false
+            END AS payload_exists,
+            (historical_transaction.transaction_id IS NOT NULL
+              AND historical_receipt.receipt_id IS NOT NULL) AS accounting_complete
+          FROM broker_events AS event
+          LEFT JOIN orders AS historical_order ON historical_order.event_id = event.event_id
+          LEFT JOIN fills AS historical_fill ON historical_fill.event_id = event.event_id
+          LEFT JOIN accounting_transactions AS historical_transaction
+            ON historical_transaction.broker_event_id = event.event_id
+          LEFT JOIN accounting_receipts AS historical_receipt
+            ON historical_receipt.broker_event_id = event.event_id
+          WHERE event.broker = ${broker}
+            AND event.account_id = ${accountId}
+            AND event.source_event_id = ANY(${querySourceIds}::text[])
+        `.pipe(Effect.flatMap(decodeHistoryEventRows))
+        for (const row of rows) bySourceId.set(row.source_event_id, row)
+      }
+
+      for (const input of subsetInputs) {
+        const row = bySourceId.get(input.sourceEventId)
+        const version = orderVersions.get(input)
+        // A stale non-latest input can only replay an exact durable row.
+        if (version === 'SupersedeOrderVersion' && (row === undefined || latest.has(input))) {
+          return yield* failExecutionStore(
+            'ingest',
+            'conflict',
+            'broker history order is older than the retained provider version',
+          )
+        }
+        if (version === 'RetainEquivalentOrderVersion' && row === undefined) {
+          complete.add(input.sourceEventId)
+          continue
+        }
+        const decisionResult = decideBrokerEventAppendSingle(input, row)
+        if (Result.isFailure(decisionResult)) {
+          return yield* liftStoreDecision('ingest', Result.fail(decisionResult.failure))
+        }
+        if (decisionResult.success._tag !== 'ReplayBrokerEvent') continue
+        if (row === undefined || !row.payload_exists) {
+          return yield* failExecutionStore('ingest', 'invariant', 'stored broker history payload is missing')
+        }
+        if (input._tag === 'Order' || row.accounting_complete) complete.add(input.sourceEventId)
+      }
+    })
+
   const completeHistory = (
     inputs: readonly HistoryEventInput[],
   ): Effect.Effect<ReadonlySet<string>, ExecutionStoreError> =>
@@ -108,109 +321,378 @@ export const makeBrokerEventInterpreter = (
         return yield* writerFence.transaction(
           Effect.gen(function* () {
             yield* sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${first.broker}:${first.accountId}`}, 0))`
-            const orderInputs = inputs.filter(
-              (input): input is Extract<BrokerEventInput, { readonly _tag: 'Order' }> => input._tag === 'Order',
-            )
+            const orderInputs = inputs.filter((input): input is OrderHistoryInput => input._tag === 'Order')
             const latestOrderInputs = yield* liftStoreDecision('ingest', selectLatestOrderVersions(orderInputs))
-            const brokerOrderIds = latestOrderInputs.map((input) => input.order.brokerOrderId)
-            const currentOrders = new Map(
-              (yield* readCurrentOrderVersions(first.broker, first.accountId, brokerOrderIds)).map((row) => [
-                row.broker_order_id,
-                row,
-              ]),
-            )
-            const latest = new Set<HistoryEventInput>(latestOrderInputs)
-            const orderVersions = new Map<HistoryEventInput, OrderVersionDecision['_tag']>()
-            const bySourceId = new Map<string, HistoryEventRow>()
-            const remainingSourceIds = new Set<string>()
+            const complete = new Set<string>()
+
+            if (inputs.length < COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS) {
+              yield* completeHistorySubset(first.broker, first.accountId, inputs, latestOrderInputs, complete)
+              return complete
+            }
+
+            const latestByBrokerOrderId = new Map<string, OrderHistoryInput>()
+            const orderBrokerIdBySourceId = new Map<string, string>()
+            const multiVersionBrokerOrderIds = new Set<string>()
+            for (const input of latestOrderInputs) {
+              latestByBrokerOrderId.set(input.order.brokerOrderId, input)
+              const previousBrokerOrderId = orderBrokerIdBySourceId.get(input.sourceEventId)
+              if (previousBrokerOrderId !== undefined && previousBrokerOrderId !== input.order.brokerOrderId) {
+                multiVersionBrokerOrderIds.add(previousBrokerOrderId)
+                multiVersionBrokerOrderIds.add(input.order.brokerOrderId)
+              } else {
+                orderBrokerIdBySourceId.set(input.sourceEventId, input.order.brokerOrderId)
+              }
+            }
+            for (const input of orderInputs) {
+              const latestInput = latestByBrokerOrderId.get(input.order.brokerOrderId)
+              if (
+                latestInput === undefined ||
+                input.sourceEventId !== latestInput.sourceEventId ||
+                input.sourceTimestamp !== latestInput.sourceTimestamp ||
+                input.contentHash !== latestInput.contentHash
+              ) {
+                multiVersionBrokerOrderIds.add(input.order.brokerOrderId)
+              }
+            }
+
+            const cacheKey = `${first.broker}:${first.accountId}`
+            const cached = getCachedCompleteHistory(cacheKey)
+            if (cached !== undefined) {
+              const cachedHits: HistoryEventInput[] = []
+              const uncachedInputs: HistoryEventInput[] = []
+              for (const input of inputs) {
+                if (input._tag === 'Order') {
+                  const entry = multiVersionBrokerOrderIds.has(input.order.brokerOrderId)
+                    ? undefined
+                    : cached.ordersByBrokerOrderId.get(input.order.brokerOrderId)
+                  if (
+                    entry !== undefined &&
+                    entry.sourceEventId === input.sourceEventId &&
+                    entry.contentHash === input.contentHash &&
+                    entry.sourceTimestamp === input.sourceTimestamp
+                  ) {
+                    cachedHits.push(input)
+                    continue
+                  }
+                } else {
+                  const cachedHash = cached.fillsBySourceEventId.get(input.sourceEventId)
+                  if (cachedHash !== undefined && cachedHash === input.contentHash) {
+                    cachedHits.push(input)
+                    continue
+                  }
+                }
+                uncachedInputs.push(input)
+              }
+
+              if (
+                cachedHits.length >= COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS &&
+                uncachedInputs.length < COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS
+              ) {
+                const liveFps = yield* readCompleteHistoryFingerprints(
+                  first.broker,
+                  first.accountId,
+                  cached.sourceEventIds,
+                )
+                if (completeHistoryFingerprintsMatch(cached.fps, liveFps)) {
+                  for (const hit of cachedHits) complete.add(hit.sourceEventId)
+                  if (uncachedInputs.length > 0) {
+                    const uncachedLatestOrders = latestOrderInputs.filter((input) => {
+                      const entry = multiVersionBrokerOrderIds.has(input.order.brokerOrderId)
+                        ? undefined
+                        : cached.ordersByBrokerOrderId.get(input.order.brokerOrderId)
+                      return (
+                        entry === undefined ||
+                        entry.sourceEventId !== input.sourceEventId ||
+                        entry.contentHash !== input.contentHash ||
+                        entry.sourceTimestamp !== input.sourceTimestamp
+                      )
+                    })
+                    yield* completeHistorySubset(
+                      first.broker,
+                      first.accountId,
+                      uncachedInputs,
+                      uncachedLatestOrders,
+                      complete,
+                    )
+                  }
+                  return complete
+                }
+                completeHistoryCache.delete(cacheKey)
+              }
+            }
+
+            const candidateOrders: OrderHistoryInput[] = []
+            const candidateOrderBrokerIds = new Set<string>()
+            for (const input of latestOrderInputs) {
+              if (
+                !multiVersionBrokerOrderIds.has(input.order.brokerOrderId) &&
+                isStrictNonEmptyString(input.order.brokerOrderId) &&
+                isStrictNonEmptyString(input.sourceEventId) &&
+                isSha256(input.contentHash) &&
+                isUtcSourceTimestamp(input.sourceTimestamp)
+              ) {
+                candidateOrders.push(input)
+                candidateOrderBrokerIds.add(input.order.brokerOrderId)
+              }
+            }
+
+            const candidateFills: FillHistoryInput[] = []
+            const candidateFillSourceIds = new Set<string>()
+            for (const input of inputs) {
+              if (
+                input._tag === 'Fill' &&
+                !candidateFillSourceIds.has(input.sourceEventId) &&
+                isStrictNonEmptyString(input.sourceEventId) &&
+                isSha256(input.contentHash)
+              ) {
+                candidateFills.push(input)
+                candidateFillSourceIds.add(input.sourceEventId)
+              }
+            }
+
+            if (candidateOrders.length + candidateFills.length < COMPLETE_HISTORY_FAST_PATH_MIN_INPUTS) {
+              yield* completeHistorySubset(first.broker, first.accountId, inputs, latestOrderInputs, complete)
+              return complete
+            }
+
+            const orderIds = candidateOrders.map((input) => input.order.brokerOrderId)
+            const orderSourceIds = candidateOrders.map((input) => input.sourceEventId)
+            const orderHashes = candidateOrders.map((input) => input.contentHash)
+            const orderTimestamps = candidateOrders.map((input) => input.sourceTimestamp)
+            const fillSourceIds = candidateFills.map((input) => input.sourceEventId)
+            const fillHashes = candidateFills.map((input) => input.contentHash)
+
+            const rows = yield* sql<Record<string, unknown>>`
+              WITH inp_orders AS MATERIALIZED (
+                SELECT broker_order_id, source_event_id, content_hash, source_timestamp
+                FROM unnest(
+                  ${orderIds}::text[],
+                  ${orderSourceIds}::text[],
+                  ${orderHashes}::text[],
+                  ${orderTimestamps}::text[]
+                ) AS u(broker_order_id, source_event_id, content_hash, source_timestamp)
+              ),
+              ev_orders AS MATERIALIZED (
+                SELECT ctid, xmin, cmin, event_id, event_kind, normalized_content_hash, source_event_id
+                FROM broker_events
+                WHERE broker = ${first.broker}
+                  AND account_id = ${first.accountId}
+                  AND source_event_id = ANY(${orderSourceIds}::text[])
+              ),
+              acc_orders AS MATERIALIZED (
+                SELECT ctid, xmin, cmin, event_id, broker_order_id, broker_updated_at
+                FROM orders
+                WHERE account_id = ${first.accountId}
+              ),
+              order_check AS MATERIALIZED (
+                SELECT
+                  o.broker_order_id,
+                  max(o.broker_updated_at COLLATE "C") AS max_updated_at,
+                  count(*) FILTER (WHERE o.broker_updated_at = io.source_timestamp) AS exact_ts_count,
+                  min(o.event_id) FILTER (WHERE o.broker_updated_at = io.source_timestamp) AS exact_ts_event_id
+                FROM acc_orders AS o
+                JOIN inp_orders AS io ON io.broker_order_id = o.broker_order_id
+                GROUP BY o.broker_order_id
+              ),
+              ev_fills AS MATERIALIZED (
+                SELECT ctid, xmin, cmin, event_id, event_kind, normalized_content_hash, source_event_id
+                FROM broker_events
+                WHERE broker = ${first.broker}
+                  AND account_id = ${first.accountId}
+                  AND source_event_id = ANY(${fillSourceIds}::text[])
+              ),
+              acc_fills AS MATERIALIZED (
+                SELECT ctid, xmin, cmin, event_id
+                FROM fills
+                WHERE account_id = ${first.accountId}
+              ),
+              acc_tx AS MATERIALIZED (
+                SELECT ctid, xmin, cmin, broker_event_id
+                FROM accounting_transactions
+                WHERE account_id = ${first.accountId}
+              ),
+              acc_rcpt AS MATERIALIZED (
+                SELECT r.ctid, r.xmin, r.cmin, r.broker_event_id
+                FROM accounting_receipts AS r
+                JOIN acc_tx AS t ON t.broker_event_id = r.broker_event_id
+              )
+              SELECT
+                'ORDER'::text AS kind,
+                io.broker_order_id AS mismatch_key,
+                NULL::text AS tables_fp,
+                NULL::text AS orders_fp,
+                NULL::text AS fills_fp,
+                NULL::text AS tx_fp,
+                NULL::text AS rcpt_fp,
+                NULL::text AS events_fp
+              FROM inp_orders AS io
+              LEFT JOIN ev_orders AS ev ON ev.source_event_id = io.source_event_id
+              LEFT JOIN order_check AS oc ON oc.broker_order_id = io.broker_order_id
+              WHERE ev.event_id IS NULL
+                 OR length(ev.event_id) <> 64
+                 OR ltrim(ev.event_id, '0123456789abcdef') <> ''
+                 OR ev.event_kind <> 'ORDER'
+                 OR ev.normalized_content_hash <> io.content_hash
+                 OR oc.exact_ts_count IS DISTINCT FROM 1
+                 OR oc.max_updated_at IS DISTINCT FROM io.source_timestamp
+                 OR oc.exact_ts_event_id IS DISTINCT FROM ev.event_id
+              UNION ALL
+              SELECT
+                'FILL'::text AS kind,
+                ifl.source_event_id AS mismatch_key,
+                NULL::text AS tables_fp,
+                NULL::text AS orders_fp,
+                NULL::text AS fills_fp,
+                NULL::text AS tx_fp,
+                NULL::text AS rcpt_fp,
+                NULL::text AS events_fp
+              FROM unnest(
+                ${fillSourceIds}::text[],
+                ${fillHashes}::text[]
+              ) AS ifl(source_event_id, content_hash)
+              LEFT JOIN ev_fills AS ev ON ev.source_event_id = ifl.source_event_id
+              LEFT JOIN acc_fills AS f ON f.event_id = ev.event_id
+              LEFT JOIN acc_tx AS t ON t.broker_event_id = ev.event_id
+              LEFT JOIN acc_rcpt AS r ON r.broker_event_id = ev.event_id
+              WHERE ev.event_id IS NULL
+                 OR length(ev.event_id) <> 64
+                 OR ltrim(ev.event_id, '0123456789abcdef') <> ''
+                 OR ev.event_kind <> 'FILL'
+                 OR ev.normalized_content_hash <> ifl.content_hash
+                 OR f.event_id IS NULL
+                 OR t.broker_event_id IS NULL
+                 OR r.broker_event_id IS NULL
+              UNION ALL
+              SELECT
+                'FP'::text AS kind,
+                NULL::text AS mismatch_key,
+                'orders'::regclass::oid::text || ':' ||
+                'fills'::regclass::oid::text || ':' ||
+                'broker_events'::regclass::oid::text || ':' ||
+                'accounting_transactions'::regclass::oid::text || ':' ||
+                'accounting_receipts'::regclass::oid::text AS tables_fp,
+                (
+                  SELECT count(*)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
+                  FROM acc_orders
+                ) AS orders_fp,
+                (
+                  SELECT count(*)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
+                  FROM acc_fills
+                ) AS fills_fp,
+                (
+                  SELECT count(*)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
+                  FROM acc_tx
+                ) AS tx_fp,
+                (
+                  SELECT count(*)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' ||
+                    COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text
+                  FROM acc_rcpt
+                ) AS rcpt_fp,
+                ((SELECT count(*) FROM ev_orders) + (SELECT count(*) FROM ev_fills))::text
+                  || ':' || (
+                    COALESCE((SELECT bit_xor(hashtidextended(ctid, xmin::text::bigint)) FROM ev_orders), 0) #
+                    COALESCE((SELECT bit_xor(hashtidextended(ctid, xmin::text::bigint)) FROM ev_fills), 0)
+                  )::text
+                  || ':' || (
+                    COALESCE((SELECT bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)) FROM ev_orders), 0) #
+                    COALESCE((SELECT bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)) FROM ev_fills), 0)
+                  )::text AS events_fp
+            `.pipe(Effect.flatMap(decodeCompleteHistorySteadyStateRows))
+
+            const unmatchedOrderBrokerIds = new Set<string>()
+            const unmatchedFillSourceIds = new Set<string>()
+            let verifiedFps: CompleteHistoryFingerprintRow | undefined
+            for (const row of rows) {
+              if (row.kind === 'ORDER' && row.mismatch_key !== null) {
+                unmatchedOrderBrokerIds.add(row.mismatch_key)
+              } else if (row.kind === 'FILL' && row.mismatch_key !== null) {
+                unmatchedFillSourceIds.add(row.mismatch_key)
+              } else if (
+                row.kind === 'FP' &&
+                row.tables_fp !== null &&
+                row.orders_fp !== null &&
+                row.fills_fp !== null &&
+                row.tx_fp !== null &&
+                row.rcpt_fp !== null &&
+                row.events_fp !== null
+              ) {
+                verifiedFps = {
+                  tables_fp: row.tables_fp,
+                  orders_fp: row.orders_fp,
+                  fills_fp: row.fills_fp,
+                  tx_fp: row.tx_fp,
+                  rcpt_fp: row.rcpt_fp,
+                  events_fp: row.events_fp,
+                }
+              }
+            }
+
+            const fallbackInputs: HistoryEventInput[] = []
             for (const input of inputs) {
               if (input._tag === 'Order') {
-                const current = currentOrders.get(input.order.brokerOrderId)
-                const versionResult = decideOrderVersion(input, current)
-                if (Result.isFailure(versionResult)) {
-                  return yield* liftStoreDecision('ingest', Result.fail(versionResult.failure))
-                }
-                const version = versionResult.success
-                orderVersions.set(input, version._tag)
-                if (version._tag === 'RetainEquivalentOrderVersion') {
-                  // The retained version proves order contents but cannot rule out reuse of the exact REST source ID.
-                  remainingSourceIds.add(input.sourceEventId)
-                  continue
-                }
                 if (
-                  version._tag === 'AcceptOrderVersion' &&
-                  current !== undefined &&
-                  current.source_event_id === input.sourceEventId
+                  candidateOrderBrokerIds.has(input.order.brokerOrderId) &&
+                  !unmatchedOrderBrokerIds.has(input.order.brokerOrderId)
                 ) {
-                  // Query 1 joined orders with broker_events (event_kind = 'ORDER'), proving the unique source row
-                  // and payload presence without re-reading it in Query 2.
-                  bySourceId.set(current.source_event_id, {
-                    event_id: current.event_id,
-                    event_kind: 'ORDER',
-                    content_hash: current.content_hash,
-                    source_event_id: current.source_event_id,
-                    source_sequence: current.source_sequence,
-                    payload_exists: true,
-                    accounting_complete: false,
-                  })
+                  complete.add(input.sourceEventId)
                   continue
                 }
-              }
-              remainingSourceIds.add(input.sourceEventId)
-            }
-
-            const querySourceIds = [...remainingSourceIds]
-            if (querySourceIds.length > 0) {
-              const rows = yield* sql<Record<string, unknown>>`
-                SELECT event.event_id, event.event_kind, event.normalized_content_hash AS content_hash,
-                  event.source_event_id, event.source_sequence::text AS source_sequence,
-                  CASE event.event_kind
-                    WHEN 'ORDER' THEN historical_order.event_id IS NOT NULL
-                    WHEN 'FILL' THEN historical_fill.event_id IS NOT NULL
-                    ELSE false
-                  END AS payload_exists,
-                  (historical_transaction.transaction_id IS NOT NULL
-                    AND historical_receipt.receipt_id IS NOT NULL) AS accounting_complete
-                FROM broker_events AS event
-                LEFT JOIN orders AS historical_order ON historical_order.event_id = event.event_id
-                LEFT JOIN fills AS historical_fill ON historical_fill.event_id = event.event_id
-                LEFT JOIN accounting_transactions AS historical_transaction
-                  ON historical_transaction.broker_event_id = event.event_id
-                LEFT JOIN accounting_receipts AS historical_receipt
-                  ON historical_receipt.broker_event_id = event.event_id
-                WHERE event.broker = ${first.broker}
-                  AND event.account_id = ${first.accountId}
-                  AND event.source_event_id = ANY(${querySourceIds}::text[])
-              `.pipe(Effect.flatMap(decodeHistoryEventRows))
-              for (const row of rows) bySourceId.set(row.source_event_id, row)
-            }
-
-            const complete = new Set<string>()
-            for (const input of inputs) {
-              const row = bySourceId.get(input.sourceEventId)
-              const version = orderVersions.get(input)
-              // A stale non-latest input can only replay an exact durable row.
-              if (version === 'SupersedeOrderVersion' && (row === undefined || latest.has(input))) {
-                return yield* failExecutionStore(
-                  'ingest',
-                  'conflict',
-                  'broker history order is older than the retained provider version',
-                )
-              }
-              if (version === 'RetainEquivalentOrderVersion' && row === undefined) {
+              } else if (
+                candidateFillSourceIds.has(input.sourceEventId) &&
+                !unmatchedFillSourceIds.has(input.sourceEventId)
+              ) {
                 complete.add(input.sourceEventId)
                 continue
               }
-              const decisionResult = decideBrokerEventAppendSingle(input, row)
-              if (Result.isFailure(decisionResult)) {
-                return yield* liftStoreDecision('ingest', Result.fail(decisionResult.failure))
-              }
-              if (decisionResult.success._tag !== 'ReplayBrokerEvent') continue
-              if (row === undefined || !row.payload_exists) {
-                return yield* failExecutionStore('ingest', 'invariant', 'stored broker history payload is missing')
-              }
-              if (input._tag === 'Order' || row.accounting_complete) complete.add(input.sourceEventId)
+              fallbackInputs.push(input)
             }
+
+            if (fallbackInputs.length > 0) {
+              const fallbackLatestOrders = latestOrderInputs.filter(
+                (input) =>
+                  !candidateOrderBrokerIds.has(input.order.brokerOrderId) ||
+                  unmatchedOrderBrokerIds.has(input.order.brokerOrderId),
+              )
+              yield* completeHistorySubset(
+                first.broker,
+                first.accountId,
+                fallbackInputs,
+                fallbackLatestOrders,
+                complete,
+              )
+            }
+
+            if (verifiedFps !== undefined && unmatchedOrderBrokerIds.size === 0 && unmatchedFillSourceIds.size === 0) {
+              const ordersByBrokerOrderId = new Map<string, VerifiedOrderHistoryEntry>()
+              const sourceEventIds: string[] = []
+              for (const input of candidateOrders) {
+                ordersByBrokerOrderId.set(input.order.brokerOrderId, {
+                  sourceEventId: input.sourceEventId,
+                  contentHash: input.contentHash,
+                  sourceTimestamp: input.sourceTimestamp,
+                })
+                sourceEventIds.push(input.sourceEventId)
+              }
+              const fillsBySourceEventId = new Map<string, string>()
+              for (const input of candidateFills) {
+                fillsBySourceEventId.set(input.sourceEventId, input.contentHash)
+                sourceEventIds.push(input.sourceEventId)
+              }
+              setCachedCompleteHistory(cacheKey, {
+                fps: verifiedFps,
+                ordersByBrokerOrderId,
+                fillsBySourceEventId,
+                sourceEventIds,
+              })
+            }
+
             return complete
           }),
         )
@@ -323,6 +805,9 @@ export const makeBrokerEventInterpreter = (
           )
         `
         yield* insertPayload(decision.eventId, input, positionSnapshotId)
+        if (input._tag === 'Order' || input._tag === 'Fill') {
+          completeHistoryCache.delete(`${input.broker}:${input.accountId}`)
+        }
         return { eventId: decision.eventId, sourceSequence, deduplicated: false }
       }),
     )

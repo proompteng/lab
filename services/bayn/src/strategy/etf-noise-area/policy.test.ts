@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { loadSharedJevProtocol } from '../../strategy'
+import { decodeJevProtocol, retainedJevProtocolV44Document } from '../../jev/protocol'
 import { intradayAlphaStrategyIdentity, makeIntradayAlphaPolicy } from '../intraday-alpha/policy'
 import { currentEquityUniverse } from '../intraday-market'
 import {
@@ -67,7 +67,7 @@ describe('ETF Noise Area policy identity', () => {
     expect(defaultEtfNoiseAreaPolicy.symbols.every((symbol) => currentEquityUniverse.symbols.includes(symbol))).toBe(
       true,
     )
-    const retainedV2 = makeIntradayAlphaPolicy(Result.getOrThrow(loadSharedJevProtocol()))
+    const retainedV2 = makeIntradayAlphaPolicy(Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document)))
     expect(Result.getOrThrow(intradayAlphaStrategyIdentity(retainedV2)).strategy.parameterHash).toBe(
       'f632170473534577a59a98c800bca69917b710c3857a68d0c52ec776ebcdd509',
     )

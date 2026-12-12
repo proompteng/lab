@@ -453,11 +453,11 @@ spec:
             - name: TRADING_ROLLBACK_MAX_DRAWDOWN_LIMIT
               value: "0.08"
             - name: LLM_MODEL
-              value: gpt-6.2-sol
+              value: gpt-6.3-astra
             - name: LLM_MODEL_VERSION_LOCK
-              value: gpt-6.2-sol
+              value: gpt-6.3-astra
             - name: LLM_ALLOWED_MODELS
-              value: gpt-6.2-sol
+              value: gpt-6.3-astra
             - name: LLM_ALLOWED_PROMPT_VERSIONS
               value: v1
             - name: LLM_ENABLED
@@ -528,11 +528,11 @@ spec:
             - name: TA_CLICKHOUSE_CONN_TIMEOUT_SECONDS
               value: "10"
             - name: TORGHUT_VERSION
-              value: kargo-sha-98df07fd4beeecb620d8d437078a09c513e7968d
+              value: kargo-sha-6994809b12ffda0102f77c7b5c1f57240779605f
             - name: TORGHUT_COMMIT
-              value: 98df07fd4beeecb620d8d437078a09c513e7968d
+              value: 6994809b12ffda0102f77c7b5c1f57240779605f
             - name: TORGHUT_IMAGE_DIGEST
-              value: sha256:a60acfc12cf5b0c86b3b4f1176f02c0e0203a2ebc4c1deb9be2534467f07234b
+              value: sha256:a888d762dd813cecd9b5a32b6f2e7cca95410f7a0b5ac949d4cba8b9f404c5e7
             - name: TORGHUT_REQUIRED_IMAGE_PLATFORMS
               value: linux/amd64,linux/arm64
             - name: TORGHUT_OBSERVED_IMAGE_PLATFORMS

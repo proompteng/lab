@@ -4,11 +4,18 @@ import { CryptoFeeTierSchema } from '../broker/crypto-fees'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { freezeEvidence } from '../immutable-evidence'
 import { canonicalHashV1Result, canonicalJsonWithHashV1Result } from '../hash'
-import { SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { SymbolSchema, UnsignedMicrosSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { ChartSourceSchema, decodeChartSource } from './chart-evidence'
 import { JevContractError } from './contract'
 import { jevEntryPriceAllowances } from './entry-economics'
-import { JevProtocolSchema, type JevProtocolMaterial } from './protocol'
+import {
+  hasPostStopCooldownProtocol,
+  hasShortBidDepthGateProtocol,
+  isJevProtocolV46,
+  JevProtocolSchema,
+  type JevProtocolMaterial,
+} from './protocol'
+import { TradeAnchoredProposalContextSchema } from './trade-anchored-entry'
 import { WebullEntryContextSchema, verifyWebullEntryContext } from './webull-entry-context'
 import { EquityShortEligibilitySchema, equityShortIsEligible } from '../execution/equity-short'
 import { equityClockSession } from '../equity-hours'
@@ -26,6 +33,11 @@ export const CandidateEntryInferenceInputSchema = Schema.Struct({
     cryptoFeeTier: Schema.NullOr(CryptoFeeTierSchema),
     equityShortEligibility: Schema.optionalKey(EquityShortEligibilitySchema),
     accountId: Schema.optionalKey(Schema.NonEmptyString),
+    displayedBidQuantityAtoms: Schema.optionalKey(UnsignedMicrosSchema),
+    postStopCooldownSides: Schema.optionalKey(
+      Schema.Array(Schema.Literals(['LONG', 'SHORT'])).check(Schema.isUnique()),
+    ),
+    tradeAnchoredContext: Schema.optionalKey(TradeAnchoredProposalContextSchema),
   }),
 })
 export enum EntryAblationSelection {
@@ -74,6 +86,33 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     const session = yield* Schema.decodeUnknownResult(Schema.Struct({ completedBarWindowEndsAt: UtcInstantSchema }))(
       value.numericalState['session'],
     )
+    if (
+      (value.funding.displayedBidQuantityAtoms !== undefined || value.funding.postStopCooldownSides !== undefined) &&
+      !hasPostStopCooldownProtocol(value.protocol)
+    )
+      return yield* Result.fail(
+        new JevContractError({
+          message: 'Bid-depth and post-stop cooldown funding fields require v45 or v46 protocol',
+        }),
+      )
+    if (value.funding.tradeAnchoredContext !== undefined) {
+      const sessionMeta = yield* Schema.decodeUnknownResult(
+        Schema.Struct({ observedAt: UtcInstantSchema, feed: Schema.String }),
+      )(value.numericalState['session'])
+      if (
+        !isJevProtocolV46(value.protocol) ||
+        instrumentMarket(source.symbol) !== MarketKind.Equity ||
+        value.funding.tradeAnchoredContext.feed !== sessionMeta.feed ||
+        value.funding.tradeAnchoredContext.observedAt !== sessionMeta.observedAt ||
+        value.funding.tradeAnchoredContext.quote.bidPriceMicros !== value.funding.bidMicros ||
+        value.funding.tradeAnchoredContext.quote.askPriceMicros !== value.funding.askMicros
+      )
+        return yield* Result.fail(
+          new JevContractError({
+            message: 'Trade-anchored funding context requires v46 equity protocol matching the observed quote',
+          }),
+        )
+    }
     if (value.funding.equityShortEligibility !== undefined) {
       const timing = yield* Schema.decodeUnknownResult(Schema.Struct({ observedAt: UtcInstantSchema }))(
         value.numericalState['session'],
@@ -82,7 +121,10 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
         (value.protocol.schemaVersion !== 'bayn.jev.protocol.v41' &&
           value.protocol.schemaVersion !== 'bayn.jev.protocol.v42' &&
           value.protocol.schemaVersion !== 'bayn.jev.protocol.v43' &&
-          value.protocol.schemaVersion !== 'bayn.jev.protocol.v44') ||
+          value.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
+          value.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
+          value.protocol.schemaVersion !== 'bayn.jev.protocol.v46') ||
+        (hasShortBidDepthGateProtocol(value.protocol) && value.funding.displayedBidQuantityAtoms === undefined) ||
         equityClockSession(timing.observedAt) !== 'regular' ||
         !equityShortIsEligible(
           value.funding.equityShortEligibility,
@@ -127,7 +169,9 @@ export const verifyEntryInferenceSource = (value: EntryInferenceMaterial) =>
     if (
       value.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
       value.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      value.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+      value.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+      value.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+      value.protocol.schemaVersion === 'bayn.jev.protocol.v46'
     ) {
       const allowances = jevEntryPriceAllowances(value.protocol, source.symbol)
       yield* Schema.decodeUnknownResult(

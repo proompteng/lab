@@ -770,7 +770,7 @@ describe('agents controller job-runtime module', () => {
       adapter: {
         type: 'codex-app-server',
         codex: {
-          model: 'gpt-6.2-sol',
+          model: 'gpt-6.3-astra',
           effort: 'high',
           sandbox: 'danger-full-access',
           approval: 'never',

@@ -1,8 +1,8 @@
 import { Result, Schema } from 'effect'
-import { equityClockSession, equityFeatureSegmentStartMs } from '../../equity-hours'
+import { equityFeatureSegmentStartMs } from '../../equity-hours'
 import { strictParseOptions } from '../../schemas'
 import type { IntradayBar } from '../intraday/model'
-import { intradayInstantNanos } from '../intraday/time'
+import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import {
   MarketFeatureFailure,
   MarketFeatureInputSchema,
@@ -212,7 +212,7 @@ export const technicalFeatureMatchesBars = (feature: TechnicalMarketFeature, bar
         bar.universeId !== material.universeId ||
         bar.universeSymbolHash !== material.universeSymbolHash ||
         bar.symbol !== material.symbol ||
-        bar.marketSession !== equityClockSession(bar.eventAt) ||
+        bar.marketSession !== intradayEquityClockSession(bar.eventAt) ||
         !bar.final ||
         reference.eventTimeNanos !== String(intradayInstantNanos(bar.eventAt)) ||
         reference.ingestionTimeNanos !== String(intradayInstantNanos(bar.ingestedAt)) ||

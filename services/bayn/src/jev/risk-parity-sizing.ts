@@ -118,6 +118,20 @@ export const conservativeRiskParitySizingPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(conservativeRiskParitySizingPolicy),
 )
 
+/**
+ * Explicit opt-in sizing mode flag for Jev entry sizing and proposal funding.
+ * Unset / `'equal-notional'` preserves exact v45 equal-notional sizing; `'risk-parity'`
+ * enables inverse-stop-distance sizing with the >= 15 bps post-drift effective stop floor guard.
+ */
+export type EntrySizingMode =
+  | { readonly mode: 'equal-notional' }
+  | {
+      readonly mode: 'risk-parity'
+      readonly policy?: RiskParitySizingPolicy
+    }
+
+export const defaultEntrySizingMode: EntrySizingMode = Object.freeze({ mode: 'equal-notional' })
+
 export const RiskParitySizingCandidateSchema = Schema.Struct({
   side: Schema.Enum(RiskParitySide),
   equityMicros: PositiveMicrosSchema,

@@ -4,6 +4,8 @@ import { Result } from 'effect'
 import { OrderClass, OrderStatus, OrderSide } from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import type { IntentBinding } from '../db/intent-bindings'
+import { canonicalHashV1Result } from '../hash'
+import { reconciledStateHash } from './broker-model'
 import { normalizeSnapshot } from './broker-normalization'
 import { normalizationFixture } from './broker-normalization.test-support'
 
@@ -355,4 +357,82 @@ test('reuses validated order and fill observations across refreshed poll timesta
     stage: 'order',
     error: { _tag: 'ObservationTimeMismatch' },
   })
+})
+
+test('reconciledStateHash on frozen normalized orders matches uncached canonicalHash bit-for-bit', () => {
+  const { snapshot, bindings } = normalizationFixture(25)
+  const normalized = Result.getOrThrow(normalizeSnapshot(snapshot, bindings))
+  const state = {
+    account: normalized.account.account,
+    positions: normalized.positions.positions.map((event) => event.position),
+    positionsObservedAt: normalized.positions.observedAt,
+    orders: normalized.orderEvents.map((event) => event.order),
+    ordersObservedAt: snapshot.history.orders.observedAt,
+    accountingHash: 'a'.repeat(64),
+  }
+  const clonedState = structuredClone(state)
+  const fastHash = Result.getOrThrow(reconciledStateHash(state))
+  const uncachedHash = Result.getOrThrow(reconciledStateHash(clonedState))
+  const expectedBrokerStateHash = Result.getOrThrow(
+    canonicalHashV1Result({
+      schemaVersion: 'bayn.paper-risk-broker-state.v1',
+      account: clonedState.account,
+      positions: clonedState.positions,
+      positionsObservedAt: clonedState.positionsObservedAt,
+      orders: clonedState.orders,
+      ordersObservedAt: clonedState.ordersObservedAt,
+    }),
+  )
+  const expectedStateHash = Result.getOrThrow(
+    canonicalHashV1Result({
+      schemaVersion: 'bayn.paper-risk-reconciled-state.v1',
+      brokerStateHash: expectedBrokerStateHash,
+      accountingHash: clonedState.accountingHash,
+    }),
+  )
+  expect(fastHash).toBe(uncachedHash)
+  expect(fastHash).toBe(expectedStateHash)
+  expect(Object.isFrozen(state.orders[0])).toBe(true)
+})
+
+test('protection child duplicate comparison rejects every single differing field and extra key', () => {
+  const { snapshot, bindings } = normalizationFixture(1)
+  const parent = snapshot.history.orders.rows[0]
+  if (parent === undefined || parent.value.legs?.[0] === undefined) throw new Error('missing bracket parent')
+  const child = parent.value.legs[0]
+  const withIdenticalRow = {
+    ...snapshot,
+    history: {
+      ...snapshot.history,
+      orders: {
+        ...snapshot.history.orders,
+        rows: [parent, { ...parent, value: structuredClone(child) }],
+      },
+    },
+  }
+  expect(Result.isSuccess(normalizeSnapshot(withIdenticalRow, bindings))).toBe(true)
+
+  const mutations: Record<string, unknown>[] = [
+    { symbol: 'MSFT' },
+    { side: child.side === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy },
+    { status: child.status === OrderStatus.Canceled ? OrderStatus.Filled : OrderStatus.Canceled },
+    { filledQuantityAtoms: '1000000000' },
+    { limitPriceMicros: '999999000' },
+    { stopPriceMicros: '888888000' },
+    { unexpectedExtraKey: true },
+  ]
+  for (const patch of mutations) {
+    const mutatedChild = { ...structuredClone(child), ...patch }
+    const conflicting = {
+      ...snapshot,
+      history: {
+        ...snapshot.history,
+        orders: {
+          ...snapshot.history.orders,
+          rows: [parent, { ...parent, value: mutatedChild }],
+        },
+      },
+    }
+    expect(Result.isFailure(normalizeSnapshot(conflicting, bindings))).toBe(true)
+  }
 })

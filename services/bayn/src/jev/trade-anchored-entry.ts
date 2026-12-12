@@ -104,6 +104,66 @@ export const defaultTradeAnchoredEntryPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(defaultTradeAnchoredEntryPolicy),
 )
 
+/**
+ * Explicit opt-in pricing mode flag for Jev entry quotes, proposals, and entry compilation.
+ * Unset / `'quote'` preserves exact v45 quote-based pricing and 5 bps flat spread gate;
+ * `'trade-anchored'` enables free-plan IEX trade-anchored pricing & spread recovery.
+ */
+export type EntryPricingMode =
+  | { readonly mode: 'quote' }
+  | {
+      readonly mode: 'trade-anchored'
+      readonly policy?: TradeAnchoredEntryPolicy
+    }
+
+export const defaultEntryPricingMode: EntryPricingMode = Object.freeze({ mode: 'quote' })
+
+export const TradeAnchoredProposalContextSchema = Schema.Struct({
+  feed: Schema.String,
+  observedAt: UtcSourceTimestampSchema,
+  quote: Schema.Struct({
+    bidPriceMicros: SignedMicrosSchema,
+    askPriceMicros: SignedMicrosSchema,
+    eventAt: UtcSourceTimestampSchema,
+    ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  }),
+  freshTrade: Schema.Struct({
+    priceMicros: SignedMicrosSchema,
+    eventAt: UtcSourceTimestampSchema,
+    ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  }),
+  completedBarClosePriceMicros: Schema.optionalKey(SignedMicrosSchema),
+})
+export type TradeAnchoredProposalContext = typeof TradeAnchoredProposalContextSchema.Type
+
+export const TradeAnchoredQuoteAnchorObservationSchema = Schema.Struct({
+  symbol: SignalRowSymbolSchema,
+  feed: Schema.String,
+  observedAt: UtcSourceTimestampSchema,
+  quote: Schema.Struct({
+    bidPriceMicros: SignedMicrosSchema,
+    askPriceMicros: SignedMicrosSchema,
+    eventAt: UtcSourceTimestampSchema,
+    ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  }),
+  freshTrade: Schema.Struct({
+    priceMicros: SignedMicrosSchema,
+    eventAt: UtcSourceTimestampSchema,
+    ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  }),
+  completedBarClosePriceMicros: SignedMicrosSchema,
+})
+export type TradeAnchoredQuoteAnchorObservation = typeof TradeAnchoredQuoteAnchorObservationSchema.Type
+
+export interface TradeAnchoredQuoteAnchorDecision {
+  readonly admitted: boolean
+  readonly rejectionReason: TradeAnchoredEntryRejectionReason | null
+  readonly anchorPriceMicros: string | null
+  readonly displayedIexSpreadBpsMicros: string | null
+  readonly tradeToCloseDriftBpsMicros: string | null
+  readonly recoveredFromWideIexSpread: boolean
+}
+
 export const TradeAnchoredEntryObservationSchema = Schema.Struct({
   symbol: SignalRowSymbolSchema,
   side: Schema.Enum(TradeAnchoredEntrySide),
@@ -241,6 +301,10 @@ export type IexSpreadRecoveryReport = typeof IexSpreadRecoveryReportSchema.Type
 
 const decodePolicySync = Schema.decodeUnknownSync(TradeAnchoredEntryPolicySchema, strictParseOptions)
 const decodeObservationSync = Schema.decodeUnknownSync(TradeAnchoredEntryObservationSchema, strictParseOptions)
+const decodeQuoteAnchorObservationSync = Schema.decodeUnknownSync(
+  TradeAnchoredQuoteAnchorObservationSchema,
+  strictParseOptions,
+)
 
 export const decodeTradeAnchoredEntryPolicy = (
   input: unknown,
@@ -345,14 +409,32 @@ interface EvaluatedObservation {
   readonly baselineStarved: boolean
 }
 
-const evaluateDecoded = (
-  observation: TradeAnchoredEntryObservation,
+type PreBracketAnchorEvaluation =
+  | {
+      readonly admitted: false
+      readonly rejectionReason: TradeAnchoredEntryRejectionReason
+      readonly metrics: DecisionMetrics
+      readonly baselineStarved: boolean
+    }
+  | {
+      readonly admitted: true
+      readonly bid: bigint
+      readonly ask: bigint
+      readonly anchor: bigint
+      readonly displayedIexSpreadBpsMicros: string
+      readonly tradeToCloseDriftBpsMicros: string
+      readonly wideIexSpread: boolean
+    }
+
+const evaluatePreBracketAnchor = (
+  observation: TradeAnchoredQuoteAnchorObservation,
   policy: TradeAnchoredEntryPolicy,
-  policyHash: string,
-): EvaluatedObservation => {
+): PreBracketAnchorEvaluation => {
   if (observation.feed !== policy.feed) {
     return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.FeedMismatch),
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.FeedMismatch,
+      metrics: {},
       baselineStarved: false,
     }
   }
@@ -361,7 +443,9 @@ const evaluateDecoded = (
   const ask = BigInt(observation.quote.askPriceMicros)
   if (bid <= 0n || ask <= 0n || bid > ask) {
     return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.CrossedOrInvalidQuote),
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.CrossedOrInvalidQuote,
+      metrics: {},
       baselineStarved: false,
     }
   }
@@ -379,7 +463,9 @@ const evaluateDecoded = (
   )
   if (quoteTimeFailure !== null) {
     return {
-      decision: rejectDecision(policyHash, observation, quoteTimeFailure),
+      admitted: false,
+      rejectionReason: quoteTimeFailure,
+      metrics: {},
       baselineStarved: false,
     }
   }
@@ -392,12 +478,9 @@ const evaluateDecoded = (
 
   if (spread * 2n * BPS > BigInt(policy.maximumDisplayedIexSpreadBps) * twiceMidpoint) {
     return {
-      decision: rejectDecision(
-        policyHash,
-        observation,
-        TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling,
-        { displayedIexSpreadBpsMicros },
-      ),
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling,
+      metrics: { displayedIexSpreadBpsMicros },
       baselineStarved: wideIexSpread,
     }
   }
@@ -405,9 +488,9 @@ const evaluateDecoded = (
   const tradePrice = BigInt(observation.freshTrade.priceMicros)
   if (tradePrice <= 0n) {
     return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.InvalidTradePrice, {
-        displayedIexSpreadBpsMicros,
-      }),
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.InvalidTradePrice,
+      metrics: { displayedIexSpreadBpsMicros },
       baselineStarved: wideIexSpread,
     }
   }
@@ -425,16 +508,18 @@ const evaluateDecoded = (
   )
   if (tradeTimeFailure !== null) {
     return {
-      decision: rejectDecision(policyHash, observation, tradeTimeFailure, { displayedIexSpreadBpsMicros }),
+      admitted: false,
+      rejectionReason: tradeTimeFailure,
+      metrics: { displayedIexSpreadBpsMicros },
       baselineStarved: wideIexSpread,
     }
   }
 
   if (tradePrice < bid || tradePrice > ask) {
     return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.TradeOutsideQuoteEnvelope, {
-        displayedIexSpreadBpsMicros,
-      }),
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.TradeOutsideQuoteEnvelope,
+      metrics: { displayedIexSpreadBpsMicros },
       baselineStarved: wideIexSpread,
     }
   }
@@ -442,9 +527,9 @@ const evaluateDecoded = (
   const barClose = BigInt(observation.completedBarClosePriceMicros)
   if (barClose <= 0n) {
     return {
-      decision: rejectDecision(policyHash, observation, TradeAnchoredEntryRejectionReason.InvalidBarClosePrice, {
-        displayedIexSpreadBpsMicros,
-      }),
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.InvalidBarClosePrice,
+      metrics: { displayedIexSpreadBpsMicros },
       baselineStarved: wideIexSpread,
     }
   }
@@ -453,15 +538,69 @@ const evaluateDecoded = (
   const tradeToCloseDriftBpsMicros = asBpsMicrosString(tradeToCloseAbsDiff, barClose)
   if (tradeToCloseAbsDiff * BPS > BigInt(policy.maximumTradeToBarCloseDriftBps) * barClose) {
     return {
-      decision: rejectDecision(
-        policyHash,
-        observation,
-        TradeAnchoredEntryRejectionReason.TradeToBarCloseDriftExceedsCap,
-        { displayedIexSpreadBpsMicros, tradeToCloseDriftBpsMicros },
-      ),
+      admitted: false,
+      rejectionReason: TradeAnchoredEntryRejectionReason.TradeToBarCloseDriftExceedsCap,
+      metrics: { displayedIexSpreadBpsMicros, tradeToCloseDriftBpsMicros },
       baselineStarved: wideIexSpread,
     }
   }
+
+  return {
+    admitted: true,
+    bid,
+    ask,
+    anchor: tradePrice,
+    displayedIexSpreadBpsMicros,
+    tradeToCloseDriftBpsMicros,
+    wideIexSpread,
+  }
+}
+
+/**
+ * Evaluates pre-bracket trade-anchored IEX quote eligibility (feed, quote/trade freshness,
+ * spread <= sanity ceiling, trade inside displayed [bid, ask], and trade-to-bar-close drift cap).
+ * Used for opt-in batch candidate screening prior to proposal bracket/stop-floor evaluation.
+ */
+export const evaluateTradeAnchoredQuoteAnchor = (input: {
+  readonly observation: unknown
+  readonly policy?: unknown
+}): TradeAnchoredQuoteAnchorDecision => {
+  const policy = decodePolicySync(input.policy ?? defaultTradeAnchoredEntryPolicy)
+  const observation = decodeQuoteAnchorObservationSync(input.observation)
+  const evaluated = evaluatePreBracketAnchor(observation, policy)
+  if (!evaluated.admitted) {
+    return {
+      admitted: false,
+      rejectionReason: evaluated.rejectionReason,
+      anchorPriceMicros: null,
+      displayedIexSpreadBpsMicros: evaluated.metrics.displayedIexSpreadBpsMicros ?? null,
+      tradeToCloseDriftBpsMicros: evaluated.metrics.tradeToCloseDriftBpsMicros ?? null,
+      recoveredFromWideIexSpread: false,
+    }
+  }
+  return {
+    admitted: true,
+    rejectionReason: null,
+    anchorPriceMicros: evaluated.anchor.toString(),
+    displayedIexSpreadBpsMicros: evaluated.displayedIexSpreadBpsMicros,
+    tradeToCloseDriftBpsMicros: evaluated.tradeToCloseDriftBpsMicros,
+    recoveredFromWideIexSpread: evaluated.wideIexSpread,
+  }
+}
+
+const evaluateDecoded = (
+  observation: TradeAnchoredEntryObservation,
+  policy: TradeAnchoredEntryPolicy,
+  policyHash: string,
+): EvaluatedObservation => {
+  const preBracket = evaluatePreBracketAnchor(observation, policy)
+  if (!preBracket.admitted) {
+    return {
+      decision: rejectDecision(policyHash, observation, preBracket.rejectionReason, preBracket.metrics),
+      baselineStarved: preBracket.baselineStarved,
+    }
+  }
+  const { bid, ask, anchor, displayedIexSpreadBpsMicros, tradeToCloseDriftBpsMicros, wideIexSpread } = preBracket
 
   const stop = BigInt(observation.stopPriceMicros)
   const takeProfit = BigInt(observation.takeProfitPriceMicros)
@@ -479,7 +618,6 @@ const evaluateDecoded = (
     }
   }
 
-  const anchor = tradePrice
   const anchorPriceMicros = anchor.toString()
   const offsetBps = BigInt(policy.maximumEntryLimitOffsetBps)
 

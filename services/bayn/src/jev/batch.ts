@@ -42,6 +42,7 @@ export enum JevSourceExclusion {
 export enum JevEntryExclusion {
   Spread = 'spread',
   DisplayedSize = 'displayed-size',
+  PostStopCooldown = 'post-stop-cooldown',
 }
 
 export enum JevBatchPlanVersion {
@@ -373,7 +374,9 @@ export const usablePreparedJevBatchInferences = (
       !plan.candidates.every(
         (candidate) =>
           candidate.status === JevCandidatePlanStatus.Excluded &&
-          (candidate.reason === JevEntryExclusion.Spread || candidate.reason === JevEntryExclusion.DisplayedSize),
+          (candidate.reason === JevEntryExclusion.Spread ||
+            candidate.reason === JevEntryExclusion.DisplayedSize ||
+            candidate.reason === JevEntryExclusion.PostStopCooldown),
       )
     )
       return yield* invalid('No Jev candidate has usable inference evidence', JevAvailabilityReason.NoUsableCandidates)
@@ -403,8 +406,10 @@ const hashJevBatchQuestionSet = (
       const input = candidate.request.request
       const { protocol } = input
       const usesBoxes =
-        protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v40'
@@ -427,7 +432,9 @@ const hashJevBatchQuestionSet = (
             ? { status: 'OMITTED_BY_POLICY', selectionPolicy: input.selectionPolicy }
             : protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
                 protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v44'
+                protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+                protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+                protocol.schemaVersion === 'bayn.jev.protocol.v46'
               ? {
                   ...symmetricEntryJudgmentPolicy,
                   model: protocol.model,

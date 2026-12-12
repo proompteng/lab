@@ -946,7 +946,10 @@ test('opens composer menus above the picker and supports keyboard selection on d
   await model.press('ArrowUp')
   const menu = page.getByRole('listbox')
   await expect(menu).toBeVisible()
-  await expect(page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('option', { name: 'GPT-6.3-Astra', exact: true })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
   const triggerBounds = (await model.boundingBox())!
   const menuBounds = (await menu.boundingBox())!
   expect(menuBounds.y + menuBounds.height).toBeLessThan(triggerBounds.y)
@@ -1005,7 +1008,7 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   const tengri = desktopWindow(page, 'Tengri')
   const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
   const reasoning = tengri.getByRole('combobox', { name: 'Reasoning effort' })
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.2 Sol')
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
   await expect(model).toBeEnabled()
   await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('High')
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Read the workspace')
@@ -1013,12 +1016,12 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   await expect
     .poll(() => mock.calls('send-turn')[0])
     .toMatchObject({
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       reasoningEffort: 'high',
       text: 'Read the workspace',
     })
   expect(mock.calls('create-thread')[0]).toMatchObject({
-    model: 'gpt-6.2-sol',
+    model: 'gpt-6.3-astra',
     reasoningEffort: 'high',
   })
   await expect(model).toBeDisabled()
@@ -1038,8 +1041,9 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
     rawJson: '{"params":{"turn":{"id":"turn-1","status":"completed"}}}',
   })
   await expect(model).toBeEnabled()
+  await selectOption(page, reasoning, 'Persistent')
   await page.reload()
-  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('High')
+  await expect(reasoning.locator('[data-slot="select-value"]')).toHaveText('Persistent')
   await expect(reasoning).toBeEnabled()
   await expect
     .poll(() => mock.calls('resume-thread').at(-1))
@@ -1049,6 +1053,7 @@ test('selects and persists Codex models and reasoning for subsequent turns', asy
   await reasoning.click()
   await expect(page.getByRole('listbox')).toBeVisible()
   await expect(page.getByRole('option', { name: 'High', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('option', { name: 'Persistent', exact: true })).toHaveCount(0)
   await page.keyboard.press('Escape')
   await expect(page.getByRole('listbox')).toHaveCount(0)
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Use the selected model')
@@ -1096,7 +1101,7 @@ for (const savedThread of [false, true]) {
       await tengri.getByRole('button', { name: 'Send message' }).click()
       await expect
         .poll(() => mock.calls('send-turn').at(-1))
-        .toMatchObject({ model: 'gpt-6.2-sol', reasoningEffort: 'high', text: 'Use the selected settings' })
+        .toMatchObject({ model: 'gpt-6.3-astra', reasoningEffort: 'high', text: 'Use the selected settings' })
       expect(mock.calls('create-thread').length > 0).toBe(!savedThread)
     })
   }
@@ -1422,7 +1427,7 @@ for (const unavailable of ['model', 'effort']) {
     await expect(tengri.getByRole('button', { name: 'Send message' })).toBeDisabled()
     const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
     await expect(model).toBeEnabled()
-    if (unavailable === 'model') await selectOption(page, model, 'GPT-6.2 Sol')
+    if (unavailable === 'model') await selectOption(page, model, 'GPT-6.3-Astra')
     const reasoning = tengri.getByRole('combobox', { name: 'Reasoning effort' })
     await expect(reasoning).toBeEnabled()
     await selectOption(page, reasoning, 'Low')
@@ -1431,7 +1436,7 @@ for (const unavailable of ['model', 'effort']) {
     await expect
       .poll(() => mock.calls('send-turn')[0])
       .toMatchObject({
-        model: unavailable === 'model' ? 'gpt-6.2-sol' : 'gpt-5.6-luna',
+        model: unavailable === 'model' ? 'gpt-6.3-astra' : 'gpt-5.6-luna',
         reasoningEffort: 'low',
       })
   })
@@ -1442,7 +1447,7 @@ test('keeps an unavailable default visible until the user selects an available m
   const tengri = desktopWindow(page, 'Tengri')
   const model = tengri.getByRole('combobox', { name: 'Model', exact: true })
   await expect(tengri.getByRole('alert')).toContainText('This model is unavailable')
-  await expect(model.locator('[data-slot="select-value"]')).toHaveText('gpt-6.2-sol (unavailable)')
+  await expect(model.locator('[data-slot="select-value"]')).toHaveText('gpt-6.3-astra (unavailable)')
   await tengri.getByRole('textbox', { name: 'Message your agent' }).fill('Read the workspace')
   await expect(tengri.getByRole('button', { name: 'Send message' })).toBeDisabled()
   await selectOption(page, model, 'GPT-5.6 Luna')

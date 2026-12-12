@@ -693,11 +693,13 @@ export const readObserveDecisionFacts = <R>(
         message: 'Unresolved broker mutations prevent Jev entry',
       })
     const concurrentEntry = isIntradayAlphaRuntime(input.strategy)
+    const stoppedSides = reconciliation.sessionStoppedSides ?? []
     const portfolio = yield* Effect.fromResult(
       decodeJevPortfolio({
         purpose: JevPurpose.Entry,
         brokerState: reconciliation.brokerState,
         ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
+        ...(stoppedSides.length > 0 ? { sessionStoppedSides: stoppedSides } : {}),
       }),
     ).pipe(
       Effect.mapError((cause) =>
@@ -991,11 +993,13 @@ const compileObserveStrategyDecision = <R>(
       pricingReconciliation?.reconciliation ??
       (yield* input.reconcile.pipe(Effect.mapError(reconciliationOperationalError)))
     const concurrentEntry = isIntradayAlphaRuntime(input.strategy)
+    const refreshedStoppedSides = reconciliation.sessionStoppedSides ?? []
     yield* Effect.fromResult(
       decodeJevPortfolio({
         purpose: JevPurpose.Entry,
         brokerState: reconciliation.brokerState,
         ...(concurrentEntry ? { concurrentDisjointPositions: true as const } : {}),
+        ...(refreshedStoppedSides.length > 0 ? { sessionStoppedSides: refreshedStoppedSides } : {}),
       }),
     )
     if (reconciliation.riskContext.unknownMutationCount !== 0)
