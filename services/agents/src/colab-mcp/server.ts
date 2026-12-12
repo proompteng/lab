@@ -32,6 +32,7 @@ type AuditEvent = McpRunIdentity & {
   status: ColabToolCallStatus
   errorCode: ColabErrorCode | 'NONE'
   durationMs: number
+  upstream429s?: number
 }
 
 const json = (body: unknown, status = 200, headers?: Record<string, string>) =>
@@ -40,18 +41,17 @@ const json = (body: unknown, status = 200, headers?: Record<string, string>) =>
     headers: { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers },
   })
 
-const rpcError = (id: RequestId | null, code: number, message: string, reason?: string, errorCode?: ColabErrorCode) =>
-  json({
-    jsonrpc: '2.0',
-    id,
-    error: {
-      code,
-      message,
-      ...(reason || errorCode
-        ? { data: { ...(reason ? { code: reason } : {}), ...(errorCode ? { errorCode } : {}) } }
-        : {}),
-    },
-  })
+const rpcError = (
+  id: RequestId | null,
+  code: number,
+  message: string,
+  data?: { code: string; errorCode?: ColabErrorCode; retryAfterSeconds?: number },
+) =>
+  json(
+    { jsonrpc: '2.0', id, error: { code, message, data } },
+    200,
+    data?.retryAfterSeconds ? { 'retry-after': String(data.retryAfterSeconds) } : {},
+  )
 
 export const createColabGatewayHandler = (options: {
   verify: (token: string) => Promise<McpRunIdentity>
@@ -129,7 +129,11 @@ export const createColabGatewayHandler = (options: {
     if (protocolVersion && !SUPPORTED_PROTOCOL_VERSIONS.includes(protocolVersion)) {
       return json({ error: 'unsupported_protocol_version' }, 400)
     }
+    let upstream429s = 0
     const context = {
+      onHttp429: () => {
+        upstream429s++
+      },
       signal:
         method === 'tools/call'
           ? AbortSignal.any([request.signal, AbortSignal.timeout(COLAB_TOOL_TIMEOUT_MS + COLAB_QUOTA_WAIT_TIMEOUT_MS)])
@@ -200,17 +204,28 @@ export const createColabGatewayHandler = (options: {
       status = 'rpc_error'
       if (error instanceof ColabError) {
         errorCode = error.errorCode
-        return rpcError(id, -32000, error.message, error.code, error.errorCode)
+        return rpcError(id, -32000, error.message, {
+          code: error.code,
+          errorCode: error.errorCode,
+          retryAfterSeconds: error.retryAfterSeconds,
+        })
       }
       errorCode = context.signal.aborted
         ? context.signal.reason?.name === 'TimeoutError'
           ? 'DEADLINE_EXCEEDED'
           : 'CANCELLED'
         : 'UPSTREAM_ERROR'
-      return rpcError(id, -32000, 'Colab MCP request failed.', 'colab_request_failed')
+      return rpcError(id, -32000, 'Colab MCP request failed.', { code: 'colab_request_failed' })
     } finally {
       if (method === 'tools/call') recordColabMcpToolCall(tool, status, errorCode)
-      options.audit?.({ ...identity, tool, status, errorCode, durationMs: Math.round(performance.now() - started) })
+      options.audit?.({
+        ...identity,
+        tool,
+        status,
+        errorCode,
+        durationMs: Math.round(performance.now() - started),
+        ...(upstream429s ? { upstream429s } : {}),
+      })
     }
   }
 }
