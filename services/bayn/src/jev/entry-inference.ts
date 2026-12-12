@@ -1,7 +1,8 @@
 import type { ChartStageInferenceSchema, ChartStageUsageSchema } from './chart-stage-contract'
-import { Context, Data, type Effect, Result } from 'effect'
+import { Context, Data, type Effect, Option, Result, Schema } from 'effect'
 
 import type { OperationalError } from '../errors'
+import { instrumentMarket, MarketKind } from '../instruments'
 import { makeNativeChartEvidence, type NativeChartEvidence } from './chart-evidence'
 import type { PreparedChartRequest } from './chart-questions'
 import {
@@ -28,6 +29,7 @@ import {
 } from './entry-inference-input'
 import { makeEntrySourceCandidates, makeEntryProposals, EntrySetup, ProposalRejection } from './entry-proposals'
 import { makeEntryJudgmentRequest } from './entry-questions'
+import { hasPostStopCooldownProtocol, isJevProtocolV45, isJevProtocolV46 } from './protocol'
 import type { JevProviderDiagnostics } from './provider-diagnostics'
 
 export type VisualFailureEvidence = {
@@ -223,25 +225,49 @@ export const evaluateEntrySourceFeasibility = (
         resistanceBarCount: 0,
         baseWindowCount: 0,
       } satisfies EntrySourceFeasibility
-    const candidates = yield* makeEntrySourceCandidates({
-      chart,
-      economics,
-      protocol: input.protocol,
-      bidMicros: BigInt(input.funding.bidMicros),
-    })
+    const v45 = isJevProtocolV45(input.protocol)
+    const v46 = isJevProtocolV46(input.protocol)
+    const isV46Equity = v46 && instrumentMarket(chart.symbol) === MarketKind.Equity
+    const cooldownSides = hasPostStopCooldownProtocol(input.protocol) ? (input.funding.postStopCooldownSides ?? []) : []
+    const longBlocked = cooldownSides.includes('LONG')
+    const shortBlocked = cooldownSides.includes('SHORT')
+    const candidates = longBlocked
+      ? { supportBarIds: [] as readonly string[], resistanceBarIds: [] as readonly string[], baseWindows: [] as const }
+      : yield* makeEntrySourceCandidates({
+          chart,
+          economics,
+          protocol: input.protocol,
+          bidMicros: BigInt(input.funding.bidMicros),
+          ...(isV46Equity
+            ? {
+                capitalMicros: input.funding.capitalMicros,
+                ...(input.funding.tradeAnchoredContext === undefined
+                  ? {}
+                  : { tradeAnchoredContext: input.funding.tradeAnchoredContext }),
+              }
+            : {}),
+        })
     const shortEnabled =
       input.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
       input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
       input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+      v45 ||
+      v46
     const shortFeasible =
-      shortEnabled && input.funding.equityShortEligibility !== undefined
+      shortEnabled && !shortBlocked && input.funding.equityShortEligibility !== undefined
         ? yield* mayHaveFundableShortSource({
             chart,
             protocol: input.protocol,
             bidMicros: BigInt(input.funding.bidMicros),
             askMicros: BigInt(input.funding.askMicros),
             capitalMicros: input.funding.capitalMicros,
+            ...(input.funding.displayedBidQuantityAtoms === undefined
+              ? {}
+              : { displayedBidQuantityAtoms: BigInt(input.funding.displayedBidQuantityAtoms) }),
+            ...(isV46Equity && input.funding.tradeAnchoredContext !== undefined
+              ? { tradeAnchoredContext: input.funding.tradeAnchoredContext }
+              : {}),
           })
         : false
     const feasible =
@@ -305,8 +331,26 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
       capitalMicros: input.funding.capitalMicros,
       cryptoFeeTier: input.funding.cryptoFeeTier,
     })
-    const evaluation =
-      economics === null
+    const v45 = isJevProtocolV45(input.protocol)
+    const v46 = isJevProtocolV46(input.protocol)
+    const isV46Equity = v46 && instrumentMarket(chart.symbol) === MarketKind.Equity
+    const observedAt = Option.getOrUndefined(
+      Schema.decodeUnknownOption(Schema.Struct({ observedAt: Schema.String }))(input.numericalState['session']).pipe(
+        Option.map((session) => session.observedAt),
+      ),
+    )
+    const cooldownSides = hasPostStopCooldownProtocol(input.protocol) ? (input.funding.postStopCooldownSides ?? []) : []
+    const longBlocked = cooldownSides.includes('LONG')
+    const shortBlocked = cooldownSides.includes('SHORT')
+    const evaluation = longBlocked
+      ? {
+          proposals: [],
+          rejections: [EntrySetup.SupportRecovery, EntrySetup.BaseBreakout].map((setup) => ({
+            setup,
+            reason: ProposalRejection.PostStopCooldown,
+          })),
+        }
+      : economics === null
         ? {
             proposals: [],
             rejections: [EntrySetup.SupportRecovery, EntrySetup.BaseBreakout].map((setup) => ({
@@ -320,14 +364,25 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
             economics,
             protocol: input.protocol,
             bidMicros: BigInt(input.funding.bidMicros),
+            ...(isV46Equity
+              ? {
+                  capitalMicros: input.funding.capitalMicros,
+                  ...(input.funding.tradeAnchoredContext === undefined
+                    ? {}
+                    : { tradeAnchoredContext: input.funding.tradeAnchoredContext }),
+                  ...(observedAt === undefined ? {} : { evaluatedAt: observedAt }),
+                }
+              : {}),
           })
     const symmetric =
       input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
       input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v44'
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+      v45 ||
+      v46
     const shortEnabled = input.protocol.schemaVersion === 'bayn.jev.protocol.v41' || symmetric
     const shortProposals =
-      shortEnabled && input.funding.equityShortEligibility !== undefined
+      shortEnabled && !shortBlocked && input.funding.equityShortEligibility !== undefined
         ? yield* makeShortEntryProposals({
             chart,
             assessments,
@@ -335,6 +390,17 @@ export const deriveEntryDispositionForChart = <A extends ChartAssessmentsMateria
             bidMicros: BigInt(input.funding.bidMicros),
             askMicros: BigInt(input.funding.askMicros),
             capitalMicros: input.funding.capitalMicros,
+            ...(input.funding.displayedBidQuantityAtoms === undefined
+              ? {}
+              : { displayedBidQuantityAtoms: BigInt(input.funding.displayedBidQuantityAtoms) }),
+            ...(isV46Equity
+              ? {
+                  ...(input.funding.tradeAnchoredContext === undefined
+                    ? {}
+                    : { tradeAnchoredContext: input.funding.tradeAnchoredContext }),
+                  ...(observedAt === undefined ? {} : { evaluatedAt: observedAt }),
+                }
+              : {}),
           })
         : []
     const nativeEvaluation = { ...evaluation, proposals: [...evaluation.proposals, ...shortProposals] }

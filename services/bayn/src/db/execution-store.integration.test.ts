@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 
 import { NodeServices } from '@effect/platform-node'
 import { PgClient, PgMigrator } from '@effect/sql-pg'
@@ -6,6 +6,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, Redacted, 
 import type { Statement } from 'effect/sql/Statement'
 
 import {
+  orderObservation,
   orderSourceContentHashResult,
   sourceTimestamp,
   type BrokerEventInput,
@@ -14,6 +15,7 @@ import {
   type PositionSnapshotInput,
 } from '../broker/observations'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
+import { makeStrategyProtocolHashResult } from '../contracts'
 import type { RuntimeConfig } from '../config/model'
 import { operationalError, type OperationalError } from '../errors'
 import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
@@ -21,17 +23,20 @@ import {
   AccountStatus,
   Authority,
   Broker,
+  DiscrepancyKind,
   KillState,
   OrderSide,
   OrderStatus,
   OrderType,
   ReconciliationStatus,
   TimeInForce,
+  type AccountSnapshot,
 } from '../execution/contracts'
 import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { executionMandateFailureRestrictionPrefix } from '../execution/mandate'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { Journal, type JournalService } from '../ledger'
+import { makeBrokerEventInterpreter } from './execution-store/broker-events'
 import { makeExecutionPersistence } from './execution-store/postgres'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
@@ -39,7 +44,8 @@ import {
   type PostgresTestDatabase,
   type PostgresTestTemplate,
 } from '../testing/postgres-template.test-support'
-import { config as fixtureConfig } from '../testing/runtime-fixtures'
+import { config as fixtureConfig, provenance } from '../testing/runtime-fixtures'
+import { overnightFees } from '../testing/overnight-fees.test-support'
 import {
   AuthorityGenerationStore,
   AuthorityRestrictionStore,
@@ -60,9 +66,14 @@ import { brokerFeeLedgerPlan } from '../accounting/domain'
 import { hashLedgerPlanResult } from '../ledger-plan'
 import type { LedgerPlan } from '../ledger-plan'
 import { reportedCashMicros } from '../broker/alpaca/cash-reporting'
-import { BrokerRead, type BrokerReadShape, type FeeActivity } from '../broker/alpaca/model'
+import {
+  BrokerRead,
+  OrderStatus as AlpacaOrderStatus,
+  type BrokerReadShape,
+  type FeeActivity,
+} from '../broker/alpaca/model'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
-import type { Observed } from '../simulation-reconciliation/broker-reconciler-model'
+import type { Observed, StableBrokerSnapshot } from '../simulation-reconciliation/broker-reconciler-model'
 import { persistStableSnapshot } from '../simulation-reconciliation/broker-persistence'
 import { ReconciliationClock, runOnce } from '../reconciler'
 import {
@@ -189,6 +200,106 @@ const flatAccountEvent = (): Extract<BrokerEventInput, { readonly _tag: 'Account
   }
 }
 
+const overnightGrant = (config: RuntimeConfig, at: string) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient
+    const generationHash = hash('overnight-fees')
+    const store = yield* makeExecutionPersistence(
+      { ...config, alpaca: { expectedAccountId: accountId, authorityGenerationHash: generationHash } },
+      { now: sql`${at}::timestamptz` },
+    )
+    const observe = yield* store.authorityGeneration.readOrInitializeObserveAuthority({
+      generationHash,
+      maximum: Authority.Observe,
+    })
+    const planHash = hash('research-plan')
+    const { strategy } = provenance
+    const activate = store.capitalGrantLifecycle.activateResearchCapitalGrant(
+      {
+        schemaVersion: 'bayn.research-paper-grant-proof.v1',
+        grant: { _tag: 'Research', planHash },
+        activationSourceRevision: provenance.sourceRevision,
+        activationImageRepository: provenance.image.repository,
+        activationImageDigest: provenance.image.digest,
+        strategyName: strategy.name,
+        strategyBehaviorHash: strategy.behaviorHash,
+        strategyParameterHash: strategy.parameterHash,
+        strategyParameterSchemaVersion: strategy.parameterSchemaVersion,
+        strategyProtocolHash: Result.getOrThrow(makeStrategyProtocolHashResult(strategy)),
+        accountId,
+        brokerIdentityHash: brokerIdentity.identityHash,
+        riskPolicyHash: hash('risk'),
+        proofPlanHash: planHash,
+      },
+      generationHash,
+    )
+    return { observe, activate }
+  })
+
+const overnightFeePass = (
+  scenario: (typeof overnightFees)[number],
+  at: string,
+  cashMicros: string,
+  complete = Effect.void,
+) => {
+  const { snapshot } = observedBrokerSnapshotFixture(accountId, at)
+  const first = at === scenario.accountAt
+  const evidence = (name: string, observedAt = at) => ({
+    requestId: name,
+    contentHash: hash(`${name}:${observedAt}`),
+    observedAt,
+    status: 200,
+  })
+  const fees =
+    at < scenario.accountAt
+      ? []
+      : scenario.debits.map((netAmountMicros, index) => ({
+          value: { accountId, activityId: `${scenario.date}::fee-${index}`, date: scenario.date, netAmountMicros },
+          evidence: evidence('fees', first ? scenario.firstSeen : at),
+        }))
+  const cut: StableBrokerSnapshot = {
+    ...snapshot,
+    account: {
+      value: {
+        ...snapshot.account.value,
+        cashReportingQuantumMicros: cashMicros.endsWith('0000') ? '10000' : '1',
+        cashMicros,
+        buyingPowerMicros: cashMicros,
+        equityMicros: cashMicros,
+      },
+      evidence: evidence('account'),
+    },
+    positions: { ...snapshot.positions, evidence: evidence('positions') },
+    history: { ...snapshot.history, fees },
+  }
+  const unexpected = Effect.die('unexpected read outside the projected fee cut')
+  const fresh: BrokerReadShape = {
+    account: unexpected,
+    positions: unexpected,
+    orders: () => unexpected,
+    feeActivities: () => unexpected,
+    fillActivities: () => unexpected,
+    accountConfiguration: unexpected,
+    assetBySymbol: () => unexpected,
+    orderById: () => unexpected,
+    orderByClientId: () => unexpected,
+    marketCalendar: () => unexpected,
+  }
+  return runOnce.pipe(
+    Effect.provideService(BrokerRead, {
+      ...fresh,
+      projection: {
+        fresh,
+        invalidate: unexpected,
+        reconciliationSnapshot: Effect.succeed({ snapshot: cut, complete }),
+        submissionSnapshot: () => unexpected,
+        withMutation: (effect) => effect,
+      },
+    }),
+    Effect.provideService(ReconciliationClock, Effect.succeed(first ? scenario.passAt : at)),
+  )
+}
+
 const order = () => ({
   schemaVersion: 'bayn.order.v3' as const,
   accountId,
@@ -218,6 +329,16 @@ const orderEvent = (): Extract<BrokerEventInput, { readonly _tag: 'Order' }> => 
     order: observedOrder,
   }
 }
+
+const versionedOrderEvent = (updatedAt: string, value: ReturnType<typeof orderEvent>['order'] = order()) => ({
+  ...orderEvent(),
+  sourceEventId: `order:${value.brokerOrderId}:${updatedAt}`,
+  sourceTimestamp: Result.getOrThrow(sourceTimestamp(updatedAt)),
+  contentHash: Result.getOrThrow(orderSourceContentHashResult(value, updatedAt)),
+  occurredAt: `${updatedAt.slice(0, 23)}Z`,
+  observedAt: value.observedAt,
+  order: value,
+})
 
 const positionEvent = (
   sourceHash: string,
@@ -325,13 +446,15 @@ const ingestReconciliationCut = (openPosition: boolean, ledgerPostingRequired: b
 
 const tracePostgresCommits = () => {
   const commits: string[] = []
+  const leaseChecks: string[] = []
   const tracer = Tracer.make({
     span(options) {
       if (options.name === 'bayn.postgres.commit') commits.push(options.name)
+      if (options.name === 'bayn.postgres.writer-lease.check') leaseChecks.push(options.name)
       return new Tracer.NativeSpan(options)
     },
   })
-  return { commits, tracer }
+  return { commits, leaseChecks, tracer }
 }
 
 const committedPreparationCounts = Effect.scoped(
@@ -635,52 +758,126 @@ describePostgres('PostgreSQL execution persistence', () => {
   })
 
   test.each([
-    { name: 'with a nonzero nanosecond tail', retainedTimestamp: '2026-08-28T14:31:01.000900123Z' },
-    { name: 'with a zero nanosecond tail', retainedTimestamp: '2026-08-28T14:31:01.000900000Z' },
+    { name: 'with a nonzero nanosecond tail', retainedTimestamp: '2026-08-28T14:30:59.000900123Z' },
+    { name: 'with a zero nanosecond tail', retainedTimestamp: '2026-08-28T14:30:59.000900000Z' },
   ])('treats a matching REST microsecond order as the retained stream nanosecond version $name', async (fixture) => {
+    const restTimestamp = '2026-08-28T14:30:59.000900Z'
+    const retainedOrder = { ...order(), orderType: OrderType.Limit, limitPriceMicros: '100000000' }
+    const retained = versionedOrderEvent(fixture.retainedTimestamp, retainedOrder)
+    const rest = versionedOrderEvent(restTimestamp, retainedOrder)
     const result = await runtime.runPromise(
       Effect.gen(function* () {
         const events = yield* BrokerEventStore
         const sql = yield* PgClient.PgClient
-        const restTimestamp = '2026-08-28T14:31:01.000900Z'
-        const retainedOrder = { ...order(), observedAt: '2026-08-28T14:31:01.000Z' }
-        const retained = {
-          ...orderEvent(),
-          sourceEventId: `order:${retainedOrder.brokerOrderId}:${fixture.retainedTimestamp}`,
-          sourceTimestamp: fixture.retainedTimestamp,
-          contentHash: Result.getOrThrow(orderSourceContentHashResult(retainedOrder, fixture.retainedTimestamp)),
-          occurredAt: retainedOrder.observedAt,
-          observedAt: retainedOrder.observedAt,
-          order: retainedOrder,
-        }
-        const rest = {
-          ...retained,
-          sourceEventId: `order:${retainedOrder.brokerOrderId}:${restTimestamp}`,
-          sourceTimestamp: '2026-08-28T14:31:01.000900000Z',
-          contentHash: Result.getOrThrow(orderSourceContentHashResult(retainedOrder, restTimestamp)),
-        }
         const receipt = yield* events.ingest(retained)
         const complete = yield* events.completeHistory([rest])
         const replay = yield* events.ingest(rest)
-        const conflict = yield* events
-          .completeHistory([{ ...rest, order: { ...rest.order, status: OrderStatus.Canceled } }])
-          .pipe(Effect.flip)
+        const conflicts = yield* Effect.forEach(
+          [{ status: OrderStatus.Canceled }, { quantityAtoms: '4000000000' }, { limitPriceMicros: '101000000' }],
+          (change) =>
+            events
+              .completeHistory([versionedOrderEvent(restTimestamp, { ...retainedOrder, ...change })])
+              .pipe(Effect.flip),
+        )
         const rows = yield* sql`
           SELECT observed.status, observed.broker_updated_at
           FROM orders AS observed JOIN broker_events AS event USING (event_id)
           WHERE observed.account_id = ${accountId} AND observed.broker_order_id = ${retainedOrder.brokerOrderId}
           ORDER BY event.source_sequence
         `
-        return { receipt, complete, replay, conflict, rows }
+        return { receipt, complete, replay, conflicts, rows }
       }),
     )
-    expect(result.complete.size).toBe(0)
+    expect(result.complete).toEqual(new Set([rest.sourceEventId]))
     expect(result.replay).toEqual({ ...result.receipt, deduplicated: true, superseded: true })
-    expect(result.conflict).toMatchObject({
-      operation: 'ingest',
-      failure: 'conflict',
-    })
+    for (const conflict of result.conflicts)
+      expect(conflict).toMatchObject({ operation: 'ingest', failure: 'conflict' })
     expect(result.rows).toEqual([{ status: OrderStatus.New, broker_updated_at: fixture.retainedTimestamp }])
+  })
+
+  test('skips precision-equivalent order ingests when persisting a stable REST snapshot', async () => {
+    const { snapshot: base } = observedBrokerSnapshotFixture(accountId, observedAt, '2026-08-28T14:30:59.000900Z')
+    const orders = base.history.orders.rows.flatMap((row) =>
+      [0, 1].map((index) => ({
+        ...row,
+        value: {
+          ...row.value,
+          brokerOrderId: `order-${index}`,
+          clientOrderId: `client-order-${index}`,
+          filledQuantityAtoms: '0',
+          limitPriceMicros: '200000000',
+          status: AlpacaOrderStatus.Canceled,
+        },
+      })),
+    )
+    const snapshot = { ...base, history: { ...base.history, orders: { rows: orders, observedAt }, fills: [] } }
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const store = yield* makeExecutionPersistence(config)
+        const initialize = store.authorityGeneration.readOrInitializeObserveAuthority
+        if (initialize === undefined) throw new Error('Missing authority initializer')
+        yield* initialize({ generationHash: hash('precision-reconciliation'), maximum: Authority.Observe })
+        for (const { value, evidence } of orders) {
+          yield* store.events.ingest(
+            Result.getOrThrow(orderObservation({ ...value, updatedAt: '2026-08-28T14:30:59.000900123Z' }, evidence)),
+          )
+        }
+        const ingest = spyOn(store.events, 'ingest')
+        for (let pass = 0; pass < 2; pass++) {
+          const result = yield* persistStableSnapshot(store, snapshot, Effect.succeed(observedAt))
+          // These fixture orders have no strategy intents. Reconciliation still records them as discrepancies.
+          expect(result.report.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
+          expect(result.report.metrics.discrepancyCount).toBe(orders.length)
+          expect(result.brokerState.orders.map((order) => order.brokerOrderId)).toEqual(['order-0', 'order-1'])
+        }
+        expect(ingest.mock.calls.map(([input]) => input._tag)).toEqual(['Account', 'Account'])
+      }),
+    )
+  })
+
+  test('checks non-latest order versions without requiring a source row for precision equivalents', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const events = yield* BrokerEventStore
+        const history = versionedOrderEvent('2026-08-28T14:30:59.000100Z')
+        const retained = versionedOrderEvent('2026-08-28T14:30:59.000900123Z')
+        const restTimestamp = '2026-08-28T14:30:59.000900Z'
+        const rest = versionedOrderEvent(restTimestamp)
+        yield* events.ingest(history)
+        yield* events.ingest(retained)
+        const batch = [retained, history, rest]
+        expect(yield* events.completeHistory(batch)).toEqual(new Set(batch.map((input) => input.sourceEventId)))
+        const olderConflict = versionedOrderEvent(restTimestamp, { ...order(), quantityAtoms: '4000000000' })
+        const historyConflict = { ...history, contentHash: hash('conflicting historical order') }
+        const fillCollision = fillEvent(rest.sourceEventId, OrderSide.Buy, '1000000000', '100000000')
+        for (const conflictingBatch of [
+          [retained, olderConflict],
+          [retained, rest, olderConflict],
+          [retained, historyConflict],
+          [rest, fillCollision],
+        ]) {
+          const failure = yield* events.completeHistory(conflictingBatch).pipe(Effect.flip)
+          expect(failure).toMatchObject({ operation: 'ingest', failure: 'conflict' })
+        }
+      }),
+    )
+  })
+
+  test('rejects a reused REST source identity even when it matches the latest stream version', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const events = yield* BrokerEventStore
+        const restTimestamp = '2026-08-28T14:30:59.000900Z'
+        yield* events.ingest(versionedOrderEvent(restTimestamp, { ...order(), quantityAtoms: '4000000000' }))
+        yield* events.ingest(versionedOrderEvent('2026-08-28T14:30:59.000900123Z'))
+        const failure = yield* events.completeHistory([versionedOrderEvent(restTimestamp)]).pipe(Effect.flip)
+        expect(failure).toMatchObject({
+          operation: 'ingest',
+          failure: 'conflict',
+          message: expect.stringContaining('source identity was reused'),
+        })
+      }),
+    )
   })
 
   test('rejects an ambient transaction before running reconciliation ingestion', async () => {
@@ -707,16 +904,18 @@ describePostgres('PostgreSQL execution persistence', () => {
   })
 
   test('reconciles a stable broker cut in one durable transaction when no posting is needed, including replay', async () => {
-    const { commits, tracer } = tracePostgresCommits()
+    const { commits, leaseChecks, tracer } = tracePostgresCommits()
     await runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         let accrualReads = 0
+        let precisionWrites = 0
         const monitored = new Proxy(sql, {
           apply(target, receiver, argumentsList) {
             const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
-            if (statement.compile()[0].includes('FROM broker_fee_accruals a JOIN broker_fee_accrual_cohorts'))
-              accrualReads += 1
+            const [text] = statement.compile()
+            if (text.includes('FROM broker_fee_accruals a JOIN broker_fee_accrual_cohorts')) accrualReads += 1
+            if (text.includes('INSERT INTO account_cash_reporting')) precisionWrites += 1
             return statement
           },
         })
@@ -744,14 +943,18 @@ describePostgres('PostgreSQL execution persistence', () => {
         }
         for (const replay of [false, true]) {
           commits.length = 0
+          leaseChecks.length = 0
           accrualReads = 0
+          precisionWrites = 0
           const result = yield* persistStableSnapshot(store, snapshot, Effect.succeed(observedAt)).pipe(
             Effect.provideService(Tracer.Tracer, tracer),
           )
           expect(result.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
           expect(result.brokerState.positions).toEqual([])
           expect(commits, `replay=${replay}`).toHaveLength(1)
-          expect(accrualReads, `replay=${replay}`).toBe(2)
+          expect(leaseChecks, `replay=${replay}`).toHaveLength(1)
+          expect(precisionWrites, `replay=${replay}`).toBe(1)
+          expect(accrualReads, `replay=${replay}`).toBe(replay ? 0 : 1)
         }
         const [counts] = yield* sql<{ accounts: number; snapshots: number; reconciliations: number }>`
           SELECT (SELECT count(*)::integer FROM account_snapshots) AS accounts,
@@ -982,6 +1185,37 @@ describePostgres('PostgreSQL execution persistence', () => {
     await runtime.runPromise(Effect.flatMap(WriterFence, (fence) => fence.check))
   })
 
+  test('a failed discrepancy read cancels concurrent ledger verification and commits only preparation', async () => {
+    let interrupted = false
+    const failure = await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const started = yield* Deferred.make<void>()
+        journalControl.verifyAccount = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true
+            }),
+          ),
+        )
+        const monitored = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            if (statement.compile()[0].includes('SELECT discrepancies'))
+              return Deferred.await(started).pipe(Effect.andThen(sql`SELECT 1 / 0`))
+            return statement
+          },
+        })
+        const reconciliation = makeReconciliation(monitored, journal(journalControl), config, yield* WriterFence)
+        return yield* Effect.flip(reconciliation.reconcile(accountId, ingestReconciliationCut(true, false)))
+      }),
+    )
+    expect(failure).toMatchObject({ operation: 'reconcile', failure: 'query' })
+    expect(interrupted).toBe(true)
+    expect(await runtime.runPromise(committedPreparationCounts)).toEqual([[1, 1, 1, 1, 1, 0]])
+  })
+
   test('a failed post-preparation eligibility query retains the complete prepared cut', async () => {
     let eligibilityReads = 0
     const exit = await runtime.runPromise(
@@ -1061,6 +1295,193 @@ describePostgres('PostgreSQL execution persistence', () => {
     expect(result.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
     expect(commits).toHaveLength(2)
     expect(result.snapshot).not.toHaveProperty('ledgerPostingRequired')
+  })
+
+  test.each([...overnightFees])(
+    'overnight fees for $date wait for cash without certifying a cut or killing authority',
+    async (scenario) => {
+      let completed = 0
+      const complete = Effect.sync(() => {
+        completed++
+      })
+      const pass = (at: string, cash: string) =>
+        runtime.runPromise(overnightFeePass(scenario, at, cash, complete).pipe(Effect.result))
+      const grant = await runtime.runPromise(overnightGrant(config, scenario.prior))
+      const baseline = Result.getOrThrow(await pass(scenario.prior, scenario.before))
+      expect(baseline.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
+      const initial = await runtime.runPromise(grant.activate)
+      expect(initial).toMatchObject({ effective: Authority.Execution, kill: KillState.Clear })
+      const version = (result: typeof baseline) => ({
+        reconciliationId: result.report.reconciliation.reconciliationId,
+        reconciledAt: result.report.reconciliation.reconciledAt,
+        authorityGenerationHash: initial.generationHash,
+        authorityVersion: initial.version,
+      })
+      const verify = (result: typeof baseline) =>
+        runtime.runPromise(
+          Effect.flatMap(PgClient.PgClient, (sql) =>
+            verifyBrokerStateVersion(sql, accountId, version(result), hash('submit'), false).pipe(Effect.result),
+          ),
+        )
+      expect(Result.isSuccess(await verify(baseline))).toBe(true)
+      const day = scenario.firstSeen.slice(0, 10)
+      for (const at of [scenario.accountAt, `${day}T08:21:00.000Z`, `${day}T08:22:40.000Z`]) {
+        const pending = await pass(at, scenario.before)
+        expect(pending).toMatchObject({
+          _tag: 'Failure',
+          failure: {
+            _tag: 'BrokerReadError',
+            kind: 'OBSERVATION_PENDING',
+            observationFailure: 'CASH_FEES_PENDING',
+            retryable: true,
+          },
+        })
+        expect(completed).toBe(1)
+        expect(journalControl.postCount).toBe(2)
+        expect(Result.isFailure(await verify(baseline))).toBe(true)
+        await runtime.runPromise(
+          Effect.gen(function* () {
+            const sql = yield* PgClient.PgClient
+            expect(yield* (yield* AuthorityGenerationStore).readAuthorityState).toEqual(initial)
+            expect(
+              yield* sql`
+                SELECT count(*)::int AS posted, sum(f.net_amount_micros)::text AS debits,
+                  (SELECT count(*)::int FROM broker_fee_accruals) AS accruals,
+                  (SELECT count(*)::int FROM reconciliations) AS reconciliations
+                FROM broker_fee_accounting f JOIN broker_fee_posting_acknowledgements p
+                  ON p.source_kind='ACTIVITY' AND p.source_id=f.activity_id AND p.account_id=f.account_id
+                  AND p.ledger_plan_hash=f.ledger_plan_hash
+                WHERE f.posted_at IS NOT NULL AND f.first_observed_at=${scenario.firstSeen}::timestamptz`,
+            ).toEqual([
+              {
+                posted: 2,
+                debits: (BigInt(scenario.after) - BigInt(scenario.before)).toString(),
+                accruals: 0,
+                reconciliations: 1,
+              },
+            ])
+          }),
+        )
+        if (at === scenario.accountAt) {
+          await runtime.dispose()
+          runtime = makeRuntime(config, journalControl)
+        }
+      }
+      const settled = Result.getOrThrow(await pass(`${day}T08:23:08.182Z`, scenario.after))
+      expect(settled.report.reconciliation).toMatchObject({ status: ReconciliationStatus.Exact, discrepancies: [] })
+      expect(settled.report.metrics.cashDifferenceMicros).toBe('0')
+      expect(settled.brokerState.account).toMatchObject({
+        cashMicros: scenario.after,
+        buyingPowerMicros: scenario.after,
+      })
+      expect(completed).toBe(2)
+      expect(Result.isSuccess(await verify(settled))).toBe(true)
+      const reversal = Result.getOrThrow(await pass(`${day}T08:24:00.000Z`, scenario.before))
+      expect(reversal.report.reconciliation).toMatchObject({
+        status: ReconciliationStatus.Discrepancy,
+        discrepancies: [{ kind: DiscrepancyKind.Cash, expected: scenario.after, observed: scenario.before }],
+      })
+      expect(journalControl.postCount).toBe(2)
+      expect(completed).toBe(2)
+      expect(
+        await runtime.runPromise(Effect.flatMap(AuthorityGenerationStore, (store) => store.readAuthorityState)),
+      ).toMatchObject({
+        effective: Authority.Observe,
+        kill: KillState.Active,
+        version: initial.version + 1,
+      })
+    },
+  )
+
+  test('overnight fees fence PAPER activation even when the prior exact cut is still fresh', async () => {
+    const scenario = overnightFees[0]
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const grant = yield* overnightGrant(config, scenario.passAt)
+        yield* overnightFeePass(scenario, scenario.prior, scenario.before)
+        yield* overnightFeePass(scenario, '2026-12-11T07:53:20.000Z', scenario.before)
+        expect(yield* overnightFeePass(scenario, scenario.accountAt, scenario.before).pipe(Effect.flip)).toMatchObject({
+          observationFailure: 'CASH_FEES_PENDING',
+        })
+        expect(yield* grant.activate.pipe(Effect.flip)).toMatchObject({
+          failure: 'invariant',
+          message: 'capital grant generation requires the latest fresh exact account reconciliation',
+        })
+        expect(yield* (yield* AuthorityGenerationStore).readAuthorityState).toEqual(grant.observe)
+      }),
+    )
+  })
+
+  test.each([
+    { drift: 1n, settled: false },
+    { drift: -1n, settled: false },
+    { drift: 10_000n, settled: false },
+    { drift: -10_000n, settled: false },
+    { drift: -40_000n, settled: false },
+    { drift: 1n, settled: true },
+    { drift: -1n, settled: true },
+    { drift: 10_000n, settled: true },
+    { drift: -10_000n, settled: true },
+  ])('overnight fees never cover drift of $drift micros against settled=$settled cash', async ({ drift, settled }) => {
+    const scenario = overnightFees[1]
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const authority = yield* AuthorityGenerationStore
+        const grant = yield* overnightGrant(config, scenario.prior)
+        yield* overnightFeePass(scenario, scenario.prior, scenario.before)
+        const initial = yield* grant.activate
+        expect(initial.effective).toBe(Authority.Execution)
+        expect(yield* overnightFeePass(scenario, scenario.accountAt, scenario.before).pipe(Effect.flip)).toMatchObject({
+          observationFailure: 'CASH_FEES_PENDING',
+        })
+        const cash = (BigInt(settled ? scenario.after : scenario.before) + drift).toString()
+        const { report } = yield* overnightFeePass(scenario, '2026-12-12T07:54:00.000Z', cash)
+        expect(report.reconciliation).toMatchObject({
+          status: ReconciliationStatus.Discrepancy,
+          discrepancies: [{ kind: DiscrepancyKind.Cash, expected: scenario.after, observed: cash }],
+        })
+        expect(report.metrics.cashDifferenceMicros).toBe((BigInt(cash) - BigInt(scenario.after)).toString())
+        const killed = yield* authority.readAuthorityState
+        expect(killed).toMatchObject({
+          effective: Authority.Observe,
+          kill: KillState.Active,
+          reason: `reconciliation discrepancy ${report.reconciliation.reconciliationId}`,
+          version: initial.version + 1,
+        })
+        const recovered = yield* overnightFeePass(scenario, '2026-12-12T08:23:00.000Z', scenario.after)
+        expect(recovered.report.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(yield* authority.readAuthorityState).toEqual(killed)
+        expect(journalControl.postCount).toBe(2)
+      }),
+    )
+  })
+
+  test('overnight fees cannot mask a concurrent ledger mismatch', async () => {
+    const scenario = overnightFees[0]
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const authority = yield* AuthorityGenerationStore
+        yield* authority.readOrInitializeObserveAuthority({
+          generationHash: hash('overnight-ledger'),
+          maximum: Authority.Observe,
+        })
+        yield* overnightFeePass(scenario, scenario.prior, scenario.before)
+        journalControl.verifyAccount = Effect.succeed(false)
+        const { report } = yield* overnightFeePass(scenario, scenario.accountAt, scenario.before)
+        expect(report.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
+        expect(report.reconciliation.discrepancies.map(({ kind }) => kind).sort()).toEqual([
+          DiscrepancyKind.Accounting,
+          DiscrepancyKind.Cash,
+        ])
+        journalControl.verifyAccount = Effect.succeed(true)
+        const retry = yield* overnightFeePass(scenario, '2026-12-11T07:54:00.000Z', scenario.before)
+        expect(retry.report.reconciliation).toMatchObject({
+          status: ReconciliationStatus.Discrepancy,
+          discrepancies: [{ kind: DiscrepancyKind.Cash, expected: scenario.after, observed: scenario.before }],
+        })
+        expect((yield* authority.readAuthorityState).kill).toBe(KillState.Active)
+      }),
+    )
   })
 
   test('commits fee preparation with its source cut before posting and recovers it before replaying ingestion', async () => {
@@ -2246,8 +2667,8 @@ describePostgres('PostgreSQL execution persistence', () => {
         }
         expect(
           (yield* readFeeAccruals(sql, accountId, config.tigerBeetle))
-            .map((row) => [row.data.kind, row.expenseMicros, row.posted])
-            .sort(),
+            .toSorted((left, right) => left.data.kind.localeCompare(right.data.kind))
+            .map((row) => [row.data.kind, row.expenseMicros, row.posted]),
         ).toEqual([
           ['CASH', '200000', true],
           ['COIN', '200392', true],
@@ -3049,5 +3470,476 @@ describePostgres('PostgreSQL execution persistence', () => {
       { status: ReconciliationStatus.Discrepancy },
       { status: ReconciliationStatus.Exact },
     ])
+  })
+
+  test('MVCC fingerprint cache preserves byte-for-byte determinism, skips redundant reads, and fails closed on DB or snapshot tampering', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const authority = yield* AuthorityGenerationStore
+        const events = yield* BrokerEventStore
+        const accounting = yield* FillAccountingStore
+        const valuations = yield* ValuationStore
+        if (authority.readOrInitializeObserveAuthority === undefined) throw new Error('Missing authority initializer')
+        yield* authority.readOrInitializeObserveAuthority({
+          generationHash: hash('mvcc-cache-generation'),
+          maximum: Authority.Observe,
+        })
+
+        const counts = {
+          history: 0,
+          receipts: 0,
+          intents: 0,
+          fees: 0,
+          settlements: 0,
+          durableFills: 0,
+          positions: 0,
+          bindings: 0,
+        }
+        const monitored = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            const text = statement.compile()[0]
+            if (text.includes('AS prior_quantity_atoms')) counts.history += 1
+            if (text.includes('r.transfer_ids::text[] AS transfer_ids')) counts.receipts += 1
+            if (text.includes('FROM intents AS intent')) counts.intents += 1
+            if (text.includes('AS cash_match_corrections')) counts.fees += 1
+            if (text.includes('rounding_delta_micros::text AS rounding_delta_micros')) counts.settlements += 1
+            if (text.includes('fill.source_timestamp')) counts.durableFills += 1
+            if (text.includes('WITH fee_matches AS (')) counts.positions += 1
+            if (text.includes('SELECT intent_id, client_order_id, symbol, quantity_atoms::text, protection'))
+              counts.bindings += 1
+            return statement
+          },
+        })
+
+        const reconciliation = makeReconciliation(monitored, journal(journalControl), config, fence)
+
+        const openingAt = '2026-08-28T14:30:00.000Z'
+        const openingBase = flatAccountEvent()
+        const openingAccount: AccountSnapshot = { ...openingBase.account, observedAt: openingAt }
+        const opening = {
+          ...openingBase,
+          contentHash: Result.getOrThrow(
+            canonicalHashV1Result({ sourceEventId: openingBase.sourceEventId, account: openingAccount }),
+          ),
+          occurredAt: openingAt,
+          observedAt: openingAt,
+          account: openingAccount,
+        }
+        const openingReceipt = yield* events.ingest(opening)
+        const buy = fillEvent('cache-buy-1', OrderSide.Buy, '1000000000', '100000000')
+        yield* accounting.account(buy)
+        const posHash = hash('cache-pos-1')
+        const posInput = positionEvent(posHash, buy.fill.symbol, buy.fill.quantityAtoms, '100000000')
+        const posReceipt = yield* events.ingestPositions(positionSnapshot(posHash, [posInput]))
+        const feeAt = '2026-08-28T14:31:00.000Z'
+        const feeActivity: Observed<FeeActivity> = {
+          value: {
+            accountId,
+            activityId: 'cache-fee-1',
+            date: '2026-08-28',
+            netAmountMicros: '-10000',
+          },
+          evidence: {
+            requestId: 'cache-fee-req',
+            status: 200,
+            contentHash: hash('cache-fee-req'),
+            observedAt: feeAt,
+          },
+        }
+        const postAccount: AccountSnapshot = {
+          ...opening.account,
+          cashMicros: '899989900',
+          equityMicros: '999989900',
+          buyingPowerMicros: '899989900',
+          observedAt: feeAt,
+        }
+        const postAccountReceipt = yield* events.ingest({
+          ...opening,
+          sourceEventId: 'cache-account-after-buy',
+          contentHash: Result.getOrThrow(
+            canonicalHashV1Result({ sourceEventId: 'cache-account-after-buy', account: postAccount }),
+          ),
+          occurredAt: feeAt,
+          observedAt: feeAt,
+          account: postAccount,
+        })
+        const valuation = yield* valuations.value({
+          accountEventId: postAccountReceipt.eventId,
+          positionSnapshotId: posReceipt.snapshotId,
+        })
+        const cut = {
+          account: postAccount,
+          cashReportingQuantumMicros: '1' as const,
+          positions: [posInput.position],
+          positionsObservedAt: observedAt,
+          positionSnapshotId: posReceipt.snapshotId,
+          accountEventId: postAccountReceipt.eventId,
+          orders: [],
+          ordersObservedAt: observedAt,
+          fills: [buy.fill],
+          fees: [feeActivity],
+          valuation,
+          reconciledAt: '2026-08-28T14:32:00.000Z',
+          ledgerPostingRequired: false,
+        }
+        yield* reconciliation.retainCashReporting({
+          account: opening.account,
+          accountEventId: openingReceipt.eventId,
+          cashReportingQuantumMicros: '1',
+        })
+        yield* reconciliation.retainCashReporting({
+          account: postAccount,
+          accountEventId: postAccountReceipt.eventId,
+          cashReportingQuantumMicros: '1',
+        })
+
+        // First reconciliation posts the fee activity; second warms the inline cache; third must be a full warm hit.
+        const posted = yield* reconciliation.reconcile(accountId, Effect.succeed(cut))
+        expect(posted.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+
+        const coldInline = yield* reconciliation.reconcile(accountId, Effect.succeed(cut))
+        counts.history = 0
+        counts.receipts = 0
+        counts.intents = 0
+        counts.fees = 0
+        counts.settlements = 0
+        counts.durableFills = 0
+        counts.positions = 0
+        const warmInline = yield* reconciliation.reconcile(accountId, Effect.succeed(cut))
+
+        expect({
+          ...warmInline.persisted,
+          riskContext: {
+            ...warmInline.persisted.riskContext,
+            authorityObservedAt: coldInline.persisted.riskContext.authorityObservedAt,
+          },
+        }).toEqual(coldInline.persisted)
+        expect(counts.history).toBe(0)
+        expect(counts.receipts).toBe(0)
+        expect(counts.intents).toBe(0)
+        expect(counts.fees).toBe(0)
+        expect(counts.settlements).toBe(0)
+        expect(counts.durableFills).toBe(0)
+        expect(counts.positions).toBe(0)
+
+        // Bindings warm hit returns a defensive copy without re-reading intents rows.
+        const firstBindings = yield* reconciliation.bindings(accountId)
+        counts.bindings = 0
+        const secondBindings = yield* reconciliation.bindings(accountId)
+        expect(secondBindings).toEqual(firstBindings)
+        expect(counts.bindings).toBe(0)
+        expect(secondBindings).not.toBe(firstBindings)
+
+        // Tampered observed fill must fail closed even when DB fingerprints are unchanged.
+        const tamperedFillCut = {
+          ...cut,
+          fills: [{ ...buy.fill, priceAtoms: '100000000001' }],
+        }
+        expect(
+          yield* reconciliation.reconcile(accountId, Effect.succeed(tamperedFillCut)).pipe(Effect.flip),
+        ).toMatchObject({ failure: 'invariant' })
+
+        // Tampered observed fee activity (amount, excess key, or omitted) must fail closed on warm cache.
+        const tamperedFeeCut = {
+          ...cut,
+          fees: [{ ...feeActivity, value: { ...feeActivity.value, netAmountMicros: '-10001' } }],
+        }
+        expect(
+          yield* reconciliation.reconcile(accountId, Effect.succeed(tamperedFeeCut)).pipe(Effect.flip),
+        ).toMatchObject({ failure: 'invariant' })
+
+        const excessKeyFeeCut = {
+          ...cut,
+          fees: [
+            {
+              ...feeActivity,
+              value: { ...feeActivity.value, unexpectedField: true } as unknown as FeeActivity,
+            },
+          ],
+        }
+        expect(
+          yield* reconciliation.reconcile(accountId, Effect.succeed(excessKeyFeeCut)).pipe(Effect.flip),
+        ).toMatchObject({ failure: 'invariant' })
+
+        const omittedFeeCut = { ...cut, fees: [] }
+        expect(
+          yield* reconciliation.reconcile(accountId, Effect.succeed(omittedFeeCut)).pipe(Effect.flip),
+        ).toMatchObject({ failure: 'invariant' })
+
+        // Direct DB tampering on broker_events.occurred_at must invalidate fillEventsFp and fail closed for historical fills.
+        counts.history = 0
+        yield* sql`ALTER TABLE broker_events DISABLE TRIGGER USER`
+        yield* sql`UPDATE broker_events SET occurred_at = occurred_at + interval '1 second' WHERE event_kind = 'FILL'`
+        yield* sql`ALTER TABLE broker_events ENABLE TRIGGER USER`
+        expect(
+          yield* reconciliation.reconcile(accountId, Effect.succeed({ ...cut, fills: [] })).pipe(Effect.flip),
+        ).toMatchObject({
+          failure: 'invariant',
+        })
+        expect(counts.history).toBe(1)
+        // Restore broker_events.occurred_at and verify recovery.
+        yield* sql`ALTER TABLE broker_events DISABLE TRIGGER USER`
+        yield* sql`UPDATE broker_events SET occurred_at = occurred_at - interval '1 second' WHERE event_kind = 'FILL'`
+        yield* sql`ALTER TABLE broker_events ENABLE TRIGGER USER`
+        const recoveredAfterEvents = yield* reconciliation.reconcile(accountId, Effect.succeed(cut))
+        expect(recoveredAfterEvents.persisted.accountingHash).toBe(coldInline.persisted.accountingHash)
+
+        // Direct DB tampering on accounting_transactions must invalidate txFp and fail closed.
+        const [{ content_hash: originalTxHash }] = yield* sql<{ readonly content_hash: string }>`
+          SELECT content_hash FROM accounting_transactions WHERE account_id = ${accountId}
+        `
+        yield* sql`ALTER TABLE accounting_transactions DISABLE TRIGGER USER`
+        yield* sql`UPDATE accounting_transactions SET content_hash = ${hash('tampered-tx-hash')} WHERE account_id = ${accountId}`
+        yield* sql`ALTER TABLE accounting_transactions ENABLE TRIGGER USER`
+        expect(yield* reconciliation.reconcile(accountId, Effect.succeed(cut)).pipe(Effect.flip)).toMatchObject({
+          failure: 'invariant',
+        })
+        yield* sql`ALTER TABLE accounting_transactions DISABLE TRIGGER USER`
+        yield* sql`UPDATE accounting_transactions SET content_hash = ${originalTxHash} WHERE account_id = ${accountId}`
+        yield* sql`ALTER TABLE accounting_transactions ENABLE TRIGGER USER`
+        const recoveredAfterTx = yield* reconciliation.reconcile(accountId, Effect.succeed(cut))
+        expect(recoveredAfterTx.persisted.accountingHash).toBe(coldInline.persisted.accountingHash)
+
+        // Direct DB tampering on accounting_receipts must invalidate receiptsFp and fail closed (inexact receipt).
+        yield* sql`ALTER TABLE accounting_receipts DISABLE TRIGGER USER`
+        yield* sql`UPDATE accounting_receipts SET content_hash = ${hash('tampered-receipt-hash')}`
+        yield* sql`ALTER TABLE accounting_receipts ENABLE TRIGGER USER`
+        const tamperedReceiptResult = yield* reconciliation.reconcile(accountId, Effect.succeed(cut))
+        expect(tamperedReceiptResult.persisted.accountingHash).not.toBe(coldInline.persisted.accountingHash)
+        expect(tamperedReceiptResult.persisted.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
+        expect(
+          tamperedReceiptResult.persisted.reconciliation.discrepancies.some(
+            (d) => d.kind === DiscrepancyKind.Accounting,
+          ),
+        ).toBe(true)
+
+        // Direct DB tampering on broker_fee_accounting must invalidate feesFp and fail closed.
+        yield* sql`ALTER TABLE broker_fee_accounting DISABLE TRIGGER USER`
+        yield* sql`UPDATE broker_fee_accounting SET content_hash = ${hash('tampered-fee-hash')} WHERE account_id = ${accountId}`
+        yield* sql`ALTER TABLE broker_fee_accounting ENABLE TRIGGER USER`
+        expect(yield* reconciliation.reconcile(accountId, Effect.succeed(cut)).pipe(Effect.flip)).toMatchObject({
+          failure: 'invariant',
+        })
+      }),
+    )
+  })
+
+  test('protection child reconciliation falls back to broker_events when a child order has non-uniform versions', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const authority = yield* AuthorityGenerationStore
+        const events = yield* BrokerEventStore
+        const valuations = yield* ValuationStore
+        if (authority.readOrInitializeObserveAuthority === undefined) throw new Error('Missing authority initializer')
+        const generationHash = hash('non-uniform-child-generation')
+        yield* authority.readOrInitializeObserveAuthority({
+          generationHash,
+          maximum: Authority.Observe,
+        })
+
+        const intentId = hash('non-uniform-child-intent')
+        const protection = {
+          _tag: 'Bracket',
+          stopPriceMicros: '90000000',
+          stopLimitPriceMicros: '89000000',
+          profitLimitPriceMicros: '110000000',
+        }
+        yield* sql`ALTER TABLE intents DISABLE TRIGGER USER`
+        yield* sql`
+          INSERT INTO intents (
+            intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id, decision_hash, policy_hash,
+            account_id, client_order_id, symbol, side, order_type, time_in_force, quantity_atoms,
+            notional_limit_micros, limit_price_micros, protection, state, created_at, updated_at
+          ) VALUES (
+            ${intentId}, 'bayn.execution-intent.v5', ${generationHash}, 'jev',
+            ${hash('non-uniform-cycle')}, ${hash('non-uniform-decision')}, ${hash('non-uniform-policy')},
+            ${accountId}, 'parent-client-nonuniform', 'NVDA', 'BUY', 'LIMIT', 'DAY',
+            2000000000, 200000000, 100000000, ${sql.json(protection)}, 'PLANNED', ${occurredAt}, ${occurredAt}
+          )
+        `
+        yield* sql`ALTER TABLE intents ENABLE TRIGGER USER`
+
+        const childBase = {
+          ...order(),
+          brokerOrderId: 'child-order-nonuniform',
+          clientOrderId: 'child-client-nonuniform',
+          parentBrokerOrderId: 'parent-order-nonuniform',
+          intentId,
+          symbol: 'NVDA',
+          side: OrderSide.Sell,
+          orderType: OrderType.Limit,
+          limitPriceMicros: '110000000',
+          timeInForce: TimeInForce.Day,
+          status: OrderStatus.New,
+        }
+        const firstVersion = { ...childBase, quantityAtoms: '1000000000' }
+        const secondVersion = { ...childBase, quantityAtoms: '2000000000' }
+        yield* events.ingest(versionedOrderEvent('2026-08-28T14:30:58.000000000Z', firstVersion))
+        yield* events.ingest(versionedOrderEvent('2026-08-28T14:30:59.000000000Z', secondVersion))
+
+        const opening = flatAccountEvent()
+        const openingReceipt = yield* events.ingest(opening)
+        const emptyPosHash = hash('non-uniform-empty-pos')
+        const posReceipt = yield* events.ingestPositions(positionSnapshot(emptyPosHash, []))
+        const valuation = yield* valuations.value({
+          accountEventId: openingReceipt.eventId,
+          positionSnapshotId: posReceipt.snapshotId,
+        })
+        const cut = {
+          account: opening.account,
+          cashReportingQuantumMicros: '1' as const,
+          positions: [],
+          positionsObservedAt: observedAt,
+          positionSnapshotId: posReceipt.snapshotId,
+          accountEventId: openingReceipt.eventId,
+          orders: [secondVersion],
+          ordersObservedAt: observedAt,
+          fills: [],
+          fees: [],
+          valuation,
+          reconciledAt: '2026-08-28T14:32:00.000Z',
+          ledgerPostingRequired: false,
+        }
+
+        let childQueryCount = 0
+        const monitored = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            if (statement.compile()[0].includes('WITH child_orders AS (')) childQueryCount += 1
+            return statement
+          },
+        })
+        const reconciliation = makeReconciliation(monitored, journal(journalControl), config, fence)
+
+        const first = yield* reconciliation.reconcile(accountId, Effect.succeed(cut))
+        // The latest source_sequence has quantityAtoms='2000000000', matching cut.orders[0], so reconciliation is EXACT.
+        expect(first.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(childQueryCount).toBe(1)
+
+        // Because the child order is non-uniform, children cache must not short-circuit across subsequent reconciliations.
+        const second = yield* reconciliation.reconcile(accountId, Effect.succeed(cut))
+        expect(second.persisted.reconciliation.status).toBe(ReconciliationStatus.Exact)
+        expect(childQueryCount).toBe(2)
+
+        // Passing the stale quantity ('1000000000') in the broker snapshot must trigger an order discrepancy.
+        const staleCut = { ...cut, orders: [firstVersion] }
+        const stale = yield* reconciliation.reconcile(accountId, Effect.succeed(staleCut))
+        expect(stale.persisted.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
+        expect(stale.persisted.reconciliation.discrepancies.some((d) => d.kind === DiscrepancyKind.Order)).toBe(true)
+      }),
+    )
+  })
+
+  test('completeHistory fast path (>=32 inputs) verifies via MVCC cache and fails closed on tampering', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const accounting = yield* FillAccountingStore
+
+        const queriesSeen: string[] = []
+        const monitoredSql = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            queriesSeen.push(statement.compile()[0])
+            return statement
+          },
+        })
+        const interpreter = makeBrokerEventInterpreter(monitoredSql, fence)
+
+        const orders = Array.from({ length: 20 }, (_, index) => {
+          const ts = `2026-08-28T14:30:${String(index).padStart(2, '0')}.123456789Z`
+          const observed = {
+            ...order(),
+            brokerOrderId: `bulk-order-${index}`,
+            clientOrderId: `bulk-client-${index}`,
+          }
+          return versionedOrderEvent(ts, observed)
+        })
+        const fills = Array.from({ length: 20 }, (_, index) =>
+          fillEvent(`bulk-fill-${String(index).padStart(2, '0')}`, OrderSide.Buy, '1000000000', '100000000'),
+        )
+
+        for (const item of orders) yield* interpreter.ingest(item)
+        for (const item of fills) {
+          yield* interpreter.ingest(item)
+          yield* accounting.account(item)
+        }
+
+        const steadyBatch = [...orders, ...fills]
+        const expectedAll = new Set(steadyBatch.map((item) => item.sourceEventId))
+
+        // Cold >=32 batch runs unified steady-state query once (no ranked_orders fallback) and warms MVCC cache.
+        queriesSeen.length = 0
+        const cold = yield* interpreter.completeHistory(steadyBatch)
+        expect(cold).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+
+        // Warm >=32 steady-state batch verifies via 1 MVCC fingerprint query with zero history scans.
+        queriesSeen.length = 0
+        const warm = yield* interpreter.completeHistory(steadyBatch)
+        expect(warm).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+
+        // Warm batch + 1 unpersisted order + 1 unpersisted fill reuses MVCC cache for 40 and falls back only for 2.
+        const pendingOrder = versionedOrderEvent('2026-08-28T14:30:55.000000000Z', {
+          ...order(),
+          brokerOrderId: 'bulk-order-pending',
+          clientOrderId: 'bulk-client-pending',
+        })
+        const pendingFill = fillEvent('bulk-fill-pending', OrderSide.Buy, '1000000000', '100000000')
+        queriesSeen.length = 0
+        const withPending = yield* interpreter.completeHistory([...steadyBatch, pendingOrder, pendingFill])
+        expect(withPending).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(true)
+
+        // Ingesting pendingOrder invalidates cache; next call picks it up immediately.
+        yield* interpreter.ingest(pendingOrder)
+        const afterIngest = yield* interpreter.completeHistory([...steadyBatch, pendingOrder])
+        expect(afterIngest.has(pendingOrder.sourceEventId)).toBe(true)
+        expect(afterIngest.size).toBe(41)
+
+        // Precision-equivalent REST timestamp (truncated nanos) in a >=32 batch is still recognized as complete.
+        const firstOrder = orders[0]
+        if (firstOrder === undefined) throw new Error('missing fixture order')
+        const restMicrosOrder = versionedOrderEvent('2026-08-28T14:30:00.123456Z', firstOrder.order)
+        const withRestEquivalent = yield* interpreter.completeHistory([restMicrosOrder, ...orders.slice(1), ...fills])
+        expect(withRestEquivalent.has(restMicrosOrder.sourceEventId)).toBe(true)
+        expect(withRestEquivalent.size).toBe(40)
+
+        // Stale superseded order in a >=32 batch must fail closed with conflict.
+        const staleOrder = versionedOrderEvent('2026-08-28T14:29:00.000000000Z', firstOrder.order)
+        const superseded = yield* interpreter
+          .completeHistory([staleOrder, ...orders.slice(1), ...fills])
+          .pipe(Effect.flip)
+        expect(superseded).toMatchObject({ failure: 'conflict' })
+
+        // Out-of-band DB tampering (deleting an accounting receipt) must invalidate MVCC cache and exclude that fill.
+        const targetFill = fills[0]
+        if (targetFill === undefined) throw new Error('missing fixture fill')
+        // Warm cache first on steadyBatch.
+        expect(yield* interpreter.completeHistory(steadyBatch)).toEqual(expectedAll)
+        yield* sql`ALTER TABLE accounting_receipts DISABLE TRIGGER USER`
+        yield* sql`
+          DELETE FROM accounting_receipts
+          WHERE broker_event_id = (
+            SELECT event_id FROM broker_events WHERE source_event_id = ${targetFill.sourceEventId}
+          )
+        `
+        yield* sql`ALTER TABLE accounting_receipts ENABLE TRIGGER USER`
+        const afterReceiptDelete = yield* interpreter.completeHistory(steadyBatch)
+        expect(afterReceiptDelete.has(targetFill.sourceEventId)).toBe(false)
+        expect(afterReceiptDelete.size).toBe(39)
+      }),
+    )
   })
 })

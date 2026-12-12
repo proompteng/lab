@@ -1,5 +1,12 @@
 import { expect, test } from 'bun:test'
-import { compareIntradayInstants, intradayAgeNanos, intradayInstantNanos } from './time'
+import { equityClockSession } from '../../equity-hours'
+import {
+  compareIntradayInstants,
+  intradayAgeNanos,
+  intradayEquityClockSession,
+  intradayInstantNanos,
+  isCanonicalIntradaySecond,
+} from './time'
 
 test('canonical timestamps retain exact nanoseconds across epoch, calendar and precision boundaries', () => {
   const seconds = [
@@ -40,4 +47,23 @@ test('canonical timestamps retain exact nanoseconds across epoch, calendar and p
     expect(intradayInstantNanos(text)).toBe(BigInt(second) * 1_000_000_000n)
   }
   for (const instant of instants) expect(intradayInstantNanos(instant.text)).toBe(instant.expected)
+})
+
+test('timestamp reuse preserves normalization rejection and both sides of the equity session boundary', () => {
+  // Date.parse normalizes impossible dates, but the raw transport contract rejects them.
+  expect(intradayInstantNanos('2026-02-30T14:00:00.000Z')).toBe(intradayInstantNanos('2026-03-02T14:00:00.000Z'))
+  expect(isCanonicalIntradaySecond('2026-02-30T14:00:00')).toBe(false)
+  expect(isCanonicalIntradaySecond('2026-03-02T14:00:00')).toBe(true)
+  for (const stamp of [
+    '2026-03-06T14:29:59.999999999Z',
+    '2026-03-06T14:30:00.000Z',
+    '2026-03-09T13:29:59.999999999Z',
+    '2026-03-09T13:30:00.000000000Z',
+    '2026-03-09T20:00:00.000000000Z',
+    '2026-03-09T21:00:00.000Z',
+  ]) {
+    const session = equityClockSession(stamp)
+    expect(intradayEquityClockSession(stamp)).toBe(session)
+    expect(intradayEquityClockSession(stamp)).toBe(session)
+  }
 })

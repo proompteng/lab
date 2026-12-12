@@ -27,10 +27,11 @@ test.each(['ORIGINAL_EXPIRY', 'ADMISSION_EXPIRY'] as const)(
   (reason) => {
     const { source, terminal } = undispatchedVisualFixture(reason)
     const quotes = Result.getOrThrow(makeInferenceExpenseQuotes(source, inferenceExpenseRateCard))
-    expect(quotes.map((quote) => ('stage' in quote.line ? quote.line.stage : null)).sort()).toEqual([
-      InferenceStage.Chart,
-      InferenceStage.Jev,
-    ])
+    expect(
+      quotes
+        .map((quote) => ('stage' in quote.line ? quote.line.stage : null))
+        .sort((left, right) => String(left).localeCompare(String(right))),
+    ).toEqual([InferenceStage.Chart, InferenceStage.Jev])
     for (const quote of quotes) {
       expect(quote.schemaVersion).toBe('bayn.inference-expense-quote.v5')
       expect(quote.line).toMatchObject({

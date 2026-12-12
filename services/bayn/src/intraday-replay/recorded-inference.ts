@@ -1,6 +1,7 @@
 import { Clock, Effect, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
+import type { JevBatchResult } from '../jev/batch'
 import { JevError } from '../jev/client'
 import { decodeJevResponse, JevFailure, prepareJevRequest } from '../jev/contract'
 import { decodeDecisionsResponse, prepareDecisionsRequest } from '../jev/decisions'
@@ -223,4 +224,88 @@ export const makeRecordedInferenceProviders = (
       consumedCount: () => consumed,
       assertSupported: Effect.suspend(() => (unsupported === undefined ? Effect.void : Effect.fail(unsupported))),
     }
+  })
+
+/** Every completed Jev batch receipt consumes its own matching retained call occurrence. */
+export const validateReplayBatchInferenceCalls = (
+  batches: readonly (JevBatchResult | null)[],
+  calls: readonly ReplayInferenceCall[],
+) =>
+  Result.gen(function* () {
+    const available = new Map<string, ReplayInferenceCall[]>()
+    for (const call of calls) {
+      const key = `${call.stage}:${call.requestHash}`
+      const entries = available.get(key) ?? []
+      entries.push(call)
+      available.set(key, entries)
+    }
+    const consume = (
+      stage: string,
+      requestHash: string,
+      responseHash: string | null,
+      status: 'RECEIVED' | 'FAILED',
+      start: string,
+      end: string,
+    ) => {
+      const entries = available.get(`${stage}:${requestHash}`)
+      const index =
+        entries?.findIndex((call) => {
+          const outcome = call.outcome
+          return (
+            call.simulatedStartedAt >= start &&
+            call.simulatedStartedAt <= end &&
+            outcome.status === status &&
+            (outcome.status === 'RECEIVED'
+              ? outcome.inference.responseHash === responseHash
+              : outcome.status === 'FAILED' && outcome.responseHash === responseHash)
+          )
+        }) ?? -1
+      if (entries === undefined || index < 0) return false
+      entries.splice(index, 1)
+      return true
+    }
+    for (const result of batches)
+      for (const candidate of result?.candidates ?? []) {
+        if (candidate.status !== 'RESOLVED') continue
+        const receipt = candidate.receipt
+        if (receipt?.outcome.status !== 'COMPLETED') continue
+        const completion = receipt.outcome.completion
+        const { disposition, visualRequestHash } = completion.handoff
+        if (disposition.status !== 'SOURCE_INFEASIBLE') {
+          const received = disposition.status !== 'VISUAL_FAILED'
+          const responseHash =
+            disposition.status === 'VISUAL_FAILED' ? disposition.failure.responseHash : disposition.visual.responseHash
+          if (
+            !consume(
+              'CHART',
+              visualRequestHash,
+              responseHash,
+              received ? 'RECEIVED' : 'FAILED',
+              receipt.startedAt,
+              receipt.completedAt,
+            )
+          )
+            return yield* Result.fail(
+              new ReplayBrokerFailure({ message: 'omitted or substituted a charged chart inference' }),
+            )
+        }
+        if (completion.jev.status === 'RECEIVED' || completion.jev.status === 'FAILED') {
+          if (
+            disposition.status !== 'READY' ||
+            !consume(
+              'JEV',
+              disposition.jevRequestHash,
+              completion.jev.status === 'RECEIVED'
+                ? completion.jev.inference.responseHash
+                : completion.jev.responseHash,
+              completion.jev.status,
+              receipt.startedAt,
+              receipt.completedAt,
+            )
+          )
+            return yield* Result.fail(
+              new ReplayBrokerFailure({ message: 'omitted or substituted a charged Jev inference' }),
+            )
+        }
+      }
   })

@@ -1346,7 +1346,11 @@ describe('replay entry sizing control', () => {
 
     // A 1-share incumbent entry floored to 0 shares at noon produces a valid NO_TRADE ExecutionDecisionDocument.
     const priceMicros = BigInt(compiled.priceMicros['AAPL']!)
-    const oneShareAllocationMicros = (priceMicros * 5n).toString() // 0.2 weight * 5 * price = 1 share
+    const targetWeightUnits = BigInt(Math.round(Math.abs(compiled.planningTargetWeights['AAPL']!) * 1_000_000_000_000))
+    const oneShareAllocationMicros = (
+      (priceMicros * 1_000_000_000_000n + targetWeightUnits - 1n) /
+      targetWeightUnits
+    ).toString()
     const execPolicy = Schema.decodeUnknownSync(PolicySchema)({
       schemaVersion: 'bayn.execution-risk-policy.v4',
       accountId,

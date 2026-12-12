@@ -45,7 +45,7 @@ const modelsResponse = {
   object: 'list',
   data: [
     {
-      id: 'gpt-6.2-sol',
+      id: 'gpt-6.3-astra',
       object: 'model',
       created: 1717171717,
       owned_by: 'openai',
@@ -555,7 +555,7 @@ test('atlas enrich route screenshot', async ({ page }) => {
 test('api models route screenshot', async ({ page }) => {
   await page.goto('/api/models')
   await expect(page.getByRole('heading', { name: 'Models' })).toBeVisible()
-  await expect(page.getByText('gpt-6.2-sol')).toBeVisible()
+  await expect(page.getByText('gpt-6.3-astra')).toBeVisible()
   await expect(page).toHaveScreenshot('api-models.png', { fullPage: true, animations: 'disabled' })
 })
 

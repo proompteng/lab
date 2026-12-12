@@ -27,8 +27,8 @@ const telemetry = runnerTelemetrySchema.parse({
   heartbeatAt: '2026-11-28T02:00:00Z',
   lastActivityAt: null,
   podName: 'run-unique-job-unique',
-  model: 'gpt-6.2-sol',
-  effort: 'max',
+  model: 'gpt-6.3-astra',
+  effort: 'persistent',
   threadId: 'unique-thread',
   turnId: 'unique-turn',
   activeTools: [],
@@ -191,17 +191,17 @@ describe('Agents metrics', () => {
     expect(rendered).toContain('# TYPE agents_runner_tokens_total counter')
     for (const [direction, value] of Object.entries({ input: 240, cached_input: 180, output: 20, reasoning: 16 })) {
       expect(rendered).toContain(
-        `agents_runner_tokens_total{direction="${direction}",effort="max",model="gpt-6.2-sol",provider="codex"} ${value}\n`,
+        `agents_runner_tokens_total{direction="${direction}",effort="persistent",model="gpt-6.3-astra",provider="codex"} ${value}\n`,
       )
     }
     expect(rendered).toContain('# TYPE agents_runner_quota_used_percent gauge')
     expect(rendered).toContain('agents_runner_quota_used_percent{limit_id="codex"} 89\n')
     expect(rendered).toContain('# TYPE agents_runner_run_duration_seconds histogram')
     expect(rendered).toContain(
-      'agents_runner_run_duration_seconds_bucket{effort="max",le="10",model="gpt-6.2-sol",outcome="Succeeded"} 0\n',
+      'agents_runner_run_duration_seconds_bucket{effort="persistent",le="10",model="gpt-6.3-astra",outcome="Succeeded"} 0\n',
     )
     expect(rendered).toContain(
-      'agents_runner_run_duration_seconds_bucket{effort="max",le="30",model="gpt-6.2-sol",outcome="Succeeded"} 2\n',
+      'agents_runner_run_duration_seconds_bucket{effort="persistent",le="30",model="gpt-6.3-astra",outcome="Succeeded"} 2\n',
     )
     expect(rendered).toContain('agents_runner_telemetry_publish_errors_total{agent="codex"} 4\n')
     expect(rendered).toContain(

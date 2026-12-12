@@ -17,7 +17,7 @@ import { JevEvaluationStore } from '../jev/evaluation'
 import { JevPositionStore } from '../jev/portfolio'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
 import { PgClient } from '@effect/sql-pg'
-import { Context, Effect } from 'effect'
+import { Context, Effect, Result, Schema } from 'effect'
 import { operationTimeoutOrElse } from '../operation-timeout'
 
 import { BrokerRead, type BrokerReadProjection } from '../broker/alpaca/model'
@@ -52,8 +52,17 @@ import {
   researchCapitalGrantProof,
   researchCapitalGenerationIsBoundToRequest,
 } from '../execution/configuration'
-import { Authority, KillState } from '../execution/contracts'
-import { recoverTerminalGenerationToObserve } from '../blocked-generation-recovery'
+import {
+  Authority,
+  KillState,
+  PositiveMicrosSchema,
+  ResearchCapitalGrantGenerationSchema,
+  type ResearchCapitalGrantGeneration,
+} from '../execution/contracts'
+import {
+  executionObserveSuccessorGenerationHash,
+  recoverTerminalGenerationToObserve,
+} from '../blocked-generation-recovery'
 import {
   executionGenerationNeedsRecovery,
   makeGenerationCycleDriver,
@@ -80,9 +89,120 @@ import { ReconciliationClock } from '../reconciler'
 import { CapitalActivationReconciliationNotExact, operationalError, OperationalError } from '../errors'
 import { currentUtcInstant } from '../time'
 import type { ReplayEntrySizingControl } from '../target-planner/entry-sizing-control'
+import type { ReplayFreshAnchorControl } from '../target-planner/fresh-anchor-control'
+import { evaluateReplayFreshAnchorFromPostgres } from './fresh-anchor-witness'
 import { makeReplayAdmissionClock } from './admission-clock'
 import { ReplayBrokerFailure, type makeReplayBroker } from './broker'
 import { makeReplayDecisionLatency } from './decision-latency'
+import { strictParseOptions } from '../schemas'
+
+export interface ReplayResearchMandateInput {
+  readonly runId: string
+  readonly activation: {
+    readonly sourceRevision: string
+    readonly imageRepository: string
+    readonly imageDigest: string
+  }
+  readonly strategy: {
+    readonly name: string
+    readonly behaviorHash: string
+    readonly parameterHash: string
+    readonly parameterSchemaVersion: string
+    readonly protocolHash: string
+  }
+  readonly broker: {
+    readonly accountId: string
+    readonly identityHash: string
+  }
+  readonly riskPolicyHash: string
+}
+
+/** Single source of truth for the deterministic research execution mandate and initial OBSERVE generation of a replay. */
+export const makeReplayResearchMandate = (input: ReplayResearchMandateInput) =>
+  Result.gen(function* () {
+    const sourceGenerationHash = yield* canonicalHashV1Result({
+      schemaVersion: 'bayn.replay-observe-generation.v1',
+      runId: input.runId,
+    })
+    const plan = {
+      schemaVersion: 'bayn.research-execution-plan.v1' as const,
+      activation: {
+        sourceRevision: input.activation.sourceRevision,
+        imageRepository: input.activation.imageRepository,
+        imageDigest: input.activation.imageDigest,
+      },
+      strategy: input.strategy,
+      broker: {
+        environment: BrokerEnvironment.Sandbox as const,
+        accountId: input.broker.accountId,
+        identityHash: input.broker.identityHash,
+      },
+      riskPolicyHash: input.riskPolicyHash,
+      limits: { maxOpenOrders: 0 as const, maxPositions: 0 as const },
+    }
+    const planHash = yield* makeResearchCapitalPlanHash(plan)
+    const request = yield* makeResearchCapitalActivationRequest({
+      ...plan,
+      schemaVersion: 'bayn.research-execution-mandate.v1',
+      grant: { _tag: 'Research', planHash },
+    })
+    return {
+      sourceGenerationHash,
+      plan,
+      planHash,
+      request,
+      proof: researchCapitalGrantProof(request),
+    }
+  })
+
+export type ReplayResearchMandate = Result.Result.Success<ReturnType<typeof makeReplayResearchMandate>>
+
+/** Verify that every retained execution generation descends deterministically from this replay run's exact mandate. */
+export const verifyReplayAuthorityGenerations = (
+  mandate: ReplayResearchMandate,
+  rawGenerations: unknown,
+): Result.Result<
+  {
+    readonly generations: readonly ResearchCapitalGrantGeneration[]
+    readonly authorizedGenerationHashes: ReadonlySet<string>
+  },
+  ReplayBrokerFailure
+> =>
+  Result.gen(function* () {
+    const generations = yield* Result.mapError(
+      Schema.decodeUnknownResult(
+        Schema.Array(ResearchCapitalGrantGenerationSchema).check(Schema.isMinLength(1)),
+        strictParseOptions,
+      )(rawGenerations),
+      (cause) =>
+        new ReplayBrokerFailure({
+          message: 'Replay report requires at least one valid native research execution authority generation',
+          cause,
+        }),
+    )
+    const authorizedGenerationHashes = new Set<string>()
+    let expectedPrevious = mandate.sourceGenerationHash
+    for (const generation of generations) {
+      if (authorizedGenerationHashes.has(generation.generationHash))
+        return yield* Result.fail(
+          new ReplayBrokerFailure({ message: 'Replay authority generations contain a duplicate generation hash' }),
+        )
+      yield* Result.mapError(
+        researchCapitalGenerationIsBoundToRequest(mandate.request, expectedPrevious, generation),
+        (message) => new ReplayBrokerFailure({ message }),
+      )
+      authorizedGenerationHashes.add(generation.generationHash)
+      expectedPrevious = yield* Result.mapError(
+        executionObserveSuccessorGenerationHash({ previousExecutionGenerationHash: generation.generationHash }),
+        (cause) =>
+          new ReplayBrokerFailure({
+            message: 'Replay authority generation successor could not be hashed',
+            cause,
+          }),
+      )
+    }
+    return { generations, authorizedGenerationHashes }
+  })
 
 const replayGenerationRecoveryError = (cause: unknown): OperationalError =>
   operationalError({
@@ -117,6 +237,7 @@ export interface ReplayExecutionRuntimeInput {
   readonly decisionTrigger?: 'polling' | 'streaming'
   readonly openingRisk?: { readonly riskPolicyHash: string; readonly peakEquityMicros: string }
   readonly entrySizingControl?: ReplayEntrySizingControl
+  readonly freshAnchorControl?: ReplayFreshAnchorControl
   readonly decisionLatencyStress: Parameters<typeof makeReplayDecisionLatency>[1]
   readonly currentUtcInstant: ExecutionProgramDependencies['currentUtcInstant']
   readonly config: ExecutionStoreRuntimeConfig
@@ -145,6 +266,12 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       input.clock.sourceManifestHash !== input.source.sourceManifestHash
     )
       return yield* new ReplayBrokerFailure({ message: 'Replay runtime requires its synthetic sandbox account' })
+    if (input.openingRisk !== undefined && !Schema.is(PositiveMicrosSchema)(input.openingRisk.peakEquityMicros))
+      return yield* new ReplayBrokerFailure({ message: 'Replay opening risk requires a positive peak equity' })
+    if (input.entrySizingControl !== undefined && input.freshAnchorControl !== undefined)
+      return yield* new ReplayBrokerFailure({
+        message: 'Replay runtime cannot combine entrySizingControl and freshAnchorControl',
+      })
     const sql = yield* PgClient.PgClient
     const fence = yield* WriterFence
     const admissionClock = yield* makeReplayAdmissionClock(input.clock)
@@ -167,7 +294,18 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       input.clock,
       input.openingRisk?.peakEquityMicros,
     )
-    const cycleStore = withWriterFenceCycleStore(yield* makeCycleStore(input.clock), fence, intentStore)
+    const cycleStore = withWriterFenceCycleStore(
+      yield* makeCycleStore(
+        input.openingRisk === undefined
+          ? input.clock
+          : {
+              clock: input.clock,
+              openingPeakEquityMicros: input.openingRisk.peakEquityMicros,
+            },
+      ),
+      fence,
+      intentStore,
+    )
     const marketData = yield* makeSimulatedMarketData(input.source, input.cursor)
     const candidateObservationStore = yield* makeCandidateObservationStore
     const jevClient = yield* JevClient
@@ -192,33 +330,26 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
         input.openingRisk?.riskPolicyHash,
       ),
     )
-    const plan = {
-      schemaVersion: 'bayn.research-execution-plan.v1' as const,
-      activation: {
-        sourceRevision: input.config.build.sourceRevision,
-        imageRepository: input.config.build.imageRepository,
-        imageDigest: input.config.build.imageDigest,
-      },
-      strategy: {
-        ...input.strategy.provenance.strategy,
-        protocolHash: yield* Effect.fromResult(makeStrategyProtocolHashResult(input.strategy.provenance.strategy)),
-      },
-      broker: {
-        environment: BrokerEnvironment.Sandbox as const,
-        accountId: identity.accountId,
-        identityHash: identity.identityHash,
-      },
-      riskPolicyHash: yield* Effect.fromResult(canonicalHashV1Result(riskPolicy)),
-      limits: { maxOpenOrders: 0 as const, maxPositions: 0 as const },
-    }
-    const planHash = yield* Effect.fromResult(makeResearchCapitalPlanHash(plan))
-    const request = yield* Effect.fromResult(
-      makeResearchCapitalActivationRequest({
-        ...plan,
-        schemaVersion: 'bayn.research-execution-mandate.v1',
-        grant: { _tag: 'Research', planHash },
+    const mandate = yield* Effect.fromResult(
+      makeReplayResearchMandate({
+        runId: input.source.runId,
+        activation: {
+          sourceRevision: input.config.build.sourceRevision,
+          imageRepository: input.config.build.imageRepository,
+          imageDigest: input.config.build.imageDigest,
+        },
+        strategy: {
+          ...input.strategy.provenance.strategy,
+          protocolHash: yield* Effect.fromResult(makeStrategyProtocolHashResult(input.strategy.provenance.strategy)),
+        },
+        broker: {
+          accountId: identity.accountId,
+          identityHash: identity.identityHash,
+        },
+        riskPolicyHash: yield* Effect.fromResult(canonicalHashV1Result(riskPolicy)),
       }),
     )
+    const { request } = mandate
     const initialAuthority = yield* store.authorityGeneration.readOrInitializeObserveAuthority({
       generationHash: sourceGenerationHash,
       maximum: Authority.Observe,
@@ -308,6 +439,17 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
       writerFence: fence,
       reconcileAfterSettlement: reconcileForActivation,
     })
+    const freshAnchorCandidate =
+      input.freshAnchorControl === undefined
+        ? undefined
+        : (() => {
+            const control = input.freshAnchorControl
+            return {
+              control,
+              evaluate: (request: Parameters<typeof evaluateReplayFreshAnchorFromPostgres>[2]) =>
+                evaluateReplayFreshAnchorFromPostgres(sql, control, request),
+            }
+          })()
     const startGeneration = (generationHash: string) =>
       Effect.gen(function* () {
         const generation = yield* store.authorityGeneration.readResearchAuthorityGeneration(generationHash)
@@ -345,6 +487,7 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
                       Effect.flatMap((commandIssuedAt) => recordAlphaBaselineUse({ ...use, commandIssuedAt })),
                     ),
               input.entrySizingControl,
+              freshAnchorCandidate,
             ),
           authority,
           riskPolicyHash: generation.riskPolicyHash,

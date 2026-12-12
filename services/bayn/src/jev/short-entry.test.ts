@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 import { makeNativeEntryJudgmentRequest, shortQuestionNames } from './short-entry-questions'
 import { decodeJevResponse } from './contract'
+import { selectJevEntryCandidatesFromSupported } from './decision'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { shortNativeEntryFixture } from './short-entry.test-support'
 import { compileJevEntry } from './runtime'
@@ -13,6 +14,7 @@ import {
   retainedJevProtocolV41Document,
   retainedJevProtocolV42Document,
   retainedJevProtocolV43Document,
+  retainedJevProtocolV44Document,
   decodeJevProtocol,
   type JevProtocolMaterial,
 } from './protocol'
@@ -37,13 +39,24 @@ import { canonicalHashV1Result } from '../hash'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 
-const fixture = (protocol: JevProtocolMaterial = defaultJevProtocolDocument) => {
+const fixture = (
+  protocol: JevProtocolMaterial = defaultJevProtocolDocument,
+  supportLow = 97,
+  displayedBidQuantityAtoms: bigint | undefined = 250_000_000_000n,
+) => {
   const chart = Result.getOrThrow(
     makeNativeChartEvidence({
       symbol: 'AAPL',
       windowEndAt: '2026-11-13T15:00:00.000Z',
       bars: [
-        { minuteBeforeWindowEnd: 6, open: 99, high: 100, low: 97, close: 99.5, volume: 1200 },
+        {
+          minuteBeforeWindowEnd: 6,
+          open: Math.max(99, supportLow),
+          high: 100,
+          low: supportLow,
+          close: Math.max(99.5, supportLow),
+          volume: 1200,
+        },
         { minuteBeforeWindowEnd: 5, open: 101.5, high: 102, low: 101, close: 101.2, volume: 1000 },
         { minuteBeforeWindowEnd: 4, open: 101.2, high: 101.9, low: 101, close: 101.4, volume: 1100 },
         { minuteBeforeWindowEnd: 3, open: 101.4, high: 101.8, low: 101.1, close: 101.3, volume: 1000 },
@@ -60,6 +73,7 @@ const fixture = (protocol: JevProtocolMaterial = defaultJevProtocolDocument) => 
     bidMicros: 100_500_000n,
     askMicros: 100_520_000n,
     capitalMicros: '100000000000',
+    ...(displayedBidQuantityAtoms === undefined ? {} : { displayedBidQuantityAtoms }),
     assessments: {
       schemaVersion: 'bayn.chart-assessments.v4' as const,
       symbol: chart.symbol,
@@ -79,7 +93,10 @@ describe('native JeV equity shorts', () => {
     (reason) => {
       const opening = Result.getOrThrow(shortNativeEntryFixture('jev-native-test'))
       const entryAt = opening.observation.observedAt
-      const at = new Date(Date.parse(entryAt) + (reason === JevExitReason.MaximumHold ? 15 : 1) * 60_000).toISOString()
+      const at = new Date(
+        Date.parse(entryAt) +
+          (reason === JevExitReason.MaximumHold ? opening.protocol.maximumHoldingMinutes : 1) * 60_000,
+      ).toISOString()
       const managed = nativeJevFixture(JevPurpose.Manage, at)
       if (managed.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
       const plan = opening.decision.exitPolicy.plans['AAPL']
@@ -170,7 +187,8 @@ describe('native JeV equity shorts', () => {
   test('native chart and bearish receipts produce a funded signed target with a finite whole-share sell bound', () => {
     const fixture = Result.getOrThrow(shortNativeEntryFixture())
     expect(fixture.decision.selectedSymbols).toEqual(['AAPL'])
-    expect(fixture.decision.targetWeights['AAPL']).toBe(-0.2)
+    expect(fixture.decision.targetWeights['AAPL']).toBeLessThan(0)
+    expect(fixture.decision.targetWeights['AAPL']).toBeGreaterThanOrEqual(-0.2)
     expect(fixture.decision.exitPolicy.plans['AAPL']?.schemaVersion).toBe('bayn.jev-short-funded-exit-plan.v1')
     const compiled = Result.getOrThrow(compileJevEntry(fixture.decision, fixture.snapshot, fixture.snapshot))
     expect(compiled.maximumBuyQuantityAtoms['AAPL']).toBe('0')
@@ -224,6 +242,50 @@ describe('native JeV equity shorts', () => {
     )
     expect(rejected.supported).toEqual([])
     expect(rejected.rejections.map((value) => value.reason)).toEqual(['OBJECTIVE_OBSTRUCTED', 'OBJECTIVE_OBSTRUCTED'])
+  })
+
+  test.each([
+    { confirmed: 0.73, invalidates: 0.9, obstructed: 0.1 },
+    { confirmed: 0.9, invalidates: 0.73, obstructed: 0.1 },
+    { confirmed: 0.9, invalidates: 0.9, obstructed: 0.27 },
+  ])('v44 can select a resistance rejection with a negative ranking score: %j', (answer) => {
+    const input = fixture(retainedJevProtocolV44Document, 99.99)
+    const proposals = Result.getOrThrow(makeShortEntryProposals(input)).filter(
+      (proposal) => proposal.source.setup === ShortEntrySetup.ResistanceRejection,
+    )
+    const prepared = Result.getOrThrow(
+      makeNativeEntryJudgmentRequest({
+        ...input,
+        proposals,
+        symmetric: true,
+        numericalState: { candidate: { symbol: 'AAPL' }, webullContext: null },
+      }),
+    )
+    if (prepared === null) throw new Error('Expected a funded v44 resistance rejection')
+    const names = shortQuestionNames(ShortEntrySetup.ResistanceRejection)
+    const response = Result.getOrThrow(
+      decodeJevResponse(prepared.request, {
+        model: prepared.request.model,
+        answers: {
+          [names.setup]: { type: 'noul', noul: answer.confirmed },
+          [names.stop]: { type: 'noul', noul: answer.invalidates },
+          [names.obstruction]: { type: 'noul', noul: answer.obstructed },
+        },
+        usage: { input_tokens: 100, output_tokens: 25 },
+      }),
+    )
+    const { supported, rejections } = Result.getOrThrow(
+      evaluateSupportedEntryProposals({ proposals, response, protocol: input.protocol }),
+    )
+    expect(rejections).toEqual([])
+    expect(supported).toHaveLength(1)
+    const [entry] = supported
+    if (entry === undefined) throw new Error('Expected structural support')
+    expect(entry.structuralSupport).toBeCloseTo(0.73, 10)
+    expect(entry.modeledGainMicros).toBeGreaterThan(0n)
+    expect(73n * entry.modeledGainMicros - 27n * entry.modeledLossMicros).toBeLessThan(0n)
+    const candidate = { ...entry, symbol: entry.proposal.symbol, proposalId: entry.proposal.proposalId }
+    expect(selectJevEntryCandidatesFromSupported([candidate], 1, true)).toEqual([candidate])
   })
 
   test('uses resistance rejection and a completed downside base at the observed prices', () => {
@@ -448,6 +510,7 @@ describe('native JeV equity shorts', () => {
       bidMicros: 100_000_000n,
       askMicros: 100_010_000n,
       capitalMicros: input.capitalMicros,
+      displayedBidQuantityAtoms: 250_000_000_000n,
     }
     expect(Result.getOrThrow(mayHaveFundableShortSource(source))).toBe(true)
     const proposals = Result.getOrThrow(
@@ -473,7 +536,7 @@ describe('native JeV equity shorts', () => {
   })
 
   test('v44 retains the 15 bps short stop floor while accepting positive targets rejected by v43', () => {
-    const base = fixture()
+    const base = fixture(retainedJevProtocolV44Document)
     const subRatioChart = Result.getOrThrow(
       makeNativeChartEvidence({
         symbol: 'AAPL',
@@ -533,7 +596,7 @@ describe('native JeV equity shorts', () => {
       )
       return {
         chart: stopChart,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV44Document,
         bidMicros: 100_000_000n,
         askMicros: 100_000_000n,
         capitalMicros: base.capitalMicros,

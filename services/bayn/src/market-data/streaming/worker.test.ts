@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
-import { Deferred, Effect, Exit, Fiber, Result, Schedule, Schema } from 'effect'
+import { Deferred, Effect, Exit, Fiber, Result, Schedule, Schema, Scope } from 'effect'
 import { TestClock } from 'effect/testing'
 import { MarketChangeReason, type MarketChangedWakeup } from '../../execution/events'
 
@@ -187,6 +187,23 @@ test('a query-owned native cut reproduces the same snapshot and complete source 
     Effect.scoped(
       Effect.gen(function* () {
         const projection = yield* fixture.projection
+        expect(
+          yield* projection.hasEntryFeature({
+            ...expected.query,
+            rangeEndAt: new Date(Date.parse(expected.query.rangeEndAt) + 60_000).toISOString(),
+            observedAt: new Date(Date.parse(expected.query.observedAt) + 60_000).toISOString(),
+          }),
+        ).toBe(false)
+        expect(
+          yield* projection.hasEntryFeature({
+            ...expected.query,
+            observedAt: new Date(
+              Date.parse(expected.query.observedAt) + expected.query.maximumQuoteAgeMs + 1_000,
+            ).toISOString(),
+          }),
+        ).toBe(false)
+        expect(yield* projection.hasEntryFeature(expected.query)).toBe(true)
+        expect((yield* projection.status).sequence).toBe(0)
         const cut = yield* projection.read(expected.query)
         const snapshot = Result.getOrThrow(constructStreamingSnapshot(cut, expected.query))
         expect(snapshot.manifest).toEqual(expected.snapshot.manifest)
@@ -310,11 +327,41 @@ test('an established worker respawns on a quiet source and never reuses the fail
           Effect.timeout('3 seconds'),
         )
         expect(recovered.epoch).not.toBe(before.projection.epoch)
+        expect(yield* projection.hasEntryFeature(query)).toBe(true)
         expect((yield* projection.read(query)).projection.epoch).toBe(recovered.epoch)
         expect(fixture.spawns).toBe(2)
         expect(first.threadId).toBe(-1)
       }),
     ),
+  )
+}, 10_000)
+
+test('shutdown fails in-flight and subsequent entry feature probes immediately without false readiness', async () => {
+  const hanging = setup('hang')
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const scope = yield* Scope.make()
+      const projection = yield* hanging.projection.pipe(Effect.provideService(Scope.Scope, scope))
+      const inFlight = yield* projection.hasEntryFeature(query).pipe(Effect.result, Effect.forkChild)
+      yield* Effect.sync(() => Atomics.load(hanging.signals, 6)).pipe(
+        Effect.repeat({ until: (value) => value === 1, schedule: Schedule.spaced('1 millis') }),
+        Effect.timeout('1 second'),
+      )
+      const started = Date.now()
+      yield* Scope.close(scope, Exit.void)
+      const outcome = yield* Fiber.join(inFlight)
+      expect(Date.now() - started).toBeLessThan(options.kafka.operationTimeoutMs)
+      expect(outcome).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection thread is stopped' },
+      })
+      const afterShutdown = yield* projection.hasEntryFeature(query).pipe(Effect.result)
+      expect(afterShutdown).toMatchObject({
+        _tag: 'Failure',
+        failure: { _tag: 'KafkaMarketFailure', message: 'Kafka projection thread is stopped' },
+      })
+      expect((yield* projection.status).ready).toBe(false)
+    }),
   )
 }, 10_000)
 

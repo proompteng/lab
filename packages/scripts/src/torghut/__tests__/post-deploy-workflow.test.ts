@@ -347,7 +347,8 @@ describe('torghut post-deploy verifier workflow', () => {
 
   it('keeps Kafka, websocket, and TA freshness checks with bounded retries', () => {
     expect(workflow).toContain('MARKET_DATA_FRESHNESS_MODE: auto')
-    expect(workflow).toContain("TORGHUT_SCHEDULER_EXPECTED: 'false'")
+    expect(workflow).not.toContain('TORGHUT_SCHEDULER_EXPECTED')
+    expect(workflow).not.toContain('MARKET_DATA_ACCEPTED_MAX_LAG_SECONDS')
     expect(workflow).toContain('bun run smoke:torghut-market-data')
     expect(workflow).toContain('TA_FRESHNESS_ATTEMPTS=4')
     expect(workflow).toContain('TA_FRESHNESS_INTERVAL_SECONDS=30')

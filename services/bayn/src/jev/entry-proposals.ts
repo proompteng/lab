@@ -1,17 +1,45 @@
 import { BigDecimal, Result, Schema } from 'effect'
 
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
+import { cryptoTakerFeeBps } from '../broker/crypto-fees'
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
+import { quantityScale } from '../quantity'
 import { PositiveIntegerSchema, Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
+import { calculateSessionFees, receivedCryptoFee } from '../strategy/execution-model/fees'
 import { numberToMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
+import { WEIGHT_SCALE } from '../strategy/execution-model/model'
 import type { NativeChartEvidence } from './chart-evidence'
 import type { ChartAssessmentsMaterial } from './/chart-assessments'
 import { JevContractError } from './contract'
 import type { JevEntryEconomics } from './entry-economics'
+import { maximumAllocatedBuyQuantities } from './entry-sizing'
 import { chartPresenceIsAbsent } from './judgment-policy'
 import { jevExitLimitValue } from './liquidation-economics'
+import {
+  evaluateIntradayAlphaFilter,
+  evaluateModeledRewardRiskDeadZoneGate,
+  IntradayAlphaFilterRejectionReason,
+  IntradayAlphaSetup,
+  IntradayAlphaSide,
+  timedCooldownIntradayAlphaFilterPolicy,
+} from './intraday-alpha-filter'
 import type { JevProtocolMaterial } from './protocol'
+import {
+  defaultEntrySizingMode,
+  defaultRiskParitySizingPolicy,
+  evaluateRiskParityEntrySizing,
+  RiskParityRejectionReason,
+  RiskParitySide,
+  type EntrySizingMode,
+} from './risk-parity-sizing'
+import {
+  defaultEntryPricingMode,
+  evaluateTradeAnchoredEntryPrice,
+  TradeAnchoredEntrySide,
+  type EntryPricingMode,
+  type TradeAnchoredProposalContext,
+} from './trade-anchored-entry'
 
 export enum EntrySetup {
   SupportRecovery = 'SUPPORT_RECOVERY',
@@ -80,6 +108,7 @@ export enum ProposalRejection {
   IncoherentStructure = 'SOURCE_STRUCTURE_INCOHERENT',
   InvalidPrices = 'INVALID_PROTECTIVE_PRICES',
   Unfunded = 'TARGET_DOES_NOT_COVER_COSTS',
+  PostStopCooldown = 'POST_STOP_SESSION_COOLDOWN',
 }
 
 const sourcePrice = (value: number) =>
@@ -100,7 +129,12 @@ type ProposalFundingInput = {
 }
 
 export const minimumProtectiveStopDistanceBps = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>): bigint =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v43' || protocol.schemaVersion === 'bayn.jev.protocol.v44' ? 15n : 0n
+  protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
+  protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
+  protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+  protocol.schemaVersion === 'bayn.jev.protocol.v46'
+    ? 15n
+    : 0n
 
 export const meetsMinimumProtectiveStopDistance = (input: {
   readonly protocol: Pick<JevProtocolMaterial, 'schemaVersion'>
@@ -123,10 +157,16 @@ export const hasRequiredRewardRiskRatio = (
   market: MarketKind,
   modeledGainMicros: bigint,
   modeledLossMicros: bigint,
+  side: 'long' | 'short' = 'long',
 ): boolean => {
+  if (protocol.schemaVersion === 'bayn.jev.protocol.v46') {
+    if (market === MarketKind.Crypto) return modeledGainMicros * 5n >= modeledLossMicros * 6n
+    return evaluateModeledRewardRiskDeadZoneGate({ modeledGainMicros, modeledLossMicros }).admitted
+  }
   if (
     protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-    (protocol.schemaVersion === 'bayn.jev.protocol.v44' && market === MarketKind.Crypto)
+    (protocol.schemaVersion === 'bayn.jev.protocol.v44' && market === MarketKind.Crypto) ||
+    (protocol.schemaVersion === 'bayn.jev.protocol.v45' && (market === MarketKind.Crypto || side === 'short'))
   )
     return modeledGainMicros * 5n >= modeledLossMicros * 6n
   if (protocol.schemaVersion === 'bayn.jev.protocol.v42') return modeledGainMicros >= modeledLossMicros
@@ -244,9 +284,58 @@ export const makeEntrySourceCandidates = (input: {
   readonly economics: JevEntryEconomics
   readonly protocol: JevProtocolMaterial
   readonly bidMicros: bigint
+  readonly capitalMicros?: string
+  readonly sizingMode?: EntrySizingMode
+  readonly pricingMode?: EntryPricingMode
+  readonly tradeAnchoredContext?: TradeAnchoredProposalContext
+  readonly evaluatedAt?: string
+  readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
-    const { chart, economics, protocol, bidMicros } = input
+    const {
+      chart,
+      economics,
+      protocol,
+      bidMicros,
+      capitalMicros,
+      tradeAnchoredContext,
+      evaluatedAt,
+      lastSameSideStopAt,
+    } = input
+    const isEquity = instrumentMarket(chart.symbol) === MarketKind.Equity
+    const isV46Equity = protocol.schemaVersion === 'bayn.jev.protocol.v46' && isEquity
+    const effectiveSizingMode: EntrySizingMode =
+      input.sizingMode ?? (isV46Equity ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+    const effectivePricingMode: EntryPricingMode =
+      input.pricingMode ??
+      (isV46Equity && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
+    const useOptInFunding =
+      isV46Equity || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+    const evaluateCandidateFunding = (setup: EntrySetup, stop: bigint, target: bigint) =>
+      useOptInFunding
+        ? fundOptInProposalPrices({
+            chart,
+            symbol: chart.symbol,
+            setup,
+            economics,
+            protocol,
+            bidMicros,
+            stop,
+            target,
+            ...(capitalMicros === undefined ? {} : { capitalMicros }),
+            sizingMode: effectiveSizingMode,
+            pricingMode: effectivePricingMode,
+            ...(tradeAnchoredContext === undefined ? {} : { tradeAnchoredContext }),
+            ...(evaluatedAt === undefined ? {} : { evaluatedAt }),
+            ...(lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt }),
+          })
+        : fundProposalPrices({ chart, symbol: chart.symbol, economics, protocol, bidMicros, stop, target })
+    const breakoutReferenceMicros =
+      effectivePricingMode.mode === 'trade-anchored' &&
+      tradeAnchoredContext !== undefined &&
+      /^[1-9][0-9]*$/.test(tradeAnchoredContext.freshTrade.priceMicros)
+        ? BigInt(tradeAnchoredContext.freshTrade.priceMicros)
+        : bidMicros
     const prices = chart.bars.map((bar) => ({ high: sourcePrice(bar.high), low: sourcePrice(bar.low) }))
     let highest = 0n
     for (const price of prices)
@@ -255,31 +344,57 @@ export const makeEntrySourceCandidates = (input: {
     const resistanceBarIds: string[] = []
     const baseWindows: { firstBarId: string; lastBarId: string }[] = []
     if (highest === 0n) return { supportBarIds, resistanceBarIds, baseWindows } satisfies EntrySourceCandidates
-    let admittedStop: bigint | undefined
-    const greatestTarget = quantizeInstrumentPriceMicros(chart.symbol, highest - 1n, 'DOWN')
-    for (const [index, price] of prices.entries()) {
-      const bar = chart.bars[index]
-      if (bar === undefined || Result.isFailure(price.low)) continue
-      const stop = quantizeInstrumentPriceMicros(chart.symbol, price.low.success - 1n, 'DOWN')
-      const funding = yield* fundProposalPrices({ ...input, symbol: chart.symbol, stop, target: greatestTarget })
-      if (funding.status === 'FUNDED') {
-        supportBarIds.push(bar.id)
-        admittedStop =
-          minimumProtectiveStopDistanceBps(protocol) > 0n && admittedStop !== undefined
-            ? stop > admittedStop
-              ? stop
-              : admittedStop
-            : (admittedStop ?? stop)
+    if (isV46Equity) {
+      // v46 IntradayAlphaFilter excludes the non-monotonic [0.25, 0.50) modeled_rr dead-zone, so a
+      // support bar can pair with a non-maximum target even when greatestTarget falls in the dead-zone.
+      const supportSet = new Set<string>()
+      const resistanceSet = new Set<string>()
+      for (const [supportIndex, supportPrice] of prices.entries()) {
+        const supportBar = chart.bars[supportIndex]
+        if (supportBar === undefined || Result.isFailure(supportPrice.low)) continue
+        const stop = quantizeInstrumentPriceMicros(chart.symbol, supportPrice.low.success - 1n, 'DOWN')
+        for (const [resistanceIndex, resistancePrice] of prices.entries()) {
+          const resistanceBar = chart.bars[resistanceIndex]
+          if (resistanceBar === undefined || Result.isFailure(resistancePrice.high)) continue
+          const target = quantizeInstrumentPriceMicros(chart.symbol, resistancePrice.high.success - 1n, 'DOWN')
+          const funding = yield* evaluateCandidateFunding(EntrySetup.SupportRecovery, stop, target)
+          if (funding.status === 'FUNDED') {
+            supportSet.add(supportBar.id)
+            resistanceSet.add(resistanceBar.id)
+          }
+        }
       }
-    }
-    if (admittedStop !== undefined)
+      for (const bar of chart.bars) {
+        if (supportSet.has(bar.id)) supportBarIds.push(bar.id)
+        if (resistanceSet.has(bar.id)) resistanceBarIds.push(bar.id)
+      }
+    } else {
+      let admittedStop: bigint | undefined
+      const greatestTarget = quantizeInstrumentPriceMicros(chart.symbol, highest - 1n, 'DOWN')
       for (const [index, price] of prices.entries()) {
         const bar = chart.bars[index]
-        if (bar === undefined || Result.isFailure(price.high)) continue
-        const target = quantizeInstrumentPriceMicros(chart.symbol, price.high.success - 1n, 'DOWN')
-        const funding = yield* fundProposalPrices({ ...input, symbol: chart.symbol, stop: admittedStop, target })
-        if (funding.status === 'FUNDED') resistanceBarIds.push(bar.id)
+        if (bar === undefined || Result.isFailure(price.low)) continue
+        const stop = quantizeInstrumentPriceMicros(chart.symbol, price.low.success - 1n, 'DOWN')
+        const funding = yield* evaluateCandidateFunding(EntrySetup.SupportRecovery, stop, greatestTarget)
+        if (funding.status === 'FUNDED') {
+          supportBarIds.push(bar.id)
+          admittedStop =
+            minimumProtectiveStopDistanceBps(protocol) > 0n && admittedStop !== undefined
+              ? stop > admittedStop
+                ? stop
+                : admittedStop
+              : (admittedStop ?? stop)
+        }
       }
+      if (admittedStop !== undefined)
+        for (const [index, price] of prices.entries()) {
+          const bar = chart.bars[index]
+          if (bar === undefined || Result.isFailure(price.high)) continue
+          const target = quantizeInstrumentPriceMicros(chart.symbol, price.high.success - 1n, 'DOWN')
+          const funding = yield* evaluateCandidateFunding(EntrySetup.SupportRecovery, admittedStop, target)
+          if (funding.status === 'FUNDED') resistanceBarIds.push(bar.id)
+        }
+    }
     for (const [first, initial] of prices.entries()) {
       const firstBar = chart.bars[first]
       if (firstBar === undefined || Result.isFailure(initial.high) || Result.isFailure(initial.low)) continue
@@ -300,21 +415,23 @@ export const makeEntrySourceCandidates = (input: {
           break
         high = price.high.success > high ? price.high.success : high
         low = price.low.success < low ? price.low.success : low
-        if (high <= low || bidMicros <= high) continue
-        const funding = yield* fundProposalPrices({
-          chart,
-          symbol: chart.symbol,
-          economics,
-          protocol,
-          bidMicros,
-          stop: quantizeInstrumentPriceMicros(chart.symbol, low - 1n, 'DOWN'),
-          target: quantizeInstrumentPriceMicros(chart.symbol, high + high - low, 'DOWN'),
-        })
+        if (high <= low || breakoutReferenceMicros <= high) continue
+        const funding = yield* evaluateCandidateFunding(
+          EntrySetup.BaseBreakout,
+          quantizeInstrumentPriceMicros(chart.symbol, low - 1n, 'DOWN'),
+          quantizeInstrumentPriceMicros(chart.symbol, high + high - low, 'DOWN'),
+        )
         if (funding.status === 'FUNDED') baseWindows.push({ firstBarId: firstBar.id, lastBarId: lastBar.id })
       }
     }
     return { supportBarIds, resistanceBarIds, baseWindows } satisfies EntrySourceCandidates
-  })
+  }).pipe(
+    Result.mapError((cause) =>
+      cause instanceof JevContractError
+        ? cause
+        : new JevContractError({ message: 'Source entry candidates could not be evaluated', cause }),
+    ),
+  )
 
 export const makeChartSourceCandidates = (input: {
   readonly chart: NativeChartEvidence
@@ -367,15 +484,281 @@ export const makeChartSourceCandidates = (input: {
   return { supportBarIds, resistanceBarIds, baseWindows } satisfies EntrySourceCandidates
 }
 
+const fundOptInProposalPrices = (input: {
+  readonly chart: NativeChartEvidence
+  readonly symbol: string
+  readonly setup: EntrySetup
+  readonly economics: JevEntryEconomics
+  readonly protocol: JevProtocolMaterial
+  readonly bidMicros: bigint
+  readonly stop: bigint
+  readonly target: bigint
+  readonly capitalMicros?: string
+  readonly sizingMode?: EntrySizingMode
+  readonly pricingMode?: EntryPricingMode
+  readonly tradeAnchoredContext?: TradeAnchoredProposalContext
+  readonly evaluatedAt?: string
+  readonly lastSameSideStopAt?: string | null
+}) =>
+  Result.gen(function* () {
+    const { chart, symbol, economics, protocol, bidMicros, stop, target, capitalMicros, sizingMode, pricingMode } =
+      input
+    const useTradeAnchored = pricingMode?.mode === 'trade-anchored'
+    const useRiskParity = sizingMode?.mode === 'risk-parity'
+
+    let effectiveEntryMicros: bigint
+    let plannedEntryMicros: bigint
+
+    if (useTradeAnchored) {
+      if (instrumentMarket(symbol) !== MarketKind.Equity) {
+        return yield* Result.fail(
+          new JevContractError({ message: `Trade-anchored entry pricing requires equity symbol (got ${symbol})` }),
+        )
+      }
+      const context = input.tradeAnchoredContext
+      if (context === undefined) {
+        return yield* Result.fail(
+          new JevContractError({ message: 'Trade-anchored entry pricing requires tradeAnchoredContext evidence' }),
+        )
+      }
+      const lastBar = chart.bars.at(-1)
+      if (lastBar === undefined) {
+        return yield* Result.fail(new JevContractError({ message: 'Proposal requires completed bars for bar close' }))
+      }
+      const completedBarClosePriceMicros =
+        context.completedBarClosePriceMicros ?? (yield* sourcePrice(lastBar.close)).toString()
+      const anchored = yield* Result.try({
+        try: () =>
+          evaluateTradeAnchoredEntryPrice({
+            observation: {
+              symbol,
+              side: TradeAnchoredEntrySide.Long,
+              feed: context.feed,
+              observedAt: context.observedAt,
+              quote: context.quote,
+              freshTrade: context.freshTrade,
+              completedBarClosePriceMicros,
+              stopPriceMicros: stop.toString(),
+              takeProfitPriceMicros: target.toString(),
+            },
+            ...(pricingMode.policy === undefined ? {} : { policy: pricingMode.policy }),
+          }),
+        catch: (cause) =>
+          new JevContractError({ message: 'Trade-anchored entry price evaluation failed contract decoding', cause }),
+      })
+      if (!anchored.admitted || anchored.anchorPriceMicros === null || anchored.entryLimitPriceMicros === null) {
+        return { status: 'REJECTED', reason: ProposalRejection.InvalidPrices } as const
+      }
+      effectiveEntryMicros = BigInt(anchored.entryLimitPriceMicros)
+      plannedEntryMicros = BigInt(anchored.anchorPriceMicros)
+    } else {
+      effectiveEntryMicros = BigInt(economics.maximumEntryPriceMicros)
+      plannedEntryMicros = bidMicros
+      if (
+        stop >= bidMicros ||
+        target <= effectiveEntryMicros ||
+        !meetsMinimumProtectiveStopDistance({
+          protocol,
+          side: 'long',
+          referenceMicros: bidMicros,
+          stopPriceMicros: stop,
+        })
+      ) {
+        return { status: 'REJECTED', reason: ProposalRejection.InvalidPrices } as const
+      }
+    }
+
+    const stopLimit = quantizeInstrumentPriceMicros(
+      symbol,
+      (stop * BigInt(10_000 - protocol.maximumEntryLimitSlippageBps) + 9_999n) / 10_000n,
+      'UP',
+    )
+    if (stopLimit <= 0n || stopLimit > stop || stop >= effectiveEntryMicros || target <= effectiveEntryMicros) {
+      return { status: 'REJECTED', reason: ProposalRejection.InvalidPrices } as const
+    }
+
+    let quantityAtoms: bigint
+    let maximumTargetWeight: number
+
+    if (useRiskParity) {
+      if (capitalMicros === undefined) {
+        return yield* Result.fail(
+          new JevContractError({ message: 'Risk-parity proposal sizing requires explicit capitalMicros' }),
+        )
+      }
+      const policy = sizingMode.policy ?? defaultRiskParitySizingPolicy
+      const quantityIncrementAtoms =
+        instrumentMarket(symbol) === MarketKind.Equity
+          ? quantityScale.toString()
+          : protocol.executionModel.precision.quantityIncrementAtoms
+      const decision = yield* evaluateRiskParityEntrySizing(
+        {
+          side: RiskParitySide.Long,
+          equityMicros: capitalMicros,
+          plannedEntryPriceMicros: plannedEntryMicros.toString(),
+          effectiveEntryPriceMicros: effectiveEntryMicros.toString(),
+          stopPriceMicros: stop.toString(),
+          quantityIncrementAtoms,
+        },
+        policy,
+      )
+      if (!decision.admitted) {
+        return {
+          status: 'REJECTED',
+          reason: decision.rejectionReasons.includes(RiskParityRejectionReason.ZeroAllocatedQuantity)
+            ? ProposalRejection.NoQuantity
+            : ProposalRejection.InvalidPrices,
+        } as const
+      }
+      quantityAtoms = BigInt(decision.targetQuantityAtoms)
+      const weightCap = Math.min(
+        protocol.maximumGrossWeight,
+        protocol.maximumSymbolWeight,
+        policy.maximumWeightBps / 10_000,
+      )
+      const weightCapUnits = BigInt(Math.floor(weightCap * Number(WEIGHT_SCALE)))
+      const capital = BigInt(capitalMicros)
+      const targetNotional = BigInt(decision.targetNotionalMicros)
+      const rawWeightUnits = (targetNotional * WEIGHT_SCALE + capital - 1n) / capital
+      const clampedWeightUnits = rawWeightUnits > weightCapUnits ? weightCapUnits : rawWeightUnits
+      if (clampedWeightUnits <= 0n) {
+        return { status: 'REJECTED', reason: ProposalRejection.NoQuantity } as const
+      }
+      maximumTargetWeight = Number(clampedWeightUnits) / Number(WEIGHT_SCALE)
+    } else {
+      maximumTargetWeight = economics.maximumTargetWeight
+      if (capitalMicros !== undefined) {
+        const allocated = yield* maximumAllocatedBuyQuantities({
+          askPriceMicros: { [symbol]: effectiveEntryMicros.toString() },
+          targetWeights: { [symbol]: maximumTargetWeight },
+          capitalMicros,
+          precision: protocol.executionModel.precision,
+        })
+        quantityAtoms = BigInt(allocated[symbol] ?? '0')
+        if (quantityAtoms <= 0n) {
+          return { status: 'REJECTED', reason: ProposalRejection.NoQuantity } as const
+        }
+      } else {
+        quantityAtoms = BigInt(economics.maximumQuantityAtoms)
+      }
+    }
+
+    const buy = {
+      symbol,
+      side: 'buy' as const,
+      quantityAtoms,
+      notionalMicros: (effectiveEntryMicros * quantityAtoms + quantityScale - 1n) / quantityScale,
+    }
+    const crypto = instrumentMarket(symbol) === MarketKind.Crypto
+    const entryTakerFeeBps = cryptoTakerFeeBps(crypto ? economics.entryCryptoFeeTier : null)
+    const fees = yield* calculateSessionFees(
+      [buy],
+      protocol.executionModel,
+      1_000_000n,
+      entryTakerFeeBps,
+      chart.windowEndAt,
+    )
+    const receivedQuantityAtoms = quantityAtoms - receivedCryptoFee(buy, 1_000_000n, entryTakerFeeBps).quantityAtoms
+    if (receivedQuantityAtoms <= 0n) {
+      return { status: 'REJECTED', reason: ProposalRejection.NoQuantity } as const
+    }
+    const acquisitionCostMicros = buy.notionalMicros + fees.cashMicros
+    const liquidation = {
+      protocol,
+      feeAt: chart.windowEndAt,
+      symbol,
+      quantityAtoms: receivedQuantityAtoms,
+    }
+    const stopValue = yield* jevExitLimitValue({ ...liquidation, limitPriceMicros: stopLimit })
+    const targetValue = yield* jevExitLimitValue({ ...liquidation, limitPriceMicros: target })
+    const modeledLoss = acquisitionCostMicros - stopValue.conservativeNetMicros
+    const modeledGain = targetValue.conservativeNetMicros - acquisitionCostMicros
+    if (stopValue.conservativeNetMicros <= 0n || modeledLoss <= 0n || modeledGain <= 0n) {
+      return { status: 'REJECTED', reason: ProposalRejection.Unfunded } as const
+    }
+    if (protocol.schemaVersion === 'bayn.jev.protocol.v46' && !crypto) {
+      const alphaDecision = yield* evaluateIntradayAlphaFilter(
+        {
+          symbol,
+          side: IntradayAlphaSide.Long,
+          setup:
+            input.setup === EntrySetup.BaseBreakout
+              ? IntradayAlphaSetup.BaseBreakout
+              : IntradayAlphaSetup.SupportRecovery,
+          modeledGainMicros: modeledGain.toString(),
+          modeledLossMicros: modeledLoss.toString(),
+          plannedTargetQuantityAtoms: quantityAtoms.toString(),
+          displayedBidQuantityAtoms: '0',
+          evaluatedAt: input.evaluatedAt ?? input.tradeAnchoredContext?.observedAt ?? chart.windowEndAt,
+          ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
+        },
+        timedCooldownIntradayAlphaFilterPolicy,
+      )
+      if (!alphaDecision.admitted) {
+        const cooldownRejected =
+          alphaDecision.rejectionReasons.includes(IntradayAlphaFilterRejectionReason.PostStopCooldownActive) ||
+          alphaDecision.rejectionReasons.includes(IntradayAlphaFilterRejectionReason.InvalidCooldownTimestamp)
+        return {
+          status: 'REJECTED',
+          reason: cooldownRejected ? ProposalRejection.PostStopCooldown : ProposalRejection.Unfunded,
+        } as const
+      }
+    } else if (!hasRequiredRewardRiskRatio(protocol, instrumentMarket(symbol), modeledGain, modeledLoss)) {
+      return { status: 'REJECTED', reason: ProposalRejection.Unfunded } as const
+    }
+    return {
+      status: 'FUNDED',
+      maximumEntryPriceMicros: effectiveEntryMicros,
+      maximumQuantityAtoms: quantityAtoms,
+      receivedQuantityAtoms,
+      maximumTargetWeight,
+      acquisitionCostMicros,
+      stopLimit,
+      stopNet: stopValue.conservativeNetMicros,
+      targetNet: targetValue.conservativeNetMicros,
+    } as const
+  })
+
 export const makeEntryProposals = (input: {
   readonly chart: NativeChartEvidence
   readonly assessments: ChartAssessmentsMaterial
   readonly economics: JevEntryEconomics
   readonly protocol: JevProtocolMaterial
   readonly bidMicros: bigint
+  /** Required when sizing mode resolves to `'risk-parity'` (default for v46 equity); optional otherwise. */
+  readonly capitalMicros?: string
+  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46 equity and `'equal-notional'` otherwise. */
+  readonly sizingMode?: EntrySizingMode
+  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46 equity with trade context, `'quote'` otherwise. */
+  readonly pricingMode?: EntryPricingMode
+  /** Trade-anchored quote/trade observation; required when pricing mode is `'trade-anchored'`. */
+  readonly tradeAnchoredContext?: TradeAnchoredProposalContext
+  /** Optional evaluation instant for v46 timed post-stop cooldown checks; defaults to observedAt or windowEndAt. */
+  readonly evaluatedAt?: string
+  /** Optional latest same-session same-side protective stop fill timestamp for v46 timed cooldown. */
+  readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
-    const { chart, assessments, economics, protocol, bidMicros } = input
+    const {
+      chart,
+      assessments,
+      economics,
+      protocol,
+      bidMicros,
+      capitalMicros,
+      tradeAnchoredContext,
+      evaluatedAt,
+      lastSameSideStopAt,
+    } = input
+    const isV46Equity =
+      protocol.schemaVersion === 'bayn.jev.protocol.v46' && instrumentMarket(chart.symbol) === MarketKind.Equity
+    const effectiveSizingMode: EntrySizingMode =
+      input.sizingMode ?? (isV46Equity ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+    const effectivePricingMode: EntryPricingMode =
+      input.pricingMode ??
+      (isV46Equity && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
+    const optInActive =
+      isV46Equity || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
     if (
       assessments.symbol !== chart.symbol ||
       assessments.windowEndAt !== chart.windowEndAt ||
@@ -403,6 +786,52 @@ export const makeEntryProposals = (input: {
       return yield* Result.fail(new JevContractError({ message: 'Proposal requires identified source bars' }))
     const add = (source: typeof ProposalMaterial.fields.source.Type, stop: bigint, target: bigint) =>
       Result.gen(function* () {
+        if (optInActive) {
+          const funding = yield* fundOptInProposalPrices({
+            chart,
+            symbol: chart.symbol,
+            setup: source.setup,
+            economics,
+            protocol,
+            bidMicros,
+            stop,
+            target,
+            ...(capitalMicros === undefined ? {} : { capitalMicros }),
+            sizingMode: effectiveSizingMode,
+            pricingMode: effectivePricingMode,
+            ...(tradeAnchoredContext === undefined ? {} : { tradeAnchoredContext }),
+            ...(evaluatedAt === undefined ? {} : { evaluatedAt }),
+            ...(lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt }),
+          })
+          if (funding.status === 'REJECTED') {
+            reject(source.setup, funding.reason)
+            return
+          }
+          const material = yield* Schema.decodeUnknownResult(ProposalMaterial)({
+            schemaVersion: 'bayn.entry-proposal.v1',
+            symbol: chart.symbol,
+            source,
+            barsHash: chart.barsHash,
+            chartAssessmentsHash,
+            sourceStartAt: firstSource.timestamp,
+            sourceEndAt: chart.windowEndAt,
+            maximumHoldingMinutes: protocol.maximumHoldingMinutes,
+            maximumEntryPriceMicros: funding.maximumEntryPriceMicros.toString(),
+            stopPriceMicros: stop.toString(),
+            stopLimitPriceMicros: funding.stopLimit.toString(),
+            profitLimitPriceMicros: target.toString(),
+            funding: {
+              maximumQuantityAtoms: funding.maximumQuantityAtoms.toString(),
+              receivedQuantityAtoms: funding.receivedQuantityAtoms.toString(),
+              maximumTargetWeight: funding.maximumTargetWeight,
+              acquisitionCostMicros: funding.acquisitionCostMicros.toString(),
+              estimatedStopNetMicros: funding.stopNet.toString(),
+              estimatedTargetNetMicros: funding.targetNet.toString(),
+            },
+          })
+          proposals.push({ ...material, proposalId: yield* canonicalHashV1Result(material) })
+          return
+        }
         const funding = yield* fundProposalPrices({
           chart,
           symbol: chart.symbol,
@@ -503,7 +932,14 @@ export const makeEntryProposals = (input: {
         const lows = yield* Result.all(range.map((bar) => sourcePrice(bar.low)))
         const high = highs.reduce((maximum, value) => (value > maximum ? value : maximum), 0n)
         const low = lows.reduce((minimum, value) => (value < minimum ? value : minimum), high)
-        if (high <= low || bidMicros <= high) reject(EntrySetup.BaseBreakout, ProposalRejection.IncoherentStructure)
+        const breakoutReferenceMicros =
+          effectivePricingMode.mode === 'trade-anchored' &&
+          tradeAnchoredContext !== undefined &&
+          /^[1-9][0-9]*$/.test(tradeAnchoredContext.freshTrade.priceMicros)
+            ? BigInt(tradeAnchoredContext.freshTrade.priceMicros)
+            : bidMicros
+        if (high <= low || breakoutReferenceMicros <= high)
+          reject(EntrySetup.BaseBreakout, ProposalRejection.IncoherentStructure)
         else
           yield* add(
             {

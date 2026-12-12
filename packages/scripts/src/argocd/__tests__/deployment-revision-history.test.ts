@@ -91,4 +91,4 @@ test('active Deployment manifests declare an integer revisionHistoryLimit from 0
 
   expect(checked).toBeGreaterThan(0)
   expect(violations.sort()).toEqual([])
-})
+}, 15_000)

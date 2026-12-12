@@ -12,6 +12,7 @@ import {
   snapshotFailure,
 } from './broker-reconciler-model'
 import { prepareNormalizedSnapshot } from './broker-normalization'
+import { deriveSessionStoppedSides } from '../jev/session-stop-cooldown'
 import { accountTradingDate } from '../time'
 
 const requireSnapshotTradingDate = (snapshot: BrokerSnapshot, checkedAt: string) => {
@@ -26,13 +27,6 @@ const requireSnapshotTradingDate = (snapshot: BrokerSnapshot, checkedAt: string)
 const ingestBrokerEvents = (store: ReconciliationPersistence, normalized: NormalizedBrokerSnapshot) =>
   Effect.gen(function* () {
     const accountReceipt = yield* store.events.ingest(normalized.account)
-    // Retain the report's precision with its account event, avoiding a separate durable write in
-    // the subsequent fee-preparation transaction. Reconciliation still verifies this exact binding.
-    yield* store.reconciliation.retainCashReporting({
-      account: normalized.account.account,
-      accountEventId: accountReceipt.eventId,
-      cashReportingQuantumMicros: normalized.cashReportingQuantumMicros,
-    })
     const positionsReceipt = yield* store.events.ingestPositions(normalized.positions)
     const complete = yield* store.events.completeHistory([...normalized.orderEvents, ...normalized.fillEvents])
     yield* Effect.forEach(
@@ -41,7 +35,16 @@ const ingestBrokerEvents = (store: ReconciliationPersistence, normalized: Normal
       { discard: true },
     )
     const incompleteFills = normalized.fillEvents.filter((event) => !complete.has(event.sourceEventId))
-    yield* Effect.forEach(incompleteFills, store.accounting.account, { discard: true })
+    // Preparation always retains and verifies precision in this transaction. Only a fill
+    // that could post to TigerBeetle needs the binding checked earlier, before posting.
+    if (incompleteFills.length > 0) {
+      yield* store.reconciliation.retainCashReporting({
+        account: normalized.account.account,
+        accountEventId: accountReceipt.eventId,
+        cashReportingQuantumMicros: normalized.cashReportingQuantumMicros,
+      })
+      yield* Effect.forEach(incompleteFills, store.accounting.account, { discard: true })
+    }
     const valuation = yield* store.valuation.value({
       accountEventId: accountReceipt.eventId,
       positionSnapshotId: positionsReceipt.snapshotId,
@@ -54,41 +57,6 @@ const ingestBrokerEvents = (store: ReconciliationPersistence, normalized: Normal
     }
   })
 
-const makeReconciliationDecision = (
-  normalized: NormalizedBrokerSnapshot,
-  ordersObservedAt: string,
-  valuation: BrokerSnapshot['valuation'],
-  reconciledAt: string,
-  positionSnapshotId: string,
-  accountEventId: string,
-): ReconciliationWriteDecision => {
-  const positions = normalized.positions.positions
-    .map((event) => event.position)
-    .sort((left, right) => compareText(left.symbol, right.symbol))
-  const orders = normalized.orderEvents
-    .map((event) => event.order)
-    .sort((left, right) => compareText(left.brokerOrderId, right.brokerOrderId))
-  return {
-    snapshot: {
-      account: normalized.account.account,
-      cashReportingQuantumMicros: normalized.cashReportingQuantumMicros,
-      positions,
-      positionsObservedAt: normalized.positions.observedAt,
-      positionSnapshotId,
-      accountEventId,
-      orders,
-      ordersObservedAt,
-      fills: normalized.fillEvents.map((event) => event.fill),
-      fees: normalized.fees,
-      valuation,
-      reconciledAt,
-    },
-    unknownOrderCount: orders.filter((order) => order.intentId === undefined).length,
-    orderCount: normalized.orderEvents.length,
-    fillCount: normalized.fillEvents.length,
-  }
-}
-
 const makePassResult = (
   decision: ReconciliationWriteDecision,
   persisted: ReconciliationWriteResult,
@@ -98,6 +66,11 @@ const makePassResult = (
     reconciliation: persisted.reconciliation,
     metrics: persisted.metrics,
   }
+  const sessionStoppedSides = deriveSessionStoppedSides({
+    orders: decision.snapshot.orders,
+    fills: decision.snapshot.fills,
+    sessionDate: accountTradingDate(decision.snapshot.reconciledAt),
+  })
   return {
     report,
     brokerState: {
@@ -112,6 +85,7 @@ const makePassResult = (
     },
     riskContext: persisted.riskContext,
     protectionGroups,
+    ...(sessionStoppedSides.length > 0 ? { sessionStoppedSides } : {}),
   }
 }
 
@@ -139,23 +113,30 @@ const writeReconciliation = (
   now: Effect.Effect<string, ReconciliationError>,
 ) =>
   Effect.gen(function* () {
+    const positions = normalized.positions.positions
+      .map((event) => event.position)
+      .sort((left, right) => compareText(left.symbol, right.symbol))
+    const orders = normalized.orderEvents
+      .map((event) => event.order)
+      .sort((left, right) => compareText(left.brokerOrderId, right.brokerOrderId))
+    const fills = normalized.fillEvents.map((event) => event.fill)
     const { snapshot, persisted } = yield* store.reconciliation.reconcile(
       normalized.account.accountId,
       Effect.gen(function* () {
-        const { valuation, positionSnapshotId, accountEventId, ledgerPostingRequired } = yield* ingestBrokerEvents(
-          store,
-          normalized,
-        )
-        const decision = makeReconciliationDecision(
-          normalized,
+        const cut = {
+          ...(yield* ingestBrokerEvents(store, normalized)),
+          account: normalized.account.account,
+          cashReportingQuantumMicros: normalized.cashReportingQuantumMicros,
+          positions,
+          positionsObservedAt: normalized.positions.observedAt,
+          orders,
           ordersObservedAt,
-          valuation,
-          yield* now,
-          positionSnapshotId,
-          accountEventId,
-        )
-        yield* Effect.fromResult(requireSnapshotTradingDate(decision.snapshot, decision.snapshot.reconciledAt))
-        return { ...decision.snapshot, ledgerPostingRequired }
+          fills,
+          fees: normalized.fees,
+          reconciledAt: yield* now,
+        }
+        yield* Effect.fromResult(requireSnapshotTradingDate(cut, cut.reconciledAt))
+        return cut
       }),
     )
     yield* Effect.fromResult(requireSnapshotTradingDate(snapshot, yield* now))

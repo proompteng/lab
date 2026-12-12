@@ -25,7 +25,7 @@ import { replayDecisionReleaseAt } from '../intraday-replay/decision-latency'
 import { ReplayInferenceCallSchema } from '../intraday-replay/inference-timing'
 import { calculateReplayInferenceCosts, ReplayInferenceCostSummarySchema } from '../intraday-replay/inference-costs'
 import { ReconciliationStatus } from '../execution/contracts'
-import { validateRetainedReplayCalls } from '../intraday-replay/recorded-inference'
+import { validateReplayBatchInferenceCalls, validateRetainedReplayCalls } from '../intraday-replay/recorded-inference'
 import { validateBacktestSourceReceipt } from '../intraday-replay/source'
 import { decodeJevBatchPlan, decodeJevBatchResult, JevBatchPlanSchema, JevBatchResultSchema } from '../jev/batch'
 import { reproduceJevCandidateObservation } from '../jev/observation'
@@ -569,80 +569,18 @@ export const bindLatencyStressSources = (
       }
       if (report.completion === 'COMPLETE') {
         yield* validateRetainedReplayCalls(input.inference.recording, report.inference.calls)
-        const available = new Map<string, (typeof report.inference.calls)[number][]>()
-        for (const call of report.inference.calls) {
-          const key = `${call.stage}:${call.requestHash}`
-          const entries = available.get(key) ?? []
-          entries.push(call)
-          available.set(key, entries)
-        }
-        const consume = (
-          stage: string,
-          requestHash: string,
-          responseHash: string | null,
-          status: 'RECEIVED' | 'FAILED',
-          start: string,
-          end: string,
-        ) => {
-          const entries = available.get(`${stage}:${requestHash}`)
-          const index =
-            entries?.findIndex((call) => {
-              const outcome = call.outcome
-              return (
-                call.simulatedStartedAt >= start &&
-                call.simulatedStartedAt <= end &&
-                outcome.status === status &&
-                (outcome.status === 'RECEIVED'
-                  ? outcome.inference.responseHash === responseHash
-                  : outcome.status === 'FAILED' && outcome.responseHash === responseHash)
-              )
-            }) ?? -1
-          if (entries === undefined || index < 0) return false
-          entries.splice(index, 1)
-          return true
-        }
-        for (const batch of report.batches)
-          for (const candidate of batch.result?.candidates ?? []) {
-            if (candidate.status !== 'RESOLVED') continue
-            const receipt = candidate.receipt
-            if (receipt?.outcome.status !== 'COMPLETED') continue
-            const completion = receipt.outcome.completion
-            const { disposition, visualRequestHash } = completion.handoff
-            if (disposition.status !== 'SOURCE_INFEASIBLE') {
-              const received = disposition.status !== 'VISUAL_FAILED'
-              const responseHash =
-                disposition.status === 'VISUAL_FAILED'
-                  ? disposition.failure.responseHash
-                  : disposition.visual.responseHash
-              if (
-                !consume(
-                  'CHART',
-                  visualRequestHash,
-                  responseHash,
-                  received ? 'RECEIVED' : 'FAILED',
-                  receipt.startedAt,
-                  receipt.completedAt,
-                )
-              )
-                return yield* fail('Latency report omitted or substituted a charged chart inference')
-            }
-            if (completion.jev.status === 'RECEIVED' || completion.jev.status === 'FAILED') {
-              if (
-                disposition.status !== 'READY' ||
-                !consume(
-                  'JEV',
-                  disposition.jevRequestHash,
-                  completion.jev.status === 'RECEIVED'
-                    ? completion.jev.inference.responseHash
-                    : completion.jev.responseHash,
-                  completion.jev.status,
-                  receipt.startedAt,
-                  receipt.completedAt,
-                )
-              )
-                return yield* fail('Latency report omitted or substituted a charged Jev inference')
-            }
-          }
+        yield* validateReplayBatchInferenceCalls(
+          report.batches.map((batch) => batch.result),
+          report.inference.calls,
+        ).pipe(
+          Result.mapError(
+            (cause) =>
+              new SystemAssessmentError({
+                message: `Latency report ${cause.message}`,
+                cause,
+              }),
+          ),
+        )
       }
       const reproducedEconomics =
         report.completion === 'COMPLETE' &&

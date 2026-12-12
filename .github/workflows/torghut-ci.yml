@@ -433,7 +433,9 @@ jobs:
             ${{ runner.os }}-python-3.11-torghut-uv-
 
       - name: Install uv
-        run: python -m pip install --upgrade pip uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
 
       - name: Verify lockfile
         working-directory: services/torghut
@@ -443,25 +445,47 @@ jobs:
         working-directory: services/torghut
         run: uv sync --frozen --extra dev
 
-      - name: Type check (pyright strict app)
+      - name: Type check (pyright profiles in parallel)
         working-directory: services/torghut
-        run: uv run --frozen pyright --project pyrightconfig.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/torghut-pyright.XXXXXX")"
+          trap 'rm -rf "${log_dir}"' EXIT
 
-      - name: Type check (pyright alpha profile)
-        working-directory: services/torghut
-        run: uv run --frozen pyright --project pyrightconfig.alpha.json
+          profiles=(
+            pyrightconfig.json
+            pyrightconfig.alpha.json
+            pyrightconfig.scripts.json
+            pyrightconfig.alpha.strict.json
+            pyrightconfig.scripts.strict.json
+          )
+          pids=()
 
-      - name: Type check (pyright scripts profile)
-        working-directory: services/torghut
-        run: uv run --frozen pyright --project pyrightconfig.scripts.json
+          uv run --no-sync pyright --project pyrightconfig.json > "${log_dir}/pyrightconfig.json.log" 2>&1 &
+          pids+=($!)
+          uv run --no-sync pyright --project pyrightconfig.alpha.json > "${log_dir}/pyrightconfig.alpha.json.log" 2>&1 &
+          pids+=($!)
+          uv run --no-sync pyright --project pyrightconfig.scripts.json > "${log_dir}/pyrightconfig.scripts.json.log" 2>&1 &
+          pids+=($!)
+          uv run --no-sync pyright --project pyrightconfig.alpha.strict.json > "${log_dir}/pyrightconfig.alpha.strict.json.log" 2>&1 &
+          pids+=($!)
+          uv run --no-sync pyright --project pyrightconfig.scripts.strict.json > "${log_dir}/pyrightconfig.scripts.strict.json.log" 2>&1 &
+          pids+=($!)
 
-      - name: Type check (pyright strict alpha slice)
-        working-directory: services/torghut
-        run: uv run --frozen pyright --project pyrightconfig.alpha.strict.json
-
-      - name: Type check (pyright strict scripts slice)
-        working-directory: services/torghut
-        run: uv run --frozen pyright --project pyrightconfig.scripts.strict.json
+          failed=0
+          for i in "${!profiles[@]}"; do
+            profile="${profiles[${i}]}"
+            rc=0
+            wait "${pids[${i}]}" || rc=$?
+            echo "::group::Pyright ${profile} (exit ${rc})"
+            cat "${log_dir}/${profile}.log"
+            echo "::endgroup::"
+            if [[ "${rc}" -ne 0 ]]; then
+              failed=1
+            fi
+          done
+          exit "${failed}"
 
   static-guards:
     name: Bytecode + lint + migration guard
@@ -507,7 +531,9 @@ jobs:
             ${{ runner.os }}-python-3.11-torghut-uv-
 
       - name: Install uv
-        run: python -m pip install --upgrade pip uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
 
       - name: Sync dependencies (locked)
         working-directory: services/torghut
@@ -558,10 +584,6 @@ jobs:
         working-directory: services/torghut
         run: uv run --frozen ruff check app tests scripts migrations --select F401 --preview
 
-      - name: Pylint structural hardening gate
-        working-directory: services/torghut
-        run: uv run --frozen python scripts/run_pylint_torghut_structural_gate.py
-
       - name: Pylint refactor quality gate
         working-directory: services/torghut
         shell: bash
@@ -585,7 +607,7 @@ jobs:
             exit 0
           fi
 
-          uv run --frozen python scripts/run_pylint_torghut_quality_diff_gate.py \
+          uv run --no-sync python scripts/run_pylint_torghut_quality_diff_gate.py \
             --base "${base}" \
             "${changed_python[@]}"
 
@@ -611,7 +633,7 @@ jobs:
             exit 0
           fi
 
-          uv run --frozen python scripts/run_pylint_torghut_quality_diff_gate.py \
+          uv run --no-sync python scripts/run_pylint_torghut_quality_diff_gate.py \
             --base "${base}" \
             --ignore-base-lines \
             --enable=too-many-arguments,too-many-positional-arguments,too-many-branches,too-many-locals,too-many-return-statements,too-many-statements,too-many-nested-blocks \
@@ -640,30 +662,65 @@ jobs:
             exit 0
           fi
 
-          uv run --frozen python scripts/run_pylint_torghut_file_length_gate.py \
+          uv run --no-sync python scripts/run_pylint_torghut_file_length_gate.py \
             --base "${base}" \
             "${changed_python[@]}"
 
-      - name: Pylint design complexity inventory (non-blocking)
-        continue-on-error: true
+      - name: Repo-wide pylint, tech-debt ratchet, and migration guard
         working-directory: services/torghut
-        run: >
-          uv run --frozen pylint app scripts
-          --disable=all
-          --enable=too-many-arguments,too-many-positional-arguments,too-many-branches,too-many-locals,too-many-return-statements,too-many-statements,too-many-nested-blocks
-          --score=n
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/torghut-static-guards.XXXXXX")"
+          trap 'rm -rf "${log_dir}"' EXIT
 
-      - name: Torghut tech-debt ratchet
-        working-directory: services/torghut
-        run: >
-          uv run --frozen python scripts/measure_torghut_tech_debt.py
-          --baseline config/quality/tech-debt-baseline.json
-          --enforce-ratchet
-          --format markdown
+          uv run --no-sync python scripts/run_pylint_torghut_structural_gate.py > "${log_dir}/structural.log" 2>&1 &
+          pid_structural=$!
 
-      - name: Migration lineage guardrail
-        working-directory: services/torghut
-        run: uv run --frozen python scripts/check_migration_graph.py
+          uv run --no-sync pylint app scripts --jobs=2 \
+            --disable=all \
+            --enable=too-many-arguments,too-many-positional-arguments,too-many-branches,too-many-locals,too-many-return-statements,too-many-statements,too-many-nested-blocks \
+            --score=n > "${log_dir}/design-inventory.log" 2>&1 &
+          pid_inventory=$!
+
+          uv run --no-sync python scripts/measure_torghut_tech_debt.py \
+            --baseline config/quality/tech-debt-baseline.json \
+            --enforce-ratchet \
+            --format markdown > "${log_dir}/tech-debt.log" 2>&1 &
+          pid_debt=$!
+
+          uv run --no-sync python scripts/check_migration_graph.py > "${log_dir}/migration.log" 2>&1 &
+          pid_migration=$!
+
+          status_structural=0
+          wait "${pid_structural}" || status_structural=$?
+          status_inventory=0
+          wait "${pid_inventory}" || status_inventory=$?
+          status_debt=0
+          wait "${pid_debt}" || status_debt=$?
+          status_migration=0
+          wait "${pid_migration}" || status_migration=$?
+
+          echo "::group::Pylint structural hardening gate (exit ${status_structural})"
+          cat "${log_dir}/structural.log"
+          echo "::endgroup::"
+
+          echo "::group::Pylint design complexity inventory (non-blocking, exit ${status_inventory})"
+          cat "${log_dir}/design-inventory.log"
+          echo "::endgroup::"
+
+          echo "::group::Torghut tech-debt ratchet (exit ${status_debt})"
+          cat "${log_dir}/tech-debt.log"
+          echo "::endgroup::"
+
+          echo "::group::Migration lineage guardrail (exit ${status_migration})"
+          cat "${log_dir}/migration.log"
+          echo "::endgroup::"
+
+          if [[ "${status_structural}" -ne 0 || "${status_debt}" -ne 0 || "${status_migration}" -ne 0 ]]; then
+            echo "Blocking static guard failed (structural=${status_structural}, tech-debt=${status_debt}, migration=${status_migration})" >&2
+            exit 1
+          fi
 
   postgres-cas:
     name: PostgreSQL mutation fencing CAS
@@ -683,9 +740,9 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U torghut -d torghut_test"
-          --health-interval 5s
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 12
+          --health-retries 30
     steps:
       - name: Checkout
         shell: bash
@@ -724,7 +781,9 @@ jobs:
             ${{ runner.os }}-python-3.11-torghut-uv-
 
       - name: Install uv
-        run: python -m pip install --upgrade pip uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
 
       - name: Sync dependencies (locked)
         working-directory: services/torghut
@@ -818,7 +877,9 @@ jobs:
             ${{ runner.os }}-python-3.11-torghut-uv-
 
       - name: Install uv
-        run: python -m pip install --upgrade pip uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
 
       - name: Sync dependencies (locked)
         working-directory: services/torghut
@@ -918,7 +979,9 @@ jobs:
             ${{ runner.os }}-python-3.11-torghut-uv-
 
       - name: Install uv
-        run: python -m pip install --upgrade pip uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
 
       - name: Sync dependencies (locked)
         working-directory: services/torghut
@@ -1051,7 +1114,9 @@ jobs:
             ${{ runner.os }}-python-3.11-torghut-uv-
 
       - name: Install uv
-        run: python -m pip install --upgrade pip uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
 
       - name: Sync dependencies (locked)
         working-directory: services/torghut
@@ -1135,7 +1200,9 @@ jobs:
             ${{ runner.os }}-python-3.11-torghut-uv-
 
       - name: Install uv
-        run: python -m pip install --upgrade pip uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
 
       - name: Sync dependencies (locked)
         working-directory: services/torghut

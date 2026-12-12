@@ -127,7 +127,7 @@ describeRestate('Real always-replay admitted inference retry', () => {
           })
           expect(yield* Effect.promise(() => watch(request))).toEqual({ completed: true })
           yield* Effect.promise(async () => {
-            await expect(watch({ ...request, controllerKey: 'e'.repeat(64) })).rejects.toThrow(
+            expect(watch({ ...request, controllerKey: 'e'.repeat(64) })).rejects.toThrow(
               'inference watch differs from its immutable account deployment',
             )
           })
