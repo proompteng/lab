@@ -12,7 +12,11 @@ import { ReplaceOrderError, ReplaceOrderErrorKind, type ReplaceStopOrderInput } 
 import { StopReplaceHttpRecoveryAction } from '../broker/alpaca/replace-order'
 import { BrokerMutation, type BrokerMutationShape } from '../broker/alpaca-mutations/model'
 import { unknownOutcome } from '../broker/alpaca-mutations/model'
-import { executeProtectionGroupBreakevenRatchet, type ExecuteProtectionGroupRatchetInput } from './breakeven-ratchet'
+import {
+  abortRatchet,
+  executeProtectionGroupBreakevenRatchet,
+  type ExecuteProtectionGroupRatchetInput,
+} from './breakeven-ratchet'
 import type { PersistedCapitalGrantStoreShape } from '../db/persisted-capital-grant'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import type { Policy } from '../risk'
@@ -427,11 +431,56 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
           )
         }
         return dependencies.brokerStateCache.invalidate.pipe(
-          Effect.andThen(replacer(replaceInput)),
+          Effect.andThen(replacer(input.be30 === undefined ? replaceInput : { ...replaceInput, be30: input.be30 })),
           Effect.ensuring(dependencies.brokerStateCache.invalidate),
         )
       }
-      return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
+      const command = input.be30
+      const v47 = authority.strategy.parameterSchemaVersion === 'bayn.jev.protocol.v47'
+      if (command === undefined && !v47) return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
+      const transmit = dependencies.intentStore.transmitBe30
+      if (
+        !v47 ||
+        command === undefined ||
+        authority.strategy.name !== 'jev' ||
+        command.authorityGenerationHash !== authority.capitalAuthority.authorityGenerationHash ||
+        command.accountId !== authority.brokerIdentity.accountId ||
+        command.accountId !== input.parent.accountId ||
+        transmit === undefined ||
+        defaultCoordinatorDependencies.brokerMutation.replaceStopOrder === undefined
+      ) {
+        return Effect.fail(
+          new ReplaceOrderError({
+            kind: ReplaceOrderErrorKind.FatalContract,
+            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+            message: 'BE30 requires matching v47 mutation authority, a fenced reservation and atomic stop replacement',
+            retryable: false,
+            sentToBroker: false,
+            brokerOrderId: input.parent.brokerOrderId,
+          }),
+        )
+      }
+      return transmit(
+        command,
+        Effect.gen(function* () {
+          const now = yield* dependencies.currentUtcInstant
+          if (now < input.observedAt || now >= command.validUntil)
+            return abortRatchet('STALE_OR_INVALID_QUOTE', 'BE30 transmission lease expired')
+          return yield* executeProtectionGroupBreakevenRatchet(
+            {
+              ...input,
+              observedAt: now,
+              timeoutMs: Math.min(input.timeoutMs ?? 5000, Date.parse(command.validUntil) - Date.parse(now)),
+            },
+            guardedReplaceStopOrder,
+          )
+        }),
+      ).pipe(
+        Effect.map(
+          (outcome) =>
+            outcome ?? abortRatchet('UNVERIFIED_PROTECTION_GROUP', 'BE30 reservation is spent or no longer current'),
+        ),
+      )
     },
     cancelProtectionOrder: (
       intentId: string,

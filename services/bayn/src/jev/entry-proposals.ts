@@ -1,5 +1,7 @@
 import { BigDecimal, Result, Schema } from 'effect'
 
+import { equityRiskParityMode, fundedRiskParityQuantity } from './v47-equity-policy'
+import { usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoTakerFeeBps } from '../broker/crypto-fees'
 import { canonicalHashV1Result } from '../hash'
@@ -132,7 +134,7 @@ export const minimumProtectiveStopDistanceBps = (protocol: Pick<JevProtocolMater
   protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
   protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
   protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-  protocol.schemaVersion === 'bayn.jev.protocol.v46'
+  usesTimedAlphaFilter(protocol)
     ? 15n
     : 0n
 
@@ -159,7 +161,7 @@ export const hasRequiredRewardRiskRatio = (
   modeledLossMicros: bigint,
   side: 'long' | 'short' = 'long',
 ): boolean => {
-  if (protocol.schemaVersion === 'bayn.jev.protocol.v46') {
+  if (usesTimedAlphaFilter(protocol)) {
     if (market === MarketKind.Crypto) return modeledGainMicros * 5n >= modeledLossMicros * 6n
     return evaluateModeledRewardRiskDeadZoneGate({ modeledGainMicros, modeledLossMicros }).admitted
   }
@@ -303,14 +305,14 @@ export const makeEntrySourceCandidates = (input: {
       lastSameSideStopAt,
     } = input
     const isEquity = instrumentMarket(chart.symbol) === MarketKind.Equity
-    const isV46Equity = protocol.schemaVersion === 'bayn.jev.protocol.v46' && isEquity
+    const usesEquityFunding = usesTimedAlphaFilter(protocol) && isEquity
     const effectiveSizingMode: EntrySizingMode =
-      input.sizingMode ?? (isV46Equity ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+      input.sizingMode ?? (usesEquityFunding ? equityRiskParityMode(protocol) : defaultEntrySizingMode)
     const effectivePricingMode: EntryPricingMode =
       input.pricingMode ??
-      (isV46Equity && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
+      (usesEquityFunding && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
     const useOptInFunding =
-      isV46Equity || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+      usesEquityFunding || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
     const evaluateCandidateFunding = (setup: EntrySetup, stop: bigint, target: bigint) =>
       useOptInFunding
         ? fundOptInProposalPrices({
@@ -344,7 +346,7 @@ export const makeEntrySourceCandidates = (input: {
     const resistanceBarIds: string[] = []
     const baseWindows: { firstBarId: string; lastBarId: string }[] = []
     if (highest === 0n) return { supportBarIds, resistanceBarIds, baseWindows } satisfies EntrySourceCandidates
-    if (isV46Equity) {
+    if (usesEquityFunding) {
       // v46 IntradayAlphaFilter excludes the non-monotonic [0.25, 0.50) modeled_rr dead-zone, so a
       // support bar can pair with a non-maximum target even when greatestTarget falls in the dead-zone.
       const supportSet = new Set<string>()
@@ -610,7 +612,12 @@ const fundOptInProposalPrices = (input: {
             : ProposalRejection.InvalidPrices,
         } as const
       }
-      quantityAtoms = BigInt(decision.targetQuantityAtoms)
+      quantityAtoms = fundedRiskParityQuantity(
+        protocol,
+        sizingMode,
+        BigInt(decision.targetQuantityAtoms),
+        BigInt(quantityIncrementAtoms),
+      )
       const weightCap = Math.min(
         protocol.maximumGrossWeight,
         protocol.maximumSymbolWeight,
@@ -618,7 +625,7 @@ const fundOptInProposalPrices = (input: {
       )
       const weightCapUnits = BigInt(Math.floor(weightCap * Number(WEIGHT_SCALE)))
       const capital = BigInt(capitalMicros)
-      const targetNotional = BigInt(decision.targetNotionalMicros)
+      const targetNotional = (quantityAtoms * effectiveEntryMicros) / quantityScale
       const rawWeightUnits = (targetNotional * WEIGHT_SCALE + capital - 1n) / capital
       const clampedWeightUnits = rawWeightUnits > weightCapUnits ? weightCapUnits : rawWeightUnits
       if (clampedWeightUnits <= 0n) {
@@ -676,7 +683,7 @@ const fundOptInProposalPrices = (input: {
     if (stopValue.conservativeNetMicros <= 0n || modeledLoss <= 0n || modeledGain <= 0n) {
       return { status: 'REJECTED', reason: ProposalRejection.Unfunded } as const
     }
-    if (protocol.schemaVersion === 'bayn.jev.protocol.v46' && !crypto) {
+    if (usesTimedAlphaFilter(protocol) && !crypto) {
       const alphaDecision = yield* evaluateIntradayAlphaFilter(
         {
           symbol,
@@ -725,17 +732,17 @@ export const makeEntryProposals = (input: {
   readonly economics: JevEntryEconomics
   readonly protocol: JevProtocolMaterial
   readonly bidMicros: bigint
-  /** Required when sizing mode resolves to `'risk-parity'` (default for v46 equity); optional otherwise. */
+  /** Required when sizing mode resolves to `'risk-parity'` (default for v46/v47 equity); optional otherwise. */
   readonly capitalMicros?: string
-  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46 equity and `'equal-notional'` otherwise. */
+  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46/v47 equity and `'equal-notional'` otherwise. */
   readonly sizingMode?: EntrySizingMode
-  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46 equity with trade context, `'quote'` otherwise. */
+  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46/v47 equity with trade context, `'quote'` otherwise. */
   readonly pricingMode?: EntryPricingMode
   /** Trade-anchored quote/trade observation; required when pricing mode is `'trade-anchored'`. */
   readonly tradeAnchoredContext?: TradeAnchoredProposalContext
-  /** Optional evaluation instant for v46 timed post-stop cooldown checks; defaults to observedAt or windowEndAt. */
+  /** Optional evaluation instant for timed post-stop cooldown checks; defaults to observedAt or windowEndAt. */
   readonly evaluatedAt?: string
-  /** Optional latest same-session same-side protective stop fill timestamp for v46 timed cooldown. */
+  /** Optional latest same-session same-side protective stop fill timestamp for timed cooldown. */
   readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
@@ -750,15 +757,14 @@ export const makeEntryProposals = (input: {
       evaluatedAt,
       lastSameSideStopAt,
     } = input
-    const isV46Equity =
-      protocol.schemaVersion === 'bayn.jev.protocol.v46' && instrumentMarket(chart.symbol) === MarketKind.Equity
+    const usesEquityFunding = usesTimedAlphaFilter(protocol) && instrumentMarket(chart.symbol) === MarketKind.Equity
     const effectiveSizingMode: EntrySizingMode =
-      input.sizingMode ?? (isV46Equity ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+      input.sizingMode ?? (usesEquityFunding ? equityRiskParityMode(protocol) : defaultEntrySizingMode)
     const effectivePricingMode: EntryPricingMode =
       input.pricingMode ??
-      (isV46Equity && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
+      (usesEquityFunding && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
     const optInActive =
-      isV46Equity || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+      usesEquityFunding || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
     if (
       assessments.symbol !== chart.symbol ||
       assessments.windowEndAt !== chart.windowEndAt ||

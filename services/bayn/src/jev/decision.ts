@@ -1,3 +1,4 @@
+import { usesTimedAlphaFilter, usesRetainedObstructionNoul } from './protocol-features'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
 import { isContinuousMarket } from '../market-hours'
@@ -14,7 +15,7 @@ import { JevContractError } from './contract'
 import { evaluateSupportedEntryProposals } from './entry-questions'
 import { JevObservationSchema } from './observation-contract'
 import { JevPurpose, type JevPortfolio } from './portfolio'
-import { hasPostStopCooldownProtocol, isJevProtocolV46, type JevProtocol, type JevProtocolMaterial } from './protocol'
+import { hasPostStopCooldownProtocol, type JevProtocol, type JevProtocolMaterial } from './protocol'
 import { isSideInPostStopCooldown, postStopCooldownWindowForProtocol } from './session-stop-cooldown'
 import {
   isPreparedJevBatch,
@@ -42,6 +43,7 @@ type SupportedEntryCandidate = {
   readonly symbol: string
   readonly proposalId: string
   readonly structuralSupport: number
+  readonly compositeRank?: bigint
   readonly modeledGainMicros?: bigint
   readonly modeledLossMicros: bigint
 }
@@ -53,7 +55,9 @@ const compareSupportedEntryCandidates = (
   right: SupportedEntryCandidate,
   rankByModeledExpectedValue = false,
 ) => {
-  if (
+  if (left.compositeRank !== undefined && right.compositeRank !== undefined) {
+    if (left.compositeRank !== right.compositeRank) return left.compositeRank > right.compositeRank ? -1 : 1
+  } else if (
     rankByModeledExpectedValue &&
     left.modeledGainMicros !== undefined &&
     right.modeledGainMicros !== undefined &&
@@ -181,6 +185,7 @@ export const selectJevEntryCandidates = (
         return yield* unavailable('Entry inference has no complete source-bound provider judgments')
       const evaluation = yield* evaluateSupportedEntryProposals({
         proposals: disposition.evaluation.proposals,
+        verifiedRequest: disposition.jevRequest,
         response: inference.jev.inference.response,
         protocol: observation.protocol,
       })
@@ -189,11 +194,17 @@ export const selectJevEntryCandidates = (
         continue
       }
       const quoteExclusion =
-        isJevProtocolV46(observation.protocol) && instrumentMarket(symbol) === MarketKind.Equity
+        usesTimedAlphaFilter(observation.protocol) && instrumentMarket(symbol) === MarketKind.Equity
           ? yield* jevTradeAnchoredQuoteExclusion({ snapshot: observation.snapshot, symbol })
           : yield* jevEntryQuoteExclusion(quote)
       if (quoteExclusion !== null) continue
-      for (const { proposal, structuralSupport, modeledGainMicros, modeledLossMicros } of evaluation.supported) {
+      for (const {
+        proposal,
+        structuralSupport,
+        compositeRank,
+        modeledGainMicros,
+        modeledLossMicros,
+      } of evaluation.supported) {
         if (proposal.symbol !== symbol) return yield* unavailable('Supported proposal belongs to another symbol')
         if (
           hasPostStopCooldownProtocol(observation.protocol) &&
@@ -210,6 +221,7 @@ export const selectJevEntryCandidates = (
           symbol,
           proposalId: proposal.proposalId,
           structuralSupport,
+          ...(compositeRank === undefined ? {} : { compositeRank }),
           modeledGainMicros,
           modeledLossMicros,
           proposal,
@@ -221,11 +233,7 @@ export const selectJevEntryCandidates = (
       selected: selectJevEntryCandidatesFromSupported(
         eligible,
         observation.protocol.maximumPositions,
-        observation.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-          observation.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-          observation.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-          observation.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-          observation.protocol.schemaVersion === 'bayn.jev.protocol.v46',
+        usesRetainedObstructionNoul(observation.protocol),
       ).map(({ symbol, proposal }) => ({
         symbol,
         weight: proposal.funding.maximumTargetWeight * (isShortEntryProposal(proposal) ? -1 : 1),

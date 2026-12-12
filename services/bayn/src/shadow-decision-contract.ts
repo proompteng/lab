@@ -1,3 +1,5 @@
+import { usesTimedAlphaFilter } from './jev/protocol-features'
+import { equityRiskParityMode } from './jev/v47-equity-policy'
 import { isIntradayAlphaTarget } from './strategy/runtime-decision'
 import {
   entryAblationStrategyIdentity,
@@ -54,16 +56,10 @@ import { jevEntryPriceAllowances, jevMaximumEntryAskMicros } from './jev/entry-e
 import {
   decodeJevProtocol,
   defaultJevProtocolDocument,
-  hasShortBidDepthGateProtocol,
-  isJevProtocolV46,
+  jevDocumentsByVersion,
   retainedJevProtocolV38Document,
   retainedJevProtocolV39Document,
-  retainedJevProtocolV40Document,
-  retainedJevProtocolV41Document,
-  retainedJevProtocolV42Document,
-  retainedJevProtocolV43Document,
-  retainedJevProtocolV44Document,
-  retainedJevProtocolV45Document,
+  hasShortBidDepthGateProtocol,
   jevBehaviorHash,
   type JevProtocol,
   type RetainedVisualJevProtocolSchema,
@@ -1093,32 +1089,32 @@ const streamingPricingEvidenceIssues = (
     if (Result.isFailure(values))
       return [{ path: ['executionMarketDataRows'], issue: 'streaming quote exceeds exact numeric bounds' }]
     const { bid, ask, bidSize, askSize } = values.success
-    const v46ProtectedTarget =
+    const anchoredTarget =
       !isIntradayAlpha &&
       isProtectedEntryTarget(target) &&
-      isJevProtocolV46(target.evidence.observation.protocol) &&
+      usesTimedAlphaFilter(target.evidence.observation.protocol) &&
       instrumentMarket(symbol) === MarketKind.Equity &&
       target.selectedSymbols.includes(symbol)
         ? target
         : undefined
-    const v46QuoteExclusion = v46ProtectedTarget !== undefined ? jevEntryQuoteExclusion(quote) : undefined
-    const v46WideSpreadAnchor =
-      v46ProtectedTarget !== undefined &&
-      v46QuoteExclusion !== undefined &&
-      Result.isSuccess(v46QuoteExclusion) &&
-      v46QuoteExclusion.success === JevEntryExclusion.Spread
+    const quoteExclusion = anchoredTarget !== undefined ? jevEntryQuoteExclusion(quote) : undefined
+    const wideSpreadAnchor =
+      anchoredTarget !== undefined &&
+      quoteExclusion !== undefined &&
+      Result.isSuccess(quoteExclusion) &&
+      quoteExclusion.success === JevEntryExclusion.Spread
         ? Result.gen(function* () {
-            const plan = v46ProtectedTarget.exitPolicy.plans[symbol]
+            const plan = anchoredTarget.exitPolicy.plans[symbol]
             if (plan === undefined)
               return yield* Result.fail(new JevContractError({ message: `Missing exit plan for ${symbol}` }))
             const short = isShortExitPlan(plan)
             const expectedPricingBarMs = Date.parse(snapshot.manifest.rangeEndAt) - 60_000
-            const rangeEndAt = v46ProtectedTarget.evidence.observation.manifest['rangeEndAt']
+            const rangeEndAt = anchoredTarget.evidence.observation.manifest['rangeEndAt']
             const expectedDecisionBarMs = typeof rangeEndAt === 'string' ? Date.parse(rangeEndAt) - 60_000 : NaN
             const decisionTrades =
               snapshot.trades.length > 0
                 ? snapshot.trades
-                : yield* decodeIntradayTradeRows(v46ProtectedTarget.evidence.observation.rows.trades).pipe(
+                : yield* decodeIntradayTradeRows(anchoredTarget.evidence.observation.rows.trades).pipe(
                     Result.flatMap((tradeRows) => Result.all(tradeRows.map(normalizeTrade))),
                   )
             let latestTrade: (typeof decisionTrades)[number] | undefined
@@ -1133,7 +1129,7 @@ const streamingPricingEvidenceIssues = (
             )
             const bar =
               pricingBar ??
-              (yield* decodeIntradayBarRows(v46ProtectedTarget.evidence.observation.rows.bars).pipe(
+              (yield* decodeIntradayBarRows(anchoredTarget.evidence.observation.rows.bars).pipe(
                 Result.flatMap((barRows) => Result.all(barRows.map(normalizeBar))),
               )).find((entry) => entry.symbol === symbol && Date.parse(entry.eventAt) === expectedDecisionBarMs)
             if (bar === undefined || !Number.isFinite(bar.close) || bar.close <= 0)
@@ -1172,17 +1168,17 @@ const streamingPricingEvidenceIssues = (
             return { short, entryLimitPriceMicros: anchored.entryLimitPriceMicros } as const
           })
         : undefined
-    if (v46WideSpreadAnchor !== undefined && Result.isFailure(v46WideSpreadAnchor))
+    if (wideSpreadAnchor !== undefined && Result.isFailure(wideSpreadAnchor))
       return [
         {
           path: ['executionMarketDataRows'],
-          issue: `v46 trade-anchored entry price could not be reproduced for ${symbol}`,
+          issue: `trade-anchored entry price could not be reproduced for ${symbol}`,
         },
       ]
     if (isProtectedEntryTarget(target) && target.selectedSymbols.includes(symbol)) {
       const plan = target.exitPolicy.plans[symbol]
       const short = plan !== undefined && isShortExitPlan(plan)
-      if (isIntradayAlpha || v46WideSpreadAnchor !== undefined) {
+      if (isIntradayAlpha || wideSpreadAnchor !== undefined) {
         const twoSided = bid > 0n && ask > 0n
         if (
           plan === undefined ||
@@ -1233,13 +1229,13 @@ const streamingPricingEvidenceIssues = (
             issue: `intraday alpha entry price does not match the verified completed bar close for ${symbol}`,
           },
         ]
-    } else if (v46WideSpreadAnchor !== undefined && Result.isSuccess(v46WideSpreadAnchor)) {
-      const expectedBid = v46WideSpreadAnchor.success.short
-        ? v46WideSpreadAnchor.success.entryLimitPriceMicros
+    } else if (wideSpreadAnchor !== undefined && Result.isSuccess(wideSpreadAnchor)) {
+      const expectedBid = wideSpreadAnchor.success.short
+        ? wideSpreadAnchor.success.entryLimitPriceMicros
         : quantizeInstrumentPriceMicros(symbol, bid, 'DOWN').toString()
-      const expectedAsk = v46WideSpreadAnchor.success.short
+      const expectedAsk = wideSpreadAnchor.success.short
         ? quantizeInstrumentPriceMicros(symbol, ask, 'UP').toString()
-        : v46WideSpreadAnchor.success.entryLimitPriceMicros
+        : wideSpreadAnchor.success.entryLimitPriceMicros
       if (
         prices.bidPriceMicros[symbol] !== expectedBid ||
         prices.askPriceMicros[symbol] !== expectedAsk ||
@@ -1479,23 +1475,7 @@ const recordedJevProtocolIdentityMatches = (
 }
 
 const retainedExpectedProtocolDocument = (protocol: JevProtocol | typeof RetainedVisualJevProtocolSchema.Type) =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v46'
-    ? defaultJevProtocolDocument
-    : protocol.schemaVersion === 'bayn.jev.protocol.v45'
-      ? retainedJevProtocolV45Document
-      : protocol.schemaVersion === 'bayn.jev.protocol.v44'
-        ? retainedJevProtocolV44Document
-        : protocol.schemaVersion === 'bayn.jev.protocol.v43'
-          ? retainedJevProtocolV43Document
-          : protocol.schemaVersion === 'bayn.jev.protocol.v42'
-            ? retainedJevProtocolV42Document
-            : protocol.schemaVersion === 'bayn.jev.protocol.v41'
-              ? retainedJevProtocolV41Document
-              : protocol.schemaVersion === 'bayn.jev.protocol.v40'
-                ? retainedJevProtocolV40Document
-                : protocol.schemaVersion === 'bayn.jev.protocol.v39'
-                  ? retainedJevProtocolV39Document
-                  : retainedJevProtocolV38Document
+  jevDocumentsByVersion[protocol.schemaVersion]
 
 const ablationProtocolIdentityMatches = (
   policy: Omit<EntryAblationPolicy, 'sharedProtocol' | 'questionPolicyHash'> & {
@@ -1562,9 +1542,9 @@ const jevEntryEvidenceIssues = (
     plannerInput.schemaVersion === quoteBoundTargetPlannerInputSchemaVersion &&
     plannerInput.referencePrices.schemaVersion === 'bayn.intraday-snapshot-reference-prices.v1'
   ) {
-    const useV46RiskParity =
+    const useRiskParity =
       !isIntradayAlphaTarget(target) &&
-      isJevProtocolV46(observation.protocol) &&
+      usesTimedAlphaFilter(observation.protocol) &&
       target.selectedSymbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
     const expected = maximumFundedBuyQuantities({
       plans: target.exitPolicy.plans,
@@ -1572,7 +1552,7 @@ const jevEntryEvidenceIssues = (
       targetWeights: jevPlanningTargetWeights(target),
       capitalMicros: observation.portfolio.brokerState.account.equityMicros,
       precision: observation.protocol.executionModel.precision,
-      ...(useV46RiskParity ? { sizingMode: { mode: 'risk-parity' as const } } : {}),
+      ...(useRiskParity ? { sizingMode: equityRiskParityMode(observation.protocol) } : {}),
     })
     const actualHash = canonicalHashV1Result(plannerInput.executionTerms.maximumBuyQuantityAtoms)
     const expectedHash = Result.flatMap(expected, canonicalHashV1Result)
@@ -1605,7 +1585,7 @@ const jevEntryEvidenceIssues = (
             ...(hasShortBidDepthGateProtocol(observation.protocol) && !isIntradayAlphaTarget(target)
               ? { minimumBidDepthCoverageBps: defaultFreePlanAlphaGatePolicy.minimumShortBidDepthCoverageBps }
               : {}),
-            ...(useV46RiskParity ? { sizingMode: { mode: 'risk-parity' as const } } : {}),
+            ...(useRiskParity ? { sizingMode: equityRiskParityMode(observation.protocol) } : {}),
           }),
           equityShortEntries: protectedEntryShortEligibility(target),
         }

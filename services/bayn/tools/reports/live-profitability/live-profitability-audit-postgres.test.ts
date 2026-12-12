@@ -12,6 +12,7 @@ import {
   defaultJevProtocolDocument,
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
+  retainedJevProtocolV46Document,
 } from '@/src/jev/protocol'
 import { prepareClosingExecutionCycleDecision } from '@/src/observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '@/src/shadow-decision'
@@ -83,7 +84,8 @@ test('rejects a late commit that adds a decision before the original session cut
 test.each([
   [retainedJevProtocolV44Document, 'JEV_V44'],
   [retainedJevProtocolV45Document, 'JEV_V45'],
-  [defaultJevProtocolDocument, 'JEV_V46'],
+  [retainedJevProtocolV46Document, 'JEV_V46'],
+  [defaultJevProtocolDocument, 'JEV_V47'],
 ] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
   for (const side of [OrderSide.Buy, OrderSide.Sell]) {
     const account = 'paper-fixture'

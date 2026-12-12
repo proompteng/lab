@@ -1,5 +1,7 @@
 import { Result, Schema } from 'effect'
 
+import { equityRiskParityMode, fundedRiskParityQuantity } from './v47-equity-policy'
+import { hasShortBidDepthGateProtocol, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { OrderSide, OrderType } from '../execution/contracts'
@@ -122,7 +124,7 @@ export const ShortEntryProposalSchema = Schema.Struct({
 export type ShortEntryProposal = typeof ShortEntryProposalSchema.Type
 
 export const allowsShortBaseBreakdown = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>): boolean =>
-  protocol.schemaVersion !== 'bayn.jev.protocol.v45' && protocol.schemaVersion !== 'bayn.jev.protocol.v46'
+  !hasShortBidDepthGateProtocol(protocol)
 
 export const isShortPayoffFunded = (
   protocol: Pick<JevProtocolMaterial, 'schemaVersion'>,
@@ -174,10 +176,7 @@ export const jevShortEntryEconomics = (input: {
     const shares = sharesByGross < sharesByCollateral ? sharesByGross : sharesByCollateral
     if (shares <= 0n) return null
     const quantityAtoms = shares * quantityScale
-    if (
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v46'
-    ) {
+    if (hasShortBidDepthGateProtocol(input.protocol)) {
       const bidDepthGate = evaluateShortDisplayedBidDepthGate({
         side: AlphaGateSide.Short,
         plannedTargetQuantityAtoms: quantityAtoms,
@@ -283,14 +282,14 @@ export const mayHaveFundableShortSource = (input: {
   readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
-    const isV46 = input.protocol.schemaVersion === 'bayn.jev.protocol.v46'
+    const timedFilter = usesTimedAlphaFilter(input.protocol)
     const effectiveSizingMode: EntrySizingMode =
-      input.sizingMode ?? (isV46 ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+      input.sizingMode ?? (timedFilter ? equityRiskParityMode(input.protocol) : defaultEntrySizingMode)
     const effectivePricingMode: EntryPricingMode =
       input.pricingMode ??
-      (isV46 && input.tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
+      (timedFilter && input.tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
     const optInActive =
-      isV46 || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+      timedFilter || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
     const economics = optInActive
       ? null
       : yield* jevShortEntryEconomics({
@@ -529,7 +528,9 @@ const evaluateOptInShortProposal = (input: {
         policy,
       )
       if (!decision.admitted) return null
-      const sharesByRisk = BigInt(decision.targetQuantityAtoms) / quantityScale
+      const sharesByRisk =
+        fundedRiskParityQuantity(protocol, sizingMode, BigInt(decision.targetQuantityAtoms), quantityScale) /
+        quantityScale
       shares = sharesByRisk < sharesByCollateral ? sharesByRisk : sharesByCollateral
       if (shares <= 0n) return null
       const notionalForWeight = shares * minimumEntryPrice
@@ -551,7 +552,7 @@ const evaluateOptInShortProposal = (input: {
     }
 
     const quantityAtoms = shares * quantityScale
-    if (protocol.schemaVersion === 'bayn.jev.protocol.v45' || protocol.schemaVersion === 'bayn.jev.protocol.v46') {
+    if (hasShortBidDepthGateProtocol(protocol)) {
       const bidDepthGate = evaluateShortDisplayedBidDepthGate({
         side: AlphaGateSide.Short,
         plannedTargetQuantityAtoms: quantityAtoms,
@@ -575,7 +576,7 @@ const evaluateOptInShortProposal = (input: {
     const stopPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: stopLimit }))
     const targetPnl = proceeds - (yield* shortCoverCostMicros({ ...common, priceMicros: target }))
     if (stopPnl >= 0n || targetPnl <= 0n) return null
-    if (protocol.schemaVersion === 'bayn.jev.protocol.v46') {
+    if (usesTimedAlphaFilter(protocol)) {
       if (input.displayedBidQuantityAtoms === undefined || input.displayedBidQuantityAtoms < 0n) return null
       const alphaDecision = yield* evaluateIntradayAlphaFilter(
         {
@@ -619,27 +620,27 @@ export const makeShortEntryProposals = (input: {
   readonly askMicros: bigint
   readonly capitalMicros: string
   readonly displayedBidQuantityAtoms?: bigint
-  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46 and `'equal-notional'` for v45 and earlier. */
+  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46/v47 and `'equal-notional'` for v45 and earlier. */
   readonly sizingMode?: EntrySizingMode
-  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46 with trade context, `'quote'` otherwise. */
+  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46/v47 with trade context, `'quote'` otherwise. */
   readonly pricingMode?: EntryPricingMode
   /** Trade-anchored quote/trade observation; required when pricing mode is `'trade-anchored'`. */
   readonly tradeAnchoredContext?: TradeAnchoredProposalContext
-  /** Optional evaluation instant for v46 timed post-stop cooldown checks; defaults to observedAt or windowEndAt. */
+  /** Optional evaluation instant for timed post-stop cooldown checks; defaults to observedAt or windowEndAt. */
   readonly evaluatedAt?: string
-  /** Optional latest same-session same-side protective stop fill timestamp for v46 timed cooldown. */
+  /** Optional latest same-session same-side protective stop fill timestamp for timed cooldown. */
   readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
     const { chart, assessments, protocol, tradeAnchoredContext, evaluatedAt, lastSameSideStopAt } = input
-    const isV46 = protocol.schemaVersion === 'bayn.jev.protocol.v46'
+    const timedFilter = usesTimedAlphaFilter(protocol)
     const effectiveSizingMode: EntrySizingMode =
-      input.sizingMode ?? (isV46 ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+      input.sizingMode ?? (timedFilter ? equityRiskParityMode(protocol) : defaultEntrySizingMode)
     const effectivePricingMode: EntryPricingMode =
       input.pricingMode ??
-      (isV46 && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
+      (timedFilter && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
     const optInActive =
-      isV46 || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+      timedFilter || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
     if (
       chart.symbol !== assessments.symbol ||
       chart.windowEndAt !== assessments.windowEndAt ||
