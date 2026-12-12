@@ -12,26 +12,23 @@ import ./bun-workspace-service.nix {
   serviceName = "proompteng";
   packageName = "landing";
   depsHash = {
-    x86_64-linux = "sha256-CDVvOgEby87t3i+pVNPxZPiPx3QpapDWNPqEsPwhWX4=";
-    aarch64-linux = "sha256-8cgf08YPukdIROuQsi6o6IKqR0QVTq/WS7GbE6ZMv6I=";
+    x86_64-linux = "sha256-SHAPRLxEOKxSXYVLleYarxoL7mHB3yJ78xbQ9tMKbVU=";
+    aarch64-linux = "sha256-loc7LRr0yL9p3qjgo9IE3iJz1CH8Ekiu6VKxeqYKk+4=";
   };
   dependencyClosure = "bunCache";
   installFilters = [
     "@proompteng/source"
-    "@proompteng/backend"
     "@proompteng/design"
     "landing"
   ];
   sourcePaths = [
     "apps/landing"
-    "packages/backend"
     "packages/design"
     "services/tengri/proto"
     "services/tengri/migrations"
     "services/tengri/fixtures"
   ];
   buildCommands = [
-    "bun --cwd=apps/landing run prebuild"
     "(cd apps/landing && node node_modules/next/dist/bin/next build --webpack)"
   ];
   runtimeInstallPhase = ''

@@ -262,25 +262,25 @@ const confidenceBounds = (
   const comparisons = controls.map((control) => ({
     control,
     pnl: control.sessions.map((session) => money.units(session.netPnlUsd)),
+    total: 0n,
     differences: [] as bigint[],
   }))
   for (let replicate = 0; replicate < plan.replicates; replicate += 1) {
-    const weights = new Map<number, number>()
+    let candidateTotal = 0n
+    for (const comparison of comparisons) comparison.total = 0n
     let sampled = 0
     while (sampled < candidate.sessions.length) {
       const start = nextStart()
       for (let offset = 0; offset < plan.blockLengthSessions; offset += 1) {
         const index = (start + offset) % candidate.sessions.length
         if (sampled === candidate.sessions.length) break
-        weights.set(index, (weights.get(index) ?? 0) + 1)
+        candidateTotal += candidatePnl[index]!
+        for (const comparison of comparisons) comparison.total += comparison.pnl[index]!
         sampled += 1
       }
     }
-    const weightedTotal = (pnl: ReadonlyArray<bigint>): bigint =>
-      pnl.reduce((total, value, index) => total + value * BigInt(weights.get(index) ?? 0), 0n)
-    const candidateTotal = weightedTotal(candidatePnl)
     totals.push(candidateTotal)
-    for (const comparison of comparisons) comparison.differences.push(candidateTotal - weightedTotal(comparison.pnl))
+    for (const comparison of comparisons) comparison.differences.push(candidateTotal - comparison.total)
   }
   const comparisonAlpha = 0.05 / (attemptIndex * (attemptIndex + 1)) / (legacy ? controls.length : controls.length + 1)
   return {
