@@ -120,7 +120,9 @@ broker trigger, cash settlement event, or code path without retained receipts wa
 nix develop --command node services/bayn/dist/research/audit-bayn-live-profitability.js --session 2026-11-27 --format json --fixture /secure/session-evidence.json
 ```
 
-Verified v44 long and short entry legs are reported as `JEV_V44`. Their execution costs and
+The audit groups long and short entries by their verified protocol as `JEV_V44`, `JEV_V45`, or `JEV_V46`.
+Rerun older database audits before comparing versions. Earlier reports grouped all three under `JEV_V44`.
+Session totals deduct posted fees. The per-sleeve rows deduct only fees attached to individual fills. Execution costs and
 timed exits use the same signed accounting as the equity alpha entries. The B0 slippage gate applies to
 its registered QQQ and SMH cohort.
 

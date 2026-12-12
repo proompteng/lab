@@ -8,6 +8,11 @@ import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { DecisionConstruction } from '@/src/decision-construction'
 import { retryableOperationalError } from '@/src/errors'
 import { OrderSide, OrderStatus, type Position } from '@/src/execution/contracts'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV44Document,
+  retainedJevProtocolV45Document,
+} from '@/src/jev/protocol'
 import { prepareClosingExecutionCycleDecision } from '@/src/observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '@/src/shadow-decision'
 import { reconciledStateHash } from '@/src/simulation-reconciliation/broker-model'
@@ -15,7 +20,7 @@ import { nativeAlphaDecisionFixture } from '@/src/strategy/intraday-alpha/alpha-
 import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
-import { decodeAuditInput, jevV44Sleeve } from '@/tools/reports/live-profitability/evidence'
+import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
 import { readProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-postgres'
 
 test('sandbox audit uses only retained sandbox bindings inside a read-only transaction', async () => {
@@ -75,14 +80,19 @@ test('rejects a late commit that adds a decision before the original session cut
   expect(reads).toBe(2)
 })
 
-test.each([OrderSide.Buy, OrderSide.Sell])(
-  'attributes the verified v44 %s leg to its own entry benchmark',
-  async (side) => {
+test.each([
+  [retainedJevProtocolV44Document, 'JEV_V44'],
+  [retainedJevProtocolV45Document, 'JEV_V45'],
+  [defaultJevProtocolDocument, 'JEV_V46'],
+] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
+  for (const side of [OrderSide.Buy, OrderSide.Sell]) {
     const account = 'paper-fixture'
-    const document = await Effect.runPromise(makePersistenceDocumentFixture(account, 1, side === OrderSide.Sell))
+    const document = await Effect.runPromise(
+      makePersistenceDocumentFixture(account, 1, side === OrderSide.Sell, protocol),
+    )
     const target = document.strategyDecision
     if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a native Jev entry fixture')
-    expect(target.evidence.observation.protocol.schemaVersion).toBe('bayn.jev.protocol.v46')
+    expect(target.evidence.observation.protocol.schemaVersion).toBe(protocol.schemaVersion)
     const [leg] = document.targetPlan.intentTargets
     if (leg === undefined) throw new Error('Expected a planned entry leg')
     const date = target.sessionDate
@@ -120,14 +130,14 @@ test.each([OrderSide.Buy, OrderSide.Sell])(
         id: document.orderedIntentIds[0],
         side,
         symbol: leg.symbol,
-        sleeve: jevV44Sleeve,
+        sleeve,
         signalMicros: expect.stringMatching(/^\d+$/),
         referenceMicros: expect.stringMatching(/^\d+$/),
         holdMinutes: target.exitPolicy.plans[leg.symbol]?.levels.maximumHoldingMinutes,
       }),
     ])
-  },
-)
+  }
+})
 
 test('measures timed and regular-close fills against separate benchmarks when a replan reuses the strategy hash', async () => {
   const date = '2026-11-27'
