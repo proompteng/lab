@@ -9,4 +9,4 @@ resources:
 - secret.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/app
-  digest: sha256:e6be42a19daed4aa9bef1c220816934751a9db3d23747581d2e1a232f10b30ce
+  digest: sha256:7b7f5773503f89425ec910bf071e98c1f4d7b1e8adebaa0eebd24b7f203ae969

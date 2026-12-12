@@ -8,6 +8,7 @@ import { ensureMigrations } from './kysely-migrations'
 type Timestamp = string | Date
 
 export type AgentRunRecord = {
+  receiptPhase?: string
   id: string
   agentName: string
   deliveryId: string
@@ -140,6 +141,7 @@ export type MarkAgentRunIdempotencyInput = {
   namespace: string
   agentName: string
   idempotencyKey: string
+  agentRunUid: string
   terminalPhase: string
   terminalAt?: Timestamp | null
 }
@@ -173,6 +175,7 @@ export type PrimitivesStore = {
     limit?: number | null
   }) => Promise<AgentRunRecord[]>
   updateAgentRunDetails: (input: UpdateRunDetailsInput) => Promise<AgentRunRecord | null>
+  listUnsettledAgentRuns: (namespace: string) => Promise<AgentRunRecord[]>
   getAgentRunById: (id: string) => Promise<AgentRunRecord | null>
   getAgentRunByDeliveryId: (deliveryId: string) => Promise<AgentRunRecord | null>
   getAgentRunByExternalRunId: (externalRunId: string) => Promise<AgentRunRecord | null>
@@ -226,6 +229,7 @@ const DEFAULT_RUN_STATUS = 'Pending'
 const AGENT_RUN_IDEMPOTENCY_RESERVATION_ATTEMPTS = 3
 
 const toAgentRunRecord = (row: {
+  receipt_phase?: string | null
   id: string
   agent_name: string
   delivery_id: string
@@ -236,6 +240,7 @@ const toAgentRunRecord = (row: {
   created_at: Timestamp
   updated_at: Timestamp
 }): AgentRunRecord => ({
+  ...(row.receipt_phase ? { receiptPhase: row.receipt_phase } : {}),
   id: row.id,
   agentName: row.agent_name,
   deliveryId: row.delivery_id,
@@ -451,25 +456,51 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
     return row ? toAgentRunRecord(row) : null
   }
 
+  const agentRunsWithReceipt = () =>
+    db
+      .selectFrom('agent_runs')
+      .leftJoin('agent_run_idempotency_keys as receipt', (join) =>
+        join
+          .onRef('receipt.agent_name', '=', 'agent_runs.agent_name')
+          .on(sql<boolean>`receipt.idempotency_key = agent_runs.payload #>> '{resource,spec,idempotencyKey}'`)
+          .onRef('receipt.agent_run_name', '=', 'agent_runs.external_run_id')
+          .on(sql<boolean>`receipt.namespace = agent_runs.payload #>> '{resource,metadata,namespace}'`)
+          .on(sql<boolean>`receipt.agent_run_uid = agent_runs.payload #>> '{resource,metadata,uid}'`)
+          .on(sql<boolean>`isfinite(receipt.terminal_at)`),
+      )
+      .selectAll('agent_runs')
+      .select('receipt.terminal_phase as receipt_phase')
+
+  const listUnsettledAgentRuns: PrimitivesStore['listUnsettledAgentRuns'] = async (namespace) => {
+    await ready
+    const rows = await agentRunsWithReceipt()
+      .where('agent_runs.external_run_id', 'is not', null)
+      .where(sql<boolean>`agent_runs.payload #>> '{resource,metadata,namespace}' = ${namespace}`)
+      .where(sql<boolean>`agent_runs.payload #>> '{resource,metadata,uid}' is not null`)
+      .where(sql<boolean>`(agent_runs.status in ('Pending','Queued','Running','Cancelling')
+        or (agent_runs.status = 'Unknown' and receipt.terminal_phase is not null)
+        or (agent_runs.status = 'Cancelled' and receipt.terminal_phase in ('Succeeded', 'Failed')
+          and agent_runs.payload #>> '{cancellation,uid}' = receipt.agent_run_uid
+          and agent_runs.payload #>> '{resource,status,phase}' is distinct from 'Cancelled'))`)
+      .execute()
+    return rows.map(toAgentRunRecord)
+  }
+
   const getAgentRunById: PrimitivesStore['getAgentRunById'] = async (id) => {
     await ready
-    const row = await db.selectFrom('agent_runs').selectAll().where('id', '=', id).executeTakeFirst()
+    const row = await agentRunsWithReceipt().where('agent_runs.id', '=', id).executeTakeFirst()
     return row ? toAgentRunRecord(row) : null
   }
 
   const getAgentRunByDeliveryId: PrimitivesStore['getAgentRunByDeliveryId'] = async (deliveryId) => {
     await ready
-    const row = await db.selectFrom('agent_runs').selectAll().where('delivery_id', '=', deliveryId).executeTakeFirst()
+    const row = await agentRunsWithReceipt().where('agent_runs.delivery_id', '=', deliveryId).executeTakeFirst()
     return row ? toAgentRunRecord(row) : null
   }
 
   const getAgentRunByExternalRunId: PrimitivesStore['getAgentRunByExternalRunId'] = async (externalRunId) => {
     await ready
-    const row = await db
-      .selectFrom('agent_runs')
-      .selectAll()
-      .where('external_run_id', '=', externalRunId)
-      .executeTakeFirst()
+    const row = await agentRunsWithReceipt().where('agent_runs.external_run_id', '=', externalRunId).executeTakeFirst()
     return row ? toAgentRunRecord(row) : null
   }
 
@@ -738,12 +769,14 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
       .updateTable('agent_run_idempotency_keys')
       .set({
         terminal_phase: input.terminalPhase,
-        terminal_at: input.terminalAt !== undefined ? input.terminalAt : sql.ref('terminal_at'),
+        terminal_at: sql`coalesce(terminal_at, ${input.terminalAt ?? null})`,
         updated_at: sql`now()`,
       })
       .where('namespace', '=', input.namespace)
       .where('agent_name', '=', input.agentName)
       .where('idempotency_key', '=', input.idempotencyKey)
+      .where('agent_run_uid', '=', input.agentRunUid)
+      .where((eb) => eb.or([eb('terminal_phase', 'is', null), eb('terminal_phase', '=', input.terminalPhase)]))
       .returningAll()
       .executeTakeFirst()
     return row ? toAgentRunIdempotencyRecord(row) : null
@@ -890,6 +923,7 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
     listAgentRuns,
     updateAgentRunDetails,
     getAgentRunById,
+    listUnsettledAgentRuns,
     getAgentRunByDeliveryId,
     getAgentRunByExternalRunId,
     createOrchestrationRun,

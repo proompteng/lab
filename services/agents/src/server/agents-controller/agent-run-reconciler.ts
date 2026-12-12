@@ -227,7 +227,8 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     const phase = asString(readNested(run, ['status', 'phase']))
     if (!idempotencyKey || !agentName || !isAgentRunTerminalPhase(phase) || !isAgentRunIdempotencyEnabled()) return
     const metadata = asRecord(run.metadata) ?? {}
-    if (metadata.deletionTimestamp || isAgentRunTemplate(metadata)) return
+    const agentRunUid = asString(metadata.uid)
+    if (!agentRunUid || metadata.deletionTimestamp || isAgentRunTemplate(metadata)) return
     const store = await getPrimitivesStore()
     if (!store) return
     try {
@@ -235,6 +236,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         namespace,
         agentName,
         idempotencyKey,
+        agentRunUid,
         terminalPhase: phase,
         terminalAt: asString(readNested(run, ['status', 'finishedAt'])),
       })

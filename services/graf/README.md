@@ -14,17 +14,17 @@ This Quarkus/Kotlin microservice implements the persistence layer described in [
 
 Research endpoints require an explicitly configured `AGENTS_GRAF_AGENT_NAME`. With no agent configured, they return HTTP 503 before dispatch.
 
-| Variable                          | Purpose                                                                                                              |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `NEO4J_URI`                       | Bolt/Neo4j URI (e.g. `bolt://graf-neo4j.graf.svc.cluster.local:7687`).                                               |
-| `NEO4J_USER`                      | Username (defaults to `neo4j`).                                                                                      |
-| `NEO4J_PASSWORD`                  | Password (required unless `NEO4J_AUTH` is supplied).                                                                 |
-| `NEO4J_AUTH`                      | Combined credentials (`neo4j/<password>`) emitted by the Helm chart Secret; overrides `NEO4J_USER`/`NEO4J_PASSWORD`. |
-| `NEO4J_DATABASE`                  | Database name (defaults to `neo4j`).                                                                                 |
-| `QUARKUS_HTTP_PORT` / `PORT`      | HTTP port (defaults to `8080`; Quarkus reads both).                                                                  |
-| `QUARKUS_HTTP_CORS_*`             | CORS toggles injected via `graf-quarkus-config`.                                                                     |
-| `GRAF_API_BEARER_TOKENS`          | Comma/space-delimited bearer tokens for `/v1/**`.                                                                    |
-| `TEMPORAL_*`, `AGENTS_*`, `AGENTS_ARTIFACTS_*` | See [docs/graf-codex-research.md](../../docs/graf-codex-research.md) for AgentRun + artifact requirements. |
+| Variable                                       | Purpose                                                                                                              |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `NEO4J_URI`                                    | Bolt/Neo4j URI (e.g. `bolt://graf-neo4j.graf.svc.cluster.local:7687`).                                               |
+| `NEO4J_USER`                                   | Username (defaults to `neo4j`).                                                                                      |
+| `NEO4J_PASSWORD`                               | Password (required unless `NEO4J_AUTH` is supplied).                                                                 |
+| `NEO4J_AUTH`                                   | Combined credentials (`neo4j/<password>`) emitted by the Helm chart Secret; overrides `NEO4J_USER`/`NEO4J_PASSWORD`. |
+| `NEO4J_DATABASE`                               | Database name (defaults to `neo4j`).                                                                                 |
+| `QUARKUS_HTTP_PORT` / `PORT`                   | HTTP port (defaults to `8080`; Quarkus reads both).                                                                  |
+| `QUARKUS_HTTP_CORS_*`                          | CORS toggles injected via `graf-quarkus-config`.                                                                     |
+| `GRAF_API_BEARER_TOKENS`                       | Comma/space-delimited bearer tokens for `/v1/**`.                                                                    |
+| `TEMPORAL_*`, `AGENTS_*`, `AGENTS_ARTIFACTS_*` | See [docs/graf-codex-research.md](../../docs/graf-codex-research.md) for AgentRun + artifact requirements.           |
 
 ## AutoResearch configuration
 
@@ -36,7 +36,7 @@ The AutoResearch prompt builder now sources every prompt label and metadata tag 
 - `AUTO_RESEARCH_OPERATOR_GUIDANCE` – Fallback guidance added when the caller leaves `user_prompt` blank.
 - `AUTO_RESEARCH_DEFAULT_GOALS` – Newline-separated numbered goals that replace the GOALS block inside the prompt.
 
-After updating any of these values, redeploy Graf (for example, via `bun packages/scripts/src/graf/deploy-service.ts`) so the new configuration reaches the Knative service. Coordinate with the Graf deploy owners before flipping the stage/stream names that automation dashboards expect. See `docs/nvidia-company-research.md` for the general knowledge-base story (the old docs/nvidia-supply-chain-graph-design.md detail now lives in an NVIDIA appendix) and how to retarget the experience to another domain.
+Review configuration changes with the Graf owners. Coordinate with the Graf deploy owners before flipping the stage/stream names that automation dashboards expect. See `docs/nvidia-company-research.md` for the general knowledge-base story (the old docs/nvidia-supply-chain-graph-design.md detail now lives in an NVIDIA appendix) and how to retarget the experience to another domain.
 
 ## Observability
 
@@ -94,19 +94,9 @@ cd services/graf
 
 Run `./gradlew ktlintCheck` (the same plugin also supports `./gradlew ktlintFormat` if you want the auto-format step).
 
-## Container image + deployment
+## Container image
 
-1. Build & push the Graf image via the shared script:
-
-   ```bash
-   bun packages/scripts/src/graf/build-image.ts
-   ```
-
-2. Deploy the Knative service using `kn` (the helper rebuilds the image before deploying):
-   ```bash
-   bun packages/scripts/src/graf/deploy-service.ts
-   ```
-   The runtime image copies `build/quarkus-app` into `gcr.io/distroless/java25:nonroot` and starts `quarkus-run.jar`.
+The runtime image copies `build/quarkus-app` into `gcr.io/distroless/java25:nonroot` and starts `quarkus-run.jar`. Confirm CI and Kargo ownership before re-enabling Graf under the [release process](../../docs/release-automation.md).
 
 ## Startup behavior
 
