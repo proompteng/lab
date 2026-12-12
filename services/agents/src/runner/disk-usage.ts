@@ -2,6 +2,9 @@ import { runProcessCommand } from './process-command'
 
 export const RUNNER_DISK_SCRATCH_PATHS = ['/workspace', '/opt/bun/install/cache'] as const
 
+export const diskWarnAt75Pct = (used: number | null, limit: number | null) =>
+  used !== null && limit !== null && limit > 0 ? used >= limit * 0.75 : null
+
 export const readRunnerDiskUsage = async (configuredPaths: string | undefined, signal?: AbortSignal) => {
   const paths = RUNNER_DISK_SCRATCH_PATHS.filter((path) => configuredPaths?.split(',').includes(path))
   if (paths.length === 0 || signal?.aborted) return null

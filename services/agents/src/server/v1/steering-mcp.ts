@@ -19,7 +19,7 @@ export const steeringMcpDefinitions = [
   {
     name: 'inspect_agent_run',
     description:
-      'Inspect an AgentRun’s phase, tool age, workspace diff summary, usage, recent events, and steering acknowledgements.',
+      'Inspect AgentRun phase, tool errors and latency, retry loops, disk pressure, workspace diff, usage, events, and steering acknowledgements.',
     inputSchema: z.toJSONSchema(inspectSchema),
   },
   {
