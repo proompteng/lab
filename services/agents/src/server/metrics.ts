@@ -431,7 +431,7 @@ export const recordReconcileDurationMs = (durationMs: number, attributes?: Metri
 const runnerModels = new Set<string>()
 const runnerAgents = new Set<string>()
 const runnerLimitIds = new Set<string>()
-const runnerEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+const runnerEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'])
 
 const boundedLabel = (value: string | null | undefined, seen: Set<string>, limit: number) => {
   if (!value) return 'unknown'

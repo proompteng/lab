@@ -15,8 +15,8 @@ const server = Bun.spawn([process.execPath, '.output/server/index.mjs'], {
     JANGAR_SERVER_PROFILE: 'test',
     JANGAR_CHAT_STATE_BACKEND: 'memory',
     JANGAR_MOCK_CODEX: 'true',
-    JANGAR_MODELS: 'gpt-6.2-sol,qwen38-flash-next-flamingo',
-    JANGAR_DEFAULT_MODEL: 'gpt-6.2-sol',
+    JANGAR_MODELS: 'gpt-6.3-astra,qwen38-flash-next-flamingo',
+    JANGAR_DEFAULT_MODEL: 'gpt-6.3-astra',
     JANGAR_FLAMINGO_MODEL: 'qwen38-flash-next-flamingo',
     JANGAR_FLAMINGO_REASONING_EFFORT: 'xhigh',
     OPENAI_API_BASE_URL: 'http://127.0.0.1:1/v1',
@@ -53,7 +53,7 @@ try {
   assert.equal(catalog.object, 'list')
   assert.deepEqual(
     catalog.data.map((model: { id: string }) => model.id),
-    ['gpt-6.2-sol', 'qwen38-flash-next-flamingo'],
+    ['gpt-6.3-astra', 'qwen38-flash-next-flamingo'],
   )
 
   const invalidChat = await fetch(`${baseUrl}/openai/v1/chat/completions`, {
@@ -71,7 +71,7 @@ try {
   })
   assert.equal(chat.status, 200, 'chat service layers must execute a completion')
   const completion = await chat.json()
-  assert.equal(completion.model, 'gpt-6.2-sol', 'omitted model must use the configured default')
+  assert.equal(completion.model, 'gpt-6.3-astra', 'omitted model must use the configured default')
   assert.equal(completion.choices[0].message.content.trim(), 'Mock Codex ready.')
   assert.equal(server.exitCode, null, 'production server must remain running')
   console.log('Jangar production runtime passed: health, model catalog, chat validation and completion')

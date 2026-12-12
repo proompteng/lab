@@ -7,7 +7,7 @@ import { inspectRun } from './supervision'
 it('shows a bounded, UID-scoped view of live stalls, quota, tool errors, reasoning, and diff', async () => {
   const lines: string[] = []
   const telemetry = createRunnerTelemetry({
-    model: 'gpt-6.2-sol',
+    model: 'gpt-6.3-astra',
     effort: 'high',
     now: () => new Date('2026-11-28T00:00:00Z'),
     write: (line) => lines.push(line),
@@ -61,7 +61,7 @@ it('shows a bounded, UID-scoped view of live stalls, quota, tool errors, reasoni
   expect(snapshot).toMatchObject({
     elapsedMs: 301_000,
     telemetrySource: 'pod',
-    model: 'gpt-6.2-sol',
+    model: 'gpt-6.3-astra',
     effort: 'high',
     errors: 1,
     activeTools: [{ ageMs: 301_000, stalled: true, title: 'commandExecution' }],

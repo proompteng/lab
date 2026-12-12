@@ -30,7 +30,7 @@ class CodexInstallTests(unittest.TestCase):
         self.env = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
-            "CODEX_VERSION": "0.172.0",
+            "CODEX_VERSION": "0.177.3",
             "CODEX_INSTALLER_SHA256": hashlib.sha256(self.payload).hexdigest(),
             "FIXTURE": str(self.fixture),
             "CALL_LOG": str(self.log),
@@ -66,11 +66,11 @@ class CodexInstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text()
         self.assertIn(
-            "https://github.com/openai/codex/releases/download/rust-v0.172.0/install.sh",
+            "https://github.com/openai/codex/releases/download/rust-v0.177.3/install.sh",
             calls,
         )
         self.assertIn("runuser -u codex -- env CODEX_NON_INTERACTIVE=1 sh ", calls)
-        self.assertIn("--release 0.172.0", calls)
+        self.assertIn("--release 0.177.3", calls)
         self.assertFalse((self.root / "download").exists())
 
     def test_tampered_installer_is_not_executed(self):
@@ -86,10 +86,10 @@ class CodexInstallTests(unittest.TestCase):
         self.assertNotIn("runuser", self.log.read_text())
 
     def test_version_and_installer_digest_are_pinned_together(self):
-        self.assertIn("ARG CODEX_VERSION=0.172.0\n", self.source)
+        self.assertIn("ARG CODEX_VERSION=0.177.3\n", self.source)
         self.assertIn(
             "ARG CODEX_INSTALLER_SHA256="
-            "b698d8eb50c0fbe0214ea57b5bf2af439054108404c6d2b872989db02f4bd574\n",
+            "a1b306ce2341477eb7d1394055936020e2e1e2889ef02381b2265b57b37b991d\n",
             self.source,
         )
 

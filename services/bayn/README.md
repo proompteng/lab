@@ -414,12 +414,13 @@ Missing, expired, corrupt or unavailable Valkey data fails explicitly. There is 
 PostgreSQL payload fallback or cache-disable mode.
 
 Each account-bound Valkey reader, full snapshot or compact state, retains at most one decoded payload of up to eight
-MiB of encoded bytes. An admitted read still fetches Valkey and shares the deeply frozen value only when both the
-expected hash and the complete encoded bytes match. Changed or missing payloads evict that reader's value, and local
-invalidation clears both readers. Changed bytes require strict decoding and canonical hash verification; oversized
-payloads validate without retention. Account, chronology, age, PostgreSQL mutation and notification fences, and all
-reconciliation and ledger checks still run on each read where applicable. The materialization span records
-`bayn.broker.payload_decode_reused` without payload contents.
+MiB of encoded bytes. For the same hash, the reader checks `EXISTS` on the same RESP3 connection that tracked its
+original `GET`. Server invalidations or a reconnect require a new `GET`, strict decoding and canonical hash
+verification. A missing key fails even when its old value is still in memory. Local invalidation clears both readers.
+Oversized payloads validate without retention. A verified immutable snapshot can reuse normalized reconciliation
+input only if the current intent bindings are also unchanged. PostgreSQL fences, observation age, the trading date
+and durable reconciliation checks still run. The materialization span records `bayn.broker.payload_decode_reused`
+and `bayn.broker.payload_transferred_bytes` without payload contents.
 
 A retryable snapshot rejection discards the cut and its retained history, then waits
 for the existing quota boundary before polling again. The already verified broker session
@@ -554,6 +555,8 @@ missing crypto fees and unmatched fees with future booking dates reject publicat
 
 The capture uses REST for complete order history, account state, positions and fresh open-order eligibility. It
 compares complete histories around the account read and checks the filled quantity for every order and leg.
+Known order and fee cursors let independent page requests overlap. Fresh responses must prove the complete cursor
+chain; a changed boundary discards the unused responses and continues from the cursor the broker returned.
 The order WebSocket carries cancellations and other order lifecycle events.
 See [Activity SSE ownership](../../docs/bayn/durable-broker-event-architecture.md#durable-activity-sse-path),
 [capture ownership](src/broker/alpaca/snapshot-cache.ts) and
