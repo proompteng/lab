@@ -293,12 +293,26 @@ test('native Jev entry uses measured commitment before execution and mechanical 
   expect(report.ledger.positions).toEqual([])
 }, 60_000)
 
+test('the five-minute close cutoff leaves no paid entry work in an eight-minute session', async () => {
+  const opening = await simulate({
+    nativeEntry: true,
+    managedLatencyMs: 10,
+    sessionDurationMs: 8 * 60_000,
+    pollIntervalMs: 120_000,
+  })
+  expect(opening.report.decisions.some((decision) => decision.status === 'NO_SIGNAL')).toBe(true)
+  expect(opening.providerCalls).toBe(0)
+  expect(opening.report.modelCallCount).toBe(0)
+  expect(BigInt(opening.report.knownModelCostMicros)).toBe(0n)
+  expect(opening.report.orders).toEqual([])
+})
+
 test('native entry abstentions retain paid calls without submitting orders', async () => {
   const wait = await simulate({
     nativeEntry: true,
     supportsEntry: false,
     managedLatencyMs: 10,
-    sessionDurationMs: 8 * 60_000,
+    sessionDurationMs: 12 * 60_000,
     pollIntervalMs: 120_000,
   })
   expect(wait.report.orders).toEqual([])
@@ -311,7 +325,7 @@ test('incomplete expired native entry evidence cannot submit orders', async () =
   const expired = await simulate({
     nativeEntry: true,
     managedLatencyMs: fixture.protocol.inferenceValidityMs,
-    sessionDurationMs: 8 * 60_000,
+    sessionDurationMs: 12 * 60_000,
     pollIntervalMs: 120_000,
   })
   expect(expired.providerCalls).toBeGreaterThan(0)
