@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { Result } from 'effect'
+import { Array as Arr, Result } from 'effect'
 import fc from 'fast-check'
 
 import {
@@ -592,6 +592,7 @@ const episode = (
     sessionDate,
     side,
     symbol: 'MSFT',
+    observedAt: t(0),
     entryAt: t(0),
     entryMinute: null,
     flattenAt: t(rows.length),
@@ -615,16 +616,15 @@ const episode = (
 
 const offMinute = (side: Side, moves: readonly number[]) => {
   const row = episode(side, [flat, flat, flat])
+  const prints = moves.map((move, index) => ({
+    at: `2026-12-11T15:00:00.00000000${index + 2}Z`,
+    priceMicros: (entry + signOf(side) * BigInt(move)).toString(),
+  }))
+  if (!Arr.isArrayNonEmpty(prints)) throw new Error('fixture needs at least one print')
   return {
     ...row,
     entryAt: '2026-12-11T15:00:00.000000001Z',
-    entryMinute: {
-      throughAt: at(1),
-      prints: moves.map((move, index) => ({
-        at: `2026-12-11T15:00:00.00000000${index + 2}Z`,
-        priceMicros: (entry + signOf(side) * BigInt(move)).toString(),
-      })),
-    },
+    entryMinute: { throughAt: at(1), prints },
     bars: row.bars.slice(1),
   }
 }
@@ -695,11 +695,11 @@ describe('entry minute protection', () => {
       schemaVersion: dynamicExitStudyInputVersion,
       sessionDates: ['2026-12-10', '2026-12-11'],
       exitSlippageBps: 0,
-      episodes: [offMinute('SHORT', [0, -400_000]), episode('LONG', [flat])],
+      episodes: [offMinute('SHORT', [0, -400_000]), episode('LONG', [flat], '2026-12-10')],
     }
-    expect(() => evaluateDynamicExitStudy({ ...tape, schemaVersion: 'bayn.dynamic-exit-study-input.v1' })).toThrow()
+    expect(() => evaluateDynamicExitStudy({ ...tape, schemaVersion: 'bayn.dynamic-exit-study-input.v2' })).toThrow()
     const report = evaluateDynamicExitStudy(tape)
-    expect(report).toMatchObject({ schemaVersion: 'bayn.dynamic-exit-study-report.v2', entryMinuteEpisodes: 1 })
+    expect(report).toMatchObject({ schemaVersion: 'bayn.dynamic-exit-study-report.v3', entryMinuteEpisodes: 1 })
     for (const arm of report.policies) {
       expect(arm.sessions.map((row) => row.entryMinuteExits)).toEqual([0, 1])
       expect(arm.sessions[1]).toMatchObject({ netPnlMicros: '-400000', exitCounts: { STOP: 1 } })
@@ -858,6 +858,117 @@ const policySplitTape = (dates: readonly DynamicExitStudyEpisode['sessionDate'][
   ),
 })
 
+const opportunity = (id: string, minute: number, side: Side, moves: readonly Moves[]) => {
+  const data = episode(side, moves)
+  return {
+    ...data,
+    id,
+    observedAt: at(minute),
+    entryAt: at(minute),
+    flattenAt: at(minute + moves.length),
+    bars: data.bars.map((row, index) => ({ ...row, startAt: at(minute + index) })),
+  }
+}
+
+const chronologicalTape = (episodes: DynamicExitStudyEpisode[]) => ({
+  schemaVersion: dynamicExitStudyInputVersion,
+  sessionDates: ['2026-12-10', '2026-12-11'],
+  exitSlippageBps: 0,
+  episodes,
+})
+
+describe('chronological exit comparison', () => {
+  const target: Moves = [0, 1_000_000, -20_000, 0]
+  const stop: Moves = [0, 20_000, -400_000, 0]
+  const early = opportunity(
+    'initial',
+    0,
+    'LONG',
+    Array.from({ length: 20 }, () => flat),
+  )
+  const later = opportunity('later', 17, 'LONG', [target])
+
+  test('books capacity at observation time, independently for each policy, regardless of tape order', () => {
+    const pending = { ...opportunity('pending', 16, 'SHORT', [target]), observedAt: at(14) }
+    const a = evaluateDynamicExitStudy(chronologicalTape([later, early, pending]))
+    const b = evaluateDynamicExitStudy(chronologicalTape([pending, later, early]))
+    expect(a.policies).toEqual(b.policies)
+    const arm = (id: string) => a.policies.find((p) => p.id === id)
+    expect(arm('HOLD45')?.sessions[1]).toMatchObject({
+      admitted: 1,
+      occupied: 2,
+      cooldown: 0,
+      netPnlMicros: '0',
+      isolatedNetPnlMicros: '2000000',
+    })
+    expect(arm('HOLD15')?.sessions[1]).toMatchObject({
+      admitted: 2,
+      occupied: 1,
+      cooldown: 0,
+      netPnlMicros: '1000000',
+      isolatedNetPnlMicros: '2000000',
+    })
+    expect(arm('HOLD15')?.pairedVsReference).toEqual({
+      deltaNetPnlMicros: '1000000',
+      betterSessions: 1,
+      worseSessions: 0,
+      tiedSessions: 1,
+      minimumLeaveOneSessionDeltaMicros: '0',
+      maximumLeaveOneSessionDeltaMicros: '1000000',
+    })
+    expect(a.loso.folds[0]).toMatchObject({ selectedPolicyId: 'HOLD15', trainNetPnlMicros: '1000000' })
+    expect(a.loso.folds[1]).toMatchObject({ selectedPolicyId: 'BE30', oosNetPnlMicros: '0' })
+  })
+
+  test('blocks only the stopped symbol and side for the next 15 minutes and ignores skipped outcomes', () => {
+    const rows = [
+      opportunity('stop', 0, 'SHORT', [stop]),
+      opportunity('cooling', 2, 'SHORT', [stop]),
+      opportunity('long', 4, 'LONG', [target]),
+      { ...opportunity('other', 6, 'SHORT', [target]), symbol: 'AMZN' },
+      opportunity('last blocked', 15, 'SHORT', [stop]),
+      opportunity('allowed', 16, 'SHORT', [target]),
+    ]
+    const report = evaluateDynamicExitStudy(chronologicalTape(rows))
+    for (const run of report.policies) {
+      expect(run.sessions[1]).toMatchObject({
+        admitted: 4,
+        occupied: 0,
+        cooldown: 2,
+        exitCounts: { STOP: 1, TARGET: 3 },
+        netPnlMicros: '2600000',
+      })
+    }
+  })
+
+  test('uses the actual print for cooldown and conservatively holds a touched bar through its close', () => {
+    const start = offMinute('SHORT', [-400_000])
+    const before = { ...opportunity('too soon', 15, 'SHORT', [target]), observedAt: at(15) }
+    const exact = { ...opportunity('exact', 16, 'SHORT', [target]), observedAt: '2026-12-11T15:15:00.000000002Z' }
+    const sameBar = { ...opportunity('during bar', 18, 'LONG', [target]), observedAt: '2026-12-11T15:16:59.999999999Z' }
+    const report = evaluateDynamicExitStudy(chronologicalTape([exact, sameBar, before, start]))
+    expect(report.policies[0]?.sessions[1]).toMatchObject({
+      admitted: 2,
+      occupied: 1,
+      cooldown: 1,
+      entryMinuteExits: 1,
+      netPnlMicros: '600000',
+    })
+  })
+
+  test('rejects an observation after the fill, a previous date, or an ambiguous observation tie', () => {
+    for (const observedAt of ['2026-12-11T15:00:00.000000001Z', '2026-12-10T15:00:00.000Z']) {
+      expect(() => evaluateDynamicExitStudy(chronologicalTape([{ ...early, observedAt }]))).toThrow('observation')
+    }
+    expect(() =>
+      evaluateDynamicExitStudy(chronologicalTape([early, { ...later, observedAt: '2026-12-11T15:00:00.000000Z' }])),
+    ).toThrow('simultaneous')
+    expect(() => evaluateDynamicExitStudy(chronologicalTape([early, { ...later, quantityAtoms: '1' }]))).toThrow(
+      'AMBIGUOUS_FILL',
+    )
+  })
+})
+
 describe('dynamic exit study selection', () => {
   test('CSCV scores all six disjoint complements, ranks ties by midrank, and detects overfit', () => {
     const report = evaluateDynamicExitStudy(policySplitTape(studyDates))
@@ -872,12 +983,12 @@ describe('dynamic exit study selection', () => {
     expect(cscv.splits[0]).toMatchObject({
       trainDates: studyDates.slice(0, 2),
       selectedPolicyId: 'BE15',
-      oosRelativeRank: 1 / 8,
+      oosRelativeRank: 1 / 9,
     })
     expect(cscv.splits.at(-1)).toMatchObject({
       trainDates: studyDates.slice(2),
       selectedPolicyId: 'BE30',
-      oosRelativeRank: 3.5 / 8,
+      oosRelativeRank: 4 / 9,
     })
   })
 
