@@ -23,7 +23,7 @@ import {
   executionControllerMaximumDeliveryAttempt,
   executionControllerMaximumRecoveryWindow,
   nextExecutionControllerRecoveryWindow,
-  executionControllerSuccessorPassCompleted,
+  executionDeploymentProgress,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerActivation,
   type ExecutionDeploymentActivation,
@@ -1171,16 +1171,27 @@ export const makeBaynExecutionController = (
                   predecessor: decision.deactivation,
                 })
               : await client.activate(bindDeploymentActivation(decision.state, request, config))
-          if (!activated.active || !ownsControllerState(config, activated))
-            throw terminal('execution controller deployment activation did not prove the expected active binding')
           const completionBinding = {
-            epoch: activated.epoch,
-            planHash: activated.planHash,
-            sourceRevision: activated.sourceRevision,
+            epoch: expectedEpoch,
+            planHash: request.planHash,
+            sourceRevision: request.sourceRevision,
             firstSequence: Math.max(activated.initialSequence, state?.nextSequence ?? 0),
           }
           for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
-            if (executionControllerSuccessorPassCompleted(activated, completionBinding)) return activated
+            const progress = executionDeploymentProgress(activated, completionBinding)
+            switch (progress._tag) {
+              case 'Completed':
+                return progress.state
+              case 'Superseded':
+                throw terminal('execution controller deployment activation was superseded before completion')
+              case 'Inactive':
+                throw terminal('execution controller deployment activation did not prove the expected active binding')
+              case 'InconsistentSequence':
+                throw terminal('execution controller deployment activation observed inconsistent sequence evidence')
+              case 'AwaitingState':
+              case 'AwaitingPass':
+                break
+            }
             if (attempt === maximumAttempts) {
               throw terminal(
                 'execution controller deployment activation did not observe a completed durable successor pass',

@@ -10,7 +10,7 @@ import { Result, Schema } from 'effect'
 
 import {
   executionControllerMaximumRecoveryWindow,
-  executionControllerSuccessorPassCompleted,
+  executionDeploymentProgress,
   decodeExecutionControllerState,
   type ExecutionControllerState,
 } from '../execution/controller'
@@ -2253,65 +2253,84 @@ describe('native Restate execution controller', () => {
     expect(genericCalls).toBe(1)
   })
 
-  test('waits for durable successor evidence and fails deployment when it never arrives', async () => {
-    const token = Buffer.alloc(32, 7).toString('base64url')
-    const pending: ExecutionControllerState = controllerStateFixture({ initialSequence: 0, nextSequence: 0 })
-    const controller = makeBaynExecutionController(config, {
-      advance: () => Promise.reject(new Error('must not advance')),
-    })
-    const start = handlers(controller).activateDeployment
-    let sleeps = 0
-    let statusReads = 0
-    const context = {
-      key: controllerKey,
-      request: () => ({
-        id: 'deployment-first-pass-timeout',
-        headers: new Map([['authorization', `Bearer ${token}`]]),
-        attemptCompletedSignal: new AbortController().signal,
-      }),
-      genericCall: async () => ({
-        sourceRevision,
-        epoch: 1,
-        sequence: 1,
-        captureScheduled: false,
-        nextCaptureNotBeforeMs: 0,
-        lastSnapshotHash: 'a'.repeat(64),
-      }),
-      objectClient: () => ({
-        prepareActivation: async () => {
-          statusReads += 1
-          return pending
+  test.each(['pending', 'wrong-epoch', 'superseded'] as const)(
+    'enforces durable successor evidence for the prepared epoch (%s)',
+    async (scenario) => {
+      const token = Buffer.alloc(32, 7).toString('base64url')
+      const pending: ExecutionControllerState = controllerStateFixture({ initialSequence: 0, nextSequence: 0 })
+      const replacement: ExecutionControllerState = {
+        ...pending,
+        epoch: pending.epoch + 1,
+        nextSequence: 1,
+        lastCompletion: {
+          sequence: 0,
+          outcome: ExecutionControllerOutcome.Blocked,
+          receiptHash: 'd'.repeat(64),
+          completedAt: '2026-08-13T18:00:01.000Z',
         },
-        status: async () => {
-          statusReads += 1
-          return pending
-        },
-        activate: async () => pending,
-      }),
-      sleep: async () => {
-        sleeps += 1
-      },
-    } as unknown as ObjectSharedContext
-
-    let failure: unknown
-    try {
-      await start(context, {
-        schemaVersion: 'bayn.execution-deployment-activation.v2',
-        controllerKey,
-        planHash,
-        sourceRevision,
+      }
+      const controller = makeBaynExecutionController(config, {
+        advance: () => Promise.reject(new Error('must not advance')),
       })
-    } catch (cause) {
-      failure = cause
-    }
-    expect(failure).toBeInstanceOf(Error)
-    expect((failure as Error).message).toBe(
-      'execution controller deployment activation did not observe a completed durable successor pass',
-    )
-    expect(sleeps).toBe(executionControllerDeploymentCompletionMaximumAttempts(config.operationTimeoutMs) - 1)
-    expect(statusReads).toBe(executionControllerDeploymentCompletionMaximumAttempts(config.operationTimeoutMs))
-    expect(executionControllerSuccessorPassCompleted(pending, activation)).toBe(false)
-  })
+      const start = handlers(controller).activateDeployment
+      let sleeps = 0
+      let statusReads = 0
+      const context = {
+        key: controllerKey,
+        request: () => ({
+          id: 'deployment-first-pass-timeout',
+          headers: new Map([['authorization', `Bearer ${token}`]]),
+          attemptCompletedSignal: new AbortController().signal,
+        }),
+        genericCall: async () => ({
+          sourceRevision,
+          epoch: 1,
+          sequence: 1,
+          captureScheduled: false,
+          nextCaptureNotBeforeMs: 0,
+          lastSnapshotHash: 'a'.repeat(64),
+        }),
+        objectClient: () => ({
+          prepareActivation: async () => {
+            statusReads += 1
+            return pending
+          },
+          status: async () => {
+            statusReads += 1
+            return scenario === 'superseded' ? replacement : pending
+          },
+          activate: async () => (scenario === 'wrong-epoch' ? replacement : pending),
+        }),
+        sleep: async () => {
+          sleeps += 1
+        },
+      } as unknown as ObjectSharedContext
+
+      let failure: unknown
+      try {
+        await start(context, {
+          schemaVersion: 'bayn.execution-deployment-activation.v2',
+          controllerKey,
+          planHash,
+          sourceRevision,
+        })
+      } catch (cause) {
+        failure = cause
+      }
+      expect(failure).toBeInstanceOf(Error)
+      if (scenario !== 'pending') {
+        expect((failure as Error).message).toContain('superseded')
+        expect(sleeps).toBe(scenario === 'wrong-epoch' ? 0 : 1)
+        return
+      }
+      expect((failure as Error).message).toBe(
+        'execution controller deployment activation did not observe a completed durable successor pass',
+      )
+      expect(sleeps).toBe(executionControllerDeploymentCompletionMaximumAttempts(config.operationTimeoutMs) - 1)
+      expect(statusReads).toBe(executionControllerDeploymentCompletionMaximumAttempts(config.operationTimeoutMs))
+      expect(executionDeploymentProgress(pending, activation)._tag).toBe('AwaitingPass')
+    },
+  )
 
   test('rejects unauthenticated deployment activation and caller-selected activation counters', async () => {
     let objectCalls = 0
