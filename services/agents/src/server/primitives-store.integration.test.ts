@@ -63,13 +63,13 @@ describe.skipIf(!databaseUrl)('AgentRun updates on PostgreSQL', () => {
     expect(await store.getAgentRunById(target.id)).toMatchObject({ status: 'Failed' })
   })
 
-  const boundRun = async (namespace: string, suffix: string) => {
+  const boundRun = async (namespace: string, suffix: string, deliveryId?: string) => {
     const key = { namespace, agentName: 'codex-agent', idempotencyKey: crypto.randomUUID() }
     const metadata = { namespace, name: 'run-' + suffix, uid: crypto.randomUUID() }
     const resource = { metadata, spec: { idempotencyKey: key.idempotencyKey }, status: { phase: 'Running' } }
     const run = await store.createAgentRun({
       agentName: key.agentName,
-      deliveryId: key.idempotencyKey,
+      deliveryId: deliveryId ?? key.idempotencyKey,
       provider: 'job',
       status: 'Running',
       externalRunId: metadata.name,
@@ -169,6 +169,54 @@ describe.skipIf(!databaseUrl)('AgentRun updates on PostgreSQL', () => {
     await reconciler.reconcileAgentRunItem(stale, store)
     expect(await store.getAgentRunById(run.id)).toEqual(saved)
   })
+
+  it('settles a distinct delivery ID from the resource idempotency key', async () => {
+    const { identity, run } = await boundRun('distinct', 'bound', crypto.randomUUID())
+    await store.markAgentRunIdempotencyKeyTerminal({ ...identity, terminalPhase: 'Failed', terminalAt: new Date() })
+    await reconciler.reconcileAgentRuns('distinct', store, {
+      ...createKubernetesClient(),
+      list: async () => ({ items: [] }),
+      get: async () => null,
+    })
+    expect(await store.getAgentRunById(run.id)).toMatchObject({ status: 'Failed', payload: run.payload })
+  })
+
+  it.each(['missing', 'observed', 'cancelled'])(
+    'distinguishes inferred from witnessed cancellation with a late receipt (%s)',
+    async (source) => {
+      const { identity, run, resource } = await boundRun('late', source)
+      await store.updateAgentRunDetails({
+        id: run.id,
+        status: 'Cancelled',
+        payload: {
+          cancellation: { uid: identity.agentRunUid },
+          resource: source === 'cancelled' ? { ...resource, status: { phase: 'Cancelled' } } : resource,
+        },
+      })
+      await store.markAgentRunIdempotencyKeyTerminal({
+        ...identity,
+        terminalPhase: 'Succeeded',
+        terminalAt: new Date(),
+      })
+      if (source === 'missing') {
+        await reconciler.reconcileAgentRuns('late', store, {
+          ...createKubernetesClient(),
+          list: async () => ({ items: [] }),
+          get: async () => null,
+        })
+      } else {
+        const response = await getRunHandler(run.id, new Request('https://agents.local/read'), {
+          storeFactory: () => ({ ...store, close: async () => {} }),
+          kubeClient: {
+            ...createKubernetesClient(),
+            get: async () => ({ ...resource, status: { phase: 'Succeeded' } }),
+          },
+        })
+        expect(response.status).toBe(source === 'cancelled' ? 409 : 200)
+      }
+      expect((await store.getAgentRunById(run.id))?.status).toBe(source === 'cancelled' ? 'Cancelled' : 'Succeeded')
+    },
+  )
 
   it('uses dated UID-bound receipts for disappeared runs and exposes contradictions to both routes', async () => {
     const kubeClient = { ...createKubernetesClient(), get: async () => null }

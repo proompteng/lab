@@ -462,7 +462,7 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
       .leftJoin('agent_run_idempotency_keys as receipt', (join) =>
         join
           .onRef('receipt.agent_name', '=', 'agent_runs.agent_name')
-          .onRef('receipt.idempotency_key', '=', 'agent_runs.delivery_id')
+          .on(sql<boolean>`receipt.idempotency_key = agent_runs.payload #>> '{resource,spec,idempotencyKey}'`)
           .onRef('receipt.agent_run_name', '=', 'agent_runs.external_run_id')
           .on(sql<boolean>`receipt.namespace = agent_runs.payload #>> '{resource,metadata,namespace}'`)
           .on(sql<boolean>`receipt.agent_run_uid = agent_runs.payload #>> '{resource,metadata,uid}'`)
@@ -478,7 +478,10 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
       .where(sql<boolean>`agent_runs.payload #>> '{resource,metadata,namespace}' = ${namespace}`)
       .where(sql<boolean>`agent_runs.payload #>> '{resource,metadata,uid}' is not null`)
       .where(sql<boolean>`(agent_runs.status in ('Pending','Queued','Running','Cancelling')
-        or (agent_runs.status = 'Unknown' and receipt.terminal_phase is not null))`)
+        or (agent_runs.status = 'Unknown' and receipt.terminal_phase is not null)
+        or (agent_runs.status = 'Cancelled' and receipt.terminal_phase in ('Succeeded', 'Failed')
+          and agent_runs.payload #>> '{cancellation,uid}' = receipt.agent_run_uid
+          and agent_runs.payload #>> '{resource,status,phase}' is distinct from 'Cancelled'))`)
       .execute()
     return rows.map(toAgentRunRecord)
   }

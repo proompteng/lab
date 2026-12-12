@@ -24,28 +24,29 @@ export const projectAgentRun = (record: AgentRunRecord, observation: Observation
   }
   if (['needs_iteration', 'needs_human'].includes(record.status)) return { kind: 'Retain' }
   const phase = observation.kind === 'Missing' ? null : asString(readNested(observation.resource, ['status', 'phase']))
-  const receipt = record.receiptPhase
-  if (receipt && terminalPhase(receipt)) {
-    if ((terminalPhase(record.status) && record.status !== receipt) || (terminalPhase(phase) && phase !== receipt)) {
+  const receipt = record.receiptPhase ?? null
+  const observedTerminal = terminalPhase(phase) ? phase : null
+  const recordedTerminal = terminalPhase(receipt) ? receipt : null
+  const outcome = observedTerminal ?? recordedTerminal
+  if (outcome) {
+    const inferredCancellation =
+      record.status === 'Cancelled' &&
+      cancellationUid === uid &&
+      uid !== null &&
+      readNested(record.payload, ['resource', 'status', 'phase']) !== 'Cancelled'
+    if (
+      (recordedTerminal && recordedTerminal !== outcome) ||
+      (terminalPhase(record.status) && record.status !== outcome && !inferredCancellation)
+    )
       return { kind: 'Conflict', message: 'AgentRun terminal outcomes disagree' }
-    }
-    if (!terminalPhase(phase))
-      return record.status === receipt ? { kind: 'Retain' } : { kind: 'StatusOnly', status: receipt }
+    if (observedTerminal) return { kind: 'Project', status: outcome }
+    return record.status === outcome ? { kind: 'Retain' } : { kind: 'StatusOnly', status: outcome }
   }
-  if (observation.kind === 'Missing' || (observation.kind === 'Deleted' && !terminalPhase(phase))) {
-    if (!record.externalRunId || !uid || terminalPhase(record.status)) return { kind: 'Retain' }
+  if (terminalPhase(record.status)) return { kind: 'Retain' }
+  if (observation.kind !== 'Observed') {
+    if (!record.externalRunId || !uid) return { kind: 'Retain' }
     return { kind: 'StatusOnly', status: cancellationUid ? 'Cancelled' : 'Unknown' }
   }
-  if (terminalPhase(record.status) && phase !== record.status) {
-    if (!terminalPhase(phase)) return { kind: 'Retain' }
-    if (
-      record.status !== 'Cancelled' ||
-      !cancellationUid ||
-      readNested(record.payload, ['resource', 'status', 'phase']) === 'Cancelled'
-    ) {
-      return { kind: 'Conflict', message: 'AgentRun terminal outcomes disagree' }
-    }
-  }
-  if (record.payload.cancellation && !terminalPhase(phase)) return { kind: 'Project', status: 'Cancelling' }
+  if (record.payload.cancellation) return { kind: 'Project', status: 'Cancelling' }
   return phase ? { kind: 'Project', status: phase } : { kind: 'Retain' }
 }
