@@ -51,6 +51,7 @@ const makeStream = async function* (): AsyncGenerator<StreamDelta, Turn | null, 
 
 const makeTurn = (status: Turn['status'], error: Turn['error'] = null): Turn => ({
   id: `turn-${status}`,
+  clientTurnId: null,
   rootTurnId: null,
   items: [],
   itemsView: 'full',
@@ -649,7 +650,7 @@ describe('codex app-server runner adapter', () => {
         },
       },
       {
-        model: 'gpt-6.2-sol',
+        model: 'gpt-6.3-astra',
         effort: 'high',
         sandbox: 'danger-full-access',
         approval: 'never',
@@ -674,7 +675,7 @@ describe('codex app-server runner adapter', () => {
     expect(prompts).toEqual(['implement the feature'])
     expect(createdClients[0]).toMatchObject({
       binaryPath: DEFAULT_CODEX_BINARY_PATH,
-      defaultModel: 'gpt-6.2-sol',
+      defaultModel: 'gpt-6.3-astra',
       defaultEffort: 'high',
       sandbox: 'danger-full-access',
       approval: 'never',
@@ -682,7 +683,7 @@ describe('codex app-server runner adapter', () => {
       threadConfig: { web_search: 'live', mcp_servers: {} },
     })
     expect(turnOptions[0]).toMatchObject({
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'high',
       cwd,
       baseInstructions: 'system instructions',
