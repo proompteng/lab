@@ -1,5 +1,6 @@
 import { Cause, Data, Result, pipe } from 'effect'
 
+import type { RatchetedStopLineage, VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
 import type { BrokerReadError } from '../broker/alpaca/failures'
 import type { Observed, Order as BrokerOrder, OrderStatus } from '../broker/alpaca/model'
 import type { NativeProtection } from '../execution/contracts'
@@ -32,6 +33,15 @@ export type OrderEventInput = Extract<BrokerEventInput, { readonly _tag: 'Order'
 
 /** The original nested broker read and the immutable intent terms verified during normalization. */
 export interface ReconciledProtectionGroup {
+  readonly ratchetedStopLineage?: RatchetedStopLineage
+  readonly verifiedRatchet?: VerifiedRatchetedProtectionGroup
+  readonly be30?:
+    | { readonly _tag: 'Reserved' }
+    | {
+        readonly _tag: 'Verified'
+        readonly stopPriceMicros: string
+        readonly stopLimitPriceMicros: string
+      }
   readonly intentId: string
   readonly symbol: string
   readonly quantityAtoms: string

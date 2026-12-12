@@ -3,6 +3,7 @@ import riskSymmetryAdmission from '../../migrations/0213_risk_symmetry_admission
 import stopFloorRewardRiskAdmission from '../../migrations/0217_stop_floor_reward_risk_admission'
 import positiveNetTargetAdmission from '../../migrations/0219_positive_net_target_admission'
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
+import v47ProtocolCutover from '../../migrations/0243_v47_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import jevBoxInference from '../../migrations/0188_jev_box_inference'
 import {
@@ -14,6 +15,7 @@ import {
   retainedJevProtocolV43Document,
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
+  retainedJevProtocolV46Document,
 } from '../jev/protocol'
 import effectiveEntryAllowanceInput from '../../migrations/0184_effective_entry_allowance_input'
 import webullEntryContext from '../../migrations/0178_webull_entry_context'
@@ -168,8 +170,10 @@ const receipt = Result.getOrThrow(
     outcome: { status: JevOutcome.Completed, completion },
   }),
 )
+const { displayedBidQuantityAtoms: _depth, tradeAnchoredContext: _trade, ...legacyFunding } = request.request.funding
 const conditionalInput = {
   ...request.request,
+  funding: legacyFunding,
   numericalState: { ...request.request.numericalState, schemaVersion: 'bayn.jev-entry-state.v22' },
   schemaVersion: 'bayn.entry-inference-input.v3' as const,
   protocol: {
@@ -2505,8 +2509,16 @@ integration('committed sequential provider handoff', () => {
         'v46 protocol cutover migration 241 enforces OBSERVE cutover guard, admits v46 equity (5,5) and crypto (0,0), and rejects v45 claims',
       admission: v46ProtocolCutover,
       priorProtocol: retainedJevProtocolV45Document,
-      nextProtocol: defaultJevProtocolDocument,
+      nextProtocol: retainedJevProtocolV46Document,
       cutoverErrorPrefix: 'v46 protocol cutover requires',
+    },
+    {
+      migrationId: 243,
+      label: 'v47 admits only equity (5,5), preserves v46 receipts and rejects retired dispatch',
+      admission: v47ProtocolCutover,
+      priorProtocol: retainedJevProtocolV46Document,
+      nextProtocol: defaultJevProtocolDocument,
+      cutoverErrorPrefix: 'v47 protocol cutover requires',
     },
   ])
     test(label, async () =>
@@ -2533,10 +2545,17 @@ integration('committed sequential provider handoff', () => {
             entryEvaluationRequestFixture(request.observedAt, 'AAPL', undefined, nextProtocol),
             '2'.repeat(64),
           )
-          const nextCrypto = bindCycle(
-            entryEvaluationRequestFixture(request.observedAt, 'BTC/USD', undefined, nextProtocol),
+          const equityOnly = nextProtocol.schemaVersion === 'bayn.jev.protocol.v47'
+          const cryptoSource = bindCycle(
+            entryEvaluationRequestFixture(
+              request.observedAt,
+              'BTC/USD',
+              undefined,
+              equityOnly ? priorProtocol : nextProtocol,
+            ),
             '3'.repeat(64),
           )
+          const nextCrypto = { ...cryptoSource, request: { ...cryptoSource.request, protocol: nextProtocol } }
           const priorClaim = stagedCheckpointFixture(priorEquity).claims[0]
           if (priorClaim === undefined) throw new Error(`Expected ${priorProtocol.schemaVersion} CHART dispatch claim`)
           yield* sql`INSERT INTO simulated_execution_clocks(account_id,source_manifest_hash,observed_at)
@@ -2605,7 +2624,7 @@ integration('committed sequential provider handoff', () => {
           expect(
             yield* sql`SELECT payload::text FROM jev_staged_dispatch_claims WHERE request_id=${priorEquity.requestId}`,
           ).toEqual(priorClaimBefore)
-          for (const admitted of [nextEquity, nextCrypto])
+          for (const admitted of equityOnly ? [nextEquity] : [nextEquity, nextCrypto])
             yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
               VALUES (${admitted.requestId},${admitted.cycleId},${admitted.authorityGenerationHash},${sql.json(admitted)})`
           const wrongNextEquity = {
@@ -2631,7 +2650,7 @@ integration('committed sequential provider handoff', () => {
             },
           }
           const retiredPrior = { ...priorEquity, requestId: 'c'.repeat(64), snapshotId: '4'.repeat(64) }
-          for (const bad of [wrongNextEquity, wrongNextCrypto, retiredPrior]) {
+          for (const bad of [wrongNextEquity, wrongNextCrypto, retiredPrior, ...(equityOnly ? [nextCrypto] : [])]) {
             const rejected =
               yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
               VALUES (${bad.requestId},${bad.cycleId},${bad.authorityGenerationHash},${sql.json(bad)})`.pipe(

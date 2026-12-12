@@ -32,6 +32,7 @@ const jevSleeves = {
   'bayn.jev.protocol.v44': 'JEV_V44',
   'bayn.jev.protocol.v45': 'JEV_V45',
   'bayn.jev.protocol.v46': 'JEV_V46',
+  'bayn.jev.protocol.v47': 'JEV_V47',
 } as const
 const jevByProtocol = new Map(Object.entries(jevSleeves))
 export const jevAuditSleeve = (protocol: string) => jevByProtocol.get(protocol)

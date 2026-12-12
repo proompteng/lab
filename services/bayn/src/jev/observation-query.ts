@@ -2,7 +2,8 @@ import { equityFeatureSegmentStartMs } from '../equity-hours'
 import { jevMarketForSymbol, jevBenchmarkSymbol } from './markets'
 import { exchangeSessions, isContinuousMarket, type MarketHours } from '../market-hours'
 
-import type { IntradaySnapshotQuery } from '../market-data/intraday/model'
+import { isJevProtocolV47 } from './protocol-features'
+import { IntradayBenchmarkEvidencePolicy, type IntradaySnapshotQuery } from '../market-data/intraday/model'
 import { utcInstantFromEpochMillis } from '../time'
 import type { JevProtocol } from './protocol'
 
@@ -61,7 +62,13 @@ export const makeJevEntryQuery = (input: {
     universeId: market.universeId,
     universeSymbolHash: market.universeSymbolHash,
     universe: market.universe,
-    symbols: [...candidates].sort(),
+    ...(isJevProtocolV47(protocol) && market.feed === 'iex'
+      ? {
+          symbols: [...new Set([...candidates, 'SPY'])].sort(),
+          benchmarkSymbols: ['SPY'],
+          benchmarkEvidencePolicy: IntradayBenchmarkEvidencePolicy.OptionalSpyBars,
+        }
+      : { symbols: [...candidates].sort() }),
     candidateSymbols: candidates,
     ...(protocol.candidateEvidencePolicy === undefined
       ? {}
@@ -76,7 +83,7 @@ export const makeJevEntryQuery = (input: {
 
 /** Independent momentum qualification requires its actual reference series. */
 export const makeMomentumEntryQuery = (input: Parameters<typeof makeJevEntryQuery>[0]): IntradaySnapshotQuery => {
-  const query = makeJevEntryQuery(input)
+  const { benchmarkSymbols: _symbols, benchmarkEvidencePolicy: _evidence, ...query } = makeJevEntryQuery(input)
   const market = jevMarketForSymbol(
     input.candidates[0] ?? 'SPY',
     input.protocol.marketProfiles.find(

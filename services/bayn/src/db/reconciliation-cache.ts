@@ -217,7 +217,7 @@ export const readReconciliationFingerprints = (sql: PgClient.PgClient, accountId
 
 export const readIntentsFingerprint = (sql: PgClient.PgClient, accountId: string) =>
   sql<{ readonly fp: string }>`
-    SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text AS fp
+    SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, xmin::text::bigint)), 0)::text || ':' || COALESCE(bit_xor(hashtidextended(ctid, cmin::text::bigint + 1)), 0)::text || ':' || (SELECT count(*) FROM jev_be30_commands WHERE account_id = ${accountId})::text AS fp
     FROM intents
     WHERE account_id = ${accountId}
   `.pipe(

@@ -1,6 +1,8 @@
+import { compositeEntryJudgmentPolicy } from './composite-questions'
+import { hasBoxChartProtocol, hasRiskSymmetryProtocol, isJevProtocolV47 } from './protocol-features'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
-import { buildChartQuestions, chartQuestionPolicy } from './chart-questions'
+import { buildChartQuestions, chartPolicyFor } from './chart-questions'
 import * as retainedJevChartStages from './retained-jev-staged-chart-questions'
 import { entryJudgmentPolicy, symmetricEntryJudgmentPolicy } from './entry-questions'
 import { shortEntryJudgmentPolicy, symmetricShortEntryJudgmentPolicy } from './short-entry-questions'
@@ -405,16 +407,9 @@ const hashJevBatchQuestionSet = (
       if (candidate.request === undefined) continue
       const input = candidate.request.request
       const { protocol } = input
-      const usesBoxes =
-        protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v40'
+      const usesBoxes = hasBoxChartProtocol(protocol)
       const visual = usesBoxes
-        ? { model: protocol.model, questions: buildChartQuestions() }
+        ? { model: protocol.model, questions: buildChartQuestions(chartPolicyFor(protocol)) }
         : (yield* retainedJevChartStages.makeInitialChartStageRequest({
             chart: yield* makeNativeChartEvidence(input.chartSource),
             protocol,
@@ -424,27 +419,25 @@ const hashJevBatchQuestionSet = (
         symbol: candidate.symbol,
         visual: { model: visual.model, questions: visual.questions },
         staged: {
-          policy: usesBoxes ? chartQuestionPolicy : retainedJevChartStages.stagedChartQuestionPolicy,
+          policy: usesBoxes ? chartPolicyFor(protocol) : retainedJevChartStages.stagedChartQuestionPolicy,
           inputHash: prepared?.[index]?.input.requestHash ?? (yield* canonicalHashV1Result(input)),
         },
         jev:
           input.schemaVersion === 'bayn.entry-ablation-input.v1'
             ? { status: 'OMITTED_BY_POLICY', selectionPolicy: input.selectionPolicy }
-            : protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v46'
-              ? {
-                  ...symmetricEntryJudgmentPolicy,
-                  model: protocol.model,
-                  short: symmetricShortEntryJudgmentPolicy,
-                }
-              : {
-                  ...entryJudgmentPolicy,
-                  model: protocol.model,
-                  ...(protocol.schemaVersion === 'bayn.jev.protocol.v41' ? { short: shortEntryJudgmentPolicy } : {}),
-                },
+            : isJevProtocolV47(protocol)
+              ? compositeEntryJudgmentPolicy
+              : hasRiskSymmetryProtocol(protocol)
+                ? {
+                    ...symmetricEntryJudgmentPolicy,
+                    model: protocol.model,
+                    short: symmetricShortEntryJudgmentPolicy,
+                  }
+                : {
+                    ...entryJudgmentPolicy,
+                    model: protocol.model,
+                    ...(protocol.schemaVersion === 'bayn.jev.protocol.v41' ? { short: shortEntryJudgmentPolicy } : {}),
+                  },
       })
     }
     return yield* hash(specifications)

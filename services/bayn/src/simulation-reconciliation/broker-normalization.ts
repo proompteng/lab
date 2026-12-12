@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Effect, Result } from 'effect'
 
-import type { FillActivity, Order as BrokerOrder } from '../broker/alpaca/model'
+import { reconcileBe30 } from '../execution/be30-reconciliation'
+import { OrderStatus as BrokerOrderStatus, type FillActivity, type Order as BrokerOrder } from '../broker/alpaca/model'
 import { freezeMaterialization, isVerifiedImmutableBrokerSnapshot } from '../broker/alpaca/observed-snapshot'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
 import {
@@ -176,6 +177,7 @@ interface OrderNormalizationState {
 const normalizeOrders = (
   rows: readonly Observed<BrokerOrder>[],
   intentByClient: ReadonlyMap<string, string>,
+  replacements: ReadonlyMap<string, BrokerOrder>,
 ): Result.Result<OrderNormalizationState, ReconciliationError> => {
   const orderById = new Map<string, BrokerOrder>()
   const clientOrderIds = new Set<string>()
@@ -192,6 +194,7 @@ const normalizeOrders = (
     let event: OrderEventInput
     if (
       cached !== undefined &&
+      order.status !== BrokerOrderStatus.Replaced &&
       order.observedAt === observed.evidence.observedAt &&
       isValidUtcInstant(observed.evidence.observedAt) &&
       matchesCachedOrder(cached, order, intentId)
@@ -213,7 +216,7 @@ const normalizeOrders = (
       const normalized = mapObservationFailure(
         'order',
         order.brokerOrderId,
-        orderObservation(order, observed.evidence, intentId),
+        orderObservation(order, observed.evidence, intentId, replacements.get(order.brokerOrderId)?.replacedBy),
       )
       if (Result.isFailure(normalized)) return Result.fail(normalized.failure)
       if (normalized.success._tag !== 'Order') {
@@ -456,6 +459,8 @@ export const normalizeSnapshot = (
     const rows: Observed<BrokerOrder>[] = []
     const protectionGroups: ReconciledProtectionGroup[] = []
     const verifiedChildren = new Map<string, BrokerOrder>()
+    const replacements = new Map<string, BrokerOrder>()
+    const linkedStops = new Map<string, BrokerOrder>()
     for (const observed of snapshot.history.orders.rows) {
       rows.push(observed)
       const parent = observed.value
@@ -465,11 +470,23 @@ export const normalizeSnapshot = (
         return yield* Result.fail(
           validationFailure('UnexpectedOrderEvent', 'broker children have no immutable strategy protection intent'),
         )
-      const children = verifyProtectionGroup(parent, {
-        symbol: binding.symbol,
-        quantityAtoms: binding.quantityAtoms,
-        protection: binding.protection,
-      })
+      const expected = { symbol: binding.symbol, quantityAtoms: binding.quantityAtoms, protection: binding.protection }
+      const command = binding.be30
+      if (command !== undefined && command.intentId !== binding.intentId)
+        return yield* Result.fail(validationFailure('UnexpectedOrderEvent', 'BE30 command belongs to another intent'))
+      const ratchet =
+        command === undefined
+          ? undefined
+          : yield* reconcileBe30(parent, expected, command, snapshot.history.orders.rows).pipe(
+              Result.mapError((message) => validationFailure('UnexpectedOrderEvent', message)),
+            )
+      if (ratchet !== undefined) {
+        const { priorStop, linkedStop } = ratchet
+        replacements.set(priorStop.brokerOrderId, priorStop)
+        linkedStops.set(linkedStop.brokerOrderId, linkedStop)
+        expandedBindings.push({ intentId: binding.intentId, clientOrderId: linkedStop.clientOrderId })
+      }
+      const children = ratchet === undefined ? verifyProtectionGroup(parent, expected) : Result.succeed(parent.legs)
       if (Result.isFailure(children))
         return yield* Result.fail(validationFailure('UnexpectedOrderEvent', children.failure))
       protectionGroups.push({
@@ -478,6 +495,21 @@ export const normalizeSnapshot = (
         quantityAtoms: binding.quantityAtoms,
         protection: binding.protection,
         parent: observed,
+        ...(command === undefined
+          ? {}
+          : {
+              be30:
+                ratchet === undefined
+                  ? { _tag: 'Reserved' as const }
+                  : {
+                      _tag: 'Verified' as const,
+                      stopPriceMicros: command.stopPriceMicros,
+                      stopLimitPriceMicros: command.stopLimitPriceMicros,
+                    },
+            }),
+        ...(ratchet?.verifiedRatchet === undefined
+          ? {}
+          : { verifiedRatchet: ratchet.verifiedRatchet, ratchetedStopLineage: ratchet.lineage }),
       })
       for (const child of children.success) {
         if (verifiedChildren.has(child.brokerOrderId))
@@ -504,8 +536,14 @@ export const normalizeSnapshot = (
       aliases.add(observed)
     }
     const orders = yield* normalizeOrders(
-      rows.filter((observed) => !aliases.has(observed)),
+      rows
+        .filter((observed) => !aliases.has(observed))
+        .map((observed) => {
+          const linked = linkedStops.get(observed.value.brokerOrderId)
+          return linked === undefined ? observed : { ...observed, value: linked }
+        }),
       intentByClient,
+      replacements,
     )
     const fillEvents = yield* normalizeFills(snapshot.history.fills, orders, intentByClient)
     const account = yield* normalizeAccount(snapshot.account)

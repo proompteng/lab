@@ -44,7 +44,9 @@ export const reconciledOpenProtectionOrders = (
     const children = parent.legs ?? []
     if (!children.some((child) => activeIds.has(child.brokerOrderId))) continue
     const ratchetedStopLineage =
-      options?.ratchetedStopLineages?.get(parent.brokerOrderId) ?? options?.ratchetedStopLineages?.get(group.intentId)
+      group.ratchetedStopLineage ??
+      options?.ratchetedStopLineages?.get(parent.brokerOrderId) ??
+      options?.ratchetedStopLineages?.get(group.intentId)
     const verified = verifyProtectionGroup(
       parent,
       ratchetedStopLineage === undefined ? group : { ...group, ratchetedStopLineage },
