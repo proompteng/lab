@@ -193,11 +193,21 @@ def components(bars: np.ndarray, slots: np.ndarray) -> tuple[np.ndarray, np.ndar
     )
 
 
+def sip_epoch_seconds(timestamps) -> np.ndarray:
+    """Require whole-second ISO instants with an explicit offset on every research host."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    pattern = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]([01]\d|2[0-3]):?[0-5]\d)$"
+    if timestamps.null_count or pc.all(pc.match_substring_regex(timestamps, pattern)).as_py() is False:
+        raise ValueError("invalid SIP timestamp")
+    return timestamps.cast(pa.timestamp("s", tz="UTC")).cast(pa.int64()).to_numpy()
+
+
 def _read_sip(
     raw: Path, parquet: Path, dates: np.ndarray, starts: np.ndarray, slots: np.ndarray, by_symbol: dict[str, int]
 ) -> tuple[np.ndarray, dict[str, int]]:
     import pyarrow as pa
-    import pyarrow.compute as pc
     import pyarrow.csv as csv
     import pyarrow.parquet as pq
 
@@ -224,8 +234,7 @@ def _read_sip(
             if (names_at >= len(roster)).any() or (roster[names_at] != names).any():
                 raise ValueError("SIP name outside the manifest")
             np.add.at(counts, names_at, 1)
-            stamps = pc.strptime(batch.column("timestamp"), format="%Y-%m-%dT%H:%M:%S%z", unit="s")
-            epoch = stamps.cast(pa.int64()).to_numpy()
+            epoch = sip_epoch_seconds(batch.column("timestamp"))
             # Pre-market timestamps still belong to the current official Eastern session.
             day = np.searchsorted(starts - 6 * 3600, epoch, side="right") - 1
             offsets = epoch - starts[day]
