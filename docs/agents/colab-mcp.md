@@ -47,6 +47,10 @@ Ten simultaneous creates need four full windows (248 seconds) before the last pa
 300 seconds for admission, including any retry waits, plus 630 seconds for execution. The stdio
 bridge and provider timeouts are 960 and 990 seconds respectively.
 
+When a client cancels a tool call or the bridge times out, the bridge aborts that call's HTTP
+request. If the gateway sees the disconnect while the call is queued, it skips the call without
+spending a start. After dispatch, cancellation does not refund a start or prove that code stopped.
+
 A Google HTTP 429 pauses the affected queue for `Retry-After` or one window if absent. Only
 `execute_code` requeues automatically, at most twice, with unchanged arguments. The gateway
 does not replay a timeout, a server error, a kernel error or text mentioning rate limits.

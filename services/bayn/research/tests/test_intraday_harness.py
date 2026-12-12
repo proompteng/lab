@@ -28,7 +28,7 @@ from bayn_research.intraday.gates import (  # noqa: E402
     circular_bootstrap,
     cscv_pbo,
     evaluate,
-    family_max_permutation,
+    family_max_pvalues,
     verify_signal_causality,
     wave7_gates,
 )
@@ -218,7 +218,9 @@ def test_exact_full_family_statistics_against_independent_reference(device):
     flips = torch.randint(2, (500, 21), generator=torch.Generator().manual_seed(0)).numpy()
     signs = np.repeat(2 * flips - 1, 5, axis=1)[:, :103]
     null = sharpe(x[None] * signs[:, None]).max(1)
-    assert family_max_permutation(r, draws=500) == pytest.approx((1 + sum(null >= sharpe(x).max())) / 501, abs=1e-8)
+    expected = (1 + (null[:, None] >= sharpe(x)).sum(axis=0)) / 501
+    for device in DEVICES:
+        np.testing.assert_array_equal(family_max_pvalues(r.to(device), draws=500).numpy(), expected)
 
 
 def test_selection_adjustment_rejects_noise_and_accepts_persistent_edge():
@@ -226,12 +228,12 @@ def test_selection_adjustment_rejects_noise_and_accepts_persistent_edge():
     best = (family.mean(1) / family.std(1)).argmax()
     assert cscv_pbo(family) >= 0.15
     assert circular_bootstrap(family[best])["boot_p"] < 0.95
-    assert family_max_permutation(family) > 0.10
+    assert family_max_pvalues(family)[best] > 0.10
     family[best] += 0.005
     assert cscv_pbo(family) < 0.15
     assert circular_bootstrap(family[best])["boot_p"] >= 0.95
-    assert family_max_permutation(family) < 0.05
-    assert family_max_permutation(torch.zeros_like(family)) == 1
+    assert family_max_pvalues(family)[best] < 0.05
+    assert (family_max_pvalues(torch.zeros_like(family)) == 1).all()
     with pytest.raises(ValueError, match="two arms"):
         cscv_pbo(family[:1])
     with pytest.raises(ValueError, match="after purging"):
@@ -258,6 +260,11 @@ def test_freeze_unlock_and_canonical_receipts(tmp_path):
     assert digest == _sha(path)
     raw = path.read_bytes()
     frozen = json.loads(raw)
+    assert frozen["schema"] == "bayn.intraday.freeze.v2"
+    path.write_bytes(raw.replace(b"bayn.intraday.freeze.v2", b"bayn.intraday.freeze.v1"))
+    with pytest.raises(ValueError, match="invalid freeze"):
+        unlock_oos_after_freeze(path, _sha(path), oos, "1" * 64)
+    path.write_bytes(raw)
     assert frozen["dev"]["sha256"] == _sha(tmp_path / "dev.npz")
     assert set(frozen["dev"]["metrics"]) == {"1", "2", "3", "5"}
     assert frozen["candidate"] == specs[0]
@@ -289,7 +296,7 @@ def test_freeze_unlock_and_canonical_receipts(tmp_path):
     for name in ("intraday_receipt.json", "oos_returns.json"):
         assert hashes[name] == _sha(tmp_path / name)
     receipt = json.loads((tmp_path / "intraday_receipt.json").read_bytes())
-    assert receipt["schema"] == "bayn.intraday.receipt.v1"
+    assert receipt["schema"] == "bayn.intraday.receipt.v2"
     assert receipt["wave7"]["passed"] is True
     assert receipt["freeze_sha256"] == digest and receipt["freeze"] == frozen
     assert receipt["oos_returns_sha256"] == hashes["oos_returns.json"]
@@ -550,3 +557,26 @@ def test_failed_result_readback_never_publishes_partial_file(tmp_path, damage):
     with pytest.raises(ColabFailure, match="colab_download_digest"):
         asyncio.run(_download(execute, source.name, output))
     assert not output.exists()
+
+
+def test_freeze_does_not_credit_selected_loser_with_another_arms_sharpe(tmp_path):
+    _, family = _study(tmp_path / "dev.npz", "2024-01-02")
+    specs = [{"direction": 1}, {"direction": -1}]
+    for i in [0, 1]:
+        path = tmp_path / f"choice-{i}.json"
+        write_freeze(path, specs, family, selected=i)
+        stats = json.loads(path.read_bytes())["statistics"]
+        for bp in ["2", "3"]:
+            if i == 0:
+                assert stats[bp]["perm_p"] < 0.05
+            else:
+                assert stats[bp]["perm_p"] == 1
+
+
+def test_freeze_refuses_displaced_family_calendar(tmp_path):
+    _, family = _study(tmp_path / "dev.npz", "2024-01-02")
+    family[1] = replace(family[1], dates=tuple(reversed(family[1].dates)))
+    path = tmp_path / "freeze.json"
+    with pytest.raises(ValueError, match="calendar"):
+        write_freeze(path, [{"side": 1}, {"side": -1}], family, selected=0)
+    assert not path.exists()
