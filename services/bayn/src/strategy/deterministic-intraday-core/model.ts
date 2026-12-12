@@ -1,4 +1,6 @@
-import type { EquityProviderSession } from '../../equity-hours'
+import { Result } from 'effect'
+import { equityDataSession, type EquityProviderSession } from '../../equity-hours'
+import { isIsoDate, isUtcInstant } from '../../schemas'
 
 export const sleeves = ['W81-01', 'W92-06', 'W8-2', 'W9-1'] as const
 export type Sleeve = (typeof sleeves)[number]
@@ -39,7 +41,14 @@ const eastern = new Intl.DateTimeFormat('en-CA', {
   minute: '2-digit',
 })
 
-export const intradaySession = ({ date, regularOpenAt, regularCloseAt }: EquityProviderSession): IntradaySession => {
+export const intradaySession = (provider: EquityProviderSession): IntradaySession => {
+  const { date, regularOpenAt, regularCloseAt } = provider
+  if (
+    !isIsoDate(date) ||
+    ![provider.sessionOpenAt, regularOpenAt, regularCloseAt, provider.sessionCloseAt].every(isUtcInstant) ||
+    Result.isFailure(equityDataSession(provider))
+  )
+    throw new RangeError('Invalid broker equity session')
   const open = Date.parse(regularOpenAt)
   const minutes = (Date.parse(regularCloseAt) - open) / 60_000
   const parts = Object.fromEntries(eastern.formatToParts(open).map(({ type, value }) => [type, value]))
@@ -55,12 +64,10 @@ export const intradaySession = ({ date, regularOpenAt, regularCloseAt }: EquityP
   return { session: date, minutes }
 }
 
-export interface DeterministicIntradayCandidate {
+interface Candidate {
   readonly session: string
   readonly slot: number
-  readonly sleeve: Sleeve
   readonly symbol: string
-  readonly side: Direction
   /** Zero-based since 09:30 ET. A decision at the end of m can only enter at open m+1. */
   readonly decisionMinute: number
   readonly entryMinute: number
@@ -69,18 +76,34 @@ export interface DeterministicIntradayCandidate {
   readonly entryPriceMicros: bigint
   readonly stopPriceMicros: bigint
   readonly targetPriceMicros: bigint
-  readonly expectedCatchupBps: number | null
   readonly deterministicEdgeBps: number
   readonly nativeWeight: number
   /** Signed dollars for 5m, shares for 1m, per dollar of session-start NAV. */
-  readonly intentUnits: 'signed_notional' | 'shares'
   readonly intent: number
-  readonly qqqIntentShares: number
   readonly openingDriveBps: number | null
   readonly vwapExtensionBps: number
   readonly relativeVolume: number
   readonly leaders: readonly string[]
 }
+
+interface CatchupCandidate extends Candidate {
+  readonly sleeve: 'W81-01' | 'W92-06'
+  readonly side: Direction
+  readonly intentUnits: 'signed_notional'
+  readonly expectedCatchupBps: number
+  readonly qqqIntentShares: 0
+}
+
+export interface OpeningCandidate extends Candidate {
+  readonly sleeve: 'W8-2' | 'W9-1'
+  readonly side: 'LONG'
+  readonly intentUnits: 'shares'
+  readonly expectedCatchupBps: null
+  readonly atrFraction: number
+  readonly qqqIntentShares: number
+}
+
+export type DeterministicIntradayCandidate = CatchupCandidate | OpeningCandidate
 
 // Execution observations stay separate: an IOC miss must not erase its earlier decision.
 export interface NativeOrder {
@@ -98,11 +121,16 @@ export const priorSessions = <T extends { readonly session: string }>(
   session: string,
   count: number,
 ) => {
+  if (!isIsoDate(session)) throw new RangeError('Invalid equity session date')
   const window = rows
     .filter((row) => row.session < session)
     .sort((a, b) => a.session.localeCompare(b.session))
     .slice(-count)
-  if (new Set(window.map((row) => row.session)).size !== window.length) throw new RangeError('Duplicate prior session')
+  if (
+    !window.every((row) => isIsoDate(row.session)) ||
+    new Set(window.map((row) => row.session)).size !== window.length
+  )
+    throw new RangeError('Expected distinct prior equity sessions')
   return window
 }
 

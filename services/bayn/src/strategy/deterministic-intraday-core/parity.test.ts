@@ -5,8 +5,8 @@ import { gunzipSync } from 'node:zlib'
 import { sha256 } from '../../hash'
 import type { SleeveReturn } from '../intraday-alpha/portfolio-allocator'
 import { intradaySleeveRisk } from './allocator/multi-sleeve-allocator'
-import type { IntradayTape } from './model'
-import { settleIntradaySession } from './replay'
+import type { IntradayTape, Panel } from './model'
+import { replayIntradayCore, settleIntradaySession } from './replay'
 
 const close = (actual: number, expected: number) => expect(Math.abs(actual - expected)).toBeLessThan(1e-12)
 const vector = (actual: readonly number[], expected: readonly number[]) => {
@@ -80,6 +80,7 @@ interface Fixture {
   readonly current_2bp_shadow: number[]
   readonly gross: number
   readonly turnover: number
+  readonly broker_round_trips: number
   readonly net_returns: Record<string, number>
   readonly ws_transitions: [number, string[]][]
   readonly watches: { orbwatch: string[]; gapwatch: string[] }
@@ -95,6 +96,10 @@ interface Fixture {
     intent_units: string
     intent: number
     qqq_intent_shares: number
+    execution_opens: number[]
+    qqq_execution_opens: number[]
+    executed_quantity: number
+    executed_qqq_quantity: number
   }[]
 }
 
@@ -122,6 +127,24 @@ if (directory !== undefined) {
         expect(f.watches.orbwatch.sort()).toEqual(result.orbWatch.sort())
         expect(f.watches.gapwatch.sort()).toEqual(result.gapWatch.sort())
         expect(attempts).toHaveLength(f.orders.length)
+        // Rebuild the entry API at each cut with all later native bar starts removed.
+        for (const cut of new Set(f.orders.map((o) => o.sent))) {
+          const prefix = (panel: Panel, width: number): Panel =>
+            Object.fromEntries(
+              Object.entries(panel).map(([name, bars]) => [name, bars?.slice(0, Math.floor(cut / width) + 1)]),
+            )
+          const live = replayIntradayCore(
+            { ...today, one: prefix(today.one, 1), core: prefix(today.core, 5), sectors: prefix(today.sectors, 5) },
+            history,
+            cut,
+          )
+          const slots = (candidates: typeof live.candidates) => candidates.toSorted((a, b) => a.slot - b.slot)
+          const expected = attempts
+            .map(({ candidate }) => candidate)
+            .filter((c) => c.decisionMinute === cut && c.nativeWeight > 0)
+          expect(slots(live.candidates)).toEqual(slots(expected))
+          expect(live.streams).toEqual(streams.slice(0, cut + 1))
+        }
         for (const o of f.orders) {
           const trade = attempts.find((a) => a.candidate.slot === o.slot)!
           const c = trade.candidate
@@ -140,6 +163,20 @@ if (directory !== undefined) {
           expect(o.intent_units).toBe(c.intentUnits)
           close(c.intent, o.intent)
           close(c.qqqIntentShares, o.qqq_intent_shares)
+          const fills = result.fills.filter((fill) => fill.slot === o.slot)
+          for (const symbol of [c.symbol, 'QQQ']) {
+            const hedge = symbol === 'QQQ'
+            const leg = fills.filter((fill) => fill.symbol === symbol)
+            const opens = hedge ? o.qqq_execution_opens : o.execution_opens
+            close(leg[0]?.shares ?? 0, hedge ? o.executed_qqq_quantity : o.executed_quantity)
+            expect(leg).toHaveLength(opens.filter((price) => price > 0).length)
+            for (const [i, minute] of o.native_fill_minutes.entries())
+              close(leg.find((fill) => fill.minute === minute)?.price ?? 0, opens[i] ?? 0)
+            close(
+              leg.reduce((sum, fill) => sum + fill.shares, 0),
+              0,
+            )
+          }
           orders++
         }
         for (const [minute, stream] of streams.entries()) {
@@ -156,6 +193,7 @@ if (directory !== undefined) {
         vector(result.shadow.returns, f.current_2bp_shadow)
         close(result.gross, f.gross)
         close(result.turnover, f.turnover)
+        expect(result.roundTrips).toBe(f.broker_round_trips)
         for (const [bps, net] of Object.entries(f.net_returns))
           close(result.gross - (result.turnover * Number(bps)) / 20_000, net)
         days++

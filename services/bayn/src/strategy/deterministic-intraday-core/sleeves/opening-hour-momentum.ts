@@ -5,7 +5,7 @@ import {
   type IntradayTape,
   type NativeOrder,
   type Series,
-  type DeterministicIntradayCandidate,
+  type OpeningCandidate,
 } from '../model'
 
 export const openingStocks = [
@@ -51,7 +51,7 @@ const screen = (today: IntradayTape, prior: readonly IntradayTape[], through: nu
     for (const day of prior) {
       const previous = day.previousClose[symbol],
         series = day.one[symbol]
-      if (previous == null || previous <= 0 || series?.[0] == null) return []
+      if (previous == null || !Number.isFinite(previous) || previous <= 0 || series?.[0] == null) return []
       let high = previous,
         low = previous,
         n = 0
@@ -68,7 +68,8 @@ const screen = (today: IntradayTape, prior: readonly IntradayTape[], through: nu
     }
     atr /= 14
     if (!(atr > 0)) return []
-    const gap = first.open / (today.previousClose[symbol] ?? NaN) - 1
+    const previous = today.previousClose[symbol]
+    const gap = previous != null && previous > 0 && Number.isFinite(previous) ? first.open / previous - 1 : NaN
     const gapScore =
       today.one['QQQ']?.[0] != null && first.open * first.volume >= 2_000_000 && Math.abs(gap) >= 0.1 * atr
         ? (Math.abs(gap) / atr) * Math.sqrt(first.volume / median14(history.map((series) => series[0]!.volume)))
@@ -140,56 +141,25 @@ const findGap = (today: IntradayTape, stock: Stock, through: number) => {
   return null
 }
 
-const observeOpeningOrder = (
-  today: IntradayTape,
-  stock: Stock,
-  candidate: DeterministicIntradayCandidate,
-  through: number,
-): NativeOrder => {
-  const { entryMinute, exitByMinute, sleeve, qqqIntentShares } = candidate
-  const { bars, atr } = stock
-  const executable = (m: number) => bars[m] != null && (qqqIntentShares === 0 || today.one['QQQ']?.[m] != null)
-  const empty = {
-    candidate,
-    entryFillMinute: null,
-    scaleOutDecisionMinute: null,
-    scaleOutMinute: null,
-    exitDecisionMinute: null,
-    exitFillMinute: null,
-    reservedThrough: entryMinute,
-  }
-  if (entryMinute > through || !executable(entryMinute)) return empty
-
-  const price = bars[entryMinute]!.open
+export const openingExitSignals = (candidate: OpeningCandidate, bars: Series, price: number, through: number) => {
+  const { entryMinute, exitByMinute, sleeve, atrFraction: atr } = candidate
   const risk = bars[entryMinute - 1]!.close * (0.2 * atr)
   let peak = 0,
     stop = price - risk,
     armed = false,
     under = false
   let scaleOutDecisionMinute = null,
-    scaleOutMinute = null,
-    exitDecisionMinute = null,
-    exitFillMinute = null
+    exitDecisionMinute = null
   for (let b = entryMinute; b <= through; b++) {
-    if (exitDecisionMinute !== null) {
-      if (executable(b)) {
-        exitFillMinute = b
-        break
-      }
-      continue
-    }
     const bar = bars[b]
     if (b >= exitByMinute - 1) {
       exitDecisionMinute = b
     } else if (sleeve === 'W8-2') {
       if (bar == null || bar.low <= stop || bar.high >= price + 4 * risk) {
         exitDecisionMinute = b
-        continue
+        break
       }
-      if (scaleOutDecisionMinute === null && bar.high >= price + 2 * risk) {
-        scaleOutDecisionMinute = b
-        if (b + 1 <= through && executable(b + 1)) scaleOutMinute = b + 1
-      }
+      if (scaleOutDecisionMinute === null && bar.high >= price + 2 * risk) scaleOutDecisionMinute = b
       // A completed high may tighten only the following bar's stop.
       peak = Math.max(peak, bar.high)
       armed ||= bar.close >= price + risk
@@ -201,10 +171,50 @@ const observeOpeningOrder = (
       if (move <= -0.2 * atr || (below && under) || (peak >= 0.3 * atr && move <= 0.5 * peak)) exitDecisionMinute = b
       under = below
     } else under = false
+    if (exitDecisionMinute !== null) break
   }
+  return { scaleOutDecisionMinute, exitDecisionMinute }
+}
+
+const observeOpeningOrder = (
+  today: IntradayTape,
+  bars: Series,
+  candidate: OpeningCandidate,
+  through: number,
+): NativeOrder => {
+  const { entryMinute, sleeve, qqqIntentShares } = candidate
+  const executable = (m: number) => bars[m] != null && (qqqIntentShares === 0 || today.one['QQQ']?.[m] != null)
+  if (entryMinute > through || !executable(entryMinute))
+    return {
+      candidate,
+      entryFillMinute: null,
+      scaleOutDecisionMinute: null,
+      scaleOutMinute: null,
+      exitDecisionMinute: null,
+      exitFillMinute: null,
+      reservedThrough: entryMinute,
+    }
+  const { scaleOutDecisionMinute, exitDecisionMinute } = openingExitSignals(
+    candidate,
+    bars,
+    bars[entryMinute]!.open,
+    through,
+  )
+  const scaleOutMinute =
+    scaleOutDecisionMinute !== null && scaleOutDecisionMinute < through && executable(scaleOutDecisionMinute + 1)
+      ? scaleOutDecisionMinute + 1
+      : null
   const hardFlat = sleeve === 'W8-2' ? 119 : 60
-  if (through >= hardFlat && (exitFillMinute === null || exitFillMinute > hardFlat))
-    throw new RangeError('Unfilled opening liquidation at hard flat')
+  let exitFillMinute = null
+  if (exitDecisionMinute !== null) {
+    for (let m = exitDecisionMinute + 1; m <= Math.min(through, hardFlat); m++) {
+      if (executable(m)) {
+        exitFillMinute = m
+        break
+      }
+    }
+  }
+  if (through >= hardFlat && exitFillMinute === null) throw new RangeError('Unfilled opening liquidation at hard flat')
   return {
     candidate,
     entryFillMinute: entryMinute,
@@ -239,7 +249,7 @@ export const openingHourMomentum = (today: IntradayTape, prior: readonly Intrada
       const weight = runner
         ? Math.min(0.15, 0.0012 / (0.2 * atr))
         : Math.min(0.06, 0.0025 / Math.max(atr, Math.abs(stock.gap)))
-      const candidate: DeterministicIntradayCandidate = {
+      const candidate: OpeningCandidate = {
         session: today.session,
         slot: (runner ? 10 : 22) + index,
         sleeve: runner ? 'W8-2' : 'W9-1',
@@ -251,6 +261,7 @@ export const openingHourMomentum = (today: IntradayTape, prior: readonly Intrada
         sessionFlatMinute: today.minutes - 5,
         ...anchors(price, price - risk, price + reward),
         expectedCatchupBps: null,
+        atrFraction: atr,
         deterministicEdgeBps: (reward / price) * 10_000,
         nativeWeight: weight,
         intentUnits: 'shares',
@@ -261,7 +272,7 @@ export const openingHourMomentum = (today: IntradayTape, prior: readonly Intrada
         relativeVolume: rvol,
         leaders: runner ? benchmarks : ['QQQ'],
       }
-      orders.push(observeOpeningOrder(today, stock, candidate, through))
+      orders.push(observeOpeningOrder(today, bars, candidate, through))
     }
   }
   return { orders, orbWatch: orb.map((s) => s.symbol), gapWatch: gap.map((s) => s.symbol) }

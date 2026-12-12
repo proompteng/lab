@@ -1,15 +1,27 @@
-import { openingStocks } from '../sleeves/opening-hour-momentum'
+import { Schema } from 'effect'
+import { SignalRowSymbolSchema } from '../../../schemas'
 import type { DeterministicIntradayCandidate, NativeOrder } from '../model'
+import { matchesCatchupSlot } from '../sleeves/cross-asset-catchup'
+import { openingStocks } from '../sleeves/opening-hour-momentum'
 
 const benchmarks = ['QQQ', 'SMH', 'TLT']
 const extraLeaders = ['NVDA', 'XBI']
 const limit = 10
+const isSymbol = Schema.is(SignalRowSymbolSchema)
 
 export interface IexStreams {
   readonly feed: 'iex'
   readonly symbols: readonly string[]
   readonly channels: number
 }
+
+export const validIexStreams = ({ feed, symbols, channels }: IexStreams) =>
+  feed === 'iex' &&
+  symbols.length <= limit &&
+  channels === 3 * symbols.length &&
+  new Set(symbols).size === symbols.length &&
+  symbols.every(isSymbol) &&
+  benchmarks.every((symbol) => symbols.includes(symbol))
 
 export const iexStreams = (reserved: Iterable<string>, watches: readonly string[] = []): IexStreams => {
   const symbols = new Set([...reserved, ...benchmarks])
@@ -18,8 +30,15 @@ export const iexStreams = (reserved: Iterable<string>, watches: readonly string[
     if (symbols.size === limit) break
     symbols.add(symbol)
   }
-  return { feed: 'iex', symbols: [...symbols], channels: 3 * symbols.size }
+  const roster = [...symbols]
+  if (!roster.every(isSymbol)) throw new RangeError('Expected US equity stream symbols')
+  return { feed: 'iex', symbols: roster, channels: 3 * symbols.size }
 }
+
+export const matchesNativeSlot = (c: DeterministicIntradayCandidate) =>
+  c.intentUnits === 'signed_notional'
+    ? matchesCatchupSlot(c)
+    : openingStocks[c.slot - (c.sleeve === 'W8-2' ? 10 : 22)] === c.symbol
 
 // A watch may be displaced. A pending or held name, including a paired hedge, may not.
 export const canReserve = (
@@ -27,12 +46,12 @@ export const canReserve = (
   candidate: DeterministicIntradayCandidate,
   streams: readonly IexStreams[],
 ) => {
+  if (!matchesNativeSlot(candidate)) return false
   const needs = new Set([...reserved, ...benchmarks, candidate.symbol])
-  if (candidate.intentUnits === 'signed_notional') {
-    for (const name of extraLeaders) needs.add(name)
-    for (let m = candidate.decisionMinute - 14; m <= candidate.decisionMinute; m++) {
-      if (!candidate.leaders.every((name) => streams[m]?.symbols.includes(name))) return false
-    }
+  const five = candidate.intentUnits === 'signed_notional'
+  if (five) for (const name of extraLeaders) needs.add(name)
+  for (let m = five ? candidate.decisionMinute - 14 : 0; m <= candidate.decisionMinute; m++) {
+    if (!candidate.leaders.every((name) => streams[m]?.symbols.includes(name))) return false
   }
   return needs.size <= limit
 }

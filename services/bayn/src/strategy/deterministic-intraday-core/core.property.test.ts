@@ -4,8 +4,9 @@ import { checkProperty } from '../../testing/property-test-support'
 import { trailingSleeveRisk } from '../intraday-alpha/portfolio-allocator'
 import { intradaySleeveRisk } from './allocator/multi-sleeve-allocator'
 import { bar, history, leaders, panel } from './core-test-support'
+import { planIntradayExit } from './index'
 import { intradaySession, sleeves, type Panel } from './model'
-import { replayIntradayCore } from './replay'
+import { replayIntradayCore, settleIntradaySession } from './replay'
 
 const length = fc.constantFrom(210 as const, 390 as const)
 const side = fc.constantFrom(-1, 1)
@@ -25,10 +26,15 @@ test('broker calendar pins 09:30 ET and honors DST, early closes and invalid ses
       date: '2026-11-27',
       regularOpenAt: '2026-11-27T14:30:00.000Z',
       regularCloseAt: '2026-11-27T18:00:00.000Z',
+      sessionOpenAt: '2026-11-27T13:00:00.000Z',
+      sessionCloseAt: '2026-11-27T22:00:00.000Z',
     }).minutes,
   ).toBe(210)
   expect(() => intradaySession({ ...regular, regularCloseAt: '2026-06-15T21:00:00.000Z' })).toThrow()
   expect(() => intradaySession({ ...regular, date: '2026-06-16' })).toThrow()
+  expect(() => intradaySession({ ...regular, sessionCloseAt: '2026-06-15T19:00:00.000Z' })).toThrow()
+  expect(() => intradaySleeveRisk([], '2026-02-30')).toThrow()
+  expect(() => replayIntradayCore(panel(390), [history[0], history[0]], 0)).toThrow()
 })
 
 test('all four native sleeves, next-open quantities, risk tilt and paired short hedge', () => {
@@ -101,6 +107,20 @@ test('runner scales at the next open, and never applies this bar’s newly armed
     (o) => o.candidate.sleeve === 'W8-2',
   )
   expect(order).toMatchObject({ entryFillMinute: 6, scaleOutMinute: 7, exitDecisionMinute: 7, exitFillMinute: 8 })
+  const held = { candidate: order!.candidate, entryFillPriceMicros: 101_300_000n, oneMinuteBars: amd, session: today }
+  expect(planIntradayExit({ ...held, throughMinute: 6 })).toBe('reduce_half')
+  expect(planIntradayExit({ ...held, throughMinute: 7 })).toBe('flatten')
+  expect(planIntradayExit({ ...held, entryFillPriceMicros: 102_000_000n, throughMinute: 6 })).toBe('flatten')
+})
+
+test('the broker ledger nets simultaneous sleeves, counts a separate paired hedge and closes every leg', () => {
+  const replay = settleIntradaySession(panel(390), history, [])
+  const shares = new Map<string, number>()
+  for (const fill of replay.fills) shares.set(fill.symbol, (shares.get(fill.symbol) ?? 0) + fill.shares)
+  expect(shares.has('QQQ')).toBe(true)
+  expect(replay.roundTrips).toBe(6)
+  expect(replay.attempts).toHaveLength(7)
+  for (const quantity of shares.values()) expect(Math.abs(quantity)).toBeLessThan(1e-14)
 })
 
 test('property: perturbing any future 1m or 5m suffix cannot change a completed decision', () => {
@@ -109,15 +129,21 @@ test('property: perturbing any future 1m or 5m suffix cannot change a completed 
     fc.property(
       length,
       side,
-      fc.integer({ min: 0, max: 200 }),
+      fc.integer({ min: 0, max: 389 }),
       fc.integer({ min: 2, max: 900 }),
-      (minutes, sign, cut, price) => {
+      (minutes, sign, offset, price) => {
+        const cut = offset % minutes
         const today = panel(minutes, sign)
         const perturb = (bars: Panel, width: number): Panel =>
           Object.fromEntries(
             Object.entries(bars).map(([symbol, series]) => [
               symbol,
-              series!.map((b, i) => (i * width > cut ? bar(price) : b)),
+              series!.map((b, i) => {
+                if (i * width > cut) return bar(price)
+                // During a live 5m bucket only its opening print may be known.
+                if ((i + 1) * width - 1 > cut && b !== null) return bar(b.open, price)
+                return b
+              }),
             ]),
           )
         const future = {
@@ -184,6 +210,17 @@ test('property: admissions keep the entire union covered at every minute and lea
         expect(exitFillMinute).not.toBeNull()
         expect(exitFillMinute!).toBeLessThanOrEqual(c.sessionFlatMinute)
         expect(c.sessionFlatMinute).toBe(minutes === 210 ? 205 : 385)
+        for (const throughMinute of [c.exitByMinute - 1, c.sessionFlatMinute, minutes - 1]) {
+          expect(
+            planIntradayExit({
+              candidate: c,
+              session: today,
+              throughMinute,
+              entryFillPriceMicros: c.entryPriceMicros,
+              oneMinuteBars: [],
+            }),
+          ).toBe('flatten')
+        }
         const direction = c.side === 'LONG' ? 1n : -1n
         expect((c.targetPriceMicros - c.entryPriceMicros) * direction).toBeGreaterThan(0n)
         expect((c.entryPriceMicros - c.stopPriceMicros) * direction).toBeGreaterThan(0n)

@@ -26,6 +26,16 @@ const groups = [
 ] as const
 type Group = (typeof groups)[number]
 
+export const matchesCatchupSlot = (c: DeterministicIntradayCandidate) =>
+  groups.some(
+    (group) =>
+      (c.slot === group.slot || c.slot === group.slot + 1) &&
+      c.sleeve === (group.panel === 'core' ? 'W81-01' : 'W92-06') &&
+      group.followers.some((symbol) => symbol === c.symbol) &&
+      group.leaders.length === c.leaders.length &&
+      group.leaders.every((name, i) => name === c.leaders[i]),
+  )
+
 const impulse = (series: Series, b: number) => {
   const a = series[b - 2],
     middle = series[b - 1],

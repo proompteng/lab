@@ -23,13 +23,7 @@ const checkPanel = (panel: Panel, count: number) => {
 }
 
 const checkTape = (day: IntradayTape, through: number) => {
-  if (
-    !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(day.session) ||
-    ![210, 390].includes(day.minutes) ||
-    !Number.isInteger(through) ||
-    through < 0 ||
-    through >= day.minutes
-  )
+  if (![210, 390].includes(day.minutes) || !Number.isInteger(through) || through < 0 || through >= day.minutes)
     throw new RangeError('Invalid equity session cut')
   checkPanel(day.one, Math.min(120, through + 1))
   checkPanel(day.core, Math.floor((through + 1) / 5))
@@ -70,7 +64,8 @@ export const settleIntradaySession = (
   }
 
   // One common price per broker print. A concurrent 1m change takes precedence over the 5m codec.
-  const flows = new Map<string, { price: number; quantity: number[] }>()
+  const fills: { slot: number; symbol: string; minute: number; price: number; shares: number }[] = []
+  const flows = new Map<string, { symbol: string; minute: number; price: number; quantity: number[] }>()
   for (const trade of trades) {
     const { candidate, entryFillMinute, scaleOutMinute, exitFillMinute } = trade
     if (entryFillMinute === null || exitFillMinute === null) throw new RangeError('Incomplete shadow trade')
@@ -85,7 +80,8 @@ export const settleIntradaySession = (
     }
     const change = (symbol: string, minute: number, delta: number) => {
       const key = `${symbol}:${minute}`
-      const flow = flows.get(key) ?? { price: price(symbol, minute), quantity: sleeves.map(() => 0) }
+      const flow = flows.get(key) ?? { symbol, minute, price: price(symbol, minute), quantity: sleeves.map(() => 0) }
+      fills.push({ slot: candidate.slot, symbol, minute, price: flow.price, shares: delta })
       flow.quantity[lane] = flow.quantity[lane]! + delta
       flows.set(key, flow)
     }
@@ -100,9 +96,12 @@ export const settleIntradaySession = (
     }
   }
   const net = sleeves.map(() => 0)
+  const positions = new Map<string, number>()
   let gross = 0,
-    turnover = 0
-  for (const { price, quantity } of flows.values()) {
+    turnover = 0,
+    roundTrips = 0
+  for (const { symbol, minute, price, quantity } of [...flows.values()].sort((a, b) => a.minute - b.minute)) {
+    if (minute > today.minutes - 5) throw new RangeError('Execution past hard flat')
     let shares = 0
     for (const [lane, delta] of quantity.entries()) {
       const cash = price * delta
@@ -111,6 +110,15 @@ export const settleIntradaySession = (
     }
     gross -= price * shares
     turnover += Math.abs(price * shares)
+    const prior = positions.get(symbol) ?? 0
+    const next = prior + shares
+    // W10 counts one broker episode per opening or reversal, not one per contributing sleeve.
+    if (Math.abs(next) < 1e-14) positions.delete(symbol)
+    else {
+      if (Math.sign(next) !== Math.sign(prior)) roundTrips++
+      positions.set(symbol, next)
+    }
   }
-  return { ...replay, risk, shadow: { session: today.session, returns: net }, gross, turnover }
+  if (positions.size !== 0) throw new RangeError('Non-flat intraday settlement')
+  return { ...replay, risk, shadow: { session: today.session, returns: net }, fills, roundTrips, gross, turnover }
 }
