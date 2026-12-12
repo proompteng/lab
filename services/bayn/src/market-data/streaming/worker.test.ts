@@ -434,3 +434,13 @@ test('startup failure propagates and releases the worker', async () => {
   expect(Exit.isFailure(await Effect.runPromiseExit(Effect.scoped(fixture.projection)))).toBe(true)
   expect(fixture.worker?.threadId).toBe(-1)
 }, 10_000)
+
+test('live projection refuses an over-budget IEX roster before connecting', async () => {
+  const symbols = Array.from({ length: 31 }, (_, i) => 'SYM' + i)
+  const projection = makeThreadedKafkaProjection({
+    ...options,
+    sources: [{ ...options.sources[0], symbols }],
+  })
+  const failure = await Effect.runPromise(projection.pipe(Effect.scoped, Effect.flip))
+  expect(failure).toMatchObject({ _tag: 'KafkaMarketFailure', operation: 'connect', retryable: false })
+})

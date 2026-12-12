@@ -133,7 +133,8 @@ export const computeObservedSessionVwap = (
     priceVolume += price * bar.volume
     totalVolume += bar.volume
   }
-  return totalVolume > 0 ? priceVolume / totalVolume : null
+  if (totalVolume <= 0 || !Number.isFinite(totalVolume) || !Number.isFinite(priceVolume)) return null
+  return priceVolume / totalVolume
 }
 
 export const computeOpeningRange = (

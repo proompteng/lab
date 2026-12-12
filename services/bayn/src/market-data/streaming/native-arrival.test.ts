@@ -864,6 +864,15 @@ test('fail-incomplete compressed queue overflow under stalled persistence marks 
   expect(whileStalled.observedConsumerSequence).toBe(20)
   expect(whileStalled.durableConsumerSequence).toBe(0)
   expect(whileStalled.queuedCompressedBytes).toBeLessThanOrEqual(1_500)
+  const failureSnapshot = whileStalled.failureSnapshot
+  expect(failureSnapshot).not.toBeNull()
+  expect(failureSnapshot?.observedConsumerSequence).toBeLessThan(20)
+  expect(failureSnapshot?.durableConsumerSequence).toBe(0)
+  expect(failureSnapshot?.queuedCompressedBytes).toBeGreaterThanOrEqual(whileStalled.queuedCompressedBytes)
+  expect(failureSnapshot?.queuedCompressedBytes).toBeLessThanOrEqual(1_500)
+  expect(failureSnapshot?.compressedQueueByteLimit).toBe(1_500)
+  expect(failureSnapshot?.inFlightChunks).toBe(1)
+  expect(Object.isFrozen(failureSnapshot)).toBe(true)
   expect(chunks).toHaveLength(1)
   expect(ends).toHaveLength(1)
   expect(ends[0]).toMatchObject({
@@ -881,6 +890,9 @@ test('fail-incomplete compressed queue overflow under stalled persistence marks 
     durableConsumerSequence: 1,
     queuedCompressedBytes: 0,
   })
+  // Later deliveries and completion of the in-flight write must not rewrite the first loss boundary.
+  expect(capture.status().failureSnapshot).toEqual(failureSnapshot)
+  expect(failureSnapshot?.queuedCompressedBytes).toBeGreaterThan(capture.status().queuedCompressedBytes)
 })
 
 test('fail-incomplete overflow never blocks observe on a stalled store, frees queued buffers, and seals INCOMPLETE', async () => {

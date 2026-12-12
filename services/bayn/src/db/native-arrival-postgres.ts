@@ -156,6 +156,13 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
       }),
       Effect.mapError(error),
       withObservedStage('bayn.native-arrival.append', { dependency: 'postgresql', slowAfterMs: 1_000 }),
+      Effect.annotateLogs({
+        captureId: chunks[0]?.header.captureId ?? null,
+        appendChunkCount: chunks.length,
+        appendCompressedBytes: chunks.reduce((bytes, chunk) => bytes + chunk.compressed.byteLength, 0),
+        appendFirstConsumerSequence: chunks[0]?.header.firstConsumerSequence ?? null,
+        appendLastConsumerSequence: chunks.at(-1)?.header.lastConsumerSequence ?? null,
+      }),
     ),
   end: (end) =>
     sql

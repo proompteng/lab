@@ -1265,6 +1265,12 @@ from starting recovery of a bound decision.
 Capital activation uses the current exact reconciliation for flatness, rather than the session's startup position
 and order counts. A failed activation remains a typed initialization failure; the native controller reacquires its
 scoped runtime on a subsequent durable tick instead of publishing a permanently passive OBSERVE driver.
+A correctly bound mandate on an already held OBSERVE account initializes a reconciliation-only driver. It retains
+the exact authority generation and active kill, acquires no capital grant or mutation cycle, and publishes a blocked
+pass with a durable reconciliation timer. The deployment hook verifies that completed operational pass; it does not
+assert trading authority. Fresh exact reconciliation alone does not clear the hold. An observed authority change
+rebinds through normal preparation, while the existing incomplete-reconciliation recovery path remains unchanged.
+Invalid strategy, account, build lineage, risk policy, or grant continuation still fails initialization.
 Migration 0086 permits recovery of an OBSERVE successor restricted by an incomplete reconciliation after earlier
 research trading has settled. It requires matching sandbox research ancestry, a fresh exact flat account cut after
 the restriction, terminal intents, no bound active cycle, and no unresolved mutations or open orders. Both the
@@ -2765,9 +2771,9 @@ None of these charts replace the durable writer fence, capital grant, broker con
 
 ### Property tests and structured fuzzing
 
-`bun run --cwd services/bayn test:property` runs the fixed seed `20261003` with 100 generated cases per property
-(20 for full streaming snapshots and acceptance bootstraps). These tests also run in the normal `test` command and
-existing Bayn CI gate.
+`bun run --cwd services/bayn test:property` uses the fixed seed `20261003`. Most properties default to 100 cases.
+More expensive campaigns, including acceptance bootstraps and verified alpha decisions, use 20 or 30 cases by
+default. These tests also run in the normal `test` command and existing Bayn CI gate.
 The generators produce valid archive rows, source envelopes, risk entries, and partial-fill lifecycles before
 mutating them. They cover strict decoding and recovery after rejection, canonical evidence identity, physical
 row-order-independent retained replay, one-atom quantity and one-micro notional boundaries, cash and cost-basis conservation,
@@ -2778,6 +2784,12 @@ and observed crypto coin/cash fee bounds with stable ledger identities across re
 Sparse history generators vary real completed-bar coverage and late historical arrivals, require the latest
 candidate and benchmark minute, reject future arrivals, and reproduce immutable snapshot evidence and common
 momentum references. First-minute exchange queries clamp history to the actual session open.
+Posted cash fee tests distinguish a retryable settlement wait from a real cash discrepancy, down to one micro-dollar.
+The v46 command model drives the replay broker through partial fills, rejects, retries, restarts and flattening.
+It supplies venue PATCH responses to the production stop-replacement and lineage checks. Live roster tests exercise
+Bayn’s aggregate 30-symbol IEX admission limit, not the upstream WebSocket. Calendar tests use provider regular
+closes across half-days and DST changes. Intraday tests mutate future bars and check decision identity, finite
+weights and funded protection under extreme prices, volumes and spreads.
 All data is synthetic; no broker, database, or live account is contacted.
 
 Run a longer, reproducible 1,000-case-per-property campaign with a new seed:

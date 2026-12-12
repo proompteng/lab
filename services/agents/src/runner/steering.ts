@@ -70,18 +70,27 @@ export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTranspo
 type ActiveSteering = (directive: Directive, signal: AbortSignal) => Promise<'applied' | 'follow-up'>
 
 export const steeringPrompt = (directives: readonly Directive[]) =>
-  directives.map(({ seq, message }) => `[SUPERVISOR STEERING #${seq}]: ${message}`).join('\n\n')
+  directives.flatMap(({ seq, message }) => (message ? [`[SUPERVISOR STEERING #${seq}]: ${message}`] : [])).join('\n\n')
+
+export const effortUpdateNote = (effort: string) => `Updated reasoning effort to ${effort} for subsequent turns`
+
+export const steeringActionSignal = (signal?: AbortSignal) => {
+  const deadline = AbortSignal.timeout(ACTION_TIMEOUT_MS)
+  return signal ? AbortSignal.any([signal, deadline]) : deadline
+}
 
 export const createRunnerSteering = ({
   transport,
   telemetry,
   signal: externalSignal,
   pollIntervalMs = POLL_MS,
+  supportsEffort = false,
 }: {
   transport: SteeringTransport
   telemetry: Pick<ReturnType<typeof createRunnerTelemetry>, 'steeringEvent' | 'setPaused' | 'observe'>
   signal?: AbortSignal
   pollIntervalMs?: number
+  supportsEffort?: boolean
 }) => {
   const controller = new AbortController()
   const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal
@@ -121,13 +130,15 @@ export const createRunnerSteering = ({
     }
   }
   const apply = async (received: Directive) => {
-    const actionSignal = AbortSignal.any([signal, AbortSignal.timeout(ACTION_TIMEOUT_MS)])
+    const actionSignal = steeringActionSignal(signal)
     const { id, mode, seq } = received
     const result = (value: 'applied' | 'follow-up' | 'rejected', note?: string) =>
       send({ type: 'result', id, result: value, note })
     try {
       actionSignal.throwIfAborted()
-      if (mode === 'pause' || mode === 'resume') {
+      if (received.effort && !supportsEffort) {
+        result('rejected', 'This adapter does not support reasoning effort changes')
+      } else if (mode === 'pause' || mode === 'resume') {
         if (mode === 'pause' && seq > snapshot().context.gateSeq && !snapshot().hasTag('holding') && pause) {
           await waitWithSignal(pause(actionSignal), actionSignal)
         }
@@ -137,7 +148,7 @@ export const createRunnerSteering = ({
         (mode === 'interrupt' || ![...snapshot().context.work.values()].some(({ stage }) => stage === 'queued')) &&
         (await waitWithSignal(active(received, actionSignal), actionSignal)) === 'applied'
       ) {
-        result('applied')
+        result('applied', received.effort && !received.message ? effortUpdateNote(received.effort) : undefined)
       } else {
         result('follow-up')
       }
