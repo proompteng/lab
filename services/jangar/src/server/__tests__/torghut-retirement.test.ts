@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createJangarHttpRuntime } from '~/server/http-runtime'
 import { resolveJangarRuntimeProfile } from '~/server/runtime-profile'
@@ -9,7 +9,6 @@ import {
 } from '~/server/torghut-config'
 import { resolveMarketContextRuntimeConfig, validateMarketContextConfig } from '~/server/torghut-market-context-config'
 import { guardRetiredTorghutRoute } from '~/server/torghut-retirement'
-import { resolveWhitepaperControlConfig } from '~/server/whitepaper-config'
 
 vi.mock('~/server/kysely-migrations', () => ({ ensureMigrations: vi.fn() }))
 vi.mock('crossws/adapters/bun', () => ({ default: () => ({ websocket: {}, handleUpgrade: vi.fn() }) }))
@@ -17,6 +16,9 @@ vi.mock('crossws/adapters/bun', () => ({ default: () => ({ websocket: {}, handle
 const retired = { JANGAR_TORGHUT_LEGACY_RETIRED: 'true' }
 
 describe('Torghut runtime retirement', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
   it.each([
     '/api/torghut/trading/summary',
     '/api/torghut/decision-engine/runs',
@@ -24,12 +26,13 @@ describe('Torghut runtime retirement', () => {
     '/api/whitepapers/$runId',
   ])('returns 410 before invoking a retired route handler: %s', async (routePath) => {
     const handler = vi.fn(() => Response.json({ unexpected: true }))
+    const load = vi.fn(async () => ({ Route: { options: { server: { handlers: { GET: handler, POST: handler } } } } }))
     const runtime = await createJangarHttpRuntime({
       routeSources: { 'route.ts': `createFileRoute('${routePath}')({ server: {} })` },
       routeModules: {
-        'route.ts': async () => ({ Route: { options: { server: { handlers: { GET: handler, POST: handler } } } } }),
+        'route.ts': load,
       },
-      routeGuard: (path) => guardRetiredTorghutRoute(path, retired),
+      routeGuard: guardRetiredTorghutRoute,
       serveClient: false,
     })
     for (const method of ['GET', 'POST']) {
@@ -39,6 +42,7 @@ describe('Torghut runtime retirement', () => {
       expect(response.status).toBe(410)
       expect(await response.json()).toMatchObject({ error: 'torghut_runtime_retired' })
     }
+    expect(load).not.toHaveBeenCalled()
     expect(handler).not.toHaveBeenCalled()
   })
 
@@ -53,16 +57,26 @@ describe('Torghut runtime retirement', () => {
     const runtime = await createJangarHttpRuntime({
       routeSources: { 'route.ts': `createFileRoute('${routePath}')({ server: {} })` },
       routeModules: { 'route.ts': async () => ({ Route: { options: { server: { handlers: { GET: handler } } } } }) },
-      routeGuard: (path) => guardRetiredTorghutRoute(path, retired),
+      routeGuard: guardRetiredTorghutRoute,
       serveClient: false,
     })
     expect((await runtime.handleRequest(new Request(`http://localhost${routePath}`))).status).toBe(200)
     expect(handler).toHaveBeenCalledOnce()
   })
 
-  it('leaves legacy routes available when retirement has not been enabled', () => {
-    expect(guardRetiredTorghutRoute('/api/torghut/trading/summary', {})).toBeUndefined()
-    expect(guardRetiredTorghutRoute('/api/whitepapers', { JANGAR_TORGHUT_LEGACY_RETIRED: 'false' })).toBeUndefined()
+  it('returns Gone for removed whitepaper modules even with stale runtime flags', async () => {
+    vi.stubEnv('JANGAR_TORGHUT_LEGACY_RETIRED', 'false')
+    const runtime = await createJangarHttpRuntime({
+      routeSources: {},
+      routeModules: {},
+      routeGuard: guardRetiredTorghutRoute,
+      serveClient: true,
+    })
+    for (const path of ['/api/whitepapers', '/api/whitepapers/run-1/pdf/', '/api/whitepapers/search?query=risk']) {
+      const response = await runtime.handleRequest(new Request('http://localhost' + path))
+      expect(response.status).toBe(410)
+      expect(await response.json()).toMatchObject({ error: 'torghut_runtime_retired' })
+    }
   })
 
   it('prevents legacy startup, database access, and overrides from re-enabling consumers', () => {
@@ -72,7 +86,6 @@ describe('Torghut runtime retirement', () => {
       JANGAR_TORGHUT_QUANT_CONTROL_PLANE_ENABLED: 'true',
       JANGAR_TORGHUT_QUANT_ALERTS_ENABLED: 'true',
       JANGAR_TORGHUT_DECISION_ENGINE_ENABLED: 'true',
-      JANGAR_WHITEPAPER_FINALIZE_ENABLED: 'true',
     }
     expect(resolveTorghutTradingDatabaseConfig(env).dsn).toBeNull()
     expect(resolveTorghutQuantRuntimeConfig(env, { enabled: true, alertsEnabled: true })).toMatchObject({
@@ -80,12 +93,8 @@ describe('Torghut runtime retirement', () => {
       alertsEnabled: false,
     })
     expect(resolveTorghutDecisionEngineConfig(env).enabled).toBe(false)
-    expect(resolveWhitepaperControlConfig(env).enabled).toBe(false)
     for (const JANGAR_SERVER_PROFILE of ['http-server', 'vite-dev-api', 'test']) {
-      expect(resolveJangarRuntimeProfile({ ...env, JANGAR_SERVER_PROFILE }).startup).toEqual({
-        torghutQuantRuntime: false,
-        whitepaperFinalizeConsumer: false,
-      })
+      expect(resolveJangarRuntimeProfile({ ...env, JANGAR_SERVER_PROFILE })).not.toHaveProperty('startup')
     }
   })
 

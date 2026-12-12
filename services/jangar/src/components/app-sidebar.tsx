@@ -22,7 +22,6 @@ import {
   IconChartCandle,
   IconChartLine,
   IconDatabase,
-  IconFileText,
   IconGitPullRequest,
   IconHeart,
   IconHome,
@@ -59,15 +58,6 @@ const appNav: AppNavItem[] = [
       { to: '/atlas/search', label: 'Search' },
       { to: '/atlas/indexed', label: 'Indexed files' },
       { to: '/atlas/enrich', label: 'Enrichment' },
-    ],
-  },
-  {
-    to: '/library',
-    label: 'Library',
-    icon: IconFileText,
-    children: [
-      { to: '/library/whitepapers', label: 'Whitepapers' },
-      { to: '/library/whitepapers/search', label: 'Semantic search' },
     ],
   },
 ]
