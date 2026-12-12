@@ -1,0 +1,84 @@
+import { openingStocks } from '../sleeves/opening-hour-momentum'
+import type { DeterministicIntradayCandidate, NativeOrder } from '../model'
+
+const benchmarks = ['QQQ', 'SMH', 'TLT']
+const extraLeaders = ['NVDA', 'XBI']
+const limit = 10
+
+export interface IexStreams {
+  readonly feed: 'iex'
+  readonly symbols: readonly string[]
+  readonly channels: number
+}
+
+export const iexStreams = (reserved: Iterable<string>, watches: readonly string[] = []): IexStreams => {
+  const symbols = new Set([...reserved, ...benchmarks])
+  if (symbols.size > limit) throw new RangeError('Existing reservations exceed IEX capacity')
+  for (const symbol of [...extraLeaders, ...watches]) {
+    if (symbols.size === limit) break
+    symbols.add(symbol)
+  }
+  return { feed: 'iex', symbols: [...symbols], channels: 3 * symbols.size }
+}
+
+// A watch may be displaced. A pending or held name, including a paired hedge, may not.
+export const canReserve = (
+  reserved: ReadonlySet<string>,
+  candidate: DeterministicIntradayCandidate,
+  streams: readonly IexStreams[],
+) => {
+  const needs = new Set([...reserved, ...benchmarks, candidate.symbol])
+  if (candidate.intentUnits === 'signed_notional') {
+    for (const name of extraLeaders) needs.add(name)
+    for (let m = candidate.decisionMinute - 14; m <= candidate.decisionMinute; m++) {
+      if (!candidate.leaders.every((name) => streams[m]?.symbols.includes(name))) return false
+    }
+  }
+  return needs.size <= limit
+}
+
+export interface ScheduledOrder extends NativeOrder {
+  readonly admitted: boolean
+}
+
+export const scheduleStreams = (
+  orders: readonly NativeOrder[],
+  orbWatch: readonly string[],
+  gapWatch: readonly string[],
+  through: number,
+) => {
+  const streams: IexStreams[] = []
+  const attempts: ScheduledOrder[] = []
+  const priority = (slot: number) => (slot < 10 ? slot + 34 : slot)
+  const queue = orders.toSorted(
+    (a, b) =>
+      a.candidate.decisionMinute - b.candidate.decisionMinute ||
+      priority(a.candidate.slot) - priority(b.candidate.slot),
+  )
+  let next = 0
+  let active: NativeOrder[] = []
+  for (let m = 0; m <= through; m++) {
+    const watches =
+      m <= 30
+        ? openingStocks.filter(
+            (name) => (m >= 5 && orbWatch.includes(name)) || (m >= 1 && m <= 11 && gapWatch.includes(name)),
+          )
+        : []
+    streams.push(
+      iexStreams(
+        active.map((o) => o.candidate.symbol),
+        watches,
+      ),
+    )
+    // Release only after the final open, then reserve at this close for the next open.
+    active = active.filter((o) => o.reservedThrough > m)
+    while (queue[next]?.candidate.decisionMinute === m) {
+      const order = queue[next++]!
+      const reserved = new Set(active.map((o) => o.candidate.symbol))
+      const admitted = canReserve(reserved, order.candidate, streams)
+      if (admitted) active.push(order)
+      attempts.push({ ...order, admitted })
+    }
+  }
+  return { streams, attempts }
+}
