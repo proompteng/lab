@@ -382,6 +382,8 @@ export const createRunnerTelemetry = (options: Options) => {
       .catch(recordPublishError)
       .finally(() => {
         inFlight = undefined
+        // An effort change during a PUT must not wait for the next periodic heartbeat.
+        if (value.effort !== current.effort) void flush()
       })
     return inFlight
   }
@@ -414,7 +416,7 @@ export const createRunnerTelemetry = (options: Options) => {
         current.paused = false
         flushDeltas()
         finishTurn(Date.parse(at), 'incomplete')
-        turnTrace = runTrace?.startTurn(turn, Date.parse(at), current.usage)
+        turnTrace = runTrace?.startTurn(turn, Date.parse(at), current.usage, current.effort)
         active.clear()
         completedTools.clear()
         streamedOutput.clear()
@@ -634,6 +636,13 @@ export const createRunnerTelemetry = (options: Options) => {
     }
     return snapshot()
   }
+  const setEffort = (nextEffort: string) => {
+    const effort = text(nextEffort, 32)
+    if (completion || !effort || current.effort === effort) return
+    current.effort = effort
+    turnTrace?.setEffort(effort)
+    void flush()
+  }
   const setPaused = (paused: boolean) => {
     current.paused = paused
     void flush()
@@ -696,8 +705,10 @@ export const createRunnerTelemetry = (options: Options) => {
     observe,
     refreshDiff,
     refreshDisk,
-    finishTrace: (outcome: string) => runTrace?.finish(now().getTime(), outcome, current.usage, trajectorySummary()),
+    finishTrace: (outcome: string) =>
+      runTrace?.finish(now().getTime(), outcome, current.usage, trajectorySummary(), current.effort),
     forSteering,
+    setEffort,
     setPaused,
     steeringEvent,
     snapshot,

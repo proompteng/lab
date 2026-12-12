@@ -36,6 +36,14 @@ const readJobPodSpec = (job: Record<string, unknown> | undefined) => {
   return (template.spec as Record<string, unknown> | undefined) ?? {}
 }
 
+const productionCodexProvider = () =>
+  parse(
+    readFileSync(
+      new URL('../../../../../argocd/applications/agents/codex-agentprovider.yaml', import.meta.url),
+      'utf8',
+    ),
+  ) as Record<string, unknown>
+
 describe('agents controller job-runtime module', () => {
   beforeEach(() => {
     vi.stubEnv('AGENTS_STEERING_RUNNER_URL', undefined)
@@ -1102,15 +1110,48 @@ describe('agents controller job-runtime module', () => {
     })
   })
 
+  const submitCodex = (kube: ReturnType<typeof captureJobManifests>['kube'], parameters: Record<string, string>) =>
+    submitJobRun(
+      kube as never,
+      { metadata: { name: 'codex-effort', uid: 'run-uid', namespace: 'agents' }, spec: { parameters } },
+      { metadata: { name: 'codex-agent' } },
+      productionCodexProvider(),
+      { text: 'Run task' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+
+  it.each([
+    [{}, 'persistent'],
+    [{ effort: 'max' }, 'max'],
+    [{ reasoningEffort: 'ultra' }, 'ultra'],
+    [{ reasoningEffort: 'low', effort: 'high' }, 'low'],
+  ] as const)('resolves Codex effort for parameters %j', async (parameters, expected) => {
+    const { kube, applied } = captureJobManifests()
+    await submitCodex(kube, parameters)
+    const data = Object.assign({}, ...applied.filter(({ kind }) => kind === 'ConfigMap').map(({ data }) => data))
+    expect(JSON.parse(data['agent-runner.json']!)).toMatchObject({
+      provider: 'codex',
+      adapter: { type: 'codex-app-server', codex: { model: 'gpt-6.3-astra', effort: expected } },
+    })
+    expect(data['input-0']).toContain('model_reasoning_effort = "persistent"')
+  })
+
+  it.each([
+    [{ effort: 'minimal' }, 'effort'],
+    [{ reasoningEffort: '', effort: 'high' }, 'reasoningEffort'],
+  ] as const)('rejects invalid Codex effort %j before submitting a job', async (parameters, key) => {
+    const { kube, applied } = captureJobManifests()
+    await expect(submitCodex(kube, parameters)).rejects.toThrow(`parameters.${key} must be one of:`)
+    expect(applied).toHaveLength(0)
+  })
+
   it('reuses the explicit memory token in the production Codex provider', async () => {
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
     const { kube, applied } = captureJobManifests()
-    const provider = parse(
-      readFileSync(
-        new URL('../../../../../argocd/applications/agents/codex-agentprovider.yaml', import.meta.url),
-        'utf8',
-      ),
-    ) as Record<string, unknown>
+    const provider = productionCodexProvider()
     await submitJobRun(
       kube as never,
       { metadata: { name: 'codex-memory', uid: 'memory-uid', namespace: 'agents' }, spec: {} },

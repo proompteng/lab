@@ -64,6 +64,24 @@ describe('runner telemetry', () => {
     expect(lines.join('')).toContain('"exitCode":0')
   })
 
+  it('publishes effort changes during an in-flight PUT and retains the last effort at completion', async () => {
+    const pending = Promise.withResolvers<void>()
+    const publish = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(undefined)
+    const write = vi.fn()
+    const telemetry = createRunnerTelemetry({ effort: 'high', publish, write })
+    const initial = telemetry.start()
+    telemetry.setEffort('max')
+    telemetry.setEffort('persistent')
+    expect(telemetry.snapshot().effort).toBe('persistent')
+    expect(JSON.parse(write.mock.lastCall![0]).event.telemetry.effort).toBe('persistent')
+    expect(publish).toHaveBeenCalledTimes(1)
+    pending.resolve()
+    await initial
+    expect(publish.mock.calls.map(([snapshot]) => snapshot.effort)).toEqual(['high', 'persistent'])
+    expect(await telemetry.finish()).toMatchObject({ state: 'finished', effort: 'persistent' })
+    expect(publish.mock.lastCall![0]).toMatchObject({ state: 'finished', effort: 'persistent' })
+  })
+
   it('captures continuation turns while omitting authentication and MCP argument values', async () => {
     const lines: string[] = []
     const telemetry = createRunnerTelemetry({ write: (line) => lines.push(line) })
@@ -202,6 +220,7 @@ describe('runner telemetry', () => {
     let clock = Date.parse('2026-11-01T00:00:00Z')
     const telemetry = createRunnerTelemetry({
       write,
+      effort: 'max',
       now: () => new Date(clock),
       trajectory: { readDisk: async () => 800, diskLimitBytes: 1000 },
       tracer: provider.getTracer('fixture'),
@@ -244,6 +263,7 @@ describe('runner telemetry', () => {
         },
       })
     usage('turn-1', 10, 7)
+    telemetry.setEffort('persistent')
     telemetry.observe({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } })
     await telemetry.refreshDisk()
     await telemetry.flush()
@@ -286,6 +306,8 @@ describe('runner telemetry', () => {
     ])
     expect(new Set([runRoot?.traceId, firstRoot?.traceId, secondRoot?.traceId]).size).toBe(3)
     expect(runRoot?.traceId).toBe(terminal?.traceId)
+    expect(firstRoot?.attributes['agentrun.reasoning_effort']).toBe('max')
+    expect(secondRoot?.attributes['agentrun.reasoning_effort']).toBe('persistent')
     expect(spans.filter(({ parentSpanId }) => !parentSpanId)).toEqual([runRoot, firstRoot, secondRoot])
     expect(commandSpan).toMatchObject({
       parentSpanId: firstRoot?.spanId,
@@ -305,6 +327,7 @@ describe('runner telemetry', () => {
         'agent.run.trace_id': runRoot?.traceId,
         'agent.provider': 'codex',
         'agent.turn.index': 1,
+        'agentrun.reasoning_effort': 'persistent',
         'gen_ai.usage.input_tokens': 10,
         'gen_ai.usage.cached_input_tokens': 7,
         'gen_ai.usage.cache_hit_ratio': 0.7,
@@ -321,6 +344,7 @@ describe('runner telemetry', () => {
       parentSpanId: secondRoot?.spanId,
       attributes: {
         'agent.turn.index': 2,
+        'agentrun.reasoning_effort': 'persistent',
         'gen_ai.usage.input_tokens': 20,
         'gen_ai.usage.cached_input_tokens': 2,
         'gen_ai.usage.cache_hit_ratio': 0.1,
@@ -332,6 +356,7 @@ describe('runner telemetry', () => {
       parentSpanId: runRoot?.spanId,
       attributes: {
         'agent.run.outcome': 'succeeded',
+        'agentrun.reasoning_effort': 'persistent',
         'gen_ai.usage.cache_hit_ratio': 0.3,
         'tool.consecutive_errors': 2,
         'trajectory.repeated_command_count': 0,
