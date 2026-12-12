@@ -3,7 +3,7 @@ import riskSymmetryAdmission from '../../migrations/0213_risk_symmetry_admission
 import stopFloorRewardRiskAdmission from '../../migrations/0217_stop_floor_reward_risk_admission'
 import positiveNetTargetAdmission from '../../migrations/0219_positive_net_target_admission'
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
-import v47ProtocolCutover from '../../migrations/0243_v47_protocol_cutover'
+import v47ProtocolCutover from '../../migrations/0244_v47_protocol_cutover'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import jevBoxInference from '../../migrations/0188_jev_box_inference'
 import {
@@ -2513,7 +2513,7 @@ integration('committed sequential provider handoff', () => {
       cutoverErrorPrefix: 'v46 protocol cutover requires',
     },
     {
-      migrationId: 243,
+      migrationId: 244,
       label: 'v47 admits only equity (5,5), preserves v46 receipts and rejects retired dispatch',
       admission: v47ProtocolCutover,
       priorProtocol: retainedJevProtocolV46Document,

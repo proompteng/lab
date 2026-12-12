@@ -494,7 +494,10 @@ export const normalizeSnapshot = (
         symbol: binding.symbol,
         quantityAtoms: binding.quantityAtoms,
         protection: binding.protection,
-        parent: observed,
+        parent: ratchet === undefined ? observed : { value: ratchet.activeParent, evidence: observed.evidence },
+        ...(ratchet?.activeStopEvidence === undefined
+          ? {}
+          : { childEvidence: { [ratchet.linkedStop.brokerOrderId]: ratchet.activeStopEvidence } }),
         ...(command === undefined
           ? {}
           : {

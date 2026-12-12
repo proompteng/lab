@@ -92,6 +92,7 @@ import { makeEntryAblationRuntime, makeIntradayAlphaRuntime, makeRepeatedMomentu
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { entryAblationStrategyIdentity, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { JevClient, JevError } from '../jev/client'
+import { isCompositeState } from '../jev/composite-scoring'
 import { nativeJevInference } from '../jev/native.test-support'
 import { JevFailure, prepareJevRequest } from '../jev/contract'
 import { JevBatchStore } from '../jev/batch-evaluation'
@@ -2973,7 +2974,12 @@ export const testReplayRuntime = registerRuntimeScenarios(
                   const { symbol } = yield* Schema.decodeUnknownEffect(Schema.Struct({ symbol: Schema.String }))(
                     request.state,
                   ).pipe(Effect.orDie)
-                  if (Object.values(request.questions).some((question) => question.type !== 'noul')) {
+                  const compositeEntry = isCompositeState(request.state)
+                  if (
+                    Object.values(request.questions).some((question) =>
+                      compositeEntry ? question.type === 'box' : question.type !== 'noul',
+                    )
+                  ) {
                     managementCalls += 1
                     throw new Error('Native inference accepts only atomic entry judgments; exits are code-owned')
                   }

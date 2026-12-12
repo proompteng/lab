@@ -215,13 +215,22 @@ export const makeBrokerObservationStore = (
     ),
     strictParseOptions,
   )
-  const decodePendingProjectionRows = Schema.decodeUnknownEffect(
+  const decodeLatestProjection = Schema.decodeUnknownEffect(
     Schema.Array(
       Schema.Struct({
+        status: Schema.Literals([
+          'foreign-revision',
+          'unpublished',
+          'incomplete',
+          'invalid-clock',
+          'expired',
+          'invalidated',
+          'available',
+        ]),
         generation: Schema.Int,
-        snapshot_hash: Schema.String,
-        state_hash: Schema.String,
-        observedAt: UtcInstantSchema,
+        snapshot_hash: Schema.NullOr(Schema.String),
+        state_hash: Schema.NullOr(Schema.String),
+        observedAt: Schema.NullOr(UtcInstantSchema),
         newerMutation: Schema.Boolean,
         newerBrokerEvent: Schema.Boolean,
         newerNotification: Schema.Boolean,
@@ -1427,57 +1436,53 @@ export const makeBrokerObservationStore = (
         const row = rows[0]
         if (row === undefined) {
           const now = yield* currentUtcInstant
-          // Account timestamp maxima preserve the strict EXISTS comparisons while
-          // using the existing ordered indexes for these additional diagnostics.
-          const awaiting = yield* sql`
-        SELECT generation, snapshot_hash, state_hash,
-          to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "observedAt",
-          EXISTS (SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-            WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at) AS "newerMutation",
-          COALESCE((SELECT max(observed_at) FROM broker_events WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
-          COALESCE((SELECT max(recorded_at) FROM broker_source_events WHERE account_id = ${accountId}) > notification_fence_at, false) AS "newerNotification"
-        FROM broker_observations
-        WHERE account_id = ${accountId} AND source_revision = ${sourceRevision}
-          AND observed_at > ${now}::timestamptz - ${maximumAgeMs} * interval '1 millisecond'
-          AND completed_at <= ${now}::timestamptz AND completed_at >= poll_started_at
-          AND (
-            EXISTS (SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-              WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at)
-            OR EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId} AND observed_at > completed_at)
-            OR EXISTS (SELECT 1 FROM broker_source_events WHERE account_id = ${accountId} AND recorded_at > notification_fence_at)
-          )
-      `.pipe(Effect.flatMap(decodePendingProjectionRows))
-          if (awaiting.length === 0) {
-            // Diagnose only an already rejected read. A rollout changes the
-            // account's observation owner before all predecessor APIs retire.
-            // This later read cannot admit a cut or relax the revision fence.
-            const ownership = yield* sql`
-          SELECT EXISTS (
-            SELECT 1 FROM broker_observations
-            WHERE account_id = ${accountId} AND source_revision <> ${sourceRevision}
-          ) AS "foreignRevision"
-        `.pipe(
-              Effect.flatMap(
-                Schema.decodeUnknownEffect(
-                  Schema.Tuple([Schema.Struct({ foreignRevision: Schema.Boolean })]),
-                  strictParseOptions,
-                ),
-              ),
+          // This second snapshot can explain a rejection or prove a pending cut. It can never admit one.
+          // The ordered probe lets the time index rule out older mutations without scanning their entire history.
+          const [pending] = yield* sql`
+            WITH latest AS (
+              SELECT generation, snapshot_hash, state_hash, observed_at, poll_started_at, completed_at,
+                notification_fence_at, available,
+                CASE
+                  WHEN source_revision <> ${sourceRevision} THEN 'foreign-revision'
+                  WHEN poll_started_at IS NULL THEN 'unpublished'
+                  WHEN completed_at IS NULL OR observed_at IS NULL THEN 'incomplete'
+                  WHEN completed_at > ${now}::timestamptz OR completed_at < poll_started_at THEN 'invalid-clock'
+                  WHEN observed_at <= ${now}::timestamptz - ${maximumAgeMs} * interval '1 millisecond' THEN 'expired'
+                END AS rejected
+              FROM broker_observations WHERE account_id = ${accountId}
             )
+            SELECT coalesce(rejected, CASE WHEN available THEN 'available' ELSE 'invalidated' END) AS status, generation,
+              CASE WHEN rejected IS NULL THEN snapshot_hash END AS snapshot_hash,
+              CASE WHEN rejected IS NULL THEN state_hash END AS state_hash,
+              CASE WHEN rejected IS NULL THEN to_char(observed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END AS "observedAt",
+              rejected IS NULL AND COALESCE((
+                SELECT true FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+                WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= poll_started_at
+                ORDER BY mutation.occurred_at DESC LIMIT 1
+              ), false) AS "newerMutation",
+              rejected IS NULL AND COALESCE((SELECT max(observed_at) FROM broker_events
+                WHERE account_id = ${accountId}) > completed_at, false) AS "newerBrokerEvent",
+              rejected IS NULL AND COALESCE((SELECT max(recorded_at) FROM broker_source_events
+                WHERE account_id = ${accountId}) > notification_fence_at, false) AS "newerNotification"
+            FROM latest
+          `.pipe(Effect.flatMap(decodeLatestProjection))
+          if (
+            pending === undefined ||
+            !(pending.newerMutation || pending.newerBrokerEvent || pending.newerNotification)
+          ) {
             return yield* new BrokerReadError({
               operation: 'preflight',
               kind: BrokerReadErrorKind.Timeout,
               retryable: true,
               observationFailure: 'NO_ADMISSIBLE_CUT',
-              message: ownership[0].foreignRevision
-                ? 'Broker observation source revision differs from this runtime'
-                : 'Broker observation is unavailable or invalidated by a mutation',
+              message:
+                pending?.status === 'foreign-revision'
+                  ? 'Broker observation source revision differs from this runtime'
+                  : `Broker observation rejected (latest projection: ${pending?.status ?? 'absent'})`,
             })
           }
-          const pending = awaiting[0]
-          if (pending === undefined) return yield* observationUnavailable('Broker observation metadata is absent')
-          // These are the selected pending cut's fences, from that query's own
-          // snapshot, not the cause of the earlier admission query's rejection.
+          if (pending.snapshot_hash === null || pending.state_hash === null || pending.observedAt === null)
+            return yield* observationUnavailable('Broker observation metadata is absent')
           yield* Effect.annotateCurrentSpan({
             'bayn.broker.observation.pending.newer_mutation': pending.newerMutation,
             'bayn.broker.observation.pending.newer_broker_event': pending.newerBrokerEvent,

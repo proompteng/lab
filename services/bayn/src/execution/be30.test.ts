@@ -13,9 +13,11 @@ import {
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { canonicalHashV1Result } from '../hash'
 import { normalizeSnapshot } from '../simulation-reconciliation/broker-normalization'
+import type { ReconciliationPassResult } from '../reconciler'
 import { decodeBe30Command, makeBe30Command } from './be30'
 import { be30Basis, be30Snapshot } from './be30.test-support'
 import { OrderStatus as Status } from './contracts'
+import { reconciledOpenProtectionOrders } from './reconciled-protection-orders'
 
 const historyFixture = (side: 'LONG' | 'SHORT') => {
   const snapshot = be30Snapshot(side)
@@ -121,12 +123,12 @@ const historyFixture = (side: 'LONG' | 'SHORT') => {
       binding,
     ])
   }
-  return { normalize, command, original, prior, successor, profit }
+  return { normalize, command, original, prior, successor, profit, quantityAtoms, symbol }
 }
 
 for (const side of ['LONG', 'SHORT'] as const) {
   test(side + ' normalizes either nested stop history layout without counting the old stop as live', () => {
-    const { normalize, prior, successor } = historyFixture(side)
+    const { normalize, command, prior, successor, quantityAtoms, symbol } = historyFixture(side)
     for (const [nested, flat] of [
       [prior, successor],
       [successor, prior],
@@ -146,6 +148,23 @@ for (const side of ['LONG', 'SHORT'] as const) {
       })
       expect(protectionGroups[0]?.verifiedRatchet?.activeStopLeg.brokerOrderId).toBe(successor.brokerOrderId)
       expect(protectionGroups[0]?.be30?._tag).toBe('Verified')
+      const openProtection = reconciledOpenProtectionOrders({
+        brokerState: {
+          account: { accountId: be30Basis.accountId },
+          orders: orderEvents.map((row) => row.order),
+          positions: [
+            {
+              accountId: command.accountId,
+              symbol,
+              quantityAtoms: side === 'SHORT' ? `-${quantityAtoms}` : quantityAtoms,
+            },
+          ],
+        },
+        protectionGroups,
+      } as unknown as ReconciliationPassResult)
+      expect(openProtection?.map((order) => order.brokerOrderId).toSorted()).toEqual(
+        [successor.brokerOrderId, be30Basis.profitBrokerOrderId].toSorted(),
+      )
     }
   })
 

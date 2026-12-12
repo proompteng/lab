@@ -77,7 +77,9 @@ export const reconciledOpenProtectionOrders = (
     }
     parents.add(parent.brokerOrderId)
     for (const order of [parent, ...children]) {
-      const normalized = orderObservation(order, group.parent.evidence, group.intentId)
+      const evidence =
+        order === parent ? group.parent.evidence : (group.childEvidence?.[order.brokerOrderId] ?? group.parent.evidence)
+      const normalized = orderObservation(order, evidence, group.intentId)
       if (
         Result.isFailure(normalized) ||
         normalized.success._tag !== 'Order' ||

@@ -1,6 +1,6 @@
 import { Result } from 'effect'
 
-import { OrderStatus, OrderType, PositionSide, type Order } from '../broker/alpaca/model'
+import { OrderStatus, OrderType, PositionSide, type Order, type ReadEvidence } from '../broker/alpaca/model'
 import {
   verifyProtectionGroup,
   verifyRatchetedProtectionGroup,
@@ -17,7 +17,7 @@ export const reconcileBe30 = (
   parent: Order,
   expected: ExpectedProtectionGroup,
   command: Be30Command,
-  history: readonly { readonly value: Order }[],
+  history: readonly { readonly value: Order; readonly evidence?: ReadEvidence }[],
 ) =>
   Result.gen(function* () {
     const terms = expected.protection
@@ -46,8 +46,10 @@ export const reconcileBe30 = (
     // the flat history row to the bracket, retaining each row's own broker read evidence.
     const nestedPrior = nested.status === OrderStatus.Replaced
     const otherId = nestedPrior ? nested.replacedBy : nested.replaces
-    const other = history.find((row) => row.value.brokerOrderId === otherId)?.value
+    const otherRow = history.find((row) => row.value.brokerOrderId === otherId)
+    const other = otherRow?.value
     if (
+      otherRow === undefined ||
       other === undefined ||
       other.legs !== undefined ||
       (other.parentBrokerOrderId !== undefined && other.parentBrokerOrderId !== parent.brokerOrderId)
@@ -90,7 +92,13 @@ export const reconcileBe30 = (
     const activeParent = nestedPrior
       ? { ...parent, legs: parent.legs?.map((leg) => (leg === nested ? stop : leg)) ?? [] }
       : parent
-    const linked = { priorStop, linkedStop, snapshot: reproduced.success.snapshot }
+    const linked = {
+      activeParent,
+      priorStop,
+      linkedStop,
+      activeStopEvidence: nestedPrior ? otherRow.evidence : undefined,
+      snapshot: reproduced.success.snapshot,
+    }
     const lineage = {
       steps: [{ request: reproduced.success.plan.request, priorStop, replacementStop: stop, takeProfitLeg: profit }],
     }

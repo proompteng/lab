@@ -447,7 +447,7 @@ type Fixture = Omit<typeof original, 'policy'> & {
 }
 const files = ({ auditRows, plans, settlement, policy, sip }: Fixture) => ({
   audits: auditRows.map((session) =>
-    encode({ schemaVersion: 'bayn.live-profitability-audit.v1', sessions: [session] }),
+    encode({ schemaVersion: 'bayn.live-profitability-audit.v2', sessions: [session] }),
   ),
   sleeveReceipts: [
     ...plans.map(encode),

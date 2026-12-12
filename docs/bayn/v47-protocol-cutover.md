@@ -77,11 +77,11 @@ on the newly eligible trades. These checks do not establish v47 profitability or
    untouched and its two environment bindings are removed from the status deployment, controller and activation Job.
    Confirm the promoted source and immutable image digest against the identity above. Do not edit the generated branch.
 2. The migrator runs [0242_v47_protocol_cutover.sql](../../services/bayn/migrations/0242_v47_protocol_cutover.sql)
-   at **loader ID 243** (242 already owns controller order evidence). It accepts clear OBSERVE, cutover-blocked
+   at **loader ID 244** (242 owns controller order evidence and 243 owns the mutation observation fence). It accepts clear OBSERVE, cutover-blocked
    OBSERVE, or the exact clear v46 PAPER generation. It settles the last to `effective=OBSERVE`, `kill_state=ACTIVE`,
    `reason=BLOCKED_STRATEGY_PROTOCOL_CUTOVER`. Require terminal cycles and intents, flat inventory, settled orders,
    complete accounting, resolved or expired inference and exact reconciliation no older than 60 seconds. New requests
-   and dispatches must match v47. Historical receipts and cost evidence stay readable. Migration 244 records BE30
+   and dispatches must match v47. Historical receipts and cost evidence stay readable. Migration 245 records BE30
    reservations and guards superseded stops.
 3. **Stop until clear OBSERVE**: verify the controller and status service agree on the promoted build and authority,
    reconciliation is fresh and exact, and there are zero unresolved mutations. A blocked or rejected mandate is not

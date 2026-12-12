@@ -27,9 +27,9 @@ export const registeredTradeReplayFixture = () => {
   const calendar = dates.map((date) => ({
     date,
     open: '09:30',
-    close: '09:40',
+    close: '09:42',
     session_open: '0930',
-    session_close: '0940',
+    session_close: '0942',
   }))
   const first = dates[0]
   const last = dates.at(-1)

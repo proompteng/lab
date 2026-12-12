@@ -114,6 +114,23 @@ execution failures or evidence gaps that block those checks. `FAIL` identifies a
 benchmarks remain unmeasured. The report covers retained Bayn evidence only: a zero count is not proof that a feed,
 broker trigger, cash settlement event, or code path without retained receipts was healthy.
 
+## Check how much the result depends on execution prices
+
+Regenerate v1 audits before using the scorecard, weekly report or graduation gate. The v2 session field
+`decisionPriceSensitivity` holds quantities, fill times, fees and uncovered fills fixed. It replaces only
+matched entry and exit prices with their verified target-plan quotes. A signal close, limit, protective
+trigger or child order never supplies a missing quote. Compare `coveredFills` and `coveredTradedNotionalMicros`
+with the session's fill count and traded notional.
+
+Positive `referenceSlippageMicros` means the observed executions cost more than the quotes. Add that signed
+amount once to session net realized P&L to get `repricedNetRealizedMicros`. For buys the difference is fill
+minus quote. For sells it is quote minus fill. The calculation weights each difference by its filled quantity,
+sums before converting to micros and keeps account fees at the session level.
+
+A missing quote on every fill leaves both dollar measures unavailable. Repriced net also requires complete
+fill accounting, verified decisions, settled fees, no working orders, a flat start and an exact, flat end-of-day
+reconciliation. This sensitivity cannot predict fills, capacity or live profit. It does not change the verdict.
+
 ## Offline replay and optional market data
 
 ```sh
@@ -131,7 +148,7 @@ The input schema is `bayn.live-profitability-evidence.v1` in
 per-date session rows with fixed `asOf` cut times, canonical UTC timestamps, decimal integer strings for price,
 quantity, and dollars, and explicit nulls for unknowns. Quantity/price atoms have nine decimals; money and
 reference-price micros have six. The auditor never connects to Postgres in fixture mode. The report schema is
-`bayn.live-profitability-audit.v1`, not an input fixture.
+`bayn.live-profitability-audit.v2`. Use the evidence schema for input fixtures.
 
 Postgres reads retained candidate quotes, final bars, and broker position marks. Candidate data is often sparse and
 IEX-only. To enrich either mode,
