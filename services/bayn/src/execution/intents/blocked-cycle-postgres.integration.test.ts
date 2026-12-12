@@ -33,6 +33,7 @@ import {
   strategyProtocolCutoverRestrictionReason,
   executionActivationExpiredRestrictionReason,
   executionMandateCompletedRestrictionReason,
+  feeRecoveryGenerationHash,
   legacyExecutionActivationExpiredRestrictionReason,
   legacyV1CompletedRestrictionReason,
 } from '../../execution/mandate'
@@ -356,6 +357,128 @@ describePostgres('PostgreSQL authority cycle recovery', () => {
     }
   })
   afterAll(async () => template?.dispose())
+
+  test('only both acknowledged fees and fresh exact cash can consume the approved hold, once', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fixture = makeFixture(true)
+        yield* seedExecutionAuthority(sql, fixture)
+        const held = 'e5c4f69f351df391be18f300567f1eaa1dede32b28a01894231adb1213edb7d7'
+        const discrepancy = 'cf9a4fb90ac94c80dadf4d702be8e6fd9e557e19c799fd4595b97337a9097f80'
+        const reason = 'reconciliation discrepancy ' + discrepancy
+        const at = fixture.restrictedAt
+        // Replay version increments through the real transition trigger to reach the reviewed version.
+        yield* sql`
+          DO $bump$ BEGIN
+            FOR i IN 3..2004 LOOP
+              UPDATE authority_state SET version=i, updated_at=updated_at+interval '1 millisecond' WHERE singleton;
+            END LOOP;
+          END $bump$
+        `
+        yield* sql`
+          INSERT INTO authority_generations (
+            generation_hash, schema_version, previous_generation_hash, maximum, authority_version, activated_at,
+            broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment, account_id
+          ) SELECT ${held}, schema_version, generation_hash, 'OBSERVE', 2005, ${at}::timestamptz - interval '1 second',
+            broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment, account_id
+            FROM authority_generations WHERE authority_version=2
+        `
+        yield* sql`
+          UPDATE authority_state SET generation_hash=${held}, maximum='OBSERVE',effective='OBSERVE',
+          version=2005,updated_at=${at}::timestamptz - interval '1 second' WHERE singleton
+        `
+        yield* seedRestriction(sql, reason, at)
+        const record = (sequence: number, cash: number, positions: number, timestamp: string, positionAt = timestamp) =>
+          sql.withTransaction(
+            Effect.gen(function* () {
+              const id = (kind: string) => Result.getOrThrow(canonicalHashV1Result({ sequence, kind }))
+              const event = id('event')
+              const position = id('position')
+              yield* sql`
+                INSERT INTO broker_events (event_id,schema_version,content_hash,event_kind,broker,account_id,
+                source_event_id,source_sequence,occurred_at,observed_at,normalized_content_hash)
+                VALUES (${event},'bayn.paper-broker-event.v1',${event},'ACCOUNT','ALPACA',${accountId},${event},${sequence},${timestamp},${timestamp},${event})
+              `
+              yield* sql`
+                INSERT INTO account_snapshots (event_id,account_id,schema_version,status,currency,cash_micros,equity_micros,buying_power_micros)
+                VALUES (${event},${accountId},'bayn.paper-account-snapshot.v2','ACTIVE','USD',${cash},${cash},${cash})
+              `
+              yield* sql`
+                INSERT INTO position_snapshots (snapshot_id,schema_version,account_id,source_hash,observed_at,position_count,content_hash)
+                VALUES (${position},'bayn.paper-position-snapshot.v1',${accountId},${position},${positionAt},${positions},${position})
+              `
+              const trip = sequence === 1
+              yield* sql`
+                INSERT INTO reconciliations (reconciliation_id,schema_version,account_id,expected_hash,observed_hash,content_hash,
+                status,discrepancies,reconciled_at,account_event_id,position_snapshot_id)
+                VALUES (${trip ? discrepancy : id('reconciliation')},'bayn.paper-reconciliation.v1',${accountId},
+                  ${id('expected')},${trip ? id('observed') : id('expected')},
+                  ${trip ? 'c72023686598c215d81bb01d803ae13f20f3c40e28280b7dad57611023a860b8' : id('content')},
+                  ${trip ? 'DISCREPANCY' : 'EXACT'},
+                  ${sql.json(trip ? [{ kind: 'CASH', observed: '108140000', expected: '100000000' }] : [])},
+                  ${timestamp},${event},${position})
+              `
+            }),
+          )
+        yield* record(1, 108140000, 0, at)
+        const fees = [
+          ['fcf1974faef6d642e1ca5fe3fed65a9e83f3d1fb9bdcdadf76c3f53f867184e5', -8100000],
+          ['1d8110e583b5ba9299acc0688bc5a8b8fbd001a3577feea3b5fe9fea6c98ee01', -40000],
+        ] as const
+        const ack = (key: string) => sql`
+          INSERT INTO broker_fee_posting_acknowledgements(account_id, source_kind, source_id, ledger_plan_hash)
+          VALUES (${accountId}, 'ACTIVITY', ${key}, ${key})
+        `
+        for (const [key, amount] of fees) {
+          const data = { accountId, activityId: key, date: '2026-12-11', netAmountMicros: String(amount) }
+          yield* sql`
+            INSERT INTO broker_fee_accounting(account_id,activity_id,fee_date,net_amount_micros,data,read_evidence,
+            content_hash,ledger_plan_hash,tigerbeetle_cluster_id,tigerbeetle_ledger,first_observed_at,posted_at)
+            VALUES (${accountId},${key},'2026-12-11',${amount},${sql.json(data)},'{}',${key},${key},1,1,${at},clock_timestamp())
+          `
+        }
+        yield* ack(fees[0][0])
+        const store = makeObserveAuthorityInterpreter(sql, makeAuthorityPostgres(sql), brokerIdentity)
+        const successor = {
+          generationHash: feeRecoveryGenerationHash,
+          maximum: Authority.Observe,
+        } as const
+        const recover = store.ensureAuthorityGeneration({
+          ...successor,
+          feeRecoveryRequestHash: 'e9cdb9e2063adc8804b3d7bebfa90a86d960168426c035cc22fbabcef542b8dc',
+        })
+        const denied = Effect.gen(function* () {
+          expect((yield* recover.pipe(Effect.flip)).failure).toBe('invariant')
+          expect(yield* store.readAuthorityState).toMatchObject({ kill: KillState.Active, version: 2006, reason })
+        })
+        yield* record(2, 100000000, 0, instant(Date.now()))
+        yield* denied
+        yield* ack(fees[1][0])
+        yield* denied
+        yield* record(3, 100000001, 0, instant(Date.now()))
+        yield* denied
+        yield* record(4, 100000000, 1, instant(Date.now()))
+        yield* denied
+        yield* record(5, 100000000, 0, instant(Date.now()), instant(Date.now() - 61_000))
+        yield* denied
+        yield* record(6, 100000000, 0, instant(Date.now()))
+        for (const candidate of [successor, { ...successor, feeRecoveryRequestHash: 'a'.repeat(64) }]) {
+          expect((yield* store.ensureAuthorityGeneration(candidate).pipe(Effect.flip)).failure).toBe('invariant')
+          expect(yield* store.readAuthorityState).toMatchObject({ kill: KillState.Active, version: 2006, reason })
+        }
+        const result = yield* recover
+        expect(result).toMatchObject({
+          maximum: Authority.Observe,
+          effective: Authority.Observe,
+          kill: KillState.Clear,
+          version: 2007,
+        })
+        expect(yield* recover).toEqual(result)
+        expect(yield* sql`SELECT count(*)::int AS n FROM mutation_events`).toEqual([{ n: 0 }])
+      }),
+    )
+  })
 
   test.each(['clear', 'operator', 'position'] as const)(
     'native expired-entry migration requires clear flat authority: %s',
