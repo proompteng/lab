@@ -81,8 +81,6 @@ spec:
               value: /var/run/tengri/oidc/client-secret
             - name: NEXT_PUBLIC_CONVEX_URL
               value: https://convex.proompteng.ai
-            - name: LANDING_CMS_URL
-              value: https://cms.proompteng.ai
             - name: TENGRI_GRPC_ENDPOINT
               value: tengri-grpc.tengri.svc.cluster.local:50051
             - name: SPIFFE_ENDPOINT_SOCKET
