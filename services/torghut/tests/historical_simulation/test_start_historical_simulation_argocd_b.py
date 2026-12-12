@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import re
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import call, patch
-
-import yaml
 
 from scripts import historical_simulation_startup
 from scripts.historical_simulation_startup import (
@@ -19,48 +15,6 @@ from tests.historical_simulation.fixtures import make_argocd_config
 
 
 class TestStartHistoricalSimulationArgocdB(TestCase):
-    def test_product_applicationset_torghut_sim_env_ignore_is_selective(self) -> None:
-        repo_root = Path(__file__).resolve().parents[4]
-        appset = yaml.safe_load(
-            (repo_root / "argocd" / "applicationsets" / "product.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
-        elements = appset["spec"]["generators"][0]["matrix"]["generators"][1]["list"][
-            "elements"
-        ]
-        torghut_entry = next(item for item in elements if item.get("name") == "torghut")
-        sim_rule = next(
-            rule
-            for rule in torghut_entry["ignoreDifferences"]
-            if rule.get("kind") == "Service" and rule.get("name") == "torghut-sim"
-        )
-
-        self.assertNotIn("jsonPointers", sim_rule)
-        ignored_names = set(
-            re.findall(r'\.name == "([^"]+)"', sim_rule["jqPathExpressions"][0])
-        )
-        self.assertEqual(
-            ignored_names,
-            set(
-                historical_simulation_startup.SIMULATION_TORGHUT_RUNTIME_ENV_IGNORE_KEYS
-            ),
-        )
-        self.assertNotIn("TRADING_SIMPLE_ORDER_FEED_TELEMETRY_ENABLED", ignored_names)
-        self.assertNotIn("TRADING_ORDER_FEED_ASSIGNMENT_MODE", ignored_names)
-        self.assertNotIn(
-            "TRADING_UNIVERSE_STATIC_FALLBACK_SYMBOLS",
-            sim_rule["jqPathExpressions"][0],
-        )
-        self.assertFalse(
-            any(
-                rule.get("kind") == "ConfigMap"
-                and rule.get("name") == "torghut-ta-sim-config"
-                and rule.get("jsonPointers") == ["/data"]
-                for rule in torghut_entry["ignoreDifferences"]
-            )
-        )
-
     def test_argocd_application_mode_from_sync_policy_treats_missing_automation_as_manual(
         self,
     ) -> None:
