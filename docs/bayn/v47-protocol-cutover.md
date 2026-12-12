@@ -33,7 +33,9 @@ reversal. Three eligible setups give at most 16 Stage 2 questions. Each request 
 - Both structural answers must be at least 0.70. Bayn [checks obstruction](../../services/bayn/src/jev/target-obstruction.ts)
   from the same completed bars, not a price-interval question. Two strict pivot highs (lows for shorts) at the same
   level strictly between entry limit and target mean `PRESENT`. Only `ABSENT` passes. Incomplete or mismatched
-  evidence is `UNKNOWN`, not a clear path.
+  evidence produces `UNKNOWN`. Before asking Jev, Bayn skips symbols with fewer than five completed minutes or
+  any missing minute in the chart window. It records `incomplete-obstruction-window` and checks again at the next cut.
+  Other symbols remain eligible. A normal 09:30 Eastern opening permits the first complete window at 09:35.
 - Following the [v44 calibration findings](jev-v44-calibration.md), Jev support is not a target-hit probability.
   [Ranking](../../services/bayn/src/jev/composite-scoring.ts) uses the equal-weight mean of the two Nouls, each Score
   divided by four, and one minus the exhaustion probability. Bayn rounds inputs to millionths and compares integer
@@ -54,6 +56,8 @@ reversal. Three eligible setups give at most 16 Stage 2 questions. Each request 
   5 bps) need no print. For wider quotes up to 50 bps, the print must be inside the spread, no older than 10 seconds
   and within 10 bps of the completed close. Short displayed bid coverage must be at least 90% of funded quantity.
   Both sides exclude modeled reward/risk in `[0.25, 0.50)`. The same-symbol, same-side post-stop cooldown is 15 minutes.
+  For short resistance rejections, Bayn checks the deepest support first. If only the reward/risk exclusion fails,
+  a nearer support can still qualify. The preflight rounds each cover price up in the same way as proposal funding.
 - **BE30.** A fully filled, protected v47 position can tighten its stop once after a 30 bps favorable excursion on
   completed post-fill one-minute bars. The trigger price moves to entry plus a 5 bps buffer in the profitable
   direction, with a 5 bps stop-limit collar. The take-profit leg stays in place. Bayn requires current evidence,

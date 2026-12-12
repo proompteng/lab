@@ -1,3 +1,4 @@
+import { hasCompleteObstructionWindow } from './target-obstruction'
 import { equityMacroContext } from './v47-equity-policy'
 import { hasEquityShortProtocol, usesTimedAlphaFilter, isJevProtocolV47 } from './protocol-features'
 import { exchangeSessions } from '../market-hours'
@@ -839,6 +840,24 @@ const batchFromObservation = (
           status: JevCandidatePlanStatus.Excluded,
         })
         candidates.push(candidate)
+        continue
+      }
+      if (
+        planVersion === JevBatchPlanVersion.V8 &&
+        observation.portfolio.purpose === JevPurpose.Entry &&
+        isJevProtocolV47(protocol) &&
+        !hasCompleteObstructionWindow(
+          indexedBarsBySymbol(snapshot, index).get(symbol)?.eventMs ?? [],
+          (index.rangeEndMs - index.rangeStartMs) / 60_000,
+          (ms) => (index.rangeEndMs - ms) / 60_000,
+        )
+      ) {
+        candidates.push({
+          symbol,
+          status: JevCandidatePlanStatus.Excluded,
+          reason: JevEntryExclusion.IncompleteObstructionWindow,
+          message: 'Target obstruction requires at least five complete, contiguous one-minute bars',
+        })
         continue
       }
       const prepared = yield* requestFromSnapshot(

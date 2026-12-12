@@ -9,6 +9,15 @@ type ObstructionReference =
   | { readonly status: 'ABSENT' }
   | { readonly status: 'UNKNOWN'; readonly reason: 'SOURCE_MISMATCH' | 'INCOMPLETE_WINDOW' | 'OUTSIDE_EQUITY_SCOPE' }
 
+export const hasCompleteObstructionWindow = <T>(
+  bars: readonly T[],
+  expectedBarCount: number,
+  minuteBeforeEnd: (bar: T) => number,
+) =>
+  expectedBarCount >= 5 &&
+  bars.length === expectedBarCount &&
+  bars.every((bar, index) => minuteBeforeEnd(bar) === expectedBarCount - index)
+
 /** Repeated interior pivot level, not a label for price reaching that level. */
 export const labelTargetObstruction = (
   chart: NativeChartEvidence,
@@ -23,11 +32,7 @@ export const labelTargetObstruction = (
   )
     return { status: 'UNKNOWN', reason: 'SOURCE_MISMATCH' }
   const { bars } = chart
-  if (
-    expectedBarCount < 5 ||
-    bars.length !== expectedBarCount ||
-    bars.some((bar, index) => bar.minuteBeforeWindowEnd !== expectedBarCount - index)
-  )
+  if (!hasCompleteObstructionWindow(bars, expectedBarCount, (bar) => bar.minuteBeforeWindowEnd))
     return { status: 'UNKNOWN', reason: 'INCOMPLETE_WINDOW' }
 
   const target = BigDecimal.make(BigInt(proposal.profitLimitPriceMicros), 6)

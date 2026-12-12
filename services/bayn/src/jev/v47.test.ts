@@ -1,10 +1,13 @@
 import { expect, test } from 'bun:test'
-import { Result, Schema } from 'effect'
+import { Effect, Option, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { MarketKind } from '../instruments'
+import { CandidateObservationStore } from '../observe-composition/candidate-observation'
+import { nextJevEntryWindowDueAt } from '../observe-composition/entry-window'
 import { quantityScale } from '../quantity'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
+import { verifyJevBatchAdmission } from './batch-admission.test-support'
 import { buildChartJevRequest } from './chart-questions'
 import { makeCompositeEntryJudgmentRequest } from './composite-questions'
 import { compositeEvidenceVersion, compositeQuestionNames } from './composite-scoring'
@@ -352,3 +355,52 @@ test('v47 keeps IEX trade anchoring for a 40-share print and a wide quote at the
   })
   expect(() => source(10_001)).toThrow('No candidate has complete raw data')
 }, 30_000)
+
+test('v47 spends no inference slots before the fifth bar and rearms on the next complete window', async () => {
+  const warmup = nativeJevFixture(undefined, '2026-09-04T13:34:02.000Z')
+  const evidence = nativeJevDecisionEvidence(warmup)
+  const { plan, preparedPlan } = Result.getOrThrow(verifyJevBatchAdmission(evidence.batchPlan, evidence.observation))
+  expect(plan.candidates).toHaveLength(protocol.candidateSymbols.length)
+  expect(preparedPlan.requests.filter(Boolean)).toHaveLength(0)
+  for (const candidate of plan.candidates)
+    expect(candidate).toMatchObject({ status: 'EXCLUDED', reason: 'incomplete-obstruction-window' })
+  expect(Result.getOrThrow(decideJevEntry(evidence)).selectedSymbols).toEqual([])
+
+  const due = await Effect.runPromise(
+    nextJevEntryWindowDueAt(plan.cycleId, warmup.protocol).pipe(
+      Effect.provideService(CandidateObservationStore, {
+        record: () => Effect.die('unexpected observation write'),
+        latestJevWindowEnd: () => Effect.succeed(Option.some(evidence.observation.manifest.rangeEndAt)),
+      }),
+    ),
+  )
+  expect(Option.getOrThrow(due)).toBe('2026-09-04T13:35:02.000Z')
+  const ready = nativeJevDecisionEvidence(nativeJevFixture(undefined, Option.getOrThrow(due)))
+  expect(ready.batchPlan.cycleId).toBe(plan.cycleId)
+  expect(Result.getOrThrow(decideJevEntry(ready)).selectedSymbols).toEqual(['AAPL'])
+})
+
+test('a missing interior minute excludes only that v47 symbol and leaves the v46 batch unchanged', () => {
+  for (const doc of [protocol, retainedJevProtocolV46Document]) {
+    const source = nativeJevFixture(undefined, undefined, undefined, { ...doc, candidateSymbols: ['AAPL', 'AMZN'] })
+    const { snapshot } = streamingFixtureFromRaw(
+      {
+        ...source.snapshot,
+        bars: source.snapshot.bars.filter((bar) => bar.symbol !== 'AAPL' || bar.eventAt !== '2026-09-04T14:25:00.000Z'),
+      },
+      source.query,
+    )
+    const observation = Result.getOrThrow(jevObservationForSnapshot(snapshot, doc))
+    const evidence = nativeJevDecisionEvidence({ observation, protocol: source.protocol })
+    const { preparedPlan } = Result.getOrThrow(verifyJevBatchAdmission(evidence.batchPlan, evidence.observation))
+    expect(preparedPlan.requests.map(Boolean)).toEqual([doc !== protocol, true])
+    if (doc === protocol) {
+      expect(evidence.batchPlan.candidates[0]).toMatchObject({
+        symbol: 'AAPL',
+        status: 'EXCLUDED',
+        reason: 'incomplete-obstruction-window',
+      })
+      expect(Result.getOrThrow(decideJevEntry(evidence)).selectedSymbols).toEqual(['AMZN'])
+    }
+  }
+})

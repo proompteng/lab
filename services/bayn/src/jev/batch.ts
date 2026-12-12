@@ -45,6 +45,7 @@ export enum JevEntryExclusion {
   Spread = 'spread',
   DisplayedSize = 'displayed-size',
   PostStopCooldown = 'post-stop-cooldown',
+  IncompleteObstructionWindow = 'incomplete-obstruction-window',
 }
 
 export enum JevBatchPlanVersion {
@@ -378,7 +379,8 @@ export const usablePreparedJevBatchInferences = (
           candidate.status === JevCandidatePlanStatus.Excluded &&
           (candidate.reason === JevEntryExclusion.Spread ||
             candidate.reason === JevEntryExclusion.DisplayedSize ||
-            candidate.reason === JevEntryExclusion.PostStopCooldown),
+            candidate.reason === JevEntryExclusion.PostStopCooldown ||
+            candidate.reason === JevEntryExclusion.IncompleteObstructionWindow),
       )
     )
       return yield* invalid('No Jev candidate has usable inference evidence', JevAvailabilityReason.NoUsableCandidates)
