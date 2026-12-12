@@ -67,6 +67,15 @@ test('constant prices hit the direct growth cap, while unallocated exposure stay
   expect(weights.reduce((sum, w) => sum + w, 0)).toBeLessThan(0.99)
 })
 
+test('perfectly correlated assets share one 12% annualized volatility ceiling', () => {
+  const prices = Array.from({ length: 202 }, (_, t) => universe.map(() => (t % 2 === 0 ? 100 : 104)))
+  const gross = replay(prices)[201].reduce((sum, w) => sum + w, 0)
+  // Each even-length window contains equal numbers of up and down returns.
+  const halfRange = (104 / 100 - 100 / 104) / 2
+  const annualVol = halfRange * Math.sqrt(252 * ((0.4 * 20) / 19 + (0.6 * 60) / 59))
+  expect(Math.abs(gross * annualVol - 0.12)).toBeLessThan(1e-12)
+})
+
 test('fails closed for insufficient or incomplete production tape, duplicate, wrong-day and mistimed closes', () => {
   const corruptions: ((s: ReturnType<typeof fixture>) => void)[] = [
     (s) => s.bars[20].pop(),
