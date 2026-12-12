@@ -142,8 +142,9 @@ export type IntradayTradeRow = typeof IntradayTradeRowSchema.Type
 export type IntradayArchiveWatermarkRow = typeof IntradayArchiveWatermarkRowSchema.Type
 
 const makeRowsDecoder = <A>(kind: 'bars' | 'quotes' | 'trades' | 'watermarks', schema: Schema.Codec<A, A>) => {
-  const decode = Schema.decodeUnknownResult(Schema.Array(schema), strictParseOptions)
-  return (rows: readonly unknown[]): Result.Result<readonly A[], IntradaySnapshotFailure> =>
+  const array = Schema.Array(schema)
+  const decode = Schema.decodeUnknownResult(array, strictParseOptions)
+  const archive = (rows: readonly unknown[]): Result.Result<readonly A[], IntradaySnapshotFailure> =>
     pipe(
       decode(rows),
       Result.mapError(
@@ -155,12 +156,31 @@ const makeRowsDecoder = <A>(kind: 'bars' | 'quotes' | 'trades' | 'watermarks', s
           }),
       ),
     )
+  const decodeGenerated = Schema.decodeUnknownResult(array)
+  return {
+    archive,
+    // Generated row literals have no excess properties. Keep the archive decoder's diagnostics on rejection.
+    generated: (
+      rows: readonly { readonly [K in keyof A]: unknown }[],
+    ): Result.Result<readonly A[], IntradaySnapshotFailure> => {
+      const decoded = decodeGenerated(rows)
+      return Result.isSuccess(decoded) ? Result.succeed(decoded.success) : archive(rows)
+    },
+  }
 }
 
-export const decodeIntradayBarRows = makeRowsDecoder('bars', IntradayBarRowSchema)
+const barRows = makeRowsDecoder('bars', IntradayBarRowSchema)
+const quoteRows = makeRowsDecoder('quotes', IntradayQuoteRowSchema)
+const tradeRows = makeRowsDecoder('trades', IntradayTradeRowSchema)
 
-export const decodeIntradayQuoteRows = makeRowsDecoder('quotes', IntradayQuoteRowSchema)
+export const decodeIntradayBarRows = barRows.archive
+export const decodeIntradayQuoteRows = quoteRows.archive
+export const decodeIntradayTradeRows = tradeRows.archive
+export const decodeIntradayArchiveWatermarkRows = makeRowsDecoder(
+  'watermarks',
+  IntradayArchiveWatermarkRowSchema,
+).archive
 
-export const decodeIntradayTradeRows = makeRowsDecoder('trades', IntradayTradeRowSchema)
-
-export const decodeIntradayArchiveWatermarkRows = makeRowsDecoder('watermarks', IntradayArchiveWatermarkRowSchema)
+export const decodeGeneratedIntradayBarRows = barRows.generated
+export const decodeGeneratedIntradayQuoteRows = quoteRows.generated
+export const decodeGeneratedIntradayTradeRows = tradeRows.generated
