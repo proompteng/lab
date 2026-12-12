@@ -19,15 +19,17 @@ type QuestionCall = {
   tool: 'check_answerable' | 'ask_question'
   outcome: 'success' | 'error' | 'timeout'
   durationMs: number
+  errorCode?: AutoOntologyUpstreamError['code'] | 'request_failed'
+  httpStatus?: number
 }
 
 const json = (status: number, value: Record<string, unknown>, headers: Record<string, string> = {}) =>
   Response.json(value, { status, headers: { 'cache-control': 'no-store', ...headers } })
 
-const toolError = (code: string, message: string): CallToolResult => ({
+const toolError = (code: string, message: string, retryAfterSeconds?: number): CallToolResult => ({
   isError: true,
   content: [{ type: 'text', text: message }],
-  structuredContent: { error: code },
+  structuredContent: { error: code, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) },
 })
 
 export const createAutoOntologyGatewayHandler =
@@ -95,9 +97,15 @@ export const createAutoOntologyGatewayHandler =
       const telemetry = mayQueryTelemetry ? getObservabilityTool(name) : undefined
       if (!tool && !telemetry) return toolError('tool_not_exposed', 'Requested tool is not exposed')
       const started = performance.now()
-      const observe = (outcome: QuestionCall['outcome']) => {
+      const observe = (outcome: QuestionCall['outcome'], error?: AutoOntologyUpstreamError) => {
         if (name === 'check_answerable' || name === 'ask_question') {
-          options.observeQuestionCall?.({ tool: name, outcome, durationMs: Math.round(performance.now() - started) })
+          options.observeQuestionCall?.({
+            tool: name,
+            outcome,
+            durationMs: Math.round(performance.now() - started),
+            ...(outcome !== 'success' ? { errorCode: error?.code ?? 'request_failed' } : {}),
+            ...(error?.httpStatus ? { httpStatus: error.httpStatus } : {}),
+          })
         }
       }
       try {
@@ -110,10 +118,12 @@ export const createAutoOntologyGatewayHandler =
         return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
       } catch (error) {
         if (error instanceof z.ZodError) return toolError('argument_denied', 'Tool arguments are not allowed')
-        observe(error instanceof AutoOntologyUpstreamError && error.code === 'upstream_timeout' ? 'timeout' : 'error')
-        if (error instanceof AutoOntologyUpstreamError || error instanceof ObservabilityQueryError) {
-          return toolError(error.code, error.message)
+        if (error instanceof AutoOntologyUpstreamError) {
+          observe(error.code === 'upstream_timeout' ? 'timeout' : 'error', error)
+          return toolError(error.code, error.message, error.retryAfterSeconds)
         }
+        observe('error')
+        if (error instanceof ObservabilityQueryError) return toolError(error.code, error.message)
         return toolError('request_failed', 'Auto Ontology MCP request failed')
       }
     })

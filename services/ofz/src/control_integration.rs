@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     commands::{self, *},
     decision,
-    native::{Native, Relationship, Update},
+    native::{CommandCommit, Native, Relationship, Update},
     policy::{self, BFF_ID, CONTROLLER_ID, OFZ_ID},
     proto::{
         actor::Identity, execute_command_request::Command,
@@ -2909,9 +2909,38 @@ async fn verify_emergency_crash_recovery(fixture: &ControlFixture, workspace: &W
         }
         if boundary == 2 {
             let (_, revision) = native.applied(&operation).await.unwrap();
-            finalize(&mut connection.client, &prepared, &revision, false)
+            let inject = admin.pool.get().await.unwrap();
+            inject
+                .batch_execute(
+                    "CREATE FUNCTION ofz.fixture_skip_receipt() RETURNS trigger LANGUAGE plpgsql AS
+                  $$ BEGIN RETURN NULL; END $$;
+                 CREATE TRIGGER fixture_skip_receipt BEFORE UPDATE ON ofz.commands
+                   FOR EACH ROW EXECUTE FUNCTION ofz.fixture_skip_receipt();",
+                )
                 .await
                 .unwrap();
+            let result = finalize(
+                &mut connection.client,
+                &prepared,
+                CommandCommit::Written(revision.clone()),
+            )
+            .await;
+            inject
+                .batch_execute(
+                    "DROP TRIGGER fixture_skip_receipt ON ofz.commands;
+                 DROP FUNCTION ofz.fixture_skip_receipt();",
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.unwrap_err().code(), Code::Aborted);
+            assert_eq!(database.state().await.unwrap().version, expected);
+            finalize(
+                &mut connection.client,
+                &prepared,
+                CommandCommit::Written(revision),
+            )
+            .await
+            .unwrap();
         }
         drop(connection); // drops the actual SQL connection and its advisory lock
         let recovered = commands::execute(database, native, BFF_ID, pending)
@@ -3848,9 +3877,13 @@ async fn verify_viewer_scope(fixture: &ControlFixture, uid: &str, epoch: &str) {
         !pending.allowed && pending.effective_scope.is_none(),
         "a native Viewer relation without its committed SQL role cannot grant unscoped content: {pending:?}"
     );
-    finalize(&mut connection.client, &prepared, &revision, false)
-        .await
-        .unwrap();
+    finalize(
+        &mut connection.client,
+        &prepared,
+        CommandCommit::Written(revision),
+    )
+    .await
+    .unwrap();
     drop(connection);
     let metadata = read(
         &fixture.database,
@@ -4096,9 +4129,13 @@ async fn verify_viewer_scope(fixture: &ControlFixture, uid: &str, epoch: &str) {
         )
         .await
         .unwrap();
-    finalize(&mut connection.client, &prepared, &revision, false)
-        .await
-        .unwrap();
+    finalize(
+        &mut connection.client,
+        &prepared,
+        CommandCommit::Written(revision),
+    )
+    .await
+    .unwrap();
     drop(connection);
     assert_eq!(
         viewer_content_check(

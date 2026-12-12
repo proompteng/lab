@@ -12,6 +12,7 @@ const install = verify.steps.find((step: { name?: string }) => step.name === 'In
 const pins =
   "${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}"
 const proofs = "${{ hashFiles('services/bayn/formal/**/*.lean') }}"
+const native = 'bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}'
 
 test('keys the verified toolchain by its pin and Lake by both its pins and proof sources', () => {
   const version = readFileSync(new URL('services/bayn/formal/lean-toolchain', root), 'utf8')
@@ -30,8 +31,8 @@ test('keys the verified toolchain by its pin and Lake by both its pins and proof
     },
     {
       path: 'services/bayn/formal/.lake',
-      key: `bayn-lean-linux-${pins}-${proofs}`,
-      'restore-keys': `bayn-lean-linux-${pins}-`,
+      key: `${native}-${pins}-${proofs}`,
+      'restore-keys': `${native}-${pins}-`,
     },
   ])
 })

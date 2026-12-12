@@ -34,22 +34,22 @@ observable signals. Discover the following tools under the same `auto_ontology` 
 `get_trace` reports observed service dependencies when a child span and its parent belong to different services.
 The links describe the spans present in that trace and include Kubernetes namespaces when available.
 
-| Tool                                                | Evidence                                                                                                                                       |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `discover_telemetry`                                | Mimir and Loki labels and their values, or Tempo TraceQL attributes and their values                                                           |
-| `query_metrics`                                     | Mimir PromQL instant or range queries                                                                                                          |
-| `query_logs`                                        | Loki LogQL range queries                                                                                                                       |
-| `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics                                                                             |
-| `inspect_alerting`                                  | Alertmanager alerts, groups and silences, or evaluated Mimir rules                                                                             |
-| `find_dashboards`                                   | Grafana dashboard discovery and exact definitions                                                                                              |
-| `get_cluster_evidence`                              | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity |
-| `inspect_workload`                                  | Exact workload, controller UID chain, Pod image IDs, Service endpoints, PVC bindings, and matching Argo and current Kargo receipts             |
-| `list_temporal_executions`                          | Paginated Temporal Visibility execution status, identities and task queues                                                                     |
-| `get_flink_job_evidence`                            | Active operator job, vertex record counts, checkpoints and optional Kafka partition offsets for `torghut-ta` and `market-data-archive`         |
-| `fleet_signal_coverage`                             | Namespace observations and Tempo service names for a closed window up to 24 hours                                                              |
+| Tool                                                | Evidence                                                                                                                                                                 |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `discover_telemetry`                                | Mimir and Loki labels and their values, or Tempo TraceQL attributes and their values                                                                                     |
+| `query_metrics`                                     | Mimir PromQL instant or range queries                                                                                                                                    |
+| `query_logs`                                        | Loki LogQL range queries                                                                                                                                                 |
+| `search_traces`, `get_trace`, `query_trace_metrics` | Tempo TraceQL search, trace-by-ID lookup, and span-derived metrics                                                                                                       |
+| `inspect_alerting`                                  | Alertmanager alerts, groups and silences, or evaluated Mimir rules                                                                                                       |
+| `find_dashboards`                                   | Grafana dashboard discovery and exact definitions                                                                                                                        |
+| `get_cluster_evidence`                              | Paginated workload, routing, delivery, streaming, storage, workflow and certificate metadata through the runner's existing Kubernetes identity                           |
+| `inspect_workload`                                  | Exact workload, controller UID chain, Pod image IDs, Service endpoints, PVC bindings, and matching Argo and current Kargo receipts                                       |
+| `list_temporal_executions`                          | Paginated Temporal Visibility execution status, identities and task queues                                                                                               |
+| `get_flink_job_evidence`                            | Active operator job, vertex record counts, checkpoints and optional Kafka partition offsets for `torghut-ta` and `market-data-archive`                                   |
+| `fleet_signal_coverage`                             | Namespace observations and Tempo service names for a closed window up to 24 hours                                                                                        |
 | `list_pod_signal_coverage`                          | Paginated running Pods with owner references, controller revision labels, claimed volumes, exact inspection selectors and LGTM counts for a closed window up to one hour |
-| `pod_signal_coverage`                               | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo                      |
-| `pod_log_coverage`                                  | Recent Kubernetes container log sample counts for an exact Pod UID                                                                             |
+| `pod_signal_coverage`                               | Namespace and Pod evidence for state metrics, scrape samples and Loki log counts, with optional Pod UID scoping for Tempo                                                |
+| `pod_log_coverage`                                  | Recent Kubernetes container log sample counts for an exact Pod UID                                                                                                       |
 
 Start a [fleet-observability-evidence AgentRun](../../argocd/applications/agents/fleet-observability-evidence-implspec.yaml)
 with `namespace`, `subject`, `start`, `end` and `symptom`. `subject` is a workload, service or Argo Application
@@ -154,12 +154,16 @@ credentials or user-supplied destination, a 12-second deadline and a 256 KiB res
 or open the result in Grafana. Live logs, spans, and metrics stay in their source backends. AnyPi and the separate
 NVIDIA MCP and browser endpoints retain their existing catalog access. Use sanitized summaries in retained reports.
 
-The upstream deadlines are 10 seconds for `check_answerable` and 25 seconds for text-to-SQL.
-`ask_question` returns as soon as it reads the terminal result frame and closes the upstream stream;
-it does not wait for EOF. The gateway returns `upstream_timeout` with the timed-out stage and does not
-retry. The stdio bridge allows 35 seconds for the gateway and returns `gateway_timeout` if it cannot
-get a response. Codex allows 40 seconds. Keep the outer deadlines above the upstream deadlines
-when configuring overrides.
+Each of the two gateway replicas admits two model calls at a time. Catalog reads bypass this queue.
+The 45-second deadline for a question includes queueing, any retry delay and reading the answer.
+The stdio bridge allows 55 seconds and Codex allows 65. A timeout identifies the stage and is never retried.
+
+`ask_question` closes the stream on the terminal result. HTTP 200 alone does not establish success.
+The gateway retries stateless chat once for HTTP 429, 502, 503, 504 or a typed ReAct `UpstreamModelError`
+if backoff and `Retry-After` fit the original deadline. Two consecutive model failures pause chat on that
+replica for 30 seconds. On `upstream_model_unavailable`, respect `retryAfterSeconds` and check Flamingo
+readiness before resubmitting. The catalog and frontend health checks do not test model availability.
+Question error logs include the error code and any HTTP rejection status, not prompts or upstream error text.
 
 The Bayn and OpenCode **research** policies permit TCP to the authenticated frontend and NVIDIA MCP
 pods on ports 3000 and 3003 only. Kubernetes NetworkPolicy does not enforce HTTP methods; allowing
@@ -223,7 +227,7 @@ gateway API key with them. Bayn execution policy and identities are unchanged.
                command: /usr/local/bin/auto-ontology-mcp-bridge
                required: false
                startup_timeout_sec: 15
-               tool_timeout_sec: 40
+               tool_timeout_sec: 65
                env_vars: [AGENTS_MCP_IDENTITY_TOKEN_PATH]
                env:
                  AUTO_ONTOLOGY_MCP_GATEWAY_URL: http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp

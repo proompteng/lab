@@ -781,6 +781,7 @@ describePostgres('PostgreSQL native arrival retention', () => {
                 capture.status().durableConsumerSequence < inputs.length
               )
                 yield* Effect.yieldNow
+              expect(capture.status().durableConsumerSequence).toBe(inputs.length)
               return capture
             }),
           )

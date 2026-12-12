@@ -10,6 +10,7 @@
     "start": "bun .output/server/index.mjs",
     "start:agents-shell": "bun run src/server/agents-shell-mcp.ts",
     "test": "bunx vitest run --config vitest.config.ts",
+    "typecheck": "bun run tsc",
     "tsc": "bun run generate:control-plane-registry && bunx tsc --noEmit -p tsconfig.json",
     "lint": "bunx oxfmt --check src scripts",
     "lint:oxlint": "oxlint --config ../../.oxlintrc.json .",

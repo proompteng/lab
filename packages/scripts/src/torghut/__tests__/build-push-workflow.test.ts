@@ -116,7 +116,6 @@ describe('torghut build-push workflow', () => {
     const scriptsInclude = pathPatternIndex('packages/scripts/src/torghut/**')
     expect(pathPatternIndex('!packages/scripts/src/torghut/__tests__/**')).toBeGreaterThan(scriptsInclude)
     expect(pathPatternIndex('!packages/scripts/src/torghut/**/*.test.ts')).toBeGreaterThan(scriptsInclude)
-    expect(pathPatternIndex('packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts')).toBe(-1)
     for (const workflowOnlyPath of [
       '.github/workflows/torghut-build-push.yaml',
       '.github/workflows/nix-oci-build-common.yml',
@@ -127,16 +126,14 @@ describe('torghut build-push workflow', () => {
     }
   })
 
-  it('does not run full Torghut service CI for the Hyperliquid feed release updater', () => {
+  it('excludes script tests from Torghut service CI', () => {
     const scriptsInclude = ciPathPatternIndex('packages/scripts/src/torghut/**')
     const testsExclude = ciPathPatternIndex('!packages/scripts/src/torghut/__tests__/**')
     const testFilesExclude = ciPathPatternIndex('!packages/scripts/src/torghut/**/*.test.ts')
-    const updaterExclude = ciPathPatternIndex('!packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts')
 
     expect(scriptsInclude).toBeGreaterThan(-1)
     expect(testsExclude).toBeGreaterThan(scriptsInclude)
     expect(testFilesExclude).toBeGreaterThan(scriptsInclude)
-    expect(updaterExclude).toBeGreaterThan(scriptsInclude)
     expect(ciPathPatternIndex('.github/workflows/torghut-build-push.yaml')).toBe(-1)
   })
 

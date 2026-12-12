@@ -546,17 +546,26 @@ export const decodeExecutionAdvanceStepResult = Schema.decodeUnknownResult(
   strictParseOptions,
 )
 
-export const executionControllerSuccessorPassCompleted = (
+type ExecutionDeploymentProgress =
+  | { readonly _tag: 'AwaitingState' | 'AwaitingPass' | 'Superseded' | 'Inactive' | 'InconsistentSequence' }
+  | { readonly _tag: 'Completed'; readonly state: ExecutionControllerState }
+
+export const executionDeploymentProgress = (
   state: ExecutionControllerState | null,
   activation: Pick<ExecutionControllerActivation, 'epoch' | 'firstSequence' | 'planHash' | 'sourceRevision'>,
-): state is ExecutionControllerState & {
-  readonly lastCompletion: NonNullable<ExecutionControllerState['lastCompletion']>
-} =>
-  state !== null &&
-  state.active &&
-  state.epoch === activation.epoch &&
-  state.planHash === activation.planHash &&
-  state.sourceRevision === activation.sourceRevision &&
-  state.lastCompletion !== undefined &&
-  state.lastCompletion.sequence >= activation.firstSequence &&
-  state.nextSequence === state.lastCompletion.sequence + 1
+): ExecutionDeploymentProgress => {
+  if (state === null) return { _tag: 'AwaitingState' }
+  if (
+    state.epoch !== activation.epoch ||
+    state.planHash !== activation.planHash ||
+    state.sourceRevision !== activation.sourceRevision
+  )
+    return { _tag: 'Superseded' }
+  if (!state.active) return { _tag: 'Inactive' }
+  const completion = state.lastCompletion
+  if (completion === undefined) return { _tag: 'AwaitingPass' }
+  if (completion.sequence < state.initialSequence || state.nextSequence !== completion.sequence + 1)
+    return { _tag: 'InconsistentSequence' }
+  if (completion.sequence < activation.firstSequence) return { _tag: 'AwaitingPass' }
+  return { _tag: 'Completed', state }
+}

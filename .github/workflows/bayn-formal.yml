@@ -60,8 +60,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: services/bayn/formal/.lake
-          key: bayn-lean-linux-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-${{ hashFiles('services/bayn/formal/**/*.lean') }}
-          restore-keys: bayn-lean-linux-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-
+          key: bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-${{ hashFiles('services/bayn/formal/**/*.lean') }}
+          restore-keys: bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}-${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}-
       - name: Install TypeScript dependencies
         run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
       - name: Check isolated formal TypeScript

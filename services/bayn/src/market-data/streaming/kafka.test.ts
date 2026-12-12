@@ -484,6 +484,7 @@ test('an accepted quote emits a data hint before audit capture or its one-second
               durableConsumerSequence: 0,
               queuedCompressedBytes: 0,
               failure: null,
+              failureSnapshot: null,
             }),
           }),
         {
@@ -763,6 +764,7 @@ test('native retention observes the trading consumer cut, including rejected rec
                 durableConsumerSequence: 0,
                 queuedCompressedBytes: 0,
                 failure: null,
+                failureSnapshot: null,
               }),
             }
           }),

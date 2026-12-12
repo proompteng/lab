@@ -1,15 +1,20 @@
 import { describe, expect, test } from 'bun:test'
+import type { PgClient } from '@effect/sql-pg'
 
 import { Cause, Effect, Logger, References, Result } from 'effect'
 
 import { provideTestLayer } from '../effect-test-support'
 
 import { AccountStatus, type Account, type ReadEvidence } from '../broker/alpaca/model'
-import type { ReconciliationPersistence } from '../db/execution-store/contract'
+import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
+import { freezeVerifiedBrokerObservation } from '../broker/alpaca/observed-snapshot'
+import { ExecutionStoreError, type ReconciliationPersistence } from '../db/execution-store/contract'
+import { readIntentBindings } from '../db/intent-bindings'
 import type { BrokerSnapshot, ReconciliationWriteResult } from '../db/reconciliation'
 import { canonicalHashV1Result } from '../hash'
 import { ReconciliationStatus, type Valuation } from '../execution/contracts'
 import { persistStableSnapshot } from './broker-persistence'
+import { normalizeSnapshot, prepareNormalizedSnapshot } from './broker-normalization'
 import type { StableBrokerSnapshot } from './broker-reconciler-model'
 
 const accountId = '61e69015-8549-4bfd-b9c3-01e75843f47d'
@@ -141,6 +146,30 @@ const store: ReconciliationPersistence = {
 }
 
 describe('simulation reconciliation persistence logging', () => {
+  test('rejects conflicting precision before posting a newly observed fill', async () => {
+    const { snapshot: cut } = observedBrokerSnapshotFixture(accountId, observedAt, '2026-07-30T10:07:59.000000Z')
+    Object.assign(cut.history.orders.rows[0]!.value, { limitPriceMicros: '200000000' })
+    const conflict = new ExecutionStoreError({
+      operation: 'reconciliation',
+      failure: 'invariant',
+      message: 'conflicting precision',
+    })
+    const failure = await Effect.runPromise(
+      Effect.flip(
+        persistStableSnapshot(
+          {
+            ...store,
+            valuation: { ...store.valuation, hasAccountBaseline: () => Effect.succeed(true) },
+            reconciliation: { ...store.reconciliation, retainCashReporting: () => Effect.fail(conflict) },
+          },
+          cut,
+          Effect.succeed(observedAt),
+        ),
+      ),
+    )
+    expect(failure).toBe(conflict)
+  })
+
   test('keeps raw broker identity internal while excluding it from the successful reconciliation log', async () => {
     const logs: Array<{
       readonly message: unknown
@@ -184,4 +213,73 @@ describe('simulation reconciliation persistence logging', () => {
       accountingExact: true,
     })
   })
+})
+
+test('reuses only current immutable normalization and still checks baseline and trading day', async () => {
+  const observation = observedBrokerSnapshotFixture(accountId, observedAt, observedAt)
+  Object.assign(observation.snapshot.history.orders.rows[0]!.value, { limitPriceMicros: '200000000' })
+  freezeVerifiedBrokerObservation(observation)
+  const { snapshot } = observation
+  let hasBaseline = true
+  let fingerprintReads = 0
+  let fp = 'opening'
+  const intentId = 'd'.repeat(64)
+  const sql = ((strings: TemplateStringsArray) =>
+    Effect.sync(() => {
+      if (strings.join('').includes(' AS fp')) {
+        fingerprintReads++
+        return [{ fp }]
+      }
+      return fp === 'opening'
+        ? []
+        : [
+            {
+              intent_id: intentId,
+              client_order_id: 'client-order',
+              symbol: 'AAPL',
+              quantity_atoms: '1000000000',
+              protection: null,
+            },
+          ]
+    })) as unknown as PgClient.PgClient
+  const current: ReconciliationPersistence = {
+    ...store,
+    events: {
+      ...store.events,
+      completeHistory: (history) => Effect.succeed(new Set(history.map((event) => event.sourceEventId))),
+    },
+    valuation: { ...store.valuation, hasAccountBaseline: () => Effect.sync(() => hasBaseline) },
+    reconciliation: {
+      ...store.reconciliation,
+      bindings: (account) => readIntentBindings(sql, account).pipe(Effect.orDie),
+    },
+  }
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const first = yield* prepareNormalizedSnapshot(current, snapshot)
+      expect(first).toEqual(Result.getOrThrow(normalizeSnapshot(snapshot, [])))
+      expect(yield* prepareNormalizedSnapshot(current, snapshot)).toBe(first)
+      expect(Reflect.set(first.orderEvents[0]!, 'intentId', intentId)).toBe(false)
+      expect(fingerprintReads).toBe(2)
+
+      fp = 'new-binding'
+      const rebound = yield* prepareNormalizedSnapshot(current, snapshot)
+      expect(rebound.orderEvents[0]?.order.intentId).toBe(intentId)
+      expect(rebound.fillEvents[0]?.fill.intentId).toBe(intentId)
+      expect(yield* prepareNormalizedSnapshot(current, snapshot)).toBe(rebound)
+      expect(yield* prepareNormalizedSnapshot(current, structuredClone(snapshot))).not.toBe(rebound)
+
+      hasBaseline = false
+      expect(yield* Effect.flip(prepareNormalizedSnapshot(current, snapshot))).toMatchObject({
+        failure: { reason: 'AccountBaselineMissing' },
+      })
+      hasBaseline = true
+      expect(
+        yield* Effect.flip(persistStableSnapshot(current, snapshot, Effect.succeed('2026-07-31T10:08:00.000Z'))),
+      ).toMatchObject({
+        failure: { reason: 'TradingDayChanged' },
+      })
+    }),
+  )
 })

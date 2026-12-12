@@ -30,11 +30,8 @@ type MarketDataSmokeInput = {
   mode: SmokeMode
   holidays: Set<string>
   maxKafkaLagSeconds: number
-  acceptedMaxLagSeconds: number
   latestKafkaByRole: Partial<Record<KafkaRole, KafkaTopicRecord>>
   wsReadyz: unknown
-  tradingStatus: unknown
-  schedulerExpected?: boolean
   taRuntimeConfig?: TaRuntimeConfig
   taFlinkJob?: unknown
   taStatusHeartbeat?: TaStatusHeartbeatRecord
@@ -88,7 +85,6 @@ const DEFAULT_TA_STATUS_TOPIC = 'torghut.ta.status.v1'
 const REQUIRED_WS_CHANNELS = ['trades', 'quotes', 'bars']
 const OPTIONAL_WS_CHANNELS = ['updatedBars']
 const REQUIRED_KAFKA_ROLES: KafkaRole[] = ['trades', 'quotes', 'bars']
-const ACCEPTED_SOURCE_STALE_REASON = 'accepted_ta_signal_stale'
 const CONDITIONAL_NO_EVENT_WS_CHANNEL = 'updatedBars'
 const CONDITIONAL_NO_EVENT_REASON = 'market_data_channel_conditional_no_events'
 const DEFAULT_US_EQUITY_MARKET_HOLIDAYS = [
@@ -152,12 +148,6 @@ const parseMode = (raw: string | undefined): SmokeMode => {
   const mode = (raw ?? 'auto').trim().toLowerCase()
   if (mode === 'auto' || mode === 'enforce' || mode === 'observe') return mode
   return fatal('MARKET_DATA_FRESHNESS_MODE must be auto, enforce, or observe')
-}
-
-export const parseSchedulerExpected = (raw: string | undefined): boolean => {
-  if (raw === undefined || raw === 'true') return true
-  if (raw === 'false') return false
-  throw new Error('TORGHUT_SCHEDULER_EXPECTED must be true or false')
 }
 
 const parseHttpProbeMode = (raw: string | undefined): HttpProbeMode => {
@@ -250,16 +240,6 @@ const getWsChannels = (readyz: unknown): Map<string, JsonObject> => {
     if (channelName) entries.push([channelName, channel])
   }
   return new Map(entries)
-}
-
-const getAcceptedFreshness = (status: unknown): JsonObject | undefined => {
-  if (!isObject(status)) return undefined
-  const liveSubmissionGate = isObject(status.live_submission_gate) ? status.live_submission_gate : undefined
-  if (liveSubmissionGate && isObject(liveSubmissionGate.clickhouse_ta_freshness)) {
-    return liveSubmissionGate.clickhouse_ta_freshness
-  }
-  if (isObject(status.clickhouse_ta_freshness)) return status.clickhouse_ta_freshness
-  return undefined
 }
 
 const getTaRuntimeConfig = (data: unknown): TaRuntimeConfig | undefined => {
@@ -572,71 +552,6 @@ export const evaluateMarketDataSmoke = (input: MarketDataSmokeInput): MarketData
     }
   }
 
-  if (input.schedulerExpected === false) {
-    summaryLines.push('- Trading scheduler: `removed`; scheduler acceptance freshness is not evaluated')
-  } else {
-    const freshness = getAcceptedFreshness(input.tradingStatus)
-    const acceptedState = asString(freshness?.accepted_source_state) ?? 'missing'
-    const blockingReason = asString(freshness?.blocking_reason) ?? 'missing'
-    const latestAccepted = asString(freshness?.latest_accepted_event_at)
-    const acceptedLag = asNumber(freshness?.accepted_lag_seconds) ?? lagSeconds(input.now, latestAccepted)
-    const acceptedMaxLag = asNumber(freshness?.accepted_max_lag_seconds) ?? input.acceptedMaxLagSeconds
-    const acceptedSources = Array.isArray(freshness?.accepted_sources)
-      ? freshness.accepted_sources.map((source) => asString(source) ?? '').filter(Boolean)
-      : []
-    summaryLines.push(
-      `- Accepted TA: state=\`${acceptedState}\`, latest=\`${latestAccepted ?? 'missing'}\`, ` +
-        `lag_seconds=\`${acceptedLag ?? 'missing'}\`, max_lag_seconds=\`${acceptedMaxLag}\`, ` +
-        `blocking_reason=\`${blockingReason}\`, sources=\`${acceptedSources.join(',') || 'missing'}\``,
-    )
-
-    if (!acceptedSources.includes('ta')) {
-      pushFinding(
-        enforceFreshness,
-        failures,
-        warnings,
-        'accepted_ta_source_missing',
-        'accepted_sources does not include ta',
-      )
-    }
-    const unexpectedAcceptedSources = acceptedSources.filter((source) => source !== 'ta')
-    if (unexpectedAcceptedSources.length > 0) {
-      pushFinding(
-        enforceFreshness,
-        failures,
-        warnings,
-        'accepted_source_contains_backfill',
-        `accepted_sources includes non-live source(s): ${unexpectedAcceptedSources.join(',')}`,
-      )
-    }
-    if (!latestAccepted || acceptedLag === undefined) {
-      pushFinding(
-        enforceFreshness,
-        failures,
-        warnings,
-        'accepted_ta_timestamp_missing',
-        'accepted TA freshness has no parseable latest_accepted_event_at',
-      )
-    } else if (acceptedLag > acceptedMaxLag) {
-      pushFinding(
-        enforceFreshness,
-        failures,
-        warnings,
-        'accepted_ta_stale',
-        `accepted TA lag ${acceptedLag}s exceeds ${acceptedMaxLag}s`,
-      )
-    }
-    if (acceptedState === 'stale' || blockingReason === ACCEPTED_SOURCE_STALE_REASON) {
-      pushFinding(
-        enforceFreshness,
-        failures,
-        warnings,
-        ACCEPTED_SOURCE_STALE_REASON,
-        `accepted_source_state=${acceptedState} blocking_reason=${blockingReason}`,
-      )
-    }
-  }
-
   return {
     ok: failures.length === 0,
     enforceFreshness,
@@ -845,7 +760,6 @@ type RuntimeSettings = {
   timeoutMs: string
   mode: SmokeMode
   maxKafkaLagSeconds: number
-  acceptedMaxLagSeconds: number
   holidays: Set<string>
   now: Date
   printSummaries: boolean
@@ -853,8 +767,6 @@ type RuntimeSettings = {
   httpProbeMode: HttpProbeMode
   httpExecTarget: string
   wsReadyzUrl: string
-  tradingStatusUrl: string
-  schedulerExpected: boolean
   taConfigMapName: string
   taFlinkExecTarget: string
   taFlinkJobsUrl: string
@@ -878,13 +790,7 @@ const runtimeSettings = (): RuntimeSettings => ({
   kafkaPartitionCache: new Map(),
   timeoutMs: process.env.TIMEOUT_MS ?? '8000',
   mode: parseMode(process.env.MARKET_DATA_FRESHNESS_MODE),
-  schedulerExpected: parseSchedulerExpected(process.env.TORGHUT_SCHEDULER_EXPECTED),
   maxKafkaLagSeconds: parsePositiveNumber(process.env.MARKET_DATA_MAX_LAG_SECONDS, 300, 'MARKET_DATA_MAX_LAG_SECONDS'),
-  acceptedMaxLagSeconds: parsePositiveNumber(
-    process.env.MARKET_DATA_ACCEPTED_MAX_LAG_SECONDS,
-    300,
-    'MARKET_DATA_ACCEPTED_MAX_LAG_SECONDS',
-  ),
   holidays: new Set(parseList(process.env.MARKET_DATA_HOLIDAYS, DEFAULT_US_EQUITY_MARKET_HOLIDAYS)),
   now: process.env.MARKET_DATA_NOW ? new Date(process.env.MARKET_DATA_NOW) : new Date(),
   printSummaries: process.env.MARKET_DATA_PRINT_SUMMARIES !== 'false',
@@ -892,7 +798,6 @@ const runtimeSettings = (): RuntimeSettings => ({
   httpProbeMode: parseHttpProbeMode(process.env.TORGHUT_MARKET_DATA_HTTP_MODE),
   httpExecTarget: process.env.TORGHUT_MARKET_DATA_HTTP_EXEC_TARGET ?? 'deploy/torghut-ta',
   wsReadyzUrl: process.env.TORGHUT_WS_READYZ_URL ?? 'http://torghut-ws.bayn.svc.cluster.local/readyz',
-  tradingStatusUrl: process.env.TORGHUT_STATUS_URL ?? 'http://torghut.torghut.svc.cluster.local/trading/status',
   taConfigMapName: process.env.TORGHUT_TA_CONFIGMAP ?? 'torghut-ta-config',
   taFlinkExecTarget: process.env.TORGHUT_TA_FLINK_EXEC_TARGET ?? 'deploy/torghut-ta',
   taFlinkJobsUrl: process.env.TORGHUT_TA_FLINK_JOBS_URL ?? 'http://127.0.0.1:8081/jobs',
@@ -1022,9 +927,6 @@ const main = async () => {
   const taStatusHeartbeat = await captureLatestTaStatusHeartbeat(settings.taStatusTopic, settings)
 
   const wsReadyz = await fetchRuntimeJson(settings.wsReadyzUrl, settings)
-  const tradingStatus = settings.schedulerExpected
-    ? await fetchRuntimeJson(settings.tradingStatusUrl, settings)
-    : undefined
   const taRuntimeConfig = await fetchConfigMapData(settings.torghutNamespace, settings.taConfigMapName)
   const taFlinkJob = await fetchTaFlinkJob(settings)
   const result = evaluateMarketDataSmoke({
@@ -1032,11 +934,8 @@ const main = async () => {
     mode: settings.mode,
     holidays: settings.holidays,
     maxKafkaLagSeconds: settings.maxKafkaLagSeconds,
-    acceptedMaxLagSeconds: settings.acceptedMaxLagSeconds,
     latestKafkaByRole,
     wsReadyz,
-    tradingStatus,
-    schedulerExpected: settings.schedulerExpected,
     taRuntimeConfig,
     taFlinkJob,
     taStatusHeartbeat,

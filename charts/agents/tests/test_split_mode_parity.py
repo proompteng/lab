@@ -221,6 +221,7 @@ class SplitModeParityTest(unittest.TestCase):
                 pod = deployment["template"]["spec"]
                 self.assertEqual(deployment["replicas"], 1)
                 self.assertEqual(deployment["strategy"], {"type": "Recreate"})
+                self.assertEqual(pod["terminationGracePeriodSeconds"], 960)
                 self.assertEqual(
                     pod["containers"][0]["image"].split(":")[-1], "controller-test"
                 )

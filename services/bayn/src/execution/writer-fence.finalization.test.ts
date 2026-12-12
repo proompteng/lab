@@ -14,12 +14,17 @@ const fixture = (
   } = {},
 ) => {
   const commands: string[] = []
+  const leases: string[] = []
   let pending: string[] = []
   let durable: string[] = []
   let saved: string[] = []
   let released = 0
   const connection = {
-    executeValues: () => Effect.succeed([[true]]),
+    executeValues: (command: string) =>
+      Effect.sync(() => {
+        leases.push(command.includes('pg_locks') ? 'check' : 'acquire')
+        return [[true]]
+      }),
     executeUnprepared: (command: string) =>
       Effect.gen(function* () {
         commands.push(command)
@@ -46,6 +51,7 @@ const fixture = (
   const layer = WriterFenceLive.pipe(Layer.provide(Layer.succeed(PgClient.PgClient, client)))
   return {
     commands,
+    leases,
     client,
     connection,
     layer,
@@ -60,6 +66,29 @@ const fixture = (
 }
 
 describe('writer-owned prepared finalization', () => {
+  test('shares ownership only inside the checked transaction, not across reservations or savepoints', async () => {
+    const check = fixture()
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fence = yield* WriterFence
+        const nested = fence.transaction(check.write('nested'))
+        yield* fence.transaction(
+          Effect.forEach([1, 2, 3, 4, 5], () => nested, { discard: true }).pipe(Effect.as('prepared')),
+          () => nested,
+        )
+        expect(check.leases).toEqual(['acquire', 'check'])
+        yield* fence.transaction(
+          nested.pipe(Effect.provideService(check.client.transactionService, [check.connection, 1])),
+        )
+        expect(check.leases).toEqual(['acquire', 'check', 'acquire', 'check', 'check'])
+        yield* fence.check
+        expect(check.leases.slice(5)).toEqual(['acquire', 'check'])
+      }).pipe(Effect.provide(check.layer)),
+    )
+    expect(check.durable()).toEqual(Array.from({ length: 7 }, () => 'nested'))
+    expect(check.released()).toBe(3)
+  })
+
   test('commits preparation and preserves a synchronous finalizer-selection defect', async () => {
     const check = fixture()
     const result = await Effect.runPromiseExit(

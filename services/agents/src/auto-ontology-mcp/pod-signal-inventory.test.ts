@@ -75,7 +75,8 @@ it('joins LGTM observations to the running Pod page with UID, name, and source a
     { kube, telemetry: createObservabilityClient(fetchQuery) },
     signal,
   )
-  expect(kube).toHaveBeenCalledExactlyOnceWith(
+  expect(kube).toHaveBeenCalledTimes(1)
+  expect(kube).toHaveBeenCalledWith(
     '/api/v1/namespaces/example/pods?limit=3&fieldSelector=status.phase%3DRunning&continue=prior-pod-page',
     signal,
   )

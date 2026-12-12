@@ -21,6 +21,7 @@ import {
   BrokerRead,
   type Account as BrokerAccount,
   type BrokerReadShape,
+  type FeeActivity,
   type FillActivity,
   type Order as BrokerOrder,
   type ReadEvidence,
@@ -53,6 +54,7 @@ import {
   decideFillPage,
   decideOrderPage,
   decideStableHistory,
+  makeFeePageReader,
   readBrokerSnapshotOnce,
   readStableBrokerSnapshot,
 } from './simulation-reconciliation/broker-history'
@@ -2065,7 +2067,7 @@ describe('cursor-hint parallel order pagination', () => {
     return { read, stats }
   }
 
-  test('prefetches pages 1..N concurrently when cursor hints match and matches sequential order set', async () => {
+  test('overlaps the entire after sweep from before cursors and matches the sequential order set', async () => {
     const orders = makeOrderList(2_100)
     const { read, stats } = makePaginatedRead(() => orders, 100)
     const runWithClock = <A, E>(effect: Effect.Effect<A, E>) =>
@@ -2086,8 +2088,7 @@ describe('cursor-hint parallel order pagination', () => {
       orders.map((order) => order.brokerOrderId),
     )
     expect(cold.orderPageCursors).toHaveLength(4)
-    // `after` in the cold capture already parallelized pages 1..4 using `before`'s cursors.
-    expect(stats.maxInFlight).toBe(4)
+    expect(stats.maxInFlight).toBe(5)
 
     stats.reset()
     const warm = await runWithClock(
@@ -2099,7 +2100,7 @@ describe('cursor-hint parallel order pagination', () => {
       orders.map((order) => order.brokerOrderId),
     )
     expect(warm.orderPageCursors).toEqual(cold.orderPageCursors)
-    expect(stats.maxInFlight).toBe(4)
+    expect(stats.maxInFlight).toBe(5)
     // 5 pages for before + 5 pages for after = 10 total requests (zero speculative waste).
     expect(stats.requestedUntils).toHaveLength(10)
   })
@@ -2150,7 +2151,7 @@ describe('cursor-hint parallel order pagination', () => {
     expect(stats.requestedUntils).toHaveLength(10)
     expect(stats.requestedUntils).not.toContain(baseline.orderPageCursors[0])
     // `after` still ran concurrently using `before`'s newly discovered cursors.
-    expect(stats.maxInFlight).toBe(4)
+    expect(stats.maxInFlight).toBe(5)
   })
 
   test('falls back sequentially on mid-list cursor divergence and tail continuation beyond hint length', async () => {
@@ -2243,7 +2244,7 @@ describe('cursor-hint parallel order pagination', () => {
     expect(warm.historyHash).toBe(cold.historyHash)
     // 1 first page + 6 hinted pages fetched together in a single wave.
     expect(stats.requestedUntils).toHaveLength(7)
-    expect(stats.maxInFlight).toBe(6)
+    expect(stats.maxInFlight).toBe(7)
 
     // A mismatched prior hash must still fail closed with HistoryChanged.
     const tampered = await runWithClock(
@@ -2269,4 +2270,104 @@ describe('cursor-hint parallel order pagination', () => {
       })
     }
   })
+
+  test('rejects a settled order correction on the last page across the account bracket', async () => {
+    const orders = makeOrderList(3_029)
+    const { read, stats } = makePaginatedRead(() => orders)
+    const at = '2026-12-10T22:00:00.000Z'
+    const clock = Effect.succeed(at)
+    const before = await Effect.runPromise(readBrokerSnapshotOnce(read, clock, undefined))
+    stats.reset()
+    const correction = await Effect.runPromise(
+      readBrokerSnapshotOnce(
+        {
+          ...read,
+          account: Effect.sync(() => {
+            const last = orders.length - 1
+            orders[last] = { ...orders[last]!, limitPriceMicros: '100000001' }
+          }).pipe(Effect.andThen(read.account)),
+        },
+        clock,
+        undefined,
+        undefined,
+        before.orderPageCursors,
+      ).pipe(Effect.result),
+    )
+    expect(stats.requestedUntils).toHaveLength(14)
+    expect(correction).toMatchObject({ _tag: 'Failure', failure: { failure: { reason: 'HistoryChanged' } } })
+  })
+})
+
+test('fee cursor hints overlap all five requests but cannot override a shifted or invalid page chain', async () => {
+  const at = '2026-12-10T22:00:00.000Z'
+  const fees: FeeActivity[] = Array.from({ length: 401 }, (_, index) => ({
+    accountId,
+    activityId: `fee-${index}`,
+    date: '2026-12-10',
+    netAmountMicros: '-1',
+  }))
+  const oldCursors = new Set(['fee-99', 'fee-199', 'fee-299', 'fee-399'])
+  let calls = 0
+  let inFlight = 0
+  let peak = 0
+  let rejectOldCursors = false
+  let duplicate = false
+  const read: BrokerReadShape = {
+    ...emptyRead(at),
+    feeActivities: (query) =>
+      Effect.gen(function* () {
+        calls++
+        peak = Math.max(peak, ++inFlight)
+        yield* Effect.sleep(50).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              inFlight--
+            }),
+          ),
+        )
+        const cursor = query?.pageToken
+        if (cursor !== undefined && rejectOldCursors && oldCursors.has(cursor))
+          return yield* new BrokerReadError({
+            operation: 'fee-activities',
+            kind: BrokerReadErrorKind.NotFound,
+            message: 'old fee cursor',
+            retryable: false,
+          })
+        const start = cursor === undefined ? 0 : fees.findIndex((fee) => fee.activityId === cursor) + 1
+        const pageSize = query?.pageSize ?? 100
+        const items = fees.slice(start, start + pageSize)
+        if (duplicate && start > 0) items[0] = fees[0]!
+        const nextPageToken = items.length === pageSize ? items.at(-1)!.activityId : undefined
+        return {
+          value: { items, ...(nextPageToken === undefined ? {} : { nextPageToken }) },
+          evidence: evidence(cursor ?? 'first', at),
+        }
+      }),
+  }
+  const load = makeFeePageReader()(read)
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const sample = Effect.gen(function* () {
+        calls = peak = 0
+        const fiber = yield* load.pipe(Effect.result, Effect.forkChild({ startImmediately: true }))
+        for (let step = 0; step < 6; step++) yield* TestClock.adjust(50)
+        return yield* Fiber.join(fiber)
+      })
+      const cold = Result.getOrThrow(yield* sample)
+      expect(calls).toBe(5)
+      expect(peak).toBe(1)
+      expect(Result.getOrThrow(yield* sample)).toEqual(cold)
+      expect(calls).toBe(5)
+      expect(peak).toBe(5)
+
+      fees.unshift({ ...fees[0]!, activityId: 'backdated-fee' })
+      rejectOldCursors = true
+      expect(Result.getOrThrow(yield* sample).map(({ value }) => value)).toEqual(fees)
+      expect(peak).toBe(5)
+      expect(calls).toBe(9)
+
+      duplicate = true
+      expect(yield* sample).toMatchObject({ _tag: 'Failure', failure: { failure: { reason: 'InvalidFeeHistory' } } })
+    }).pipe((self) => provideTestLayer(self, TestClock.layer())),
+  )
 })

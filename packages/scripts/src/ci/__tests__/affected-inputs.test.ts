@@ -879,7 +879,7 @@ test.each(imagePlanners)('%s skips unrelated work for a Landing-only PR', (filen
       head,
     ),
   ).toEqual(plan)
-  expect(selectAffectedInputs(['packages/scripts/src/bumba/deploy-service.ts'], configured, base, base)).toEqual(
+  expect(selectAffectedInputs(['packages/scripts/src/bumba/build-image.ts'], configured, base, base)).toEqual(
     Object.fromEntries(Object.keys(configured).map((name) => [name, false])),
   )
 })
