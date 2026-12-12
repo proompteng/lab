@@ -29,6 +29,7 @@ import {
   decodeAccountingReceipt,
   type AccountSnapshot,
   type AccountingReceipt,
+  type Discrepancy,
   type Fill,
   FillSchema,
   NativeProtectionSchema,
@@ -156,6 +157,7 @@ interface AccountingReadPhase {
   readonly receipts: readonly AccountingReceipt[]
   readonly exactReceipts: ReadonlyMap<string, boolean>
   readonly ledgerExact: boolean
+  readonly previousDiscrepancies: readonly Discrepancy[]
   readonly fees: readonly FeeActivity[]
   readonly accruals: readonly FeeAccrual[]
   readonly brokerFeeCashDeltaMicros: string
@@ -1339,7 +1341,7 @@ export const makeReconciliation = (
           )
         }).pipe(withObservedStage('bayn.reconciliation.accounting-receipt-verify'))
 
-        const ledgerExact = yield* journal
+        const verifyLedger = journal
           .verifyAccount(accountId, [
             ...plans,
             ...cashSettlements.plans,
@@ -1353,6 +1355,21 @@ export const makeReconciliation = (
             ),
           )
 
+        // The writer already excludes competing reconciliations. Overlap this independent
+        // read with the ledger RPCs, but join both before comparing or writing anything.
+        const [ledgerExact, [previous]] = yield* Effect.all(
+          [
+            verifyLedger,
+            sql`
+              SELECT discrepancies
+              FROM reconciliations
+              WHERE account_id = ${accountId}
+              ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
+              LIMIT 1
+            `.pipe(Effect.flatMap(decodePreviousReconciliation)),
+          ],
+          { concurrency: 2 },
+        )
         return {
           intents,
           unknownMutationCount,
@@ -1360,6 +1377,7 @@ export const makeReconciliation = (
           receipts,
           exactReceipts,
           ledgerExact,
+          previousDiscrepancies: previous?.discrepancies ?? [],
           fees: feeAccounting.fees,
           accruals: accruals.map((accrual) => accrual.data),
           cashReportingOffsetMicros: cashAccrualReportingOffsetMicros(accruals),
@@ -1518,25 +1536,19 @@ export const makeReconciliation = (
   const writeReconciliationPhase = (
     snapshot: BrokerSnapshot,
     comparison: ReconciliationComparison,
+    previous: readonly Discrepancy[],
   ): Effect.Effect<Reconciliation, ReconciliationStoreError> =>
     runStore(
       'reconcile',
       Effect.gen(function* () {
         const { account, accountEventId, positionSnapshotId, reconciledAt } = snapshot
         const { accountId } = account
-        const [previous] = yield* sql<Record<string, unknown>>`
-          SELECT discrepancies
-          FROM reconciliations
-          WHERE account_id = ${accountId}
-          ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
-          LIMIT 1
-        `.pipe(Effect.flatMap(decodePreviousReconciliation))
         const reconciliation = yield* fromDecision(
           'reconcile',
           decideReconciliation({
             accountId,
             comparison,
-            previous: previous?.discrepancies ?? [],
+            previous,
             reconciledAt,
           }),
         )
@@ -1611,9 +1623,11 @@ export const makeReconciliation = (
           accounting,
           fingerprints,
         ).pipe(withObservedStage('bayn.reconciliation.compare'))
-        const reconciliation = yield* writeReconciliationPhase(snapshot, comparison).pipe(
-          withObservedStage('bayn.reconciliation.record', { dependency: 'postgresql' }),
-        )
+        const reconciliation = yield* writeReconciliationPhase(
+          snapshot,
+          comparison,
+          accounting.previousDiscrepancies,
+        ).pipe(withObservedStage('bayn.reconciliation.record', { dependency: 'postgresql' }))
         const riskContext = yield* readReconciliationRiskContext(
           sql,
           clock,

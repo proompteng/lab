@@ -151,7 +151,9 @@ class VerifiedBrokerFeedTest {
             client,
             { _, _, _ -> published.incrementAndGet() },
           )
-        withTimeout(5000) { assertFailsWith<IllegalStateException> { feed.collect() } }
+        val failure = withTimeout(5000) { assertFailsWith<BrokerFeedRejection> { feed.collect() } }
+        assertEquals(BrokerFeedStage.ACCOUNT, failure.stage)
+        assertEquals(BrokerFeedReason.ACCOUNT_MISMATCH, failure.reason)
         assertEquals(0, opened.get())
         assertEquals(0, published.get())
       } finally {
