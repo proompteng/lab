@@ -91,7 +91,12 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { sourceTimestamp } from '../broker/observations'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument, retainedJevProtocolV40Document } from '../jev/protocol'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV40Document,
+  retainedJevProtocolV44Document,
+  retainedJevProtocolV45Document,
+} from '../jev/protocol'
 import { qualificationDeadlines } from './configuration'
 import { ExecutionControllerOutcome, ExecutionControllerStatusStore } from '../execution/controller-status'
 import { ExecutionControllerStatusStoreLive } from '../db/execution-controller-status-postgres'
@@ -431,7 +436,10 @@ postgres('PostgreSQL prospective system qualification', () => {
   test('operational registration preserves capital, has its own retained history and cannot certify economics', async () => {
     await restorePriorAdmission(223)
     const observedAt = await runtime.runPromise(databaseNow)
-    const base = operationalRegistrationFixture(undefined, observedAt)
+    const base = operationalRegistrationFixture(
+      registrationFixture(undefined, undefined, JevAcceptanceVersion.Current, retainedJevProtocolV44Document),
+      observedAt,
+    )
     const definition = base.policies[0]
     const operationalHistory = {
       ...history,
@@ -1540,7 +1548,15 @@ postgres('PostgreSQL prospective system qualification', () => {
     '%s migration preserves the previous registration, receipt and attempt chain',
     async (_, prior, version, schema) => {
       await restorePriorAdmission(prior)
-      const base = retainedRegistration(4, version)
+      const base = retainedRegistration(
+        4,
+        version,
+        prior < 240
+          ? retainedJevProtocolV44Document
+          : prior < 241
+            ? retainedJevProtocolV45Document
+            : defaultJevProtocolDocument,
+      )
       const retained =
         schema === 'bayn.system-registration.v6'
           ? strategyBoundRegistrationFixture(nativeRegistrationFixture(base), {

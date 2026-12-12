@@ -130,10 +130,12 @@ class ConsolidatedSipConfigTest {
       assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(paid + (key to value)) }
     }
     assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(paid - "TOPIC_TRADES") }
-    for (latest in listOf("", "AAPL")) {
-      val failure =
-        assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(paid + ("ALPACA_LATEST_SYMBOLS" to latest)) }
-      assertContains(failure.message.orEmpty(), "ALPACA_LATEST_SYMBOLS is IEX-only")
+    for (latestEnv in listOf("ALPACA_LATEST_SYMBOLS", "ALPACA_LATEST_QUOTE_SYMBOLS", "ALPACA_LATEST_TRADE_SYMBOLS")) {
+      for (latest in listOf("", "AAPL")) {
+        val failure =
+          assertFailsWith<IllegalArgumentException> { ForwarderConfig.fromEnv(paid + (latestEnv to latest)) }
+        assertContains(failure.message.orEmpty(), "$latestEnv is IEX-only")
+      }
     }
     val config = ForwarderConfig.fromEnv(paid)
     assertFailsWith<IllegalArgumentException> {

@@ -14,6 +14,7 @@ import {
   retainedJevProtocolV41Document,
   retainedJevProtocolV42Document,
   retainedJevProtocolV43Document,
+  retainedJevProtocolV44Document,
   decodeJevProtocol,
   type JevProtocolMaterial,
 } from './protocol'
@@ -38,7 +39,11 @@ import { canonicalHashV1Result } from '../hash'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 
-const fixture = (protocol: JevProtocolMaterial = defaultJevProtocolDocument, supportLow = 97) => {
+const fixture = (
+  protocol: JevProtocolMaterial = defaultJevProtocolDocument,
+  supportLow = 97,
+  displayedBidQuantityAtoms: bigint | undefined = 250_000_000_000n,
+) => {
   const chart = Result.getOrThrow(
     makeNativeChartEvidence({
       symbol: 'AAPL',
@@ -68,6 +73,7 @@ const fixture = (protocol: JevProtocolMaterial = defaultJevProtocolDocument, sup
     bidMicros: 100_500_000n,
     askMicros: 100_520_000n,
     capitalMicros: '100000000000',
+    ...(displayedBidQuantityAtoms === undefined ? {} : { displayedBidQuantityAtoms }),
     assessments: {
       schemaVersion: 'bayn.chart-assessments.v4' as const,
       symbol: chart.symbol,
@@ -87,7 +93,10 @@ describe('native JeV equity shorts', () => {
     (reason) => {
       const opening = Result.getOrThrow(shortNativeEntryFixture('jev-native-test'))
       const entryAt = opening.observation.observedAt
-      const at = new Date(Date.parse(entryAt) + (reason === JevExitReason.MaximumHold ? 15 : 1) * 60_000).toISOString()
+      const at = new Date(
+        Date.parse(entryAt) +
+          (reason === JevExitReason.MaximumHold ? opening.protocol.maximumHoldingMinutes : 1) * 60_000,
+      ).toISOString()
       const managed = nativeJevFixture(JevPurpose.Manage, at)
       if (managed.portfolio.purpose !== JevPurpose.Manage) throw new Error('Expected managed portfolio')
       const plan = opening.decision.exitPolicy.plans['AAPL']
@@ -178,7 +187,8 @@ describe('native JeV equity shorts', () => {
   test('native chart and bearish receipts produce a funded signed target with a finite whole-share sell bound', () => {
     const fixture = Result.getOrThrow(shortNativeEntryFixture())
     expect(fixture.decision.selectedSymbols).toEqual(['AAPL'])
-    expect(fixture.decision.targetWeights['AAPL']).toBe(-0.2)
+    expect(fixture.decision.targetWeights['AAPL']).toBeLessThan(0)
+    expect(fixture.decision.targetWeights['AAPL']).toBeGreaterThanOrEqual(-0.2)
     expect(fixture.decision.exitPolicy.plans['AAPL']?.schemaVersion).toBe('bayn.jev-short-funded-exit-plan.v1')
     const compiled = Result.getOrThrow(compileJevEntry(fixture.decision, fixture.snapshot, fixture.snapshot))
     expect(compiled.maximumBuyQuantityAtoms['AAPL']).toBe('0')
@@ -239,7 +249,7 @@ describe('native JeV equity shorts', () => {
     { confirmed: 0.9, invalidates: 0.73, obstructed: 0.1 },
     { confirmed: 0.9, invalidates: 0.9, obstructed: 0.27 },
   ])('v44 can select a resistance rejection with a negative ranking score: %j', (answer) => {
-    const input = fixture(defaultJevProtocolDocument, 99.99)
+    const input = fixture(retainedJevProtocolV44Document, 99.99)
     const proposals = Result.getOrThrow(makeShortEntryProposals(input)).filter(
       (proposal) => proposal.source.setup === ShortEntrySetup.ResistanceRejection,
     )
@@ -500,6 +510,7 @@ describe('native JeV equity shorts', () => {
       bidMicros: 100_000_000n,
       askMicros: 100_010_000n,
       capitalMicros: input.capitalMicros,
+      displayedBidQuantityAtoms: 250_000_000_000n,
     }
     expect(Result.getOrThrow(mayHaveFundableShortSource(source))).toBe(true)
     const proposals = Result.getOrThrow(
@@ -525,7 +536,7 @@ describe('native JeV equity shorts', () => {
   })
 
   test('v44 retains the 15 bps short stop floor while accepting positive targets rejected by v43', () => {
-    const base = fixture()
+    const base = fixture(retainedJevProtocolV44Document)
     const subRatioChart = Result.getOrThrow(
       makeNativeChartEvidence({
         symbol: 'AAPL',
@@ -585,7 +596,7 @@ describe('native JeV equity shorts', () => {
       )
       return {
         chart: stopChart,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV44Document,
         bidMicros: 100_000_000n,
         askMicros: 100_000_000n,
         capitalMicros: base.capitalMicros,

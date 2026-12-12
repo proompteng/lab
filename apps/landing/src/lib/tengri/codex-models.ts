@@ -1,13 +1,23 @@
 import { z } from 'zod'
 
-export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol'
+export const DEFAULT_CODEX_MODEL = 'gpt-6.3-astra'
 
 export const codexModelIdSchema = z
   .string()
   .min(1)
   .max(160)
   .regex(/^[A-Za-z0-9._:/-]+$/)
-export const codexReasoningEffortSchema = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+export const codexReasoningEffortSchema = z.enum([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+])
 
 export type TengriCodexReasoningEffort = z.infer<typeof codexReasoningEffortSchema>
 export type TengriCodexOptions = { model?: string; reasoningEffort?: TengriCodexReasoningEffort }
@@ -21,6 +31,7 @@ export const codexReasoningLabels = {
   xhigh: 'Extra high',
   max: 'Max',
   ultra: 'Ultra',
+  persistent: 'Persistent',
 } satisfies Record<TengriCodexReasoningEffort, string>
 
 const codexModelSchema = z

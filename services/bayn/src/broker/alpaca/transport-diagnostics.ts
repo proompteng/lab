@@ -98,7 +98,7 @@ const elapsed = (start: bigint | undefined, end: bigint) =>
 
 /** Pre-dispatch includes pool wait and connection setup; it is not a DNS, CONNECT or TLS latency measurement. */
 export const withBrokerTransportDiagnostics =
-  (operation: BrokerReadOperation | MutationOperation) =>
+  (operation: BrokerReadOperation | MutationOperation | 'REPLACE') =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.gen(function* () {
       const clock = yield* Clock.Clock

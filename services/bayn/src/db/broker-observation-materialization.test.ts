@@ -1,12 +1,20 @@
 import { describe, expect, test } from 'bun:test'
 import type { PgClient } from '@effect/sql-pg'
-import { Cause, Deferred, Effect, Exit, Fiber, Logger, Result, type Tracer } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, Logger, Result, Schema, type Tracer } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
-import { observedBrokerState, type ObservedBrokerSnapshot } from '../broker/alpaca/observed-snapshot'
-import { canonicalHashV1Result } from '../hash'
+import {
+  ObservedBrokerSnapshotSchema,
+  ObservedBrokerStateSchema,
+  isValidObservedBrokerSnapshot,
+  isValidObservedBrokerState,
+  observedBrokerState,
+  type ObservedBrokerSnapshot,
+} from '../broker/alpaca/observed-snapshot'
+import { canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
+import { strictParseOptions } from '../schemas'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { ValkeyCacheError } from '../valkey-cache'
 import { makeBrokerObservationStore } from './broker-observations'
@@ -346,6 +354,96 @@ describe('Broker snapshot materialization reuse', () => {
         expect(hash(yield* f.store.read)).toBe(hash(large))
         expect(f.reused()).toEqual([false, false])
         expect(f.counts()).toEqual({ queries: 2, gets: 2 })
+      }),
+    )
+  })
+
+  test('fast snapshot/state validators match Effect Schema across valid and adversarial inputs', () => {
+    const validSnapshot = observedBrokerSnapshotFixture(accountId, at, at)
+    const validState = observedBrokerState(validSnapshot)
+    expect(isValidObservedBrokerSnapshot(validSnapshot)).toBe(true)
+    expect(isValidObservedBrokerState(validState)).toBe(true)
+
+    const schemaSnapshotOk = (value: unknown) =>
+      Result.isSuccess(Schema.decodeUnknownResult(ObservedBrokerSnapshotSchema, strictParseOptions)(value))
+    const schemaStateOk = (value: unknown) =>
+      Result.isSuccess(Schema.decodeUnknownResult(ObservedBrokerStateSchema, strictParseOptions)(value))
+
+    const schemaRejectedSnapshots: unknown[] = [
+      { ...validSnapshot, unexpected: true },
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        Object.assign(clone.snapshot.account.value, { extra: 1 })
+        return clone
+      })(),
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        Object.assign(clone.snapshot.account.value, { cashMicros: 'not-micros' })
+        return clone
+      })(),
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        Object.assign(clone.snapshot.account.evidence, { observedAt: '2025-02-29T15:00:00.000Z' })
+        return clone
+      })(),
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        Object.assign(clone.snapshot.history, {
+          fees: [
+            {
+              value: {
+                accountId,
+                activityId: 'bad-fee',
+                date: '2026-11-17',
+                netAmountMicros: '-10000',
+                sourceCreatedAt: '2026-11-17T15:00:00.000000000Z',
+              },
+              evidence: validSnapshot.snapshot.account.evidence,
+            },
+          ],
+        })
+        return clone
+      })(),
+      (() => {
+        const clone = structuredClone(validSnapshot)
+        const firstOrder = clone.snapshot.history.orders.rows[0]
+        if (firstOrder !== undefined) {
+          Object.assign(firstOrder.value, {
+            legs: [firstOrder.value, firstOrder.value, firstOrder.value],
+          })
+        }
+        return clone
+      })(),
+    ]
+
+    for (const candidate of schemaRejectedSnapshots) {
+      expect(isValidObservedBrokerSnapshot(candidate)).toBe(false)
+      expect(schemaSnapshotOk(candidate)).toBe(false)
+    }
+
+    // Fast validator conservatively falls back to Effect Schema for proxies and lone surrogates.
+    expect(isValidObservedBrokerSnapshot(new Proxy(validSnapshot, {}))).toBe(false)
+    const surrogateSnapshot = structuredClone(validSnapshot)
+    Object.assign(surrogateSnapshot.snapshot.account.evidence, { requestId: '\ud800' })
+    expect(isValidObservedBrokerSnapshot(surrogateSnapshot)).toBe(false)
+    expect(schemaSnapshotOk(surrogateSnapshot)).toBe(true)
+
+    expect(isValidObservedBrokerState({ ...validState, unexpected: 1 })).toBe(false)
+    expect(schemaStateOk({ ...validState, unexpected: 1 })).toBe(false)
+  })
+
+  test('canonical-encoded Valkey bytes pass direct sha256 verification and reject tampering', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        const canonical = Result.getOrThrow(canonicalJsonWithHashV1Result(f.snapshot))
+        expect(sha256(canonical.body)).toBe(canonical.hash)
+        yield* f.replaceBytes(canonical.body)
+        expect(yield* f.store.read).toEqual(f.snapshot)
+        const tampered = canonical.body.replace('"cashMicros":"100000000000"', '"cashMicros":"100000000002"')
+        yield* f.replaceBytes(tampered)
+        const failed = yield* f.store.read.pipe(Effect.flip)
+        expect(failed.message).toContain('content hash changed')
       }),
     )
   })
