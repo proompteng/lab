@@ -10,4 +10,4 @@ resources:
 - alloy-deployment.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/oirat
-  digest: sha256:f3f221d48f8acf85a8682353d5ff7027d8e304bbab8db97b7970f1f15c1b9742
+  digest: sha256:678802d38d2c0ef942a4ef9378ca53b6a5059ddb8c0623cb00c860c7eb85184d

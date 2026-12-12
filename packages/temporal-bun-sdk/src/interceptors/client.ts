@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-import { Effect } from 'effect'
+import { Effect, Exit } from 'effect'
 import { defaultRetryPolicy, type TemporalRpcRetryPolicy, withTemporalRetry } from '../client/retries'
 import type { DataConverter } from '../common/payloads'
 import type { Logger } from '../observability/logger'
@@ -82,26 +82,17 @@ const metricsInterceptor = (handles: {
     const isRpc = context.kind === 'rpc'
     const start = Date.now()
     const counter = isRpc ? handles.rpcCounter : handles.opCounter
-    let errorCounted = false
-    return Effect.gen(function* () {
-      yield* counter.inc()
-      try {
-        const result = yield* next()
-        const latency = Date.now() - start
-        yield* isRpc ? handles.rpcLatency.observe(latency) : handles.opLatency.observe(latency)
-        if (!errorCounted && context.attempt && context.attempt > 1) {
-          const retries = context.attempt - 1
-          yield* isRpc ? handles.rpcErrors.inc(retries) : handles.opErrors.inc(retries)
-        }
-        return result
-      } catch (error) {
-        yield* isRpc ? handles.rpcErrors.inc() : handles.opErrors.inc()
-        errorCounted = true
-        const latency = Date.now() - start
-        yield* isRpc ? handles.rpcLatency.observe(latency) : handles.opLatency.observe(latency)
-        throw error
-      }
-    })
+    const errors = isRpc ? handles.rpcErrors : handles.opErrors
+    const latency = isRpc ? handles.rpcLatency : handles.opLatency
+    return counter.inc().pipe(
+      Effect.andThen(next),
+      Effect.onExit((exit) =>
+        Effect.gen(function* () {
+          if (Exit.isFailure(exit)) yield* errors.inc()
+          yield* latency.observe(Date.now() - start)
+        }),
+      ),
+    )
   },
 })
 
@@ -117,25 +108,15 @@ const loggingInterceptor = (logger: Logger): TemporalInterceptor => ({
       runId: context.runId,
       attempt: context.attempt,
     }
-    return Effect.gen(function* () {
-      yield* logger.log('debug', 'client outbound', base)
-      const start = Date.now()
-      try {
-        const result = yield* next()
-        yield* logger.log('debug', 'client inbound', {
-          ...base,
-          durationMs: Date.now() - start,
-        })
-        return result
-      } catch (error) {
-        yield* logger.log('error', 'client operation failed', {
-          ...base,
-          durationMs: Date.now() - start,
-          error: error instanceof Error ? error.message : String(error),
-        })
-        throw error
-      }
-    })
+    const start = Date.now()
+    return logger.log('debug', 'client outbound', base).pipe(
+      Effect.andThen(next),
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit)
+          ? logger.log('debug', 'client inbound', { ...base, durationMs: Date.now() - start })
+          : logger.log('error', 'client operation failed', { ...base, durationMs: Date.now() - start }),
+      ),
+    )
   },
 })
 
@@ -165,6 +146,8 @@ const tracingInterceptor = (logger: Logger): TemporalInterceptor => ({
   order: -5,
   outbound(context, next) {
     const traceId = randomUUID()
+    if (context.headers) context.headers['x-temporal-trace-id'] = traceId
+    if (context.kind === 'rpc' && context.metadata?.operation === 'describeNamespace') return next()
     const tracer = trace.getTracer('temporal-bun-sdk')
     const span = tracer.startSpan(`temporal.client.${context.kind}`, {
       attributes: {
@@ -177,33 +160,16 @@ const tracingInterceptor = (logger: Logger): TemporalInterceptor => ({
         'temporal.attempt': context.attempt ?? 0,
       },
     })
-    if (context.headers) {
-      context.headers['x-temporal-trace-id'] = traceId
-    }
-    return Effect.gen(function* () {
-      yield* logger.log('debug', 'trace start', { traceId, kind: context.kind })
-      try {
-        const result = yield* next()
-        span.setStatus({ code: SpanStatusCode.OK })
-        yield* logger.log('debug', 'trace finish', { traceId, kind: context.kind })
+    const fields = { traceId, kind: context.kind }
+    return logger.log('debug', 'trace start', fields).pipe(
+      Effect.andThen(next),
+      Effect.onExit((exit) => {
+        const failed = Exit.isFailure(exit)
+        span.setStatus({ code: failed ? SpanStatusCode.ERROR : SpanStatusCode.OK })
         span.end()
-        return result
-      } catch (error) {
-        span.recordException(error as Error)
-        span.setStatus({ code: SpanStatusCode.ERROR })
-        yield* logger.log('error', 'trace error', {
-          traceId,
-          kind: context.kind,
-          error: error instanceof Error ? error.message : String(error),
-        })
-        span.end()
-        throw error
-      } finally {
-        if (span.isRecording()) {
-          span.end()
-        }
-      }
-    })
+        return failed ? logger.log('error', 'trace error', fields) : logger.log('debug', 'trace finish', fields)
+      }),
+    )
   },
 })
 

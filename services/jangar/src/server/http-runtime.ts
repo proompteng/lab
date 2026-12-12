@@ -191,6 +191,7 @@ const serveClientResponse = async (
 const loadServerRoutes = async (
   routeModules: JangarHttpRuntimeOptions['routeModules'],
   routeSources: JangarHttpRuntimeOptions['routeSources'],
+  routeGuard?: JangarHttpRuntimeOptions['routeGuard'],
 ): Promise<JangarServerRouteDefinition[]> => {
   const definitions: JangarServerRouteDefinition[] = []
 
@@ -203,7 +204,7 @@ const loadServerRoutes = async (
 
     const match = serverRoutePattern.exec(source)
     const routePath = match?.[2]
-    if (!routePath) continue
+    if (!routePath || routeGuard?.(routePath)) continue
 
     const module = (await load()) as JangarServerRouteModule
     const handlers = module.Route?.options?.server?.handlers
@@ -219,19 +220,13 @@ const loadServerRoutes = async (
   return definitions
 }
 
-const registerServerRoutes = (
-  app: ReturnType<typeof createApp>,
-  definitions: JangarServerRouteDefinition[],
-  routeGuard: JangarHttpRuntimeOptions['routeGuard'],
-) => {
+const registerServerRoutes = (app: ReturnType<typeof createApp>, definitions: JangarServerRouteDefinition[]) => {
   for (const definition of definitions) {
     for (const method of serverMethods) {
       const handler = definition.handlers[method]
       if (!handler) continue
 
       const wrappedHandler = defineEventHandler((event) => {
-        const guarded = routeGuard?.(definition.routePath)
-        if (guarded) return guarded
         return handler({
           request: getEventRequest(event),
           params: getRouterParams(event, { decode: true }),
@@ -292,9 +287,9 @@ export const createJangarHttpRuntime = async (options: JangarHttpRuntimeOptions)
     )
   }
 
-  const serverRouteDefinitions = await loadServerRoutes(options.routeModules, options.routeSources)
+  const serverRouteDefinitions = await loadServerRoutes(options.routeModules, options.routeSources, options.routeGuard)
   const serverRouteRoots = getServerRouteRoots(serverRouteDefinitions)
-  registerServerRoutes(app, serverRouteDefinitions, options.routeGuard)
+  registerServerRoutes(app, serverRouteDefinitions)
 
   if (options.serveClient === true) {
     const serveClient = defineEventHandler((event) => {
@@ -309,7 +304,9 @@ export const createJangarHttpRuntime = async (options: JangarHttpRuntimeOptions)
     app.head('/**', serveClient)
   }
 
-  const handleRequest = toWebHandler(app)
+  const dispatch = toWebHandler(app)
+  const handleRequest = async (request: Request) =>
+    options.routeGuard?.(new URL(request.url).pathname) ?? dispatch(request)
   const adapter = wsAdapter({
     resolve: (request) => getResolvedWebSocketHooks(request) ?? {},
   })
