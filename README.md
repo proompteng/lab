@@ -15,7 +15,7 @@ The repository centers on:
 ### Apps
 
 - `apps/` mixes browser apps, desktop apps, runtime services, and a few templates/config-only directories
-- `apps/landing`: Next.js marketing site backed by the shared Convex project in `packages/backend`
+- `apps/landing`: Next.js site, Tengri desktop and workspace administration
 - `apps/app`: TanStack Start control-plane UI
 - `apps/cms`: Payload CMS for landing content
 - `apps/docs`: Fumadocs-based documentation app
@@ -91,9 +91,7 @@ staged files. Pushes run the same workspace lint as CI.
 Common entry points from the repo root:
 
 ```bash
-# Landing site + shared Convex backend
-bun run dev:setup:convex
-bun run seed:models
+# Landing site
 bun run dev:landing
 
 # Control-plane UI
@@ -105,7 +103,8 @@ bun run dev:cms
 # Docs app
 bun run dev:docs
 
-# Convex backend only
+# Convex backend
+bun run dev:setup:convex
 bun run dev:convex
 ```
 
