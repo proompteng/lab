@@ -126,8 +126,19 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     : (clock ?? postgresWallClock(sql))
   // A receipt binds a verified body to a digest computed by PostgreSQL from the
   // actual row, never its claimed contentHash. Every read refreshes live guards.
+  // Once PostgreSQL verifies the row digest, we also pin the row's MVCC tuple
+  // version (tableoid, relfilenode, ctid, xmin, cmin) so subsequent reads of an
+  // unmodified tuple avoid detoasting and re-hashing the multi-MB JSONB body,
+  // while any update, delete+insert, or temp-table shadow falls back to sha256.
   let retainedDecision:
-    | { readonly document: CycleDecisionDocument; readonly digest: string; readonly bytes: number }
+    | {
+        readonly document: CycleDecisionDocument
+        readonly digest: string
+        readonly bytes: number
+        readonly cycleId?: string
+        readonly decisionHash?: string | null
+        readonly tupleVersion?: string
+      }
     | undefined
 
   const retainDecisionInput: CycleQueries['retainDecisionInput'] = (input, inputDigest) =>
@@ -210,31 +221,67 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
     Effect.gen(function* () {
       // Capture once: another fiber may replace the slot while this query waits.
       const retained = retainedDecision
+      const retainedTuple =
+        retained !== undefined && retained.cycleId === cycleId && retained.tupleVersion !== undefined
+          ? retained
+          : undefined
+      const tupleGuardEnabled = retainedTuple !== undefined
+      const retainedTupleCycleId = retainedTuple?.cycleId ?? null
+      const retainedTupleDecisionHash = retainedTuple?.decisionHash ?? null
+      const retainedTupleVersion = retainedTuple?.tupleVersion ?? null
+      const retainedTupleDigest = retainedTuple?.digest ?? null
       yield* Effect.annotateCurrentSpan({
         'bayn.cycle.decision-read.retained_available': retained !== undefined,
         'bayn.cycle.decision-read.retained_wire_bytes': retained?.bytes ?? 0,
+        'bayn.cycle.decision-read.tuple_guard_available': tupleGuardEnabled,
       })
       const rows = yield* sql<Record<string, unknown>>`
       WITH decision_read AS MATERIALIZED (
         SELECT
-          document,
-          encode(sha256(convert_to(document::text, 'UTF8')), 'hex') AS document_digest,
+          stored.decision_hash,
+          tv.tuple_version,
+          CASE
+            WHEN ${tupleGuardEnabled}::boolean
+              AND stored.cycle_id = ${retainedTupleCycleId}::text
+              AND stored.decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
+              AND tv.tuple_version = ${retainedTupleVersion}::text
+            THEN ${retainedTupleDigest}::text
+            ELSE encode(sha256(convert_to(stored.document::text, 'UTF8')), 'hex')
+          END AS document_digest,
+          CASE
+            WHEN ${tupleGuardEnabled}::boolean
+              AND stored.cycle_id = ${retainedTupleCycleId}::text
+              AND stored.decision_hash IS NOT DISTINCT FROM ${retainedTupleDecisionHash}::text
+              AND tv.tuple_version = ${retainedTupleVersion}::text
+            THEN NULL
+            ELSE stored.document
+          END AS document,
           paper_cycle_completion_evidence_matches(
-            cycle_id,
-            decision_hash,
+            stored.cycle_id,
+            stored.decision_hash,
             ${databaseClock.now}
           ) AS execution_completion_evidence_matches,
           paper_cycle_generation_is_superseded(
-            cycle_id,
-            decision_hash
+            stored.cycle_id,
+            stored.decision_hash
           ) AS execution_generation_is_superseded
-        FROM autonomous_cycle_shadow_decisions
-        WHERE cycle_id = ${cycleId}
+        FROM autonomous_cycle_shadow_decisions AS stored
+        CROSS JOIN LATERAL (
+          SELECT
+            stored.tableoid::text || ':' ||
+            pg_relation_filenode(stored.tableoid)::text || ':' ||
+            stored.ctid::text || ':' ||
+            stored.xmin::text || ':' ||
+            stored.cmin::text AS tuple_version
+        ) AS tv
+        WHERE stored.cycle_id = ${cycleId}
       )
       SELECT
         CASE WHEN document_digest = ${retained?.digest ?? null} THEN NULL ELSE document END AS document,
         COALESCE(document_digest = ${retained?.digest ?? null}, false) AS matches_retained_document,
         document_digest,
+        decision_hash,
+        tuple_version,
         execution_completion_evidence_matches,
         execution_generation_is_superseded
       FROM decision_read
@@ -251,6 +298,27 @@ export const makeCycleQueries = (sql: PgClient.PgClient, clock?: CycleStoreClock
               : yield* Effect.fromResult(decodeCycleDecisionDocument(row.document))
           if (!row.matches_retained_document) {
             yield* retainDecisionInput(document, row.document_digest)
+            if (retainedDecision !== undefined && retainedDecision.digest === row.document_digest) {
+              retainedDecision = {
+                ...retainedDecision,
+                cycleId,
+                decisionHash: row.decision_hash,
+                tupleVersion: row.tuple_version,
+              }
+            }
+          } else if (
+            retained !== undefined &&
+            retainedDecision === retained &&
+            (retained.cycleId !== cycleId ||
+              retained.decisionHash !== row.decision_hash ||
+              retained.tupleVersion !== row.tuple_version)
+          ) {
+            retainedDecision = {
+              ...retained,
+              cycleId,
+              decisionHash: row.decision_hash,
+              tupleVersion: row.tuple_version,
+            }
           }
           return attachCycleDecisionStoreEvidence(document, {
             executionCompletionEvidenceMatches: row.execution_completion_evidence_matches,

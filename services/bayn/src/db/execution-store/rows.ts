@@ -53,6 +53,30 @@ export const CurrentOrderVersionRow = Schema.Struct({
 })
 export type CurrentOrderVersionRow = typeof CurrentOrderVersionRow.Type
 
+export const CompleteHistoryFingerprintRow = Schema.Tuple([
+  Schema.Struct({
+    tables_fp: Schema.String,
+    orders_fp: Schema.String,
+    fills_fp: Schema.String,
+    tx_fp: Schema.String,
+    rcpt_fp: Schema.String,
+    events_fp: Schema.String,
+  }),
+])
+export type CompleteHistoryFingerprintRow = (typeof CompleteHistoryFingerprintRow.Type)[0]
+
+export const CompleteHistorySteadyStateRow = Schema.Struct({
+  kind: Schema.Literals(['ORDER', 'FILL', 'FP']),
+  mismatch_key: Schema.NullOr(Schema.String),
+  tables_fp: Schema.NullOr(Schema.String),
+  orders_fp: Schema.NullOr(Schema.String),
+  fills_fp: Schema.NullOr(Schema.String),
+  tx_fp: Schema.NullOr(Schema.String),
+  rcpt_fp: Schema.NullOr(Schema.String),
+  events_fp: Schema.NullOr(Schema.String),
+})
+export type CompleteHistorySteadyStateRow = typeof CompleteHistorySteadyStateRow.Type
+
 export const LastSequenceRow = Schema.Tuple([Schema.Struct({ last_sequence: Schema.String })])
 export const PositionCostRow = Schema.Tuple([
   Schema.Struct({ quantity_atoms: Schema.String, cost_micros: Schema.String }),
@@ -264,6 +288,14 @@ export const decodeEventRows = Schema.decodeUnknownEffect(Schema.Array(EventRow)
 export const decodeHistoryEventRows = Schema.decodeUnknownEffect(Schema.Array(HistoryEventRow), strictParseOptions)
 export const decodeCurrentOrderVersionRows = Schema.decodeUnknownEffect(
   Schema.Array(CurrentOrderVersionRow),
+  strictParseOptions,
+)
+export const decodeCompleteHistoryFingerprintRows = Schema.decodeUnknownEffect(
+  CompleteHistoryFingerprintRow,
+  strictParseOptions,
+)
+export const decodeCompleteHistorySteadyStateRows = Schema.decodeUnknownEffect(
+  Schema.Array(CompleteHistorySteadyStateRow),
   strictParseOptions,
 )
 

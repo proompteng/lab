@@ -1435,10 +1435,12 @@ describe('intraday shadow decision', () => {
           expect(boundReads.at(-1)?.[0]?.['document']).toBeNull()
           expect(boundReads.at(-1)?.[0]?.['matches_retained_document']).toBe(true)
           const projectedRows: ReadonlyArray<Record<string, unknown>>[] = []
+          const readStatements: Statement<Record<string, unknown>>[] = []
           const observedSql = new Proxy(sql, {
             apply(target, receiver, args) {
               const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, args)
               if (statement.compile()[0] === 'clock_timestamp()') return statement
+              if (statement.compile()[0].includes('WITH decision_read')) readStatements.push(statement)
               return statement.pipe(Effect.tap((rows) => Effect.sync(() => projectedRows.push(rows))))
             },
           })
@@ -1452,6 +1454,13 @@ describe('intraday shadow decision', () => {
           expect(projectedRows[0]?.[0]?.['matches_retained_document']).toBe(false)
           expect(projectedRows[1]?.[0]?.['document']).toBeNull()
           expect(projectedRows[1]?.[0]?.['matches_retained_document']).toBe(true)
+          const warmStatement = readStatements[1]
+          expect(warmStatement).toBeDefined()
+          if (warmStatement !== undefined) {
+            const [warmQuery, warmParams] = warmStatement.compile()
+            expect(warmParams[0]).toBe(true)
+            expect(warmQuery).toContain('pg_relation_filenode')
+          }
           expect(yield* queries.selectDecisionDocuments(hash('0'))).toEqual([])
           yield* sql.withTransaction(
             Effect.gen(function* () {
