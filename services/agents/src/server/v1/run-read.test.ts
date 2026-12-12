@@ -110,15 +110,65 @@ describe.each([
 ])('$key identity and lifecycle', ({ key, read }) => {
   const request = new Request('http://agents.local/read')
 
-  it('rejects a successful replacement before reading telemetry or storing its result', async () => {
+  it.each(['Running', 'Succeeded'])(
+    'rejects replacement in phase %s before reading telemetry or writing',
+    async (phase) => {
+      const f = cancellationFixture()
+      f.setResource({
+        metadata: { name: 'agent-run-1', namespace: 'agents', uid: 'other-uid' },
+        status: { phase },
+      })
+      const response = await read('record-1', request, f.deps)
+      expect(response.status).toBe(409)
+      expect(f.store.updateAgentRunDetails).not.toHaveBeenCalled()
+    },
+  )
+
+  it('does not replace terminal evidence with an older observation', async () => {
     const f = cancellationFixture()
-    f.setResource({
-      metadata: { name: 'agent-run-1', namespace: 'agents', uid: 'other-uid' },
-      status: { phase: 'Succeeded' },
-    })
+    const payload = { resource: { metadata: { uid: 'original-uid' }, status: { phase: 'Succeeded', result: 42 } } }
+    await f.store.updateAgentRunDetails({ id: 'record-1', status: 'Succeeded', payload })
+    const response = await read('record-1', request, f.deps)
+    expect(await response.json()).toMatchObject({ [key]: { status: 'Succeeded', payload } })
+    expect(f.record().payload).toEqual(payload)
+  })
+
+  it('surfaces conflicting terminal outcomes without rewriting the first result', async () => {
+    const f = cancellationFixture()
+    await f.store.updateAgentRunDetails({ id: 'record-1', status: 'Failed' })
+    f.setResource({ metadata: { uid: 'original-uid' }, status: { phase: 'Succeeded' } })
     const response = await read('record-1', request, f.deps)
     expect(response.status).toBe(409)
-    expect(f.store.updateAgentRunDetails).not.toHaveBeenCalled()
+    expect(f.record().status).toBe('Failed')
+  })
+
+  it('does not adopt a live resource by name alone', async () => {
+    const f = cancellationFixture()
+    await f.store.updateAgentRunDetails({ id: 'record-1', status: 'Pending', payload: {} })
+    const result = await read('record-1', request, f.deps)
+    expect(result.status).toBe(409)
+    expect(f.record().payload).toEqual({})
+  })
+
+  it('rejects a cancellation receipt for another UID after cleanup', async () => {
+    const f = cancellationFixture()
+    await f.store.updateAgentRunDetails({
+      id: 'record-1',
+      status: 'Cancelling',
+      payload: { ...f.record().payload, cancellation: { uid: 'other-uid' } },
+    })
+    f.setResource(null)
+    const result = await read('record-1', request, f.deps)
+    expect(result.status).toBe(409)
+    expect(f.record().status).toBe('Cancelling')
+  })
+
+  it('leaves an unbound submission pending', async () => {
+    const f = cancellationFixture()
+    await f.store.updateAgentRunDetails({ id: 'record-1', status: 'Pending', externalRunId: null, payload: {} })
+    const response = await read('record-1', request, f.deps)
+    expect(await response.json()).toMatchObject({ [key]: { status: 'Pending' }, resource: null })
+    expect(f.kube.get).not.toHaveBeenCalled()
   })
 
   it('reports an absent UID as unknown without claiming cancellation or losing its last observation', async () => {
@@ -220,6 +270,15 @@ describe('AgentRun cancellation and retained results', () => {
     expect(f.store.updateAgentRunDetails).not.toHaveBeenCalled()
   })
 
+  it('does not infer cancellation from an already absent resource', async () => {
+    const f = cancellationFixture()
+    f.setResource(null)
+    const response = await cancelAgentRunHandler('record-1', request(), f.deps)
+    expect(response.status).toBe(409)
+    expect(f.record().payload.cancellation).toBeUndefined()
+    expect(f.kube.delete).not.toHaveBeenCalled()
+  })
+
   it('persists cancellation intent before deleting the matching UID and retains the record after cleanup', async () => {
     const f = cancellationFixture()
     const response = await cancelAgentRunHandler('record-1', request(), f.deps)
@@ -318,7 +377,7 @@ describe('run read v1 API', () => {
     const resource = {
       apiVersion: 'agents.proompteng.ai/v1alpha1',
       kind: 'AgentRun',
-      metadata: { name: 'agent-run-1', namespace: 'agents' },
+      metadata: { name: 'agent-run-1', namespace: 'agents', uid: 'original-uid' },
       status: { phase: 'Succeeded' },
     }
     const store = createStoreMock({
@@ -329,7 +388,7 @@ describe('run read v1 API', () => {
         provider: 'job',
         status: 'Running',
         externalRunId: 'agent-run-1',
-        payload: { request: { namespace: 'agents' } },
+        payload: { request: { namespace: 'agents' }, resource: { metadata: resource.metadata } },
         createdAt: now,
         updatedAt: now,
       })),

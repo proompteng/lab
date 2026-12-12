@@ -172,7 +172,6 @@ export type PrimitivesStore = {
     statuses?: string[] | null
     limit?: number | null
   }) => Promise<AgentRunRecord[]>
-  updateAgentRunStatus: (id: string, status: string, externalRunId?: string | null) => Promise<AgentRunRecord | null>
   updateAgentRunDetails: (input: UpdateRunDetailsInput) => Promise<AgentRunRecord | null>
   getAgentRunById: (id: string) => Promise<AgentRunRecord | null>
   getAgentRunByDeliveryId: (deliveryId: string) => Promise<AgentRunRecord | null>
@@ -213,7 +212,9 @@ export type PrimitivesStore = {
   ) => Promise<AgentRunRerunSubmissionRecord | null>
   getRunById: (
     id: string,
-  ) => Promise<{ kind: 'agent' | 'orchestration'; record: AgentRunRecord | OrchestrationRunRecord } | null>
+  ) => Promise<
+    { kind: 'agent'; record: AgentRunRecord } | { kind: 'orchestration'; record: OrchestrationRunRecord } | null
+  >
 }
 
 type PrimitivesStoreOptions = {
@@ -407,21 +408,6 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
     return toAgentRunRecord(existing)
   }
 
-  const updateAgentRunStatus: PrimitivesStore['updateAgentRunStatus'] = async (id, status, externalRunId) => {
-    await ready
-    const payload = await db
-      .updateTable('agent_runs')
-      .set({
-        status,
-        external_run_id: externalRunId ?? sql.ref('external_run_id'),
-        updated_at: sql`now()`,
-      })
-      .where('id', '=', id)
-      .returningAll()
-      .executeTakeFirst()
-    return payload ? toAgentRunRecord(payload) : null
-  }
-
   const updateAgentRunDetails: PrimitivesStore['updateAgentRunDetails'] = async (input) => {
     await ready
     const payloadJson = input.payload ? JSON.stringify(input.payload) : null
@@ -429,10 +415,10 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
     const reviewUpdate = ['needs_iteration', 'needs_human'].includes(input.status)
     const preserveTerminal = sql<boolean>`not ${reviewUpdate} and (
       status in ('needs_iteration', 'needs_human') or (
-        status in ('Succeeded', 'Failed', 'Cancelled') and (
-          ${input.status} not in ('Succeeded', 'Failed', 'Cancelled')
-          or (status in ('Succeeded', 'Failed') and ${input.status} = 'Cancelled')
-        )
+        status in ('Succeeded', 'Failed', 'Cancelled') and status <> ${input.status}
+        and (status = 'Cancelled' and payload #>> '{cancellation,uid}' = payload #>> '{resource,metadata,uid}'
+          and payload #>> '{resource,status,phase}' is distinct from 'Cancelled'
+          and ${input.status} in ('Succeeded', 'Failed')) is not true
       )
     )`
     const row = await db
@@ -886,9 +872,8 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
   }
 
   const getRunById: PrimitivesStore['getRunById'] = async (id) => {
-    await ready
-    const agentRun = await db.selectFrom('agent_runs').selectAll().where('id', '=', id).executeTakeFirst()
-    if (agentRun) return { kind: 'agent', record: toAgentRunRecord(agentRun) }
+    const agentRun = await getAgentRunById(id)
+    if (agentRun) return { kind: 'agent', record: agentRun }
     const orchestrationRun = await db
       .selectFrom('orchestration_runs')
       .selectAll()
@@ -903,7 +888,6 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
     close,
     createAgentRun,
     listAgentRuns,
-    updateAgentRunStatus,
     updateAgentRunDetails,
     getAgentRunById,
     getAgentRunByDeliveryId,
