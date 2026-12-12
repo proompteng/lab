@@ -46,7 +46,8 @@ export const entryEvaluationRequestFixture = (
       high:
         protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        protocol.schemaVersion === 'bayn.jev.protocol.v45'
+        protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+        protocol.schemaVersion === 'bayn.jev.protocol.v46'
           ? 115
           : protocol.schemaVersion === 'bayn.jev.protocol.v42'
             ? 113
@@ -71,14 +72,16 @@ export const entryEvaluationRequestFixture = (
             protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
             protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
             protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-            protocol.schemaVersion === 'bayn.jev.protocol.v45'
+            protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+            protocol.schemaVersion === 'bayn.jev.protocol.v46'
               ? allowances.quoteDriftBps
               : 0,
           maximumEntryLimitSlippageBps:
             protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
             protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
             protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-            protocol.schemaVersion === 'bayn.jev.protocol.v45'
+            protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+            protocol.schemaVersion === 'bayn.jev.protocol.v46'
               ? allowances.limitSlippageBps
               : 0,
         },
@@ -114,7 +117,8 @@ export const chartInferenceFixture = (input: EntryInferenceMaterial, at: string)
       input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
       input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
       input.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-      input.protocol.schemaVersion === 'bayn.jev.protocol.v45'
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+      input.protocol.schemaVersion === 'bayn.jev.protocol.v46'
       ? makeInitialChartStageRequest
       : retainedJevChartStages.makeInitialChartStageRequest)({
       chart,
@@ -258,7 +262,8 @@ export const chartAssessmentsFixture = (source: ChartDecisionSource, at = source
     source.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
     source.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
     source.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-    source.protocol.schemaVersion === 'bayn.jev.protocol.v45'
+    source.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+    source.protocol.schemaVersion === 'bayn.jev.protocol.v46'
       ? { makeInitialChartStageRequest, stagedChartAssessments }
       : retainedJevChartStages
   const initial = Result.getOrThrow(stages.makeInitialChartStageRequest(source))
@@ -355,7 +360,8 @@ export const entryCompletionFixture = (
     request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v42' &&
     request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v43' &&
     request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
-    request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v45'
+    request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
+    request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v46'
   )
     throw new Error('Expected fixture base outcome')
   const nativeChart = Result.getOrThrow(makeNativeChartEvidence(request.request.chartSource))
@@ -365,7 +371,8 @@ export const entryCompletionFixture = (
       request.request.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
       request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
       request.request.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v45'
+      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+      request.request.protocol.schemaVersion === 'bayn.jev.protocol.v46'
       ? stagedChartAssessments
       : retainedJevChartStages.stagedChartAssessments)(
       { chart: nativeChart, protocol: request.request.protocol, funding: request.request.funding },
@@ -437,7 +444,8 @@ export const stagedCheckpointFixture = (
   request.request.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
   request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
   request.request.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-  request.request.protocol.schemaVersion === 'bayn.jev.protocol.v45'
+  request.request.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+  request.request.protocol.schemaVersion === 'bayn.jev.protocol.v46'
     ? { makeInitialChartStageRequest }
     : retainedJevChartStages,
 ): Omit<StagedCheckpoint, 'terminals'> & {

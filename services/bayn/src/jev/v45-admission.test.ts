@@ -22,8 +22,8 @@ import { makeJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import {
   decodeJevProtocol,
-  defaultJevProtocolDocument,
   retainedJevProtocolV44Document,
+  retainedJevProtocolV45Document,
   type JevProtocolMaterial,
 } from './protocol'
 import { compileJevEntry } from './runtime'
@@ -47,7 +47,7 @@ import { makeInitialChartStageRequest, assessPreparedChart } from './staged-char
 import { stageResponseIdentity } from './staged-checkpoint'
 
 const makeStopFixture = (
-  protocol: JevProtocolMaterial = defaultJevProtocolDocument,
+  protocol: JevProtocolMaterial = retainedJevProtocolV45Document,
   supportLow = 97,
   displayedBidQuantityAtoms?: bigint,
 ) => {
@@ -96,7 +96,7 @@ const makeStopFixture = (
 
 describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
   test('v45 sets 45m holding horizon while retaining v44 at 15m and rejecting >60m or v44 >30m', () => {
-    const v45 = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+    const v45 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV45Document))
     const v44 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
     expect(v45.schemaVersion).toBe('bayn.jev.protocol.v45')
     expect(v45.horizonMinutes).toBe(45)
@@ -112,43 +112,43 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
     ).toBe(true)
     expect(
       Result.isFailure(
-        decodeJevProtocol({ ...defaultJevProtocolDocument, horizonMinutes: 61, maximumHoldingMinutes: 61 }),
+        decodeJevProtocol({ ...retainedJevProtocolV45Document, horizonMinutes: 61, maximumHoldingMinutes: 61 }),
       ),
     ).toBe(true)
     expect(
       Result.isFailure(
-        decodeJevProtocol({ ...defaultJevProtocolDocument, horizonMinutes: 15, maximumHoldingMinutes: 45 }),
+        decodeJevProtocol({ ...retainedJevProtocolV45Document, horizonMinutes: 15, maximumHoldingMinutes: 45 }),
       ),
     ).toBe(true)
   })
 
   test('Rule A: v45 enforces exact BigInt RR >= 1.20 on equity shorts and crypto while keeping equity longs at positive net target', () => {
-    expect(minimumProtectiveStopDistanceBps(defaultJevProtocolDocument)).toBe(15n)
+    expect(minimumProtectiveStopDistanceBps(retainedJevProtocolV45Document)).toBe(15n)
     // Exact boundary: gain * 5 >= loss * 6 -> 119_999 * 5 < 100_000 * 6, 120_000 * 5 === 100_000 * 6
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 119_999n, 100_000n, 'short')).toBe(
-      false,
-    )
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 120_000n, 100_000n, 'short')).toBe(
-      true,
-    )
-    expect(isShortPayoffFunded(defaultJevProtocolDocument, 119_999n, -100_000n)).toBe(false)
-    expect(isShortPayoffFunded(defaultJevProtocolDocument, 120_000n, -100_000n)).toBe(true)
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV45Document, MarketKind.Equity, 119_999n, 100_000n, 'short'),
+    ).toBe(false)
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV45Document, MarketKind.Equity, 120_000n, 100_000n, 'short'),
+    ).toBe(true)
+    expect(isShortPayoffFunded(retainedJevProtocolV45Document, 119_999n, -100_000n)).toBe(false)
+    expect(isShortPayoffFunded(retainedJevProtocolV45Document, 120_000n, -100_000n)).toBe(true)
     // Equity longs retain positive net target behavior (v44)
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 50_000n, 100_000n, 'long')).toBe(
-      true,
-    )
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV45Document, MarketKind.Equity, 50_000n, 100_000n, 'long'),
+    ).toBe(true)
     // Crypto keeps >= 1.20
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Crypto, 119_999n, 100_000n, 'long')).toBe(
-      false,
-    )
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Crypto, 120_000n, 100_000n, 'long')).toBe(
-      true,
-    )
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV45Document, MarketKind.Crypto, 119_999n, 100_000n, 'long'),
+    ).toBe(false)
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV45Document, MarketKind.Crypto, 120_000n, 100_000n, 'long'),
+    ).toBe(true)
     // Retained v44 still accepts sub-1.20 equity shorts
     expect(isShortPayoffFunded(retainedJevProtocolV44Document, 50_000n, -100_000n)).toBe(true)
 
     // Real proposal test: sub-1.20 resistance rejection is rejected in v45, admitted in v44
-    const subRatio = makeStopFixture(defaultJevProtocolDocument, 99.0, 250_000_000_000n)
+    const subRatio = makeStopFixture(retainedJevProtocolV45Document, 99.0, 250_000_000_000n)
     expect(Result.getOrThrow(makeShortEntryProposals(subRatio))).toEqual([])
     const v44SubRatio = makeStopFixture(retainedJevProtocolV44Document, 99.0)
     expect(Result.getOrThrow(makeShortEntryProposals(v44SubRatio)).map((p) => p.source.setup)).toContain(
@@ -157,10 +157,10 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
   })
 
   test('Rule B: v45 disables BASE_BREAKDOWN short proposals and preflight while preserving RESISTANCE_REJECTION', () => {
-    expect(allowsShortBaseBreakdown(defaultJevProtocolDocument)).toBe(false)
+    expect(allowsShortBaseBreakdown(retainedJevProtocolV45Document)).toBe(false)
     expect(allowsShortBaseBreakdown(retainedJevProtocolV44Document)).toBe(true)
 
-    const v45Input = makeStopFixture(defaultJevProtocolDocument, 97, 250_000_000_000n)
+    const v45Input = makeStopFixture(retainedJevProtocolV45Document, 97, 250_000_000_000n)
     const v45Proposals = Result.getOrThrow(makeShortEntryProposals(v45Input))
     expect(v45Proposals.map((p) => p.source.setup)).toEqual([ShortEntrySetup.ResistanceRejection])
 
@@ -182,7 +182,7 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
       Result.getOrThrow(
         mayHaveFundableShortSource({
           chart: baseOnlyChart,
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV45Document,
           bidMicros: 100_500_000n,
           askMicros: 100_520_000n,
           capitalMicros: '100000000000',
@@ -206,15 +206,15 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
   test('Rule C: v45 enforces G1 short displayed IEX bid-depth >= 90% at both proposal funding and execution compilation', () => {
     // At bid=100.50, allowances=5bp+5bp -> minEntry ~= 100.40 -> $20,000 / $100.40 = 199 shares target.
     // 90% of 199 = 179.1 -> 179 shares fails (< 90%), 180 shares passes (>= 90%), missing fails closed!
-    const missingBidDepth = makeStopFixture(defaultJevProtocolDocument, 97, undefined)
+    const missingBidDepth = makeStopFixture(retainedJevProtocolV45Document, 97, undefined)
     expect(Result.getOrThrow(makeShortEntryProposals(missingBidDepth))).toEqual([])
 
-    const thinBidDepth = makeStopFixture(defaultJevProtocolDocument, 97, 179_000_000_000n)
+    const thinBidDepth = makeStopFixture(retainedJevProtocolV45Document, 97, 179_000_000_000n)
     expect(Result.getOrThrow(makeShortEntryProposals(thinBidDepth))).toEqual([])
     expect(
       Result.getOrThrow(
         jevShortEntryEconomics({
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV45Document,
           symbol: 'AAPL',
           feeAt: '2026-11-13T15:00:00.000Z',
           bidMicros: 100_500_000n,
@@ -224,14 +224,14 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
       ),
     ).toBeNull()
 
-    const boundaryPass = makeStopFixture(defaultJevProtocolDocument, 97, 180_000_000_000n)
+    const boundaryPass = makeStopFixture(retainedJevProtocolV45Document, 97, 180_000_000_000n)
     expect(Result.getOrThrow(makeShortEntryProposals(boundaryPass)).map((p) => p.source.setup)).toEqual([
       ShortEntrySetup.ResistanceRejection,
     ])
 
     // Execution compilation (compileJevEntry) also fails closed via maximumSellQuantityAtoms='0'
     // (blocking target-planner with InsufficientSellLiquidity) if refreshed bidSize drops < 90%
-    const opening = Result.getOrThrow(shortNativeEntryFixture('jev-v45-bid-depth'))
+    const opening = Result.getOrThrow(shortNativeEntryFixture('jev-v45-bid-depth', retainedJevProtocolV45Document))
     const plan = opening.decision.exitPolicy.plans['AAPL']
     if (plan?.schemaVersion !== 'bayn.jev-short-funded-exit-plan.v1') throw new Error('Expected short plan')
     const plannedShares = Number(BigInt(plan.maximumQuantityAtoms) / 1_000_000_000n)
@@ -266,7 +266,7 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
         bidSize: { AAPL: thinShares },
         targetWeights: { AAPL: -0.2 },
         capitalMicros: '100000000000',
-        precision: defaultJevProtocolDocument.executionModel.precision,
+        precision: retainedJevProtocolV45Document.executionModel.precision,
         plans: { AAPL: plan },
         minimumBidDepthCoverageBps: 9_000,
       }),
@@ -403,8 +403,8 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
 
     const stopped = deriveSessionStoppedSides({ orders, fills, sessionDate: '2026-12-11' })
     expect(stopped).toEqual([
-      { symbol: 'AAPL', side: 'LONG' },
-      { symbol: 'NVDA', side: 'SHORT' },
+      { symbol: 'AAPL', side: 'LONG', stoppedAt: '2026-12-11T15:20:00.000Z' },
+      { symbol: 'NVDA', side: 'SHORT', stoppedAt: '2026-12-11T15:09:12.000Z' },
     ])
     expect(isSideInPostStopCooldown(stopped, 'NVDA', 'SHORT')).toBe(true)
     expect(isSideInPostStopCooldown(stopped, 'NVDA', 'LONG')).toBe(false)
@@ -421,7 +421,7 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
       JevPurpose.Entry,
       undefined,
       accountId,
-      defaultJevProtocolDocument,
+      retainedJevProtocolV45Document,
       undefined,
       undefined,
       undefined,
@@ -527,7 +527,7 @@ describe('bayn.jev.protocol.v45 protocol and admission gates', () => {
     }
 
     // Case 4: Defense-in-depth in selectJevEntryCandidates also blocks a stopped-out side
-    const normalOpening = Result.getOrThrow(shortNativeEntryFixture('jev-v45-defense'))
+    const normalOpening = Result.getOrThrow(shortNativeEntryFixture('jev-v45-defense', retainedJevProtocolV45Document))
     const blockedPortfolio = Result.getOrThrow(
       decodeJevPortfolio({
         purpose: JevPurpose.Entry,

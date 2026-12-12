@@ -406,6 +406,7 @@ const hashJevBatchQuestionSet = (
       const input = candidate.request.request
       const { protocol } = input
       const usesBoxes =
+        protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
         protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
@@ -432,7 +433,8 @@ const hashJevBatchQuestionSet = (
             : protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
                 protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
                 protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-                protocol.schemaVersion === 'bayn.jev.protocol.v45'
+                protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+                protocol.schemaVersion === 'bayn.jev.protocol.v46'
               ? {
                   ...symmetricEntryJudgmentPolicy,
                   model: protocol.model,

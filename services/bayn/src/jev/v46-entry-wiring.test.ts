@@ -19,7 +19,7 @@ import {
 } from './entry-sizing'
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { makeJevObservation } from './observation'
-import { defaultJevProtocolDocument, jevBehaviorHash } from './protocol'
+import { retainedJevProtocolV45Document, jevBehaviorHash } from './protocol'
 import {
   defaultEntrySizingMode,
   defaultRiskParitySizingPolicy,
@@ -202,7 +202,7 @@ const makeCompiledEntryFixture = (overrides: {
   readonly quoteEventAt?: string
 }) => {
   const fixture = nativeJevFixture(undefined, undefined, undefined, {
-    ...defaultJevProtocolDocument,
+    ...retainedJevProtocolV45Document,
     candidateSymbols: ['AAPL'],
   })
   const retained = nativeJevDecisionEvidence(fixture)
@@ -267,14 +267,14 @@ const makeCompiledEntryFixture = (overrides: {
 
 describe('v45 bit-for-bit preservation regression proof', () => {
   test('bayn.jev.protocol.v45 retains exact parameterHash, protocolHash, behaviorHash, and default execution behavior', () => {
-    expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v45')
-    const parameterHash = Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument))
+    expect(retainedJevProtocolV45Document.schemaVersion).toBe('bayn.jev.protocol.v45')
+    const parameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV45Document))
     const protocolHash = Result.getOrThrow(
       makeStrategyProtocolHashResult({
         name: 'jev',
         behaviorHash: jevBehaviorHash,
         parameterHash,
-        parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+        parameterSchemaVersion: retainedJevProtocolV45Document.schemaVersion,
       }),
     )
     expect(parameterHash).toBe(EXPECTED_V45_PARAMETER_HASH)
@@ -319,7 +319,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
     const wideEcon = Result.getOrThrow(
       jevEntryEconomics({
         feeAt: wideChart.chart.windowEndAt,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         symbol: 'AAPL',
         bidMicros: 100_000_000n,
         askMicros: 100_020_000n,
@@ -333,7 +333,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
         chart: wideChart.chart,
         assessments: wideChart.assessments,
         economics: wideEcon,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         bidMicros: 100_000_000n,
       }),
     )
@@ -342,7 +342,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
         chart: wideChart.chart,
         assessments: wideChart.assessments,
         economics: wideEcon,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         bidMicros: 100_000_000n,
         capitalMicros,
         sizingMode: { mode: 'risk-parity' },
@@ -367,7 +367,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
         chart: tightChart.chart,
         assessments: tightChart.assessments,
         economics: wideEcon,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         bidMicros: 100_000_000n,
         capitalMicros,
         sizingMode: { mode: 'risk-parity' },
@@ -383,7 +383,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
           chart: wideChart.chart,
           assessments: wideChart.assessments,
           economics: wideEcon,
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV45Document,
           bidMicros: 100_000_000n,
           sizingMode: { mode: 'risk-parity' },
         }),
@@ -518,7 +518,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
       makeShortEntryProposals({
         chart: wideShort.chart,
         assessments: wideShort.assessments,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         bidMicros: 100_000_000n,
         askMicros: 100_020_000n,
         capitalMicros,
@@ -529,7 +529,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
       makeShortEntryProposals({
         chart: wideShort.chart,
         assessments: wideShort.assessments,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         bidMicros: 100_000_000n,
         askMicros: 100_020_000n,
         capitalMicros,
@@ -547,7 +547,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
     )
 
     // Short entry-sizing: thin bid-depth < 90% still zeroes allocation under risk-parity!
-    const opening = Result.getOrThrow(shortNativeEntryFixture('jev-v46-rp-short'))
+    const opening = Result.getOrThrow(shortNativeEntryFixture('jev-v46-rp-short', retainedJevProtocolV45Document))
     const shortPlan = opening.decision.exitPolicy.plans['AAPL']!
     const evaluatedShort = Result.getOrThrow(
       evaluateFundedSellSizing({
@@ -555,7 +555,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
         bidSize: { AAPL: 500 },
         targetWeights: { AAPL: -0.2 },
         capitalMicros,
-        precision: defaultJevProtocolDocument.executionModel.precision,
+        precision: retainedJevProtocolV45Document.executionModel.precision,
         plans: { AAPL: shortPlan },
         minimumBidDepthCoverageBps: 9_000,
         sizingMode: { mode: 'risk-parity', policy: defaultRiskParitySizingPolicy },
@@ -569,7 +569,7 @@ describe('v46 opt-in risk-parity sizing wiring (entry-sizing, proposals, and com
         bidSize: { AAPL: Math.max(1, Math.floor(fullTargetShares * 0.5)) },
         targetWeights: { AAPL: -0.2 },
         capitalMicros,
-        precision: defaultJevProtocolDocument.executionModel.precision,
+        precision: retainedJevProtocolV45Document.executionModel.precision,
         plans: { AAPL: shortPlan },
         minimumBidDepthCoverageBps: 9_000,
         sizingMode: { mode: 'risk-parity', policy: defaultRiskParitySizingPolicy },
@@ -585,7 +585,7 @@ describe('v46 opt-in trade-anchored entry pricing wiring (batch, proposals, comp
 
     // 1. Batch screening: 25 bps wide IEX spread is excluded in v45 default, admitted in opt-in trade-anchored mode
     const baseFixture = nativeJevFixture(undefined, undefined, undefined, {
-      ...defaultJevProtocolDocument,
+      ...retainedJevProtocolV45Document,
       candidateSymbols: ['AAPL'],
     })
     const latestAaplBar = baseFixture.snapshot.bars
@@ -680,7 +680,7 @@ describe('v46 opt-in trade-anchored entry pricing wiring (batch, proposals, comp
     const longEcon = Result.getOrThrow(
       jevEntryEconomics({
         feeAt: longChart.chart.windowEndAt,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         symbol: 'AAPL',
         bidMicros: 99_880_000n,
         askMicros: 100_130_000n,
@@ -693,7 +693,7 @@ describe('v46 opt-in trade-anchored entry pricing wiring (batch, proposals, comp
         chart: longChart.chart,
         assessments: longChart.assessments,
         economics: longEcon,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         bidMicros: 99_880_000n,
         capitalMicros,
         pricingMode: { mode: 'trade-anchored' },
@@ -712,7 +712,7 @@ describe('v46 opt-in trade-anchored entry pricing wiring (batch, proposals, comp
       makeShortEntryProposals({
         chart: shortChart.chart,
         assessments: shortChart.assessments,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         bidMicros: 99_880_000n,
         askMicros: 100_130_000n,
         capitalMicros,
@@ -732,7 +732,7 @@ describe('v46 opt-in trade-anchored entry pricing wiring (batch, proposals, comp
         chart: hairTriggerChart.chart,
         assessments: hairTriggerChart.assessments,
         economics: longEcon,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV45Document,
         bidMicros: 99_880_000n,
         capitalMicros,
         pricingMode: { mode: 'trade-anchored' },
@@ -813,7 +813,9 @@ describe('v46 opt-in trade-anchored entry pricing wiring (batch, proposals, comp
     })
 
     // 4. SHORT (RESISTANCE_REJECTION) combined trade-anchored + risk-parity compileJevEntry on wide 25 bps IEX spread
-    const shortOpening = Result.getOrThrow(shortNativeEntryFixture('jev-v46-short-combined'))
+    const shortOpening = Result.getOrThrow(
+      shortNativeEntryFixture('jev-v46-short-combined', retainedJevProtocolV45Document),
+    )
     const shortBar = shortOpening.snapshot.bars
       .filter((bar) => bar.symbol === 'AAPL')
       .toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))

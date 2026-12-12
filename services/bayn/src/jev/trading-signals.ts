@@ -37,9 +37,16 @@ import {
 import { prepareJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import { isOwnedJevObservation, reproduceJevCandidateObservation, type OwnedJevObservation } from './observation'
 import { JevPurpose, type JevPortfolio } from './portfolio'
-import { isJevProtocolV45, type JevProtocol, type RetainedVisualJevProtocolSchema } from './protocol'
+import {
+  hasPostStopCooldownProtocol,
+  hasShortBidDepthGateProtocol,
+  isJevProtocolV45,
+  isJevProtocolV46,
+  type JevProtocol,
+  type RetainedVisualJevProtocolSchema,
+} from './protocol'
 import { jevEntryEconomics } from './entry-economics'
-import { symbolPostStopCooldownSides } from './session-stop-cooldown'
+import { postStopCooldownWindowForProtocol, symbolPostStopCooldownSides } from './session-stop-cooldown'
 import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-context'
 import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
@@ -246,6 +253,8 @@ export const jevTradeAnchoredQuoteExclusion = (input: {
     const quote = snapshot.latestQuotes[symbol]
     if (quote === undefined) return JevEntryExclusion.Spread
     if (quote.bidSize <= 0 || quote.askSize <= 0) return JevEntryExclusion.DisplayedSize
+    // Tight quotes within the normal flat spread cap pass natively without requiring a fresh trade print.
+    if ((yield* jevEntryQuoteExclusion(quote, policy?.baselineFlatSpreadCapBps)) === null) return null
     const index = signalIndexFor(snapshot)
     const latestTrade = indexedLatestTrades(snapshot, index).get(symbol)
     if (latestTrade === undefined) return JevEntryExclusion.Spread
@@ -601,13 +610,21 @@ export const jevTradingSignalRequestMaterial = (
       capitalMicros: native.portfolio.brokerState.account.equityMicros,
     })
     const v45 = isJevProtocolV45(native.protocol)
-    const cooldownSides = v45 ? symbolPostStopCooldownSides(native.portfolio.sessionStoppedSides, symbol) : []
+    const v46 = isJevProtocolV46(native.protocol)
+    const cooldownSides = hasPostStopCooldownProtocol(native.protocol)
+      ? symbolPostStopCooldownSides(
+          native.portfolio.sessionStoppedSides,
+          symbol,
+          postStopCooldownWindowForProtocol(native.protocol, snapshot.manifest.observedAt),
+        )
+      : []
     const shortEligible =
       (native.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
         native.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
         native.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
         native.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        v45) &&
+        v45 ||
+        v46) &&
       !cooldownSides.includes('SHORT') &&
       equityClockSession(snapshot.manifest.observedAt) === 'regular' &&
       equityShortIsEligible(
@@ -617,12 +634,36 @@ export const jevTradingSignalRequestMaterial = (
         snapshot.manifest.observedAt,
       )
     const displayedBidQuantityAtoms =
-      v45 && shortEligible
+      hasShortBidDepthGateProtocol(native.protocol) && shortEligible
         ? (yield* quantityFromNumber(candidate.state.quote.bidSize).pipe(
             Result.mapError(
               (cause) => new JevContractError({ message: 'Short displayed bid quantity is invalid', cause }),
             ),
           )).toString()
+        : undefined
+    const latestQuote = snapshot.latestQuotes[symbol]
+    const latestTrade = indexedLatestTrades(snapshot, index).get(symbol)
+    const tradeAnchoredContext =
+      v46 &&
+      instrumentMarket(symbol) === MarketKind.Equity &&
+      latestQuote !== undefined &&
+      latestTrade !== undefined &&
+      (yield* jevEntryQuoteExclusion(latestQuote)) === JevEntryExclusion.Spread
+        ? {
+            feed: snapshot.manifest.feed,
+            observedAt: snapshot.manifest.observedAt,
+            quote: {
+              bidPriceMicros: candidate.prices.bid.toString(),
+              askPriceMicros: candidate.prices.ask.toString(),
+              eventAt: latestQuote.eventAt,
+              ...(latestQuote.ingestedAt === undefined ? {} : { ingestedAt: latestQuote.ingestedAt }),
+            },
+            freshTrade: {
+              priceMicros: (yield* priceNumberToMicros(latestTrade.price, 'trade', 'NEAREST')).toString(),
+              eventAt: latestTrade.eventAt,
+              ...(latestTrade.ingestedAt === undefined ? {} : { ingestedAt: latestTrade.ingestedAt }),
+            },
+          }
         : undefined
     const webullContext = yield* indexedWebullEntryContext(snapshot, index, symbol)
     return {
@@ -655,6 +696,7 @@ export const jevTradingSignalRequestMaterial = (
             }
           : {}),
         ...(cooldownSides.length > 0 ? { postStopCooldownSides: cooldownSides } : {}),
+        ...(tradeAnchoredContext === undefined ? {} : { tradeAnchoredContext }),
       },
       numericalState: {
         schemaVersion: native.protocol.inputDefinition,
@@ -793,8 +835,12 @@ const batchFromObservation = (
         planVersion === JevBatchPlanVersion.Ablation ? EntryAblationSelection.LowestModeledLoss : null,
       )
       if (observation.portfolio.purpose === JevPurpose.Entry) {
-        if (isJevProtocolV45(protocol)) {
-          const cooldownSides = symbolPostStopCooldownSides(observation.portfolio.sessionStoppedSides, symbol)
+        if (hasPostStopCooldownProtocol(protocol)) {
+          const cooldownSides = symbolPostStopCooldownSides(
+            observation.portfolio.sessionStoppedSides,
+            symbol,
+            postStopCooldownWindowForProtocol(protocol, snapshot.manifest.observedAt),
+          )
           const longBlocked = cooldownSides.includes('LONG')
           const shortAvailable =
             !cooldownSides.includes('SHORT') &&
@@ -810,19 +856,23 @@ const batchFromObservation = (
               symbol,
               status: JevCandidatePlanStatus.Excluded,
               reason: JevEntryExclusion.PostStopCooldown,
-              message: 'Symbol already experienced a protective stop-out in this session for all eligible directions',
+              message: isJevProtocolV46(protocol)
+                ? 'Symbol is within its post-stop cooldown window for all eligible directions'
+                : 'Symbol already experienced a protective stop-out in this session for all eligible directions',
             })
             continue
           }
         }
         const quote = snapshot.latestQuotes[symbol]
         if (quote !== undefined) {
+          const effectivePricingMode: EntryPricingMode | undefined =
+            pricingMode ?? (isJevProtocolV46(protocol) ? { mode: 'trade-anchored' } : undefined)
           const entryExclusion =
-            pricingMode?.mode === 'trade-anchored' && instrumentMarket(symbol) === MarketKind.Equity
+            effectivePricingMode?.mode === 'trade-anchored' && instrumentMarket(symbol) === MarketKind.Equity
               ? yield* jevTradeAnchoredQuoteExclusion({
                   snapshot,
                   symbol,
-                  ...(pricingMode.policy === undefined ? {} : { policy: pricingMode.policy }),
+                  ...(effectivePricingMode.policy === undefined ? {} : { policy: effectivePricingMode.policy }),
                 })
               : yield* jevEntryQuoteExclusion(quote)
           if (entryExclusion !== null) {
