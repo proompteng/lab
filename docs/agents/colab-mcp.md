@@ -6,6 +6,11 @@ The standard `codex` and `google` AgentProviders start `colab-mcp-bridge` as a s
 AgentRun, Agent, and AgentProvider before forwarding requests to the
 [hosted Colab MCP server](https://developers.google.com/colab/api/reference/mcp).
 
+`mcpAdditionalRunnerBindings` maps an additional namespace's provider names to their service account names.
+Colab and Auto Ontology use this same list for gateway ingress, read-only owner lookups, and token checks.
+The private `agy-ultra` Agent uses an audience-bound token for each tool. Colab credentials stay with its gateway.
+The runner uses its personal Ultra sign-in for model calls.
+
 ## Activation
 
 1. Enable the Colab API and hosted MCP access for the quota project (`proompteng`). Use a Google user
@@ -27,13 +32,41 @@ preconditions such as accelerator stockouts from deadlines, authentication failu
 limits. `GATEWAY_RUNTIME_LIMIT` means the gateway's concurrency cap; `UPSTREAM_ERROR` means the
 gateway did not recognize a more specific cause.
 
+## Shared quota and uploads
+
+In the Agents deployment, all ten runtimes share one Google user and two independent rolling
+62-second windows: two `create_runtime` starts and seven `execute_code` starts. These are not
+per-runtime quotas. During sustained uploads Google rejected calls after about seven successes
+per minute, well before the old 36-start ceiling. Treat seven as a measured operating point, not
+a guaranteed Google quota. Check `upstream429s` on gateway audit events (including recovered calls)
+before tuning it. Adding replicas would multiply uncoordinated dispatches.
+
+The gateway rotates between waiting AgentRuns and preserves arrival order within each run's
+queue. It acquires OAuth credentials at dispatch and does not hold the queue while code runs.
+Ten simultaneous creates need four full windows (248 seconds) before the last pair starts. Allow
+300 seconds for admission, including any retry waits, plus 630 seconds for execution. The stdio
+bridge and provider timeouts are 960 and 990 seconds respectively.
+
+A Google HTTP 429 pauses the affected queue for `Retry-After` or one window if absent. Only
+`execute_code` requeues automatically, at most twice, with unchanged arguments. The gateway
+does not replay a timeout, a server error, a kernel error or text mentioning rate limits.
+On exhaustion, check JSON-RPC `error.data.retryAfterSeconds` (also the HTTP `Retry-After`
+header). Resolve ambiguous executions before resubmitting code.
+
+The 4 MiB limit covers the **whole JSON-RPC request**; it is not a guarantee that Colab will
+accept a cell of that size. Compress before Base64 encoding, use the largest chunk verified
+for the target workload, write at absolute offsets, and verify the final SHA-256. Do not
+pipeline dependent cells. Budget the lease for the whole wave: ten 17 MiB uploads at 180 KiB
+per chunk require 970 starts, over two hours at the shared rate. If the lease cannot cover
+that, reduce the payload or stagger uploads **before** provisioning GPUs.
+
 ## Runtime cap, isolation, and network scope
 
 Use `list_runtimes` before creating a runtime. Use separate sessions for isolated kernels and clean up
 unused sessions and runtimes. The gateway deterministically prefixes created `runtimeId` values with
 `run-<sha256(namespace/agentRun/agentRunUid)[0:12]>-`, rejects runtime and session tool calls targeting resources
 outside the verified AgentRun's prefix, filters `list_runtimes` to the caller's own runtimes, and strips
-`connectionInfo` and proxy token fields from runtime responses. The five-runtime limit applies to the
+`connectionInfo` and proxy token fields from runtime responses. The runtime limit applies to the
 shared Colab identity across all callers, not to each AgentRun. The gateway counts listed runtimes and
 creations not yet visible to Colab's list endpoint. If creation is unconfirmed, check `list_runtimes`
 before retrying. A reservation is released after the runtime is observed, a deletion is confirmed, or

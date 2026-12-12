@@ -6,7 +6,7 @@ import type { HooksProvider } from '@restatedev/restate-sdk'
 import { openTelemetryHook } from '@restatedev/restate-sdk-opentelemetry'
 import { Effect, Tracer } from 'effect'
 
-import { decodeOtlpTraceEndpoint, type TelemetryRuntimeOptions } from '../telemetry'
+import { decodeOtlpTraceEndpoint, type TelemetryRuntimeOptions, traceResourceAttributes } from '../telemetry'
 
 export interface TraceContextHeaders {
   readonly traceparent?: string
@@ -59,14 +59,13 @@ const configuredTelemetry = (options: TelemetryRuntimeOptions, endpoint: string)
     scheduledDelayMillis: 1_000,
     exportTimeoutMillis: 3_000,
   })
+  const resourceAttributes = traceResourceAttributes(options)
+  const serviceVersion = options.serviceVersion ?? resourceAttributes['bayn.execution_build.source_revision']
   const provider = new NodeTracerProvider({
     resource: resourceFromAttributes({
+      ...resourceAttributes,
       'service.name': options.serviceName,
-      'service.namespace': 'bayn',
-      ...(options.serviceVersion === undefined ? {} : { 'service.version': options.serviceVersion }),
-      ...(options.environment === undefined ? {} : { 'deployment.environment.name': options.environment }),
-      ...(options.namespace === undefined ? {} : { 'k8s.namespace.name': options.namespace }),
-      ...(options.instanceId === undefined ? {} : { 'service.instance.id': options.instanceId }),
+      ...(serviceVersion === undefined ? {} : { 'service.version': serviceVersion }),
     }),
     spanProcessors: [processor],
   })
@@ -74,7 +73,7 @@ const configuredTelemetry = (options: TelemetryRuntimeOptions, endpoint: string)
   return {
     hooks: [
       openTelemetryHook({
-        tracer: provider.getTracer('bayn-restate-execution', options.serviceVersion),
+        tracer: provider.getTracer('bayn-restate-execution', serviceVersion),
         runSpans: true,
         suppressSpanEventsDuringReplay: true,
         additionalAttemptAttributes: { 'service.namespace': 'bayn' },

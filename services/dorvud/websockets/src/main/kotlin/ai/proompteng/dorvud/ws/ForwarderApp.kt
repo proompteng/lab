@@ -44,6 +44,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -446,8 +447,10 @@ class ForwarderApp(
           jobs +=
             launch {
               while (isActive) {
+                val startedAtMs = nowMs()
                 pollLatestMarketData(producer)
-                delay(latest.pollIntervalMs)
+                val remainingMs = latestPollDelayMs(latest.pollIntervalMs, startedAtMs, nowMs())
+                if (remainingMs > 0) delay(remainingMs) else yield()
               }
             }
         }
@@ -559,6 +562,7 @@ class ForwarderApp(
   ) {
     var attempt = 0
     while (scope.isActive) {
+      var proxyTunnelRetry = false
       try {
         ensureKafkaReady(producer, feed)
         streamMarketDataSession(producer, feed, symbolsTracker) {
@@ -585,6 +589,7 @@ class ForwarderApp(
           metrics.recordWsConnectError(errorClass)
           metrics.recordMarketDataWsConnectError(feed.config.feed, errorClass)
           recordFeedError(feed, errorClass)
+          proxyTunnelRetry = errorClass == ReadinessErrorClass.AlpacaProxyTunnel
         }
         logger.warn(e) { "alpaca ws session ended feed=${feed.config.feed}" }
       } finally {
@@ -592,6 +597,9 @@ class ForwarderApp(
       }
 
       if (!scope.isActive) break
+      if (proxyTunnelRetry && feed.config.core) {
+        notReadyLivenessGate.recordMarketDataTunnelRetry(currentReadinessGates())
+      }
       attempt += 1
       metrics.reconnects.increment()
       metrics.recordMarketDataReconnect(feed.config.feed)
@@ -1293,16 +1301,35 @@ class ForwarderApp(
   }
 
   internal suspend fun pollLatestMarketData(producer: KafkaProducer<String, String>) {
-    latestMarketData?.poll(coreMarketDataFeed.sequence::next) { envelope ->
-      val topic = requireNotNull(coreMarketDataFeed.config.topicFor(envelope.channel))
-      recordLag(envelope, coreMarketDataFeed)
-      val delivered = CompletableDeferred<Unit>()
-      runInterruptible(Dispatchers.IO) {
-        sendKafka(producer, topic, envelope, onCompletion = { error ->
-          if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
-        })
+    latestMarketData?.pollBatch(coreMarketDataFeed.sequence::next) { envelopes, onAcknowledged ->
+      // Enqueue all envelopes for the channel before awaiting broker acks so Kafka batches across partitions
+      // in a single linger window instead of paying KAFKA_LINGER_MS serially per symbol.
+      val deliveries = ArrayList<Pair<Envelope<JsonElement>, CompletableDeferred<Unit>>>(envelopes.size)
+      for (envelope in envelopes) {
+        currentCoroutineContext().ensureActive()
+        val topic = requireNotNull(coreMarketDataFeed.config.topicFor(envelope.channel))
+        recordLag(envelope, coreMarketDataFeed)
+        val delivered = CompletableDeferred<Unit>()
+        runInterruptible(Dispatchers.IO) {
+          sendKafka(producer, topic, envelope, onCompletion = { error ->
+            if (error == null) delivered.complete(Unit) else delivered.completeExceptionally(error)
+          })
+        }
+        currentCoroutineContext().ensureActive()
+        deliveries += envelope to delivered
       }
-      delivered.await()
+      var firstFailure: Throwable? = null
+      for ((envelope, delivered) in deliveries) {
+        try {
+          delivered.await()
+          onAcknowledged(envelope)
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Throwable) {
+          if (firstFailure == null) firstFailure = error
+        }
+      }
+      if (firstFailure != null) throw firstFailure
     }
   }
 

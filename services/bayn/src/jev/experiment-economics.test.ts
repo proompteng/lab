@@ -4,6 +4,7 @@ import { NodeServices } from '@effect/platform-node'
 import { Effect, FileSystem, Result, Schema } from 'effect'
 import { IsoDateSchema } from '../schemas'
 import type { ReplayBrokerFill } from '../intraday-replay/broker'
+import { AssetClass, OrderType } from '../broker/alpaca/model'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { jevEvaluationCommand } from '../jev-evaluation-command'
@@ -12,6 +13,13 @@ import { calculateReplayInferenceCosts } from '../intraday-replay/inference-cost
 import { applyReplayFill, createReplayLedger } from '../intraday-replay/ledger'
 import { retainedReplayFixture } from '../testing/retained-replay-fixture'
 import { BacktestComparisonInputSchema, BacktestIssue } from '../intraday-replay/backtest'
+import { replayEntrySizingControlSchemaVersion } from '../target-planner/entry-sizing-control'
+import {
+  frozenFreshAnchorDefinitionSha256,
+  frozenFreshAnchorEffectiveFromLocalTime,
+  frozenFreshAnchorTimeZone,
+  replayFreshAnchorControlSchemaVersion,
+} from '../target-planner/fresh-anchor-control'
 import { replayTestInstruments } from '../testing/replay-instruments'
 import { nativeJevFixture, nativeJevInference } from './native.test-support'
 import { makeJevTradingSignalRequest } from './trading-signals'
@@ -388,7 +396,7 @@ const nativeReportFixture = (instructions = jevInstructions, run = 'a') => {
     reconciledExecutionPnlAfterCostsMicros: ledger.netRealizedPnlAfterCostsMicros,
     reconciledNetPnlAfterCostsMicros: String(net),
     dataCostMicros: '10',
-    brokerState: { ledger },
+    brokerState: { ledger, orders: [] },
     sessions: [
       {
         sessionDate: '2026-09-04',
@@ -644,13 +652,30 @@ test('interrupted and defective calls retain consumed budget and incomplete cost
     }
 })
 
+test('historical reports with active equity stops and quote-only execution cannot qualify', () => {
+  const report = nativeReportFixture()
+  const order = { assetClass: AssetClass.UsEquity, orderType: OrderType.StopLimit }
+  const withOrder = (fields: typeof order & { readonly firstArrivedAt?: string }) =>
+    Result.getOrThrow(
+      project(reseal({ ...report, brokerState: { ...report.brokerState, orders: [{ order: fields }] } })),
+    )
+  expect(withOrder(order).rows[0]?.complete).toBe(true)
+  const active = withOrder({ ...order, firstArrivedAt: '2026-09-04T14:00:00.000Z' })
+  expect(active.issues).toContain(BacktestIssue.MissingEquityStopEvidence)
+  expect(active.rows[0]).toMatchObject({ complete: false, netMicros: null })
+  expect(active.knownNetPnlMicros).toBe(Result.getOrThrow(project(report)).knownNetPnlMicros)
+})
+
 test('changed native report bytes, cash, costs and response identities fail instead of scoring', () => {
   const report = nativeReportFixture()
   const changed = [
     { ...report, reportHash: '0'.repeat(64) },
     reseal({ ...report, comparisonInputHash: '0'.repeat(64) }),
     reseal({ ...report, build: { ...report.build, strategyParameterHash: '0'.repeat(64) } }),
-    reseal({ ...report, brokerState: { ledger: { ...report.brokerState.ledger, cashMicros: '10000000000' } } }),
+    reseal({
+      ...report,
+      brokerState: { ...report.brokerState, ledger: { ...report.brokerState.ledger, cashMicros: '10000000000' } },
+    }),
     reseal({
       ...report,
       inference: { ...report.inference, costs: { ...report.inference.costs, knownCostMicros: '0' } },
@@ -883,3 +908,47 @@ test('comparison command reads complete digest-bound native files above 256 MiB 
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 }, 15_000)
+
+test('instruction-variant economics reject native reports bound to replay entrySizingControl', () => {
+  const baseline = nativeReportFixture()
+  expect(Result.isSuccess(project(baseline))).toBe(true)
+  const { reportHash: _reportHash, comparisonInputHash: _comparisonHash, comparisonInput, ...rest } = baseline
+  const controlledComparisonInput = Schema.decodeUnknownSync(BacktestComparisonInputSchema)({
+    ...comparisonInput,
+    entrySizingControl: {
+      schemaVersion: replayEntrySizingControlSchemaVersion,
+      timeZone: 'America/New_York',
+      sessions: [{ sessionDate: '2026-09-04', effectiveFromLocalTime: '12:00:00.000', scalePpm: 845_829 }],
+    },
+  })
+  const controlledMaterial = {
+    ...rest,
+    comparisonInput: controlledComparisonInput,
+    comparisonInputHash: hash(controlledComparisonInput),
+  }
+  const controlledReport = { ...controlledMaterial, reportHash: hash(controlledMaterial) }
+  expect(Result.isFailure(project(controlledReport))).toBe(true)
+})
+
+test('instruction-variant economics reject native reports bound to replay freshAnchorControl', () => {
+  const baseline = nativeReportFixture()
+  expect(Result.isSuccess(project(baseline))).toBe(true)
+  const { reportHash: _reportHash, comparisonInputHash: _comparisonHash, comparisonInput, ...rest } = baseline
+  const controlledComparisonInput = Schema.decodeUnknownSync(BacktestComparisonInputSchema)({
+    ...comparisonInput,
+    freshAnchorControl: {
+      schemaVersion: replayFreshAnchorControlSchemaVersion,
+      definitionSha256: frozenFreshAnchorDefinitionSha256,
+      timeZone: frozenFreshAnchorTimeZone,
+      effectiveFromLocalTime: frozenFreshAnchorEffectiveFromLocalTime,
+      sessions: ['2026-09-04'],
+    },
+  })
+  const controlledMaterial = {
+    ...rest,
+    comparisonInput: controlledComparisonInput,
+    comparisonInputHash: hash(controlledComparisonInput),
+  }
+  const controlledReport = { ...controlledMaterial, reportHash: hash(controlledMaterial) }
+  expect(Result.isFailure(project(controlledReport))).toBe(true)
+})

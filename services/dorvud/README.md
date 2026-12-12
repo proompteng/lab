@@ -50,6 +50,9 @@ unrecorded suffix. Bayn checks this hash independently against PostgreSQL before
 
 `/readyz` requires the acknowledged trade-update session and a live heartbeat accepted against the durable Activity
 cursor. A disconnect clears its lane. `/metrics` exposes lane readiness, publications and failures without account labels.
+If logs pair `stage=cursor reason=source_revision_mismatch` with `stage=notify` and HTTP 409, compare the feed's
+`DORVUD_SOURCE_REVISION` with the registered Bayn controller's `BAYN_CODE_REVISION` and check the Argo sync waves.
+The feed rejects mismatched receipts even when the cursor endpoint returns HTTP 200.
 
 Market-data and trade-update sessions allow up to five seconds for a graceful WebSocket close, then cancel that
 session and close both channels. This bounds Ktor's otherwise unbounded close/flush path after a network failure,
@@ -228,12 +231,16 @@ the derived path.
 
 The producer can supply missing IEX quotes and trades with Alpaca's bulk
 [latest-quotes](https://docs.alpaca.markets/us/reference/stocklatestquotes-1) and
-[latest-trades](https://docs.alpaca.markets/us/reference/stocklatesttrades-1) endpoints. Enable it with
-`ALPACA_LATEST_SYMBOLS`, listing static equity symbols that have neither quote nor trade WebSocket subscriptions.
-The configuration requires one shard and the existing IEX feed. An absent symbol list disables polling.
+[latest-trades](https://docs.alpaca.markets/us/reference/stocklatesttrades-1) endpoints. Enable it either with
+`ALPACA_LATEST_SYMBOLS` (shared quote/trade list for static equity symbols that have neither quote nor trade WebSocket
+subscriptions) or independently with `ALPACA_LATEST_QUOTE_SYMBOLS` and/or `ALPACA_LATEST_TRADE_SYMBOLS` (mutually
+exclusive with `ALPACA_LATEST_SYMBOLS`, allowing asymmetric WebSocket quote and trade channel allocations such as 22
+bars + 7 quotes + 1 trade within the 30-unit IEX Basic limit). The configuration requires one shard and the existing
+IEX feed. Absent symbol lists disable polling.
 
-`ALPACA_LATEST_POLL_INTERVAL_MS` defaults to 2,000 ms and accepts values from 2,000 to 60,000 ms. Each pass requests both
-channels; the next pass starts after the current pass finishes and the interval elapses. `ALPACA_LATEST_MAX_AGE_MS`
+`ALPACA_LATEST_POLL_INTERVAL_MS` defaults to 2,000 ms and accepts values from 1,000 to 60,000 ms. Each pass requests both
+channels and pipelines Kafka sends per channel before awaiting broker acknowledgements; the next pass starts after the
+current pass finishes and any remaining interval from pass start elapses. `ALPACA_LATEST_MAX_AGE_MS`
 defaults to 10,000 ms and accepts values from 1,000 to 10,000 ms. A five-second deadline bounds each channel's request
 and Kafka acknowledgements, including interruption of a blocking Kafka send. The shared REST client waits at least
 500 ms after each HTTP request completes before starting another, including every historical recovery page, and
@@ -267,10 +274,11 @@ discriminator and complete provider payload. Preserve the original Kafka envelop
 required beyond Kafka's configured retention period.
 
 Roll out the TA sample exclusions and the producer implementation first. Verify the deployed TA image contains the
-exclusion before adding `ALPACA_LATEST_SYMBOLS` through GitOps. The shared IEX plan streams completed bars for all
-22 source symbols, plus quotes and trades for `AAPL,AMZN,NVDA,SPY`, within the existing 30-unit admission budget.
-The remaining 18 symbols use latest REST quotes and trades. Bayn's entry candidates, the retained Torghut candidate
-configuration, and SPY keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
+exclusion before adding latest REST observation settings through GitOps. The shared IEX plan streams completed bars for all
+22 source symbols, plus live WebSocket quotes for `AAPL,AMZN,GOOGL,META,MSFT,NVDA,TSLA` and WebSocket trades for `NVDA`,
+within the existing 30-unit admission budget (`22 bars + 7 quotes + 1 trade = 30`). The remaining 15 quote symbols and 21
+trade symbols (including benchmark `SPY`) use 1,000 ms split latest REST polling (`ALPACA_LATEST_QUOTE_SYMBOLS` and
+`ALPACA_LATEST_TRADE_SYMBOLS`). Bayn's entry candidates and the retained Torghut candidate configuration keep their quote/trade paths. `IWM,QQQ,SMH` retain native streamed bars but receive sampled quotes/trades;
 their trade-derived microbars are no longer populated from the stream, so do not admit them to an execution universe
 requiring tick-volume evidence without reviewing this source allocation.
 
@@ -347,6 +355,9 @@ loop runs in Kafka publication. Torghut Alloy retains these meters with the exis
 Missing upstream market events keep readiness false without escalating channel starvation into a process restart.
 The existing WebSocket idle watchdog owns reconnection. Authentication, Kafka and trade-update failures retain their bounded
 liveness escalation, and market-data freshness checks remain required for readiness.
+A completed core market-data proxy CONNECT failure is classified as `alpaca_proxy_tunnel` and refreshes the existing
+liveness deadline only while the Kafka and trade-update gates are healthy. It never marks the feed ready. If
+retries stop making progress, the same liveness deadline still expires; other failures keep their existing behavior.
 
 During a stall, align `torghut_ws_kafka_send_latency_seconds_{count,sum,max}`, send errors, readiness, pod restarts,
 `jvm_memory_used_bytes{area="heap"}`, `jvm_memory_max_bytes{area="heap"}`, `jvm_gc_pause_seconds_{count,sum,max}`,

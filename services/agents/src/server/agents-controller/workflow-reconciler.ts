@@ -1,5 +1,6 @@
 import { isCelError, run as runCel, type CelInput } from '@bufbuild/cel'
 import { Effect } from 'effect'
+import { parseDeclaredOutputArtifactsParameter, RUNNER_ARTIFACT_PARAM_KEY } from '../../runner-artifacts'
 import { asRecord, asString, readNested } from '../primitives'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
 import { type createKubernetesClient, RESOURCE_MAP } from '../kube-types'
@@ -705,6 +706,22 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
           workflowFailure = {
             reason: contractCheck.reason,
             message: `workflow step ${stepSpec.name} ${contractCheck.message}`,
+          }
+          break
+        }
+        try {
+          parseDeclaredOutputArtifactsParameter(stepParameters[RUNNER_ARTIFACT_PARAM_KEY], {
+            namespace,
+            name: runName,
+            uid: asString(metadata.uid) ?? '',
+          })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          setWorkflowStepPhase(stepStatus, 'Failed', message)
+          stepStatus.finishedAt = deps.nowIso()
+          workflowFailure = {
+            reason: 'InvalidOutputArtifacts',
+            message: `workflow step ${stepSpec.name} ${message}`,
           }
           break
         }

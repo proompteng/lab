@@ -24,7 +24,6 @@ export const parseMode = (args: readonly string[]) => {
   return Result.fail(new OntologySyncError({ operation: 'arguments', message: 'Use --mode dry-run or --mode apply' }))
 }
 
-export const bindContract = '$1: account ID (text); $2: inclusive start; $3: exclusive end (both timestamptz).'
 const parameterTypes: ReadonlyMap<string, string> = new Map([
   ['$1', 'text'],
   ['$2', 'timestamptz'],
@@ -242,7 +241,7 @@ export const planUpserts = (seed: BaynKnowledge, catalog: Catalog) =>
           }),
         )
       }
-      const body = { name, description: `${description}\n\n${bindContract}\n\n${sourceNote(sources)}`, sql }
+      const body = { name, description: `${description}\n\n${sourceNote(sources)}`, sql }
       if (previous === undefined) writes.push({ resource: 'custom-analyses', method: 'POST', body, sql })
       else if (previous.name !== body.name || previous.description !== body.description || previous.sql !== sql)
         writes.push({ resource: 'custom-analyses', method: 'PUT', id: previous.id, body, sql })

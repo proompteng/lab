@@ -1,6 +1,7 @@
 import { isPureEtfPolicy } from '../strategy/intraday-alpha/policy'
 import { Effect, Option, Schema } from 'effect'
 
+import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { DecisionReadinessReason } from '../cycle/runner/readiness'
 import type { AutonomousCycle } from '../cycle/model'
 import { operationalError, type OperationalError } from '../errors'
@@ -11,7 +12,8 @@ import type { JevContractError } from '../jev/contract'
 import { JevDecisionEvidenceSchema, prepareJevDecisionEvidence } from '../jev/decision'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot } from '../jev/runtime'
-import type { IntradaySnapshotQuery } from '../market-data/intraday/model'
+import { jevStalePricingSymbols } from '../jev/trading-signals'
+import type { IntradayMarketDataService, IntradaySnapshotQuery } from '../market-data/intraday/model'
 import type { IntradayAlphaTrailingBaseline } from '../market-data/intraday/trailing-baseline'
 import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../market-data/streaming/snapshot'
 import { isIntradayAlphaRuntime, isRepeatedMomentumRuntime, type StrategyRuntime } from '../strategy'
@@ -35,6 +37,7 @@ export interface EntryObservationContext {
   readonly sessionDate: AutonomousCycle['identity']['executionSessionDate']
   readonly observedAt: string
   readonly admissionExpiresAt: number
+  readonly hasEntryFeature?: NonNullable<IntradayMarketDataService['hasEntryFeature']>
   readonly loadSnapshot: (
     query: IntradaySnapshotQuery,
   ) => Effect.Effect<
@@ -56,13 +59,35 @@ export type EntryObservation = (
   Effect.Services<Evaluation> | BrokerRead
 >
 
+const observeEntryEligibility = (symbols: readonly string[]) =>
+  readEquityShortEligibility(symbols).pipe(
+    Effect.mapError((cause) => {
+      if (
+        cause instanceof BrokerReadError &&
+        cause.kind === BrokerReadErrorKind.RateLimited &&
+        cause.retryNotBefore !== undefined
+      )
+        return new JevAwaitingEvidence({
+          message: 'Broker entry eligibility is waiting for its quota reset',
+          readiness: DecisionReadinessReason.DecisionPending,
+          availableAt: cause.retryNotBefore,
+        })
+      return operationalError({
+        component: 'strategy',
+        operation: 'current-decision',
+        message: 'Native entry broker eligibility could not be observed',
+        cause,
+      })
+    }),
+  )
+
 export const observeChartEntry = (
   context: EntryObservationContext,
   version: JevBatchPlanVersion.V8 | JevBatchPlanVersion.Ablation,
   loadEligibility?: Effect.Effect<
     EntryObservationContext['observation']['equityShortEligibility'],
-    OperationalError,
-    BrokerRead
+    OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
+    BrokerRead | CandidateObservationStore
   >,
 ) =>
   Effect.gen(function* () {
@@ -74,7 +99,7 @@ export const observeChartEntry = (
         message: 'Chart entry requires a chart strategy',
       })
     const evaluated = yield* evaluateJevObservationFromSnapshot<
-      OperationalError | ObserveDecisionAwaitingSignal,
+      OperationalError | ObserveDecisionAwaitingSignal | JevAwaitingEvidence,
       CandidateObservationStore | BrokerRead
     >(
       context.observation,
@@ -129,16 +154,7 @@ export const observeNativeAlphaEntry = (
           ),
           ...(equityClockSession(context.observedAt) === 'regular'
             ? {
-                loadEligibility: readEquityShortEligibility(query.candidateSymbols ?? []).pipe(
-                  Effect.mapError((cause) =>
-                    operationalError({
-                      component: 'strategy',
-                      operation: 'current-decision',
-                      message: 'Intraday alpha broker eligibility could not be observed',
-                      cause,
-                    }),
-                  ),
-                ),
+                loadEligibility: observeEntryEligibility(query.candidateSymbols ?? []),
               }
             : {}),
           policy,
@@ -156,6 +172,26 @@ export const observeNativeAlphaEntry = (
     }),
   )
 }
+
+const chartEntryEligibility = (context: EntryObservationContext) =>
+  Effect.gen(function* () {
+    const candidateSymbols = context.query.candidateSymbols ?? []
+    if (context.hasEntryFeature !== undefined && candidateSymbols.length > 0) {
+      const observedAt = yield* currentUtcInstant
+      const available = yield* context.hasEntryFeature({ ...context.query, observedAt })
+      // A second cut is needed only if a feature arrived after this negative check.
+      if (!available) {
+        const preflight = yield* context.loadSnapshot({ ...context.query, observedAt: yield* currentUtcInstant })
+        const staleSymbols = jevStalePricingSymbols(preflight)
+        if (staleSymbols.length > 0)
+          return yield* new JevAwaitingEvidence({
+            message: `Jev is waiting for fresh signal pricing for ${staleSymbols.join(', ')}`,
+            readiness: DecisionReadinessReason.SnapshotStale,
+          })
+      }
+    }
+    return yield* observeEntryEligibility(candidateSymbols)
+  })
 
 export const observeNativeEntry: EntryObservation = (context) => {
   if (isIntradayAlphaRuntime(context.strategy)) {
@@ -224,16 +260,7 @@ export const observeNativeEntry: EntryObservation = (context) => {
         },
         JevBatchPlanVersion.V8,
         context.query.feed === 'iex' && equityClockSession(context.observedAt) === 'regular'
-          ? readEquityShortEligibility(context.query.candidateSymbols ?? []).pipe(
-              Effect.mapError((cause) =>
-                operationalError({
-                  component: 'strategy',
-                  operation: 'current-decision',
-                  message: 'Native entry broker eligibility could not be observed',
-                  cause,
-                }),
-              ),
-            )
+          ? chartEntryEligibility(context)
           : undefined,
       )
     : Effect.fail(

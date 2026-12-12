@@ -1,7 +1,7 @@
 import { Effect } from 'effect'
 
-import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
-import type { BrokerReadShape } from '../broker/alpaca/model'
+import { isBrokerObservationPending } from '../broker/alpaca/failures'
+import type { BrokerReadShape, BrokerReconciliationCut } from '../broker/alpaca/model'
 import type { ReconciliationPersistence } from '../db/execution-store/contract'
 import type { WriterFenceService } from '../execution/writer-fence'
 import { ReconciliationStatus } from '../execution/contracts'
@@ -22,22 +22,32 @@ export interface ReconciliationDependencies {
   readonly now: Effect.Effect<string, ReconciliationError>
 }
 
+// Reconciliation results are also hashed into durable replay evidence.
+const reconciliationCuts = new WeakMap<ReconciliationPassResult, BrokerReconciliationCut>()
+export const reconciliationObservationCut = (result: ReconciliationPassResult) => reconciliationCuts.get(result)
+
 const run = (
   dependencies: ReconciliationDependencies,
 ): Effect.Effect<ReconciliationPassResult, ReconciliationPassError> =>
   readReconciliationSnapshot(dependencies.read, dependencies.now).pipe(
     withObservedStage('bayn.reconciliation.broker-snapshot', {
       dependency: 'broker',
-      isPendingError: (error) =>
-        error instanceof BrokerReadError && error.kind === BrokerReadErrorKind.ObservationPending,
+      isPendingError: isBrokerObservationPending,
     }),
-    Effect.flatMap(({ snapshot, complete }) =>
+    Effect.flatMap(({ snapshot, complete, cut }) =>
       persistStableSnapshot(dependencies.store, snapshot, dependencies.now).pipe(
-        withObservedStage('bayn.reconciliation.persist'),
+        withObservedStage('bayn.reconciliation.persist', { isPendingError: isBrokerObservationPending }),
         Effect.tap((result) =>
           result.report.reconciliation.status === ReconciliationStatus.Exact && result.report.metrics.accountingExact
             ? complete
             : Effect.void,
+        ),
+        Effect.tap((result) =>
+          cut === undefined
+            ? Effect.void
+            : Effect.sync(() => {
+                reconciliationCuts.set(result, cut)
+              }),
         ),
       ),
     ),

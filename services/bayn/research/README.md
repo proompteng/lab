@@ -88,6 +88,48 @@ not promotion or capital authority. Only an approved Galactic scorer may open th
 after registering the selected strategy and claiming that scorer's exclusive lock. The playground has no holdout
 command.
 
+### Flat-overnight US equity studies
+
+Use `bayn_research.intraday` for physically separate Dev and OOS panels, not for a playground daily pack.
+Local scoring requires PyTorch. Use the runner's CPU build or install the `gpu` extra. Keep data, scripts and
+receipts in private scratch space outside the checkout. From the checkout root:
+
+```sh
+intraday() { uv run --directory services/bayn/research python -m bayn_research.intraday.cli "$@"; }
+intraday validate-dataset "$DEV" --sha256 "$DEV_SHA"
+intraday eval-local "$DEV" "$WORK/weights.npy" --sha256 "$DEV_SHA" --device cpu
+# On an authorized Colab provider only:
+intraday run-colab "$WORK/study.py" --npz "$DEV" "$DEV_SHA" --fetch freeze.json "$WORK/freeze.json"
+```
+
+Use an absolute path or a pinned `s3://bucket/key` for `DEV`. The compact NPZ stores strictly increasing
+`dates[T]` (YYYY-MM-DD), unique `symbols[N]`, scheduled `max_bars[T]` (int16), `open_px[T,N]` (float32),
+`rel_ohlcvw[T,N,B,5]` (float16, open/high/low/close/VWAP divided by the session open **minus one**) and
+`log1p_vol[T,N,B]` (float16). Use NaN for absent prices, including all bars from `max_bars` onward.
+For five-minute bars the scheduled counts are 78 and 42. Do not derive them from observed prints.
+
+`gates.evaluate(panel, weights)` takes finite close decisions of shape `[T,N,B]`. An order fills at the next open.
+The last scheduled close liquidates the book. Set targets to zero from `max_bars - 1` through padding.
+Daily turnover is the full sum of absolute target changes. Each leg costs half the modeled 1/2/3/5 bp round-trip
+rate. These are sensitivity cases, not measured spreads. A reversal starts another trade, but resizing does not.
+The three-channel budget counts simultaneous positions, not extra watchlist subscriptions.
+
+1. Load Dev with `dataset.load_dataset(path, sha256, device="cuda")`. Check each deterministic signal with
+   `gates.verify_signal_causality(signal_fn, panel)` on a small panel or pass explicit `cuts=[(day, bar), ...]`.
+2. Pass every ordered Dev specification and corresponding evaluation to
+   `freeze.write_freeze(path, specs, evaluations, selected)`. It computes purged CSCV and the joint block-sign
+   null over the full family, plus the selected arm's circular bootstrap. Pin the returned SHA-256 independently.
+3. Only in an authorized OOS step, call `u = freeze.unlock_oos_after_freeze(path, freeze_sha, oos_path, oos_sha)`.
+   Evaluate `u.candidate` once on `u.panel`. Call `freeze.write_receipt(directory, u, u.candidate, result)` for
+   `intraday_receipt.json` and `oos_returns.json`. The latter pairs `dates` with decimal net `returns["2"]`, etc.
+   Verify the returned hashes on private storage readback. A passing gate confers no trading authority.
+
+`run-colab` transfers only the script, digest-verified NPZ files and intraday scoring modules. Repeat
+`--npz PATH SHA256` for multiple inputs. The script receives their basenames as arguments in order unless you
+override them with repeated `--arg`. Do not include a sealed input in a Dev run. The default GPU order is L4,
+T4 HighMem, T4. Use `--accelerator auto` for all eligible GPUs. The runner returns stdout, stderr and device
+evidence. Request each output with `--fetch NAME LOCAL_PATH` before the runner deletes the runtime.
+
 ### Runner and cache behavior
 
 The standard Agents runner image supplies a Nix-pinned CPU environment with NumPy, SciPy, scikit-learn, statsmodels,
@@ -178,16 +220,34 @@ check the current experiment: repeat the exact input only if it is still current
 and note inputs reuse a memory note ID. The tool validates the schema, not the underlying metrics or receipt bytes.
 Only URI references in the approved memory buckets are eligible for the memory note's artifact metadata.
 
-**Optional gateway setup.** Before the Bayn image applies [migration 0234](../migrations/0234_research_writer_role.ts),
-have the database administrator provision `bayn_research_writer` with no role memberships or elevated attributes.
-The migration can create a `NOLOGIN` role with a privileged migrator, but the production schema owner lacks
-`CREATEROLE`. If the role is missing at startup, the migration leaves the writer disabled and emits a notice.
-If provisioned later, rerun the migration's idempotent SQL block as the schema owner. Do not reset migration history.
+**Optional gateway setup.** Provision the dedicated experiment writer in two staged GitOps layers so CNPG's
+asynchronous role reconciliation completes before grants apply:
 
-After the grants are in place, provision the writer login through the approved secret-management path. Supply its
-TLS PostgreSQL URL as `BAYN_RESEARCH_WRITER_DATABASE_URL` only on `agents-memory-mcp-gateway`. Allow only that gateway,
-not AgentRun Pods, to reach the Bayn primary for this write. Do not substitute `bayn_app` or `bayn_audit_ro`. This
-opt-in exposes the write tool to the gateway's authenticated AgentRuns; leave it unset on memory-only gateways.
+1. **CNPG role and sealed login (Layer 1):**
+   [`argocd/applications/bayn/bayn-research-writer-db-sealedsecret.yaml`](../../../argocd/applications/bayn/bayn-research-writer-db-sealedsecret.yaml)
+   supplies the namespace-scoped `bayn/bayn-research-writer-db` `kubernetes.io/basic-auth` Secret (encrypted `username`
+   `bayn_research_writer` and `password` only, `cnpg.io/reload: "true"`, sync-wave `-6`, `wait-for-sealed-secret: "true"`)
+   before CNPG reconciles the managed `bayn_research_writer` login role declared in
+   [`argocd/applications/bayn/postgres-cluster.yaml`](../../../argocd/applications/bayn/postgres-cluster.yaml) with no
+   role memberships or elevated attributes and `connectionLimit: 6`. Verify CNPG `managedRolesStatus` and live
+   `pg_roles` (reconciled login, least privilege) before merging Layer 2.
+2. **Forward grant migration (Layer 2):** [Migration 0234](../migrations/0234_research_writer_role.ts) skipped when the
+   production `bayn_app` owner lacked `CREATEROLE`; narrow forward
+   [migration 0238](../migrations/0238_research_writer_grants.ts) hardens `public.upsert_research_experiment(...)`
+   (`SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp`, `PUBLIC` execute revoked) and grants
+   `bayn_research_writer` only `CONNECT` on `bayn`, `USAGE` on `public`, `SELECT` on `public.research_experiments`, and
+   `EXECUTE` on `public.upsert_research_experiment(...)` once during `PgMigrator.run`. Because Layer 1 ensures
+   `bayn_research_writer` exists before Layer 2 rolls out, `0238` applies deterministically without manual SQL
+   reapplication or trader restarts; if the role is absent in a non-CNPG database, `0238` emits a notice and never
+   blocks Bayn startup.
+
+After both layers are verified on `bayn-db`, provision the separate gateway-namespace writer URL Secret through the
+approved secret-management path. Supply its TLS PostgreSQL URL (`sslmode=verify-full` with the `bayn-db-ca` root
+certificate) via `memoryMcpGateway.researchWriterSecretRef` (`BAYN_RESEARCH_WRITER_DATABASE_URL`) only on
+`agents-memory-mcp-gateway`, paired with gateway-only egress and `bayn-db` primary (`cnpg.io/instanceRole: primary`)
+TCP 5432 ingress NetworkPolicies. Do not allow AgentRun Pods to reach `bayn-db`, and do not substitute `bayn_app` or
+`bayn_audit_ro`. This opt-in exposes the write tool to the gateway's authenticated AgentRuns; leave it unset on
+memory-only gateways.
 
 For direct, operator-managed Python use, `bayn_research.experiments.record_experiment(...)` remains available:
 
@@ -311,6 +371,50 @@ Run the commands with the existing archive, Colab and artifact identities. Infer
 fresh CPCV fold paths and the stationary bootstrap require CUDA. The canonical evaluator independently replays
 the CUDA targets with `defer_unquoted=True`. The recursive discovery and shadow allocator receipts are
 retrospective, not capital authority. Do not open the sealed holdout.
+
+## Reproduce the Wave 4 IEX capacity audit
+
+This standalone historical study does not replay Jev or use the sealed archive. The private report indexes the
+normalized Alpaca extract, request metadata, CUDA packets, frozen selection, evaluation and independent checks.
+
+- URI: `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve8-universe-expansion/report/e1da92f765073c08a3051dd99d3559374680dd2acbd3e6f999a62dd11e6baa9a.md`
+- SHA-256: `e1da92f765073c08a3051dd99d3559374680dd2acbd3e6f999a62dd11e6baa9a`
+
+Verify each digest before use. Extract the input ZIP outside Git. Run
+[`iex_panel.pack`](src/bayn_research/studies/iex_panel.py) separately with `frozen=False` and `frozen=True`.
+On CUDA, call [`develop`](src/bayn_research/studies/iex_capacity.py) with the development path and digest.
+Save and hash its result before transferring the frozen packet. Pass the returned weights and history unchanged
+to `evaluate`, then compare the two receipts with `gates`. A rerun is a reproduction, not a new holdout.
+
+## Wave 5 W5-5: frozen macro swing growth parity
+
+Sleeve 7B remains **NO_PROMOTION**. It missed equal-weight Calmar at both 1 and 5 bp round trip. This check
+replays only `growth [0.70, 0.65]` and grants no execution authority. The fractional research fills do not
+model the whole-share planner's deadband, limit collars, or settlement constraints.
+
+Verify these private objects by SHA-256 outside the checkout:
+
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7-macro-swing/sleeve7-evidence.tar.gz`
+  `6ea1dc6b4b196e2b00f6ce853fe51391c9b8a9d1722b580c64ed46da3667235a`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/sleeve7b-continuation.tar.gz`
+  `e69de05ff8840ef9bb88e8cc70dd967d19765e95ffe8911165dc457ee10233cd`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave4/sleeve7b-macro-swing-488oos/oos_returns.json`
+  `47ac9b0dcfeb36da67dc5bc92268a6922fe3cf114f1b3802bd6f48d245ad1eab`
+- `s3://agents-artifacts/bayn-research/2026-12-12/wave5/w5-5-sleeve7b-production/cuda-parity-receipt.json`
+  `82ecfd8847303ae5d1c761a4708ea6cfc2147d6f2bd9b1745f78091e198430c4`
+
+From the repository root, replay the signed CUDA vectors against TypeScript:
+
+```sh
+BAYN_MACRO_SWING_PARITY_RECEIPT=/tmp/w5-5/cuda-parity-receipt.json \
+  bun test services/bayn/src/strategy/macro-swing-growth/parity.test.ts
+```
+
+The receipt includes the normalized inputs and CUDA FP64 outputs. The test checks every weight and daily return
+at 1, 5, 10, 2 and 20 bp with absolute error below `1e-12`. Signals keep their history. Accounts start in cash and
+liquidate separately for 2,264 development and 488 sealed sessions. Without the receipt, CI checks the synthetic
+CUDA fixture only. To verify provenance, check each archive's `SHA256SUMS` and the continuation's signed
+`binding.json` against `verify.npz`. Its `cuda.py` runs that frozen model only. Do not rerun selection.
 
 ## Experiment storage
 

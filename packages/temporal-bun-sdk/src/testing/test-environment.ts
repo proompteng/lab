@@ -199,7 +199,7 @@ export class TestWorkflowEnvironment {
       ...options,
       config: {
         ...this.config,
-        ...(options.config ?? {}),
+        ...options.config,
         address: this.address,
         namespace: options.namespace ?? this.namespace,
         taskQueue: options.taskQueue ?? this.taskQueue,

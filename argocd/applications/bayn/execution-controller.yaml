@@ -92,7 +92,7 @@ spec:
             - name: BAYN_STRATEGY_BEHAVIOR_HASH
               value: "76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67"
             - name: BAYN_STRATEGY_PARAMETER_HASH
-              value: "ba1bf25a3c184102bb0243ee2311cd76406a952f48533d7e4bfe1dd04c80e2b3"
+              value: "541fdfbd605f4c02262c0bab214209d1cd00588d3c2e85d96f19bc502a7fcdcb"
             - name: BAYN_BROKER_ACCESS
               value: read-only
             - name: BAYN_CAPITAL_AUTHORITY
@@ -195,6 +195,41 @@ spec:
               value: dorvud.producer-clock.v1
             - name: BAYN_KAFKA_BOOTSTRAP_TIMEOUT_MS
               value: "300000"
+            # Bounded per-session original-arrival capture for the Dec 10 pilot cutoff
+            # (through 22:05:00.000Z) and the registered 20-session Paper Jev cohort
+            # (2026-12-14 through 2027-01-12; spec 4bc291e1fcdd137109e354bd716a754a8ef6973a28ba9a52c3480059ef035e7a).
+            # Each enrolled date rotates cleanly into a fresh consumer epoch off-session at 12:45:00.000Z
+            # (15m lead-in before the 13:00:00.000Z EST native IEX open) and seals/closes its scoped
+            # bayn-native-arrival pool at 22:05:00.000Z (5m guard after the 22:00:00.000Z native IEX close,
+            # including 2026-12-24 where RTH closes at 18:00:00.000Z while broker session_close=1700 and
+            # equityDataSession close at 22:00:00.000Z). Zero capture overnight, on Fri Dec 11, weekends,
+            # Christmas (2026-12-25), New Year's Day (2027-01-01), or after 2027-01-12T22:05:00.000Z.
+            - name: BAYN_NATIVE_ARRIVAL_CAPTURE
+              value: "true"
+            - name: BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS
+              value: >-
+                2026-12-10T06:00:00.000Z/2026-12-10T22:05:00.000Z,
+                2026-12-11T12:45:00.000Z/2026-12-11T22:05:00.000Z,
+                2026-12-14T12:45:00.000Z/2026-12-14T22:05:00.000Z,
+                2026-12-15T12:45:00.000Z/2026-12-15T22:05:00.000Z,
+                2026-12-16T12:45:00.000Z/2026-12-16T22:05:00.000Z,
+                2026-12-17T12:45:00.000Z/2026-12-17T22:05:00.000Z,
+                2026-12-18T12:45:00.000Z/2026-12-18T22:05:00.000Z,
+                2026-12-21T12:45:00.000Z/2026-12-21T22:05:00.000Z,
+                2026-12-22T12:45:00.000Z/2026-12-22T22:05:00.000Z,
+                2026-12-23T12:45:00.000Z/2026-12-23T22:05:00.000Z,
+                2026-12-24T12:45:00.000Z/2026-12-24T22:05:00.000Z,
+                2026-12-28T12:45:00.000Z/2026-12-28T22:05:00.000Z,
+                2026-12-29T12:45:00.000Z/2026-12-29T22:05:00.000Z,
+                2026-12-30T12:45:00.000Z/2026-12-30T22:05:00.000Z,
+                2026-12-31T12:45:00.000Z/2026-12-31T22:05:00.000Z,
+                2027-01-04T12:45:00.000Z/2027-01-04T22:05:00.000Z,
+                2027-01-05T12:45:00.000Z/2027-01-05T22:05:00.000Z,
+                2027-01-06T12:45:00.000Z/2027-01-06T22:05:00.000Z,
+                2027-01-07T12:45:00.000Z/2027-01-07T22:05:00.000Z,
+                2027-01-08T12:45:00.000Z/2027-01-08T22:05:00.000Z,
+                2027-01-11T12:45:00.000Z/2027-01-11T22:05:00.000Z,
+                2027-01-12T12:45:00.000Z/2027-01-12T22:05:00.000Z
             - name: BAYN_JEV_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -208,6 +243,18 @@ spec:
                   key: password
             - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
               value: http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           startupProbe:
             tcpSocket:
               port: restate

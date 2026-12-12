@@ -6,8 +6,9 @@ import { join } from 'node:path'
 
 import { ensureFileDirectory } from '../../scripts/codex/lib/fs'
 import { AGENT_RUNNER_RESULT_PREVIEW_CHARS, type AgentRunnerResultPreview } from '../runner-result'
+import { withDerivedRunnerLogKey } from '../runner-artifacts'
 import { encodeRunnerStatus } from '../runner-status'
-import { RUNNER_LOG_SUFFIX, type RunnerTelemetry } from '../runner-telemetry'
+import { type RunnerTelemetry } from '../runner-telemetry'
 import { SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../workspace-cache'
 
 import { uploadOutputArtifacts } from './artifact-upload'
@@ -385,7 +386,12 @@ export const runAgyCliAdapter = async (
     const childEnv: Record<string, string> = {}
     const credentialsEnvVar = nonEmptyString(adapter.credentialsEnvVar) ?? DEFAULT_AGY_CREDENTIALS_ENV_VAR
     for (const [key, value] of Object.entries(effectiveEnv)) {
-      if (value !== undefined && key !== credentialsEnvVar && key !== 'AGENTS_STEERING_TOKEN_PATH') {
+      if (
+        value !== undefined &&
+        key !== credentialsEnvVar &&
+        key !== 'AGENTS_STEERING_TOKEN_PATH' &&
+        key !== 'AGENTS_STEERING_RUNNER_URL'
+      ) {
         childEnv[key] = value
       }
     }
@@ -509,7 +515,7 @@ export const runAgyCliAdapter = async (
                   /^mcp__(.+?)__/.exec(toolName)?.[1] ??
                   /^mcp_(colab|auto_ontology)(?:_|$)/.exec(toolName)?.[1])
                 : undefined
-            const item = { id: stepId, type: kind, tool: toolName, command: commandTitle, server }
+            const item = { id: stepId, type: kind, tool: toolName, command: commandTitle, server, arguments: params }
             const failed =
               ['FAILED', 'ERROR'].includes(state ?? '') ||
               toolInfo.is_error === true ||
@@ -549,7 +555,13 @@ export const runAgyCliAdapter = async (
                   turnId,
                   item: {
                     ...item,
-                    ...(failed ? { status: 'failed' } : {}),
+                    ...(failed
+                      ? {
+                          status: 'failed',
+                          error: toolInfo.error ?? step.error,
+                          exitCode: asNumber(toolInfo.exit_code),
+                        }
+                      : {}),
                     aggregatedOutput: output,
                     ...(durationMs !== undefined ? { durationMs } : {}),
                   },
@@ -806,14 +818,14 @@ ${continuation}`
       await ensureFileDirectory(spec.artifacts.resultPath)
       await writeFile(
         spec.artifacts.resultPath,
-        `${JSON.stringify(
+        `${stringifyRunnerOutput(
           {
             schemaVersion: 'agents.proompteng.ai/result/v1',
             threadId: conversationId,
             responseText,
             responseTruncated,
+            trajectory: telemetry.trajectorySummary(),
           },
-          null,
           2,
         )}\n`,
         { mode: 0o600 },
@@ -841,19 +853,14 @@ ${continuation}`
         await waitWithSignal(new Promise<void>((resolve) => log.end(resolve)), signal)
       }
 
-      const resultKey = outputArtifacts.find((artifact) => artifact.name === 'runner-result')?.key
-      if (resultKey && logPath) {
-        outputArtifacts = outputArtifacts.map((artifact) =>
-          artifact.name === 'runner-log' ? { ...artifact, key: `${resultKey}${RUNNER_LOG_SUFFIX}` } : artifact,
-        )
-      }
+      outputArtifacts = withDerivedRunnerLogKey(outputArtifacts, Boolean(logPath))
 
       const upload = options.uploadArtifacts ?? uploadOutputArtifacts
       const uploadMatching = async (isLog: boolean, uploadSignal: AbortSignal) => {
         const artifacts = outputArtifacts.filter((artifact) => (artifact.name === 'runner-log') === isLog)
         if (artifacts.length === 0) return
         uploadSignal.throwIfAborted()
-        const uploaded = await waitWithSignal(upload(artifacts, { signal: uploadSignal }), uploadSignal)
+        const uploaded = await waitWithSignal(upload(artifacts, { env: baseEnv, signal: uploadSignal }), uploadSignal)
         outputArtifacts = outputArtifacts.map(
           (artifact) => uploaded.find((retained) => retained.name === artifact.name) ?? artifact,
         )

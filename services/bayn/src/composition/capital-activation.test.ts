@@ -9,6 +9,7 @@ import { makeStrategyProtocolHashResult } from '../contracts'
 import { BrokerAccess, CapitalAuthorityKind } from '../execution/authority'
 import {
   makeResearchCapitalActivationRequest,
+  makeResearchCapitalBuildContinuation,
   makeResearchCapitalPlanHash,
   researchCapitalGrantProof,
   type ResearchCapitalActivationRequest,
@@ -37,6 +38,7 @@ import {
   refreshResearchCapitalActivationReconciliation,
   validateResearchCapitalPreflight,
   validateResearchCapitalRiskPolicy,
+  validateHeldObserveCapitalConfiguration,
 } from './capital-activation'
 
 const accountId = '123e4567-e89b-42d3-a456-426614174000'
@@ -169,6 +171,33 @@ test('retains the exact compatible mandate without changing its account or risk 
   )
 })
 
+test.each(['account', 'identity'] as const)(
+  'rejects a mandate for a different configured broker %s before held driver preparation',
+  (binding) => {
+    const currentPlan = plan(JSON.stringify(request()))
+    const otherIdentity = Result.getOrThrow(
+      makeBrokerIdentity({
+        schemaVersion: 'bayn.broker-identity.v2',
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        accountId: '223e4567-e89b-42d3-a456-426614174000',
+      }),
+    )
+    expect(
+      configuredCapitalActivation({
+        ...currentPlan,
+        config: {
+          ...currentPlan.config,
+          alpaca: {
+            ...currentPlan.config.alpaca,
+            ...(binding === 'account' ? { expectedAccountId: otherIdentity.accountId } : { identity: otherIdentity }),
+          },
+        },
+      }),
+    ).toEqual(Result.fail('research capital request broker identity does not match the configured sandbox account'))
+  },
+)
+
 test('v39 requires a reviewed strategy rebind even when the v38 account, grant class and risk remain identical', () => {
   const previousStrategy = {
     ...strategy,
@@ -209,12 +238,82 @@ test('validates both exact sandbox mandate policies while rejecting an unknown h
   const unknown = await Effect.runPromise(
     validateResearchCapitalRiskPolicy(plan(), request({}, 'f'.repeat(64))).pipe(Effect.result),
   )
-  expect(Result.isFailure(unknown)).toBe(true)
+  expect(Result.isFailure(unknown) && unknown.failure.message).toBe('source-controlled capital risk policy is invalid')
+})
+
+test('held OBSERVE rejects the image build contract used as a broker policy', async () => {
+  const placeholder = Result.getOrThrow(
+    makeExecutionRiskPolicy(
+      'build-contract',
+      fixtureRuntime.definition.parameters.universe,
+      BrokerEnvironment.Sandbox,
+      true,
+    ),
+  )
+  const current = plan(JSON.stringify(request({}, Result.getOrThrow(canonicalHashV1Result(placeholder)))))
+  const configured = Result.getOrThrow(configuredCapitalActivation(current))
+  if (configured === null) throw new Error('fixture lacks a configured mandate')
+  const result = await Effect.runPromise(
+    validateHeldObserveCapitalConfiguration(current, configured).pipe(Effect.result),
+  )
+  expect(Result.isFailure(result) && result.failure.message).toBe(
+    'research capital request uses the image build contract risk policy',
+  )
 })
 
 test('rejects malformed sealed content with its configuration reason', () => {
   expect(configuredCapitalActivation(plan('{'))).toEqual(Result.fail('configured capital activation is not valid JSON'))
 })
+
+test.each(['current', 'changed-build', 'changed-lineage', 'unknown-risk', 'continuation'] as const)(
+  'held OBSERVE reconciliation preserves configured capital binding checks (%s)',
+  async (binding) => {
+    const policy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe))
+    const current = request(
+      {},
+      binding === 'unknown-risk' ? 'f'.repeat(64) : Result.getOrThrow(canonicalHashV1Result(policy)),
+    )
+    const currentPlan = plan(JSON.stringify(current))
+    const configured = Result.getOrThrow(configuredCapitalActivation(currentPlan))
+    if (configured === null) throw new Error('fixture lacks a configured mandate')
+    const result = await Effect.runPromise(
+      validateHeldObserveCapitalConfiguration(
+        binding === 'changed-build'
+          ? {
+              ...currentPlan,
+              config: { ...currentPlan.config, build: { ...currentPlan.config.build, sourceRevision: 'e'.repeat(40) } },
+            }
+          : currentPlan,
+        {
+          ...configured,
+          ...(binding === 'changed-lineage'
+            ? {
+                buildLineage: {
+                  schemaVersion: 'bayn.research-capital-build-lineage.v1',
+                  requestHash: current.requestHash,
+                  authoredActivation: current.activation,
+                  activation: { ...current.activation, sourceRevision: 'e'.repeat(40) },
+                },
+              }
+            : {}),
+          ...(binding === 'continuation'
+            ? {
+                buildContinuation: Result.getOrThrow(
+                  makeResearchCapitalBuildContinuation({
+                    schemaVersion: 'bayn.research-execution-build-continuation.v1',
+                    request: current,
+                    activation: current.activation,
+                    generationHash: 'e'.repeat(64),
+                  }),
+                ),
+              }
+            : {}),
+        },
+      ).pipe(Effect.result),
+    )
+    expect(Result.isSuccess(result)).toBe(binding === 'current')
+  },
+)
 
 test('requires a mandate for mutation access while allowing an unconfigured read-only runtime', () => {
   const readOnly = plan()

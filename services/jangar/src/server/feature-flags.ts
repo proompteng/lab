@@ -26,14 +26,6 @@ const readNonEmptyEnv = (value: string | undefined) => {
   return normalized.length > 0 ? normalized : null
 }
 
-const parsePositiveInt = (value: string | undefined, fallback: number) => {
-  const normalized = readNonEmptyEnv(value)
-  if (!normalized) return fallback
-  const parsed = Number.parseInt(normalized, 10)
-  if (!Number.isFinite(parsed) || parsed <= 0) return fallback
-  return parsed
-}
-
 const parseBoolean = (value: string | undefined, fallback: boolean) => {
   const normalized = readNonEmptyEnv(value)?.toLowerCase()
   if (!normalized) return fallback

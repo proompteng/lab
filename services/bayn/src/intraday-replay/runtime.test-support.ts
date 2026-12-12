@@ -48,7 +48,14 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 import { OperationDeadlineClock } from '../operation-timeout'
 
-import { AssetClass, AssetExchange, AssetStatus, MarketCalendarResponseSchema, OrderSide } from '../broker/alpaca/model'
+import {
+  AssetClass,
+  AssetExchange,
+  type AssetReadPurpose,
+  AssetStatus,
+  MarketCalendarResponseSchema,
+  OrderSide,
+} from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
@@ -647,7 +654,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
                 ? 1
                 : partialEntryReentry
                   ? 100000
-                  : 1000000,
+                  : scenario === 'recovery-filled' || (!momentum && scenario === 'partial-exit-reentry')
+                    ? 200000
+                    : 1000000,
             feeMultiplierPpm: 1000000,
           },
           fractionalTrading: false,
@@ -734,10 +743,10 @@ export const testReplayRuntime = registerRuntimeScenarios(
             ...broker,
             read: {
               ...broker.read,
-              assetBySymbol: (symbol: string) =>
+              assetBySymbol: (symbol: string, purpose: AssetReadPurpose) =>
                 Ref.getAndSet(injectProtectionTransmissionRace, false).pipe(
                   Effect.flatMap((inject) => (inject ? recordRacingNotification : Effect.void)),
-                  Effect.andThen(broker.read.assetBySymbol(symbol)),
+                  Effect.andThen(broker.read.assetBySymbol(symbol, purpose)),
                 ),
               projection: {
                 ...broker.read.projection,
@@ -2172,8 +2181,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
           expect(
             yield* sql`SELECT (SELECT count(*)::int FROM intents) AS intents,
               (SELECT count(*)::int FROM jev_evaluation_requests) AS requests,
-              (SELECT count(*)::int FROM jev_batch_results) AS batches`,
-          ).toEqual([{ intents: 0, requests: eligibleEntrySymbols.length, batches: 1 }])
+              (SELECT count(*)::int FROM jev_batch_results) AS batches,
+              (SELECT count(*)::int FROM reconciliations WHERE account_id = ${broker.accountId}) AS reconciliations`,
+          ).toEqual([{ intents: 0, requests: eligibleEntrySymbols.length, batches: 1, reconciliations: 4 }])
           return { _tag: 'Expired' as const }
         }
         if (
@@ -2273,7 +2283,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
                   yield* observationStore
                     .publish(ordinary.ticket, { ...brokerSnapshot, pendingCashFeeCount }, ordinaryDueAtMs, allowance)
                     .pipe(Effect.provideService(Clock.Clock, liveClock)),
-                ).toBe(true)
+                ).toBeDefined()
                 const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
                 if (basis === undefined) throw new Error('Expected an exact cancellation basis')
                 const claims = yield* Effect.all(

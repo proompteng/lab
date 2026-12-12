@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { STEERING_AUDIENCE } from '../../steering/schema'
 import type { TokenReviewIdentity } from '../../linear-mcp/identity'
 import { STEERING_RUN_RESOURCE } from '../../steering/store'
-import { createSteeringHandlers, handleRunnerSteering } from './steering'
+import { createSteeringHandlers, handleRunnerSteering, RUNNER_STEERING_MAX_BODY_BYTES } from './steering'
 
 const RUN_VERSION = 'agents.proompteng.ai/v1alpha1'
 const metadata = (kind: string, apiVersion: string, name: string) => ({ kind, apiVersion, name, uid: name + '-uid' })
@@ -75,6 +75,20 @@ const request = (path: string, token = 'operator-token', body?: unknown, uid?: s
   })
 
 describe('AgentRun steering HTTP auth', () => {
+  it('delivers effort-only directives to the runner and rejects invalid effort on the HTTP route', async () => {
+    const { handlers } = fixture()
+    const steer = (body: unknown) => handlers.steer(request('run-a/steer', 'operator-token', body), 'run-a')
+    expect((await steer({ mode: 'resume', effort: 'low' })).status).toBe(400)
+    expect((await steer({ mode: 'steer', effort: 'minimal' })).status).toBe(400)
+    const input = { mode: 'interrupt', effort: 'persistent' }
+    expect((await steer(input)).status).toBe(201)
+    const list = await handlers.get(
+      request('run-a/steering?runner=true', 'runner-token', undefined, 'run-a-uid'),
+      'run-a',
+    )
+    expect(await list.json()).toMatchObject({ directives: [{ ...input, seq: 1, status: 'queued' }] })
+  })
+
   it('enqueues with the verified sender, authorizes runner GET/ack, and shows the same durable result', async () => {
     const { handlers, checkAccess } = fixture()
     const enqueue = await handlers.steer(
@@ -157,5 +171,60 @@ describe('AgentRun steering HTTP auth', () => {
     expect(kube.createManifest).not.toHaveBeenCalled()
     expect((await handleRunnerSteering(request('run-a/steer', 'operator-token', { mode: 'pause' }))).status).toBe(404)
     expect((await handleRunnerSteering(request('run-a/steering'))).status).toBe(404)
+    expect((await handleRunnerSteering(request('run-a/artifacts/canonical-scores'))).status).toBe(404)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/artifacts/canonical-scores?namespace=agents', {
+            method: 'PUT',
+          }),
+        )
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/steering?namespace=agents&runner=true', {
+            method: 'GET',
+            headers: { 'content-length': String(RUNNER_STEERING_MAX_BODY_BYTES + 1) },
+          }),
+        )
+      ).status,
+    ).toBe(413)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request(
+            'http://agents.local/v1/agent-runs/run-a/steering/00000000-0000-4000-8000-000000000001/ack?namespace=agents',
+            {
+              method: 'POST',
+              headers: { 'content-length': String(RUNNER_STEERING_MAX_BODY_BYTES + 1) },
+              body: 'x'.repeat(RUNNER_STEERING_MAX_BODY_BYTES + 1),
+            },
+          ),
+        )
+      ).status,
+    ).toBe(413)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/steer?namespace=agents', {
+            method: 'POST',
+            headers: { 'content-length': String(RUNNER_STEERING_MAX_BODY_BYTES + 1) },
+            body: 'x'.repeat(RUNNER_STEERING_MAX_BODY_BYTES + 1),
+          }),
+        )
+      ).status,
+    ).toBe(413)
+    expect(
+      (
+        await handleRunnerSteering(
+          new Request('http://agents.local/v1/agent-runs/run-a/steering?namespace=agents&runner=true', {
+            method: 'GET',
+            headers: { 'transfer-encoding': 'chunked' },
+          }),
+        )
+      ).status,
+    ).toBe(413)
   })
 })

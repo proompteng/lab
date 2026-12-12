@@ -22,6 +22,7 @@ const fixture = () => {
       calls.read += 1
       return Effect.fail(unavailable)
     }),
+    hasEntryFeature: () => Effect.die('Prewarm must not query entry features'),
     read: () => Effect.die('Prewarm must not request snapshot evidence'),
     status: Effect.succeed({ epoch: 'test-epoch', ready: false, sequence: 0, bootstrapDeadlineAtMs: null }),
   }

@@ -99,6 +99,19 @@ impl Check {
     }
 }
 
+pub(crate) enum CommandCommit {
+    Written(String),
+    Recovered(String),
+}
+
+impl CommandCommit {
+    pub(crate) fn into_revision(self) -> String {
+        match self {
+            Self::Written(revision) | Self::Recovered(revision) => revision,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Native {
     client: reqwest::Client,
@@ -452,6 +465,22 @@ impl Native {
             resume.notified().await;
         }
         Ok((allowed, revision.into()))
+    }
+
+    pub(crate) async fn commit_command(
+        &self,
+        marker: &str,
+        expected_version: u64,
+        changes: &[Update],
+    ) -> Result<CommandCommit, Status> {
+        let (committed, revision) = self.applied(marker).await?;
+        if committed {
+            Ok(CommandCommit::Recovered(revision))
+        } else {
+            self.apply(marker, expected_version, changes)
+                .await
+                .map(CommandCommit::Written)
+        }
     }
 
     #[tracing::instrument(name = "spicedb.applied", skip_all)]

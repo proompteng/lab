@@ -62,7 +62,18 @@ export class ColabError extends Error {
     message: string,
     readonly creationRejected = false,
     readonly errorCode: ColabErrorCode = localCodes[code],
+    readonly retryAfterSeconds?: number,
   ) {
     super(message)
+  }
+}
+
+// Only an HTTP 429 is a definite rejection. A kernel or an MCP error can contain arbitrary quota text.
+export class ColabThrottleError extends ColabError {
+  constructor(
+    errorCode: ColabErrorCode,
+    override readonly retryAfterSeconds: number,
+  ) {
+    super('colab_upstream_error', 'Colab returned HTTP 429.', true, errorCode, retryAfterSeconds)
   }
 }

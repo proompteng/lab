@@ -1,7 +1,5 @@
 # landing web
 
-This app expects the shared Convex backend in `packages/backend`.
-
 Deployment: changes under `apps/landing/**` (or `packages/design/**`) merged to `main` trigger the main-branch image
 build. The web image participates in the coordinated Ofz → Tengri → Proompteng release: matching source revisions
 and schemas must pass all image and runtime qualification gates before promotion. A successful web build alone
@@ -13,32 +11,14 @@ evidence commands.
 
 ## Local setup
 
-1. Configure Convex once:
+Run the web app from the repository root.
 
-   ```sh
-   bun run dev:setup:convex
-   ```
+```sh
+bun install --frozen-lockfile
+bun run dev:landing
+```
 
-   This prompts for or creates a Convex deployment and writes `packages/backend/.env.local`.
-
-2. Copy the generated `NEXT_PUBLIC_CONVEX_URL` into `apps/landing/.env.local` (use the provided `.env.example` as a template).
-3. If you want CMS-driven content, set `LANDING_CMS_URL` to your Payload instance (for example `https://cms.proompteng.ai`).
-4. Seed the Convex models catalog once so the UI has initial data:
-
-   ```sh
-   bun run seed:models
-   ```
-
-5. Launch the Next.js app together with the Convex dev backend:
-
-   ```sh
-   bun run dev:landing
-   ```
-
-The homepage shows a “convex backend” badge once it can reach the Convex health check query.
-
-The Landing PR build uses the committed generated Convex client in `packages/backend/convex/_generated`. The browser
-and admin tests use isolated fixtures. Convex deployment credentials belong to the backend deployment workflow.
+Use `.env.example` for the local Tengri BFF. Browser and admin tests use isolated fixtures.
 
 ## Tengri BFF development
 
@@ -198,7 +178,7 @@ run status.
 Approval, model, and reasoning selectors share the same trigger and menu styles, label contrast and
 inherited chevron color. Model and reasoning controls retain that contrast while disabled during a response; native
 disabled semantics, their cursor and explanatory tooltips still communicate availability.
-New selections use GPT-6.2 Sol with explicit High reasoning. Stored native-default selections reset to High; explicit
+New selections use GPT-6.3 Astra with explicit High reasoning. Stored native-default selections reset to High; explicit
 supported reasoning choices remain selectable. Composer height updates before paint, preserves scrolling within long drafts, and
 observes width changes without restarting the observer on each keystroke. The empty state is a short line plus text-link
 starters. Commands, output, diffs, and reasoning summaries expand from compact rows without outlined cards. Approvals

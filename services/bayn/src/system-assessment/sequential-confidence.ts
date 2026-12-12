@@ -1,6 +1,6 @@
 import { Result, Schema } from 'effect'
 
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, renderCanonicalJsonFailure } from '../hash'
 import {
   PositiveIntegerSchema,
   PositiveMicrosSchema,
@@ -701,7 +701,7 @@ export const hashRegisteredCohort = (cohort: RegisteredCohort): Result.Result<st
       Result.mapError(
         (error) =>
           new SystemAssessmentError({
-            message: `Failed to hash registered cohort ${valid.cohortId}: ${String(error)}`,
+            message: `Failed to hash registered cohort ${valid.cohortId}: ${renderCanonicalJsonFailure(error)}`,
           }),
       ),
     )

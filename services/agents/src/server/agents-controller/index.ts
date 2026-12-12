@@ -1855,7 +1855,7 @@ const startAgentsControllerInternal = async () => {
     logAgentsControllerInfo('startup_namespace_scope', { namespaces })
     const kube = createKubernetesClient()
     const concurrency = parseConcurrency()
-    const state = createControllerState()
+    const state = createControllerState(concurrency.uncappedAgents)
     const namespaceSeedResults = new Map<string, { agentRunResourceVersion: string | null }>()
     for (const namespace of namespaces) {
       namespaceSeedResults.set(namespace, await seedNamespaceState(kube, namespace, state))

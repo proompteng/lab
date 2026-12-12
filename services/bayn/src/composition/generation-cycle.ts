@@ -6,19 +6,81 @@ import {
   recognizeRestrictedGenerationRebind,
   type TerminalGenerationRolloverReceipt,
 } from '../blocked-generation-recovery'
-import { Authority, KillState, type AuthorityState } from '../execution/contracts'
-import { isExecutionMandateRecoveryRestriction } from '../execution/mandate'
+import type { AuthorityState } from '../execution/contracts'
+import { executionAuthorityDisposition } from '../execution/mandate'
 import { OperationalError } from '../errors'
 import type { RecoveryFirstCycleAdvance, RecoveryFirstCycleDriver } from '../observe-composition/model'
-import { currentUtcInstant } from '../time'
+import { currentUtcInstant, utcInstantFromEpochMillis } from '../time'
 import { withObservedStage } from '../telemetry'
 import { runRestateAdvanceWithinTimeout } from '../observe-composition/recovery-driver'
 
-export const executionGenerationNeedsRecovery = (authority: AuthorityState): boolean =>
-  authority.maximum === Authority.Execution &&
-  authority.effective === Authority.Observe &&
-  authority.kill === KillState.Active &&
-  isExecutionMandateRecoveryRestriction(authority.reason)
+interface HeldObserveCycleInput {
+  readonly authority: AuthorityState
+  readonly readAuthority: Effect.Effect<AuthorityState, OperationalError>
+  readonly reconcile: Effect.Effect<void, OperationalError>
+  readonly timeoutMs: number
+  readonly reconciliationIntervalMs: number
+}
+
+/** A held OBSERVE account can reconcile without acquiring a capital grant or a mutation cycle. */
+export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
+  Effect.gen(function* () {
+    if (executionAuthorityDisposition(input.authority) !== 'ObserveHeld')
+      return yield* new OperationalError({
+        component: 'strategy',
+        operation: 'capital-activation',
+        message: 'reconciliation-only initialization requires held OBSERVE authority',
+        retryable: false,
+      })
+    let rebind = false
+    const permit = yield* Semaphore.make(1)
+    const matches = (authority: AuthorityState): boolean =>
+      executionAuthorityDisposition(authority) === 'ObserveHeld' &&
+      authority.generationHash === input.authority.generationHash &&
+      authority.version === input.authority.version &&
+      authority.reason === input.authority.reason &&
+      authority.updatedAt === input.authority.updatedAt
+    const advance = runRestateAdvanceWithinTimeout<
+      RecoveryFirstCycleAdvance,
+      OperationalError | CycleRunnerError,
+      never
+    >(
+      permit,
+      Effect.gen(function* () {
+        if (!matches(yield* input.readAuthority)) {
+          rebind = true
+        } else {
+          yield* input.reconcile.pipe(withObservedStage('bayn.execution.generation.reconcile-held'))
+          if (!matches(yield* input.readAuthority)) rebind = true
+        }
+        const observedAt = yield* currentUtcInstant
+        return {
+          observation: {
+            result: 'FAILURE',
+            observedAt,
+            operation: 'read-authority-slot',
+            failure: 'context',
+            message: rebind
+              ? 'OBSERVE authority changed; preparing the current authority driver'
+              : 'OBSERVE authority remains held; broker reconciliation completed without capital activation',
+          },
+          nextWakeAt: utcInstantFromEpochMillis(Date.parse(observedAt) + (rebind ? 1 : input.reconciliationIntervalMs)),
+        } satisfies RecoveryFirstCycleAdvance
+      }),
+      input.timeoutMs,
+      Effect.fail,
+      'bayn.execution.generation-pass',
+    ).pipe(Effect.catch((cause) => (cause instanceof OperationalError ? Effect.die(cause) : Effect.fail(cause))))
+    return {
+      driver: {
+        advance,
+        timeoutMs: input.timeoutMs,
+        onTimeout: (error: CycleRunnerError) => Effect.fail(error),
+        nextDelayMs: input.reconciliationIntervalMs,
+      } satisfies RecoveryFirstCycleDriver<never>,
+      needsRebind: Effect.sync(() => rebind),
+    }
+  })
 
 interface GenerationCycleInput {
   readonly generationHash: string
@@ -50,13 +112,9 @@ export const makeGenerationCycleDriver = <R>(input: GenerationCycleInput, driver
     )
     const disposition = (authority: AuthorityState): 'Continue' | 'Rebind' | 'Hold' => {
       if (authority.generationHash !== input.generationHash) return 'Rebind'
-      if (executionGenerationNeedsRecovery(authority)) return input.mode === 'CloseOnly' ? 'Continue' : 'Rebind'
-      if (
-        authority.maximum === Authority.Execution &&
-        authority.effective === Authority.Execution &&
-        authority.kill === KillState.Clear
-      )
-        return input.mode === 'Mutation' ? 'Continue' : 'Rebind'
+      const disposition = executionAuthorityDisposition(authority)
+      if (disposition === 'ExecutionRecovery') return input.mode === 'CloseOnly' ? 'Continue' : 'Rebind'
+      if (disposition === 'ExecutionClear') return input.mode === 'Mutation' ? 'Continue' : 'Rebind'
       return 'Hold'
     }
     const settle = Effect.gen(function* () {

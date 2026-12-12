@@ -74,7 +74,7 @@ const fixture = (
     verify,
     upstream,
     observability: createObservabilityClient(query),
-    observabilityAccounts: new Set(['codex-triage', 'google-triage']),
+    canReadObservability: ({ serviceAccount }) => ['codex-triage', 'google-triage'].includes(serviceAccount),
     maxRequestBytes: 1024,
     observeQuestionCall,
   })
@@ -113,6 +113,62 @@ const exposedTools = [
 ]
 
 describe('Auto Ontology Streamable HTTP gateway', () => {
+  it('reports only linked cross-service spans from a Tempo trace', async () => {
+    const { client, transport, query } = fixture({}, 'codex-triage')
+    const resource = (service: string, namespace: string, spans: { spanId: string; parentSpanId?: string }[]) => ({
+      resource: {
+        attributes: [
+          { key: 'service.name', value: { stringValue: service } },
+          { key: 'k8s.namespace.name', value: { stringValue: namespace } },
+        ],
+      },
+      scopeSpans: [{ spans }],
+    })
+    const trace = {
+      resourceSpans: [
+        resource('tengri', 'tengri', [
+          { spanId: 'root' },
+          { spanId: 'local', parentSpanId: 'root' },
+          { spanId: 'conflict' },
+        ]),
+        resource('ofz', 'ofz', [
+          { spanId: 'remote', parentSpanId: 'local' },
+          { spanId: 'remote', parentSpanId: 'local' },
+          { spanId: 'remote2', parentSpanId: 'root' },
+          { spanId: 'unlinked', parentSpanId: 'absent' },
+          { spanId: 'ambiguous', parentSpanId: 'conflict' },
+        ]),
+        resource('another-service', 'other', [{ spanId: 'conflict' }]),
+      ],
+    }
+    query.mockResolvedValueOnce(Response.json({ trace }))
+    await client.connect(transport)
+    try {
+      const result = await client.callTool(
+        {
+          name: 'get_trace',
+          arguments: { trace_id: 'ab'.repeat(16), start: '2026-12-03T00:00:00Z', end: '2026-12-03T00:10:00Z' },
+        },
+        CallToolResultSchema,
+      )
+      expect(result.structuredContent).toMatchObject({
+        result: { trace },
+        observed_service_dependencies: {
+          links: [
+            {
+              source: { name: 'tengri', namespace: 'tengri' },
+              target: { name: 'ofz', namespace: 'ofz' },
+              linked_spans: 2,
+            },
+          ],
+          truncated: false,
+        },
+      })
+    } finally {
+      await client.close()
+    }
+  })
+
   it('joins the catalog and LGTM in one MCP session for an authorized triage identity', async () => {
     const { client, transport, query } = fixture({}, 'codex-triage')
     const start = '2026-12-03T00:00:00.000Z'
@@ -274,6 +330,67 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
         'kube_pod_info',
         'up',
       ])
+      expect(result.structuredContent).not.toHaveProperty('trace_identity')
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('counts service versions with and without Pod UID tags and surfaces incomplete Tempo responses', async () => {
+    const { client, transport, query } = fixture({}, 'codex-triage')
+    const args = { start: '2026-12-03T00:00:00Z', end: '2026-12-03T00:15:00Z' }
+    const row = (name: string, version: string, spans: number, namespace?: string) => ({
+      labels: Object.entries({
+        'resource.service.name': name,
+        'resource.service.version': version,
+        ...(namespace && { 'resource.service.namespace': namespace }),
+        'span.private_payload': 'private value',
+      }).map(([key, stringValue]) => ({ key, value: { stringValue } })),
+      value: spans,
+    })
+    let status: 'COMPLETE' | 'PARTIAL' = 'COMPLETE'
+    query.mockImplementation(async (url) => {
+      if (url.pathname !== '/api/metrics/query') return Response.json({ data: [] })
+      const traceql = url.searchParams.get('q') ?? ''
+      if (traceql.includes('resource.k8s.pod.uid != nil || span.k8s.pod.uid != nil'))
+        return Response.json({ status, metrics: {}, series: [row('tengri-bff', 'new', 11, 'tengri')] })
+      return Response.json({
+        metrics: {},
+        series: [row('tengri-bff', 'old', 19, 'tengri'), row('codex-app-server', 'desktop', 30)],
+      })
+    })
+    await client.connect(transport)
+    try {
+      const call = () => client.callTool({ name: 'fleet_signal_coverage', arguments: args }, CallToolResultSchema)
+      const result = await call()
+      expect(result.structuredContent).toMatchObject({
+        trace_identity: {
+          with_pod_uid: {
+            services: [{ service: 'tengri-bff', service_namespace: 'tengri', service_version: 'new', spans: 11 }],
+          },
+          without_pod_uid: {
+            services: [
+              { service: 'codex-app-server', service_namespace: null, service_version: 'desktop', spans: 30 },
+              { service: 'tengri-bff', service_namespace: 'tengri', service_version: 'old', spans: 19 },
+            ],
+          },
+        },
+      })
+      expect(JSON.stringify(result)).not.toContain('private value')
+      const traceQueries = query.mock.calls.map(([url]) => url).filter((url) => url.pathname === '/api/metrics/query')
+      expect(traceQueries).toHaveLength(2)
+      expect(traceQueries[1]?.searchParams.get('q')).toContain('resource.k8s.pod.uid = nil && span.k8s.pod.uid = nil')
+      for (const url of traceQueries) {
+        expect(url.searchParams.get('q')).toContain(
+          'by(resource.service.name,resource.service.namespace,resource.service.version)',
+        )
+        expect(url.searchParams.get('start')).toBe(args.start)
+        expect(url.searchParams.get('end')).toBe(args.end)
+      }
+      status = 'PARTIAL'
+      expect((await call()).structuredContent).toMatchObject({
+        trace_identity: { with_pod_uid: { error: 'telemetry_partial_response' }, without_pod_uid: { source: 'tempo' } },
+      })
     } finally {
       await client.close()
     }
@@ -293,7 +410,12 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
       if (url.pathname === '/api/search')
         return Response.json({ traces: [{ traceID: trace, rootTraceName: 'private' }] })
       if (url.pathname === '/loki/api/v1/query') return new Response('private', { status: 503 })
-      const sample = url.searchParams.get('query')?.includes('kube_pod_info') ? [{ value: [0, '24'] }] : []
+      const expr = url.searchParams.get('query') ?? ''
+      if (expr.includes('container_memory_working_set_bytes')) return new Response('private', { status: 503 })
+      const sample =
+        expr.includes('kube_pod_info') || expr.includes('container_cpu_usage_seconds_total')
+          ? [{ value: [0, '24'] }]
+          : []
       return Response.json({ status: 'success', data: { resultType: 'vector', result: sample } })
     })
     await client.connect(transport)
@@ -308,6 +430,8 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
           scrape_target_samples: { source: 'mimir', state: 'empty', count: 0 },
           log_lines: { state: 'unavailable', error: 'telemetry_http_error' },
           pod_tagged_traces: { source: 'tempo', state: 'observed', trace_ids: [trace.padStart(32, '0')] },
+          pod_cpu_samples: { source: 'mimir', state: 'observed', count: 24 },
+          pod_memory_samples: { state: 'unavailable', error: 'telemetry_http_error' },
         },
       })
       expect(JSON.stringify(result)).not.toContain('private')
@@ -318,11 +442,22 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
       expect(queries[3]).toContain('span.k8s.namespace.name = "agents" && span.k8s.pod.name = "agents-controller-123"')
       expect(queries[3]).toContain(`resource.k8s.pod.uid = "${args.pod_uid}"`)
       expect(queries[3]).toContain(`span.k8s.pod.uid = "${args.pod_uid}"`)
+      expect(queries).toContain(
+        `sum(count_over_time(container_cpu_usage_seconds_total{namespace="agents",pod="agents-controller-123",job="kubelet-cadvisor",id=~"/kubepods/(?:[^/]+/)*pod${args.pod_uid}"}[720000ms]))`,
+      )
       expect(await call({ ...args, pod: 'unsafe"}' })).toMatchObject({
         isError: true,
         structuredContent: { error: 'argument_denied' },
       })
-      expect(query).toHaveBeenCalledTimes(4)
+      expect(query).toHaveBeenCalledTimes(6)
+      const staticHash = 'c8810b33353a8f7a029da17a74cf5643'
+      const mirror = await call({ ...args, static_pod_config_hash: staticHash })
+      expect(mirror.structuredContent).toMatchObject({ static_pod_config_hash: staticHash })
+      const mirrorQueries = query.mock.calls
+        .slice(6)
+        .map(([url]) => url.searchParams.get('query') ?? url.searchParams.get('q'))
+      expect(mirrorQueries[4]).toContain(`pod${staticHash}"`)
+      expect(mirrorQueries[3]).toContain(`resource.k8s.pod.uid = "${args.pod_uid}"`)
     } finally {
       await client.close()
     }
@@ -371,6 +506,45 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
     }
   })
 
+  it('reports a sustained model outage without leaking the SSE body or retrying catalog calls', async () => {
+    const fetch = vi.fn(async (input: URL | RequestInfo) => {
+      if (input instanceof URL && input.pathname === '/api/terms/revenue-v1')
+        return Response.json({ data: { id: 'revenue-v1', description: 'Revenue' } })
+      return new Response('data: {"type":"error","error_type":"UpstreamModelError","message":"private host"}\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+    const { client, transport, observeQuestionCall } = fixture({ chatTimeoutMs: 5000, fetch })
+    await client.connect(transport)
+    try {
+      const call = (args: Record<string, string>) =>
+        client.callTool({ name: 'ask_question', arguments: args }, CallToolResultSchema)
+      for (let i = 0; i < 2; i++) {
+        const result = await call({ question: 'private question' })
+        expect(result).toMatchObject({
+          isError: true,
+          structuredContent: { error: 'upstream_model_unavailable', retryAfterSeconds: expect.any(Number) },
+        })
+        expect(JSON.stringify(result)).not.toContain('private')
+      }
+      expect(fetch).toHaveBeenCalledTimes(2)
+      expect(observeQuestionCall).toHaveBeenCalledTimes(2)
+      expect(observeQuestionCall).toHaveBeenCalledWith({
+        tool: 'ask_question',
+        outcome: 'error',
+        errorCode: 'upstream_model_unavailable',
+        durationMs: expect.any(Number),
+      })
+      expect((await call({ term_id: 'revenue-v1' })).structuredContent).toMatchObject({
+        source: 'catalog',
+        answer: 'Revenue',
+      })
+      expect(fetch).toHaveBeenCalledTimes(3)
+    } finally {
+      await client.close()
+    }
+  })
+
   it('emits one timeout observation without retaining the question or token', async () => {
     const { client, transport, observeQuestionCall } = fixture({
       chatTimeoutMs: 20,
@@ -383,11 +557,41 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
         CallToolResultSchema,
       )
       expect(result).toMatchObject({ isError: true, structuredContent: { error: 'upstream_timeout' } })
-      expect(observeQuestionCall).toHaveBeenCalledExactlyOnceWith({
+      expect(observeQuestionCall).toHaveBeenCalledTimes(1)
+      expect(observeQuestionCall).toHaveBeenCalledWith({
         tool: 'ask_question',
         outcome: 'timeout',
+        errorCode: 'upstream_timeout',
         durationMs: expect.any(Number),
       })
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('distinguishes HTTP auth rejection from stream failure without logging the response', async () => {
+    const fetch = vi.fn(async () => new Response('private credentials', { status: 401 }))
+    const { client, transport, observeQuestionCall } = fixture({ fetch })
+    await client.connect(transport)
+    try {
+      const result = await client.callTool(
+        { name: 'ask_question', arguments: { question: 'private question' } },
+        CallToolResultSchema,
+      )
+      expect(result).toMatchObject({ isError: true, structuredContent: { error: 'upstream_http_error' } })
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(observeQuestionCall.mock.calls).toEqual([
+        [
+          {
+            tool: 'ask_question',
+            outcome: 'error',
+            errorCode: 'upstream_http_error',
+            httpStatus: 401,
+            durationMs: expect.any(Number),
+          },
+        ],
+      ])
+      expect(JSON.stringify(result)).not.toContain('private')
     } finally {
       await client.close()
     }

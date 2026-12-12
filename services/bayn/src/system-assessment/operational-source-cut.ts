@@ -102,6 +102,8 @@ const readDecision = (reference: SourceReference, registration: OperationalRegis
       'bayn.jev.protocol.v42',
       'bayn.jev.protocol.v43',
       'bayn.jev.protocol.v44',
+      'bayn.jev.protocol.v45',
+      'bayn.jev.protocol.v46',
     ].includes(registration.obligations.configuration.protocol.schemaVersion)
       ? yield* Effect.fromResult(decodeRetainedJevExecutionDecisionDocument(row.document))
       : yield* Effect.fromResult(decodeExecutionDecisionDocument(row.document))
@@ -217,7 +219,7 @@ export const replayOperationalSourceRecords = (
         pass.observation.result === 'SUCCESS' && pass.observation.positionHold !== undefined
           ? decisions.get(pass.observation.positionHold.entryDecisionHash)
           : undefined
-      const entry = entryReference === undefined ? [] : [yield* readDecision(entryReference, registration)]
+      const entry = entryReference === undefined ? undefined : yield* readDecision(entryReference, registration)
       const work = yield* Effect.fromResult(
         registeredControllerWork(pass, registration, entry, witness.witnessedAt, buildBinding),
       )

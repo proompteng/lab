@@ -11,12 +11,14 @@ import {
 } from '../broker/crypto-fees'
 
 import type { AccountingTransaction } from '../accounting/schema'
+import { cashFeesPending, type BrokerReadError } from '../broker/alpaca/failures'
 import { MutationOperation } from '../broker/alpaca-mutations/model'
 import type { RuntimeConfig } from '../config/model'
 import { WriterFenceError, type WriterFenceService } from '../execution/writer-fence'
 import type { JournalService } from '../ledger'
 import {
   Authority,
+  DiscrepancyKind,
   DiscrepancySchema,
   IntentState,
   KillState,
@@ -29,6 +31,7 @@ import {
   decodeAccountingReceipt,
   type AccountSnapshot,
   type AccountingReceipt,
+  type Discrepancy,
   type Fill,
   FillSchema,
   NativeProtectionSchema,
@@ -63,32 +66,57 @@ import {
   AccountingTransactionRowSchema,
   accountingReceiptFromRow,
   accountingTransactionFromRow,
+  tryDecodeAccountingHistoryFlatRow,
+  tryDecodeAccountingReceiptRow,
 } from './accounting-rows'
 import {
   compareOpeningCash,
   decideReconciliation,
   makeAccountingHistoryVerifier,
+  makeAccountingReceiptVerifier,
   projectIntentExpectations,
   reconciliationAlgebraFailureDetails,
   riskContextFromRow,
   validateReconciliationReadback,
-  verifyAccountingReceipts,
   type AccountingHistoryVerifier,
+  type IntentProjectionRow,
+  type OpeningCashRow,
   type ReconciliationAlgebraFailure,
 } from '../reconciliation/algebra'
 
 import { retainAccountCashReporting, readOpeningCash } from './account-baseline'
 import { firstSessionEquityQuery, peakEquityQuery } from './risk-valuation-query'
-import { postCashSettlements, prepareCashSettlements, type CashSettlementAccounting } from './cash-settlements'
+import { postCashSettlements, prepareCashSettlementsTracked, type CashSettlementAccounting } from './cash-settlements'
 import type { CashReportingQuantum } from '../broker/alpaca/cash-reporting'
-import { prepareFeeActivities, postBrokerFeePlans, type BrokerFeeAccounting } from './broker-fees'
-import { cashAccrualReportingOffsetMicros, prepareObservedCoinFees, prepareObservedCashFees } from './fee-accruals'
+import { prepareFeeActivitiesTracked, postBrokerFeePlans, type BrokerFeeAccounting } from './broker-fees'
+import { feeActivitiesCovered, readPendingPostedCashFeeCount } from './fee-posting'
+import {
+  cashAccrualReportingOffsetMicros,
+  prepareObservedCoinFeesTracked,
+  prepareObservedCashFeesTracked,
+} from './fee-accruals'
 import type { FeeAccrual } from '../accounting/fee-accrual'
 import type { FeeActivity } from '../broker/alpaca/model'
 import { compareText, type Observed } from '../simulation-reconciliation/broker-reconciler-model'
 import type { BrokerStateVersion } from '../execution/broker-state-cache'
 import { withObservedStage } from '../telemetry'
 import { readIntentBindings } from './intent-bindings'
+import {
+  createBoundedLruMap,
+  fillsEqual,
+  isSha256,
+  isSignedMicros,
+  isStrictNonEmptyString,
+  isUtcInstant,
+  isUtcOrderTimestamp,
+  MAX_ACCOUNT_CACHE_ENTRIES,
+  MAX_ROW_CACHE_ENTRIES,
+  readReconciliationFingerprints,
+  valuesDeepEqual,
+  type ReconciliationTableFingerprints,
+} from './reconciliation-cache'
+import type { PreparedAccounting } from '../accounting/model'
+import type { LedgerPlan } from '../ledger-plan'
 
 export interface BrokerSnapshot {
   readonly account: AccountSnapshot
@@ -115,6 +143,8 @@ export interface ReconciliationWriteResult extends ReconciliationReport {
   readonly riskContext: ReconciliationRiskContext
 }
 
+type ReconciliationFinalization = ReconciliationWriteResult | { readonly pendingCashFeeCount: number }
+
 export interface ReconciledBrokerSnapshot {
   readonly snapshot: BrokerSnapshot
   readonly persisted: ReconciliationWriteResult
@@ -132,6 +162,7 @@ interface AccountingReadPhase {
   readonly receipts: readonly AccountingReceipt[]
   readonly exactReceipts: ReadonlyMap<string, boolean>
   readonly ledgerExact: boolean
+  readonly previousDiscrepancies: readonly Discrepancy[]
   readonly fees: readonly FeeActivity[]
   readonly accruals: readonly FeeAccrual[]
   readonly brokerFeeCashDeltaMicros: string
@@ -146,7 +177,7 @@ interface ComparisonReadPhase {
 
 export class ReconciliationStoreError extends Data.TaggedError('ReconciliationStoreError')<{
   readonly operation: 'bindings' | 'reconcile' | 'restrict-authority' | 'risk-context'
-  readonly failure: 'decode' | 'invariant' | 'ledger' | 'query'
+  readonly failure: 'decode' | 'invariant' | 'ledger' | 'preparation-contention' | 'query'
   readonly message: string
   readonly cause?: unknown
 }> {}
@@ -301,22 +332,70 @@ const fromDecision = <A>(
     }),
   )
 
-export const readAccountingHistory = (
-  sql: PgClient.PgClient,
-  accountId: string,
-  observedFills: readonly Fill[],
-  verify: AccountingHistoryVerifier,
-) =>
-  runStore(
-    'reconcile',
-    Effect.gen(function* () {
-      const rows = yield* sql<Record<string, unknown>>`
+interface AccountingHistoryBaseEntry {
+  readonly transaction: AccountingTransaction
+  readonly fill: Fill
+  readonly prior: { readonly quantityAtoms: string; readonly costMicros: string }
+}
+
+const reshapeFlatAccountingHistoryRow = (row: Record<string, unknown>): Record<string, unknown> => {
+  const fill: Record<string, unknown> = {
+    schemaVersion: row['fill_schema_version'],
+    accountId: row['fill_account_id'],
+    fillId: row['fill_id'],
+    brokerOrderId: row['fill_broker_order_id'],
+    clientOrderId: row['fill_client_order_id'],
+    ...(row['fill_intent_id'] === null ? {} : { intentId: row['fill_intent_id'] }),
+    symbol: row['fill_symbol'],
+    side: row['fill_side'],
+    quantityAtoms: row['fill_quantity_atoms'],
+    priceAtoms: row['fill_price_atoms'],
+    feeMicros: row['fill_fee_micros'],
+    occurredAt: row['event_occurred_at'],
+  }
+  return {
+    schema_version: row['schema_version'],
+    transaction_id: row['transaction_id'],
+    broker_event_id: row['broker_event_id'],
+    intent_id: row['intent_id'],
+    account_id: row['account_id'],
+    symbol: row['symbol'],
+    side: row['side'],
+    quantity_atoms: row['quantity_atoms'],
+    price_atoms: row['price_atoms'],
+    notional_micros: row['notional_micros'],
+    fee_micros: row['fee_micros'],
+    cost_basis_micros: row['cost_basis_micros'],
+    realized_pnl_micros: row['realized_pnl_micros'],
+    quantity_delta_atoms: row['quantity_delta_atoms'],
+    cost_basis_delta_micros: row['cost_basis_delta_micros'],
+    cash_delta_micros: row['cash_delta_micros'],
+    ledger_plan_hash: row['ledger_plan_hash'],
+    content_hash: row['content_hash'],
+    occurred_at: row['occurred_at'],
+    fill,
+    prior_quantity_atoms: row['prior_quantity_atoms'],
+    prior_cost_micros: row['prior_cost_micros'],
+  }
+}
+
+const readAccountingHistoryBase = (sql: PgClient.PgClient, accountId: string) =>
+  Effect.gen(function* () {
+    const rawRows = yield* sql<Record<string, unknown>>`
       WITH inventory_debits AS MATERIALIZED (
-        SELECT account_id, symbol, sum(quantity_atoms) AS quantity_atoms,
-          sum(cost_basis_micros) AS cost_basis_micros, effective_at
+        SELECT account_id, symbol, effective_at,
+          sum(quantity_atoms) AS quantity_atoms,
+          sum(cost_basis_micros) AS cost_basis_micros
         FROM broker_inventory_debits
         WHERE account_id = ${accountId} AND posted
         GROUP BY account_id, symbol, effective_at
+      ), debit_prefix AS MATERIALIZED (
+        SELECT symbol, effective_at,
+          sum(quantity_atoms) OVER (PARTITION BY symbol ORDER BY effective_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_qty,
+          sum(cost_basis_micros) OVER (PARTITION BY symbol ORDER BY effective_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_cost
+        FROM inventory_debits
+      ), debit_symbols AS MATERIALIZED (
+        SELECT DISTINCT symbol FROM debit_prefix
       ), ranked AS (
         SELECT
           transaction.schema_version, transaction.transaction_id, transaction.broker_event_id,
@@ -331,51 +410,79 @@ export const readAccountingHistory = (
           transaction.cost_basis_delta_micros::text AS cost_basis_delta_micros,
           transaction.cash_delta_micros::text AS cash_delta_micros,
           transaction.ledger_plan_hash, transaction.content_hash, transaction.occurred_at,
-          jsonb_strip_nulls(jsonb_build_object(
-            'schemaVersion', historical_fill.schema_version,
-            'accountId', historical_fill.account_id,
-            'fillId', historical_fill.fill_id,
-            'brokerOrderId', historical_fill.broker_order_id,
-            'clientOrderId', historical_fill.client_order_id,
-            'intentId', historical_fill.intent_id,
-            'symbol', historical_fill.symbol,
-            'side', historical_fill.side,
-            'quantityAtoms', historical_fill.quantity_atoms::text,
-            'priceAtoms', historical_fill.price_atoms::text,
-            'feeMicros', historical_fill.fee_micros::text,
-            'occurredAt', to_char(event.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-          )) AS fill,
+          historical_fill.schema_version AS fill_schema_version,
+          historical_fill.account_id AS fill_account_id,
+          historical_fill.fill_id,
+          historical_fill.broker_order_id AS fill_broker_order_id,
+          historical_fill.client_order_id AS fill_client_order_id,
+          historical_fill.intent_id AS fill_intent_id,
+          historical_fill.symbol AS fill_symbol,
+          historical_fill.side AS fill_side,
+          historical_fill.quantity_atoms::text AS fill_quantity_atoms,
+          historical_fill.price_atoms::text AS fill_price_atoms,
+          historical_fill.fee_micros::text AS fill_fee_micros,
+          to_char(event.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS event_occurred_at,
           (COALESCE(sum(transaction.quantity_delta_atoms) OVER (
             PARTITION BY transaction.account_id, transaction.symbol
             ORDER BY historical_fill.source_timestamp COLLATE "C", historical_fill.fill_id COLLATE "C"
             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-          ), 0) - COALESCE(debits.quantity_atoms, 0))::text AS prior_quantity_atoms,
+          ), 0) - COALESCE(debits.cum_qty, 0))::text AS prior_quantity_atoms,
           (COALESCE(sum(transaction.cost_basis_delta_micros) OVER (
             PARTITION BY transaction.account_id, transaction.symbol
             ORDER BY historical_fill.source_timestamp COLLATE "C", historical_fill.fill_id COLLATE "C"
             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-          ), 0) - COALESCE(debits.cost_basis_micros, 0))::text AS prior_cost_micros
+          ), 0) - COALESCE(debits.cum_cost, 0))::text AS prior_cost_micros
         FROM accounting_transactions AS transaction
         JOIN fills AS historical_fill ON historical_fill.event_id = transaction.broker_event_id
         JOIN broker_events AS event ON event.event_id = transaction.broker_event_id
         LEFT JOIN LATERAL (
-          SELECT sum(fee.quantity_atoms) AS quantity_atoms, sum(fee.cost_basis_micros) AS cost_basis_micros
-          FROM inventory_debits AS fee
-          WHERE fee.account_id = transaction.account_id AND fee.symbol = transaction.symbol
-            AND fee.effective_at <= transaction.occurred_at
+          SELECT dp.cum_qty, dp.cum_cost
+          FROM debit_prefix dp
+          WHERE transaction.symbol IN (SELECT symbol FROM debit_symbols)
+            AND dp.symbol = transaction.symbol AND dp.effective_at <= transaction.occurred_at
+          ORDER BY dp.effective_at DESC
+          LIMIT 1
         ) AS debits ON true
         WHERE transaction.account_id = ${accountId}
       )
       SELECT * FROM ranked ORDER BY occurred_at, transaction_id COLLATE "C"
-  `.pipe(Effect.flatMap(decodeAccountingHistoryRows))
+    `
+    if (rawRows.length === 0) return [] as readonly AccountingHistoryBaseEntry[]
+
+    const entries: AccountingHistoryBaseEntry[] = []
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const parsed = tryDecodeAccountingHistoryFlatRow(rawRows[i]!)
+      if (parsed === null) {
+        const decoded = yield* decodeAccountingHistoryRows(rawRows.map(reshapeFlatAccountingHistoryRow))
+        return decoded.map((row) => ({
+          transaction: accountingTransactionFromRow(row),
+          fill: row.fill,
+          prior: { quantityAtoms: row.prior_quantity_atoms, costMicros: row.prior_cost_micros },
+        })) as readonly AccountingHistoryBaseEntry[]
+      }
+      entries.push(parsed)
+    }
+    return entries as readonly AccountingHistoryBaseEntry[]
+  })
+
+export const readAccountingHistory = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  observedFills: readonly Fill[],
+  verify: AccountingHistoryVerifier,
+) =>
+  runStore(
+    'reconcile',
+    Effect.gen(function* () {
+      const baseRows = yield* readAccountingHistoryBase(sql, accountId)
       const observed = new Map(observedFills.map((fill) => [fill.fillId, fill]))
       return yield* fromDecision(
         'reconcile',
         verify(
-          rows.map((row) => ({
-            transaction: accountingTransactionFromRow(row),
+          baseRows.map((row) => ({
+            transaction: row.transaction,
             fill: observed.get(row.fill.fillId) ?? row.fill,
-            prior: { quantityAtoms: row.prior_quantity_atoms, costMicros: row.prior_cost_micros },
+            prior: row.prior,
           })),
         ),
       )
@@ -448,6 +555,7 @@ export const readFinalExecutionRiskContext = (
   sql: PgClient.PgClient,
   accountId: string,
   observedAt: string,
+  replayOpeningPeakMicros?: string,
 ): Effect.Effect<FinalExecutionRiskContext, ReconciliationStoreError> =>
   runStore(
     'risk-context',
@@ -464,7 +572,7 @@ export const readFinalExecutionRiskContext = (
             AND (transaction.occurred_at AT TIME ZONE 'America/New_York')::date = boundary.trading_date
         ), '0') AS daily_traded_notional_micros,
         (
-          ${peakEquityQuery(sql, accountId, observedAt)}
+          ${peakEquityQuery(sql, accountId, observedAt, replayOpeningPeakMicros)}
         ) AS peak_equity_micros
         FROM boundary
       `.pipe(Effect.flatMap(decodeFinalExecutionRiskContext))
@@ -484,12 +592,61 @@ export const readFinalExecutionRiskContext = (
 
 export const currentAccountPostingBasis = (sql: PgClient.PgClient, accountId: string, reconciledAt: string) =>
   sql`NOT EXISTS (SELECT 1 FROM broker_fee_accruals WHERE account_id = ${accountId} AND posted_at IS NULL)
-      AND NOT EXISTS (SELECT 1 FROM broker_fee_accounting WHERE account_id = ${accountId} AND posted_at IS NULL)
+      AND ${feeActivitiesCovered(sql, accountId, sql`${reconciledAt}::timestamptz`)}
       AND NOT EXISTS (SELECT 1 FROM broker_cash_settlements WHERE account_id = ${accountId}
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz))
       AND NOT EXISTS (SELECT 1 FROM broker_fee_match_corrections WHERE account_id = ${accountId}
         AND (posted_at IS NULL OR posted_at > ${reconciledAt}::timestamptz
           OR (data->'readEvidence'->>'observedAt')::timestamptz > ${reconciledAt}::timestamptz))`
+
+/** A candidate check has no reserved start. Final submission may exclude only its own. */
+export const brokerReconciliationVersionMatches = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+  intentId: string | null,
+) => sql`(
+      (SELECT reconciliation_id FROM reconciliations WHERE account_id = ${accountId}
+        ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC LIMIT 1) = ${version.reconciliationId}
+      AND EXISTS (SELECT 1 FROM reconciliations WHERE account_id = ${accountId}
+        AND reconciliation_id = ${version.reconciliationId}
+        AND reconciled_at = ${version.reconciledAt}::timestamptz AND status = 'EXACT')
+      AND EXISTS (SELECT 1 FROM authority_state WHERE generation_hash = ${version.authorityGenerationHash}
+        AND version = ${version.authorityVersion}::bigint)
+      AND NOT EXISTS (SELECT 1 FROM native_protection_cancel_commands c WHERE c.account_id = ${accountId}
+        AND c.requested_at >= ${version.reconciledAt}::timestamptz)
+      AND NOT EXISTS (
+        SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
+        WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= ${version.reconciledAt}::timestamptz
+          AND NOT (${intentId}::text IS NOT NULL AND mutation.intent_id = ${intentId}
+            AND mutation.event_type = 'SUBMIT_STARTED')
+      )
+      AND (${currentAccountPostingBasis(sql, accountId, version.reconciledAt)})
+      AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
+        AND observed_at > ${version.reconciledAt}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
+        AND recorded_at > ${version.reconciledAt}::timestamptz)
+      AND (${brokerActivitySourceContentIsConsistent(sql, accountId)})
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_source_conflicts WHERE account_id = ${accountId}
+        AND recorded_at > ${version.reconciledAt}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
+        AND status = 'POISONED')
+    )`
+
+export const brokerReconciliationVersionIsCurrent = (
+  sql: PgClient.PgClient,
+  accountId: string,
+  version: BrokerStateVersion,
+) =>
+  runStore(
+    'risk-context',
+    sql`SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, null)} IS TRUE AS valid`.pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ valid: Schema.Boolean })]), strictParseOptions),
+      ),
+      Effect.map(([row]) => row.valid),
+    ),
+  )
 
 /** Called under the account writer fence; the current durable start reserves this cache version. */
 export const verifyBrokerStateVersion = (
@@ -503,32 +660,7 @@ export const verifyBrokerStateVersion = (
     'risk-context',
     Effect.gen(function* () {
       const [row] = yield* sql<Record<string, unknown>>`
-    SELECT (
-      (SELECT reconciliation_id FROM reconciliations WHERE account_id = ${accountId}
-        ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC LIMIT 1) = ${version.reconciliationId}
-      AND EXISTS (SELECT 1 FROM reconciliations WHERE account_id = ${accountId}
-        AND reconciliation_id = ${version.reconciliationId}
-        AND reconciled_at = ${version.reconciledAt}::timestamptz AND status = 'EXACT')
-      AND EXISTS (SELECT 1 FROM authority_state WHERE generation_hash = ${version.authorityGenerationHash}
-        AND version = ${version.authorityVersion}::bigint)
-      AND NOT EXISTS (SELECT 1 FROM native_protection_cancel_commands c WHERE c.account_id = ${accountId}
-        AND c.requested_at >= ${version.reconciledAt}::timestamptz)
-      AND NOT EXISTS (
-        SELECT 1 FROM mutation_events AS mutation JOIN intents AS intent USING (intent_id)
-        WHERE intent.account_id = ${accountId} AND mutation.occurred_at >= ${version.reconciledAt}::timestamptz
-          AND NOT (mutation.intent_id = ${intentId} AND mutation.event_type = 'SUBMIT_STARTED')
-      )
-      AND (${currentAccountPostingBasis(sql, accountId, version.reconciledAt)})
-      AND NOT EXISTS (SELECT 1 FROM broker_events WHERE account_id = ${accountId}
-        AND observed_at > ${version.reconciledAt}::timestamptz)
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_events WHERE account_id = ${accountId}
-        AND recorded_at > ${version.reconciledAt}::timestamptz)
-      AND (${brokerActivitySourceContentIsConsistent(sql, accountId)})
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_source_conflicts WHERE account_id = ${accountId}
-        AND recorded_at > ${version.reconciledAt}::timestamptz)
-      AND NOT EXISTS (SELECT 1 FROM broker_activity_coverage_receipts WHERE account_id = ${accountId}
-        AND status = 'POISONED')
-    ) AS valid
+        SELECT ${brokerReconciliationVersionMatches(sql, accountId, version, intentId)} AS valid
   `.pipe(
         Effect.flatMap(
           Schema.decodeUnknownEffect(
@@ -557,19 +689,19 @@ export const verifyBrokerStateVersion = (
           AND d.document #>> '{bindings,accountId}' = ${accountId}
           AND (
             (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.jev-entry-target.v7'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46'))
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.entry-ablation-target.v1'
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.entry-ablation-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46'))
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.repeated-momentum-target.v1'
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.repeated-momentum-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46'))
             OR (d.document #>> '{strategyDecision,schemaVersion}' = 'bayn.intraday-alpha-target.v1'
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' = 'bayn.intraday-alpha-policy.v1'
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46'))
             OR (d.document #>> '{strategyDecision,schemaVersion}' IN ('bayn.intraday-alpha-target.v2', 'bayn.intraday-alpha-target.v3')
               AND d.document #>> '{strategyDecision,policy,schemaVersion}' IN ('bayn.intraday-alpha-policy.v2', 'bayn.intraday-alpha-policy.v3')
-              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44'))
+              AND d.document #>> '{strategyDecision,evidence,observation,protocol,schemaVersion}' IN ('bayn.jev.protocol.v33', 'bayn.jev.protocol.v34', 'bayn.jev.protocol.v35', 'bayn.jev.protocol.v36', 'bayn.jev.protocol.v37', 'bayn.jev.protocol.v38', 'bayn.jev.protocol.v39', 'bayn.jev.protocol.v40', 'bayn.jev.protocol.v41', 'bayn.jev.protocol.v42', 'bayn.jev.protocol.v43', 'bayn.jev.protocol.v44', 'bayn.jev.protocol.v45', 'bayn.jev.protocol.v46'))
           )
           AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,schemaVersion}' = 'bayn.paper-account-snapshot.v2'
           AND d.document #>> '{strategyDecision,evidence,observation,portfolio,brokerState,account,accountId}' = ${accountId}
@@ -599,6 +731,7 @@ export const readReconciliationRiskContext = (
   accountId: string,
   reconciledAt: string,
   unknownMutationCount: number,
+  replayOpeningPeakMicros?: string,
 ): Effect.Effect<ReconciliationRiskContext, ReconciliationStoreError> =>
   runStore(
     'reconcile',
@@ -629,7 +762,7 @@ export const readReconciliationRiskContext = (
             ${firstSessionEquityQuery(sql, accountId, reconciledAt)}
           ) AS day_start_equity_micros,
           (
-            ${peakEquityQuery(sql, accountId, reconciledAt)}
+            ${peakEquityQuery(sql, accountId, reconciledAt, replayOpeningPeakMicros)}
           ) AS peak_equity_micros
         FROM boundary
         LEFT JOIN authority_state AS authority ON authority.singleton
@@ -666,133 +799,554 @@ const verifyPositionSource = (sql: PgClient.PgClient, snapshot: BrokerSnapshot) 
       return yield* storeError('reconcile', 'invariant', 'Positions differ from their retained broker snapshot')
   })
 
+const orderSideValues = new Set<string>(Object.values(OrderSide))
+const orderTypeValues = new Set<string>(Object.values(OrderType))
+const timeInForceValues = new Set<string>(Object.values(TimeInForce))
+const intentStateValues = new Set<string>(Object.values(IntentState))
+const terminalOutcomeValues = new Set<string>(Object.values(TerminalOutcome))
+const mutationOperationValues = new Set<string>(Object.values(MutationOperation))
+const mutationEventTypeValues = new Set<string>(Object.values(MutationEventType))
+
+const isOrderSide = (value: unknown): value is OrderSide => typeof value === 'string' && orderSideValues.has(value)
+const isOrderType = (value: unknown): value is OrderType => typeof value === 'string' && orderTypeValues.has(value)
+const isTimeInForce = (value: unknown): value is TimeInForce =>
+  typeof value === 'string' && timeInForceValues.has(value)
+const isIntentState = (value: unknown): value is IntentState =>
+  typeof value === 'string' && intentStateValues.has(value)
+const isTerminalOutcome = (value: unknown): value is TerminalOutcome =>
+  typeof value === 'string' && terminalOutcomeValues.has(value)
+const isMutationOperation = (value: unknown): value is MutationOperation =>
+  typeof value === 'string' && mutationOperationValues.has(value)
+const isMutationEventType = (value: unknown): value is MutationEventType =>
+  typeof value === 'string' && mutationEventTypeValues.has(value)
+
+const tryDecodeIntentRow = (row: Record<string, unknown>): IntentProjectionRow | null => {
+  if (Object.keys(row).length !== 16) return null
+  const intentId = row['intent_id']
+  const clientOrderId = row['client_order_id']
+  const symbol = row['symbol']
+  const side = row['side']
+  const orderType = row['order_type']
+  const timeInForce = row['time_in_force']
+  const quantityAtoms = row['quantity_atoms']
+  const notionalLimitMicros = row['notional_limit_micros']
+  const state = row['state']
+  const terminalOutcome = row['terminal_outcome']
+  const brokerOrderId = row['broker_order_id']
+  const mutationOperation = row['mutation_operation']
+  const mutationEventType = row['mutation_event_type']
+  const mutationOccurredAt = row['mutation_occurred_at']
+  const submitRequestHash = row['submit_request_hash']
+  const submitRequestBody = row['submit_request_body']
+
+  if (
+    !isSha256(intentId) ||
+    !isStrictNonEmptyString(clientOrderId) ||
+    typeof symbol !== 'string' ||
+    !isOrderSide(side) ||
+    !isOrderType(orderType) ||
+    !isTimeInForce(timeInForce) ||
+    typeof quantityAtoms !== 'string' ||
+    typeof notionalLimitMicros !== 'string' ||
+    !isIntentState(state) ||
+    (terminalOutcome !== null && !isTerminalOutcome(terminalOutcome)) ||
+    (brokerOrderId !== null && !isStrictNonEmptyString(brokerOrderId)) ||
+    (mutationOperation !== null && !isMutationOperation(mutationOperation)) ||
+    (mutationEventType !== null && !isMutationEventType(mutationEventType)) ||
+    (mutationOccurredAt !== null && !isUtcInstant(mutationOccurredAt)) ||
+    (submitRequestHash !== null && !isSha256(submitRequestHash))
+  )
+    return null
+
+  return {
+    intent_id: intentId,
+    client_order_id: clientOrderId,
+    symbol,
+    side,
+    order_type: orderType,
+    time_in_force: timeInForce,
+    quantity_atoms: quantityAtoms,
+    notional_limit_micros: notionalLimitMicros,
+    state,
+    terminal_outcome: terminalOutcome,
+    broker_order_id: brokerOrderId,
+    mutation_operation: mutationOperation,
+    mutation_event_type: mutationEventType,
+    mutation_occurred_at: mutationOccurredAt,
+    submit_request_hash: submitRequestHash,
+    submit_request_body: submitRequestBody,
+  }
+}
+
+type DurableFillDecodedRow = typeof DurableFillRow.Type
+
+const tryDecodeDurableFillRow = (row: Record<string, unknown>): DurableFillDecodedRow | null => {
+  if (Object.keys(row).length !== 6) return null
+  const fillId = row['fill_id']
+  const sourceTimestamp = row['source_timestamp']
+  const brokerOrderId = row['broker_order_id']
+  const brokerEventId = row['broker_event_id']
+  const transactionId = row['transaction_id']
+  const receiptId = row['receipt_id']
+
+  if (
+    !isStrictNonEmptyString(fillId) ||
+    !isUtcOrderTimestamp(sourceTimestamp) ||
+    !isStrictNonEmptyString(brokerOrderId) ||
+    !isSha256(brokerEventId) ||
+    (transactionId !== null && !isSha256(transactionId)) ||
+    (receiptId !== null && !isSha256(receiptId))
+  )
+    return null
+
+  return {
+    fill_id: fillId,
+    source_timestamp: sourceTimestamp,
+    broker_order_id: brokerOrderId,
+    broker_event_id: brokerEventId,
+    transaction_id: transactionId,
+    receipt_id: receiptId,
+  }
+}
+
+const openingCashFromFingerprints = (
+  fingerprints: ReconciliationTableFingerprints | undefined,
+): OpeningCashRow | undefined => {
+  if (
+    fingerprints === undefined ||
+    fingerprints.openingCashMicros === null ||
+    fingerprints.openingCashObservedAt === null
+  )
+    return undefined
+  if (!isSignedMicros(fingerprints.openingCashMicros) || !isUtcInstant(fingerprints.openingCashObservedAt))
+    return undefined
+  return {
+    cash_micros: fingerprints.openingCashMicros,
+    observed_at: fingerprints.openingCashObservedAt,
+  }
+}
+
+interface AccountReconciliationCache {
+  intents?: {
+    readonly key: string
+    readonly intents: readonly IntentExpectation[]
+    readonly unknownMutationCount: number
+  }
+  children?:
+    | {
+        readonly key: string
+        readonly hasNonUniform: boolean
+        readonly expectations: readonly IntentExpectation[]
+      }
+    | undefined
+  accountingHistory?: {
+    readonly key: string
+    readonly baseRows: readonly AccountingHistoryBaseEntry[]
+    readonly fillsByFillId: ReadonlyMap<string, Fill>
+    readonly prepared: readonly PreparedAccounting[]
+  }
+  receipts?: {
+    readonly key: string
+    readonly receipts: readonly AccountingReceipt[]
+  }
+  receiptVerification?: {
+    readonly receipts: readonly AccountingReceipt[]
+    readonly prepared: readonly PreparedAccounting[]
+    readonly exactReceipts: ReadonlyMap<string, boolean>
+    readonly plans: readonly LedgerPlan[]
+  }
+  durableFills?: {
+    readonly key: string
+    readonly rows: readonly DurableFillDecodedRow[]
+    readonly fillExecutionTimes: ReadonlyMap<string, string>
+    lastExactReceipts?: ReadonlyMap<string, boolean>
+    lastDurableFills?: readonly {
+      readonly fillId: string
+      readonly brokerOrderId: string
+      readonly accounted: boolean
+    }[]
+  }
+  projectedPositions?: {
+    readonly key: string
+    readonly positions: readonly {
+      readonly symbol: string
+      readonly quantityAtoms: string
+      readonly costBasisMicros: string
+    }[]
+  }
+}
+
 export const makeReconciliation = (
   sql: PgClient.PgClient,
   journal: JournalService,
   config: Pick<RuntimeConfig, 'tigerBeetle'>,
   writerFence: WriterFenceService,
   clock: DatabaseClock = postgresWallClock(sql),
+  replayOpeningPeakMicros?: string,
 ) => {
   const verifyAccountingHistory = makeAccountingHistoryVerifier(config.tigerBeetle.ledger)
+  const verifyAccountingReceipts = makeAccountingReceiptVerifier(config)
+  const accountCaches = createBoundedLruMap<string, AccountReconciliationCache>(MAX_ACCOUNT_CACHE_ENTRIES)
+  const verifiedIntentRowCache = createBoundedLruMap<
+    string,
+    { readonly row: IntentProjectionRow; readonly expectation: IntentExpectation }
+  >(MAX_ROW_CACHE_ENTRIES)
+
+  const getAccountCache = (accountId: string): AccountReconciliationCache => {
+    let cache = accountCaches.get(accountId)
+    if (cache === undefined) {
+      cache = {}
+      accountCaches.set(accountId, cache)
+    }
+    return cache
+  }
+
+  const projectIntentsMemoized = (rows: readonly IntentProjectionRow[]) =>
+    Effect.gen(function* () {
+      const results: (IntentExpectation | undefined)[] = Array.from({ length: rows.length })
+      const missingIndices: number[] = []
+      const missingRows: IntentProjectionRow[] = []
+
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i]!
+        const cached = verifiedIntentRowCache.get(row.intent_id)
+        if (cached !== undefined && valuesDeepEqual(row, cached.row)) {
+          results[i] = cached.expectation
+        } else {
+          missingIndices.push(i)
+          missingRows.push(row)
+        }
+      }
+
+      if (missingRows.length > 0) {
+        const projected = yield* fromDecision('reconcile', projectIntentExpectations(missingRows))
+        for (let j = 0; j < missingIndices.length; j += 1) {
+          const idx = missingIndices[j]!
+          const row = missingRows[j]!
+          const expectation = Object.freeze(projected.intents[j]!)
+          results[idx] = expectation
+          verifiedIntentRowCache.set(row.intent_id, { row, expectation })
+        }
+      }
+
+      const intents = results as IntentExpectation[]
+      let unknownMutationCount = 0
+      for (const intent of intents) {
+        if (intent.unknownSince !== undefined) unknownMutationCount += 1
+      }
+      return { intents: Object.freeze(intents), unknownMutationCount }
+    })
 
   const readAccountingPhase = (
     snapshot: BrokerSnapshot,
     feeAccounting: BrokerFeeAccounting,
     cashSettlements: CashSettlementAccounting,
+    fingerprints: ReconciliationTableFingerprints,
   ): Effect.Effect<AccountingReadPhase, ReconciliationStoreError> =>
     runStore(
       'reconcile',
       Effect.gen(function* () {
         const accountId = snapshot.account.accountId
+        const cache = getAccountCache(accountId)
         const accruals = feeAccounting.accruals
-        const intentRows = yield* sql<Record<string, unknown>>`
-          SELECT
-            intent.intent_id,
-            intent.client_order_id,
-            intent.symbol,
-            intent.side,
-            intent.order_type,
-            intent.time_in_force,
-            intent.quantity_atoms::text AS quantity_atoms,
-            intent.notional_limit_micros::text AS notional_limit_micros,
-            intent.state,
-            intent.terminal_outcome,
-            events.broker_order_id,
-            events.operation AS mutation_operation,
-            events.event_type AS mutation_event_type,
-            to_char(events.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS mutation_occurred_at,
-            events.request_hash AS submit_request_hash,
-            events.request_body AS submit_request_body
-          FROM intents AS intent
-          LEFT JOIN LATERAL (
- SELECT (array_agg(operation ORDER BY CASE operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC, sequence DESC))[1] AS operation,
- (array_agg(event_type ORDER BY CASE operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC, sequence DESC))[1] AS event_type,
- (array_agg(occurred_at ORDER BY CASE operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC, sequence DESC))[1] AS occurred_at,
- (array_agg(broker_order_id ORDER BY CASE operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC, sequence DESC) FILTER (WHERE broker_order_id IS NOT NULL))[1] AS broker_order_id,
- (array_agg(request_hash ORDER BY sequence DESC) FILTER (WHERE operation = 'SUBMIT'))[1] AS request_hash,
- (array_agg(request_body ORDER BY sequence DESC) FILTER (WHERE event_type = 'SUBMIT_STARTED'))[1] AS request_body
- FROM mutation_events WHERE intent_id=intent.intent_id
- ) AS events ON true
- WHERE intent.account_id = ${accountId}
-          ORDER BY intent.client_order_id COLLATE "C"
-        `.pipe(Effect.flatMap(decodeIntents))
-        const projected = yield* fromDecision('reconcile', projectIntentExpectations(intentRows))
-        const children = yield* Schema.decodeUnknownEffect(
-          Schema.Array(ProtectionChildRow),
-          strictParseOptions,
-        )(
-          yield* sql`
-          SELECT DISTINCT ON (o.broker_order_id)
-            o.intent_id, o.broker_order_id, o.client_order_id, o.parent_broker_order_id, o.symbol,
-            o.quantity_atoms::text, o.order_type, i.protection
-          FROM orders o JOIN intents i ON i.intent_id = o.intent_id JOIN broker_events e ON e.event_id = o.event_id
-          WHERE o.account_id = ${accountId} AND o.parent_broker_order_id IS NOT NULL
-          ORDER BY o.broker_order_id, e.source_sequence DESC
-        `,
-        )
-        const childExpectations = yield* Effect.forEach(children, (child) =>
-          Effect.gen(function* () {
-            const terms = child.protection
-            if (isStopProtection(terms))
-              return yield* storeError(
-                'reconcile',
-                'invariant',
-                'a standalone stop cannot own broker-generated children',
-              )
-            return {
-              intentId: child.intent_id,
-              clientOrderId: child.client_order_id,
-              brokerOrderId: child.broker_order_id,
-              parentBrokerOrderId: child.parent_broker_order_id,
-              symbol: child.symbol,
-              side: isEquityShortProtection(terms) ? OrderSide.Buy : OrderSide.Sell,
-              orderType: child.order_type,
-              submittedOrderType: child.order_type,
-              timeInForce: TimeInForce.Day,
-              quantityAtoms: child.quantity_atoms,
-              submittedQuantityAtoms: child.quantity_atoms,
-              submittedLimitPriceMicros:
-                child.order_type === OrderType.StopLimit ? terms.stopLimitPriceMicros : terms.profitLimitPriceMicros,
-              ...(child.order_type === OrderType.StopLimit ? { submittedStopPriceMicros: terms.stopPriceMicros } : {}),
-              state: IntentState.Acknowledged,
-              expectsBrokerOrder: true,
-            }
-          }),
-        )
-        const intents: readonly IntentExpectation[] = [...projected.intents, ...childExpectations]
-        const unknownMutationCount = projected.unknownMutationCount
 
-        const prepared = yield* readAccountingHistory(sql, accountId, snapshot.fills, verifyAccountingHistory).pipe(
-          withObservedStage('bayn.reconciliation.accounting-history'),
-        )
+        const intentsKey = `${fingerprints.intentsFp}|${fingerprints.mutationsFp}`
+        let projectedIntents: readonly IntentExpectation[]
+        let unknownMutationCount: number
+        if (cache.intents !== undefined && cache.intents.key === intentsKey) {
+          projectedIntents = cache.intents.intents
+          unknownMutationCount = cache.intents.unknownMutationCount
+        } else {
+          const rawIntentRows = yield* sql<Record<string, unknown>>`
+            WITH events AS (
+              SELECT m.intent_id,
+                (array_agg(m.operation ORDER BY CASE m.operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC, m.sequence DESC))[1] AS operation,
+                (array_agg(m.event_type ORDER BY CASE m.operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC, m.sequence DESC))[1] AS event_type,
+                (array_agg(m.occurred_at ORDER BY CASE m.operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC, m.sequence DESC))[1] AS occurred_at,
+                (array_agg(m.broker_order_id ORDER BY CASE m.operation WHEN 'CANCEL' THEN 1 ELSE 0 END DESC, m.sequence DESC) FILTER (WHERE m.broker_order_id IS NOT NULL))[1] AS broker_order_id,
+                (array_agg(m.request_hash ORDER BY m.sequence DESC) FILTER (WHERE m.operation = 'SUBMIT'))[1] AS request_hash,
+                (array_agg(m.request_body ORDER BY m.sequence DESC) FILTER (WHERE m.event_type = 'SUBMIT_STARTED'))[1] AS request_body
+              FROM mutation_events m
+              WHERE m.intent_id IN (SELECT intent_id FROM intents WHERE account_id = ${accountId})
+              GROUP BY m.intent_id
+            )
+            SELECT
+              intent.intent_id,
+              intent.client_order_id,
+              intent.symbol,
+              intent.side,
+              intent.order_type,
+              intent.time_in_force,
+              intent.quantity_atoms::text AS quantity_atoms,
+              intent.notional_limit_micros::text AS notional_limit_micros,
+              intent.state,
+              intent.terminal_outcome,
+              events.broker_order_id,
+              events.operation AS mutation_operation,
+              events.event_type AS mutation_event_type,
+              to_char(events.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS mutation_occurred_at,
+              events.request_hash AS submit_request_hash,
+              events.request_body AS submit_request_body
+            FROM intents AS intent
+            LEFT JOIN events ON events.intent_id = intent.intent_id
+            WHERE intent.account_id = ${accountId}
+            ORDER BY intent.client_order_id COLLATE "C"
+          `
+          let intentRows: IntentProjectionRow[] | null = []
+          for (let i = 0; i < rawIntentRows.length; i += 1) {
+            const parsed = tryDecodeIntentRow(rawIntentRows[i]!)
+            if (parsed === null) {
+              intentRows = null
+              break
+            }
+            intentRows.push(parsed)
+          }
+          const decodedIntents = intentRows ?? (yield* decodeIntents(rawIntentRows))
+          const projected = yield* projectIntentsMemoized(decodedIntents)
+          projectedIntents = projected.intents
+          unknownMutationCount = projected.unknownMutationCount
+          cache.intents = {
+            key: intentsKey,
+            intents: projectedIntents,
+            unknownMutationCount,
+          }
+        }
+
+        const childrenKey = `${fingerprints.childrenFp}|${fingerprints.intentsFp}`
+        let childExpectations: readonly IntentExpectation[]
+        if (cache.children !== undefined && cache.children.key === childrenKey && !cache.children.hasNonUniform) {
+          childExpectations = cache.children.expectations
+        } else {
+          const rawChildren = yield* sql<Record<string, unknown>>`
+            WITH child_orders AS (
+              SELECT o.event_id, o.intent_id, o.broker_order_id, o.client_order_id, o.parent_broker_order_id,
+                o.symbol, o.quantity_atoms, o.order_type
+              FROM orders o
+              WHERE o.account_id = ${accountId} AND o.parent_broker_order_id IS NOT NULL AND o.intent_id IS NOT NULL
+            ), grouped AS (
+              SELECT broker_order_id,
+                min(intent_id) AS intent_id,
+                min(client_order_id) AS client_order_id,
+                min(parent_broker_order_id) AS parent_broker_order_id,
+                min(symbol) AS symbol,
+                min(quantity_atoms) AS quantity_atoms,
+                min(order_type) AS order_type,
+                (
+                  min(intent_id) IS NOT DISTINCT FROM max(intent_id)
+                  AND min(client_order_id) IS NOT DISTINCT FROM max(client_order_id)
+                  AND min(parent_broker_order_id) IS NOT DISTINCT FROM max(parent_broker_order_id)
+                  AND min(symbol) IS NOT DISTINCT FROM max(symbol)
+                  AND min(quantity_atoms) IS NOT DISTINCT FROM max(quantity_atoms)
+                  AND min(order_type) IS NOT DISTINCT FROM max(order_type)
+                  AND (count(quantity_atoms) = 0 OR count(quantity_atoms) = count(*))
+                ) AS uniform
+              FROM child_orders
+              GROUP BY broker_order_id
+            ), resolved AS (
+              SELECT intent_id, broker_order_id, client_order_id, parent_broker_order_id, symbol,
+                quantity_atoms::text AS quantity_atoms, order_type, true AS is_uniform
+              FROM grouped
+              WHERE uniform
+              UNION ALL
+              (SELECT DISTINCT ON (o.broker_order_id)
+                o.intent_id, o.broker_order_id, o.client_order_id, o.parent_broker_order_id, o.symbol,
+                o.quantity_atoms::text AS quantity_atoms, o.order_type, false AS is_uniform
+               FROM child_orders o
+               JOIN grouped g ON g.broker_order_id = o.broker_order_id AND NOT g.uniform
+               JOIN broker_events e ON e.event_id = o.event_id
+               ORDER BY o.broker_order_id, e.source_sequence DESC)
+            )
+            SELECT r.intent_id, r.broker_order_id, r.client_order_id, r.parent_broker_order_id,
+              r.symbol, r.quantity_atoms, r.order_type, i.protection, r.is_uniform
+            FROM resolved r
+            JOIN intents i ON i.intent_id = r.intent_id
+            ORDER BY r.broker_order_id
+          `
+          let hasNonUniform = false
+          const strippedChildren = rawChildren.map((row) => {
+            if (row['is_uniform'] !== true) hasNonUniform = true
+            const { is_uniform: _uniform, ...rest } = row
+            return rest
+          })
+          const children = yield* Schema.decodeUnknownEffect(
+            Schema.Array(ProtectionChildRow),
+            strictParseOptions,
+          )(strippedChildren)
+          const builtChildren = yield* Effect.forEach(children, (child) =>
+            Effect.gen(function* () {
+              const terms = child.protection
+              if (isStopProtection(terms))
+                return yield* storeError(
+                  'reconcile',
+                  'invariant',
+                  'a standalone stop cannot own broker-generated children',
+                )
+              return Object.freeze({
+                intentId: child.intent_id,
+                clientOrderId: child.client_order_id,
+                brokerOrderId: child.broker_order_id,
+                parentBrokerOrderId: child.parent_broker_order_id,
+                symbol: child.symbol,
+                side: isEquityShortProtection(terms) ? OrderSide.Buy : OrderSide.Sell,
+                orderType: child.order_type,
+                submittedOrderType: child.order_type,
+                timeInForce: TimeInForce.Day,
+                quantityAtoms: child.quantity_atoms,
+                submittedQuantityAtoms: child.quantity_atoms,
+                submittedLimitPriceMicros:
+                  child.order_type === OrderType.StopLimit ? terms.stopLimitPriceMicros : terms.profitLimitPriceMicros,
+                ...(child.order_type === OrderType.StopLimit
+                  ? { submittedStopPriceMicros: terms.stopPriceMicros }
+                  : {}),
+                state: IntentState.Acknowledged,
+                expectsBrokerOrder: true,
+              })
+            }),
+          )
+          childExpectations = Object.freeze(builtChildren)
+          if (!hasNonUniform) {
+            cache.children = {
+              key: childrenKey,
+              hasNonUniform: false,
+              expectations: childExpectations,
+            }
+          } else {
+            cache.children = undefined
+          }
+        }
+        const intents: readonly IntentExpectation[] = [...projectedIntents, ...childExpectations]
+
+        const historyKey = `${fingerprints.txFp}|${fingerprints.fillsFp}|${fingerprints.fillEventsFp}|${fingerprints.feesFp}|${fingerprints.accrualsFp}|${fingerprints.matchesFp}`
+        const prepared = yield* Effect.gen(function* () {
+          const observed = new Map<string, Fill>()
+          for (const fill of snapshot.fills) observed.set(fill.fillId, fill)
+          const cachedHistory = cache.accountingHistory
+          if (cachedHistory !== undefined && cachedHistory.key === historyKey) {
+            let observedMatchesCached = true
+            for (const [fillId, observedFill] of observed) {
+              const cachedFill = cachedHistory.fillsByFillId.get(fillId)
+              if (cachedFill !== undefined && !fillsEqual(observedFill, cachedFill)) {
+                observedMatchesCached = false
+                break
+              }
+            }
+            if (observedMatchesCached) return cachedHistory.prepared
+            return yield* fromDecision(
+              'reconcile',
+              verifyAccountingHistory(
+                cachedHistory.baseRows.map((row) => ({
+                  transaction: row.transaction,
+                  fill: observed.get(row.fill.fillId) ?? row.fill,
+                  prior: row.prior,
+                })),
+              ),
+            )
+          }
+
+          const baseRows = yield* readAccountingHistoryBase(sql, accountId)
+          let allObservedMatched = true
+          const historyInputs = baseRows.map((row) => {
+            const observedFill = observed.get(row.fill.fillId)
+            if (observedFill !== undefined && !fillsEqual(observedFill, row.fill)) {
+              allObservedMatched = false
+            }
+            return {
+              transaction: row.transaction,
+              fill: observedFill ?? row.fill,
+              prior: row.prior,
+            }
+          })
+          const verified = yield* fromDecision('reconcile', verifyAccountingHistory(historyInputs))
+          if (allObservedMatched) {
+            const fillsByFillId = new Map<string, Fill>()
+            for (const row of baseRows) {
+              Object.freeze(row.fill)
+              fillsByFillId.set(row.fill.fillId, row.fill)
+            }
+            cache.accountingHistory = {
+              key: historyKey,
+              baseRows,
+              fillsByFillId,
+              prepared: Object.freeze([...verified]),
+            }
+            return cache.accountingHistory.prepared
+          }
+          return verified
+        }).pipe(withObservedStage('bayn.reconciliation.accounting-history'))
+
         const transactions = prepared.map(({ transaction }) => transaction)
-        const receiptRows = yield* sql<Record<string, unknown>>`
-          SELECT
-            schema_version, receipt_id, intent_id, broker_event_id,
-            tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
-            tigerbeetle_ledger::integer AS tigerbeetle_ledger,
-            ARRAY(
-              SELECT item.value::text FROM unnest(account_ids) AS item(value) ORDER BY item.value
-            ) AS account_ids,
-            ARRAY(
-              SELECT item.value::text FROM unnest(transfer_ids) AS item(value) ORDER BY item.value
-            ) AS transfer_ids,
-            debit_micros::text AS debit_micros, credit_micros::text AS credit_micros,
-            content_hash, recorded_at
-          FROM accounting_receipts
-          WHERE broker_event_id IN (SELECT broker_event_id FROM accounting_transactions WHERE account_id = ${accountId})
-          ORDER BY broker_event_id COLLATE "C"
-        `.pipe(
-          Effect.flatMap(decodeReceipts),
-          withObservedStage('bayn.reconciliation.accounting-receipt-read', { dependency: 'postgresql' }),
-        )
-        const receipts = yield* Effect.forEach(receiptRows, (row) =>
-          decodeAccountingReceipt(accountingReceiptFromRow(row)),
-        )
-        const { exactReceipts, plans } = yield* Effect.suspend(() =>
-          fromDecision('reconcile', verifyAccountingReceipts(prepared, receipts, config)),
-        ).pipe(withObservedStage('bayn.reconciliation.accounting-receipt-verify'))
-        const ledgerExact = yield* journal
+
+        const receiptsKey = `${fingerprints.receiptsFp}|${fingerprints.txFp}`
+        const receipts = yield* Effect.gen(function* () {
+          if (cache.receipts !== undefined && cache.receipts.key === receiptsKey) {
+            return cache.receipts.receipts
+          }
+          const rawReceiptRows = yield* sql<Record<string, unknown>>`
+            SELECT
+              r.schema_version, r.receipt_id, r.intent_id, r.broker_event_id,
+              r.tigerbeetle_cluster_id::text AS tigerbeetle_cluster_id,
+              r.tigerbeetle_ledger::integer AS tigerbeetle_ledger,
+              r.account_ids::text[] AS account_ids,
+              r.transfer_ids::text[] AS transfer_ids,
+              r.debit_micros::text AS debit_micros, r.credit_micros::text AS credit_micros,
+              r.content_hash, r.recorded_at
+            FROM accounting_receipts r
+            JOIN accounting_transactions t ON t.broker_event_id = r.broker_event_id
+            WHERE t.account_id = ${accountId}
+            ORDER BY r.broker_event_id COLLATE "C"
+          `
+          let fastReceipts: AccountingReceipt[] | null = []
+          for (let i = 0; i < rawReceiptRows.length; i += 1) {
+            const parsed = tryDecodeAccountingReceiptRow(rawReceiptRows[i]!)
+            if (parsed === null) {
+              fastReceipts = null
+              break
+            }
+            Object.freeze(parsed.accountIds)
+            Object.freeze(parsed.transferIds)
+            fastReceipts.push(Object.freeze(parsed))
+          }
+          let decodedReceipts: readonly AccountingReceipt[]
+          if (fastReceipts !== null) {
+            decodedReceipts = Object.freeze(fastReceipts)
+          } else {
+            const receiptRows = yield* decodeReceipts(rawReceiptRows)
+            const fallbackReceipts = yield* Effect.forEach(receiptRows, (row) =>
+              decodeAccountingReceipt(accountingReceiptFromRow(row)),
+            )
+            decodedReceipts = Object.freeze(fallbackReceipts)
+          }
+          cache.receipts = { key: receiptsKey, receipts: decodedReceipts }
+          return decodedReceipts
+        }).pipe(withObservedStage('bayn.reconciliation.accounting-receipt-read', { dependency: 'postgresql' }))
+
+        const { exactReceipts, plans } = yield* Effect.suspend(() => {
+          const cachedVerification = cache.receiptVerification
+          if (
+            cachedVerification !== undefined &&
+            cachedVerification.receipts === receipts &&
+            cachedVerification.prepared === prepared
+          ) {
+            return Effect.succeed({
+              exactReceipts: cachedVerification.exactReceipts,
+              plans: cachedVerification.plans,
+            })
+          }
+          return fromDecision('reconcile', verifyAccountingReceipts(prepared, receipts)).pipe(
+            Effect.tap((verified) =>
+              Effect.sync(() => {
+                cache.receiptVerification = {
+                  receipts,
+                  prepared,
+                  exactReceipts: verified.exactReceipts,
+                  plans: Object.freeze([...verified.plans]),
+                }
+              }),
+            ),
+          )
+        }).pipe(withObservedStage('bayn.reconciliation.accounting-receipt-verify'))
+
+        const verifyLedger = journal
           .verifyAccount(accountId, [
             ...plans,
             ...cashSettlements.plans,
@@ -806,6 +1360,21 @@ export const makeReconciliation = (
             ),
           )
 
+        // The writer already excludes competing reconciliations. Overlap this independent
+        // read with the ledger RPCs, but join both before comparing or writing anything.
+        const [ledgerExact, [previous]] = yield* Effect.all(
+          [
+            verifyLedger,
+            sql`
+              SELECT discrepancies
+              FROM reconciliations
+              WHERE account_id = ${accountId}
+              ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
+              LIMIT 1
+            `.pipe(Effect.flatMap(decodePreviousReconciliation)),
+          ],
+          { concurrency: 2 },
+        )
         return {
           intents,
           unknownMutationCount,
@@ -813,6 +1382,7 @@ export const makeReconciliation = (
           receipts,
           exactReceipts,
           ledgerExact,
+          previousDiscrepancies: previous?.discrepancies ?? [],
           fees: feeAccounting.fees,
           accruals: accruals.map((accrual) => accrual.data),
           cashReportingOffsetMicros: cashAccrualReportingOffsetMicros(accruals),
@@ -829,58 +1399,128 @@ export const makeReconciliation = (
     accountId: string,
     snapshot: BrokerSnapshot,
     accounting: AccountingReadPhase,
+    fingerprints: ReconciliationTableFingerprints,
   ): Effect.Effect<ComparisonReadPhase, ReconciliationStoreError> =>
     runStore(
       'reconcile',
       Effect.gen(function* () {
-        const durableFillRows = yield* sql<Record<string, unknown>>`
-          SELECT
-            fill.fill_id,
-            fill.source_timestamp,
-            fill.broker_order_id,
-            fill.event_id AS broker_event_id,
-            transaction.transaction_id,
-            receipt.receipt_id
-          FROM fills AS fill
-          LEFT JOIN accounting_transactions AS transaction ON transaction.broker_event_id = fill.event_id
-          LEFT JOIN accounting_receipts AS receipt ON receipt.broker_event_id = fill.event_id
-          WHERE fill.account_id = ${accountId}
-          ORDER BY fill.fill_id COLLATE "C"
-        `.pipe(Effect.flatMap(decodeDurableFills))
-        const durableFills = durableFillRows.map((row) => ({
-          fillId: row.fill_id,
-          brokerOrderId: row.broker_order_id,
-          accounted:
-            row.transaction_id !== null &&
-            row.receipt_id !== null &&
-            accounting.exactReceipts.get(row.broker_event_id) === true,
-        }))
+        const cache = getAccountCache(accountId)
 
-        const projectedPositionRows = yield* sql<Record<string, unknown>>`
-          SELECT symbol, sum(quantity_atoms)::text AS quantity_atoms, sum(cost_basis_micros)::text AS cost_basis_micros
-          FROM (
-            SELECT symbol, quantity_delta_atoms AS quantity_atoms, cost_basis_delta_micros AS cost_basis_micros
-            FROM accounting_transactions WHERE account_id = ${accountId}
-            UNION ALL
-            SELECT symbol, -quantity_atoms, -cost_basis_micros
-            FROM broker_inventory_debits WHERE account_id = ${accountId} AND posted
-          ) AS inventory
-          GROUP BY symbol HAVING sum(quantity_atoms) <> 0 ORDER BY symbol COLLATE "C"
-        `.pipe(Effect.flatMap(decodeProjectedPositions))
-        const projectedPositions = projectedPositionRows.map((row) => ({
-          symbol: row.symbol,
-          quantityAtoms: row.quantity_atoms,
-          costBasisMicros: row.cost_basis_micros,
-        }))
+        const durableFillsKey = `${fingerprints.fillsFp}|${fingerprints.txFp}|${fingerprints.receiptsFp}`
+        let durableFillEntry = cache.durableFills
+        if (durableFillEntry === undefined || durableFillEntry.key !== durableFillsKey) {
+          const rawDurableFills = yield* sql<Record<string, unknown>>`
+            SELECT
+              fill.fill_id,
+              fill.source_timestamp,
+              fill.broker_order_id,
+              fill.event_id AS broker_event_id,
+              transaction.transaction_id,
+              receipt.receipt_id
+            FROM fills AS fill
+            LEFT JOIN accounting_transactions AS transaction ON transaction.broker_event_id = fill.event_id
+            LEFT JOIN accounting_receipts AS receipt ON receipt.broker_event_id = fill.event_id
+            WHERE fill.account_id = ${accountId}
+            ORDER BY fill.fill_id COLLATE "C"
+          `
+          let fastRows: DurableFillDecodedRow[] | null = []
+          for (let i = 0; i < rawDurableFills.length; i += 1) {
+            const parsed = tryDecodeDurableFillRow(rawDurableFills[i]!)
+            if (parsed === null) {
+              fastRows = null
+              break
+            }
+            fastRows.push(parsed)
+          }
+          const rows = fastRows ?? (yield* decodeDurableFills(rawDurableFills))
+          const fillExecutionTimes = new Map(rows.map((row) => [row.broker_event_id, row.source_timestamp]))
+          durableFillEntry = {
+            key: durableFillsKey,
+            rows,
+            fillExecutionTimes,
+          }
+          cache.durableFills = durableFillEntry
+        }
 
-        const openingCash = yield* readOpeningCash(sql, accountId)
+        let durableFills: readonly {
+          readonly fillId: string
+          readonly brokerOrderId: string
+          readonly accounted: boolean
+        }[]
+        if (
+          durableFillEntry.lastExactReceipts === accounting.exactReceipts &&
+          durableFillEntry.lastDurableFills !== undefined
+        ) {
+          durableFills = durableFillEntry.lastDurableFills
+        } else {
+          durableFills = Object.freeze(
+            durableFillEntry.rows.map((row) => ({
+              fillId: row.fill_id,
+              brokerOrderId: row.broker_order_id,
+              accounted:
+                row.transaction_id !== null &&
+                row.receipt_id !== null &&
+                accounting.exactReceipts.get(row.broker_event_id) === true,
+            })),
+          )
+          durableFillEntry.lastExactReceipts = accounting.exactReceipts
+          durableFillEntry.lastDurableFills = durableFills
+        }
+
+        const positionsKey = `${fingerprints.txFp}|${fingerprints.feesFp}|${fingerprints.accrualsFp}|${fingerprints.matchesFp}`
+        let projectedPositions: readonly {
+          readonly symbol: string
+          readonly quantityAtoms: string
+          readonly costBasisMicros: string
+        }[]
+        if (cache.projectedPositions !== undefined && cache.projectedPositions.key === positionsKey) {
+          projectedPositions = cache.projectedPositions.positions
+        } else {
+          const projectedPositionRows = yield* sql<Record<string, unknown>>`
+            WITH fee_matches AS (
+              SELECT activity_id, sum(coin_quantity_atoms) AS matched_qty
+              FROM broker_fee_accrual_matches
+              WHERE account_id = ${accountId}
+              GROUP BY activity_id
+            )
+            SELECT symbol, sum(quantity_atoms)::text AS quantity_atoms, sum(cost_basis_micros)::text AS cost_basis_micros
+            FROM (
+              SELECT symbol, quantity_delta_atoms AS quantity_atoms, cost_basis_delta_micros AS cost_basis_micros
+              FROM accounting_transactions WHERE account_id = ${accountId}
+              UNION ALL
+              SELECT (f.data->'coinDebit'->>'symbol') AS symbol,
+                -(((f.data->'coinDebit'->>'quantityAtoms')::numeric) - COALESCE(m.matched_qty, 0)) AS quantity_atoms,
+                -f.coin_cost_basis_micros AS cost_basis_micros
+              FROM broker_fee_accounting f
+              LEFT JOIN fee_matches m ON m.activity_id = f.activity_id
+              WHERE f.account_id = ${accountId} AND f.posted_at IS NOT NULL AND f.data ? 'coinDebit'
+              UNION ALL
+              SELECT symbol, -coin_quantity_atoms, -expense_micros
+              FROM broker_fee_accruals
+              WHERE account_id = ${accountId} AND posted_at IS NOT NULL AND kind = 'COIN'
+            ) AS inventory
+            GROUP BY symbol HAVING sum(quantity_atoms) <> 0 ORDER BY symbol COLLATE "C"
+          `.pipe(Effect.flatMap(decodeProjectedPositions))
+          projectedPositions = Object.freeze(
+            projectedPositionRows.map((row) =>
+              Object.freeze({
+                symbol: row.symbol,
+                quantityAtoms: row.quantity_atoms,
+                costBasisMicros: row.cost_basis_micros,
+              }),
+            ),
+          )
+          cache.projectedPositions = { key: positionsKey, positions: projectedPositions }
+        }
+
+        const openingCash = openingCashFromFingerprints(fingerprints) ?? (yield* readOpeningCash(sql, accountId))
         return yield* fromDecision(
           'reconcile',
           compareOpeningCash({
             accountId,
             openingCash,
             transactions: accounting.transactions,
-            fillExecutionTimes: new Map(durableFillRows.map((row) => [row.broker_event_id, row.source_timestamp])),
+            fillExecutionTimes: durableFillEntry.fillExecutionTimes,
             fees: accounting.fees,
             brokerFeeAccruals: accounting.accruals,
             brokerFeeCashDeltaMicros: accounting.brokerFeeCashDeltaMicros,
@@ -901,25 +1541,19 @@ export const makeReconciliation = (
   const writeReconciliationPhase = (
     snapshot: BrokerSnapshot,
     comparison: ReconciliationComparison,
+    previous: readonly Discrepancy[],
   ): Effect.Effect<Reconciliation, ReconciliationStoreError> =>
     runStore(
       'reconcile',
       Effect.gen(function* () {
         const { account, accountEventId, positionSnapshotId, reconciledAt } = snapshot
         const { accountId } = account
-        const [previous] = yield* sql<Record<string, unknown>>`
-          SELECT discrepancies
-          FROM reconciliations
-          WHERE account_id = ${accountId}
-          ORDER BY reconciled_at DESC, reconciliation_id COLLATE "C" DESC
-          LIMIT 1
-        `.pipe(Effect.flatMap(decodePreviousReconciliation))
         const reconciliation = yield* fromDecision(
           'reconcile',
           decideReconciliation({
             accountId,
             comparison,
-            previous: previous?.discrepancies ?? [],
+            previous,
             reconciledAt,
           }),
         )
@@ -959,34 +1593,68 @@ export const makeReconciliation = (
   const reconcileTransaction = (
     snapshot: BrokerSnapshot,
     mode: 'post' | 'verify-only' = 'post',
-  ): Effect.Effect<ReconciliationWriteResult, ReconciliationStoreError> =>
+    preReadFingerprints?: ReconciliationTableFingerprints,
+  ): Effect.Effect<ReconciliationFinalization, ReconciliationStoreError> =>
     runStore(
       'reconcile',
       Effect.gen(function* () {
         const accountId = snapshot.account.accountId
         // Inline verification retains the account lock acquired before preparation on this same transaction.
         if (mode === 'post') yield* sql`SELECT pg_advisory_xact_lock(hashtextextended(${`ALPACA:${accountId}`}, 0))`
-        const cashSettlements = yield* postCashSettlements(sql, journal, accountId, config.tigerBeetle, mode).pipe(
-          withObservedStage('bayn.reconciliation.cash-settlement'),
-        )
-        const feeAccounting = yield* postBrokerFeePlans(sql, journal, accountId, config.tigerBeetle, mode).pipe(
-          withObservedStage('bayn.reconciliation.fee-posting'),
-        )
-        const accounting = yield* readAccountingPhase(snapshot, feeAccounting, cashSettlements).pipe(
+        const postingFingerprints = mode === 'verify-only' ? preReadFingerprints : undefined
+        const cashSettlements = yield* postCashSettlements(
+          sql,
+          journal,
+          accountId,
+          config.tigerBeetle,
+          mode,
+          postingFingerprints,
+        ).pipe(withObservedStage('bayn.reconciliation.cash-settlement'))
+        const feeAccounting = yield* postBrokerFeePlans(
+          sql,
+          journal,
+          accountId,
+          config.tigerBeetle,
+          mode,
+          postingFingerprints,
+        ).pipe(withObservedStage('bayn.reconciliation.fee-posting'))
+        if (snapshot.fees.length !== feeAccounting.fees.length)
+          return yield* storeError('reconcile', 'invariant', 'Broker fee history changed after preparation')
+        const fingerprints = postingFingerprints ?? (yield* readReconciliationFingerprints(sql, accountId))
+        const accounting = yield* readAccountingPhase(snapshot, feeAccounting, cashSettlements, fingerprints).pipe(
           withObservedStage('bayn.reconciliation.accounting-verify'),
         )
-        const { accountingHash, comparison } = yield* readComparisonPhase(accountId, snapshot, accounting).pipe(
-          withObservedStage('bayn.reconciliation.compare'),
-        )
-        const reconciliation = yield* writeReconciliationPhase(snapshot, comparison).pipe(
-          withObservedStage('bayn.reconciliation.record', { dependency: 'postgresql' }),
-        )
+        const { accountingHash, comparison } = yield* readComparisonPhase(
+          accountId,
+          snapshot,
+          accounting,
+          fingerprints,
+        ).pipe(withObservedStage('bayn.reconciliation.compare'))
+        if (
+          comparison.discrepancies.length === 1 &&
+          comparison.discrepancies[0]?.kind === DiscrepancyKind.Cash &&
+          BigInt(comparison.metrics.cashDifferenceMicros) > 0n
+        ) {
+          const pendingCashFeeCount = yield* readPendingPostedCashFeeCount(
+            sql,
+            snapshot,
+            feeAccounting.fees,
+            comparison.metrics.cashDifferenceMicros,
+          )
+          if (pendingCashFeeCount > 0) return { pendingCashFeeCount }
+        }
+        const reconciliation = yield* writeReconciliationPhase(
+          snapshot,
+          comparison,
+          accounting.previousDiscrepancies,
+        ).pipe(withObservedStage('bayn.reconciliation.record', { dependency: 'postgresql' }))
         const riskContext = yield* readReconciliationRiskContext(
           sql,
           clock,
           accountId,
           snapshot.reconciledAt,
           accounting.unknownMutationCount,
+          replayOpeningPeakMicros,
         ).pipe(withObservedStage('bayn.reconciliation.risk-context', { dependency: 'postgresql' }))
         return { reconciliation, metrics: comparison.metrics, accountingHash, riskContext }
       }),
@@ -1033,12 +1701,21 @@ export const makeReconciliation = (
   const reconcile = <E, R>(
     accountId: string,
     ingestSnapshot: Effect.Effect<ReconciliationIngestion, E, R>,
-  ): Effect.Effect<ReconciledBrokerSnapshot, E | ReconciliationStoreError, R> =>
+  ): Effect.Effect<ReconciledBrokerSnapshot, E | ReconciliationStoreError | BrokerReadError, R> =>
     Effect.gen(function* () {
       yield* requireAutocommit
       type Phase =
-        | { readonly _tag: 'Prepared'; readonly snapshot: BrokerSnapshot; readonly inline: boolean }
-        | { readonly _tag: 'Completed'; readonly result: ReconciledBrokerSnapshot }
+        | {
+            readonly _tag: 'Prepared'
+            readonly snapshot: BrokerSnapshot
+            readonly inline: boolean
+            readonly fingerprints?: ReconciliationTableFingerprints | undefined
+          }
+        | {
+            readonly _tag: 'Completed'
+            readonly snapshot: BrokerSnapshot
+            readonly persisted: ReconciliationFinalization
+          }
       const preparation: Effect.Effect<Phase, E | ReconciliationStoreError, R> = Effect.gen(function* () {
         yield* runStore('reconcile', sql`SELECT pg_advisory_xact_lock(hashtextextended(${`ALPACA:${accountId}`}, 0))`)
         const recoveryRequired = yield* hasPendingPosting(accountId)
@@ -1051,19 +1728,49 @@ export const makeReconciliation = (
         const { ledgerPostingRequired, ...snapshot } = yield* ingestSnapshot
         if (snapshot.account.accountId !== accountId)
           return yield* storeError('reconcile', 'invariant', 'Reconciliation snapshot account binding changed')
-        yield* runStore(
+        if (snapshot.fees.some(({ evidence }) => evidence.observedAt > snapshot.reconciledAt))
+          return yield* storeError('reconcile', 'invariant', 'Broker fee evidence postdates the reconciliation cut')
+        const inline = !recoveryRequired && !ledgerPostingRequired
+        const reusedFingerprints = yield* runStore(
           'reconcile',
           Effect.gen(function* () {
             yield* retainAccountCashReporting(sql, snapshot)
             yield* verifyPositionSource(sql, snapshot)
-            yield* prepareCashSettlements(sql, snapshot, config.tigerBeetle)
-            yield* prepareObservedCoinFees(sql, snapshot, config.tigerBeetle)
-            yield* prepareFeeActivities(sql, accountId, snapshot.fees, config.tigerBeetle)
-            yield* prepareObservedCashFees(sql, snapshot, config.tigerBeetle)
+            const initialFp = inline ? yield* readReconciliationFingerprints(sql, accountId) : undefined
+            const openingCash = openingCashFromFingerprints(initialFp)
+            const mutatedSettlements = yield* prepareCashSettlementsTracked(
+              sql,
+              snapshot,
+              config.tigerBeetle,
+              initialFp,
+            )
+            const mutatedCoinFees = yield* prepareObservedCoinFeesTracked(
+              sql,
+              snapshot,
+              config.tigerBeetle,
+              mutatedSettlements ? undefined : initialFp,
+            )
+            const activeFpBeforeFees = mutatedSettlements || mutatedCoinFees ? undefined : initialFp
+            const mutatedFeeActivities = yield* prepareFeeActivitiesTracked(
+              sql,
+              accountId,
+              snapshot.fees,
+              config.tigerBeetle,
+              { openingCash, fingerprints: activeFpBeforeFees },
+            )
+            const activeFpBeforeCashFees =
+              mutatedSettlements || mutatedCoinFees || mutatedFeeActivities ? undefined : initialFp
+            const mutatedCashFees = yield* prepareObservedCashFeesTracked(sql, snapshot, config.tigerBeetle, {
+              openingCash,
+              fingerprints: activeFpBeforeCashFees,
+              useDirectCashDeltaQuery: true,
+            })
+            return mutatedSettlements || mutatedCoinFees || mutatedFeeActivities || mutatedCashFees
+              ? undefined
+              : initialFp
           }),
         )
-        const inline = !recoveryRequired && !ledgerPostingRequired
-        return { _tag: 'Prepared', snapshot, inline }
+        return { _tag: 'Prepared', snapshot, inline, fingerprints: reusedFingerprints }
       })
       const phase = yield* writerFence
         .transaction(preparation, (prepared): Effect.Effect<Phase, ReconciliationStoreError> | undefined =>
@@ -1071,20 +1778,32 @@ export const makeReconciliation = (
             ? Effect.gen(function* () {
                 // This added read belongs to finalization: a failed query must not erase prepared broker facts.
                 if (yield* hasPendingPosting(accountId)) return prepared
-                const persisted = yield* reconcileTransaction(prepared.snapshot, 'verify-only')
-                return { _tag: 'Completed', result: { snapshot: prepared.snapshot, persisted } }
+                const persisted = yield* reconcileTransaction(prepared.snapshot, 'verify-only', prepared.fingerprints)
+                return { _tag: 'Completed', snapshot: prepared.snapshot, persisted }
               })
             : undefined,
         )
         .pipe(
           Effect.mapError((cause) =>
             cause instanceof WriterFenceError
-              ? storeError('reconcile', 'query', 'Reconciliation preparation transaction failed', cause)
+              ? storeError(
+                  'reconcile',
+                  cause.failure === 'busy' ? 'preparation-contention' : 'query',
+                  'Reconciliation preparation transaction failed',
+                  cause,
+                )
               : cause,
           ),
         )
-      if (phase._tag === 'Completed') return phase.result
-      const persisted = yield* runStore('reconcile', writerFence.transaction(reconcileTransaction(phase.snapshot)))
+      const persisted =
+        phase._tag === 'Completed'
+          ? phase.persisted
+          : yield* runStore('reconcile', writerFence.transaction(reconcileTransaction(phase.snapshot)))
+      // Commit the posts and acknowledgements first. A wait must not publish an exact cut or roll back the ledger evidence.
+      if ('pendingCashFeeCount' in persisted)
+        return yield* cashFeesPending(
+          `Awaiting account cash settlement of ${persisted.pendingCashFeeCount} posted fees`,
+        )
       return { snapshot: phase.snapshot, persisted }
     })
 

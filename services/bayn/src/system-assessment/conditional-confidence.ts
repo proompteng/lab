@@ -4,20 +4,26 @@ import { Result, Schema } from 'effect'
 import { Sha256Schema, SignedMicrosSchema, StrictNonEmptyStringSchema } from '../schemas'
 import { SystemAssessmentError } from './economics'
 
+export const ConditionalStatisticalSupportSchema = Schema.Struct({
+  policy: Schema.Enum(JevResearchPolicy),
+  lowerMicros: SignedMicrosSchema,
+  upperMicros: SignedMicrosSchema,
+  sourceHash: Sha256Schema,
+  assumption: StrictNonEmptyStringSchema,
+})
 export const ConditionalStatisticalPlanSchema = Schema.Struct({
   method: Schema.Literal(conditionalStatisticalModel.method),
   meanModel: Schema.Literal(conditionalStatisticalModel.meanModel),
-  supports: Schema.Array(
-    Schema.Struct({
-      policy: Schema.Enum(JevResearchPolicy),
-      lowerMicros: SignedMicrosSchema,
-      upperMicros: SignedMicrosSchema,
-      sourceHash: Sha256Schema,
-      assumption: StrictNonEmptyStringSchema,
-    }),
-  ),
+  supports: Schema.Array(ConditionalStatisticalSupportSchema),
 })
-export type ConditionalStatisticalPlan = typeof ConditionalStatisticalPlanSchema.Type
+export type ConditionalStatisticalPlan<Policy extends string = JevResearchPolicy> = Omit<
+  typeof ConditionalStatisticalPlanSchema.Type,
+  'supports'
+> & {
+  readonly supports: readonly (Omit<typeof ConditionalStatisticalSupportSchema.Type, 'policy'> & {
+    readonly policy: Policy
+  })[]
+}
 
 export const conditionalStatisticalAssumptions = [
   'For every registered session and policy, fully costed net profit lies almost surely within its prospectively registered support, conditional on all prior information and attempted policies. Observed minima and maxima cannot establish this assumption.',
@@ -27,9 +33,9 @@ export const conditionalStatisticalAssumptions = [
   'Support bounds are statistical model assumptions, not new capital or risk limits. A stop price or daily loss limit alone does not guarantee bounded realized losses. No observation is clipped or excluded to satisfy support.',
 ] as const
 
-export const validateConditionalStatisticalPlan = (
-  plan: ConditionalStatisticalPlan,
-  definitions: readonly JevResearchPolicy[],
+export const validateConditionalStatisticalPlan = <Policy extends string>(
+  plan: ConditionalStatisticalPlan<Policy>,
+  definitions: readonly Policy[],
 ) => {
   const identities = new Set(plan.supports.map((support) => support.policy))
   return plan.supports.length === definitions.length &&
@@ -81,15 +87,15 @@ export const conditionalBound = (values: readonly bigint[], lower: bigint, upper
   }
 }
 
-export interface StatisticalSeries {
-  readonly policy: JevResearchPolicy
+export interface StatisticalSeries<Policy extends string = JevResearchPolicy> {
+  readonly policy: Policy
   readonly netProfitMicros: readonly string[]
 }
 
-export const conditionalConfidence = (
-  plan: ConditionalStatisticalPlan,
-  candidate: StatisticalSeries,
-  controls: readonly StatisticalSeries[],
+export const conditionalConfidence = <Policy extends string>(
+  plan: ConditionalStatisticalPlan<Policy>,
+  candidate: StatisticalSeries<Policy>,
+  controls: readonly StatisticalSeries<Policy>[],
   attemptIndex: number,
 ) =>
   Result.gen(function* () {

@@ -1,5 +1,6 @@
 import { Context, Data, Effect, Layer } from 'effect'
 
+import { projectAgentRun, terminalPhase } from '../agent-run-projection'
 import { errorResponse, okResponse } from '../http'
 import { withRunnerTelemetry } from '../runner-telemetry'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
@@ -28,10 +29,9 @@ export type AgentRunDetailsUpdate = {
   payload?: Record<string, unknown>
 }
 
-export type RunLookupRecord = {
-  kind: 'agent' | 'orchestration'
-  record: AgentRunRecord | OrchestrationRunRecord
-}
+export type RunLookupRecord =
+  | { kind: 'agent'; record: AgentRunRecord }
+  | { kind: 'orchestration'; record: OrchestrationRunRecord }
 
 export type RunReadApiStore = {
   ready: Promise<unknown>
@@ -258,75 +258,51 @@ export const makeRunReadLayer = (deps: RunReadApiDependencies) =>
     }),
   )
 
-const validateAgentRunIdentity = (record: AgentRunRecord, resource: Record<string, unknown> | null) => {
-  const expectedUid = asString(readNested(record.payload, ['resource', 'metadata', 'uid']))
-  return resource && expectedUid && asString(readNested(resource, ['metadata', 'uid'])) !== expectedUid
-    ? Effect.fail(new RunReadConflictError({ message: 'AgentRun resource identity no longer matches its projection' }))
-    : Effect.void
-}
-
 const refreshAgentRecordFromResourceEffect = (
   stores: RunReadStoreServiceDefinition,
   store: RunReadApiStore,
   record: AgentRunRecord,
   resource: Record<string, unknown> | null,
-): Effect.Effect<AgentRunRecord, RunReadError> =>
+  telemetry?: { kube: KubernetesClient; namespace: string },
+) =>
   Effect.gen(function* () {
-    yield* validateAgentRunIdentity(record, resource)
-    const cancelling = Boolean(record.payload.cancellation)
-    const observedPhase = resource ? extractStatusPhase(resource) : null
-    const terminal = observedPhase && ['succeeded', 'failed', 'cancelled'].includes(observedPhase.toLowerCase())
-    const phase = ['needs_iteration', 'needs_human'].includes(record.status)
-      ? record.status
-      : cancelling
-        ? resource
-          ? terminal
-            ? observedPhase
-            : 'Cancelling'
-          : 'Cancelled'
-        : observedPhase
-    if (!phase) return record
-    const payload = resource ? { ...record.payload, resource } : record.payload
-    if (phase === record.status && JSON.stringify(payload) === JSON.stringify(record.payload)) return record
+    const decision = projectAgentRun(record, resource ? { kind: 'Observed', resource } : { kind: 'Missing' })
+    if (decision.kind === 'Conflict') return yield* Effect.fail(new RunReadConflictError({ message: decision.message }))
+    if (decision.kind === 'Retain') return { agentRun: record, resource }
+    const kubernetes = yield* RunReadKubernetesService
+    const observed =
+      decision.kind === 'StatusOnly'
+        ? null
+        : resource && telemetry
+          ? yield* kubernetes.readTelemetry(telemetry.kube, resource, telemetry.namespace)
+          : resource
+    const phase = decision.status
+    const payload = observed ? { ...record.payload, resource: observed } : record.payload
+    if (phase === record.status && JSON.stringify(payload) === JSON.stringify(record.payload))
+      return { agentRun: record, resource: observed }
 
     const updated = yield* stores.updateAgentRunDetails(store, {
       id: record.id,
       status: phase,
       externalRunId: record.externalRunId,
-      payload,
+      payload: observed ? payload : undefined,
     })
     if (!updated) return yield* Effect.fail(new RunReadNotFoundError({ kind: 'AgentRun', id: record.id }))
-    return updated
+    if (terminalPhase(phase) && terminalPhase(updated.status) && updated.status !== phase) {
+      return yield* Effect.fail(new RunReadConflictError({ message: 'AgentRun terminal outcomes disagree' }))
+    }
+    return { agentRun: updated, resource: observed }
   })
 
-const refreshRunRecordFromResourceEffect = (
-  stores: RunReadStoreServiceDefinition,
-  store: RunReadApiStore,
-  run: RunLookupRecord,
-  resource: Record<string, unknown> | null,
-): Effect.Effect<RunLookupRecord, RunReadStorageError> =>
+const readAgentRun = (store: RunReadApiStore, record: AgentRunRecord, namespace: string) =>
   Effect.gen(function* () {
-    if (!resource) return run
-    const phase = extractStatusPhase(resource)
-    if (!phase || phase === run.record.status) return run
-
-    if (run.kind === 'agent') {
-      yield* stores.updateAgentRunDetails(store, {
-        id: run.record.id,
-        status: phase,
-        externalRunId: run.record.externalRunId,
-        payload: { ...run.record.payload, resource },
-      })
-    } else {
-      yield* stores.updateOrchestrationRunDetails(store, {
-        id: run.record.id,
-        status: phase,
-        externalRunId: run.record.externalRunId,
-        payload: { ...run.record.payload, resource },
-      })
-    }
-
-    return { ...run, record: { ...run.record, status: phase } }
+    const stores = yield* RunReadStoreService
+    const kubernetes = yield* RunReadKubernetesService
+    if (!record.externalRunId) return { agentRun: record, resource: null }
+    const target = resolveResourceNamespace(record.payload, namespace)
+    const kube = yield* kubernetes.client(target)
+    const resource = yield* kubernetes.getResource(kube, 'AgentRun', record.externalRunId, target)
+    return yield* refreshAgentRecordFromResourceEffect(stores, store, record, resource, { kube, namespace: target })
   })
 
 export const getAgentRunWithServicesEffect = (
@@ -339,7 +315,6 @@ export const getAgentRunWithServicesEffect = (
 > =>
   Effect.gen(function* () {
     const stores = yield* RunReadStoreService
-    const kubernetes = yield* RunReadKubernetesService
 
     return yield* Effect.acquireUseRelease(
       stores.open,
@@ -349,15 +324,7 @@ export const getAgentRunWithServicesEffect = (
           const record = yield* stores.getAgentRunById(activeStore, id)
           if (!record) return yield* Effect.fail(new RunReadNotFoundError({ kind: 'AgentRun', id }))
 
-          const resourceNamespace = resolveResourceNamespace(record.payload, namespace)
-          const kube = yield* kubernetes.client(resourceNamespace)
-          const resource = record.externalRunId
-            ? yield* kubernetes.getResource(kube, 'AgentRun', record.externalRunId, resourceNamespace)
-            : null
-          yield* validateAgentRunIdentity(record, resource)
-          const observed = resource ? yield* kubernetes.readTelemetry(kube, resource, resourceNamespace) : null
-          const agentRun = yield* refreshAgentRecordFromResourceEffect(stores, activeStore, record, observed)
-          return { agentRun, resource: observed }
+          return yield* readAgentRun(activeStore, record, namespace)
         }),
       stores.close,
     )
@@ -387,15 +354,26 @@ export const getRunWithServicesEffect = (
           const run = yield* stores.getRunById(activeStore, id)
           if (!run) return yield* Effect.fail(new RunReadNotFoundError({ kind: 'Run', id }))
 
-          let resource: Record<string, unknown> | null = null
-          if (run.record.externalRunId) {
-            const resourceNamespace = resolveResourceNamespace(run.record.payload, namespace)
-            const kube = yield* kubernetes.client(resourceNamespace)
-            const resourceKind = run.kind === 'agent' ? 'AgentRun' : 'OrchestrationRun'
-            resource = yield* kubernetes.getResource(kube, resourceKind, run.record.externalRunId, resourceNamespace)
+          if (run.kind === 'agent') {
+            const { agentRun, resource } = yield* readAgentRun(activeStore, run.record, namespace)
+            return { kind: run.kind, run: agentRun, resource }
           }
-          const refreshedRun = yield* refreshRunRecordFromResourceEffect(stores, activeStore, run, resource)
-          return { kind: refreshedRun.kind, run: refreshedRun.record, resource }
+
+          const record = run.record
+          if (!record.externalRunId) return { kind: run.kind, run: record, resource: null }
+          const target = resolveResourceNamespace(record.payload, namespace)
+          const kube = yield* kubernetes.client(target)
+          const resource = yield* kubernetes.getResource(kube, 'OrchestrationRun', record.externalRunId, target)
+          const phase = resource && extractStatusPhase(resource)
+          if (!phase || phase === record.status) return { kind: run.kind, run: record, resource }
+          const updated = yield* stores.updateOrchestrationRunDetails(activeStore, {
+            id: record.id,
+            status: phase,
+            externalRunId: record.externalRunId,
+            payload: { ...record.payload, resource },
+          })
+          if (!updated) return yield* Effect.fail(new RunReadNotFoundError({ kind: 'Run', id }))
+          return { kind: run.kind, run: updated, resource }
         }),
       stores.close,
     )
@@ -437,18 +415,27 @@ const cancelAgentRunWithServicesEffect = (id: string, namespace: string) =>
           const resource = record.externalRunId
             ? yield* kubernetes.getResource(kube, 'AgentRun', record.externalRunId, targetNamespace)
             : null
-          const current = yield* refreshAgentRecordFromResourceEffect(stores, store, record, resource)
+          const { agentRun: current } = yield* refreshAgentRecordFromResourceEffect(stores, store, record, resource)
           const executionPhase = resource
             ? extractStatusPhase(resource)
             : asString(readNested(current.payload, ['resource', 'status', 'phase']))
-          if (['succeeded', 'failed', 'cancelled'].includes((executionPhase ?? current.status).toLowerCase())) {
+          if (
+            terminalPhase(current.status) ||
+            terminalPhase(executionPhase) ||
+            ['needs_iteration', 'needs_human'].includes(current.status)
+          ) {
             return { agentRun: current, cancellationRequested: Boolean(current.payload.cancellation) }
+          }
+          if (!resource) {
+            return yield* Effect.fail(
+              new RunReadConflictError({ message: 'Cannot cancel an AgentRun without a live resource' }),
+            )
           }
           const uid = asString(readNested(resource, ['metadata', 'uid']))
           const expectedUid =
             asString(readNested(record.payload, ['cancellation', 'uid'])) ??
             asString(readNested(record.payload, ['resource', 'metadata', 'uid']))
-          if (resource && (!uid || uid !== expectedUid))
+          if (!uid || uid !== expectedUid)
             return yield* Effect.fail(
               new RunReadConflictError({
                 message: 'A matching recorded AgentRun UID is required for cancellation',
@@ -458,13 +445,13 @@ const cancelAgentRunWithServicesEffect = (id: string, namespace: string) =>
             ...current.payload,
             cancellation: current.payload.cancellation ?? { requestedAt: new Date().toISOString(), uid },
           }
-          const agentRun = { ...current, status: resource ? 'Cancelling' : 'Cancelled', payload }
+          const agentRun = { ...current, status: 'Cancelling', payload }
           const saved = yield* stores.updateAgentRunDetails(store, agentRun)
           if (!saved) return yield* Effect.fail(new RunReadNotFoundError({ kind: 'AgentRun', id: record.id }))
-          if (['succeeded', 'failed', 'cancelled'].includes(saved.status.toLowerCase()) && resource) {
+          if (saved.status !== 'Cancelling') {
             return { agentRun: saved, cancellationRequested: Boolean(saved.payload.cancellation) }
           }
-          if (resource && record.externalRunId && uid) {
+          if (record.externalRunId) {
             yield* kubernetes.deleteAgentRun(kube, record.externalRunId, targetNamespace, uid)
           }
           return { agentRun: saved, cancellationRequested: true }

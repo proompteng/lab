@@ -1,8 +1,8 @@
 import { NodeRuntime, NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Config, Effect, Layer, Logger, Result, Schema, Stdio, Stream } from 'effect'
+import { Config, ConfigProvider, Effect, Layer, Logger, Option, Result, Schema, Stdio, Stream } from 'effect'
 
-import { PostgresClientLive } from './db/postgres-client'
+import { PostgresClientLive, PostgresTlsServerNameSchema } from './db/postgres-client'
 import { readNativeArrivalEpoch, streamNativeArrivalChunkPage } from './db/native-arrival-postgres'
 import { exportNativeArrivalPrefix } from './intraday-replay/native-arrival-export'
 import { ReplaySourceFailure } from './intraday-replay/source'
@@ -11,7 +11,7 @@ import type {
   NativeArrivalChunk,
   NativeArrivalEpoch,
 } from './market-data/streaming/native-arrival'
-import { NonNegativeIntegerSchema, Sha256Schema } from './schemas'
+import { NonNegativeIntegerSchema, Sha256Schema, StrictNonEmptyStringSchema } from './schemas'
 
 export const nativeArrivalExportUsage =
   'Usage: bayn-native-arrival-export --capture-id <sha256> --through-ordinal <integer> --output <new-private-directory> | --help'
@@ -80,17 +80,22 @@ const print = (value: string) =>
     yield* Stream.run(Stream.make(value + '\n'), stdio.stdout())
   })
 
+export const nativeArrivalExportPostgresConfig = Config.all({
+  url: Config.Redacted('BAYN_POSTGRES_URL'),
+  tls: Config.Boolean('BAYN_POSTGRES_TLS').pipe(Config.withDefault(true)),
+  caPath: Config.schema(StrictNonEmptyStringSchema, 'BAYN_POSTGRES_CA_PATH').pipe(
+    Config.withDefault('/var/run/secrets/bayn/postgres/ca.crt'),
+  ),
+  servername: Config.option(Config.schema(PostgresTlsServerNameSchema, 'BAYN_POSTGRES_TLS_SERVERNAME')).pipe(
+    Config.map(Option.getOrUndefined),
+  ),
+})
+
 export const runNativeArrivalExportCommand = (args: readonly string[]) =>
   Effect.gen(function* () {
     const command = yield* Effect.fromResult(parseNativeArrivalExportArgs(args))
     if (command._tag === 'Help') return yield* print(nativeArrivalExportUsage)
-    const postgres = yield* Config.all({
-      url: Config.Redacted('BAYN_POSTGRES_URL'),
-      tls: Config.Boolean('BAYN_POSTGRES_TLS').pipe(Config.withDefault(true)),
-      caPath: Config.NonEmptyString('BAYN_POSTGRES_CA_PATH').pipe(
-        Config.withDefault('/var/run/secrets/bayn/postgres/ca.crt'),
-      ),
-    })
+    const postgres = yield* nativeArrivalExportPostgresConfig
     const reader = PostgresClientLive(
       { postgres, operationTimeoutMs: 30_000 },
       { maxConnections: 1, applicationName: 'bayn-native-arrival-export', readOnly: true },
@@ -120,8 +125,15 @@ if (import.meta.main)
       Effect.tapCause((cause) =>
         Effect.logError('Native export failed; an export without source-receipt.json is incomplete', cause),
       ),
-      // @effect-diagnostics-next-line strictEffectProvide:off -- command owns file and standard-output resources
-      Effect.provide(Layer.mergeAll(NodeServices.layer, Logger.layer([Logger.withConsoleError(Logger.formatJson)]))),
+      // @effect-diagnostics-next-line strictEffectProvide:off -- command owns file, config, and standard-output resources
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          // A blank TLS setting is invalid, not an omitted setting.
+          ConfigProvider.layer(ConfigProvider.fromEnv({ preserveEmptyStrings: true })),
+          Logger.layer([Logger.withConsoleError(Logger.formatJson)]),
+        ),
+      ),
     ),
     { disableErrorReporting: true },
   )

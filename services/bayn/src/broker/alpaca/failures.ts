@@ -49,10 +49,23 @@ export class BrokerReadError extends Data.TaggedError('BrokerReadError')<{
   readonly requestId?: string
   readonly contentHash?: string
   readonly observedAt?: string
+  readonly retryNotBefore?: string
   readonly observationFailure?: 'NO_ADMISSIBLE_CUT' | 'CASH_FEES_PENDING'
   readonly pollFailureReason?: BrokerPollFailureReason
   readonly cause?: unknown
 }> {}
+
+export const cashFeesPending = (message: string) =>
+  new BrokerReadError({
+    operation: 'preflight',
+    kind: BrokerReadErrorKind.ObservationPending,
+    observationFailure: 'CASH_FEES_PENDING',
+    retryable: true,
+    message,
+  })
+
+export const isBrokerObservationPending = (error: unknown): boolean =>
+  error instanceof BrokerReadError && error.kind === BrokerReadErrorKind.ObservationPending
 
 export type BrokerReadContractFailureReason =
   | 'ACCOUNT_BINDING'
@@ -227,6 +240,7 @@ export const statusError = (
   observedAt: string,
   code: string | number,
   detail: string,
+  retryNotBefore?: string,
 ): BrokerReadError => {
   const kind =
     status === 401
@@ -249,6 +263,7 @@ export const statusError = (
     requestId,
     contentHash,
     observedAt,
+    ...(retryNotBefore === undefined ? {} : { retryNotBefore }),
   })
 }
 

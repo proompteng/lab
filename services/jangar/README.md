@@ -1,16 +1,10 @@
 Jangar
 
-Production sets `JANGAR_TORGHUT_LEGACY_RETIRED=true` before removing the legacy Torghut API,
-simulation, and PostgreSQL workloads. Jangar returns HTTP 410 for their trading, decision-engine,
-simulation, and whitepaper routes, and stops quant background work and whitepaper finalization.
-The flag overrides legacy enablement flags and prevents opening the Torghut database connection.
-Market-context batches retain their open-session requirement and stop querying the retired trading
-status endpoint; an unknown session does not authorize a batch. Symbol management, TA/ClickHouse
-readers, and the other Jangar services remain available.
-
-Roll out this Jangar change through its normal Kargo stage and verify the retired routes return 410
-before pruning the Torghut workloads. Keep the flag enabled while they are absent. Recovery requires
-restoring the Torghut services and database before restoring their Jangar connection configuration.
+Jangar returns HTTP 410 for retired Torghut trading, decision-engine, simulation and whitepaper APIs.
+The whitepaper library, finalizer, and quant background startup have been removed.
+Production keeps `JANGAR_TORGHUT_LEGACY_RETIRED=true` to prevent connections to the retired database
+and trading status endpoint. Market-context batches requiring an open session remain blocked when the
+session is unknown. Symbol management and TA/ClickHouse readers remain available.
 
 OpenAI-compatible chat completions endpoint, operator UI, and control-plane surface backed by the Codex app-server.
 
@@ -130,7 +124,7 @@ Optional overrides:
 - `JANGAR_CODEX_BINARY` (defaults to `codex`)
 - `CODEX_AUTH_JSON` (defaults to `~/.codex/auth.json` when staging the isolated `CODEX_HOME`)
 - `OPENWEBUI_E2E_CODEX_HOME` (defaults to `services/jangar/output/playwright/codex-home`)
-- `JANGAR_MODELS` / `JANGAR_DEFAULT_MODEL` / `OPENWEBUI_E2E_MODEL` (default `gpt-6.2-sol`)
+- `JANGAR_MODELS` / `JANGAR_DEFAULT_MODEL` / `OPENWEBUI_E2E_MODEL` (default `gpt-6.3-astra`)
 
 Requirements for the default mock-Codex path:
 
@@ -769,4 +763,4 @@ export OPENAI_EMBEDDING_DIMENSION='4096'
 Jangar selects the `flamingo` Codex provider only for `JANGAR_FLAMINGO_MODEL`, using the configured Responses
 endpoint without OpenAI authentication. Flamingo accepts `low`, `medium` or `xhigh` reasoning. Hosted web search and
 ChatGPT Apps are disabled for this provider; the configured MCP servers remain available. Other advertised models,
-including GPT-6.2 Sol, retain the OpenAI provider.
+including GPT-6.3 Astra, retain the OpenAI provider.

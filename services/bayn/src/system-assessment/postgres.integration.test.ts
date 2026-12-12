@@ -91,7 +91,12 @@ import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker
 import { sourceTimestamp } from '../broker/observations'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument, retainedJevProtocolV40Document } from '../jev/protocol'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV40Document,
+  retainedJevProtocolV44Document,
+  retainedJevProtocolV45Document,
+} from '../jev/protocol'
 import { qualificationDeadlines } from './configuration'
 import { ExecutionControllerOutcome, ExecutionControllerStatusStore } from '../execution/controller-status'
 import { ExecutionControllerStatusStoreLive } from '../db/execution-controller-status-postgres'
@@ -430,44 +435,21 @@ postgres('PostgreSQL prospective system qualification', () => {
 
   test('operational registration preserves capital, has its own retained history and cannot certify economics', async () => {
     await restorePriorAdmission(223)
-    const base = operationalRegistrationFixture()
+    const observedAt = await runtime.runPromise(databaseNow)
+    const base = operationalRegistrationFixture(
+      registrationFixture(undefined, undefined, JevAcceptanceVersion.Current, retainedJevProtocolV44Document),
+      observedAt,
+    )
     const definition = base.policies[0]
     const operationalHistory = {
       ...history,
       program: 'BAYN_OPERATIONAL_RELIABILITY',
       historySourceHash: base.retainedIncidentSources[0]!,
     }
-    const observedAt = await runtime.runPromise(databaseNow)
-    const open = new Date((Math.floor(Date.parse(observedAt) / 86_400_000) + 1) * 86_400_000).toISOString()
-    const value = {
-      ...base,
-      registeredAt: new Date(Date.parse(observedAt) - 1000).toISOString(),
-      priorAttemptHash: testHash(operationalHistory),
-      calendar: {
-        ...base.calendar,
-        sessions: [
-          {
-            sessionDate: Schema.decodeUnknownSync(IsoDateSchema)(open.slice(0, 10)),
-            openAt: open,
-            closeAt: new Date(Date.parse(open) + 120_000).toISOString(),
-          },
-        ],
-      },
-    }
-    // The global schedule hashes depend on the prospective dates, not on registration wall time.
-    const schedule = Result.getOrThrow(registeredSchedule(value))
-    const prospective = {
-      ...value,
-      obligations: {
-        ...value.obligations,
-        decisionScheduleHash: schedule.find((row) => row.class === ObligationClass.Decision)!.scheduleEvidenceHash,
-        reconciliationScheduleHash: schedule.find((row) => row.class === ObligationClass.Reconciliation)!
-          .scheduleEvidenceHash,
-      },
-    }
+    const prospective = { ...base, priorAttemptHash: testHash(operationalHistory) }
     const sources = new Set([
-      value.calendar.sourceHash,
-      ...value.retainedIncidentSources,
+      prospective.calendar.sourceHash,
+      ...prospective.retainedIncidentSources,
       operationalHistory.historySourceHash,
     ])
     await runtime.runPromise(
@@ -511,7 +493,7 @@ postgres('PostgreSQL prospective system qualification', () => {
                 yield* sql`INSERT INTO system_qualification_registrations
           (registration_hash,program,attempt_index,prior_attempt_hash,registered_at,first_open_at,last_close_at,payload_text)
           VALUES (${testHash(unbound)},${unbound.program},${unbound.attemptIndex},${unbound.priorAttemptHash},
-            ${unbound.registeredAt},${open},${unbound.calendar.sessions[0]!.closeAt},
+            ${unbound.registeredAt},${unbound.calendar.sessions[0]!.openAt},${unbound.calendar.sessions[0]!.closeAt},
             ${Result.getOrThrow(canonicalJsonV1Result(unbound))})`
               }),
             ),
@@ -553,6 +535,7 @@ postgres('PostgreSQL prospective system qualification', () => {
       ).pipe(
         Effect.provideService(ValkeyCache, {
           get: () => Effect.die('No broker observation is published'),
+          getVersioned: () => Effect.die('No broker observation is published'),
           put: () => Effect.die('read only'),
           putAll: () => Effect.die('read only'),
           remove: () => Effect.die('read only'),
@@ -837,14 +820,13 @@ postgres('PostgreSQL prospective system qualification', () => {
       insertPriorRegistration(retainedRegistration(1, JevAcceptanceVersion.Current, retainedJevProtocolV40Document)),
     )
     expect(financial.registration.obligations.configuration.schemaVersion).toBe('bayn.qualification-runtime.v1')
-    const base = operationalRegistrationFixture(financial.registration)
+    const observedAt = await runtime.runPromise(databaseNow)
+    const base = operationalRegistrationFixture(financial.registration, observedAt)
     const operationalHistory = {
       ...history,
       program: 'BAYN_OPERATIONAL_RELIABILITY',
       historySourceHash: base.retainedIncidentSources[0]!,
     }
-    const observedAt = await runtime.runPromise(databaseNow)
-    const open = new Date((Math.floor(Date.parse(observedAt) / 86_400_000) + 1) * 86_400_000).toISOString()
     const configuration = {
       ...financial.registration.obligations.configuration,
       controllerPlanHash: sha256('bayn.execution-controller-plan.v3'),
@@ -852,18 +834,7 @@ postgres('PostgreSQL prospective system qualification', () => {
     }
     const material = {
       ...base,
-      registeredAt: new Date(Date.parse(observedAt) - 1000).toISOString(),
       priorAttemptHash: testHash(operationalHistory),
-      calendar: {
-        ...base.calendar,
-        sessions: [
-          {
-            sessionDate: Schema.decodeUnknownSync(IsoDateSchema)(open.slice(0, 10)),
-            openAt: open,
-            closeAt: new Date(Date.parse(open) + 120_000).toISOString(),
-          },
-        ],
-      },
       obligations: {
         ...base.obligations,
         ...Result.getOrThrow(qualificationDeadlines(configuration)),
@@ -889,7 +860,7 @@ postgres('PostgreSQL prospective system qualification', () => {
         yield* sql`INSERT INTO system_qualification_registrations
           (registration_hash,program,attempt_index,prior_attempt_hash,registered_at,first_open_at,last_close_at,payload_text)
           VALUES (${retainedHash},${retained.program},${retained.attemptIndex},${retained.priorAttemptHash},
-            ${retained.registeredAt},${open},${retained.calendar.sessions[0]?.closeAt},
+            ${retained.registeredAt},${retained.calendar.sessions[0]?.openAt},${retained.calendar.sessions[0]?.closeAt},
             ${Result.getOrThrow(canonicalJsonV1Result(retained))})`
         const before = yield* sql`SELECT registration_hash,payload_text,attempt_index,prior_attempt_hash,created_at
           FROM system_qualification_registrations ORDER BY program,attempt_index`
@@ -1578,7 +1549,15 @@ postgres('PostgreSQL prospective system qualification', () => {
     '%s migration preserves the previous registration, receipt and attempt chain',
     async (_, prior, version, schema) => {
       await restorePriorAdmission(prior)
-      const base = retainedRegistration(4, version)
+      const base = retainedRegistration(
+        4,
+        version,
+        prior < 240
+          ? retainedJevProtocolV44Document
+          : prior < 241
+            ? retainedJevProtocolV45Document
+            : defaultJevProtocolDocument,
+      )
       const retained =
         schema === 'bayn.system-registration.v6'
           ? strategyBoundRegistrationFixture(nativeRegistrationFixture(base), {

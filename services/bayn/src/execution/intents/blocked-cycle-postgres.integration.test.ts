@@ -189,7 +189,9 @@ const seedExecutionAuthority = (
     | 'bayn.jev.protocol.v41'
     | 'bayn.jev.protocol.v42'
     | 'bayn.jev.protocol.v43'
-    | 'bayn.jev.protocol.v44' = defaultJevProtocolDocument.schemaVersion,
+    | 'bayn.jev.protocol.v44'
+    | 'bayn.jev.protocol.v45'
+    | 'bayn.jev.protocol.v46' = defaultJevProtocolDocument.schemaVersion,
 ) => {
   const observeGenerationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'observe' }))
   const executionGenerationHash = Result.getOrThrow(canonicalHashV1Result({ generation: 'execution' }))
@@ -1778,7 +1780,7 @@ const seedUntouchedExpiry = Effect.gen(function* () {
   yield* sql`CREATE TABLE mutation_events (
     event_id text PRIMARY KEY, schema_version text, mutation_id text, intent_id text, sequence integer,
     operation text, event_type text, request_hash text, request_body jsonb, consistency_delay_ms integer,
-    broker_order_id text, request_id text, response_status integer, response_content_hash text, occurred_at timestamptz, denial_reason text, routing jsonb
+    broker_order_id text, request_id text, response_status integer, response_content_hash text, occurred_at timestamptz, denial_reason text, routing jsonb, execution_build jsonb, execution_build_digest text
   )`
   yield* sql`CREATE TABLE orders (intent_id text)`
   yield* sql`CREATE TABLE fills (intent_id text)`

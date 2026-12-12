@@ -11,6 +11,7 @@ import {
   ImageRepositorySchema as ImageRepository,
   PositiveIntegerSchema as PositiveInteger,
   TrimmedNonEmptyStringSchema as NonEmptyString,
+  UtcInstantSchema,
 } from '../schemas'
 import {
   CapitalAuthoritySelectionSchema,
@@ -20,6 +21,7 @@ import {
 } from './model'
 import { kafkaBootstrapDeadlineMs, KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
 import type { KafkaMarketConfig } from '../market-data/streaming/kafka'
+import { NativeArrivalCaptureWindowsEnvSchema } from '../market-data/streaming/native-arrival-schedule'
 
 const ProvenanceMode = Schema.Literals(['production', 'development'])
 const RetryAttempts = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))
@@ -79,6 +81,11 @@ export const kafkaMarketConfig = Config.option(Config.schema(ReplicaAddresses, '
 
 export const runtimeConfigSource = Config.all({
   kafka: kafkaMarketConfig,
+  nativeArrivalCapture: Config.Boolean('BAYN_NATIVE_ARRIVAL_CAPTURE').pipe(Config.withDefault(false)),
+  nativeArrivalCaptureUntil: Config.option(Config.schema(UtcInstantSchema, 'BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL')),
+  nativeArrivalCaptureWindows: Config.option(
+    Config.schema(NativeArrivalCaptureWindowsEnvSchema, 'BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS'),
+  ),
   host: nonEmptyString('BAYN_HTTP_HOST').pipe(Config.withDefault('0.0.0.0')),
   port: Config.Port('BAYN_HTTP_PORT').pipe(Config.withDefault(8080)),
   sourceRevision: Config.schema(SourceRevision, 'BAYN_CODE_REVISION'),
@@ -134,6 +141,9 @@ export const runtimeConfigSource = Config.all({
   Config.map(
     (config): ParsedRuntimeConfig => ({
       kafka: config.kafka,
+      nativeArrivalCapture: config.nativeArrivalCapture,
+      nativeArrivalCaptureUntil: Option.getOrUndefined(config.nativeArrivalCaptureUntil),
+      nativeArrivalCaptureWindows: Option.getOrUndefined(config.nativeArrivalCaptureWindows),
       jevKey: Option.getOrUndefined(config.jevKey),
       host: config.host,
       port: config.port,

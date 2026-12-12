@@ -38,14 +38,31 @@ runner:
     digest: sha256:7b8a41fa0b957323dff2f0df427a3535dac944c67caf0048861a435ecf1f52ab
 autoOntologyMcpGateway:
   enabled: true
+mcpAdditionalRunnerBindings:
+  agents:
+    agy-ultra: agy-ultra
 memoryMcpGateway:
   enabled: true
   namespaces: [agents, synthesis]
+  researchWriterSecretRef:
+    name: bayn-research-writer-db
+    key: fqdn-uri
   egress:
     - to:
         - podSelector:
             matchLabels:
               cnpg.io/cluster: agents-db-next
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: bayn
+          podSelector:
+            matchLabels:
+              cnpg.io/cluster: bayn-db
+              cnpg.io/instanceRole: primary
       ports:
         - port: 5432
           protocol: TCP
@@ -146,7 +163,8 @@ colabMcpGateway:
   quotaProject: proompteng
   maxConcurrentRuntimes: 10
   createRuntimePerMinute: 2
-  executeCodePerMinute: 36
+  # Shared Google user: upload bursts repeatedly got 429 on the eighth execution.
+  executeCodePerMinute: 7
 linearMcpGateway:
   enabled: false
   replicaCount: 2
@@ -271,7 +289,7 @@ argocdHooks:
         runtime:
           type: workflow
           config:
-            serviceAccountName: agents-sa
+            serviceAccountName: argo-workflows-workflow
             backoffLimit: 0
         ttlSecondsAfterFinished: 1800
         workflow:
@@ -356,7 +374,7 @@ readinessProbe:
 controller:
   admissionPolicy:
     secrets:
-      blocked: [agents-db-app, auto-ontology-mcp-token]
+      blocked: [agents-db-app, auto-ontology-mcp-token, bayn-research-writer-db]
   defaultWorkload:
     nodeSelector: {}
     tolerations:
@@ -391,11 +409,11 @@ controller:
   namespaces:
     - agents
     - synthesis
-    - agents-ultra
   concurrency:
     perNamespace: 112
     perAgent: 96
     cluster: 160
+    uncappedAgents: [agents/agy-ultra]
   queue:
     perNamespace: 400
     perRepo: 400

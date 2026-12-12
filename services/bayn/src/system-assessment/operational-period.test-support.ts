@@ -17,8 +17,12 @@ import { currentEntryMarkets } from '../execution/trading-scope'
 import { qualificationDeadlines } from './configuration'
 import { executionControllerPlanHash } from '../execution/controller-plan'
 import { sha256 } from '../hash'
+import { IsoDateSchema } from '../schemas'
 
-export const operationalRegistrationFixture = (base = registrationFixture()): OperationalRegistration => {
+export const operationalRegistrationFixture = (
+  base = registrationFixture(),
+  databaseObservedAt?: string,
+): OperationalRegistration => {
   const registered = base.policies.find((policy) => policy.policy === 'JEV')
   if (registered === undefined) throw new Error('Missing candidate')
   const candidate = {
@@ -96,6 +100,8 @@ export const operationalRegistrationFixture = (base = registrationFixture()): Op
     'bayn.jev.protocol.v42',
     'bayn.jev.protocol.v43',
     'bayn.jev.protocol.v44',
+    'bayn.jev.protocol.v45',
+    'bayn.jev.protocol.v46',
   ].includes(sourceConfiguration.protocol.schemaVersion)
     ? {
         ...common,
@@ -109,19 +115,26 @@ export const operationalRegistrationFixture = (base = registrationFixture()): Op
         controllerPlanHash: sha256('bayn.execution-controller-plan.v3'),
         entryMarkets: currentEntryMarkets,
       }
+  const dayMs = 86_400_000
+  const openAt =
+    databaseObservedAt === undefined
+      ? '2026-11-04T00:00:00.000Z'
+      : new Date((Math.floor(Date.parse(databaseObservedAt) / dayMs) + 1) * dayMs).toISOString()
+  const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)(openAt.slice(0, 10))
+  const closeAt = new Date(Date.parse(openAt) + 120_000).toISOString()
   const calendarMaterial = {
     schemaVersion: 'bayn.alpaca-market-calendar-observation.v2',
     source: 'alpaca-v2-calendar',
-    requestedRange: { start: '2026-11-04', end: '2026-12-04' },
+    requestedRange: { start: sessionDate, end: databaseObservedAt === undefined ? '2026-12-04' : sessionDate },
     timeZone: 'UTC',
-    sessions: [{ date: '2026-11-04', openAt: '2026-11-04T13:00:00.000Z', closeAt: '2026-11-04T22:00:00.000Z' }],
+    sessions: [{ date: sessionDate, openAt: `${sessionDate}T13:00:00.000Z`, closeAt: `${sessionDate}T22:00:00.000Z` }],
     providerSessions: [
       {
-        date: '2026-11-04',
-        regularOpenAt: '2026-11-04T14:30:00.000Z',
-        regularCloseAt: '2026-11-04T21:00:00.000Z',
-        sessionOpenAt: '2026-11-04T13:00:00.000Z',
-        sessionCloseAt: '2026-11-04T22:00:00.000Z',
+        date: sessionDate,
+        regularOpenAt: `${sessionDate}T14:30:00.000Z`,
+        regularCloseAt: `${sessionDate}T21:00:00.000Z`,
+        sessionOpenAt: `${sessionDate}T13:00:00.000Z`,
+        sessionCloseAt: `${sessionDate}T22:00:00.000Z`,
       },
     ],
   }
@@ -136,7 +149,10 @@ export const operationalRegistrationFixture = (base = registrationFixture()): Op
     policyHash: testHash(operationalReliabilityPolicy),
     attemptIndex: 1,
     priorAttemptHash: testHash('retained history'),
-    registeredAt: '2026-11-03T21:00:00.000Z',
+    registeredAt:
+      databaseObservedAt === undefined
+        ? '2026-11-03T21:00:00.000Z'
+        : new Date(Date.parse(databaseObservedAt) - 1000).toISOString(),
     retainedIncidentSources: [testHash('retained failed opening and cycles')],
     calendar: {
       referenceMarket: 'NATIVE_POLICY',
@@ -144,9 +160,7 @@ export const operationalRegistrationFixture = (base = registrationFixture()): Op
       tradingMarkets: currentEntryMarkets,
       sourceHash: testHash(marketCalendar),
       marketCalendar,
-      sessions: [
-        { sessionDate: '2026-11-04', openAt: '2026-11-04T00:00:00.000Z', closeAt: '2026-11-04T00:02:00.000Z' },
-      ],
+      sessions: [{ sessionDate, openAt, closeAt }],
     },
     policies: [
       {

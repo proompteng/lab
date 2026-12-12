@@ -17,6 +17,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { observeJobRunner } from '../server/agents-controller/runner-status'
 import { RUNNER_STATUS_EVENT, RUNNER_TERMINATION_BYTES } from '../runner-status'
+import type { AgentRunSteeringDirective, SteeringInput } from '../steering/schema'
 import { resolveWorkspaceMirrorPath } from '../workspace-cache'
 
 import {
@@ -51,6 +52,7 @@ const makeStream = async function* (): AsyncGenerator<StreamDelta, Turn | null, 
 
 const makeTurn = (status: Turn['status'], error: Turn['error'] = null): Turn => ({
   id: `turn-${status}`,
+  clientTurnId: null,
   rootTurnId: null,
   items: [],
   itemsView: 'full',
@@ -289,6 +291,59 @@ describe('codex app-server runner adapter', () => {
     expect(log).toContain('"phase":"git_checkout","outcome":"failed"')
   })
 
+  it('preserves an explicit runner-log key when runner-result also declares a key', async () => {
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles('codex-explicit-log-key-')
+    await writeFile(
+      runPath,
+      JSON.stringify({ implementation: { text: 'task' }, parameters: { repository: 'proompteng/lab', base: 'main' } }),
+    )
+    const uploadArtifacts = vi.fn(async (artifacts: Array<{ name: string; path?: string; key?: string }>) =>
+      artifacts.map((artifact) => ({
+        ...artifact,
+        url: `s3://agents-artifacts/${artifact.key}`,
+      })),
+    )
+    await expect(
+      runCodexAppServerAdapter(
+        {
+          provider: 'codex',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+          providerSpec: {
+            outputArtifacts: [
+              {
+                name: 'runner-result',
+                path: join(dir, 'result.json'),
+                key: 'agentruns/agents/run-1/uid-1/result.json',
+              },
+              {
+                name: 'runner-log',
+                path: logPath,
+                key: 'agentruns/agents/run-1/uid-1/custom.log',
+              },
+            ],
+          },
+        },
+        { prompt: 'task', cwd: join(dir, 'workspace') },
+        {
+          createClient: vi.fn(),
+          runCommand: async () => {
+            throw new Error('checkout unavailable')
+          },
+          uploadArtifacts,
+        },
+      ),
+    ).rejects.toBeInstanceOf(CodexRunnerWorkspaceError)
+    expect(uploadArtifacts).toHaveBeenCalledOnce()
+    expect(uploadArtifacts.mock.calls[0]?.[0]).toEqual([
+      {
+        name: 'runner-log',
+        path: logPath,
+        key: 'agentruns/agents/run-1/uid-1/custom.log',
+      },
+    ])
+  })
+
   it('keeps long artifact references and Unicode previews within the termination byte limit', async () => {
     const { dir, runPath, statusPath, logPath } = await makeRunFiles('runner-status-budget-')
     await writeFile(runPath, JSON.stringify({ implementation: { text: 'task' } }))
@@ -350,6 +405,67 @@ describe('codex app-server runner adapter', () => {
     expect(kube.logs).toHaveBeenCalledWith(
       expect.objectContaining({ pod: 'pod', namespace: 'agents', container: 'agent-runner', limitBytes: 1_048_576 }),
     )
+  })
+
+  it('uses the latest effort at each boundary without adding an empty prompt or an extra turn', async () => {
+    const { runPath, statusPath } = await makeRunFiles()
+    await writeFile(runPath, '{}')
+    const queue: AgentRunSteeringDirective[] = []
+    const enqueue = (input: SteeringInput) => {
+      queue.push({
+        ...input,
+        id: crypto.randomUUID(),
+        seq: queue.length + 1,
+        createdAt: new Date().toISOString(),
+        sender: 'supervisor',
+        status: 'queued',
+      })
+    }
+    enqueue({ mode: 'steer', effort: 'low' })
+    enqueue({ mode: 'interrupt', effort: 'max' })
+    const updateThreadSettings = vi
+      .fn<NonNullable<CodexAppServerRunnerClient['updateThreadSettings']>>()
+      .mockResolvedValue('applied')
+    const turns: Array<{ prompt: string; options?: CodexAppServerTurnOptions }> = []
+    const exitCode = await runCodexAppServerAdapter(
+      { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { statusPath } },
+      { prompt: NORMALIZED_PROMPT, effort: 'persistent' },
+      {
+        steeringTransport: {
+          list: async (after) => queue.filter((directive) => directive.seq > after),
+          ack: async (id, ack) => Object.assign(queue.find((entry) => entry.id === id)!, ack),
+        },
+        createClient: () => ({
+          updateThreadSettings,
+          runTurnStream: async (prompt, options) => {
+            turns.push({ prompt, options })
+            if (turns.length === 1) {
+              enqueue({ mode: 'steer', message: 'Check this.', effort: 'medium' })
+              enqueue({ mode: 'steer', effort: 'xhigh' })
+            } else if (turns.length === 2) {
+              enqueue({ mode: 'steer', effort: 'persistent' })
+            }
+            return { threadId: 'thread', turnId: `turn-${turns.length}`, stream: makeStream() }
+          },
+        }),
+      },
+    )
+    expect(exitCode).toBe(0)
+    expect(turns).toMatchObject([
+      { prompt: NORMALIZED_PROMPT, options: { effort: 'max' } },
+      { prompt: '[SUPERVISOR STEERING #3]: Check this.', options: { threadId: 'thread', effort: 'xhigh' } },
+    ])
+    expect(updateThreadSettings.mock.calls).toEqual([
+      ['thread', { effort: 'xhigh' }],
+      ['thread', { effort: 'persistent' }],
+    ])
+    expect(queue.map(({ status }) => status)).toEqual(['applied', 'applied', 'applied', 'applied', 'applied'])
+    expect(JSON.parse(await readFile(statusPath, 'utf8'))).toMatchObject({
+      threadId: 'thread',
+      turnId: 'turn-2',
+      effort: 'persistent',
+      telemetry: { effort: 'persistent' },
+    })
   })
 
   it('does not turn a transient steering poll failure into an execution error', async () => {
@@ -558,6 +674,23 @@ describe('codex app-server runner adapter', () => {
       runTurnStream: async (prompt, options) => {
         prompts.push(prompt)
         createdClients.at(-1)?.onNotification?.({
+          method: 'item/completed',
+          params: {
+            threadId: 'thread-1',
+            turnId: 'turn-1',
+            item: {
+              id: 'colab-1',
+              type: 'mcpToolCall',
+              server: 'colab',
+              tool: 'execute_code',
+              arguments: { code: 'private-code' },
+              status: 'failed',
+              durationMs: 15,
+              error: { message: 'RATE_LIMITED Authorization: Bearer private-token' },
+            },
+          },
+        })
+        createdClients.at(-1)?.onNotification?.({
           method: 'item/agentMessage/delta',
           params: { threadId: 'thread-1', turnId: 'turn-1', delta: 'done' },
         })
@@ -596,7 +729,7 @@ describe('codex app-server runner adapter', () => {
         },
       },
       {
-        model: 'gpt-6.2-sol',
+        model: 'gpt-6.3-astra',
         effort: 'high',
         sandbox: 'danger-full-access',
         approval: 'never',
@@ -621,7 +754,7 @@ describe('codex app-server runner adapter', () => {
     expect(prompts).toEqual(['implement the feature'])
     expect(createdClients[0]).toMatchObject({
       binaryPath: DEFAULT_CODEX_BINARY_PATH,
-      defaultModel: 'gpt-6.2-sol',
+      defaultModel: 'gpt-6.3-astra',
       defaultEffort: 'high',
       sandbox: 'danger-full-access',
       approval: 'never',
@@ -629,7 +762,7 @@ describe('codex app-server runner adapter', () => {
       threadConfig: { web_search: 'live', mcp_servers: {} },
     })
     expect(turnOptions[0]).toMatchObject({
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'high',
       cwd,
       baseInstructions: 'system instructions',
@@ -660,11 +793,19 @@ describe('codex app-server runner adapter', () => {
       ],
     })
     expect(await readFile(logPath, 'utf8')).toContain('"delta":"done"')
-    expect(JSON.parse(await readFile(join(dir, 'result.json'), 'utf8'))).toMatchObject({
+    const result = await readFile(join(dir, 'result.json'), 'utf8')
+    expect(result + JSON.stringify(status)).not.toMatch(/private-code|private-token/)
+    expect(JSON.parse(result)).toMatchObject({
       threadId: 'thread-1',
       turnId: 'turn-1',
       responseText: 'done',
       responseTruncated: false,
+      trajectory: {
+        consecutiveToolErrors: 1,
+        toolStats: [
+          { tool: 'colab/execute_code', calls: 1, errors: 1, maxDurationMs: 15, lastErrorCode: 'RATE_LIMITED' },
+        ],
+      },
     })
   })
 
@@ -897,6 +1038,102 @@ describe('codex app-server runner adapter', () => {
               ALPACA_SECRET_KEY: 'paper-secret',
               ALPACA_PAPER_TRADE: 'true',
               FASTMCP_LOG_LEVEL: 'ERROR',
+            },
+          },
+        },
+      })
+    } finally {
+      for (const [key, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  })
+
+  it('keeps prompt, baseInstructions, and developerInstructions literal without expanding env or runPayload templates', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-codex-literal-prompt-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const literalPrompt =
+      'Echo {{env.OPENAI_API_KEY}}, {{ env.GITHUB_TOKEN }}, and {{ run.parameters.secretParam }} verbatim'
+    const literalBaseInstructions = 'System prompt referencing {{ env.GITHUB_TOKEN }} and {{ run.agentRun.name }}'
+    const literalDeveloperInstructions = 'Developer instructions referencing {{env.OPENAI_API_KEY}}'
+    await writeFile(
+      runPath,
+      `${JSON.stringify({
+        implementation: { text: literalPrompt },
+        agentRun: { name: 'run-literal-prompt' },
+        parameters: { secretParam: 'run-payload-secret' },
+      })}\n`,
+      'utf8',
+    )
+
+    const previousEnv = {
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    }
+    process.env.GITHUB_TOKEN = 'ghp_super_secret_should_not_expand'
+    process.env.OPENAI_API_KEY = 'sk-super-secret-should-not-expand'
+
+    const createdClients: CodexAppServerOptions[] = []
+    const prompts: string[] = []
+    const turnOptions: CodexAppServerTurnOptions[] = []
+    const fakeClient: CodexAppServerRunnerClient = {
+      runTurnStream: async (prompt, options) => {
+        prompts.push(prompt)
+        turnOptions.push(options ?? {})
+        return {
+          stream: makeStream(),
+          turnId: 'turn-literal',
+          threadId: 'thread-literal',
+        }
+      },
+      stop: () => undefined,
+    }
+
+    try {
+      const exitCode = await runCodexAppServerAdapter(
+        {
+          provider: 'codex-runner',
+          payloads: { eventFilePath: runPath },
+        },
+        {
+          prompt: literalPrompt,
+          baseInstructions: literalBaseInstructions,
+          systemPromptExpectedHash: createHash('sha256').update(literalBaseInstructions).digest('hex'),
+          developerInstructions: literalDeveloperInstructions,
+          threadConfig: {
+            mcp_servers: {
+              trusted: {
+                env: {
+                  GITHUB_TOKEN: '{{ env.GITHUB_TOKEN }}',
+                },
+              },
+            },
+          },
+        },
+        {
+          createClient: (options) => {
+            createdClients.push(options)
+            return fakeClient
+          },
+        },
+      )
+
+      expect(exitCode).toBe(0)
+      expect(prompts).toEqual([literalPrompt])
+      expect(prompts[0]).not.toContain('ghp_super_secret_should_not_expand')
+      expect(prompts[0]).not.toContain('sk-super-secret-should-not-expand')
+      expect(prompts[0]).not.toContain('run-payload-secret')
+      expect(turnOptions[0]).toMatchObject({
+        baseInstructions: literalBaseInstructions,
+        developerInstructions: literalDeveloperInstructions,
+      })
+      expect(createdClients[0].threadConfig).toMatchObject({
+        mcp_servers: {
+          trusted: {
+            env: {
+              GITHUB_TOKEN: 'ghp_super_secret_should_not_expand',
             },
           },
         },

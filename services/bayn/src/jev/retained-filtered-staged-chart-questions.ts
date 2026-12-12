@@ -69,7 +69,7 @@ const selectedBaseStartFromChart = (
     return { status: 'PREPARED' as const, predecessor, selectedEnd: end.id, ...prepared }
   })
 
-export const stagedChartAssessments = (source: ChartDecisionSource, initial: unknown, baseStart: unknown | null) =>
+export const stagedChartAssessments = (source: ChartDecisionSource, initial: unknown, baseStart: unknown) =>
   Result.gen(function* () {
     const prepared = yield* makeInitialChartStageRequest(source)
     const chartResponse = yield* decodeBoundStageResponse(prepared, initial)

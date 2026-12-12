@@ -1112,9 +1112,6 @@ const embedTexts = async (texts: string[]): Promise<number[][]> => {
   const config = loadAtlasCodeSearchEmbeddingConfig()
   const batchSize = config.batchSize
   const batchMaxChars = loadEmbeddingBatchMaxChars()
-  if (batchSize <= 1 && !batchMaxChars) {
-    return await requestEmbeddingBatch(texts, config)
-  }
 
   const chunks: number[][] = []
   for (let i = 0; i < texts.length; ) {

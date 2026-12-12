@@ -31,10 +31,15 @@ import {
   type ResearchCapitalBuildLineage,
 } from '../execution/configuration'
 import { CapitalActivationReconciliationNotExact, OperationalError } from '../errors'
-import { decideExecutionMandateAuthority, isExecutionCyclePreflightStoreRestriction } from '../execution/mandate'
+import {
+  decideExecutionMandateAuthority,
+  executionAuthorityDisposition,
+  isExecutionCyclePreflightStoreRestriction,
+} from '../execution/mandate'
 import { legacyAuthorityGenerationV3SchemaVersion } from '../execution/legacy-wire'
 import { canonicalHashV1Result } from '../hash'
-import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
+import { strategyTradingProtocol } from '../strategy'
+import { makeBuildContractRiskPolicy, strategyExecutionRiskPolicy } from '../execution/risk-policy'
 import { type ReconciliationPassError, type ReconciliationPassResult } from '../reconciler'
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
 import { projectCapitalReadback, type RuntimeState } from '../runtime-state'
@@ -290,34 +295,54 @@ export const validateResearchCapitalRiskPolicy = (
   plan: ApplicationPlan,
   request: ResearchCapitalActivationRequest,
 ): Effect.Effect<void, OperationalError> =>
-  Effect.fromResult(
-    strategyExecutionRiskPolicy(
+  Effect.gen(function* () {
+    const policy = strategyExecutionRiskPolicy(
       request.broker.accountId,
       plan.strategy,
       request.broker.environment,
       request.riskPolicyHash,
-    ),
-  ).pipe(
-    Effect.mapError((cause) =>
-      capitalActivationOperationalError('source-controlled capital risk policy is invalid', cause),
-    ),
-    Effect.flatMap((riskPolicy) => Effect.fromResult(canonicalHashV1Result(riskPolicy))),
-    Effect.mapError((cause) =>
-      capitalActivationOperationalError('source-controlled capital risk policy hashing failed', cause),
-    ),
-    Effect.flatMap((currentRiskPolicyHash) =>
-      currentRiskPolicyHash === request.riskPolicyHash
-        ? Effect.void
-        : Effect.fail(
-            capitalActivationOperationalError('research capital request is not bound to the current risk policy'),
-          ),
-    ),
-  )
+    )
+    if (Result.isFailure(policy)) {
+      const contract = makeBuildContractRiskPolicy(strategyTradingProtocol(plan.strategy).universe).pipe(
+        Result.flatMap(canonicalHashV1Result),
+      )
+      return yield* capitalActivationOperationalError(
+        Result.isSuccess(contract) && contract.success === request.riskPolicyHash
+          ? 'research capital request uses the image build contract risk policy'
+          : 'source-controlled capital risk policy is invalid',
+        policy.failure,
+      )
+    }
+    const hash = canonicalHashV1Result(policy.success)
+    if (Result.isFailure(hash))
+      return yield* capitalActivationOperationalError(
+        'source-controlled capital risk policy hashing failed',
+        hash.failure,
+      )
+    if (hash.success !== request.riskPolicyHash)
+      return yield* capitalActivationOperationalError(
+        'research capital request is not bound to the current risk policy',
+      )
+  })
+
+/** A read-only held driver proves the configured contract without authorizing or continuing a capital grant. */
+export const validateHeldObserveCapitalConfiguration = (
+  plan: ApplicationPlan,
+  configured: ConfiguredCapitalActivation,
+): Effect.Effect<void, OperationalError> =>
+  Effect.gen(function* () {
+    if (configured.buildContinuation !== null)
+      return yield* capitalActivationOperationalError(
+        'research capital build continuation requires the exact active generation',
+      )
+    yield* Effect.fromResult(researchCapitalActivationRequestIsCurrent(configured.request, plan, configured)).pipe(
+      Effect.mapError((message) => capitalActivationOperationalError(message)),
+    )
+    yield* validateResearchCapitalRiskPolicy(plan, configured.request)
+  })
 
 export const validateActivatedResearchAuthority = (authority: AuthorityState): Result.Result<void, string> =>
-  authority.maximum === Authority.Execution &&
-  authority.effective === Authority.Execution &&
-  authority.kill === KillState.Clear
+  executionAuthorityDisposition(authority) === 'ExecutionClear'
     ? Result.succeed(undefined)
     : Result.fail('research capital activation did not return clear effective mutation authority')
 

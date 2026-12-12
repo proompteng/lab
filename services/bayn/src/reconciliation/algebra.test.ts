@@ -35,7 +35,7 @@ import {
   reconciliationAlgebraFailureDetails,
   riskContextFromRow,
   validateReconciliationReadback,
-  verifyAccountingReceipts,
+  makeAccountingReceiptVerifier,
   makeAccountingHistoryVerifier,
   type ReconciliationAlgebraFailure,
   type RiskContextRow,
@@ -197,7 +197,7 @@ const intentRow = {
 
 const comparisonInput = (status: AccountStatus = AccountStatus.Active): Parameters<typeof compareOpeningCash>[0] => {
   const intentProjection = successOf(projectIntentExpectations([intentRow]))
-  const accounting = successOf(verifyAccountingReceipts([prepared], [receipt], { tigerBeetle }))
+  const accounting = successOf(makeAccountingReceiptVerifier({ tigerBeetle })([prepared], [receipt]))
   const durableFills = [
     {
       fillId: fill.fillId,
@@ -527,7 +527,8 @@ describe('PostgreSQL reconciliation algebra', () => {
   })
 
   test('verifies ledger plans, receipt material, and exact accounting bindings', () => {
-    const verification = successOf(verifyAccountingReceipts([prepared], [receipt], { tigerBeetle }))
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const verification = successOf(verify([prepared], [receipt]))
 
     expect(verification.plans).toEqual([prepared.ledger])
     expect(verification.exactReceipts.get(prepared.transaction.brokerEventId)).toBe(true)
@@ -536,22 +537,37 @@ describe('PostgreSQL reconciliation algebra', () => {
       receipt.contentHash,
     )
 
-    const inexact = successOf(
-      verifyAccountingReceipts([prepared], [{ ...receipt, contentHash: hash('wrong-receipt-content') }], {
-        tigerBeetle,
-      }),
-    )
+    const inexact = successOf(verify([prepared], [{ ...receipt, contentHash: hash('wrong-receipt-content') }]))
     expect(inexact.exactReceipts.get(prepared.transaction.brokerEventId)).toBe(false)
   })
 
+  test('rejects a changed receipt whose previous hash was verified', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
+    const accounting = {
+      ...prepared,
+      ledger: { ...prepared.ledger, accounts: prepared.ledger.accounts.map((account) => ({ ...account })) },
+    }
+    const changed = { ...receipt, accountIds: [...receipt.accountIds] }
+    const brokerEventId = accounting.transaction.brokerEventId
+    const firstAccount = accounting.ledger.accounts[0]
+    if (firstAccount === undefined) throw new Error('The fixture must include a ledger account')
+    expect(successOf(verify([accounting], [changed])).exactReceipts.get(brokerEventId)).toBe(true)
+
+    firstAccount.id += 1n
+    changed.accountIds[0] = firstAccount.id.toString()
+    expect(successOf(verify([accounting], [changed])).exactReceipts.get(brokerEventId)).toBe(false)
+    expect(successOf(verify([accounting], [])).exactReceipts.get(brokerEventId)).toBe(false)
+  })
+
   test('rejects duplicate receipt broker events before ledger planning', () => {
+    const verify = makeAccountingReceiptVerifier({ tigerBeetle })
     const conflictingReceipt: AccountingReceipt = {
       ...receipt,
       receiptId: hash('duplicate-receipt'),
       contentHash: hash('conflicting-receipt-content'),
     }
     const duplicateReceipts = [conflictingReceipt, receipt]
-    const failure = failureOf(verifyAccountingReceipts([prepared], duplicateReceipts, { tigerBeetle }))
+    const failure = failureOf(verify([prepared], duplicateReceipts))
 
     expect(failure).toEqual({
       _tag: 'DuplicateReceiptBrokerEvent',
@@ -559,10 +575,9 @@ describe('PostgreSQL reconciliation algebra', () => {
     })
     expect(
       failureOf(
-        verifyAccountingReceipts(
+        verify(
           [{ ...prepared, transaction: { ...prepared.transaction, contentHash: hash('invalid-transaction-content') } }],
           duplicateReceipts,
-          { tigerBeetle },
         ),
       ),
     ).toEqual(failure)
@@ -1073,5 +1088,74 @@ describe('PostgreSQL reconciliation algebra', () => {
       message: 'reconciliation risk context timestamp authority_observed_at is invalid',
       cause: invalidTimestamp,
     })
+  })
+
+  test('compareOpeningCash frozen accounting cache preserves exact hashes and invalidates on any input change', () => {
+    const deepFreeze = <T>(value: T): T => {
+      if (typeof value === 'object' && value !== null) {
+        for (const entry of Object.values(value)) deepFreeze(entry)
+        Object.freeze(value)
+      }
+      return value
+    }
+
+    const base = comparisonInput()
+    const frozenTransactions = deepFreeze(structuredClone(base.transactions))
+    const frozenReceipts = deepFreeze(structuredClone(base.receipts))
+    const fees = [
+      { accountId, activityId: 'cache-fee-1', date: '2026-07-22', netAmountMicros: '-10000' },
+      { accountId, activityId: 'cache-fee-2', date: '2026-07-22', netAmountMicros: '-20000' },
+    ]
+    const cashAfterFees = (BigInt(base.snapshot.account.cashMicros) - 30000n).toString()
+    const snapshot = {
+      ...base.snapshot,
+      account: { ...base.snapshot.account, cashMicros: cashAfterFees },
+      valuation: { ...base.snapshot.valuation, cashMicros: cashAfterFees },
+    }
+    const input = {
+      ...base,
+      snapshot,
+      transactions: [...frozenTransactions],
+      receipts: frozenReceipts,
+      fees,
+      brokerFeeCashDeltaMicros: '-30000',
+    }
+
+    const first = successOf(compareOpeningCash(input))
+    const second = successOf(compareOpeningCash({ ...input, transactions: [...frozenTransactions] }))
+    const uncachedReference = successOf(
+      compareOpeningCash({
+        ...input,
+        transactions: structuredClone(base.transactions),
+        receipts: structuredClone(base.receipts),
+      }),
+    )
+    expect(first).toEqual(uncachedReference)
+    expect(second).toEqual(uncachedReference)
+    expect(second.accountingHash).toBe(uncachedReference.accountingHash)
+
+    // Mutating an unfrozen fee in-place must recompute and never return the stale cached hash.
+    fees[0]!.netAmountMicros = '-15000'
+    const afterFeeMutation = successOf(compareOpeningCash(input))
+    expect(afterFeeMutation.accountingHash).not.toBe(first.accountingHash)
+
+    // Changing ledgerExact, openingCash, or adding an extra property must never hit the cache.
+    const ledgerDiscrepant = successOf(compareOpeningCash({ ...input, ledgerExact: false }))
+    expect(ledgerDiscrepant.accountingHash).not.toBe(afterFeeMutation.accountingHash)
+
+    const shiftedOpening = successOf(
+      compareOpeningCash({
+        ...input,
+        openingCash: { ...input.openingCash, cash_micros: (BigInt(input.openingCash.cash_micros) + 1n).toString() },
+      }),
+    )
+    expect(shiftedOpening.accountingHash).not.toBe(afterFeeMutation.accountingHash)
+
+    // Mutating an unfrozen transaction array element must never hit the frozen cache.
+    const unfrozenTxs = structuredClone(base.transactions)
+    const unfrozenFirst = successOf(compareOpeningCash({ ...input, transactions: unfrozenTxs }))
+    Object.assign(unfrozenTxs[0]!, { feeMicros: '999' })
+    const unfrozenSecond = successOf(compareOpeningCash({ ...input, transactions: unfrozenTxs }))
+    expect(unfrozenSecond.accountingHash).not.toBe(unfrozenFirst.accountingHash)
   })
 })

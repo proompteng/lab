@@ -22,14 +22,23 @@ import {
   flinkToolDefinition,
   flinkToolName,
   inspectWorkload,
+  podLogCoverageToolDefinition,
+  podLogCoverageToolName,
   readFleetEvidence,
   readFlinkEvidence,
+  readPodLogCoverage,
   readTemporalEvidence,
   temporalToolDefinition,
   temporalToolName,
   workloadToolDefinition,
   workloadToolName,
 } from '../../src/auto-ontology-mcp/fleet'
+import { createObservabilityClient } from '../../src/auto-ontology-mcp/observability'
+import {
+  podSignalInventoryDefinition,
+  podSignalInventoryName,
+  readPodSignalInventory,
+} from '../../src/auto-ontology-mcp/pod-signal-inventory'
 import { createProjectedIdentityFetch } from '../../src/linear-mcp/bridge-auth'
 
 const config = resolveAutoOntologyBridgeConfig()
@@ -45,6 +54,7 @@ const bridge = new Server({ name, version: '1.0.0' }, { capabilities: { tools: {
 const readFleet = createFleetReader()
 const readTemporal = createTemporalReader()
 const readFlink = createFlinkReaders(readFleet)
+const readObservability = createObservabilityClient()
 const localTools = new Map([
   [
     fleetToolName,
@@ -65,6 +75,21 @@ const localTools = new Map([
     {
       definition: workloadToolDefinition,
       call: (args: unknown, signal: AbortSignal) => inspectWorkload(args, readFleet, signal),
+    },
+  ],
+  [
+    podLogCoverageToolName,
+    {
+      definition: podLogCoverageToolDefinition,
+      call: (args: unknown, signal: AbortSignal) => readPodLogCoverage(args, readFleet, signal),
+    },
+  ],
+  [
+    podSignalInventoryName,
+    {
+      definition: podSignalInventoryDefinition,
+      call: (args: unknown, signal: AbortSignal) =>
+        readPodSignalInventory(args, { kube: readFleet, telemetry: readObservability }, signal),
     },
   ],
   [

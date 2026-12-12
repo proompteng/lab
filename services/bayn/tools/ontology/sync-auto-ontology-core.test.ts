@@ -60,7 +60,6 @@ test('the checked-in seed decodes strictly and every analysis uses the shared bi
     'VWAP',
     'MOO',
     'MOC',
-    'CNPG',
     'OrderChurn',
     'ExecutionSlippage',
     'FillFeeDrag',
@@ -147,6 +146,31 @@ test('relation allowlist is exact: nonexistent, omitted, or extraneous dependenc
   expect(Result.isFailure(verifyReferences(prepared, tables.slice(1)))).toBe(true)
   expect(Result.isFailure(verifyReferences(prepared, ['public.nonexistent', ...tables.slice(1)]))).toBe(true)
   expect(Result.isFailure(verifyReferences(prepared, ['pg_catalog.pg_class', ...tables]))).toBe(true)
+})
+
+test('publishing Bayn preserves the published Agents glossary', async () => {
+  const agentsSeed = new URL('../../../../docs/agents/ontology/agents-knowledge.json', import.meta.url)
+  const entry = Schema.Struct({ name: Schema.String, description: Schema.String })
+  const { acronyms } = Schema.decodeUnknownSync(Schema.Struct({ acronyms: Schema.Array(entry) }))(
+    await Bun.file(agentsSeed).json(),
+  )
+  const catalog = { ...empty, acronyms: acronyms.map((row) => ({ ...row, id: row.name })) }
+  const writes = Result.getOrThrow(planUpserts(seed, catalog))
+  expect(writes.filter((write) => write.method !== 'POST')).toEqual([])
+})
+
+test('publishes the research verdict filter without labeling it as an account ID', () => {
+  const analyses = Result.getOrThrow(planUpserts(seed, empty))
+    .filter(({ resource }) => resource === 'custom-analyses')
+    .map(({ body }, index) => Schema.decodeUnknownSync(AnalysisRow)({ id: String(index), ...body }))
+  const ledger = analyses.find(({ name }) => name === 'Bayn: Alpha research experiment ledger')
+  expect(ledger?.description).toContain('Bind $1 to ALL, PROMOTED, NO_PROMOTION, or RUNNING')
+  expect(ledger?.description).not.toContain('$1: account ID')
+  expect(
+    analyses
+      .filter(({ name }) => name !== ledger?.name)
+      .every(({ description }) => description?.includes('$1: account ID')),
+  ).toBe(true)
 })
 
 test('plans creates, minimal updates, and no writes for the same catalog without removing unrelated records', () => {

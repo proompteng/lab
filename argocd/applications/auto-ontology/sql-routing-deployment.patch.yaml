@@ -16,7 +16,7 @@ spec:
               cp -R /app/auto_ontology/retrieval/text_to_sql/. /work/original/
               cp -R /app/auto_ontology/utils/. /work/original-utils/
               cp -R /app/auto_ontology/retrieval/entity_coverage/. /work/original-entity-coverage/
-              python /config/glitchtip-postgres.py
+              python /config/connection-factory.py
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
@@ -41,6 +41,7 @@ spec:
               cd /work/patched
               find . -name '*.pyc' -delete
               patch -p1 -i /config/sql-routing.patch
+              patch -p1 -i /config/model-error-propagation.patch
               cd /work/patched-utils
               find . -name '*.pyc' -delete
               patch -p1 -i /config/non-reasoning-thinking.patch
@@ -81,6 +82,12 @@ spec:
             - name: glitchtip-ca
               mountPath: /etc/glitchtip-ca
               readOnly: true
+            - name: jangar-ca
+              mountPath: /etc/jangar-ca
+              readOnly: true
+            - name: audit-reader-passwords
+              mountPath: /etc/audit-reader-passwords
+              readOnly: true
       volumes:
         - name: sql-runtime
           emptyDir: {sizeLimit: 12Mi}
@@ -91,3 +98,9 @@ spec:
           secret:
             secretName: glitchtip-ontology-ca
             optional: true
+        - name: jangar-ca
+          configMap:
+            name: jangar-ontology-ca
+        - name: audit-reader-passwords
+          secret:
+            secretName: audit-reader-passwords

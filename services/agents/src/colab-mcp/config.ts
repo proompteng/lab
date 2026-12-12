@@ -3,7 +3,9 @@ import { z } from 'zod'
 export const COLAB_AUDIENCE = 'agents.proompteng.ai/colab-mcp'
 export const COLAB_GATEWAY_NAME = 'agents-colab-mcp-gateway'
 export const COLAB_TOOL_TIMEOUT_MS = 630_000
-export const COLAB_QUOTA_WAIT_TIMEOUT_MS = 180_000
+// With two creates per window the tenth caller needs four full windows (248 s).
+export const COLAB_RATE_WINDOW_MS = 62_000
+export const COLAB_QUOTA_WAIT_TIMEOUT_MS = 300_000
 export const COLAB_DISCOVERY_TIMEOUT_MS = 10_000
 
 const positiveInteger = (fallback: number, max: number) =>
@@ -25,10 +27,8 @@ export const resolveColabGatewayConfig = (env: NodeJS.ProcessEnv = process.env) 
   return {
     port: config.COLAB_MCP_PORT,
     namespace: config.COLAB_MCP_NAMESPACE,
-    serviceAccountsByProvider: {
-      codex: config.COLAB_MCP_CODEX_SERVICE_ACCOUNT,
-      google: 'google-triage-runner',
-    },
+    additionalRunnerBindings: env.AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS,
+    serviceAccountsByProvider: { codex: config.COLAB_MCP_CODEX_SERVICE_ACCOUNT, google: 'google-triage-runner' },
     adcPath: config.COLAB_MCP_ADC_PATH,
     quotaProject: config.COLAB_QUOTA_PROJECT,
     maxConcurrentRuntimes: config.COLAB_MAX_CONCURRENT_RUNTIMES,

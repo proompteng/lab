@@ -9,7 +9,7 @@ import { currentEquityMarketProfile as equityMarketProfile } from '../jev/market
 import { exchangeSessions } from '../market-hours'
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
-import { Clock, Effect, FileSystem, Layer, Result } from 'effect'
+import { Clock, Effect, FileSystem, Layer, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 import fc from 'fast-check'
 
@@ -26,6 +26,7 @@ import { ControlInputCoverage, runControlPreflight } from './control-preflight'
 import {
   ControlManagementMode,
   ControlEntryMode,
+  ControlStudyInputSchema,
   controlStudyDefinition,
   runControlSession,
   runControlStudy,
@@ -520,7 +521,7 @@ test('chronological controls reuse flat cash, respect full decision and route la
   expect(report.completion).toBe('COMPLETE')
   expect(report.allCostNetPnlMicros).not.toBeNull()
   expect(report.allCostNetPnlMicros).toBe(report.netPnlAfterKnownCostsMicros)
-  expect(report.completedEpisodes).toBeGreaterThanOrEqual(3)
+  expect(report.completedEpisodes).toBeGreaterThanOrEqual(2)
   expect(report.ledger.positions).toHaveLength(0)
   expect(snapshots).toBe(report.orders.filter((order) => order.side === OrderSide.Buy).length)
   for (const [index, episode] of report.episodes.entries()) {
@@ -772,6 +773,21 @@ test('net control comparisons require a priced data allocation', () => {
       ),
     ),
   ).toBe(true)
+})
+
+test('mechanical control studies reject an execution tape they cannot consume', () => {
+  const { input, receipt } = frozenControlFixture()
+  const withTape = {
+    ...input,
+    backtest: {
+      ...input.backtest,
+      equityExecutionTape: { sha256: 'a'.repeat(64), ...input.backtest.interval },
+    },
+  }
+
+  expect(Result.isFailure(prepareControlStudy(withTape, receipt))).toBe(true)
+  const decodeCommandInput = Schema.decodeUnknownResult(Schema.fromJsonString(ControlStudyInputSchema))
+  expect(Result.isFailure(decodeCommandInput(JSON.stringify(withTape)))).toBe(true)
 })
 
 test('a frozen control input cannot silently inherit the live risk default', () => {

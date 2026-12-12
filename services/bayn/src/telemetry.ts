@@ -1,9 +1,10 @@
 import { NodeHttpClient } from '@effect/platform-node'
-import { Cause, Clock, Config, Context, Effect, Exit, Layer, Logger, Metric, Option } from 'effect'
+import { Cause, Clock, Config, Context, Effect, Exit, Layer, Logger, Metric, Option, Schema } from 'effect'
 import { OtlpMetrics, OtlpSerialization, OtlpTracer } from 'effect/observability'
 import { HttpClient, type HttpClientError } from 'effect/http'
 import { operationCurrentTimeMillis } from './operation-timeout'
-import { embeddedBuildMetadata } from './build'
+import { ExecutionBuildSchema, embeddedBuildMetadata, type ExecutionBuild } from './build'
+import { ImageDigestSchema, ImageRepositorySchema, strictParseOptions } from './schemas'
 import { currentUtcInstant, nativeWallClock } from './time'
 import { observeSchedulerDelay } from './telemetry-scheduler'
 import { recordProcessMemory } from './telemetry-memory'
@@ -16,19 +17,26 @@ export type OtlpTraceEndpoint =
 export interface TelemetryRuntimeOptions {
   readonly serviceName: string
   readonly serviceVersion?: string
+  readonly executionBuild?: ExecutionBuild
   readonly endpoint?: string
   readonly metricsEndpoint?: string
   readonly environment?: string
   readonly namespace?: string
+  readonly podName?: string
+  readonly podUid?: string
   readonly instanceId?: string
 }
 
 interface TelemetryEnvironment {
   readonly sourceRevision: string | undefined
+  readonly imageRepository: string | undefined
+  readonly imageDigest: string | undefined
   readonly endpoint: string | undefined
   readonly metricsEndpoint: string | undefined
   readonly environment: string | undefined
   readonly namespace: string | undefined
+  readonly podName: string | undefined
+  readonly podUid: string | undefined
   readonly instanceId: string | undefined
 }
 
@@ -105,12 +113,40 @@ export const decodeOtlpTraceEndpoint = (candidate: string | undefined) => decode
 export const decodeOtlpMetricsEndpoint = (candidate: string | undefined) =>
   decodeOtlpEndpoint(candidate, '/otlp/v1/metrics')
 
+const decodeExecutionBuild = Schema.decodeUnknownOption(ExecutionBuildSchema, strictParseOptions)
+const decodeImageRepository = Schema.decodeUnknownOption(ImageRepositorySchema)
+const decodeImageDigest = Schema.decodeUnknownOption(ImageDigestSchema)
+
+const validatedTraceExecutionBuild = (options: TelemetryRuntimeOptions): ExecutionBuild | undefined => {
+  if (options.executionBuild === undefined) return undefined
+  const decoded = Option.getOrUndefined(decodeExecutionBuild(options.executionBuild))
+  if (decoded === undefined) return undefined
+  if (options.serviceVersion !== undefined && options.serviceVersion !== decoded.sourceRevision) return undefined
+  return decoded
+}
+
 const resourceAttributes = (options: TelemetryRuntimeOptions): Record<string, string> => ({
   'service.namespace': 'bayn',
   ...(options.environment === undefined ? {} : { 'deployment.environment.name': options.environment }),
   ...(options.namespace === undefined ? {} : { 'k8s.namespace.name': options.namespace }),
   ...(options.instanceId === undefined ? {} : { 'service.instance.id': options.instanceId }),
 })
+
+export const traceResourceAttributes = (options: TelemetryRuntimeOptions): Record<string, string> => {
+  const executionBuild = validatedTraceExecutionBuild(options)
+  return {
+    ...resourceAttributes(options),
+    ...(options.podName === undefined ? {} : { 'k8s.pod.name': options.podName }),
+    ...(options.podUid === undefined ? {} : { 'k8s.pod.uid': options.podUid }),
+    ...(executionBuild === undefined
+      ? {}
+      : {
+          'bayn.execution_build.source_revision': executionBuild.sourceRevision,
+          'bayn.execution_build.image_repository': executionBuild.imageRepository,
+          'bayn.execution_build.image_digest': executionBuild.imageDigest,
+        }),
+  }
+}
 
 const exporterHttpClient = (options: TelemetryRuntimeOptions, signal: 'traces' | 'metrics') => {
   let failedAttempts = 0
@@ -176,18 +212,20 @@ const exporterHttpClient = (options: TelemetryRuntimeOptions, signal: 'traces' |
   return httpClient
 }
 
-const traceLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
-  OtlpTracer.layer({
+const traceLayer = (options: TelemetryRuntimeOptions, endpoint: string) => {
+  const serviceVersion = options.serviceVersion ?? validatedTraceExecutionBuild(options)?.sourceRevision
+  return OtlpTracer.layer({
     url: endpoint,
     resource: {
       serviceName: options.serviceName,
-      ...(options.serviceVersion === undefined ? {} : { serviceVersion: options.serviceVersion }),
-      attributes: resourceAttributes(options),
+      ...(serviceVersion === undefined ? {} : { serviceVersion }),
+      attributes: traceResourceAttributes(options),
     },
     exportInterval: '1 second',
     maxBatchSize: 128,
     shutdownTimeout: '3 seconds',
   }).pipe(Layer.provide(Layer.mergeAll(exporterHttpClient(options, 'traces'), OtlpSerialization.layerProtobuf)))
+}
 
 const metricsLayer = (options: TelemetryRuntimeOptions, endpoint: string) =>
   Layer.mergeAll(
@@ -248,25 +286,55 @@ const telemetryEnvironment = Config.all({
     embeddedBuildMetadata === undefined
       ? optionalText('BAYN_CODE_REVISION')
       : Config.succeed(embeddedBuildMetadata.sourceRevision),
+  imageRepository:
+    embeddedBuildMetadata === undefined
+      ? optionalText('BAYN_IMAGE_REPOSITORY').pipe(
+          Config.map((value) =>
+            value === undefined ? undefined : Option.getOrUndefined(decodeImageRepository(value)),
+          ),
+        )
+      : Config.succeed(Option.getOrUndefined(decodeImageRepository(embeddedBuildMetadata.imageRepository))),
+  imageDigest: optionalText('BAYN_IMAGE_DIGEST').pipe(
+    Config.map((value) => (value === undefined ? undefined : Option.getOrUndefined(decodeImageDigest(value)))),
+  ),
   endpoint: optionalText('OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'),
   metricsEndpoint: optionalText('OTEL_EXPORTER_OTLP_METRICS_ENDPOINT'),
   environment: optionalText('NODE_ENV'),
   namespace: optionalText('POD_NAMESPACE'),
+  podName: optionalText('POD_NAME'),
+  podUid: optionalText('POD_UID'),
   instanceId: optionalText('HOSTNAME'),
 })
 
 export const telemetryRuntimeOptions = (
   serviceName: string,
   environment: TelemetryEnvironment,
-): TelemetryRuntimeOptions => ({
-  serviceName,
-  ...(environment.sourceRevision === undefined ? {} : { serviceVersion: environment.sourceRevision }),
-  ...(environment.endpoint === undefined ? {} : { endpoint: environment.endpoint }),
-  ...(environment.metricsEndpoint === undefined ? {} : { metricsEndpoint: environment.metricsEndpoint }),
-  ...(environment.environment === undefined ? {} : { environment: environment.environment }),
-  ...(environment.namespace === undefined ? {} : { namespace: environment.namespace }),
-  ...(environment.instanceId === undefined ? {} : { instanceId: environment.instanceId }),
-})
+): TelemetryRuntimeOptions => {
+  const executionBuild =
+    environment.sourceRevision === undefined ||
+    environment.imageRepository === undefined ||
+    environment.imageDigest === undefined
+      ? undefined
+      : Option.getOrUndefined(
+          decodeExecutionBuild({
+            sourceRevision: environment.sourceRevision,
+            imageRepository: environment.imageRepository,
+            imageDigest: environment.imageDigest,
+          }),
+        )
+  return {
+    serviceName,
+    ...(environment.sourceRevision === undefined ? {} : { serviceVersion: environment.sourceRevision }),
+    ...(executionBuild === undefined ? {} : { executionBuild }),
+    ...(environment.endpoint === undefined ? {} : { endpoint: environment.endpoint }),
+    ...(environment.metricsEndpoint === undefined ? {} : { metricsEndpoint: environment.metricsEndpoint }),
+    ...(environment.environment === undefined ? {} : { environment: environment.environment }),
+    ...(environment.namespace === undefined ? {} : { namespace: environment.namespace }),
+    ...(environment.podName === undefined ? {} : { podName: environment.podName }),
+    ...(environment.podUid === undefined ? {} : { podUid: environment.podUid }),
+    ...(environment.instanceId === undefined ? {} : { instanceId: environment.instanceId }),
+  }
+}
 
 export const telemetryRuntimeConfig = (serviceName: string) =>
   telemetryEnvironment.pipe(Config.map((environment) => telemetryRuntimeOptions(serviceName, environment)))

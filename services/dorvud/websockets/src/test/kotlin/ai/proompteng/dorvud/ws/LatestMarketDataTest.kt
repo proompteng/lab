@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -25,6 +26,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.time.Instant
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -220,13 +223,13 @@ class LatestMarketDataTest {
   @Test
   fun `HTTP failures remain unavailable and cancellation interrupts an in-flight request`() =
     runBlocking {
-      var fail = true
+      val fail = AtomicBoolean(true)
       val entered = CompletableDeferred<Unit>()
       val canceled = CompletableDeferred<Unit>()
       val client =
         HttpClient(
           MockEngine {
-            if (fail) {
+            if (fail.get()) {
               respond("unavailable", HttpStatusCode.ServiceUnavailable)
             } else {
               entered.complete(Unit)
@@ -246,11 +249,13 @@ class LatestMarketDataTest {
         poller.poll(SeqTracker()::next) { error("must not publish") }
         assertEquals(setOf("quotes", "trades"), poller.coverage().errors.keys)
         assertTrue(poller.coverage().acknowledgedEventAtMs.isEmpty())
-        fail = false
+        fail.set(false)
         val job = async { poller.poll(SeqTracker()::next) { error("must not publish") } }
-        entered.await()
-        job.cancelAndJoin()
-        canceled.await()
+        withTimeout(10_000) {
+          entered.await()
+          job.cancelAndJoin()
+          canceled.await()
+        }
         assertTrue(job.isCancelled)
       } finally {
         client.close()
@@ -363,12 +368,11 @@ class LatestMarketDataTest {
   fun `an HTTP deadline remains retryable without canceling its recovery caller`() =
     runBlocking {
       val canceled = CompletableDeferred<Unit>()
-      var requests = 0
+      val requests = AtomicInteger(0)
       val client =
         HttpClient(
           MockEngine {
-            requests++
-            if (requests == 1) {
+            if (requests.incrementAndGet() == 1) {
               try {
                 awaitCancellation()
               } finally {
@@ -382,10 +386,10 @@ class LatestMarketDataTest {
       try {
         val rest = AlpacaRestClient(config, client)
         assertFailsWith<TimeoutException> { rest.get("https://data.alpaca.markets/v2/stocks/bars") {} }
-        canceled.await()
+        withTimeout(5_000) { canceled.await() }
         assertTrue(isActive)
         assertEquals("{}", rest.get("https://data.alpaca.markets/v2/stocks/bars") {})
-        assertEquals(2, requests)
+        assertEquals(2, requests.get())
       } finally {
         client.close()
       }
@@ -417,6 +421,112 @@ class LatestMarketDataTest {
         assertEquals(3, requests.size)
         assertTrue(requests[1] - requests[0] >= 500, "provider request spacing was ${requests[1] - requests[0]} ms")
         assertTrue(requests[2] - requests[1] >= 3000, "provider backoff was ${requests[2] - requests[1]} ms")
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `fixed-rate poll delay subtracts pass elapsed time and clamps overruns and clock skew`() {
+    assertEquals(1_250L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 10_750L))
+    assertEquals(0L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 12_000L))
+    assertEquals(0L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 13_500L))
+    assertEquals(2_000L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 9_500L))
+  }
+
+  @Test
+  fun `split quote and trade symbol lists poll independent endpoints and track coverage per channel`() =
+    runBlocking {
+      val splitConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_QUOTE_SYMBOLS" to "AMD",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val quotes =
+        fixture
+          .getValue("quotesResponse")
+          .jsonObject
+          .getValue("quotes")
+          .jsonObject
+      val amdQuoteOnly = JsonObject(mapOf("quotes" to JsonObject(mapOf("AMD" to quotes.getValue("AMD"))))).toString()
+      val requestedByChannel = mutableMapOf<String, String>()
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            requestedByChannel[channel] = requireNotNull(request.url.parameters["symbols"])
+            respond(if (channel == "quotes") amdQuoteOnly else fixture.getValue("tradesResponse").toString())
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            requireNotNull(splitConfig.latestMarketData),
+            splitConfig.alpacaBaseUrl,
+            AlpacaRestClient(splitConfig, client),
+          ) { observedAt.toEpochMilli() }
+        val delivered = mutableListOf<Envelope<JsonElement>>()
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(mapOf("quotes" to "AMD", "trades" to "AAPL,AMD"), requestedByChannel)
+        assertEquals(listOf("AMD"), delivered.filter { it.channel == "quotes" }.map { it.symbol })
+        assertEquals(listOf("AAPL", "AMD"), delivered.filter { it.channel == "trades" }.map { it.symbol })
+        val coverage = poller.coverage()
+        assertEquals(listOf("AMD"), coverage.quoteSymbols)
+        assertEquals(listOf("AAPL", "AMD"), coverage.tradeSymbols)
+        assertEquals(emptyList(), coverage.unavailableSymbols["quotes"])
+        assertEquals(emptyList(), coverage.unavailableSymbols["trades"])
+        assertTrue(coverage.errors.isEmpty())
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `single-channel latest config only polls the configured endpoint`() =
+    runBlocking {
+      val tradesOnlyConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val requestedChannels = mutableListOf<String>()
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            requestedChannels += channel
+            respond(fixture.getValue("${channel}Response").toString())
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            requireNotNull(tradesOnlyConfig.latestMarketData),
+            tradesOnlyConfig.alpacaBaseUrl,
+            AlpacaRestClient(tradesOnlyConfig, client),
+          ) { observedAt.toEpochMilli() }
+        val delivered = mutableListOf<Envelope<JsonElement>>()
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(listOf("trades"), requestedChannels)
+        assertEquals(listOf("AAPL", "AMD"), delivered.map { it.symbol })
+        val coverage = poller.coverage()
+        assertEquals(emptyList(), coverage.quoteSymbols)
+        assertEquals(listOf("AAPL", "AMD"), coverage.tradeSymbols)
+        assertEquals(setOf("trades"), coverage.unavailableSymbols.keys)
+        assertEquals(emptyList(), coverage.unavailableSymbols["trades"])
       } finally {
         client.close()
       }

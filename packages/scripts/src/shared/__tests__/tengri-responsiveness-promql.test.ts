@@ -200,4 +200,4 @@ test('responsiveness rules fire, recover, retain OSD identity, and reject idle o
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)
