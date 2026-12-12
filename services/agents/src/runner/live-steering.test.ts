@@ -313,6 +313,28 @@ describe('live Codex steering', () => {
     expect(directive.status).toBe('applied')
   })
 
+  it('defers a steer with both effort and message to turn/start when settings update is unsupported', async () => {
+    const f = await codexFixture(true, true)
+    f.updateThreadSettings.mockResolvedValue('unsupported')
+    const directive = f.enqueue({ mode: 'steer', effort: 'max', message: 'Focus on the failing edge case.' })
+    await eventually(() => f.updateThreadSettings.mock.calls.length > 0, 'unsupported settings with message')
+    expect(directive.status).toBe('delivered')
+    expect(f.steerTurn).not.toHaveBeenCalled()
+    expect(f.client.interruptTurn).not.toHaveBeenCalled()
+    expect(f.goalStatuses).toEqual(['paused'])
+    f.finishFirst('completed')
+    expect(await f.execution).toBe(0)
+    expect(f.starts).toHaveLength(2)
+    expect(f.starts[1]).toEqual({
+      threadId: 'same-thread',
+      cwd: f.cwd,
+      effort: 'max',
+      prompt: '[SUPERVISOR STEERING #1]: Focus on the failing edge case.',
+    })
+    expect(f.goalStatuses).toEqual(['paused', 'active'])
+    expect(directive.status).toBe('applied')
+  })
+
   it('rejects a failed settings RPC without interrupting work or reporting a false update', async () => {
     const f = await codexFixture(true)
     f.updateThreadSettings.mockRejectedValueOnce(new Error('Invalid effort'))

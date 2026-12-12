@@ -79,13 +79,16 @@ export const createCodexSteering = (
       steering.setPauseHandler(suspendGoal)
       steering.setActive(async (directive, signal) => {
         const { turn: target, steerSupport } = snapshot().context
+        let effortNeedsFollowUp = false
         if (directive.effort && target?.stage === 'active') {
           const result = await updateEffort(directive, target.threadId, signal)
           if (directive.mode === 'steer' && !directive.message && result === 'applied') return 'applied'
+          if (result !== 'applied') effortNeedsFollowUp = true
         }
         if (
           directive.mode === 'steer' &&
           directive.message &&
+          !effortNeedsFollowUp &&
           target?.stage === 'active' &&
           steerSupport !== 'unsupported' &&
           client.steerTurn
