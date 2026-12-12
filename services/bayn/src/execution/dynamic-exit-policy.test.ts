@@ -631,7 +631,7 @@ const offMinute = (side: Side, moves: readonly number[]) => {
 
 describe('entry minute protection', () => {
   for (const side of sides) {
-    test(`${side} settles the first post-fill touch in event order before any full minute`, () => {
+    test(`${side} settles the first eligible protection print before any full minute`, () => {
       const stop = offMinute(side, [-450_000, 1_100_000])
       const target = offMinute(side, [1_100_000, -450_000])
       expect(replayDynamicExitEpisode({ ...stop, regulatoryFeesMicros: '3' }, policy, 1)).toMatchObject({
@@ -650,6 +650,25 @@ describe('entry minute protection', () => {
       })
     })
 
+    test(`${side} requires a full tick through a resting target and books no price improvement`, () => {
+      const touch = offMinute(side, [1_000_000, 1_009_999, -430_000])
+      expect(replayDynamicExitEpisode(touch, policy, 0)).toMatchObject({
+        reason: 'STOP',
+        exitPrintAt: '2026-12-11T15:00:00.000000004Z',
+        netPnlMicros: -430_000n,
+        activeStopLimitPriceMicros: entry - signOf(side) * 420_000n,
+        triggerBeyondStopLimit: true,
+        proxyBeyondStopLimit: true,
+      })
+      expect(replayDynamicExitEpisode(offMinute(side, [1_000_000, 1_010_000]), policy, 5)).toMatchObject({
+        reason: 'TARGET',
+        exitPrintAt: '2026-12-11T15:00:00.000000003Z',
+        netPnlMicros: 1_000_000n,
+        triggerBeyondStopLimit: false,
+        proxyBeyondStopLimit: false,
+      })
+    })
+
     test(`${side} never uses the partial minute to ratchet a stop`, () => {
       const row = offMinute(side, [750_000, -1])
       expect(replayDynamicExitEpisode(row, policy, 0)).toMatchObject({
@@ -661,6 +680,22 @@ describe('entry minute protection', () => {
       })
     })
   }
+
+  test('uses the next valid price below a one dollar short target', () => {
+    const row = offMinute('SHORT', [0, 0])
+    const prints = row.entryMinute.prints.map((r, i) => ({ ...r, priceMicros: i === 0 ? '999901' : '999900' }))
+    expect(
+      replayDynamicExitEpisode(
+        {
+          ...row,
+          targetPriceMicros: '1000000',
+          entryMinute: { ...row.entryMinute, prints },
+        },
+        policy,
+        0,
+      ),
+    ).toMatchObject({ reason: 'TARGET', exitPrintAt: '2026-12-11T15:00:00.000000003Z', exitPriceMicros: 1_000_000n })
+  })
 
   test('requires ordered evidence strictly between the final fill and the first full minute', () => {
     const row = offMinute('LONG', [-400_000, 0])
@@ -699,7 +734,11 @@ describe('entry minute protection', () => {
     }
     expect(() => evaluateDynamicExitStudy({ ...tape, schemaVersion: 'bayn.dynamic-exit-study-input.v2' })).toThrow()
     const report = evaluateDynamicExitStudy(tape)
-    expect(report).toMatchObject({ schemaVersion: 'bayn.dynamic-exit-study-report.v3', entryMinuteEpisodes: 1 })
+    expect(report).toMatchObject({
+      schemaVersion: 'bayn.dynamic-exit-study-report.v4',
+      targetFillModel: 'ONE_TICK_THROUGH',
+      entryMinuteEpisodes: 1,
+    })
     for (const arm of report.policies) {
       expect(arm.sessions.map((row) => row.entryMinuteExits)).toEqual([0, 1])
       expect(arm.sessions[1]).toMatchObject({ netPnlMicros: '-400000', exitCounts: { STOP: 1 } })
@@ -725,6 +764,26 @@ describe('causal minute replay', () => {
       })
     })
 
+    test(`${side} separates stop gaps from slippage and compares with the tightened limit`, () => {
+      const hit = (move: number): Moves => [move, 10_000, move, 0]
+      expect(replayDynamicExitEpisode(episode(side, [hit(-420_000)]), policy, 0)).toMatchObject({
+        triggerBeyondStopLimit: false,
+        proxyBeyondStopLimit: false,
+      })
+      expect(replayDynamicExitEpisode(episode(side, [hit(-420_000)]), policy, 1)).toMatchObject({
+        triggerBeyondStopLimit: false,
+        proxyBeyondStopLimit: true,
+      })
+      const raised: Moves = [0, 350_000, -10_000, 350_000]
+      expect(replayDynamicExitEpisode(episode(side, [raised, hit(-30_000)]), policy, 0)).toMatchObject({
+        reason: 'STOP',
+        stopTightens: 1,
+        activeStopLimitPriceMicros: entry - signOf(side) * band,
+        triggerBeyondStopLimit: true,
+        proxyBeyondStopLimit: true,
+      })
+    })
+
     test(`${side} applies time decay at the next open, not the signal close or the next bar extreme`, () => {
       const decay: DynamicExitPolicy = {
         ...policy,
@@ -741,6 +800,10 @@ describe('causal minute replay', () => {
         exitBarStartAt: at(2),
         netPnlMicros: -450_000n,
       })
+      expect(replayDynamicExitEpisode(episode(side, [flat, flat, row(1_000_000)]), decay, 3)).toMatchObject({
+        reason: 'TIME_DECAY_EXIT',
+        exitPriceMicros: entry + signOf(side) * 1_000_000n,
+      })
       expect(replayDynamicExitEpisode(episode(side, [flat, flat, row(1_100_000)]), decay, 3)).toMatchObject({
         reason: 'TARGET',
         exitBarStartAt: at(2),
@@ -752,7 +815,7 @@ describe('causal minute replay', () => {
   test('a retrace at the decision close leaves the original stop working', () => {
     const data = episode('LONG', [
       [0, 350_000, -20_000, -10_000],
-      [-10_000, 1_000_000, -20_000, 500_000],
+      [-10_000, 1_010_000, -20_000, 500_000],
     ])
     expect(replayDynamicExitEpisode(data, policy, 0)).toMatchObject({
       reason: 'TARGET',
@@ -852,7 +915,7 @@ const policySplitTape = (dates: readonly DynamicExitStudyEpisode['sessionDate'][
   episodes: dates.map((date, i) =>
     episode(
       'LONG',
-      [[0, 200_000, -20_000, 80_000], i < 2 ? [80_000, 100_000, -450_000, 0] : [80_000, 1_000_000, -100_000, 0]],
+      [[0, 200_000, -20_000, 80_000], i < 2 ? [80_000, 100_000, -450_000, 0] : [80_000, 1_010_000, -100_000, 0]],
       date,
     ),
   ),
@@ -878,7 +941,7 @@ const chronologicalTape = (episodes: DynamicExitStudyEpisode[]) => ({
 })
 
 describe('chronological exit comparison', () => {
-  const target: Moves = [0, 1_000_000, -20_000, 0]
+  const target: Moves = [0, 1_010_000, -20_000, 0]
   const stop: Moves = [0, 20_000, -400_000, 0]
   const early = opportunity(
     'initial',
@@ -887,6 +950,31 @@ describe('chronological exit comparison', () => {
     Array.from({ length: 20 }, () => flat),
   )
   const later = opportunity('later', 17, 'LONG', [target])
+
+  test('rebuilds occupancy for the touch control and counts only admitted stop-limit breaches', () => {
+    const touch = opportunity('touch', 0, 'LONG', [
+      [0, 1_009_999, -20_000, 0],
+      [-430_000, 0, -430_000, 0],
+    ])
+    const second = opportunity('second', 1, 'SHORT', [target])
+    const skipped = opportunity('blocked', 2, 'LONG', [[-430_000, 0, -430_000, 0]])
+    const report = evaluateDynamicExitStudy(chronologicalTape([touch, second, skipped]))
+    const hold = report.policies.find((p) => p.id === 'HOLD45')
+    expect(hold?.sessions[1]).toMatchObject({
+      admitted: 1,
+      occupied: 1,
+      cooldown: 1,
+      netPnlMicros: '-430000',
+      triggersBeyondStopLimit: 1,
+      proxiesBeyondStopLimit: 1,
+    })
+    expect(hold?.targetTouchControl).toMatchObject({
+      admitted: 3,
+      totalNetPnlMicros: '1570000',
+      pairedVsTradeThrough: { deltaNetPnlMicros: '2000000' },
+    })
+    expect(report.loso.referenceOosNetPnlMicros).toBe('-430000')
+  })
 
   test('books capacity at observation time, independently for each policy, regardless of tape order', () => {
     const pending = { ...opportunity('pending', 16, 'SHORT', [target]), observedAt: at(14) }
