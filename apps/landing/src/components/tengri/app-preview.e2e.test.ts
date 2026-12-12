@@ -106,6 +106,12 @@ async function setup(page: Page) {
 }
 
 test('opens only a successful app tool result and keeps the app live while changing layouts', async ({ page }) => {
+  const messagingErrors: string[] = []
+  page.on('console', (message) => {
+    if (message.text().includes('postMessage') && ['warning', 'error'].includes(message.type())) {
+      messagingErrors.push(message.text())
+    }
+  })
   const { window, requests, revoked, frame } = await setup(page)
   await announce(page, { ...previewItem, id: 'untrusted', server: 'another_server' }, 1)
   await expect(window.getByTitle('Live app preview')).toHaveCount(0)
@@ -153,15 +159,19 @@ test('opens only a successful app tool result and keeps the app live while chang
   await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/cart')
   await composerInput(window).fill('Keep my draft.')
   const inspect = exactButton(window, 'Select element')
+  const highlight = frame.locator('html > div[aria-hidden]')
   await inspect.click()
   await expect(inspect).toHaveAttribute('aria-pressed', 'true')
+  await cart.hover()
+  await expect(highlight).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(inspect).toHaveAttribute('aria-pressed', 'false')
+  await expect(highlight).toHaveCount(0)
   await inspect.click()
   await cart.hover()
-  await expect(frame.locator('html > div[aria-hidden]')).toBeVisible()
+  await expect(highlight).toBeVisible()
   await cart.click()
-  await expect(frame.locator('html > div[aria-hidden]')).toHaveCount(0)
+  await expect(highlight).toHaveCount(0)
   await expect(cart).toHaveText('Add to cart')
   await expect(composerInput(window)).toHaveValue('Keep my draft.')
   await window.getByTitle('Review selected element').click()
@@ -185,6 +195,7 @@ test('opens only a successful app tool result and keeps the app live while chang
   await exactButton(window, 'New conversation').click()
   await expect(window.getByTitle('Live app preview')).toHaveCount(0)
   await expect.poll(() => revoked).toHaveLength(2)
+  expect(messagingErrors).toEqual([])
 })
 
 test('attaches an element only on send and keeps the selection when sending fails', async ({ page }) => {

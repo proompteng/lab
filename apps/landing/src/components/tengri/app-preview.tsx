@@ -378,16 +378,20 @@ function LivePreview({
   }, [session, phase, navigation])
 
   useEffect(() => {
-    if (!session) return
-    const selecting = visible && ready && inspect
-    frame.current?.contentWindow?.postMessage(
-      { channel: 'tengri-preview-v1', sessionId: session.id, type: 'inspect', nonce: selecting || '' },
-      session.previewOrigin,
-    )
-    if (!selecting) {
+    if (!session || !inspect) return
+    if (!visible || !ready) {
       setInspect('')
       return
     }
+    // Only contact the app after its bridge is ready. The iframe starts on
+    // the desktop origin and visits the gateway before loading the app.
+    const app = frame.current?.contentWindow
+    const select = (nonce: string) =>
+      app?.postMessage(
+        { channel: 'tengri-preview-v1', sessionId: session.id, type: 'inspect', nonce },
+        session.previewOrigin,
+      )
+    select(inspect)
     const cancel = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -395,7 +399,10 @@ function LivePreview({
       }
     }
     window.addEventListener('keydown', cancel)
-    return () => window.removeEventListener('keydown', cancel)
+    return () => {
+      window.removeEventListener('keydown', cancel)
+      select('')
+    }
   }, [session, ready, visible, inspect])
 
   const receive = useEffectEvent((event: MessageEvent<unknown>) => {
