@@ -30,7 +30,6 @@ import {
 } from '../broker/alpaca/poll-budget'
 import { brokerSnapshotCacheConfig, makeBrokerObservationCapture } from '../broker/alpaca/snapshot-cache'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
-import { canonicalHashV1Result } from '../hash'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from '../db/broker-observations'
 import { BrokerProjectionStoreLive } from '../db/execution-store'
@@ -670,9 +669,6 @@ export const acquireBrokerObservationRuntime = (
                   )
                   return { _tag: 'Unavailable', nextPollNotBeforeMs: yield* budget.nextPollNotBeforeMs } as const
                 }
-                const snapshotHash = yield* Effect.fromResult(canonicalHashV1Result(result.success)).pipe(
-                  Effect.mapError((cause) => observationUnavailable('Broker snapshot cannot be canonicalized', cause)),
-                )
                 const nextPollNotBeforeMs = yield* budget.nextPollNotBeforeMs
                 const publication = yield* persistence
                   .publish(ticket, result.success, nextPollNotBeforeMs, yield* budget.protectionReadAllowance)
@@ -687,7 +683,8 @@ export const acquireBrokerObservationRuntime = (
                   )
                   return { _tag: 'Unavailable', nextPollNotBeforeMs } as const
                 }
-                if (!publication.success) {
+                const snapshotHash = publication.success
+                if (snapshotHash === undefined) {
                   yield* persistence.failed(ticket, nextPollNotBeforeMs)
                   return { _tag: 'Invalidated', nextPollNotBeforeMs } as const
                 }

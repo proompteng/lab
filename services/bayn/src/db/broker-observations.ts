@@ -1309,7 +1309,7 @@ export const makeBrokerObservationStore = (
         AND EXISTS (SELECT 1 FROM published)
       RETURNING account_id
     `
-        return rows.length === 1
+        return rows.length === 1 ? snapshotHash : undefined
       }),
     )
   const failed = (ticket: BrokerObservationTicket, nextPollNotBeforeMs: number) =>

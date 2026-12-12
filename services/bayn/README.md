@@ -554,6 +554,8 @@ missing crypto fees and unmatched fees with future booking dates reject publicat
 
 The capture uses REST for complete order history, account state, positions and fresh open-order eligibility. It
 compares complete histories around the account read and checks the filled quantity for every order and leg.
+Known order and fee cursors let independent page requests overlap. Fresh responses must prove the complete cursor
+chain; a changed boundary discards the unused responses and continues from the cursor the broker returned.
 The order WebSocket carries cancellations and other order lifecycle events.
 See [Activity SSE ownership](../../docs/bayn/durable-broker-event-architecture.md#durable-activity-sse-path),
 [capture ownership](src/broker/alpaca/snapshot-cache.ts) and

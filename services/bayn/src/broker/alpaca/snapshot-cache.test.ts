@@ -2350,7 +2350,7 @@ test('retains order cursor hints for concurrent pagination even when pending cas
       expect(Result.isSuccess(decodeObservedBrokerSnapshot(first))).toBe(true)
 
       // Reset counters before capture 2: previous history was NOT cached because pendingCashFeeCount === 1,
-      // so both `before` and `after` read full orders — and both parallelize pages 1..3 via retained cursor hints.
+      // Both sides reread full history. The freshly confirmed after cursors can overlap the head as well.
       allOrdersCalls = 0
       maxAllOrdersInFlight = 0
       yield* TestClock.adjust(10_000)
@@ -2358,7 +2358,7 @@ test('retains order cursor hints for concurrent pagination even when pending cas
       expect(second.pendingCashFeeCount).toBe(1)
       expect(second.snapshot.history.orders.rows).toHaveLength(1_600)
       expect(allOrdersCalls).toBe(8)
-      expect(maxAllOrdersInFlight).toBe(3)
+      expect(maxAllOrdersInFlight).toBe(4)
     }),
   )
 })
