@@ -141,7 +141,7 @@ def _pack(bundle: BinaryIO, script: Path, inputs: Sequence[tuple[str | Path, str
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         archive.writestr(zipfile.ZipInfo(script.name), source, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr(zipfile.ZipInfo("bayn_research/__init__.py"), b"")
-        for name in ("__init__.py", "dataset.py", "gates.py", "freeze.py"):
+        for name in ("__init__.py", "dataset.py", "gates.py", "fills.py", "freeze.py"):
             archive.writestr(
                 zipfile.ZipInfo(f"bayn_research/intraday/{name}"),
                 Path(__file__).with_name(name).read_bytes(),
