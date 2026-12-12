@@ -5,6 +5,7 @@ export const STEERING_AUDIENCE = 'agents-steering'
 export const STEERING_TOKEN_PATH = '/var/run/secrets/agents-steering/token'
 
 export const steeringModeSchema = z.enum(['steer', 'interrupt', 'pause', 'resume'])
+export const steeringReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'])
 export const steeringStatusSchema = z.enum(['queued', 'delivered', 'applied', 'rejected'])
 export const steeringDirectiveIdSchema = z.uuid()
 export const steeringRunNameSchema = z
