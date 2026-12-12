@@ -36,7 +36,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: app
-          image: registry.ide-newton.ts.net/lab/froussard@sha256:cebb436a497211fa3e94cb0a572fc6be1d2f4f87c6859e48bee701d2f3753c87
+          image: registry.ide-newton.ts.net/lab/froussard@sha256:ddbe8f35ea3721af3598c28e2e4071739d4045ed89e882da6cc033c4d18f918d
           command: [bun, dist/approval-server.mjs]
           ports:
             - name: restate
@@ -55,9 +55,9 @@ spec:
             - name: RESTATE_REQUEST_IDENTITY_KEYS
               value: publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL
             - name: FROUSSARD_COMMIT
-              value: 35f80462a05396bf05a58774cf4a7558b82dfd3c
+              value: 4d29f42d76d893dcf7db61076208e6d1bb170eb5
             - name: FROUSSARD_VERSION
-              value: kargo-sha-35f80462a05396bf05a58774cf4a7558b82dfd3c
+              value: kargo-sha-4d29f42d76d893dcf7db61076208e6d1bb170eb5
             - name: OTEL_SERVICE_NAMESPACE
               value: froussard
             - name: POD_NAMESPACE
