@@ -547,7 +547,7 @@ async fn runtime_shared_state_capacity_expiry_and_workspace_cleanup_are_global()
     for _ in 0..16 {
         let results = join_all(owners.iter().enumerate().map(|(index, owner)| {
             let store = if index % 2 == 0 { &a } else { &b };
-            store.issue_preview(owner, "agent", 3000, "/", "")
+            store.issue_preview(owner, "agent", 3000, "/", "", "app-preview-window")
         }))
         .await;
         assert!(
@@ -562,7 +562,7 @@ async fn runtime_shared_state_capacity_expiry_and_workspace_cleanup_are_global()
     assert_eq!(b.stats().await.unwrap().pending, 128);
     let extra = principal(Action::PreviewAccess);
     assert_eq!(
-        a.issue_preview(&extra, "agent", 3000, "/", "")
+        a.issue_preview(&extra, "agent", 3000, "/", "", "app-preview-window")
             .await
             .unwrap_err()
             .code(),
@@ -573,7 +573,7 @@ async fn runtime_shared_state_capacity_expiry_and_workspace_cleanup_are_global()
         .unwrap();
     assert_eq!(a.stats().await.unwrap().pending, 112);
     let ticket = a
-        .issue_preview(&extra, "agent", 3000, "/", "")
+        .issue_preview(&extra, "agent", 3000, "/", "", "app-preview-window")
         .await
         .unwrap();
     database
@@ -599,15 +599,22 @@ async fn runtime_shared_state_capacity_expiry_and_workspace_cleanup_are_global()
         .unwrap();
     let mut sessions = Vec::new();
     for owner in owners.iter().take(6) {
-        for _ in 0..16 {
+        for index in 0..16 {
             let ticket = a
-                .issue_preview(owner, "agent", 3000, "/", "")
+                .issue_preview(
+                    owner,
+                    "agent",
+                    3000,
+                    "/",
+                    "",
+                    &format!("app-preview-window-{index}"),
+                )
                 .await
                 .unwrap();
             sessions.push(b.consume_preview(&ticket.token).await.unwrap());
         }
         let overflow = b
-            .issue_preview(owner, "agent", 3000, "/", "")
+            .issue_preview(owner, "agent", 3000, "/", "", "app-preview-window")
             .await
             .unwrap();
         assert_eq!(
@@ -617,7 +624,7 @@ async fn runtime_shared_state_capacity_expiry_and_workspace_cleanup_are_global()
     }
     assert_eq!(a.stats().await.unwrap().previews, 96);
     let blocked = a
-        .issue_preview(&extra, "agent", 3000, "/", "")
+        .issue_preview(&extra, "agent", 3000, "/", "", "app-preview-window")
         .await
         .unwrap();
     assert_eq!(
@@ -1030,4 +1037,63 @@ async fn physical_database_promotion_preserves_authority_and_consumed_capabiliti
         "Physical promotion proof passed in {:?}: unexpired nonce, atomic tickets, previews, fencing and current policy",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable shared TLS PostgreSQL from test-runtime.sh"]
+async fn runtime_shared_state_app_previews_renew_per_window_and_port_and_end_at_logout() {
+    let (_, a, b) = fixture().await;
+    let owner = principal(Action::PreviewAccess);
+    let mut renewal = owner.clone();
+    renewal.audit_scope = crate::ofz::AuditScope::Observation;
+    let first = a
+        .issue_preview(&owner, "agent", 5173, "/", "", "app-preview-window")
+        .await
+        .unwrap();
+    let original = b.consume_preview(&first.token).await.unwrap();
+    let second = b
+        .issue_preview(
+            &renewal,
+            "agent",
+            5173,
+            "/edit",
+            "#section",
+            "app-preview-window",
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.id, second.id);
+    let renewed = a.consume_preview(&second.token).await.unwrap();
+    assert_eq!(original.lease_id, renewed.lease_id);
+    assert_ne!(original.token, renewed.token);
+    assert!(a.preview_session(&first.id, &original.token).await.is_err());
+    b.require_preview_lease(&original).await.unwrap();
+    a.revoke_preview_lease(&owner, "agent", &first.id, &first.token)
+        .await
+        .unwrap();
+    assert!(b.preview_session(&first.id, &renewed.token).await.is_ok());
+    let another_port = a
+        .issue_preview(&owner, "agent", 5174, "/", "", "app-preview-window")
+        .await
+        .unwrap();
+    let another_window = a
+        .issue_preview(&owner, "agent", 5173, "/", "", "app-preview-window-2")
+        .await
+        .unwrap();
+    assert_ne!(first.id, another_port.id);
+    assert_ne!(first.id, another_window.id);
+    let mut other_session = owner.clone();
+    other_session.context.session_id = Uuid::new_v4().to_string();
+    let other = a
+        .issue_preview(&other_session, "agent", 5173, "/", "", "app-preview-window")
+        .await
+        .unwrap();
+    assert_ne!(first.id, other.id);
+    let mut logout = owner.clone();
+    logout.context.workspace_uid.clear();
+    logout.context.runtime_epoch.clear();
+    b.revoke_desktop_previews(&logout).await.unwrap();
+    assert!(a.require_preview_lease(&renewed).await.is_err());
+    assert!(a.consume_preview(&another_port.token).await.is_err());
+    assert!(a.consume_preview(&other.token).await.is_ok());
 }

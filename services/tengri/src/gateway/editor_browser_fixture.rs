@@ -12,6 +12,10 @@ async fn editor_browser_acceptance_fixture() {
     );
     let https = std::env::var("TENGRI_EDITOR_TEST_HTTPS").as_deref() == Ok("1");
     let client = editor_fixture_client();
+    let guest_addr: std::net::SocketAddr = std::env::var("TENGRI_EDITOR_TEST_BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
+        .parse()
+        .unwrap();
     let state = GatewayState::new(
         client.clone(),
         "tengri".to_owned(),
@@ -44,7 +48,7 @@ async fn editor_browser_acceptance_fixture() {
         crate::guest::GuestPool::new(
             client,
             "tengri",
-            crate::identity::WorkloadIdentity::Fixture(8080),
+            crate::identity::WorkloadIdentity::Fixture(guest_addr.port()),
         ),
         crate::guest::authorization::GuestAuthority::fixture(),
     )
@@ -108,6 +112,33 @@ async fn editor_browser_acceptance_fixture() {
             )
         }
     });
+    let app_state = state.clone();
+    let app = get(move |Query(query): Query<HashMap<String, String>>| {
+        let state = app_state.clone();
+        async move {
+            let ticket = state
+                .tickets
+                .issue_preview(
+                    &app_principal(),
+                    "editor-fixture",
+                    crate::grpc::validate_preview_port(query["port"].parse().unwrap()).unwrap(),
+                    &crate::grpc::validate_preview_path(&query["path"]).unwrap(),
+                    &crate::grpc::validate_preview_fragment(
+                        query
+                            .get("fragment")
+                            .map(String::as_str)
+                            .unwrap_or_default(),
+                    )
+                    .unwrap(),
+                    &query["window"],
+                )
+                .await
+                .unwrap();
+            axum::Json(
+                json!({"id": ticket.id, "launchUrl": ticket.url,"expiresAt":ticket.expires_at,"previewOrigin":state.preview_origin.origin(&ticket.id)}),
+            )
+        }
+    });
     let files_state = state.clone();
     let files = get(move |Query(query): Query<HashMap<String, String>>| {
         let state = files_state.clone();
@@ -125,23 +156,25 @@ async fn editor_browser_acceptance_fixture() {
             axum::Json(json!({"path": files.path, "entries": files.entries}))
         }
     });
-    let revoke_state = state.clone();
-    let revoke = post(move |axum::Json(value): axum::Json<Value>| {
-        let state = revoke_state.clone();
-        async move {
-            state
-                .tickets
-                .revoke_preview_lease(
-                    &fixture_principal(crate::ofz::proto::Action::PreviewAccess),
-                    "editor-fixture",
-                    value["sessionId"].as_str().unwrap(),
-                    value["revocationToken"].as_str().unwrap(),
-                )
-                .await
-                .unwrap();
-            StatusCode::NO_CONTENT
-        }
-    });
+    let revoke = |principal: fn() -> crate::auth::Principal| {
+        let revoke_state = state.clone();
+        post(move |axum::Json(value): axum::Json<Value>| {
+            let state = revoke_state.clone();
+            async move {
+                state
+                    .tickets
+                    .revoke_preview_lease(
+                        &principal(),
+                        "editor-fixture",
+                        value["sessionId"].as_str().unwrap(),
+                        value["revocationToken"].as_str().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                StatusCode::NO_CONTENT
+            }
+        })
+    };
     let revoke_desktop_previews_state = state.clone();
     let revoke_desktop_previews = post(move || {
         let state = revoke_desktop_previews_state.clone();
@@ -159,9 +192,13 @@ async fn editor_browser_acceptance_fixture() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let control = control_router(state.clone())
         .route("/_test/editor", issue)
+        .route("/_test/app", app.merge(revoke(app_principal)))
         .route("/_test/browser", browser)
         .route("/_test/files", files)
-        .route("/_test/revoke", revoke)
+        .route(
+            "/_test/revoke",
+            revoke(|| fixture_principal(crate::ofz::proto::Action::PreviewAccess)),
+        )
         .route("/_test/revoke-desktop-previews", revoke_desktop_previews)
         .route(
             "/_test/shutdown",
@@ -202,6 +239,13 @@ fn fixture_principal(action: crate::ofz::proto::Action) -> crate::auth::Principa
         action,
     );
     principal.context.runtime_epoch = "22222222-2222-4222-8222-222222222222".into();
+    principal
+}
+
+// The editor can sign out concurrently with the app test.
+fn app_principal() -> crate::auth::Principal {
+    let mut principal = fixture_principal(crate::ofz::proto::Action::PreviewAccess);
+    principal.context.session_id = "66666666-6666-4666-8666-666666666666".into();
     principal
 }
 

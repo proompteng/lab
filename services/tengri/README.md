@@ -340,12 +340,15 @@ Every supported guest exposes `model/list`. Catalog failures remain ordinary req
 a valid model and reasoning selection before starting a turn and offers a catalog retry. There is no older-guest mode
 that silently drops selected settings. Existing history and active turns can still be recovered during a catalog outage.
 
-Each Chrome preview load exchanges its one-use ticket for a bounded, owner-scoped session whose ID is allocated before
-the browser receives the ticket. The desktop revokes both unused tickets and active sessions when a preview is
-superseded or closed, so reload and history use cannot exhaust the per-agent session limit. The gateway injects a
-nonce-authorized navigation bridge into uncompressed HTML responses; the desktop accepts navigation and shortcut
-events only from the exact issued preview origin and iframe. This keeps the virtual address bar, history, reload, and
-Chrome shortcuts synchronized without exposing the session token to guest applications.
+The Tengri chat pane requests `IssuePreviewSession` with a validated guest port, path, fragment, window ID and
+renewal flag. App origins bind the owner, sign-in session, workspace UID, runtime epoch, desktop origin, agent,
+port and window ID. A fresh window or port gets a distinct origin. The initial request admits an interaction.
+Each renewal checks current access as an observation and rotates the cookie in a hidden frame. Navigating within
+the app, resizing it, and returning to chat keep its document and development WebSocket alive.
+
+The gateway injects a nonce-authorized bridge into uncompressed app HTML. The desktop checks the exact origin,
+iframe and session ID of every message. Element selection also needs a pending user request with a matching nonce.
+The bridge sends a bounded structural selector to the editable draft. Closing the pane releases the current grant.
 
 Public HTTP traffic is split across two listeners with separate routers and Kubernetes Services. Port `8080` exposes
 only Tengri-owned control routes such as terminal WebSockets, preview-session opening, probes, and metrics. Port `8081`
@@ -519,10 +522,9 @@ behavior, or the removed fixture's performance bounds.
 `IssueEditorSession(agent_id, window_id)` authorizes the owner, starts the guest workbench, and returns an ordinary
 preview launch ticket for virtual port 13337. Its DNS-safe origin derives from owner, agent, CR UID, and desktop window
 identity, so reload restores the native workspace and backups while another owner, incarnation, or window gets another
-origin. Session cookies expire after 24 hours. The one-use launch token is also the revocation generation: a delayed
-cleanup cannot revoke a replacement session on the same origin. Generic preview revocation retains its existing behavior.
-Before sign-out clears authentication, `RevokeEditorSessions` removes every pending and active Chrome and editor lease for the
-authenticated owner. A revocation failure blocks sign-out so it can be retried. The gateway also closes established
+origin. The one-use launch token identifies the lease generation so delayed cleanup cannot revoke a replacement
+session on the same origin. Before sign-out clears authentication, `RevokeEditorSessions` removes pending and
+active app, Chrome and editor previews for the authenticated owner's current sign-in session. A revocation failure blocks sign-out so it can be retried. The gateway also closes established
 preview WebSockets within one second of session revocation or expiry.
 
 The gateway injects the desktop integration script only into the workbench document. Native Markdown and extension

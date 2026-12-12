@@ -1,0 +1,380 @@
+import AxeBuilder from '@axe-core/playwright'
+import { expect, test, type Page } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { agentMessage, codexHistory, codexParams, completedTurn } from './codex.fixture'
+import {
+  composerInput,
+  desktopOrigin,
+  desktopWindow,
+  emitCodexEvent,
+  exactButton,
+  mockTengri,
+  previewTicket,
+  replyWithError,
+  replyWithResult,
+  routeTengriAction,
+} from './tengri-desktop.fixture'
+
+const app = { port: 5173, path: '/demo' }
+const previewItem = {
+  id: 'call-1',
+  type: 'mcpToolCall',
+  server: 'tengri_preview',
+  tool: 'show_app',
+  status: 'completed',
+  result: { structuredContent: app, content: [{ type: 'text', text: 'App ready for preview at localhost:5173/demo' }] },
+}
+const chat = {
+  savedThread: 'thread-1',
+  resumeThreadRawJson: codexHistory([
+    completedTurn('turn-0', [
+      { type: 'userMessage', id: 'user-1', content: [{ type: 'text', text: 'Build a coffee shop menu with a cart.' }] },
+      agentMessage('agent-1', 'The menu is ready to try. I’m working on the cart now.'),
+    ]),
+  ]),
+}
+
+async function announce(page: Page, event = previewItem, sequence = 2) {
+  await emitCodexEvent(page, {
+    kind: 'tool-output',
+    sequence,
+    itemId: event.id,
+    rawJson: codexParams({ threadId: 'thread-1', turnId: 'turn-1', item: event }),
+  })
+}
+
+const appHtml =
+  '<!doctype html><html><head><meta charset="utf-8"><title>Café</title></head><body><main><h1>Café</h1><button onclick="this.textContent=\'Added\'">Add to cart</button><a href="/cart">Cart</a></main></body></html>'
+
+async function setup(page: Page) {
+  await mockTengri(page, chat)
+  const id = 'a'.repeat(24)
+  const origin = `https://tengri-${id}.proompteng.ai`
+  const requests: Array<{ port: number; path: string; fragment: string; windowId: string; renewal: boolean }> = []
+  const revoked: string[] = []
+  const bridge = readFileSync(__dirname + '/../../../../../services/tengri/src/preview_bridge.js', 'utf8').replace(
+    '__TENGRI_DESKTOP_ORIGIN_JSON__',
+    JSON.stringify(desktopOrigin),
+  )
+  await routeTengriAction(page, 'preview-session', async (action, route) => {
+    requests.push(action)
+    await replyWithResult(route, {
+      id,
+      previewOrigin: origin,
+      launchUrl: `https://tengri.proompteng.ai/v1/preview/open#${previewTicket(requests.length)}`,
+      expiresAt: new Date(Date.now() + 30000).toISOString(),
+    })
+  })
+  await routeTengriAction(page, 'revoke-preview-session', async (action, route) => {
+    revoked.push(action.sessionId)
+    await replyWithResult(route, null)
+  })
+  await page.route('https://tengri.proompteng.ai/v1/preview/open*', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: `<script>location.replace('${origin}/_tengri/preview/open'+location.search)</script>`,
+    }),
+  )
+  await page.route(`${origin}/**`, (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname === '/_tengri/preview/open') {
+      const nonce = url.searchParams.get('__tengri_renew') ?? ''
+      const message = {
+        channel: 'tengri-preview-lease-v1',
+        sessionId: id,
+        nonce,
+        type: 'renewed',
+        leaseId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        expiresInMs: 60_000,
+      }
+      return route.fulfill({
+        contentType: 'text/html',
+        body: `<script>parent.postMessage(${JSON.stringify(message)},'${desktopOrigin}');${nonce ? '' : `location.replace(${JSON.stringify((requests.at(-1)?.path ?? '/') + (requests.at(-1)?.fragment ?? ''))})`}</script>`,
+      })
+    }
+    return route.fulfill({
+      contentType: 'text/html',
+      body: appHtml.replace('</head>', `<script>${bridge}</script></head>`),
+    })
+  })
+  await page.goto('/')
+  const window = desktopWindow(page, 'Tengri')
+  await expect(composerInput(window)).toBeEnabled()
+  await expect(window.getByText(/menu is ready/)).toBeVisible()
+  return { window, requests, revoked, frame: window.getByTitle('Live app preview').contentFrame() }
+}
+
+test('opens only a successful app tool result and keeps the app live while changing layouts', async ({ page }) => {
+  const { window, requests, revoked, frame } = await setup(page)
+  await announce(page, { ...previewItem, id: 'untrusted', server: 'another_server' }, 1)
+  await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+  await announce(page)
+  const cart = frame.getByRole('button')
+  await expect(cart).toBeVisible()
+  await expect(exactButton(window, 'Preview localhost:5173/demo')).toBeVisible()
+  await expect(composerInput(window)).toBeVisible()
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/demo')
+  await cart.click()
+  const phone = exactButton(window, 'Phone')
+  await phone.hover()
+  await expect(page.getByRole('tooltip')).toContainText('390 × 844')
+  await phone.click()
+  await expect
+    .poll(() => frame.locator('body').evaluate((element) => element.ownerDocument.defaultView?.innerWidth))
+    .toBe(390)
+  await exactButton(window, 'Tablet').click()
+  await expect
+    .poll(() => frame.locator('body').evaluate((element) => element.ownerDocument.defaultView?.innerWidth))
+    .toBe(768)
+  await exactButton(window, 'Desktop').click()
+  await expect
+    .poll(() => frame.locator('body').evaluate((element) => element.ownerDocument.defaultView?.innerWidth))
+    .toBe(1280)
+  await exactButton(window, 'Expand preview').click()
+  await expect(composerInput(window)).toBeHidden()
+  await exactButton(window, 'Show chat').click()
+  const separator = window.getByRole('separator', { name: 'Resize preview' })
+  await separator.press('ArrowLeft')
+  await expect(separator).toHaveAttribute('aria-valuenow', '67')
+  const box = await separator.boundingBox()
+  if (!box) throw new Error('Missing preview divider')
+  await page.mouse.move(box.x + box.width / 2, box.y + 90)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 120, box.y + 90, { steps: 6 })
+  await page.mouse.up()
+  await expect.poll(async () => Number(await separator.getAttribute('aria-valuenow'))).toBeLessThan(60)
+  await separator.dblclick()
+  await expect(separator).toHaveAttribute('aria-valuenow', '62')
+  await exactButton(window, 'Hide app preview').click()
+  await exactButton(window, 'Show app preview').click()
+  await expect(cart).toHaveText('Added')
+  await frame.getByRole('link', { name: 'Cart' }).click()
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173/cart')
+  await composerInput(window).fill('Keep my draft.')
+  const inspect = exactButton(window, 'Select element')
+  await inspect.click()
+  await expect(inspect).toHaveAttribute('aria-pressed', 'true')
+  await page.keyboard.press('Escape')
+  await expect(inspect).toHaveAttribute('aria-pressed', 'false')
+  await inspect.click()
+  await cart.hover()
+  await expect(frame.locator('html > div[aria-hidden]')).toBeVisible()
+  await cart.click()
+  await expect(frame.locator('html > div[aria-hidden]')).toHaveCount(0)
+  await expect(cart).toHaveText('Add to cart')
+  await expect(composerInput(window)).toHaveValue('Keep my draft.')
+  await window.getByTitle('Review selected element').click()
+  await expect(window.getByText(/button:nth-of-type\(1\)/)).toBeVisible()
+  const accessibility = await new AxeBuilder({ page })
+    .include('[aria-label="App preview"]')
+    .include('[aria-label="Resize preview"]')
+    .include('[aria-label="Message composer"]')
+    .analyze()
+  expect(accessibility.violations).toEqual([])
+  await exactButton(window, 'Remove selected element').click()
+  await expect(composerInput(window)).toBeFocused()
+  await expect(composerInput(window)).toHaveValue('Keep my draft.')
+  expect(requests).toHaveLength(1)
+  await exactButton(window, 'Close preview').click()
+  await expect.poll(() => revoked).toHaveLength(1)
+  await announce(page, previewItem, 3)
+  await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+  await exactButton(window, 'Preview localhost:5173/demo').click()
+  await expect(cart).toBeVisible()
+  await exactButton(window, 'New conversation').click()
+  await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+  await expect.poll(() => revoked).toHaveLength(2)
+})
+
+test('attaches an element only on send and keeps the selection when sending fails', async ({ page }) => {
+  const { window, frame } = await setup(page)
+  const sent: string[] = []
+  await routeTengriAction(page, 'send-turn', async (action, route) => {
+    sent.push(String(action.text))
+    if (sent.length === 1) return replyWithError(route, 403, 'Message rejected')
+    return route.fallback()
+  })
+  await announce(page)
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await exactButton(window, 'Phone').click()
+  await exactButton(window, 'Select element').click()
+  await frame.getByRole('heading').click()
+  const chip = window.getByTitle('Review selected element')
+  await expect(chip).toHaveText('Heading 1· 390px')
+  await expect(composerInput(window)).toBeFocused()
+  await expect(exactButton(window, 'Send message')).toBeDisabled()
+  expect(sent).toHaveLength(0)
+  await composerInput(window).fill('Make this larger.')
+  await composerInput(window).press('Enter')
+  await expect(window.getByRole('alert')).toHaveText('Message rejected')
+  await expect(composerInput(window)).toHaveValue('Make this larger.')
+  await expect(chip).toBeVisible()
+  await composerInput(window).press('Enter')
+  await expect.poll(() => sent.length).toBe(2)
+  expect(sent[0]).toBe(
+    'Make this larger.\n\nSelected `main:nth-of-type(1) > h1:nth-of-type(1)` in the preview on localhost:5173 at 390px wide.',
+  )
+  expect(sent[1]).toBe(sent[0])
+  await expect(chip).toHaveCount(0)
+})
+
+test('accepts local addresses and keeps a phone preview alive while returning to the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const { window, requests, frame } = await setup(page)
+  await exactButton(window, 'Show app preview').click()
+  const input = window.getByRole('textbox', { name: 'App address' })
+  for (const value of ['https://example.com', '8080', 'localhost:8443', '13337']) {
+    await input.fill(value)
+    await input.press('Enter')
+    await expect(input).toHaveAttribute('aria-invalid', 'true')
+  }
+  expect(requests).toHaveLength(0)
+  await input.fill('http://127.0.0.1:3000/checkout?from=home#pay')
+  await input.press('Enter')
+  await frame.getByRole('button').click()
+  expect(requests[0]).toMatchObject({ port: 3000, path: '/checkout?from=home', fragment: '#pay', renewal: false })
+  await expect(input).toHaveValue('localhost:3000/checkout?from=home#pay')
+  await exactButton(window, 'Back to chat').click()
+  await expect(composerInput(window)).toBeVisible()
+  await exactButton(window, 'Show app preview').click()
+  await expect(frame.getByRole('button')).toHaveText('Added')
+  const bounds = await input.boundingBox()
+  await input.fill('localhost:3000/billing/checkout?payment=pickup')
+  expect(await input.boundingBox()).toEqual(bounds)
+  await input.press('Escape')
+  await exactButton(window, 'Reload preview').click()
+  await expect(frame.getByRole('button')).toHaveText('Add to cart')
+  expect(requests).toHaveLength(1)
+})
+
+test.describe('compact touch controls', () => {
+  test.use({ hasTouch: true, viewport: { width: 320, height: 740 } })
+  test('shows the entire host and port on a phone without scrolling', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const { window, frame } = await setup(page)
+    await announce(page, {
+      ...previewItem,
+      result: { ...previewItem.result, structuredContent: { port: 65535, path: '/' } },
+    })
+    await expect(frame.getByRole('button')).toBeVisible()
+    const address = window.getByRole('textbox', { name: 'App address' })
+    await expect(address).toHaveValue('localhost:65535')
+    expect(await address.evaluate((input) => input.scrollWidth - input.clientWidth)).toBe(0)
+  })
+
+  test('keeps controls in reach with a long URL, large text and no space for a second pane', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.addInitScript(() => {
+      const measure = () => {
+        const field = document.querySelector('form[aria-label="Message composer"] textarea')
+        if (field?.clientHeight) performance.mark('composer-paint', { detail: field.clientHeight })
+        else requestAnimationFrame(measure)
+      }
+      requestAnimationFrame(measure)
+    })
+    const { window, frame, requests } = await setup(page)
+    const composer = composerInput(window)
+    await expect.poll(() => page.evaluate(() => performance.getEntriesByName('composer-paint').length)).toBe(1)
+    expect(await composer.evaluate((field) => field.clientHeight)).toBe(
+      await page.evaluate(() => (performance.getEntriesByName('composer-paint')[0] as PerformanceMark).detail),
+    )
+    await announce(page)
+    await expect(frame.getByRole('button')).toBeVisible()
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%'
+    })
+    const title = page.getByRole('menuitem', { name: 'Tengri', exact: true })
+    const status = page.getByLabel('Desktop status')
+    const menuRight = await title.evaluate((item) => item.getBoundingClientRect().right)
+    expect(menuRight).toBeLessThanOrEqual(await status.evaluate((item) => item.getBoundingClientRect().left))
+    const pane = window.getByRole('region', { name: 'App preview' })
+    const input = pane.getByRole('textbox', { name: 'App address' })
+    const rect = await input.boundingBox()
+    await input.fill(
+      'localhost:5173/workspaces/checkout/9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f?tab=comments&filter=unresolved',
+    )
+    expect(await input.boundingBox()).toEqual(rect)
+    await input.press('Enter')
+    await expect(frame.getByRole('heading', { name: 'Café' })).toBeVisible()
+    await expect(pane.getByRole('combobox', { name: 'Preview size' })).toBeInViewport()
+    await exactButton(pane, 'Close preview').focus()
+    await expect(page.getByRole('tooltip')).toBeHidden()
+    for (const name of ['Back to chat', 'Reload preview', 'Select element', 'Close preview'])
+      await expect(exactButton(pane, name)).toBeInViewport({ ratio: 1 })
+    await exactButton(pane, 'Close preview').tap()
+    await expect(composerInput(window)).toBeVisible()
+    expect(requests).toHaveLength(1)
+  })
+})
+
+test('restores an app link from saved chat without opening a stale port', async ({ page }) => {
+  await mockTengri(page, { ...chat, resumeThreadRawJson: codexHistory([completedTurn('turn-0', [previewItem])]) })
+  await page.goto('/')
+  const window = desktopWindow(page, 'Tengri')
+  await expect(exactButton(window, 'Preview localhost:5173/demo')).toBeVisible()
+  await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+})
+
+test('a real guest app keeps state through preview cookie rotation @vscode', async ({ page, request }) => {
+  test.skip(process.env.TENGRI_EDITOR_BROWSER_FIXTURE !== '1', 'Requires the real preview gateway and guest')
+  test.setTimeout(100_000)
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end(appHtml)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing port')
+    const gateway = 'http://127.0.0.1:18082/_test'
+    await mockTengri(page, { ...chat, previewGatewayOrigin: 'https://gateway.tengri.localhost:3443' })
+    let renewals = 0
+    const origins = new Set<string>()
+    let revoked = false
+    await routeTengriAction(page, 'preview-session', async (action, route) => {
+      const response = await request.get(gateway + '/app', {
+        params: { window: action.windowId, port: action.port, path: action.path, fragment: action.fragment },
+      })
+      expect(response.ok()).toBeTruthy()
+      const result = await response.json()
+      if (action.renewal) renewals++
+      origins.add(result.previewOrigin)
+      await replyWithResult(route, result)
+    })
+    await routeTengriAction(page, 'revoke-preview-session', async (action, route) => {
+      expect((await request.post(gateway + '/app', { data: action })).ok()).toBeTruthy()
+      await replyWithResult(route, null)
+      revoked = true
+    })
+    await page.goto('/')
+    const window = desktopWindow(page, 'Tengri')
+    await expect(window.getByText(/menu is ready/)).toBeVisible()
+    await announce(page, {
+      ...previewItem,
+      result: { ...previewItem.result, structuredContent: { ...app, port: address.port } },
+    })
+    const frame = window.getByTitle('Live app preview').contentFrame()
+    await frame.getByRole('button').click()
+    await expect.poll(() => renewals, { timeout: 45_000 }).toBeGreaterThan(0)
+    await expect(window.getByTitle('Renew workspace connection')).toHaveCount(0)
+    await expect(frame.getByRole('button')).toHaveText('Added')
+    expect(origins.size).toBe(1)
+    await frame.getByRole('link').click()
+    await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(`localhost:${address.port}/cart`)
+    // Simulate restarting a dev server while the preview is open.
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+    await exactButton(window, 'Reload preview').click()
+    await expect(window.getByRole('alert')).toContainText('port ' + address.port)
+    await new Promise<void>((resolve) => server.listen(address.port, '127.0.0.1', resolve))
+    await exactButton(window, 'Retry preview').click()
+    await expect(frame.getByRole('heading', { name: 'Café' })).toBeVisible()
+    await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(
+      'localhost:' + address.port + '/cart',
+    )
+    await exactButton(window, 'Close preview').click()
+    await expect.poll(() => revoked).toBe(true)
+  } finally {
+    server.close()
+  }
+})

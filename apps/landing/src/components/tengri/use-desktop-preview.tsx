@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, type RefObject } from 'react'
+import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import type { TengriPreviewSession } from '@/lib/tengri/types'
 import { reportBrowserFailure } from '@/lib/observability/client'
 import { runTengriAction, TengriRequestError } from './client'
@@ -8,17 +9,20 @@ import { safePreviewLaunchUrl, safePreviewSessionOrigin } from './preview-sessio
 
 export function useDesktopPreview({
   action,
+  target,
   agentId,
   frame,
   previewGatewayOrigin,
   windowId,
 }: {
-  action: 'editor-session' | 'browser-session'
   agentId: string
   frame: RefObject<HTMLIFrameElement | null>
   previewGatewayOrigin: string
   windowId: string
-}) {
+} & (
+  | { action: 'editor-session' | 'browser-session'; target?: never }
+  | { action: 'preview-session'; target: AppPreviewTarget }
+)) {
   const [session, setSession] = useState<TengriPreviewSession | null>(null)
   const [error, setError] = useState('')
   const [connectionGeneration, setConnectionGeneration] = useState(0)
@@ -92,8 +96,9 @@ export function useDesktopPreview({
       inFlight = true
       try {
         issuedAt = performance.now()
+        const params = { agentId, windowId, renewal: acknowledged && !ensureRunning }
         const value = await runTengriAction<TengriPreviewSession>(
-          { action, agentId, windowId, renewal: acknowledged && !ensureRunning },
+          action === 'preview-session' ? { action, ...params, ...target } : { action, ...params },
           controller.signal,
         )
         issued = value
@@ -210,7 +215,7 @@ export function useDesktopPreview({
       if (issued) void revoke(issued)
       if (confirmed && confirmed !== issued) void revoke(confirmed)
     }
-  }, [action, agentId, frame, previewGatewayOrigin, windowId])
+  }, [action, agentId, frame, previewGatewayOrigin, target, windowId])
 
   return {
     session,

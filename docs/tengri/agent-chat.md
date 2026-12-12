@@ -1,11 +1,11 @@
 # Tengri agent chat
 
-Tengri's Chrome home page (`tengri://agent`) is the Codex client for the signed-in user's microVM. It is not a log
-viewer and it does not use AgentRun. The browser talks only to the authenticated Next.js BFF; the BFF signs the GitHub
-subject for the Rust Tengri control plane; Tengri reaches Nanoagent through the owner's authenticated Firecracker slot supervisor.
+The Tengri window connects Codex to the signed-in user's microVM. The browser sends chat requests to the
+authenticated Next.js BFF. The BFF signs the GitHub subject for the Rust control plane, which reaches Nanoagent
+through the owner's authenticated Firecracker slot supervisor.
 
 ```text
-Chrome agent tab
+Tengri chat
   -> authenticated Next.js BFF
   -> signed internal gRPC
   -> Tengri owner check and signed admission
@@ -21,7 +21,7 @@ signed GitHub subject and the server-owned `MicroVM` owner hash.
 
 ## User flow
 
-1. Chrome opens its first tab at `tengri://agent` and renders the agent chat for the active microVM.
+1. The desktop opens the Tengri window for the active microVM.
 2. The BFF reads the guest's Codex account state. If the user is not authenticated, it also reads any active
    ChatGPT device-code login from Nanoagent. A browser reconnect keeps the same code and original expiry; only an
    explicit restart invalidates that attempt.
@@ -39,7 +39,27 @@ signed GitHub subject and the server-owned `MicroVM` owner hash.
 6. Typed app-server events update assistant text, reasoning summaries, plans, tools, file changes, approvals, usage,
    warnings, and errors in place.
 
-The chat, Finder, Code, Terminal, and preview tabs all operate on the same guest home and `/workspace` filesystem.
+Chat, Finder, Code, Terminal, and the app preview share the guest home and `/workspace` filesystem.
+
+## Preview an app while Codex builds it
+
+Ask Codex to build or edit a web app. Once the development server serves HTML, Codex can open the app beside
+the conversation with `tengri_preview.show_app`. Its **Preview** link stays in the transcript. Only a successful
+tool result for the current thread opens the pane automatically. Restoring a saved conversation leaves its links
+available for you to open. URLs in ordinary messages and command output do not launch apps.
+
+- To open a server yourself, choose **Preview** in the chat header, enter a port such as `5173` or a local HTTP
+  address such as `localhost:5173/menu`, and press Enter. The port belongs to the workspace. The app stays private.
+- Drag the divider or focus it and use the arrow keys. Double-click it to reset the split. Choose **Desktop**,
+  **Tablet**, or **Phone** to check a fixed viewport. Choose the same size again to fit the pane. A narrow window
+  shows one pane at a time and uses a size menu.
+- Choose **Select element**, then click part of the app to attach it to your draft. Press Escape to cancel.
+  Expand the attachment to review the CSS selector, local port and preview width, or remove it with **×**.
+  Describe the change and send when ready. The selection includes no page text or form values.
+- Hide the preview or return to chat to keep the page mounted. Closing the preview, switching conversations or
+  signing out releases its browser session. Closing the pane leaves the development server running.
+- Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
+  If the server stops, restart it in the workspace and choose **Retry preview**.
 
 ## Model and reasoning selection
 
