@@ -1,7 +1,7 @@
 import { Result, Schema } from 'effect'
 
 import { equityRiskParityMode, fundedRiskParityQuantity } from './v47-equity-policy'
-import { hasShortBidDepthGateProtocol, usesTimedAlphaFilter } from './protocol-features'
+import { hasShortBidDepthGateProtocol, isJevProtocolV47, usesTimedAlphaFilter } from './protocol-features'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
 import { cryptoMaximumTakerFeeBps } from '../broker/crypto-fees'
 import { OrderSide, OrderType } from '../execution/contracts'
@@ -29,6 +29,7 @@ import { jevEntryPriceAllowances } from './entry-economics'
 import { hasRequiredRewardRiskRatio, meetsMinimumProtectiveStopDistance } from './entry-proposals'
 import {
   evaluateIntradayAlphaFilter,
+  IntradayAlphaFilterRejectionReason,
   IntradayAlphaSetup,
   IntradayAlphaSide,
   timedCooldownIntradayAlphaFilterPolicy,
@@ -268,6 +269,8 @@ const evaluateShortProposalFunding = (input: {
     return { stopLimit, stopPnl, targetPnl } as const
   })
 
+const rewardRiskDeadZone = IntradayAlphaFilterRejectionReason.ModeledRewardRiskInDeadZone
+
 export const mayHaveFundableShortSource = (input: {
   readonly chart: NativeChartEvidence
   readonly protocol: JevProtocolMaterial
@@ -298,34 +301,48 @@ export const mayHaveFundableShortSource = (input: {
           feeAt: input.chart.windowEndAt,
         })
     if (!optInActive && economics === null) return false
+    const v47 = isJevProtocolV47(input.protocol)
     const prices = yield* Result.all(
       input.chart.bars.map((bar) =>
         Result.all({
           high: priceNumberToMicros(bar.high, 'short source high', 'UP'),
-          low: priceNumberToMicros(bar.low, 'short source low', 'DOWN'),
+          low: priceNumberToMicros(bar.low, 'short source low', v47 ? 'UP' : 'DOWN'),
         }),
       ),
     )
+    const evaluate = (stop: bigint, target: bigint, setup: ShortEntrySetup) =>
+      evaluateOptInShortProposal({
+        ...input,
+        setup,
+        stop,
+        target,
+        sizingMode: effectiveSizingMode,
+        pricingMode: effectivePricingMode,
+      })
+    if (v47) {
+      const up = (price: bigint) => quantizeInstrumentPriceMicros(input.chart.symbol, price + 1n, 'UP')
+      const stops = new Set(prices.map((price) => up(price.high)))
+      const targets = [...new Set(prices.map((price) => up(price.low)))].sort((a, b) => Number(a - b))
+      for (const stop of stops) {
+        // For a fixed stop, net reward falls as the cover price rises. Test the largest reward
+        // first. Only a dead-zone rejection can recover at a nearer, still profitable support.
+        let first = 0
+        let end = targets.length
+        let index = 0
+        while (first < end) {
+          const funded = yield* evaluate(stop, targets[index]!, ShortEntrySetup.ResistanceRejection)
+          if (funded === rewardRiskDeadZone) first = index + 1
+          else if (funded === null) end = index
+          else return true
+          // Probe the other extreme next, then bisect between excluded and unprofitable targets.
+          index = index === 0 ? end - 1 : Math.floor((first + end) / 2)
+        }
+      }
+      return false
+    }
     const fundable = (stop: bigint, target: bigint, setup: ShortEntrySetup) =>
       optInActive
-        ? evaluateOptInShortProposal({
-            chart: input.chart,
-            protocol: input.protocol,
-            setup,
-            bidMicros: input.bidMicros,
-            askMicros: input.askMicros,
-            capitalMicros: input.capitalMicros,
-            ...(input.displayedBidQuantityAtoms === undefined
-              ? {}
-              : { displayedBidQuantityAtoms: input.displayedBidQuantityAtoms }),
-            stop,
-            target,
-            sizingMode: effectiveSizingMode,
-            pricingMode: effectivePricingMode,
-            ...(input.tradeAnchoredContext === undefined ? {} : { tradeAnchoredContext: input.tradeAnchoredContext }),
-            ...(input.evaluatedAt === undefined ? {} : { evaluatedAt: input.evaluatedAt }),
-            ...(input.lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt: input.lastSameSideStopAt }),
-          }).pipe(Result.map((funded) => funded !== null))
+        ? evaluate(stop, target, setup).pipe(Result.map((funded) => funded !== null && funded !== rewardRiskDeadZone))
         : economics === null
           ? Result.succeed(false)
           : evaluateShortProposalFunding({
@@ -595,7 +612,10 @@ const evaluateOptInShortProposal = (input: {
         },
         timedCooldownIntradayAlphaFilterPolicy,
       )
-      if (!alphaDecision.admitted) return null
+      if (!alphaDecision.admitted)
+        return alphaDecision.rejectionReasons.length === 1 && alphaDecision.rejectionReasons[0] === rewardRiskDeadZone
+          ? rewardRiskDeadZone
+          : null
     } else if (!isShortPayoffFunded(protocol, targetPnl, stopPnl)) {
       return null
     }
@@ -681,7 +701,7 @@ export const makeShortEntryProposals = (input: {
             ...(evaluatedAt === undefined ? {} : { evaluatedAt }),
             ...(lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt }),
           })
-          if (evaluated === null) return
+          if (evaluated === null || evaluated === rewardRiskDeadZone) return
           const material = {
             schemaVersion: 'bayn.equity-short-entry-proposal.v1' as const,
             positionSide: 'SHORT' as const,
