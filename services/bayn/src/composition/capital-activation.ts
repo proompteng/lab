@@ -31,7 +31,11 @@ import {
   type ResearchCapitalBuildLineage,
 } from '../execution/configuration'
 import { CapitalActivationReconciliationNotExact, OperationalError } from '../errors'
-import { decideExecutionMandateAuthority, isExecutionCyclePreflightStoreRestriction } from '../execution/mandate'
+import {
+  decideExecutionMandateAuthority,
+  executionAuthorityDisposition,
+  isExecutionCyclePreflightStoreRestriction,
+} from '../execution/mandate'
 import { legacyAuthorityGenerationV3SchemaVersion } from '../execution/legacy-wire'
 import { canonicalHashV1Result } from '../hash'
 import { strategyExecutionRiskPolicy } from '../execution/risk-policy'
@@ -331,9 +335,7 @@ export const validateHeldObserveCapitalConfiguration = (
   })
 
 export const validateActivatedResearchAuthority = (authority: AuthorityState): Result.Result<void, string> =>
-  authority.maximum === Authority.Execution &&
-  authority.effective === Authority.Execution &&
-  authority.kill === KillState.Clear
+  executionAuthorityDisposition(authority) === 'ExecutionClear'
     ? Result.succeed(undefined)
     : Result.fail('research capital activation did not return clear effective mutation authority')
 
