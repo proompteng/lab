@@ -81,6 +81,7 @@ const cancellationFixture = () => {
   }
   const store = createStoreMock({
     getAgentRunById: vi.fn(async () => record),
+    getRunById: vi.fn(async (): Promise<RunLookupRecord> => ({ kind: 'agent', record })),
     updateAgentRunDetails: vi.fn(async (input) => {
       record = { ...record, ...input, payload: input.payload ?? record.payload }
       return record
@@ -102,6 +103,65 @@ const cancellationFixture = () => {
     },
   }
 }
+
+describe.each([
+  { key: 'run', read: getRunHandler },
+  { key: 'agentRun', read: getAgentRunHandler },
+])('$key identity and lifecycle', ({ key, read }) => {
+  const request = new Request('http://agents.local/read')
+
+  it('rejects a successful replacement before reading telemetry or storing its result', async () => {
+    const f = cancellationFixture()
+    f.setResource({
+      metadata: { name: 'agent-run-1', namespace: 'agents', uid: 'other-uid' },
+      status: { phase: 'Succeeded' },
+    })
+    const response = await read('record-1', request, f.deps)
+    expect(response.status).toBe(409)
+    expect(f.store.updateAgentRunDetails).not.toHaveBeenCalled()
+  })
+
+  it('reports an absent UID as unknown without claiming cancellation or losing its last observation', async () => {
+    const f = cancellationFixture()
+    f.setResource(null)
+    const response = await read('record-1', request, f.deps)
+    expect(await response.json()).toMatchObject({
+      [key]: { status: 'Unknown', payload: { resource: { metadata: { uid: 'original-uid' } } } },
+      resource: null,
+    })
+    expect(f.record().status).toBe('Unknown')
+    expect(f.record().payload.cancellation).toBeUndefined()
+    expect(f.kube.delete).not.toHaveBeenCalled()
+  })
+
+  it('settles cancellation on a read after UID-bound deletion', async () => {
+    const f = cancellationFixture()
+    const response = await cancelAgentRunHandler('record-1', new Request(request, { method: 'DELETE' }), f.deps)
+    expect(response.status).toBe(202)
+    const result = await read('record-1', request, f.deps)
+    expect(await result.json()).toMatchObject({ [key]: { status: 'Cancelled' }, resource: null })
+    expect(f.record().status).toBe('Cancelled')
+  })
+
+  it('reports the result retained by the store when a concurrent update wins', async () => {
+    const f = cancellationFixture()
+    f.setResource({ metadata: { uid: 'original-uid' }, status: { phase: 'Pending' } })
+    vi.mocked(f.store.updateAgentRunDetails).mockResolvedValueOnce({ ...f.record(), status: 'Succeeded' })
+    const response = await read('record-1', request, f.deps)
+    expect(await response.json()).toMatchObject({ [key]: { status: 'Succeeded' } })
+  })
+
+  it.each(['Succeeded', 'Failed', 'Cancelled', 'needs_human', 'needs_iteration'])(
+    'retains %s after Kubernetes cleanup',
+    async (status) => {
+      const f = cancellationFixture()
+      await f.store.updateAgentRunDetails({ id: 'record-1', status })
+      f.setResource(null)
+      const result = await read('record-1', request, f.deps)
+      expect(await result.json()).toMatchObject({ [key]: { status }, resource: null })
+    },
+  )
+})
 
 describe('AgentRun cancellation and retained results', () => {
   const request = () => new Request('http://agents.local/v1/agent-runs/record-1', { method: 'DELETE' })
