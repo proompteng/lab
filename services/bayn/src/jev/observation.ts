@@ -1,3 +1,4 @@
+import { isJevProtocolV47 } from './protocol-features'
 import { exchangeSessions } from '../market-hours'
 import { jevMarketForFeed, jevBenchmarkSymbol } from './markets'
 import { isContinuousMarket } from '../market-hours'
@@ -92,15 +93,23 @@ const verifyObservation = <
         requestedCandidates.some((symbol) => !protocol.candidateSymbols.includes(symbol))
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Universe))
+      const optionalSpy =
+        isJevProtocolV47(protocol) &&
+        market.feed === 'iex' &&
+        manifest.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars
       if (
         manifest.feed !== market.feed ||
         manifest.delayClass !== market.delayClass ||
         manifest.maximumQuoteAgeMs !== protocol.maximumQuoteAgeMs ||
         manifest.candidateEvidencePolicy !== protocol.candidateEvidencePolicy ||
         manifest.benchmarkEvidencePolicy !==
-          (hasReference && 'benchmarkEvidencePolicy' in market ? market.benchmarkEvidencePolicy : undefined) ||
+          (optionalSpy
+            ? IntradayBenchmarkEvidencePolicy.OptionalSpyBars
+            : hasReference && 'benchmarkEvidencePolicy' in market
+              ? market.benchmarkEvidencePolicy
+              : undefined) ||
         manifest.benchmarkSymbols?.join('|') !==
-          (hasReference && 'benchmarkEvidencePolicy' in market ? benchmarks.join('|') : undefined)
+          (optionalSpy || (hasReference && 'benchmarkEvidencePolicy' in market) ? benchmarks.join('|') : undefined)
       )
         return yield* Result.fail(invalidObservation(JevObservationCheck.Feed))
       if (

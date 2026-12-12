@@ -1,5 +1,6 @@
 import { Cause, Clock, Effect, Exit, Redacted, Ref, Result, Schema, Semaphore } from 'effect'
 
+import { isCompositeState } from '../jev/composite-scoring'
 import { canonicalHashV1Result } from '../hash'
 import { JevClient, JevError, type JevInference } from '../jev/client'
 import {
@@ -134,7 +135,7 @@ export const replayVisualStage = (request: JevRequest | DecisionsRequest) =>
       ? ('BASE_START' as const)
       : ('CHART' as const)
 export const replayInferenceStage = (request: JevRequest) =>
-  request.assets === undefined ? ('JEV' as const) : replayVisualStage(request)
+  request.assets === undefined || isCompositeState(request.state) ? ('JEV' as const) : replayVisualStage(request)
 
 const prepareReplayRequest = (raw: unknown) =>
   Result.gen(function* () {

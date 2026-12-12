@@ -15,7 +15,6 @@ import {
 import {
   entryAblationStrategyIdentity,
   makeEntryAblationPolicy,
-  entryAblationQuestionPolicyHash,
   historicalAblationQuestionPolicyHash,
 } from '../jev/entry-ablation-policy'
 
@@ -404,10 +403,9 @@ export const validateSystemRegistration = (input: unknown, version = JevAcceptan
       )
         return yield* invalid('Registered windows must match the complete canonical native equity calendar')
     }
-    const ablationQuestionHash =
-      version === JevAcceptanceVersion.Current
-        ? entryAblationQuestionPolicyHash
-        : yield* historicalAblationQuestionPolicyHash(registration.obligations.configuration.protocol)
+    const ablationQuestionHash = yield* historicalAblationQuestionPolicyHash(
+      registration.obligations.configuration.protocol,
+    )
     const ablationIdentity = yield* entryAblationStrategyIdentity(
       makeEntryAblationPolicy(registration.obligations.configuration.protocol, ablationQuestionHash),
     )
