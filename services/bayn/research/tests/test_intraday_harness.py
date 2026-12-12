@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
@@ -504,3 +505,48 @@ def test_colab_local_pins_and_cleanup_readback_are_mandatory(colab):
     with pytest.raises(ColabFailure, match="cleanup_unconfirmed"):
         asyncio.run(run_colab(script, inputs, call=leftover, sleep=fake.sleep))
     assert "delete_session" in fake.calls and fake.calls[-1] == "list_runtimes"
+
+
+@pytest.mark.parametrize("size,pages", [(0, 1), (495013, 1), (1024 * 1024, 2), (1024 * 1024 + 1, 3)])
+def test_verified_result_uses_one_cell_per_page(tmp_path, size, pages):
+    from bayn_research.intraday.colab_intraday import _download
+
+    source = tmp_path / "returns.npz"
+    source.write_bytes(np.random.default_rng(11).bytes(size))
+    target = tmp_path / "downloaded.npz"
+    kernel = dict(root=tmp_path, sha=_sha, base64=base64, json=json)
+    cells = []
+
+    async def execute(code):
+        cells.append(code)
+        with redirect_stdout(stdout := io.StringIO()):
+            exec(code, kernel)
+        return {"stdout": stdout.getvalue()}
+
+    assert asyncio.run(_download(execute, source.name, target)) == _sha(source)
+    assert target.read_bytes() == source.read_bytes()
+    assert len(cells) == pages
+
+
+@pytest.mark.parametrize("damage", ["changed", "truncated"])
+def test_failed_result_readback_never_publishes_partial_file(tmp_path, damage):
+    from bayn_research.intraday.colab_intraday import _download
+
+    source = tmp_path / "series.npz"
+    source.write_bytes(b"x" * 700000)
+    output = tmp_path / "result.npz"
+    kernel = dict(root=tmp_path, sha=_sha, base64=base64, json=json)
+    cells = 0
+
+    async def execute(code):
+        nonlocal cells
+        cells += 1
+        if cells == 2:
+            source.write_bytes(b"y" * (700000 if damage == "changed" else 500000))
+        with redirect_stdout(stdout := io.StringIO()):
+            exec(code, kernel)
+        return {"stdout": stdout.getvalue()}
+
+    with pytest.raises(ColabFailure, match="colab_download_digest"):
+        asyncio.run(_download(execute, source.name, output))
+    assert not output.exists()
