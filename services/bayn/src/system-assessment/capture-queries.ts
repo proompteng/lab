@@ -288,7 +288,7 @@ export const systemControllerPassQuery = (
           pass.plan_hash AS "planHash", pass.epoch::double precision AS epoch,
           pass.last_sequence::double precision AS sequence, pass.last_receipt_hash AS "receiptHash",
           to_char(pass.completed_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "completedAt",
-          pass.last_pass AS observation
+          replay_controller_status(observation)->'last_pass' AS observation
         FROM execution_controller_observations AS observation
         CROSS JOIN LATERAL jsonb_to_record(observation.status) AS pass(
           controller_key text, plan_hash text, active text, epoch text, last_sequence text,

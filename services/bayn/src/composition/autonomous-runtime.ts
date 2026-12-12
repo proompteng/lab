@@ -11,7 +11,7 @@ import { WriterFence } from '../execution/writer-fence'
 import { PgClient } from '@effect/sql-pg'
 import { Authority } from '../execution/contracts'
 import { resolvePreparedExecutionAuthority, resolvePreparedExecutionPolicy } from '../execution/runtime-authority'
-import { capitalGrantFromLegacyGeneration, capitalGrantKey } from '../execution/mandate'
+import { capitalGrantFromLegacyGeneration, capitalGrantKey, executionAuthorityDisposition } from '../execution/mandate'
 import { runOnce } from '../reconciler'
 import { boundedReconciliationPass } from '../observe-composition/decision-builder'
 import { IntradayMarketData } from '../market-data/intraday/model'
@@ -23,13 +23,7 @@ import { observeCycleGenerationHash } from '../execution/capital-grant-algebra'
 import { makeObserveAutonomousCycleStartup } from '../observe-composition/startup'
 import { BrokerMutationError } from '../broker/alpaca-mutations/model'
 import { makeTradingEngine } from './trading-engine'
-import {
-  executionGenerationNeedsRecovery,
-  requiresHeldObserveReconciliation,
-  makeGenerationCycleDriver,
-  makeHeldObserveCycleDriver,
-  makeRebindingCycleDriver,
-} from './generation-cycle'
+import { makeGenerationCycleDriver, makeHeldObserveCycleDriver, makeRebindingCycleDriver } from './generation-cycle'
 import {
   capitalActivationOperationalError,
   configuredCapitalActivation,
@@ -84,7 +78,7 @@ export const makeExecutionCycleDriver = (
     const prepare = Effect.gen(function* () {
       if (configured !== null) {
         const authority = yield* readAuthority
-        if (requiresHeldObserveReconciliation(authority)) {
+        if (executionAuthorityDisposition(authority) === 'ObserveHeld') {
           yield* validateHeldObserveCapitalConfiguration(plan, configured)
           return yield* makeHeldObserveCycleDriver({
             authority,
@@ -135,7 +129,8 @@ export const makeExecutionCycleDriver = (
       )
       const authorityState = yield* readAuthority
       const restricted =
-        authorityState.generationHash === generation.generationHash && executionGenerationNeedsRecovery(authorityState)
+        authorityState.generationHash === generation.generationHash &&
+        executionAuthorityDisposition(authorityState) === 'ExecutionRecovery'
       const policy = yield* Effect.fromResult(
         resolvePreparedExecutionPolicy({
           configured: plan.config.execution,

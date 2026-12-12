@@ -238,7 +238,27 @@ test('validates both exact sandbox mandate policies while rejecting an unknown h
   const unknown = await Effect.runPromise(
     validateResearchCapitalRiskPolicy(plan(), request({}, 'f'.repeat(64))).pipe(Effect.result),
   )
-  expect(Result.isFailure(unknown)).toBe(true)
+  expect(Result.isFailure(unknown) && unknown.failure.message).toBe('source-controlled capital risk policy is invalid')
+})
+
+test('held OBSERVE rejects the image build contract used as a broker policy', async () => {
+  const placeholder = Result.getOrThrow(
+    makeExecutionRiskPolicy(
+      'build-contract',
+      fixtureRuntime.definition.parameters.universe,
+      BrokerEnvironment.Sandbox,
+      true,
+    ),
+  )
+  const current = plan(JSON.stringify(request({}, Result.getOrThrow(canonicalHashV1Result(placeholder)))))
+  const configured = Result.getOrThrow(configuredCapitalActivation(current))
+  if (configured === null) throw new Error('fixture lacks a configured mandate')
+  const result = await Effect.runPromise(
+    validateHeldObserveCapitalConfiguration(current, configured).pipe(Effect.result),
+  )
+  expect(Result.isFailure(result) && result.failure.message).toBe(
+    'research capital request uses the image build contract risk policy',
+  )
 })
 
 test('rejects malformed sealed content with its configuration reason', () => {
