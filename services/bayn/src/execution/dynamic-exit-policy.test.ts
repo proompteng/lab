@@ -593,6 +593,7 @@ const episode = (
     side,
     symbol: 'MSFT',
     entryAt: t(0),
+    entryMinute: null,
     flattenAt: t(rows.length),
     entryPriceMicros: price(0),
     initialStopPriceMicros: price(-400_000),
@@ -611,6 +612,100 @@ const episode = (
     })),
   }
 }
+
+const offMinute = (side: Side, moves: readonly number[]) => {
+  const row = episode(side, [flat, flat, flat])
+  return {
+    ...row,
+    entryAt: '2026-12-11T15:00:00.000000001Z',
+    entryMinute: {
+      throughAt: at(1),
+      prints: moves.map((move, index) => ({
+        at: `2026-12-11T15:00:00.00000000${index + 2}Z`,
+        priceMicros: (entry + signOf(side) * BigInt(move)).toString(),
+      })),
+    },
+    bars: row.bars.slice(1),
+  }
+}
+
+describe('entry minute protection', () => {
+  for (const side of sides) {
+    test(`${side} settles the first post-fill touch in event order before any full minute`, () => {
+      const stop = offMinute(side, [-450_000, 1_100_000])
+      const target = offMinute(side, [1_100_000, -450_000])
+      expect(replayDynamicExitEpisode({ ...stop, regulatoryFeesMicros: '3' }, policy, 1)).toMatchObject({
+        reason: 'STOP',
+        exitBarStartAt: null,
+        exitPrintAt: '2026-12-11T15:00:00.000000002Z',
+        exitPriceMicros: entry - signOf(side) * 450_000n,
+        netPnlMicros: side === 'LONG' ? -459_958n : -460_048n,
+        stopTightens: 0,
+      })
+      expect(replayDynamicExitEpisode(target, policy, 5)).toMatchObject({
+        reason: 'TARGET',
+        exitPriceMicros: entry + signOf(side) * 1_000_000n,
+        netPnlMicros: 1_000_000n,
+        stopTightens: 0,
+      })
+    })
+
+    test(`${side} never uses the partial minute to ratchet a stop`, () => {
+      const row = offMinute(side, [750_000, -1])
+      expect(replayDynamicExitEpisode(row, policy, 0)).toMatchObject({
+        reason: 'SESSION_FLATTEN',
+        exitBarStartAt: at(2),
+        exitPrintAt: null,
+        stopTightens: 0,
+        refusedTightens: 0,
+      })
+    })
+  }
+
+  test('requires ordered evidence strictly between the final fill and the first full minute', () => {
+    const row = offMinute('LONG', [-400_000, 0])
+    const { entryMinute } = row
+    const print = (at: string) => ({ at, priceMicros: '100000000' })
+    for (const invalid of [
+      undefined,
+      null,
+      { ...entryMinute, throughAt: at(2) },
+      { ...entryMinute, prints: [] },
+      { ...entryMinute, prints: [print(at(0))] },
+      { ...entryMinute, prints: [print(row.entryAt)] },
+      { ...entryMinute, prints: [print(at(1))] },
+      { ...entryMinute, prints: [...entryMinute.prints].reverse() },
+      { ...entryMinute, prints: [...entryMinute.prints, print('2026-12-11T15:00:00.000000003Z')] },
+      {
+        ...entryMinute,
+        prints: [...entryMinute.prints, { at: '2026-12-11T15:00:59.999Z', priceMicros: (U128_MAX + 1n).toString() }],
+      },
+    ]) {
+      expect(() => replayDynamicExitEpisode({ ...row, entryMinute: invalid }, policy, 0)).toThrow()
+    }
+    expect(() => replayDynamicExitEpisode({ ...episode('LONG', [flat]), entryMinute }, policy, 0)).toThrow(
+      'entry minute',
+    )
+    expect(() => replayDynamicExitEpisode({ ...row, bars: row.bars.slice(0, 1) }, policy, 0)).toThrow('coverage')
+    expect(() => replayDynamicExitEpisode({ ...row, quantityAtoms: '1' }, policy, 0)).toThrow('AMBIGUOUS_FILL')
+  })
+
+  test('receipts identify entry-minute exposure and exits in every arm and reject the old contract', () => {
+    const tape = {
+      schemaVersion: dynamicExitStudyInputVersion,
+      sessionDates: ['2026-12-10', '2026-12-11'],
+      exitSlippageBps: 0,
+      episodes: [offMinute('SHORT', [0, -400_000]), episode('LONG', [flat])],
+    }
+    expect(() => evaluateDynamicExitStudy({ ...tape, schemaVersion: 'bayn.dynamic-exit-study-input.v1' })).toThrow()
+    const report = evaluateDynamicExitStudy(tape)
+    expect(report).toMatchObject({ schemaVersion: 'bayn.dynamic-exit-study-report.v2', entryMinuteEpisodes: 1 })
+    for (const arm of report.policies) {
+      expect(arm.sessions.map((row) => row.entryMinuteExits)).toEqual([0, 1])
+      expect(arm.sessions[1]).toMatchObject({ netPnlMicros: '-400000', exitCounts: { STOP: 1 } })
+    }
+  })
+})
 
 describe('causal minute replay', () => {
   for (const side of sides) {
@@ -708,12 +803,12 @@ describe('causal minute replay', () => {
     expect(() =>
       replayDynamicExitEpisode({ ...data, bars: [{ ...first, highMicros: '1' }, second, third] }, shortHold, 0),
     ).toThrow('invalid OHLC')
-    expect(() => replayDynamicExitEpisode({ ...data, entryAt: '2026-12-11T15:00:01.000Z' }, shortHold, 0)).toThrow(
-      'full post-fill',
-    )
-    expect(
-      replayDynamicExitEpisode({ ...data, entryAt: '2026-12-11T15:00:01.000Z', bars: [second, third] }, shortHold, 0),
-    ).toMatchObject({ reason: 'MAXIMUM_HOLD', exitBarStartAt: at(1) })
+    const partial = offMinute('LONG', [0])
+    expect(() => replayDynamicExitEpisode({ ...partial, bars: data.bars }, shortHold, 0)).toThrow('full post-fill')
+    expect(replayDynamicExitEpisode({ ...partial, bars: [second, third] }, shortHold, 0)).toMatchObject({
+      reason: 'MAXIMUM_HOLD',
+      exitBarStartAt: at(1),
+    })
   })
 
   test('property: an intrabar trigger cannot change that bar’s exit, and stop still wins the next bar tie', () => {

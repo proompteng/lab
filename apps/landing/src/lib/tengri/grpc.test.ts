@@ -1462,14 +1462,21 @@ describe('Tengri gRPC BFF transport', () => {
   })
 
   test('keeps the preview fragment separate from the guest proxy path', async () => {
-    const session = await client.issuePreviewSession(identity, 'agent-test', 4321, '/app?mode=dev', '#editor')
-
-    expect(receivedRequest).toEqual({
+    const request = {
       agentId: 'agent-test',
       port: 4321,
       path: '/app?mode=dev',
       fragment: '#editor',
-    })
+      windowId: 'app-preview-window',
+      renewal: true,
+    }
+    const session = await client.issuePreviewSession(
+      identity,
+      { action: 'preview-session', ...request },
+      new AbortController().signal,
+    )
+
+    expect(receivedRequest).toEqual(request)
     expect(session).toEqual({
       id: 'preview12345678901234567',
       launchUrl: 'https://tengri.example/v1/preview/open#ticket.signature',

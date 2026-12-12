@@ -235,8 +235,8 @@ def circular_bootstrap(returns: torch.Tensor, *, draws: int = DRAWS, block: int 
     return {"boot_p": (sharpe > 0).double().mean().item(), "sharpe_ci": ci.tolist()}
 
 
-def family_max_permutation(family: torch.Tensor, *, draws: int = DRAWS, block: int = BLOCK, seed: int = 0) -> float:
-    """One-sided max-Sharpe test. Share each block sign across all arms to keep their dependence."""
+def family_max_pvalues(family: torch.Tensor, *, draws: int = DRAWS, block: int = BLOCK, seed: int = 0) -> torch.Tensor:
+    """Compare each observed Sharpe to the joint null maximum using one shared set of block signs."""
     r = _returns(family, family=True)
     t = r.size(1)
     rng = _draws(draws, block, seed, t)
@@ -244,24 +244,34 @@ def family_max_permutation(family: torch.Tensor, *, draws: int = DRAWS, block: i
     signs = torch.randint(2, (draws, sums.size(1)), generator=rng, device="cpu").to(r)
     signs.mul_(2).sub_(1)
     squares = r.square().sum(1)
-    observed = _sharpe(r.sum(1), squares, t).max()
-    null = _sharpe(signs @ sums.T, squares, t).amax(1)
+    observed = _sharpe(r.sum(1), squares, t)
+    null = _sharpe(signs @ sums.T, squares, t).amax(1, keepdim=True)
     exceed = (null >= observed) | torch.isclose(null, observed, rtol=1e-12, atol=1e-12)
-    return (1 + int(exceed.sum())) / (draws + 1)
+    # Transfer one count per arm and divide on CPU so the same counts serialize identically on CUDA and CPU.
+    return (1 + exceed.sum(dim=0)).cpu().double() / (draws + 1)
 
 
 def dev_statistics(
     family: Sequence[Evaluation], selected: int, *, groups: int = 10, purge: int = 5, embargo: int = 5, seed: int = 0
 ) -> dict:
     """Use all Dev candidates, including rejected arms. Do not refit or reselect on OOS."""
-    if not 0 <= selected < len(family) or any(x.sha256 != family[0].sha256 for x in family):
+    if (
+        type(selected) is not int
+        or not 0 <= selected < len(family)
+        or any(x.sha256 != family[0].sha256 for x in family)
+    ):
         raise ValueError("expected a selected arm and a single shared Dev dataset")
+    dates = family[0].dates
+    if tuple(sorted(set(dates))) != dates or any(
+        arm.dates != dates or any(arm.net_returns[bp].shape != (len(dates),) for bp in (2, 3)) for arm in family
+    ):
+        raise ValueError("expected aligned returns on one increasing Dev calendar")
     stats = {}
     for bp in (2, 3):
         r = torch.stack([arm.net_returns[bp] for arm in family])
         stats[bp] = {
             **circular_bootstrap(r[selected], seed=seed),
-            "perm_p": family_max_permutation(r, seed=seed),
+            "perm_p": family_max_pvalues(r, seed=seed)[selected].item(),
         }
         if bp == 2:
             stats[bp]["dev_pbo"] = cscv_pbo(r, groups=groups, purge=purge, embargo=embargo)

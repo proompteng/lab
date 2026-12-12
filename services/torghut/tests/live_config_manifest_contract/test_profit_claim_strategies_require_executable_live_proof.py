@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 from tests.live_config_manifest_contract.support import (
-    DSPyReviewRuntime,
     Decimal,
+    DSPyReviewRuntime,
     Settings,
     ValidationError,
-    _TestLiveConfigManifestContractBase,
-    _load_torghut_knative_env,
     _load_torghut_strategy_catalog,
     _manifest_bool,
     _params,
     _strategy_decimal,
+    _TestLiveConfigManifestContractBase,
 )
 
 
@@ -74,20 +73,18 @@ class TestProfitClaimStrategiesRequireExecutableLiveProof(
             )
 
     def test_live_pass_through_with_strict_veto_profile_is_rejected(self) -> None:
-        env = _load_torghut_knative_env()
-        env["TRADING_MODE"] = "live"
-        fail_open_env = dict(env)
+        fail_open_env = {"TRADING_MODE": "live"}
         fail_open_env["LLM_ROLLOUT_STAGE"] = "stage3"
         fail_open_env["LLM_FAIL_MODE"] = "pass_through"
         fail_open_env["LLM_FAIL_MODE_ENFORCEMENT"] = "strict_veto"
         fail_open_env["LLM_FAIL_OPEN_LIVE_APPROVED"] = "false"
 
         with self.assertRaises(ValidationError):
-            Settings(**fail_open_env)
+            Settings.model_validate(fail_open_env)
 
         fail_open_env["LLM_FAIL_MODE_ENFORCEMENT"] = "configured"
         fail_open_env["LLM_FAIL_OPEN_LIVE_APPROVED"] = "true"
-        approved_settings = Settings(**fail_open_env)
+        approved_settings = Settings.model_validate(fail_open_env)
         self.assertEqual(
             approved_settings.llm_effective_fail_mode_for_current_rollout(),
             "pass_through",
@@ -97,7 +94,7 @@ class TestProfitClaimStrategiesRequireExecutableLiveProof(
         fail_open_env["LLM_DSPY_ARTIFACT_HASH"] = (
             DSPyReviewRuntime.bootstrap_artifact_hash()
         )
-        approved_settings = Settings(**fail_open_env)
+        approved_settings = Settings.model_validate(fail_open_env)
         cutover_allowed, cutover_reasons = (
             approved_settings.llm_dspy_cutover_migration_guard()
         )

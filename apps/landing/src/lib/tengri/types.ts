@@ -233,7 +233,12 @@ export type TengriAction =
         | 'approve-network-policy-amendment'
         | 'deny'
     }
-  | { action: 'preview-session'; agentId: string; port: number; path: string; fragment: string }
+  | ({
+      action: 'preview-session'
+      agentId: string
+      windowId: string
+      renewal: boolean
+    } & import('./app-preview').AppPreviewTarget)
   | { action: 'editor-session'; agentId: string; windowId: string; renewal: boolean }
   | { action: 'browser-session'; agentId: string; windowId: string; renewal: boolean }
   | { action: 'revoke-editor-sessions' }
