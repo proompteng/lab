@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util'
 import { Clock, DateTime, Effect } from 'effect'
 import { HttpClient } from 'effect/http'
 
-import { fetchBars, fetchCalendar } from './alpaca'
+import { fetchBars, fetchCalendar, historicalBarsCutoff } from './alpaca'
 import type { PublisherConfig } from './config'
 import {
   buildPublication,
@@ -114,14 +114,10 @@ export const latestFinalizableSession = (
 const clickhouseTimestamp = (epochMillis: number): string =>
   new Date(epochMillis).toISOString().replace('T', ' ').replace('Z', '')
 
-const basicHistoricalDataDelayMs = 15 * 60 * 1_000
+export const historicalBarsQueryEnd = (publicationAsOf: IsoDate, epochMillis: number): string =>
+  new Date(historicalBarsCutoff(publicationAsOf, epochMillis)).toISOString()
 
-export const historicalBarsQueryEnd = (publicationAsOf: IsoDate, epochMillis: number): string => {
-  const sessionDateEnd = Date.parse(`${publicationAsOf}T23:59:59.999Z`)
-  return new Date(Math.min(sessionDateEnd, epochMillis - basicHistoricalDataDelayMs)).toISOString()
-}
-
-const loadPublication = (
+export const loadPublication = (
   config: PublisherConfig,
   args: PublicationArguments,
   epochMillis: number,

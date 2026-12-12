@@ -1516,6 +1516,7 @@ ${steeringPrompt(directives)}`
                 turnId: state.turnId,
                 responseText: state.responseText,
                 responseTruncated: state.responseTruncated,
+                trajectory: state.telemetry?.trajectorySummary(),
               },
               2,
             )}\n`,

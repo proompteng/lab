@@ -173,6 +173,14 @@ const METRICS = {
     name: 'agents_colab_mcp_tool_calls_total',
     help: 'Colab MCP tools/call requests by tool, outcome and sanitized error code.',
   },
+  colabRuntimesReaped: {
+    name: 'agents_colab_mcp_runtimes_reaped_total',
+    help: 'Colab gateway runtime deletions confirmed by the upstream, by reason.',
+  },
+  colabQueueDepth: {
+    name: 'agents_colab_mcp_queue_depth',
+    help: 'Calls waiting to dispatch through each Colab rate limiter.',
+  },
   sseConnections: {
     name: 'agents_sse_connections_total',
     help: 'Count of SSE connections opened/closed.',
@@ -524,6 +532,14 @@ export const recordColabMcpToolCall = (
   errorCode: ColabErrorCode | 'NONE',
   count = 1,
 ) => recordCounter(METRICS.colabMcpToolCalls, count, { tool, status, error_code: errorCode })
+
+export const colabReapReasons = ['bayn_expired', 'owner_terminal', 'owner_missing', 'max_age'] as const
+
+export const recordColabRuntimeReaped = (reason: (typeof colabReapReasons)[number], count = 1) =>
+  recordCounter(METRICS.colabRuntimesReaped, count, { reason })
+
+export const recordColabQueueDepth = (tool: 'create_runtime' | 'execute_code', depth: number) =>
+  recordGauge(METRICS.colabQueueDepth, depth, { tool })
 
 export const recordSseError = (stream: string, phase: string, attributes?: MetricsAttributes) => {
   recordCounter(METRICS.sseErrors, 1, { stream, phase, ...attributes })
