@@ -204,6 +204,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
   const { showChat } = useWorkspaceResources()
   const preview = useAppPreview()
   const previewToggle = useRef<HTMLButtonElement>(null)
+  const previewAddress = useRef<HTMLInputElement>(null)
   const previewId = useId()
   const [account, setAccount] = useState<TengriCodexAccount | null>(null)
   const [login, setLogin] = useState<TengriCodexLogin | null>(null)
@@ -2095,10 +2096,15 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
             aria-controls={preview.mode === 'closed' ? undefined : previewId}
             aria-expanded={preview.visible}
             title={preview.visible ? 'Hide app preview' : 'Show app preview'}
-            onClick={() => {
-              if (!preview.target) {
-                const previous = historyItems.findLast((item) => item.appPreview)?.appPreview
-                if (previous) preview.change(previous)
+            onClick={(event) => {
+              if (!preview.visible) {
+                const target = preview.target ?? historyItems.findLast((item) => item.appPreview)?.appPreview
+                if (!preview.target && target) preview.change(target)
+                // Keep typing uninterrupted when the agent opens a preview.
+                // Touch users can read the empty state before summoning a keyboard.
+                if (event.detail === 0 || (!target && matchMedia('(pointer: fine)').matches)) {
+                  requestAnimationFrame(() => previewAddress.current?.focus({ preventScroll: true }))
+                }
               }
               preview.setMode(preview.visible ? 'chat' : 'split')
             }}
@@ -2426,13 +2432,18 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
           <AppPreview
             key={preview.revision}
             agentId={agentId}
+            addressRef={previewAddress}
             previewGatewayOrigin={previewGatewayOrigin}
             target={preview.target}
             compact={preview.compact}
             expanded={preview.expanded}
             onFocus={() => onFocus(windowId)}
             visible={preview.visible}
-            onChange={preview.change}
+            onChange={(next) => {
+              // The address field is replaced when switching app sessions.
+              document.getElementById(previewId)?.focus({ preventScroll: true })
+              preview.change(next)
+            }}
             onExpand={() => preview.setMode(preview.expanded ? 'split' : 'expanded')}
             onChat={() => {
               preview.setMode('chat')

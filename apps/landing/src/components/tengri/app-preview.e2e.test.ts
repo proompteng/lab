@@ -219,6 +219,29 @@ test('attaches an element only on send and keeps the selection when sending fail
   await expect(chip).toHaveCount(0)
 })
 
+test('moves keyboard focus into a manually opened preview and leaves typing alone on automatic open', async ({
+  page,
+}) => {
+  const { window, frame } = await setup(page)
+  const toggle = exactButton(window, 'Show app preview')
+  await toggle.press('Enter')
+  const address = window.getByRole('textbox', { name: 'App address' })
+  await expect(address).toBeFocused()
+  await page.keyboard.type('3000')
+  await page.keyboard.press('Enter')
+  await expect(frame.getByRole('button')).toBeVisible()
+  await expect(window.getByRole('region', { name: 'App preview' })).toBeFocused()
+  await exactButton(window, 'Close preview').press('Enter')
+  await expect(toggle).toBeFocused()
+  const composer = composerInput(window)
+  await composer.fill('Update the cart')
+  await announce(page)
+  await expect(address).toHaveValue('localhost:5173/demo')
+  await expect(composer).toBeFocused()
+  await page.keyboard.type(' and the menu')
+  await expect(composer).toHaveValue('Update the cart and the menu')
+})
+
 test('accepts local addresses and keeps a phone preview alive while returning to the composer', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   const { window, requests, frame } = await setup(page)

@@ -85,6 +85,7 @@ export function PreviewPane({
         ref={pane}
         id={id}
         aria-label="App preview"
+        tabIndex={-1}
         inert={inert || undefined}
         className={cn(
           '@container/preview relative min-h-0 min-w-0 flex-col bg-zinc-950',

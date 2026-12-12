@@ -77,6 +77,7 @@ export function PreviewAttachment({ element, onRemove }: { element: PreviewEleme
 
 type PreviewProps = {
   agentId: string
+  addressRef: RefObject<HTMLInputElement | null>
   previewGatewayOrigin: string
   target: AppPreviewTarget | null
   visible: boolean
@@ -185,7 +186,7 @@ export function AppPreview(props: PreviewProps) {
             Ask Codex to build a web app and it will appear here. If one is already running, enter its port or local
             URL.
           </p>
-          <AddressForm value="" onSubmit={props.onChange} />
+          <AddressForm inputRef={props.addressRef} value="" onSubmit={props.onChange} />
         </div>
       </div>
     </>
@@ -201,7 +202,7 @@ function AddressForm({
 }: {
   value: string
   onSubmit: (target: AppPreviewTarget) => void
-  inputRef?: RefObject<HTMLInputElement | null>
+  inputRef: RefObject<HTMLInputElement | null>
   ready?: boolean
   onReload?: () => void
 }) {
@@ -318,6 +319,7 @@ function DevicePicker({ device, onChange }: { device: Device | null; onChange: (
 
 function LivePreview({
   agentId,
+  addressRef,
   previewGatewayOrigin,
   target,
   visible,
@@ -331,7 +333,6 @@ function LivePreview({
   onFocus,
 }: PreviewProps & { target: AppPreviewTarget }) {
   const frame = useRef<HTMLIFrameElement>(null)
-  const input = useRef<HTMLInputElement>(null)
   const [windowId] = useState(() => crypto.randomUUID())
   const preview = useDesktopPreview({
     action: 'preview-session',
@@ -423,7 +424,7 @@ function LivePreview({
     } else if (!visible || !ready) return
     else if (msg.type === 'focus') onFocus()
     else if (msg.type === 'shortcut' && 'key' in msg) {
-      if (msg.key === 'l') input.current?.focus()
+      if (msg.key === 'l') addressRef.current?.focus()
       if (msg.key === 'r') navigate(current)
       if (msg.key === 'w') onClose()
     } else if (msg.type === 'selection' && inspect && 'nonce' in msg && msg.nonce === inspect) {
@@ -451,7 +452,7 @@ function LivePreview({
       <Toolbar>
         {compact && <Control icon={ChevronLeft} label="Back to chat" onClick={onChat} />}
         <AddressForm
-          inputRef={input}
+          inputRef={addressRef}
           value={appAddress(current)}
           ready={ready}
           onReload={() => navigate(current)}
