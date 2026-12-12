@@ -85,7 +85,7 @@ class ChatStateStoreError extends Error {
 }
 
 const sseError = (payload: unknown, status = 400) => {
-  recordSseError('chat', status >= 500 ? 'server' : 'client')
+  recordSseError(status >= 500 ? 'server' : 'client')
   const encoder = new TextEncoder()
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -379,7 +379,7 @@ const toSseResponse = (
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      recordSseConnection('chat', 'opened')
+      recordSseConnection('opened')
       let aborted = false
       let controllerClosed = false
       let activeTurnId: string | null = null
@@ -490,7 +490,7 @@ const toSseResponse = (
         } finally {
           controllerClosed = true
           if (!connectionClosed) {
-            recordSseConnection('chat', 'closed')
+            recordSseConnection('closed')
             connectionClosed = true
           }
         }
@@ -753,7 +753,7 @@ const toSseResponse = (
         }
       } catch (error) {
         const normalized = normalizeStreamError(error)
-        recordSseError('chat', 'internal')
+        recordSseError('internal')
         if (persistRenderBlobs) {
           const frames = session.onInternalError({
             message: typeof normalized.message === 'string' ? normalized.message : safeJsonStringify(normalized),

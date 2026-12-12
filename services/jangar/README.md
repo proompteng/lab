@@ -1,10 +1,9 @@
 Jangar
 
 Jangar returns HTTP 410 for retired Torghut trading, decision-engine, simulation and whitepaper APIs.
-The whitepaper library, finalizer, and quant background startup have been removed.
-Production keeps `JANGAR_TORGHUT_LEGACY_RETIRED=true` to prevent connections to the retired database
-and trading status endpoint. Market-context batches requiring an open session remain blocked when the
-session is unknown. Symbol management and TA/ClickHouse readers remain available.
+Trading and research handlers, database clients, session probes and background workers have been removed.
+Required open-session batches stay blocked without session evidence. Symbols, charts, market context and
+TA/ClickHouse readers remain available.
 
 OpenAI-compatible chat completions endpoint, operator UI, and control-plane surface backed by the Codex app-server.
 
@@ -172,21 +171,6 @@ Schedule/ConfigMap/CronJob resources.
 Historical stage-clearance, passport, and proof-surface design notes remain under `docs/agents/designs/` for audit
 context. Active rollout and verifier behavior must be changed in `services/agents`, `charts/agents`, or the Agents
 GitOps app, then consumed from Jangar through the typed Agents clients.
-
-## Account-scoped quant witness
-
-Jangar exposes `/api/torghut/trading/control-plane/quant/account-witness` from
-`docs/agents/designs/189-jangar-account-scoped-quant-witness-custody-and-route-reentry-2026-05-13.md`. The route
-returns `jangar.quant-account-witness.v1` for a required `account` and `window`, with optional `strategy_id` and
-account aliases. It separates aggregate latest-store health from the account/window latest store, classifies required
-pipeline stages, and emits explicit `current`, `empty`, `stale`, or `timeout` route-warrant usability.
-
-The route uses cached latest-store and pipeline-health rows only; it does not trigger on-demand materialization or start
-the quant runtime. A slow account/window read returns a timeout witness inside the service budget so repair dispatch can
-act on `quant_account_witness_timeout` without mistaking aggregate freshness for routeable account proof. The witness is
-zero-notional evidence only: `capital_safety.max_notional` remains `0`, and Torghut must still clear proof floor, TCA,
-source-serving, routeability, and live submission gates before capital can widen. Rollback is to stop consuming the
-witness route and retain existing `/quant/health` diagnostics.
 
 ## Source rollout truth exchange
 
