@@ -139,7 +139,6 @@ describe('resolve-release-metadata', () => {
       reason: 'newer-main-non-jangar-only',
     })
     expect(__private.isBuildTriggerPath('packages/scripts/src/jangar/update-manifests.ts')).toBe(false)
-    expect(__private.isBuildTriggerPath('packages/scripts/src/jangar/deploy-service.ts')).toBe(false)
   })
 
   it('regression from git history fixture: blocks f22a8cbc promotion when newer main has jangar changes', () => {

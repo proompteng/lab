@@ -6,6 +6,7 @@ import { desiredQuantityAtoms, notionalMicros } from '../strategy/execution-mode
 import { reconciliationIncompleteRestrictionReason } from './authority'
 import {
   decideExecutionMandateAuthority,
+  executionAuthorityDisposition,
   decideExecutionMandateCycleTerminalization,
   constrainExecutionTargetAllocationCapitalMicros,
   executionActivationExpiredRestrictionReason,
@@ -21,6 +22,26 @@ import {
   capitalGrantKey,
   strategyProtocolCutoverRestrictionReason,
 } from './mandate'
+
+test.each([
+  ['OBSERVE', 'OBSERVE', 'CLEAR', undefined, 'ObserveClear'],
+  ['OBSERVE', 'OBSERVE', 'ACTIVE', reconciliationIncompleteRestrictionReason, 'ObserveIncomplete'],
+  ['OBSERVE', 'OBSERVE', 'ACTIVE', 'operator emergency stop', 'ObserveHeld'],
+  ['OBSERVE', 'OBSERVE', 'ACTIVE', `reconciliation discrepancy ${'b'.repeat(64)}`, 'ObserveHeld'],
+  ['PAPER', 'PAPER', 'CLEAR', undefined, 'ExecutionClear'],
+  ['PAPER', 'OBSERVE', 'ACTIVE', 'operator emergency stop', 'ExecutionHeld'],
+  ['PAPER', 'OBSERVE', 'ACTIVE', 'reconciliation discrepancy invalid', 'ExecutionHeld'],
+  ['PAPER', 'OBSERVE', 'ACTIVE', `reconciliation discrepancy ${'b'.repeat(64)}`, 'ExecutionRecovery'],
+  ['PAPER', 'OBSERVE', 'ACTIVE', reconciliationIncompleteRestrictionReason, 'ExecutionRecovery'],
+  ['PAPER', 'OBSERVE', 'ACTIVE', legacyV1CompletedRestrictionReason, 'ExecutionRetired'],
+  ['PAPER', 'OBSERVE', 'CLEAR', undefined, 'Unbound'],
+  ['OBSERVE', 'PAPER', 'CLEAR', undefined, 'Unbound'],
+  ['PAPER', 'PAPER', 'ACTIVE', 'operator emergency stop', 'Unbound'],
+] as const)('classifies %s %s %s %s as %s', (maximum, effective, kill, reason, expected) => {
+  expect(executionAuthorityDisposition({ maximum, effective, kill, ...(reason === undefined ? {} : { reason }) })).toBe(
+    expected,
+  )
+})
 
 describe('executionMandateAllocationCapitalMicros', () => {
   test('uncapped turnover ignores cumulative volume but retains equity, exposure and position validation', () => {

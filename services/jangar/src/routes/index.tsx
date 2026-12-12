@@ -1,6 +1,6 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@proompteng/design/ui'
 import { createFileRoute, Link } from '@tanstack/react-router'
-import { GitPullRequest, LineChart, Search } from 'lucide-react'
+import { GitPullRequest, Search } from 'lucide-react'
 import type * as React from 'react'
 
 export const Route = createFileRoute('/')({ component: Home })
@@ -24,12 +24,6 @@ const homeCards: HomeCard[] = [
     title: 'Atlas search',
     description: 'Search indexed code and enrichment evidence.',
     icon: Search,
-  },
-  {
-    to: '/torghut/trading',
-    title: 'Trading',
-    description: 'Inspect Torghut trading state and evidence.',
-    icon: LineChart,
   },
 ]
 
