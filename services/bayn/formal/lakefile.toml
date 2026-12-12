@@ -1,6 +1,6 @@
 name = "bayn"
 version = "0.1.0"
-defaultTargets = ["Bayn", "BaynProbability", "bayn-model"]
+defaultTargets = ["Bayn", "BaynProbability", "bayn-model", "bayn-export"]
 
 [[require]]
 name = "mathlib"
@@ -16,3 +16,7 @@ name = "BaynProbability"
 [[lean_exe]]
 name = "bayn-model"
 root = "Main"
+
+[[lean_exe]]
+name = "bayn-export"
+root = "Export"

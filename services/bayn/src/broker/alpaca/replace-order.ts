@@ -496,7 +496,7 @@ const activeWorkingOrderStatuses = new Set<OrderStatus>([
   OrderStatus.PartiallyFilled,
 ])
 
-const isActiveWorkingOrderStatus = (status: OrderStatus): boolean => activeWorkingOrderStatuses.has(status)
+export const isActiveWorkingOrderStatus = (status: OrderStatus): boolean => activeWorkingOrderStatuses.has(status)
 
 const lineageFail = (
   reason: StopReplaceLineageErrorReason,

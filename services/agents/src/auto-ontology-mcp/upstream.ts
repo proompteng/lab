@@ -1,16 +1,42 @@
+import { setTimeout as sleep } from 'node:timers/promises'
+
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { z } from 'zod'
 
+import { retryAfterSeconds } from '../server/retry-after'
 import { BodyTooLargeError, readBoundedChunks, readBoundedText } from './body'
+
+type UpstreamCode =
+  | 'catalog_definition_unavailable'
+  | 'upstream_cancelled'
+  | 'upstream_chat_error'
+  | 'upstream_chat_incomplete'
+  | 'upstream_http_error'
+  | 'upstream_invalid_response'
+  | 'upstream_model_unavailable'
+  | 'upstream_response_too_large'
+  | 'upstream_timeout'
+  | 'upstream_unavailable'
+  | 'upstream_unhealthy'
 
 export class AutoOntologyUpstreamError extends Error {
   constructor(
-    readonly code: string,
+    readonly code: UpstreamCode,
     message: string,
+    readonly httpStatus?: number,
+    readonly retryAfterSeconds?: number,
   ) {
     super(message)
   }
 }
+
+const modelUnavailable = (seconds?: number) =>
+  new AutoOntologyUpstreamError(
+    'upstream_model_unavailable',
+    'The Auto Ontology model is unavailable. Retry later; catalog tools do not require the model.',
+    undefined,
+    seconds,
+  )
 
 const invalidResponse = () =>
   new AutoOntologyUpstreamError('upstream_invalid_response', 'Auto Ontology returned an incompatible response')
@@ -64,6 +90,7 @@ const decodeAnswer = async (chunks: AsyncIterable<string>) => {
       }
       const event = object.parse(decodeJson(data))
       if (event.type === 'error') {
+        if (event.error_type === 'UpstreamModelError') throw modelUnavailable()
         throw new AutoOntologyUpstreamError('upstream_chat_error', 'Auto Ontology could not answer the question')
       }
       if (event.type !== 'result') continue
@@ -97,8 +124,52 @@ type UpstreamOptions = {
   fetch?: FetchLike
 }
 
+const createModelGate = () => {
+  // Two replicas share one model. Keep this gateway's contribution below the failed five-way decode batch.
+  let available = 2
+  const queue = new Set<() => void>()
+  const acquire = async (signal: AbortSignal) => {
+    signal.throwIfAborted()
+    if (available > 0) {
+      available--
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      const grant = () => {
+        signal.removeEventListener('abort', cancel)
+        resolve()
+      }
+      const cancel = () => {
+        queue.delete(grant)
+        reject(signal.reason)
+      }
+      signal.addEventListener('abort', cancel, { once: true })
+      queue.add(grant)
+    })
+  }
+  const release = () => {
+    const next = queue.values().next().value
+    if (next) {
+      queue.delete(next)
+      next()
+    } else available++
+  }
+  return async <T>(signal: AbortSignal, run: () => Promise<T>) => {
+    await acquire(signal)
+    try {
+      return await run()
+    } finally {
+      release()
+    }
+  }
+}
+
+const MODEL_COOLDOWN_SECONDS = 30
+
 export const createAutoOntologyUpstream = (options: UpstreamOptions) => {
   const fetchImpl = options.fetch ?? fetch
+  const withModelSlot = createModelGate()
+  let modelRetryAt = 0
   const json = (text: string) => {
     const value = decodeJson(text)
     return Array.isArray(value) ? { data: value } : object.parse(value)
@@ -121,7 +192,9 @@ export const createAutoOntologyUpstream = (options: UpstreamOptions) => {
     for (const [key, value] of Object.entries(requestOptions.query ?? {})) {
       if (value !== undefined) url.searchParams.set(key, String(value))
     }
-    const deadline = AbortSignal.timeout(requestOptions.timeoutMs ?? options.timeoutMs)
+    const budget = requestOptions.timeoutMs ?? options.timeoutMs
+    const expiresAt = Date.now() + budget
+    const deadline = AbortSignal.timeout(budget)
     const signal = requestOptions.signal ? AbortSignal.any([deadline, requestOptions.signal]) : deadline
     const accept = requestOptions.accept ?? 'application/json'
     const headers = new Headers({ accept })
@@ -129,28 +202,66 @@ export const createAutoOntologyUpstream = (options: UpstreamOptions) => {
     const body = requestOptions.body && JSON.stringify(requestOptions.body)
     if (body) headers.set('content-type', 'application/json')
 
-    let receivedHeaders = false
-    try {
+    let stage = 'admission'
+    const send = async () => {
+      signal.throwIfAborted()
+      stage = 'headers'
       const response = await fetchImpl(url, { method: body ? 'POST' : 'GET', headers, body, signal, redirect: 'error' })
-      receivedHeaders = true
+      stage = 'result'
       if (!response.ok) {
         void response.body?.cancel().catch(() => undefined)
-        throw new AutoOntologyUpstreamError('upstream_http_error', `Auto Ontology returned HTTP ${response.status}`)
+        throw new AutoOntologyUpstreamError(
+          'upstream_http_error',
+          `Auto Ontology returned HTTP ${response.status}`,
+          response.status,
+          retryAfterSeconds(response.headers),
+        )
       }
       if (response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== accept) {
         void response.body?.cancel().catch(() => undefined)
         throw invalidResponse()
       }
-      return await decode(response, options.maxResponseBytes, signal)
+      return decode(response, options.maxResponseBytes, signal)
+    }
+
+    const chat = async () => {
+      const remaining = modelRetryAt - Date.now()
+      if (remaining > 0) throw modelUnavailable(Math.ceil(remaining / 1000))
+      let firstFailure: UpstreamCode | undefined
+      for (;;) {
+        try {
+          const result = await send()
+          modelRetryAt = 0
+          return result
+        } catch (error) {
+          if (!(error instanceof AutoOntologyUpstreamError) || signal.aborted) throw error
+          const modelFailed = error.code === 'upstream_model_unavailable'
+          // During an engine restart the frontend stays healthy and returns HTTP 200 with an SSE error.
+          if (modelFailed && firstFailure === error.code) {
+            modelRetryAt = Date.now() + MODEL_COOLDOWN_SECONDS * 1000
+            throw modelUnavailable(MODEL_COOLDOWN_SECONDS)
+          }
+          if (firstFailure || !(modelFailed || [429, 502, 503, 504].includes(error.httpStatus ?? 0))) throw error
+          const delay = Math.max(1000 + Math.random() * 1000, (error.retryAfterSeconds ?? 0) * 1000)
+          if (Date.now() + delay >= expiresAt) throw error
+          firstFailure = error.code
+          stage = 'retry'
+          await sleep(delay, undefined, { signal })
+        }
+      }
+    }
+
+    try {
+      if (!body) return await send()
+      return await withModelSlot(signal, path === '/api/chat/completions' ? chat : send)
     } catch (error) {
       if (deadline.aborted) {
-        const budget = requestOptions.timeoutMs ?? options.timeoutMs
-        const stage = receivedHeaders ? 'result' : 'headers'
         throw new AutoOntologyUpstreamError(
           'upstream_timeout',
           `Auto Ontology ${path} timed out waiting for ${stage} (${budget}ms)`,
         )
       }
+      if (signal.aborted) throw new AutoOntologyUpstreamError('upstream_cancelled', 'Auto Ontology request cancelled')
       if (error instanceof AutoOntologyUpstreamError) throw error
       if (error instanceof BodyTooLargeError) {
         throw new AutoOntologyUpstreamError(

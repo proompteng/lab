@@ -16,9 +16,9 @@ CronJobs, simulation workflows and analysis templates, API exposure, and API scr
 The trading scheduler remains absent. Notebooks retain ClickHouse access; PostgreSQL and trading-status
 views refer to retired services and are unavailable.
 
-Inactive manifests remain as recovery and release-tooling inputs. Kargo still updates their image metadata,
-but only entries in `kustomization.yaml` are deployed. Do not restore those entries without a separate
-reviewed restoration plan. The shared Argo Application and namespace must remain present.
+Kargo uses the Torghut image revision to select the shared source commit. It updates the notebook, Signal,
+TA, market-data archive and WebSocket workloads. Inactive manifests are outside the promotion and render
+paths. Restoring any of them requires a separate reviewed plan. Keep the shared Argo Application and namespace.
 
 See [runtime retirement and recovery](runtime-retirement.md) for the removal scope, storage checkpoints,
 rollout order, and recovery constraints. The post-deploy workflow verifies absence of the retired workloads,

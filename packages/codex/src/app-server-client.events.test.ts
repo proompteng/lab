@@ -1145,6 +1145,55 @@ describe('CodexAppServerClient v2 notifications', () => {
     await drainStream(stream as unknown as AsyncGenerator<unknown, unknown, void>)
   })
 
+  it('updates settings on the active thread and forwards the notification without touching the stream', async () => {
+    const onNotification = vi.fn()
+    const logger = vi.fn()
+    const { child, client } = setupClient({ onNotification, logger })
+    await respondToInitialize(child)
+    await client.ensureReady()
+    const run = client.runTurnStream('task')
+    await respondToThreadStart(child, 'thread-1')
+    await respondToTurnStart(child, 'turn-1')
+    const { stream } = await run
+
+    const update = client.updateThreadSettings('thread-1', { effort: 'persistent' })
+    const request = await nextRequest(child)
+    expect(request.method).toBe('thread/settings/update')
+    expect(request.params).toEqual({ threadId: 'thread-1', effort: 'persistent' })
+    const notification = {
+      method: 'thread/settings/updated',
+      params: { threadId: 'thread-1', threadSettings: { effort: 'persistent' } },
+    }
+    writeLines(child, [notification, { id: request.id, result: {} }])
+    await expect(update).resolves.toBe('applied')
+    expect(onNotification).toHaveBeenCalledWith(notification)
+    expect(logger.mock.calls.some(([level]) => level === 'warn' || level === 'error')).toBe(false)
+    expect(JSON.stringify(logger.mock.calls)).not.toContain('threadSettings')
+
+    writeLine(child, {
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } },
+    })
+    expect(await stream.next()).toMatchObject({ done: true, value: { status: 'completed' } })
+  })
+
+  it('only treats missing thread/settings/update methods as unsupported', async () => {
+    const { child, client } = setupClient()
+    await respondToInitialize(child)
+    await client.ensureReady()
+    const update = async (code: number, message: string) => {
+      const result = client.updateThreadSettings('thread-1', { effort: 'max' })
+      const request = await nextRequest(child)
+      writeLine(child, { id: request.id, error: { code, message } })
+      return result
+    }
+    await expect(update(-32601, 'Method not found')).resolves.toBe('unsupported')
+    await expect(update(-32600, 'Invalid request: unknown variant `thread/settings/update`')).resolves.toBe(
+      'unsupported',
+    )
+    await expect(update(-32600, 'Invalid effort')).rejects.toThrow('Invalid effort')
+  })
+
   it('targets an expected turn for steering and keeps the stream open through an interrupt', async () => {
     const { child, client } = setupClient()
     await respondToInitialize(child)

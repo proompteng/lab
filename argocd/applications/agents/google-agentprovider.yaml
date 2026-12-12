@@ -48,7 +48,7 @@ spec:
             },
             "colab": {
               "command": "/usr/local/bin/colab-mcp-bridge",
-              "timeoutSeconds": 660,
+              "timeoutSeconds": 990,
               "env": {
                 "COLAB_MCP_GATEWAY_URL": "http://agents-colab-mcp-gateway.agents.svc.cluster.local:8080/mcp"
               }

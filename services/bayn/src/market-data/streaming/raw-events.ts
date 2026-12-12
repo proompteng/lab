@@ -70,6 +70,23 @@ export const MarketSourcesSchema = Schema.NonEmptyArray(MarketSourceSchema).chec
 )
 export const marketSourceKind = (source: MarketSource): MarketKind => instrumentMarket(source.symbols[0] ?? '')
 
+// The shared producer owns the socket. Bound the complete live IEX symbol roster before
+// starting a worker, without imposing today's entitlement on archived market evidence.
+const basicIexSymbolLimit = 30
+export const isLiveMarketRoster = Schema.is(
+  MarketSourcesSchema.check(
+    Schema.makeFilter((sources) => {
+      let equities = 0
+      for (const source of sources) {
+        const market = marketSourceKind(source)
+        if (source.symbols.some((symbol) => instrumentMarket(symbol) !== market)) return false
+        if (market === MarketKind.Equity) equities += source.symbols.length
+      }
+      return equities <= basicIexSymbolLimit
+    }),
+  ),
+)
+
 export type StreamingUniverse = MarketSource
 export type MarketSources = typeof MarketSourcesSchema.Type
 

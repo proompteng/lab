@@ -1,6 +1,7 @@
+import { createKubernetesClient } from '../server/kube-types'
 import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { COLAB_AUDIENCE, COLAB_GATEWAY_NAME, resolveColabGatewayConfig } from './config'
-import { expireBaynColabLeases } from './expiry'
+import { createColabRuntimeReaper } from './expiry'
 import { createColabTokenProvider } from './oauth'
 import { COLAB_MAX_REQUEST_BYTES, createColabGatewayHandler } from './server'
 import { createColabUpstream } from './upstream'
@@ -8,15 +9,21 @@ import { createColabUpstream } from './upstream'
 const config = resolveColabGatewayConfig()
 const tokens = createColabTokenProvider(config.adcPath)
 const upstream = createColabUpstream({ tokens, quotaProject: config.quotaProject })
+const kube = createKubernetesClient()
+const reaper = createColabRuntimeReaper(upstream, kube)
 const handle = createColabGatewayHandler({
-  verify: createMcpRunIdentityVerifier({
-    audience: COLAB_AUDIENCE,
-    runnerBindings: resolveMcpRunnerBindings(
-      config.namespace,
-      config.serviceAccountsByProvider,
-      config.additionalRunnerBindings,
-    ),
-  }),
+  verify: createMcpRunIdentityVerifier(
+    {
+      audience: COLAB_AUDIENCE,
+      runnerBindings: resolveMcpRunnerBindings(
+        config.namespace,
+        config.serviceAccountsByProvider,
+        config.additionalRunnerBindings,
+      ),
+    },
+    kube,
+  ),
+  rememberOwner: reaper.rememberOwner,
   upstream,
   credentialsReady: tokens.credentialsReady,
   maxConcurrentRuntimes: config.maxConcurrentRuntimes,
@@ -43,10 +50,10 @@ const expire = async () => {
   if (sweeping || expiryAbort.signal.aborted) return
   sweeping = true
   try {
-    const expired = await expireBaynColabLeases(upstream, expiryAbort.signal)
-    if (expired) console.info(JSON.stringify({ component: COLAB_GATEWAY_NAME, expiredBaynLeases: expired }))
+    const reaped = await reaper.sweep(expiryAbort.signal)
+    if (reaped) console.info(JSON.stringify({ component: COLAB_GATEWAY_NAME, reapedRuntimes: reaped }))
   } catch {
-    if (!expiryAbort.signal.aborted) console.warn(`[${COLAB_GATEWAY_NAME}] could not clean up expired Bayn leases`)
+    if (!expiryAbort.signal.aborted) console.warn(`[${COLAB_GATEWAY_NAME}] Colab runtime sweep incomplete`)
   } finally {
     sweeping = false
   }

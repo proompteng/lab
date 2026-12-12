@@ -12,7 +12,7 @@ import {
   isUtcSourceTimestamp,
   strictParseOptions,
 } from '../../schemas'
-import { BrokerReadError, BrokerReadErrorKind, type BrokerPollFailureReason } from './failures'
+import { BrokerReadError, BrokerReadErrorKind, cashFeesPending, type BrokerPollFailureReason } from './failures'
 import { CashReportingQuantumSchema } from './cash-reporting'
 import { CryptoFeeTierSchema } from '../crypto-fees'
 import type { BrokerStateVersion } from '../../execution/broker-state-cache'
@@ -646,20 +646,28 @@ export const isValidObservedBrokerSnapshot = (value: unknown): value is typeof O
 export const decodeObservedBrokerSnapshot = (value: unknown) =>
   isValidObservedBrokerSnapshot(value) ? Result.succeed(value) : decodeObservedBrokerSnapshotSchema(value)
 
+export const freezeMaterialization = (value: unknown): void => {
+  if (typeof value !== 'object' || value === null) return
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) freezeMaterialization(value[index])
+  } else {
+    for (const key in value) {
+      if (Object.hasOwn(value, key)) freezeMaterialization(Reflect.get(value, key))
+    }
+  }
+  Object.freeze(value)
+}
+
+const immutableSnapshots = new WeakSet<StableBrokerSnapshot>()
+export const isVerifiedImmutableBrokerSnapshot = (snapshot: StableBrokerSnapshot): boolean =>
+  immutableSnapshots.has(snapshot)
+
 export const requireSettledCashFees = ({
   pendingCashFeeCount,
 }: Pick<ObservedBrokerState, 'pendingCashFeeCount'>): Effect.Effect<void, BrokerReadError> =>
   pendingCashFeeCount === 0
     ? Effect.void
-    : Effect.fail(
-        new BrokerReadError({
-          operation: 'preflight',
-          kind: BrokerReadErrorKind.ObservationPending,
-          observationFailure: 'CASH_FEES_PENDING',
-          retryable: true,
-          message: 'Broker observation is awaiting authoritative cash fee records',
-        }),
-      )
+    : Effect.fail(cashFeesPending('Broker observation is awaiting cash fee settlement'))
 
 export const observationUnavailable = (
   message: string,
@@ -699,30 +707,61 @@ const stateAccounts = (value: ObservedBrokerState): readonly string[] => [
   ...value.recentFills.value.items.map((row) => row.accountId),
 ]
 
+const cutFacts = (value: ObservedBrokerState, observedTimes: readonly string[], accountMatches: boolean) => {
+  const times = observedTimes.map(Date.parse)
+  const oldestAt = Math.min(...times)
+  const newestAt = Math.max(...times)
+  return {
+    oldestAt,
+    newestAt,
+    accountMatches,
+    validChronology:
+      Date.parse(value.completedAt) >= Date.parse(value.startedAt) && Date.parse(value.observedAt) === oldestAt,
+  }
+}
+
+const snapshotFacts = (value: ObservedBrokerSnapshot) => {
+  const accountId = value.snapshot.account.value.id
+  const { orders, fills, fees } = value.snapshot.history
+  return cutFacts(
+    value,
+    [...observationTimes(value), orders.observedAt],
+    stateAccounts(value).every((id) => id === accountId) &&
+      orders.rows.every(({ value }) => value.accountId === accountId) &&
+      fills.every(({ value }) => value.accountId === accountId) &&
+      fees.every(({ value }) => value.accountId === accountId),
+  )
+}
+
+const retainedSnapshotFacts = new WeakMap<ObservedBrokerSnapshot, ReturnType<typeof snapshotFacts>>()
+
+export const freezeVerifiedBrokerObservation = (value: ObservedBrokerSnapshot): void => {
+  freezeMaterialization(value)
+  retainedSnapshotFacts.set(value, snapshotFacts(value))
+  immutableSnapshots.add(value.snapshot)
+}
+
 const validateObservedBrokerCut = <A extends ObservedBrokerState>(
   value: A,
-  observedTimes: readonly string[],
-  accounts: readonly string[],
+  facts: ReturnType<typeof cutFacts>,
   accountId: string,
   now: string,
   maximumAgeMs: number,
 ): Effect.Effect<A, BrokerReadError> =>
   Effect.suspend(() => {
     const current = Date.parse(now)
-    const times = observedTimes.map(Date.parse)
-    const ageMs = current - Math.min(...times)
+    const ageMs = current - facts.oldestAt
     const reason =
       !Number.isFinite(current) ||
       !Number.isFinite(maximumAgeMs) ||
       maximumAgeMs <= 0 ||
-      times.some((at) => !Number.isFinite(at))
+      !Number.isFinite(facts.oldestAt)
         ? 'invalid-clock'
-        : accounts.some((id) => id !== accountId)
+        : !facts.accountMatches || value.snapshot.account.value.id !== accountId
           ? 'account-mismatch'
-          : times.some((at) => at > current)
+          : facts.newestAt > current
             ? 'future-observation'
-            : Date.parse(value.completedAt) < Date.parse(value.startedAt) ||
-                Date.parse(value.observedAt) !== Math.min(...times)
+            : !facts.validChronology
               ? 'invalid-chronology'
               : ageMs >= maximumAgeMs
                 ? 'stale-observation'
@@ -740,7 +779,18 @@ export const validateObservedBrokerState = (
   accountId: string,
   now: string,
   maximumAgeMs: number,
-) => validateObservedBrokerCut(value, observationTimes(value), stateAccounts(value), accountId, now, maximumAgeMs)
+) =>
+  validateObservedBrokerCut(
+    value,
+    cutFacts(
+      value,
+      observationTimes(value),
+      stateAccounts(value).every((id) => id === value.snapshot.account.value.id),
+    ),
+    accountId,
+    now,
+    maximumAgeMs,
+  )
 
 export const validateObservedBrokerSnapshot = (
   value: ObservedBrokerSnapshot,
@@ -750,13 +800,7 @@ export const validateObservedBrokerSnapshot = (
 ) =>
   validateObservedBrokerCut(
     value,
-    [...observationTimes(value), value.snapshot.history.orders.observedAt],
-    [
-      ...stateAccounts(value),
-      ...value.snapshot.history.orders.rows.map((row) => row.value.accountId),
-      ...value.snapshot.history.fills.map((row) => row.value.accountId),
-      ...value.snapshot.history.fees.map((row) => row.value.accountId),
-    ],
+    retainedSnapshotFacts.get(value) ?? snapshotFacts(value),
     accountId,
     now,
     maximumAgeMs,

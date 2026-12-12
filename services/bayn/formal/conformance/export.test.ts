@@ -1,11 +1,12 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { Result, Schema } from 'effect'
 
 const formal = process.env['BAYN_FORMAL_EXECUTABLE'] === undefined ? describe.skip : describe
 const directory = resolve(import.meta.dir, '..')
+const exporter = ['lake', 'env', join(directory, '.lake/build/bin/bayn-export')]
 const ScopeSchema = Schema.fromJsonString(
   Schema.Struct({
     modules: Schema.Array(Schema.String),
@@ -41,6 +42,78 @@ const success = (args: readonly string[], fixture?: string) => {
   if (result.code !== 0) throw new Error(`${args.join(' ')} failed: ${result.errors}${result.output}`)
   return result.output
 }
+
+test('the parallel checker waits for every sandbox and propagates each rejection', () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'bayn-check-kernels-'))
+  try {
+    const bin = join(fixture, 'bin')
+    mkdirSync(bin)
+    const script = (name: string, body: string) =>
+      writeFileSync(join(bin, name), `#!/usr/bin/env bash\nset -eu\n${body}\n`, { mode: 0o755 })
+    script('lean', '[[ "$1" == --print-prefix ]] && echo "$FIXTURE"')
+    script('lake', 'record lake "$@"')
+    script(
+      'bwrap',
+      `[[ "$*" == *"--ro-bind $FIXTURE/proofs /tmp/bayn.ndjson"* ]]
+[[ "$*" == *"--clearenv"* && "$*" == *"--unshare-all --die-with-parent --new-session"* ]]
+while [[ "$1" != -- ]]; do
+  if [[ "$1" == --ro-bind && "$3" == /tmp/nanoda.json ]]; then config="$2"; fi
+  shift
+done
+shift
+if [[ "$1" == */nanoda_bin ]]; then cp "$config" "$RUN/config"; fi
+record "\${1##*/}" "\${@:2}"`,
+    )
+    script(
+      'record',
+      `echo "$*" > "$RUN/$1"
+for _ in {1..100}; do
+  if [[ -f "$RUN/lake" && -f "$RUN/leanchecker-paranoid" && -f "$RUN/lean4lean" ]]; then
+    [[ "$1" != "$REJECT" ]]
+    exit
+  fi
+  sleep 0.01
+done
+exit 2`,
+    )
+    const commands = {
+      lake: `check --from-export ${fixture}/proofs`,
+      'leanchecker-paranoid': '--silent --from-export /tmp/bayn.ndjson',
+      lean4lean: '--import /tmp/bayn.ndjson',
+      nanoda_bin: '/tmp/nanoda.json',
+      'con-leche': '/tmp/bayn.ndjson',
+      'con-ron': '/tmp/bayn.ndjson',
+    }
+    for (const reject of ['none', ...Object.keys(commands)]) {
+      const output = join(fixture, reject)
+      mkdirSync(output)
+      const result = Bun.spawnSync(['bash', 'check-kernels.sh', join(fixture, 'proofs')], {
+        cwd: directory,
+        env: {
+          ...process.env,
+          PATH: `${bin}${delimiter}${process.env['PATH']}`,
+          FIXTURE: fixture,
+          RUN: output,
+          REJECT: reject,
+        },
+      })
+      expect(result.exitCode, `${reject}: ${result.stderr.toString()}`).toBe(reject === 'none' ? 0 : 1)
+      for (const [name, args] of Object.entries(commands))
+        expect(readFileSync(join(output, name), 'utf8').trim()).toBe(`${name} ${args}`)
+      expect(JSON.parse(readFileSync(join(output, 'config'), 'utf8'))).toEqual({
+        use_stdin: false,
+        export_file_path: '/tmp/bayn.ndjson',
+        permitted_axioms: ['propext', 'Classical.choice', 'Quot.sound'],
+        unpermitted_axiom_hard_error: false,
+        num_threads: 4,
+        nat_extension: true,
+        string_extension: true,
+      })
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true })
+  }
+})
 
 formal('complete owned Lean proof export', () => {
   test('the production scope contains every tracked model module and all statistical and execution roots', () => {
@@ -134,8 +207,10 @@ formal('complete owned Lean proof export', () => {
           fixture,
         )
       const manifest = join(fixture, 'scope.json')
-      const exported = success(['lake', 'env', 'lean', '--run', 'Export.lean', manifest, 'ScopeOwned'], fixture)
+      const exported = success([...exporter, manifest, 'ScopeOwned'], fixture)
       const scope = readScope(manifest)
+      expect(exported).toBe(success(['lake', 'env', 'lean', '--run', 'Export.lean', manifest, 'ScopeOwned'], fixture))
+      expect(readScope(manifest)).toEqual(scope)
       expect(scope.modules).toEqual(['ScopeOwned'])
       expect(scope.declarations.map((declaration) => declaration.name)).toContain('OutsideBayn.owned')
       expect(scope.declarations.some((declaration) => declaration.name.endsWith('.OutsideBayn.hidden'))).toBe(true)
@@ -147,20 +222,19 @@ formal('complete owned Lean proof export', () => {
       const valid = join(fixture, 'valid.ndjson')
       const invalid = join(fixture, 'invalid.ndjson')
       writeFileSync(valid, exported)
-      writeFileSync(
-        invalid,
-        success(['lake', 'env', 'lean', '--run', 'Export.lean', manifest, 'ScopeBadOwned'], fixture),
-      )
+      writeFileSync(invalid, success([...exporter, manifest, 'ScopeBadOwned'], fixture))
       expect(readScope(manifest).declarations.some((declaration) => declaration.name === 'requiredForbidden')).toBe(
         true,
       )
-      expect(run(['lake', 'env', 'lean', '--run', 'Export.lean', manifest], fixture).code).not.toBe(0)
-      const unsafe = run(['lake', 'env', 'lean', '--run', 'Export.lean', manifest, 'ScopeUnsafeOwned'], fixture)
+      expect(run([...exporter, manifest], fixture).code).not.toBe(0)
+      const unsafe = run([...exporter, manifest, 'ScopeUnsafeOwned'], fixture)
       expect(unsafe.code).not.toBe(0)
       expect(unsafe.errors + unsafe.output).toContain('Non-logical model declaration')
       if (process.platform === 'linux') {
         expect(run(['lake', 'check', '--from-export', valid, '--paranoid']).code).toBe(0)
         expect(run(['lake', 'check', '--from-export', invalid, '--paranoid']).code).not.toBe(0)
+        expect(run(['bash', 'check-kernels.sh', valid]).code).toBe(0)
+        expect(run(['bash', 'check-kernels.sh', invalid]).code).not.toBe(0)
       }
     } finally {
       rmSync(fixture, { recursive: true, force: true })

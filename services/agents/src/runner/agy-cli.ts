@@ -515,7 +515,7 @@ export const runAgyCliAdapter = async (
                   /^mcp__(.+?)__/.exec(toolName)?.[1] ??
                   /^mcp_(colab|auto_ontology)(?:_|$)/.exec(toolName)?.[1])
                 : undefined
-            const item = { id: stepId, type: kind, tool: toolName, command: commandTitle, server }
+            const item = { id: stepId, type: kind, tool: toolName, command: commandTitle, server, arguments: params }
             const failed =
               ['FAILED', 'ERROR'].includes(state ?? '') ||
               toolInfo.is_error === true ||
@@ -555,7 +555,13 @@ export const runAgyCliAdapter = async (
                   turnId,
                   item: {
                     ...item,
-                    ...(failed ? { status: 'failed' } : {}),
+                    ...(failed
+                      ? {
+                          status: 'failed',
+                          error: toolInfo.error ?? step.error,
+                          exitCode: asNumber(toolInfo.exit_code),
+                        }
+                      : {}),
                     aggregatedOutput: output,
                     ...(durationMs !== undefined ? { durationMs } : {}),
                   },
@@ -812,14 +818,14 @@ ${continuation}`
       await ensureFileDirectory(spec.artifacts.resultPath)
       await writeFile(
         spec.artifacts.resultPath,
-        `${JSON.stringify(
+        `${stringifyRunnerOutput(
           {
             schemaVersion: 'agents.proompteng.ai/result/v1',
             threadId: conversationId,
             responseText,
             responseTruncated,
+            trajectory: telemetry.trajectorySummary(),
           },
-          null,
           2,
         )}\n`,
         { mode: 0o600 },

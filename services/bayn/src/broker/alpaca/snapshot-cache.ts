@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Config, DateTime, Effect, Exit, Result, Schema, Semaphore } from 'effect'
 
-import { readBrokerSnapshotOnce, readFeePages } from '../../simulation-reconciliation/broker-history'
+import { makeFeePageReader, readBrokerSnapshotOnce } from '../../simulation-reconciliation/broker-history'
 import { ordersPageSize } from '../../simulation-reconciliation/broker-reconciler-model'
 import { intradayInstantNanos } from '../../market-data/intraday/time'
 import { UtcSourceTimestampSchema } from '../../schemas'
@@ -466,6 +466,7 @@ const completeOpenOrders = (
 
 export const makeBrokerObservationCapture = Effect.gen(function* () {
   const permit = yield* Semaphore.make(1)
+  const readFeePages = makeFeePageReader()
   let previous:
     | {
         readonly history: BrokerHistory
@@ -588,6 +589,7 @@ export const makeBrokerObservationCapture = Effect.gen(function* () {
                 paperActivities,
                 lastOrderPageCursors,
                 previous?.historyHash,
+                readFeePages(fresh),
               ),
               configuration: fresh.accountConfiguration,
               openOrders: fresh.orders({ status: OrderCollection.Open, limit: ordersPageSize }),

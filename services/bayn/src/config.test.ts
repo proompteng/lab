@@ -634,6 +634,7 @@ describe('runtime configuration loading', () => {
           captureSystemSourceCut(runtime, registrationHash).pipe(
             Effect.provideService(ValkeyCache, {
               get: () => Effect.die('Foreign-account capture must not read broker material'),
+              getVersioned: () => Effect.die('Foreign-account capture must not read broker material'),
               put: () => Effect.die('Foreign-account capture must not write cache'),
               putAll: () => Effect.die('Foreign-account capture must not write cache'),
               remove: () => Effect.die('Foreign-account capture must not remove cache'),

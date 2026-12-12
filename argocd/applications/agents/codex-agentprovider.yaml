@@ -22,7 +22,7 @@ spec:
     type: codex-app-server
     codex:
       model: gpt-6.3-astra
-      effort: max
+      effort: persistent
       sandbox: danger-full-access
       approval: never
       cwd: /workspace/lab
@@ -47,7 +47,7 @@ spec:
             command: /usr/local/bin/colab-mcp-bridge
             required: false
             startup_timeout_sec: 30
-            tool_timeout_sec: 660
+            tool_timeout_sec: 990
             env:
               COLAB_MCP_GATEWAY_URL: http://agents-colab-mcp-gateway.agents.svc.cluster.local:8080/mcp
         web_search: live
@@ -62,7 +62,7 @@ spec:
       content: |-
         model = "gpt-6.3-astra"
         model_reasoning_summary = "detailed"
-        model_reasoning_effort = "max"
+        model_reasoning_effort = "persistent"
         model_verbosity = "medium"
         approval_policy = "never"
         sandbox_mode = "danger-full-access"

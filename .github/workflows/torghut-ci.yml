@@ -8,7 +8,6 @@ on:
       - 'packages/scripts/src/torghut/**'
       - '!packages/scripts/src/torghut/__tests__/**'
       - '!packages/scripts/src/torghut/**/*.test.ts'
-      - '!packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts'
       - 'packages/scripts/src/shared/cli.ts'
       - 'packages/scripts/src/shared/git.ts'
       - 'argocd/applications/torghut/**'
@@ -21,7 +20,6 @@ on:
       - 'packages/scripts/src/torghut/**'
       - '!packages/scripts/src/torghut/__tests__/**'
       - '!packages/scripts/src/torghut/**/*.test.ts'
-      - '!packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts'
       - 'packages/scripts/src/shared/cli.ts'
       - 'packages/scripts/src/shared/git.ts'
       - 'argocd/applications/torghut/**'
@@ -113,7 +111,7 @@ jobs:
 
           service=false
           manifests=false
-          if matches_any '^(\.github/workflows/torghut-ci\.yml$|services/torghut/|packages/scripts/src/torghut/|packages/scripts/src/shared/(cli|git|nix-oci-deploy|oci-digest)\.ts$)'; then
+          if matches_any '^(\.github/workflows/torghut-ci\.yml$|services/torghut/|packages/scripts/src/torghut/|packages/scripts/src/shared/(cli|git|nix-oci-deploy)\.ts$)'; then
             service=true
           fi
           if matches_any '^argocd/applications/(torghut|torghut-options|torghut-hyperliquid-runtime)/'; then

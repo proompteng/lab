@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 
+import { runSupervisionSchema } from '../runner-telemetry'
 import { createRunnerTelemetry } from '../runner/telemetry'
 import { loadSteeringRun } from './store'
 import { inspectRun } from './supervision'
@@ -73,6 +74,14 @@ it('shows a bounded, UID-scoped view of live stalls, quota, tool errors, reasoni
     diff: { files: [{ path: 'tracked.ts', change: 'M' }] },
   })
   expect(snapshot.recentEvents).toHaveLength(5)
+  expect(runSupervisionSchema.parse(snapshot).trajectory).toMatchObject({
+    stuckReason: null,
+    consecutiveToolErrors: 0,
+    toolStats: [
+      { tool: 'colab/search', calls: 1, errors: 1, lastErrorCode: 'TOOL_ERROR' },
+      { tool: 'auto_ontology/search', calls: 1, errors: 0, lastErrorCode: null },
+    ],
+  })
   expect(snapshot.recentEvents.some(({ text }) => text === 'Looking at changes')).toBe(true)
   expect(JSON.stringify(snapshot)).not.toContain('never-emit')
   expect(JSON.stringify(snapshot)).not.toContain('private argument')
@@ -88,6 +97,7 @@ it('shows a bounded, UID-scoped view of live stalls, quota, tool errors, reasoni
     elapsedMs: 180_000,
     telemetrySource: 'status',
     activeTools: [],
+    trajectory: snapshot.trajectory,
   })
   expect(list).toHaveBeenCalledTimes(1)
 })

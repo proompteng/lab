@@ -15,7 +15,7 @@ import {
   decideExecutionControllerRotation,
   decideExecutionControllerTick,
   executionControllerMaximumRecoveryWindow,
-  executionControllerSuccessorPassCompleted,
+  executionDeploymentProgress,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerActivation,
   type ExecutionControllerState,
@@ -654,12 +654,15 @@ describe('execution controller decisions', () => {
         sourceRevision,
       ),
     )
-    expect(executionControllerSuccessorPassCompleted(state, activation())).toBe(true)
-    expect(
-      executionControllerSuccessorPassCompleted({ ...state, sourceRevision: nextSourceRevision }, activation()),
-    ).toBe(false)
-    expect(executionControllerSuccessorPassCompleted({ ...state, epoch: 2 }, activation())).toBe(false)
-    expect(executionControllerSuccessorPassCompleted({ ...state, nextSequence: 2 }, activation())).toBe(false)
+    expect(executionDeploymentProgress(state, activation())._tag).toBe('Completed')
+    expect(executionDeploymentProgress(null, activation())._tag).toBe('AwaitingState')
+    expect(executionDeploymentProgress(activated(), activation())._tag).toBe('AwaitingPass')
+    expect(executionDeploymentProgress(state, { ...activation(), firstSequence: 1 })._tag).toBe('AwaitingPass')
+    expect(executionDeploymentProgress({ ...state, active: false }, activation())._tag).toBe('Inactive')
+    for (const change of [{ sourceRevision: nextSourceRevision }, { epoch: 2 }, { planHash: 'f'.repeat(64) }])
+      expect(executionDeploymentProgress({ ...state, ...change }, activation())._tag).toBe('Superseded')
+    for (const change of [{ nextSequence: 2 }, { initialSequence: 1 }])
+      expect(executionDeploymentProgress({ ...state, ...change }, activation())._tag).toBe('InconsistentSequence')
   })
 
   test('deactivates by advancing the epoch and permits one explicitly rebound controller', () => {

@@ -24,7 +24,7 @@ import { persistenceDocumentFixture } from './decision-persistence.test-support'
 import { replacementProtectionFixture } from './protection-evidence.test-support'
 import { decisionAdmissionWitnesses, indexDecisionAdmissionMutations } from './decision-admissions'
 import { MutationEventSchema, MutationEventType } from '../execution/mutations/model'
-import { readSystemControllerPasses } from './capture-queries'
+import { readSystemControllerPasses, systemControllerPassQuery } from './capture-queries'
 import {
   makeOperationalSafetyAudit,
   evaluateOperationalAssessment,
@@ -169,6 +169,101 @@ postgres('replayed operational source records', () => {
   })
   afterAll(async () => {
     await template?.dispose()
+  })
+
+  test('deduplicates ordered broker evidence while replaying each distinct pass exactly', async () => {
+    const f = fixture()
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const controller = f.pass.controllerKey
+        const orders = [
+          { id: 'a', qty: '1.0100' },
+          { id: 'b', qty: '9007199254740993' },
+        ]
+        const variants = [orders, orders, orders.toReversed(), [orders[0]!, orders[0]!], [], null, undefined]
+        const passes = variants.map((orders, sequence) => ({
+          ...f.pass.observation,
+          sequence,
+          positionHold: {
+            evidence: { portfolio: { brokerState: { ...(orders === undefined ? {} : { orders }), cash: '42' } } },
+          },
+        }))
+        yield* Effect.forEach(
+          passes,
+          (last_pass, last_sequence) => {
+            const status = {
+              controller_key: controller,
+              plan_hash: f.pass.planHash,
+              epoch: f.pass.epoch,
+              active: true,
+              last_sequence,
+              completed_at: f.pass.completedAt,
+              last_receipt_hash: testHash(last_pass),
+              last_pass,
+            }
+            return sql`INSERT INTO execution_controller_observations(controller_key, status) VALUES (${controller}, ${sql.json(status)})`
+          },
+          { concurrency: 4 },
+        )
+        const at = f.pass.completedAt
+        const rows = yield* systemControllerPassQuery(sql, controller, f.pass.planHash, at, at, at)
+        expect(
+          rows.toSorted((a, b) => Number(a['sequence']) - Number(b['sequence'])).map((row) => row['observation']),
+        ).toEqual(passes)
+        expect(
+          yield* sql`SELECT count(*)::int AS observations, count(orders_sha256)::int AS references,
+          count(DISTINCT orders_sha256)::int AS arrays, count(orders_source_id)::int AS reused
+          FROM execution_controller_observations`,
+        ).toEqual([{ observations: 7, references: 4, arrays: 3, reused: 1 }])
+      }),
+    )
+  })
+
+  test('verifies order bytes and rejects forged, missing and mutable evidence', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const path = '{last_pass,positionHold,evidence,portfolio,brokerState,orders}'
+        yield* sql`INSERT INTO execution_controller_observations(controller_key, status)
+          SELECT 'test', jsonb_set('{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{}}}}}}',
+            ${path}::text[], payload)
+          FROM (VALUES ('[1.00, 2]'::jsonb), ('[1, 2]'::jsonb)) AS inputs(payload)`
+        expect(
+          yield* sql`SELECT (replay_controller_status(o) #> ${path}::text[])::text AS orders
+          FROM execution_controller_observations o ORDER BY observation_id`,
+        ).toEqual([{ orders: '[1.00, 2]' }, { orders: '[1, 2]' }])
+        yield* sql`INSERT INTO execution_controller_observations(controller_key,status)
+          SELECT 'other', status FROM execution_controller_observations WHERE controller_key='test'
+          UNION ALL SELECT 'test', status FROM execution_controller_observations WHERE controller_key='test'`
+        expect(
+          yield* sql`SELECT controller_key, count(orders_source_id)::int AS reused
+          FROM execution_controller_observations GROUP BY controller_key ORDER BY controller_key`,
+        ).toEqual([
+          { controller_key: 'other', reused: 0 },
+          { controller_key: 'test', reused: 2 },
+        ])
+        expect(
+          yield* sql`SELECT replay_controller_status(jsonb_populate_record(NULL::execution_controller_observations,
+          '{"status":{"last_pass":{"result":"retained"}}}')) AS status`,
+        ).toEqual([{ status: { last_pass: { result: 'retained' } } }])
+        for (const invalid of [
+          sql`INSERT INTO execution_controller_observations(controller_key, status, orders_sha256)
+            SELECT 'copy', status, orders_sha256 FROM execution_controller_observations`,
+          sql`SELECT replay_controller_status(jsonb_populate_record(o, '{"status":{}}'))
+            FROM execution_controller_observations o WHERE orders_source_id IS NULL`,
+          sql`SELECT replay_controller_status(jsonb_populate_record(o, '{"orders_source_id":-1}'))
+            FROM execution_controller_observations o WHERE orders_source_id IS NOT NULL`,
+          sql`SELECT replay_controller_status(jsonb_populate_record(o, '{"controller_key":"other"}'))
+            FROM execution_controller_observations o WHERE orders_source_id IS NOT NULL`,
+          sql`UPDATE execution_controller_order_sources SET observation_id = observation_id`,
+          sql`DELETE FROM execution_controller_order_sources`,
+          sql`TRUNCATE execution_controller_order_sources`,
+        ]) {
+          expect(Exit.isFailure(yield* Effect.exit(invalid))).toBe(true)
+        }
+      }),
+    )
   })
 
   test('retains the real pass across deactivation without hiding contradictory active evidence', async () => {

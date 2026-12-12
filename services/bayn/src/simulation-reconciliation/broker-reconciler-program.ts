@@ -1,6 +1,6 @@
 import { Effect } from 'effect'
 
-import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
+import { isBrokerObservationPending } from '../broker/alpaca/failures'
 import type { BrokerReadShape, BrokerReconciliationCut } from '../broker/alpaca/model'
 import type { ReconciliationPersistence } from '../db/execution-store/contract'
 import type { WriterFenceService } from '../execution/writer-fence'
@@ -32,12 +32,11 @@ const run = (
   readReconciliationSnapshot(dependencies.read, dependencies.now).pipe(
     withObservedStage('bayn.reconciliation.broker-snapshot', {
       dependency: 'broker',
-      isPendingError: (error) =>
-        error instanceof BrokerReadError && error.kind === BrokerReadErrorKind.ObservationPending,
+      isPendingError: isBrokerObservationPending,
     }),
     Effect.flatMap(({ snapshot, complete, cut }) =>
       persistStableSnapshot(dependencies.store, snapshot, dependencies.now).pipe(
-        withObservedStage('bayn.reconciliation.persist'),
+        withObservedStage('bayn.reconciliation.persist', { isPendingError: isBrokerObservationPending }),
         Effect.tap((result) =>
           result.report.reconciliation.status === ReconciliationStatus.Exact && result.report.metrics.accountingExact
             ? complete
