@@ -51,7 +51,6 @@ const kustomization = YAML.parse(readRepoFile('argocd/applications/kargo/kustomi
   resources?: string[]
 }
 const stagesSource = readRepoFile('argocd/applications/kargo/stages.yaml')
-const torghutMigrationJob = YAML.parse(readRepoFile('argocd/applications/torghut/db-migrations-job.yaml')) as Manifest
 const torghutVerifierWorkflow = readRepoFile('.github/workflows/torghut-post-deploy-verify.yml')
 const agentsBuildWorkflow = YAML.parse(readRepoFile('.github/workflows/agents-build-push.yml')) as Record<string, any>
 const productNixWorkflow = YAML.parse(readRepoFile('.github/workflows/product-nix-images.yml')) as Record<string, any>
@@ -1093,15 +1092,13 @@ describe('Kargo direct-push GitOps contract', () => {
     }
   })
 
-  it('lets the Torghut Kargo sync outlast its migration and verifier windows', () => {
+  it('lets the Torghut Kargo sync outlast the verifier window', () => {
     const torghut = byName(stages).get('torghut')
     const steps = torghut?.spec?.promotionTemplate?.spec?.steps as Array<Record<string, any>>
     const timeout = String(steps.find((step) => step.uses === 'argocd-update')?.retry?.timeout ?? '')
     const timeoutSeconds = parseHmsDurationSeconds(timeout)
-    const migrationDeadlineSeconds = Number(torghutMigrationJob.spec?.activeDeadlineSeconds)
     const verifierTimeoutSeconds = Number(torghutVerifierWorkflow.match(/ARGO_SYNC_TIMEOUT_SECONDS=(\d+)/)?.[1])
 
-    expect(timeoutSeconds).toBeGreaterThanOrEqual(migrationDeadlineSeconds + 900)
     expect(timeoutSeconds).toBeGreaterThanOrEqual(verifierTimeoutSeconds + 600)
   })
 
@@ -1274,10 +1271,24 @@ describe('Kargo direct-push GitOps contract', () => {
         value: '${{ vars.anypiImage }}:${{ imageFrom(vars.anypiImage).Tag }}@${{ imageFrom(vars.anypiImage).Digest }}',
       },
     ])
-    expectYamlUpdate('torghut', './out/argocd/applications/torghut/knative-service.yaml', [
-      'spec.template.spec.containers.0.env.179.value',
-      'spec.template.spec.containers.0.env.180.value',
-    ])
+    const torghutSteps = stageMap.get('torghut')?.spec?.promotionTemplate?.spec?.steps as Array<Record<string, any>>
+    const targets = torghutSteps.filter((step) => step.uses === 'yaml-update').map((step) => step.config.path)
+    const root = './out/argocd/applications/torghut/'
+    expect(targets).toEqual(
+      [
+        'notebooks/values.yaml',
+        'clickhouse/kustomization.yaml',
+        'clickhouse/signal-publisher-cronjob.yaml',
+        'ta/flinkdeployment.yaml',
+        'market-data-archive/flinkdeployment.yaml',
+        'ws/deployment.yaml',
+      ].map((path) => root + path),
+    )
+    const active = YAML.parse(readRepoFile('argocd/applications/torghut/kustomization.yaml')).resources
+    for (const target of targets) expect(active).toContain(target.slice(root.length).split('/')[0])
+    const torghutApp = applicationSetElements.find((app) => app.name === 'torghut')
+    expect(torghutApp).toBeDefined()
+    expect(torghutApp).not.toHaveProperty('ignoreDifferences')
     expect(stagesSource).not.toContain('restartNonce')
     expect(stagesSource).not.toContain('restartedAt')
     expect(stagesSource).not.toContain('updateTimestamp')

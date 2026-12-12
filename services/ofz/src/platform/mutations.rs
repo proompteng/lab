@@ -579,14 +579,10 @@ async fn apply(
         ));
     }
     let marker = format!("platform-command/{operation}");
-    let (applied, observed) = native.applied(&marker).await?;
-    let revision = if applied {
-        observed
-    } else {
-        native
-            .apply(&marker, prepared.version, &prepared.changes)
-            .await?
-    };
+    let revision = native
+        .commit_command(&marker, prepared.version, &prepared.changes)
+        .await?
+        .into_revision();
     let tx = client.transaction().await.map_err(sql_error)?;
     match &prepared.command {
         Command::RequestAccess(r) => {
@@ -690,12 +686,12 @@ async fn apply(
         credential: String::new(),
         version: prepared.version + 1,
     };
-    tx.execute(
-        "UPDATE ofz.platform_commands SET completed=true,response=$1 WHERE operation_id=$2",
+    if tx.execute(
+        "UPDATE ofz.platform_commands SET completed=true,response=$1 WHERE operation_id=$2 AND NOT completed AND response IS NULL",
         &[&store::encode(&outcome)?, &operation],
-    )
-    .await
-    .map_err(sql_error)?;
+    ).await.map_err(sql_error)? != 1 {
+        return Err(Status::aborted("platform command is no longer pending"));
+    }
     tx.commit().await.map_err(sql_error)?;
     Ok(outcome)
 }
