@@ -11,9 +11,11 @@ import { BrokerPollFailureReason, BrokerReadError, configurationError } from './
 import {
   OrderClass,
   OrderCollection,
+  OrderSide,
   OrderStatus,
   OrderType,
   SortDirection,
+  U128_MAX,
   type BrokerHistory,
   type BrokerReadShape,
   type FeeActivity,
@@ -48,7 +50,13 @@ const openOrder = (order: Order): boolean =>
   order.status !== OrderStatus.Filled &&
   order.status !== OrderStatus.Canceled &&
   order.status !== OrderStatus.Expired &&
-  order.status !== OrderStatus.Rejected
+  order.status !== OrderStatus.Rejected &&
+  order.status !== OrderStatus.Replaced
+const parsePositiveOrderMicros = (value: string | undefined): bigint | undefined => {
+  if (value === undefined || !/^[1-9][0-9]*$/.test(value)) return undefined
+  const parsed = BigInt(value)
+  return parsed > 0n && parsed <= U128_MAX ? parsed : undefined
+}
 const orderContent = ({ observedAt: _readClock, legs: _nested, ...order }: Order) => order
 const heldStopReadbackConcurrency = 4
 const isValidUtcSourceTimestamp = Schema.is(UtcSourceTimestampSchema)
@@ -107,6 +115,199 @@ const sameHeldStop = (history: Order, direct: Order): boolean =>
 const unavailableOpenOrders = (message: string) =>
   Result.fail(observationUnavailable(message, undefined, BrokerPollFailureReason.SnapshotRejected))
 
+interface ResolvedReplacedStopLineage {
+  readonly chainParents: ReadonlyMap<string, string>
+  readonly chainTips: ReadonlyMap<string, string>
+}
+
+/**
+ * Validates every replaced -> replaced_by / replaces stop-limit chain in complete broker history.
+ * Fails closed on broken links, cycles, non-stop replacements, loosened stops, crossed take-profits,
+ * or missing replacement orders while resolving bracket/OCO parent lineage to the active chain tip.
+ */
+const resolveReplacedStopLineage = (
+  historyOrders: ReadonlyMap<string, Order>,
+  historyAll: ReadonlyMap<string, Order>,
+): Result.Result<ResolvedReplacedStopLineage, BrokerReadError> => {
+  let hasReplacement = false
+  for (const order of historyAll.values()) {
+    if (order.status === OrderStatus.Replaced || order.replacedBy !== undefined || order.replaces !== undefined) {
+      hasReplacement = true
+      break
+    }
+  }
+  if (!hasReplacement) return Result.succeed({ chainParents: new Map(), chainTips: new Map() })
+
+  const predecessors = new Map<string, string>()
+  const replacedIds = new Set<string>()
+  for (const order of historyAll.values()) {
+    if (order.status !== OrderStatus.Replaced && order.replacedBy !== undefined) {
+      return unavailableOpenOrders('Broker order carries replacedBy without replaced status')
+    }
+    if (order.replaces !== undefined) {
+      if (order.replaces === order.brokerOrderId) {
+        return unavailableOpenOrders('Replacement broker stop leg references itself')
+      }
+      const prior = historyAll.get(order.replaces)
+      if (prior === undefined || prior.status !== OrderStatus.Replaced || prior.replacedBy !== order.brokerOrderId) {
+        return unavailableOpenOrders(
+          'Replacement broker stop leg is missing or disagrees with its replaced prior order',
+        )
+      }
+    }
+    if (order.status !== OrderStatus.Replaced) continue
+
+    replacedIds.add(order.brokerOrderId)
+    if (order.replacedBy === undefined || order.replacedBy === order.brokerOrderId) {
+      return unavailableOpenOrders('Replaced broker order has invalid replacedBy lineage')
+    }
+    const next = historyAll.get(order.replacedBy)
+    if (next === undefined) {
+      return unavailableOpenOrders('Replaced broker stop leg is missing its replacement order in broker history')
+    }
+    if (next.replaces !== order.brokerOrderId) {
+      return unavailableOpenOrders('Replaced broker stop lineage has mismatched replaces reference')
+    }
+    if (predecessors.has(next.brokerOrderId)) {
+      return unavailableOpenOrders('Broker history contains conflicting stop replacement lineage')
+    }
+    predecessors.set(next.brokerOrderId, order.brokerOrderId)
+
+    const priorQty = parsePositiveOrderMicros(order.quantityAtoms)
+    const nextQty = parsePositiveOrderMicros(next.quantityAtoms)
+    const priorStopMicros = parsePositiveOrderMicros(order.stopPriceMicros)
+    const nextStopMicros = parsePositiveOrderMicros(next.stopPriceMicros)
+    const nextLimitMicros = parsePositiveOrderMicros(next.limitPriceMicros)
+    if (
+      order.orderType !== OrderType.StopLimit ||
+      next.orderType !== OrderType.StopLimit ||
+      next.accountId !== order.accountId ||
+      next.assetId !== order.assetId ||
+      next.assetClass !== order.assetClass ||
+      next.symbol !== order.symbol ||
+      next.side !== order.side ||
+      next.timeInForce !== order.timeInForce ||
+      next.extendedHours !== order.extendedHours ||
+      order.notionalMicros !== undefined ||
+      next.notionalMicros !== undefined ||
+      order.filledQuantityAtoms !== '0' ||
+      priorQty === undefined ||
+      nextQty === undefined ||
+      nextQty > priorQty ||
+      priorStopMicros === undefined ||
+      nextStopMicros === undefined ||
+      nextLimitMicros === undefined ||
+      (order.parentBrokerOrderId !== undefined &&
+        next.parentBrokerOrderId !== undefined &&
+        order.parentBrokerOrderId !== next.parentBrokerOrderId)
+    ) {
+      return unavailableOpenOrders('Replaced broker stop leg has tampered replacement terms')
+    }
+
+    const longStop = order.side === OrderSide.Sell
+    if (
+      longStop
+        ? nextStopMicros < priorStopMicros || nextLimitMicros > nextStopMicros
+        : nextStopMicros > priorStopMicros || nextLimitMicros < nextStopMicros
+    ) {
+      return unavailableOpenOrders('Replaced broker stop leg loosened protection or inverted stop-limit collar')
+    }
+  }
+
+  const visitedReplaced = new Set<string>()
+  const chainParents = new Map<string, string>()
+  const chainTips = new Map<string, string>()
+
+  for (const order of historyAll.values()) {
+    if (order.status !== OrderStatus.Replaced || order.replaces !== undefined) continue
+    const chain: Order[] = []
+    const seenInChain = new Set<string>()
+    let current: Order = order
+    for (;;) {
+      if (seenInChain.has(current.brokerOrderId)) {
+        return unavailableOpenOrders('Broker history contains cyclic stop replacement lineage')
+      }
+      seenInChain.add(current.brokerOrderId)
+      chain.push(current)
+      if (current.status !== OrderStatus.Replaced) break
+      visitedReplaced.add(current.brokerOrderId)
+      const nextId = current.replacedBy
+      const next = nextId === undefined ? undefined : historyAll.get(nextId)
+      if (next === undefined) {
+        return unavailableOpenOrders('Replaced broker stop leg is missing its replacement order in broker history')
+      }
+      current = next
+    }
+
+    const tip = chain[chain.length - 1]
+    const anchor = chain[0]
+    if (tip === undefined || anchor === undefined) {
+      return unavailableOpenOrders('Replaced broker stop chain is empty')
+    }
+
+    const parentIds = new Set<string>()
+    for (const node of chain) {
+      if (node.parentBrokerOrderId !== undefined) parentIds.add(node.parentBrokerOrderId)
+    }
+    if (parentIds.size > 1) {
+      return unavailableOpenOrders('Replaced broker stop chain spans multiple protection parents')
+    }
+
+    const [parentId] = parentIds
+    if (parentId !== undefined) {
+      const parent = historyOrders.get(parentId)
+      if (
+        parent === undefined ||
+        (parent.orderClass !== OrderClass.Bracket && parent.orderClass !== OrderClass.OneCancelsOther)
+      ) {
+        return unavailableOpenOrders('Replaced broker stop chain references an invalid protection parent')
+      }
+      const chainIds = new Set(chain.map((node) => node.brokerOrderId))
+      const legsInChain = (parent.legs ?? []).filter((leg) => chainIds.has(leg.brokerOrderId))
+      if (
+        legsInChain.length !== 1 ||
+        (legsInChain[0]?.brokerOrderId !== anchor.brokerOrderId && legsInChain[0]?.brokerOrderId !== tip.brokerOrderId)
+      ) {
+        return unavailableOpenOrders('Replaced broker stop chain does not match its protection parent legs')
+      }
+      const tpLeg =
+        parent.orderClass === OrderClass.Bracket
+          ? parent.legs?.length === 2
+            ? parent.legs.find((leg) => leg.orderType === OrderType.Limit)
+            : undefined
+          : parent.orderType === OrderType.Limit && parent.legs?.length === 1
+            ? parent
+            : undefined
+      const tpLimitMicros = parsePositiveOrderMicros(tpLeg?.limitPriceMicros)
+      if (
+        tpLeg === undefined ||
+        tpLimitMicros === undefined ||
+        tpLeg.status === OrderStatus.Replaced ||
+        tpLeg.replacedBy !== undefined ||
+        tpLeg.replaces !== undefined
+      ) {
+        return unavailableOpenOrders('Replaced broker stop parent is missing an untouched take-profit leg')
+      }
+      const longStop = anchor.side === OrderSide.Sell
+      for (let index = 1; index < chain.length; index += 1) {
+        const node = chain[index]
+        const stopMicros = parsePositiveOrderMicros(node?.stopPriceMicros)
+        if (stopMicros === undefined || (longStop ? stopMicros >= tpLimitMicros : stopMicros <= tpLimitMicros)) {
+          return unavailableOpenOrders('Replaced broker stop leg crosses or touches take-profit limit price')
+        }
+      }
+      chainParents.set(tip.brokerOrderId, parentId)
+      for (const node of chain) chainTips.set(node.brokerOrderId, tip.brokerOrderId)
+    }
+  }
+
+  if (visitedReplaced.size !== replacedIds.size) {
+    return unavailableOpenOrders('Broker history contains cyclic stop replacement lineage')
+  }
+
+  return Result.succeed({ chainParents, chainTips })
+}
+
 /** The full history supplies lineage. A held stop omitted by the open filter requires an individual readback. */
 const completeOpenOrders = (
   read: ReadResult<readonly Order[]>,
@@ -129,7 +330,10 @@ const completeOpenOrders = (
         historyChildren.set(child.brokerOrderId, child)
       }
     }
-    const index = (rows: Iterable<Order>) =>
+    const index = (
+      rows: Iterable<Order>,
+      options: { readonly rejectStandaloneReplaced: boolean; readonly chainParents?: ReadonlyMap<string, string> },
+    ) =>
       Result.gen(function* () {
         const indexed = new Map<string, { readonly order: Order; readonly nested: boolean }>()
         const openIndexed = new Map<string, Order>()
@@ -138,15 +342,18 @@ const completeOpenOrders = (
         const visit = (parent: Order, candidate: Order, nested: boolean) => {
           if (nested && (candidate.parentBrokerOrderId !== parent.brokerOrderId || candidate.legs !== undefined))
             return unavailableOpenOrders('Broker order response contains invalid nested protection lineage')
+          if (options.rejectStandaloneReplaced && !nested && candidate.status === OrderStatus.Replaced)
+            return unavailableOpenOrders('Open broker orders differ from the complete broker history')
           const known = historyChildren.get(candidate.brokerOrderId)
           let leaf = candidate
           if (candidate.legs !== undefined) {
             const { legs: _children, ...stripped } = candidate
             leaf = stripped
           }
+          const resolvedParentId = known?.parentBrokerOrderId ?? options.chainParents?.get(leaf.brokerOrderId)
           const order =
-            known?.parentBrokerOrderId !== undefined && leaf.parentBrokerOrderId === undefined
-              ? { ...leaf, parentBrokerOrderId: known.parentBrokerOrderId }
+            resolvedParentId !== undefined && leaf.parentBrokerOrderId === undefined
+              ? { ...leaf, parentBrokerOrderId: resolvedParentId }
               : leaf
           if (known !== undefined && !isDeepStrictEqual(orderContent(known), orderContent(order)))
             return unavailableOpenOrders('Open protection child differs from the complete broker history')
@@ -173,13 +380,30 @@ const completeOpenOrders = (
             for (const leg of parent.legs) yield* visit(parent, leg, true)
           }
         }
-        return openIndexed
+        const allIndexed = new Map<string, Order>()
+        for (const [id, entry] of indexed) allIndexed.set(id, entry.order)
+        return { allIndexed, openIndexed }
       })
     function* historyOrderValues() {
       for (const { value } of history.rows) yield value
     }
-    const expected = yield* Effect.fromResult(index(historyOrderValues()))
-    const observed = yield* Effect.fromResult(index(read.value))
+    const indexedHistory = yield* Effect.fromResult(index(historyOrderValues(), { rejectStandaloneReplaced: false }))
+    const { chainParents, chainTips } = yield* Effect.fromResult(
+      resolveReplacedStopLineage(historyOrders, indexedHistory.allIndexed),
+    )
+    const expected = new Map<string, Order>()
+    for (const [id, order] of indexedHistory.openIndexed) {
+      const resolvedParentId = order.parentBrokerOrderId ?? chainParents.get(id)
+      expected.set(
+        id,
+        resolvedParentId !== undefined && order.parentBrokerOrderId === undefined
+          ? { ...order, parentBrokerOrderId: resolvedParentId }
+          : order,
+      )
+    }
+    const { openIndexed: observed } = yield* Effect.fromResult(
+      index(read.value, { rejectStandaloneReplaced: true, chainParents }),
+    )
     for (const [id, order] of observed) {
       const known = expected.get(id)
       if (known === undefined || !isDeepStrictEqual(orderContent(known), orderContent(order)))
@@ -191,16 +415,20 @@ const completeOpenOrders = (
     for (const [id, order] of expected) {
       if (observed.has(id)) continue
       const parent = order.parentBrokerOrderId === undefined ? undefined : historyOrders.get(order.parentBrokerOrderId)
+      const matchesLegOrTip = (leg: Order): boolean =>
+        leg.brokerOrderId === id || chainTips.get(leg.brokerOrderId) === id
       const bracketHeldStop =
         parent?.status === OrderStatus.Filled &&
         parent.orderClass === OrderClass.Bracket &&
         parent.legs?.length === 2 &&
-        parent.legs.some((leg) => leg.orderType === OrderType.Limit && observed.has(leg.brokerOrderId))
+        parent.legs.some((leg) => leg.orderType === OrderType.Limit && observed.has(leg.brokerOrderId)) &&
+        parent.legs.some((leg) => leg.orderType === OrderType.StopLimit && matchesLegOrTip(leg))
       const ocoHeldStop =
         parent?.orderClass === OrderClass.OneCancelsOther &&
         parent.orderType === OrderType.Limit &&
         parent.legs?.length === 1 &&
-        parent.legs[0]?.brokerOrderId === id &&
+        parent.legs[0] !== undefined &&
+        matchesLegOrTip(parent.legs[0]) &&
         observed.has(parent.brokerOrderId)
       if (
         order.status !== OrderStatus.Held ||

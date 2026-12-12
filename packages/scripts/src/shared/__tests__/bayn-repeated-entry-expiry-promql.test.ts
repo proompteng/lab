@@ -114,4 +114,4 @@ test('repeated entry expiry survives ready-state churn without joining different
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)

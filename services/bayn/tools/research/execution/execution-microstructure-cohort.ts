@@ -5,7 +5,7 @@ import { buildTrailingBaseline } from '@/src/market-data/intraday/trailing-basel
 import { quantityScale } from '@/src/quantity'
 import { retainedIntradayExecutionModel } from '@/src/strategy/intraday-market'
 import { balancedFundedMiddaySymbols, isBalancedMiddayBasket } from '@/src/strategy/intraday-alpha/decision'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '@/src/jev/protocol'
+import { decodeJevProtocol, retainedJevProtocolV44Document } from '@/src/jev/protocol'
 import { makeIntradayAlphaFundedExitPlan } from '@/src/strategy/intraday-alpha/exit-plan'
 import { IntradayAlphaPhase, makeIntradayAlphaPolicy } from '@/src/strategy/intraday-alpha/policy'
 import {
@@ -29,7 +29,7 @@ import {
   type ReplayCalendar,
 } from '@/tools/research/intraday/verify-intraday-alpha-replay'
 
-export const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+export const protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 export const policy = makeIntradayAlphaPolicy(protocol)
 export const startingEquityUsd = 100_000
 const observationHash = 'b'.repeat(64)

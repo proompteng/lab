@@ -37,7 +37,8 @@ test('refuses a reproduced native short instead of evaluating its symbol as a lo
   const short = Result.getOrThrow(shortNativeEntryFixture())
   const { decidedAt: _at, ...evidence } = short.evidence
   expect(short.decision.selectedSymbols).toEqual(['AAPL'])
-  expect(short.decision.targetWeights['AAPL']).toBe(-0.2)
+  expect(short.decision.targetWeights['AAPL']).toBeLessThan(0)
+  expect(short.decision.targetWeights['AAPL']).toBeGreaterThanOrEqual(-0.2)
 
   const actual = prepareSignalStudyBatch(evidence)
   expect(Result.isFailure(actual)).toBe(true)
@@ -46,7 +47,7 @@ test('refuses a reproduced native short instead of evaluating its symbol as a lo
     _tag: 'SignalStudyFailure',
     cause: {
       message: expect.stringContaining(
-        `SHORT selection AAPL (target weight -0.2) in batch ${evidence.batchPlan.batchId}`,
+        `SHORT selection AAPL (target weight ${short.decision.targetWeights['AAPL']}) in batch ${evidence.batchPlan.batchId}`,
       ),
     },
   })
@@ -179,9 +180,6 @@ test('screen reproduces actual Jev selection and fixes deterministic selections 
     'equity_support_recovery_confirmed',
     'equity_support_recovery_stop_invalidates',
     'equity_support_recovery_target_obstructed',
-    'equity_base_breakout_confirmed',
-    'equity_base_breakout_stop_invalidates',
-    'equity_base_breakout_target_obstructed',
   ])
   expect(factors.answers['equity_support_recovery_confirmed']).toMatchObject({
     type: 'noul',

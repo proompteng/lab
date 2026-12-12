@@ -35,7 +35,7 @@ import { legacyCycleClosureSchemaVersion } from '@/src/execution/legacy-wire'
 import { bindCycleExecutionSession } from '@/src/execution-session'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { quantizeInstrumentPriceMicros } from '@/src/broker/alpaca-price'
-import { defaultJevProtocolDocument, jevBehaviorHash, retainedJevProtocolV43Document } from '@/src/jev/protocol'
+import { retainedJevProtocolV44Document, jevBehaviorHash, retainedJevProtocolV43Document } from '@/src/jev/protocol'
 import { IntradaySnapshotPurpose } from '@/src/market-data/intraday/model'
 import { BrokerMode, StateSchema } from '@/src/risk'
 import { constructExecutionDecision as buildExecutionDecision } from '@/src/shadow-decision'
@@ -77,13 +77,13 @@ const testLayer = (url: string = localPostgresTestUrl(baynTestPostgresUrl).toStr
     maxConnections: 1,
   }).pipe(Layer.provideMerge(NodeServices.layer))
 
-const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument))
+const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV44Document))
 const v44ProtocolHash = Result.getOrThrow(
   makeStrategyProtocolHashResult({
     name: 'jev',
     behaviorHash: jevBehaviorHash,
     parameterHash: v44ParameterHash,
-    parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+    parameterSchemaVersion: retainedJevProtocolV44Document.schemaVersion,
   }),
 )
 const v43ParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV43Document))
@@ -141,7 +141,7 @@ const seedGeneration = (
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const protocol = options.protocol ?? {
-      schemaVersion: defaultJevProtocolDocument.schemaVersion,
+      schemaVersion: retainedJevProtocolV44Document.schemaVersion,
       parameterHash: v44ParameterHash,
       protocolHash: v44ProtocolHash,
     }
@@ -734,7 +734,7 @@ const makeSyntheticDecision = (input: {
   const batchId = sha256(`batch:${input.cycleId}`)
   const requestId = sha256(`req:${input.cycleId}`)
   const decisionHash = sha256(`sd:${input.cycleId}`)
-  const protocolSchemaVersion = input.protocolSchemaVersion ?? defaultJevProtocolDocument.schemaVersion
+  const protocolSchemaVersion = input.protocolSchemaVersion ?? retainedJevProtocolV44Document.schemaVersion
   const protocolHash = input.protocolHash ?? v44ProtocolHash
   const parameterHash = input.parameterHash ?? v44ParameterHash
   const createdAt = input.decisionCreatedAt ?? `${input.sessionDate}T14:47:00.000Z`
@@ -954,7 +954,7 @@ const makeCompiledApplicationClosure = (entryDoc: ExecutionDecisionDocument, clo
       targetWeights: closeDecision.targetWeights,
       referencePrices,
       brokerState,
-      precision: { ...defaultJevProtocolDocument.executionModel.precision, quantityIncrementAtoms: '1' },
+      precision: { ...retainedJevProtocolV44Document.executionModel.precision, quantityIncrementAtoms: '1' },
       allocationCapitalMicros: brokerState.account.equityMicros,
       executionTerms: {
         orderType: OrderType.Limit,
@@ -995,7 +995,7 @@ const makeCompiledApplicationClosure = (entryDoc: ExecutionDecisionDocument, clo
       authorityObservedAt: closeAt,
     }
     const executionPolicy = yield* Effect.fromResult(
-      makeCycleExecutionPolicyFromModel(defaultJevProtocolDocument.executionModel),
+      makeCycleExecutionPolicyFromModel(retainedJevProtocolV44Document.executionModel),
     )
     const executionCalendar = yield* Effect.fromResult(
       makeExecutionCalendarObservation({
@@ -1039,7 +1039,7 @@ const makeCompiledApplicationClosure = (entryDoc: ExecutionDecisionDocument, clo
           contentHash: brokerState.reconciliation.observedHash,
         },
         calendar: executionSession.calendar,
-        executionModel: defaultJevProtocolDocument.executionModel,
+        executionModel: retainedJevProtocolV44Document.executionModel,
       }),
     )
     const riskState = yield* Schema.decodeUnknownEffect(StateSchema)({
@@ -1257,7 +1257,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const query = yield* readCalibrationInventorySql
-        const doc = yield* makePersistenceDocumentFixture(input.accountId, input.authorityVersion, input.short)
+        const doc = yield* makePersistenceDocumentFixture(
+          input.accountId,
+          input.authorityVersion,
+          input.short,
+          retainedJevProtocolV44Document,
+        )
         const target = doc.targetPlan.intentTargets[0]
         const intentId = doc.orderedIntentIds[0]
         const session = doc.executionSession
@@ -3143,7 +3148,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const accountId = `fixture-remed-${scenario}`
-        const doc = yield* makePersistenceDocumentFixture(accountId, authorityVersion, false)
+        const doc = yield* makePersistenceDocumentFixture(
+          accountId,
+          authorityVersion,
+          false,
+          retainedJevProtocolV44Document,
+        )
         const target = doc.targetPlan.intentTargets[0]
         const intentId = doc.orderedIntentIds[0]
         const session = doc.executionSession
@@ -4581,7 +4591,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
               const toastPadding = makeToastedPadding()
 
               // Build a real compiled v44 decision (2026-09-04) + compiled application closure with 160KB TOAST padding.
-              const compiledDoc = yield* makePersistenceDocumentFixture(accountId, 9001, false)
+              const compiledDoc = yield* makePersistenceDocumentFixture(
+                accountId,
+                9001,
+                false,
+                retainedJevProtocolV44Document,
+              )
               const compiledTarget = compiledDoc.targetPlan.intentTargets[0]
               const compiledRisk = compiledDoc.deltaRisk[0]
               const compiledIntentId = compiledDoc.orderedIntentIds[0]
@@ -4675,7 +4690,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                       paper_hash, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3',
                       obs_hash, 'PAPER', (n * 2), substring(gdig from 1 for 40),
                       'registry.example/bayn', 'sha256:' || gdig, 'jev', ${jevBehaviorHash},
-                      ${v44ParameterHash}, ${defaultJevProtocolDocument.schemaVersion}, ${v44ProtocolHash},
+                      ${v44ParameterHash}, ${retainedJevProtocolV44Document.schemaVersion}, ${v44ProtocolHash},
                       ${accountId}, 'bayn.broker-identity.v2', gdig, 'alpaca', 'sandbox',
                       gdig, gdig, rec_id, gdig, gdig, act_at
                     FROM gen_seq
@@ -5366,7 +5381,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
           const sql = yield* PgClient.PgClient
           const authorityVersion = nextAuthorityVersion
           nextAuthorityVersion += 4
-          const doc = yield* makePersistenceDocumentFixture(input.accountId, authorityVersion, input.short)
+          const doc = yield* makePersistenceDocumentFixture(
+            input.accountId,
+            authorityVersion,
+            input.short,
+            retainedJevProtocolV44Document,
+          )
           const target = doc.targetPlan.intentTargets[0]
           const intentId = doc.orderedIntentIds[0]
           const session = doc.executionSession
@@ -5919,7 +5939,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
             const accountId = 'p2-invalid-cal-clocks'
             const authorityVersion = nextAuthorityVersion
             nextAuthorityVersion += 4
-            const validDoc = yield* makePersistenceDocumentFixture(accountId, authorityVersion, false)
+            const validDoc = yield* makePersistenceDocumentFixture(
+              accountId,
+              authorityVersion,
+              false,
+              retainedJevProtocolV44Document,
+            )
             const validTarget = validDoc.targetPlan.intentTargets[0]
             const validIntentId = validDoc.orderedIntentIds[0]
             const validSession = validDoc.executionSession

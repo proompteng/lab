@@ -207,6 +207,8 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
   Result.gen(function* () {
     const request = yield* verifyIntradaySnapshotQuery(query)
     const observedAtMs = Date.parse(request.observedAt)
+    const rangeStartMs = Date.parse(request.rangeStartAt)
+    const rangeEndMs = Date.parse(request.rangeEndAt)
     const start = intradayInstantNanos(request.rangeStartAt)
     const end = intradayInstantNanos(request.rangeEndAt)
     const symbols = request.symbols ?? request.universe
@@ -220,7 +222,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     if (
       observationEvicted ||
       (request.purpose === IntradaySnapshotPurpose.Liquidation ? [request.sourceTopics.quotes] : inputTopics).some(
-        (topic) => discardedRejectionsOverlap(state, Date.parse(request.rangeStartAt), topic),
+        (topic) => discardedRejectionsOverlap(state, rangeStartMs, topic),
       )
     )
       return yield* Result.fail(
@@ -251,13 +253,17 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       if (request.purpose === IntradaySnapshotPurpose.Liquidation && !key.startsWith(`${request.sourceTopics.quotes}:`))
         continue
       const rejection = history.find(
-        (entry) => entry.availableAtMs >= Date.parse(request.rangeStartAt) && entry.availableAtMs <= observedAtMs,
+        (entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs,
       )
       if (rejection !== undefined)
         return yield* Result.fail(
           failure('rows', `Streaming partition ${key} contains rejected input: ${rejection.reason}`),
         )
     }
+    const expectedEquityFeatureStartMs = Math.max(
+      rangeEndMs - marketHistoryMinutes[MarketKind.Equity] * 60_000,
+      rangeStartMs,
+    )
     for (const symbol of symbols) {
       const quote = observedQuoteAt(state, symbol, observedAtMs)
       if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.PositionCheckpoint) {
@@ -287,7 +293,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
             candidate.topic !== technicalTopic ||
             !technicalReceiptAvailableAt(state, candidate, observedAtMs) ||
             candidate.value.material.sessionDate !== request.sessionDate ||
-            candidate.value.material.windowEndMs !== Date.parse(request.rangeEndAt)
+            candidate.value.material.windowEndMs !== rangeEndMs
           )
             continue
           const matched = technicalFeatureMatchesBars(
@@ -307,27 +313,21 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
         }
       }
       let selected: StreamingFeatureReceipt | undefined
-      const expectedEquityFeatureStartMs = Math.max(
-        Date.parse(request.rangeEndAt) - marketHistoryMinutes[MarketKind.Equity] * 60_000,
-        Date.parse(request.rangeStartAt),
-      )
       for (const candidate of state.features.get(symbol) ?? []) {
+        if (candidate.availableAtMs > observedAtMs) continue
+        const crypto = isCryptoMarketFeature(candidate.value)
+        if (!crypto && candidate.value.material.sessionDate !== request.sessionDate) continue
+        const candidateStartMs = rollingWindowStartMs(candidate.value)
         if (
-          candidate.availableAtMs > observedAtMs ||
-          (!isCryptoMarketFeature(candidate.value) && candidate.value.material.sessionDate !== request.sessionDate) ||
-          (isCryptoMarketFeature(candidate.value)
-            ? rollingWindowStartMs(candidate.value) < Date.parse(request.rangeStartAt)
-            : rollingWindowStartMs(candidate.value) !== expectedEquityFeatureStartMs) ||
-          candidate.value.material.windowEndMs !== Date.parse(request.rangeEndAt)
+          (crypto ? candidateStartMs < rangeStartMs : candidateStartMs !== expectedEquityFeatureStartMs) ||
+          candidate.value.material.windowEndMs !== rangeEndMs
         )
           continue
+        const candidateStart = millisecondsAsNanos(candidateStartMs)
         const matches = yield* nativeFeatureMatchesBars(
           candidate.value,
           bars
-            .filter(
-              (entry) =>
-                intradayInstantNanos(entry.value.eventAt) >= BigInt(rollingWindowStartMs(candidate.value)) * 1_000_000n,
-            )
+            .filter((entry) => intradayInstantNanos(entry.value.eventAt) >= candidateStart)
             .map((entry) => entry.value),
         ).pipe(Result.mapError((cause) => failure('identity', 'Streaming feature inputs failed verification', cause)))
         if (!matches) continue
@@ -388,18 +388,17 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
           }),
         )
     }
-    const bars = entries
-      .map((entry) => entry.value)
-      .filter((value): value is IntradayBar => 'open' in value)
-      .toSorted(compareRecords)
-    const quotes = entries
-      .map((entry) => entry.value)
-      .filter((value): value is IntradayQuote => 'bidPrice' in value)
-      .toSorted(compareRecords)
-    const trades = entries
-      .map((entry) => entry.value)
-      .filter((value): value is IntradayTrade => 'price' in value)
-      .toSorted(compareRecords)
+    const bars: IntradayBar[] = []
+    const quotes: IntradayQuote[] = []
+    const trades: IntradayTrade[] = []
+    for (const { value } of entries) {
+      if ('open' in value) bars.push(value)
+      if ('bidPrice' in value) quotes.push(value)
+      if ('price' in value) trades.push(value)
+    }
+    bars.sort(compareRecords)
+    quotes.sort(compareRecords)
+    trades.sort(compareRecords)
     yield* validateSourceTopics(request, bars, quotes, trades)
     yield* validateIdentity(request, bars, request.rangeEndAt, false, undefined, marketFeatureClockSkewAllowanceMs)
     yield* validateIdentity(
@@ -411,15 +410,17 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       marketFeatureClockSkewAllowanceMs,
     )
     yield* validateBarStructure(request, bars, marketFeatureClockSkewAllowanceMs)
-    yield* validateIdentity(
-      request,
-      barPublications.map((entry) => entry.value),
-      request.rangeEndAt,
-      false,
-      undefined,
-      marketFeatureClockSkewAllowanceMs,
-    )
-    yield* validateBarStructure(request, publicationBars, marketFeatureClockSkewAllowanceMs)
+    if (barPublications.length > 0) {
+      yield* validateIdentity(
+        request,
+        barPublications.map((entry) => entry.value),
+        request.rangeEndAt,
+        false,
+        undefined,
+        marketFeatureClockSkewAllowanceMs,
+      )
+      yield* validateBarStructure(request, publicationBars, marketFeatureClockSkewAllowanceMs)
+    }
     const availability = yield* candidateAvailability(
       request,
       publicationBars,
@@ -463,7 +464,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
               request.candidateEvidencePolicy === undefined
                 ? symbols.filter((symbol) => !excluded.has(symbol))
                 : symbols,
-              Date.parse(request.rangeEndAt),
+              rangeEndMs,
               observedAtMs,
             ),
       bars,

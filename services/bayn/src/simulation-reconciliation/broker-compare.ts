@@ -11,7 +11,7 @@ import {
 } from './broker-account-comparison'
 import {
   canonicalHash,
-  indexUnique,
+  indexUniqueMap,
   type ReconciliationComparison,
   type ReconciliationDecision,
   type ReconciliationSnapshot,
@@ -46,7 +46,7 @@ export const compareReconciliation = (
         left.discrepancyId < right.discrepancyId ? -1 : left.discrepancyId > right.discrepancyId ? 1 : 0,
       )
       return pipe(
-        indexUnique(ordered, (value) => value.discrepancyId, 'discrepancy'),
+        indexUniqueMap(ordered, (value) => value.discrepancyId, 'discrepancy'),
         Result.flatMap(() =>
           ordered.length === 0
             ? Result.succeed(snapshot.stateHash)
