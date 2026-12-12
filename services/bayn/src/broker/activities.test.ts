@@ -253,7 +253,7 @@ test('property: replayed fee and trade deliveries cannot multiply or satisfy dis
       fc.array(
         fc.record({
           cents: fc.integer({ min: 1, max: 10 }),
-          date: fc.constantFrom(...['2026-11-19', '2026-11-20', '2026-11-21'] as const),
+          date: fc.constantFrom(...(['2026-11-19', '2026-11-20', '2026-11-21'] as const)),
           posted: fc.boolean(),
         }),
         { minLength: 1, maxLength: 12 },

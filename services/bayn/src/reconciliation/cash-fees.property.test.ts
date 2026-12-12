@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { Effect, Result } from 'effect'
+import { Cause, Effect, Result } from 'effect'
 import fc from 'fast-check'
 
 import { pendingPostedCashFeeCount } from '../accounting/broker-fees'
@@ -10,6 +10,8 @@ import { requireSettledCashFees } from '../broker/alpaca/observed-snapshot'
 import { planAccountingReceipt } from '../db/execution-store/decisions'
 import { AccountStatus, DiscrepancyKind, OrderSide, ReconciliationStatus, type Fill } from '../execution/contracts'
 import { sha256 } from '../hash'
+import { quantityScale } from '../quantity'
+import { decideContainment } from '../simulation-reconciliation/broker-containment'
 import { checkProperty } from '../testing/property-test-support'
 import { compareOpeningCash, decideReconciliation } from './algebra'
 
@@ -20,7 +22,7 @@ const fee = fc.oneof(fc.constantFrom(0n, 1n, cent - 1n, cent, cent + 1n), fc.big
 const cohort = fc.array(
   fc.record({
     debit: fee,
-    date: fc.constantFrom(...['2026-12-09', '2026-12-10', '2026-12-11'] as const),
+    date: fc.constantFrom(...(['2026-12-09', '2026-12-10', '2026-12-11'] as const)),
     settled: fc.boolean(),
     order: fc.integer(),
   }),
@@ -45,7 +47,7 @@ const roundTrip = (parts: readonly { shares: number; price: bigint }[]) => {
       clientOrderId: side,
       symbol: 'AAPL',
       side,
-      quantityAtoms: String(BigInt(shares) * 1_000_000_000n),
+      quantityAtoms: String(BigInt(shares) * quantityScale),
       priceAtoms: String(price * 1000n),
       feeMicros: '0',
       occurredAt: new Date(Date.parse('2026-12-09T15:00:00Z') + index * 1000).toISOString(),
@@ -188,10 +190,12 @@ test('property: only the exact posted regulatory cohort can defer cash reconcili
         if (count > 0) {
           expect(before.discrepancies.map((d) => d.kind)).toEqual([DiscrepancyKind.Cash])
           // Settlement lag must block trading without recording a false EXACT or a discrepancy kill.
-          expect(Effect.runSync(Effect.flip(requireSettledCashFees({ pendingCashFeeCount: count })))).toMatchObject({
+          const waiting = Effect.runSync(Effect.flip(requireSettledCashFees({ pendingCashFeeCount: count })))
+          expect(waiting).toMatchObject({
             observationFailure: 'CASH_FEES_PENDING',
             retryable: true,
           })
+          expect(decideContainment(Cause.fail(waiting))).toEqual({ _tag: 'PreserveAuthority' })
           expect(pendingPostedCashFeeCount(fees, [...pending, pending[0]!], delta)).toBe(0)
           expect(pendingPostedCashFeeCount([...fees, fees[0]!], pending, delta)).toBe(0)
           expect(

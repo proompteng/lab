@@ -23,7 +23,7 @@ import {
 } from '../execution/breakeven-ratchet'
 import { OrderSide } from '../execution/contracts'
 import { decidePositionProtection, type ProtectionOrderState } from '../execution/position-protection'
-import { sha256 } from '../hash'
+import { canonicalJsonV1Result, sha256 } from '../hash'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { JevPurpose, jevManagedExitPlan } from '../jev/portfolio'
 import { quantityScale } from '../quantity'
@@ -164,7 +164,6 @@ const runSession = (shares: number, partialEntry: boolean, steps: Iterable<fc.As
     const expected = { protection, symbol: original.symbol, quantityAtoms }
     const events = new Map<string, EventRow>()
     const audit: RatchetedStopLineageStep[] = []
-    let replacement: Order | undefined
     let tracker = makeRatchetedStopLineageTracker()
     let parentId = ''
     let now = start
@@ -195,6 +194,7 @@ const runSession = (shares: number, partialEntry: boolean, steps: Iterable<fc.As
         expect(resting.status).toBe(OrderStatus.New)
         expect(resting.brokerOrderId).toBe(stops[0]?.order.brokerOrderId)
         // The broker supplies live quantities/status; PATCH changes only identity and price terms.
+        const replacement = priorLineage?.steps.at(-1)?.replacementStop
         const stop =
           replacement === undefined
             ? resting
@@ -280,7 +280,6 @@ const runSession = (shares: number, partialEntry: boolean, steps: Iterable<fc.As
             true,
           )
           tracker.recordReplacement(parentId, step)
-          replacement = outcome.receipt.replacementStop
           audit.push(step)
           model.tightened = true
         }
@@ -372,6 +371,7 @@ const runSession = (shares: number, partialEntry: boolean, steps: Iterable<fc.As
             }
             case 'restart': {
               const checkpoint = yield* broker.checkpoint
+              const before = Result.getOrThrow(canonicalJsonV1Result((yield* observe(false))?.parent ?? null))
               broker = yield* makeReplayBroker({
                 ...config,
                 restoreCheckpoint: { value: structuredClone(checkpoint), expectedHash: checkpoint.checkpointHash },
@@ -379,6 +379,7 @@ const runSession = (shares: number, partialEntry: boolean, steps: Iterable<fc.As
               expect(JSON.stringify(yield* broker.checkpoint)).toBe(JSON.stringify(checkpoint))
               tracker = makeRatchetedStopLineageTracker()
               for (const step of structuredClone(audit)) tracker.recordReplacement(parentId, step)
+              expect(Result.getOrThrow(canonicalJsonV1Result((yield* observe(false))?.parent ?? null))).toBe(before)
               break
             }
             case 'flatten': {
@@ -414,6 +415,7 @@ const runSession = (shares: number, partialEntry: boolean, steps: Iterable<fc.As
           const fees = state.fees.reduce((sum, f) => sum + BigInt(f.netAmountMicros), 0n)
           expect(BigInt(state.ledger.cashMicros)).toBe(model.grossCash + fees)
           expect(tracker.lineageFor(parentId)?.steps ?? []).toEqual(audit)
+          expect(tracker.replacedStopIds()).toEqual(new Set(audit.map((step) => step.priorStop.brokerOrderId)))
           const live = yield* observe(false)
           if (live !== null)
             expect(live.stop.stopPriceMicros).toBe(model.tightened ? '100000000' : terms.stopPriceMicros)

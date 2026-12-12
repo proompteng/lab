@@ -836,7 +836,10 @@ export const executeProtectionGroupBreakevenRatchet = (
     }
 
     if (!isActiveWorkingOrderStatus(activeStopLeg.status) || !isActiveWorkingOrderStatus(profitLeg.status)) {
-      return abortRatchet('UNVERIFIED_PROTECTION_GROUP', 'both protection legs must still be working before replacement')
+      return abortRatchet(
+        'UNVERIFIED_PROTECTION_GROUP',
+        'both protection legs must still be working before replacement',
+      )
     }
 
     if (!hasFreshValidQuote(input.marketQuote, input.observedAt, config.maxQuoteAgeMs)) {
