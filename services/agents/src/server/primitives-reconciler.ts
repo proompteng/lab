@@ -1,4 +1,5 @@
 import { isRuntimeTestEnv } from './agents-controller/runtime-config'
+import { projectAgentRun } from './agent-run-projection'
 import { readDeliveryIdLabel } from './agent-resource-labels'
 import { resolvePrimitivesReconcilerConfig } from './controller-runtime-config'
 import { resolveBooleanFeatureToggle } from './feature-flags'
@@ -137,9 +138,8 @@ const resolveDeliveryId = (resource: Record<string, unknown>) => {
 
 const reconcileAgentRunItem = async (
   item: Record<string, unknown>,
-  _namespace: string,
   store: ReturnType<typeof createPrimitivesStore>,
-  _kube: ReturnType<typeof createKubernetesClient>,
+  deleted = false,
 ) => {
   try {
     const metadata = asRecord(item.metadata) ?? {}
@@ -149,15 +149,14 @@ const reconcileAgentRunItem = async (
     const status = extractAgentRunStatus(item)
     const runtimeType =
       asString(readNested(status.runtimeRef ?? {}, ['type'])) ?? asString(readNested(item, ['spec', 'runtime', 'type']))
-    const provider =
-      runtimeType === 'temporal' || runtimeType === 'custom' ? runtimeType : runtimeType ? 'workflow' : 'workflow'
+    const provider = runtimeType === 'temporal' || runtimeType === 'custom' ? runtimeType : 'workflow'
 
     let record = deliveryId ? await store.getAgentRunByDeliveryId(deliveryId) : null
     if (!record && externalRunId) {
       record = await store.getAgentRunByExternalRunId(externalRunId)
     }
 
-    if (!record && deliveryId && agentName) {
+    if (!record && !deleted && deliveryId && agentName && asString(metadata.uid)) {
       record = await store.createAgentRun({
         agentName,
         deliveryId,
@@ -170,17 +169,14 @@ const reconcileAgentRunItem = async (
 
     if (!record) return
 
-    const payload = {
-      ...normalizePayload(record.payload),
-      resource: item,
-      status,
-    }
-
+    const decision = projectAgentRun(record, { kind: deleted ? 'Deleted' : 'Observed', resource: item })
+    if (decision.kind === 'Conflict') throw new Error(decision.message)
+    if (decision.kind === 'Retain') return
     await store.updateAgentRunDetails({
       id: record.id,
-      status: status.phase,
-      externalRunId: externalRunId ?? record.externalRunId ?? null,
-      payload,
+      status: decision.status,
+      externalRunId: externalRunId ?? record.externalRunId,
+      payload: decision.kind === 'StatusOnly' ? undefined : { resource: item, status },
     })
   } catch (error) {
     console.warn('[agents] failed to reconcile agent run', error)
@@ -193,9 +189,28 @@ const reconcileAgentRuns = async (
   kube: ReturnType<typeof createKubernetesClient>,
 ) => {
   const response = await kube.list(RESOURCE_MAP.AgentRun, namespace)
-  const items = Array.isArray(response.items) ? (response.items as Record<string, unknown>[]) : []
-  for (const item of items) {
-    await reconcileAgentRunItem(item, namespace, store, kube)
+  if (!Array.isArray(response.items)) return
+  const seen = new Set<string>()
+  for (const item of response.items) {
+    const uid = asString(readNested(item, ['metadata', 'uid']))
+    if (!uid || !asString(readNested(item, ['metadata', 'name']))) return
+    seen.add(uid)
+    await reconcileAgentRunItem(item, store)
+  }
+  if (asString(readNested(response, ['metadata', 'continue']))) return
+  for (const run of await store.listUnsettledAgentRuns(namespace)) {
+    const uid = asString(readNested(run.payload, ['resource', 'metadata', 'uid']))
+    if (!uid || seen.has(uid) || !run.externalRunId) continue
+    try {
+      const live = await kube.get(RESOURCE_MAP.AgentRun, run.externalRunId, namespace)
+      if (live !== null) continue
+      const decision = projectAgentRun(run, { kind: 'Missing' })
+      if (decision.kind === 'Conflict') throw new Error(decision.message)
+      if (decision.kind === 'StatusOnly' && decision.status !== run.status)
+        await store.updateAgentRunDetails({ id: run.id, status: decision.status })
+    } catch (error) {
+      console.warn('[agents] failed to verify missing AgentRun', run.id, error)
+    }
   }
 }
 
@@ -322,8 +337,8 @@ export const startPrimitivesReconciler = () => {
           namespace,
           onEvent: (event) => {
             const resource = asRecord(event.object)
-            if (!resource || event.type === 'DELETED') return
-            enqueueNamespaceTask(namespace, () => reconcileAgentRunItem(resource, namespace, store, kube))
+            if (!resource) return
+            enqueueNamespaceTask(namespace, () => reconcileAgentRunItem(resource, store, event.type === 'DELETED'))
           },
           onError: (error) => console.warn('[agents] primitives agent run watch failed', error),
         }),
@@ -394,5 +409,7 @@ export const getPrimitivesReconcilerHealth = (): PrimitivesReconcilerHealthState
 }
 
 export const __test = {
+  reconcileAgentRuns,
+  reconcileAgentRunItem,
   resolveDeliveryId,
 }

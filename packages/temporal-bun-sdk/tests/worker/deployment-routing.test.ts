@@ -161,3 +161,47 @@ test('worker routing resolves deployment name and propagation state explicitly',
   expect(isRoutingUpdateComplete(deployment('bumba@new', 1))).toBe(false)
   expect(isTransientRoutingAlignmentError(new Error('permission denied'))).toBe(false)
 })
+
+test('cancellation while describing prevents a late routing mutation', async () => {
+  const controller = new AbortController()
+  const reason = new Error('draining')
+  let writes = 0
+  let signal: AbortSignal | undefined
+  const alignment = alignWorkerDeploymentRouting(config, {
+    signal: controller.signal,
+    deployments: {
+      describeWorkerDeployment: async (_, options) => {
+        signal = options?.signal
+        controller.abort(reason)
+        return deployment('bumba@old', RoutingConfigUpdateState.COMPLETED)
+      },
+      setWorkerDeploymentCurrentVersion: async () => {
+        writes++
+        throw new Error('unexpected routing mutation')
+      },
+    },
+  })
+  await expect(alignment).rejects.toBe(reason)
+  expect(signal).toBe(controller.signal)
+  expect(writes).toBe(0)
+})
+
+test('drain interrupts the propagation wait without starting another RPC', async () => {
+  const controller = new AbortController()
+  let calls = 0
+  const alignment = alignWorkerDeploymentRouting(config, {
+    signal: controller.signal,
+    pollIntervalMs: 30_000,
+    deployments: {
+      describeWorkerDeployment: async () => {
+        calls++
+        return deployment('bumba@new', RoutingConfigUpdateState.IN_PROGRESS)
+      },
+      setWorkerDeploymentCurrentVersion: async () => { throw new Error('unexpected routing mutation') },
+    },
+  })
+  await Bun.sleep(0)
+  controller.abort()
+  await expect(alignment).rejects.toBe(controller.signal.reason)
+  expect(calls).toBe(1)
+})

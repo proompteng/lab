@@ -224,6 +224,42 @@ fn failure_status(microvm: &MicroVM, error: &anyhow::Error) -> MicroVMStatus {
     status
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeIntent {
+    Remove,
+    CompleteIdleStop,
+    Run,
+    Resume,
+    Pause,
+    StopAfterSleep,
+    Sleep,
+}
+
+fn runtime_intent(
+    vm: &MicroVM,
+    authority: &crate::ofz::proto::GetWorkspaceStateResponse,
+) -> RuntimeIntent {
+    use RuntimeIntent::*;
+    let same_epoch = authority.runtime_epoch == vm.spec.runtime_epoch;
+    if matches!(authority.state.as_str(), "removing" | "removed") {
+        Remove
+    } else if same_epoch && authority.running && crate::activity::has_idle_sleep_claim(vm) {
+        CompleteIdleStop
+    } else if authority.runtime_allowed {
+        if same_epoch && vm.spec.desired_state == MicroVMDesiredState::Running {
+            Run
+        } else {
+            Resume
+        }
+    } else if !authority.running {
+        Sleep
+    } else if authority.state == "active" {
+        Pause
+    } else {
+        StopAfterSleep
+    }
+}
+
 pub async fn converge(
     context: &ControllerContext,
     microvm: &MicroVM,
@@ -285,35 +321,23 @@ pub async fn converge(
             && authority.reservation_id == microvm.spec.reservation_id,
         "Ofz retained-home binding changed"
     );
-    if matches!(authority.state.as_str(), "removing" | "removed") {
-        leadership.fence()?;
-        api.delete(
-            &microvm.name_any(),
-            &DeleteParams {
-                preconditions: Some(Preconditions {
-                    uid: microvm.uid(),
-                    resource_version: microvm.resource_version(),
-                }),
-                ..Default::default()
-            },
-        )
-        .await?;
-        return api.get(&microvm.name_any()).await.map_err(Into::into);
-    }
-    if crate::activity::has_idle_sleep_claim(&microvm)
-        && authority.runtime_epoch == microvm.spec.runtime_epoch
-        && authority.running
-    {
-        leadership.fence()?;
-        authorization.stop_runtime(&microvm).await?;
-        return api.get(&microvm.name_any()).await.map_err(Into::into);
-    }
-    let authorization_paused =
-        authority.running && authority.state == "active" && !authority.runtime_allowed;
-    let desired = if authority.runtime_allowed {
-        MicroVMDesiredState::Running
-    } else {
-        MicroVMDesiredState::Sleeping
+    let intent = runtime_intent(&microvm, &authority);
+    let desired = match intent {
+        RuntimeIntent::Remove => {
+            leadership.fence()?;
+            api.delete(&microvm.name_any(), &delete_metadata(&microvm.metadata)?)
+                .await?;
+            return api.get(&microvm.name_any()).await.map_err(Into::into);
+        }
+        RuntimeIntent::CompleteIdleStop => {
+            leadership.fence()?;
+            authorization.stop_runtime(&microvm).await?;
+            return api.get(&microvm.name_any()).await.map_err(Into::into);
+        }
+        RuntimeIntent::Run | RuntimeIntent::Resume => MicroVMDesiredState::Running,
+        RuntimeIntent::Sleep | RuntimeIntent::Pause | RuntimeIntent::StopAfterSleep => {
+            MicroVMDesiredState::Sleeping
+        }
     };
     let microvm = if microvm.spec.desired_state != desired
         || microvm.spec.runtime_epoch != authority.runtime_epoch
@@ -330,23 +354,17 @@ pub async fn converge(
             "spec": {"desiredState": desired, "runtimeEpoch": authority.runtime_epoch,
                     "policyVersion": authority.policy_version, "ownerHash": authority.owner_id},
         });
-        if desired == MicroVMDesiredState::Running
-            && (microvm.spec.desired_state != MicroVMDesiredState::Running
-                || microvm.spec.runtime_epoch != authority.runtime_epoch)
-            && microvm
+        if intent == RuntimeIntent::Resume {
+            if microvm
                 .metadata
                 .annotations
                 .as_ref()
                 .and_then(|a| a.get(crate::activity::ACTIVE_RUN_ANNOTATION))
                 .is_some_and(|value| crate::activity::is_idle_sleep_claim(value))
-        {
-            patch["metadata"]["annotations"][crate::activity::ACTIVE_RUN_ANNOTATION] =
-                serde_json::Value::Null;
-        }
-        if desired == MicroVMDesiredState::Running
-            && (microvm.spec.desired_state != desired
-                || microvm.spec.runtime_epoch != authority.runtime_epoch)
-        {
+            {
+                patch["metadata"]["annotations"][crate::activity::ACTIVE_RUN_ANNOTATION] =
+                    serde_json::Value::Null;
+            }
             let now = Utc::now();
             patch["spec"]["idleDeadline"] = json!(
                 (now + chrono::Duration::minutes(i64::from(
@@ -536,10 +554,7 @@ pub async fn converge(
             }
         }
     };
-    if microvm.spec.desired_state == MicroVMDesiredState::Sleeping
-        && authority.running
-        && !authorization_paused
-    {
+    if intent == RuntimeIntent::StopAfterSleep {
         leadership.fence()?;
         authorization.stop_runtime(&microvm).await?;
     }
@@ -550,7 +565,7 @@ pub async fn converge(
         &microvm,
         leadership,
         !cold_recovery,
-        |current| status_for(current, &pod, &state.state, authorization_paused),
+        |current| status_for(current, &pod, &state.state, intent == RuntimeIntent::Pause),
     )
     .await
 }
@@ -2712,6 +2727,41 @@ mod tests {
         (lease, pod)
     }
 
+    #[test]
+    fn runtime_intent_respects_authority_and_idle_claim_epochs() {
+        use RuntimeIntent::*;
+        let mut vm = agent();
+        let mut authority = crate::ofz::proto::GetWorkspaceStateResponse {
+            runtime_epoch: vm.spec.runtime_epoch.clone(),
+            state: "active".into(),
+            running: true,
+            runtime_allowed: true,
+            ..Default::default()
+        };
+        assert_eq!(runtime_intent(&vm, &authority), Run);
+        vm.spec.desired_state = MicroVMDesiredState::Sleeping;
+        assert_eq!(runtime_intent(&vm, &authority), Resume);
+        vm.spec.desired_state = MicroVMDesiredState::Running;
+        let claim = format!("idle-sleep/{}", vm.spec.runtime_epoch);
+        vm.annotations_mut()
+            .insert(crate::activity::ACTIVE_RUN_ANNOTATION.into(), claim);
+        assert_eq!(runtime_intent(&vm, &authority), CompleteIdleStop);
+        authority.runtime_epoch = "next".into();
+        assert_eq!(runtime_intent(&vm, &authority), Resume);
+        authority.runtime_allowed = false;
+        assert_eq!(runtime_intent(&vm, &authority), Pause);
+        authority.state = "quarantined".into();
+        assert_eq!(runtime_intent(&vm, &authority), StopAfterSleep);
+        authority.running = false;
+        assert_eq!(runtime_intent(&vm, &authority), Sleep);
+        authority.running = true;
+        authority.runtime_epoch = vm.spec.runtime_epoch.clone();
+        for state in ["removing", "removed"] {
+            authority.state = state.into();
+            assert_eq!(runtime_intent(&vm, &authority), Remove);
+        }
+    }
+
     #[tokio::test]
     async fn spare_slot_startup_waits_without_contacting_an_unstarted_supervisor() {
         for status in [
@@ -4617,7 +4667,7 @@ mod tests {
         microvm.metadata.generation = Some(2);
         microvm.annotations_mut().insert(
             crate::activity::ACTIVE_RUN_ANNOTATION.into(),
-            "idle-sleep:stale".into(),
+            "idle-sleep/stale".into(),
         );
         microvm.status = Some(MicroVMStatus {
             phase: MicroVMPhase::Sleeping,
