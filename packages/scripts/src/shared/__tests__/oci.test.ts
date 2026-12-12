@@ -110,12 +110,6 @@ const torghutImageBuildersScript = readRepoFile('packages/scripts/src/torghut/im
 const torghutWsBuildScript = readRepoFile('packages/scripts/src/torghut/build-ws-image.ts')
 const torghutTaBuildScript = readRepoFile('packages/scripts/src/torghut/build-ta-image.ts')
 const torghutHyperliquidFeedBuildScript = readRepoFile('packages/scripts/src/torghut/build-hyperliquid-feed-image.ts')
-const torghutUpdateScripts = [
-  readRepoFile('packages/scripts/src/torghut/update-manifests.ts'),
-  readRepoFile('packages/scripts/src/torghut/update-ta-manifest.ts'),
-  readRepoFile('packages/scripts/src/torghut/update-ws-manifest.ts'),
-  readRepoFile('packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts'),
-]
 const productBuildScripts = [
   readRepoFile('packages/scripts/src/app/build-image.ts'),
   readRepoFile('packages/scripts/src/docs/build-image.ts'),
@@ -864,7 +858,7 @@ describe('native OCI build workflows', () => {
     expect(symphonyCiWorkflow).not.toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
     expect(torghutCiWorkflow).not.toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
     expect(agentsCiWorkflow).not.toContain("- 'package.json'")
-    expect(torghutCiWorkflow).not.toContain("- 'packages/scripts/src/shared/oci-digest.ts'")
+    expect(torghutCiWorkflow).not.toContain('oci-digest')
   })
 
   it('passes only the existing tailnet credentials to Agents CI', () => {
@@ -1700,7 +1694,18 @@ ${prepare}`,
     expect(agentsDeployScript).toContain('runnerRepository')
     expect(agentsDeployScript).toContain('agents-codex-runner-image')
     expect(agentsDeployScript).not.toContain('readRunnerImagePin')
-    for (const command of ['deploy-service', 'deploy-ta', 'deploy-agentruns']) {
+    for (const command of [
+      'deploy-service',
+      'deploy-ta',
+      'deploy-agentruns',
+      'source-ci',
+      'update-manifests',
+      'update-ta-manifest',
+      'update-ws-manifest',
+      'update-notebook-manifest',
+      'update-hyperliquid-feed-manifest',
+      'generate-whitepaper-replay-workflows',
+    ]) {
       expect(repoFileExists(`packages/scripts/src/torghut/${command}.ts`)).toBe(false)
     }
     expect(torghutBuildScript).toContain("from './image-builders'")
@@ -1710,13 +1715,6 @@ ${prepare}`,
     expect(torghutTaBuildScript).toContain("buildTorghutImage('ta'")
     expect(torghutHyperliquidFeedBuildScript).toContain("from './image-builders'")
     expect(torghutHyperliquidFeedBuildScript).toContain("buildTorghutImage('hyperliquid-feed'")
-
-    for (const script of torghutUpdateScripts) {
-      expect(script).not.toContain("from '../shared/docker'")
-      expect(script).not.toContain('inspectImageDigest')
-      expect(script).toContain("from '../shared/oci-digest'")
-      expect(script).toContain('inspectOciImageDigest')
-    }
 
     expect(nixOciDeployScript).toContain("await run('nix', ['build', `.#${packageAttr}`")
     expect(nixOciDeployScript).toContain("await run('nix', pushArgs")
