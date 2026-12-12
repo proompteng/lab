@@ -5,6 +5,8 @@ import { priorSessions, sleeves, type IntradayTape, type Panel } from './model'
 import { crossAssetCatchup } from './sleeves/cross-asset-catchup'
 import { openingHourMomentum } from './sleeves/opening-hour-momentum'
 
+const isPositiveFinite = (value: number) => Number.isFinite(value) && value > 0
+
 const checkPanel = (panel: Panel, count: number) => {
   for (const bars of Object.values(panel)) {
     if (bars == null) continue
@@ -13,7 +15,12 @@ const checkPanel = (panel: Panel, count: number) => {
       if (bar == null) continue
       const { open, high, low, close, volume, vwap } = bar
       if (
-        ![open, high, low, close, volume, vwap].every((x) => Number.isFinite(x) && x > 0) ||
+        !isPositiveFinite(open) ||
+        !isPositiveFinite(high) ||
+        !isPositiveFinite(low) ||
+        !isPositiveFinite(close) ||
+        !isPositiveFinite(volume) ||
+        !isPositiveFinite(vwap) ||
         low > Math.min(open, close, vwap) ||
         high < Math.max(open, close, vwap)
       )
