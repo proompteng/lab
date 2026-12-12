@@ -45,6 +45,16 @@ describe.skipIf(!databaseUrl)('AgentRun updates on PostgreSQL', () => {
       payload: { resource: { metadata: { uid: 'original-uid' }, status: { phase: 'Running' } } },
     })
 
+  it('scopes partial updates and repeated resource UIDs to one projection', async () => {
+    const target = await seed()
+    const other = await seed()
+    await store.updateAgentRunDetails({ id: target.id, status: 'Unknown' })
+    expect(await store.getAgentRunById(other.id)).toEqual(other)
+    await store.updateAgentRunDetails({ id: target.id, status: 'Failed', payload: target.payload })
+    expect(await store.getAgentRunById(other.id)).toEqual(other)
+    expect(await store.getAgentRunById(target.id)).toMatchObject({ status: 'Failed' })
+  })
+
   it('preserves cancellation against a projection writer with an older snapshot', async () => {
     const run = await seed()
     const cancellation = { requestedAt: '2026-11-01T00:00:00Z', uid: 'original-uid' }
