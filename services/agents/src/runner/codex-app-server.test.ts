@@ -612,6 +612,23 @@ describe('codex app-server runner adapter', () => {
       runTurnStream: async (prompt, options) => {
         prompts.push(prompt)
         createdClients.at(-1)?.onNotification?.({
+          method: 'item/completed',
+          params: {
+            threadId: 'thread-1',
+            turnId: 'turn-1',
+            item: {
+              id: 'colab-1',
+              type: 'mcpToolCall',
+              server: 'colab',
+              tool: 'execute_code',
+              arguments: { code: 'private-code' },
+              status: 'failed',
+              durationMs: 15,
+              error: { message: 'RATE_LIMITED Authorization: Bearer private-token' },
+            },
+          },
+        })
+        createdClients.at(-1)?.onNotification?.({
           method: 'item/agentMessage/delta',
           params: { threadId: 'thread-1', turnId: 'turn-1', delta: 'done' },
         })
@@ -714,11 +731,19 @@ describe('codex app-server runner adapter', () => {
       ],
     })
     expect(await readFile(logPath, 'utf8')).toContain('"delta":"done"')
-    expect(JSON.parse(await readFile(join(dir, 'result.json'), 'utf8'))).toMatchObject({
+    const result = await readFile(join(dir, 'result.json'), 'utf8')
+    expect(result + JSON.stringify(status)).not.toMatch(/private-code|private-token/)
+    expect(JSON.parse(result)).toMatchObject({
       threadId: 'thread-1',
       turnId: 'turn-1',
       responseText: 'done',
       responseTruncated: false,
+      trajectory: {
+        consecutiveToolErrors: 1,
+        toolStats: [
+          { tool: 'colab/execute_code', calls: 1, errors: 1, maxDurationMs: 15, lastErrorCode: 'RATE_LIMITED' },
+        ],
+      },
     })
   })
 
