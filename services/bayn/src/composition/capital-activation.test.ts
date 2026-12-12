@@ -30,6 +30,7 @@ import { CapitalActivationReconciliationNotExact, OperationalError } from '../er
 import type { ReconciledBrokerState } from '../simulation-reconciliation/broker-model'
 import { canonicalHashV1Result } from '../hash'
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { makeHeldObserveCycleDriver, makeRebindingCycleDriver } from './generation-cycle'
 import {
   configuredCapitalActivation,
   readBoundCapitalActivationGeneration,
@@ -124,6 +125,20 @@ const generation = (mandate: ResearchCapitalActivationRequest, previousGeneratio
     }),
   )
 }
+
+const sentinelRiskPolicyHash = () =>
+  Result.getOrThrow(
+    canonicalHashV1Result(
+      Result.getOrThrow(
+        makeExecutionRiskPolicy(
+          '00000000-0000-4000-8000-000000000001',
+          fixtureRuntime.definition.parameters.universe,
+          BrokerEnvironment.Sandbox,
+          true,
+        ),
+      ),
+    ),
+  )
 
 test('a compatible sealed request cannot label a durable generation created by another request', async () => {
   const policy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe))
@@ -238,10 +253,16 @@ test('validates both exact sandbox mandate policies while rejecting an unknown h
   const unknown = await Effect.runPromise(
     validateResearchCapitalRiskPolicy(plan(), request({}, 'f'.repeat(64))).pipe(Effect.result),
   )
-  expect(Result.isFailure(unknown) && unknown.failure.message).toBe('source-controlled capital risk policy is invalid')
+  expect(Result.isFailure(unknown)).toBe(true)
+  if (Result.isFailure(unknown)) {
+    expect(unknown.failure.message).toBe('source-controlled capital risk policy is invalid')
+    expect(unknown.failure.cause).toMatchObject({
+      message: 'bound execution risk policy is not approved for this broker environment',
+    })
+  }
 })
 
-test('held OBSERVE rejects the image build contract used as a broker policy', async () => {
+test('held OBSERVE records a rejected build contract while strict capital validation rejects it', async () => {
   const placeholder = Result.getOrThrow(
     makeExecutionRiskPolicy(
       'build-contract',
@@ -256,7 +277,11 @@ test('held OBSERVE rejects the image build contract used as a broker policy', as
   const result = await Effect.runPromise(
     validateHeldObserveCapitalConfiguration(current, configured).pipe(Effect.result),
   )
-  expect(Result.isFailure(result) && result.failure.message).toBe(
+  expect(Result.getOrThrow(result)).toBe('Rejected')
+  const strict = await Effect.runPromise(
+    validateResearchCapitalRiskPolicy(current, configured.request).pipe(Effect.result),
+  )
+  expect(Result.isFailure(strict) && strict.failure.message).toBe(
     'research capital request uses the image build contract risk policy',
   )
 })
@@ -265,13 +290,17 @@ test('rejects malformed sealed content with its configuration reason', () => {
   expect(configuredCapitalActivation(plan('{'))).toEqual(Result.fail('configured capital activation is not valid JSON'))
 })
 
-test.each(['current', 'changed-build', 'changed-lineage', 'unknown-risk', 'continuation'] as const)(
+test.each(['current', 'changed-build', 'changed-lineage', 'unknown-risk', 'sentinel-risk', 'continuation'] as const)(
   'held OBSERVE reconciliation preserves configured capital binding checks (%s)',
   async (binding) => {
     const policy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe))
     const current = request(
       {},
-      binding === 'unknown-risk' ? 'f'.repeat(64) : Result.getOrThrow(canonicalHashV1Result(policy)),
+      binding === 'unknown-risk'
+        ? 'f'.repeat(64)
+        : binding === 'sentinel-risk'
+          ? sentinelRiskPolicyHash()
+          : Result.getOrThrow(canonicalHashV1Result(policy)),
     )
     const currentPlan = plan(JSON.stringify(current))
     const configured = Result.getOrThrow(configuredCapitalActivation(currentPlan))
@@ -311,9 +340,95 @@ test.each(['current', 'changed-build', 'changed-lineage', 'unknown-risk', 'conti
         },
       ).pipe(Effect.result),
     )
-    expect(Result.isSuccess(result)).toBe(binding === 'current')
+    if (binding === 'current') expect(result).toEqual(Result.succeed('Approved'))
+    else if (binding === 'unknown-risk' || binding === 'sentinel-risk')
+      expect(result).toEqual(Result.succeed('Rejected'))
+    else expect(Result.isFailure(result)).toBe(true)
   },
 )
+
+test('a sentinel risk remains blocked during held reconciliation and cannot activate after authority changes', async () => {
+  const current = request({}, sentinelRiskPolicyHash())
+  const currentPlan = plan(JSON.stringify(current))
+  const configured = Result.getOrThrow(configuredCapitalActivation(currentPlan))
+  if (configured === null) throw new Error('fixture lacks a configured mandate')
+  let authority: AuthorityState = {
+    schemaVersion: 'bayn.paper-authority.v1',
+    generationHash: 'b'.repeat(64),
+    maximum: Authority.Observe,
+    effective: Authority.Observe,
+    kill: KillState.Active,
+    reason: `reconciliation discrepancy ${'f'.repeat(64)}`,
+    version: 2,
+    updatedAt: '2026-12-12T07:53:43.000Z',
+  }
+  const initial = authority
+  const steps: string[] = []
+  const readAuthority = Effect.sync(() => authority)
+  const forbidden = Effect.die(
+    'rejected capital risk must not acquire trading, reconcile activation, or change authority',
+  )
+  const store: AuthorityGenerationStoreShape = {
+    readAuthorityState: readAuthority,
+    readResearchAuthorityGeneration: () => forbidden,
+    readOrInitializeObserveAuthority: () => forbidden,
+    readAuthorityGenerationLineage: () => forbidden,
+    ensureAuthorityGeneration: (input) =>
+      Effect.sync(() => {
+        expect(input).toEqual({ generationHash: authority.generationHash, maximum: Authority.Observe })
+        steps.push('validate-current')
+        return authority
+      }),
+  }
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const riskPolicyStatus = yield* validateHeldObserveCapitalConfiguration(currentPlan, configured)
+      expect(riskPolicyStatus).toBe('Rejected')
+      const held = yield* makeHeldObserveCycleDriver({
+        authority,
+        riskPolicyStatus,
+        readAuthority,
+        reconcile: Effect.sync(() => {
+          steps.push('reconcile-held')
+        }),
+        timeoutMs: 30_000,
+        reconciliationIntervalMs: 30_000,
+      })
+      const driver = yield* makeRebindingCycleDriver(
+        held,
+        prepareOrRecoverResearchCapitalActivation(
+          currentPlan,
+          current,
+          null,
+          null,
+          store,
+          { activateResearchCapitalGrant: () => forbidden },
+          forbidden,
+          30_000,
+        ).pipe(Effect.flatMap(() => forbidden)),
+      )
+      expect((yield* driver.advance).observation).toMatchObject({
+        result: 'FAILURE',
+        message:
+          'OBSERVE authority remains held; configured capital risk policy is rejected; broker reconciliation completed without capital activation',
+      })
+      expect(authority).toEqual(initial)
+      // Simulate an external authority change; the held driver must rebind rather than retain its read-only result.
+      authority = { ...authority, kill: KillState.Clear, version: 3 }
+      const changed = authority
+      expect((yield* driver.advance).observation).toMatchObject({
+        result: 'FAILURE',
+        message: 'OBSERVE authority changed; preparing the current authority driver',
+      })
+      const rejected = yield* driver.advance.pipe(Effect.result)
+      expect(Result.isFailure(rejected)).toBe(true)
+      if (Result.isFailure(rejected))
+        expect(rejected.failure.message).toBe('source-controlled capital risk policy is invalid')
+      expect(authority).toEqual(changed)
+      expect(steps).toEqual(['reconcile-held', 'validate-current'])
+    }),
+  )
+})
 
 test('requires a mandate for mutation access while allowing an unconfigured read-only runtime', () => {
   const readOnly = plan()
@@ -433,7 +548,14 @@ test('a cutover mandate rearms through current proof and exact reconciliation be
   const successorHash = Result.getOrThrow(
     executionObserveSuccessorGenerationHash({ previousExecutionGenerationHash: previous.generationHash }),
   )
-  for (const scenario of ['current', 'nonexact', 'stale-build', 'stale-strategy', 'operator-kill'] as const) {
+  for (const scenario of [
+    'current',
+    'nonexact',
+    'stale-build',
+    'stale-strategy',
+    'stale-risk',
+    'operator-kill',
+  ] as const) {
     let authority: AuthorityState = {
       schemaVersion: 'bayn.paper-authority.v1',
       generationHash: previous.generationHash,
@@ -544,7 +666,12 @@ test('a cutover mandate rearms through current proof and exact reconciliation be
         },
       }
     })
-    const candidate = scenario === 'stale-strategy' ? retired : current
+    const candidate =
+      scenario === 'stale-strategy'
+        ? retired
+        : scenario === 'stale-risk'
+          ? request({}, sentinelRiskPolicyHash())
+          : current
     const runtime = plan()
     const candidatePlan =
       scenario === 'stale-build'

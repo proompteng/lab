@@ -1270,7 +1270,10 @@ the exact authority generation and active kill, acquires no capital grant or mut
 pass with a durable reconciliation timer. The deployment hook verifies that completed operational pass; it does not
 assert trading authority. Fresh exact reconciliation alone does not clear the hold. An observed authority change
 rebinds through normal preparation, while the existing incomplete-reconciliation recovery path remains unchanged.
-Invalid strategy, account, build lineage, risk policy, or grant continuation still fails initialization.
+Invalid strategy, account, build lineage, or grant continuation still fails initialization. A rejected capital risk
+policy remains an explicit blocked-pass diagnostic while this held driver reconciles; it grants no trading capability.
+Every fresh activation or rearm still requires strict risk-policy validation before reconciliation or successor-authority
+changes.
 Migration 0086 permits recovery of an OBSERVE successor restricted by an incomplete reconciliation after earlier
 research trading has settled. It requires matching sandbox research ancestry, a fresh exact flat account cut after
 the restriction, terminal intents, no bound active cycle, and no unresolved mutations or open orders. Both the
