@@ -16,6 +16,7 @@ import { runRestateAdvanceWithinTimeout } from '../observe-composition/recovery-
 
 interface HeldObserveCycleInput {
   readonly authority: AuthorityState
+  readonly riskPolicyStatus: 'Approved' | 'Rejected'
   readonly readAuthority: Effect.Effect<AuthorityState, OperationalError>
   readonly reconcile: Effect.Effect<void, OperationalError>
   readonly timeoutMs: number
@@ -62,7 +63,9 @@ export const makeHeldObserveCycleDriver = (input: HeldObserveCycleInput) =>
             failure: 'context',
             message: rebind
               ? 'OBSERVE authority changed; preparing the current authority driver'
-              : 'OBSERVE authority remains held; broker reconciliation completed without capital activation',
+              : input.riskPolicyStatus === 'Rejected'
+                ? 'OBSERVE authority remains held; configured capital risk policy is rejected; broker reconciliation completed without capital activation'
+                : 'OBSERVE authority remains held; broker reconciliation completed without capital activation',
           },
           nextWakeAt: utcInstantFromEpochMillis(Date.parse(observedAt) + (rebind ? 1 : input.reconciliationIntervalMs)),
         } satisfies RecoveryFirstCycleAdvance
