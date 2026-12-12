@@ -211,8 +211,20 @@ impl TicketStore {
         port: u16,
         initial_path: &str,
         initial_fragment: &str,
+        window_id: &str,
     ) -> Result<IssuedTicket, Status> {
-        let id = dns_id(random_token().as_bytes());
+        // A renewal must preserve the origin and WebSocket lease. Never share
+        // cookies or browser storage with another app or workspace incarnation.
+        let context = &principal.context;
+        let identity = format!(
+            "app\0{}\0{}\0{}\0{}\0{}\0{agent_id}\0{port}\0{window_id}",
+            principal.owner_hash,
+            context.session_id,
+            context.workspace_uid,
+            context.runtime_epoch,
+            context.origin,
+        );
+        let id = dns_id(identity.as_bytes());
         self.preview(
             principal,
             agent_id,
@@ -528,10 +540,10 @@ impl TicketStore {
             .map_err(|_| Status::unauthenticated("session required"))?;
         let mut client = self.database.connection().await?;
         let tx = client.transaction().await.map_err(sql_error)?;
-        tx.execute("DELETE FROM tengri.tickets WHERE session_id=$1 AND payload->'principal'->>'owner_hash'=$2 AND (payload->'scope'->>'port')::integer IN ($3,$4)",
-            &[&session,&principal.owner_hash,&(EDITOR_PORT as i32),&(BROWSER_PORT as i32)]).await.map_err(sql_error)?;
-        tx.execute("DELETE FROM tengri.previews WHERE session_id=$1 AND payload->'principal'->>'owner_hash'=$2 AND (payload->>'port')::integer IN ($3,$4)",
-            &[&session,&principal.owner_hash,&(EDITOR_PORT as i32),&(BROWSER_PORT as i32)]).await.map_err(sql_error)?;
+        tx.execute("DELETE FROM tengri.tickets WHERE session_id=$1 AND payload->'principal'->>'owner_hash'=$2 AND payload->'scope'->>'kind'='preview'",
+            &[&session,&principal.owner_hash]).await.map_err(sql_error)?;
+        tx.execute("DELETE FROM tengri.previews WHERE session_id=$1 AND payload->'principal'->>'owner_hash'=$2",
+            &[&session,&principal.owner_hash]).await.map_err(sql_error)?;
         tx.commit().await.map_err(sql_error)?;
         Ok(())
     }

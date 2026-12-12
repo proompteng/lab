@@ -8,37 +8,6 @@ import { repoRoot } from '../../shared/cli'
 
 type JsonRecord = Record<string, unknown>
 
-type ManifestCheck = {
-  path: string
-  selectorPath: Array<string | number>
-}
-
-const torghutArm64ImageChecks: ManifestCheck[] = [
-  { path: 'argocd/applications/torghut/knative-service.yaml', selectorPath: ['spec', 'template', 'spec'] },
-  { path: 'argocd/applications/torghut/knative-service-sim.yaml', selectorPath: ['spec', 'template', 'spec'] },
-  { path: 'argocd/applications/torghut/db-migrations-job.yaml', selectorPath: ['spec', 'template', 'spec'] },
-  {
-    path: 'argocd/applications/torghut/analysis-template-runtime-ready.yaml',
-    selectorPath: ['spec', 'metrics', 0, 'provider', 'job', 'spec', 'template', 'spec'],
-  },
-  {
-    path: 'argocd/applications/torghut/analysis-template-activity.yaml',
-    selectorPath: ['spec', 'metrics', 0, 'provider', 'job', 'spec', 'template', 'spec'],
-  },
-  {
-    path: 'argocd/applications/torghut/analysis-template-teardown-clean.yaml',
-    selectorPath: ['spec', 'metrics', 0, 'provider', 'job', 'spec', 'template', 'spec'],
-  },
-  {
-    path: 'argocd/applications/torghut/analysis-template-artifact-bundle.yaml',
-    selectorPath: ['spec', 'metrics', 0, 'provider', 'job', 'spec', 'template', 'spec'],
-  },
-  {
-    path: 'argocd/applications/torghut/historical-simulation-workflowtemplate.yaml',
-    selectorPath: ['spec', 'templates', 0],
-  },
-]
-
 const getAtPath = (root: unknown, selectorPath: Array<string | number>): JsonRecord => {
   let value = root
   for (const segment of selectorPath) {
@@ -121,42 +90,16 @@ describe('Torghut manifest scheduling', () => {
     expect(getAtPath(deployment, ['spec', 'template', 'spec', 'containers', 0]).name).toBe('torghut-options-archive')
   })
 
-  it('pins arm64-only Torghut image consumers to arm64 nodes', () => {
-    for (const check of torghutArm64ImageChecks) {
-      const manifest = parseManifest(check.path)
-      const podSpec = getAtPath(manifest, check.selectorPath)
-      expect(podSpec.nodeSelector, check.path).toMatchObject({
-        'kubernetes.io/arch': 'arm64',
-      })
+  it('excludes retired trading and simulation workloads from the Torghut application', () => {
+    const application = 'argocd/applications/torghut'
+    for (const path of collectYamlFiles(application)) {
+      if (path.includes('/charts/')) continue
+      const content = readFileSync(join(repoRoot, path), 'utf8')
+      expect(content, path).not.toContain('POSTHOG_')
+      if (path.endsWith('/tigerbeetle-smoke-job.yaml')) continue
+      expect(content, path).not.toMatch(/image:\s*['"]?registry\.ide-newton\.ts\.net\/lab\/torghut[@:]/)
+      expect(content, path).not.toContain('name: torghut-scheduler')
     }
-  })
-
-  it('retains Torghut scheduled failure logs for same-day debugging', () => {
-    const cronJobPaths = [
-      'argocd/applications/torghut/generated-resource-retention-cronjob.yaml',
-      'argocd/applications/torghut/broker-economic-ledger-reconciliation-cronjob.yaml',
-      'argocd/applications/torghut/order-lineage-reconciliation-cronjob.yaml',
-    ]
-
-    let checkedCronJobs = 0
-    for (const path of cronJobPaths) {
-      for (const manifest of parseManifestDocuments(path)) {
-        expect(manifest.kind, path).toBe('CronJob')
-        expect(getAtPath(manifest, ['metadata', 'labels']), path).toMatchObject({
-          'app.kubernetes.io/name': 'torghut',
-        })
-        const spec = getAtPath(manifest, ['spec'])
-        const jobSpec = getAtPath(manifest, ['spec', 'jobTemplate', 'spec'])
-        expect(spec.failedJobsHistoryLimit, path).toBeGreaterThanOrEqual(2)
-        expect(jobSpec.ttlSecondsAfterFinished, path).toBe(86400)
-        expect(typeof jobSpec.backoffLimit, path).toBe('number')
-        expect(jobSpec.backoffLimit, path).toBeGreaterThanOrEqual(0)
-        expect(jobSpec.activeDeadlineSeconds, path).toBeGreaterThan(0)
-        checkedCronJobs += 1
-      }
-    }
-    expect(checkedCronJobs).toBe(3)
-
     const kustomization = parseManifest('argocd/applications/torghut/kustomization.yaml')
     const resources = kustomization.resources
     expect(Array.isArray(resources)).toBe(true)
@@ -287,33 +230,17 @@ describe('Torghut manifest scheduling', () => {
     expect(args).not.toContain('WRITER_TABLES')
   })
 
-  it('bounds Torghut PostSync hook jobs so completed hooks do not become residue', () => {
-    const checks = [
-      {
-        path: 'argocd/applications/torghut/tigerbeetle-smoke-job.yaml',
-        ttlSecondsAfterFinished: 600,
-        backoffLimit: 3,
-        activeDeadlineSeconds: 300,
-      },
-      {
-        path: 'argocd/applications/torghut/whitepapers-bucket-bootstrap-job.yaml',
-        ttlSecondsAfterFinished: 300,
-        backoffLimit: 2,
-        activeDeadlineSeconds: 120,
-      },
-    ]
-
-    for (const check of checks) {
-      const manifest = parseManifest(check.path)
-      const spec = getAtPath(manifest, ['spec'])
-      const annotations = getAtPath(manifest, ['metadata', 'annotations'])
-
-      expect(annotations['argocd.argoproj.io/hook'], check.path).toBe('PostSync')
-      expect(annotations['argocd.argoproj.io/hook-delete-policy'], check.path).toBe('BeforeHookCreation,HookSucceeded')
-      expect(spec.ttlSecondsAfterFinished, check.path).toBe(check.ttlSecondsAfterFinished)
-      expect(spec.backoffLimit, check.path).toBe(check.backoffLimit)
-      expect(spec.activeDeadlineSeconds, check.path).toBe(check.activeDeadlineSeconds)
-    }
+  it('bounds the inactive TigerBeetle recovery smoke job', () => {
+    const manifest = parseManifest('argocd/applications/torghut/tigerbeetle-smoke-job.yaml')
+    expect(getAtPath(manifest, ['metadata', 'annotations'])).toMatchObject({
+      'argocd.argoproj.io/hook': 'PostSync',
+      'argocd.argoproj.io/hook-delete-policy': 'BeforeHookCreation,HookSucceeded',
+    })
+    expect(getAtPath(manifest, ['spec'])).toMatchObject({
+      ttlSecondsAfterFinished: 600,
+      backoffLimit: 3,
+      activeDeadlineSeconds: 300,
+    })
   })
 
   it('bounds Hyperliquid live ClickHouse writes to the readiness-critical feed path', () => {

@@ -506,14 +506,16 @@ before capturing the fresh snapshot required to start execution. The same databa
 with measured request debt in PostgreSQL, so losing the Restate result cannot repeat HTTP or discard outstanding quota.
 The database generation continues to fence publication after mutations and rotation.
 
-When the existing pending-cut query selects a recent same-revision observation, its
-`bayn.broker.observation.fence` span includes three fixed boolean attributes under
-`bayn.broker.observation.pending`: `newer_mutation`, `newer_broker_event`, and
-`newer_notification`. They describe fences matched by that selected row in the pending query's
-database snapshot, not a unique root cause or the earlier admission query's snapshot. More than
-one fence may match. The trace does not prove that subsequent cache materialization succeeded,
-and an empty pending result remains unexplained by these attributes. No identifiers, payloads,
-additional queries, changed admission predicates, or altered error/retry behavior are introduced.
+When admission rejects an observation, one more query checks the latest projection. A fresh observation
+from the same revision can still show a later mutation, broker event or notification. The
+`bayn.broker.observation.fence` span reports all matching flags under `bayn.broker.observation.pending`
+using `newer_mutation`, `newer_broker_event` and `newer_notification`. The reader still verifies the cached
+payload before returning a pending wait.
+
+Otherwise, `NO_ADMISSIBLE_CUT` retains the latest state in its message. The projection can be absent,
+unpublished, incomplete, expired, invalidated, on a different revision or outside the allowed clock bounds.
+An `available` row may have arrived between the two reads or failed a submission check. The second read
+describes its own snapshot. Only a new admission check can authorize further work.
 
 The observation owner's child runtimes share the worker's configured logger and tracer. The capture operation inherits
 the native Restate attempt's trace, allowing scheduling, capture and publication delays to be inspected together. The
@@ -1270,7 +1272,10 @@ the exact authority generation and active kill, acquires no capital grant or mut
 pass with a durable reconciliation timer. The deployment hook verifies that completed operational pass; it does not
 assert trading authority. Fresh exact reconciliation alone does not clear the hold. An observed authority change
 rebinds through normal preparation, while the existing incomplete-reconciliation recovery path remains unchanged.
-Invalid strategy, account, build lineage, risk policy, or grant continuation still fails initialization.
+Invalid strategy, account, build lineage, or grant continuation still fails initialization. A rejected capital risk
+policy remains an explicit blocked-pass diagnostic while this held driver reconciles; it grants no trading capability.
+Every fresh activation or rearm still requires strict risk-policy validation before reconciliation or successor-authority
+changes.
 Migration 0086 permits recovery of an OBSERVE successor restricted by an incomplete reconciliation after earlier
 research trading has settled. It requires matching sandbox research ancestry, a fresh exact flat account cut after
 the restriction, terminal intents, no bound active cycle, and no unresolved mutations or open orders. Both the
@@ -1542,6 +1547,16 @@ bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase post
 JSON is the default and goes to stdout unless `--output` names a new, private report file. A blocking check
 failure still writes the report and exits nonzero. A passing report does not establish flat ledger state,
 complete reconciliation, settlement, strategy activation, or any authorization to trade.
+
+### Replaying controller evidence
+
+Migration 0242 retains each distinct nonempty position-hold broker order array once per controller.
+The first observation keeps its array. Subsequent observations store its ID and SHA-256 digest.
+Original observations remain immutable, including those written before migration. For the complete
+status, select `public.replay_controller_status(o)` from `public.execution_controller_observations o`.
+This verifies the orders against the digest before returning the pass. The existing audit reader can
+replay without access to the writer's lookup table. Build, timestamp and outcome queries can still
+read those fields directly. Preserve all source observations when archiving a window.
 
 ### Runtime and historical-report configuration
 

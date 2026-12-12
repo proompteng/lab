@@ -211,20 +211,12 @@ def test_recovery_routes_have_no_broker_mutation_calls() -> None:
     }
 
 
-def test_scheduler_writer_is_singleton_or_explicitly_quiesced() -> None:
-    manifest = (
-        SERVICE_ROOT.parents[1]
-        / "argocd/applications/torghut/scheduler-deployment.yaml"
-    ).read_text(encoding="utf-8")
-
-    if "replicas: 0" in manifest:
-        assert (
-            "Temporarily quiesced for the bounded Alpaca-paper lifecycle proof"
-            in manifest
-        )
-        assert "Restore the single scheduler writer after readback" in manifest
-    else:
-        assert "replicas: 1" in manifest
+def test_retired_scheduler_has_no_writer() -> None:
+    application = SERVICE_ROOT.parents[1] / "argocd/applications/torghut"
+    assert not (application / "scheduler-deployment.yaml").exists()
+    assert "torghut-scheduler" not in (application / "kustomization.yaml").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_receipt_postgres_races_are_a_required_ci_gate() -> None:

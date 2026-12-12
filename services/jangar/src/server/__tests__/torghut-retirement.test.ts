@@ -2,11 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createJangarHttpRuntime } from '~/server/http-runtime'
 import { resolveJangarRuntimeProfile } from '~/server/runtime-profile'
-import {
-  resolveTorghutDecisionEngineConfig,
-  resolveTorghutQuantRuntimeConfig,
-  resolveTorghutTradingDatabaseConfig,
-} from '~/server/torghut-config'
 import { resolveMarketContextRuntimeConfig, validateMarketContextConfig } from '~/server/torghut-market-context-config'
 import { guardRetiredTorghutRoute } from '~/server/torghut-retirement'
 
@@ -64,7 +59,7 @@ describe('Torghut runtime retirement', () => {
     expect(handler).toHaveBeenCalledOnce()
   })
 
-  it('returns Gone for removed whitepaper modules even with stale runtime flags', async () => {
+  it('returns Gone for removed modules even with stale runtime flags', async () => {
     vi.stubEnv('JANGAR_TORGHUT_LEGACY_RETIRED', 'false')
     const runtime = await createJangarHttpRuntime({
       routeSources: {},
@@ -72,14 +67,21 @@ describe('Torghut runtime retirement', () => {
       routeGuard: guardRetiredTorghutRoute,
       serveClient: true,
     })
-    for (const path of ['/api/whitepapers', '/api/whitepapers/run-1/pdf/', '/api/whitepapers/search?query=risk']) {
+    for (const path of [
+      '/api/whitepapers',
+      '/api/whitepapers/run-1/pdf/',
+      '/api/whitepapers/search?query=risk',
+      '/api/torghut/trading/summary',
+      '/api/torghut/decision-engine/runs',
+      '/api/torghut/simulation',
+    ]) {
       const response = await runtime.handleRequest(new Request('http://localhost' + path))
       expect(response.status).toBe(410)
       expect(await response.json()).toMatchObject({ error: 'torghut_runtime_retired' })
     }
   })
 
-  it('prevents legacy startup, database access, and overrides from re-enabling consumers', () => {
+  it('does not expose legacy startup even with database and runtime overrides', () => {
     const env = {
       ...retired,
       TORGHUT_DB_DSN: 'postgres://unused.invalid/retired',
@@ -87,12 +89,6 @@ describe('Torghut runtime retirement', () => {
       JANGAR_TORGHUT_QUANT_ALERTS_ENABLED: 'true',
       JANGAR_TORGHUT_DECISION_ENGINE_ENABLED: 'true',
     }
-    expect(resolveTorghutTradingDatabaseConfig(env).dsn).toBeNull()
-    expect(resolveTorghutQuantRuntimeConfig(env, { enabled: true, alertsEnabled: true })).toMatchObject({
-      enabled: false,
-      alertsEnabled: false,
-    })
-    expect(resolveTorghutDecisionEngineConfig(env).enabled).toBe(false)
     for (const JANGAR_SERVER_PROFILE of ['http-server', 'vite-dev-api', 'test']) {
       expect(resolveJangarRuntimeProfile({ ...env, JANGAR_SERVER_PROFILE })).not.toHaveProperty('startup')
     }
@@ -101,7 +97,6 @@ describe('Torghut runtime retirement', () => {
   it('keeps market-context batches gated without querying the retired status endpoint', () => {
     const env = { ...retired, JANGAR_MARKET_CONTEXT_BATCH_TRADING_STATUS_URL: 'http://retired.invalid/trading/status' }
     expect(resolveMarketContextRuntimeConfig(env)).toMatchObject({
-      batchTradingStatusUrl: '',
       batchRequireOpenSession: true,
     })
     expect(() => validateMarketContextConfig(env)).not.toThrow()

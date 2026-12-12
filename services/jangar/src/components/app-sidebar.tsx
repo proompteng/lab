@@ -18,9 +18,7 @@ import {
   useSidebar,
 } from '@proompteng/design/ui'
 import {
-  IconActivity,
   IconChartCandle,
-  IconChartLine,
   IconDatabase,
   IconGitPullRequest,
   IconHeart,
@@ -70,8 +68,6 @@ const apiNav = [
 const torghutNav = [
   { to: '/torghut/symbols', label: 'Symbols', icon: IconList },
   { to: '/torghut/charts', label: 'Charts', icon: IconChartCandle },
-  { to: '/torghut/trading', label: 'Trading', icon: IconChartLine },
-  { to: '/torghut/control-plane', label: 'Control Plane', icon: IconActivity },
 ] as const
 
 export function AppSidebar() {

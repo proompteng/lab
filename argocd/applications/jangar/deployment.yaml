@@ -208,40 +208,6 @@ spec:
               value: require
             - name: JANGAR_DB_CA_CERT
               value: /etc/ssl/certs/jangar-db/ca.crt
-            - name: JANGAR_TORGHUT_QUANT_CONTROL_PLANE_ENABLED
-              value: 'false'
-            - name: JANGAR_TORGHUT_QUANT_CONTROL_PLANE_ENABLED_FLAG_KEY
-              value: jangar.torghut.quant_control_plane.enabled
-            - name: JANGAR_TORGHUT_QUANT_COMPUTE_INTERVAL_MS
-              value: '1000'
-            - name: JANGAR_TORGHUT_QUANT_HEAVY_COMPUTE_INTERVAL_MS
-              value: '30000'
-            - name: JANGAR_TORGHUT_QUANT_LATEST_SAMPLING_MS
-              value: '10000'
-            - name: JANGAR_TORGHUT_QUANT_HEALTH_SAMPLING_MS
-              value: '5000'
-            - name: JANGAR_TORGHUT_QUANT_STREAM_HEARTBEAT_MS
-              value: '15000'
-            - name: JANGAR_TORGHUT_QUANT_MAX_STALENESS_SECONDS
-              value: '15'
-            - name: JANGAR_TORGHUT_QUANT_ALERTS_ENABLED
-              value: 'false'
-            - name: JANGAR_TORGHUT_QUANT_ALERTS_ENABLED_FLAG_KEY
-              value: jangar.torghut.quant_alerts.enabled
-            - name: JANGAR_TORGHUT_QUANT_POLICY_MAX_DRAWDOWN_1D
-              value: '0.05'
-            - name: JANGAR_TORGHUT_QUANT_POLICY_MIN_SHARPE_5D
-              value: '0'
-            - name: JANGAR_TORGHUT_QUANT_POLICY_MAX_SLIPPAGE_BPS_15M
-              value: '50'
-            - name: JANGAR_TORGHUT_QUANT_POLICY_MAX_REJECT_RATE_15M
-              value: '0.02'
-            - name: JANGAR_TORGHUT_QUANT_POLICY_MAX_PIPELINE_LAG_SECONDS
-              value: '15'
-            - name: JANGAR_TORGHUT_QUANT_POLICY_MAX_TA_FRESHNESS_SECONDS
-              value: '120'
-            - name: JANGAR_TORGHUT_QUANT_HEALTH_MISSING_UPDATE_SECONDS
-              value: '15'
             - name: JANGAR_FEATURE_FLAGS_URL
               value: http://feature-flags.feature-flags.svc.cluster.local:8013
             - name: JANGAR_FEATURE_FLAGS_TIMEOUT_MS
@@ -290,24 +256,10 @@ spec:
               value: '300'
             - name: JANGAR_MARKET_CONTEXT_BATCH_REQUIRE_OPEN_SESSION
               value: 'true'
-            - name: JANGAR_MARKET_CONTEXT_BATCH_TRADING_STATUS_URL
-              value: ''
-            - name: JANGAR_MARKET_CONTEXT_BATCH_TRADING_STATUS_TIMEOUT_MS
-              value: '5000'
             - name: JANGAR_MARKET_CONTEXT_INGEST_ALLOW_SERVICE_ACCOUNT_TOKEN
               value: 'true'
             - name: JANGAR_MARKET_CONTEXT_INGEST_ALLOWED_SERVICE_ACCOUNT_PREFIXES
               value: system:serviceaccount:agents:agents-sa
-            - name: JANGAR_TORGHUT_DECISION_ENGINE_ENABLED
-              value: 'false'
-            - name: JANGAR_TORGHUT_DECISION_ENGINE_ENABLED_FLAG_KEY
-              value: jangar_torghut_decision_engine_enabled
-            - name: JANGAR_TORGHUT_DECISION_RUN_TIMEOUT_MS
-              value: '120000'
-            - name: JANGAR_TORGHUT_DECISION_STREAM_HEARTBEAT_MS
-              value: '10000'
-            - name: JANGAR_TORGHUT_DECISION_RUN_RETENTION_MS
-              value: '900000'
             - name: CH_HOST
               value: torghut-clickhouse.torghut.svc
             - name: CH_PORT

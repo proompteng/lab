@@ -345,13 +345,19 @@ def main():
     actual["supervisor"].add("* {*forward}")
     computer = (ROOT / "services/nanoagent/browser_cua.go").read_text()
     browser_source = (ROOT / "services/nanoagent/browser_mcp.go").read_text()
-    browser_mcp = browser_source[browser_source.index("func browserMCPResponse") :]
-    browser_mcp = browser_mcp[: browser_mcp.index("\n}") + 2]
-    actual["browser_mcp"] = operation_cases(
-        browser_mcp, "request.Method", r'failure\s*=\s*errors\.New\("[^"\\]*"\)'
-    )
     http_mcp = browser_source[browser_source.index("func (browser *browserSupervisor) serveMCP") :]
     http_mcp = http_mcp[: http_mcp.index("\n}")]
+    # The authenticated browser endpoint uses the same method dispatcher as
+    # the local stdio tools. Check that binding before classifying its cases.
+    assert "browserMCP.response(message," in without_comments(http_mcp), (
+        "browser MCP dispatch requires inventory review"
+    )
+    mcp = without_comments((ROOT / "services/nanoagent/mcp.go").read_text())
+    dispatch = mcp.index("func (server singleToolMCP) response(")
+    body = mcp[mcp.index("{", dispatch) : mcp.index("\n}", dispatch) + 2]
+    actual["browser_mcp"] = operation_cases(
+        body, "request.Method", r'failure\s*=\s*errors\.New\("[^"\\]*"\)'
+    )
     actual["browser_mcp_http"] = {
         f"{method.upper()} /mcp"
         for method in re.findall(r"\bhttp\.Method(\w+)\b", without_comments(http_mcp))

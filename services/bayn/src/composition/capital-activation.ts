@@ -325,11 +325,11 @@ export const validateResearchCapitalRiskPolicy = (
       )
   })
 
-/** A read-only held driver proves the configured contract without authorizing or continuing a capital grant. */
+/** Identity/build validation is fatal; rejected capital risk remains an explicit blocker on read-only reconciliation. */
 export const validateHeldObserveCapitalConfiguration = (
   plan: ApplicationPlan,
   configured: ConfiguredCapitalActivation,
-): Effect.Effect<void, OperationalError> =>
+): Effect.Effect<'Approved' | 'Rejected', OperationalError> =>
   Effect.gen(function* () {
     if (configured.buildContinuation !== null)
       return yield* capitalActivationOperationalError(
@@ -338,7 +338,9 @@ export const validateHeldObserveCapitalConfiguration = (
     yield* Effect.fromResult(researchCapitalActivationRequestIsCurrent(configured.request, plan, configured)).pipe(
       Effect.mapError((message) => capitalActivationOperationalError(message)),
     )
-    yield* validateResearchCapitalRiskPolicy(plan, configured.request)
+    return yield* validateResearchCapitalRiskPolicy(plan, configured.request).pipe(
+      Effect.match({ onFailure: () => 'Rejected' as const, onSuccess: () => 'Approved' as const }),
+    )
   })
 
 export const validateActivatedResearchAuthority = (authority: AuthorityState): Result.Result<void, string> =>
@@ -537,6 +539,8 @@ export const prepareOrRecoverResearchCapitalActivation = (
       yield* Effect.fromResult(researchCapitalActivationRequestIsCurrent(request, plan, { buildLineage })).pipe(
         Effect.mapError((message) => capitalActivationOperationalError(message)),
       )
+      // Reject a stale policy before reconciliation or any successor-authority rearm can change the hold.
+      yield* validateResearchCapitalRiskPolicy(plan, request)
     }
     const activationSourceGenerationHash =
       decision._tag === 'Rearm'

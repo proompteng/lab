@@ -29,6 +29,35 @@ class InventoryTests(unittest.TestCase):
             ):
                 inventory.main()
 
+    def test_browser_mcp_uses_only_classified_shared_methods(self):
+        read_text = Path.read_text
+        for filename, anchor, change, error in [
+            (
+                "mcp.go",
+                'case "ping":',
+                'case "ping", "test/method":',
+                "browser_mcp: unclassified=.*test/method",
+            ),
+            (
+                "browser_mcp.go",
+                "browserMCP.response(message,",
+                "anotherServer.response(message,",
+                "browser MCP dispatch requires inventory review",
+            ),
+        ]:
+            with self.subTest(filename=filename):
+
+                def inject(path, *args, **kwargs):
+                    content = read_text(path, *args, **kwargs)
+                    if str(path).endswith(f"nanoagent/{filename}"):
+                        self.assertIn(anchor, content)
+                        content = content.replace(anchor, change, 1)
+                    return content
+
+                with patch.object(Path, "read_text", inject):
+                    with self.assertRaisesRegex(AssertionError, error):
+                        inventory.main()
+
     def test_browser_prevalidation_actions_are_classified(self):
         read_text = Path.read_text
         for branch in [

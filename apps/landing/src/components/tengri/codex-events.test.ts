@@ -3,6 +3,7 @@ import type { TengriCodexEvent } from '@/lib/tengri/types'
 import { agentMessage, codexEvent, codexHistory, codexParams, completedTurn, runningTurn } from './codex.fixture'
 import {
   appendCodexEvent,
+  codexEventAppPreview,
   appendCodexEventAfterRestore,
   codexAccountRefreshIsCurrent,
   codexThreadTurnState,
@@ -1326,4 +1327,72 @@ test('decodes complete JSON string connector results before adding tool labels',
     expect(codexEventDisplayText(output)).toBe(expected)
     expect(codexTranscriptFromThread(codexHistory([{ items: [item] }]))[0].text).toBe(expected)
   }
+})
+
+describe('guest app preview announcements', () => {
+  const target = { port: 5173, path: '/app' }
+  const item = {
+    type: 'mcpToolCall',
+    id: 'call-1',
+    server: 'tengri_preview',
+    tool: 'show_app',
+    status: 'completed',
+    arguments: target,
+    result: {
+      content: [{ type: 'text', text: 'App ready for preview at localhost:5173/app' }],
+      structuredContent: target,
+    },
+  }
+  const event = codexEvent({
+    kind: 'tool-output',
+    itemId: item.id,
+    rawJson: codexParams({ threadId: 'thread-1', item }),
+  })
+  test('reads the structured result in both completed calls and restored conversations', () => {
+    const expected = { ...target, fragment: '' }
+    expect(codexEventAppPreview(event)).toEqual(expected)
+    expect(codexTranscriptFromThread(codexHistory([completedTurn('turn-1', [item])]))[0]?.appPreview).toEqual(expected)
+  })
+  test('coalesces a started tool, its result and replay into one preview link', () => {
+    const started = { ...event, kind: 'tool-call' as const, method: 'item/started', sequence: 1 }
+    const completed = appendCodexEvent([started], { ...event, sequence: 2 })
+    expect(completed).toHaveLength(1)
+    const replay = appendCodexEvent(completed, { ...event, sequence: 3 })
+    expect(replay).toHaveLength(1)
+    expect(codexEventAppPreview(replay[0]!)).toEqual({ ...target, fragment: '' })
+  })
+  test('does not turn logs, arguments, errors, or unrelated calls into previews', () => {
+    for (const change of [
+      { method: 'item/started' },
+      { kind: 'tool-call' as const },
+      { threadId: 'other-thread' },
+      { itemId: 'other-call' },
+      { rawJson: '{}', text: 'http://localhost:5173' },
+    ]) {
+      expect(codexEventAppPreview({ ...event, ...change })).toBeNull()
+    }
+    for (const change of [
+      { type: 'commandExecution' },
+      { server: 'other' },
+      { tool: 'other' },
+      { status: 'failed' },
+      { error: { message: 'failed' } },
+      { result: null },
+      { result: { ...item.result, isError: true } },
+      ...[
+        { port: 8080 },
+        { port: '5173' },
+        { path: '/app?secret=yes' },
+        { path: '//example.test' },
+        { path: '/app#section' },
+      ].map((overrides) => ({ result: { structuredContent: { ...target, ...overrides } } })),
+    ]) {
+      expect(
+        codexEventAppPreview({
+          ...event,
+          rawJson: codexParams({ threadId: event.threadId, item: { ...item, ...change } }),
+        }),
+      ).toBeNull()
+    }
+  })
 })
