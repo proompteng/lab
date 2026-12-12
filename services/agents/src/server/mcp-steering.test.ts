@@ -91,6 +91,30 @@ describe('AgentRun operator authentication through POST /mcp', () => {
     })
   })
 
+  it.each([
+    { mode: 'steer', effort: 'max' },
+    { mode: 'interrupt', effort: 'persistent' },
+    { mode: 'steer', effort: 'low', message: 'Try another approach.' },
+    { mode: 'interrupt', effort: 'ultra', message: 'Use the existing files.' },
+  ])('preserves $mode with effort $effort through the steering endpoint', async (input) => {
+    const response = await call('steer_agent_run', { ...target, ...input }, 'Bearer fixture-operator')
+    const queued = response.result?.structuredContent?.result?.directive
+    expect(queued).toMatchObject({ ...input, sender: operator.username, status: 'queued' })
+    const inspect = await call('inspect_agent_run', target, 'Bearer fixture-operator')
+    expect(inspect.result?.structuredContent?.result.directives).toEqual([queued])
+  })
+
+  it.each([
+    { mode: 'steer', effort: 'invalid', message: 'Continue' },
+    { mode: 'interrupt', effort: 'none' },
+    { mode: 'pause', effort: 'max' },
+    { mode: 'resume', effort: 'low' },
+  ])('rejects $mode with invalid effort $effort', async (input) => {
+    const response = await call('steer_agent_run', { ...target, ...input }, 'Bearer fixture-operator')
+    expect(response.error).toMatchObject({ code: -32602 })
+    expect(kube.createManifest).not.toHaveBeenCalled()
+  })
+
   it('queues under the reviewed operator identity and inspects the same directive', async () => {
     const steer = await call('steer_agent_run', directive, 'Bearer fixture-operator')
     expect(steer.error).toBeUndefined()
