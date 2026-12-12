@@ -173,6 +173,12 @@ const capitalActivationFailureCategory = (
       return 'activation-build-mismatch'
     case 'research capital preflight requires the exact empty sandbox account':
       return 'sandbox-preflight-not-exact-empty'
+    case 'source-controlled capital risk policy is invalid':
+      return 'risk-policy-invalid'
+    case 'source-controlled capital risk policy hashing failed':
+      return 'risk-policy-hashing-failed'
+    case 'research capital request uses the image build contract risk policy':
+      return 'build-contract-risk-policy'
     case 'research capital request is not bound to the current risk policy':
       return 'risk-policy-mismatch'
     case 'research capital pre-activation reconciliation was not exact':
