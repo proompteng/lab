@@ -3,12 +3,13 @@ import type { ConsumerState, GithubEventConsumer } from './event-consumer'
 type WorkerPhase = 'starting' | 'aligning' | 'starting-consumer' | 'running' | 'draining' | 'stopped'
 type Dependencies = {
   worker: { run(): Promise<void>; shutdown(): Promise<void> }
-  align(): Promise<unknown>
+  align(signal: AbortSignal): Promise<unknown>
   consumer: GithubEventConsumer
 }
 
 export class WorkerLifecycle {
   #phase: WorkerPhase = 'starting'
+  readonly #routing = new AbortController()
   readonly #stop = Promise.withResolvers<void>()
 
   get phase(): WorkerPhase {
@@ -19,6 +20,7 @@ export class WorkerLifecycle {
     if (this.#phase === 'stopped' || this.#phase === 'draining') return
     this.#phase = 'draining'
     this.#stop.resolve()
+    this.#routing.abort()
   }
 
   health(consumer: ConsumerState, heartbeatFresh: boolean, temporalFresh: boolean) {
@@ -38,7 +40,15 @@ export class WorkerLifecycle {
           throw new Error('Temporal worker stopped during startup')
       })
       const stopping = Promise.race([finished, this.#stop.promise]).finally(this.drain)
-      await Promise.race([align(), stopping])
+      const { signal } = this.#routing
+      const alignment = align(signal).catch((error: unknown) => {
+        if (!signal.aborted || error !== signal.reason) throw error
+      })
+      try {
+        await Promise.race([alignment, stopping])
+      } finally {
+        await alignment
+      }
       if (this.phase !== 'aligning') return await stopping
       this.#phase = 'starting-consumer'
       await consumer.start()

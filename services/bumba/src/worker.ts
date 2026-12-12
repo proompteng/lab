@@ -157,7 +157,7 @@ const main = async () => {
     await lifecycle.run({
       worker,
       consumer,
-      align: () => alignWorkerDeploymentRouting(config, { identity: `bumba-worker/${process.pid}` }),
+      align: (signal) => alignWorkerDeploymentRouting(config, { signal, identity: `bumba-worker/${process.pid}` }),
     })
   } finally {
     process.off('SIGINT', lifecycle.drain)

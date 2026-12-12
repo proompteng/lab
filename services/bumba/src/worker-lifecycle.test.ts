@@ -17,7 +17,10 @@ const setup = (state: ConsumerState = 'running') => {
         worker.resolve()
       },
     },
-    align: () => aligned.promise,
+    align: (signal: AbortSignal) => {
+      signal.addEventListener('abort', () => aligned.reject(signal.reason), { once: true })
+      return aligned.promise
+    },
     consumer: {
       start: async () => {
         calls.push('start')
@@ -121,4 +124,24 @@ test('worker failure during consumer startup withdraws liveness before startup c
     await expect(running).rejects.toThrow('worker unavailable')
   }
   expect(calls).toEqual(['start', 'consumer', 'worker'])
+})
+
+test('drain waits for routing to release the client before worker shutdown', async () => {
+  const { lifecycle, calls, deps } = setup()
+  const released = Promise.withResolvers<void>()
+  const aborted = Promise.withResolvers<void>()
+  deps.align = async (signal) => {
+    signal.addEventListener('abort', () => aborted.resolve(), { once: true })
+    await released.promise
+    calls.push('routing')
+    signal.throwIfAborted()
+  }
+  const running = lifecycle.run(deps)
+  lifecycle.drain()
+  await aborted.promise
+  await Bun.sleep(0)
+  expect(calls).toEqual([])
+  released.resolve()
+  await running
+  expect(calls).toEqual(['routing', 'consumer', 'worker'])
 })
