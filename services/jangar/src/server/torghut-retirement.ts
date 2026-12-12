@@ -10,8 +10,7 @@ const retiredRoutePrefixes = [
   '/api/whitepapers',
 ]
 
-export const guardRetiredTorghutRoute = (routePath: string, env: EnvSource = process.env) => {
-  if (!isTorghutLegacyRetired(env)) return undefined
+export const guardRetiredTorghutRoute = (routePath: string) => {
   if (!retiredRoutePrefixes.some((prefix) => routePath === prefix || routePath.startsWith(`${prefix}/`))) {
     return undefined
   }
