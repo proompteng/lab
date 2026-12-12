@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { Data, Effect, Result, Schema } from 'effect'
 
 import {
@@ -18,6 +19,7 @@ import {
 } from '../broker/alpaca/protection-group'
 import {
   buildAtomicStopReplaceRequest,
+  isActiveWorkingOrderStatus,
   type AtomicStopReplaceRequest,
   type StopLegReplaceRequestInput,
 } from '../broker/alpaca/replace-order'
@@ -833,6 +835,13 @@ export const executeProtectionGroupBreakevenRatchet = (
       )
     }
 
+    if (!isActiveWorkingOrderStatus(activeStopLeg.status) || !isActiveWorkingOrderStatus(profitLeg.status)) {
+      return abortRatchet(
+        'UNVERIFIED_PROTECTION_GROUP',
+        'both protection legs must still be working before replacement',
+      )
+    }
+
     if (!hasFreshValidQuote(input.marketQuote, input.observedAt, config.maxQuoteAgeMs)) {
       return abortRatchet(
         'STALE_OR_INVALID_QUOTE',
@@ -933,6 +942,8 @@ export const makeRatchetedStopLineageTracker = (): RatchetedStopLineageTracker =
   return {
     recordReplacement: (parentBrokerOrderId, step) => {
       const prior = byParent.get(parentBrokerOrderId)
+      // Only an identical receipt is a replay. Conflicting links must still fail group verification.
+      if (prior !== undefined && prior.steps.some((recorded) => isDeepStrictEqual(recorded, step))) return prior
       const next: RatchetedStopLineage = { steps: [...(prior?.steps ?? []), step] }
       byParent.set(parentBrokerOrderId, next)
       replacedStopIds.add(step.priorStop.brokerOrderId)

@@ -118,6 +118,16 @@ const appToDeployScriptPath = new Map<string, string>([
 ])
 
 const appToWorkflowPaths = new Map<string, string[]>([
+  [
+    'torghut',
+    [
+      '.github/workflows/torghut-build-push.yaml',
+      '.github/workflows/torghut-ta-build-push.yaml',
+      '.github/workflows/torghut-ws-build-push.yaml',
+      '.github/workflows/torghut-notebook-build-push.yaml',
+      'argocd/applications/kargo',
+    ],
+  ],
   ['torghut-webull-feed', ['.github/workflows/torghut-webull-feed-build-push.yaml', 'argocd/applications/kargo']],
   ['app', ['.github/workflows/product-nix-images.yml', 'argocd/applications/kargo']],
   ['arc', ['.github/workflows/arc-runner-build-push.yml', 'argocd/applications/kargo']],
