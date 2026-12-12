@@ -13,6 +13,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -180,76 +181,77 @@ class VerifiedBrokerActivityFeedTest {
         client.close()
         server.stop(0, 1000)
       }
+    }
 
-      @Test
-      fun `a live heartbeat keeps its null cursor and a silent stream fails without cancelling its caller`() =
-        runBlocking {
-          val server =
-            embeddedServer(CIO, port = 0) {
-              routing {
-                get("/v2/account") {
-                  call.respondText(
-                    """{"id":"$accountId","created_at":"2026-07-22T16:32:23.149747Z"}""",
-                    ContentType.Application.Json,
-                  )
-                }
-                get("/v2beta1/events/activities") {
-                  call.response.header("x-request-id", "silent-activity-request")
-                  call.respondTextWriter(ContentType.parse("text/event-stream")) {
-                    write(": heartbeat\n\n")
-                    flush()
-                    awaitCancellation()
-                  }
-                }
+  @Test
+  fun `a live heartbeat keeps its null cursor and a silent stream fails without cancelling its caller`() =
+    runBlocking {
+      val server =
+        embeddedServer(CIO, port = 0) {
+          routing {
+            get("/v2/account") {
+              call.respondText(
+                """{"id":"$accountId","created_at":"2026-07-22T16:32:23.149747Z"}""",
+                ContentType.Application.Json,
+              )
+            }
+            get("/v2beta1/events/activities") {
+              call.response.header("x-request-id", "silent-activity-request")
+              call.respondTextWriter(ContentType.parse("text/event-stream")) {
+                write(": heartbeat\n\n")
+                flush()
+                awaitCancellation()
               }
-            }.start(wait = false)
-          val port = server.resolvedConnectors().single().port
-          val client = HttpClient(ClientCIO) { install(HttpTimeout) }
-          val connection =
-            BrokerFeedConnection(
-              accountId = accountId,
-              keyId = "test-key",
-              secretKey = "test-secret",
-              sourceRevision = "a".repeat(40),
-              accountUrl = "http://127.0.0.1:$port/v2/account",
-              streamUrl = "ws://127.0.0.1:$port/unused",
-              activityUrl = "http://127.0.0.1:$port/v2beta1/events/activities",
-            )
-          val caughtUp =
-            BrokerActivityCursorReceipt(
-              null,
-              true,
-              ACTIVITY_HISTORY_REPLAY_FROM_ID,
-              sourceEventId,
-              "f".repeat(64),
-              true,
-              connection.sourceRevision,
-            )
-          var ready = false
-          val feed =
-            VerifiedBrokerActivityFeed(
-              connection,
-              client,
-              cursor = { caughtUp },
-              publish = { _, _, _ -> error("unexpected event") },
-              completeCatchup = { _, _, _ -> error("unexpected catchup") },
-              heartbeat = { _, _, signed ->
-                assertEquals(JsonNull, Json.parseToJsonElement(signed.message).jsonObject["cursor"])
-                caughtUp
-              },
-              onReady = { ready = true },
-              now = { Instant.parse("2026-11-21T16:00:01Z") },
-              lineTimeoutMs = 500,
-            )
-          try {
-            val failure = assertFailsWith<IllegalStateException> { feed.collect() }
-            assertEquals("broker activity stream stopped delivering lines", failure.message)
-            assertTrue(ready)
-          } finally {
-            client.close()
-            server.stop(0, 1000)
+            }
           }
-        }
+        }.start(wait = false)
+      val port = server.resolvedConnectors().single().port
+      val client = HttpClient(ClientCIO) { install(HttpTimeout) }
+      val connection =
+        BrokerFeedConnection(
+          accountId = accountId,
+          keyId = "test-key",
+          secretKey = "test-secret",
+          sourceRevision = "a".repeat(40),
+          accountUrl = "http://127.0.0.1:$port/v2/account",
+          streamUrl = "ws://127.0.0.1:$port/unused",
+          activityUrl = "http://127.0.0.1:$port/v2beta1/events/activities",
+        )
+      val caughtUp =
+        BrokerActivityCursorReceipt(
+          null,
+          true,
+          ACTIVITY_HISTORY_REPLAY_FROM_ID,
+          sourceEventId,
+          "f".repeat(64),
+          true,
+          connection.sourceRevision,
+        )
+      var ready = false
+      val feed =
+        VerifiedBrokerActivityFeed(
+          connection,
+          client,
+          cursor = { caughtUp },
+          publish = { _, _, _ -> error("unexpected event") },
+          completeCatchup = { _, _, _ -> error("unexpected catchup") },
+          heartbeat = { _, _, signed ->
+            assertEquals(JsonNull, Json.parseToJsonElement(signed.message).jsonObject["cursor"])
+            caughtUp
+          },
+          onReady = { ready = true },
+          now = { Instant.parse("2026-11-21T16:00:01Z") },
+          lineTimeoutMs = 500,
+        )
+      try {
+        val failure = withTimeout(5000) { assertFailsWith<BrokerFeedRejection> { feed.collect() } }
+        assertEquals(BrokerFeedStage.ACTIVITY_STREAM, failure.stage)
+        assertEquals(BrokerFeedReason.IDLE_TIMEOUT, failure.reason)
+        assertTrue(ready)
+      } finally {
+        client.close()
+        server.stop(0, 1000)
+      }
     }
 
   @Test

@@ -50,6 +50,9 @@ unrecorded suffix. Bayn checks this hash independently against PostgreSQL before
 
 `/readyz` requires the acknowledged trade-update session and a live heartbeat accepted against the durable Activity
 cursor. A disconnect clears its lane. `/metrics` exposes lane readiness, publications and failures without account labels.
+If logs pair `stage=cursor reason=source_revision_mismatch` with `stage=notify` and HTTP 409, compare the feed's
+`DORVUD_SOURCE_REVISION` with the registered Bayn controller's `BAYN_CODE_REVISION` and check the Argo sync waves.
+The feed rejects mismatched receipts even when the cursor endpoint returns HTTP 200.
 
 Market-data and trade-update sessions allow up to five seconds for a graceful WebSocket close, then cancel that
 session and close both channels. This bounds Ktor's otherwise unbounded close/flush path after a network failure,
