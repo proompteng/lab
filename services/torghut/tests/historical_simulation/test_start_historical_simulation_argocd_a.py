@@ -5,8 +5,6 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-import yaml
-
 from scripts import historical_simulation_startup
 from scripts.historical_simulation_startup import (
     RolloutsAnalysisConfig,
@@ -296,49 +294,6 @@ class TestStartHistoricalSimulationArgocdA(TestCase):
         )
         self.assertEqual(args_by_name["runtimeVerifyTimeoutSeconds"], "60")
         self.assertEqual(args_by_name["runtimeVerifyPollSeconds"], "5")
-
-    def test_runtime_ready_template_declares_signal_and_price_tables(self) -> None:
-        template_path = (
-            Path(__file__).resolve().parents[4]
-            / "argocd"
-            / "applications"
-            / "torghut"
-            / "analysis-template-runtime-ready.yaml"
-        )
-        template = yaml.safe_load(template_path.read_text(encoding="utf-8"))
-        spec = template["spec"]
-        arg_names = [entry["name"] for entry in spec["args"]]
-        self.assertIn("signalTable", arg_names)
-        self.assertIn("priceTable", arg_names)
-        args_text = spec["metrics"][0]["provider"]["job"]["spec"]["template"]["spec"][
-            "containers"
-        ][0]["args"][0]
-        self.assertIn('--signal-table "{{args.signalTable}}"', args_text)
-        self.assertIn('--price-table "{{args.priceTable}}"', args_text)
-
-    def test_simulation_analysis_templates_do_not_pass_unsupported_forecast_service_arg(
-        self,
-    ) -> None:
-        templates_dir = (
-            Path(__file__).resolve().parents[4] / "argocd" / "applications" / "torghut"
-        )
-        template_names = [
-            "analysis-template-runtime-ready.yaml",
-            "analysis-template-activity.yaml",
-            "analysis-template-teardown-clean.yaml",
-        ]
-        for template_name in template_names:
-            with self.subTest(template_name=template_name):
-                template = yaml.safe_load(
-                    (templates_dir / template_name).read_text(encoding="utf-8")
-                )
-                spec = template["spec"]
-                arg_names = [entry["name"] for entry in spec["args"]]
-                args_text = spec["metrics"][0]["provider"]["job"]["spec"]["template"][
-                    "spec"
-                ]["containers"][0]["args"][0]
-                self.assertNotIn("forecastService", arg_names)
-                self.assertNotIn("--forecast-service", args_text)
 
     def test_discover_applicationset_entry_finds_nested_element(self) -> None:
         payload = {

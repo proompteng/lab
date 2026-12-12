@@ -552,7 +552,7 @@ test('JSON is invariant to row ordering and rejects duplicate and malformed boun
     controller: [],
   }
   const full = analyzeProfitability(wrap(later, healthy))
-  expect(full.schemaVersion).toBe('bayn.live-profitability-audit.v1')
+  expect(full.schemaVersion).toBe('bayn.live-profitability-audit.v2')
   expect(renderAuditJson(full)).toBe(renderAuditJson(analyzeProfitability(wrap(reversed, later))))
   expect(Result.isFailure(decodeAuditInput(wrap(healthy, healthy)))).toBe(true)
   expect(Result.isFailure(decodeAuditInput({ ...wrap(healthy), extraField: true }))).toBe(true)
@@ -633,4 +633,97 @@ test('fixture CLI selects only requested dates and runs without account or datab
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('reprice signed partial fills at decision quotes once, with posted and direct fees held fixed', () => {
+  const result = audited(healthy)
+  expect(result.decisionPriceSensitivity).toEqual({
+    coveredFills: 6,
+    coveredTradedNotionalMicros: '4040100000',
+    referenceSlippageMicros: '200000',
+    repricedNetRealizedMicros: '39730000',
+  })
+  expect(result.metrics.netRealizedMicros).toBe('39530000')
+  expect(renderAuditMarkdown(analyzeProfitability(wrap(healthy)))).toContain('6/6 fills')
+})
+
+test('keep protective fills and missing references at their actual prices without substituting signal or limit', () => {
+  const partial = {
+    ...healthy,
+    entries: healthy.entries.map((row) =>
+      row.symbol === 'SMH' ? { ...row, referenceMicros: null } : { ...row, referenceMicros: '100020000' },
+    ),
+    orders: healthy.orders.map((row) =>
+      row.side === OrderSide.Sell
+        ? { ...row, parentId: row.symbol + '-entry', protective: true, exitReferenceMicros: '80000000' }
+        : row,
+    ),
+  }
+  expect(audited(partial).decisionPriceSensitivity).toEqual({
+    coveredFills: 2,
+    coveredTradedNotionalMicros: '1000100000',
+    referenceSlippageMicros: '-100000',
+    repricedNetRealizedMicros: '39430000',
+  })
+  expect(audited({ ...partial, entries: [] }).decisionPriceSensitivity).toEqual({
+    coveredFills: 0,
+    coveredTradedNotionalMicros: '0',
+    referenceSlippageMicros: null,
+    repricedNetRealizedMicros: null,
+  })
+})
+
+test('withhold repriced profit on unsettled, unresolved or non-flat books', () => {
+  for (const input of [
+    { ...healthy, pendingFees: 1 },
+    { ...healthy, unverifiedDecisions: 1 },
+    { ...healthy, missingFillEvents: 1 },
+    { ...healthy, reconciliation: null },
+    { ...healthy, reconciliation: { ...session.reconciliation, exact: false } },
+    { ...healthy, openingPositions: [{ symbol: 'QQQ', quantityAtoms: atoms(1) }] },
+    { ...healthy, fills: healthy.fills.filter((row) => row.id !== 'QQQ-out') },
+    { ...healthy, fills: healthy.fills.map((row) => ({ ...row, realizedMicros: null })) },
+  ]) {
+    expect(audited(input).decisionPriceSensitivity.repricedNetRealizedMicros).toBeNull()
+  }
+})
+
+test('favorable short entry and cover can explain more than the observed net gain', () => {
+  const report = audited({
+    ...session,
+    entries: [
+      {
+        id: 'entry',
+        symbol: 'QQQ',
+        sleeve: 'JEV_V44',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(10),
+        referenceMicros: '100750000',
+        signalMicros: null,
+        holdMinutes: 15,
+      },
+    ],
+    orders: [
+      order({ side: OrderSide.Sell, limitMicros: '100700000' }),
+      order({
+        id: 'cover',
+        entryId: null,
+        openedAt: at('15:10'),
+        terminalAt: at('15:11'),
+        limitMicros: '101000000',
+        exitReferenceMicros: '100950000',
+      }),
+    ],
+    fills: [
+      fill({ side: OrderSide.Sell, priceAtoms: '101000000000' }),
+      fill({ id: 'closed', orderId: 'cover', at: at('15:11'), priceAtoms: '100900000000', realizedMicros: '1000000' }),
+    ],
+  })
+  expect(report.metrics.netRealizedMicros).toBe('960000')
+  expect(report.decisionPriceSensitivity).toEqual({
+    coveredFills: 2,
+    coveredTradedNotionalMicros: '2019000000',
+    referenceSlippageMicros: '-3000000',
+    repricedNetRealizedMicros: '-2040000',
+  })
 })

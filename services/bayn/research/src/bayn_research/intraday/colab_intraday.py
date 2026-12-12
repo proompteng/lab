@@ -35,6 +35,7 @@ from bayn_research.playground.colab_runner import (
 from .dataset import verified_file
 
 CHUNK_BYTES = 256 * 1024
+DOWNLOAD_BYTES = 512 * 1024
 MIN_CHUNK_BYTES = 128 * 1024
 RETRY_AFTER = re.compile(r"""retry[-_]?after(?:seconds)?['"]?\s*[:=]\s*['"]?(\d+(?:\.\d+)?)""", re.I)
 PAYLOAD_REJECTED = re.compile(r"\b413\b|(?:payload|request|message|code)[ _-](?:too[ _-]large|rejected)", re.I)
@@ -141,7 +142,7 @@ def _pack(bundle: BinaryIO, script: Path, inputs: Sequence[tuple[str | Path, str
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         archive.writestr(zipfile.ZipInfo(script.name), source, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr(zipfile.ZipInfo("bayn_research/__init__.py"), b"")
-        for name in ("__init__.py", "dataset.py", "gates.py", "freeze.py"):
+        for name in ("__init__.py", "dataset.py", "gates.py", "fills.py", "freeze.py"):
             archive.writestr(
                 zipfile.ZipInfo(f"bayn_research/intraday/{name}"),
                 Path(__file__).with_name(name).read_bytes(),
@@ -184,21 +185,29 @@ async def _upload(execute: Execute, stream: BinaryIO, size: int) -> int:
 
 
 async def _download(execute: Execute, name: str, destination: Path) -> str:
-    reply = await execute(f"path = root / {name!r}\nprint(json.dumps([path.stat().st_size, sha(path)]))")
-    size, expected = json.loads(reply["stdout"])
-    page = 24 * 1024
+    reply = await execute(f"""
+path = root / {name!r}
+with path.open("rb") as f:
+    print(json.dumps([path.stat().st_size, sha(path), base64.b64encode(f.read({DOWNLOAD_BYTES})).decode("ascii")]))
+""")
+    size, expected, encoded = json.loads(reply["stdout"])
     digest = hashlib.sha256()
     with TemporaryFile() as data:
-        for offset in range(0, size, page):
-            reply = await execute(
-                f"with (root / {name!r}).open('rb') as f:\n"
-                f"    _ = f.seek({offset})\n"
-                f"    print(base64.b64encode(f.read({page})).decode('ascii'))"
-            )
-            raw = base64.b64decode(reply["stdout"].strip(), validate=True)
+        while True:
+            raw = base64.b64decode(encoded, validate=True)
+            if len(raw) != min(DOWNLOAD_BYTES, size - data.tell()):
+                raise ColabFailure("colab_download_digest", name)
             digest.update(raw)
             data.write(raw)
-        if data.tell() != size or digest.hexdigest() != expected:
+            if data.tell() == size:
+                break
+            reply = await execute(
+                f"with (root / {name!r}).open('rb') as f:\n"
+                f"    _ = f.seek({data.tell()})\n"
+                f"    print(base64.b64encode(f.read({DOWNLOAD_BYTES})).decode('ascii'))"
+            )
+            encoded = reply["stdout"].strip()
+        if digest.hexdigest() != expected:
             raise ColabFailure("colab_download_digest", name)
         data.seek(0)
         with destination.open("xb") as target:
