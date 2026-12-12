@@ -150,12 +150,10 @@ export type BrokerEventAppendDecision =
       readonly eventKind: typeof EventKind.Type
     }
 
-export const decideBrokerEventAppend = (
+export const decideBrokerEventAppendSingle = (
   input: BrokerEventInput,
-  existing: readonly EventRow[],
+  found: EventRow | undefined,
 ): Result.Result<BrokerEventAppendDecision, ExecutionStoreDecisionFailure> => {
-  if (existing.length > 1) return fail('invariant', 'broker source identity is not unique')
-  const found = existing[0]
   const eventKind = brokerEventKind(input)
   if (found === undefined) {
     return Result.map(brokerEventIdResult(input), (eventId) => ({ _tag: 'AppendBrokerEvent', eventId, eventKind }))
@@ -173,16 +171,79 @@ export const decideBrokerEventAppend = (
   })
 }
 
+export const decideBrokerEventAppend = (
+  input: BrokerEventInput,
+  existing: readonly EventRow[],
+): Result.Result<BrokerEventAppendDecision, ExecutionStoreDecisionFailure> => {
+  if (existing.length > 1) return fail('invariant', 'broker source identity is not unique')
+  return decideBrokerEventAppendSingle(input, existing[0])
+}
+
 export type OrderVersionDecision =
   | { readonly _tag: 'AcceptOrderVersion' }
   | { readonly _tag: 'RetainEquivalentOrderVersion'; readonly receipt: EventReceipt }
   | { readonly _tag: 'SupersedeOrderVersion'; readonly receipt: EventReceipt }
 
+const maxPrecisionEquivalentOrderHashes = 16_384
+
+type NormalizedOrderPayload = Extract<BrokerEventInput, { readonly _tag: 'Order' }>['order']
+
+interface CachedPrecisionEquivalentHash {
+  readonly keyCount: number
+  readonly schemaVersion: NormalizedOrderPayload['schemaVersion']
+  readonly accountId: NormalizedOrderPayload['accountId']
+  readonly brokerOrderId: NormalizedOrderPayload['brokerOrderId']
+  readonly clientOrderId: NormalizedOrderPayload['clientOrderId']
+  readonly parentBrokerOrderId: NormalizedOrderPayload['parentBrokerOrderId']
+  readonly intentId: NormalizedOrderPayload['intentId']
+  readonly symbol: NormalizedOrderPayload['symbol']
+  readonly side: NormalizedOrderPayload['side']
+  readonly orderType: NormalizedOrderPayload['orderType']
+  readonly timeInForce: NormalizedOrderPayload['timeInForce']
+  readonly quantityAtoms: NormalizedOrderPayload['quantityAtoms']
+  readonly notionalMicros: NormalizedOrderPayload['notionalMicros']
+  readonly filledQuantityAtoms: NormalizedOrderPayload['filledQuantityAtoms']
+  readonly limitPriceMicros: NormalizedOrderPayload['limitPriceMicros']
+  readonly stopPriceMicros: NormalizedOrderPayload['stopPriceMicros']
+  readonly status: NormalizedOrderPayload['status']
+  readonly retainedRaw: string
+  readonly contentHash: string
+}
+
+const precisionEquivalentOrderHashCache = new Map<string, CachedPrecisionEquivalentHash>()
+
+const matchesPrecisionEquivalentOrder = (
+  cached: CachedPrecisionEquivalentHash,
+  order: NormalizedOrderPayload,
+  retainedRaw: string,
+  keyCount: number,
+): boolean =>
+  cached.keyCount === keyCount &&
+  cached.retainedRaw === retainedRaw &&
+  cached.schemaVersion === order.schemaVersion &&
+  cached.accountId === order.accountId &&
+  cached.brokerOrderId === order.brokerOrderId &&
+  cached.clientOrderId === order.clientOrderId &&
+  cached.parentBrokerOrderId === order.parentBrokerOrderId &&
+  cached.intentId === order.intentId &&
+  cached.symbol === order.symbol &&
+  cached.side === order.side &&
+  cached.orderType === order.orderType &&
+  cached.timeInForce === order.timeInForce &&
+  cached.quantityAtoms === order.quantityAtoms &&
+  cached.notionalMicros === order.notionalMicros &&
+  cached.filledQuantityAtoms === order.filledQuantityAtoms &&
+  cached.limitPriceMicros === order.limitPriceMicros &&
+  cached.stopPriceMicros === order.stopPriceMicros &&
+  cached.status === order.status
+
+const orderSourceVersionPattern = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/
+
 const orderSourceVersion = (sourceEventId: string, brokerOrderId: string) => {
   const prefix = `order:${brokerOrderId}:`
   if (!sourceEventId.startsWith(prefix)) return undefined
   const raw = sourceEventId.slice(prefix.length)
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(raw)
+  const match = orderSourceVersionPattern.exec(raw)
   if (match === null || match[1] === undefined) return undefined
   const fraction = match[2] ?? ''
   return {
@@ -209,8 +270,44 @@ const isPrecisionEquivalentOrderVersion = (
     !retained.fraction.startsWith(candidate.fraction)
   )
     return false
-  const hash = orderSourceContentHashResult(input.order, retained.raw)
-  return Result.isSuccess(hash) && hash.success === current.content_hash
+  const order = input.order
+  const keyCount = Object.keys(order).length
+  const cacheKey = `${order.brokerOrderId}\0${retained.raw}`
+  const cached = precisionEquivalentOrderHashCache.get(cacheKey)
+  if (cached !== undefined && matchesPrecisionEquivalentOrder(cached, order, retained.raw, keyCount)) {
+    return cached.contentHash === current.content_hash
+  }
+  const hash = orderSourceContentHashResult(order, retained.raw)
+  if (Result.isFailure(hash)) return false
+  if (
+    precisionEquivalentOrderHashCache.size >= maxPrecisionEquivalentOrderHashes &&
+    !precisionEquivalentOrderHashCache.has(cacheKey)
+  ) {
+    const oldest = precisionEquivalentOrderHashCache.keys().next().value
+    if (oldest !== undefined) precisionEquivalentOrderHashCache.delete(oldest)
+  }
+  precisionEquivalentOrderHashCache.set(cacheKey, {
+    keyCount,
+    schemaVersion: order.schemaVersion,
+    accountId: order.accountId,
+    brokerOrderId: order.brokerOrderId,
+    clientOrderId: order.clientOrderId,
+    parentBrokerOrderId: order.parentBrokerOrderId,
+    intentId: order.intentId,
+    symbol: order.symbol,
+    side: order.side,
+    orderType: order.orderType,
+    timeInForce: order.timeInForce,
+    quantityAtoms: order.quantityAtoms,
+    notionalMicros: order.notionalMicros,
+    filledQuantityAtoms: order.filledQuantityAtoms,
+    limitPriceMicros: order.limitPriceMicros,
+    stopPriceMicros: order.stopPriceMicros,
+    status: order.status,
+    retainedRaw: retained.raw,
+    contentHash: hash.success,
+  })
+  return hash.success === current.content_hash
 }
 
 export const decideOrderVersion = (
@@ -249,14 +346,16 @@ export const selectLatestOrderVersions = (
   inputs: readonly Extract<BrokerEventInput, { readonly _tag: 'Order' }>[],
 ): Result.Result<readonly Extract<BrokerEventInput, { readonly _tag: 'Order' }>[], ExecutionStoreDecisionFailure> => {
   const latest = new Map<string, Extract<BrokerEventInput, { readonly _tag: 'Order' }>>()
+  const sourceIdsByVersion = new Map<string, string>()
   for (const input of inputs) {
-    const current = latest.get(input.order.brokerOrderId)
-    if (current === undefined || current.sourceTimestamp < input.sourceTimestamp) {
-      latest.set(input.order.brokerOrderId, input)
-      continue
-    }
-    if (current.sourceTimestamp === input.sourceTimestamp && current.sourceEventId !== input.sourceEventId)
+    const { brokerOrderId } = input.order
+    const key = `${input.sourceTimestamp}/${brokerOrderId}`
+    const previousSourceId = sourceIdsByVersion.get(key)
+    if (previousSourceId !== undefined && previousSourceId !== input.sourceEventId)
       return fail('conflict', 'broker order provider version was reused with a different source identity')
+    sourceIdsByVersion.set(key, input.sourceEventId)
+    const current = latest.get(brokerOrderId)
+    if (current === undefined || current.sourceTimestamp < input.sourceTimestamp) latest.set(brokerOrderId, input)
   }
   return Result.succeed([...latest.values()])
 }

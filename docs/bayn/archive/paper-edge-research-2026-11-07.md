@@ -6,9 +6,11 @@ No demonstrated edge, prospective registration, or capital authorization.
 
 ## Decision
 
-CosmosAlpha's graph-guided factor reference remains the first selected reproduction. Its original data and
-self-hosted model pass preflight. The first Graph arm has restarted with the [recorded source repairs](cosmosalpha-reference-budget-2026-11-07.md#source-repairs); its interrupted predecessor remains inconclusive. Complete the comparison before designing its Bayn adaptation. The first comparison is
-Graph versus the authors' Chain search under the same data, proposals, evaluator, and experiment budget.
+CosmosAlpha's graph-guided factor reference was the first selected reproduction. Its original data and self-hosted
+model passed preflight. The first Graph arm restarted with the
+[recorded source repairs](../evidence/2026-11-07-cosmosalpha-source-repair/source.patch); its interrupted predecessor
+remained inconclusive. The comparison planned at this cut was Graph versus the authors' Chain search under the same
+data, proposals, evaluator, and experiment budget.
 The existing six-bar ridge, momentum, breakout, and crash/VWAP implementations are controls or infrastructure.
 They are not this campaign's new candidate. Reusing ridge as the candidate was considered and rejected before fitting.
 
@@ -18,7 +20,7 @@ historical portfolio results do not establish Bayn profitability.
 
 ## Completed native-data experiment
 
-The separate [duration-aware flow development test](duration-flow-development-2026-11-07.md) adapts the September
+The separate duration-aware flow development test adapted the September
 [Regimes in the Order Flow](https://arxiv.org/html/2609.07989v1) paper. It does not substitute for the three references
 below or claim to reproduce their methods. The full run-length filter and original likelihood-selected settings
 were evaluated using 13.84 million historical trades/quotes. Funded counterfactuals using native pricing found exactly
@@ -31,7 +33,7 @@ The independent accounting/provenance audit passed across 16 matched portfolios,
 This is inspected historical development with zero prospective observations. The runtime versus sealed-request
 risk-policy conformance check failed; it remains failed. The original economic screen's incorrect 100 bp entry
 hurdle and the first funded run's reused order IDs are retained as failed/inconclusive records, alongside the
-corrected runs. See the linked report for the exact method, assumptions, costs, validation and limitations.
+corrected runs.
 
 ## Three new hypotheses
 
@@ -129,26 +131,26 @@ training admission for an original-capture-only command or a new prospective win
 ## Reference input access
 
 The pinned author README links the original [Zenodo data bundle](https://zenodo.org/records/23857833).
-Use that route before reconstructing or purchasing the reference data. The [input-source assessment](cosmosalpha-input-sources-2026-11-07.md)
-records the exact archive identity, dependency preparation, model-version distinction and current API pricing.
+Use that route before reconstructing or purchasing the reference data. The
+[input reconstruction guide](cosmosalpha-reconstruction.md#recover-the-original-data) records the exact archive identity
+and provider checks.
 Qlib and LightGBM now import in the supported Python environment; all 13 retained upstream tests and eight
 independent graph checks pass. The original bundle is checksum-verified, extracted and loaded by the native provider:
 2,286 dates, 629 historical instruments and 685,511 samples. Independent artifact checks pass, with at least 200 eligible
 instruments per evaluation date. Industry history remains uncertified for strict point-in-time use. Eligible rows contain
 279 null industry IDs, 158 null `free_turn` values and three null `returns` values. The existing self-hosted Flamingo endpoint
 now supplies model access without a paid API key. All six amended configurations pass native preflight. The matched
-Graph/Chain experiment is running; its comparison and economic qualification remain unfinished.
+Graph/Chain experiment had started at this cut; its comparison and economic qualification were unfinished.
 The original source's normalized-number parser and duplicate-loser constructor failed independently reproduced
 regression cases. The explicit two-file repair passes 16 regression cases plus the 13 upstream tests. The corrected
 six-arm plan preserves data, thresholds, prompts, seeds and budgets; all partial predecessor evidence is retained.
 The earlier missing default local paths did not establish that the authors had not published the dataset.
 
-The [matched reference budget and accounting assessment](cosmosalpha-reference-budget-2026-11-07.md) now specifies
-three paired runs, a shared maximum proposal allowance, declared Qwen sampling settings and complete
-physical-request accounting. Native contract probes exposed missing-usage counters represented as zero and up to
-ten physical requests for one logical call. The active runner uses Flamingo and strips the upstream client's non-secret
-anonymous-auth compatibility marker. The earlier DeepSeek spending proposal is withdrawn. No external model charge
-is required; local compute and research costs remain unallocated.
+The [configuration audit](../evidence/2026-11-08-cosmosalpha-config-audit.json) records the three Graph/Chain pairs and
+the missing MCTS and no-Flow controls. Native contract probes exposed missing-usage counters represented as zero and up to
+ten physical requests for one logical call. The self-hosted route needed no external model charge; local compute and
+research costs remained unallocated. The later [frozen calendar-target experiment](cosmosalpha-frozen-experiment.md)
+uses a separate Graph/MCTS/no-Flow comparison and does not complete the earlier trial.
 
 ## Execution order and outstanding evidence
 

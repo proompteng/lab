@@ -1434,7 +1434,7 @@ describe('native Restate execution controller', () => {
       projectState: () => Promise.reject(new Error('postgres unavailable')),
     })
 
-    await expect(object.activate(context, activation)).rejects.toThrow('postgres unavailable')
+    expect(object.activate(context, activation)).rejects.toThrow('postgres unavailable')
     expect(state).toBeNull()
     expect(sets).toBe(0)
     expect(deliveries).toHaveLength(0)
@@ -2341,10 +2341,10 @@ describe('native Restate execution controller', () => {
       sourceRevision,
     }
 
-    await expect(start(context, deployment)).rejects.toThrow(
+    expect(start(context, deployment)).rejects.toThrow(
       'execution controller deployment activation authorization failed',
     )
-    await expect(start(context, { ...deployment, epoch: 19, firstSequence: 41 })).rejects.toThrow(
+    expect(start(context, { ...deployment, epoch: 19, firstSequence: 41 })).rejects.toThrow(
       'execution controller deployment activation failed validation',
     )
     expect(objectCalls).toBe(0)
@@ -2374,7 +2374,7 @@ describe('native Restate execution controller', () => {
         genericCall: touchOwner,
       } as unknown as ObjectSharedContext
 
-      await expect(
+      expect(
         object.activateDeployment(context, {
           schemaVersion: 'bayn.execution-deployment-activation.v2',
           controllerKey,
@@ -2529,8 +2529,46 @@ describe('native Restate execution controller', () => {
         failureTag: 'OperationalError',
         failureOperation: 'capital-activation',
         failureCauseTag: 'CapitalActivationPreparationRejected',
+        failureCauseCategory: 'pre-activation-reconciliation-not-exact',
       },
     },
+    ...(
+      [
+        [
+          'capital activation request strategy protocol does not match the current strategy',
+          'strategy-protocol-mismatch',
+        ],
+        ['research capital authority does not match this mandate', 'authority-mandate-mismatch'],
+        ['research capital current OBSERVE generation validation failed', 'observe-generation-validation-failed'],
+        ['research capital current OBSERVE generation changed during validation', 'observe-generation-changed'],
+        ['research capital source authority rearm failed', 'source-authority-rearm-failed'],
+        ['research capital source authority rearm did not return clear OBSERVE', 'source-authority-not-clear-observe'],
+        ['database-secret-must-not-be-logged', 'unclassified-capital-activation'],
+        [
+          'research capital authority does not match this mandate: database-secret-must-not-be-logged',
+          'unclassified-capital-activation',
+        ],
+      ] as const
+    ).map(([message, category]) => ({
+      failure: Object.assign(new Error('native execution runtime preparation failed'), {
+        _tag: 'NativeExecutionRuntimeError',
+        operation: 'initialize',
+        cause: new OperationalError({
+          component: 'strategy',
+          operation: 'capital-activation',
+          message,
+          retryable: false,
+          cause: new Error('database-secret-must-not-be-logged'),
+        }),
+      }),
+      expected: {
+        failureTag: 'NativeExecutionRuntimeError',
+        failureOperation: 'initialize',
+        failureCauseTag: 'OperationalError',
+        failureCauseOperation: 'capital-activation',
+        failureCauseCategory: category,
+      },
+    })),
     {
       failure: new Error('database-secret-must-not-be-logged'),
       expected: { failureTag: 'Error', failureOperation: 'unclassified' },

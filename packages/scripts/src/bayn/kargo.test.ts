@@ -273,11 +273,14 @@ test('promotes the broker feed digest and its exact source into the Bayn applica
   ])
 })
 
-test('activates broker observation ownership before waiting for broker feed readiness', () => {
+test('rolls the feed with activation so a stalled successor pass cannot strand it on the previous revision', () => {
   const wave = (file: string) =>
     Number(read(`argocd/applications/bayn/${file}.yaml`).metadata.annotations['argocd.argoproj.io/sync-wave'])
-  expect(wave('execution-controller')).toBeLessThan(wave('execution-activation'))
-  expect(wave('execution-activation')).toBeLessThan(wave('broker-feed'))
+  const activation = read('argocd/applications/bayn/execution-activation.yaml')
+  expect(activation.metadata.annotations['argocd.argoproj.io/hook']).toBe('Sync')
+  expect(wave('execution-controller')).toBeLessThan(wave('broker-feed'))
+  expect(wave('broker-feed')).toBe(wave('execution-activation'))
+  expect(wave('broker-feed')).toBeLessThan(wave('deployment'))
 })
 
 test('writes source, digest, and research lineage into the correct field in every runtime', () => {

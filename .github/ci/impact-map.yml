@@ -19,7 +19,6 @@ targets:
       - services/ofz/**
       - proto/proompteng/authz/**
       - apps/landing/**
-      - packages/backend/**
       - packages/design/**
       - services/nanoagent/**
       - services/tengri/**

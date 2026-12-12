@@ -28,18 +28,28 @@ import {
   Clock,
   Context,
   Data,
+  Deferred,
   Duration,
   Effect,
+  Exit,
   Queue,
   Redacted,
   Result,
   Schedule,
+  Scope,
+  Semaphore,
   Stream,
-  type Scope,
 } from 'effect'
 import { MarketChangeReason, type MarketChangedWakeup } from '../../execution/events'
 import { makeKafkaArrivalEnvelope } from './arrival-envelope'
-import type { NativeArrivalCaptureFactory } from './native-arrival-journal'
+import type { NativeArrivalCapture, NativeArrivalCaptureFactory } from './native-arrival-journal'
+import {
+  activeNativeArrivalCaptureWindow,
+  hasRemainingNativeArrivalCaptureWindows,
+  maximumNativeArrivalCaptureWindowDurationMs,
+  maximumNativeArrivalScheduleSleepMs,
+  nextNativeArrivalCaptureWindow,
+} from './native-arrival-schedule'
 import {
   featureAvailabilityMeasurement,
   partitionLagMeasurements,
@@ -61,6 +71,7 @@ import {
   type MarketSources,
 } from './raw-events'
 import type { IntradaySnapshotFailure, IntradaySnapshotQuery } from '../intraday/model'
+import { hasObservedEntryFeature } from './inputs'
 
 export interface KafkaMarketConfig {
   readonly webullBarsTopic?: string | undefined
@@ -353,6 +364,7 @@ export class KafkaMarketProjection extends Context.Service<
   KafkaMarketProjection,
   {
     readonly check: Effect.Effect<void, KafkaMarketFailure>
+    readonly hasEntryFeature: (query: IntradaySnapshotQuery) => Effect.Effect<boolean, KafkaMarketFailure>
     readonly read: (
       query: IntradaySnapshotQuery,
     ) => Effect.Effect<KafkaProjectionRead, KafkaMarketFailure | IntradaySnapshotFailure>
@@ -369,6 +381,69 @@ export class KafkaMarketProjection extends Context.Service<
   }
 >()('@proompteng/bayn/KafkaMarketProjection') {}
 
+export interface NativeArrivalCaptureDeadline {
+  readonly untilMs: number
+  readonly onExpired?: Effect.Effect<void>
+}
+
+export interface NativeArrivalCaptureWindowSchedule {
+  readonly windows: readonly {
+    readonly startMs?: number | undefined
+    readonly untilMs: number
+  }[]
+  readonly onWindowClosed?: Effect.Effect<void>
+  readonly onAllExpired?: Effect.Effect<void>
+}
+
+type NormalizedCaptureWindow = {
+  readonly startMs: number | undefined
+  readonly untilMs: number
+}
+
+const normalizeCaptureSchedule = (
+  deadline: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule,
+): Effect.Effect<{
+  readonly windows: readonly NormalizedCaptureWindow[]
+  readonly onWindowClosed?: Effect.Effect<void> | undefined
+  readonly onAllExpired?: Effect.Effect<void> | undefined
+}> => {
+  if ('untilMs' in deadline) {
+    if (!Number.isSafeInteger(deadline.untilMs))
+      return Effect.die('Native arrival capture deadline must be a safe UTC epoch millisecond')
+    return Effect.succeed({
+      windows: [{ startMs: undefined, untilMs: deadline.untilMs }],
+      onAllExpired: deadline.onExpired,
+    })
+  }
+  if (deadline.windows.length === 0)
+    return Effect.die('Native arrival capture schedule must contain at least one bounded UTC window')
+  const normalized: NormalizedCaptureWindow[] = []
+  let previousUntilMs: number | undefined
+  for (const [index, window] of deadline.windows.entries()) {
+    if (!Number.isSafeInteger(window.untilMs))
+      return Effect.die('Native arrival capture deadline must be a safe UTC epoch millisecond')
+    if (window.startMs !== undefined) {
+      if (
+        !Number.isSafeInteger(window.startMs) ||
+        window.untilMs <= window.startMs ||
+        window.untilMs - window.startMs > maximumNativeArrivalCaptureWindowDurationMs
+      )
+        return Effect.die('Native arrival capture schedule window bounds are invalid')
+    } else if (index > 0) {
+      return Effect.die('Native arrival capture schedule windows after the first require an explicit start boundary')
+    }
+    if (previousUntilMs !== undefined && (window.startMs === undefined || window.startMs <= previousUntilMs))
+      return Effect.die('Native arrival capture schedule windows must be strictly ordered and disjoint')
+    normalized.push({ startMs: window.startMs, untilMs: window.untilMs })
+    previousUntilMs = window.untilMs
+  }
+  return Effect.succeed({
+    windows: normalized,
+    onWindowClosed: deadline.onWindowClosed,
+    onAllExpired: deadline.onAllExpired,
+  })
+}
+
 export const makeKafkaMarketProjection = (
   config: KafkaMarketConfig,
   universe: MarketSources,
@@ -378,10 +453,145 @@ export const makeKafkaMarketProjection = (
   notifications?: {
     readonly changed: (reason: MarketChangedWakeup['reason']) => Effect.Effect<void>
   },
+  captureDeadline?: NativeArrivalCaptureDeadline | NativeArrivalCaptureWindowSchedule,
 ) =>
   Effect.gen(function* () {
     const clock = yield* Clock.Clock
     const owner = yield* Effect.scope
+    const schedule =
+      captureFactory === undefined || captureDeadline === undefined
+        ? undefined
+        : yield* normalizeCaptureSchedule(captureDeadline)
+    const scheduleWindows = schedule?.windows
+    const captureOnWindowClosed = schedule?.onWindowClosed
+    const captureOnAllExpired = schedule?.onAllExpired
+    const captureLock = yield* Semaphore.make(1)
+    const scheduleWake = yield* Queue.dropping<void>(1)
+    let ownerClosing = false
+    let allExpiredNotified = false
+    type ActiveCaptureHandle = {
+      readonly capture: NativeArrivalCapture
+      readonly untilMs: number | undefined
+      readonly isFrozen: () => boolean
+      readonly freeze: () => void
+      readonly close: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>
+    }
+    let activeCapture: ActiveCaptureHandle | undefined
+    type ActiveCycleHandle = {
+      readonly epoch: string
+      readonly window: NormalizedCaptureWindow | undefined
+      readonly rotate: Deferred.Deferred<void>
+      rotationSignaled: boolean
+    }
+    let currentCycle: ActiveCycleHandle | undefined
+    const notifyAllExpired = Effect.suspend(() => {
+      if (allExpiredNotified || captureOnAllExpired === undefined) return Effect.void
+      allExpiredNotified = true
+      return captureOnAllExpired.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning('Native arrival capture cleanup failed after deadline', {
+            cause: Cause.pretty(cause),
+          }),
+        ),
+      )
+    })
+    const notifyWindowClosed = Effect.suspend(() =>
+      captureOnWindowClosed === undefined
+        ? Effect.void
+        : captureOnWindowClosed.pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning('Native arrival capture cleanup failed after window boundary', {
+                cause: Cause.pretty(cause),
+              }),
+            ),
+          ),
+    )
+    const closeActiveCapture = (target: ActiveCaptureHandle) =>
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          if (ownerClosing) return
+          target.freeze()
+          yield* captureLock.withPermit(
+            Effect.gen(function* () {
+              if (activeCapture === target) {
+                target.freeze()
+                yield* target.close(Exit.void)
+                if (activeCapture === target) activeCapture = undefined
+                yield* Effect.logInfo('Native arrival capture stopped at configured deadline', {
+                  captureUntilMs: target.untilMs,
+                  nativeArrivalCapture: target.capture.status(),
+                })
+              }
+              if (
+                scheduleWindows !== undefined &&
+                target.untilMs !== undefined &&
+                nextNativeArrivalCaptureWindow(scheduleWindows, target.untilMs) === undefined
+              ) {
+                yield* notifyAllExpired
+              } else {
+                yield* notifyWindowClosed
+              }
+            }),
+          )
+        }),
+      )
+    if (scheduleWindows !== undefined) {
+      if (!hasRemainingNativeArrivalCaptureWindows(scheduleWindows, yield* Clock.currentTimeMillis)) {
+        yield* notifyAllExpired
+      } else {
+        yield* Effect.gen(function* () {
+          while (!ownerClosing) {
+            const nowMs = yield* Clock.currentTimeMillis
+            const current = activeCapture
+            if (
+              current !== undefined &&
+              (current.isFrozen() || (current.untilMs !== undefined && nowMs >= current.untilMs))
+            ) {
+              yield* closeActiveCapture(current)
+              continue
+            }
+            const active = activeNativeArrivalCaptureWindow(scheduleWindows, nowMs)
+            if (active !== undefined) {
+              const running = currentCycle
+              if (running !== undefined && running.window !== active && !running.rotationSignaled) {
+                running.rotationSignaled = true
+                yield* Effect.logInfo(
+                  'Rotating Kafka market projection epoch for scheduled native arrival capture window',
+                  {
+                    epoch: running.epoch,
+                    windowStartMs: active.startMs ?? null,
+                    windowUntilMs: active.untilMs,
+                  },
+                )
+                Deferred.doneUnsafe(running.rotate, Exit.void)
+              }
+              const remainingMs = active.untilMs - nowMs
+              if (remainingMs <= 0) continue
+              yield* Queue.take(scheduleWake).pipe(
+                Effect.timeoutOrElse({
+                  duration: Duration.millis(Math.min(maximumNativeArrivalScheduleSleepMs, remainingMs)),
+                  orElse: () => Effect.void,
+                }),
+              )
+              continue
+            }
+            const next = nextNativeArrivalCaptureWindow(scheduleWindows, nowMs)
+            if (next === undefined || next.startMs === undefined) {
+              yield* notifyAllExpired
+              break
+            }
+            const remainingMs = next.startMs - nowMs
+            if (remainingMs <= 0) continue
+            yield* Queue.take(scheduleWake).pipe(
+              Effect.timeoutOrElse({
+                duration: Duration.millis(Math.min(maximumNativeArrivalScheduleSleepMs, remainingMs)),
+                orElse: () => Effect.void,
+              }),
+            )
+          }
+        }).pipe(Effect.forkIn(owner))
+      }
+    }
     let projection = emptyStreamingProjection(
       'starting',
       universe.find((source) => source.topics.technicalFeatures !== undefined)?.topics.technicalFeatures,
@@ -392,6 +602,7 @@ export const makeKafkaMarketProjection = (
     let bootstrap: KafkaBootstrapEvidence | undefined
     let positions: readonly KafkaPartitionPosition[] = []
     let ready = false
+    let closed = false
     let bootstrapDeadlineAtMs: number | null = null
     let lastFailure: KafkaMarketFailure | undefined
     let closeFailure: KafkaMarketFailure | undefined
@@ -400,6 +611,7 @@ export const makeKafkaMarketProjection = (
       | undefined
     const cycle = Effect.scoped(
       Effect.gen(function* () {
+        const cycleScope = yield* Effect.scope
         const epoch = yield* Effect.sync(randomUUID)
         const progress = yield* Queue.dropping<void>(1)
         Queue.offerUnsafe(progress, undefined)
@@ -430,9 +642,36 @@ export const makeKafkaMarketProjection = (
 
         if (notifications !== undefined) yield* notifications.changed(MarketChangeReason.Startup)
 
+        const cycleStartMs = yield* Clock.currentTimeMillis
+        const cycleWindow =
+          scheduleWindows === undefined ? undefined : activeNativeArrivalCaptureWindow(scheduleWindows, cycleStartMs)
+        const cycleCaptureUntilMs = cycleWindow?.untilMs
+        const captureEnabled =
+          captureFactory !== undefined && (scheduleWindows === undefined || cycleWindow !== undefined)
+        const rotateForCapture = yield* Deferred.make<void>()
+        const cycleHandle: ActiveCycleHandle = {
+          epoch,
+          window: cycleWindow,
+          rotate: rotateForCapture,
+          rotationSignaled: false,
+        }
+        currentCycle = cycleHandle
+        yield* Scope.addFinalizer(
+          cycleScope,
+          Effect.sync(() => {
+            if (currentCycle === cycleHandle) currentCycle = undefined
+          }),
+        )
+        if (
+          scheduleWindows !== undefined &&
+          cycleWindow === undefined &&
+          activeNativeArrivalCaptureWindow(scheduleWindows, yield* Clock.currentTimeMillis) !== undefined
+        ) {
+          Queue.offerUnsafe(scheduleWake, undefined)
+        }
         const transport = yield* Effect.acquireRelease(
           Effect.try({
-            try: () => factory(config, epoch, captureFactory !== undefined, captureFactory !== undefined),
+            try: () => factory(config, epoch, captureEnabled, captureEnabled),
             catch: (cause) => failure('connect', 'Kafka client acquisition failed', cause),
           }),
           (resource) =>
@@ -531,12 +770,65 @@ export const makeKafkaMarketProjection = (
           partitions,
         }
         const evidence = bootstrap
-        const capture =
-          captureFactory === undefined
-            ? undefined
-            : yield* captureFactory(evidence, universe).pipe(
+        let capture: NativeArrivalCapture | undefined
+        let captureFrozen = false
+        if (captureEnabled && captureFactory !== undefined) {
+          capture = yield* captureLock.withPermit(
+            Effect.gen(function* () {
+              if (cycleCaptureUntilMs !== undefined && (yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
+                captureFrozen = true
+                Queue.offerUnsafe(scheduleWake, undefined)
+                return undefined
+              }
+              const captureScope = yield* Scope.fork(cycleScope)
+              const opened = yield* captureFactory(evidence, universe).pipe(
+                Effect.provideService(Scope.Scope, captureScope),
+                Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(captureScope, exit) : Effect.void)),
                 Effect.mapError((cause) => failure('bootstrap', 'Native arrival capture could not start', cause)),
               )
+              if (cycleCaptureUntilMs !== undefined && (yield* Clock.currentTimeMillis) >= cycleCaptureUntilMs) {
+                captureFrozen = true
+                Queue.offerUnsafe(scheduleWake, undefined)
+                yield* Scope.close(captureScope, Exit.void)
+                return opened
+              }
+              let captureClosed = false
+              const captureDone = yield* Deferred.make<void>()
+              const closeCapture = (exit: Exit.Exit<unknown, unknown>): Effect.Effect<void> =>
+                Effect.uninterruptible(
+                  Effect.suspend(() => {
+                    if (captureClosed) return Deferred.await(captureDone)
+                    captureClosed = true
+                    captureFrozen = true
+                    return Scope.close(captureScope, exit).pipe(
+                      Effect.ensuring(Deferred.succeed(captureDone, undefined)),
+                    )
+                  }),
+                )
+              const handle: ActiveCaptureHandle = {
+                capture: opened,
+                untilMs: cycleCaptureUntilMs,
+                isFrozen: () => captureFrozen,
+                freeze: () => {
+                  captureFrozen = true
+                },
+                close: closeCapture,
+              }
+              activeCapture = handle
+              yield* Scope.addFinalizerExit(cycleScope, (exit) =>
+                closeCapture(exit).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      if (activeCapture === handle) activeCapture = undefined
+                    }),
+                  ),
+                ),
+              )
+              return opened
+            }),
+          )
+        }
+        if (yield* Deferred.isDone(rotateForCapture)) return 'rotate' as const
         let invalidation: KafkaMarketFailure | undefined
         const terminals = new Map<string, KafkaPartitionPosition>()
         positions = partitions.map((partition) => ({
@@ -617,15 +909,27 @@ export const makeKafkaMarketProjection = (
               if (disposition === CaptureDisposition.Accepted && notifications !== undefined)
                 yield* notifications.changed(MarketChangeReason.Data)
 
-              if (capture !== undefined)
-                yield* capture.observe({
-                  record,
-                  availableAtMs,
-                  consumerSequence,
-                  projectionSequence: projection.sequence,
-                  disposition,
-                  assignmentInvalidated: invalidation !== undefined,
-                })
+              if (capture !== undefined && !captureFrozen) {
+                if (cycleCaptureUntilMs !== undefined && availableAtMs >= cycleCaptureUntilMs) {
+                  captureFrozen = true
+                  Queue.offerUnsafe(scheduleWake, undefined)
+                } else {
+                  yield* capture.observe({
+                    record,
+                    availableAtMs,
+                    consumerSequence,
+                    projectionSequence: projection.sequence,
+                    disposition,
+                    assignmentInvalidated: invalidation !== undefined,
+                  })
+                }
+              }
+              if (scheduleWindows !== undefined && !cycleHandle.rotationSignaled) {
+                const windowAtDelivery = activeNativeArrivalCaptureWindow(scheduleWindows, availableAtMs)
+                if (windowAtDelivery !== undefined && windowAtDelivery !== cycleWindow) {
+                  Queue.offerUnsafe(scheduleWake, undefined)
+                }
+              }
 
               if (invalidation !== undefined) return
               if (record.tombstone === true)
@@ -810,7 +1114,8 @@ export const makeKafkaMarketProjection = (
             })
           }
         })
-        return yield* Effect.raceFirst(consume, Effect.raceFirst(monitor, report))
+        const rotation = Deferred.await(rotateForCapture).pipe(Effect.as('rotate' as const))
+        return yield* Effect.raceFirst(consume, Effect.raceFirst(monitor, Effect.raceFirst(report, rotation)))
       }),
     ).pipe(
       Effect.tapError((cause) =>
@@ -858,6 +1163,15 @@ export const makeKafkaMarketProjection = (
       ),
     )
     yield* supervision.pipe(Effect.forever, Effect.forkIn(owner))
+    yield* Scope.addFinalizer(
+      owner,
+      Effect.sync(() => {
+        ownerClosing = true
+        closed = true
+        ready = false
+        lastFailure ??= failure('read', 'Kafka projection is stopped')
+      }),
+    )
     let memoPositions = positions
     let offsetMemo: Array<{ last: string; parsedLast: bigint; base: string; next: string | null } | undefined> = []
     const readCut = (requireHistory: boolean) =>
@@ -868,7 +1182,7 @@ export const makeKafkaMarketProjection = (
           offsetMemo = []
         }
         offsetMemo.length = positions.length
-        return (!requireHistory || ready) && bootstrap !== undefined && lastFailure === undefined
+        return !closed && (!requireHistory || ready) && bootstrap !== undefined && lastFailure === undefined
           ? Effect.succeed({
               projection,
               consumerSequence: projectionConsumerSequence,
@@ -894,7 +1208,13 @@ export const makeKafkaMarketProjection = (
                 return result
               }),
             })
-          : Effect.fail(lastFailure ?? failure('read', 'Kafka projection is rebuilding required history'))
+          : Effect.fail(
+              lastFailure ??
+                failure(
+                  'read',
+                  closed ? 'Kafka projection is stopped' : 'Kafka projection is rebuilding required history',
+                ),
+            )
       })
     return {
       startWakeups: (
@@ -902,11 +1222,31 @@ export const makeKafkaMarketProjection = (
       ): Effect.Effect<void, KafkaMarketFailure, Scope.Scope> =>
         Effect.fail(failure('read', 'Market wakeups require the durable projection worker')),
       check: readCut(true).pipe(Effect.asVoid),
+      hasEntryFeature: (query: IntradaySnapshotQuery) =>
+        Effect.suspend(() => {
+          if (closed || !ready || bootstrap === undefined || lastFailure !== undefined)
+            return Effect.fail(
+              lastFailure ??
+                failure(
+                  'read',
+                  closed ? 'Kafka projection is stopped' : 'Kafka projection is rebuilding required history',
+                ),
+            )
+          const source = projection.sources.get(query.universeId)
+          if (
+            source === undefined ||
+            projection.availabilityMode !== 'observed' ||
+            bootstrap.epoch !== projection.epoch ||
+            bootstrap.observedAtMs > Date.parse(query.observedAt)
+          )
+            return Effect.succeed(false)
+          return Effect.succeed(hasObservedEntryFeature(projection, query))
+        }),
       read: readCut(true),
       readForLiquidation: readCut(false),
       status: Effect.sync(() => ({
         epoch: projection.epoch,
-        ready: ready && lastFailure === undefined,
+        ready: !closed && ready && lastFailure === undefined,
         sequence: projection.sequence,
         bootstrapDeadlineAtMs,
         ...(lastFailure === undefined ? {} : { failure: lastFailure.message }),

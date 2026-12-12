@@ -8,16 +8,20 @@ import { Result } from 'effect'
 import {
   IntradaySnapshotFailure,
   IntradaySnapshotPurpose,
+  usesCompletedBarBenchmark,
+  usesWindowTradeEvidence,
   type IntradayBar,
   type IntradayQuote,
   type IntradayTrade,
   type IntradayCandidateExclusion,
   type IntradaySnapshotQuery,
 } from '../intraday/model'
-import { intradayInstantNanos } from '../intraday/time'
+import { intradayAgeNanos, intradayInstantNanos, millisecondsAsNanos } from '../intraday/time'
 import {
   candidateAvailability,
   compareRecords,
+  latestQuotes,
+  validateBarCoverage,
   validateBarStructure,
   validateIdentity,
   validateSourceTopics,
@@ -56,11 +60,155 @@ export const missingMinuteBars = (bars: readonly IntradayBar[], startAt: string,
   return missing
 }
 
+/** A negative result proves no candidate is ready at this cut. Snapshot verification owns admission. */
+export const hasObservedEntryFeature = (state: StreamingProjection, query: IntradaySnapshotQuery): boolean => {
+  const verified = verifyIntradaySnapshotQuery(query)
+  if (Result.isFailure(verified)) return false
+  const request = verified.success
+  if (request.purpose !== undefined) return false
+  const observedAtMs = Date.parse(request.observedAt)
+  const rangeStartMs = Date.parse(request.rangeStartAt)
+  const rangeEndMs = Date.parse(request.rangeEndAt)
+  const start = intradayInstantNanos(request.rangeStartAt)
+  const end = intradayInstantNanos(request.rangeEndAt)
+  const symbols = request.symbols ?? request.universe
+  const source = state.sources.get(request.universeId)
+  const inputTopics = Object.values(source?.topics ?? request.sourceTopics)
+  if (
+    state.minimumObservationMs > observedAtMs ||
+    inputTopics.some((topic) => discardedRejectionsOverlap(state, rangeStartMs, topic))
+  )
+    return false
+  const marketCloseAt = snapshotMarketCloseAt(request.calendar, request.sessionDate, request.observedAt)
+  if (marketCloseAt === undefined) return false
+  if (state.rejections.size > 0) {
+    const topics = [
+      ...inputTopics,
+      ...Object.values(request.sourceTopics),
+      ...[...state.features.values()]
+        .flat()
+        .filter((entry) => request.universe.includes(entry.value.material.symbol))
+        .map((entry) => entry.topic),
+    ]
+    for (const [key, history] of state.rejections) {
+      if (!topics.some((topic) => key.startsWith(`${topic}:`))) continue
+      if (history.some((entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs))
+        return false
+    }
+  }
+  const expectedEquityFeatureStartMs = Math.max(
+    rangeEndMs - marketHistoryMinutes[MarketKind.Equity] * 60_000,
+    rangeStartMs,
+  )
+  const symbolReady = (symbol: string): boolean => {
+    const symbolRequest: IntradaySnapshotQuery = { ...request, symbols: [symbol] }
+    const quote = observedQuoteAt(state, symbol, observedAtMs)
+    const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))
+    const symbolQuotes = quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start ? [quote.value] : []
+    const symbolTrades = trade !== undefined && intradayInstantNanos(trade.value.eventAt) >= start ? [trade.value] : []
+    if (!usesCompletedBarBenchmark(request, symbol)) {
+      const latest = latestQuotes(symbolRequest, symbolQuotes, symbolTrades, marketFeatureClockSkewAllowanceMs)
+      if (Result.isFailure(latest)) return false
+      if (
+        Result.isFailure(
+          validateIdentity(
+            symbolRequest,
+            [...symbolQuotes, ...symbolTrades],
+            marketCloseAt,
+            true,
+            undefined,
+            marketFeatureClockSkewAllowanceMs,
+          ),
+        )
+      )
+        return false
+      const pricingEvidence = usesWindowTradeEvidence(request, symbol)
+        ? [latest.success[symbol]]
+        : [latest.success[symbol], symbolTrades.at(-1)]
+      if (
+        pricingEvidence.some(
+          (evidence) =>
+            evidence !== undefined &&
+            intradayAgeNanos(request.observedAt, evidence.eventAt) > millisecondsAsNanos(request.maximumQuoteAgeMs),
+        )
+      )
+        return false
+    }
+    const matchingFeatures = (state.features.get(symbol) ?? []).filter(
+      (candidate) =>
+        candidate.availableAtMs <= observedAtMs &&
+        (isCryptoMarketFeature(candidate.value) || candidate.value.material.sessionDate === request.sessionDate) &&
+        (isCryptoMarketFeature(candidate.value)
+          ? rollingWindowStartMs(candidate.value) >= rangeStartMs
+          : rollingWindowStartMs(candidate.value) === expectedEquityFeatureStartMs) &&
+        candidate.value.material.windowEndMs === rangeEndMs,
+    )
+    if (matchingFeatures.length === 0) return false
+    const observedBars = observedBarsAt(state, symbol, start, end, observedAtMs)
+    const publicationBars: IntradayBar[] = []
+    const rawBars: IntradayBar[] = []
+    for (const bar of observedBars) {
+      const publication = bar.firstPublication
+      if (
+        publication !== undefined &&
+        (publication.availableAtMs > observedAtMs || publication.sequence >= bar.sequence)
+      )
+        return false
+      rawBars.push(bar.value)
+      publicationBars.push((publication ?? bar).value)
+    }
+    if (
+      Result.isFailure(validateSourceTopics(symbolRequest, rawBars, symbolQuotes, symbolTrades)) ||
+      Result.isFailure(
+        validateIdentity(
+          symbolRequest,
+          rawBars,
+          request.rangeEndAt,
+          false,
+          undefined,
+          marketFeatureClockSkewAllowanceMs,
+        ),
+      ) ||
+      Result.isFailure(validateBarStructure(symbolRequest, rawBars, marketFeatureClockSkewAllowanceMs)) ||
+      Result.isFailure(
+        validateIdentity(
+          symbolRequest,
+          publicationBars,
+          request.rangeEndAt,
+          false,
+          undefined,
+          marketFeatureClockSkewAllowanceMs,
+        ),
+      ) ||
+      Result.isFailure(validateBarStructure(symbolRequest, publicationBars, marketFeatureClockSkewAllowanceMs)) ||
+      Result.isFailure(validateBarCoverage(symbolRequest, publicationBars, marketFeatureClockSkewAllowanceMs))
+    )
+      return false
+    return matchingFeatures.some((candidate) => {
+      const windowStartNanos = BigInt(rollingWindowStartMs(candidate.value)) * 1_000_000n
+      const matched = nativeFeatureMatchesBars(
+        candidate.value,
+        rawBars.filter((bar) => intradayInstantNanos(bar.eventAt) >= windowStartNanos),
+      )
+      return Result.isSuccess(matched) && matched.success
+    })
+  }
+  const candidates = new Set(request.candidateSymbols)
+  for (const symbol of symbols) {
+    if (!candidates.has(symbol) && !symbolReady(symbol)) return false
+  }
+  return request.candidateSymbols !== undefined && request.candidateSymbols.length > 0
+    ? request.candidateSymbols.some((symbol) => symbolReady(symbol))
+    : true
+}
+
 /** Shared input policy only. This does not issue live snapshot or broker authority. */
 export const selectStreamingInputs = (state: StreamingProjection, query: IntradaySnapshotQuery) =>
   Result.gen(function* () {
     const request = yield* verifyIntradaySnapshotQuery(query)
     const observedAtMs = Date.parse(request.observedAt)
+    const rangeStartMs = Date.parse(request.rangeStartAt)
+    const rangeEndMs = Date.parse(request.rangeEndAt)
     const start = intradayInstantNanos(request.rangeStartAt)
     const end = intradayInstantNanos(request.rangeEndAt)
     const symbols = request.symbols ?? request.universe
@@ -74,7 +222,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     if (
       observationEvicted ||
       (request.purpose === IntradaySnapshotPurpose.Liquidation ? [request.sourceTopics.quotes] : inputTopics).some(
-        (topic) => discardedRejectionsOverlap(state, Date.parse(request.rangeStartAt), topic),
+        (topic) => discardedRejectionsOverlap(state, rangeStartMs, topic),
       )
     )
       return yield* Result.fail(
@@ -105,13 +253,17 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       if (request.purpose === IntradaySnapshotPurpose.Liquidation && !key.startsWith(`${request.sourceTopics.quotes}:`))
         continue
       const rejection = history.find(
-        (entry) => entry.availableAtMs >= Date.parse(request.rangeStartAt) && entry.availableAtMs <= observedAtMs,
+        (entry) => entry.availableAtMs >= rangeStartMs && entry.availableAtMs <= observedAtMs,
       )
       if (rejection !== undefined)
         return yield* Result.fail(
           failure('rows', `Streaming partition ${key} contains rejected input: ${rejection.reason}`),
         )
     }
+    const expectedEquityFeatureStartMs = Math.max(
+      rangeEndMs - marketHistoryMinutes[MarketKind.Equity] * 60_000,
+      rangeStartMs,
+    )
     for (const symbol of symbols) {
       const quote = observedQuoteAt(state, symbol, observedAtMs)
       if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.PositionCheckpoint) {
@@ -141,7 +293,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
             candidate.topic !== technicalTopic ||
             !technicalReceiptAvailableAt(state, candidate, observedAtMs) ||
             candidate.value.material.sessionDate !== request.sessionDate ||
-            candidate.value.material.windowEndMs !== Date.parse(request.rangeEndAt)
+            candidate.value.material.windowEndMs !== rangeEndMs
           )
             continue
           const matched = technicalFeatureMatchesBars(
@@ -161,27 +313,21 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
         }
       }
       let selected: StreamingFeatureReceipt | undefined
-      const expectedEquityFeatureStartMs = Math.max(
-        Date.parse(request.rangeEndAt) - marketHistoryMinutes[MarketKind.Equity] * 60_000,
-        Date.parse(request.rangeStartAt),
-      )
       for (const candidate of state.features.get(symbol) ?? []) {
+        if (candidate.availableAtMs > observedAtMs) continue
+        const crypto = isCryptoMarketFeature(candidate.value)
+        if (!crypto && candidate.value.material.sessionDate !== request.sessionDate) continue
+        const candidateStartMs = rollingWindowStartMs(candidate.value)
         if (
-          candidate.availableAtMs > observedAtMs ||
-          (!isCryptoMarketFeature(candidate.value) && candidate.value.material.sessionDate !== request.sessionDate) ||
-          (isCryptoMarketFeature(candidate.value)
-            ? rollingWindowStartMs(candidate.value) < Date.parse(request.rangeStartAt)
-            : rollingWindowStartMs(candidate.value) !== expectedEquityFeatureStartMs) ||
-          candidate.value.material.windowEndMs !== Date.parse(request.rangeEndAt)
+          (crypto ? candidateStartMs < rangeStartMs : candidateStartMs !== expectedEquityFeatureStartMs) ||
+          candidate.value.material.windowEndMs !== rangeEndMs
         )
           continue
+        const candidateStart = millisecondsAsNanos(candidateStartMs)
         const matches = yield* nativeFeatureMatchesBars(
           candidate.value,
           bars
-            .filter(
-              (entry) =>
-                intradayInstantNanos(entry.value.eventAt) >= BigInt(rollingWindowStartMs(candidate.value)) * 1_000_000n,
-            )
+            .filter((entry) => intradayInstantNanos(entry.value.eventAt) >= candidateStart)
             .map((entry) => entry.value),
         ).pipe(Result.mapError((cause) => failure('identity', 'Streaming feature inputs failed verification', cause)))
         if (!matches) continue
@@ -242,18 +388,17 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
           }),
         )
     }
-    const bars = entries
-      .map((entry) => entry.value)
-      .filter((value): value is IntradayBar => 'open' in value)
-      .toSorted(compareRecords)
-    const quotes = entries
-      .map((entry) => entry.value)
-      .filter((value): value is IntradayQuote => 'bidPrice' in value)
-      .toSorted(compareRecords)
-    const trades = entries
-      .map((entry) => entry.value)
-      .filter((value): value is IntradayTrade => 'price' in value)
-      .toSorted(compareRecords)
+    const bars: IntradayBar[] = []
+    const quotes: IntradayQuote[] = []
+    const trades: IntradayTrade[] = []
+    for (const { value } of entries) {
+      if ('open' in value) bars.push(value)
+      if ('bidPrice' in value) quotes.push(value)
+      if ('price' in value) trades.push(value)
+    }
+    bars.sort(compareRecords)
+    quotes.sort(compareRecords)
+    trades.sort(compareRecords)
     yield* validateSourceTopics(request, bars, quotes, trades)
     yield* validateIdentity(request, bars, request.rangeEndAt, false, undefined, marketFeatureClockSkewAllowanceMs)
     yield* validateIdentity(
@@ -265,15 +410,17 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
       marketFeatureClockSkewAllowanceMs,
     )
     yield* validateBarStructure(request, bars, marketFeatureClockSkewAllowanceMs)
-    yield* validateIdentity(
-      request,
-      barPublications.map((entry) => entry.value),
-      request.rangeEndAt,
-      false,
-      undefined,
-      marketFeatureClockSkewAllowanceMs,
-    )
-    yield* validateBarStructure(request, publicationBars, marketFeatureClockSkewAllowanceMs)
+    if (barPublications.length > 0) {
+      yield* validateIdentity(
+        request,
+        barPublications.map((entry) => entry.value),
+        request.rangeEndAt,
+        false,
+        undefined,
+        marketFeatureClockSkewAllowanceMs,
+      )
+      yield* validateBarStructure(request, publicationBars, marketFeatureClockSkewAllowanceMs)
+    }
     const availability = yield* candidateAvailability(
       request,
       publicationBars,
@@ -317,7 +464,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
               request.candidateEvidencePolicy === undefined
                 ? symbols.filter((symbol) => !excluded.has(symbol))
                 : symbols,
-              Date.parse(request.rangeEndAt),
+              rangeEndMs,
               observedAtMs,
             ),
       bars,

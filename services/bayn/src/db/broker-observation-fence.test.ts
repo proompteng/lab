@@ -44,7 +44,7 @@ const projectedRead = (fences: readonly PendingFences[], admitted = false, broke
       Effect.gen(function* () {
         if (publishing) return [{ account_id: accountId }]
         reads++
-        if (reads === 1) return admitted ? [row] : []
+        if (reads === 1) return admitted ? [{ ...row, postedCashFeeCount: 0 }] : []
         span = yield* Effect.currentSpan.pipe(Effect.orDie)
         if (brokenDiagnostic) {
           const attribute = span.attribute.bind(span)
@@ -56,7 +56,7 @@ const projectedRead = (fences: readonly PendingFences[], admitted = false, broke
         return fences.map((flags) => ({ ...row, ...flags }))
       })) as unknown as PgClient.PgClient
     const store = makeBrokerObservationStore(sql, accountId, 'a'.repeat(40), 60_000, valkeyFixture().cache)
-    expect(yield* store.publish({ generation: 1, startedAt: at }, snapshot, 0)).toBe(true)
+    expect(yield* store.publish({ generation: 1, startedAt: at }, snapshot, 0)).toBe(snapshotHash)
     publishing = false
     const result = yield* store.readState.pipe(Effect.result)
     return { result, reads, attributes: pendingAttributes(span), state: observedBrokerState(snapshot) }
