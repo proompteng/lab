@@ -4,12 +4,25 @@ import { createServer } from 'node:http'
 import { KubeConfig } from '@kubernetes/client-node'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { createKubernetesClient } from './kube-types'
+import { createKubernetesClient, RESOURCE_MAP } from './kube-types'
 
 const requests: Array<{ url: string | undefined; body: unknown }> = []
 const server = createServer(async (request, response) => {
   response.setHeader('content-type', 'application/json')
   if (request.method === 'GET') {
+    if (request.url?.includes('/agentruns/')) {
+      const missing = request.url.endsWith('/missing')
+      response.statusCode = missing ? 404 : 503
+      response.end(
+        JSON.stringify({
+          kind: 'Status',
+          status: 'Failure',
+          code: response.statusCode,
+          message: missing ? 'AgentRun not found' : 'getaddrinfo ENOTFOUND upstream',
+        }),
+      )
+      return
+    }
     response.end(
       JSON.stringify({
         kind: 'APIResourceList',
@@ -52,6 +65,12 @@ afterAll(async () => {
   vi.restoreAllMocks()
   server.closeAllConnections()
   await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
+})
+
+it('only confirms a missing AgentRun on HTTP 404, never on an upstream lookup failure', async () => {
+  const kube = createKubernetesClient()
+  await expect(kube.get(RESOURCE_MAP.AgentRun, 'missing', 'agents')).resolves.toBeNull()
+  await expect(kube.get(RESOURCE_MAP.AgentRun, 'unknown', 'agents')).rejects.toThrow(/ENOTFOUND/)
 })
 
 describe('Kubernetes DELETE wire contract', () => {
