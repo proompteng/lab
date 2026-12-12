@@ -1265,6 +1265,12 @@ from starting recovery of a bound decision.
 Capital activation uses the current exact reconciliation for flatness, rather than the session's startup position
 and order counts. A failed activation remains a typed initialization failure; the native controller reacquires its
 scoped runtime on a subsequent durable tick instead of publishing a permanently passive OBSERVE driver.
+A correctly bound mandate on an already held OBSERVE account initializes a reconciliation-only driver. It retains
+the exact authority generation and active kill, acquires no capital grant or mutation cycle, and publishes a blocked
+pass with a durable reconciliation timer. The deployment hook verifies that completed operational pass; it does not
+assert trading authority. Fresh exact reconciliation alone does not clear the hold. An observed authority change
+rebinds through normal preparation, while the existing incomplete-reconciliation recovery path remains unchanged.
+Invalid strategy, account, build lineage, risk policy, or grant continuation still fails initialization.
 Migration 0086 permits recovery of an OBSERVE successor restricted by an incomplete reconciliation after earlier
 research trading has settled. It requires matching sandbox research ancestry, a fresh exact flat account cut after
 the restriction, terminal intents, no bound active cycle, and no unresolved mutations or open orders. Both the

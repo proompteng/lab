@@ -25,7 +25,9 @@ import { BrokerMutationError } from '../broker/alpaca-mutations/model'
 import { makeTradingEngine } from './trading-engine'
 import {
   executionGenerationNeedsRecovery,
+  requiresHeldObserveReconciliation,
   makeGenerationCycleDriver,
+  makeHeldObserveCycleDriver,
   makeRebindingCycleDriver,
 } from './generation-cycle'
 import {
@@ -34,6 +36,7 @@ import {
   prepareOrRecoverResearchCapitalActivation,
   readOnlyExecutionPolicy,
   refreshResearchCapitalActivationReconciliation,
+  validateHeldObserveCapitalConfiguration,
 } from './capital-activation'
 
 export const makeExecutionCycleDriver = (
@@ -71,7 +74,27 @@ export const makeExecutionCycleDriver = (
     const readAuthority = services.authorityGenerationStore.readAuthorityState.pipe(
       Effect.mapError((cause) => capitalActivationOperationalError('generation recovery authority read failed', cause)),
     )
+    const reconcileWhenHeld = boundedReconciliationPass(plan.config.operationTimeoutMs).pipe(
+      Effect.provideContext(context),
+      Effect.asVoid,
+      Effect.mapError((cause) =>
+        capitalActivationOperationalError('restricted authority reconciliation failed', cause),
+      ),
+    )
     const prepare = Effect.gen(function* () {
+      if (configured !== null) {
+        const authority = yield* readAuthority
+        if (requiresHeldObserveReconciliation(authority)) {
+          yield* validateHeldObserveCapitalConfiguration(plan, configured)
+          return yield* makeHeldObserveCycleDriver({
+            authority,
+            readAuthority,
+            reconcile: reconcileWhenHeld,
+            timeoutMs: plan.config.operationTimeoutMs,
+            reconciliationIntervalMs: plan.config.alpaca.reconciliationIntervalMs,
+          })
+        }
+      }
       if (configured === null) {
         yield* settle
         const authority = yield* services.authorityGenerationStore
@@ -199,13 +222,7 @@ export const makeExecutionCycleDriver = (
           generationHash: generation.generationHash,
           mode,
           readAuthority,
-          reconcileWhenHeld: boundedReconciliationPass(plan.config.operationTimeoutMs).pipe(
-            Effect.provideContext(context),
-            Effect.asVoid,
-            Effect.mapError((cause) =>
-              capitalActivationOperationalError('restricted authority reconciliation failed', cause),
-            ),
-          ),
+          reconcileWhenHeld,
           settle,
         },
         driver,
