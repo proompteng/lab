@@ -99,6 +99,7 @@ import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
+import { isJevProtocolV47 } from '../jev/protocol-features'
 import { strictParseOptions } from '../schemas'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
@@ -107,7 +108,7 @@ import { nativeSimulationFixture as simulationFixture } from '../testing/simulat
 import { historicalRawArrivals } from '../testing/historical-streaming-fixture'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { IntradayBenchmarkEvidencePolicy, IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { observedQuoteAt } from '../market-data/streaming/projection'
 import {
   advanceHistoricalMarketCursor,
@@ -2890,13 +2891,23 @@ export const testReplayRuntime = registerRuntimeScenarios(
       (SELECT count(*)::int FROM fills WHERE account_id = ${accountId}) AS fills,
       (SELECT count(*)::int FROM accounting_transactions WHERE account_id = ${accountId}) AS transactions`
         if (scenario === 'missing-benchmark') {
-          const [source] = yield* sql<{ count: number; candidate_only: boolean; current_protocol: boolean }>`SELECT
+          const [source] = yield* sql<{
+            count: number
+            candidate_only: boolean
+            optional_spy: boolean
+            current_protocol: boolean
+          }>`SELECT
             count(*)::int AS count,
             bool_and(NOT ((payload #> '{manifest,symbols}') ? 'SPY')) AS candidate_only,
+            bool_and(
+              (payload #> '{manifest,symbols}') ? 'SPY'
+              AND NOT ((payload #> '{manifest,candidateSymbols}') ? 'SPY')
+              AND payload #>> '{manifest,benchmarkEvidencePolicy}' = ${IntradayBenchmarkEvidencePolicy.OptionalSpyBars}
+            ) AS optional_spy,
             bool_and(payload #>> '{protocol,schemaVersion}' = ${fixture.protocol.schemaVersion}) AS current_protocol
             FROM intraday_candidate_observations WHERE payload->>'schemaVersion' = 'bayn.jev-observation.v1'`
           expect(source?.count).toBeGreaterThan(0)
-          expect(source?.candidate_only).toBe(true)
+          expect(isJevProtocolV47(fixture.protocol) ? source?.optional_spy : source?.candidate_only).toBe(true)
           expect(source?.current_protocol).toBe(true)
         }
         if (momentum) {
