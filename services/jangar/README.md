@@ -600,9 +600,7 @@ branch and syncs the configured renderer; verify the rendered digest, rollout, `
 Do not edit image tags or digests, create a release/deployment PR, use Image Updater, or run a manual Argo sync for an
 image release. The CI/CD source of truth is [`docs/jangar/build-contract.md`](../../docs/jangar/build-contract.md).
 
-For isolated local development only, `bun run packages/scripts/src/jangar/build-image.ts` and
-`bun run packages/scripts/src/jangar/deploy-service.ts` may build/apply a local service. Never point those helpers at the
-Kargo-managed production cluster.
+For isolated image builds use `bun run packages/scripts/src/jangar/build-image.ts`.
 
 The Temporal worker starts polling, aligns its Worker Deployment to its exact configured build ID, and waits for routing
 propagation to report `COMPLETED` before readiness becomes true. The post-deploy verifier reads the worker-selected current

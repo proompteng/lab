@@ -61,19 +61,18 @@ temporal operator namespace create default
 - Git path: `argocd/applications/facteur`
 - Deploys: `argocd/applications/facteur/overlays/cluster` (kustomize apply managed by Argo CD)
 - Secrets: `facteur-discord`, `facteur-redis` (provide updated SealedSecrets in `overlays/cluster/secrets.yaml` before enabling sync)
-- Helper scripts: `bun packages/scripts/src/facteur/deploy-service.ts` (build/push Knative image + apply overlay), `bun packages/scripts/src/facteur/reseal-secrets.ts`
+- Reseal with `bun packages/scripts/src/facteur/reseal-secrets.ts`
 
 ### froussard
 
 - Git path: `argocd/applications/froussard`
-- Deploys: Kargo `froussard` Warehouse/Stage writes the generated `kargo/froussard` branch; the Argo Application tracks that branch for the manifest bundle (Argo Workflow sensors, Kafka event sources, and Knative service). Use the helper only for isolated local rollouts; production follows [`docs/release-automation.md`](../../docs/release-automation.md).
+- Deploys: Kargo `froussard` Warehouse/Stage writes the generated `kargo/froussard` branch; the Argo Application tracks that branch for the manifest bundle (Argo Workflow sensors, Kafka event sources, and Knative service). Production follows [`docs/release-automation.md`](../../docs/release-automation.md).
 - Secrets: `github-secret`, `github-token`, `discord-bot`, `discord-codex-bot`, `kafka-username-secret`. Update via `bun packages/scripts/src/froussard/reseal-secrets.ts`.
 - Notes: Froussard depends on Argo Events (topics under `components/`), so keep the Kafka topics + sensors in sync when updating the service image.
 
 ### graf
 
 - Git path: `argocd/applications/graf`
-- Deploys: `kubectl kustomize --enable-helm argocd/applications/graf | kubectl apply -f -` (Argo CD runs the same render; Helm release `neo4j` plus Knative service)
+- Render locally with `kubectl kustomize --enable-helm argocd/applications/graf`.
 - Secrets: `graf-auth` (Neo4j credentials) plus `graf-api` (a SealedSecret defined in `argocd/applications/graf/graf-api-secret.yaml`; the `bearer-tokens` key populates `GRAF_API_BEARER_TOKENS` to guard `/v1/*`).
-- Helper script: `bun packages/scripts/src/graf/deploy-service.ts` builds/pushes the Kotlin image, writes the digest back to `knative-service.yaml`, and runs `kn service apply`.
 - Neo4j notes: the Helm release is published as `graf-db`, so Bolt/HTTP clients should use `graf-db.graf.svc.cluster.local` while Knative owns `Service/graf`.
