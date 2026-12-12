@@ -33,6 +33,16 @@ export interface NativeArrivalStore {
   readonly end: (end: NativeArrivalEnd) => Effect.Effect<void, NativeArrivalCaptureError>
 }
 
+export interface NativeArrivalFailureSnapshot {
+  readonly observedConsumerSequence: number
+  readonly durableConsumerSequence: number
+  readonly queuedCompressedBytes: number
+  readonly compressedQueueByteLimit: number
+  readonly stagedUncompressedBytes: number
+  readonly pendingChunks: number
+  readonly inFlightChunks: number
+}
+
 export interface NativeArrivalCapture {
   readonly observe: (input: NativeArrivalObservation) => Effect.Effect<void>
   readonly flush: Effect.Effect<void>
@@ -43,6 +53,7 @@ export interface NativeArrivalCapture {
     readonly durableConsumerSequence: number
     readonly queuedCompressedBytes: number
     readonly failure: string | null
+    readonly failureSnapshot: NativeArrivalFailureSnapshot | null
   }
 }
 
@@ -70,6 +81,10 @@ interface StagedArrivalBatch {
 const maxChunkUncompressedBytes = 4 * 1024 * 1024
 const maxUncompressedStagedBytes = 16 * 1024 * 1024
 const asyncCompressionConcurrency = 4
+const defaultDrainMaxChunks = 256
+const defaultDrainMaxBytes = 8 * 1024 * 1024
+const failIncompleteDrainMaxChunks = 512
+const failIncompleteDrainMaxBytes = 16 * 1024 * 1024
 
 export const makeNativeArrivalJournal = (
   epoch: NativeArrivalEpoch,
@@ -81,12 +96,17 @@ export const makeNativeArrivalJournal = (
     const overflowPolicy: NativeArrivalQueueOverflowPolicy = bounds.overflow ?? 'backpressure'
     const failIncomplete = overflowPolicy === 'fail-incomplete'
     const maxStagedBytes = Math.min(bounds.queueBytes, maxUncompressedStagedBytes)
+    const drainMaxChunks = failIncomplete ? failIncompleteDrainMaxChunks : defaultDrainMaxChunks
+    const drainMaxBytes = failIncomplete
+      ? Math.min(failIncompleteDrainMaxBytes, Math.max(defaultDrainMaxBytes, Math.floor(bounds.queueBytes / 2)))
+      : defaultDrainMaxBytes
     const wake = yield* Queue.dropping<void>(1)
     const compressWake = yield* Queue.dropping<void>(asyncCompressionConcurrency)
     const space = yield* Queue.dropping<void>(1)
     const buffer = yield* Semaphore.make(1)
     let state: 'RECORDING' | 'INCOMPLETE' | 'STOPPED' = 'RECORDING'
     let failure: NativeArrivalCaptureError | undefined
+    let failureSnapshot: NativeArrivalFailureSnapshot | null = null
     let records: NativeArrival[] = []
     let lines: string[] = []
     let lineBounds: {
@@ -111,6 +131,17 @@ export const makeNativeArrivalJournal = (
     const pending: NativeArrivalChunk[] = []
     const fail = (cause: NativeArrivalCaptureError) => {
       if (failure !== undefined) return
+      // Preserve the first loss boundary before releasing buffers. Projection continues after failure,
+      // and an already in-flight append may still advance the durable prefix.
+      failureSnapshot = Object.freeze({
+        observedConsumerSequence: observedSequence,
+        durableConsumerSequence: durableSequence,
+        queuedCompressedBytes: queuedBytes + stagedCompressedBytes,
+        compressedQueueByteLimit: bounds.queueBytes,
+        stagedUncompressedBytes: stagedBytes + recordBytes,
+        pendingChunks: pending.length,
+        inFlightChunks: inFlightCount,
+      })
       failure = cause
       state = 'INCOMPLETE'
       records = []
@@ -138,7 +169,11 @@ export const makeNativeArrivalJournal = (
         reportedFailure = true
         return Effect.logError('Native market arrival retention is incomplete', cause).pipe(
           Effect.andThen(reportNativeArrivalFailure(cause)),
-          Effect.annotateLogs({ captureId: epoch.captureId, consumerEpoch: epoch.bootstrap.epoch }),
+          Effect.annotateLogs({
+            captureId: epoch.captureId,
+            consumerEpoch: epoch.bootstrap.epoch,
+            nativeArrivalFailure: failureSnapshot,
+          }),
         )
       })
     const stageRecords = (): NativeArrivalCaptureError | undefined => {
@@ -288,20 +323,27 @@ export const makeNativeArrivalJournal = (
         const batch: NativeArrivalChunk[] = []
         let bytes = 0
         for (const chunk of pending) {
-          if (batch.length > 0 && (batch.length >= 256 || bytes + chunk.compressed.byteLength > 8 * 1024 * 1024)) break
+          if (
+            batch.length > 0 &&
+            (batch.length >= drainMaxChunks || bytes + chunk.compressed.byteLength > drainMaxBytes)
+          )
+            break
           batch.push(chunk)
           bytes += chunk.compressed.byteLength
         }
         inFlightCount = batch.length
         yield* store.append(batch).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              inFlightCount = 0
-            }),
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.void
+              : Effect.sync(() => {
+                  inFlightCount = 0
+                }),
           ),
         )
+        pending.splice(0, batch.length)
+        inFlightCount = 0
         for (const chunk of batch) {
-          pending.shift()
           queuedBytes -= chunk.compressed.byteLength
           durableSequence = chunk.header.lastConsumerSequence
           durableHash = chunk.contentHash
@@ -511,6 +553,7 @@ export const makeNativeArrivalJournal = (
         durableConsumerSequence: durableSequence,
         queuedCompressedBytes: queuedBytes + stagedCompressedBytes,
         failure: failure?.message ?? null,
+        failureSnapshot,
       }),
     }
   })

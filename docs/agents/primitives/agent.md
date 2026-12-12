@@ -38,7 +38,7 @@ spec:
   memoryRef:
     name: default-memory
   config:
-    model: gpt-6.2-sol
+    model: gpt-6.3-astra
   env:
     - name: CODEX_MODE
       value: autonomous
@@ -183,6 +183,11 @@ Current Agents routes include:
 - `POST /v1/agents` and `GET /v1/agents/$id`;
 - `POST /v1/agent-runs`, `GET /v1/agent-runs`, and `GET /v1/agent-runs/$id`;
 - `GET /v1/runs/$id` for the common run reader.
+
+Both run readers bind an AgentRun to its Kubernetes UID. A replacement UID or conflicting terminal result returns
+HTTP 409. After resource cleanup, readers preserve a terminal result or rerun review. A missing, previously observed
+run becomes `Cancelled` only with matching cancellation intent. Otherwise it becomes `Unknown` and the last
+observation remains available in `payload.resource`. Kubernetes errors propagate without changing the run.
 
 The `POST /v1/agent-runs` handler requires the `Idempotency-Key` HTTP header. Its JSON payload may provide an
 `idempotencyKey`; the server maps that value to `AgentRun.spec.idempotencyKey` and falls back to the header when the

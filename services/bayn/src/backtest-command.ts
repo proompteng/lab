@@ -11,6 +11,7 @@ import {
   Config,
   Data,
   Effect,
+  Exit,
   FileSystem,
   Layer,
   Logger,
@@ -30,7 +31,7 @@ import { MutationStoreLive } from './execution/mutations/program'
 import { ExecutionCycleClosureStoreLive } from './db/execution-cycle-closure-postgres'
 import { PersistedCapitalGrantStoreLive } from './db/persisted-capital-grant'
 import { canonicalHashV1Result, canonicalJsonV1Result, sha256 } from './hash'
-import { operationalError } from './errors'
+import { operationalError, type OperationalError } from './errors'
 import { prepareBacktest, runBacktest, type ReplayDatabaseConfig } from './intraday-replay/backtest'
 import { JevClient, JevClientLive } from './jev/client'
 import { JevResearchPolicy } from './jev/acceptance'
@@ -40,6 +41,7 @@ import { JevHttpClientLive } from './jev/http'
 import { jevInstructions } from './jev/instructions'
 import { ReplayBrokerFailure } from './intraday-replay/broker'
 import { readEquityExecutionTape } from './intraday-replay/equity-execution-tape'
+import { Sha256Schema, strictParseOptions } from './schemas'
 
 const usage =
   'Usage: bayn-backtest --input <backtest.json> --arrivals <source.ndjson.gz> --source-receipt <receipt.json> --source-receipt-sha256 <trusted-hash> --output <new-directory> [--equity-execution-tape <tape.ndjson.gz>] | --instructions | --help'
@@ -51,10 +53,19 @@ export const measuredReplayProviderLayer = (policy: NativeReplayPolicy, timeoutM
       return JevClientLive(yield* Config.Redacted('BAYN_JEV_API_KEY'), timeoutMs)
     }),
   )
-class BacktestCommandFailure extends Data.TaggedError('BacktestCommandFailure')<{
+export class BacktestCommandFailure extends Data.TaggedError('BacktestCommandFailure')<{
   readonly message: string
   readonly cause?: unknown
 }> {}
+
+export const BacktestFailureSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.backtest-failure.v1'),
+  completion: Schema.Literal('INCOMPLETE'),
+  profitability: Schema.Literal('UNPROVEN'),
+  runId: Sha256Schema,
+  sourceManifestHash: Sha256Schema,
+  reason: Schema.String.check(Schema.isMinLength(1)),
+})
 export const parseBacktestArgs = (args: readonly string[]) => {
   if (args.length === 1 && args[0] === '--help') return { _tag: 'Help' } as const
   if (args.length === 1 && args[0] === '--instructions') return { _tag: 'Instructions' } as const
@@ -194,6 +205,174 @@ export const makeBacktestPassAppender = <E>(append: (bytes: Uint8Array) => Effec
   return { record, verifyTerminalExecutionCounts }
 }
 
+type BacktestReportSchemaVersion = Effect.Success<ReturnType<typeof runBacktest>>['schemaVersion']
+type FinalizableBacktestReport = {
+  readonly runId: string
+  readonly completion: string
+  readonly reportHash: string
+  readonly jevInstructions: { readonly contentHash: string }
+  readonly inference: {
+    readonly providerDispatchCount: number
+    readonly retainedCallCount: number
+  }
+  readonly schedule: { readonly passCount: number }
+} & (
+  | {
+      readonly schemaVersion: 'bayn.backtest-report.v13'
+      readonly brokerState: {
+        readonly orders: readonly {
+          readonly order: { readonly brokerOrderId: string }
+          readonly executionCount: number
+        }[]
+      }
+    }
+  | {
+      readonly schemaVersion: Exclude<BacktestReportSchemaVersion, 'bayn.backtest-report.v13'>
+    }
+)
+
+const publishExclusiveFile = (targetPath: string, content: string, onPublished?: () => void) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    if (yield* fs.exists(targetPath))
+      return yield* new BacktestCommandFailure({ message: `Refusing to overwrite existing output ${targetPath}` })
+    const pendingPath = `${targetPath}.pending`
+    let published = false
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const file = yield* Effect.acquireRelease(fs.open(pendingPath, { flag: 'wx', mode: 0o600 }), () =>
+          published ? Effect.void : fs.remove(pendingPath).pipe(Effect.ignore),
+        )
+        yield* file.writeAll(new TextEncoder().encode(content))
+        yield* file.sync
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            if (yield* fs.exists(targetPath))
+              return yield* new BacktestCommandFailure({
+                message: `Refusing to overwrite existing output ${targetPath}`,
+              })
+            yield* fs.rename(pendingPath, targetPath)
+            published = true
+            onPublished?.()
+          }),
+        )
+      }),
+    )
+  })
+
+const writeBacktestFailure = (
+  outputPath: string,
+  runId: string,
+  sourceManifestHash: string,
+  cause: Cause.Cause<unknown>,
+) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path
+    const pretty = Cause.pretty(cause)
+    const failure = yield* Effect.fromResult(
+      Schema.decodeUnknownResult(
+        BacktestFailureSchema,
+        strictParseOptions,
+      )({
+        schemaVersion: 'bayn.backtest-failure.v1',
+        completion: 'INCOMPLETE',
+        profitability: 'UNPROVEN',
+        runId,
+        sourceManifestHash,
+        reason: pretty.length > 0 ? pretty : 'Backtest command failed without a diagnostic cause',
+      }),
+    )
+    const output = yield* Effect.fromResult(canonicalJsonV1Result(failure))
+    yield* publishExclusiveFile(path.join(outputPath, 'failure.json'), `${output}\n`)
+  })
+
+// Once the fresh output directory is claimed, scope exit must leave either a committed report.json or failure.json.
+export const executeBacktestOutcome = <Report extends FinalizableBacktestReport, E, R>(
+  options: {
+    readonly outputPath: string
+    readonly runId: string
+    readonly sourceManifestHash: string
+    readonly inputText: string
+    readonly sourceReceiptText: string
+    readonly executablePath?: string
+  },
+  run: (context: {
+    readonly passesPath: string
+    readonly inferencePath: string
+    readonly recordPass: (pass: PassWithOrderHistory) => Effect.Effect<void, OperationalError>
+  }) => Effect.Effect<Report, E, R>,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const reportPath = path.join(options.outputPath, 'report.json')
+      let reportPublished = false
+      yield* Effect.acquireRelease(fs.makeDirectory(options.outputPath, { mode: 0o700 }), (_dir, exit) => {
+        if (reportPublished) return Effect.void
+        if (Exit.isFailure(exit))
+          return writeBacktestFailure(options.outputPath, options.runId, options.sourceManifestHash, exit.cause).pipe(
+            Effect.orDie,
+          )
+        const error = new BacktestCommandFailure({
+          message: 'Backtest output scope closed without committing a durable report',
+        })
+        return writeBacktestFailure(
+          options.outputPath,
+          options.runId,
+          options.sourceManifestHash,
+          Cause.fail(error),
+        ).pipe(Effect.andThen(Effect.die(error)), Effect.orDie)
+      })
+      yield* fs.writeFileString(path.join(options.outputPath, 'input.json'), options.inputText, { flag: 'wx' })
+      yield* fs.writeFileString(path.join(options.outputPath, 'source-receipt.json'), options.sourceReceiptText, {
+        flag: 'wx',
+      })
+      const passesPath = path.join(options.outputPath, 'passes.ndjson.gz')
+      const inferencePath = path.join(options.outputPath, 'inference-calls.ndjson')
+      const passJournal = makeBacktestPassAppender((bytes) => fs.writeFile(passesPath, bytes, { flag: 'a' }))
+      const report: FinalizableBacktestReport = yield* run({
+        passesPath,
+        inferencePath,
+        recordPass: passJournal.record,
+      })
+      return yield* Effect.gen(function* () {
+        if (report.schemaVersion === 'bayn.backtest-report.v13')
+          yield* passJournal.verifyTerminalExecutionCounts(report.brokerState.orders)
+        const passHash = yield* hashBacktestPassLog(passesPath)
+        const { reportHash: _reportHash, ...reportBody } = report
+        const executablePath = options.executablePath ?? (yield* path.fromFileUrl(new URL(import.meta.url)))
+        const material = {
+          ...reportBody,
+          executableSha256: sha256(yield* fs.readFile(executablePath)),
+          passLog: {
+            file: 'passes.ndjson.gz',
+            encoding: passLogEncoding,
+            sha256: passHash,
+            records: report.schedule.passCount,
+          },
+        }
+        const output = yield* Effect.fromResult(
+          canonicalJsonV1Result({
+            ...material,
+            reportHash: yield* Effect.fromResult(canonicalHashV1Result(material)),
+          }),
+        )
+        yield* publishExclusiveFile(reportPath, `${output}\n`, () => {
+          reportPublished = true
+        })
+        return {
+          runId: report.runId,
+          completion: report.completion,
+          instructionsHash: report.jevInstructions.contentHash,
+          providerDispatchCount: report.inference.providerDispatchCount,
+          retainedCallCount: report.inference.retainedCallCount,
+          reportPath,
+        }
+      }).pipe(Effect.withSpan('bayn.backtest.report-write'))
+    }),
+  )
+
 const main = Effect.scoped(
   Effect.gen(function* () {
     const args = parseBacktestArgs(process.argv.slice(2))
@@ -207,7 +386,6 @@ const main = Effect.scoped(
       )
     if (args._tag === 'Invalid') return yield* new BacktestCommandFailure({ message: usage })
     const fs = yield* FileSystem.FileSystem
-    const path = yield* Path.Path
     const raw = yield* fs.readFileString(args.inputPath)
     const parsed = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(raw)
     const sourceReceiptText = yield* fs.readFileString(args.sourceReceiptPath)
@@ -215,6 +393,7 @@ const main = Effect.scoped(
       validateBacktestSourceReceipt(sourceReceiptText, args.sourceReceiptHash),
     )
     const prepared = yield* Effect.fromResult(prepareBacktest(parsed, sourceReceipt))
+    const sourceManifestHash = yield* Effect.fromResult(canonicalHashV1Result(prepared.input.source))
     const tapeReference = prepared.input.equityExecutionTape
     if ((tapeReference === undefined) !== (args.equityExecutionTapePath === undefined))
       return yield* new BacktestCommandFailure({
@@ -247,110 +426,71 @@ const main = Effect.scoped(
       },
     }
     yield* validateReplayDatabaseTargets(databases)
-    yield* fs.makeDirectory(args.outputPath, { mode: 0o700 })
-    yield* fs.writeFileString(path.join(args.outputPath, 'input.json'), raw, { flag: 'wx' })
-    yield* fs.writeFileString(path.join(args.outputPath, 'source-receipt.json'), sourceReceiptText, { flag: 'wx' })
-    const passesPath = path.join(args.outputPath, 'passes.ndjson.gz')
-    const inferencePath = path.join(args.outputPath, 'inference-calls.ndjson')
-    const inferenceWrite = yield* Semaphore.make(1)
-    const base = Layer.mergeAll(WriterFenceLive, JournalLive(databases)).pipe(
-      Layer.provideMerge(PostgresClientLive(databases)),
-    )
-    const stores = Layer.mergeAll(
-      IntentStoreLive,
-      BlockedCycleIntentStoreLive,
-      MutationStoreLive,
-      ExecutionCycleClosureStoreLive,
-      PersistedCapitalGrantStoreLive,
-    ).pipe(Layer.provideMerge(base))
-    const deadlineClock = yield* Clock.clockWith(Effect.succeed)
-    const passJournal = makeBacktestPassAppender((bytes) => fs.writeFile(passesPath, bytes, { flag: 'a' }))
-    const execute = (liveProviders: ReplayInferenceProviders | null) =>
-      runBacktest(
-        prepared,
-        args.arrivalsPath,
-        databases,
-        passJournal.record,
-        (call) =>
-          inferenceWrite.withPermit(
-            Effect.fromResult(canonicalJsonV1Result(call)).pipe(
-              Effect.flatMap((line) => fs.writeFileString(inferencePath, `${line}\n`, { flag: 'a' })),
-              Effect.mapError(
-                (cause) => new ReplayBrokerFailure({ message: 'Cannot retain provider inference receipt', cause }),
-              ),
-            ),
-          ),
-        liveProviders,
-        tape,
-      )
-    const replay =
-      prepared.input.inference.mode === 'retained-responses' || !prepared.requiresInference
-        ? execute(null)
-        : Effect.gen(function* () {
-            const proxy = yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')
-            return yield* Effect.gen(function* () {
-              return yield* execute({ jev: yield* JevClient })
-            }).pipe(
-              // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI scope acquires providers only for explicitly measured runs
-              Effect.provide(
-                measuredReplayProviderLayer(prepared.input.policy, prepared.protocol.inferenceValidityMs).pipe(
-                  Layer.provide(JevHttpClientLive(proxy)),
-                ),
-              ),
-            )
-          })
-    const report = yield* replay.pipe(
-      // @effect-diagnostics-next-line strictEffectProvide:off -- isolated replay command owns its database and virtual clock resources
-      Effect.provide(Layer.mergeAll(stores, TestClock.layer())),
-      Effect.provideService(OperationDeadlineClock, deadlineClock),
-      Effect.tapCause((cause) =>
+    const summary = yield* executeBacktestOutcome(
+      {
+        outputPath: args.outputPath,
+        runId: prepared.runId,
+        sourceManifestHash,
+        inputText: raw,
+        sourceReceiptText,
+      },
+      ({ inferencePath, recordPass }) =>
         Effect.gen(function* () {
-          const failure = {
-            schemaVersion: 'bayn.backtest-failure.v1',
-            completion: 'INCOMPLETE',
-            profitability: 'UNPROVEN',
-            runId: prepared.runId,
-            sourceManifestHash: yield* Effect.fromResult(canonicalHashV1Result(prepared.input.source)),
-            reason: Cause.pretty(cause),
-          }
-          const output = yield* Effect.fromResult(canonicalJsonV1Result(failure))
-          yield* fs.writeFileString(path.join(args.outputPath, 'failure.json'), `${output}\n`, { flag: 'wx' })
+          const inferenceWrite = yield* Semaphore.make(1)
+          const base = Layer.mergeAll(WriterFenceLive, JournalLive(databases)).pipe(
+            Layer.provideMerge(PostgresClientLive(databases)),
+          )
+          const stores = Layer.mergeAll(
+            IntentStoreLive,
+            BlockedCycleIntentStoreLive,
+            MutationStoreLive,
+            ExecutionCycleClosureStoreLive,
+            PersistedCapitalGrantStoreLive,
+          ).pipe(Layer.provideMerge(base))
+          const deadlineClock = yield* Clock.clockWith(Effect.succeed)
+          const execute = (liveProviders: ReplayInferenceProviders | null) =>
+            runBacktest(
+              prepared,
+              args.arrivalsPath,
+              databases,
+              recordPass,
+              (call) =>
+                inferenceWrite.withPermit(
+                  Effect.fromResult(canonicalJsonV1Result(call)).pipe(
+                    Effect.flatMap((line) => fs.writeFileString(inferencePath, `${line}\n`, { flag: 'a' })),
+                    Effect.mapError(
+                      (cause) =>
+                        new ReplayBrokerFailure({ message: 'Cannot retain provider inference receipt', cause }),
+                    ),
+                  ),
+                ),
+              liveProviders,
+              tape,
+            )
+          const replay =
+            prepared.input.inference.mode === 'retained-responses' || !prepared.requiresInference
+              ? execute(null)
+              : Effect.gen(function* () {
+                  const proxy = yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')
+                  return yield* Effect.gen(function* () {
+                    return yield* execute({ jev: yield* JevClient })
+                  }).pipe(
+                    // @effect-diagnostics-next-line strictEffectProvide:off -- this CLI scope acquires providers only for explicitly measured runs
+                    Effect.provide(
+                      measuredReplayProviderLayer(prepared.input.policy, prepared.protocol.inferenceValidityMs).pipe(
+                        Layer.provide(JevHttpClientLive(proxy)),
+                      ),
+                    ),
+                  )
+                })
+          return yield* replay.pipe(
+            // @effect-diagnostics-next-line strictEffectProvide:off -- isolated replay command owns its database and virtual clock resources
+            Effect.provide(Layer.mergeAll(stores, TestClock.layer())),
+            Effect.provideService(OperationDeadlineClock, deadlineClock),
+          )
         }),
-      ),
     )
-    yield* Effect.gen(function* () {
-      if (report.schemaVersion === 'bayn.backtest-report.v13')
-        yield* passJournal.verifyTerminalExecutionCounts(report.brokerState.orders)
-      const passHash = yield* hashBacktestPassLog(passesPath)
-      const { reportHash: _reportHash, ...reportBody } = report
-      const material = {
-        ...reportBody,
-        executableSha256: sha256(yield* fs.readFile(yield* path.fromFileUrl(new URL(import.meta.url)))),
-        passLog: {
-          file: 'passes.ndjson.gz',
-          encoding: passLogEncoding,
-          sha256: passHash,
-          records: report.schedule.passCount,
-        },
-      }
-      const output = yield* Effect.fromResult(
-        canonicalJsonV1Result({
-          ...material,
-          reportHash: yield* Effect.fromResult(canonicalHashV1Result(material)),
-        }),
-      )
-      yield* fs.writeFileString(path.join(args.outputPath, 'report.json'), `${output}\n`, { flag: 'wx' })
-      yield* print(
-        JSON.stringify({
-          runId: report.runId,
-          completion: report.completion,
-          instructionsHash: report.jevInstructions.contentHash,
-          providerDispatchCount: report.inference.providerDispatchCount,
-          retainedCallCount: report.inference.retainedCallCount,
-          reportPath: path.join(args.outputPath, 'report.json'),
-        }),
-      )
-    }).pipe(Effect.withSpan('bayn.backtest.report-write'))
+    yield* print(JSON.stringify(summary))
   }),
 )
 export const backtestCommand = main.pipe(

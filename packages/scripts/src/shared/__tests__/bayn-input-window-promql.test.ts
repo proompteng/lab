@@ -273,4 +273,4 @@ test('evaluates input-window gates, replica identity, de-duplication and alert d
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)

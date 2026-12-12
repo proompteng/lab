@@ -376,7 +376,9 @@ class TestKnativeEnvWiringIsSafeLiveDefaults(_TestLiveConfigManifestContractBase
                 "twenty-two-symbol",
             ),
             (
-                {"ALPACA_MARKET_DATA_QUOTES_SYMBOLS": "AAPL,AMZN,IWM,NVDA,SPY"},
+                {
+                    "ALPACA_MARKET_DATA_QUOTES_SYMBOLS": "AAPL,AMZN,GOOGL,IWM,META,MSFT,NVDA,TSLA"
+                },
                 "WebSocket quotes",
             ),
             (
@@ -384,15 +386,27 @@ class TestKnativeEnvWiringIsSafeLiveDefaults(_TestLiveConfigManifestContractBase
                 "completed REST bars must not overlap",
             ),
             (
+                {"ALPACA_LATEST_SYMBOLS": "SPY"},
+                "must not be combined with ALPACA_LATEST_SYMBOLS",
+            ),
+            (
                 {
-                    "ALPACA_LATEST_SYMBOLS": str(data["ALPACA_LATEST_SYMBOLS"]).replace(
-                        "TSLA,", ""
-                    )
+                    "ALPACA_LATEST_QUOTE_SYMBOLS": str(
+                        data["ALPACA_LATEST_QUOTE_SYMBOLS"]
+                    ).replace("SPY,", "")
                 },
                 "remaining quotes symbols",
             ),
             (
-                {"ALPACA_MARKET_DATA_TRADES_SYMBOLS": "AAPL,AMZN,SPY"},
+                {
+                    "ALPACA_LATEST_TRADE_SYMBOLS": str(
+                        data["ALPACA_LATEST_TRADE_SYMBOLS"]
+                    ).replace("SPY,", "")
+                },
+                "remaining trades symbols",
+            ),
+            (
+                {"ALPACA_MARKET_DATA_TRADES_SYMBOLS": "AAPL,NVDA"},
                 "WebSocket trades",
             ),
             (

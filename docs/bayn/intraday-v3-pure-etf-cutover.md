@@ -132,7 +132,7 @@ Use the same broker account, sandbox identity and credential keys. Do not reuse 
    Do not change the read-only bootstrap access or static capital mode; the native request grants PAPER after
    settlement. Verify `bun test packages/scripts/src/bayn/kargo.test.ts`, review the ciphertext and binding hashes
    without disclosing plaintext, and deliver by the same main → image → Kargo → Argo path. Kargo fills the exact
-   build lineage. Argo orders the Secret (-2), controller (-1), activation hook (0), and read-only status/feed (1).
+   build lineage. Argo orders the Secret (-2), controller (-1), activation hook and broker feed (0), and read-only status (1).
 
 5. Require effective PAPER on the bound account, exact reconciliation, zero unresolved mutations, and advancing
    controller evidence. On the first eligible session, verify the native v3 baseline and checkpoint observation,

@@ -204,6 +204,7 @@ test('uncapped paper replay retains full entry sizing above a million dollars fo
 })
 
 const entry = () => Result.getOrThrow(applyControlOrder(flat(), order(OrderSide.Buy))).portfolio
+const exitAt = at + fixture.protocol.maximumHoldingMinutes * 60_000 + 100_000
 const exiting = () =>
   Result.getOrThrow(
     triggerControlExit({
@@ -211,9 +212,9 @@ const exiting = () =>
       portfolio: entry(),
       policy: ControlPolicy.RelativeMomentum,
       protocol: fixture.protocol,
-      atMs: at + 1_000_000,
-      cutoffMs: at + 2_000_000,
-      quote: quote(at + 1_000_000),
+      atMs: exitAt,
+      cutoffMs: exitAt + 1_000_000,
+      quote: quote(exitAt),
     }),
   )
 
@@ -262,12 +263,12 @@ test('control counts only flat-to-flat episodes and never overlaps capital', () 
   expect(entered.episodes).toHaveLength(0)
   expect(Result.isFailure(applyControlOrder(entered, order(OrderSide.Buy)))).toBeTrue()
   expect(Result.isFailure(applyControlOrder(entered, order(OrderSide.Sell)))).toBeTrue()
-  const closed = Result.getOrThrow(applyControlOrder(exiting(), order(OrderSide.Sell, at + 1_000_000))).portfolio
+  const closed = Result.getOrThrow(applyControlOrder(exiting(), order(OrderSide.Sell, exitAt))).portfolio
   expect(closed.inventory.status).toBe('FLAT')
   expect(closed.episodes).toHaveLength(1)
   expect(closed.ledger.positions).toHaveLength(0)
   expect(closed.episodes[0]?.netExecutionPnlMicros).toBe(String(BigInt(closed.ledger.cashMicros) - 100_000_000_000n))
-  const reentered = Result.getOrThrow(applyControlOrder(closed, order(OrderSide.Buy, at + 1_060_000))).portfolio
+  const reentered = Result.getOrThrow(applyControlOrder(closed, order(OrderSide.Buy, exitAt + 60_000))).portfolio
   expect(reentered.inventory.status).toBe('HOLDING')
   expect(reentered.episodes).toHaveLength(1)
 })
@@ -304,9 +305,9 @@ test('partial entry and exit preserve inventory, original basis, trigger and one
 
 test('canceled and missing-price exits remain pending until actual remaining shares fill', () => {
   const triggered = exiting()
-  const sell = order(OrderSide.Sell, at + 1_000_000)
+  const sell = order(OrderSide.Sell, exitAt)
   const canceled = Result.getOrThrow(
-    applyControlOrder(triggered, { ...sell, arrivalQuote: quote(at + 1_000_100, { bidPrice: 99, askPrice: 99.02 }) }),
+    applyControlOrder(triggered, { ...sell, arrivalQuote: quote(exitAt + 100, { bidPrice: 99, askPrice: 99.02 }) }),
   )
   expect(canceled.outcome.status).toBe('CANCELED')
   expect(canceled.portfolio).toEqual(triggered)
@@ -317,11 +318,11 @@ test('canceled and missing-price exits remain pending until actual remaining sha
 
 test('exit retries cannot replenish an unchanged quote liquidity budget', () => {
   let portfolio = exiting()
-  const retained = quote(at + 1_000_100, { bidSize: 1 })
+  const retained = quote(exitAt + 100, { bidSize: 1 })
   for (let attempt = 0; attempt < 10; attempt += 1) {
     const sell = order(
       OrderSide.Sell,
-      at + 1_000_000 + attempt * 500,
+      exitAt + attempt * 500,
       BigInt(portfolio.ledger.positions[0]?.quantityAtoms ?? '0') / 1_000_000_000n,
     )
     portfolio = Result.getOrThrow(applyControlOrder(portfolio, { ...sell, arrivalQuote: retained })).portfolio
@@ -329,35 +330,35 @@ test('exit retries cannot replenish an unchanged quote liquidity budget', () => 
   expect(portfolio.ledger.fills.filter((fill) => fill.side === 'sell')).toHaveLength(1)
   expect(portfolio.ledger.positions[0]?.quantityAtoms).toBe('9000000000')
   expect(portfolio.episodes).toHaveLength(0)
-  const nextQuote = quote(at + 1_005_100, { bidSize: 1 })
+  const nextQuote = quote(exitAt + 5_100, { bidSize: 1 })
   portfolio = Result.getOrThrow(
-    applyControlOrder(portfolio, { ...order(OrderSide.Sell, at + 1_005_000, 9n), arrivalQuote: nextQuote }),
+    applyControlOrder(portfolio, { ...order(OrderSide.Sell, exitAt + 5_000, 9n), arrivalQuote: nextQuote }),
   ).portfolio
   expect(portfolio.ledger.positions[0]?.quantityAtoms).toBe('8000000000')
 })
 
 test('quote budgets preserve unspent liquidity and remain independent between counterfactual portfolios', () => {
-  const retained = quote(at + 1_000_100, { bidSize: 3 })
+  const retained = quote(exitAt + 100, { bidSize: 3 })
   const first = {
-    ...order(OrderSide.Sell, at + 1_000_000, 1n),
+    ...order(OrderSide.Sell, exitAt, 1n),
     arrivalQuote: retained,
     assumptions: { ...assumptions, availableLiquidityPpm: 500_000 },
   }
   const original = exiting()
   const once = Result.getOrThrow(applyControlOrder(original, first)).portfolio
   const again = Result.getOrThrow(
-    applyControlOrder(once, { ...first, decisionAtMs: at + 1_000_500, arrivalAtMs: at + 1_000_600 }),
+    applyControlOrder(once, { ...first, decisionAtMs: exitAt + 500, arrivalAtMs: exitAt + 600 }),
   ).portfolio
   expect(again.ledger.positions[0]?.quantityAtoms).toBe('9000000000')
   const independent = Result.getOrThrow(applyControlOrder(original, first)).portfolio
   expect(independent.ledger.positions[0]?.quantityAtoms).toBe('9000000000')
 
-  const larger = quote(at + 1_000_100, { bidSize: 10 })
+  const larger = quote(exitAt + 100, { bidSize: 10 })
   const partial = Result.getOrThrow(
-    applyControlOrder(original, { ...order(OrderSide.Sell, at + 1_000_000, 1n), arrivalQuote: larger }),
+    applyControlOrder(original, { ...order(OrderSide.Sell, exitAt, 1n), arrivalQuote: larger }),
   ).portfolio
   const remaining = Result.getOrThrow(
-    applyControlOrder(partial, { ...order(OrderSide.Sell, at + 1_000_500, 9n), arrivalQuote: larger }),
+    applyControlOrder(partial, { ...order(OrderSide.Sell, exitAt + 500, 9n), arrivalQuote: larger }),
   ).portfolio
   expect(remaining.episodes).toHaveLength(1)
   expect(remaining.ledger.positions).toHaveLength(0)

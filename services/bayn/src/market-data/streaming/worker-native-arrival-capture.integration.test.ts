@@ -1319,4 +1319,384 @@ describePostgres('projection worker opt-in native arrival capture', () => {
       }).pipe(Effect.scoped),
     )
   }, 15_000)
+
+  test('multi-window schedule rotates two independent worker replicas off-session across two windows, closes DB pools between windows, and exports four verifiable original-capture epochs', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fs = yield* FileSystem.FileSystem
+        const path = yield* Path.Path
+        const fixture = nativeReplayFixture()
+        const observedAtMs = Date.parse(fixture.input.query.observedAt)
+        const query = fixture.input.query
+        const realClock = Clock.Clock.defaultValue()
+
+        // Distinct non-colliding sleep delays, all strictly <= fixture query.observedAt so snapshot cuts stay causal.
+        const bootMs = observedAtMs - 5_000
+        const w1StartMs = observedAtMs - 4_500 // boot -> w1Start = 500ms
+        const w1UntilMs = observedAtMs - 3_800 // w1Start -> w1Until = 700ms
+        const w2StartMs = observedAtMs - 2_900 // w1Until -> w2Start = 900ms (overnight/holiday gap)
+        const w2UntilMs = observedAtMs - 1_800 // w2Start -> w2Until = 1100ms
+        const w1StartDelayMs = w1StartMs - bootMs
+        const w1UntilDelayMs = w1UntilMs - w1StartMs
+        const w2StartDelayMs = w2StartMs - w1UntilMs
+        const w2UntilDelayMs = w2UntilMs - w2StartMs
+
+        let currentMs = bootMs
+        const w1StartGate = yield* Deferred.make<void>()
+        const w1UntilGate = yield* Deferred.make<void>()
+        const w2StartGate = yield* Deferred.make<void>()
+        const w2UntilGate = yield* Deferred.make<void>()
+        const controllableClock: Clock.Clock = {
+          currentTimeMillisUnsafe: () => currentMs,
+          currentTimeMillis: Effect.sync(() => currentMs),
+          currentTimeNanosUnsafe: () => BigInt(currentMs) * 1_000_000n,
+          currentTimeNanos: Effect.sync(() => BigInt(currentMs) * 1_000_000n),
+          monotonicTimeNanosUnsafe: () => realClock.monotonicTimeNanosUnsafe(),
+          monotonicTimeNanos: realClock.monotonicTimeNanos,
+          sleep: (duration) => {
+            const ms = Duration.toMillis(duration)
+            if (ms === w1StartDelayMs) return Deferred.await(w1StartGate)
+            if (ms === w1UntilDelayMs) return Deferred.await(w1UntilGate)
+            if (ms === w2StartDelayMs) return Deferred.await(w2StartGate)
+            if (ms === w2UntilDelayMs) return Deferred.await(w2UntilGate)
+            return realClock.sleep(duration)
+          },
+        }
+
+        const makeReplicaHarness = (groupPrefix: string) =>
+          Effect.gen(function* () {
+            const channel = new MessageChannel()
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                channel.port1.close()
+                channel.port2.close()
+              }),
+            )
+            const rawSelections: Array<{ readonly captureRawIdentity: boolean; readonly captureRawValues: boolean }> =
+              []
+            const { factory } = makeFixtureTransport()
+            const observingFactory: KafkaProjectionTransportFactory = (
+              kafkaConfig,
+              epoch,
+              captureRawIdentity = false,
+              captureRawValues = false,
+            ) => {
+              rawSelections.push({ captureRawIdentity, captureRawValues })
+              return factory(kafkaConfig, epoch, captureRawIdentity, captureRawValues)
+            }
+            const options = projectionWorkerOptions(
+              {
+                brokers: ['unused:9092'],
+                username: 'unused',
+                password: Redacted.make('unused-kafka-secret'),
+                groupPrefix,
+                operationTimeoutMs: 5_000,
+                bootstrapTimeoutMs: 10_000,
+                timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+              },
+              fixture.manifest.marketSources,
+              nativeArrivalEpochFixture.build.sourceRevision,
+              {
+                database: {
+                  operationTimeoutMs: 5_000,
+                  postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+                },
+                build: nativeArrivalEpochFixture.build,
+                windows: [
+                  { startAt: new Date(w1StartMs).toISOString(), until: new Date(w1UntilMs).toISOString() },
+                  { startAt: new Date(w2StartMs).toISOString(), until: new Date(w2UntilMs).toISOString() },
+                ],
+              },
+            )
+            const ready = yield* waitForPortMessage(channel.port1, 'Ready').pipe(Effect.forkChild)
+            const marketReady = yield* waitForMarketReady(channel.port1).pipe(Effect.forkChild)
+            const worker = yield* projectionWorkerProgram(options, channel.port2, observingFactory).pipe(
+              Effect.scoped,
+              Effect.provideService(Clock.Clock, controllableClock),
+              Effect.forkChild,
+            )
+            yield* Fiber.join(ready)
+            yield* Fiber.join(marketReady)
+            return { channel, worker, rawSelections }
+          })
+
+        const replicaA = yield* makeReplicaHarness('bayn-worker-replica-a')
+        const replicaB = yield* makeReplicaHarness('bayn-worker-replica-b')
+
+        // 1. Off-window boot: zero archive connections, capture off, live projection serves reads on both replicas.
+        yield* awaitNoNativeArrivalConnections(sql)
+        expect(replicaA.rawSelections).toEqual([{ captureRawIdentity: false, captureRawValues: false }])
+        expect(replicaB.rawSelections).toEqual([{ captureRawIdentity: false, captureRawValues: false }])
+        expect(yield* sql`SELECT count(*)::int AS count FROM native_arrival_epochs`).toEqual([{ count: 0 }])
+
+        const readReplica = (replica: { readonly channel: MessageChannel }, id: number, expectedEpoch?: string) =>
+          Effect.gen(function* () {
+            let statusId = id * 1_000
+            if (expectedEpoch !== undefined) {
+              yield* Effect.gen(function* () {
+                const requestId = ++statusId
+                const statusFiber = yield* waitForPortMessage(replica.channel.port1, 'Status', requestId).pipe(
+                  Effect.forkChild,
+                )
+                replica.channel.port1.postMessage({
+                  operation: 'status',
+                  id: requestId,
+                } satisfies ProjectionWorkerRequest)
+                const statusReply = yield* Fiber.join(statusFiber)
+                if (!statusReply.value.ready || statusReply.value.epoch === expectedEpoch) {
+                  return yield* Effect.fail('Replica has not finished rotating into new epoch yet')
+                }
+              }).pipe(Effect.retry({ times: 160, schedule: Schedule.spaced('25 millis') }))
+            }
+            return yield* Effect.gen(function* () {
+              const requestId = ++statusId
+              const replyFiber = yield* waitForPortMessage(replica.channel.port1, 'Read', requestId).pipe(
+                Effect.forkChild,
+              )
+              replica.channel.port1.postMessage({
+                operation: 'read',
+                id: requestId,
+                query,
+              } satisfies ProjectionWorkerRequest)
+              const reply = yield* Fiber.join(replyFiber)
+              if (!reply.status.ready || reply.value.consumerSequence < fixture.events.length) {
+                return yield* Effect.fail('Replica projection has not caught up yet')
+              }
+              return reply
+            }).pipe(Effect.retry({ times: 100, schedule: Schedule.spaced('25 millis') }))
+          }).pipe(Effect.orDie)
+
+        const preReadA = yield* readReplica(replicaA, 1)
+        const preReadB = yield* readReplica(replicaB, 1)
+
+        // 2. Window 1 opens: both replicas rotate cleanly off-session and record independent epochs.
+        currentMs = w1StartMs
+        yield* Deferred.succeed(w1StartGate, undefined)
+        const w1ReadA = yield* readReplica(replicaA, 2, preReadA.status.epoch)
+        const w1ReadB = yield* readReplica(replicaB, 2, preReadB.status.epoch)
+        expect(w1ReadA.status.epoch).not.toBe(preReadA.status.epoch)
+        expect(w1ReadB.status.epoch).not.toBe(preReadB.status.epoch)
+        expect(w1ReadA.status.epoch).not.toBe(w1ReadB.status.epoch)
+        expect(replicaA.rawSelections.at(-1)).toEqual({ captureRawIdentity: true, captureRawValues: true })
+        expect(replicaB.rawSelections.at(-1)).toEqual({ captureRawIdentity: true, captureRawValues: true })
+
+        const awaitEndCount = (expected: number) =>
+          Effect.gen(function* () {
+            const rows = yield* Schema.decodeUnknownEffect(
+              Schema.Array(
+                Schema.Struct({
+                  capture_id: Schema.String,
+                  status: Schema.String,
+                  observed: Schema.Number,
+                  durable: Schema.Number,
+                  completed: Schema.Boolean,
+                  reason: Schema.NullOr(Schema.String),
+                }),
+              ),
+            )(
+              yield* sql`SELECT capture_id,
+                payload->>'status' AS status,
+                (payload->>'observedConsumerSequence')::int AS observed,
+                (payload->>'durableConsumerSequence')::int AS durable,
+                (payload->'consumerScopeCompleted')::boolean AS completed,
+                payload->>'reason' AS reason
+                FROM native_arrival_ends ORDER BY recorded_at, capture_id`,
+            )
+            if (rows.length < expected) return yield* Effect.fail(`Waiting for ${expected} sealed epochs`)
+            return rows
+          }).pipe(Effect.retry({ times: 160, schedule: Schedule.spaced('25 millis') }), Effect.orDie)
+
+        // 3. Window 1 closes: both epochs seal STOPPED and both archive pools close to 0 connections during gap.
+        currentMs = w1UntilMs
+        yield* Deferred.succeed(w1UntilGate, undefined)
+        const w1Ends = yield* awaitEndCount(2)
+        expect(w1Ends).toHaveLength(2)
+        for (const end of w1Ends) {
+          expect(end).toMatchObject({
+            status: 'STOPPED',
+            observed: fixture.events.length,
+            durable: fixture.events.length,
+            completed: true,
+            reason: null,
+          })
+        }
+        yield* awaitNoNativeArrivalConnections(sql)
+
+        // 4. Window 2 opens after overnight/holiday gap: both replicas rotate cleanly into two new epochs.
+        currentMs = w2StartMs
+        yield* Deferred.succeed(w2StartGate, undefined)
+        const w2ReadA = yield* readReplica(replicaA, 3, w1ReadA.status.epoch)
+        const w2ReadB = yield* readReplica(replicaB, 3, w1ReadB.status.epoch)
+        expect(
+          new Set([w1ReadA.status.epoch, w1ReadB.status.epoch, w2ReadA.status.epoch, w2ReadB.status.epoch]).size,
+        ).toBe(4)
+
+        // 5. Window 2 closes: all four independent epochs sealed STOPPED and zero archive connections remain.
+        currentMs = w2UntilMs
+        yield* Deferred.succeed(w2UntilGate, undefined)
+        const allEnds = yield* awaitEndCount(4)
+        expect(allEnds).toHaveLength(4)
+        expect(new Set(allEnds.map((row) => row.capture_id)).size).toBe(4)
+        for (const end of allEnds) {
+          expect(end).toMatchObject({
+            status: 'STOPPED',
+            observed: fixture.events.length,
+            durable: fixture.events.length,
+            completed: true,
+            reason: null,
+          })
+        }
+        yield* awaitNoNativeArrivalConnections(sql)
+
+        for (const [id, replica] of [
+          [4, replicaA],
+          [4, replicaB],
+        ] as const) {
+          const stopped = yield* waitForPortMessage(replica.channel.port1, 'Stopped', id).pipe(Effect.forkChild)
+          replica.channel.port1.postMessage({ operation: 'stop', id } satisfies ProjectionWorkerRequest)
+          yield* Fiber.join(stopped)
+          yield* Fiber.interrupt(replica.worker)
+        }
+        yield* awaitNoNativeArrivalConnections(sql)
+        yield* assertZeroTradingTableRows(sql)
+
+        // 6. Export all 4 sealed epochs through the real read-only native exporter and replay each via openBacktestSource.
+        const exportRoot = yield* fs.makeTempDirectoryScoped()
+        const exporterConfig = ConfigProvider.fromUnknown({
+          BAYN_POSTGRES_URL: database.url,
+          BAYN_POSTGRES_TLS: 'false',
+        })
+        const cutsByEpoch = new Map([
+          [w1ReadA.status.epoch, w1ReadA.value],
+          [w1ReadB.status.epoch, w1ReadB.value],
+          [w2ReadA.status.epoch, w2ReadA.value],
+          [w2ReadB.status.epoch, w2ReadB.value],
+        ])
+        for (const [index, endRow] of allEnds.entries()) {
+          const ordinalRows = yield* Schema.decodeUnknownEffect(
+            Schema.Tuple([Schema.Struct({ max_ordinal: Schema.Number })]),
+          )(
+            yield* sql`SELECT max(ordinal)::int AS max_ordinal FROM native_arrival_chunks WHERE capture_id = ${endRow.capture_id}`,
+          )
+          const outputPath = path.join(exportRoot, `epoch-${index}`)
+          yield* runNativeArrivalExportCommand([
+            '--capture-id',
+            endRow.capture_id,
+            '--through-ordinal',
+            String(ordinalRows[0].max_ordinal),
+            '--output',
+            outputPath,
+          ]).pipe(Effect.provideService(ConfigProvider.ConfigProvider, exporterConfig))
+
+          const manifest = yield* Effect.fromResult(
+            validateBacktestSourceManifest(JSON.parse(yield* fs.readFileString(path.join(outputPath, 'source.json')))),
+          )
+          const exportManifest = yield* Schema.decodeUnknownEffect(
+            Schema.fromJsonString(NativeArrivalExportManifestSchema),
+          )(yield* fs.readFileString(path.join(outputPath, 'export-manifest.json')))
+          const expectedExportManifestHash = Result.getOrThrow(canonicalHashV1Result(exportManifest))
+          const receiptText = yield* fs.readFileString(path.join(outputPath, 'source-receipt.json'))
+          const receipt = yield* Effect.fromResult(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+          const source = yield* openBacktestSource(
+            path.join(outputPath, 'arrivals.ndjson.gz'),
+            manifest,
+            expectedExportManifestHash,
+            receipt,
+          )
+          const liveCut = cutsByEpoch.get(exportManifest.epoch.bootstrap.epoch)
+          if (liveCut === undefined) throw new Error('Expected matching live cut for exported worker epoch')
+          yield* source.advanceToNativeCut(Math.max(observedAtMs, manifest.lastAvailableAtMs), {
+            bootstrap: liveCut.bootstrap,
+            sequence: liveCut.projection.sequence,
+            positions: liveCut.positions,
+          })
+          expect((yield* source.cursor).processedRecords).toBe(fixture.events.length)
+        }
+      }).pipe(Effect.scoped),
+    )
+  }, 30_000)
+
+  test('worker fails closed on invalid capture windows or unreachable PostgreSQL during off-window boot without leaking credentials', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const { fixture } = makeFixtureTransport()
+        const channel = new MessageChannel()
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            channel.port1.close()
+            channel.port2.close()
+          }),
+        )
+        let transportCalls = 0
+        const unexpectedTransport: KafkaProjectionTransportFactory = () => {
+          transportCalls++
+          throw new Error('Transport must not start when native arrival capture schedule fails closed')
+        }
+        const kafka = {
+          brokers: ['unused:9092'],
+          username: 'unused',
+          password: Redacted.make('unused-kafka-secret'),
+          groupPrefix: 'bayn-worker-schedule-fail-closed',
+          operationTimeoutMs: 500,
+          bootstrapTimeoutMs: 1_000,
+          timestampPolicy: KafkaBootstrapTimestampPolicy.ProducerClock,
+        }
+
+        // >24h single window fails closed before opening PostgreSQL or Kafka transport.
+        const oversizedExit = yield* Effect.exit(
+          projectionWorkerProgram(
+            projectionWorkerOptions(
+              kafka,
+              fixture.manifest.marketSources,
+              nativeArrivalEpochFixture.build.sourceRevision,
+              {
+                database: {
+                  operationTimeoutMs: 500,
+                  postgres: { url: Redacted.make(database.url), tls: false, caPath: '/unused' },
+                },
+                build: nativeArrivalEpochFixture.build,
+                windows: [{ startAt: '2026-12-14T12:45:00.000Z', until: '2027-01-12T22:05:00.000Z' }],
+              },
+            ),
+            channel.port2,
+            unexpectedTransport,
+          ).pipe(Effect.scoped),
+        )
+        expect(Exit.isFailure(oversizedExit)).toBe(true)
+        expect(transportCalls).toBe(0)
+
+        // Broken PostgreSQL URL fails closed even when booting off-window before the first future window.
+        const secretPassword = 'never-leak-off-window-pg-password'
+        const offWindowBrokenExit = yield* Effect.exit(
+          projectionWorkerProgram(
+            projectionWorkerOptions(
+              kafka,
+              fixture.manifest.marketSources,
+              nativeArrivalEpochFixture.build.sourceRevision,
+              {
+                database: {
+                  operationTimeoutMs: 500,
+                  postgres: {
+                    url: Redacted.make(`postgresql://bayn:${secretPassword}@127.0.0.1:1/bayn_unreachable`),
+                    tls: false,
+                    caPath: '/unused',
+                  },
+                },
+                build: nativeArrivalEpochFixture.build,
+                windows: [{ startAt: '2099-12-14T12:45:00.000Z', until: '2099-12-14T22:05:00.000Z' }],
+              },
+            ),
+            channel.port2,
+            unexpectedTransport,
+          ).pipe(Effect.scoped),
+        )
+        expect(Exit.isFailure(offWindowBrokenExit)).toBe(true)
+        if (Exit.isFailure(offWindowBrokenExit)) {
+          expect(Cause.pretty(offWindowBrokenExit.cause)).not.toContain(secretPassword)
+        }
+        expect(transportCalls).toBe(0)
+      }).pipe(Effect.scoped),
+    )
+  }, 15_000)
 })

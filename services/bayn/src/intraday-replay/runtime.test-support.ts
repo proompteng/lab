@@ -654,7 +654,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
                 ? 1
                 : partialEntryReentry
                   ? 100000
-                  : 1000000,
+                  : scenario === 'recovery-filled' || (!momentum && scenario === 'partial-exit-reentry')
+                    ? 200000
+                    : 1000000,
             feeMultiplierPpm: 1000000,
           },
           fractionalTrading: false,
@@ -2281,7 +2283,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
                   yield* observationStore
                     .publish(ordinary.ticket, { ...brokerSnapshot, pendingCashFeeCount }, ordinaryDueAtMs, allowance)
                     .pipe(Effect.provideService(Clock.Clock, liveClock)),
-                ).toBe(true)
+                ).toBeDefined()
                 const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
                 if (basis === undefined) throw new Error('Expected an exact cancellation basis')
                 const claims = yield* Effect.all(

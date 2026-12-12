@@ -36,7 +36,7 @@ verify_proxy() {
       docker logs "$container"
       return 1
     fi
-    if docker exec "$container" bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128; exec 4<>/dev/tcp/127.0.0.1/3129' 2>/dev/null; then
+    if docker exec "$container" bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128; exec 4<>/dev/tcp/127.0.0.1/3129; exec 5<>/dev/tcp/127.0.0.1/3130; exec 6<>/dev/tcp/127.0.0.1/3131' 2>/dev/null; then
       ready=true
       break
     fi
@@ -47,7 +47,19 @@ verify_proxy() {
     return 1
   fi
   docker exec "$container" bash -euc '
-    for probe in 3128/example.com 3128/opencode.ai 3129/example.com 3129/api.typesafe.ai; do
+    for probe in \
+      3128/example.com \
+      3128/opencode.ai \
+      3129/example.com \
+      3129/api.typesafe.ai \
+      3130/paper-api.alpaca.markets \
+      3130/api.typesafe.ai \
+      3131/example.com \
+      3131/paper-api.alpaca.markets \
+      3131/api.alpaca.markets \
+      3131/data.alpaca.markets \
+      3131/opencode.ai \
+      3131/127.0.0.1; do
       port="${probe%/*}"
       host="${probe#*/}"
       exec 3<>"/dev/tcp/127.0.0.1/$port"
@@ -56,6 +68,16 @@ verify_proxy() {
       [[ "$response" == "HTTP/1.1 403 "* ]]
       exec 3<&- 3>&-
     done
+    exec 3<>"/dev/tcp/127.0.0.1/3131"
+    printf "CONNECT api.typesafe.ai:80 HTTP/1.1\r\nHost: api.typesafe.ai:80\r\n\r\n" >&3
+    IFS= read -r -t 5 response <&3
+    [[ "$response" == "HTTP/1.1 403 "* ]]
+    exec 3<&- 3>&-
+    exec 3<>"/dev/tcp/127.0.0.1/3131"
+    printf "GET http://api.typesafe.ai/ HTTP/1.1\r\nHost: api.typesafe.ai\r\n\r\n" >&3
+    IFS= read -r -t 5 response <&3
+    [[ "$response" == "HTTP/1.1 403 "* ]]
+    exec 3<&- 3>&-
   '
 }
 
@@ -63,4 +85,4 @@ verify_proxy
 docker kill --signal KILL "$container" >/dev/null
 docker start "$container" >/dev/null
 verify_proxy
-printf 'PASS: pinned Squid starts with a stale PID 1 file, survives an abrupt restart, and enforces both listeners before destination DNS.\n'
+printf 'PASS: pinned Squid starts with a stale PID 1 file, survives an abrupt restart, and enforces all listeners before destination DNS.\n'

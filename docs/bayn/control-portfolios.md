@@ -54,7 +54,26 @@ native risk policy. It omits source, opening cash and opening equity peak. The o
 retained native preflight inputs, physical build, broker identity, request and actual daily turnover. Capture those
 inputs from the native broker/PostgreSQL/TigerBeetle evidence path; never hand-enter or reset balances.
 
-Capture that file with the reviewed deployed binary, using the independently frozen plan:
+Before arming or scheduling opening capture, test the frozen plan against the deployed runtime and currently bound
+durable authority with `--check`:
+
+```sh
+bayn-control-opening \
+  --plan /private/plan.json --plan-sha256 <independently-retained-plan-sha256> \
+  --check
+```
+
+`--check` is mutually exclusive with `--output`. It runs the same plan hash check, strict schema decode, embedded
+production build check, runtime match, and native `readBoundCapitalActivationGeneration` verification over a single
+read-only PostgreSQL session (`default_transaction_read_only=on`). It acquires no broker connection, writer fence, or
+TigerBeetle client. It performs no broker orders, database reconciliation, filesystem reservation, output writes, or
+opening receipt. On a valid match, it prints the matched `planSha256`, `brokerIdentityHash`, `requestHash`, and
+`authorityGenerationHash` to stdout without credentials. On a stale authority generation, it fails and reports both
+the bound and frozen generation hashes. Do not rehearse with an existing `--output` directory. The `EEXIST` directory
+fence fails before PostgreSQL authority verification and does not detect a stale authority generation.
+
+Passing `--check` does not reserve capture or guarantee that authority stays unchanged until open. Capture the opening
+file near the first regular open with the reviewed deployed binary and the same frozen plan:
 
 ```sh
 bayn-control-opening \
@@ -62,18 +81,17 @@ bayn-control-opening \
   --output /private/new-native-opening
 ```
 
-The command requires an embedded production build, the configured sealed sandbox request and the exact frozen
-account, build and native risk policy. Before reconciliation, the existing native generation verifier checks durable
-authority history against the sealed request and its configured continuation or build lineage. Capture requires that
-verified generation to match the frozen plan and checks the reconciler's returned generation again. It acquires only
-broker read access; it cannot submit orders or activate
-capital. Normal reconciliation may retain broker events, accounting and ledger effects, and restrict authority on a
-discrepancy. It does not initialize a new generation, reset balances or change limits. The captured inputs include
-the native accounting hash, original equity peak, actual daily turnover and day-start equity, including used budgets.
-An output directory is claimed before reconciliation; reusing it fails without another pass. Native clients close
-before private `opening.json` and the final `opening-receipt.json` are published. A failure leaves no completed receipt.
-The printed opening SHA-256 pins the file for binding. Capture near the first regular open; a capture made earlier
-is diagnostic evidence and will fail binding's freshness check. The capture receipt does not independently authenticate
+The command requires an embedded production build, the configured sealed sandbox request, and the exact frozen
+account, build, and native risk policy. Before reconciliation, capture runs the same shared runtime and
+`readBoundCapitalActivationGeneration` check and rejects any authority drift with both generation hashes. It checks
+the reconciler's returned generation again after reconciliation. It acquires only broker read access and cannot submit
+orders or activate capital. Normal reconciliation may retain broker events, accounting and ledger effects, and restrict
+authority on a discrepancy. It does not initialize a new generation, reset balances, or change limits. The captured
+inputs include the native accounting hash, original equity peak, actual daily turnover, and day-start equity, including
+used budgets. An output directory is claimed before reconciliation, so reusing it fails without another pass. Native
+clients close before private `opening.json` and the final `opening-receipt.json` are published. A failure leaves no
+completed receipt. The printed opening SHA-256 pins the file for binding. A capture made before the freshness window is
+diagnostic evidence and will fail binding's freshness check. The capture receipt does not independently authenticate
 when the file existed or qualify an economic result.
 
 Binding requires the same account, build and risk policy, exact flat native state, fully available cash, fresh observations
@@ -87,6 +105,34 @@ or preflight command below.
 The binding records byte identities and capital derivation. It does not authenticate when files existed or validate
 the market-data file. The study reader retains whole-file replay verification. Source and opening provenance,
 prospective completeness, calibration, full costs and economic qualification still require their own evidence.
+
+### Materialize matched v13 Jev replay inputs from a bound control
+
+To materialize offline `bayn.backtest.v13` replay inputs for the three preregistered Jev arms (`JEV` with frozen
+`freshAnchorControl`, unchanged `INCUMBENT_JEV`, and `SIZE_ONLY_JEV` with frozen `entrySizingControl`) directly from a
+genuine `control:bind` output without fabricating `system-assess-sizing` registration supports or operating-expense
+receipts, run `control:bind-jev-replay`:
+
+```sh
+bun run --filter @proompteng/bayn control:bind-jev-replay \
+  --bound /private/new-bound-input --binding-sha256 <retained-binding-sha256> \
+  --plan /private/plan.json --plan-sha256 <independently-retained-plan-sha256> \
+  --opening /private/opening.json --opening-sha256 <retained-native-opening-sha256> \
+  --source-receipt /private/native-export/source-receipt.json --source-receipt-sha256 <independently-retained-receipt-sha256> \
+  --spec /private/jev-pilot-spec.json --spec-sha256 <independently-retained-spec-sha256> \
+  --equity-execution-tape /private/equity-execution-tape.ndjson.gz --equity-execution-tape-sha256 <independently-retained-tape-sha256> \
+  --output /private/new-matched-jev-replay-inputs
+```
+
+The command verifies raw file digests before decoding JSON, cross-checks `binding.json` against the pinned plan,
+physical sandbox opening, original-capture source receipt, frozen `bayn.matched-jev-replay-spec.v1` treatment/scenario
+spec, and optional compressed SIP equity execution tape (or retained inference recording). It preserves opening cash,
+`retainedOpeningRisk`, observed assets, calendar, source bounds, inference inputs, and unknown operating expenses
+(`allocatedDataCostPerSessionMicros: null` remains `null`), then validates every arm through `BacktestInputV13Schema`,
+`prepareBacktest`, and `reproduceRegisteredJevBacktest` before writing private `jev.json`, `incumbent-jev.json`,
+`size-only-jev.json`, and atomically renaming `manifest.json` last. This materialization grants no economic
+qualification or promotion authority; `bayn-system-assessment --system-assess-sizing` continues to require its complete
+preregistration, cost, and statistical artifacts.
 
 ### Check complete input coverage
 

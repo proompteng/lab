@@ -20,7 +20,7 @@ const jangarChatCompletionsUrl = `http://127.0.0.1:${playwrightPort}/openai/v1/c
 const startupTimeoutMs = Number.parseInt(process.env.OPENWEBUI_E2E_STARTUP_TIMEOUT_MS ?? '300000', 10)
 const useExistingStack = process.env.OPENWEBUI_E2E_USE_EXISTING_STACK === '1'
 const useMockCodex = process.env.OPENWEBUI_E2E_USE_MOCK_CODEX === '1' || process.env.JANGAR_MOCK_CODEX === '1'
-const openWebUiModel = process.env.OPENWEBUI_E2E_MODEL ?? process.env.JANGAR_DEFAULT_MODEL ?? 'gpt-6.2-sol'
+const openWebUiModel = process.env.OPENWEBUI_E2E_MODEL ?? process.env.JANGAR_DEFAULT_MODEL ?? 'gpt-6.3-astra'
 
 type ChatMessage = {
   role: 'user' | 'assistant'
@@ -363,35 +363,6 @@ type RenderLink = {
   href: string
 }
 
-const collectRenderLinks = async (page: import('@playwright/test').Page): Promise<RenderLink[]> =>
-  page.evaluate(() => {
-    const renderLinks = new Map<string, { text: string; href: string }>()
-
-    for (const anchor of Array.from(
-      document.querySelectorAll<HTMLAnchorElement>('a[href*="/api/openwebui/rich-ui/render/"]'),
-    )) {
-      const text = anchor.textContent?.trim() ?? ''
-      const href = anchor.href ?? ''
-      if (text.length > 0 && href.length > 0) {
-        renderLinks.set(href, { text, href })
-      }
-    }
-
-    const bodyText = document.body.innerText ?? ''
-    const textPattern =
-      /(Open full transcript|Open full diff|Open full result|Open image preview|Open detail):\s*<?(https?:\/\/[^\s>]+\/api\/openwebui\/rich-ui\/render\/[^\s>]+)>?/g
-
-    for (const match of bodyText.matchAll(textPattern)) {
-      const text = match[1]?.trim() ?? ''
-      const href = match[2]?.trim() ?? ''
-      if (text.length > 0 && href.length > 0) {
-        renderLinks.set(href, { text, href })
-      }
-    }
-
-    return Array.from(renderLinks.values())
-  })
-
 const conversationViewportPositions = [0, 0.2, 0.4, 0.6, 0.8, 1]
 
 const scrollConversation = async (page: import('@playwright/test').Page, position: number) => {
@@ -404,17 +375,6 @@ const scrollConversation = async (page: import('@playwright/test').Page, positio
   await page.waitForTimeout(250)
 }
 
-const collectRenderLinksAcrossViewport = async (page: import('@playwright/test').Page): Promise<RenderLink[]> => {
-  const links = new Map<string, RenderLink>()
-  for (const position of conversationViewportPositions) {
-    await scrollConversation(page, position)
-    for (const link of await collectRenderLinks(page)) {
-      links.set(link.href, link)
-    }
-  }
-  return Array.from(links.values())
-}
-
 const expectVisibleWhileScrolling = async (page: import('@playwright/test').Page, expected: string) => {
   for (const position of conversationViewportPositions) {
     await scrollConversation(page, position)
@@ -423,17 +383,6 @@ const expectVisibleWhileScrolling = async (page: import('@playwright/test').Page
   }
 
   await expect(page.getByText(expected).last()).toBeVisible({ timeout: 1_000 })
-}
-
-const waitForRenderLinks = async (page: import('@playwright/test').Page, minimumCount: number) => {
-  await expect
-    .poll(async () => (await collectRenderLinksAcrossViewport(page)).length, {
-      timeout: 180_000,
-      message: `Expected at least ${minimumCount} OpenWebUI render links to appear`,
-    })
-    .toBeGreaterThanOrEqual(minimumCount)
-
-  return collectRenderLinksAcrossViewport(page)
 }
 
 test.describe.serial('OpenWebUI chat end-to-end', () => {

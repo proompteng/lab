@@ -35,9 +35,15 @@ receipt clocks; it cannot recover a lost, unselected pre-crash arrival time or g
 The audit journal independently keeps its existing 256 KiB size batching and one-second short-tail durability timer;
 quotes do not create individual database commits. Default lossless callers retain bounded-queue backpressure and
 exact-chunk retries; the live execution worker uses `overflow: 'fail-incomplete'` with bounded uncompressed staging
-(16 MiB), off-thread `zlib.gzip` compression, and the 64 MiB compressed queue so a stalled database or extreme IEX burst
+(16 MiB), off-thread `zlib.gzip` compression, and the 128 MiB compressed queue so a stalled database or extreme IEX burst
 marks capture `INCOMPLETE` and releases buffered chunks immediately instead of blocking live market projection. Audit
 records retain their original bytes and availability without becoming an advisory delivery queue.
+The first failure preserves the observed and durable sequence, compressed queue occupancy and limit, staged bytes,
+and pending/in-flight chunk counts before releasing buffers. These bounded diagnostics appear in the failure log
+and subsequent capture measurements; continued projection or a final successful append cannot rewrite them.
+Slow append logs include the capture ID, batch bytes, chunk count, and sequence bounds, so write throughput can be
+measured per capture instead of attributing a long write to an unknown batch. These diagnostics do not qualify an
+incomplete capture or change the queue, durability, or trading behavior.
 
 Kafka incorporation and SDK fetch/offset progress now trigger bootstrap checks directly. The original per-epoch
 bootstrap deadline remains a timer; there is no one-second readiness-discovery loop. A replacement epoch still
@@ -82,12 +88,21 @@ single-connection PostgreSQL arrival journal (`native_arrival_epochs`, `native_a
 outside the trading writer fence, binding the embedded execution build, bootstrap bounds, and market sources so
 upcoming bounded cohorts can be sealed read-only with `bayn-native-arrival-export` before hot retention expires.
 Optionally setting `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` to a canonical UTC instant (`YYYY-MM-DDTHH:mm:ss.sssZ`) bounds
-that capture window: before the deadline, the worker records with the existing `fail-incomplete` limits; at or after the
-deadline, it freezes the observed prefix, seals it through the existing five-second journal finalizer without stalling
-Kafka projection, reads, or Restate work, closes its archive connection pool, and refuses to reopen or enable raw-byte
-capture on later deliveries, reconnects, or post-expiry boots. Absent `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL`, opt-in
-capture runs until worker shutdown. Historical research can use original delivery files that were exported from these
-tables, preserving consumer order, bytes, and availability times.
+that single capture window: before the deadline, the worker records with the existing `fail-incomplete` limits; at or
+after the deadline, it freezes the observed prefix, seals it through the existing five-second journal finalizer without
+stalling Kafka projection, reads, or Restate work, closes its archive connection pool, and refuses to reopen or enable
+raw-byte capture on later deliveries, reconnects, or post-expiry boots. Alternatively, setting
+`BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS` (mutually exclusive with `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL`) to comma-separated
+canonical UTC intervals (`<startAt>/<until>`, strictly ordered, disjoint, and at most 24 hours each) arms bounded
+multi-session capture without restarting the trading service: outside every window the worker keeps live projection
+running with zero `bayn-native-arrival` database connections and zero arrival writes; when an upcoming window starts,
+the worker cleanly rotates its Kafka consumer into a fresh epoch with fresh bootstrap bounds, empty projection state,
+and a new `captureId` so every sealed epoch preserves exact original-capture provenance (never labeling a mid-stream
+journal on an older consumer epoch as a full original source); at each window's `until`, it seals that epoch and closes
+its archive pool while keeping live projection uninterrupted; after the final window ends, capture remains permanently
+disabled. Absent both `BAYN_NATIVE_ARRIVAL_CAPTURE_UNTIL` and `BAYN_NATIVE_ARRIVAL_CAPTURE_WINDOWS`, opt-in capture
+runs until worker shutdown. Historical research can use original delivery files that were exported from these tables,
+preserving consumer order, bytes, and availability times.
 
 The projection retains 391 equity bar minutes (121 for crypto), 512
 quote/trade updates and 64 feature revisions per symbol, plus 256 rejections per partition. Discarded rejection cutoffs

@@ -35,7 +35,7 @@ import { legacyCycleClosureSchemaVersion } from '@/src/execution/legacy-wire'
 import { bindCycleExecutionSession } from '@/src/execution-session'
 import { canonicalHashV1Result, sha256 } from '@/src/hash'
 import { quantizeInstrumentPriceMicros } from '@/src/broker/alpaca-price'
-import { defaultJevProtocolDocument, jevBehaviorHash, retainedJevProtocolV43Document } from '@/src/jev/protocol'
+import { retainedJevProtocolV44Document, jevBehaviorHash, retainedJevProtocolV43Document } from '@/src/jev/protocol'
 import { IntradaySnapshotPurpose } from '@/src/market-data/intraday/model'
 import { BrokerMode, StateSchema } from '@/src/risk'
 import { constructExecutionDecision as buildExecutionDecision } from '@/src/shadow-decision'
@@ -77,13 +77,13 @@ const testLayer = (url: string = localPostgresTestUrl(baynTestPostgresUrl).toStr
     maxConnections: 1,
   }).pipe(Layer.provideMerge(NodeServices.layer))
 
-const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(defaultJevProtocolDocument))
+const v44ParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV44Document))
 const v44ProtocolHash = Result.getOrThrow(
   makeStrategyProtocolHashResult({
     name: 'jev',
     behaviorHash: jevBehaviorHash,
     parameterHash: v44ParameterHash,
-    parameterSchemaVersion: defaultJevProtocolDocument.schemaVersion,
+    parameterSchemaVersion: retainedJevProtocolV44Document.schemaVersion,
   }),
 )
 const v43ParameterHash = Result.getOrThrow(canonicalHashV1Result(retainedJevProtocolV43Document))
@@ -141,7 +141,7 @@ const seedGeneration = (
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
     const protocol = options.protocol ?? {
-      schemaVersion: defaultJevProtocolDocument.schemaVersion,
+      schemaVersion: retainedJevProtocolV44Document.schemaVersion,
       parameterHash: v44ParameterHash,
       protocolHash: v44ProtocolHash,
     }
@@ -734,7 +734,7 @@ const makeSyntheticDecision = (input: {
   const batchId = sha256(`batch:${input.cycleId}`)
   const requestId = sha256(`req:${input.cycleId}`)
   const decisionHash = sha256(`sd:${input.cycleId}`)
-  const protocolSchemaVersion = input.protocolSchemaVersion ?? defaultJevProtocolDocument.schemaVersion
+  const protocolSchemaVersion = input.protocolSchemaVersion ?? retainedJevProtocolV44Document.schemaVersion
   const protocolHash = input.protocolHash ?? v44ProtocolHash
   const parameterHash = input.parameterHash ?? v44ParameterHash
   const createdAt = input.decisionCreatedAt ?? `${input.sessionDate}T14:47:00.000Z`
@@ -954,7 +954,7 @@ const makeCompiledApplicationClosure = (entryDoc: ExecutionDecisionDocument, clo
       targetWeights: closeDecision.targetWeights,
       referencePrices,
       brokerState,
-      precision: { ...defaultJevProtocolDocument.executionModel.precision, quantityIncrementAtoms: '1' },
+      precision: { ...retainedJevProtocolV44Document.executionModel.precision, quantityIncrementAtoms: '1' },
       allocationCapitalMicros: brokerState.account.equityMicros,
       executionTerms: {
         orderType: OrderType.Limit,
@@ -995,7 +995,7 @@ const makeCompiledApplicationClosure = (entryDoc: ExecutionDecisionDocument, clo
       authorityObservedAt: closeAt,
     }
     const executionPolicy = yield* Effect.fromResult(
-      makeCycleExecutionPolicyFromModel(defaultJevProtocolDocument.executionModel),
+      makeCycleExecutionPolicyFromModel(retainedJevProtocolV44Document.executionModel),
     )
     const executionCalendar = yield* Effect.fromResult(
       makeExecutionCalendarObservation({
@@ -1039,7 +1039,7 @@ const makeCompiledApplicationClosure = (entryDoc: ExecutionDecisionDocument, clo
           contentHash: brokerState.reconciliation.observedHash,
         },
         calendar: executionSession.calendar,
-        executionModel: defaultJevProtocolDocument.executionModel,
+        executionModel: retainedJevProtocolV44Document.executionModel,
       }),
     )
     const riskState = yield* Schema.decodeUnknownEffect(StateSchema)({
@@ -1257,7 +1257,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const query = yield* readCalibrationInventorySql
-        const doc = yield* makePersistenceDocumentFixture(input.accountId, input.authorityVersion, input.short)
+        const doc = yield* makePersistenceDocumentFixture(
+          input.accountId,
+          input.authorityVersion,
+          input.short,
+          retainedJevProtocolV44Document,
+        )
         const target = doc.targetPlan.intentTargets[0]
         const intentId = doc.orderedIntentIds[0]
         const session = doc.executionSession
@@ -2762,78 +2767,352 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
     )
   }, 30_000)
 
-  test('executes calibration-inventory.sql directly via psql and rejects Dec 7-8 or missing scope variables', async () => {
-    await Effect.runPromise(provideTestLayer(postgresMigrations, testLayer()))
+  test('executes calibration-inventory.sql directly via psql, accepts a Nov 24 fixture, and rejects impossible or holdout dates at the scope guard', async () => {
     const psqlPath = Bun.which('psql')
-    if (psqlPath === null) return
-    const dbUrl = localPostgresTestUrl(baynTestPostgresUrl).toString()
-
-    const ok = Bun.spawnSync(
-      [
-        psqlPath,
-        dbUrl,
-        '-X',
-        '-q',
-        '-v',
-        'ON_ERROR_STOP=1',
-        '-At',
-        '-v',
-        'account_id=psql-smoke-account',
-        '-v',
-        'session_date=2026-11-24',
-        '-f',
-        calibrationInventorySqlPath,
-      ],
-      { stdout: 'pipe', stderr: 'pipe' },
-    )
-    expect(ok.exitCode).toBe(0)
-    const decoded = Result.getOrThrow(decodeJevCalibrationInventory(JSON.parse(ok.stdout.toString('utf8').trim())))
-    expect(decoded.status).toBe(CalibrationInventoryStatus.UnmeasuredNoFilledEntries)
-    expect(decoded.verificationLevel).toBe(CalibrationVerificationLevel.SqlWitnessOnly)
-    expect(decoded.runtime.transactionReadOnly).toBe('on')
-
-    for (const excludedDate of ['2026-12-07', '2026-12-08', '2026-11-31', '2026-02-29']) {
-      const blocked = Bun.spawnSync(
-        [
-          psqlPath,
-          dbUrl,
-          '-X',
-          '-q',
-          '-v',
-          'ON_ERROR_STOP=1',
-          '-At',
-          '-v',
-          'account_id=psql-smoke-account',
-          '-v',
-          `session_date=${excludedDate}`,
-          '-f',
-          calibrationInventorySqlPath,
-        ],
-        { stdout: 'pipe', stderr: 'pipe' },
-      )
-      expect(blocked.exitCode).not.toBe(0)
-      expect(blocked.stderr.toString('utf8')).toContain('2026-12-07')
+    if (psqlPath === null) {
+      throw new Error('psql binary is required for calibration-inventory.sql CLI regression coverage')
     }
+    const baseDbUrl = localPostgresTestUrl(baynTestPostgresUrl).toString()
+    const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 12)
+    const auditRole = `bayn_psql_audit_${suffix}`
+    const auditPassword = crypto.randomUUID().replaceAll('-', '')
+    const accountId = 'psql-nov24-account'
+    const emptyAccountId = 'psql-empty-account'
+    const sessionDate = '2026-11-24'
+    const holdoutDate = '2026-12-07'
+    const genHash = sha256(`psql-gen:${suffix}`)
+    const qualHash = sha256(`psql-qual:${suffix}`)
+    const policyHash = sha256(`psql-policy:${suffix}`)
+    const nov24CycleId = sha256(`psql-cycle:nov24:${suffix}`)
+    const nov24IntentId = sha256(`psql-intent:nov24:${suffix}`)
+    const holdoutCycleId = sha256(`psql-cycle:dec7:${suffix}`)
+    const holdoutIntentId = sha256(`psql-intent:dec7:${suffix}`)
+    const seq = makeSeq()
 
-    const missingVar = Bun.spawnSync(
-      [
-        psqlPath,
-        dbUrl,
-        '-X',
-        '-q',
-        '-v',
-        'ON_ERROR_STOP=1',
-        '-At',
-        '-v',
-        'account_id=psql-smoke-account',
-        '-f',
-        calibrationInventorySqlPath,
-      ],
-      { stdout: 'pipe', stderr: 'pipe' },
+    const template = await prepareClonedPostgres(baseDbUrl, (url) =>
+      Effect.runPromise(provideTestLayer(postgresMigrations, testLayer(url))),
     )
-    expect(missingVar.exitCode).not.toBe(0)
-    expect(missingVar.stderr.toString('utf8')).toContain('session_date')
-  }, 30_000)
+    let roleCreated = false
+    try {
+      const db = await template.clone()
+      try {
+        await Effect.runPromise(
+          provideTestLayer(
+            Effect.gen(function* () {
+              const sql = yield* PgClient.PgClient
+              yield* sql.unsafe(`CREATE ROLE "${auditRole}" LOGIN NOINHERIT PASSWORD '${auditPassword}'`)
+              roleCreated = true
+              yield* sql.unsafe(`ALTER ROLE "${auditRole}" SET default_transaction_read_only = on`)
+              yield* sql`REVOKE USAGE ON SCHEMA public FROM PUBLIC`
+              yield* sql.unsafe(`GRANT USAGE ON SCHEMA public TO "${auditRole}"`)
+              yield* sql.unsafe(
+                `GRANT SELECT ON TABLE ${auditReaderGrantedRelnames.map((rel) => `public."${rel}"`).join(', ')} TO "${auditRole}"`,
+              )
+
+              yield* sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`ALTER TABLE public.autonomous_cycles DISABLE TRIGGER autonomous_cycle_lifecycle`
+                  yield* sql`ALTER TABLE public.intents DISABLE TRIGGER intents_strategy_protection_plan`
+
+                  yield* seedGeneration(accountId, genHash, 401, '2026-11-24T14:00:00.000Z', {
+                    riskPolicyHash: policyHash,
+                    researchPlanHash: qualHash,
+                  })
+
+                  // Nov 24-shaped valid equity Jev v44 fixture with native bracket target exit.
+                  const nov24Dec = makeSyntheticDecision({
+                    cycleId: nov24CycleId,
+                    accountId,
+                    sessionDate,
+                    authorityGenerationHash: genHash,
+                    qualificationRunId: qualHash,
+                    policyHash,
+                    intentId: nov24IntentId,
+                    symbol: 'NVDA',
+                    quantityAtoms: '1000000000',
+                  })
+                  yield* seedCycleAndDecision({
+                    cycleId: nov24CycleId,
+                    accountId,
+                    qualificationRunId: qualHash,
+                    entryAttemptOrdinal: 1,
+                    sessionDate,
+                    strategyProtocolHash: v44ProtocolHash,
+                    executionOpenAt: '2026-11-24T14:30:00.000Z',
+                    executionCloseAt: '2026-11-24T21:00:00.000Z',
+                    submissionOpenAt: '2026-11-24T14:40:00.000Z',
+                    submissionCutoffAt: '2026-11-24T20:40:00.000Z',
+                    cycleCreatedAt: '2026-11-24T14:44:00.000Z',
+                    decisionDocument: nov24Dec.document,
+                    decisionCreatedAt: '2026-11-24T14:47:00.000Z',
+                  })
+                  const nov24ParentOrderId = 'ord-psql-nov24-parent'
+                  yield* seedIntent({
+                    intentId: nov24IntentId,
+                    accountId,
+                    clientOrderId: 'cli-psql-nov24-parent',
+                    cycleId: nov24CycleId,
+                    symbol: 'NVDA',
+                    side: OrderSide.Buy,
+                    quantityAtoms: '1000000000',
+                    limitPriceMicros: '100000000',
+                    protection: {
+                      _tag: 'Bracket',
+                      stopPriceMicros: '95000000',
+                      stopLimitPriceMicros: '94000000',
+                      profitLimitPriceMicros: '112000000',
+                    },
+                    decisionHash: nov24Dec.decisionHash,
+                    policyHash: nov24Dec.policyHash,
+                    authorityGenerationHash: genHash,
+                    createdAt: '2026-11-24T14:47:00.000Z',
+                    submitStartedAt: '2026-11-24T14:48:00.000Z',
+                    submitOutcome: {
+                      kind: 'accepted',
+                      brokerOrderId: nov24ParentOrderId,
+                      occurredAt: '2026-11-24T14:48:01.000Z',
+                    },
+                  })
+                  yield* seedOrderAndFill(seq, {
+                    accountId,
+                    tag: 'psql-nov24-parent',
+                    brokerOrderId: nov24ParentOrderId,
+                    clientOrderId: 'cli-psql-nov24-parent',
+                    intentId: nov24IntentId,
+                    symbol: 'NVDA',
+                    side: OrderSide.Buy,
+                    quantityAtoms: '1000000000',
+                    limitPriceMicros: '100000000',
+                    feeMicros: '1000',
+                    at: '2026-11-24T15:00:00.000000000Z',
+                  })
+                  yield* seedOrderAndFill(seq, {
+                    accountId,
+                    tag: 'psql-nov24-tp',
+                    intentId: null,
+                    symbol: 'NVDA',
+                    side: OrderSide.Sell,
+                    limitPriceMicros: '112000000',
+                    priceAtoms: '112500000000',
+                    feeMicros: '2000',
+                    parentBrokerOrderId: nov24ParentOrderId,
+                    realizedPnlMicros: '12500000',
+                    at: '2026-11-24T16:00:00.000000000Z',
+                  })
+                  yield* seedReconciliation({
+                    accountId,
+                    tag: 'psql-nov24-post',
+                    reconciledAt: '2026-11-24T21:05:00.000Z',
+                  })
+                  yield* seedFee(
+                    accountId,
+                    'psql-nov24-fee',
+                    sessionDate,
+                    '-250000',
+                    '2026-11-24T21:10:00.000Z',
+                    '2026-11-24T21:15:00.000Z',
+                  )
+
+                  // Seed holdout Dec 7 rows on the same account to prove holdout rejection halts before inventory.
+                  const holdoutDec = makeSyntheticDecision({
+                    cycleId: holdoutCycleId,
+                    accountId,
+                    sessionDate: holdoutDate,
+                    authorityGenerationHash: genHash,
+                    qualificationRunId: qualHash,
+                    policyHash,
+                    intentId: holdoutIntentId,
+                    symbol: 'AAPL',
+                    quantityAtoms: '1000000000',
+                  })
+                  yield* seedCycleAndDecision({
+                    cycleId: holdoutCycleId,
+                    accountId,
+                    qualificationRunId: qualHash,
+                    entryAttemptOrdinal: 1,
+                    sessionDate: holdoutDate,
+                    strategyProtocolHash: v44ProtocolHash,
+                    executionOpenAt: '2026-12-07T14:30:00.000Z',
+                    executionCloseAt: '2026-12-07T21:00:00.000Z',
+                    submissionOpenAt: '2026-12-07T14:40:00.000Z',
+                    submissionCutoffAt: '2026-12-07T20:40:00.000Z',
+                    cycleCreatedAt: '2026-12-07T14:44:00.000Z',
+                    decisionDocument: holdoutDec.document,
+                    decisionCreatedAt: '2026-12-07T14:47:00.000Z',
+                  })
+                  yield* seedIntent({
+                    intentId: holdoutIntentId,
+                    accountId,
+                    clientOrderId: 'cli-psql-dec7-parent',
+                    cycleId: holdoutCycleId,
+                    symbol: 'AAPL',
+                    side: OrderSide.Buy,
+                    quantityAtoms: '1000000000',
+                    limitPriceMicros: '100000000',
+                    protection: null,
+                    decisionHash: holdoutDec.decisionHash,
+                    policyHash: holdoutDec.policyHash,
+                    authorityGenerationHash: genHash,
+                    createdAt: '2026-12-07T14:47:00.000Z',
+                  })
+                  yield* seedOrderAndFill(seq, {
+                    accountId,
+                    tag: 'psql-dec7-parent',
+                    clientOrderId: 'cli-psql-dec7-parent',
+                    intentId: holdoutIntentId,
+                    symbol: 'AAPL',
+                    side: OrderSide.Buy,
+                    quantityAtoms: '1000000000',
+                    limitPriceMicros: '100000000',
+                    at: '2026-12-07T15:00:00.000000000Z',
+                  })
+                  yield* sql`SET CONSTRAINTS ALL IMMEDIATE`
+                  yield* sql`ALTER TABLE public.intents ENABLE TRIGGER intents_strategy_protection_plan`
+                  yield* sql`ALTER TABLE public.autonomous_cycles ENABLE TRIGGER autonomous_cycle_lifecycle`
+                }),
+              )
+            }),
+            testLayer(db.url),
+          ),
+        )
+
+        const auditUrl = new URL(db.url)
+        auditUrl.username = auditRole
+        auditUrl.password = ''
+        const runPsql = (vars: readonly string[]) =>
+          Bun.spawnSync(
+            [
+              psqlPath,
+              auditUrl.toString(),
+              '-X',
+              '-q',
+              '-v',
+              'ON_ERROR_STOP=1',
+              '-At',
+              '-v',
+              'VERBOSITY=verbose',
+              ...vars,
+              '-f',
+              calibrationInventorySqlPath,
+            ],
+            {
+              env: { ...process.env, PGPASSWORD: auditPassword },
+              stdout: 'pipe',
+              stderr: 'pipe',
+            },
+          )
+
+        // 1. Accept Nov 24-shaped valid fixture through real psql read-only execution.
+        const nov24Run = runPsql(['-v', `account_id=${accountId}`, '-v', `session_date=${sessionDate}`])
+        expect(nov24Run.exitCode).toBe(0)
+        expect(nov24Run.stderr.toString('utf8')).toBe('')
+        const nov24Inv = Result.getOrThrow(
+          decodeJevCalibrationInventory(JSON.parse(nov24Run.stdout.toString('utf8').trim())),
+        )
+        expect(nov24Inv.status).toBe(CalibrationInventoryStatus.Measured)
+        expect(nov24Inv.verificationLevel).toBe(CalibrationVerificationLevel.SqlWitnessOnly)
+        expect(nov24Inv.sessionDate).toBe(sessionDate)
+        expect(nov24Inv.runtime.currentUser).toBe(auditRole)
+        expect(nov24Inv.runtime.transactionReadOnly).toBe('on')
+        expect(nov24Inv.stageCounts.sessionExactV44ProtocolCycles).toBe(1)
+        expect(nov24Inv.stageCounts.sqlWitnessV44CandidateEntries).toBe(1)
+        expect(nov24Inv.stageCounts.sqlWitnessNativeTargetEntries).toBe(1)
+        expect(nov24Inv.entries).toHaveLength(1)
+        expect(nov24Inv.entries[0]).toMatchObject({
+          cycleId: nov24CycleId,
+          entryIntentId: nov24IntentId,
+          symbol: 'NVDA',
+          sqlWitnessPassed: true,
+          nativeOutcome: CalibrationNativeOutcome.NativeTarget,
+          realizedPnlMicros: '12500000',
+          v44ProofFailureReasons: [CalibrationV44FailureReason.CanonicalDecisionUnverified],
+        })
+
+        // Valid empty pre-cutoff sessions (including 2026-12-06 boundary) succeed cleanly.
+        for (const validEmptyDate of ['2026-11-24', '2026-12-06'] as const) {
+          const ok = runPsql(['-v', `account_id=${emptyAccountId}`, '-v', `session_date=${validEmptyDate}`])
+          expect(ok.exitCode).toBe(0)
+          expect(ok.stderr.toString('utf8')).toBe('')
+          const decoded = Result.getOrThrow(
+            decodeJevCalibrationInventory(JSON.parse(ok.stdout.toString('utf8').trim())),
+          )
+          expect(decoded.status).toBe(CalibrationInventoryStatus.UnmeasuredNoFilledEntries)
+          expect(decoded.verificationLevel).toBe(CalibrationVerificationLevel.SqlWitnessOnly)
+          expect(decoded.runtime.currentUser).toBe(auditRole)
+          expect(decoded.runtime.transactionReadOnly).toBe('on')
+        }
+
+        // 2. Reject impossible calendar dates and malformed dates at the stable scope guard
+        // (never SQLSTATE 22008 date/time out of range or 22007 invalid input syntax).
+        for (const badDate of [
+          '2026-11-31',
+          '2026-02-29',
+          '0000-01-01',
+          'not-a-date',
+          '2026-11-24 ',
+          ' 2026-11-24',
+          '',
+        ]) {
+          const blocked = runPsql(['-v', `account_id=${accountId}`, '-v', `session_date=${badDate}`])
+          const stdout = blocked.stdout.toString('utf8').trim()
+          const stderr = blocked.stderr.toString('utf8')
+          expect(blocked.exitCode).not.toBe(0)
+          expect(stdout).toBe('')
+          expect(stderr).toContain('P0001')
+          expect(stderr).toContain('Invalid calibration inventory scope')
+          expect(stderr).not.toContain('date/time field value out of range')
+          expect(stderr).not.toContain('invalid input syntax for type date')
+          expect(stderr).not.toContain('22008')
+          expect(stderr).not.toContain('22007')
+        }
+
+        // 3. Reject holdout dates (>= 2026-12-07) before inventory runs, emitting zero output.
+        for (const excludedDate of ['2026-12-07', '2026-12-08', '2026-12-09'] as const) {
+          const blocked = runPsql(['-v', `account_id=${accountId}`, '-v', `session_date=${excludedDate}`])
+          const stdout = blocked.stdout.toString('utf8').trim()
+          const stderr = blocked.stderr.toString('utf8')
+          expect(blocked.exitCode).not.toBe(0)
+          expect(stdout).toBe('')
+          expect(stderr).toContain('P0001')
+          expect(stderr).toContain('Invalid calibration inventory scope')
+          expect(stderr).not.toContain('date/time field value out of range')
+          expect(stderr).not.toContain('invalid input syntax for type date')
+        }
+
+        // Reject blank or untrimmed account_id at the same scope guard.
+        for (const badAccount of ['', ` ${accountId}`, `${accountId} `]) {
+          const blocked = runPsql(['-v', `account_id=${badAccount}`, '-v', `session_date=${sessionDate}`])
+          expect(blocked.exitCode).not.toBe(0)
+          expect(blocked.stdout.toString('utf8').trim()).toBe('')
+          expect(blocked.stderr.toString('utf8')).toContain('Invalid calibration inventory scope')
+        }
+
+        const missingSessionDate = runPsql(['-v', `account_id=${accountId}`])
+        expect(missingSessionDate.exitCode).not.toBe(0)
+        expect(missingSessionDate.stdout.toString('utf8').trim()).toBe('')
+        expect(missingSessionDate.stderr.toString('utf8')).toContain('Missing required psql variable')
+        expect(missingSessionDate.stderr.toString('utf8')).toContain('session_date')
+
+        const missingAccountId = runPsql(['-v', `session_date=${sessionDate}`])
+        expect(missingAccountId.exitCode).not.toBe(0)
+        expect(missingAccountId.stdout.toString('utf8').trim()).toBe('')
+        expect(missingAccountId.stderr.toString('utf8')).toContain('Missing required psql variable')
+        expect(missingAccountId.stderr.toString('utf8')).toContain('account_id')
+      } finally {
+        await db.dispose()
+      }
+    } finally {
+      await template.dispose()
+      if (roleCreated) {
+        await Effect.runPromise(
+          provideTestLayer(
+            Effect.flatMap(PgClient.PgClient, (sql) => sql.unsafe(`DROP ROLE IF EXISTS "${auditRole}"`)),
+            testLayer(baseDbUrl),
+          ),
+        )
+      }
+    }
+  }, 60_000)
 
   test('remediates all six calibration inventory correctness defect families with positive controls, negative controls, and explicit unknown outcomes', async () => {
     type RemediationScenario =
@@ -2869,7 +3148,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
       Effect.gen(function* () {
         const sql = yield* PgClient.PgClient
         const accountId = `fixture-remed-${scenario}`
-        const doc = yield* makePersistenceDocumentFixture(accountId, authorityVersion, false)
+        const doc = yield* makePersistenceDocumentFixture(
+          accountId,
+          authorityVersion,
+          false,
+          retainedJevProtocolV44Document,
+        )
         const target = doc.targetPlan.intentTargets[0]
         const intentId = doc.orderedIntentIds[0]
         const session = doc.executionSession
@@ -4307,7 +4591,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
               const toastPadding = makeToastedPadding()
 
               // Build a real compiled v44 decision (2026-09-04) + compiled application closure with 160KB TOAST padding.
-              const compiledDoc = yield* makePersistenceDocumentFixture(accountId, 9001, false)
+              const compiledDoc = yield* makePersistenceDocumentFixture(
+                accountId,
+                9001,
+                false,
+                retainedJevProtocolV44Document,
+              )
               const compiledTarget = compiledDoc.targetPlan.intentTargets[0]
               const compiledRisk = compiledDoc.deltaRisk[0]
               const compiledIntentId = compiledDoc.orderedIntentIds[0]
@@ -4401,7 +4690,7 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
                       paper_hash, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3',
                       obs_hash, 'PAPER', (n * 2), substring(gdig from 1 for 40),
                       'registry.example/bayn', 'sha256:' || gdig, 'jev', ${jevBehaviorHash},
-                      ${v44ParameterHash}, ${defaultJevProtocolDocument.schemaVersion}, ${v44ProtocolHash},
+                      ${v44ParameterHash}, ${retainedJevProtocolV44Document.schemaVersion}, ${v44ProtocolHash},
                       ${accountId}, 'bayn.broker-identity.v2', gdig, 'alpaca', 'sandbox',
                       gdig, gdig, rec_id, gdig, gdig, act_at
                     FROM gen_seq
@@ -5092,7 +5381,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
           const sql = yield* PgClient.PgClient
           const authorityVersion = nextAuthorityVersion
           nextAuthorityVersion += 4
-          const doc = yield* makePersistenceDocumentFixture(input.accountId, authorityVersion, input.short)
+          const doc = yield* makePersistenceDocumentFixture(
+            input.accountId,
+            authorityVersion,
+            input.short,
+            retainedJevProtocolV44Document,
+          )
           const target = doc.targetPlan.intentTargets[0]
           const intentId = doc.orderedIntentIds[0]
           const session = doc.executionSession
@@ -5645,7 +5939,12 @@ integration('Bayn bounded historical Jev calibration inventory', () => {
             const accountId = 'p2-invalid-cal-clocks'
             const authorityVersion = nextAuthorityVersion
             nextAuthorityVersion += 4
-            const validDoc = yield* makePersistenceDocumentFixture(accountId, authorityVersion, false)
+            const validDoc = yield* makePersistenceDocumentFixture(
+              accountId,
+              authorityVersion,
+              false,
+              retainedJevProtocolV44Document,
+            )
             const validTarget = validDoc.targetPlan.intentTargets[0]
             const validIntentId = validDoc.orderedIntentIds[0]
             const validSession = validDoc.executionSession
