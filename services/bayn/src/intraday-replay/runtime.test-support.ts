@@ -1860,7 +1860,8 @@ export const testReplayRuntime = registerRuntimeScenarios(
           const beforeProjection = yield* controllerStatuses.read(controllerKey)
           expect(beforeProjection?.nextSequence ?? 0).toBe(crashedCommand.sequence)
           const readCompletionObservations = sql<{ id: string; status: unknown }>`
-            SELECT observation_id::text AS id, status FROM execution_controller_observations
+            SELECT observation_id::text AS id, replay_controller_status(o) AS status
+            FROM execution_controller_observations o
             WHERE controller_key=${controllerKey} AND (status->>'epoch')::bigint=${crashedCommand.epoch}
               AND (status->>'last_sequence')::bigint=${crashedCommand.sequence}
             ORDER BY observation_id`

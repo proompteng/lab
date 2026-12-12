@@ -1270,7 +1270,10 @@ the exact authority generation and active kill, acquires no capital grant or mut
 pass with a durable reconciliation timer. The deployment hook verifies that completed operational pass; it does not
 assert trading authority. Fresh exact reconciliation alone does not clear the hold. An observed authority change
 rebinds through normal preparation, while the existing incomplete-reconciliation recovery path remains unchanged.
-Invalid strategy, account, build lineage, risk policy, or grant continuation still fails initialization.
+Invalid strategy, account, build lineage, or grant continuation still fails initialization. A rejected capital risk
+policy remains an explicit blocked-pass diagnostic while this held driver reconciles; it grants no trading capability.
+Every fresh activation or rearm still requires strict risk-policy validation before reconciliation or successor-authority
+changes.
 Migration 0086 permits recovery of an OBSERVE successor restricted by an incomplete reconciliation after earlier
 research trading has settled. It requires matching sandbox research ancestry, a fresh exact flat account cut after
 the restriction, terminal intents, no bound active cycle, and no unresolved mutations or open orders. Both the
@@ -1542,6 +1545,16 @@ bun services/bayn/tools/operations/cutover/verify-monday-cutover.ts --phase post
 JSON is the default and goes to stdout unless `--output` names a new, private report file. A blocking check
 failure still writes the report and exits nonzero. A passing report does not establish flat ledger state,
 complete reconciliation, settlement, strategy activation, or any authorization to trade.
+
+### Replaying controller evidence
+
+Migration 0242 retains each distinct nonempty position-hold broker order array once per controller.
+The first observation keeps its array. Subsequent observations store its ID and SHA-256 digest.
+Original observations remain immutable, including those written before migration. For the complete
+status, select `public.replay_controller_status(o)` from `public.execution_controller_observations o`.
+This verifies the orders against the digest before returning the pass. The existing audit reader can
+replay without access to the writer's lookup table. Build, timestamp and outcome queries can still
+read those fields directly. Preserve all source observations when archiving a window.
 
 ### Runtime and historical-report configuration
 

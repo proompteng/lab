@@ -27,7 +27,7 @@ The repository centers on:
 
 ### Shared packages
 
-- `packages/backend`: Convex backend, codegen, and seed flows used by frontend apps
+- `packages/backend`: Standalone Convex functions, codegen and seed tools
 - `packages/scripts`: typed Bun deploy/build/reseal automation used across services
 - `packages/temporal-bun-sdk`: Temporal SDK and examples for Bun-based workers
 - `packages/codex`: Codex client/runtime package

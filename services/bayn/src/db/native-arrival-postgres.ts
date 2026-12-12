@@ -43,7 +43,7 @@ const matches = Schema.decodeUnknownEffect(
 const ExistingChunks = Schema.Array(
   Schema.Struct({ ordinal: Schema.String, content_hash: Sha256Schema, header: Schema.String }),
 )
-const maxInsertBatchChunks = 48
+const maxInsertBatchChunks = 32
 const maxInsertBatchBytes = 4 * 1024 * 1024
 
 export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalStore => ({
