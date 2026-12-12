@@ -150,11 +150,6 @@ helm lint charts/agents
 helm template agents charts/agents --namespace agents
 ```
 
-The local helper `packages/scripts/src/agents/deploy-service.ts` may build and apply a
-local service for isolated development. It is not a production release path and must not
-be pointed at the production `agents` namespace. Use `bun run packages/scripts/src/agents/deploy-service.ts`
-only with an explicitly disposable namespace and local values.
-
 The Application renders `argocd/applications/agents` with Kustomize's Helm integration and
 the production overlay. For a source-backed render matching Argo:
 

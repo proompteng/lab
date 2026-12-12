@@ -217,6 +217,9 @@ integration('Bayn audit reader grants', () => {
               yield* executionDecisionReferenceTargets
               yield* researchExperiments
               yield* researchExperiments
+              yield* sql`INSERT INTO execution_controller_observations(controller_key,status)
+                SELECT 'retained', '{"last_pass":{"positionHold":{"evidence":{"portfolio":{"brokerState":{"orders":[1,2]}}}}}}'
+                FROM generate_series(1,2)`
               yield* sql`SET LOCAL ROLE bayn_audit_ro`
               expect(
                 yield* sql`
@@ -224,6 +227,11 @@ integration('Bayn audit reader grants', () => {
                   has_schema_privilege('public', 'CREATE') AS create
               `,
               ).toEqual([{ usage: true, create: false }])
+              expect(
+                yield* sql`SELECT replay_controller_status(o)
+                #> '{last_pass,positionHold,evidence,portfolio,brokerState,orders}' AS orders
+                FROM execution_controller_observations o WHERE controller_key='retained' AND orders_source_id IS NOT NULL`,
+              ).toEqual([{ orders: [1, 2] }])
               const granted = yield* sql<{ readonly relname: string; readonly full_table: boolean }>`
                   SELECT c.relname, has_table_privilege(c.oid, 'SELECT') AS full_table
                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
