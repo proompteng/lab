@@ -1286,12 +1286,6 @@ spec:
           config:
             path: ./out/argocd/applications/torghut
             images:
-              - image: ${{ vars.imageRepo }}
-                digest: ${{ imageFrom(vars.imageRepo).Digest }}
-        - uses: kustomize-set-image
-          config:
-            path: ./out/argocd/applications/torghut
-            images:
               - image: ${{ vars.taImageRepo }}
                 digest: ${{ imageFrom(vars.taImageRepo).Digest }}
         - uses: kustomize-set-image
@@ -1334,87 +1328,7 @@ spec:
                 value: '${{ imageFrom(vars.signalImageRepo).Digest }}'
         - uses: yaml-update
           config:
-            path: ./out/argocd/applications/torghut/knative-service.yaml
-            updates:
-              - key: spec.template.spec.containers.0.env.176.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.template.spec.containers.0.env.177.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.template.spec.containers.0.env.178.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.template.spec.containers.0.env.179.value
-                value: linux/amd64,linux/arm64
-              - key: spec.template.spec.containers.0.env.180.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/knative-service-sim.yaml
-            updates:
-              - key: spec.template.spec.containers.0.env.213.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.template.spec.containers.0.env.214.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.template.spec.containers.0.env.215.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.template.spec.containers.0.env.216.value
-                value: linux/amd64,linux/arm64
-              - key: spec.template.spec.containers.0.env.217.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/scheduler-deployment.yaml
-            updates:
-              - key: spec.template.spec.containers.0.env.178.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.template.spec.containers.0.env.179.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.template.spec.containers.0.env.180.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.template.spec.containers.0.env.181.value
-                value: linux/amd64,linux/arm64
-              - key: spec.template.spec.containers.0.env.182.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/broker-economic-ledger-reconciliation-cronjob.yaml
-            updates:
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.12.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.13.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.14.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.15.value
-                value: linux/amd64,linux/arm64
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.16.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/order-lineage-reconciliation-cronjob.yaml
-            updates:
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.8.value
-                value: '${{ imageFrom(vars.imageRepo).Tag }}'
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.9.value
-                value: "${{ trimPrefix(imageFrom(vars.imageRepo).Tag, 'kargo-sha-') }}"
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.10.value
-                value: '${{ imageFrom(vars.imageRepo).Digest }}'
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.11.value
-                value: linux/amd64,linux/arm64
-              - key: spec.jobTemplate.spec.template.spec.containers.0.env.12.value
-                value: linux/amd64,linux/arm64
-        - uses: yaml-update
-          config:
             path: ./out/argocd/applications/torghut/ta/flinkdeployment.yaml
-            updates:
-              - key: spec.image
-                value: "${{ vars.taImageRepo }}@${{ imageFrom(vars.taImageRepo).Digest }}"
-              - key: spec.podTemplate.spec.containers.0.env.10.value
-                value: '${{ imageFrom(vars.taImageRepo).Tag }}'
-              - key: spec.podTemplate.spec.containers.0.env.11.value
-                value: "${{ trimPrefix(imageFrom(vars.taImageRepo).Tag, 'kargo-sha-') }}"
-        - uses: yaml-update
-          config:
-            path: ./out/argocd/applications/torghut/ta-sim/flinkdeployment.yaml
             updates:
               - key: spec.image
                 value: "${{ vars.taImageRepo }}@${{ imageFrom(vars.taImageRepo).Digest }}"
