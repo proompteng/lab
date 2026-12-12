@@ -442,6 +442,10 @@ const runSession = (shares: number, partialEntry: boolean, steps: Iterable<fc.As
     )
   }).pipe(Effect.scoped, Effect.provide(TestClock.layer()))
 
+test('two-share bracket rejects a canceled leg before PATCH and replays a duplicate stop receipt once', async () => {
+  await Effect.runPromise(runSession(2, false, [command('terminal', 1)]))
+})
+
 test('property: v46 protection survives partial fills, rejected mutations, duplicate events, restart and flatten', async () => {
   await checkAsyncProperty(
     'v46-protection',

@@ -156,6 +156,24 @@ test('property: future bar mutations cannot change alpha selection, weights, or 
   )
 }, 150_000)
 
+test('two unit-price minutes with overflowing aggregate volume have no usable VWAP', () => {
+  const { source } = alphaFixture()
+  const bars = source.snapshot.bars.filter((bar) => bar.symbol === 'QQQ').slice(0, 2)
+  expect(bars).toHaveLength(2)
+  const overflow = bars.map((bar) => ({
+    ...bar,
+    open: 1,
+    high: 1,
+    low: 1,
+    close: 1,
+    vwap: null,
+    volume: Number.MAX_VALUE,
+  }))
+  expect(
+    computeObservedSessionVwap(overflow, Date.parse(source.rangeStartAt), Date.parse(source.rangeEndAt)),
+  ).toBeNull()
+})
+
 test('property: flat or halted minutes cannot create an opening range or a non-finite VWAP', () => {
   const { source } = alphaFixture()
   const start = Date.parse(source.rangeStartAt)
