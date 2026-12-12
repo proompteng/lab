@@ -4,6 +4,7 @@ import type { BrokerConnection, BrokerConnectionDecodeFailure, BrokerProvider } 
 import type { BrokerEnvironment } from '../broker/identity'
 import type { EmbeddedBuildMetadata } from '../build'
 import type { KafkaMarketConfig } from '../market-data/streaming/kafka'
+import type { NativeArrivalCaptureWindow } from '../market-data/streaming/native-arrival-schedule'
 import type { BrokerAccess } from '../execution/authority'
 import {
   CapitalAuthoritySelection,
@@ -42,6 +43,7 @@ export interface RuntimeConfig {
   readonly kafka?: KafkaMarketConfig | undefined
   readonly nativeArrivalCapture?: boolean | undefined
   readonly nativeArrivalCaptureUntil?: string | undefined
+  readonly nativeArrivalCaptureWindows?: readonly NativeArrivalCaptureWindow[] | undefined
   readonly clickhouse: {
     readonly url: string
     readonly username: string
@@ -104,6 +106,7 @@ export interface ParsedRuntimeConfig {
   readonly kafka?: KafkaMarketConfig | undefined
   readonly nativeArrivalCapture?: boolean | undefined
   readonly nativeArrivalCaptureUntil?: string | undefined
+  readonly nativeArrivalCaptureWindows?: readonly NativeArrivalCaptureWindow[] | undefined
   readonly clickhouse: RuntimeConfig['clickhouse']
   readonly postgres: RuntimeConfig['postgres']
   readonly tigerBeetle: RuntimeConfig['tigerBeetle']
@@ -162,8 +165,18 @@ export type RuntimeConfigResolutionFailure =
       readonly _tag: 'NativeArrivalCaptureUntilRequiresCapture'
     }
   | {
+      readonly _tag: 'NativeArrivalCaptureWindowsRequiresCapture'
+    }
+  | {
+      readonly _tag: 'NativeArrivalCaptureBoundaryConflict'
+    }
+  | {
       readonly _tag: 'InvalidNativeArrivalCaptureUntil'
       readonly value: string
+    }
+  | {
+      readonly _tag: 'InvalidNativeArrivalCaptureWindows'
+      readonly message: string
     }
   | {
       readonly _tag: 'InvalidEmbeddedBuildMetadata'

@@ -1,4 +1,4 @@
-import { makePostgresFixture } from '../testing/postgres-fixture.test-support'
+import { makePostgresFixture, postgresQueryFixture } from '../testing/postgres-fixture.test-support'
 import { expect, test } from 'bun:test'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Effect, Exit, Fiber, Result, Stream } from 'effect'
@@ -7,6 +7,7 @@ import { TestClock } from 'effect/testing'
 
 import { canonicalJsonV1Result } from '../hash'
 import {
+  decodeNativeArrivalChunk,
   makeNativeArrivalChunk,
   nativeArrival,
   NativeArrivalCaptureError,
@@ -102,7 +103,7 @@ test.each([
   },
 )
 
-test('native pages decode only consumed chunks and reject corruption when reached', async () => {
+test('native pages retrieve headers lazily and leave payload/epoch verification to the explicit decoder', async () => {
   const first = Result.getOrThrow(makeNativeArrivalChunk(epoch, 0, null, [nativeArrival(epoch, observation(1))]))
   const second = Result.getOrThrow(
     makeNativeArrivalChunk(epoch, 1, first.contentHash, [nativeArrival(epoch, observation(2))]),
@@ -115,7 +116,7 @@ test('native pages decode only consumed chunks and reject corruption when reache
           compiler: PgClient.makeCompiler(undefined, false),
           spanAttributes: [],
         })
-        const sql = new Proxy(client, {
+        const corruptBodySql = new Proxy(client, {
           apply() {
             return Effect.succeed(
               [first, second].map((chunk, index) => ({
@@ -126,21 +127,270 @@ test('native pages decode only consumed chunks and reject corruption when reache
             )
           },
         })
-        const page = streamNativeArrivalChunkPage(sql, epoch, -1)
+        const page = streamNativeArrivalChunkPage(corruptBodySql, epoch, -1)
         const consumed = yield* page.pipe(Stream.take(1), Stream.runCollect)
-        expect(consumed).toEqual([{ ...first, records: [nativeArrival(epoch, observation(1))] }])
-        expect(Result.isFailure(yield* page.pipe(Stream.runCollect, Effect.result))).toBe(true)
-        const wrongEpoch = { ...epoch, bootstrap: { ...epoch.bootstrap, epoch: 'different-consumer' } }
+        expect(consumed).toEqual([first])
+        const firstChunk = consumed[0] ?? expect.unreachable()
+        expect(Result.getOrThrow(decodeNativeArrivalChunk(firstChunk, epoch))).toEqual([
+          nativeArrival(epoch, observation(1)),
+        ])
         expect(
           Result.isFailure(
-            yield* streamNativeArrivalChunkPage(sql, wrongEpoch, -1).pipe(
-              Stream.take(1),
+            yield* page.pipe(
+              Stream.mapEffect((chunk) => Effect.fromResult(decodeNativeArrivalChunk(chunk, epoch))),
               Stream.runCollect,
               Effect.result,
             ),
           ),
         ).toBe(true)
+        const wrongEpoch = { ...epoch, bootstrap: { ...epoch.bootstrap, epoch: 'different-consumer' } }
+        expect(Result.isFailure(decodeNativeArrivalChunk(firstChunk, wrongEpoch))).toBe(true)
+
+        for (const badRow of [
+          {
+            content_hash: '0'.repeat(64),
+            header: Result.getOrThrow(canonicalJsonV1Result(second.header)),
+            compressed: second.compressed,
+          },
+          {
+            content_hash: first.contentHash,
+            header: Result.getOrThrow(canonicalJsonV1Result(first.header)),
+            compressed: first.compressed,
+          },
+        ]) {
+          const badHeaderSql = new Proxy(client, {
+            apply() {
+              return Effect.succeed([
+                {
+                  content_hash: first.contentHash,
+                  header: Result.getOrThrow(canonicalJsonV1Result(first.header)),
+                  compressed: first.compressed,
+                },
+                badRow,
+              ])
+            },
+          })
+          const lazyPage = streamNativeArrivalChunkPage(badHeaderSql, epoch, -1)
+          expect(yield* lazyPage.pipe(Stream.take(1), Stream.runCollect)).toEqual([first])
+          const failed =
+            badRow.content_hash === first.contentHash
+              ? yield* streamNativeArrivalChunkPage(badHeaderSql, epoch, 0).pipe(
+                  Stream.take(1),
+                  Stream.runCollect,
+                  Effect.result,
+                )
+              : yield* lazyPage.pipe(Stream.runCollect, Effect.result)
+          expect(Result.isFailure(failed)).toBe(true)
+        }
       }),
     ).pipe(Effect.provide(Reactivity.layer)),
   )
+})
+
+const makeChunk = (ordinal: number, previousHash: string | null) =>
+  Result.getOrThrow(
+    makeNativeArrivalChunk(epoch, ordinal, previousHash, [nativeArrival(epoch, observation(ordinal + 1))]),
+  )
+
+const makeInMemoryArrivalSql = () => {
+  type StoredRow = {
+    readonly capture_id: string
+    readonly ordinal: number
+    readonly content_hash: string
+    readonly header: string
+    readonly compressed: Uint8Array
+  }
+  const table = new Map<string, StoredRow>()
+  const queries: string[] = []
+  const insertBatchSizes: number[] = []
+  const selectOrdinals: (readonly bigint[])[] = []
+  let logicalEmitCount = 0
+
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
+        const statement = parts.join('?').replace(/\s+/g, ' ').trim()
+        queries.push(statement)
+        if (statement.startsWith('SELECT pg_advisory_xact_lock')) return Effect.succeed([])
+        if (statement.startsWith('INSERT INTO native_arrival_chunks')) {
+          expect(statement).toBe('INSERT INTO native_arrival_chunks ?')
+          const batch = values[0] as readonly StoredRow[]
+          insertBatchSizes.push(batch.length)
+          for (const row of batch) {
+            const key = `${row.capture_id}:${row.ordinal}`
+            if (table.has(key)) {
+              // Mirrors the BEFORE INSERT native_arrival_append_guard() trigger (SQLSTATE 23514).
+              return Effect.fail({
+                code: '23514',
+                message: 'native arrival chunk does not extend the exact ordered prefix',
+              })
+            }
+            table.set(key, row)
+          }
+          return Effect.succeed([])
+        }
+        if (statement.startsWith('SELECT ordinal::text,content_hash,header FROM native_arrival_chunks')) {
+          const captureId = String(values[0])
+          const ordinals = values[1] as readonly bigint[]
+          selectOrdinals.push(ordinals)
+          return Effect.succeed(
+            ordinals.flatMap((ordinal) => {
+              const row = table.get(`${captureId}:${ordinal}`)
+              return row === undefined
+                ? []
+                : [{ ordinal: String(row.ordinal), content_hash: row.content_hash, header: row.header }]
+            }),
+          )
+        }
+        if (statement.startsWith('SELECT pg_logical_emit_message')) {
+          logicalEmitCount++
+          return Effect.succeed([{ matches: true }])
+        }
+        return Effect.die(`Unexpected native-arrival query: ${statement}`)
+      },
+      {
+        withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+        insert: (rows: readonly StoredRow[]) => rows,
+      },
+    ),
+  )
+
+  return {
+    sql,
+    table,
+    queries,
+    insertBatchSizes,
+    selectOrdinals,
+    getLogicalEmitCount: () => logicalEmitCount,
+    resetMetrics: () => {
+      queries.length = 0
+      insertBatchSizes.length = 0
+      selectOrdinals.length = 0
+      logicalEmitCount = 0
+    },
+  }
+}
+
+test('append inserts all new chunks in one batch without WAL ack barrier', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const c0 = makeChunk(0, null)
+  const c1 = makeChunk(1, c0.contentHash)
+  const c2 = makeChunk(2, c1.contentHash)
+
+  await Effect.runPromise(store.append([c0, c1, c2]))
+  expect(db.selectOrdinals).toEqual([[0n, 1n, 2n]])
+  expect(db.insertBatchSizes).toEqual([3])
+  expect(db.getLogicalEmitCount()).toBe(0)
+  expect(db.table.size).toBe(3)
+})
+
+test('partial overlap filters persisted ordinals before insert trigger and rejects content or header mismatches', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const c0 = makeChunk(0, null)
+  const c1 = makeChunk(1, c0.contentHash)
+  const c2 = makeChunk(2, c1.contentHash)
+
+  await Effect.runPromise(store.append([c0]))
+  db.resetMetrics()
+
+  // Partial overlap: c0 already exists identically, so only c1 is passed to INSERT.
+  await Effect.runPromise(store.append([c0, c1]))
+  expect(db.selectOrdinals).toEqual([[0n, 1n]])
+  expect(db.insertBatchSizes).toEqual([1])
+  expect(db.getLogicalEmitCount()).toBe(0)
+  expect(db.table.size).toBe(2)
+
+  // Tamper stored content_hash for c0 -> mismatch must fail closed before any INSERT.
+  db.resetMetrics()
+  const stored0 = db.table.get(`${epoch.captureId}:0`)
+  if (stored0 === undefined) throw new Error('expected stored ordinal 0')
+  db.table.set(`${epoch.captureId}:0`, { ...stored0, content_hash: 'f'.repeat(64) })
+  const hashMismatch = await Effect.runPromise(Effect.result(store.append([c0, c2])))
+  expect(db.insertBatchSizes).toEqual([])
+  expect(Result.isFailure(hashMismatch)).toBe(true)
+  if (Result.isFailure(hashMismatch)) {
+    expect(hashMismatch.failure).toMatchObject({
+      _tag: 'NativeArrivalCaptureError',
+      cause: {
+        _tag: 'NativeArrivalCaptureError',
+        cause: 'Existing native arrival ordinal differs from its exact content',
+      },
+    })
+  }
+
+  // Restore content_hash, tamper stored header -> mismatch must also fail closed before any INSERT.
+  db.resetMetrics()
+  db.table.set(`${epoch.captureId}:0`, { ...stored0, header: '{"tampered":true}' })
+  const headerMismatch = await Effect.runPromise(Effect.result(store.append([c0])))
+  expect(db.insertBatchSizes).toEqual([])
+  expect(Result.isFailure(headerMismatch)).toBe(true)
+  if (Result.isFailure(headerMismatch)) {
+    expect(headerMismatch.failure).toMatchObject({
+      _tag: 'NativeArrivalCaptureError',
+      cause: {
+        _tag: 'NativeArrivalCaptureError',
+        cause: 'Existing native arrival ordinal differs from its exact content',
+      },
+    })
+  }
+})
+
+test('full overlap retry skips insert trigger, verifies every ordinal, and emits the synchronous WAL durability barrier', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const c0 = makeChunk(0, null)
+  const c1 = makeChunk(1, c0.contentHash)
+
+  await Effect.runPromise(store.append([c0, c1]))
+  db.resetMetrics()
+
+  await Effect.runPromise(store.append([c0, c1]))
+  expect(db.selectOrdinals).toEqual([[0n, 1n]])
+  expect(db.insertBatchSizes).toEqual([])
+  expect(db.getLogicalEmitCount()).toBe(1)
+})
+
+test('splits INSERT batches at 48 chunks or 4 MiB and rejects duplicate ordinals before SQL writes', async () => {
+  const db = makeInMemoryArrivalSql()
+  const store = makeNativeArrivalStore(db.sql)
+  const chunks = []
+  let prev: string | null = null
+  for (let ordinal = 0; ordinal < 100; ordinal++) {
+    const next = makeChunk(ordinal, prev)
+    chunks.push(next)
+    prev = next.contentHash
+  }
+
+  await Effect.runPromise(store.append(chunks))
+  expect(db.insertBatchSizes).toEqual([48, 48, 4])
+  expect(db.selectOrdinals).toHaveLength(1)
+  expect(db.selectOrdinals[0]).toHaveLength(100)
+
+  // Verify 4 MiB byte cap: two 1.5 MiB chunks batch together (3 MiB <= 4 MiB), third forces a new batch.
+  const byteDb = makeInMemoryArrivalSql()
+  const byteStore = makeNativeArrivalStore(byteDb.sql)
+  const big = new Uint8Array(1_536 * 1024)
+  const b0 = { ...makeChunk(0, null), compressed: big }
+  const b1 = { ...makeChunk(1, b0.contentHash), compressed: big }
+  const b2 = { ...makeChunk(2, b1.contentHash), compressed: big }
+  await Effect.runPromise(byteStore.append([b0, b1, b2]))
+  expect(byteDb.insertBatchSizes).toEqual([2, 1])
+
+  // Duplicate ordinal within a single append call fails closed before any SQL statement executes.
+  const dupDb = makeInMemoryArrivalSql()
+  const dupStore = makeNativeArrivalStore(dupDb.sql)
+  const dupResult = await Effect.runPromise(Effect.result(dupStore.append([chunks[0], chunks[0]])))
+  expect(Result.isFailure(dupResult)).toBe(true)
+  if (Result.isFailure(dupResult)) {
+    expect(dupResult.failure).toMatchObject({
+      _tag: 'NativeArrivalCaptureError',
+      cause: {
+        _tag: 'NativeArrivalCaptureError',
+        cause: 'Arrival batch contains duplicate ordinal',
+      },
+    })
+  }
+  expect(dupDb.queries).toEqual([])
 })

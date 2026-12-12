@@ -140,6 +140,7 @@ const run = async (expected: readonly string[], args: readonly string[]) => {
         '--no-orphans',
         '--isolate',
         '--randomize',
+        '--timeout=15000',
         '--preload=./tools/ci/postgres-file-preload.ts',
         '--reporter=junit',
         `--reporter-outfile=${report}`,

@@ -74,10 +74,8 @@ describe('agent runner artifact upload', () => {
     expect(requests[0]?.init?.method).toBe('PUT')
     expect(requests[0]?.init?.headers).toMatchObject({
       'x-amz-date': '20260519T120000Z',
+      Authorization: expect.stringContaining('AWS4-HMAC-SHA256 Credential=access/20260519/us-east-1/s3/aws4_request'),
     })
-    expect(String((requests[0]?.init?.headers as Record<string, string>).Authorization)).toContain(
-      'AWS4-HMAC-SHA256 Credential=access/20260519/us-east-1/s3/aws4_request',
-    )
   })
 
   it('requires storage config when an outputArtifact declares an upload key', async () => {

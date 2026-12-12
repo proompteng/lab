@@ -437,7 +437,6 @@ export const createGithubWebhookHandler = ({
       if (eventName === 'issues' && actionValue === 'opened') {
         const stage = await handleIssueOpened({
           parsedPayload,
-          headers,
           config,
           executionContext,
           deliveryId,
@@ -451,7 +450,6 @@ export const createGithubWebhookHandler = ({
       if (eventName === 'issue_comment' && actionValue === 'created') {
         const stage = await handleIssueCommentCreated({
           parsedPayload,
-          headers,
           config,
           executionContext,
           deliveryId,

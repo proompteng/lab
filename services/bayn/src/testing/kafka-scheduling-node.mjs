@@ -142,37 +142,36 @@ const exit = await Effect.runPromiseExit(
         [universe],
         () => transport,
         undefined,
-        (bootstrap, sources) =>
-          makeNativeArrivalJournal(
-            {
-              schemaVersion: 'bayn.native-arrival-epoch.v1',
-              captureId: Result.getOrThrow(nativeArrivalCaptureId(captureBuild, bootstrap, sources)),
-              build: captureBuild,
-              bootstrap,
-              sources,
-            },
-            {
-              begin: () => Effect.void,
-              append: (chunks) =>
-                Effect.sleep('2 millis').pipe(
-                  Effect.andThen(
-                    Effect.sync(() => {
-                      for (const chunk of chunks) {
-                        const records = Result.getOrThrow(decodeNativeArrivalChunk(chunk))
-                        assert.equal(chunk.header.previousHash, retainedHash)
-                        assert.equal(chunk.header.firstConsumerSequence, retained + 1)
-                        retained += records.length
-                        retainedHash = chunk.contentHash
-                      }
-                    }),
-                  ),
+        (bootstrap, sources) => {
+          const captureEpoch = {
+            schemaVersion: 'bayn.native-arrival-epoch.v1',
+            captureId: Result.getOrThrow(nativeArrivalCaptureId(captureBuild, bootstrap, sources)),
+            build: captureBuild,
+            bootstrap,
+            sources,
+          }
+          return makeNativeArrivalJournal(captureEpoch, {
+            begin: () => Effect.void,
+            append: (chunks) =>
+              Effect.sleep('2 millis').pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    for (const chunk of chunks) {
+                      const records = Result.getOrThrow(decodeNativeArrivalChunk(chunk, captureEpoch))
+                      assert.equal(chunk.header.previousHash, retainedHash)
+                      assert.equal(chunk.header.firstConsumerSequence, retained + 1)
+                      retained += records.length
+                      retainedHash = chunk.contentHash
+                    }
+                  }),
                 ),
-              end: (end) =>
-                Effect.sync(() => {
-                  captureEnd = end
-                }),
-            },
-          ),
+              ),
+            end: (end) =>
+              Effect.sync(() => {
+                captureEnd = end
+              }),
+          })
+        },
       )
       yield* Effect.promise(() => (mode === 'invalidate' ? transportClosed.promise : done.promise))
       if (mode === 'interrupt') yield* Effect.never

@@ -123,7 +123,11 @@ export const discardedRejectionsOverlap = (
   return false
 }
 
-const compareOffsets = (a: string, b: string) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0)
+const compareOffsets = (a: string, b: string) => {
+  const left = BigInt(a)
+  const right = BigInt(b)
+  return left < right ? -1 : left > right ? 1 : 0
+}
 export const compareBarRevisions = (a: IntradayBar, b: IntradayBar): number =>
   compareIntradayInstants(a.ingestedAt, b.ingestedAt) ||
   a.sourcePartition - b.sourcePartition ||
@@ -166,6 +170,7 @@ const incorporateDecodedRecord = (
   decodedEvent?: RawMarketEvent,
   featureRecordedAtMs = availableAtMs,
   technicalRecordedAtMs = availableAtMs,
+  acceptedQuote?: { quote: ObservedMarketValue<IntradayQuote> | null },
 ): StreamingProjection => {
   if (universe.topics.webullBars !== undefined && record.topic === universe.topics.webullBars)
     return incorporateWebullRecord(previous, record, universe, availableAtMs)
@@ -286,10 +291,10 @@ const incorporateDecodedRecord = (
       const bar = event.value
       const existing = state.bars.get(bar.symbol) ?? []
       const newest = existing[0]
-      const current =
-        newest !== undefined && compareIntradayInstants(bar.eventAt, newest.value.eventAt) <= 0
-          ? existing.find((entry) => compareIntradayInstants(entry.value.eventAt, bar.eventAt) === 0)
-          : undefined
+      const newerMinute = newest === undefined || compareIntradayInstants(bar.eventAt, newest.value.eventAt) > 0
+      const current = newerMinute
+        ? undefined
+        : existing.find((entry) => compareIntradayInstants(entry.value.eventAt, bar.eventAt) === 0)
       if (current !== undefined && compareBarRevisions(bar, current.value) <= 0) return state
       const firstPublication =
         current !== undefined && sameBarMarketValues(current.value, bar)
@@ -307,6 +312,10 @@ const incorporateDecodedRecord = (
         recordHash,
         ...(firstPublication === undefined ? {} : { firstPublication }),
       }
+      const maximumMinutes = bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes
+      // A new minute cannot evict a revision, and below this bound it cannot evict a minute.
+      if (newerMinute && existing.length < maximumMinutes)
+        return { ...state, bars: new Map(state.bars).set(bar.symbol, [revision, ...existing]) }
       // Histories are already sorted and bounded by this reducer. Merge the new
       // revision without sorting or mutating an earlier projection's history.
       const bars: ObservedBar[] = []
@@ -333,8 +342,7 @@ const incorporateDecodedRecord = (
         } else break
         // Recorded timestamps may have three fractional digits; raw rows have nine.
         if (previousMinute === undefined || compareIntradayInstants(entry.value.eventAt, previousMinute) !== 0) {
-          if (++minutes > (bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes))
-            break
+          if (++minutes > maximumMinutes) break
           previousMinute = entry.value.eventAt
           revisions = 0
         }
@@ -348,7 +356,8 @@ const incorporateDecodedRecord = (
     case RawMarketEventKind.Quote: {
       const current = state.quotes.get(event.value.symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
-      const entry = { value: event.value, availableAtMs, sequence, recordHash }
+      const entry: ObservedMarketValue<IntradayQuote> = { value: event.value, availableAtMs, sequence, recordHash }
+      if (acceptedQuote !== undefined) acceptedQuote.quote = entry
       const previousHistory = state.quoteHistory.get(event.value.symbol) ?? []
       const evicted = previousHistory.length >= 512 ? previousHistory[previousHistory.length - 512] : undefined
       const history = previousHistory.slice(-511)
@@ -364,23 +373,20 @@ const incorporateDecodedRecord = (
                 event.value.symbol,
                 Math.max(state.minimumQuoteObservationMs.get(event.value.symbol) ?? 0, evicted.availableAtMs),
               ),
-        quotes: new Map(state.quotes).set(event.value.symbol, {
-          value: event.value,
-          availableAtMs,
-          sequence,
-          recordHash,
-        }),
+        quotes: new Map(state.quotes).set(event.value.symbol, entry),
       }
     }
     case RawMarketEventKind.Trade: {
       const current = state.trades.get(event.value.symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
       const entry = { value: event.value, availableAtMs, sequence, recordHash }
-      const history = [...(state.tradeHistory.get(event.value.symbol) ?? []), entry]
-      const evicted = history.length > 512 ? history[history.length - 513] : undefined
+      const previousHistory = state.tradeHistory.get(event.value.symbol) ?? []
+      const evicted = previousHistory.length >= 512 ? previousHistory[previousHistory.length - 512] : undefined
+      const history = previousHistory.slice(-511)
+      history.push(entry)
       return {
         ...state,
-        tradeHistory: new Map(state.tradeHistory).set(event.value.symbol, history.slice(-512)),
+        tradeHistory: new Map(state.tradeHistory).set(event.value.symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
         trades: new Map(state.trades).set(event.value.symbol, {
           value: event.value,
@@ -418,6 +424,32 @@ export const incorporateSimulatedMarketRecord = (
     featureRecordedAtMs,
     technicalRecordedAtMs,
   )
+
+/** Expose the single accepted quote entry from the reducer without enlarging StreamingProjection. */
+export const incorporateSimulatedMarketRecordWithQuote = (
+  previous: StreamingProjection,
+  record: KafkaMarketRecord,
+  universe: StreamingUniverse,
+  availableAtMs: number,
+  featureRecordedAtMs = availableAtMs,
+  technicalRecordedAtMs = availableAtMs,
+): {
+  readonly projection: StreamingProjection
+  readonly acceptedQuote: ObservedMarketValue<IntradayQuote> | null
+} => {
+  const accepted: { quote: ObservedMarketValue<IntradayQuote> | null } = { quote: null }
+  const projection = incorporateDecodedRecord(
+    { ...previous, availabilityMode: 'simulated' },
+    record,
+    universe,
+    availableAtMs,
+    undefined,
+    featureRecordedAtMs,
+    technicalRecordedAtMs,
+    accepted,
+  )
+  return { projection, acceptedQuote: accepted.quote }
+}
 
 /** Recorded-decision replay passes decoded archived rows through the same reducer without re-encoding binary64 values. */
 export const incorporateRecordedMarketValue = (

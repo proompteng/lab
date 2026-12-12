@@ -50,8 +50,7 @@ const containsYieldInSameFunction = (node: unknown): boolean => {
   return found
 }
 
-export const findTryCatchWrappingYield = (filename: string, text: string): number[] => {
-  const { program } = parseSync(filename, text)
+const findTryCatchWrappingYieldInProgram = (program: unknown, text: string): number[] => {
   const violations: number[] = []
   walkAst(program, (node) => {
     if (node['type'] === 'TryStatement' && node['handler'] != null && containsYieldInSameFunction(node['block'])) {
@@ -62,8 +61,10 @@ export const findTryCatchWrappingYield = (filename: string, text: string): numbe
   return violations
 }
 
-export const findTypedJsonAssertions = (filename: string, text: string): number[] => {
-  const { program } = parseSync(filename, text)
+export const findTryCatchWrappingYield = (filename: string, text: string): number[] =>
+  findTryCatchWrappingYieldInProgram(parseSync(filename, text).program, text)
+
+const findTypedJsonAssertionsInProgram = (program: unknown, text: string): number[] => {
   const violations: number[] = []
   walkAst(program, (node) => {
     if (node['type'] !== 'CallExpression') return
@@ -85,8 +86,10 @@ export const findTypedJsonAssertions = (filename: string, text: string): number[
   return violations
 }
 
-export const findProcessSignalHandlers = (filename: string, text: string): number[] => {
-  const { program } = parseSync(filename, text)
+export const findTypedJsonAssertions = (filename: string, text: string): number[] =>
+  findTypedJsonAssertionsInProgram(parseSync(filename, text).program, text)
+
+const findProcessSignalHandlersInProgram = (program: unknown, text: string): number[] => {
   const violations: number[] = []
   walkAst(program, (node) => {
     if (node['type'] !== 'CallExpression') return
@@ -107,12 +110,14 @@ export const findProcessSignalHandlers = (filename: string, text: string): numbe
   return violations
 }
 
-export const findRunPromiseCatch = (
-  filename: string,
+export const findProcessSignalHandlers = (filename: string, text: string): number[] =>
+  findProcessSignalHandlersInProgram(parseSync(filename, text).program, text)
+
+const findRunPromiseCatchInProgram = (
+  program: unknown,
   text: string,
   options: { readonly effectOnly?: boolean } = {},
 ): number[] => {
-  const { program } = parseSync(filename, text)
   const violations: number[] = []
   walkAst(program, (node) => {
     if (node['type'] !== 'CallExpression') return
@@ -142,9 +147,14 @@ export const findRunPromiseCatch = (
   return violations
 }
 
-export const findClickhouseMutationSql = (filename: string, text: string): number[] => {
+export const findRunPromiseCatch = (
+  filename: string,
+  text: string,
+  options: { readonly effectOnly?: boolean } = {},
+): number[] => findRunPromiseCatchInProgram(parseSync(filename, text).program, text, options)
+
+const findClickhouseMutationSqlInProgram = (program: unknown, text: string): number[] => {
   if (!text.includes('@effect/sql-clickhouse')) return []
-  const { program } = parseSync(filename, text)
   const violations: number[] = []
   walkAst(program, (node) => {
     if (node['type'] === 'Literal' && typeof node['value'] === 'string') {
@@ -166,11 +176,57 @@ export const findClickhouseMutationSql = (filename: string, text: string): numbe
   return violations
 }
 
+export const findClickhouseMutationSql = (filename: string, text: string): number[] =>
+  text.includes('@effect/sql-clickhouse')
+    ? findClickhouseMutationSqlInProgram(parseSync(filename, text).program, text)
+    : []
+
 const isProductionBaynSource = (relativePath: string): boolean =>
   !relativePath.endsWith('.test.ts') &&
   !relativePath.includes('test-support') &&
   !relativePath.includes('test-fixtures') &&
   !relativePath.startsWith('testing/')
+
+export const scanBaynSourceText = (rel: string, content: string): string[] => {
+  const hasYield = content.includes('yield')
+  const hasJson = content.includes('json')
+  const hasProcess = content.includes('process')
+  const hasRunPromise = content.includes('runPromise')
+  const hasClickhouse = content.includes('@effect/sql-clickhouse')
+
+  if (!hasYield && !hasJson && !hasProcess && !hasRunPromise && !hasClickhouse) return []
+
+  const { program } = parseSync(rel, content)
+  const violations: string[] = []
+
+  if (hasYield) {
+    for (const line of findTryCatchWrappingYieldInProgram(program, content)) {
+      violations.push(`${rel}:${line} wraps yield* inside JS try/catch`)
+    }
+  }
+  if (hasJson) {
+    for (const line of findTypedJsonAssertionsInProgram(program, content)) {
+      violations.push(`${rel}:${line} uses unvalidated .json<T>() type assertion`)
+    }
+  }
+  if (hasProcess) {
+    for (const line of findProcessSignalHandlersInProgram(program, content)) {
+      violations.push(`${rel}:${line} registers a raw process signal handler`)
+    }
+  }
+  if (hasRunPromise) {
+    for (const line of findRunPromiseCatchInProgram(program, content, { effectOnly: true })) {
+      violations.push(`${rel}:${line} calls Effect.runPromise(...).catch(...)`)
+    }
+  }
+  if (hasClickhouse) {
+    for (const line of findClickhouseMutationSqlInProgram(program, content)) {
+      violations.push(`${rel}:${line} contains mutating/DDL SQL in a ClickHouse module`)
+    }
+  }
+
+  return violations
+}
 
 export const scanBaynProductionInvariants = (repoRoot: string): string[] => {
   const srcRoot = resolve(repoRoot, 'services/bayn/src')
@@ -179,21 +235,7 @@ export const scanBaynProductionInvariants = (repoRoot: string): string[] => {
 
   for (const rel of files) {
     const content = readFileSync(resolve(srcRoot, rel), 'utf8')
-    for (const line of findTryCatchWrappingYield(rel, content)) {
-      violations.push(`${rel}:${line} wraps yield* inside JS try/catch`)
-    }
-    for (const line of findTypedJsonAssertions(rel, content)) {
-      violations.push(`${rel}:${line} uses unvalidated .json<T>() type assertion`)
-    }
-    for (const line of findProcessSignalHandlers(rel, content)) {
-      violations.push(`${rel}:${line} registers a raw process signal handler`)
-    }
-    for (const line of findRunPromiseCatch(rel, content, { effectOnly: true })) {
-      violations.push(`${rel}:${line} calls Effect.runPromise(...).catch(...)`)
-    }
-    for (const line of findClickhouseMutationSql(rel, content)) {
-      violations.push(`${rel}:${line} contains mutating/DDL SQL in a ClickHouse module`)
-    }
+    violations.push(...scanBaynSourceText(rel, content))
   }
 
   return violations

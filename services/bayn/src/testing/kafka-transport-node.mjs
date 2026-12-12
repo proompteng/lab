@@ -13,7 +13,7 @@ const closeFailure =
   mode === 'coordinator-fatal-close'
     ? new MultipleErrors('failed group shutdown', [coordinatorFailure, new AuthenticationError('private detail')])
     : coordinatorFailure
-const originalClose = Consumer.prototype.close
+const originalClose = Reflect.get(Consumer.prototype, 'close')
 const closeMock = mock.method(Consumer.prototype, 'close', function (force, callback) {
   if (mode === 'coordinator-close' || mode === 'coordinator-fatal-close') {
     callback(closeFailure)
@@ -80,7 +80,7 @@ if (mode === 'closed') {
   })
   const payloads = [Buffer.from('é'), Buffer.from([0x80]), Buffer.alloc(0)]
   if (mode === 'payloads') {
-    const originalConsume = Consumer.prototype.consume
+    const originalConsume = Reflect.get(Consumer.prototype, 'consume')
     mock.method(Consumer.prototype, 'consume', function (options, callback) {
       return originalConsume.call(this, { ...options, maxFetches: 1 }, callback)
     })
