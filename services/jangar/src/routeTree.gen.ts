@@ -16,9 +16,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as TerminalsIndexRouteImport } from './routes/terminals/index'
 import { Route as AtlasIndexRouteImport } from './routes/atlas/index'
 import { Route as TorghutVisualsRouteImport } from './routes/torghut/visuals'
-import { Route as TorghutTradingRouteImport } from './routes/torghut/trading'
 import { Route as TorghutSymbolsRouteImport } from './routes/torghut/symbols'
-import { Route as TorghutControlPlaneRouteImport } from './routes/torghut/control-plane'
 import { Route as TorghutChartsRouteImport } from './routes/torghut/charts'
 import { Route as TerminalsSessionIdRouteImport } from './routes/terminals/$sessionId'
 import { Route as GithubPullsRouteImport } from './routes/github/pulls'
@@ -33,7 +31,6 @@ import { Route as ApiEnrichRouteImport } from './routes/api/enrich'
 import { Route as ApiCodeSearchRouteImport } from './routes/api/code-search'
 import { Route as TerminalsSessionIdIndexRouteImport } from './routes/terminals/$sessionId/index'
 import { Route as GithubPullsIndexRouteImport } from './routes/github/pulls/index'
-import { Route as TorghutControlPlaneSimulationRouteImport } from './routes/torghut/control-plane/simulation'
 import { Route as TerminalsSessionIdFullscreenRouteImport } from './routes/terminals/$sessionId/fullscreen'
 import { Route as OpenaiV1ModelsRouteImport } from './routes/openai/v1/models'
 import { Route as ApiTorghutSymbolsRouteImport } from './routes/api/torghut/symbols'
@@ -46,24 +43,13 @@ import { Route as ApiAtlasFileRouteImport } from './routes/api/atlas/file'
 import { Route as ApiAtlasAstRouteImport } from './routes/api/atlas/ast'
 import { Route as ApiTorghutMarketContextIndexRouteImport } from './routes/api/torghut/market-context/index'
 import { Route as OpenaiV1ChatCompletionsRouteImport } from './routes/openai/v1/chat/completions'
-import { Route as ApiTorghutTradingSummaryRouteImport } from './routes/api/torghut/trading/summary'
-import { Route as ApiTorghutTradingStrategiesRouteImport } from './routes/api/torghut/trading/strategies'
-import { Route as ApiTorghutTradingExecutionsRouteImport } from './routes/api/torghut/trading/executions'
-import { Route as ApiTorghutTradingDecisionsRouteImport } from './routes/api/torghut/trading/decisions'
 import { Route as ApiTorghutTaSignalsRouteImport } from './routes/api/torghut/ta/signals'
 import { Route as ApiTorghutTaLatestRouteImport } from './routes/api/torghut/ta/latest'
 import { Route as ApiTorghutTaBarsRouteImport } from './routes/api/torghut/ta/bars'
 import { Route as ApiTorghutSymbolsSearchRouteImport } from './routes/api/torghut/symbols/search'
 import { Route as ApiTorghutSymbolsSymbolRouteImport } from './routes/api/torghut/symbols/$symbol'
-import { Route as ApiTorghutSimulationStreamRouteImport } from './routes/api/torghut/simulation/stream'
-import { Route as ApiTorghutSimulationRunsRouteImport } from './routes/api/torghut/simulation/runs'
-import { Route as ApiTorghutSimulationPresetsRouteImport } from './routes/api/torghut/simulation/presets'
-import { Route as ApiTorghutSimulationCampaignsRouteImport } from './routes/api/torghut/simulation/campaigns'
-import { Route as ApiTorghutSimulationArtifactsRouteImport } from './routes/api/torghut/simulation/artifacts'
 import { Route as ApiTorghutMarketContextIngestRouteImport } from './routes/api/torghut/market-context/ingest'
 import { Route as ApiTorghutMarketContextHealthRouteImport } from './routes/api/torghut/market-context/health'
-import { Route as ApiTorghutDecisionEngineStreamRouteImport } from './routes/api/torghut/decision-engine/stream'
-import { Route as ApiTorghutDecisionEngineRunsRouteImport } from './routes/api/torghut/decision-engine/runs'
 import { Route as ApiTerminalsSessionIdWsRouteImport } from './routes/api/terminals/$sessionId/ws'
 import { Route as ApiTerminalsSessionIdTerminateRouteImport } from './routes/api/terminals/$sessionId/terminate'
 import { Route as ApiTerminalsSessionIdStreamRouteImport } from './routes/api/terminals/$sessionId/stream'
@@ -71,22 +57,13 @@ import { Route as ApiTerminalsSessionIdResizeRouteImport } from './routes/api/te
 import { Route as ApiTerminalsSessionIdInputRouteImport } from './routes/api/terminals/$sessionId/input'
 import { Route as ApiTerminalsSessionIdDeleteRouteImport } from './routes/api/terminals/$sessionId/delete'
 import { Route as GithubPullsOwnerRepoNumberRouteImport } from './routes/github/pulls/$owner/$repo/$number'
-import { Route as ApiTorghutSimulationRunsIdRouteImport } from './routes/api/torghut/simulation/runs/$id'
-import { Route as ApiTorghutSimulationCampaignsIdRouteImport } from './routes/api/torghut/simulation/campaigns/$id'
 import { Route as ApiTorghutMarketContextRunsStartRouteImport } from './routes/api/torghut/market-context/runs/start'
 import { Route as ApiTorghutMarketContextRunsProgressRouteImport } from './routes/api/torghut/market-context/runs/progress'
 import { Route as ApiTorghutMarketContextRunsFinalizeRouteImport } from './routes/api/torghut/market-context/runs/finalize'
 import { Route as ApiTorghutMarketContextRunsEvidenceRouteImport } from './routes/api/torghut/market-context/runs/evidence'
 import { Route as ApiTorghutMarketContextRunsRequestIdRouteImport } from './routes/api/torghut/market-context/runs/$requestId'
 import { Route as ApiTorghutMarketContextProvidersNewsRouteImport } from './routes/api/torghut/market-context/providers/news'
-import { Route as ApiTorghutDecisionEngineRunsIdRouteImport } from './routes/api/torghut/decision-engine/runs/$id'
 import { Route as ApiOpenwebuiRichUiRenderRenderIdRouteImport } from './routes/api/openwebui/rich-ui/render/$renderId'
-import { Route as ApiTorghutTradingControlPlaneQuantStreamRouteImport } from './routes/api/torghut/trading/control-plane/quant/stream'
-import { Route as ApiTorghutTradingControlPlaneQuantSnapshotRouteImport } from './routes/api/torghut/trading/control-plane/quant/snapshot'
-import { Route as ApiTorghutTradingControlPlaneQuantHealthRouteImport } from './routes/api/torghut/trading/control-plane/quant/health'
-import { Route as ApiTorghutTradingControlPlaneQuantAlertsRouteImport } from './routes/api/torghut/trading/control-plane/quant/alerts'
-import { Route as ApiTorghutTradingControlPlaneQuantAccountWitnessRouteImport } from './routes/api/torghut/trading/control-plane/quant/account-witness'
-import { Route as ApiTorghutTradingControlPlaneLlmRolloutRouteImport } from './routes/api/torghut/trading/control-plane/llm/rollout'
 import { Route as ApiGithubPullsOwnerRepoNumberRouteImport } from './routes/api/github/pulls/$owner/$repo/$number'
 import { Route as ApiGithubPullsOwnerRepoNumberWriteActionsRouteImport } from './routes/api/github/pulls/$owner/$repo/$number/write-actions'
 import { Route as ApiGithubPullsOwnerRepoNumberThreadsRouteImport } from './routes/api/github/pulls/$owner/$repo/$number/threads'
@@ -133,19 +110,9 @@ const TorghutVisualsRoute = TorghutVisualsRouteImport.update({
   path: '/torghut/visuals',
   getParentRoute: () => rootRouteImport,
 } as any)
-const TorghutTradingRoute = TorghutTradingRouteImport.update({
-  id: '/torghut/trading',
-  path: '/torghut/trading',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const TorghutSymbolsRoute = TorghutSymbolsRouteImport.update({
   id: '/torghut/symbols',
   path: '/torghut/symbols',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const TorghutControlPlaneRoute = TorghutControlPlaneRouteImport.update({
-  id: '/torghut/control-plane',
-  path: '/torghut/control-plane',
   getParentRoute: () => rootRouteImport,
 } as any)
 const TorghutChartsRoute = TorghutChartsRouteImport.update({
@@ -218,12 +185,6 @@ const GithubPullsIndexRoute = GithubPullsIndexRouteImport.update({
   path: '/',
   getParentRoute: () => GithubPullsRoute,
 } as any)
-const TorghutControlPlaneSimulationRoute =
-  TorghutControlPlaneSimulationRouteImport.update({
-    id: '/simulation',
-    path: '/simulation',
-    getParentRoute: () => TorghutControlPlaneRoute,
-  } as any)
 const TerminalsSessionIdFullscreenRoute =
   TerminalsSessionIdFullscreenRouteImport.update({
     id: '/fullscreen',
@@ -286,30 +247,6 @@ const OpenaiV1ChatCompletionsRoute = OpenaiV1ChatCompletionsRouteImport.update({
   path: '/openai/v1/chat/completions',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ApiTorghutTradingSummaryRoute =
-  ApiTorghutTradingSummaryRouteImport.update({
-    id: '/api/torghut/trading/summary',
-    path: '/api/torghut/trading/summary',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingStrategiesRoute =
-  ApiTorghutTradingStrategiesRouteImport.update({
-    id: '/api/torghut/trading/strategies',
-    path: '/api/torghut/trading/strategies',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingExecutionsRoute =
-  ApiTorghutTradingExecutionsRouteImport.update({
-    id: '/api/torghut/trading/executions',
-    path: '/api/torghut/trading/executions',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingDecisionsRoute =
-  ApiTorghutTradingDecisionsRouteImport.update({
-    id: '/api/torghut/trading/decisions',
-    path: '/api/torghut/trading/decisions',
-    getParentRoute: () => rootRouteImport,
-  } as any)
 const ApiTorghutTaSignalsRoute = ApiTorghutTaSignalsRouteImport.update({
   id: '/api/torghut/ta/signals',
   path: '/api/torghut/ta/signals',
@@ -335,36 +272,6 @@ const ApiTorghutSymbolsSymbolRoute = ApiTorghutSymbolsSymbolRouteImport.update({
   path: '/$symbol',
   getParentRoute: () => ApiTorghutSymbolsRoute,
 } as any)
-const ApiTorghutSimulationStreamRoute =
-  ApiTorghutSimulationStreamRouteImport.update({
-    id: '/api/torghut/simulation/stream',
-    path: '/api/torghut/simulation/stream',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutSimulationRunsRoute =
-  ApiTorghutSimulationRunsRouteImport.update({
-    id: '/api/torghut/simulation/runs',
-    path: '/api/torghut/simulation/runs',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutSimulationPresetsRoute =
-  ApiTorghutSimulationPresetsRouteImport.update({
-    id: '/api/torghut/simulation/presets',
-    path: '/api/torghut/simulation/presets',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutSimulationCampaignsRoute =
-  ApiTorghutSimulationCampaignsRouteImport.update({
-    id: '/api/torghut/simulation/campaigns',
-    path: '/api/torghut/simulation/campaigns',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutSimulationArtifactsRoute =
-  ApiTorghutSimulationArtifactsRouteImport.update({
-    id: '/api/torghut/simulation/artifacts',
-    path: '/api/torghut/simulation/artifacts',
-    getParentRoute: () => rootRouteImport,
-  } as any)
 const ApiTorghutMarketContextIngestRoute =
   ApiTorghutMarketContextIngestRouteImport.update({
     id: '/api/torghut/market-context/ingest',
@@ -375,18 +282,6 @@ const ApiTorghutMarketContextHealthRoute =
   ApiTorghutMarketContextHealthRouteImport.update({
     id: '/api/torghut/market-context/health',
     path: '/api/torghut/market-context/health',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutDecisionEngineStreamRoute =
-  ApiTorghutDecisionEngineStreamRouteImport.update({
-    id: '/api/torghut/decision-engine/stream',
-    path: '/api/torghut/decision-engine/stream',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutDecisionEngineRunsRoute =
-  ApiTorghutDecisionEngineRunsRouteImport.update({
-    id: '/api/torghut/decision-engine/runs',
-    path: '/api/torghut/decision-engine/runs',
     getParentRoute: () => rootRouteImport,
   } as any)
 const ApiTerminalsSessionIdWsRoute = ApiTerminalsSessionIdWsRouteImport.update({
@@ -430,18 +325,6 @@ const GithubPullsOwnerRepoNumberRoute =
     path: '/$owner/$repo/$number',
     getParentRoute: () => GithubPullsRoute,
   } as any)
-const ApiTorghutSimulationRunsIdRoute =
-  ApiTorghutSimulationRunsIdRouteImport.update({
-    id: '/$id',
-    path: '/$id',
-    getParentRoute: () => ApiTorghutSimulationRunsRoute,
-  } as any)
-const ApiTorghutSimulationCampaignsIdRoute =
-  ApiTorghutSimulationCampaignsIdRouteImport.update({
-    id: '/$id',
-    path: '/$id',
-    getParentRoute: () => ApiTorghutSimulationCampaignsRoute,
-  } as any)
 const ApiTorghutMarketContextRunsStartRoute =
   ApiTorghutMarketContextRunsStartRouteImport.update({
     id: '/api/torghut/market-context/runs/start',
@@ -478,52 +361,10 @@ const ApiTorghutMarketContextProvidersNewsRoute =
     path: '/api/torghut/market-context/providers/news',
     getParentRoute: () => rootRouteImport,
   } as any)
-const ApiTorghutDecisionEngineRunsIdRoute =
-  ApiTorghutDecisionEngineRunsIdRouteImport.update({
-    id: '/$id',
-    path: '/$id',
-    getParentRoute: () => ApiTorghutDecisionEngineRunsRoute,
-  } as any)
 const ApiOpenwebuiRichUiRenderRenderIdRoute =
   ApiOpenwebuiRichUiRenderRenderIdRouteImport.update({
     id: '/api/openwebui/rich-ui/render/$renderId',
     path: '/api/openwebui/rich-ui/render/$renderId',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingControlPlaneQuantStreamRoute =
-  ApiTorghutTradingControlPlaneQuantStreamRouteImport.update({
-    id: '/api/torghut/trading/control-plane/quant/stream',
-    path: '/api/torghut/trading/control-plane/quant/stream',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingControlPlaneQuantSnapshotRoute =
-  ApiTorghutTradingControlPlaneQuantSnapshotRouteImport.update({
-    id: '/api/torghut/trading/control-plane/quant/snapshot',
-    path: '/api/torghut/trading/control-plane/quant/snapshot',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingControlPlaneQuantHealthRoute =
-  ApiTorghutTradingControlPlaneQuantHealthRouteImport.update({
-    id: '/api/torghut/trading/control-plane/quant/health',
-    path: '/api/torghut/trading/control-plane/quant/health',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingControlPlaneQuantAlertsRoute =
-  ApiTorghutTradingControlPlaneQuantAlertsRouteImport.update({
-    id: '/api/torghut/trading/control-plane/quant/alerts',
-    path: '/api/torghut/trading/control-plane/quant/alerts',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingControlPlaneQuantAccountWitnessRoute =
-  ApiTorghutTradingControlPlaneQuantAccountWitnessRouteImport.update({
-    id: '/api/torghut/trading/control-plane/quant/account-witness',
-    path: '/api/torghut/trading/control-plane/quant/account-witness',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const ApiTorghutTradingControlPlaneLlmRolloutRoute =
-  ApiTorghutTradingControlPlaneLlmRolloutRouteImport.update({
-    id: '/api/torghut/trading/control-plane/llm/rollout',
-    path: '/api/torghut/trading/control-plane/llm/rollout',
     getParentRoute: () => rootRouteImport,
   } as any)
 const ApiGithubPullsOwnerRepoNumberRoute =
@@ -604,9 +445,7 @@ export interface FileRoutesByFullPath {
   '/github/pulls': typeof GithubPullsRouteWithChildren
   '/terminals/$sessionId': typeof TerminalsSessionIdRouteWithChildren
   '/torghut/charts': typeof TorghutChartsRoute
-  '/torghut/control-plane': typeof TorghutControlPlaneRouteWithChildren
   '/torghut/symbols': typeof TorghutSymbolsRoute
-  '/torghut/trading': typeof TorghutTradingRoute
   '/torghut/visuals': typeof TorghutVisualsRoute
   '/atlas/': typeof AtlasIndexRoute
   '/terminals/': typeof TerminalsIndexRoute
@@ -620,7 +459,6 @@ export interface FileRoutesByFullPath {
   '/api/torghut/symbols': typeof ApiTorghutSymbolsRouteWithChildren
   '/openai/v1/models': typeof OpenaiV1ModelsRoute
   '/terminals/$sessionId/fullscreen': typeof TerminalsSessionIdFullscreenRoute
-  '/torghut/control-plane/simulation': typeof TorghutControlPlaneSimulationRoute
   '/github/pulls/': typeof GithubPullsIndexRoute
   '/terminals/$sessionId/': typeof TerminalsSessionIdIndexRoute
   '/api/terminals/$sessionId/delete': typeof ApiTerminalsSessionIdDeleteRoute
@@ -629,44 +467,24 @@ export interface FileRoutesByFullPath {
   '/api/terminals/$sessionId/stream': typeof ApiTerminalsSessionIdStreamRoute
   '/api/terminals/$sessionId/terminate': typeof ApiTerminalsSessionIdTerminateRoute
   '/api/terminals/$sessionId/ws': typeof ApiTerminalsSessionIdWsRoute
-  '/api/torghut/decision-engine/runs': typeof ApiTorghutDecisionEngineRunsRouteWithChildren
-  '/api/torghut/decision-engine/stream': typeof ApiTorghutDecisionEngineStreamRoute
   '/api/torghut/market-context/health': typeof ApiTorghutMarketContextHealthRoute
   '/api/torghut/market-context/ingest': typeof ApiTorghutMarketContextIngestRoute
-  '/api/torghut/simulation/artifacts': typeof ApiTorghutSimulationArtifactsRoute
-  '/api/torghut/simulation/campaigns': typeof ApiTorghutSimulationCampaignsRouteWithChildren
-  '/api/torghut/simulation/presets': typeof ApiTorghutSimulationPresetsRoute
-  '/api/torghut/simulation/runs': typeof ApiTorghutSimulationRunsRouteWithChildren
-  '/api/torghut/simulation/stream': typeof ApiTorghutSimulationStreamRoute
   '/api/torghut/symbols/$symbol': typeof ApiTorghutSymbolsSymbolRoute
   '/api/torghut/symbols/search': typeof ApiTorghutSymbolsSearchRoute
   '/api/torghut/ta/bars': typeof ApiTorghutTaBarsRoute
   '/api/torghut/ta/latest': typeof ApiTorghutTaLatestRoute
   '/api/torghut/ta/signals': typeof ApiTorghutTaSignalsRoute
-  '/api/torghut/trading/decisions': typeof ApiTorghutTradingDecisionsRoute
-  '/api/torghut/trading/executions': typeof ApiTorghutTradingExecutionsRoute
-  '/api/torghut/trading/strategies': typeof ApiTorghutTradingStrategiesRoute
-  '/api/torghut/trading/summary': typeof ApiTorghutTradingSummaryRoute
   '/openai/v1/chat/completions': typeof OpenaiV1ChatCompletionsRoute
   '/api/torghut/market-context/': typeof ApiTorghutMarketContextIndexRoute
   '/api/openwebui/rich-ui/render/$renderId': typeof ApiOpenwebuiRichUiRenderRenderIdRoute
-  '/api/torghut/decision-engine/runs/$id': typeof ApiTorghutDecisionEngineRunsIdRoute
   '/api/torghut/market-context/providers/news': typeof ApiTorghutMarketContextProvidersNewsRoute
   '/api/torghut/market-context/runs/$requestId': typeof ApiTorghutMarketContextRunsRequestIdRoute
   '/api/torghut/market-context/runs/evidence': typeof ApiTorghutMarketContextRunsEvidenceRoute
   '/api/torghut/market-context/runs/finalize': typeof ApiTorghutMarketContextRunsFinalizeRoute
   '/api/torghut/market-context/runs/progress': typeof ApiTorghutMarketContextRunsProgressRoute
   '/api/torghut/market-context/runs/start': typeof ApiTorghutMarketContextRunsStartRoute
-  '/api/torghut/simulation/campaigns/$id': typeof ApiTorghutSimulationCampaignsIdRoute
-  '/api/torghut/simulation/runs/$id': typeof ApiTorghutSimulationRunsIdRoute
   '/github/pulls/$owner/$repo/$number': typeof GithubPullsOwnerRepoNumberRoute
   '/api/github/pulls/$owner/$repo/$number': typeof ApiGithubPullsOwnerRepoNumberRouteWithChildren
-  '/api/torghut/trading/control-plane/llm/rollout': typeof ApiTorghutTradingControlPlaneLlmRolloutRoute
-  '/api/torghut/trading/control-plane/quant/account-witness': typeof ApiTorghutTradingControlPlaneQuantAccountWitnessRoute
-  '/api/torghut/trading/control-plane/quant/alerts': typeof ApiTorghutTradingControlPlaneQuantAlertsRoute
-  '/api/torghut/trading/control-plane/quant/health': typeof ApiTorghutTradingControlPlaneQuantHealthRoute
-  '/api/torghut/trading/control-plane/quant/snapshot': typeof ApiTorghutTradingControlPlaneQuantSnapshotRoute
-  '/api/torghut/trading/control-plane/quant/stream': typeof ApiTorghutTradingControlPlaneQuantStreamRoute
   '/api/github/pulls/$owner/$repo/$number/checks': typeof ApiGithubPullsOwnerRepoNumberChecksRoute
   '/api/github/pulls/$owner/$repo/$number/deployment': typeof ApiGithubPullsOwnerRepoNumberDeploymentRoute
   '/api/github/pulls/$owner/$repo/$number/files': typeof ApiGithubPullsOwnerRepoNumberFilesRoute
@@ -692,9 +510,7 @@ export interface FileRoutesByTo {
   '/atlas/indexed': typeof AtlasIndexedRoute
   '/atlas/search': typeof AtlasSearchRoute
   '/torghut/charts': typeof TorghutChartsRoute
-  '/torghut/control-plane': typeof TorghutControlPlaneRouteWithChildren
   '/torghut/symbols': typeof TorghutSymbolsRoute
-  '/torghut/trading': typeof TorghutTradingRoute
   '/torghut/visuals': typeof TorghutVisualsRoute
   '/atlas': typeof AtlasIndexRoute
   '/terminals': typeof TerminalsIndexRoute
@@ -708,7 +524,6 @@ export interface FileRoutesByTo {
   '/api/torghut/symbols': typeof ApiTorghutSymbolsRouteWithChildren
   '/openai/v1/models': typeof OpenaiV1ModelsRoute
   '/terminals/$sessionId/fullscreen': typeof TerminalsSessionIdFullscreenRoute
-  '/torghut/control-plane/simulation': typeof TorghutControlPlaneSimulationRoute
   '/github/pulls': typeof GithubPullsIndexRoute
   '/terminals/$sessionId': typeof TerminalsSessionIdIndexRoute
   '/api/terminals/$sessionId/delete': typeof ApiTerminalsSessionIdDeleteRoute
@@ -717,44 +532,24 @@ export interface FileRoutesByTo {
   '/api/terminals/$sessionId/stream': typeof ApiTerminalsSessionIdStreamRoute
   '/api/terminals/$sessionId/terminate': typeof ApiTerminalsSessionIdTerminateRoute
   '/api/terminals/$sessionId/ws': typeof ApiTerminalsSessionIdWsRoute
-  '/api/torghut/decision-engine/runs': typeof ApiTorghutDecisionEngineRunsRouteWithChildren
-  '/api/torghut/decision-engine/stream': typeof ApiTorghutDecisionEngineStreamRoute
   '/api/torghut/market-context/health': typeof ApiTorghutMarketContextHealthRoute
   '/api/torghut/market-context/ingest': typeof ApiTorghutMarketContextIngestRoute
-  '/api/torghut/simulation/artifacts': typeof ApiTorghutSimulationArtifactsRoute
-  '/api/torghut/simulation/campaigns': typeof ApiTorghutSimulationCampaignsRouteWithChildren
-  '/api/torghut/simulation/presets': typeof ApiTorghutSimulationPresetsRoute
-  '/api/torghut/simulation/runs': typeof ApiTorghutSimulationRunsRouteWithChildren
-  '/api/torghut/simulation/stream': typeof ApiTorghutSimulationStreamRoute
   '/api/torghut/symbols/$symbol': typeof ApiTorghutSymbolsSymbolRoute
   '/api/torghut/symbols/search': typeof ApiTorghutSymbolsSearchRoute
   '/api/torghut/ta/bars': typeof ApiTorghutTaBarsRoute
   '/api/torghut/ta/latest': typeof ApiTorghutTaLatestRoute
   '/api/torghut/ta/signals': typeof ApiTorghutTaSignalsRoute
-  '/api/torghut/trading/decisions': typeof ApiTorghutTradingDecisionsRoute
-  '/api/torghut/trading/executions': typeof ApiTorghutTradingExecutionsRoute
-  '/api/torghut/trading/strategies': typeof ApiTorghutTradingStrategiesRoute
-  '/api/torghut/trading/summary': typeof ApiTorghutTradingSummaryRoute
   '/openai/v1/chat/completions': typeof OpenaiV1ChatCompletionsRoute
   '/api/torghut/market-context': typeof ApiTorghutMarketContextIndexRoute
   '/api/openwebui/rich-ui/render/$renderId': typeof ApiOpenwebuiRichUiRenderRenderIdRoute
-  '/api/torghut/decision-engine/runs/$id': typeof ApiTorghutDecisionEngineRunsIdRoute
   '/api/torghut/market-context/providers/news': typeof ApiTorghutMarketContextProvidersNewsRoute
   '/api/torghut/market-context/runs/$requestId': typeof ApiTorghutMarketContextRunsRequestIdRoute
   '/api/torghut/market-context/runs/evidence': typeof ApiTorghutMarketContextRunsEvidenceRoute
   '/api/torghut/market-context/runs/finalize': typeof ApiTorghutMarketContextRunsFinalizeRoute
   '/api/torghut/market-context/runs/progress': typeof ApiTorghutMarketContextRunsProgressRoute
   '/api/torghut/market-context/runs/start': typeof ApiTorghutMarketContextRunsStartRoute
-  '/api/torghut/simulation/campaigns/$id': typeof ApiTorghutSimulationCampaignsIdRoute
-  '/api/torghut/simulation/runs/$id': typeof ApiTorghutSimulationRunsIdRoute
   '/github/pulls/$owner/$repo/$number': typeof GithubPullsOwnerRepoNumberRoute
   '/api/github/pulls/$owner/$repo/$number': typeof ApiGithubPullsOwnerRepoNumberRouteWithChildren
-  '/api/torghut/trading/control-plane/llm/rollout': typeof ApiTorghutTradingControlPlaneLlmRolloutRoute
-  '/api/torghut/trading/control-plane/quant/account-witness': typeof ApiTorghutTradingControlPlaneQuantAccountWitnessRoute
-  '/api/torghut/trading/control-plane/quant/alerts': typeof ApiTorghutTradingControlPlaneQuantAlertsRoute
-  '/api/torghut/trading/control-plane/quant/health': typeof ApiTorghutTradingControlPlaneQuantHealthRoute
-  '/api/torghut/trading/control-plane/quant/snapshot': typeof ApiTorghutTradingControlPlaneQuantSnapshotRoute
-  '/api/torghut/trading/control-plane/quant/stream': typeof ApiTorghutTradingControlPlaneQuantStreamRoute
   '/api/github/pulls/$owner/$repo/$number/checks': typeof ApiGithubPullsOwnerRepoNumberChecksRoute
   '/api/github/pulls/$owner/$repo/$number/deployment': typeof ApiGithubPullsOwnerRepoNumberDeploymentRoute
   '/api/github/pulls/$owner/$repo/$number/files': typeof ApiGithubPullsOwnerRepoNumberFilesRoute
@@ -783,9 +578,7 @@ export interface FileRoutesById {
   '/github/pulls': typeof GithubPullsRouteWithChildren
   '/terminals/$sessionId': typeof TerminalsSessionIdRouteWithChildren
   '/torghut/charts': typeof TorghutChartsRoute
-  '/torghut/control-plane': typeof TorghutControlPlaneRouteWithChildren
   '/torghut/symbols': typeof TorghutSymbolsRoute
-  '/torghut/trading': typeof TorghutTradingRoute
   '/torghut/visuals': typeof TorghutVisualsRoute
   '/atlas/': typeof AtlasIndexRoute
   '/terminals/': typeof TerminalsIndexRoute
@@ -799,7 +592,6 @@ export interface FileRoutesById {
   '/api/torghut/symbols': typeof ApiTorghutSymbolsRouteWithChildren
   '/openai/v1/models': typeof OpenaiV1ModelsRoute
   '/terminals/$sessionId/fullscreen': typeof TerminalsSessionIdFullscreenRoute
-  '/torghut/control-plane/simulation': typeof TorghutControlPlaneSimulationRoute
   '/github/pulls/': typeof GithubPullsIndexRoute
   '/terminals/$sessionId/': typeof TerminalsSessionIdIndexRoute
   '/api/terminals/$sessionId/delete': typeof ApiTerminalsSessionIdDeleteRoute
@@ -808,44 +600,24 @@ export interface FileRoutesById {
   '/api/terminals/$sessionId/stream': typeof ApiTerminalsSessionIdStreamRoute
   '/api/terminals/$sessionId/terminate': typeof ApiTerminalsSessionIdTerminateRoute
   '/api/terminals/$sessionId/ws': typeof ApiTerminalsSessionIdWsRoute
-  '/api/torghut/decision-engine/runs': typeof ApiTorghutDecisionEngineRunsRouteWithChildren
-  '/api/torghut/decision-engine/stream': typeof ApiTorghutDecisionEngineStreamRoute
   '/api/torghut/market-context/health': typeof ApiTorghutMarketContextHealthRoute
   '/api/torghut/market-context/ingest': typeof ApiTorghutMarketContextIngestRoute
-  '/api/torghut/simulation/artifacts': typeof ApiTorghutSimulationArtifactsRoute
-  '/api/torghut/simulation/campaigns': typeof ApiTorghutSimulationCampaignsRouteWithChildren
-  '/api/torghut/simulation/presets': typeof ApiTorghutSimulationPresetsRoute
-  '/api/torghut/simulation/runs': typeof ApiTorghutSimulationRunsRouteWithChildren
-  '/api/torghut/simulation/stream': typeof ApiTorghutSimulationStreamRoute
   '/api/torghut/symbols/$symbol': typeof ApiTorghutSymbolsSymbolRoute
   '/api/torghut/symbols/search': typeof ApiTorghutSymbolsSearchRoute
   '/api/torghut/ta/bars': typeof ApiTorghutTaBarsRoute
   '/api/torghut/ta/latest': typeof ApiTorghutTaLatestRoute
   '/api/torghut/ta/signals': typeof ApiTorghutTaSignalsRoute
-  '/api/torghut/trading/decisions': typeof ApiTorghutTradingDecisionsRoute
-  '/api/torghut/trading/executions': typeof ApiTorghutTradingExecutionsRoute
-  '/api/torghut/trading/strategies': typeof ApiTorghutTradingStrategiesRoute
-  '/api/torghut/trading/summary': typeof ApiTorghutTradingSummaryRoute
   '/openai/v1/chat/completions': typeof OpenaiV1ChatCompletionsRoute
   '/api/torghut/market-context/': typeof ApiTorghutMarketContextIndexRoute
   '/api/openwebui/rich-ui/render/$renderId': typeof ApiOpenwebuiRichUiRenderRenderIdRoute
-  '/api/torghut/decision-engine/runs/$id': typeof ApiTorghutDecisionEngineRunsIdRoute
   '/api/torghut/market-context/providers/news': typeof ApiTorghutMarketContextProvidersNewsRoute
   '/api/torghut/market-context/runs/$requestId': typeof ApiTorghutMarketContextRunsRequestIdRoute
   '/api/torghut/market-context/runs/evidence': typeof ApiTorghutMarketContextRunsEvidenceRoute
   '/api/torghut/market-context/runs/finalize': typeof ApiTorghutMarketContextRunsFinalizeRoute
   '/api/torghut/market-context/runs/progress': typeof ApiTorghutMarketContextRunsProgressRoute
   '/api/torghut/market-context/runs/start': typeof ApiTorghutMarketContextRunsStartRoute
-  '/api/torghut/simulation/campaigns/$id': typeof ApiTorghutSimulationCampaignsIdRoute
-  '/api/torghut/simulation/runs/$id': typeof ApiTorghutSimulationRunsIdRoute
   '/github/pulls/$owner/$repo/$number': typeof GithubPullsOwnerRepoNumberRoute
   '/api/github/pulls/$owner/$repo/$number': typeof ApiGithubPullsOwnerRepoNumberRouteWithChildren
-  '/api/torghut/trading/control-plane/llm/rollout': typeof ApiTorghutTradingControlPlaneLlmRolloutRoute
-  '/api/torghut/trading/control-plane/quant/account-witness': typeof ApiTorghutTradingControlPlaneQuantAccountWitnessRoute
-  '/api/torghut/trading/control-plane/quant/alerts': typeof ApiTorghutTradingControlPlaneQuantAlertsRoute
-  '/api/torghut/trading/control-plane/quant/health': typeof ApiTorghutTradingControlPlaneQuantHealthRoute
-  '/api/torghut/trading/control-plane/quant/snapshot': typeof ApiTorghutTradingControlPlaneQuantSnapshotRoute
-  '/api/torghut/trading/control-plane/quant/stream': typeof ApiTorghutTradingControlPlaneQuantStreamRoute
   '/api/github/pulls/$owner/$repo/$number/checks': typeof ApiGithubPullsOwnerRepoNumberChecksRoute
   '/api/github/pulls/$owner/$repo/$number/deployment': typeof ApiGithubPullsOwnerRepoNumberDeploymentRoute
   '/api/github/pulls/$owner/$repo/$number/files': typeof ApiGithubPullsOwnerRepoNumberFilesRoute
@@ -875,9 +647,7 @@ export interface FileRouteTypes {
     | '/github/pulls'
     | '/terminals/$sessionId'
     | '/torghut/charts'
-    | '/torghut/control-plane'
     | '/torghut/symbols'
-    | '/torghut/trading'
     | '/torghut/visuals'
     | '/atlas/'
     | '/terminals/'
@@ -891,7 +661,6 @@ export interface FileRouteTypes {
     | '/api/torghut/symbols'
     | '/openai/v1/models'
     | '/terminals/$sessionId/fullscreen'
-    | '/torghut/control-plane/simulation'
     | '/github/pulls/'
     | '/terminals/$sessionId/'
     | '/api/terminals/$sessionId/delete'
@@ -900,44 +669,24 @@ export interface FileRouteTypes {
     | '/api/terminals/$sessionId/stream'
     | '/api/terminals/$sessionId/terminate'
     | '/api/terminals/$sessionId/ws'
-    | '/api/torghut/decision-engine/runs'
-    | '/api/torghut/decision-engine/stream'
     | '/api/torghut/market-context/health'
     | '/api/torghut/market-context/ingest'
-    | '/api/torghut/simulation/artifacts'
-    | '/api/torghut/simulation/campaigns'
-    | '/api/torghut/simulation/presets'
-    | '/api/torghut/simulation/runs'
-    | '/api/torghut/simulation/stream'
     | '/api/torghut/symbols/$symbol'
     | '/api/torghut/symbols/search'
     | '/api/torghut/ta/bars'
     | '/api/torghut/ta/latest'
     | '/api/torghut/ta/signals'
-    | '/api/torghut/trading/decisions'
-    | '/api/torghut/trading/executions'
-    | '/api/torghut/trading/strategies'
-    | '/api/torghut/trading/summary'
     | '/openai/v1/chat/completions'
     | '/api/torghut/market-context/'
     | '/api/openwebui/rich-ui/render/$renderId'
-    | '/api/torghut/decision-engine/runs/$id'
     | '/api/torghut/market-context/providers/news'
     | '/api/torghut/market-context/runs/$requestId'
     | '/api/torghut/market-context/runs/evidence'
     | '/api/torghut/market-context/runs/finalize'
     | '/api/torghut/market-context/runs/progress'
     | '/api/torghut/market-context/runs/start'
-    | '/api/torghut/simulation/campaigns/$id'
-    | '/api/torghut/simulation/runs/$id'
     | '/github/pulls/$owner/$repo/$number'
     | '/api/github/pulls/$owner/$repo/$number'
-    | '/api/torghut/trading/control-plane/llm/rollout'
-    | '/api/torghut/trading/control-plane/quant/account-witness'
-    | '/api/torghut/trading/control-plane/quant/alerts'
-    | '/api/torghut/trading/control-plane/quant/health'
-    | '/api/torghut/trading/control-plane/quant/snapshot'
-    | '/api/torghut/trading/control-plane/quant/stream'
     | '/api/github/pulls/$owner/$repo/$number/checks'
     | '/api/github/pulls/$owner/$repo/$number/deployment'
     | '/api/github/pulls/$owner/$repo/$number/files'
@@ -963,9 +712,7 @@ export interface FileRouteTypes {
     | '/atlas/indexed'
     | '/atlas/search'
     | '/torghut/charts'
-    | '/torghut/control-plane'
     | '/torghut/symbols'
-    | '/torghut/trading'
     | '/torghut/visuals'
     | '/atlas'
     | '/terminals'
@@ -979,7 +726,6 @@ export interface FileRouteTypes {
     | '/api/torghut/symbols'
     | '/openai/v1/models'
     | '/terminals/$sessionId/fullscreen'
-    | '/torghut/control-plane/simulation'
     | '/github/pulls'
     | '/terminals/$sessionId'
     | '/api/terminals/$sessionId/delete'
@@ -988,44 +734,24 @@ export interface FileRouteTypes {
     | '/api/terminals/$sessionId/stream'
     | '/api/terminals/$sessionId/terminate'
     | '/api/terminals/$sessionId/ws'
-    | '/api/torghut/decision-engine/runs'
-    | '/api/torghut/decision-engine/stream'
     | '/api/torghut/market-context/health'
     | '/api/torghut/market-context/ingest'
-    | '/api/torghut/simulation/artifacts'
-    | '/api/torghut/simulation/campaigns'
-    | '/api/torghut/simulation/presets'
-    | '/api/torghut/simulation/runs'
-    | '/api/torghut/simulation/stream'
     | '/api/torghut/symbols/$symbol'
     | '/api/torghut/symbols/search'
     | '/api/torghut/ta/bars'
     | '/api/torghut/ta/latest'
     | '/api/torghut/ta/signals'
-    | '/api/torghut/trading/decisions'
-    | '/api/torghut/trading/executions'
-    | '/api/torghut/trading/strategies'
-    | '/api/torghut/trading/summary'
     | '/openai/v1/chat/completions'
     | '/api/torghut/market-context'
     | '/api/openwebui/rich-ui/render/$renderId'
-    | '/api/torghut/decision-engine/runs/$id'
     | '/api/torghut/market-context/providers/news'
     | '/api/torghut/market-context/runs/$requestId'
     | '/api/torghut/market-context/runs/evidence'
     | '/api/torghut/market-context/runs/finalize'
     | '/api/torghut/market-context/runs/progress'
     | '/api/torghut/market-context/runs/start'
-    | '/api/torghut/simulation/campaigns/$id'
-    | '/api/torghut/simulation/runs/$id'
     | '/github/pulls/$owner/$repo/$number'
     | '/api/github/pulls/$owner/$repo/$number'
-    | '/api/torghut/trading/control-plane/llm/rollout'
-    | '/api/torghut/trading/control-plane/quant/account-witness'
-    | '/api/torghut/trading/control-plane/quant/alerts'
-    | '/api/torghut/trading/control-plane/quant/health'
-    | '/api/torghut/trading/control-plane/quant/snapshot'
-    | '/api/torghut/trading/control-plane/quant/stream'
     | '/api/github/pulls/$owner/$repo/$number/checks'
     | '/api/github/pulls/$owner/$repo/$number/deployment'
     | '/api/github/pulls/$owner/$repo/$number/files'
@@ -1053,9 +779,7 @@ export interface FileRouteTypes {
     | '/github/pulls'
     | '/terminals/$sessionId'
     | '/torghut/charts'
-    | '/torghut/control-plane'
     | '/torghut/symbols'
-    | '/torghut/trading'
     | '/torghut/visuals'
     | '/atlas/'
     | '/terminals/'
@@ -1069,7 +793,6 @@ export interface FileRouteTypes {
     | '/api/torghut/symbols'
     | '/openai/v1/models'
     | '/terminals/$sessionId/fullscreen'
-    | '/torghut/control-plane/simulation'
     | '/github/pulls/'
     | '/terminals/$sessionId/'
     | '/api/terminals/$sessionId/delete'
@@ -1078,44 +801,24 @@ export interface FileRouteTypes {
     | '/api/terminals/$sessionId/stream'
     | '/api/terminals/$sessionId/terminate'
     | '/api/terminals/$sessionId/ws'
-    | '/api/torghut/decision-engine/runs'
-    | '/api/torghut/decision-engine/stream'
     | '/api/torghut/market-context/health'
     | '/api/torghut/market-context/ingest'
-    | '/api/torghut/simulation/artifacts'
-    | '/api/torghut/simulation/campaigns'
-    | '/api/torghut/simulation/presets'
-    | '/api/torghut/simulation/runs'
-    | '/api/torghut/simulation/stream'
     | '/api/torghut/symbols/$symbol'
     | '/api/torghut/symbols/search'
     | '/api/torghut/ta/bars'
     | '/api/torghut/ta/latest'
     | '/api/torghut/ta/signals'
-    | '/api/torghut/trading/decisions'
-    | '/api/torghut/trading/executions'
-    | '/api/torghut/trading/strategies'
-    | '/api/torghut/trading/summary'
     | '/openai/v1/chat/completions'
     | '/api/torghut/market-context/'
     | '/api/openwebui/rich-ui/render/$renderId'
-    | '/api/torghut/decision-engine/runs/$id'
     | '/api/torghut/market-context/providers/news'
     | '/api/torghut/market-context/runs/$requestId'
     | '/api/torghut/market-context/runs/evidence'
     | '/api/torghut/market-context/runs/finalize'
     | '/api/torghut/market-context/runs/progress'
     | '/api/torghut/market-context/runs/start'
-    | '/api/torghut/simulation/campaigns/$id'
-    | '/api/torghut/simulation/runs/$id'
     | '/github/pulls/$owner/$repo/$number'
     | '/api/github/pulls/$owner/$repo/$number'
-    | '/api/torghut/trading/control-plane/llm/rollout'
-    | '/api/torghut/trading/control-plane/quant/account-witness'
-    | '/api/torghut/trading/control-plane/quant/alerts'
-    | '/api/torghut/trading/control-plane/quant/health'
-    | '/api/torghut/trading/control-plane/quant/snapshot'
-    | '/api/torghut/trading/control-plane/quant/stream'
     | '/api/github/pulls/$owner/$repo/$number/checks'
     | '/api/github/pulls/$owner/$repo/$number/deployment'
     | '/api/github/pulls/$owner/$repo/$number/files'
@@ -1144,9 +847,7 @@ export interface RootRouteChildren {
   GithubPullsRoute: typeof GithubPullsRouteWithChildren
   TerminalsSessionIdRoute: typeof TerminalsSessionIdRouteWithChildren
   TorghutChartsRoute: typeof TorghutChartsRoute
-  TorghutControlPlaneRoute: typeof TorghutControlPlaneRouteWithChildren
   TorghutSymbolsRoute: typeof TorghutSymbolsRoute
-  TorghutTradingRoute: typeof TorghutTradingRoute
   TorghutVisualsRoute: typeof TorghutVisualsRoute
   AtlasIndexRoute: typeof AtlasIndexRoute
   TerminalsIndexRoute: typeof TerminalsIndexRoute
@@ -1158,22 +859,11 @@ export interface RootRouteChildren {
   ApiGithubPullsRoute: typeof ApiGithubPullsRouteWithChildren
   ApiTorghutSymbolsRoute: typeof ApiTorghutSymbolsRouteWithChildren
   OpenaiV1ModelsRoute: typeof OpenaiV1ModelsRoute
-  ApiTorghutDecisionEngineRunsRoute: typeof ApiTorghutDecisionEngineRunsRouteWithChildren
-  ApiTorghutDecisionEngineStreamRoute: typeof ApiTorghutDecisionEngineStreamRoute
   ApiTorghutMarketContextHealthRoute: typeof ApiTorghutMarketContextHealthRoute
   ApiTorghutMarketContextIngestRoute: typeof ApiTorghutMarketContextIngestRoute
-  ApiTorghutSimulationArtifactsRoute: typeof ApiTorghutSimulationArtifactsRoute
-  ApiTorghutSimulationCampaignsRoute: typeof ApiTorghutSimulationCampaignsRouteWithChildren
-  ApiTorghutSimulationPresetsRoute: typeof ApiTorghutSimulationPresetsRoute
-  ApiTorghutSimulationRunsRoute: typeof ApiTorghutSimulationRunsRouteWithChildren
-  ApiTorghutSimulationStreamRoute: typeof ApiTorghutSimulationStreamRoute
   ApiTorghutTaBarsRoute: typeof ApiTorghutTaBarsRoute
   ApiTorghutTaLatestRoute: typeof ApiTorghutTaLatestRoute
   ApiTorghutTaSignalsRoute: typeof ApiTorghutTaSignalsRoute
-  ApiTorghutTradingDecisionsRoute: typeof ApiTorghutTradingDecisionsRoute
-  ApiTorghutTradingExecutionsRoute: typeof ApiTorghutTradingExecutionsRoute
-  ApiTorghutTradingStrategiesRoute: typeof ApiTorghutTradingStrategiesRoute
-  ApiTorghutTradingSummaryRoute: typeof ApiTorghutTradingSummaryRoute
   OpenaiV1ChatCompletionsRoute: typeof OpenaiV1ChatCompletionsRoute
   ApiTorghutMarketContextIndexRoute: typeof ApiTorghutMarketContextIndexRoute
   ApiOpenwebuiRichUiRenderRenderIdRoute: typeof ApiOpenwebuiRichUiRenderRenderIdRoute
@@ -1183,12 +873,6 @@ export interface RootRouteChildren {
   ApiTorghutMarketContextRunsFinalizeRoute: typeof ApiTorghutMarketContextRunsFinalizeRoute
   ApiTorghutMarketContextRunsProgressRoute: typeof ApiTorghutMarketContextRunsProgressRoute
   ApiTorghutMarketContextRunsStartRoute: typeof ApiTorghutMarketContextRunsStartRoute
-  ApiTorghutTradingControlPlaneLlmRolloutRoute: typeof ApiTorghutTradingControlPlaneLlmRolloutRoute
-  ApiTorghutTradingControlPlaneQuantAccountWitnessRoute: typeof ApiTorghutTradingControlPlaneQuantAccountWitnessRoute
-  ApiTorghutTradingControlPlaneQuantAlertsRoute: typeof ApiTorghutTradingControlPlaneQuantAlertsRoute
-  ApiTorghutTradingControlPlaneQuantHealthRoute: typeof ApiTorghutTradingControlPlaneQuantHealthRoute
-  ApiTorghutTradingControlPlaneQuantSnapshotRoute: typeof ApiTorghutTradingControlPlaneQuantSnapshotRoute
-  ApiTorghutTradingControlPlaneQuantStreamRoute: typeof ApiTorghutTradingControlPlaneQuantStreamRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -1242,25 +926,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof TorghutVisualsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/torghut/trading': {
-      id: '/torghut/trading'
-      path: '/torghut/trading'
-      fullPath: '/torghut/trading'
-      preLoaderRoute: typeof TorghutTradingRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/torghut/symbols': {
       id: '/torghut/symbols'
       path: '/torghut/symbols'
       fullPath: '/torghut/symbols'
       preLoaderRoute: typeof TorghutSymbolsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/torghut/control-plane': {
-      id: '/torghut/control-plane'
-      path: '/torghut/control-plane'
-      fullPath: '/torghut/control-plane'
-      preLoaderRoute: typeof TorghutControlPlaneRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/torghut/charts': {
@@ -1361,13 +1031,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof GithubPullsIndexRouteImport
       parentRoute: typeof GithubPullsRoute
     }
-    '/torghut/control-plane/simulation': {
-      id: '/torghut/control-plane/simulation'
-      path: '/simulation'
-      fullPath: '/torghut/control-plane/simulation'
-      preLoaderRoute: typeof TorghutControlPlaneSimulationRouteImport
-      parentRoute: typeof TorghutControlPlaneRoute
-    }
     '/terminals/$sessionId/fullscreen': {
       id: '/terminals/$sessionId/fullscreen'
       path: '/fullscreen'
@@ -1452,34 +1115,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OpenaiV1ChatCompletionsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/api/torghut/trading/summary': {
-      id: '/api/torghut/trading/summary'
-      path: '/api/torghut/trading/summary'
-      fullPath: '/api/torghut/trading/summary'
-      preLoaderRoute: typeof ApiTorghutTradingSummaryRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/strategies': {
-      id: '/api/torghut/trading/strategies'
-      path: '/api/torghut/trading/strategies'
-      fullPath: '/api/torghut/trading/strategies'
-      preLoaderRoute: typeof ApiTorghutTradingStrategiesRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/executions': {
-      id: '/api/torghut/trading/executions'
-      path: '/api/torghut/trading/executions'
-      fullPath: '/api/torghut/trading/executions'
-      preLoaderRoute: typeof ApiTorghutTradingExecutionsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/decisions': {
-      id: '/api/torghut/trading/decisions'
-      path: '/api/torghut/trading/decisions'
-      fullPath: '/api/torghut/trading/decisions'
-      preLoaderRoute: typeof ApiTorghutTradingDecisionsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/api/torghut/ta/signals': {
       id: '/api/torghut/ta/signals'
       path: '/api/torghut/ta/signals'
@@ -1515,41 +1150,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiTorghutSymbolsSymbolRouteImport
       parentRoute: typeof ApiTorghutSymbolsRoute
     }
-    '/api/torghut/simulation/stream': {
-      id: '/api/torghut/simulation/stream'
-      path: '/api/torghut/simulation/stream'
-      fullPath: '/api/torghut/simulation/stream'
-      preLoaderRoute: typeof ApiTorghutSimulationStreamRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/simulation/runs': {
-      id: '/api/torghut/simulation/runs'
-      path: '/api/torghut/simulation/runs'
-      fullPath: '/api/torghut/simulation/runs'
-      preLoaderRoute: typeof ApiTorghutSimulationRunsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/simulation/presets': {
-      id: '/api/torghut/simulation/presets'
-      path: '/api/torghut/simulation/presets'
-      fullPath: '/api/torghut/simulation/presets'
-      preLoaderRoute: typeof ApiTorghutSimulationPresetsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/simulation/campaigns': {
-      id: '/api/torghut/simulation/campaigns'
-      path: '/api/torghut/simulation/campaigns'
-      fullPath: '/api/torghut/simulation/campaigns'
-      preLoaderRoute: typeof ApiTorghutSimulationCampaignsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/simulation/artifacts': {
-      id: '/api/torghut/simulation/artifacts'
-      path: '/api/torghut/simulation/artifacts'
-      fullPath: '/api/torghut/simulation/artifacts'
-      preLoaderRoute: typeof ApiTorghutSimulationArtifactsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/api/torghut/market-context/ingest': {
       id: '/api/torghut/market-context/ingest'
       path: '/api/torghut/market-context/ingest'
@@ -1562,20 +1162,6 @@ declare module '@tanstack/react-router' {
       path: '/api/torghut/market-context/health'
       fullPath: '/api/torghut/market-context/health'
       preLoaderRoute: typeof ApiTorghutMarketContextHealthRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/decision-engine/stream': {
-      id: '/api/torghut/decision-engine/stream'
-      path: '/api/torghut/decision-engine/stream'
-      fullPath: '/api/torghut/decision-engine/stream'
-      preLoaderRoute: typeof ApiTorghutDecisionEngineStreamRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/decision-engine/runs': {
-      id: '/api/torghut/decision-engine/runs'
-      path: '/api/torghut/decision-engine/runs'
-      fullPath: '/api/torghut/decision-engine/runs'
-      preLoaderRoute: typeof ApiTorghutDecisionEngineRunsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/terminals/$sessionId/ws': {
@@ -1627,20 +1213,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof GithubPullsOwnerRepoNumberRouteImport
       parentRoute: typeof GithubPullsRoute
     }
-    '/api/torghut/simulation/runs/$id': {
-      id: '/api/torghut/simulation/runs/$id'
-      path: '/$id'
-      fullPath: '/api/torghut/simulation/runs/$id'
-      preLoaderRoute: typeof ApiTorghutSimulationRunsIdRouteImport
-      parentRoute: typeof ApiTorghutSimulationRunsRoute
-    }
-    '/api/torghut/simulation/campaigns/$id': {
-      id: '/api/torghut/simulation/campaigns/$id'
-      path: '/$id'
-      fullPath: '/api/torghut/simulation/campaigns/$id'
-      preLoaderRoute: typeof ApiTorghutSimulationCampaignsIdRouteImport
-      parentRoute: typeof ApiTorghutSimulationCampaignsRoute
-    }
     '/api/torghut/market-context/runs/start': {
       id: '/api/torghut/market-context/runs/start'
       path: '/api/torghut/market-context/runs/start'
@@ -1683,60 +1255,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiTorghutMarketContextProvidersNewsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/api/torghut/decision-engine/runs/$id': {
-      id: '/api/torghut/decision-engine/runs/$id'
-      path: '/$id'
-      fullPath: '/api/torghut/decision-engine/runs/$id'
-      preLoaderRoute: typeof ApiTorghutDecisionEngineRunsIdRouteImport
-      parentRoute: typeof ApiTorghutDecisionEngineRunsRoute
-    }
     '/api/openwebui/rich-ui/render/$renderId': {
       id: '/api/openwebui/rich-ui/render/$renderId'
       path: '/api/openwebui/rich-ui/render/$renderId'
       fullPath: '/api/openwebui/rich-ui/render/$renderId'
       preLoaderRoute: typeof ApiOpenwebuiRichUiRenderRenderIdRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/control-plane/quant/stream': {
-      id: '/api/torghut/trading/control-plane/quant/stream'
-      path: '/api/torghut/trading/control-plane/quant/stream'
-      fullPath: '/api/torghut/trading/control-plane/quant/stream'
-      preLoaderRoute: typeof ApiTorghutTradingControlPlaneQuantStreamRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/control-plane/quant/snapshot': {
-      id: '/api/torghut/trading/control-plane/quant/snapshot'
-      path: '/api/torghut/trading/control-plane/quant/snapshot'
-      fullPath: '/api/torghut/trading/control-plane/quant/snapshot'
-      preLoaderRoute: typeof ApiTorghutTradingControlPlaneQuantSnapshotRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/control-plane/quant/health': {
-      id: '/api/torghut/trading/control-plane/quant/health'
-      path: '/api/torghut/trading/control-plane/quant/health'
-      fullPath: '/api/torghut/trading/control-plane/quant/health'
-      preLoaderRoute: typeof ApiTorghutTradingControlPlaneQuantHealthRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/control-plane/quant/alerts': {
-      id: '/api/torghut/trading/control-plane/quant/alerts'
-      path: '/api/torghut/trading/control-plane/quant/alerts'
-      fullPath: '/api/torghut/trading/control-plane/quant/alerts'
-      preLoaderRoute: typeof ApiTorghutTradingControlPlaneQuantAlertsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/control-plane/quant/account-witness': {
-      id: '/api/torghut/trading/control-plane/quant/account-witness'
-      path: '/api/torghut/trading/control-plane/quant/account-witness'
-      fullPath: '/api/torghut/trading/control-plane/quant/account-witness'
-      preLoaderRoute: typeof ApiTorghutTradingControlPlaneQuantAccountWitnessRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/torghut/trading/control-plane/llm/rollout': {
-      id: '/api/torghut/trading/control-plane/llm/rollout'
-      path: '/api/torghut/trading/control-plane/llm/rollout'
-      fullPath: '/api/torghut/trading/control-plane/llm/rollout'
-      preLoaderRoute: typeof ApiTorghutTradingControlPlaneLlmRolloutRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/github/pulls/$owner/$repo/$number': {
@@ -1874,17 +1397,6 @@ const TerminalsSessionIdRouteChildren: TerminalsSessionIdRouteChildren = {
 const TerminalsSessionIdRouteWithChildren =
   TerminalsSessionIdRoute._addFileChildren(TerminalsSessionIdRouteChildren)
 
-interface TorghutControlPlaneRouteChildren {
-  TorghutControlPlaneSimulationRoute: typeof TorghutControlPlaneSimulationRoute
-}
-
-const TorghutControlPlaneRouteChildren: TorghutControlPlaneRouteChildren = {
-  TorghutControlPlaneSimulationRoute: TorghutControlPlaneSimulationRoute,
-}
-
-const TorghutControlPlaneRouteWithChildren =
-  TorghutControlPlaneRoute._addFileChildren(TorghutControlPlaneRouteChildren)
-
 interface ApiGithubPullsOwnerRepoNumberThreadsRouteChildren {
   ApiGithubPullsOwnerRepoNumberThreadsThreadIdResolveRoute: typeof ApiGithubPullsOwnerRepoNumberThreadsThreadIdResolveRoute
 }
@@ -1962,48 +1474,6 @@ const ApiTorghutSymbolsRouteChildren: ApiTorghutSymbolsRouteChildren = {
 const ApiTorghutSymbolsRouteWithChildren =
   ApiTorghutSymbolsRoute._addFileChildren(ApiTorghutSymbolsRouteChildren)
 
-interface ApiTorghutDecisionEngineRunsRouteChildren {
-  ApiTorghutDecisionEngineRunsIdRoute: typeof ApiTorghutDecisionEngineRunsIdRoute
-}
-
-const ApiTorghutDecisionEngineRunsRouteChildren: ApiTorghutDecisionEngineRunsRouteChildren =
-  {
-    ApiTorghutDecisionEngineRunsIdRoute: ApiTorghutDecisionEngineRunsIdRoute,
-  }
-
-const ApiTorghutDecisionEngineRunsRouteWithChildren =
-  ApiTorghutDecisionEngineRunsRoute._addFileChildren(
-    ApiTorghutDecisionEngineRunsRouteChildren,
-  )
-
-interface ApiTorghutSimulationCampaignsRouteChildren {
-  ApiTorghutSimulationCampaignsIdRoute: typeof ApiTorghutSimulationCampaignsIdRoute
-}
-
-const ApiTorghutSimulationCampaignsRouteChildren: ApiTorghutSimulationCampaignsRouteChildren =
-  {
-    ApiTorghutSimulationCampaignsIdRoute: ApiTorghutSimulationCampaignsIdRoute,
-  }
-
-const ApiTorghutSimulationCampaignsRouteWithChildren =
-  ApiTorghutSimulationCampaignsRoute._addFileChildren(
-    ApiTorghutSimulationCampaignsRouteChildren,
-  )
-
-interface ApiTorghutSimulationRunsRouteChildren {
-  ApiTorghutSimulationRunsIdRoute: typeof ApiTorghutSimulationRunsIdRoute
-}
-
-const ApiTorghutSimulationRunsRouteChildren: ApiTorghutSimulationRunsRouteChildren =
-  {
-    ApiTorghutSimulationRunsIdRoute: ApiTorghutSimulationRunsIdRoute,
-  }
-
-const ApiTorghutSimulationRunsRouteWithChildren =
-  ApiTorghutSimulationRunsRoute._addFileChildren(
-    ApiTorghutSimulationRunsRouteChildren,
-  )
-
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   HealthRoute: HealthRoute,
@@ -2021,9 +1491,7 @@ const rootRouteChildren: RootRouteChildren = {
   GithubPullsRoute: GithubPullsRouteWithChildren,
   TerminalsSessionIdRoute: TerminalsSessionIdRouteWithChildren,
   TorghutChartsRoute: TorghutChartsRoute,
-  TorghutControlPlaneRoute: TorghutControlPlaneRouteWithChildren,
   TorghutSymbolsRoute: TorghutSymbolsRoute,
-  TorghutTradingRoute: TorghutTradingRoute,
   TorghutVisualsRoute: TorghutVisualsRoute,
   AtlasIndexRoute: AtlasIndexRoute,
   TerminalsIndexRoute: TerminalsIndexRoute,
@@ -2035,24 +1503,11 @@ const rootRouteChildren: RootRouteChildren = {
   ApiGithubPullsRoute: ApiGithubPullsRouteWithChildren,
   ApiTorghutSymbolsRoute: ApiTorghutSymbolsRouteWithChildren,
   OpenaiV1ModelsRoute: OpenaiV1ModelsRoute,
-  ApiTorghutDecisionEngineRunsRoute:
-    ApiTorghutDecisionEngineRunsRouteWithChildren,
-  ApiTorghutDecisionEngineStreamRoute: ApiTorghutDecisionEngineStreamRoute,
   ApiTorghutMarketContextHealthRoute: ApiTorghutMarketContextHealthRoute,
   ApiTorghutMarketContextIngestRoute: ApiTorghutMarketContextIngestRoute,
-  ApiTorghutSimulationArtifactsRoute: ApiTorghutSimulationArtifactsRoute,
-  ApiTorghutSimulationCampaignsRoute:
-    ApiTorghutSimulationCampaignsRouteWithChildren,
-  ApiTorghutSimulationPresetsRoute: ApiTorghutSimulationPresetsRoute,
-  ApiTorghutSimulationRunsRoute: ApiTorghutSimulationRunsRouteWithChildren,
-  ApiTorghutSimulationStreamRoute: ApiTorghutSimulationStreamRoute,
   ApiTorghutTaBarsRoute: ApiTorghutTaBarsRoute,
   ApiTorghutTaLatestRoute: ApiTorghutTaLatestRoute,
   ApiTorghutTaSignalsRoute: ApiTorghutTaSignalsRoute,
-  ApiTorghutTradingDecisionsRoute: ApiTorghutTradingDecisionsRoute,
-  ApiTorghutTradingExecutionsRoute: ApiTorghutTradingExecutionsRoute,
-  ApiTorghutTradingStrategiesRoute: ApiTorghutTradingStrategiesRoute,
-  ApiTorghutTradingSummaryRoute: ApiTorghutTradingSummaryRoute,
   OpenaiV1ChatCompletionsRoute: OpenaiV1ChatCompletionsRoute,
   ApiTorghutMarketContextIndexRoute: ApiTorghutMarketContextIndexRoute,
   ApiOpenwebuiRichUiRenderRenderIdRoute: ApiOpenwebuiRichUiRenderRenderIdRoute,
@@ -2067,18 +1522,6 @@ const rootRouteChildren: RootRouteChildren = {
   ApiTorghutMarketContextRunsProgressRoute:
     ApiTorghutMarketContextRunsProgressRoute,
   ApiTorghutMarketContextRunsStartRoute: ApiTorghutMarketContextRunsStartRoute,
-  ApiTorghutTradingControlPlaneLlmRolloutRoute:
-    ApiTorghutTradingControlPlaneLlmRolloutRoute,
-  ApiTorghutTradingControlPlaneQuantAccountWitnessRoute:
-    ApiTorghutTradingControlPlaneQuantAccountWitnessRoute,
-  ApiTorghutTradingControlPlaneQuantAlertsRoute:
-    ApiTorghutTradingControlPlaneQuantAlertsRoute,
-  ApiTorghutTradingControlPlaneQuantHealthRoute:
-    ApiTorghutTradingControlPlaneQuantHealthRoute,
-  ApiTorghutTradingControlPlaneQuantSnapshotRoute:
-    ApiTorghutTradingControlPlaneQuantSnapshotRoute,
-  ApiTorghutTradingControlPlaneQuantStreamRoute:
-    ApiTorghutTradingControlPlaneQuantStreamRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

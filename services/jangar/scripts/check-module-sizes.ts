@@ -8,7 +8,6 @@ const LEGACY_OVERSIZED_LINE_CAPS: Record<string, number> = {
   'src/server/atlas-store.ts': 2219,
   'src/server/chat-completion-encoder.ts': 2076,
   'src/server/torghut-market-context-agents.ts': 2036,
-  'src/server/torghut-simulation-control-plane.ts': 1741,
   'src/server/chat.ts': 1537,
   'src/server/github-review-store.ts': 1459,
   'src/server/terminals.ts': 1029,
