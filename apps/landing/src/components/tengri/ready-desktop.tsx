@@ -259,6 +259,7 @@ export function ReadyDesktop({
   const [windowState, dispatch] = useReducer(windowReducer, desktopViewportRef.current, (viewport) =>
     initialWindowState(viewport, ['finder', 'tengri']),
   )
+  const focusDesktopWindow = useCallback((id: string) => dispatch({ type: 'focus', id }), [])
   const [busyAction, setBusyAction] = useState<'delete' | 'sign-out' | 'sleep' | null>(null)
   useEffect(() => {
     if (busyAction !== null) return
@@ -910,7 +911,13 @@ export function ReadyDesktop({
                   previewGatewayOrigin={previewGatewayOrigin}
                 />
               ) : desktopWindow.app === 'tengri' ? (
-                <MemoizedAgentChat active={desktopWindow.id === windowState.activeWindowId} agentId={agent.id} />
+                <MemoizedAgentChat
+                  active={desktopWindow.id === windowState.activeWindowId}
+                  agentId={agent.id}
+                  previewGatewayOrigin={previewGatewayOrigin}
+                  windowId={desktopWindow.id}
+                  onFocus={focusDesktopWindow}
+                />
               ) : desktopWindow.app === 'code' ? (
                 <MemoizedCodeEditor
                   key={JSON.stringify([user.id, agent.id, agent.createdAt])}
@@ -921,7 +928,7 @@ export function ReadyDesktop({
                   registerGuard={registerCodeGuard}
                   lifecycleBusy={busyAction !== null}
                   previewGatewayOrigin={previewGatewayOrigin}
-                  onFocus={(id) => dispatch({ type: 'focus', id })}
+                  onFocus={focusDesktopWindow}
                   onDirtyChange={handleCodeDirtyChange}
                   request={codeRequest?.targetWindowId === desktopWindow.id ? codeRequest : null}
                   windowId={desktopWindow.id}

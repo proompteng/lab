@@ -157,7 +157,7 @@ export const MenuBar = memo(function MenuBar({
   }
 
   return (
-    <header className="absolute inset-x-0 top-0 z-[2000] flex h-[30px] items-center justify-between bg-black/20 px-3 text-[13px] text-white shadow-[0_1px_0_rgba(0,0,0,0.12)] backdrop-blur-2xl backdrop-saturate-150">
+    <header className="@container/menu absolute inset-x-0 top-0 z-[2000] flex h-[30px] items-center justify-between bg-black/20 px-3 text-[13px] text-white shadow-[0_1px_0_rgba(0,0,0,0.12)] backdrop-blur-2xl backdrop-saturate-150">
       <nav aria-label="Application menu" className="flex h-full min-w-0 items-center gap-0.5" role="menubar">
         {menuNames.map((menu, index) => {
           const key = menu === APP_TITLES[activeApp] ? 'active' : menu
@@ -274,17 +274,17 @@ function DesktopClock() {
     return () => window.clearInterval(timer)
   }, [])
 
+  const timeOptions = { hour: 'numeric', minute: '2-digit' } as const
+  const timestamp = clock?.toLocaleString(undefined, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    ...timeOptions,
+  })
   return (
-    <time className="tabular-nums" dateTime={clock?.toISOString()}>
-      {clock
-        ? new Intl.DateTimeFormat(undefined, {
-            weekday: 'short',
-            month: 'short',
-            day: 'numeric',
-            hour: 'numeric',
-            minute: '2-digit',
-          }).format(clock)
-        : '\u00a0'}
+    <time className="whitespace-nowrap tabular-nums" dateTime={clock?.toISOString()} title={timestamp}>
+      <span className="hidden @[21rem]/menu:inline">{timestamp ?? '\u00a0'}</span>
+      <span className="@[21rem]/menu:hidden">{clock?.toLocaleTimeString(undefined, timeOptions) ?? '\u00a0'}</span>
     </time>
   )
 }
