@@ -440,9 +440,9 @@ export const createPrimitivesStore = (options: PrimitivesStoreOptions = {}): Pri
         updated_at: sql`now()`,
       })
       .where('id', '=', input.id)
-      .where(sql<boolean>`payload #>> '{resource,metadata,uid}' is null
+      .where(sql<boolean>`(payload #>> '{resource,metadata,uid}' is null
         or ${payloadJson}::jsonb #>> '{resource,metadata,uid}' is null
-        or payload #>> '{resource,metadata,uid}' = ${payloadJson}::jsonb #>> '{resource,metadata,uid}'`)
+        or payload #>> '{resource,metadata,uid}' = ${payloadJson}::jsonb #>> '{resource,metadata,uid}')`)
       .returningAll()
       .executeTakeFirst()
     if (!row && (await db.selectFrom('agent_runs').select('id').where('id', '=', input.id).executeTakeFirst())) {
