@@ -119,10 +119,6 @@ spec:
                   name: github-token
                   key: token
                   optional: true
-            - name: JANGAR_WHITEPAPER_OUTPUT_FETCH_ATTEMPTS
-              value: '12'
-            - name: JANGAR_WHITEPAPER_OUTPUT_FETCH_DELAY_MS
-              value: '5000'
             - name: JANGAR_MODELS
               value: gpt-6.3-astra,qwen38-flash-next-flamingo
             - name: JANGAR_DEFAULT_MODEL
@@ -208,10 +204,6 @@ spec:
                   key: uri
             - name: JANGAR_TORGHUT_LEGACY_RETIRED
               value: 'true'
-            - name: JANGAR_WHITEPAPER_FINALIZE_ENABLED
-              value: 'false'
-            - name: JANGAR_WHITEPAPER_FINALIZE_CONSUMER_ENABLED
-              value: 'false'
             - name: PGSSLMODE
               value: require
             - name: JANGAR_DB_CA_CERT

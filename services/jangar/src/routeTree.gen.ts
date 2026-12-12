@@ -14,7 +14,6 @@ import { Route as McpRouteImport } from './routes/mcp'
 import { Route as HealthRouteImport } from './routes/health'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as TerminalsIndexRouteImport } from './routes/terminals/index'
-import { Route as LibraryIndexRouteImport } from './routes/library/index'
 import { Route as AtlasIndexRouteImport } from './routes/atlas/index'
 import { Route as TorghutVisualsRouteImport } from './routes/torghut/visuals'
 import { Route as TorghutTradingRouteImport } from './routes/torghut/trading'
@@ -33,15 +32,10 @@ import { Route as ApiHealthRouteImport } from './routes/api/health'
 import { Route as ApiEnrichRouteImport } from './routes/api/enrich'
 import { Route as ApiCodeSearchRouteImport } from './routes/api/code-search'
 import { Route as TerminalsSessionIdIndexRouteImport } from './routes/terminals/$sessionId/index'
-import { Route as LibraryWhitepapersIndexRouteImport } from './routes/library/whitepapers/index'
 import { Route as GithubPullsIndexRouteImport } from './routes/github/pulls/index'
-import { Route as ApiWhitepapersIndexRouteImport } from './routes/api/whitepapers/index'
 import { Route as TorghutControlPlaneSimulationRouteImport } from './routes/torghut/control-plane/simulation'
 import { Route as TerminalsSessionIdFullscreenRouteImport } from './routes/terminals/$sessionId/fullscreen'
 import { Route as OpenaiV1ModelsRouteImport } from './routes/openai/v1/models'
-import { Route as LibraryWhitepapersSearchRouteImport } from './routes/library/whitepapers/search'
-import { Route as LibraryWhitepapersRunIdRouteImport } from './routes/library/whitepapers/$runId'
-import { Route as ApiWhitepapersSearchRouteImport } from './routes/api/whitepapers/search'
 import { Route as ApiTorghutSymbolsRouteImport } from './routes/api/torghut/symbols'
 import { Route as ApiTerminalsSessionIdRouteImport } from './routes/api/terminals/$sessionId'
 import { Route as ApiGithubPullsRouteImport } from './routes/api/github/pulls'
@@ -50,10 +44,8 @@ import { Route as ApiAtlasPathsRouteImport } from './routes/api/atlas/paths'
 import { Route as ApiAtlasIndexedRouteImport } from './routes/api/atlas/indexed'
 import { Route as ApiAtlasFileRouteImport } from './routes/api/atlas/file'
 import { Route as ApiAtlasAstRouteImport } from './routes/api/atlas/ast'
-import { Route as ApiWhitepapersRunIdIndexRouteImport } from './routes/api/whitepapers/$runId/index'
 import { Route as ApiTorghutMarketContextIndexRouteImport } from './routes/api/torghut/market-context/index'
 import { Route as OpenaiV1ChatCompletionsRouteImport } from './routes/openai/v1/chat/completions'
-import { Route as ApiWhitepapersRunIdPdfRouteImport } from './routes/api/whitepapers/$runId/pdf'
 import { Route as ApiTorghutTradingSummaryRouteImport } from './routes/api/torghut/trading/summary'
 import { Route as ApiTorghutTradingStrategiesRouteImport } from './routes/api/torghut/trading/strategies'
 import { Route as ApiTorghutTradingExecutionsRouteImport } from './routes/api/torghut/trading/executions'
@@ -129,11 +121,6 @@ const IndexRoute = IndexRouteImport.update({
 const TerminalsIndexRoute = TerminalsIndexRouteImport.update({
   id: '/terminals/',
   path: '/terminals/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const LibraryIndexRoute = LibraryIndexRouteImport.update({
-  id: '/library/',
-  path: '/library/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AtlasIndexRoute = AtlasIndexRouteImport.update({
@@ -226,20 +213,10 @@ const TerminalsSessionIdIndexRoute = TerminalsSessionIdIndexRouteImport.update({
   path: '/',
   getParentRoute: () => TerminalsSessionIdRoute,
 } as any)
-const LibraryWhitepapersIndexRoute = LibraryWhitepapersIndexRouteImport.update({
-  id: '/library/whitepapers/',
-  path: '/library/whitepapers/',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const GithubPullsIndexRoute = GithubPullsIndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => GithubPullsRoute,
-} as any)
-const ApiWhitepapersIndexRoute = ApiWhitepapersIndexRouteImport.update({
-  id: '/api/whitepapers/',
-  path: '/api/whitepapers/',
-  getParentRoute: () => rootRouteImport,
 } as any)
 const TorghutControlPlaneSimulationRoute =
   TorghutControlPlaneSimulationRouteImport.update({
@@ -256,22 +233,6 @@ const TerminalsSessionIdFullscreenRoute =
 const OpenaiV1ModelsRoute = OpenaiV1ModelsRouteImport.update({
   id: '/openai/v1/models',
   path: '/openai/v1/models',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const LibraryWhitepapersSearchRoute =
-  LibraryWhitepapersSearchRouteImport.update({
-    id: '/library/whitepapers/search',
-    path: '/library/whitepapers/search',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const LibraryWhitepapersRunIdRoute = LibraryWhitepapersRunIdRouteImport.update({
-  id: '/library/whitepapers/$runId',
-  path: '/library/whitepapers/$runId',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiWhitepapersSearchRoute = ApiWhitepapersSearchRouteImport.update({
-  id: '/api/whitepapers/search',
-  path: '/api/whitepapers/search',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiTorghutSymbolsRoute = ApiTorghutSymbolsRouteImport.update({
@@ -314,12 +275,6 @@ const ApiAtlasAstRoute = ApiAtlasAstRouteImport.update({
   path: '/api/atlas/ast',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ApiWhitepapersRunIdIndexRoute =
-  ApiWhitepapersRunIdIndexRouteImport.update({
-    id: '/api/whitepapers/$runId/',
-    path: '/api/whitepapers/$runId/',
-    getParentRoute: () => rootRouteImport,
-  } as any)
 const ApiTorghutMarketContextIndexRoute =
   ApiTorghutMarketContextIndexRouteImport.update({
     id: '/api/torghut/market-context/',
@@ -329,11 +284,6 @@ const ApiTorghutMarketContextIndexRoute =
 const OpenaiV1ChatCompletionsRoute = OpenaiV1ChatCompletionsRouteImport.update({
   id: '/openai/v1/chat/completions',
   path: '/openai/v1/chat/completions',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiWhitepapersRunIdPdfRoute = ApiWhitepapersRunIdPdfRouteImport.update({
-  id: '/api/whitepapers/$runId/pdf',
-  path: '/api/whitepapers/$runId/pdf',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiTorghutTradingSummaryRoute =
@@ -659,7 +609,6 @@ export interface FileRoutesByFullPath {
   '/torghut/trading': typeof TorghutTradingRoute
   '/torghut/visuals': typeof TorghutVisualsRoute
   '/atlas/': typeof AtlasIndexRoute
-  '/library/': typeof LibraryIndexRoute
   '/terminals/': typeof TerminalsIndexRoute
   '/api/atlas/ast': typeof ApiAtlasAstRoute
   '/api/atlas/file': typeof ApiAtlasFileRoute
@@ -669,15 +618,10 @@ export interface FileRoutesByFullPath {
   '/api/github/pulls': typeof ApiGithubPullsRouteWithChildren
   '/api/terminals/$sessionId': typeof ApiTerminalsSessionIdRouteWithChildren
   '/api/torghut/symbols': typeof ApiTorghutSymbolsRouteWithChildren
-  '/api/whitepapers/search': typeof ApiWhitepapersSearchRoute
-  '/library/whitepapers/$runId': typeof LibraryWhitepapersRunIdRoute
-  '/library/whitepapers/search': typeof LibraryWhitepapersSearchRoute
   '/openai/v1/models': typeof OpenaiV1ModelsRoute
   '/terminals/$sessionId/fullscreen': typeof TerminalsSessionIdFullscreenRoute
   '/torghut/control-plane/simulation': typeof TorghutControlPlaneSimulationRoute
-  '/api/whitepapers/': typeof ApiWhitepapersIndexRoute
   '/github/pulls/': typeof GithubPullsIndexRoute
-  '/library/whitepapers/': typeof LibraryWhitepapersIndexRoute
   '/terminals/$sessionId/': typeof TerminalsSessionIdIndexRoute
   '/api/terminals/$sessionId/delete': typeof ApiTerminalsSessionIdDeleteRoute
   '/api/terminals/$sessionId/input': typeof ApiTerminalsSessionIdInputRoute
@@ -703,10 +647,8 @@ export interface FileRoutesByFullPath {
   '/api/torghut/trading/executions': typeof ApiTorghutTradingExecutionsRoute
   '/api/torghut/trading/strategies': typeof ApiTorghutTradingStrategiesRoute
   '/api/torghut/trading/summary': typeof ApiTorghutTradingSummaryRoute
-  '/api/whitepapers/$runId/pdf': typeof ApiWhitepapersRunIdPdfRoute
   '/openai/v1/chat/completions': typeof OpenaiV1ChatCompletionsRoute
   '/api/torghut/market-context/': typeof ApiTorghutMarketContextIndexRoute
-  '/api/whitepapers/$runId/': typeof ApiWhitepapersRunIdIndexRoute
   '/api/openwebui/rich-ui/render/$renderId': typeof ApiOpenwebuiRichUiRenderRenderIdRoute
   '/api/torghut/decision-engine/runs/$id': typeof ApiTorghutDecisionEngineRunsIdRoute
   '/api/torghut/market-context/providers/news': typeof ApiTorghutMarketContextProvidersNewsRoute
@@ -755,7 +697,6 @@ export interface FileRoutesByTo {
   '/torghut/trading': typeof TorghutTradingRoute
   '/torghut/visuals': typeof TorghutVisualsRoute
   '/atlas': typeof AtlasIndexRoute
-  '/library': typeof LibraryIndexRoute
   '/terminals': typeof TerminalsIndexRoute
   '/api/atlas/ast': typeof ApiAtlasAstRoute
   '/api/atlas/file': typeof ApiAtlasFileRoute
@@ -765,15 +706,10 @@ export interface FileRoutesByTo {
   '/api/github/pulls': typeof ApiGithubPullsRouteWithChildren
   '/api/terminals/$sessionId': typeof ApiTerminalsSessionIdRouteWithChildren
   '/api/torghut/symbols': typeof ApiTorghutSymbolsRouteWithChildren
-  '/api/whitepapers/search': typeof ApiWhitepapersSearchRoute
-  '/library/whitepapers/$runId': typeof LibraryWhitepapersRunIdRoute
-  '/library/whitepapers/search': typeof LibraryWhitepapersSearchRoute
   '/openai/v1/models': typeof OpenaiV1ModelsRoute
   '/terminals/$sessionId/fullscreen': typeof TerminalsSessionIdFullscreenRoute
   '/torghut/control-plane/simulation': typeof TorghutControlPlaneSimulationRoute
-  '/api/whitepapers': typeof ApiWhitepapersIndexRoute
   '/github/pulls': typeof GithubPullsIndexRoute
-  '/library/whitepapers': typeof LibraryWhitepapersIndexRoute
   '/terminals/$sessionId': typeof TerminalsSessionIdIndexRoute
   '/api/terminals/$sessionId/delete': typeof ApiTerminalsSessionIdDeleteRoute
   '/api/terminals/$sessionId/input': typeof ApiTerminalsSessionIdInputRoute
@@ -799,10 +735,8 @@ export interface FileRoutesByTo {
   '/api/torghut/trading/executions': typeof ApiTorghutTradingExecutionsRoute
   '/api/torghut/trading/strategies': typeof ApiTorghutTradingStrategiesRoute
   '/api/torghut/trading/summary': typeof ApiTorghutTradingSummaryRoute
-  '/api/whitepapers/$runId/pdf': typeof ApiWhitepapersRunIdPdfRoute
   '/openai/v1/chat/completions': typeof OpenaiV1ChatCompletionsRoute
   '/api/torghut/market-context': typeof ApiTorghutMarketContextIndexRoute
-  '/api/whitepapers/$runId': typeof ApiWhitepapersRunIdIndexRoute
   '/api/openwebui/rich-ui/render/$renderId': typeof ApiOpenwebuiRichUiRenderRenderIdRoute
   '/api/torghut/decision-engine/runs/$id': typeof ApiTorghutDecisionEngineRunsIdRoute
   '/api/torghut/market-context/providers/news': typeof ApiTorghutMarketContextProvidersNewsRoute
@@ -854,7 +788,6 @@ export interface FileRoutesById {
   '/torghut/trading': typeof TorghutTradingRoute
   '/torghut/visuals': typeof TorghutVisualsRoute
   '/atlas/': typeof AtlasIndexRoute
-  '/library/': typeof LibraryIndexRoute
   '/terminals/': typeof TerminalsIndexRoute
   '/api/atlas/ast': typeof ApiAtlasAstRoute
   '/api/atlas/file': typeof ApiAtlasFileRoute
@@ -864,15 +797,10 @@ export interface FileRoutesById {
   '/api/github/pulls': typeof ApiGithubPullsRouteWithChildren
   '/api/terminals/$sessionId': typeof ApiTerminalsSessionIdRouteWithChildren
   '/api/torghut/symbols': typeof ApiTorghutSymbolsRouteWithChildren
-  '/api/whitepapers/search': typeof ApiWhitepapersSearchRoute
-  '/library/whitepapers/$runId': typeof LibraryWhitepapersRunIdRoute
-  '/library/whitepapers/search': typeof LibraryWhitepapersSearchRoute
   '/openai/v1/models': typeof OpenaiV1ModelsRoute
   '/terminals/$sessionId/fullscreen': typeof TerminalsSessionIdFullscreenRoute
   '/torghut/control-plane/simulation': typeof TorghutControlPlaneSimulationRoute
-  '/api/whitepapers/': typeof ApiWhitepapersIndexRoute
   '/github/pulls/': typeof GithubPullsIndexRoute
-  '/library/whitepapers/': typeof LibraryWhitepapersIndexRoute
   '/terminals/$sessionId/': typeof TerminalsSessionIdIndexRoute
   '/api/terminals/$sessionId/delete': typeof ApiTerminalsSessionIdDeleteRoute
   '/api/terminals/$sessionId/input': typeof ApiTerminalsSessionIdInputRoute
@@ -898,10 +826,8 @@ export interface FileRoutesById {
   '/api/torghut/trading/executions': typeof ApiTorghutTradingExecutionsRoute
   '/api/torghut/trading/strategies': typeof ApiTorghutTradingStrategiesRoute
   '/api/torghut/trading/summary': typeof ApiTorghutTradingSummaryRoute
-  '/api/whitepapers/$runId/pdf': typeof ApiWhitepapersRunIdPdfRoute
   '/openai/v1/chat/completions': typeof OpenaiV1ChatCompletionsRoute
   '/api/torghut/market-context/': typeof ApiTorghutMarketContextIndexRoute
-  '/api/whitepapers/$runId/': typeof ApiWhitepapersRunIdIndexRoute
   '/api/openwebui/rich-ui/render/$renderId': typeof ApiOpenwebuiRichUiRenderRenderIdRoute
   '/api/torghut/decision-engine/runs/$id': typeof ApiTorghutDecisionEngineRunsIdRoute
   '/api/torghut/market-context/providers/news': typeof ApiTorghutMarketContextProvidersNewsRoute
@@ -954,7 +880,6 @@ export interface FileRouteTypes {
     | '/torghut/trading'
     | '/torghut/visuals'
     | '/atlas/'
-    | '/library/'
     | '/terminals/'
     | '/api/atlas/ast'
     | '/api/atlas/file'
@@ -964,15 +889,10 @@ export interface FileRouteTypes {
     | '/api/github/pulls'
     | '/api/terminals/$sessionId'
     | '/api/torghut/symbols'
-    | '/api/whitepapers/search'
-    | '/library/whitepapers/$runId'
-    | '/library/whitepapers/search'
     | '/openai/v1/models'
     | '/terminals/$sessionId/fullscreen'
     | '/torghut/control-plane/simulation'
-    | '/api/whitepapers/'
     | '/github/pulls/'
-    | '/library/whitepapers/'
     | '/terminals/$sessionId/'
     | '/api/terminals/$sessionId/delete'
     | '/api/terminals/$sessionId/input'
@@ -998,10 +918,8 @@ export interface FileRouteTypes {
     | '/api/torghut/trading/executions'
     | '/api/torghut/trading/strategies'
     | '/api/torghut/trading/summary'
-    | '/api/whitepapers/$runId/pdf'
     | '/openai/v1/chat/completions'
     | '/api/torghut/market-context/'
-    | '/api/whitepapers/$runId/'
     | '/api/openwebui/rich-ui/render/$renderId'
     | '/api/torghut/decision-engine/runs/$id'
     | '/api/torghut/market-context/providers/news'
@@ -1050,7 +968,6 @@ export interface FileRouteTypes {
     | '/torghut/trading'
     | '/torghut/visuals'
     | '/atlas'
-    | '/library'
     | '/terminals'
     | '/api/atlas/ast'
     | '/api/atlas/file'
@@ -1060,15 +977,10 @@ export interface FileRouteTypes {
     | '/api/github/pulls'
     | '/api/terminals/$sessionId'
     | '/api/torghut/symbols'
-    | '/api/whitepapers/search'
-    | '/library/whitepapers/$runId'
-    | '/library/whitepapers/search'
     | '/openai/v1/models'
     | '/terminals/$sessionId/fullscreen'
     | '/torghut/control-plane/simulation'
-    | '/api/whitepapers'
     | '/github/pulls'
-    | '/library/whitepapers'
     | '/terminals/$sessionId'
     | '/api/terminals/$sessionId/delete'
     | '/api/terminals/$sessionId/input'
@@ -1094,10 +1006,8 @@ export interface FileRouteTypes {
     | '/api/torghut/trading/executions'
     | '/api/torghut/trading/strategies'
     | '/api/torghut/trading/summary'
-    | '/api/whitepapers/$runId/pdf'
     | '/openai/v1/chat/completions'
     | '/api/torghut/market-context'
-    | '/api/whitepapers/$runId'
     | '/api/openwebui/rich-ui/render/$renderId'
     | '/api/torghut/decision-engine/runs/$id'
     | '/api/torghut/market-context/providers/news'
@@ -1148,7 +1058,6 @@ export interface FileRouteTypes {
     | '/torghut/trading'
     | '/torghut/visuals'
     | '/atlas/'
-    | '/library/'
     | '/terminals/'
     | '/api/atlas/ast'
     | '/api/atlas/file'
@@ -1158,15 +1067,10 @@ export interface FileRouteTypes {
     | '/api/github/pulls'
     | '/api/terminals/$sessionId'
     | '/api/torghut/symbols'
-    | '/api/whitepapers/search'
-    | '/library/whitepapers/$runId'
-    | '/library/whitepapers/search'
     | '/openai/v1/models'
     | '/terminals/$sessionId/fullscreen'
     | '/torghut/control-plane/simulation'
-    | '/api/whitepapers/'
     | '/github/pulls/'
-    | '/library/whitepapers/'
     | '/terminals/$sessionId/'
     | '/api/terminals/$sessionId/delete'
     | '/api/terminals/$sessionId/input'
@@ -1192,10 +1096,8 @@ export interface FileRouteTypes {
     | '/api/torghut/trading/executions'
     | '/api/torghut/trading/strategies'
     | '/api/torghut/trading/summary'
-    | '/api/whitepapers/$runId/pdf'
     | '/openai/v1/chat/completions'
     | '/api/torghut/market-context/'
-    | '/api/whitepapers/$runId/'
     | '/api/openwebui/rich-ui/render/$renderId'
     | '/api/torghut/decision-engine/runs/$id'
     | '/api/torghut/market-context/providers/news'
@@ -1247,7 +1149,6 @@ export interface RootRouteChildren {
   TorghutTradingRoute: typeof TorghutTradingRoute
   TorghutVisualsRoute: typeof TorghutVisualsRoute
   AtlasIndexRoute: typeof AtlasIndexRoute
-  LibraryIndexRoute: typeof LibraryIndexRoute
   TerminalsIndexRoute: typeof TerminalsIndexRoute
   ApiAtlasAstRoute: typeof ApiAtlasAstRoute
   ApiAtlasFileRoute: typeof ApiAtlasFileRoute
@@ -1256,12 +1157,7 @@ export interface RootRouteChildren {
   ApiGithubIssuesRoute: typeof ApiGithubIssuesRoute
   ApiGithubPullsRoute: typeof ApiGithubPullsRouteWithChildren
   ApiTorghutSymbolsRoute: typeof ApiTorghutSymbolsRouteWithChildren
-  ApiWhitepapersSearchRoute: typeof ApiWhitepapersSearchRoute
-  LibraryWhitepapersRunIdRoute: typeof LibraryWhitepapersRunIdRoute
-  LibraryWhitepapersSearchRoute: typeof LibraryWhitepapersSearchRoute
   OpenaiV1ModelsRoute: typeof OpenaiV1ModelsRoute
-  ApiWhitepapersIndexRoute: typeof ApiWhitepapersIndexRoute
-  LibraryWhitepapersIndexRoute: typeof LibraryWhitepapersIndexRoute
   ApiTorghutDecisionEngineRunsRoute: typeof ApiTorghutDecisionEngineRunsRouteWithChildren
   ApiTorghutDecisionEngineStreamRoute: typeof ApiTorghutDecisionEngineStreamRoute
   ApiTorghutMarketContextHealthRoute: typeof ApiTorghutMarketContextHealthRoute
@@ -1278,10 +1174,8 @@ export interface RootRouteChildren {
   ApiTorghutTradingExecutionsRoute: typeof ApiTorghutTradingExecutionsRoute
   ApiTorghutTradingStrategiesRoute: typeof ApiTorghutTradingStrategiesRoute
   ApiTorghutTradingSummaryRoute: typeof ApiTorghutTradingSummaryRoute
-  ApiWhitepapersRunIdPdfRoute: typeof ApiWhitepapersRunIdPdfRoute
   OpenaiV1ChatCompletionsRoute: typeof OpenaiV1ChatCompletionsRoute
   ApiTorghutMarketContextIndexRoute: typeof ApiTorghutMarketContextIndexRoute
-  ApiWhitepapersRunIdIndexRoute: typeof ApiWhitepapersRunIdIndexRoute
   ApiOpenwebuiRichUiRenderRenderIdRoute: typeof ApiOpenwebuiRichUiRenderRenderIdRoute
   ApiTorghutMarketContextProvidersNewsRoute: typeof ApiTorghutMarketContextProvidersNewsRoute
   ApiTorghutMarketContextRunsRequestIdRoute: typeof ApiTorghutMarketContextRunsRequestIdRoute
@@ -1332,13 +1226,6 @@ declare module '@tanstack/react-router' {
       path: '/terminals'
       fullPath: '/terminals/'
       preLoaderRoute: typeof TerminalsIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/library/': {
-      id: '/library/'
-      path: '/library'
-      fullPath: '/library/'
-      preLoaderRoute: typeof LibraryIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/atlas/': {
@@ -1467,26 +1354,12 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof TerminalsSessionIdIndexRouteImport
       parentRoute: typeof TerminalsSessionIdRoute
     }
-    '/library/whitepapers/': {
-      id: '/library/whitepapers/'
-      path: '/library/whitepapers'
-      fullPath: '/library/whitepapers/'
-      preLoaderRoute: typeof LibraryWhitepapersIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/github/pulls/': {
       id: '/github/pulls/'
       path: '/'
       fullPath: '/github/pulls/'
       preLoaderRoute: typeof GithubPullsIndexRouteImport
       parentRoute: typeof GithubPullsRoute
-    }
-    '/api/whitepapers/': {
-      id: '/api/whitepapers/'
-      path: '/api/whitepapers'
-      fullPath: '/api/whitepapers/'
-      preLoaderRoute: typeof ApiWhitepapersIndexRouteImport
-      parentRoute: typeof rootRouteImport
     }
     '/torghut/control-plane/simulation': {
       id: '/torghut/control-plane/simulation'
@@ -1507,27 +1380,6 @@ declare module '@tanstack/react-router' {
       path: '/openai/v1/models'
       fullPath: '/openai/v1/models'
       preLoaderRoute: typeof OpenaiV1ModelsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/library/whitepapers/search': {
-      id: '/library/whitepapers/search'
-      path: '/library/whitepapers/search'
-      fullPath: '/library/whitepapers/search'
-      preLoaderRoute: typeof LibraryWhitepapersSearchRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/library/whitepapers/$runId': {
-      id: '/library/whitepapers/$runId'
-      path: '/library/whitepapers/$runId'
-      fullPath: '/library/whitepapers/$runId'
-      preLoaderRoute: typeof LibraryWhitepapersRunIdRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/whitepapers/search': {
-      id: '/api/whitepapers/search'
-      path: '/api/whitepapers/search'
-      fullPath: '/api/whitepapers/search'
-      preLoaderRoute: typeof ApiWhitepapersSearchRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/torghut/symbols': {
@@ -1586,13 +1438,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAtlasAstRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/api/whitepapers/$runId/': {
-      id: '/api/whitepapers/$runId/'
-      path: '/api/whitepapers/$runId'
-      fullPath: '/api/whitepapers/$runId/'
-      preLoaderRoute: typeof ApiWhitepapersRunIdIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/api/torghut/market-context/': {
       id: '/api/torghut/market-context/'
       path: '/api/torghut/market-context'
@@ -1605,13 +1450,6 @@ declare module '@tanstack/react-router' {
       path: '/openai/v1/chat/completions'
       fullPath: '/openai/v1/chat/completions'
       preLoaderRoute: typeof OpenaiV1ChatCompletionsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/whitepapers/$runId/pdf': {
-      id: '/api/whitepapers/$runId/pdf'
-      path: '/api/whitepapers/$runId/pdf'
-      fullPath: '/api/whitepapers/$runId/pdf'
-      preLoaderRoute: typeof ApiWhitepapersRunIdPdfRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/torghut/trading/summary': {
@@ -2188,7 +2026,6 @@ const rootRouteChildren: RootRouteChildren = {
   TorghutTradingRoute: TorghutTradingRoute,
   TorghutVisualsRoute: TorghutVisualsRoute,
   AtlasIndexRoute: AtlasIndexRoute,
-  LibraryIndexRoute: LibraryIndexRoute,
   TerminalsIndexRoute: TerminalsIndexRoute,
   ApiAtlasAstRoute: ApiAtlasAstRoute,
   ApiAtlasFileRoute: ApiAtlasFileRoute,
@@ -2197,12 +2034,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiGithubIssuesRoute: ApiGithubIssuesRoute,
   ApiGithubPullsRoute: ApiGithubPullsRouteWithChildren,
   ApiTorghutSymbolsRoute: ApiTorghutSymbolsRouteWithChildren,
-  ApiWhitepapersSearchRoute: ApiWhitepapersSearchRoute,
-  LibraryWhitepapersRunIdRoute: LibraryWhitepapersRunIdRoute,
-  LibraryWhitepapersSearchRoute: LibraryWhitepapersSearchRoute,
   OpenaiV1ModelsRoute: OpenaiV1ModelsRoute,
-  ApiWhitepapersIndexRoute: ApiWhitepapersIndexRoute,
-  LibraryWhitepapersIndexRoute: LibraryWhitepapersIndexRoute,
   ApiTorghutDecisionEngineRunsRoute:
     ApiTorghutDecisionEngineRunsRouteWithChildren,
   ApiTorghutDecisionEngineStreamRoute: ApiTorghutDecisionEngineStreamRoute,
@@ -2221,10 +2053,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiTorghutTradingExecutionsRoute: ApiTorghutTradingExecutionsRoute,
   ApiTorghutTradingStrategiesRoute: ApiTorghutTradingStrategiesRoute,
   ApiTorghutTradingSummaryRoute: ApiTorghutTradingSummaryRoute,
-  ApiWhitepapersRunIdPdfRoute: ApiWhitepapersRunIdPdfRoute,
   OpenaiV1ChatCompletionsRoute: OpenaiV1ChatCompletionsRoute,
   ApiTorghutMarketContextIndexRoute: ApiTorghutMarketContextIndexRoute,
-  ApiWhitepapersRunIdIndexRoute: ApiWhitepapersRunIdIndexRoute,
   ApiOpenwebuiRichUiRenderRenderIdRoute: ApiOpenwebuiRichUiRenderRenderIdRoute,
   ApiTorghutMarketContextProvidersNewsRoute:
     ApiTorghutMarketContextProvidersNewsRoute,
