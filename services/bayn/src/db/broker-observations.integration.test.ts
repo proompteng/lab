@@ -94,7 +94,7 @@ const cacheReadFixture = (sql: PgClient.PgClient) => {
   const store = observationStore(sql, {
     cache: {
       ...cache,
-      get: (key) => Effect.sync(() => reads++).pipe(Effect.andThen(cache.get(key))),
+      getVersioned: (key, version) => Effect.sync(() => reads++).pipe(Effect.andThen(cache.getVersioned(key, version))),
     },
   })
   return { store, reads: () => reads }
@@ -567,7 +567,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const first = yield* claim(store)
       yield* advanceToTicket(first)
-      expect(yield* store.publish(first, snapshot(first), 0)).toBe(true)
+      expect(yield* store.publish(first, snapshot(first), 0)).toBeDefined()
       expect(yield* store.readState).toEqual(observedBrokerState(snapshot(first)))
 
       // The complete provider history has already been read; ingress arrives before its SQL publication.
@@ -577,14 +577,14 @@ describePostgres('Durable per-account broker observations', () => {
       const receipt = sourceEvent('d'.repeat(64), utcInstantFromEpochMillis(Date.parse(first.startedAt) - 10_000))
       expect(yield* store.recordNotification(receipt)).toEqual({ covered: false })
       expect(yield* store.isSessionBoundaryCovered(receipt.session.sessionId)).toBe(false)
-      expect(yield* store.publish(second, capturedBeforeNotification, 0)).toBe(false)
+      expect(yield* store.publish(second, capturedBeforeNotification, 0)).toBeUndefined()
       expect(Result.isFailure(yield* store.readState.pipe(Effect.result))).toBe(true)
       expect(Result.isFailure(yield* store.read.pipe(Effect.result))).toBe(true)
       yield* store.failed(second, 0)
 
       const next = yield* claim(store)
       yield* advanceToTicket(next)
-      expect(yield* store.publish(next, snapshot(next), 0)).toBe(true)
+      expect(yield* store.publish(next, snapshot(next), 0)).toBeDefined()
       expect(yield* store.isSessionBoundaryCovered(receipt.session.sessionId)).toBe(false)
       yield* (yield* store.readForReconciliation).complete
       expect(yield* store.isSessionBoundaryCovered(receipt.session.sessionId)).toBe(true)
@@ -614,7 +614,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const ticket = yield* claim(store)
       yield* advanceToTicket(ticket)
-      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
       const foreign = observationStore(sql, { account: 'another-account' })
       expect(yield* foreign.recordNotification(receipt)).toEqual({ covered: false })
       expect(yield* store.readState).toEqual(observedBrokerState(snapshot(ticket)))
@@ -634,7 +634,7 @@ describePostgres('Durable per-account broker observations', () => {
       expect(yield* store.recordNotification(firstBoundary)).toEqual({ covered: false })
       const first = yield* claim(store)
       yield* advanceToTicket(first)
-      expect(yield* store.publish(first, snapshot(first), 0)).toBe(true)
+      expect(yield* store.publish(first, snapshot(first), 0)).toBeDefined()
 
       const firstRead = yield* store.readForReconciliation
       const staleCompletion = firstRead.complete
@@ -649,7 +649,7 @@ describePostgres('Durable per-account broker observations', () => {
 
       const replacement = yield* claim(store)
       yield* advanceToTicket(replacement)
-      expect(yield* store.publish(replacement, snapshot(replacement), 0)).toBe(true)
+      expect(yield* store.publish(replacement, snapshot(replacement), 0)).toBeDefined()
       const replacementRead = yield* store.readForReconciliation
       expect(yield* store.isSessionBoundaryCovered(replacementBoundary.session.sessionId)).toBe(false)
       yield* replacementRead.complete
@@ -661,7 +661,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* predecessor.activate(0)
       const published = yield* claim(predecessor)
       yield* advanceToTicket(published)
-      expect(yield* predecessor.publish(published, snapshot(published), 0)).toBe(true)
+      expect(yield* predecessor.publish(published, snapshot(published), 0)).toBeDefined()
 
       const stale = yield* claim(predecessor)
       yield* advanceToTicket(stale)
@@ -678,12 +678,12 @@ describePostgres('Durable per-account broker observations', () => {
             WHERE account_id = ${accountId}`,
       ).toEqual([{ source_revision: revision, available: false, generation: stale.generation + 1 }])
       expect(Result.isFailure(yield* predecessor.readState.pipe(Effect.result))).toBe(true)
-      expect(yield* predecessor.publish(stale, snapshot(stale), 0)).toBe(false)
+      expect(yield* predecessor.publish(stale, snapshot(stale), 0)).toBeUndefined()
 
       yield* successor.activate(0)
       const recovered = yield* claim(successor)
       yield* advanceToTicket(recovered)
-      expect(yield* successor.publish(recovered, snapshot(recovered), 0)).toBe(true)
+      expect(yield* successor.publish(recovered, snapshot(recovered), 0)).toBeDefined()
       expect(yield* successor.isNotificationCovered(successorNotification.eventId)).toBe(true)
       expect(yield* successor.readState).toEqual(observedBrokerState(snapshot(recovered)))
     }))
@@ -704,7 +704,7 @@ describePostgres('Durable per-account broker observations', () => {
       expect(yield* successor.recordNotification(successorNotification)).toEqual({ covered: false })
       const [{ generation }] = yield* sql`SELECT generation FROM broker_observations WHERE account_id = ${accountId}`
       expect(generation).toBe(inFlight.generation + 1)
-      expect(yield* predecessor.publish(inFlight, snapshot(inFlight), 0)).toBe(false)
+      expect(yield* predecessor.publish(inFlight, snapshot(inFlight), 0)).toBeUndefined()
       expect(yield* successor.recordNotification(successorNotification)).toEqual({ covered: false })
       expect(yield* sql`SELECT generation FROM broker_observations WHERE account_id = ${accountId}`).toEqual([
         { generation },
@@ -865,7 +865,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const published = yield* claim(store)
       yield* advanceToTicket(published)
-      expect(yield* store.publish(published, snapshot(published), 0)).toBe(true)
+      expect(yield* store.publish(published, snapshot(published), 0)).toBeDefined()
 
       const inFlight = yield* claim(store)
       yield* advanceToTicket(inFlight)
@@ -901,7 +901,7 @@ describePostgres('Durable per-account broker observations', () => {
         expect(replayed).toEqual(revoked)
       }
 
-      expect(yield* store.publish(inFlight, snapshot(inFlight), 0)).toBe(false)
+      expect(yield* store.publish(inFlight, snapshot(inFlight), 0)).toBeUndefined()
       yield* staleReconciliation.complete
       const [final] = yield* sql<{ reconciled: boolean }>`SELECT
           financial_reconciliation_fence_at IS NOT NULL AS reconciled
@@ -1157,7 +1157,7 @@ describePostgres('Durable per-account broker observations', () => {
       )
       const published = yield* claim(store)
       yield* advanceToTicket(published)
-      expect(yield* store.publish(published, snapshot(published), 0)).toBe(true)
+      expect(yield* store.publish(published, snapshot(published), 0)).toBeDefined()
 
       const [before] = yield* sql<{ generation: number }>`SELECT generation FROM broker_observations
           WHERE account_id = ${accountId}`
@@ -1213,7 +1213,7 @@ describePostgres('Durable per-account broker observations', () => {
       accepted<BrokerActivityReceipt>(yield* store.recordActivity(original, projectBrokerActivity(original)))
       const published = yield* claim(store)
       yield* advanceToTicket(published)
-      expect(yield* store.publish(published, snapshot(published), 0)).toBe(true)
+      expect(yield* store.publish(published, snapshot(published), 0)).toBeDefined()
       const [before] = yield* sql<{ generation: number }>`SELECT generation FROM broker_observations
           WHERE account_id = ${accountId}`
       if (before === undefined) throw new Error('Missing broker observation owner')
@@ -1294,7 +1294,7 @@ describePostgres('Durable per-account broker observations', () => {
       )
       const published = yield* claim(store)
       yield* advanceToTicket(published)
-      expect(yield* store.publish(published, snapshot(published), 0)).toBe(true)
+      expect(yield* store.publish(published, snapshot(published), 0)).toBeDefined()
       const [before] = yield* sql<{ generation: number }>`SELECT generation FROM broker_observations
           WHERE account_id = ${accountId}`
       if (before === undefined) throw new Error('Missing broker observation owner')
@@ -1615,7 +1615,7 @@ describePostgres('Durable per-account broker observations', () => {
             ticket,
             15_000,
           )
-          expect(yield* successor.publish(ticket, captured, quotaDeadlineMs)).toBe(true)
+          expect(yield* successor.publish(ticket, captured, quotaDeadlineMs)).toBeDefined()
           return { ticket, activityState, captured }
         })
 
@@ -2070,7 +2070,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const ticket = yield* claim(store)
       yield* advanceToTicket(ticket)
-      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
       expect(yield* store.isNotificationCovered(covered.eventId)).toBe(true)
       const coveredReceipt = {
         _tag: 'CanonicallyCovered',
@@ -2094,7 +2094,7 @@ describePostgres('Durable per-account broker observations', () => {
 
       const recovery = yield* claim(store)
       yield* advanceToTicket(recovery)
-      expect(yield* store.publish(recovery, snapshot(recovery), 0)).toBe(true)
+      expect(yield* store.publish(recovery, snapshot(recovery), 0)).toBeDefined()
       expect(yield* store.isNotificationCovered(invalid.eventId)).toBe(true)
       expect(yield* store.hasSessionProjectionGap(poisonedSession)).toBe(true)
       yield* (yield* store.readForReconciliation).complete
@@ -2110,7 +2110,7 @@ describePostgres('Durable per-account broker observations', () => {
       })
       const secondRecovery = yield* claim(store)
       yield* advanceToTicket(secondRecovery)
-      expect(yield* store.publish(secondRecovery, snapshot(secondRecovery), 0)).toBe(true)
+      expect(yield* store.publish(secondRecovery, snapshot(secondRecovery), 0)).toBeDefined()
       yield* (yield* store.readForReconciliation).complete
       expect(yield* store.hasSessionProjectionGap(poisonedSession)).toBe(true)
       expect(yield* store.hasSessionProjectionGap('replacement-session')).toBe(false)
@@ -2144,7 +2144,7 @@ describePostgres('Durable per-account broker observations', () => {
 
       const ticket = yield* claim(store)
       yield* advanceToTicket(ticket)
-      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
       yield* (yield* store.readForReconciliation).complete
       expect(yield* store.hasSessionProjectionGap(missingSession)).toBe(true)
       expect(yield* store.hasSessionProjectionGap('replacement-session')).toBe(false)
@@ -2340,7 +2340,7 @@ describePostgres('Durable per-account broker observations', () => {
           if (admitted.status !== BrokerObservationClaimStatus.Reserved)
             throw new Error('Original mutation deadline did not admit its capture')
           yield* advanceToTicket(admitted.ticket)
-          expect(yield* store.publish(admitted.ticket, snapshot(admitted.ticket), 0)).toBe(true)
+          expect(yield* store.publish(admitted.ticket, snapshot(admitted.ticket), 0)).toBeDefined()
           expect(yield* store.readState).toEqual(observedBrokerState(snapshot(admitted.ticket)))
           expect(
             yield* sql`SELECT capture_id FROM broker_observation_captures WHERE account_id = ${accountId}`,
@@ -2394,7 +2394,7 @@ describePostgres('Durable per-account broker observations', () => {
       if (captured.status !== BrokerObservationClaimStatus.Reserved) throw new Error('Missing capture')
       yield* advanceToTicket(captured.ticket)
       yield* store.invalidate
-      expect(yield* store.publish(captured.ticket, snapshot(captured.ticket), 0)).toBe(false)
+      expect(yield* store.publish(captured.ticket, snapshot(captured.ticket), 0)).toBeUndefined()
       yield* store.failed(captured.ticket, 0)
       const successor = yield* store.begin(randomUUID(), reservedUntil)
       expect(successor.status).toBe(BrokerObservationClaimStatus.Reserved)
@@ -2414,7 +2414,7 @@ describePostgres('Durable per-account broker observations', () => {
       if (captured.status !== BrokerObservationClaimStatus.Reserved) throw new Error('Missing capture')
       yield* advanceToTicket(captured.ticket)
       const measuredUntil = reservedUntil - 120000
-      expect(yield* store.publish(captured.ticket, snapshot(captured.ticket), measuredUntil)).toBe(true)
+      expect(yield* store.publish(captured.ticket, snapshot(captured.ticket), measuredUntil)).toBeDefined()
       expect(yield* store.begin(captureId, reservedUntil)).toEqual({
         status: BrokerObservationClaimStatus.AlreadyClaimed,
         nextPollNotBeforeMs: measuredUntil,
@@ -2432,7 +2432,7 @@ describePostgres('Durable per-account broker observations', () => {
       expect(Result.isFailure(yield* store.read.pipe(Effect.result))).toBe(true)
       const ticket = yield* claim(store)
       yield* advanceToTicket(ticket)
-      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
       const restarted = observationStore(sql)
       expect(yield* restarted.read).toEqual(snapshot(ticket))
       expect(Result.getOrThrow(canonicalHashV1Result(yield* restarted.read))).toBe(
@@ -2447,7 +2447,7 @@ describePostgres('Durable per-account broker observations', () => {
       const held = yield* claim(store)
       yield* advanceToTicket(held)
       const pending = { ...snapshot(held), pendingCashFeeCount: 2 }
-      expect(yield* store.publish(held, pending, 0)).toBe(true)
+      expect(yield* store.publish(held, pending, 0)).toBeDefined()
       const restarted = observationStore(sql)
       expect(yield* restarted.readState).toEqual(observedBrokerState(pending))
       const readiness = yield* rolloutReadiness(sql, restarted)
@@ -2473,7 +2473,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const ticket = yield* claim(store)
       yield* advanceToTicket(ticket)
-      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
       const read = yield* store.readForReconciliation
       yield* read.complete
       const { store: reader, reads } = cacheReadFixture(sql)
@@ -2516,7 +2516,7 @@ describePostgres('Durable per-account broker observations', () => {
       expect(yield* reader.isReconciliationCurrent(read.cut, version)).toBe(false)
       const replacement = yield* claim(store)
       yield* advanceToTicket(replacement)
-      expect(yield* store.publish(replacement, { ...snapshot(replacement), pendingCashFeeCount: 1 }, 0)).toBe(true)
+      expect(yield* store.publish(replacement, { ...snapshot(replacement), pendingCashFeeCount: 1 }, 0)).toBeDefined()
       expect(yield* reader.isReconciliationCurrent(read.cut, version)).toBe(false)
       expect(reads()).toBe(0)
     }))
@@ -2526,7 +2526,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const ticket = yield* claim(store)
       yield* advanceToTicket(ticket)
-      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
       const read = yield* store.readForReconciliation
       yield* read.complete
       const { store: reader, reads } = cacheReadFixture(sql)
@@ -2595,7 +2595,7 @@ describePostgres('Durable per-account broker observations', () => {
       const ticket = yield* claim(store)
       yield* advanceToTicket(ticket)
       const value = observedBrokerSnapshotFixture(accountId, ticket.startedAt, '2026-09-29T17:15:20.123456Z')
-      expect(yield* store.publish(ticket, value, 0)).toBe(true)
+      expect(yield* store.publish(ticket, value, 0)).toBeDefined()
       const restarted = observationStore(sql)
       const read = yield* restarted.read
       expect(read).toEqual(value)
@@ -2628,7 +2628,7 @@ describePostgres('Durable per-account broker observations', () => {
         }
         if (change === 'new-ticket') yield* claim(store)
         if (change === 'revision') yield* observationStore(sql, { revision: 'b'.repeat(40) }).activate(0)
-        expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(false)
+        expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeUndefined()
         expect(Result.isFailure(yield* store.read.pipe(Effect.result))).toBe(true)
       }),
   )
@@ -2638,14 +2638,14 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const previous = yield* claim(store)
       yield* advanceToTicket(previous)
-      expect(yield* store.publish(previous, snapshot(previous), 0)).toBe(true)
+      expect(yield* store.publish(previous, snapshot(previous), 0)).toBeDefined()
       const captureId = randomUUID()
       const unfinished = yield* claim(store, captureId)
       yield* advanceToTicket(unfinished)
       expect(Result.isSuccess(yield* store.read.pipe(Effect.result))).toBe(true)
       expect((yield* store.begin(captureId, 0)).status).toBe(BrokerObservationClaimStatus.AlreadyClaimed)
       expect(Result.isFailure(yield* store.read.pipe(Effect.result))).toBe(true)
-      expect(yield* store.publish(unfinished, snapshot(unfinished), 0)).toBe(false)
+      expect(yield* store.publish(unfinished, snapshot(unfinished), 0)).toBeUndefined()
     }))
 
   test('replay preserves a published lost result and cannot invalidate a newer cut', async () =>
@@ -2654,14 +2654,14 @@ describePostgres('Durable per-account broker observations', () => {
       const captureId = randomUUID()
       const published = yield* claim(store, captureId)
       yield* advanceToTicket(published)
-      expect(yield* store.publish(published, snapshot(published), 0)).toBe(true)
+      expect(yield* store.publish(published, snapshot(published), 0)).toBeDefined()
       expect((yield* store.begin(captureId, 0)).status).toBe(BrokerObservationClaimStatus.AlreadyClaimed)
       expect(yield* store.read).toEqual(snapshot(published))
       const oldPending = randomUUID()
       yield* store.begin(oldPending, 0)
       const current = yield* claim(store)
       yield* advanceToTicket(current)
-      expect(yield* store.publish(current, snapshot(current), 0)).toBe(true)
+      expect(yield* store.publish(current, snapshot(current), 0)).toBeDefined()
       expect((yield* store.begin(oldPending, 0)).status).toBe(BrokerObservationClaimStatus.AlreadyClaimed)
       expect(yield* store.read).toEqual(snapshot(current))
     }))
@@ -2671,7 +2671,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const previous = yield* claim(store)
       yield* advanceToTicket(previous)
-      expect(yield* store.publish(previous, snapshot(previous), 0)).toBe(true)
+      expect(yield* store.publish(previous, snapshot(previous), 0)).toBeDefined()
       const reservedUntil = yield* futureQuotaDeadline(sql)
       const captureId = randomUUID()
       const captured = yield* store.begin(captureId, reservedUntil)
@@ -2680,7 +2680,7 @@ describePostgres('Durable per-account broker observations', () => {
       expect(yield* store.read).toEqual(snapshot(previous))
       yield* store.interrupt(captureId)
       expect(Result.isFailure(yield* store.read.pipe(Effect.result))).toBe(true)
-      expect(yield* store.publish(captured.ticket, snapshot(captured.ticket), 0)).toBe(false)
+      expect(yield* store.publish(captured.ticket, snapshot(captured.ticket), 0)).toBeUndefined()
       expect(yield* store.begin(randomUUID(), reservedUntil)).toEqual({
         status: BrokerObservationClaimStatus.QuotaWait,
         nextPollNotBeforeMs: reservedUntil,
@@ -2702,7 +2702,7 @@ describePostgres('Durable per-account broker observations', () => {
         }
         if (change === 'newer-capture' || change === 'newer-revision') current = yield* claim(currentStore)
         yield* advanceToTicket(current)
-        expect(yield* currentStore.publish(current, snapshot(current), 0)).toBe(true)
+        expect(yield* currentStore.publish(current, snapshot(current), 0)).toBeDefined()
         yield* store.interrupt(change === 'unclaimed' ? randomUUID() : captureId)
         expect(yield* currentStore.read).toEqual(snapshot(current))
         expect(yield* currentStore.readState).toEqual(observedBrokerState(snapshot(current)))
@@ -2730,7 +2730,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* store.activate(0)
       const ticket = yield* claim(store)
       yield* advanceToTicket(ticket)
-      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
       // Give all three fixture boundaries the same exact millisecond. Production
       // publication continues to use its own independently recorded timestamps.
       yield* sql`UPDATE broker_observations SET completed_at = ${ticket.startedAt}::timestamptz,
@@ -3021,7 +3021,7 @@ describePostgres('Durable per-account broker observations', () => {
         else yield* successor.interrupt(captureId)
         yield* assertReadiness(store, 503)
         yield* assertReadiness(successor, 503)
-        expect(yield* store.publish(first, snapshot(first), 0)).toBe(false)
+        expect(yield* store.publish(first, snapshot(first), 0)).toBeUndefined()
 
         const next = yield* claim(successor)
         yield* advanceToTicket(next)
@@ -3069,7 +3069,7 @@ describePostgres('Durable per-account broker observations', () => {
       const predecessor = yield* Effect.flip(store.readState)
       expect(predecessor.kind).toBe(BrokerReadErrorKind.Timeout)
       expect(predecessor.observationFailure).toBe('NO_ADMISSIBLE_CUT')
-      expect(yield* store.publish(first, previous, 0)).toBe(false)
+      expect(yield* store.publish(first, previous, 0)).toBeUndefined()
       expect(yield* successor.readState).toEqual(observedBrokerState(current))
 
       yield* advanceToTicket(next, 60_000)
@@ -3163,7 +3163,7 @@ describePostgres('Durable per-account broker observations', () => {
           yield* sql`INSERT INTO mutation_events
         (event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type, request_hash, consistency_delay_ms, occurred_at)
         VALUES (${'4'.repeat(64)}, 'bayn.paper-mutation-event.v1', ${id}, ${id}, 2, 'SUBMIT', ${eventType}, ${'f'.repeat(64)}, 1000, ${at})`
-        expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(true)
+        expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeDefined()
         expect(yield* store.read).toEqual(snapshot(ticket))
         const candidate = '8'.repeat(64)
         yield* reserve(sql, candidate, utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 1))
@@ -3183,7 +3183,8 @@ describePostgres('Durable per-account broker observations', () => {
         yield* sql`INSERT INTO mutation_events
         (event_id, schema_version, mutation_id, intent_id, sequence, operation, event_type, request_hash, consistency_delay_ms, occurred_at)
         VALUES (${'6'.repeat(64)}, 'bayn.paper-mutation-event.v1', ${id}, ${id}, 2, 'SUBMIT', 'SUBMIT_REJECTED', ${'f'.repeat(64)}, 1000, ${at})`
-        expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(ageMs > 1000)
+        const hash = yield* store.publish(ticket, snapshot(ticket), 0)
+        expect(hash !== undefined).toBe(ageMs > 1000)
       }),
   )
   test('a retained fill invalidates the published cut and rejects a late poll', async () =>
@@ -3203,6 +3204,6 @@ describePostgres('Durable per-account broker observations', () => {
         }),
       )
       expect(Result.isFailure(yield* store.read.pipe(Effect.result))).toBe(true)
-      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBe(false)
+      expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeUndefined()
     }))
 })
