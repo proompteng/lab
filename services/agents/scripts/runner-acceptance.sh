@@ -65,7 +65,7 @@ cd "$repository"
 smoke 2>&1 | tee "$output/toolchain.log"
 buf lint --path proto/proompteng/authz --path proto/proompteng/relay 2>&1 | tee "$output/contracts.log"
 bun install --frozen-lockfile --ignore-scripts \
-  --filter @proompteng/source --filter landing --filter @proompteng/backend --filter @proompteng/design
+  --filter @proompteng/source --filter landing --filter @proompteng/design
 # shellcheck disable=SC2016
 bun -e '
   import { createRequire } from "node:module";
