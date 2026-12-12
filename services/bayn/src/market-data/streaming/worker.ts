@@ -8,7 +8,7 @@ import { observeWorkerMemory, RuntimeIsolate, type RuntimeMemorySample } from '.
 import type { LoadedRuntimeConfig } from '../../config/model'
 import type { NativeArrivalEpoch } from './native-arrival'
 import type { NativeArrivalCaptureWindow } from './native-arrival-schedule'
-import type { MarketSources } from './raw-events'
+import { isLiveMarketRoster, type MarketSources } from './raw-events'
 import {
   KafkaMarketFailure,
   type KafkaMarketConfig,
@@ -120,6 +120,12 @@ export const makeThreadedKafkaProjection = (
     }),
 ) =>
   Effect.gen(function* () {
+    if (!isLiveMarketRoster(options.sources))
+      return yield* new KafkaMarketFailure({
+        operation: 'connect',
+        message: 'Invalid live market sources or Alpaca Basic IEX symbol budget exceeded',
+        retryable: false,
+      })
     const memory = yield* observeWorkerMemory(RuntimeIsolate.MarketProjection)
     const changed = yield* Queue.sliding<{ readonly event: MarketChangedWakeup; readonly worker: Worker }>(1)
     const restart = yield* Queue.dropping<void>(1)

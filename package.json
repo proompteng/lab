@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "release:temporal": "bun packages/temporal-bun-sdk/scripts/release.ts",
-    "dev:landing": "bun run --filter landing --filter @proompteng/backend dev",
+    "dev:landing": "bun run --filter landing dev",
     "build:landing": "turbo run build --filter=landing",
     "build:proompteng": "bun run packages/scripts/src/proompteng/build-image.ts",
     "build:reviseur": "bun run --filter reviseur build",

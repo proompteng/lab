@@ -6,6 +6,16 @@ import { MarketCalendarResponseSchema } from './broker/alpaca/model'
 import { normalizeMarketCalendarResult } from './broker/alpaca/normalizers'
 import { equityClockSession, equityDataSession, equityFeatureSegmentStartMs } from './equity-hours'
 import { canonicalHashV1Result } from './hash'
+import { makeCycleExecutionPolicyFromModel } from './cycle/construction'
+import { selectIntradayExecutionSession } from './cycle/runner/calendar-decisions'
+import { OrderSide } from './execution/contracts'
+import { defaultJevProtocolDocument, decodeJevProtocol } from './jev/protocol'
+import { resolveExecutionCycleCloseWindow } from './observe-composition/execution-window'
+import { planNoiseAreaExit } from './strategy/etf-noise-area/exit-plan'
+import { defaultEtfNoiseAreaPolicy } from './strategy/etf-noise-area/policy'
+import { evaluateNoiseAreaCheckpoint, noiseAreaSessionSchedule } from './strategy/etf-noise-area/signals'
+import { makeIntradayAlphaPolicy } from './strategy/intraday-alpha/policy'
+import { makeIntradayAlphaEntryQuery } from './strategy/intraday-alpha/runtime'
 import { marketHoursAreCanonical, executionCloseRecoveryExpiry } from './market-hours'
 import { IsoDateSchema } from './schemas'
 import { checkProperty } from './testing/property-test-support'
@@ -192,6 +202,100 @@ test('property: provider intervals intersect the entitled data interval and pres
         expect(selected.openAt).toBe(at(480))
         expect(selected.closeAt).toBe(at(Math.min(1020, providerClose)))
         expect(selected.openAt >= source.sessionOpenAt && selected.closeAt <= source.sessionCloseAt).toBe(true)
+      },
+    ),
+  )
+})
+
+// Explicit UTC offsets keep the clock oracle independent of the production NY formatter.
+const sessions = [
+  ['2026-03-06', 5, false],
+  ['2026-03-09', 4, false],
+  ['2026-10-30', 4, false],
+  ['2026-11-02', 5, false],
+  ['2026-01-14', 5, false],
+  ['2026-08-19', 4, false],
+  ['2025-07-03', 4, true],
+  ['2026-11-27', 5, true],
+  ['2026-12-24', 5, true],
+] as const
+
+test('property: regular close, not the extended IEX envelope, cuts off entries and forces reduce-only exits', () => {
+  const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+  const policy = makeIntradayAlphaPolicy(protocol)
+  const execution = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
+  if (execution.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3')
+    throw new Error('Expected intraday cycle')
+  const minute = 60_000
+  const iso = (ms: number) => new Date(ms).toISOString()
+  checkProperty(
+    'regular-flat-overnight',
+    fc.property(
+      fc.constantFrom(...sessions),
+      fc.integer({ min: 0, max: 4 * 60 * minute }),
+      fc.constantFrom('LONG' as const, 'SHORT' as const),
+      ([date, offset, halfDay], late, side) => {
+        const hours = calendar(date, halfDay ? '13:00' : '16:00', halfDay ? '1700' : '2000')
+        const sessionDate = Schema.decodeUnknownSync(IsoDateSchema)(date)
+        const midnight = Date.parse(date + 'T00:00:00Z') + offset * 60 * minute
+        const close = midnight + (halfDay ? 13 : 16) * 60 * minute
+        const cutoff = close - 5 * minute
+        const session = hours.providerSessions[0]!
+        const entry = (observedAtMs: number) =>
+          makeIntradayAlphaEntryQuery({ policy, calendar: hours, sessionDate, observedAtMs })
+        expect(selectIntradayExecutionSession(hours, execution, iso(cutoff - 1))).toEqual({
+          date,
+          openAt: iso(midnight + 570 * minute),
+          closeAt: iso(close),
+        })
+        expect(Result.isSuccess(entry(cutoff - 1))).toBe(true)
+        for (const tick of [cutoff, cutoff + late, close - 1, close, close + late]) {
+          const observedAt = iso(tick)
+          expect(selectIntradayExecutionSession(hours, execution, observedAt)).toBeUndefined()
+          expect(Result.isFailure(entry(tick))).toBe(true)
+          const window = Result.getOrThrow(
+            resolveExecutionCycleCloseWindow({
+              executionCalendarSchemaVersion: hours.schemaVersion,
+              executionCloseAt: session.regularCloseAt,
+              observedAt,
+              recoveryExpiresAt: executionCloseRecoveryExpiry(hours, observedAt),
+              sessionCloseStartLeadMs: protocol.flattenBeforeCloseMinutes * minute,
+              sessionCloseSubmitLeadMs: protocol.hardFlatBeforeCloseMinutes * minute,
+            }),
+          )
+          expect(window.startAt).toBe(iso(cutoff))
+          if (tick < close) expect(window.submitCutoffAt).toBe(iso(close))
+        }
+        const schedule = Result.getOrThrow(noiseAreaSessionSchedule(defaultEtfNoiseAreaPolicy, session))
+        expect(schedule.earlyClose).toBe(halfDay)
+        expect(schedule.flattenAt).toBe(iso(close - 2 * minute))
+        expect(schedule.checkpointTimes.length).toBe(halfDay ? 6 : 11)
+        expect(schedule.checkpointTimes.every((t) => Date.parse(t) <= close - 30 * minute)).toBe(true)
+        for (const tick of [close - 2 * minute, close - 1, close + late]) {
+          const input = {
+            policy: defaultEtfNoiseAreaPolicy,
+            symbol: 'QQQ' as const,
+            sessionDate,
+            providerSessions: hours.providerSessions,
+            priorSessions: [],
+            bars: [],
+            checkpointAt: schedule.checkpointTimes.at(-1)!,
+            observedAt: iso(tick),
+          }
+          expect(
+            Result.getOrThrow(evaluateNoiseAreaCheckpoint({ ...input, position: { _tag: 'Flat', entryTaken: false } })),
+          ).toEqual({ _tag: 'NoSignal' })
+          const exit = Result.getOrThrow(evaluateNoiseAreaCheckpoint({ ...input, position: { _tag: 'Holding', side } }))
+          if (exit._tag !== 'TimedFlatten' && exit._tag !== 'TimedHalfDayFlatten')
+            throw new Error('Position left open at flatten deadline')
+          expect(planNoiseAreaExit(exit)).toEqual({
+            symbol: 'QQQ',
+            reduceOnly: true,
+            side: side === 'LONG' ? OrderSide.Sell : OrderSide.Buy,
+            reason: halfDay ? 'TimedHalfDayFlatten' : 'TimedFlatten',
+            flattenAt: iso(close - 2 * minute),
+          })
+        }
       },
     ),
   )

@@ -1,5 +1,4 @@
 export type BrowserSecurityPolicyOptions = {
-  convexUrl?: string
   development: boolean
   previewFrameSource?: string
   tengriPublicUrl?: string
@@ -8,7 +7,6 @@ export type BrowserSecurityPolicyOptions = {
 type SecurityPolicyEnvironment = Readonly<Record<string, string | undefined>>
 
 const DEFAULT_TENGRI_PUBLIC_URL = 'https://tengri.proompteng.ai'
-const DEFAULT_CONVEX_URL = 'https://convex.proompteng.ai'
 const CLOUDFLARE_BEACON_SCRIPT_ORIGIN = 'https://static.cloudflareinsights.com'
 const CLOUDFLARE_BEACON_REPORT_ORIGIN = 'https://cloudflareinsights.com'
 // CSP cannot express the current `tengri-{session}` label prefix. Deployments with a dedicated
@@ -17,7 +15,6 @@ const DEFAULT_TENGRI_PREVIEW_FRAME_SOURCE = 'https://*.proompteng.ai'
 
 export function buildRuntimeContentSecurityPolicy(environment: SecurityPolicyEnvironment = process.env): string {
   return buildContentSecurityPolicy({
-    convexUrl: environment.NEXT_PUBLIC_CONVEX_URL,
     development: environment.NODE_ENV !== 'production',
     previewFrameSource: environment.TENGRI_PREVIEW_FRAME_SOURCE,
     tengriPublicUrl: environment.TENGRI_PUBLIC_URL,
@@ -29,7 +26,6 @@ export function buildContentSecurityPolicy(options: BrowserSecurityPolicyOptions
     ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'"
     : `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' ${CLOUDFLARE_BEACON_SCRIPT_ORIGIN}`
   const gatewayOrigin = configuredOrigin(options.tengriPublicUrl, DEFAULT_TENGRI_PUBLIC_URL, options.development)
-  const convexOrigin = configuredOrigin(options.convexUrl, DEFAULT_CONVEX_URL, options.development)
   const previewFrameSource = configuredFrameSource(
     options.previewFrameSource,
     DEFAULT_TENGRI_PREVIEW_FRAME_SOURCE,
@@ -37,7 +33,6 @@ export function buildContentSecurityPolicy(options: BrowserSecurityPolicyOptions
   )
   const connections = ["'self'"]
   if (gatewayOrigin) connections.push(gatewayOrigin, websocketOrigin(gatewayOrigin))
-  if (convexOrigin) connections.push(convexOrigin, websocketOrigin(convexOrigin))
   if (options.development) {
     connections.push('http://localhost:*', 'http://127.0.0.1:*', 'ws://localhost:*', 'ws://127.0.0.1:*')
   } else {

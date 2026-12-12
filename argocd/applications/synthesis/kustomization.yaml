@@ -11,4 +11,4 @@ resources:
 - networkpolicy.yaml
 images:
 - name: registry.ide-newton.ts.net/lab/synthesis
-  digest: sha256:3f1ae3efcea752053adaa60dda9bde13d644a801c81ca61760a1eab7a307a1e4
+  digest: sha256:0dabfe159a6466a8699fbf7344cb16f2988df8dd087e624a088077fa6c4d4356
