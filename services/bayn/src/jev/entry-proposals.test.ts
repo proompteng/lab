@@ -302,6 +302,7 @@ describe('source-anchored complete entry proposals', () => {
           economics,
           protocol: defaultJevProtocolDocument,
           bidMicros: 100_000_000n,
+          capitalMicros: '100000000000',
         }),
       ).supportBarIds,
     ).toEqual([])
@@ -349,6 +350,7 @@ describe('source-anchored complete entry proposals', () => {
           economics,
           protocol: defaultJevProtocolDocument,
           bidMicros: 100_000_000n,
+          capitalMicros: '100000000000',
         }),
       ).supportBarIds,
     ).toEqual([validChart.bars[0]!.id])

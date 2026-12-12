@@ -74,6 +74,7 @@ const fixture = (
       economics,
       protocol,
       bidMicros: 104_000_000n,
+      capitalMicros: '100000000000',
     }),
   )
   const input = {

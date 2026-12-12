@@ -654,7 +654,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
                 ? 1
                 : partialEntryReentry
                   ? 100000
-                  : 1000000,
+                  : scenario === 'recovery-filled' || (!momentum && scenario === 'partial-exit-reentry')
+                    ? 200000
+                    : 1000000,
             feeMultiplierPpm: 1000000,
           },
           fractionalTrading: false,

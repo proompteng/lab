@@ -305,8 +305,7 @@ export const makeEntrySourceCandidates = (input: {
     const isEquity = instrumentMarket(chart.symbol) === MarketKind.Equity
     const isV46Equity = protocol.schemaVersion === 'bayn.jev.protocol.v46' && isEquity
     const effectiveSizingMode: EntrySizingMode =
-      input.sizingMode ??
-      (isV46Equity && capitalMicros !== undefined ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+      input.sizingMode ?? (isV46Equity ? { mode: 'risk-parity' } : defaultEntrySizingMode)
     const effectivePricingMode: EntryPricingMode =
       input.pricingMode ??
       (isV46Equity && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
@@ -345,31 +344,57 @@ export const makeEntrySourceCandidates = (input: {
     const resistanceBarIds: string[] = []
     const baseWindows: { firstBarId: string; lastBarId: string }[] = []
     if (highest === 0n) return { supportBarIds, resistanceBarIds, baseWindows } satisfies EntrySourceCandidates
-    let admittedStop: bigint | undefined
-    const greatestTarget = quantizeInstrumentPriceMicros(chart.symbol, highest - 1n, 'DOWN')
-    for (const [index, price] of prices.entries()) {
-      const bar = chart.bars[index]
-      if (bar === undefined || Result.isFailure(price.low)) continue
-      const stop = quantizeInstrumentPriceMicros(chart.symbol, price.low.success - 1n, 'DOWN')
-      const funding = yield* evaluateCandidateFunding(EntrySetup.SupportRecovery, stop, greatestTarget)
-      if (funding.status === 'FUNDED') {
-        supportBarIds.push(bar.id)
-        admittedStop =
-          minimumProtectiveStopDistanceBps(protocol) > 0n && admittedStop !== undefined
-            ? stop > admittedStop
-              ? stop
-              : admittedStop
-            : (admittedStop ?? stop)
+    if (isV46Equity) {
+      // v46 IntradayAlphaFilter excludes the non-monotonic [0.25, 0.50) modeled_rr dead-zone, so a
+      // support bar can pair with a non-maximum target even when greatestTarget falls in the dead-zone.
+      const supportSet = new Set<string>()
+      const resistanceSet = new Set<string>()
+      for (const [supportIndex, supportPrice] of prices.entries()) {
+        const supportBar = chart.bars[supportIndex]
+        if (supportBar === undefined || Result.isFailure(supportPrice.low)) continue
+        const stop = quantizeInstrumentPriceMicros(chart.symbol, supportPrice.low.success - 1n, 'DOWN')
+        for (const [resistanceIndex, resistancePrice] of prices.entries()) {
+          const resistanceBar = chart.bars[resistanceIndex]
+          if (resistanceBar === undefined || Result.isFailure(resistancePrice.high)) continue
+          const target = quantizeInstrumentPriceMicros(chart.symbol, resistancePrice.high.success - 1n, 'DOWN')
+          const funding = yield* evaluateCandidateFunding(EntrySetup.SupportRecovery, stop, target)
+          if (funding.status === 'FUNDED') {
+            supportSet.add(supportBar.id)
+            resistanceSet.add(resistanceBar.id)
+          }
+        }
       }
-    }
-    if (admittedStop !== undefined)
+      for (const bar of chart.bars) {
+        if (supportSet.has(bar.id)) supportBarIds.push(bar.id)
+        if (resistanceSet.has(bar.id)) resistanceBarIds.push(bar.id)
+      }
+    } else {
+      let admittedStop: bigint | undefined
+      const greatestTarget = quantizeInstrumentPriceMicros(chart.symbol, highest - 1n, 'DOWN')
       for (const [index, price] of prices.entries()) {
         const bar = chart.bars[index]
-        if (bar === undefined || Result.isFailure(price.high)) continue
-        const target = quantizeInstrumentPriceMicros(chart.symbol, price.high.success - 1n, 'DOWN')
-        const funding = yield* evaluateCandidateFunding(EntrySetup.SupportRecovery, admittedStop, target)
-        if (funding.status === 'FUNDED') resistanceBarIds.push(bar.id)
+        if (bar === undefined || Result.isFailure(price.low)) continue
+        const stop = quantizeInstrumentPriceMicros(chart.symbol, price.low.success - 1n, 'DOWN')
+        const funding = yield* evaluateCandidateFunding(EntrySetup.SupportRecovery, stop, greatestTarget)
+        if (funding.status === 'FUNDED') {
+          supportBarIds.push(bar.id)
+          admittedStop =
+            minimumProtectiveStopDistanceBps(protocol) > 0n && admittedStop !== undefined
+              ? stop > admittedStop
+                ? stop
+                : admittedStop
+              : (admittedStop ?? stop)
+        }
       }
+      if (admittedStop !== undefined)
+        for (const [index, price] of prices.entries()) {
+          const bar = chart.bars[index]
+          if (bar === undefined || Result.isFailure(price.high)) continue
+          const target = quantizeInstrumentPriceMicros(chart.symbol, price.high.success - 1n, 'DOWN')
+          const funding = yield* evaluateCandidateFunding(EntrySetup.SupportRecovery, admittedStop, target)
+          if (funding.status === 'FUNDED') resistanceBarIds.push(bar.id)
+        }
+    }
     for (const [first, initial] of prices.entries()) {
       const firstBar = chart.bars[first]
       if (firstBar === undefined || Result.isFailure(initial.high) || Result.isFailure(initial.low)) continue

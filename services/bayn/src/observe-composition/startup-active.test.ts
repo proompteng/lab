@@ -41,7 +41,7 @@ test('autonomous startup admits the exact source-selected JEV active identity', 
   const activeRuntime = makeJevStrategyRuntime(activePolicy, provenance)
   const result = Result.getOrThrow(prepare(activeRuntime))
   expect(result.strategyProtocolHash).toBe(Result.getOrThrow(makeStrategyProtocolHashResult(provenance.strategy)))
-  expect(result.strategyProtocolHash).toBe('462f3486a769f1cc5bfe17f8bde9f81c61213aee24ff4bf0230c56160ccf6dde')
+  expect(result.strategyProtocolHash).toBe('d066459dba810cb630f2dc5047a2130775a44662a1f8c989ac7edad60a3f6adb')
 })
 
 test('rejects retired Jev protocols at the only active protocol boundary', () => {
