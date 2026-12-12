@@ -1320,7 +1320,10 @@ const evaluateMatchedEntryStudy = (raw: unknown, registered: unknown, sourceInpu
           }),
         ),
       )
-      const expectedHoldMinutes = protocol.schemaVersion === 'bayn.jev.protocol.v45' ? 45 : 15
+      const expectedHoldMinutes =
+        protocol.schemaVersion === 'bayn.jev.protocol.v45' || protocol.schemaVersion === 'bayn.jev.protocol.v46'
+          ? 45
+          : 15
       if (
         protocol.maximumHoldingMinutes !== expectedHoldMinutes ||
         momentumExitDefinition.protectiveStopBps !== 50 ||

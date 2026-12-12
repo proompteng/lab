@@ -98,7 +98,8 @@ export const chartAssessmentsFromBoxes = (
         source.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
         source.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
         source.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        source.protocol.schemaVersion === 'bayn.jev.protocol.v45',
+        source.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+        source.protocol.schemaVersion === 'bayn.jev.protocol.v46',
     })
     const absent = { status: 'NOT_IDENTIFIED' as const }
     const presence = (name: string) => {

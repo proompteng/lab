@@ -203,6 +203,7 @@ export const JevProtocolSchema = Schema.Struct({
     'bayn.jev.protocol.v43',
     'bayn.jev.protocol.v44',
     'bayn.jev.protocol.v45',
+    'bayn.jev.protocol.v46',
   ]),
   maximumEntryQuoteDriftBps: Schema.Literals([5, 10]),
   maximumEntryLimitSlippageBps: Schema.Literals([5, 10]),
@@ -217,7 +218,7 @@ export const JevProtocolSchema = Schema.Struct({
   Schema.makeFilter((protocol) => [
     ...validateProtocol(
       protocol,
-      protocol.schemaVersion === 'bayn.jev.protocol.v45'
+      protocol.schemaVersion === 'bayn.jev.protocol.v45' || protocol.schemaVersion === 'bayn.jev.protocol.v46'
         ? 60
         : Math.min(protocol.lookbackMinutes.equity, protocol.lookbackMinutes.crypto),
       IntradayCandidateEvidencePolicy.MarketQuotesV2,
@@ -465,11 +466,21 @@ export type JevProtocolMaterial =
 export const isJevProtocolV45 = (protocol: { readonly schemaVersion: string }): boolean =>
   protocol.schemaVersion === 'bayn.jev.protocol.v45'
 
+export const isJevProtocolV46 = (protocol: { readonly schemaVersion: string }): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v46'
+
+export const hasPostStopCooldownProtocol = (protocol: { readonly schemaVersion: string }): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v45' || protocol.schemaVersion === 'bayn.jev.protocol.v46'
+
+export const hasShortBidDepthGateProtocol = (protocol: { readonly schemaVersion: string }): boolean =>
+  protocol.schemaVersion === 'bayn.jev.protocol.v45' || protocol.schemaVersion === 'bayn.jev.protocol.v46'
+
 export const hasRiskSymmetryProtocol = (protocol: { readonly schemaVersion: string }): boolean =>
   protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
   protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
   protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-  protocol.schemaVersion === 'bayn.jev.protocol.v45'
+  protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+  protocol.schemaVersion === 'bayn.jev.protocol.v46'
 
 export const usesJevOnlyInference = (protocol: Pick<JevProtocolMaterial, 'schemaVersion'>) =>
   hasRiskSymmetryProtocol(protocol) ||
@@ -544,11 +555,16 @@ export const retainedJevProtocolV44Document = Object.freeze({
   schemaVersion: 'bayn.jev.protocol.v44',
 } as const)
 
-export const defaultJevProtocolDocument = Object.freeze({
+export const retainedJevProtocolV45Document = Object.freeze({
   ...retainedJevProtocolV44Document,
   schemaVersion: 'bayn.jev.protocol.v45',
   horizonMinutes: 45,
   maximumHoldingMinutes: 45,
+} as const)
+
+export const defaultJevProtocolDocument = Object.freeze({
+  ...retainedJevProtocolV45Document,
+  schemaVersion: 'bayn.jev.protocol.v46',
 } as const)
 
 export const retainedJevProtocolV39Document = Object.freeze({

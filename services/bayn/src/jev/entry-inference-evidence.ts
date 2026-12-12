@@ -219,6 +219,7 @@ export const decodeStagedEntryHandoff = (
 ) =>
   Result.gen(function* () {
     if (
+      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
       source.input.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
       source.input.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
       source.input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||

@@ -118,22 +118,23 @@ export type EntryPricingMode =
 
 export const defaultEntryPricingMode: EntryPricingMode = Object.freeze({ mode: 'quote' })
 
-export interface TradeAnchoredProposalContext {
-  readonly feed: string
-  readonly observedAt: string
-  readonly quote: {
-    readonly bidPriceMicros: string
-    readonly askPriceMicros: string
-    readonly eventAt: string
-    readonly ingestedAt?: string
-  }
-  readonly freshTrade: {
-    readonly priceMicros: string
-    readonly eventAt: string
-    readonly ingestedAt?: string
-  }
-  readonly completedBarClosePriceMicros?: string
-}
+export const TradeAnchoredProposalContextSchema = Schema.Struct({
+  feed: Schema.String,
+  observedAt: UtcSourceTimestampSchema,
+  quote: Schema.Struct({
+    bidPriceMicros: SignedMicrosSchema,
+    askPriceMicros: SignedMicrosSchema,
+    eventAt: UtcSourceTimestampSchema,
+    ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  }),
+  freshTrade: Schema.Struct({
+    priceMicros: SignedMicrosSchema,
+    eventAt: UtcSourceTimestampSchema,
+    ingestedAt: Schema.optionalKey(UtcSourceTimestampSchema),
+  }),
+  completedBarClosePriceMicros: Schema.optionalKey(SignedMicrosSchema),
+})
+export type TradeAnchoredProposalContext = typeof TradeAnchoredProposalContextSchema.Type
 
 export const TradeAnchoredQuoteAnchorObservationSchema = Schema.Struct({
   symbol: SignalRowSymbolSchema,

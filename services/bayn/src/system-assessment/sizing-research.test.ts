@@ -1463,7 +1463,7 @@ test('size-only qualification preserves ledger order for a same-millisecond fina
       bid: 101.95,
       ask: 101.98,
       bidSize: 1000,
-      askSize: 40,
+      askSize: 10,
     },
     {
       kind: 'quote',
@@ -1472,7 +1472,7 @@ test('size-only qualification preserves ledger order for a same-millisecond fina
       bid: 101.95,
       ask: 101.98,
       bidSize: 1000,
-      askSize: 40,
+      askSize: 10,
     },
     { kind: 'quote', symbol: 'AAPL', at: sharedFillAt, bid: 101.95, ask: 101.98, bidSize: 1000, askSize: 1000 },
     { kind: 'quote', symbol: 'AAPL', at: sharedFillAt, bid: 115, ask: 115.05, bidSize: 1000, askSize: 1000 },
@@ -1560,8 +1560,8 @@ test('size-only qualification enforces native Jev order authority, equity tape p
   expect(sizeOnlyNative.checkpoint.state.orders).toHaveLength(3)
   expect(sizeOnlyNative.checkpoint.state.ledger.fills).toHaveLength(2)
   expect(sizeOnlyNative.checkpoint.state.ledger.positions).toEqual([])
-  expect(incumbentNative.submitIntent.quantityAtoms).toBe((195n * 1_000_000_000n).toString())
-  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((164n * 1_000_000_000n).toString())
+  expect(incumbentNative.submitIntent.quantityAtoms).toBe((37n * 1_000_000_000n).toString())
+  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((31n * 1_000_000_000n).toString())
   const legitimateCheckpoint = sizeOnlyNative.checkpoint
   const brokerConfig = sizeOnlyNative.brokerConfig
   const executionPnlMicros = (

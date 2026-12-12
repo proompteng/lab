@@ -119,7 +119,9 @@ test('the capped crypto order funds a source target that the former buy allowanc
       }),
     )
     if (economics === null) throw new Error('Expected a sized crypto order')
-    return Result.getOrThrow(makeEntrySourceCandidates({ chart, economics, protocol, bidMicros: 99_990_000n }))
+    return Result.getOrThrow(
+      makeEntrySourceCandidates({ chart, economics, protocol, bidMicros: 99_990_000n, capitalMicros: '100000000000' }),
+    )
   }
   expect(
     candidates({
@@ -159,7 +161,9 @@ test('an equity buy capped at its inference ask funds the observed target withou
       }),
     )
     if (economics === null) throw new Error('Expected a sized equity order')
-    return Result.getOrThrow(makeEntrySourceCandidates({ chart, economics, protocol, bidMicros: 99_990_000n }))
+    return Result.getOrThrow(
+      makeEntrySourceCandidates({ chart, economics, protocol, bidMicros: 99_990_000n, capitalMicros: '100000000000' }),
+    )
   }
   expect(
     candidates({

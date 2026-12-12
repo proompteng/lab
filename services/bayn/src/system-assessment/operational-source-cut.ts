@@ -103,6 +103,7 @@ const readDecision = (reference: SourceReference, registration: OperationalRegis
       'bayn.jev.protocol.v43',
       'bayn.jev.protocol.v44',
       'bayn.jev.protocol.v45',
+      'bayn.jev.protocol.v46',
     ].includes(registration.obligations.configuration.protocol.schemaVersion)
       ? yield* Effect.fromResult(decodeRetainedJevExecutionDecisionDocument(row.document))
       : yield* Effect.fromResult(decodeExecutionDecisionDocument(row.document))

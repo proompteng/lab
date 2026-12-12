@@ -311,7 +311,8 @@ export const evaluateSupportedEntryProposals = (input: {
       input.protocol?.schemaVersion === 'bayn.jev.protocol.v42' ||
       input.protocol?.schemaVersion === 'bayn.jev.protocol.v43' ||
       input.protocol?.schemaVersion === 'bayn.jev.protocol.v44' ||
-      input.protocol?.schemaVersion === 'bayn.jev.protocol.v45'
+      input.protocol?.schemaVersion === 'bayn.jev.protocol.v45' ||
+      input.protocol?.schemaVersion === 'bayn.jev.protocol.v46'
     const supported: {
       readonly proposal: NativeEntryProposal
       readonly structuralSupport: number
