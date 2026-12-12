@@ -69,13 +69,16 @@ const server = createServer((socket) => {
         offset = end + length + 4
       }
       buffer = buffer.slice(offset)
-      if (args[0] === 'CLIENT' || args[0] === 'AUTH') {
+      if (args[0] === 'HELLO') {
+        handshake.resolve()
+        if (!holdHandshake) socket.write('%2\r\n+proto\r\n:3\r\n+id\r\n:1\r\n')
+      } else if (args[0] === 'CLIENT' || args[0] === 'AUTH') {
         handshake.resolve()
         if (!holdHandshake) socket.write('+OK\r\n')
       } else if (args[0] === 'GET') {
         command.resolve()
         if (mode === 'command-disconnect' && stalled) socket.destroy()
-        else if (!stalled) socket.write('$-1\r\n')
+        else if (!stalled) socket.write('_\r\n')
       } else if (args[0] === 'PING') {
         socket.write('+PONG\r\n')
       } else socket.write('-ERR unsupported fixture command\r\n')
@@ -121,7 +124,6 @@ try {
     const connection = { ...socket, signal }
     return NodeRedis.layer({
       ...options,
-      RESP: 2,
       socket: stallsTls ? { ...connection, tls: true, servername } : { ...connection, tls: false },
     })
   })

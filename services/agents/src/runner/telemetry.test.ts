@@ -64,6 +64,24 @@ describe('runner telemetry', () => {
     expect(lines.join('')).toContain('"exitCode":0')
   })
 
+  it('publishes effort changes during an in-flight PUT and retains the last effort at completion', async () => {
+    const pending = Promise.withResolvers<void>()
+    const publish = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(undefined)
+    const write = vi.fn()
+    const telemetry = createRunnerTelemetry({ effort: 'high', publish, write })
+    const initial = telemetry.start()
+    telemetry.setEffort('max')
+    telemetry.setEffort('persistent')
+    expect(telemetry.snapshot().effort).toBe('persistent')
+    expect(JSON.parse(write.mock.lastCall![0]).event.telemetry.effort).toBe('persistent')
+    expect(publish).toHaveBeenCalledTimes(1)
+    pending.resolve()
+    await initial
+    expect(publish.mock.calls.map(([snapshot]) => snapshot.effort)).toEqual(['high', 'persistent'])
+    expect(await telemetry.finish()).toMatchObject({ state: 'finished', effort: 'persistent' })
+    expect(publish.mock.lastCall![0]).toMatchObject({ state: 'finished', effort: 'persistent' })
+  })
+
   it('captures continuation turns while omitting authentication and MCP argument values', async () => {
     const lines: string[] = []
     const telemetry = createRunnerTelemetry({ write: (line) => lines.push(line) })
@@ -202,6 +220,7 @@ describe('runner telemetry', () => {
     let clock = Date.parse('2026-11-01T00:00:00Z')
     const telemetry = createRunnerTelemetry({
       write,
+      effort: 'max',
       now: () => new Date(clock),
       trajectory: { readDisk: async () => 800, diskLimitBytes: 1000 },
       tracer: provider.getTracer('fixture'),
@@ -244,6 +263,7 @@ describe('runner telemetry', () => {
         },
       })
     usage('turn-1', 10, 7)
+    telemetry.setEffort('persistent')
     telemetry.observe({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } })
     await telemetry.refreshDisk()
     await telemetry.flush()
@@ -286,6 +306,8 @@ describe('runner telemetry', () => {
     ])
     expect(new Set([runRoot?.traceId, firstRoot?.traceId, secondRoot?.traceId]).size).toBe(3)
     expect(runRoot?.traceId).toBe(terminal?.traceId)
+    expect(firstRoot?.attributes['agentrun.reasoning_effort']).toBe('max')
+    expect(secondRoot?.attributes['agentrun.reasoning_effort']).toBe('persistent')
     expect(spans.filter(({ parentSpanId }) => !parentSpanId)).toEqual([runRoot, firstRoot, secondRoot])
     expect(commandSpan).toMatchObject({
       parentSpanId: firstRoot?.spanId,
@@ -305,12 +327,16 @@ describe('runner telemetry', () => {
         'agent.run.trace_id': runRoot?.traceId,
         'agent.provider': 'codex',
         'agent.turn.index': 1,
+        'agentrun.reasoning_effort': 'persistent',
         'gen_ai.usage.input_tokens': 10,
         'gen_ai.usage.cached_input_tokens': 7,
         'gen_ai.usage.cache_hit_ratio': 0.7,
         'tool.failure_count': 2,
         'command.failure_count': 1,
         'mcp.failure_count': 1,
+        'tool.consecutive_errors': 2,
+        'trajectory.repeated_command_count': 0,
+        'trajectory.stuck_reason': 'none',
       },
     })
     expect(secondTurn).toMatchObject({
@@ -318,6 +344,7 @@ describe('runner telemetry', () => {
       parentSpanId: secondRoot?.spanId,
       attributes: {
         'agent.turn.index': 2,
+        'agentrun.reasoning_effort': 'persistent',
         'gen_ai.usage.input_tokens': 20,
         'gen_ai.usage.cached_input_tokens': 2,
         'gen_ai.usage.cache_hit_ratio': 0.1,
@@ -327,7 +354,14 @@ describe('runner telemetry', () => {
     expect(summarySpan).toMatchObject({
       traceId: terminal?.traceId,
       parentSpanId: runRoot?.spanId,
-      attributes: { 'agent.run.outcome': 'succeeded', 'gen_ai.usage.cache_hit_ratio': 0.3 },
+      attributes: {
+        'agent.run.outcome': 'succeeded',
+        'agentrun.reasoning_effort': 'persistent',
+        'gen_ai.usage.cache_hit_ratio': 0.3,
+        'tool.consecutive_errors': 2,
+        'trajectory.repeated_command_count': 0,
+        'trajectory.stuck_reason': 'disk_pressure',
+      },
     })
     expect(
       write.mock.calls.map(([line]) => JSON.parse(line)).filter(({ event }) => event.type === 'turn_started'),
@@ -336,6 +370,184 @@ describe('runner telemetry', () => {
       expect.objectContaining({ trace_id: secondRoot?.traceId }),
     ])
     expect(JSON.stringify(spans)).not.toContain('do-not-export')
+  })
+
+  it('distinguishes repeated attempts from independent failures and clears the streak on recovery', async () => {
+    let clock = Date.parse('2026-11-01T00:00:00Z')
+    const telemetry = createRunnerTelemetry({ write: vi.fn(), now: () => new Date(clock) })
+    const complete = (command: string, exitCode = 1) => {
+      const item = { type: 'commandExecution', id: String(++clock), command, exitCode, durationMs: exitCode + 3 }
+      telemetry.observe({ method: 'item/completed', params: { item } })
+      telemetry.observe({ method: 'item/completed', params: { item } })
+    }
+    complete('make test', 0)
+    const progressed = new Date(clock).toISOString()
+    complete('one')
+    complete('two')
+    expect(telemetry.snapshot().trajectory?.stuckReason).toBeNull()
+    complete('three', 2)
+    const errors = telemetry.snapshot().trajectory
+    expect(errors).toMatchObject({
+      consecutiveToolErrors: 3,
+      lastMeaningfulProgressAt: progressed,
+      stuckReason: 'repeated_tool_errors',
+      toolStats: [{ tool: 'commandExecution', calls: 4, errors: 3, maxDurationMs: 5, lastErrorCode: 'EXIT_2' }],
+    })
+    complete('  check   result ')
+    complete('check result')
+    complete('check\tresult')
+    expect(telemetry.snapshot().trajectory).toMatchObject({
+      stuckReason: 'repeated_command_loop',
+      consecutiveToolErrors: 6,
+      repeatedCommandCount: 3,
+      lastMeaningfulProgressAt: progressed,
+    })
+    complete('check result', 0)
+    expect(telemetry.snapshot().trajectory).toMatchObject({
+      stuckReason: null,
+      consecutiveToolErrors: 0,
+      repeatedCommandCount: 0,
+      lastMeaningfulProgressAt: new Date(clock).toISOString(),
+    })
+    const recovered = new Date(clock).toISOString()
+    complete('check result', 0)
+    complete('check result', 0)
+    expect(telemetry.snapshot().trajectory).toMatchObject({
+      stuckReason: 'repeated_command_loop',
+      lastMeaningfulProgressAt: recovered,
+    })
+    clock++
+    telemetry.observe({
+      method: 'item/completed',
+      params: { item: { type: 'fileChange', id: 'patch', status: 'completed' } },
+    })
+    expect((await telemetry.finish()).trajectory).toMatchObject({
+      stuckReason: null,
+      repeatedCommandCount: 0,
+      lastMeaningfulProgressAt: new Date(clock).toISOString(),
+    })
+    expect(errors?.toolStats?.[0]?.calls).toBe(4)
+  })
+
+  it('uses MCP input identity without exporting arguments or raw errors and warns only on entry to disk pressure', async () => {
+    let disk = 749
+    const events: string[] = []
+    const telemetry = createRunnerTelemetry({
+      write: (line) => events.push(line),
+      trajectory: { diskLimitBytes: 1000, readDisk: async () => disk },
+    })
+    const item = { type: 'mcpToolCall', server: 'colab', tool: 'execute_code' }
+    const args = { session: 'private-session', code: 'private-code' }
+    const fail = (id: string, input: object) => {
+      telemetry.observe({ method: 'item/started', params: { item: { ...item, id, arguments: input } } })
+      telemetry.observe({
+        method: 'item/completed',
+        params: {
+          item: {
+            type: 'mcpToolCall',
+            id,
+            durationMs: 20,
+            status: 'failed',
+            error: { message: 'HTTP 429 Authorization: Bearer private-token ghp_secret' },
+          },
+        },
+      })
+    }
+    fail('one', args)
+    fail('two', { code: args.code, session: args.session })
+    fail('three', args)
+    await telemetry.refreshDisk()
+    expect(telemetry.snapshot().trajectory).toMatchObject({
+      stuckReason: 'mcp_throttle_loop',
+      consecutiveToolErrors: 3,
+      repeatedCommandCount: 3,
+      diskWarnAt75Pct: false,
+      lastMeaningfulProgressAt: null,
+      toolStats: [
+        { tool: 'colab/execute_code', errors: 3, calls: 3, maxDurationMs: 20, lastErrorCode: 'RATE_LIMITED' },
+      ],
+    })
+    disk = 750
+    await telemetry.refreshDisk()
+    await telemetry.refreshDisk()
+    expect(telemetry.snapshot().trajectory?.stuckReason).toBe('disk_pressure')
+    expect(events.map((line) => JSON.parse(line)).filter(({ level }) => level === 'warn')).toEqual([
+      expect.objectContaining({ event: { type: 'disk_pressure', diskUsedBytes: 750, diskLimitBytes: 1000 } }),
+    ])
+    disk = 700
+    await telemetry.refreshDisk()
+    expect(telemetry.snapshot().trajectory?.stuckReason).toBe('mcp_throttle_loop')
+    fail('four', { ...args, code: 'different' })
+    expect(telemetry.snapshot().trajectory?.repeatedCommandCount).toBe(0)
+    telemetry.observe({ method: 'item/completed', params: { item: { ...item, id: 'recovered', status: 'completed' } } })
+    const terminal = await telemetry.finish()
+    expect(terminal.trajectory?.stuckReason).toBeNull()
+    expect(terminal.mcpTools).toEqual([{ server: 'colab', calls: 5, errors: 4 }])
+    expect(events.map((line) => JSON.parse(line).event)).toContainEqual({
+      type: 'trajectory_summary',
+      trajectory: terminal.trajectory,
+    })
+    expect(events.join('') + JSON.stringify(terminal)).not.toMatch(/private-|ghp_secret/)
+  })
+
+  it('retains the most error-prone tools after many distinct calls and accepts old v1 trajectories', async () => {
+    const telemetry = createRunnerTelemetry({ write: vi.fn() })
+    for (let i = 0; i < 150; i++) {
+      const item = {
+        type: 'mcpToolCall',
+        id: String(i),
+        server: 'colab',
+        tool: i < 4 ? 'execute_code' : `tool_${i}`,
+        durationMs: i,
+        result: i < 4 ? { isError: true, content: [{ type: 'text', text: 'HTTP 413 ghp_secret' }] } : {},
+      }
+      telemetry.observe({ method: 'item/completed', params: { item } })
+    }
+    const snapshot = await telemetry.finish()
+    expect(snapshot.trajectory?.toolStats).toHaveLength(8)
+    expect(snapshot.trajectory?.toolStats?.[0]).toEqual({
+      tool: 'colab/execute_code',
+      calls: 4,
+      errors: 4,
+      maxDurationMs: 3,
+      lastErrorCode: 'PAYLOAD_TOO_LARGE',
+    })
+    expect(snapshot.trajectory?.toolStats?.[1]?.maxDurationMs).toBe(149)
+    expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThan(4096)
+    expect(parseRunnerTelemetry(snapshot)).toEqual(snapshot)
+    const old = {
+      ...snapshot,
+      trajectory: {
+        diskUsedBytes: null,
+        diskLimitBytes: null,
+        diskWarnAt75Pct: null,
+        commandTotal: 0,
+        commandFailed: 0,
+        mcpCallErrors: 0,
+        slowestToolMs: null,
+        tokenCacheHitRatio: null,
+        inferredTurns: 0,
+      },
+    }
+    expect(parseRunnerTelemetry(old)).toEqual(old)
+    const untrusted = {
+      ...snapshot,
+      trajectory: {
+        ...old.trajectory,
+        toolStats: [
+          {
+            tool: 'server/ghp_private',
+            calls: 1,
+            errors: 1,
+            maxDurationMs: null,
+            lastErrorCode: 'Authorization: Bearer private-token',
+          },
+        ],
+      },
+    }
+    expect(parseRunnerTelemetry(untrusted)?.trajectory?.toolStats).toMatchObject([
+      { tool: 'server/[REDACTED]', lastErrorCode: 'Authorization: Bearer [REDACTED]' },
+    ])
   })
 
   it('redacts before publishing snapshots or emitting complete and split notifications', async () => {

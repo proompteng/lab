@@ -75,6 +75,20 @@ const request = (path: string, token = 'operator-token', body?: unknown, uid?: s
   })
 
 describe('AgentRun steering HTTP auth', () => {
+  it('delivers effort-only directives to the runner and rejects invalid effort on the HTTP route', async () => {
+    const { handlers } = fixture()
+    const steer = (body: unknown) => handlers.steer(request('run-a/steer', 'operator-token', body), 'run-a')
+    expect((await steer({ mode: 'resume', effort: 'low' })).status).toBe(400)
+    expect((await steer({ mode: 'steer', effort: 'minimal' })).status).toBe(400)
+    const input = { mode: 'interrupt', effort: 'persistent' }
+    expect((await steer(input)).status).toBe(201)
+    const list = await handlers.get(
+      request('run-a/steering?runner=true', 'runner-token', undefined, 'run-a-uid'),
+      'run-a',
+    )
+    expect(await list.json()).toMatchObject({ directives: [{ ...input, seq: 1, status: 'queued' }] })
+  })
+
   it('enqueues with the verified sender, authorizes runner GET/ack, and shows the same durable result', async () => {
     const { handlers, checkAccess } = fixture()
     const enqueue = await handlers.steer(

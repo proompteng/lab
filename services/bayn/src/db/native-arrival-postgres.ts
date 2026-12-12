@@ -43,7 +43,7 @@ const matches = Schema.decodeUnknownEffect(
 const ExistingChunks = Schema.Array(
   Schema.Struct({ ordinal: Schema.String, content_hash: Sha256Schema, header: Schema.String }),
 )
-const maxInsertBatchChunks = 48
+const maxInsertBatchChunks = 32
 const maxInsertBatchBytes = 4 * 1024 * 1024
 
 export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalStore => ({
@@ -156,6 +156,13 @@ export const makeNativeArrivalStore = (sql: PgClient.PgClient): NativeArrivalSto
       }),
       Effect.mapError(error),
       withObservedStage('bayn.native-arrival.append', { dependency: 'postgresql', slowAfterMs: 1_000 }),
+      Effect.annotateLogs({
+        captureId: chunks[0]?.header.captureId ?? null,
+        appendChunkCount: chunks.length,
+        appendCompressedBytes: chunks.reduce((bytes, chunk) => bytes + chunk.compressed.byteLength, 0),
+        appendFirstConsumerSequence: chunks[0]?.header.firstConsumerSequence ?? null,
+        appendLastConsumerSequence: chunks.at(-1)?.header.lastConsumerSequence ?? null,
+      }),
     ),
   end: (end) =>
     sql
