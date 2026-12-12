@@ -198,7 +198,7 @@ run status.
 Approval, model, and reasoning selectors share the same trigger and menu styles, label contrast and
 inherited chevron color. Model and reasoning controls retain that contrast while disabled during a response; native
 disabled semantics, their cursor and explanatory tooltips still communicate availability.
-New selections use GPT-6.2 Sol with explicit High reasoning. Stored native-default selections reset to High; explicit
+New selections use GPT-6.3 Astra with explicit High reasoning. Stored native-default selections reset to High; explicit
 supported reasoning choices remain selectable. Composer height updates before paint, preserves scrolling within long drafts, and
 observes width changes without restarting the observer on each keystroke. The empty state is a short line plus text-link
 starters. Commands, output, diffs, and reasoning summaries expand from compact rows without outlined cards. Approvals

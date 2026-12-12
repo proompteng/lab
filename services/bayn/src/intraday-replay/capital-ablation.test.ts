@@ -149,7 +149,7 @@ const evaluate = (
   const states = Object.values(CapitalArm).map((arm) =>
     Result.getOrThrow(createCapitalState(arm, config.openingCashMicros)),
   )
-  const end = Math.max(...opps.map((o) => o.committedAtMs ?? Date.parse(o.batch.decidedAt))) + 19 * 60_000
+  const end = Math.max(...opps.map((o) => o.committedAtMs ?? Date.parse(o.batch.decidedAt))) + 49 * 60_000
   for (const event of capitalEvents(opps, chosen, end)) {
     for (let index = 0; index < states.length; index++) {
       const state = states[index]
@@ -243,7 +243,7 @@ for (const symbol of ['BTC/USD', 'ETH/USD', 'SOL/USD'] as const) {
 }
 
 test('partial IOC fills and reducing retries preserve requested sizes and per-trade fill ownership', () => {
-  const opps = [opportunity(), opportunity(16 * 60_000)]
+  const opps = [opportunity(), opportunity(46 * 60_000)]
   const reports = evaluate(opps, scenario, terms, (symbol, at) => quoteAt(symbol, at, { askSize: 3, bidSize: 1 }))
   expect(reports[0]?.metrics).toMatchObject({
     partialEntries: 2,
@@ -305,7 +305,7 @@ test('turnover reserve and loss gates bind both arms without dropping opportunit
       maxDailyTradedNotionalMicros: '40000000000',
     },
   }
-  const [report] = evaluate([opportunity(), opportunity(16 * 60_000)], scenario, config)
+  const [report] = evaluate([opportunity(), opportunity(46 * 60_000)], scenario, config)
   expect(report?.metrics.opportunities).toBe(2)
   expect(BigInt(report?.metrics.turnoverMicros ?? '0')).toBeLessThanOrEqual(40_000_000_000n)
   expect(report?.metrics.closedEpisodes).toBe(1)
@@ -368,7 +368,7 @@ test('retired or changed protocols, duplicate ids and foreign accounts cannot co
 test('uncertain proposal judgments stay outside both funded populations', () => {
   const opp = opportunity(0, true, 0.6)
   const [baseline, candidate] = evaluate([opp])
-  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v44')
+  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v46')
   expect(defaultJevProtocolDocument.entrySelectionPolicy).toBe('source-anchored-proposal-judgments')
   expect(baseline?.metrics.filledEntries).toBe(0)
   expect(candidate?.metrics.filledEntries).toBe(0)
@@ -497,7 +497,7 @@ test('verified equity and crypto archive cursors carry one cash ledger across ma
         const events = []
         const sourceAt = index === 0 ? at : equityAt
         let offset = 0
-        for (let time = sourceAt; time <= sourceAt + 19 * 60_000; time += 5000) {
+        for (let time = sourceAt; time <= sourceAt + 49 * 60_000; time += 5000) {
           for (const symbol of profile.universe) {
             const quote = quoteAt(symbol, time).value
             events.push(
@@ -554,9 +554,9 @@ test('verified equity and crypto archive cursors carry one cash ledger across ma
           dataSha256: sha256(bytes),
           recordCount: events.length,
           coverageStartMs: sourceAt,
-          coverageEndMs: sourceAt + 19 * 60_000,
+          coverageEndMs: sourceAt + 49 * 60_000,
           firstAvailableAtMs: sourceAt,
-          lastAvailableAtMs: sourceAt + 19 * 60_000,
+          lastAvailableAtMs: sourceAt + 49 * 60_000,
           positions: [
             { topic: profile.sourceTopics.quotes, partition: 0, startOffset: '0', endOffsetExclusive: String(offset) },
           ],

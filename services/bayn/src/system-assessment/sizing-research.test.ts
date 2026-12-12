@@ -1463,7 +1463,7 @@ test('size-only qualification preserves ledger order for a same-millisecond fina
       bid: 101.95,
       ask: 101.98,
       bidSize: 1000,
-      askSize: 40,
+      askSize: 10,
     },
     {
       kind: 'quote',
@@ -1472,7 +1472,7 @@ test('size-only qualification preserves ledger order for a same-millisecond fina
       bid: 101.95,
       ask: 101.98,
       bidSize: 1000,
-      askSize: 40,
+      askSize: 10,
     },
     { kind: 'quote', symbol: 'AAPL', at: sharedFillAt, bid: 101.95, ask: 101.98, bidSize: 1000, askSize: 1000 },
     { kind: 'quote', symbol: 'AAPL', at: sharedFillAt, bid: 115, ask: 115.05, bidSize: 1000, askSize: 1000 },
@@ -1560,8 +1560,8 @@ test('size-only qualification enforces native Jev order authority, equity tape p
   expect(sizeOnlyNative.checkpoint.state.orders).toHaveLength(3)
   expect(sizeOnlyNative.checkpoint.state.ledger.fills).toHaveLength(2)
   expect(sizeOnlyNative.checkpoint.state.ledger.positions).toEqual([])
-  expect(incumbentNative.submitIntent.quantityAtoms).toBe((195n * 1_000_000_000n).toString())
-  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((164n * 1_000_000_000n).toString())
+  expect(incumbentNative.submitIntent.quantityAtoms).toBe((37n * 1_000_000_000n).toString())
+  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((31n * 1_000_000_000n).toString())
   const legitimateCheckpoint = sizeOnlyNative.checkpoint
   const brokerConfig = sizeOnlyNative.brokerConfig
   const executionPnlMicros = (
@@ -2342,18 +2342,29 @@ const buildFreshAnchorEpisodeDecision = async (input: {
     normalizeMarketCalendarResult([firstDay], { start: firstDay.date, end: firstDay.date }),
   )
   const { query } = nativeJevMarketInputs(JevPurpose.Entry, input.observedAt, protocol, dayCalendar)
+  const observationBidSizes = direction === 'short' ? { AAPL: 250 } : {}
+  const pricingBidSizes = input.bidSizes ?? observationBidSizes
   const raw = withObservedEntryBars(
-    makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }, 100, input.bidSizes ?? {}),
+    makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }, 100, observationBidSizes),
     protocol,
+    direction === 'short',
   )
+  const pricingRaw =
+    input.bidSizes === undefined
+      ? raw
+      : withObservedEntryBars(
+          makeIntradayMomentumTestSnapshot(protocol, query, { AAPL: 0.02, AMZN: 0.01 }, 100, pricingBidSizes),
+          protocol,
+          direction === 'short',
+        )
   const simulatedSource = {
     runId: prepared.runId,
     sourceManifestHash: hash(backtest.source),
     marketSources: backtest.source.marketSources,
     deliveryModel: backtest.source.deliveryModel,
   }
-  const makeSimSnapshot = (request: IntradaySnapshotQuery) => {
-    const built = streamingFixtureFromRaw(raw, request)
+  const makeSimSnapshot = (request: IntradaySnapshotQuery, snapshotRaw = raw) => {
+    const built = streamingFixtureFromRaw(snapshotRaw, request)
     const baseCursor = Result.getOrThrow(
       createHistoricalMarketCursor(prepared.runId, backtest.source.marketSources, undefined, simulatedSource),
     )
@@ -2583,12 +2594,15 @@ const buildFreshAnchorEpisodeDecision = async (input: {
     }),
   )
   const { candidateEvidencePolicy: _candidates, candidateSymbols: _symbols, ...baseQuery } = query
-  const pricingSnapshot = makeSimSnapshot({
-    ...baseQuery,
-    observedAt: decisionTarget.decidedAt,
-    symbols: decisionTarget.selectedSymbols,
-    purpose: IntradaySnapshotPurpose.EntryPricing,
-  })
+  const pricingSnapshot = makeSimSnapshot(
+    {
+      ...baseQuery,
+      observedAt: decisionTarget.decidedAt,
+      symbols: decisionTarget.selectedSymbols,
+      purpose: IntradaySnapshotPurpose.EntryPricing,
+    },
+    pricingRaw,
+  )
   const compiled = Result.getOrThrow(compileJevEntry(decisionTarget, decisionSnapshot, pricingSnapshot))
   const cycle = { ...makeInitialCycle(draft, input.observedAt), state: CycleState.Active }
   const riskPolicy = Result.getOrThrow(makeExecutionRiskPolicy(accountId, protocol.universe, BrokerEnvironment.Sandbox))

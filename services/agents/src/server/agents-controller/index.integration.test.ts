@@ -1887,7 +1887,7 @@ describe('agents controller reconcileAgentRun', () => {
     expect(agentRunnerSpec.adapter).toMatchObject({
       type: 'codex-app-server',
       codex: {
-        model: 'gpt-6.2-sol',
+        model: 'gpt-6.3-astra',
         effort: 'high',
         sandbox: 'danger-full-access',
         approval: 'never',
@@ -2992,7 +2992,7 @@ describe('agents controller reconcileAgentRun', () => {
       startedAt: '2026-01-20T00:00:10Z',
       heartbeatAt: '2026-01-20T00:00:45Z',
       lastActivityAt: null,
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'max',
       podName: 'workflow-runner',
       threadId: null,
@@ -3117,7 +3117,7 @@ describe('agents controller reconcileAgentRun', () => {
     expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledExactlyOnceWith({
       outcome: 'Succeeded',
       agent: 'agent-1',
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'max',
       durationSeconds: 35,
       telemetry,
@@ -3161,7 +3161,7 @@ describe('agents controller reconcileAgentRun', () => {
     expect(metricsMocks.recordRunnerCompletion).toHaveBeenLastCalledWith({
       outcome: 'Succeeded',
       agent: 'agent-1',
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'max',
       durationSeconds: 20,
       telemetry: secondTelemetry,
@@ -3567,7 +3567,7 @@ describe('agents controller reconcileAgentRun', () => {
       status: 'failed',
       startedAt: '2026-01-20T00:00:10Z',
       finishedAt: '2026-01-20T00:00:30Z',
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'max',
     })
     const { kube, jobStatuses } = buildWorkflowKube({
@@ -3619,7 +3619,7 @@ describe('agents controller reconcileAgentRun', () => {
     expect(metricsMocks.recordRunnerCompletion).toHaveBeenCalledExactlyOnceWith({
       outcome: 'Failed',
       agent: 'agent-1',
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'max',
       durationSeconds: 20,
       telemetry: undefined,
@@ -3860,7 +3860,7 @@ describe('agents controller reconcileAgentRun', () => {
       startedAt: '2026-05-19T12:00:10Z',
       heartbeatAt: '2026-05-19T12:00:45Z',
       lastActivityAt: null,
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'max',
       podName: 'job-1-pod',
       threadId: 'thread-1',
@@ -3937,7 +3937,7 @@ describe('agents controller reconcileAgentRun', () => {
       outcome: 'Succeeded',
       agent: 'agent-1',
       provider: 'codex',
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       effort: 'max',
       durationSeconds: 35,
       telemetry,

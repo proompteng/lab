@@ -135,7 +135,11 @@ const inventoryFor = (data: ReturnType<typeof fixture>, sessionDate = data.input
   }
 }
 
-const fixture = (transientStopAfterMs?: number, partialExitAfterMs?: number, maximumHoldingMinutes = 15) => {
+const fixture = (
+  transientStopAfterMs?: number,
+  partialExitAfterMs?: number,
+  maximumHoldingMinutes: number = defaultJevProtocolDocument.maximumHoldingMinutes,
+) => {
   const base = nativeJevFixture(JevPurpose.Entry, undefined, 'jev-native-test', {
     ...defaultJevProtocolDocument,
     maximumHoldingMinutes,
@@ -187,7 +191,7 @@ const fixture = (transientStopAfterMs?: number, partialExitAfterMs?: number, max
   let offset = events
     .filter((e) => e.record.topic === original.sourceTopic && e.record.partition === original.sourcePartition)
     .reduce((maximum, e) => (BigInt(e.record.offset) > maximum ? BigInt(e.record.offset) : maximum), 0n)
-  for (let t = at + 100; t < at + 16 * 60_000; t += 5000) {
+  for (let t = at + 100; t < at + (maximumHoldingMinutes + 1) * 60_000; t += 5000) {
     const quote = {
       ...original,
       sourceOffset: String(++offset),
@@ -1195,7 +1199,10 @@ test('offline command reproduces native observations, prices shared lifecycle on
       expect(report.pairs[0]?.jev?.fills[0]?.observedAt).toBe(report.pairs[0]?.delayedMomentum?.fills[0]?.observedAt)
       expect(report.pairs[0]?.jev?.status).toBe('RESOLVED')
       expect(report.pairs[0]?.jev?.episodes[0]?.exitedAtMs).toBe(
-        Date.parse(report.observations[0]?.decidedAt ?? '') + 100 + 15 * 60_000 + 100,
+        Date.parse(report.observations[0]?.decidedAt ?? '') +
+          100 +
+          defaultJevProtocolDocument.maximumHoldingMinutes * 60_000 +
+          100,
       )
       expect(report.summary.completion).toBe('INCOMPLETE')
       expect(report.summary.means.selectionBudgetReturnBps).toBeNull()
@@ -3128,7 +3135,7 @@ test('matched study enforces cost-source conservation against forged zero, under
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
-}, 90_000)
+}, 120_000)
 
 test('matched study preserves exact cohort conservation, true zero, partial cohorts and opaque qualification gating', async () => {
   const fx1 = makeMultiBatchCohortFixture()
@@ -3405,7 +3412,7 @@ test('matched study preserves exact cohort conservation, true zero, partial coho
       expect(opaqueStandalone.summary.means.jevNetBudgetReturnBps).toBeNull()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
-}, 90_000)
+}, 120_000)
 
 interface OriginalEpochFixtureSpec {
   readonly directory: string
@@ -3755,8 +3762,9 @@ const exportOriginalEpochFixture = (spec: OriginalEpochFixtureSpec) =>
       const nextObserved = observedAts[index + 1]
       const nextObservedMs = nextObserved === undefined ? undefined : Date.parse(nextObserved)
       if (nextObservedMs !== at) {
+        const holdTailMs = (defaultJevProtocolDocument.maximumHoldingMinutes + 1) * 60_000
         const nextBatchAt =
-          nextObservedMs === undefined ? at + 16 * 60_000 : Math.min(at + 16 * 60_000, nextObservedMs - 60_000)
+          nextObservedMs === undefined ? at + holdTailMs : Math.min(at + holdTailMs, nextObservedMs - 60_000)
         const tailLimit = spec.coverageEndMs === undefined ? nextBatchAt : Math.min(nextBatchAt, spec.coverageEndMs)
         if (spec.sameMsPostCutArrival !== false && at <= tailLimit) {
           appendQuote(at, 1, at)
@@ -4088,6 +4096,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
         observedAts: epochAObservedAts,
         coverageStartMs: open0,
         coverageEndMs: midSession2 + 5_000,
+        quoteStepMs: 10_000,
         postEntryPriceMultiplier: 1.002,
         jevSelectedSymbol: null,
       })
@@ -4100,6 +4109,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
         observedAts: epochBObservedAts,
         coverageStartMs: midSession2,
         coverageEndMs: close4,
+        quoteStepMs: 10_000,
         postEntryPriceMultiplier: 1.002,
         jevSelectedSymbol: null,
       })
@@ -4305,6 +4315,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
         observedAts: ['2026-09-10T14:00:00.000Z'],
         coverageStartMs: midSession2 + 5_001,
         coverageEndMs: close4,
+        quoteStepMs: 10_000,
         postEntryPriceMultiplier: 1.002,
         jevSelectedSymbol: null,
       })
@@ -4396,7 +4407,7 @@ test('multi-epoch matched study reaches COMPLETE qualification across 5 gap-free
       expect(Object.values(gappedReport.summary.means).every((value) => value === null)).toBeTrue()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
-}, 90_000)
+}, 120_000)
 
 test('multi-epoch matched study never assigns a mid-hold lifecycle to another worker epoch even when session coverage is gap-free', async () => {
   await Effect.runPromise(
@@ -4906,7 +4917,7 @@ test('multi-epoch matched study fails closed on unknown epochs, ambiguity, diges
       expect(yield* fs.exists(`${directory}/never-2.json`)).toBeFalse()
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
-}, 90_000)
+}, 120_000)
 
 test('multi-epoch matched study rejects inconsistent topic/partition visibility, zero-studied-market-arrival multi-market epochs and unverified v2 post-coverage observations', async () => {
   await Effect.runPromise(

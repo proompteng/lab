@@ -17,15 +17,16 @@ data:
   ALPACA_STREAM_URL: "wss://stream.data.alpaca.markets"
   ALPACA_BASE_URL: "https://data.alpaca.markets"
   # Stream completed bars for every shared symbol before Bayn's immutable minute cut.
-  # Preserve execution quotes/trades and SPY: 22 bars + 4 quotes + 4 trades = 30 units.
+  # Stream sub-ms quotes for 7 top Bayn Jev candidates and trades for NVDA: 22 bars + 7 quotes + 1 trade = 30 units.
   ALPACA_MARKET_DATA_CHANNELS: "trades,quotes,bars"
   ALPACA_MARKET_DATA_BARS_SYMBOLS: "AAPL,AMD,AMZN,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,NVDA,QQQ,SMH,SNDK,SPY,TSLA,WDC"
-  ALPACA_MARKET_DATA_TRADES_SYMBOLS: "AAPL,AMZN,NVDA,SPY"
-  ALPACA_MARKET_DATA_QUOTES_SYMBOLS: "AAPL,AMZN,NVDA,SPY"
-  ALPACA_LATEST_SYMBOLS: "AMD,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,QQQ,SMH,SNDK,TSLA,WDC"
-  ALPACA_LATEST_POLL_INTERVAL_MS: "2000"
+  ALPACA_MARKET_DATA_TRADES_SYMBOLS: "NVDA"
+  ALPACA_MARKET_DATA_QUOTES_SYMBOLS: "AAPL,AMZN,GOOGL,META,MSFT,NVDA,TSLA"
+  ALPACA_LATEST_QUOTE_SYMBOLS: "AMD,AVGO,COHR,CRDO,INTC,IWM,LITE,MRVL,MU,NFLX,QQQ,SMH,SNDK,SPY,WDC"
+  ALPACA_LATEST_TRADE_SYMBOLS: "AAPL,AMD,AMZN,AVGO,COHR,CRDO,GOOGL,INTC,IWM,LITE,META,MRVL,MSFT,MU,NFLX,QQQ,SMH,SNDK,SPY,TSLA,WDC"
+  ALPACA_LATEST_POLL_INTERVAL_MS: "1000"
   ALPACA_LATEST_MAX_AGE_MS: "10000"
-  # IWM/QQQ/SMH are outside the executable universes; their quotes/trades remain REST point samples.
+  # Remaining 15 quote symbols and 21 trade symbols use 1s REST latest point samples while keeping all 22 bars on WS.
   # All candidate quote/trade paths and provider-completed bar validation remain unchanged.
   OPTIONS_MARKET_HOLIDAYS: "2026-01-01,2026-01-19,2026-02-16,2026-04-03,2026-05-25,2026-06-19,2026-07-03,2026-09-07,2026-11-26,2026-12-25"
   # WebSocket provider bars cover the unchanged versioned 22-symbol shared source.

@@ -433,4 +433,102 @@ class LatestMarketDataTest {
     assertEquals(0L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 13_500L))
     assertEquals(2_000L, latestPollDelayMs(2_000L, startedAtMs = 10_000L, completedAtMs = 9_500L))
   }
+
+  @Test
+  fun `split quote and trade symbol lists poll independent endpoints and track coverage per channel`() =
+    runBlocking {
+      val splitConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_QUOTE_SYMBOLS" to "AMD",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val quotes =
+        fixture
+          .getValue("quotesResponse")
+          .jsonObject
+          .getValue("quotes")
+          .jsonObject
+      val amdQuoteOnly = JsonObject(mapOf("quotes" to JsonObject(mapOf("AMD" to quotes.getValue("AMD"))))).toString()
+      val requestedByChannel = mutableMapOf<String, String>()
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            requestedByChannel[channel] = requireNotNull(request.url.parameters["symbols"])
+            respond(if (channel == "quotes") amdQuoteOnly else fixture.getValue("tradesResponse").toString())
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            requireNotNull(splitConfig.latestMarketData),
+            splitConfig.alpacaBaseUrl,
+            AlpacaRestClient(splitConfig, client),
+          ) { observedAt.toEpochMilli() }
+        val delivered = mutableListOf<Envelope<JsonElement>>()
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(mapOf("quotes" to "AMD", "trades" to "AAPL,AMD"), requestedByChannel)
+        assertEquals(listOf("AMD"), delivered.filter { it.channel == "quotes" }.map { it.symbol })
+        assertEquals(listOf("AAPL", "AMD"), delivered.filter { it.channel == "trades" }.map { it.symbol })
+        val coverage = poller.coverage()
+        assertEquals(listOf("AMD"), coverage.quoteSymbols)
+        assertEquals(listOf("AAPL", "AMD"), coverage.tradeSymbols)
+        assertEquals(emptyList(), coverage.unavailableSymbols["quotes"])
+        assertEquals(emptyList(), coverage.unavailableSymbols["trades"])
+        assertTrue(coverage.errors.isEmpty())
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `single-channel latest config only polls the configured endpoint`() =
+    runBlocking {
+      val tradesOnlyConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val requestedChannels = mutableListOf<String>()
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            requestedChannels += channel
+            respond(fixture.getValue("${channel}Response").toString())
+          },
+        )
+      try {
+        val poller =
+          LatestMarketDataPoller(
+            requireNotNull(tradesOnlyConfig.latestMarketData),
+            tradesOnlyConfig.alpacaBaseUrl,
+            AlpacaRestClient(tradesOnlyConfig, client),
+          ) { observedAt.toEpochMilli() }
+        val delivered = mutableListOf<Envelope<JsonElement>>()
+        poller.poll(SeqTracker()::next) { delivered += it }
+        assertEquals(listOf("trades"), requestedChannels)
+        assertEquals(listOf("AAPL", "AMD"), delivered.map { it.symbol })
+        val coverage = poller.coverage()
+        assertEquals(emptyList(), coverage.quoteSymbols)
+        assertEquals(listOf("AAPL", "AMD"), coverage.tradeSymbols)
+        assertEquals(setOf("trades"), coverage.unavailableSymbols.keys)
+        assertEquals(emptyList(), coverage.unavailableSymbols["trades"])
+      } finally {
+        client.close()
+      }
+    }
 }
