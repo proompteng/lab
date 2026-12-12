@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util'
 
 import { DateTime, Result, Schema } from 'effect'
 
+import { quantizeAlpacaLimitPriceMicros } from '../../src/broker/alpaca-price'
 import { OrderStatus, U128_MAX } from '../../src/broker/alpaca/model'
 import {
   evaluateDynamicExitPolicy,
@@ -195,7 +196,14 @@ type PreparedEpisode = ReturnType<typeof prepare>
 const emptyExitCounts = () => ({ STOP: 0, TARGET: 0, MAXIMUM_HOLD: 0, SESSION_FLATTEN: 0, TIME_DECAY_EXIT: 0 })
 type ExitReason = keyof ReturnType<typeof emptyExitCounts>
 
-const replay = (episode: PreparedEpisode, policy: DynamicExitPolicy, exitSlippageBps: number) => {
+type TargetFill = 'ONE_TICK_THROUGH' | 'TOUCH'
+const primaryFill = 'ONE_TICK_THROUGH'
+const replay = (
+  episode: PreparedEpisode,
+  policy: DynamicExitPolicy,
+  exitSlippageBps: number,
+  targetFill: TargetFill,
+) => {
   const {
     id,
     symbol,
@@ -208,6 +216,11 @@ const replay = (episode: PreparedEpisode, policy: DynamicExitPolicy, exitSlippag
   } = episode
   const long = side === 'LONG'
   const direction = long ? 1n : -1n
+  const targetThreshold =
+    targetFill === 'TOUCH'
+      ? targetPriceMicros
+      : quantizeAlpacaLimitPriceMicros(targetPriceMicros + direction, long ? 'UP' : 'DOWN')
+  const reachedTarget = (price: bigint) => direction * (price - targetThreshold) >= 0n
   let stopPriceMicros = initialStopPriceMicros
   let stopLimitPriceMicros = episode.initialStopLimitPriceMicros
   let peakPriceMicros = entryPriceMicros
@@ -274,6 +287,9 @@ const replay = (episode: PreparedEpisode, policy: DynamicExitPolicy, exitSlippag
       exitPriceMicros,
       slippedPriceMicros,
       activeStopPriceMicros: stopPriceMicros,
+      activeStopLimitPriceMicros: stopLimitPriceMicros,
+      triggerBeyondStopLimit: reason === 'STOP' && direction * (exitPriceMicros - stopLimitPriceMicros) < 0n,
+      proxyBeyondStopLimit: reason === 'STOP' && direction * (slippedPriceMicros - stopLimitPriceMicros) < 0n,
       netPnlMicros: pnlMicros - episode.regulatoryFeesMicros,
       stopTightens,
       refusedTightens,
@@ -284,7 +300,7 @@ const replay = (episode: PreparedEpisode, policy: DynamicExitPolicy, exitSlippag
   for (const { at, price } of episode.prints) {
     const time = { exitPrintAt: at, exitBarStartAt: null }
     if (direction * (price - stopPriceMicros) <= 0n) return settle('STOP', price, time)
-    if (direction * (price - targetPriceMicros) >= 0n) return settle('TARGET', targetPriceMicros, time)
+    if (reachedTarget(price)) return settle('TARGET', targetPriceMicros, time)
   }
   for (const bar of episode.bars) {
     const exit = (reason: ExitReason, price: bigint) =>
@@ -293,14 +309,14 @@ const replay = (episode: PreparedEpisode, policy: DynamicExitPolicy, exitSlippag
     if (scheduledExit) {
       // An open execution cannot inspect the later high or low. Resting protection gets priority at the open.
       if (stopAtOpen) return exit('STOP', bar.open)
-      if (direction * (bar.open - targetPriceMicros) >= 0n) return exit('TARGET', targetPriceMicros)
+      if (reachedTarget(bar.open)) return exit('TARGET', targetPriceMicros)
       return exit('TIME_DECAY_EXIT', bar.open)
     }
 
     const adverse = long ? bar.low : bar.high
     const favorable = long ? bar.high : bar.low
     if (direction * (adverse - stopPriceMicros) <= 0n) return exit('STOP', stopAtOpen ? bar.open : stopPriceMicros)
-    if (direction * (favorable - targetPriceMicros) >= 0n) return exit('TARGET', targetPriceMicros)
+    if (reachedTarget(favorable)) return exit('TARGET', targetPriceMicros)
     const closeMs = bar.startMs + MINUTE_MS
     if (closeMs === deadline) return exit(deadlineReason, bar.close)
 
@@ -330,13 +346,14 @@ const replay = (episode: PreparedEpisode, policy: DynamicExitPolicy, exitSlippag
 }
 
 export const replayDynamicExitEpisode = (input: unknown, policy: DynamicExitPolicy, exitSlippageBps: number) =>
-  replay(prepare(decodeEpisode(input)), policy, Schema.decodeUnknownSync(SlippageBps)(exitSlippageBps))
+  replay(prepare(decodeEpisode(input)), policy, Schema.decodeUnknownSync(SlippageBps)(exitSlippageBps), primaryFill)
 
 const sum = (values: readonly bigint[]) => values.reduce((total, value) => total + value, 0n)
 const trial = (
   definition: TrialDefinition,
   sessions: ReadonlyMap<string, readonly PreparedEpisode[]>,
   exitSlippageBps: number,
+  targetFill: TargetFill,
 ) => ({
   ...definition,
   sessions: Array.from(sessions, ([sessionDate, episodes]) => {
@@ -351,9 +368,11 @@ const trial = (
     let refusedTightens = 0
     const exitCounts = emptyExitCounts()
     let entryMinuteExits = 0
+    let triggersBeyondStopLimit = 0
+    let proxiesBeyondStopLimit = 0
     for (const episode of episodes) {
       // Score the isolated control even for blocked observations. Only admitted exits change the book.
-      const outcome = replay(episode, definition.policy, exitSlippageBps)
+      const outcome = replay(episode, definition.policy, exitSlippageBps, targetFill)
       isolatedNetPnlMicros += outcome.netPnlMicros
       if (availableAt !== null && episode.observedNs < availableAt) {
         occupied += 1
@@ -378,6 +397,8 @@ const trial = (
       refusedTightens += outcome.refusedTightens
       exitCounts[outcome.reason] += 1
       if (outcome.exitPrintAt !== null) entryMinuteExits += 1
+      if (outcome.triggerBeyondStopLimit) triggersBeyondStopLimit += 1
+      if (outcome.proxyBeyondStopLimit) proxiesBeyondStopLimit += 1
     }
     return {
       sessionDate,
@@ -388,6 +409,8 @@ const trial = (
       cooldown,
       exitCounts,
       entryMinuteExits,
+      triggersBeyondStopLimit,
+      proxiesBeyondStopLimit,
       stopTightens,
       refusedTightens,
     }
@@ -522,11 +545,11 @@ export const evaluateDynamicExitStudy = (input: unknown) => {
     }
   }
   const runs: Trials = [
-    trial(reference, sessions, tape.exitSlippageBps),
-    ...challengers.map((definition) => trial(definition, sessions, tape.exitSlippageBps)),
+    trial(reference, sessions, tape.exitSlippageBps, primaryFill),
+    ...challengers.map((definition) => trial(definition, sessions, tape.exitSlippageBps, primaryFill)),
   ]
   const report = {
-    schemaVersion: 'bayn.dynamic-exit-study-report.v3',
+    schemaVersion: 'bayn.dynamic-exit-study-report.v4',
     inputHash: Result.getOrThrow(canonicalHashV1Result(tape)),
     episodeCount: tape.episodes.length,
     entryMinuteEpisodes: tape.episodes.filter((row) => row.entryMinute !== null).length,
@@ -536,16 +559,25 @@ export const evaluateDynamicExitStudy = (input: unknown) => {
     selectionMetric: 'MAXIMIZE_ADMITTED_NET_PNL_MICROS',
     selectionTiebreak: 'REPORT_POLICY_ORDER',
     stopFillModel: 'STOP_TRIGGER_MARKET_PROXY',
+    targetFillModel: primaryFill,
     exitSlippageBps: tape.exitSlippageBps,
     referencePolicyId: reference.id,
-    policies: runs.map((run) => ({
-      id: run.id,
-      policy: run.policy,
-      pairedVsReference: pairedImpact(run, runs[0]),
-      totalNetPnlMicros: sum(run.sessions.map((row) => row.netPnlMicros)).toString(),
-      positiveSessionCount: run.sessions.filter((row) => row.netPnlMicros > 0n).length,
-      sessions: run.sessions.map((row) => ({ ...row, netPnlMicros: row.netPnlMicros.toString() })),
-    })),
+    policies: runs.map((run) => {
+      const touch = trial({ id: run.id, policy: run.policy }, sessions, tape.exitSlippageBps, 'TOUCH')
+      return {
+        id: run.id,
+        targetTouchControl: {
+          totalNetPnlMicros: sum(touch.sessions.map((row) => row.netPnlMicros)).toString(),
+          admitted: touch.sessions.reduce((count, row) => count + row.admitted, 0),
+          pairedVsTradeThrough: pairedImpact(touch, run),
+        },
+        policy: run.policy,
+        pairedVsReference: pairedImpact(run, runs[0]),
+        totalNetPnlMicros: sum(run.sessions.map((row) => row.netPnlMicros)).toString(),
+        positiveSessionCount: run.sessions.filter((row) => row.netPnlMicros > 0n).length,
+        sessions: run.sessions.map((row) => ({ ...row, netPnlMicros: row.netPnlMicros.toString() })),
+      }
+    }),
     loso: leaveOneSessionOut(runs, sessionDates),
     cscv: combinatoriallySymmetric(runs, sessionDates),
   }
@@ -576,8 +608,11 @@ without complete evidence or with no intervening trades. Only resting stops and 
 prints. Supply contiguous full bars from the first minute boundary at or after entryAt through the earlier
 of the 45m hold (rounded down to the minute) and flattenAt. Slippage applies to non-target exits.
 
-Bars cannot prove broker fills or queue position. Stops model trigger-to-market exits with adverse gaps and
-the completed close proxies the quote. Session LOSO is not a chronological holdout. CSCV requires an even
+Ranking requires a trade one price increment through the target and credits only the limit price. The
+touch control reruns admissions independently and stays outside selection. Stop triggers use market prices
+with adverse gaps. The report counts admitted stops beyond the active limit before and after slippage.
+These modeled exits remain in the totals. Bars cannot prove execution or queue position. The completed
+close proxies the quote. Session LOSO is not a chronological holdout. CSCV requires an even
 number of sessions. receiptHash is the SHA-256 of the canonical report without receiptHash.`
 
 const outsideCheckout = (path: string) => {
