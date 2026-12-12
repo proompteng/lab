@@ -179,3 +179,14 @@ def test_crossed_fractional_legs_do_not_leave_a_phantom_position():
     assert ev.total_round_trips == 0
     with pytest.raises(ValueError, match="flat"):
         _eval(day=[0], symbol=[0], minute=[1], price=[10], shares=[1e-20])
+
+
+@pytest.mark.parametrize("as_vector", [np.array, torch.tensor])
+@pytest.mark.parametrize("minute", [[1, 2, 3], [1, 1, 1]])
+def test_refuses_rounded_shares_before_netting(as_vector, minute):
+    values = as_vector(np.array([0.0001, 0.0002, -0.0003], dtype=np.float32))
+    with pytest.raises(ValueError, match="float64"):
+        _eval(day=[0] * 3, symbol=[0] * 3, minute=minute, price=[100] * 3, shares=values)
+    exact = as_vector(np.array([0.0001, 0.0002, -0.0003], dtype=np.float64))
+    ev = _eval(day=[0] * 3, symbol=[0] * 3, minute=minute, price=[100] * 3, shares=exact)
+    assert ev.total_round_trips == int(minute[0] != minute[-1])

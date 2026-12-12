@@ -22,7 +22,7 @@ def _vector(values: Vector, device: str, *, index: bool = False) -> torch.Tensor
         raise ValueError("expected a one-dimensional numeric vector")
     if index and raw.numel() and raw.is_floating_point():
         raise ValueError("expected integer indices and session lengths")
-    return raw.long() if index else raw.double()
+    return raw.long() if index else raw
 
 
 @torch.no_grad()
@@ -55,7 +55,11 @@ def evaluate_fills(
         raise ValueError("expected unique nonempty symbols")
     days, names = len(dates), len(symbols)
     length, d, s, m = (_vector(x, device, index=True) for x in (session_minutes, day, symbol, minute))
-    px, qty = (_vector(x, device) for x in (price, shares))
+    px = _vector(price, device).double()
+    qty = _vector(shares, device)
+    if qty.is_floating_point() and qty.dtype != torch.float64:
+        raise ValueError("fractional shares require float64 precision")
+    qty = qty.double()
     if len(length) != days or ((length != 210) & (length != _MINUTES)).any():
         raise ValueError("expected one full or short session length per date")
     if any(len(x) != len(d) for x in (s, m, px, qty)):

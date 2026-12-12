@@ -119,8 +119,8 @@ Use `eval-fills` for multiple strategies trading the same account. Supply a pinn
 increasing ISO dates including idle sessions), `symbols` (unique uppercase names) and `session_minutes`
 (390 or 210 per session). Each fill contributes one row across five equal-length vectors. Integer `day` and
 `symbol` index the two lists from zero. Integer `minute` counts minutes since the open. `price` is the common
-execution mark and `shares` is signed quantity divided by that session's opening dollar NAV. Include partial
-exits and hedge fills. For example, buying 30 shares with $100,000 opening NAV gives `shares=0.0003`.
+execution mark and `shares` is signed quantity divided by that session's opening dollar NAV. Compute
+fractional quantities in float64 from the start. Include partial exits and hedge fills. For example, buying 30 shares with $100,000 opening NAV gives `shares=0.0003`.
 
 `fills.evaluate_fills` nets simultaneous orders at one print per symbol before charging both sides on traded
 notional. It rejects inconsistent prints, positions open after the last fill, fills after the five-minute cutoff
