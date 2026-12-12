@@ -50,8 +50,7 @@ The cleanup program moved the highest-risk application boundaries behind explici
   - `services/jangar/src/server/primitives-watch.ts`
   - `services/jangar/src/server/kube-watch.ts`
 - Build and rollout contracts
-  - `packages/scripts/src/jangar/manifest-contract.ts`
-  - `packages/scripts/src/jangar/update-manifests.ts`
+  - `argocd/applications/kargo/stages.yaml`
   - `packages/scripts/src/jangar/verify-deployment.ts`
 
 Runtime startup validation should fail fast for invalid production config before the server begins serving traffic.

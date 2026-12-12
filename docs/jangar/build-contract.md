@@ -56,7 +56,7 @@ Contracts:
 
 Canonical build/proof contracts:
 
-- `packages/scripts/src/jangar/manifest-contract.ts`
+- `argocd/applications/kargo/stages.yaml`
 - `packages/scripts/src/jangar/verify-deployment.ts`
 
 Rules:
