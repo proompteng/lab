@@ -163,7 +163,8 @@ colabMcpGateway:
   quotaProject: proompteng
   maxConcurrentRuntimes: 10
   createRuntimePerMinute: 2
-  executeCodePerMinute: 36
+  # Shared Google user: upload bursts repeatedly got 429 on the eighth execution.
+  executeCodePerMinute: 7
 linearMcpGateway:
   enabled: false
   replicaCount: 2

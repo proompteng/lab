@@ -1,6 +1,11 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
-import { decodeRawMarketRecord, RawMarketEventKind, type StreamingUniverse } from './raw-events'
+import fc from 'fast-check'
+
+import { sha256 } from '../../hash'
+import { cryptoMarketProfile, currentEquityMarketProfile } from '../../jev/markets'
+import { checkProperty } from '../../testing/property-test-support'
+import { isLiveMarketRoster, decodeRawMarketRecord, RawMarketEventKind, type StreamingUniverse } from './raw-events'
 
 const universe: StreamingUniverse = {
   universeId: 'timestamp-contract',
@@ -8,10 +13,10 @@ const universe: StreamingUniverse = {
   symbols: ['AAPL'],
   topics: { bars: 'bars', quotes: 'quotes', trades: 'trades', features: 'features' },
 }
-const decode = (eventTs: string, ingestTs: string) =>
+const decode = (eventTs: string, ingestTs: string, source = universe, symbol = 'AAPL') =>
   decodeRawMarketRecord(
     {
-      topic: 'quotes',
+      topic: source.topics.quotes,
       partition: 0,
       offset: '1',
       value: JSON.stringify({
@@ -21,13 +26,13 @@ const decode = (eventTs: string, ingestTs: string) =>
         delayClass: 'real_time_exchange_only',
         marketSession: 'regular',
         channel: 'quotes',
-        symbol: 'AAPL',
+        symbol,
         eventTs,
         ingestTs,
         payload: { t: eventTs, bp: 200, ap: 200.01, bs: 100, as: 100 },
       }),
     },
-    universe,
+    source,
   )
 
 test.each([
@@ -135,4 +140,48 @@ test.each([
       ),
     ),
   ).toBe(true)
+})
+
+test('property: every live IEX roster rotation respects the Basic cap across all equity sources', () => {
+  const pool = [...currentEquityMarketProfile.universe, ...Array.from({ length: 40 }, (_, i) => 'SYM' + i)]
+  const crypto = {
+    universeId: cryptoMarketProfile.universeId,
+    universeSymbolHash: cryptoMarketProfile.universeSymbolHash,
+    symbols: cryptoMarketProfile.universe,
+    topics: { ...cryptoMarketProfile.sourceTopics, features: cryptoMarketProfile.streamingInput.featureTopic },
+  }
+  const source = (symbols: readonly string[], index: number) => ({
+    universeId: 'iex-' + index,
+    universeSymbolHash: sha256(symbols.join(',')),
+    symbols,
+    topics: { bars: 'bars' + index, quotes: 'quotes' + index, trades: 'trades' + index, features: 'features' + index },
+  })
+  const at = '2026-09-11T14:00:02Z'
+  checkProperty(
+    'iex-basic-rotations',
+    fc.property(
+      fc.array(fc.shuffledSubarray(pool, { minLength: 1 }), { minLength: 2, maxLength: 12 }),
+      fc.nat(),
+      (rotations, split) => {
+        let active = [source(currentEquityMarketProfile.universe, 0)]
+        expect(isLiveMarketRoster([...active, crypto])).toBe(true)
+        for (const symbols of [pool.slice(0, 30), pool.slice(0, 31), ...rotations]) {
+          const boundary = 1 + (split % symbols.length)
+          const proposed = [symbols.slice(0, boundary), symbols.slice(boundary)]
+            .filter((part) => part.length > 0)
+            .map(source)
+          const allowed = isLiveMarketRoster([...proposed, crypto])
+          expect(allowed).toBe(symbols.length <= 30)
+          if (!allowed) continue
+          const retired = active.flatMap((s) => s.symbols).find((symbol) => !symbols.includes(symbol))
+          active = proposed
+          expect(active.flatMap((s) => s.symbols).length).toBeLessThanOrEqual(30)
+          for (const current of active) {
+            expect(Result.getOrThrow(decode(at, at, current, current.symbols[0])).kind).toBe(RawMarketEventKind.Quote)
+            if (retired !== undefined) expect(Result.isFailure(decode(at, at, current, retired))).toBe(true)
+          }
+        }
+      },
+    ),
+  )
 })

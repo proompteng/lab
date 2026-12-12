@@ -1,6 +1,13 @@
 import { Config, Effect, Redacted, Schema, SchemaTransformation } from 'effect'
 
-import { canonicalSymbolHash, IsoDateSchema, type IsoDate, type PublisherProvenance } from './domain'
+import {
+  basicHistoricalDelayMinutes,
+  IsoDateSchema,
+  macroSwingGrowthV1,
+  validateDailyProfile,
+  type IsoDate,
+  type PublisherProvenance,
+} from './domain'
 
 declare const __SIGNAL_PUBLISHER_BUILD_SOURCE_REVISION__: string | undefined
 declare const __SIGNAL_PUBLISHER_BUILD_IMAGE_REPOSITORY__: string | undefined
@@ -82,6 +89,23 @@ const httpUrl = (value: string, name: string): string => {
   return url.toString().replace(/\/$/, '')
 }
 
+const dailyProfile = Config.schema(UniverseId, 'SIGNAL_UNIVERSE_ID').pipe(
+  Config.flatMap((id) => {
+    const withPreset = <A>(field: Config.Config<A>, value: A) =>
+      id === macroSwingGrowthV1.id ? field.pipe(Config.withDefault(value)) : field
+    return Config.all({
+      universeId: Config.succeed(id),
+      symbols: withPreset(Config.schema(SymbolList, 'SIGNAL_SYMBOLS'), macroSwingGrowthV1.symbols),
+      universeSymbolHash: withPreset(
+        Config.schema(SymbolHash, 'SIGNAL_UNIVERSE_SYMBOL_HASH'),
+        macroSwingGrowthV1.symbolHash,
+      ),
+      requestedStart: withPreset(Config.schema(IsoDateSchema, 'SIGNAL_START_DATE'), macroSwingGrowthV1.startDate),
+      feed: Config.Literals(['iex', 'sip'], 'SIGNAL_ALPACA_FEED').pipe(Config.withDefault('sip')),
+    })
+  }),
+)
+
 const rawConfig = Config.all({
   clickhouseUrl: nonEmptyString('SIGNAL_CLICKHOUSE_URL'),
   clickhouseUsername: nonEmptyString('SIGNAL_CLICKHOUSE_USERNAME'),
@@ -92,11 +116,7 @@ const rawConfig = Config.all({
   ),
   alpacaKey: secretString('APCA_API_KEY_ID'),
   alpacaSecret: secretString('APCA_API_SECRET_KEY'),
-  feed: Config.Literals(['iex', 'sip'], 'SIGNAL_ALPACA_FEED').pipe(Config.withDefault('sip')),
-  symbols: Config.schema(SymbolList, 'SIGNAL_SYMBOLS'),
-  universeId: Config.schema(UniverseId, 'SIGNAL_UNIVERSE_ID'),
-  universeSymbolHash: Config.schema(SymbolHash, 'SIGNAL_UNIVERSE_SYMBOL_HASH'),
-  startDate: Config.schema(IsoDateSchema, 'SIGNAL_START_DATE'),
+  dailyProfile,
   calendarVersion: nonEmptyString('SIGNAL_CALENDAR_VERSION').pipe(Config.withDefault('alpaca-us-equity-calendar-v1')),
   finalizationLagMinutes: positiveInteger('SIGNAL_FINALIZATION_LAG_MINUTES', 90),
   operationTimeoutMs: Config.schema(
@@ -127,13 +147,20 @@ export const loadConfig = (
               `configured image repository ${config.imageRepository} does not match embedded repository ${build.imageRepository}`,
             )
           }
-          const symbols = [...config.symbols].sort()
+          const profile = config.dailyProfile
+          const symbols = [...profile.symbols].sort()
           if (new Set(symbols).size !== symbols.length) throw new Error('SIGNAL_SYMBOLS contains duplicates')
           for (const symbol of symbols) {
             if (!/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol)) throw new Error(`invalid symbol: ${symbol}`)
           }
-          if (config.universeSymbolHash !== canonicalSymbolHash(symbols)) {
-            throw new Error('SIGNAL_UNIVERSE_SYMBOL_HASH does not match canonical SIGNAL_SYMBOLS')
+          validateDailyProfile(profile, 'SIGNAL_UNIVERSE_SYMBOL_HASH does not match canonical SIGNAL_SYMBOLS')
+          if (
+            profile.universeId === macroSwingGrowthV1.id &&
+            config.finalizationLagMinutes < basicHistoricalDelayMinutes
+          ) {
+            throw new Error(
+              `${profile.universeId} requires SIGNAL_FINALIZATION_LAG_MINUTES >= ${basicHistoricalDelayMinutes}`,
+            )
           }
           return {
             clickhouse: {
@@ -146,14 +173,14 @@ export const loadConfig = (
               tradingUrl: httpUrl(config.alpacaTradingUrl, 'SIGNAL_ALPACA_TRADING_URL'),
               key: config.alpacaKey,
               secret: config.alpacaSecret,
-              feed: config.feed,
+              feed: profile.feed,
             },
             symbols,
             universe: {
-              id: config.universeId,
-              symbolHash: config.universeSymbolHash,
+              id: profile.universeId,
+              symbolHash: profile.universeSymbolHash,
             },
-            startDate: config.startDate as IsoDate,
+            startDate: profile.requestedStart,
             calendarVersion: config.calendarVersion,
             finalizationLagMinutes: config.finalizationLagMinutes,
             operationTimeoutMs: config.operationTimeoutMs,

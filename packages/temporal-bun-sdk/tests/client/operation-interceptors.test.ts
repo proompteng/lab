@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { Effect } from 'effect'
+import { createClient, createRouterTransport } from '@connectrpc/connect'
+import { createTemporalClient } from '../../src/client'
+import { WorkflowService } from '../../src/proto/temporal/api/workflowservice/v1/service_pb'
+import { createTestTemporalConfig } from '../helpers/observability'
 
 import { metrics as sharedMetrics, trace as sharedTrace } from '../../../otel/src/api'
 import { ExportResultCode } from '../../../otel/src/core'
@@ -10,6 +14,7 @@ import {
 import {
   createSimpleSpanProcessor,
   NoopTracerProvider,
+  SpanStatusCode,
   type SpanData,
   type SpanExporter,
   TracerProvider,
@@ -207,6 +212,54 @@ describe('client operation interceptors', () => {
 
     expect(exportedSpans.map((span) => span.name)).toContain('temporal.client.workflow.signal')
     await provider.shutdown()
+  })
+
+  test('describes a namespace with one correctly named trace, preserving RPC headers, failures and counters', async () => {
+    const spans: SpanData[] = []
+    const provider = new TracerProvider()
+    provider.addSpanProcessor({
+      onStart: () => {},
+      onEnd: span => spans.push(span),
+      shutdown: async () => {},
+      forceFlush: async () => {},
+    })
+    sharedTrace.setGlobalTracerProvider(provider)
+    const traceHeaders: (string | null)[] = []
+    const transport = createRouterTransport(router => {
+      router.service(WorkflowService, {
+        describeNamespace(request, context) {
+          traceHeaders.push(context.requestHeader.get('x-temporal-trace-id'))
+          if (request.namespace === 'absent') throw new Error('not found')
+          return {}
+        },
+      })
+    })
+    const metrics = createMetrics()
+    const { client } = await createTemporalClient({
+      config: createTestTemporalConfig({ tracingInterceptorsEnabled: true }),
+      tracingEnabled: true,
+      workflowService: createClient(WorkflowService, transport),
+      metrics: metrics.registry,
+      metricsExporter: metrics.exporter,
+      logger: createLogger().logger,
+    })
+    try {
+      await client.describeNamespace()
+      await expect(client.describeNamespace('absent')).rejects.toThrow()
+      expect(traceHeaders).toHaveLength(2)
+      expect(traceHeaders.every(Boolean)).toBe(true)
+      expect(metrics.counters.get('temporal_client_interceptor_rpc_total')).toBe(2)
+      expect(metrics.counters.get('temporal_client_interceptor_operation_total')).toBe(2)
+      expect(metrics.counters.get('temporal_client_interceptor_rpc_errors_total')).toBe(1)
+      expect(metrics.counters.get('temporal_client_interceptor_operation_errors_total')).toBe(1)
+      expect(spans.map(span => [span.name, span.status?.code])).toEqual([
+        ['temporal.client.namespace.describe', SpanStatusCode.OK],
+        ['temporal.client.namespace.describe', SpanStatusCode.ERROR],
+      ])
+    } finally {
+      await client.shutdown()
+      await provider.shutdown()
+    }
   })
 
   test('keeps incompatible OTEL meter providers isolated', () => {

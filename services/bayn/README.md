@@ -414,12 +414,13 @@ Missing, expired, corrupt or unavailable Valkey data fails explicitly. There is 
 PostgreSQL payload fallback or cache-disable mode.
 
 Each account-bound Valkey reader, full snapshot or compact state, retains at most one decoded payload of up to eight
-MiB of encoded bytes. An admitted read still fetches Valkey and shares the deeply frozen value only when both the
-expected hash and the complete encoded bytes match. Changed or missing payloads evict that reader's value, and local
-invalidation clears both readers. Changed bytes require strict decoding and canonical hash verification; oversized
-payloads validate without retention. Account, chronology, age, PostgreSQL mutation and notification fences, and all
-reconciliation and ledger checks still run on each read where applicable. The materialization span records
-`bayn.broker.payload_decode_reused` without payload contents.
+MiB of encoded bytes. For the same hash, the reader checks `EXISTS` on the same RESP3 connection that tracked its
+original `GET`. Server invalidations or a reconnect require a new `GET`, strict decoding and canonical hash
+verification. A missing key fails even when its old value is still in memory. Local invalidation clears both readers.
+Oversized payloads validate without retention. A verified immutable snapshot can reuse normalized reconciliation
+input only if the current intent bindings are also unchanged. PostgreSQL fences, observation age, the trading date
+and durable reconciliation checks still run. The materialization span records `bayn.broker.payload_decode_reused`
+and `bayn.broker.payload_transferred_bytes` without payload contents.
 
 A retryable snapshot rejection discards the cut and its retained history, then waits
 for the existing quota boundary before polling again. The already verified broker session
@@ -546,14 +547,24 @@ and coin quantity. REST supplies the existing ledger IDs, crypto symbols and exa
 
 A stable stream that is ahead only by USD fee debits may publish current broker observations with a pending cash
 fee count. The gap stays pending across UTC rollover and capture restart. Full reconciliation, trading readiness,
-and ordinary submission wait for the matching REST records. Pending fees create no ledger postings. Canonical REST
+and ordinary submission wait for the matching REST records. Unconfirmed stream fees create no ledger postings. Canonical REST
 supplies recovery evidence while the Activity projection is unavailable. An unresolved source or coverage contradiction
 blocks ordinary submission. The separate
 protective close still needs the exact fenced cancel, filled inventory and reducing-order proof. Extra REST fees,
 missing crypto fees and unmatched fees with future booking dates reject publication.
 
+Alpaca can also report a REST fee before it debits account cash. Bayn posts the verified fee once and keeps the
+debit in expected cash. It waits only if the latest reconciliation was exact, account cash is unchanged, and the
+only discrepancy is a surplus equal to **all** fee debits first observed since that reconciliation. Each must be
+an acknowledged, unmatched USD fee, not a crypto fee or credit. No subset, tolerance or time window applies.
+The wait survives restart, blocks trading readiness and ordinary submission, and produces no reconciliation or
+spendable balance. Each new capture still runs the full comparison. A settled balance can reconcile exactly;
+any unexplained difference trips the kill switch. An exact pass does not clear an existing kill.
+
 The capture uses REST for complete order history, account state, positions and fresh open-order eligibility. It
 compares complete histories around the account read and checks the filled quantity for every order and leg.
+Known order and fee cursors let independent page requests overlap. Fresh responses must prove the complete cursor
+chain; a changed boundary discards the unused responses and continues from the cursor the broker returned.
 The order WebSocket carries cancellations and other order lifecycle events.
 See [Activity SSE ownership](../../docs/bayn/durable-broker-event-architecture.md#durable-activity-sse-path),
 [capture ownership](src/broker/alpaca/snapshot-cache.ts) and
@@ -1254,6 +1265,12 @@ from starting recovery of a bound decision.
 Capital activation uses the current exact reconciliation for flatness, rather than the session's startup position
 and order counts. A failed activation remains a typed initialization failure; the native controller reacquires its
 scoped runtime on a subsequent durable tick instead of publishing a permanently passive OBSERVE driver.
+A correctly bound mandate on an already held OBSERVE account initializes a reconciliation-only driver. It retains
+the exact authority generation and active kill, acquires no capital grant or mutation cycle, and publishes a blocked
+pass with a durable reconciliation timer. The deployment hook verifies that completed operational pass; it does not
+assert trading authority. Fresh exact reconciliation alone does not clear the hold. An observed authority change
+rebinds through normal preparation, while the existing incomplete-reconciliation recovery path remains unchanged.
+Invalid strategy, account, build lineage, risk policy, or grant continuation still fails initialization.
 Migration 0086 permits recovery of an OBSERVE successor restricted by an incomplete reconciliation after earlier
 research trading has settled. It requires matching sandbox research ancestry, a fresh exact flat account cut after
 the restriction, terminal intents, no bound active cycle, and no unresolved mutations or open orders. Both the
@@ -1906,7 +1923,7 @@ lineage. Image publication alone does not authorize the revised strategy.
 - `GET /v1/status`: bounded controller, strategy, authority, cycle, reconciliation, accounting, build, and blocker
   state.
 
-When Activity SSE contains cash fees whose authoritative REST records are still pending, the broker projection
+When cash fees are waiting for REST records or posted debits are waiting for account cash, the broker projection
 reports `BROKER_CASH_FEES_PENDING`. This retains the typed observation failure without exposing provider payloads.
 Trading readiness and ordinary submission continue to wait for settlement; other broker failures remain distinct.
 
@@ -2754,9 +2771,9 @@ None of these charts replace the durable writer fence, capital grant, broker con
 
 ### Property tests and structured fuzzing
 
-`bun run --cwd services/bayn test:property` runs the fixed seed `20261003` with 100 generated cases per property
-(20 for full streaming snapshots and acceptance bootstraps). These tests also run in the normal `test` command and
-existing Bayn CI gate.
+`bun run --cwd services/bayn test:property` uses the fixed seed `20261003`. Most properties default to 100 cases.
+More expensive campaigns, including acceptance bootstraps and verified alpha decisions, use 20 or 30 cases by
+default. These tests also run in the normal `test` command and existing Bayn CI gate.
 The generators produce valid archive rows, source envelopes, risk entries, and partial-fill lifecycles before
 mutating them. They cover strict decoding and recovery after rejection, canonical evidence identity, physical
 row-order-independent retained replay, one-atom quantity and one-micro notional boundaries, cash and cost-basis conservation,
@@ -2767,6 +2784,12 @@ and observed crypto coin/cash fee bounds with stable ledger identities across re
 Sparse history generators vary real completed-bar coverage and late historical arrivals, require the latest
 candidate and benchmark minute, reject future arrivals, and reproduce immutable snapshot evidence and common
 momentum references. First-minute exchange queries clamp history to the actual session open.
+Posted cash fee tests distinguish a retryable settlement wait from a real cash discrepancy, down to one micro-dollar.
+The v46 command model drives the replay broker through partial fills, rejects, retries, restarts and flattening.
+It supplies venue PATCH responses to the production stop-replacement and lineage checks. Live roster tests exercise
+Bayn’s aggregate 30-symbol IEX admission limit, not the upstream WebSocket. Calendar tests use provider regular
+closes across half-days and DST changes. Intraday tests mutate future bars and check decision identity, finite
+weights and funded protection under extreme prices, volumes and spreads.
 All data is synthetic; no broker, database, or live account is contacted.
 
 Run a longer, reproducible 1,000-case-per-property campaign with a new seed:

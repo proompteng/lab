@@ -5,6 +5,7 @@ export const STEERING_AUDIENCE = 'agents-steering'
 export const STEERING_TOKEN_PATH = '/var/run/secrets/agents-steering/token'
 
 export const steeringModeSchema = z.enum(['steer', 'interrupt', 'pause', 'resume'])
+export const steeringReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'])
 export const steeringStatusSchema = z.enum(['queued', 'delivered', 'applied', 'rejected'])
 export const steeringDirectiveIdSchema = z.uuid()
 export const steeringRunNameSchema = z
@@ -22,30 +23,35 @@ const message = z
   .max(STEERING_MESSAGE_MAX_BYTES)
   .refine((value) => new TextEncoder().encode(value).length <= STEERING_MESSAGE_MAX_BYTES, 'Message exceeds 16 KiB')
 
-const directiveFields = {
-  mode: steeringModeSchema,
-  message: message.optional(),
-}
-const requireMessage = (value: { mode: z.infer<typeof steeringModeSchema>; message?: string }) =>
-  (value.mode !== 'steer' && value.mode !== 'interrupt') || Boolean(value.message)
-const messageError = { path: ['message'], message: 'A nonempty message is required for steer and interrupt' }
-export const steeringInputSchema = z.strictObject(directiveFields).refine(requireMessage, messageError)
+export const steeringInputSchema = z
+  .strictObject({
+    mode: steeringModeSchema,
+    message: message.optional(),
+    effort: steeringReasoningEffortSchema
+      .optional()
+      .describe('Use steer for subsequent Codex turns or interrupt to resume now on the same thread and workspace.'),
+  })
+  .refine(({ mode, message, effort }) => mode === 'pause' || mode === 'resume' || Boolean(message || effort), {
+    path: ['message'],
+    message: 'A nonempty message or effort is required for steer and interrupt',
+  })
+  .refine(({ mode, effort }) => !effort || mode === 'steer' || mode === 'interrupt', {
+    path: ['effort'],
+    message: 'Effort is not supported for pause or resume',
+  })
 export type SteeringInput = z.infer<typeof steeringInputSchema>
 export const steeringSenderSchema = z.string().trim().min(1).max(256)
 const note = z.string().trim().max(256)
 
-export const agentRunSteeringDirectiveSchema = z
-  .strictObject({
-    ...directiveFields,
-    id: steeringDirectiveIdSchema,
-    seq: z.number().int().positive(),
-    sender: steeringSenderSchema,
-    createdAt: z.iso.datetime({ offset: true }),
-    status: steeringStatusSchema,
-    acknowledgedAt: z.iso.datetime({ offset: true }).optional(),
-    note: note.optional(),
-  })
-  .refine(requireMessage, messageError)
+export const agentRunSteeringDirectiveSchema = steeringInputSchema.safeExtend({
+  id: steeringDirectiveIdSchema,
+  seq: z.number().int().positive(),
+  sender: steeringSenderSchema,
+  createdAt: z.iso.datetime({ offset: true }),
+  status: steeringStatusSchema,
+  acknowledgedAt: z.iso.datetime({ offset: true }).optional(),
+  note: note.optional(),
+})
 
 export type AgentRunSteeringDirective = z.infer<typeof agentRunSteeringDirectiveSchema>
 export const steeringAckSchema = z.strictObject({

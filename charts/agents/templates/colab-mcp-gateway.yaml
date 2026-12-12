@@ -94,7 +94,8 @@ spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: true
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 660
+      # Drain a call that is still waiting for quota before starting its kernel.
+      terminationGracePeriodSeconds: 960
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

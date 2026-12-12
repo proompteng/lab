@@ -59,10 +59,10 @@ const fixture = (snapshot = observedBrokerSnapshotFixture(accountId, at, at)) =>
     let snapshotKey = ''
     let row = { generation: 1, snapshot_hash: '', state_hash: '', observedAt: at }
     let fence: 'admitted' | 'pending' | 'rejected' = 'admitted'
-    let getBehavior: 'normal' | 'failed' | 'defect' | 'interrupted' | 'elapsed' = 'normal'
-    let getBarrier = Effect.void
+    let readBehavior: 'normal' | 'failed' | 'defect' | 'interrupted' | 'elapsed' = 'normal'
+    let readBarrier = Effect.void
     let queries = 0
-    let gets = 0
+    let reads = 0
     const spans: Tracer.Span[] = []
     const sql = ((strings: TemplateStringsArray) =>
       Effect.sync(() => {
@@ -77,22 +77,23 @@ const fixture = (snapshot = observedBrokerSnapshotFixture(accountId, at, at)) =>
           return fence === 'pending'
             ? [{ ...row, newerMutation: true, newerBrokerEvent: false, newerNotification: false }]
             : []
-        if (query.includes('SELECT generation, snapshot_hash, state_hash,')) return fence === 'admitted' ? [row] : []
+        if (query.includes('SELECT generation, snapshot_hash, state_hash,'))
+          return fence === 'admitted' ? [{ ...row, postedCashFeeCount: 0 }] : []
         throw new Error('Unexpected broker observation query in materialization fixture')
       })) as unknown as PgClient.PgClient
     const cache = {
       ...valkey.cache,
-      get: (key: string) =>
+      getVersioned: (key: string, version?: symbol) =>
         Effect.gen(function* () {
-          gets++
+          reads++
           spans.push(yield* Effect.currentSpan.pipe(Effect.orDie))
-          yield* getBarrier
-          if (getBehavior === 'failed')
+          yield* readBarrier
+          if (readBehavior === 'failed')
             return yield* new ValkeyCacheError({ operation: 'get', message: 'fixture unavailable' })
-          if (getBehavior === 'defect') return yield* Effect.die('fixture defect')
-          if (getBehavior === 'interrupted') return yield* Effect.interrupt
-          if (getBehavior === 'elapsed') yield* TestClock.adjust('60 seconds')
-          return yield* valkey.cache.get(key)
+          if (readBehavior === 'defect') return yield* Effect.die('fixture defect')
+          if (readBehavior === 'interrupted') return yield* Effect.interrupt
+          if (readBehavior === 'elapsed') yield* TestClock.adjust('60 seconds')
+          return yield* valkey.cache.getVersioned(key, version)
         }),
     }
     const store = makeBrokerObservationStore(sql, accountId, revision, 60_000, cache)
@@ -129,14 +130,15 @@ const fixture = (snapshot = observedBrokerSnapshotFixture(accountId, at, at)) =>
       setFence: (value: typeof fence) => {
         fence = value
       },
-      setGetBehavior: (value: typeof getBehavior) => {
-        getBehavior = value
+      setReadBehavior: (value: typeof readBehavior) => {
+        readBehavior = value
       },
-      setGetBarrier: (value: typeof getBarrier) => {
-        getBarrier = value
+      setReadBarrier: (value: typeof readBarrier) => {
+        readBarrier = value
       },
-      counts: () => ({ queries, gets }),
+      counts: () => ({ queries, reads }),
       reused: () => spans.map((span) => span.attributes.get('bayn.broker.payload_decode_reused')),
+      transferred: () => spans.map((span) => span.attributes.get('bayn.broker.payload_transferred_bytes')),
     }
   })
 
@@ -159,8 +161,9 @@ describe('Broker snapshot materialization reuse', () => {
         expect(Reflect.set(history.fills[0]!.value, 'priceAtoms', '0')).toBe(false)
         expect((yield* f.store.readForReconciliation).observation).toBe(first)
         expect(yield* f.store.read).toBe(first)
-        expect(f.counts()).toEqual({ queries: 3, gets: 3 })
+        expect(f.counts()).toEqual({ queries: 3, reads: 3 })
         expect(f.reused()).toEqual([false, true, true])
+        expect(f.transferred()).toEqual([Buffer.byteLength(JSON.stringify(first)), 0, 0])
       }),
     )
   })
@@ -188,7 +191,7 @@ describe('Broker snapshot materialization reuse', () => {
             JSON.stringify(f.snapshot).replace('"cashMicros":"100000000000"', '"cashMicros":"100000000001"'),
           )
         }
-        if (mode === 'failed' || mode === 'defect' || mode === 'interrupted') f.setGetBehavior(mode)
+        if (mode === 'failed' || mode === 'defect' || mode === 'interrupted') f.setReadBehavior(mode)
         const exit = yield* f.store.read.pipe(Effect.exit)
         expect(Exit.isFailure(exit)).toBe(true)
         if (Exit.isFailure(exit)) {
@@ -196,7 +199,7 @@ describe('Broker snapshot materialization reuse', () => {
           expect(Cause.hasDies(exit.cause)).toBe(mode === 'defect')
           expect(Cause.hasFails(exit.cause)).toBe(mode !== 'defect' && mode !== 'interrupted')
         }
-        expect(f.counts()).toEqual({ queries: 2, gets: 2 })
+        expect(f.counts()).toEqual({ queries: 2, reads: 2 })
         if (mode !== 'failed' && mode !== 'defect' && mode !== 'interrupted') {
           yield* f.write(f.snapshot)
           expect(yield* f.store.read).toEqual(f.snapshot)
@@ -229,7 +232,7 @@ describe('Broker snapshot materialization reuse', () => {
         expect(error.kind).toBe(
           fence === 'pending' ? BrokerReadErrorKind.ObservationPending : BrokerReadErrorKind.Timeout,
         )
-        expect(f.counts()).toEqual({ queries: fence === 'pending' ? 3 : 4, gets: fence === 'pending' ? 2 : 1 })
+        expect(f.counts()).toEqual({ queries: fence === 'pending' ? 3 : 4, reads: fence === 'pending' ? 2 : 1 })
       }),
     )
   })
@@ -239,11 +242,11 @@ describe('Broker snapshot materialization reuse', () => {
       Effect.gen(function* () {
         const f = yield* fixture()
         yield* f.store.read
-        f.setGetBehavior('elapsed')
+        f.setReadBehavior('elapsed')
         const error = yield* f.store.read.pipe(Effect.flip)
         expect(error.message).toContain('stale-observation')
         expect(f.reused()).toEqual([false, true])
-        expect(f.counts()).toEqual({ queries: 2, gets: 2 })
+        expect(f.counts()).toEqual({ queries: 2, reads: 2 })
       }),
     )
   })
@@ -275,7 +278,7 @@ describe('Broker snapshot materialization reuse', () => {
           expect(second.message).toBe(first.message)
           expect(f.reused()).toEqual(reason === 'future' ? [false, true, true] : [false, true])
           const reads = reason === 'future' ? 3 : 2
-          expect(f.counts()).toEqual({ queries: reads, gets: reads })
+          expect(f.counts()).toEqual({ queries: reads, reads: reads })
         }),
       )
     },
@@ -299,7 +302,7 @@ describe('Broker snapshot materialization reuse', () => {
         expect(yield* f.store.read).toBe(restored)
         expect(yield* f.store.readForSubmit('b'.repeat(64))).toBe(state)
         expect(f.reused()).toEqual([false, false, false, false, true, true])
-        expect(f.counts()).toEqual({ queries: 6, gets: 6 })
+        expect(f.counts()).toEqual({ queries: 6, reads: 6 })
       }),
     )
   })
@@ -313,13 +316,13 @@ describe('Broker snapshot materialization reuse', () => {
         yield* f.store.invalidate
         expect((yield* Effect.flip(f.store.read)).observationFailure).toBe('NO_ADMISSIBLE_CUT')
         expect((yield* Effect.flip(f.store.readState)).observationFailure).toBe('NO_ADMISSIBLE_CUT')
-        expect(f.counts().gets).toBe(2)
+        expect(f.counts().reads).toBe(2)
         // Re-admit the exact same bytes to distinguish local eviction from the durable fence.
         f.setFence('admitted')
         expect(yield* f.store.read).not.toBe(snapshot)
         expect(yield* f.store.readState).not.toBe(state)
         expect(f.reused()).toEqual([false, false, false, false])
-        expect(f.counts().gets).toBe(4)
+        expect(f.counts().reads).toBe(4)
       }),
     )
   })
@@ -330,7 +333,7 @@ describe('Broker snapshot materialization reuse', () => {
         const f = yield* fixture()
         const reading = yield* Deferred.make<void>()
         const resume = yield* Deferred.make<void>()
-        f.setGetBarrier(Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(resume))))
+        f.setReadBarrier(Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(resume))))
         const inFlight = yield* f.store.read.pipe(Effect.forkChild({ startImmediately: true }))
         yield* Deferred.await(reading)
         yield* f.store.invalidate
@@ -339,6 +342,28 @@ describe('Broker snapshot materialization reuse', () => {
         f.setFence('admitted')
         expect(yield* f.store.read).toEqual(f.snapshot)
         expect(f.reused()).toEqual([false, false])
+      }),
+    )
+  })
+
+  test('invalidation during a warm presence check forces byte verification before returning', async () => {
+    await run(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        const warm = yield* f.store.read
+        const checking = yield* Deferred.make<void>()
+        const resume = yield* Deferred.make<void>()
+        f.setReadBarrier(Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(resume))))
+        const inFlight = yield* f.store.read.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(checking)
+        yield* f.store.invalidate
+        yield* Deferred.succeed(resume, undefined)
+        const verified = yield* Fiber.join(inFlight)
+        expect(verified).toEqual(warm)
+        expect(verified).not.toBe(warm)
+        f.setFence('admitted')
+        expect(yield* f.store.read).not.toBe(verified)
+        expect(f.counts().reads).toBe(4)
       }),
     )
   })
@@ -353,7 +378,7 @@ describe('Broker snapshot materialization reuse', () => {
         expect(hash(yield* f.store.read)).toBe(hash(large))
         expect(hash(yield* f.store.read)).toBe(hash(large))
         expect(f.reused()).toEqual([false, false])
-        expect(f.counts()).toEqual({ queries: 2, gets: 2 })
+        expect(f.counts()).toEqual({ queries: 2, reads: 2 })
       }),
     )
   })

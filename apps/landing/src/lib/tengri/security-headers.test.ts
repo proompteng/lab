@@ -3,7 +3,7 @@ import { unstable_doesMiddlewareMatch as doesProxyMatch } from 'next/experimenta
 
 import nextConfig from '../../../next.config'
 import { config as proxyConfig, proxy } from '../../proxy'
-import { buildContentSecurityPolicy } from './security-headers'
+import { buildContentSecurityPolicy, buildRuntimeContentSecurityPolicy } from './security-headers'
 
 describe('Tengri browser security headers', () => {
   test('keeps development-only execution and loopback allowances out of production', () => {
@@ -16,7 +16,14 @@ describe('Tengri browser security headers', () => {
     expect(productionPolicy).toContain('https://cloudflareinsights.com')
     expect(productionPolicy).not.toContain('http://localhost:')
     expect(productionPolicy).not.toContain('ws://127.0.0.1:')
-    expect(productionPolicy).toContain('https://convex.proompteng.ai wss://convex.proompteng.ai')
+    expect(productionPolicy).not.toContain('convex.proompteng.ai')
+    expect(developmentPolicy).not.toContain('convex.proompteng.ai')
+    expect(
+      buildRuntimeContentSecurityPolicy({
+        NODE_ENV: 'production',
+        NEXT_PUBLIC_CONVEX_URL: 'https://convex.example.test',
+      }),
+    ).toBe(productionPolicy)
     expect(productionPolicy).toContain('https://*.proompteng.ai')
     expect(productionPolicy).toContain("style-src 'self' 'unsafe-inline' https://fonts.googleapis.com")
     expect(productionPolicy).toContain("font-src 'self' data: https://fonts.gstatic.com")
@@ -29,16 +36,15 @@ describe('Tengri browser security headers', () => {
     expect(developmentPolicy).not.toContain('upgrade-insecure-requests')
   })
 
-  test('allows only the configured gateway, preview zone, and Convex origins', () => {
+  test('allows gateway connections and frames from the configured preview zone', () => {
     const policy = buildContentSecurityPolicy({
-      convexUrl: 'https://convex.example.test',
       development: false,
       previewFrameSource: 'https://*.preview.example.test',
       tengriPublicUrl: 'https://gateway.example.test',
     })
 
     expect(policy).toContain(
-      "connect-src 'self' https://gateway.example.test wss://gateway.example.test https://convex.example.test wss://convex.example.test",
+      "connect-src 'self' https://gateway.example.test wss://gateway.example.test https://cloudflareinsights.com;",
     )
     expect(policy).toContain("frame-src 'self' https://gateway.example.test https://*.preview.example.test")
     expect(policy).not.toContain('tengri.proompteng.ai')
@@ -48,7 +54,6 @@ describe('Tengri browser security headers', () => {
 
   test('permits generated production previews while rejecting malformed configured sources', () => {
     const policy = buildContentSecurityPolicy({
-      convexUrl: 'javascript:alert(1)',
       development: false,
       previewFrameSource: 'https://preview.example.test; frame-src *',
       tengriPublicUrl: 'https://gateway.example.test/path',

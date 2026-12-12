@@ -30,7 +30,7 @@ export const brokerContainmentMachine = setup({
   types: { events: {} as { readonly type: 'PASS_FAILED'; readonly cause: Cause.Cause<ReconciliationPassError> } },
   guards: {
     interrupted: ({ event }) => Cause.hasInterruptsOnly(event.cause),
-    retryableFailure: ({ event }) => isRetryableReconciliationFailure(event.cause),
+    retryableRead: ({ event }) => isRetryableReconciliationFailure(event.cause),
   },
 }).createMachine({
   id: 'brokerContainment',
@@ -40,7 +40,7 @@ export const brokerContainmentMachine = setup({
       on: {
         PASS_FAILED: [
           { guard: 'interrupted', target: 'PreserveAuthority' },
-          { guard: 'retryableFailure', target: 'PreserveAuthority' },
+          { guard: 'retryableRead', target: 'PreserveAuthority' },
           { target: 'RestrictAuthority' },
         ],
       },
