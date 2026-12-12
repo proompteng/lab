@@ -35,6 +35,7 @@ import { WriterFence, WriterFenceLive } from '../execution/writer-fence'
 import { executionMandateFailureRestrictionPrefix } from '../execution/mandate'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { Journal, type JournalService } from '../ledger'
+import { makeBrokerEventInterpreter } from './execution-store/broker-events'
 import { makeExecutionPersistence } from './execution-store/postgres'
 import { baynTestPostgresUrl } from '../test-environment.test-support'
 import {
@@ -3502,6 +3503,114 @@ describePostgres('PostgreSQL execution persistence', () => {
         const stale = yield* reconciliation.reconcile(accountId, Effect.succeed(staleCut))
         expect(stale.persisted.reconciliation.status).toBe(ReconciliationStatus.Discrepancy)
         expect(stale.persisted.reconciliation.discrepancies.some((d) => d.kind === DiscrepancyKind.Order)).toBe(true)
+      }),
+    )
+  })
+
+  test('completeHistory fast path (>=32 inputs) verifies via MVCC cache and fails closed on tampering', async () => {
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* PgClient.PgClient
+        const fence = yield* WriterFence
+        const accounting = yield* FillAccountingStore
+
+        const queriesSeen: string[] = []
+        const monitoredSql = new Proxy(sql, {
+          apply(target, receiver, argumentsList) {
+            const statement: Statement<Record<string, unknown>> = Reflect.apply(target, receiver, argumentsList)
+            queriesSeen.push(statement.compile()[0])
+            return statement
+          },
+        })
+        const interpreter = makeBrokerEventInterpreter(monitoredSql, fence)
+
+        const orders = Array.from({ length: 20 }, (_, index) => {
+          const ts = `2026-08-28T14:30:${String(index).padStart(2, '0')}.123456789Z`
+          const observed = {
+            ...order(),
+            brokerOrderId: `bulk-order-${index}`,
+            clientOrderId: `bulk-client-${index}`,
+          }
+          return versionedOrderEvent(ts, observed)
+        })
+        const fills = Array.from({ length: 20 }, (_, index) =>
+          fillEvent(`bulk-fill-${String(index).padStart(2, '0')}`, OrderSide.Buy, '1000000000', '100000000'),
+        )
+
+        for (const item of orders) yield* interpreter.ingest(item)
+        for (const item of fills) {
+          yield* interpreter.ingest(item)
+          yield* accounting.account(item)
+        }
+
+        const steadyBatch = [...orders, ...fills]
+        const expectedAll = new Set(steadyBatch.map((item) => item.sourceEventId))
+
+        // Cold >=32 batch runs unified steady-state query once (no ranked_orders fallback) and warms MVCC cache.
+        queriesSeen.length = 0
+        const cold = yield* interpreter.completeHistory(steadyBatch)
+        expect(cold).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+
+        // Warm >=32 steady-state batch verifies via 1 MVCC fingerprint query with zero history scans.
+        queriesSeen.length = 0
+        const warm = yield* interpreter.completeHistory(steadyBatch)
+        expect(warm).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH inp_orders AS MATERIALIZED'))).toBe(false)
+        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(false)
+
+        // Warm batch + 1 unpersisted order + 1 unpersisted fill reuses MVCC cache for 40 and falls back only for 2.
+        const pendingOrder = versionedOrderEvent('2026-08-28T14:30:55.000000000Z', {
+          ...order(),
+          brokerOrderId: 'bulk-order-pending',
+          clientOrderId: 'bulk-client-pending',
+        })
+        const pendingFill = fillEvent('bulk-fill-pending', OrderSide.Buy, '1000000000', '100000000')
+        queriesSeen.length = 0
+        const withPending = yield* interpreter.completeHistory([...steadyBatch, pendingOrder, pendingFill])
+        expect(withPending).toEqual(expectedAll)
+        expect(queriesSeen.some((q) => q.includes('AS tables_fp'))).toBe(true)
+        expect(queriesSeen.some((q) => q.includes('WITH ranked_orders AS'))).toBe(true)
+
+        // Ingesting pendingOrder invalidates cache; next call picks it up immediately.
+        yield* interpreter.ingest(pendingOrder)
+        const afterIngest = yield* interpreter.completeHistory([...steadyBatch, pendingOrder])
+        expect(afterIngest.has(pendingOrder.sourceEventId)).toBe(true)
+        expect(afterIngest.size).toBe(41)
+
+        // Precision-equivalent REST timestamp (truncated nanos) in a >=32 batch is still recognized as complete.
+        const firstOrder = orders[0]
+        if (firstOrder === undefined) throw new Error('missing fixture order')
+        const restMicrosOrder = versionedOrderEvent('2026-08-28T14:30:00.123456Z', firstOrder.order)
+        const withRestEquivalent = yield* interpreter.completeHistory([restMicrosOrder, ...orders.slice(1), ...fills])
+        expect(withRestEquivalent.has(restMicrosOrder.sourceEventId)).toBe(true)
+        expect(withRestEquivalent.size).toBe(40)
+
+        // Stale superseded order in a >=32 batch must fail closed with conflict.
+        const staleOrder = versionedOrderEvent('2026-08-28T14:29:00.000000000Z', firstOrder.order)
+        const superseded = yield* interpreter
+          .completeHistory([staleOrder, ...orders.slice(1), ...fills])
+          .pipe(Effect.flip)
+        expect(superseded).toMatchObject({ failure: 'conflict' })
+
+        // Out-of-band DB tampering (deleting an accounting receipt) must invalidate MVCC cache and exclude that fill.
+        const targetFill = fills[0]
+        if (targetFill === undefined) throw new Error('missing fixture fill')
+        // Warm cache first on steadyBatch.
+        expect(yield* interpreter.completeHistory(steadyBatch)).toEqual(expectedAll)
+        yield* sql`ALTER TABLE accounting_receipts DISABLE TRIGGER USER`
+        yield* sql`
+          DELETE FROM accounting_receipts
+          WHERE broker_event_id = (
+            SELECT event_id FROM broker_events WHERE source_event_id = ${targetFill.sourceEventId}
+          )
+        `
+        yield* sql`ALTER TABLE accounting_receipts ENABLE TRIGGER USER`
+        const afterReceiptDelete = yield* interpreter.completeHistory(steadyBatch)
+        expect(afterReceiptDelete.has(targetFill.sourceEventId)).toBe(false)
+        expect(afterReceiptDelete.size).toBe(39)
       }),
     )
   })

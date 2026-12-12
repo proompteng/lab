@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { Effect, Result, Schema } from 'effect'
+import { Effect, Result } from 'effect'
 
 import type { FillActivity, Order as BrokerOrder } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
@@ -13,7 +13,9 @@ import {
 } from '../broker/observations'
 import type { ReconciliationPersistence } from '../db/execution-store/contract'
 import type { IntentBinding } from '../db/intent-bindings'
-import { UtcInstantSchema } from '../schemas'
+import { canonicalJsonV1Result } from '../hash'
+import { isUtcInstant } from '../schemas'
+import { registerFrozenOrderCanonicalJson } from './broker-model'
 import {
   compareText,
   mapObservationFailure,
@@ -31,7 +33,6 @@ import {
 
 const maxCachedUtcInstants = 1_024
 const maxCachedNormalizedObservations = 32_768
-const isUtcInstant = Schema.is(UtcInstantSchema)
 const validUtcInstants = new Set<string>()
 
 const isValidUtcInstant = (value: string): boolean => {
@@ -40,6 +41,20 @@ const isValidUtcInstant = (value: string): boolean => {
   if (validUtcInstants.size >= maxCachedUtcInstants) validUtcInstants.clear()
   validUtcInstants.add(value)
   return true
+}
+
+const splitOrderCanonicalJson = (
+  order: OrderEventInput['order'],
+): { readonly prefix: string; readonly suffix: string } | undefined => {
+  const encoded = canonicalJsonV1Result(order)
+  if (Result.isFailure(encoded)) return undefined
+  const token = `"observedAt":"${order.observedAt}"`
+  const index = encoded.success.indexOf(token)
+  if (index === -1 || encoded.success.indexOf(token, index + 1) !== -1) return undefined
+  return {
+    prefix: encoded.success.slice(0, index + 14),
+    suffix: encoded.success.slice(index + token.length - 1),
+  }
 }
 
 interface CachedOrderObservation {
@@ -62,6 +77,7 @@ interface CachedOrderObservation {
   readonly extendedHours: BrokerOrder['extendedHours']
   readonly updatedAt: BrokerOrder['updatedAt']
   readonly event: OrderEventInput
+  readonly canonicalOrderParts: { readonly prefix: string; readonly suffix: string } | undefined
 }
 
 interface CachedFillObservation {
@@ -180,10 +196,17 @@ const normalizeOrders = (
       matchesCachedOrder(cached, order, intentId)
     ) {
       const observedAt = observed.evidence.observedAt
+      const frozenOrder = Object.freeze({ ...cached.event.order, observedAt })
+      if (cached.canonicalOrderParts !== undefined) {
+        registerFrozenOrderCanonicalJson(
+          frozenOrder,
+          `${cached.canonicalOrderParts.prefix}${observedAt}${cached.canonicalOrderParts.suffix}`,
+        )
+      }
       event = {
         ...cached.event,
         observedAt,
-        order: { ...cached.event.order, observedAt },
+        order: frozenOrder,
       }
     } else {
       const normalized = mapObservationFailure(
@@ -195,7 +218,15 @@ const normalizeOrders = (
       if (normalized.success._tag !== 'Order') {
         return Result.fail(validationFailure('UnexpectedOrderEvent', 'normalized order event is not an order'))
       }
-      event = normalized.success
+      const frozenOrder = Object.freeze({ ...normalized.success.order })
+      const canonicalOrderParts = splitOrderCanonicalJson(frozenOrder)
+      if (canonicalOrderParts !== undefined) {
+        registerFrozenOrderCanonicalJson(
+          frozenOrder,
+          `${canonicalOrderParts.prefix}${frozenOrder.observedAt}${canonicalOrderParts.suffix}`,
+        )
+      }
+      event = { ...normalized.success, order: frozenOrder }
       cacheBounded(normalizedOrderCache, order.brokerOrderId, {
         accountId: order.accountId,
         brokerOrderId: order.brokerOrderId,
@@ -215,7 +246,8 @@ const normalizeOrders = (
         status: order.status,
         extendedHours: order.extendedHours,
         updatedAt: order.updatedAt,
-        event: { ...event, order: { ...event.order } },
+        event: { ...event, order: frozenOrder },
+        canonicalOrderParts,
       })
     }
     orderById.set(order.brokerOrderId, order)
@@ -312,12 +344,101 @@ const normalizePositions = (
 ): Result.Result<PositionSnapshotInput, ReconciliationError> =>
   mapObservationFailure('positions', accountId, positionSnapshot(accountId, positions))
 
+const optionalProtectionChildKeys = [
+  'updatedAt',
+  'submittedAt',
+  'filledAt',
+  'expiredAt',
+  'canceledAt',
+  'failedAt',
+  'replacedAt',
+  'replacedBy',
+  'replaces',
+  'quantityAtoms',
+  'notionalMicros',
+  'filledAveragePriceMicros',
+  'limitPriceMicros',
+  'stopPriceMicros',
+  'trailPercentMicros',
+  'trailPriceMicros',
+  'highWaterMarkMicros',
+] as const
+
+const countKeysExcludingReadAndParent = (order: BrokerOrder): number => {
+  let count = 0
+  for (const key in order) {
+    if (key !== 'observedAt' && key !== 'parentBrokerOrderId' && Object.hasOwn(order, key)) count++
+  }
+  return count
+}
+
 const sameProtectionChild = (nested: BrokerOrder, standalone: BrokerOrder): boolean => {
-  const { observedAt: _nestedRead, parentBrokerOrderId: parent, ...nestedContent } = nested
-  const { observedAt: _standaloneRead, parentBrokerOrderId: claimedParent, ...standaloneContent } = standalone
-  return (
-    (claimedParent === undefined || claimedParent === parent) && isDeepStrictEqual(nestedContent, standaloneContent)
-  )
+  if (standalone.parentBrokerOrderId !== undefined && standalone.parentBrokerOrderId !== nested.parentBrokerOrderId) {
+    return false
+  }
+  if (
+    nested.legs !== undefined ||
+    standalone.legs !== undefined ||
+    Object.getOwnPropertySymbols(nested).length !== 0 ||
+    Object.getOwnPropertySymbols(standalone).length !== 0
+  ) {
+    const { observedAt: _nestedRead, parentBrokerOrderId: _parent, ...nestedContent } = nested
+    const { observedAt: _standaloneRead, parentBrokerOrderId: _claimedParent, ...standaloneContent } = standalone
+    return isDeepStrictEqual(nestedContent, standaloneContent)
+  }
+  if (
+    nested.accountId !== standalone.accountId ||
+    nested.brokerOrderId !== standalone.brokerOrderId ||
+    nested.clientOrderId !== standalone.clientOrderId ||
+    nested.createdAt !== standalone.createdAt ||
+    nested.updatedAt !== standalone.updatedAt ||
+    nested.submittedAt !== standalone.submittedAt ||
+    nested.filledAt !== standalone.filledAt ||
+    nested.expiredAt !== standalone.expiredAt ||
+    nested.canceledAt !== standalone.canceledAt ||
+    nested.failedAt !== standalone.failedAt ||
+    nested.replacedAt !== standalone.replacedAt ||
+    nested.replacedBy !== standalone.replacedBy ||
+    nested.replaces !== standalone.replaces ||
+    nested.assetId !== standalone.assetId ||
+    nested.symbol !== standalone.symbol ||
+    nested.assetClass !== standalone.assetClass ||
+    nested.quantityAtoms !== standalone.quantityAtoms ||
+    nested.notionalMicros !== standalone.notionalMicros ||
+    nested.filledQuantityAtoms !== standalone.filledQuantityAtoms ||
+    nested.filledAveragePriceMicros !== standalone.filledAveragePriceMicros ||
+    nested.orderClass !== standalone.orderClass ||
+    nested.orderType !== standalone.orderType ||
+    nested.side !== standalone.side ||
+    nested.timeInForce !== standalone.timeInForce ||
+    nested.limitPriceMicros !== standalone.limitPriceMicros ||
+    nested.stopPriceMicros !== standalone.stopPriceMicros ||
+    nested.status !== standalone.status ||
+    nested.extendedHours !== standalone.extendedHours ||
+    nested.trailPercentMicros !== standalone.trailPercentMicros ||
+    nested.trailPriceMicros !== standalone.trailPriceMicros ||
+    nested.highWaterMarkMicros !== standalone.highWaterMarkMicros
+  ) {
+    return false
+  }
+  // Verify exact own-property presence (distinguishing absent optional keys from explicit undefined or extra keys).
+  let expectedCount = 14
+  for (let index = 0; index < optionalProtectionChildKeys.length; index++) {
+    const key = optionalProtectionChildKeys[index]
+    if (key === undefined) continue
+    const inNested = Object.hasOwn(nested, key)
+    if (inNested !== Object.hasOwn(standalone, key)) return false
+    if (inNested) expectedCount++
+  }
+  if (
+    countKeysExcludingReadAndParent(nested) === expectedCount &&
+    countKeysExcludingReadAndParent(standalone) === expectedCount
+  ) {
+    return true
+  }
+  const { observedAt: _nestedRead, parentBrokerOrderId: _parent, ...nestedContent } = nested
+  const { observedAt: _standaloneRead, parentBrokerOrderId: _claimedParent, ...standaloneContent } = standalone
+  return isDeepStrictEqual(nestedContent, standaloneContent)
 }
 
 export const normalizeSnapshot = (
