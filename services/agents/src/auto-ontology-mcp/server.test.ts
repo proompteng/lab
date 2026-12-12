@@ -506,6 +506,45 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
     }
   })
 
+  it('reports a sustained model outage without leaking the SSE body or retrying catalog calls', async () => {
+    const fetch = vi.fn(async (input: URL | RequestInfo) => {
+      if (input instanceof URL && input.pathname === '/api/terms/revenue-v1')
+        return Response.json({ data: { id: 'revenue-v1', description: 'Revenue' } })
+      return new Response('data: {"type":"error","error_type":"UpstreamModelError","message":"private host"}\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+    const { client, transport, observeQuestionCall } = fixture({ chatTimeoutMs: 5000, fetch })
+    await client.connect(transport)
+    try {
+      const call = (args: Record<string, string>) =>
+        client.callTool({ name: 'ask_question', arguments: args }, CallToolResultSchema)
+      for (let i = 0; i < 2; i++) {
+        const result = await call({ question: 'private question' })
+        expect(result).toMatchObject({
+          isError: true,
+          structuredContent: { error: 'upstream_model_unavailable', retryAfterSeconds: expect.any(Number) },
+        })
+        expect(JSON.stringify(result)).not.toContain('private')
+      }
+      expect(fetch).toHaveBeenCalledTimes(2)
+      expect(observeQuestionCall).toHaveBeenCalledTimes(2)
+      expect(observeQuestionCall).toHaveBeenCalledWith({
+        tool: 'ask_question',
+        outcome: 'error',
+        errorCode: 'upstream_model_unavailable',
+        durationMs: expect.any(Number),
+      })
+      expect((await call({ term_id: 'revenue-v1' })).structuredContent).toMatchObject({
+        source: 'catalog',
+        answer: 'Revenue',
+      })
+      expect(fetch).toHaveBeenCalledTimes(3)
+    } finally {
+      await client.close()
+    }
+  })
+
   it('emits one timeout observation without retaining the question or token', async () => {
     const { client, transport, observeQuestionCall } = fixture({
       chatTimeoutMs: 20,
@@ -522,8 +561,37 @@ describe('Auto Ontology Streamable HTTP gateway', () => {
       expect(observeQuestionCall).toHaveBeenCalledWith({
         tool: 'ask_question',
         outcome: 'timeout',
+        errorCode: 'upstream_timeout',
         durationMs: expect.any(Number),
       })
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('distinguishes HTTP auth rejection from stream failure without logging the response', async () => {
+    const fetch = vi.fn(async () => new Response('private credentials', { status: 401 }))
+    const { client, transport, observeQuestionCall } = fixture({ fetch })
+    await client.connect(transport)
+    try {
+      const result = await client.callTool(
+        { name: 'ask_question', arguments: { question: 'private question' } },
+        CallToolResultSchema,
+      )
+      expect(result).toMatchObject({ isError: true, structuredContent: { error: 'upstream_http_error' } })
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(observeQuestionCall.mock.calls).toEqual([
+        [
+          {
+            tool: 'ask_question',
+            outcome: 'error',
+            errorCode: 'upstream_http_error',
+            httpStatus: 401,
+            durationMs: expect.any(Number),
+          },
+        ],
+      ])
+      expect(JSON.stringify(result)).not.toContain('private')
     } finally {
       await client.close()
     }
