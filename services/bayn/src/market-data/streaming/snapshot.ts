@@ -1,4 +1,5 @@
 import { BarPublicationPolicy } from '../intraday/bar-publication'
+import { isDeepStrictEqual } from 'node:util'
 import { Result, Schema } from 'effect'
 import {
   SimulatedSnapshotSourceSchema,
@@ -10,7 +11,7 @@ import { strictParseOptions } from '../../schemas'
 import type { WebullSnapshotEvidence } from './webull-projection'
 import type { HistoricalMarketCursor } from './historical'
 
-import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from '../../hash'
 import { freezeEvidence } from '../../immutable-evidence'
 import type {
   IntradayMarketSnapshot,
@@ -94,15 +95,21 @@ const ownedSnapshots = new WeakSet<StrategyMarketSnapshot>()
 export const isOwnedMarketSnapshot = (snapshot: StrategyMarketSnapshot): snapshot is VerifiedStrategyMarketSnapshot =>
   ownedSnapshots.has(snapshot)
 
-const decodeManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
+const decodeGeneratedManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema)
+const decodeStrictManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
 
 const ownSnapshot = <A extends VerifiedStrategyMarketSnapshot>(snapshot: A) =>
   Result.gen(function* () {
-    const decoded = yield* decodeManifest(snapshot.manifest).pipe(
-      Result.mapError(() => failure('watermark', 'Market snapshot manifest violates its retained schema')),
-    )
-    if (!canonicalJsonEqualV1(decoded, snapshot.manifest))
-      return yield* Result.fail(failure('watermark', 'Market snapshot manifest differs from its retained encoding'))
+    // The manifest has already passed canonical hashing and been cloned. An unchanged
+    // decode proves no fields were stripped; use the strict decoder for mismatch diagnostics.
+    const decoded = decodeGeneratedManifest(snapshot.manifest)
+    if (Result.isFailure(decoded) || !isDeepStrictEqual(decoded.success, snapshot.manifest)) {
+      const strict = yield* decodeStrictManifest(snapshot.manifest).pipe(
+        Result.mapError(() => failure('watermark', 'Market snapshot manifest violates its retained schema')),
+      )
+      if (!canonicalJsonEqualV1(strict, snapshot.manifest))
+        return yield* Result.fail(failure('watermark', 'Market snapshot manifest differs from its retained encoding'))
+    }
     const owned = freezeEvidence(snapshot)
     ownedSnapshots.add(owned)
     return owned
@@ -114,9 +121,42 @@ const hash = (value: unknown) =>
   canonicalHashV1Result(value).pipe(
     Result.mapError((cause) => failure('hash', 'Streaming input is not canonical', cause)),
   )
-const recordReceipt = (entry: ObservedMarketValue<IntradayRecordIdentity>) =>
-  Result.map(
-    hash(entry.value),
+const hashEncoded = (body: string) =>
+  Result.try({
+    try: () => sha256(body),
+    catch: (cause) =>
+      failure('hash', 'Streaming input is not canonical', {
+        _tag: 'CanonicalJsonFailure',
+        path: '$',
+        reason: 'sha256-failed',
+        actualType: 'canonical-json',
+        operation: 'sha256',
+        cause,
+      }),
+  })
+
+const hashRecords = (records: readonly IntradayRecordIdentity[], encoded: Map<IntradayRecordIdentity, string>) =>
+  Result.gen(function* () {
+    const bodies: string[] = []
+    for (const [index, record] of records.entries()) {
+      const body = yield* canonicalJsonV1Result(record).pipe(
+        Result.mapError((cause) =>
+          failure('hash', 'Streaming input is not canonical', { ...cause, path: `$[${index}]${cause.path.slice(1)}` }),
+        ),
+      )
+      encoded.set(record, body)
+      bodies.push(body)
+    }
+    return yield* hashEncoded(`[${bodies.join(',')}]`)
+  })
+
+const recordReceipt = (
+  entry: ObservedMarketValue<IntradayRecordIdentity>,
+  encoded: ReadonlyMap<IntradayRecordIdentity, string>,
+) => {
+  const body = encoded.get(entry.value)
+  return Result.map(
+    body === undefined ? hash(entry.value) : hashEncoded(body),
     (contentHash): StreamingRecordReceipt => ({
       sourceTopic: entry.value.sourceTopic,
       sourcePartition: entry.value.sourcePartition,
@@ -126,6 +166,26 @@ const recordReceipt = (entry: ObservedMarketValue<IntradayRecordIdentity>) =>
       contentHash,
     }),
   )
+}
+
+const snapshotHashes = (material: object) =>
+  Result.gen(function* () {
+    // The two v1 hashes differ only by the top-level contentHash field. Split at its sorted key.
+    const before: Record<string, unknown> = {}
+    const after: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(material)) (key < 'contentHash' ? before : after)[key] = value
+    const leading = yield* canonicalJsonV1Result(before).pipe(
+      Result.mapError((cause) => failure('hash', 'Streaming input is not canonical', cause)),
+    )
+    const trailing = yield* canonicalJsonV1Result(after).pipe(
+      Result.mapError((cause) => failure('hash', 'Streaming input is not canonical', cause)),
+    )
+    const prefix = leading.slice(0, -1)
+    const suffix = trailing.slice(1)
+    const contentHash = yield* hashEncoded(`${prefix},${suffix}`)
+    const snapshotId = yield* hashEncoded(`${prefix},"contentHash":"${contentHash}",${suffix}`)
+    return { contentHash, snapshotId }
+  })
 
 export const prepareStreamingSnapshotCut = (cut: KafkaProjectionCut, query: IntradaySnapshotQuery) =>
   Result.gen(function* () {
@@ -285,6 +345,8 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
     }
     const schemaVersion: P['schemaVersion'] = provenance.schemaVersion
     const streaming: P['streaming'] = provenance.streaming
+    // Reuse the collection's canonical row bytes for the per-delivery commitments in this cut.
+    const encodedRecords = new Map<IntradayRecordIdentity, string>()
     const material = {
       schemaVersion,
       sessionDate: request.sessionDate,
@@ -322,9 +384,9 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
       barCount: bars.length,
       quoteCount: quotes.length,
       tradeCount: trades.length,
-      barsContentHash: yield* hash(bars),
-      quotesContentHash: yield* hash(quotes),
-      tradesContentHash: yield* hash(trades),
+      barsContentHash: yield* hashRecords(bars, encodedRecords),
+      quotesContentHash: yield* hashRecords(quotes, encodedRecords),
+      tradesContentHash: yield* hashRecords(trades, encodedRecords),
       lineage: yield* lineageOf([...bars, ...quotes, ...trades].toSorted(compareRecords)),
       streaming: {
         ...streaming,
@@ -337,20 +399,23 @@ const constructSnapshotMaterial = <P extends SnapshotProvenance>(
               barPublications: yield* Result.all(
                 barPublications
                   .toSorted((a, b) => a.sequence - b.sequence)
-                  .map((entry) => Result.all({ row: replayedBarRow(entry.value), receipt: recordReceipt(entry) })),
+                  .map((entry) =>
+                    Result.all({ row: replayedBarRow(entry.value), receipt: recordReceipt(entry, encodedRecords) }),
+                  ),
               ),
             }),
         positions,
         sequence: state.sequence,
-        records: (yield* Result.all(entries.map(recordReceipt))).toSorted((a, b) => a.sequence - b.sequence),
+        records: (yield* Result.all(entries.map((entry) => recordReceipt(entry, encodedRecords)))).toSorted(
+          (a, b) => a.sequence - b.sequence,
+        ),
         features:
           request.candidateEvidencePolicy !== undefined
             ? featureReceipts
             : featureReceipts.filter((feature) => !excluded.has(feature.value.material.symbol)),
       },
     } as const
-    const contentHash = yield* hash(material)
-    const snapshotId = yield* hash({ ...material, contentHash })
+    const { contentHash, snapshotId } = yield* snapshotHashes(material)
     return Object.freeze({
       bars: Object.freeze(bars),
       quotes: Object.freeze(quotes),

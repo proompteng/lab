@@ -838,7 +838,7 @@ describe('Tengri gRPC BFF transport', () => {
   test('carries model and reasoning choices over protobuf for new and subsequent turns', async () => {
     const { createCodexThread, sendCodexTurn } = client
     const options = {
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       reasoningEffort: 'high',
     } satisfies import('./codex-models').TengriCodexOptions
     await createCodexThread(identity, 'agent-test', options)

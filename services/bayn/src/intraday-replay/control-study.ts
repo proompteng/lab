@@ -974,12 +974,17 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
         new ControlStudyFailure({ message: 'Control net outcomes require a priced data allocation' }),
       )
     const falsification = input.falsificationCandidate != null
+    const expectedHoldMinutes =
+      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v46'
+        ? 45
+        : 15
     if (
       falsification &&
       (prepared.input.cadence.pollIntervalMs !== residualShockDefinition.pollIntervalMs ||
         equityMarketProfile.maximumEntrySpreadBps !== residualShockDefinition.maximumSpreadBps ||
         momentumExitDefinition.protectiveStopBps !== residualShockDefinition.protectiveStopBps ||
-        prepared.protocol.maximumHoldingMinutes !== 15 ||
+        prepared.protocol.maximumHoldingMinutes !== expectedHoldMinutes ||
         prepared.protocol.flattenBeforeCloseMinutes !== residualShockDefinition.flattenMinutesBeforeClose)
     )
       return yield* Result.fail(

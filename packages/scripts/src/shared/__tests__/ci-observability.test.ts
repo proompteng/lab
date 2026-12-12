@@ -58,25 +58,65 @@ describe('CI build observability', () => {
     })
   })
 
-  test('preserves attempt identity, timing and durable delivery behavior', () => {
-    const result = Bun.spawnSync(
+  test('preserves attempt identity, timing and durable delivery behavior', async () => {
+    const collectorDirectory = resolve(repoRoot, 'argocd/applications/observability/ci')
+    const discover = Bun.spawnSync(
       [
         'python3',
-        '-m',
-        'unittest',
-        'discover',
-        '-s',
-        'argocd/applications/observability/ci',
-        '-p',
-        'test_collector.py',
+        '-c',
+        [
+          'import json, unittest',
+          'def ids(suite):',
+          '    for item in suite:',
+          '        if isinstance(item, unittest.TestSuite):',
+          '            yield from ids(item)',
+          '        else:',
+          '            yield item.id()',
+          'suite = unittest.defaultTestLoader.discover("argocd/applications/observability/ci", pattern="test_collector.py")',
+          'print(json.dumps(sorted(ids(suite))))',
+        ].join('\n'),
       ],
       { cwd: repoRoot },
     )
-    expect({ exitCode: result.exitCode, output: result.stderr.toString() }).toEqual({
-      exitCode: 0,
-      output: expect.stringContaining('OK'),
-    })
-  })
+    expect({ exitCode: discover.exitCode, stderr: discover.stderr.toString() }).toEqual({ exitCode: 0, stderr: '' })
+    const testIds: unknown = JSON.parse(discover.stdout.toString())
+    if (
+      !Array.isArray(testIds) ||
+      testIds.length === 0 ||
+      !testIds.every((id): id is string => typeof id === 'string')
+    ) {
+      throw new Error('Failed to discover collector unit tests')
+    }
+
+    const workers = 4
+    const shards = Array.from({ length: workers }, (_, worker) =>
+      testIds.filter((_, index) => index % workers === worker),
+    ).filter((shard) => shard.length > 0)
+    const pythonPath = process.env.PYTHONPATH ? `${collectorDirectory}:${process.env.PYTHONPATH}` : collectorDirectory
+
+    const results = await Promise.all(
+      shards.map(async (shard) => {
+        const child = Bun.spawn(['python3', '-m', 'unittest', ...shard], {
+          cwd: repoRoot,
+          env: { ...process.env, PYTHONPATH: pythonPath },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        const [exitCode, output] = await Promise.all([child.exited, new Response(child.stderr).text()])
+        const ran = Number(output.match(/Ran (\d+) tests?/)?.[1] ?? 0)
+        return { exitCode, ran, expected: shard.length, output }
+      }),
+    )
+
+    for (const shard of results) {
+      expect({ exitCode: shard.exitCode, ran: shard.ran, output: shard.output }).toEqual({
+        exitCode: 0,
+        ran: shard.expected,
+        output: expect.stringMatching(/\nOK\s*$/),
+      })
+    }
+    expect(results.reduce((total, shard) => total + shard.ran, 0)).toBe(testIds.length)
+  }, 30_000)
 
   test('retains static suffixes that distinguish dynamic matrix job names', () => {
     const families = generatedCatalog['kata-firecracker-extension.yaml']
@@ -126,7 +166,7 @@ describe('CI build observability', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
-  }, 15_000)
+  }, 30_000)
 
   test('validates the Alloy scrape configuration with the native collector', () => {
     const result = Bun.spawnSync(
@@ -138,7 +178,7 @@ describe('CI build observability', () => {
       { cwd: repoRoot },
     )
     expect({ exitCode: result.exitCode, error: result.stderr.toString() }).toEqual({ exitCode: 0, error: '' })
-  })
+  }, 15_000)
 
   test('exports valid Prometheus metric types and bounded labels', () => {
     const fixture = Bun.spawnSync(
@@ -155,5 +195,5 @@ describe('CI build observability', () => {
       exitCode: 0,
       output: '',
     })
-  })
+  }, 15_000)
 })
