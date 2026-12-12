@@ -577,6 +577,7 @@ describe('agents controller startup resync', () => {
       namespace: 'agents',
       agentName: 'agent',
       idempotencyKey: 'receipt',
+      agentRunUid: 'done-uid',
       terminalPhase: 'Succeeded',
       terminalAt: finishedAt,
     })
@@ -656,6 +657,7 @@ describe('agents controller startup resync', () => {
       namespace,
       agentName: 'agent',
       idempotencyKey: 'relist-receipt',
+      agentRunUid: 'idem-uid',
       terminalPhase: 'Succeeded',
       terminalAt: finishedAt,
     })
@@ -716,6 +718,7 @@ describe('agents controller startup resync', () => {
       namespace,
       agentName: 'agent',
       idempotencyKey: 'startup-expired-receipt',
+      agentRunUid: 'expired-idem-uid',
       terminalPhase: 'Succeeded',
       terminalAt: finishedAt,
     })
