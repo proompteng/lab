@@ -7,7 +7,8 @@ import { cryptoMarketFixture } from '../testing/crypto-market-fixture'
 import { streamingFixture } from '../testing/streaming-market-fixture'
 import { constructStreamingSnapshot } from '../market-data/streaming/snapshot'
 import { reproduceStreamingSnapshot } from '../market-data/streaming/replay'
-import { incorporateMarketRecord } from '../market-data/streaming/projection'
+import { incorporateMarketRecord, observedBarsAt } from '../market-data/streaming/projection'
+import { intradayInstantNanos } from '../market-data/intraday/time'
 import { persistIntradayRecordRows, verifyIntradaySnapshotRequest } from '../market-data/intraday/verification'
 import { makeJevEntryQuery } from './observation-query'
 import { decodeJevProtocol, defaultJevProtocolDocument } from './protocol'
@@ -88,6 +89,37 @@ test('equity verification still rejects more than thirty completed minutes', () 
     _tag: 'Failure',
     failure: { message: 'intraday range must contain one to 30 complete UTC-aligned one-minute bars' },
   })
+})
+
+test('history picks the available revision at equal event time with mixed timestamp precision', () => {
+  const { cut, query } = streamingFixture()
+  const history = cut.projection.bars.get('AAPL') ?? []
+  const current = history[0]
+  if (current === undefined) throw new Error('Expected equity bar history')
+  const observed = Date.parse(query.observedAt)
+  const corrected = {
+    ...current,
+    availableAtMs: observed + 1,
+    sequence: cut.projection.sequence + 1,
+    value: {
+      ...current.value,
+      eventAt: current.value.eventAt.replace(/\.000Z$/, '.000000000Z'),
+      ingestedAt: current.value.ingestedAt.replace(/\.000Z$/, '.000000001Z'),
+      sourceOffset: String(BigInt(current.value.sourceOffset) + 1n),
+    },
+  }
+  const projection = {
+    ...cut.projection,
+    bars: new Map(cut.projection.bars).set('AAPL', [...history.toReversed(), corrected]),
+  }
+  const start = intradayInstantNanos(query.rangeStartAt)
+  const end = intradayInstantNanos(query.rangeEndAt)
+  const expected = history.toReversed()
+  expect(observedBarsAt(projection, 'AAPL', start, end, observed)).toStrictEqual(expected)
+  expect(observedBarsAt(projection, 'AAPL', start, end, observed + 1)).toStrictEqual([
+    ...expected.slice(0, -1),
+    corrected,
+  ])
 })
 
 test('all 120 crypto minutes survive projection and replay without changing the rolling indicator contract', () => {
