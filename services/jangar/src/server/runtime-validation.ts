@@ -12,7 +12,6 @@ import { validateMarketContextConfig } from './torghut-market-context-config'
 import { validateStorageConfig } from './storage-config'
 import { validateTerminalsConfig } from './terminals-config'
 import { validateTorghutConfig } from './torghut-config'
-import { validateWhitepaperConfig } from './whitepaper-config'
 import type { JangarRuntimeProfile } from './runtime-profile'
 
 export const validateRuntimeProfileConfiguration = (
@@ -25,7 +24,6 @@ export const validateRuntimeProfileConfiguration = (
   validateIntegrationsConfig(env)
   validateTorghutConfig(env)
   validateMarketContextConfig(env)
-  validateWhitepaperConfig(env)
   validateTerminalsConfig(env)
   validateRuntimeEntryConfig(env)
   validateRuntimeToolingConfig(env)

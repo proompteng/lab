@@ -63,11 +63,7 @@ import {
   executionObserveSuccessorGenerationHash,
   recoverTerminalGenerationToObserve,
 } from '../blocked-generation-recovery'
-import {
-  executionGenerationNeedsRecovery,
-  makeGenerationCycleDriver,
-  makeRebindingCycleDriver,
-} from '../composition/generation-cycle'
+import { makeGenerationCycleDriver, makeRebindingCycleDriver } from '../composition/generation-cycle'
 import { refreshResearchCapitalActivationReconciliation } from '../composition/capital-activation'
 import { BlockedCycleIntentStore } from '../execution/intents/blocked-cycle'
 import { IntentStore } from '../execution/intents/domain'
@@ -75,7 +71,7 @@ import { MutationStore } from '../execution/mutations/model'
 import { makeTradingEngine } from '../composition/trading-engine'
 import { WriterFence } from '../execution/writer-fence'
 import type { ExecutionProgramDependencies } from '../execution/runtime-program'
-import { capitalGrantFromLegacyGeneration, capitalGrantKey } from '../execution/mandate'
+import { capitalGrantFromLegacyGeneration, capitalGrantKey, executionAuthorityDisposition } from '../execution/mandate'
 import { canonicalHashV1Result } from '../hash'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { makeSimulatedMarketData } from '../market-data/streaming/simulation-service'
@@ -458,9 +454,10 @@ export const makeReplayExecutionRuntime = (input: ReplayExecutionRuntimeInput) =
         yield* Effect.fromResult(
           researchCapitalGenerationIsBoundToRequest(request, generation.previousGenerationHash, generation),
         )
-        const mode = executionGenerationNeedsRecovery(yield* readAuthority)
-          ? ('CloseOnly' as const)
-          : ('Mutation' as const)
+        const mode =
+          executionAuthorityDisposition(yield* readAuthority) === 'ExecutionRecovery'
+            ? ('CloseOnly' as const)
+            : ('Mutation' as const)
         const authority = yield* Effect.fromResult(
           makeExecutionAuthority({
             observedAt: yield* currentUtcInstant,
