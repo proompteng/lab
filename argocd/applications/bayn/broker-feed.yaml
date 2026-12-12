@@ -3,8 +3,8 @@ kind: Deployment
 metadata:
   name: bayn-broker-feed
   annotations:
-    # Activity ingestion requires the owner established by the activation hook in wave 0.
-    argocd.argoproj.io/sync-wave: "1"
+    # Restate already enforces the new revision. Do not wait for the hook's first execution pass.
+    argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/name: bayn-broker-feed
     app.kubernetes.io/part-of: bayn
@@ -49,7 +49,7 @@ spec:
               protocol: TCP
           env:
             - name: DORVUD_SOURCE_REVISION
-              value: 0f4cfbe34513af3899002b92ce45ef484db2cdf4
+              value: 23d70da05e8ad587177b26b0b73b7fe3f4ba210d
             - name: BAYN_ALPACA_ACCOUNT_ID
               valueFrom:
                 secretKeyRef:
