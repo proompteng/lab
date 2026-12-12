@@ -5,7 +5,7 @@ import { PgClient } from '@effect/sql-pg'
 import { Clock, Config, Console, Effect, FileSystem, Result, Schedule, Schema } from 'effect'
 
 import { BrokerEnvironment } from '@/src/broker/identity'
-import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
+import { IsoDateSchema, StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { accountTradingDate, utcInstantFromEpochMillis } from '@/src/time'
 import { AccountId } from '@/tools/macro-canary-runner/alpaca'
 import { AuditInput } from '@/tools/reports/live-profitability/evidence'
@@ -29,6 +29,7 @@ const path = StrictNonEmptyStringSchema
 const Options = Schema.Struct({
   'intraday-dir': Schema.optionalKey(path),
   postgres: Schema.optionalKey(Schema.Boolean),
+  session: Schema.optionalKey(IsoDateSchema),
   'macro-core-dir': path,
   'macro-canary-dir': path,
   'macro-v3-dir': Schema.optionalKey(path),
@@ -41,9 +42,9 @@ const Options = Schema.Struct({
 
 const usage = [
   'Usage: bun services/bayn/tools/reports/scorecard/bayn-daily-scorecard.ts',
-  '  (--intraday-dir <dir> | --postgres) --macro-core-dir <dir> --macro-canary-dir <dir>',
+  '  (--intraday-dir <dir> | --postgres [--session YYYY-MM-DD]) --macro-core-dir <dir> --macro-canary-dir <dir>',
   '  [--macro-v3-dir <dir>] [--equity-ktranche-dir <dir>] [--sip-dir <dir>] [--qualification-file <path>] [--format markdown|json] [--output <new-path>]',
-  '  --postgres reads today’s New York PAPER audit from the TLS-verified standby and only fresh shadow receipts.',
+  '  --postgres reads the pinned --session (or today’s New York) PAPER audit from the TLS-verified standby and only fresh shadow receipts.',
 ].join('\n')
 
 const parseOptions = (args: readonly string[]) =>
@@ -55,6 +56,7 @@ const parseOptions = (args: readonly string[]) =>
           options: {
             'intraday-dir': { type: 'string' },
             postgres: { type: 'boolean' },
+            session: { type: 'string' },
             'macro-core-dir': { type: 'string' },
             'macro-canary-dir': { type: 'string' },
             'macro-v3-dir': { type: 'string' },
@@ -78,6 +80,8 @@ const parseOptions = (args: readonly string[]) =>
     const directory = options['intraday-dir']
     if (options.postgres === true && directory === undefined && options['qualification-file'] === undefined)
       return { ...options, source: { kind: 'postgres' } as const }
+    if (options.session !== undefined)
+      return yield* Result.fail(scorecardError(usage, { _tag: 'InvalidSessionOption' }))
     if (options.postgres === true || directory === undefined)
       return yield* Result.fail(scorecardError(usage, { _tag: 'InvalidIntradaySource' }))
     return { ...options, source: { kind: 'directory', directory } as const }
@@ -229,7 +233,7 @@ const readEvidence = (fs: FileSystem.FileSystem, options: Result.Result.Success<
     const intradayAccountId = yield* Config.schema(AccountId, 'BAYN_AUDIT_ACCOUNT_ID').pipe(
       Effect.mapError((cause) => scorecardError('Invalid PAPER audit account binding', cause)),
     )
-    const date = accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
+    const date = options.session ?? accountTradingDate(utcInstantFromEpochMillis(yield* Clock.currentTimeMillis))
     const { audit, executionQuality } = yield* readStandbyAudit(fs, intradayAccountId, date)
     const macroV3 = v3Dir === undefined ? undefined : yield* readLatest(fs, v3Dir)
     const equityKTranche = equityKTrancheDir === undefined ? undefined : yield* readLatest(fs, equityKTrancheDir)

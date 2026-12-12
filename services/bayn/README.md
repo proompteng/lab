@@ -336,8 +336,9 @@ separately verified SIP cut cannot reprice an in-flight IEX signal.
 `bayn` contains status, execution, activation, projection and operating diagnostics. It retains the private
 `bayn-forward-performance` financial report. Its replay executable and compiler-dependency receipt also remain
 in the trading artifact: candidate qualification verifies them against the actual trading image digest.
-`bayn-control-opening` also stays in the trading artifact. Opening capture verifies the deployed candidate's
-embedded build, capital request and frozen plan; it cannot run under a research image identity.
+`bayn-control-opening` also stays in the trading artifact. Opening capture and its read-only `--check` preflight verify
+the deployed candidate's embedded build, capital request, bound authority generation, and frozen plan. The binary cannot
+run under a research image identity. See [control portfolios](../../docs/bayn/control-portfolios.md#bind-a-frozen-plan-to-native-opening-evidence).
 `bayn-research` contains the research server, GEPA, replay and study
 commands, frozen-control compiler receipts, Python, Git, Bun and Crane. The research artifact also owns
 `bayn-system-assessment`; `--system-*` qualification flags are removed from the financial-report command.
@@ -412,12 +413,13 @@ rechecks PostgreSQL fences, account binding, original times and content identity
 Missing, expired, corrupt or unavailable Valkey data fails explicitly. There is no
 PostgreSQL payload fallback or cache-disable mode.
 
-Each generation runtime may retain one privately frozen full-snapshot decoding of at most eight MiB of encoded bytes.
-An admitted read still fetches Valkey and reuses that decoding only when both the expected hash and the complete
-encoded bytes match. Every caller receives detached evidence; changed bytes take full strict decoding and canonical
-hash verification, and oversized payloads validate without retention. Account, chronology, age, PostgreSQL mutation
-and notification fences, and all reconciliation and ledger checks remain fresh. Compact submission state is always
-decoded and verified. The materialization span records `bayn.broker.payload_decode_reused` without payload contents.
+Each account-bound Valkey reader, full snapshot or compact state, retains at most one decoded payload of up to eight
+MiB of encoded bytes. An admitted read still fetches Valkey and shares the deeply frozen value only when both the
+expected hash and the complete encoded bytes match. Changed or missing payloads evict that reader's value, and local
+invalidation clears both readers. Changed bytes require strict decoding and canonical hash verification; oversized
+payloads validate without retention. Account, chronology, age, PostgreSQL mutation and notification fences, and all
+reconciliation and ledger checks still run on each read where applicable. The materialization span records
+`bayn.broker.payload_decode_reused` without payload contents.
 
 A retryable snapshot rejection discards the cut and its retained history, then waits
 for the existing quota boundary before polling again. The already verified broker session
@@ -1912,6 +1914,12 @@ The status process opens without a live broker HTTP preflight. Its health passes
 broker projection each time, so an unavailable broker remains visible as degraded status and can recover without a
 process restart. Execution workers retain their verified broker session and all existing order-admission checks.
 
+The status projection checks trusted position-snapshot clock regression using the account, observation time and
+ingestion sequence of the same latest eligible snapshot. PostgreSQL can use the existing account/time index to
+search only observations newer than that snapshot and no later than the query clock. Durable ingestion order,
+future exclusion, legacy ambiguity and rejection on clock regression are unchanged. The separate legacy maximum
+can still scan the trusted tail, so this does not bound the whole status query. No schema or setting changes are required.
+
 Status [economics](src/cycle/observability.ts) labels cumulative accounting `ACCOUNT_HISTORY`, spanning authority
 generations. `realizedCloseCount` counts closing accounting transactions: SELL for long inventory and BUY for the
 short-accounting schema, including partial fills. Use the report's balanced `positionEpisodes` for entry-to-flat
@@ -2654,9 +2662,11 @@ read-only ClickHouse access. See `tools/market-data/history.ts` for the strict j
    bars for every completed broker-calendar session and quotes/trades for each execution session. It follows all
    pagination, caches original response bytes and receipts, and resumes identical requests. Quote and trade queries
    use disjoint windows of at most one hour, with the inclusive end set to the final nanosecond before the next
-   window. Coverage combines those windows per symbol and session. This bounds the capture size before canonical
-   hashing and JSON retention. Changed requests require a new immutable dataset. Missing minutes remain missing and
-   appear in per-symbol/session coverage.
+   window. This bounds capture size before hashing and retention. Up to three queries per session run concurrently,
+   sharing one limit of 180 historical data attempts per rolling minute, including retries. Use one acquisition per
+   output directory. On restart, the tool verifies and reuses committed pages and chunks. It publishes the manifest
+   last, with chunks listed in planned order. Coverage combines the windows per symbol and session. Changed requests
+   require a new immutable dataset. Missing minutes remain missing and appear in per-symbol/session coverage.
    One-sided quotes retain the provider's zero price and size, including an absent ask. Native replay records these
    quotes as rejected input, so they cannot supply executable prices or qualify an affected observation window.
 2. **Publish:** provide `operation: "publish"`, `datasetDirectory`, pinned `datasetId`, and `receiptPath`.

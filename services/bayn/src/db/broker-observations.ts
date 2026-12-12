@@ -5,6 +5,8 @@ import {
   BrokerObservations,
   ObservedBrokerSnapshotSchema,
   ObservedBrokerStateSchema,
+  isValidObservedBrokerSnapshot,
+  isValidObservedBrokerState,
   observedBrokerState,
   validateObservedBrokerState,
   decodeObservedBrokerSnapshot,
@@ -21,7 +23,7 @@ import { protectionReleaseReadCount, type ProtectionReadAllowance } from '../bro
 import { IntentState, OrderSchema } from '../execution/contracts'
 import type { NativeProtectionCancelCommand } from '../execution/intents/domain'
 import { currentUtcInstant } from '../time'
-import { canonicalHashV1Result, sha256 } from '../hash'
+import { canonicalHashV1Result, canonicalJsonWithHashV1Result, sha256 } from '../hash'
 import { ValkeyCache, maximumValkeyValueLength } from '../valkey-cache'
 import { withObservedStage } from '../telemetry'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
@@ -66,6 +68,19 @@ const materializationBytes = Metric.histogram('bayn_broker_materialization_bytes
 })
 
 const StateMaterialization = Schema.Struct({ snapshotHash: Sha256Schema, state: ObservedBrokerStateSchema })
+const stateHashPattern = /^[a-f0-9]{64}$/
+
+const isValidStateMaterialization = (value: unknown): value is typeof StateMaterialization.Type => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  let keys = 0
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) keys++
+  }
+  if (keys !== 2 || !Object.hasOwn(value, 'snapshotHash') || !Object.hasOwn(value, 'state')) return false
+  const snapshotHash: unknown = Reflect.get(value, 'snapshotHash')
+  const state: unknown = Reflect.get(value, 'state')
+  return typeof snapshotHash === 'string' && stateHashPattern.test(snapshotHash) && isValidObservedBrokerState(state)
+}
 
 const ActivityCursorRows = Schema.Array(
   Schema.Struct({
@@ -131,11 +146,23 @@ const activityProjectionReceipt = (
   }
 }
 
-const maximumRetainedSnapshotBytes = maximumValkeyValueLength
+const parseJsonSafely = (raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } => {
+  try {
+    return { ok: true, value: JSON.parse(raw) }
+  } catch {
+    return { ok: false }
+  }
+}
 
 const freezeMaterialization = (value: unknown): void => {
-  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) return
-  for (const child of Object.values(value)) freezeMaterialization(child)
+  if (typeof value !== 'object' || value === null) return
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) freezeMaterialization(value[index])
+  } else {
+    for (const key in value) {
+      if (Object.hasOwn(value, key)) freezeMaterialization(Reflect.get(value, key))
+    }
+  }
   Object.freeze(value)
 }
 
@@ -223,30 +250,55 @@ export const makeBrokerObservationStore = (
       canonicalHashV1Result({ accountId, sourceRevision, hash }),
       (keyHash) => `bayn:broker:${kind}:${keyHash}`,
     )
-  const makePayloadReader = <A>(kind: 'snapshot' | 'state', schema: Schema.Codec<A, unknown>) => {
+  let materializationEpoch = 0
+  const makePayloadReader = <A>(
+    kind: 'snapshot' | 'state',
+    schema: Schema.Codec<A, unknown>,
+    fastValidate: (value: unknown) => value is A,
+  ) => {
+    const decode = Schema.decodeUnknownResult(Schema.fromJsonString(schema), strictParseOptions)
+    // One slot per payload reader, scoped to this store's expected account and source revision.
     let retained: { readonly hash: string; readonly encoded: string; readonly value: A } | undefined
-    return (hash: string) =>
+    const clear = () => {
+      retained = undefined
+    }
+    const read = (hash: string, epoch: number) =>
       Effect.gen(function* () {
         const key = yield* Effect.fromResult(payloadKey(kind, hash))
         const encoded = yield* cache.get(key)
-        if (Option.isNone(encoded))
+        const canRetain = epoch === materializationEpoch
+        if (Option.isNone(encoded)) {
+          if (canRetain) clear()
           return yield* observationUnavailable('Required Valkey broker materialization is absent')
+        }
         const bytes = Buffer.byteLength(encoded.value)
-        const previous = retained
+        const previous = canRetain ? retained : undefined
         const reused = previous !== undefined && previous.hash === hash && previous.encoded === encoded.value
-        const value = reused
-          ? structuredClone(previous.value)
-          : yield* Schema.decodeUnknownEffect(Schema.fromJsonString(schema), strictParseOptions)(encoded.value)
-        if (!reused) {
-          if ((yield* Effect.fromResult(canonicalHashV1Result(value))) !== hash)
-            return yield* observationUnavailable('Valkey broker materialization content hash changed')
-          // Retain only one private, verified snapshot. Every read still fetches current bytes; neither
-          // PostgreSQL admission nor account/chronology/age checks can be satisfied by this pure reuse.
-          if (kind === 'snapshot' && bytes <= maximumRetainedSnapshotBytes) {
-            const owned = structuredClone(value)
-            freezeMaterialization(owned)
-            retained = { hash, encoded: encoded.value, value: owned }
-          } else retained = undefined
+        let value: A
+        if (reused) {
+          value = previous.value
+        } else {
+          if (canRetain) clear()
+          const parsed = parseJsonSafely(encoded.value)
+          if (parsed.ok && fastValidate(parsed.value)) {
+            value = parsed.value
+          } else {
+            const decoded = decode(encoded.value)
+            if (Result.isFailure(decoded)) return yield* decoded.failure
+            value = decoded.success
+          }
+          // When publish() stored canonical JSON, sha256(encoded.value) equals the PostgreSQL-fenced
+          // canonical hash directly. Non-canonical JSON falls through to full canonical hashing.
+          if (sha256(encoded.value) !== hash) {
+            const contentHash = canonicalHashV1Result(value)
+            if (Result.isFailure(contentHash)) return yield* Effect.fail(contentHash.failure)
+            if (contentHash.success !== hash)
+              return yield* observationUnavailable('Valkey broker materialization content hash changed')
+          }
+          if (canRetain && bytes <= maximumValkeyValueLength) {
+            freezeMaterialization(value)
+            retained = { hash, encoded: encoded.value, value }
+          }
         }
         yield* Metric.update(materializationBytes.pipe(Metric.withAttributes({ namespace: 'bayn', kind })), bytes)
         yield* Effect.annotateCurrentSpan({
@@ -256,9 +308,10 @@ export const makeBrokerObservationStore = (
         })
         return value
       }).pipe(withObservedStage('bayn.broker.observation.materialization', { dependency: 'valkey', operation: kind }))
+    return { read, clear }
   }
-  const readSnapshotPayload = makePayloadReader('snapshot', ObservedBrokerSnapshotSchema)
-  const readStatePayload = makePayloadReader('state', StateMaterialization)
+  const snapshotPayload = makePayloadReader('snapshot', ObservedBrokerSnapshotSchema, isValidObservedBrokerSnapshot)
+  const statePayload = makePayloadReader('state', StateMaterialization, isValidStateMaterialization)
 
   const activate = (nextPollNotBeforeMs: number) =>
     run(
@@ -282,7 +335,17 @@ export const makeBrokerObservationStore = (
     sql`
     UPDATE broker_observations SET generation = generation + 1, available = false
     WHERE account_id = ${accountId}
-  `.pipe(Effect.asVoid),
+  `.pipe(
+      Effect.asVoid,
+      Effect.ensuring(
+        Effect.sync(() => {
+          // A read that started before invalidation cannot repopulate either slot.
+          materializationEpoch++
+          snapshotPayload.clear()
+          statePayload.clear()
+        }),
+      ),
+    ),
   )
   const notificationCovered = (eventId: string) =>
     sql`SELECT EXISTS (
@@ -1197,12 +1260,12 @@ export const makeBrokerObservationStore = (
         yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
         if (value.startedAt !== ticket.startedAt)
           return yield* observationUnavailable('Broker poll start does not match its durable ticket')
-        const snapshotHash = yield* Effect.fromResult(canonicalHashV1Result(value))
+        const { body: snapshotJson, hash: snapshotHash } = yield* Effect.fromResult(
+          canonicalJsonWithHashV1Result(value),
+        )
         const state = { snapshotHash, state: observedBrokerState(value) }
-        const stateHash = yield* Effect.fromResult(canonicalHashV1Result(state))
+        const { body: stateJson, hash: stateHash } = yield* Effect.fromResult(canonicalJsonWithHashV1Result(state))
         const ttlMs = Math.floor(maximumAgeMs - (Date.parse(yield* currentUtcInstant) - Date.parse(value.observedAt)))
-        const snapshotJson = JSON.stringify(value)
-        const stateJson = JSON.stringify(state)
         yield* Effect.annotateCurrentSpan({
           'bayn.broker.snapshot_bytes': Buffer.byteLength(snapshotJson),
           'bayn.broker.state_bytes': Buffer.byteLength(stateJson),
@@ -1461,8 +1524,9 @@ export const makeBrokerObservationStore = (
       : Effect.void
   const readObservation = run(
     Effect.gen(function* () {
+      const epoch = materializationEpoch
       const row = yield* readProjection(null)
-      const value = yield* readSnapshotPayload(row.snapshot_hash)
+      const value = yield* snapshotPayload.read(row.snapshot_hash, epoch)
       const validated = yield* validateObservedBrokerSnapshot(value, accountId, yield* currentUtcInstant, maximumAgeMs)
       yield* requireSettled(row.pending)
       yield* requireSettledCashFees(validated)
@@ -1489,8 +1553,9 @@ export const makeBrokerObservationStore = (
   const readState = (intentId: string | null) =>
     run(
       Effect.gen(function* () {
+        const epoch = materializationEpoch
         const row = yield* readProjection(intentId)
-        const value = yield* readStatePayload(row.state_hash)
+        const value = yield* statePayload.read(row.state_hash, epoch)
         if (value.snapshotHash !== row.snapshot_hash)
           return yield* observationUnavailable('Broker state does not belong to the fenced snapshot')
         const validated = yield* validateObservedBrokerState(

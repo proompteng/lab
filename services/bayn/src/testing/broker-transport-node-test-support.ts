@@ -3,7 +3,7 @@ import { NodeHttpClient } from '@effect/platform-node'
 import * as Undici from '@effect/platform-node/Undici'
 import { Effect, Logger, Redacted, Result } from 'effect'
 
-import { readTransportInterceptor, withReadTransportDiagnostics } from '../broker/alpaca/transport-diagnostics'
+import { brokerTransportInterceptor, withBrokerTransportDiagnostics } from '../broker/alpaca/transport-diagnostics'
 import { alpacaHttpLayer, make } from '../broker/alpaca/http'
 import { alpacaSandboxBaseUrl, decodeBrokerConnection } from '../broker/connection'
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
@@ -16,7 +16,9 @@ try {
     Effect.gen(function* () {
       const span = yield* Effect.currentSpan
       const client = yield* NodeHttpClient.makeUndici
-      const response = yield* client.get('https://broker.invalid/private').pipe(withReadTransportDiagnostics('account'))
+      const response = yield* client
+        .get('https://broker.invalid/private')
+        .pipe(withBrokerTransportDiagnostics('account'))
       assert.equal(response.status, 200)
       assert.deepEqual(yield* response.json, { ok: true })
       assert.equal(span.attributes.get('broker.transport.phase'), 'headers_received')
@@ -24,7 +26,7 @@ try {
       assert.equal(span.attributes.get('broker.transport.started'), 1)
     }).pipe(
       Effect.withSpan('node-transport'),
-      Effect.provideService(NodeHttpClient.Dispatcher, agent.compose(readTransportInterceptor)),
+      Effect.provideService(NodeHttpClient.Dispatcher, agent.compose(brokerTransportInterceptor)),
       Effect.provide(Logger.layer([])),
     ),
   )

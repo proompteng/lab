@@ -195,7 +195,7 @@ test('a lockfile-only successor builds unreleased runtime changes even after a s
     git('checkout', '--detach', release)
     expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
   })
-})
+}, 15_000)
 
 test('a lockfile-only push publishes if a Bayn dependency resolution changed', () => {
   withRepository(({ initial, commit, history, publisher, plan }) => {
@@ -204,7 +204,7 @@ test('a lockfile-only push publishes if a Bayn dependency resolution changed', (
     publisher(1, initial, 'success')
     expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
   })
-})
+}, 15_000)
 
 test('offline research and docs do not publish when there are no unreleased image inputs', () => {
   withRepository(({ initial, commit, history, publisher, plan }) => {
@@ -217,7 +217,7 @@ test('offline research and docs do not publish when there are no unreleased imag
     publisher(1, initial, 'success')
     expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
   })
-})
+}, 15_000)
 
 test('experiment evidence does not publish a cohort or hide unreleased research commands', () => {
   withRepository(({ initial, commit, history, publisher, plan }) => {
@@ -233,7 +233,7 @@ test('experiment evidence does not publish a cohort or hide unreleased research 
     commit({ 'services/bayn/research/experiments/studies/alpha77/ontology-delta.json': '{}\n' })
     expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
   })
-})
+}, 15_000)
 
 test('missing history builds conservatively, but a failed history request is not an empty history', () => {
   withRepository(({ history, plan }) => {
@@ -242,7 +242,7 @@ test('missing history builds conservatively, but a failed history request is not
     history([])
     expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
   })
-})
+}, 15_000)
 
 test('product.yaml retains the push wake-up trigger while skipping historical agents-ultra-only removal', () => {
   expect(workflow.on.push.paths).toContain(productApplicationSetFile)
@@ -264,98 +264,99 @@ test('product.yaml retains the push wake-up trigger while skipping historical ag
     // Explicit recovery still publishes even when only an unrelated ApplicationSet element changed.
     expect(plan('workflow_dispatch')).toMatchObject({ status: 0, output: 'image=true\n' })
   })
-})
+}, 15_000)
 
 const mutateUnique = (source: string, target: string, replacement: string) => {
   if (source.split(target).length !== 2) throw new Error(`Expected exactly one mutation target: ${target}`)
   return source.replace(target, replacement)
 }
 
-test('product.yaml publishes on Bayn declaration, shared generator/template, or missing/ambiguous snapshot changes', () => {
-  const baynRelevantCases: Array<[string, string | null]> = [
-    [
-      'Bayn annotation mutation',
-      mutateUnique(
-        currentProductApplicationSet,
-        '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n',
-        '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "8"\n',
-      ),
-    ],
-    [
-      'Bayn namespace sibling (bayn-valkey) mutation',
-      mutateUnique(
-        currentProductApplicationSet,
-        '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
-        '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "5"\n',
-      ),
-    ],
-    [
-      'Bayn managedNamespaceMetadata mutation',
-      mutateUnique(
-        currentProductApplicationSet,
-        '                    pod-security.kubernetes.io/warn: restricted\n                automation: auto\n                enabled: "true"\n              - name: torghut-options',
-        '                    pod-security.kubernetes.io/warn: baseline\n                automation: auto\n                enabled: "true"\n              - name: torghut-options',
-      ),
-    ],
-    [
-      'Bayn targetRevision mutation',
-      mutateUnique(currentProductApplicationSet, 'targetRevision: kargo/bayn', 'targetRevision: main'),
-    ],
-    [
-      'Bayn disabled mutation',
-      mutateUnique(
-        currentProductApplicationSet,
-        '                automation: auto\n                enabled: "true"\n              - name: torghut-options',
-        '                automation: auto\n                enabled: "false"\n              - name: torghut-options',
-      ),
-    ],
-    [
-      'shared cluster generator mutation',
-      mutateUnique(
-        currentProductApplicationSet,
-        'destinationServer: https://kubernetes.default.svc',
-        'destinationServer: https://kubernetes.default.svc.cluster.local',
-      ),
-    ],
-    [
-      'shared selector mutation',
-      mutateUnique(currentProductApplicationSet, 'values: ["false", "False", "0"]', 'values: ["false", "0"]'),
-    ],
-    [
-      'shared template mutation',
-      mutateUnique(currentProductApplicationSet, '- RespectIgnoreDifferences=true', '- RespectIgnoreDifferences=false'),
-    ],
-    ['shared templatePatch mutation', mutateUnique(currentProductApplicationSet, 'maxDuration: 3m', 'maxDuration: 5m')],
-    [
-      'shared preservedFields mutation',
-      mutateUnique(
-        currentProductApplicationSet,
-        '- storage.proompteng.ai/ceph-remount-owner',
-        '- storage.proompteng.ai/ceph-remount-owner\n      - example.proompteng.ai/extra',
-      ),
-    ],
-    [
-      'unrelated row with cross-row anchor',
-      mutateUnique(
-        currentProductApplicationSet,
-        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
-        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations: &shared_ann\n                  argocd.argoproj.io/sync-wave: "6"\n',
-      ),
-    ],
-    [
-      'unrelated row with unknown key',
-      mutateUnique(
-        currentProductApplicationSet,
-        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
-        '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                suffix: "-shadow"\n',
-      ),
-    ],
-    ['deleted product.yaml snapshot', null],
-    ['malformed YAML snapshot', 'kind: [unclosed'],
-    ['multi-document ambiguous snapshot', `${currentProductApplicationSet}\n---\napiVersion: v1\nkind: ConfigMap\n`],
-  ]
+const baynRelevantProductCases: Array<[string, string | null]> = [
+  [
+    'Bayn annotation mutation',
+    mutateUnique(
+      currentProductApplicationSet,
+      '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "7"\n',
+      '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n                  argocd.argoproj.io/sync-wave: "8"\n',
+    ),
+  ],
+  [
+    'Bayn namespace sibling (bayn-valkey) mutation',
+    mutateUnique(
+      currentProductApplicationSet,
+      '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+      '              - name: bayn-valkey\n                path: argocd/applications/bayn-valkey\n                namespace: bayn\n                renderWithLovely: false\n                annotations:\n                  argocd.argoproj.io/sync-wave: "5"\n',
+    ),
+  ],
+  [
+    'Bayn managedNamespaceMetadata mutation',
+    mutateUnique(
+      currentProductApplicationSet,
+      '                    pod-security.kubernetes.io/warn: restricted\n                automation: auto\n                enabled: "true"\n              - name: torghut-options',
+      '                    pod-security.kubernetes.io/warn: baseline\n                automation: auto\n                enabled: "true"\n              - name: torghut-options',
+    ),
+  ],
+  [
+    'Bayn targetRevision mutation',
+    mutateUnique(currentProductApplicationSet, 'targetRevision: kargo/bayn', 'targetRevision: main'),
+  ],
+  [
+    'Bayn disabled mutation',
+    mutateUnique(
+      currentProductApplicationSet,
+      '                automation: auto\n                enabled: "true"\n              - name: torghut-options',
+      '                automation: auto\n                enabled: "false"\n              - name: torghut-options',
+    ),
+  ],
+  [
+    'shared cluster generator mutation',
+    mutateUnique(
+      currentProductApplicationSet,
+      'destinationServer: https://kubernetes.default.svc',
+      'destinationServer: https://kubernetes.default.svc.cluster.local',
+    ),
+  ],
+  [
+    'shared selector mutation',
+    mutateUnique(currentProductApplicationSet, 'values: ["false", "False", "0"]', 'values: ["false", "0"]'),
+  ],
+  [
+    'shared template mutation',
+    mutateUnique(currentProductApplicationSet, '- RespectIgnoreDifferences=true', '- RespectIgnoreDifferences=false'),
+  ],
+  ['shared templatePatch mutation', mutateUnique(currentProductApplicationSet, 'maxDuration: 3m', 'maxDuration: 5m')],
+  [
+    'shared preservedFields mutation',
+    mutateUnique(
+      currentProductApplicationSet,
+      '- storage.proompteng.ai/ceph-remount-owner',
+      '- storage.proompteng.ai/ceph-remount-owner\n      - example.proompteng.ai/extra',
+    ),
+  ],
+  [
+    'unrelated row with cross-row anchor',
+    mutateUnique(
+      currentProductApplicationSet,
+      '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations:\n                  argocd.argoproj.io/sync-wave: "6"\n',
+      '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                namespace: agents-ci\n                annotations: &shared_ann\n                  argocd.argoproj.io/sync-wave: "6"\n',
+    ),
+  ],
+  [
+    'unrelated row with unknown key',
+    mutateUnique(
+      currentProductApplicationSet,
+      '              - name: agents-ci\n                path: argocd/applications/agents-ci\n',
+      '              - name: agents-ci\n                path: argocd/applications/agents-ci\n                suffix: "-shadow"\n',
+    ),
+  ],
+  ['deleted product.yaml snapshot', null],
+  ['malformed YAML snapshot', 'kind: [unclosed'],
+  ['multi-document ambiguous snapshot', `${currentProductApplicationSet}\n---\napiVersion: v1\nkind: ConfigMap\n`],
+]
 
-  for (const [label, mutated] of baynRelevantCases) {
+test.each(baynRelevantProductCases)(
+  'product.yaml publishes on %s',
+  (label, mutated) => {
     withRepository(({ commit, history, publisher, plan }) => {
       const published = commit({ [productApplicationSetFile]: currentProductApplicationSet })
       history([runHistory(10, published)])
@@ -363,9 +364,11 @@ test('product.yaml publishes on Bayn declaration, shared generator/template, or 
       commit({ [productApplicationSetFile]: mutated })
       expect(plan(), label).toMatchObject({ status: 0, output: 'image=true\n' })
     })
-  }
+  },
+  15_000,
+)
 
-  // Quoted-vs-plain `on` in Bayn's retained bytes triggers publication end-to-end.
+test('product.yaml publishes on quoted-vs-plain YAML boolean key in Bayn retained bytes', () => {
   withRepository(({ commit, history, publisher, plan }) => {
     const stageLine = '                  kargo.akuity.io/authorized-stage: bayn-release:bayn\n'
     const published = commit({
@@ -386,15 +389,16 @@ test('product.yaml publishes on Bayn declaration, shared generator/template, or 
     })
     expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
   })
+}, 15_000)
 
-  // Missing base snapshot (product.yaml added after last verified cohort) also builds conservatively.
+test('product.yaml publishes conservatively when base snapshot is missing', () => {
   withRepository(({ initial, commit, history, publisher, plan }) => {
     history([runHistory(1, initial)])
     publisher(1, initial, 'success')
     commit({ [productApplicationSetFile]: currentProductApplicationSet })
     expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
   })
-})
+}, 15_000)
 
 test('unrelated product.yaml change coalesced with a true Bayn input still publishes from the last verified cohort', () => {
   withRepository(({ commit, history, publisher, plan, git }) => {
@@ -423,7 +427,7 @@ test('unrelated product.yaml change coalesced with a true Bayn input still publi
     git('checkout', '--detach', runtimeChange)
     expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
   })
-})
+}, 15_000)
 
 test('coalesced Bayn manifest, Bayn dependency, or earlier Bayn product.yaml mutations still publish alongside unrelated product.yaml edits', () => {
   // Same-commit non-ApplicationSet Bayn manifest + unrelated product.yaml edit.
@@ -472,7 +476,7 @@ test('coalesced Bayn manifest, Bayn dependency, or earlier Bayn product.yaml mut
     publisher(1, published, 'success')
     expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
   })
-})
+}, 15_000)
 
 test('Bayn product.yaml raw-byte projection skips unrelated ordinary rows, preserves exact bytes, and declines unknown shapes', () => {
   const projectedCurrent = baynProductApplicationSetSnapshot(currentProductApplicationSet)

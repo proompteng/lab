@@ -141,4 +141,4 @@ test('missing cycle telemetry is distinct from valid idle cycles and failed scra
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)

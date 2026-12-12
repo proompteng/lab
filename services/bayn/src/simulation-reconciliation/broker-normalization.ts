@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { Chunk, Effect, HashMap, HashSet, Option, Result, pipe } from 'effect'
+import { Effect, Result } from 'effect'
 
 import type { FillActivity, Order as BrokerOrder } from '../broker/alpaca/model'
 import { verifyProtectionGroup } from '../broker/alpaca/protection-group'
@@ -8,10 +8,14 @@ import {
   fillObservation,
   orderObservation,
   positionSnapshot,
+  type FillEventInput,
   type PositionSnapshotInput,
 } from '../broker/observations'
 import type { ReconciliationPersistence } from '../db/execution-store/contract'
 import type { IntentBinding } from '../db/intent-bindings'
+import { canonicalJsonV1Result } from '../hash'
+import { isUtcInstant } from '../schemas'
+import { registerFrozenOrderCanonicalJson } from './broker-model'
 import {
   compareText,
   mapObservationFailure,
@@ -27,107 +31,301 @@ import {
   type StableBrokerSnapshot,
 } from './broker-reconciler-model'
 
+const maxCachedUtcInstants = 1_024
+const maxCachedNormalizedObservations = 32_768
+const validUtcInstants = new Set<string>()
+
+const isValidUtcInstant = (value: string): boolean => {
+  if (validUtcInstants.has(value)) return true
+  if (!isUtcInstant(value)) return false
+  if (validUtcInstants.size >= maxCachedUtcInstants) validUtcInstants.clear()
+  validUtcInstants.add(value)
+  return true
+}
+
+const splitOrderCanonicalJson = (
+  order: OrderEventInput['order'],
+): { readonly prefix: string; readonly suffix: string } | undefined => {
+  const encoded = canonicalJsonV1Result(order)
+  if (Result.isFailure(encoded)) return undefined
+  const token = `"observedAt":"${order.observedAt}"`
+  const index = encoded.success.indexOf(token)
+  if (index === -1 || encoded.success.indexOf(token, index + 1) !== -1) return undefined
+  return {
+    prefix: encoded.success.slice(0, index + 14),
+    suffix: encoded.success.slice(index + token.length - 1),
+  }
+}
+
+interface CachedOrderObservation {
+  readonly accountId: BrokerOrder['accountId']
+  readonly brokerOrderId: BrokerOrder['brokerOrderId']
+  readonly clientOrderId: BrokerOrder['clientOrderId']
+  readonly parentBrokerOrderId: BrokerOrder['parentBrokerOrderId']
+  readonly intentId: string | undefined
+  readonly symbol: BrokerOrder['symbol']
+  readonly assetClass: BrokerOrder['assetClass']
+  readonly side: BrokerOrder['side']
+  readonly orderType: BrokerOrder['orderType']
+  readonly timeInForce: BrokerOrder['timeInForce']
+  readonly quantityAtoms: BrokerOrder['quantityAtoms']
+  readonly notionalMicros: BrokerOrder['notionalMicros']
+  readonly filledQuantityAtoms: BrokerOrder['filledQuantityAtoms']
+  readonly limitPriceMicros: BrokerOrder['limitPriceMicros']
+  readonly stopPriceMicros: BrokerOrder['stopPriceMicros']
+  readonly status: BrokerOrder['status']
+  readonly extendedHours: BrokerOrder['extendedHours']
+  readonly updatedAt: BrokerOrder['updatedAt']
+  readonly event: OrderEventInput
+  readonly canonicalOrderParts: { readonly prefix: string; readonly suffix: string } | undefined
+}
+
+interface CachedFillObservation {
+  readonly accountId: FillActivity['accountId']
+  readonly activityId: FillActivity['activityId']
+  readonly brokerOrderId: FillActivity['brokerOrderId']
+  readonly symbol: FillActivity['symbol']
+  readonly side: FillActivity['side']
+  readonly quantityAtoms: FillActivity['quantityAtoms']
+  readonly priceAtoms: FillActivity['priceAtoms']
+  readonly transactionTime: FillActivity['transactionTime']
+  readonly clientOrderId: BrokerOrder['clientOrderId']
+  readonly intentId: string | undefined
+  readonly event: FillEventInput
+}
+
+// Reconcile polls refresh observedAt on immutable historical orders and fills. Retain only
+// strictly validated outputs and verify every semantic input field before reusing a hash/decode.
+const normalizedOrderCache = new Map<string, CachedOrderObservation>()
+const normalizedFillCache = new Map<string, CachedFillObservation>()
+
+const cacheBounded = <V>(cache: Map<string, V>, key: string, value: V): void => {
+  if (cache.size >= maxCachedNormalizedObservations && !cache.has(key)) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(key, value)
+}
+
+const matchesCachedOrder = (
+  cached: CachedOrderObservation,
+  order: BrokerOrder,
+  intentId: string | undefined,
+): boolean =>
+  cached.accountId === order.accountId &&
+  cached.brokerOrderId === order.brokerOrderId &&
+  cached.clientOrderId === order.clientOrderId &&
+  cached.parentBrokerOrderId === order.parentBrokerOrderId &&
+  cached.intentId === intentId &&
+  cached.symbol === order.symbol &&
+  cached.assetClass === order.assetClass &&
+  cached.side === order.side &&
+  cached.orderType === order.orderType &&
+  cached.timeInForce === order.timeInForce &&
+  cached.quantityAtoms === order.quantityAtoms &&
+  cached.notionalMicros === order.notionalMicros &&
+  cached.filledQuantityAtoms === order.filledQuantityAtoms &&
+  cached.limitPriceMicros === order.limitPriceMicros &&
+  cached.stopPriceMicros === order.stopPriceMicros &&
+  cached.status === order.status &&
+  cached.extendedHours === order.extendedHours &&
+  cached.updatedAt === order.updatedAt
+
+const matchesCachedFill = (
+  cached: CachedFillObservation,
+  activity: FillActivity,
+  order: BrokerOrder,
+  intentId: string | undefined,
+): boolean =>
+  activity.accountId === order.accountId &&
+  activity.brokerOrderId === order.brokerOrderId &&
+  activity.symbol === order.symbol &&
+  activity.side === order.side &&
+  cached.accountId === activity.accountId &&
+  cached.activityId === activity.activityId &&
+  cached.brokerOrderId === activity.brokerOrderId &&
+  cached.symbol === activity.symbol &&
+  cached.side === activity.side &&
+  cached.quantityAtoms === activity.quantityAtoms &&
+  cached.priceAtoms === activity.priceAtoms &&
+  cached.transactionTime === activity.transactionTime &&
+  cached.clientOrderId === order.clientOrderId &&
+  cached.intentId === intentId
+
 const indexBindings = (
   bindings: readonly IntentBinding[],
-): Result.Result<HashMap.HashMap<string, string>, ReconciliationError> =>
-  bindings.reduce<Result.Result<HashMap.HashMap<string, string>, ReconciliationError>>((result, binding) => {
-    if (Result.isFailure(result)) return result
-    if (HashMap.has(result.success, binding.clientOrderId)) {
+): Result.Result<ReadonlyMap<string, string>, ReconciliationError> => {
+  const intentByClient = new Map<string, string>()
+  for (const binding of bindings) {
+    if (intentByClient.has(binding.clientOrderId)) {
       return Result.fail(
         validationFailure('DuplicateIntentClientOrderId', `duplicate intent client order ID ${binding.clientOrderId}`),
       )
     }
-    return Result.succeed(HashMap.set(result.success, binding.clientOrderId, binding.intentId))
-  }, Result.succeed(HashMap.empty()))
+    intentByClient.set(binding.clientOrderId, binding.intentId)
+  }
+  return Result.succeed(intentByClient)
+}
 
 interface OrderNormalizationState {
-  readonly orderById: HashMap.HashMap<string, BrokerOrder>
-  readonly clientOrderIds: HashSet.HashSet<string>
-  readonly events: Chunk.Chunk<OrderEventInput>
+  readonly orderById: ReadonlyMap<string, BrokerOrder>
+  readonly events: readonly OrderEventInput[]
 }
 
 const normalizeOrders = (
   rows: readonly Observed<BrokerOrder>[],
-  intentByClient: HashMap.HashMap<string, string>,
-): Result.Result<OrderNormalizationState, ReconciliationError> =>
-  rows.reduce<Result.Result<OrderNormalizationState, ReconciliationError>>(
-    (result, observed) => {
-      if (Result.isFailure(result)) return result
-      if (HashSet.has(result.success.clientOrderIds, observed.value.clientOrderId)) {
-        return Result.fail(
-          validationFailure(
-            'DuplicateBrokerClientOrderId',
-            `duplicate broker client order ID ${observed.value.clientOrderId}`,
-          ),
+  intentByClient: ReadonlyMap<string, string>,
+): Result.Result<OrderNormalizationState, ReconciliationError> => {
+  const orderById = new Map<string, BrokerOrder>()
+  const clientOrderIds = new Set<string>()
+  const events: OrderEventInput[] = []
+  for (const observed of rows) {
+    const order = observed.value
+    if (clientOrderIds.has(order.clientOrderId)) {
+      return Result.fail(
+        validationFailure('DuplicateBrokerClientOrderId', `duplicate broker client order ID ${order.clientOrderId}`),
+      )
+    }
+    const intentId = intentByClient.get(order.clientOrderId)
+    const cached = normalizedOrderCache.get(order.brokerOrderId)
+    let event: OrderEventInput
+    if (
+      cached !== undefined &&
+      order.observedAt === observed.evidence.observedAt &&
+      isValidUtcInstant(observed.evidence.observedAt) &&
+      matchesCachedOrder(cached, order, intentId)
+    ) {
+      const observedAt = observed.evidence.observedAt
+      const frozenOrder = Object.freeze({ ...cached.event.order, observedAt })
+      if (cached.canonicalOrderParts !== undefined) {
+        registerFrozenOrderCanonicalJson(
+          frozenOrder,
+          `${cached.canonicalOrderParts.prefix}${observedAt}${cached.canonicalOrderParts.suffix}`,
         )
       }
+      event = {
+        ...cached.event,
+        observedAt,
+        order: frozenOrder,
+      }
+    } else {
       const normalized = mapObservationFailure(
         'order',
-        observed.value.brokerOrderId,
-        orderObservation(
-          observed.value,
-          observed.evidence,
-          Option.getOrUndefined(HashMap.get(intentByClient, observed.value.clientOrderId)),
-        ),
+        order.brokerOrderId,
+        orderObservation(order, observed.evidence, intentId),
       )
       if (Result.isFailure(normalized)) return Result.fail(normalized.failure)
       if (normalized.success._tag !== 'Order') {
         return Result.fail(validationFailure('UnexpectedOrderEvent', 'normalized order event is not an order'))
       }
-      return Result.succeed({
-        orderById: HashMap.set(result.success.orderById, observed.value.brokerOrderId, observed.value),
-        clientOrderIds: HashSet.add(result.success.clientOrderIds, observed.value.clientOrderId),
-        events: Chunk.append(result.success.events, normalized.success),
+      const frozenOrder = Object.freeze({ ...normalized.success.order })
+      const canonicalOrderParts = splitOrderCanonicalJson(frozenOrder)
+      if (canonicalOrderParts !== undefined) {
+        registerFrozenOrderCanonicalJson(
+          frozenOrder,
+          `${canonicalOrderParts.prefix}${frozenOrder.observedAt}${canonicalOrderParts.suffix}`,
+        )
+      }
+      event = { ...normalized.success, order: frozenOrder }
+      cacheBounded(normalizedOrderCache, order.brokerOrderId, {
+        accountId: order.accountId,
+        brokerOrderId: order.brokerOrderId,
+        clientOrderId: order.clientOrderId,
+        parentBrokerOrderId: order.parentBrokerOrderId,
+        intentId,
+        symbol: order.symbol,
+        assetClass: order.assetClass,
+        side: order.side,
+        orderType: order.orderType,
+        timeInForce: order.timeInForce,
+        quantityAtoms: order.quantityAtoms,
+        notionalMicros: order.notionalMicros,
+        filledQuantityAtoms: order.filledQuantityAtoms,
+        limitPriceMicros: order.limitPriceMicros,
+        stopPriceMicros: order.stopPriceMicros,
+        status: order.status,
+        extendedHours: order.extendedHours,
+        updatedAt: order.updatedAt,
+        event: { ...event, order: frozenOrder },
+        canonicalOrderParts,
       })
-    },
-    Result.succeed({
-      orderById: HashMap.empty(),
-      clientOrderIds: HashSet.empty(),
-      events: Chunk.empty(),
-    }),
-  )
+    }
+    orderById.set(order.brokerOrderId, order)
+    clientOrderIds.add(order.clientOrderId)
+    events.push(event)
+  }
+  return Result.succeed({ orderById, events })
+}
 
 const normalizeFills = (
   fills: readonly Observed<FillActivity>[],
   orders: OrderNormalizationState,
-  intentByClient: HashMap.HashMap<string, string>,
+  intentByClient: ReadonlyMap<string, string>,
 ) => {
-  const timestamped = Result.all(
-    fills.map((observed) =>
-      pipe(
-        normalizeTimestamp('fill-ordering', observed.value.activityId, observed.value.transactionTime),
-        Result.map((timestamp) => ({ observed, timestamp })),
-      ),
-    ),
-  )
-  if (Result.isFailure(timestamped)) return Result.fail(timestamped.failure)
-  const ordered = [...timestamped.success].sort((left, right) => {
+  const timestamped: {
+    readonly observed: Observed<FillActivity>
+    readonly timestamp: string
+    readonly cached: CachedFillObservation | undefined
+  }[] = []
+  for (const observed of fills) {
+    const cached = normalizedFillCache.get(observed.value.activityId)
+    if (cached !== undefined && cached.transactionTime === observed.value.transactionTime) {
+      timestamped.push({ observed, timestamp: cached.event.sourceTimestamp, cached })
+      continue
+    }
+    const timestamp = normalizeTimestamp('fill-ordering', observed.value.activityId, observed.value.transactionTime)
+    if (Result.isFailure(timestamp)) return Result.fail(timestamp.failure)
+    timestamped.push({ observed, timestamp: timestamp.success, cached })
+  }
+  timestamped.sort((left, right) => {
     const byTime = compareText(left.timestamp, right.timestamp)
     return byTime === 0 ? compareText(left.observed.value.activityId, right.observed.value.activityId) : byTime
   })
-  return Result.all(
-    ordered.map(({ observed }) => {
-      const order = Option.getOrUndefined(HashMap.get(orders.orderById, observed.value.brokerOrderId))
-      if (order === undefined) {
-        return Result.fail(
-          validationFailure('FillOrderMissing', `Alpaca fill ${observed.value.activityId} references a missing order`),
-        )
-      }
-      return mapObservationFailure(
-        'fill',
-        observed.value.activityId,
-        fillObservation(
-          observed.value,
-          order,
-          observed.evidence,
-          Option.match(HashMap.get(intentByClient, order.clientOrderId), {
-            onNone: () => ({}),
-            onSome: (intentId) => ({ intentId }),
-          }),
-        ),
+  const events: FillEventInput[] = []
+  for (const { observed, cached } of timestamped) {
+    const activity = observed.value
+    const order = orders.orderById.get(activity.brokerOrderId)
+    if (order === undefined) {
+      return Result.fail(
+        validationFailure('FillOrderMissing', `Alpaca fill ${activity.activityId} references a missing order`),
       )
-    }),
-  )
+    }
+    const intentId = intentByClient.get(order.clientOrderId)
+    if (
+      cached !== undefined &&
+      isValidUtcInstant(observed.evidence.observedAt) &&
+      matchesCachedFill(cached, activity, order, intentId)
+    ) {
+      events.push({
+        ...cached.event,
+        observedAt: observed.evidence.observedAt,
+        fill: { ...cached.event.fill },
+      })
+      continue
+    }
+    const normalized = mapObservationFailure(
+      'fill',
+      activity.activityId,
+      fillObservation(activity, order, observed.evidence, intentId === undefined ? {} : { intentId }),
+    )
+    if (Result.isFailure(normalized)) return Result.fail(normalized.failure)
+    const event = normalized.success
+    cacheBounded(normalizedFillCache, activity.activityId, {
+      accountId: activity.accountId,
+      activityId: activity.activityId,
+      brokerOrderId: activity.brokerOrderId,
+      symbol: activity.symbol,
+      side: activity.side,
+      quantityAtoms: activity.quantityAtoms,
+      priceAtoms: activity.priceAtoms,
+      transactionTime: activity.transactionTime,
+      clientOrderId: order.clientOrderId,
+      intentId,
+      event: { ...event, fill: { ...event.fill } },
+    })
+    events.push(event)
+  }
+  return Result.succeed(events)
 }
 
 const normalizeAccount = (
@@ -146,12 +344,101 @@ const normalizePositions = (
 ): Result.Result<PositionSnapshotInput, ReconciliationError> =>
   mapObservationFailure('positions', accountId, positionSnapshot(accountId, positions))
 
+const optionalProtectionChildKeys = [
+  'updatedAt',
+  'submittedAt',
+  'filledAt',
+  'expiredAt',
+  'canceledAt',
+  'failedAt',
+  'replacedAt',
+  'replacedBy',
+  'replaces',
+  'quantityAtoms',
+  'notionalMicros',
+  'filledAveragePriceMicros',
+  'limitPriceMicros',
+  'stopPriceMicros',
+  'trailPercentMicros',
+  'trailPriceMicros',
+  'highWaterMarkMicros',
+] as const
+
+const countKeysExcludingReadAndParent = (order: BrokerOrder): number => {
+  let count = 0
+  for (const key in order) {
+    if (key !== 'observedAt' && key !== 'parentBrokerOrderId' && Object.hasOwn(order, key)) count++
+  }
+  return count
+}
+
 const sameProtectionChild = (nested: BrokerOrder, standalone: BrokerOrder): boolean => {
-  const { observedAt: _nestedRead, parentBrokerOrderId: parent, ...nestedContent } = nested
-  const { observedAt: _standaloneRead, parentBrokerOrderId: claimedParent, ...standaloneContent } = standalone
-  return (
-    (claimedParent === undefined || claimedParent === parent) && isDeepStrictEqual(nestedContent, standaloneContent)
-  )
+  if (standalone.parentBrokerOrderId !== undefined && standalone.parentBrokerOrderId !== nested.parentBrokerOrderId) {
+    return false
+  }
+  if (
+    nested.legs !== undefined ||
+    standalone.legs !== undefined ||
+    Object.getOwnPropertySymbols(nested).length !== 0 ||
+    Object.getOwnPropertySymbols(standalone).length !== 0
+  ) {
+    const { observedAt: _nestedRead, parentBrokerOrderId: _parent, ...nestedContent } = nested
+    const { observedAt: _standaloneRead, parentBrokerOrderId: _claimedParent, ...standaloneContent } = standalone
+    return isDeepStrictEqual(nestedContent, standaloneContent)
+  }
+  if (
+    nested.accountId !== standalone.accountId ||
+    nested.brokerOrderId !== standalone.brokerOrderId ||
+    nested.clientOrderId !== standalone.clientOrderId ||
+    nested.createdAt !== standalone.createdAt ||
+    nested.updatedAt !== standalone.updatedAt ||
+    nested.submittedAt !== standalone.submittedAt ||
+    nested.filledAt !== standalone.filledAt ||
+    nested.expiredAt !== standalone.expiredAt ||
+    nested.canceledAt !== standalone.canceledAt ||
+    nested.failedAt !== standalone.failedAt ||
+    nested.replacedAt !== standalone.replacedAt ||
+    nested.replacedBy !== standalone.replacedBy ||
+    nested.replaces !== standalone.replaces ||
+    nested.assetId !== standalone.assetId ||
+    nested.symbol !== standalone.symbol ||
+    nested.assetClass !== standalone.assetClass ||
+    nested.quantityAtoms !== standalone.quantityAtoms ||
+    nested.notionalMicros !== standalone.notionalMicros ||
+    nested.filledQuantityAtoms !== standalone.filledQuantityAtoms ||
+    nested.filledAveragePriceMicros !== standalone.filledAveragePriceMicros ||
+    nested.orderClass !== standalone.orderClass ||
+    nested.orderType !== standalone.orderType ||
+    nested.side !== standalone.side ||
+    nested.timeInForce !== standalone.timeInForce ||
+    nested.limitPriceMicros !== standalone.limitPriceMicros ||
+    nested.stopPriceMicros !== standalone.stopPriceMicros ||
+    nested.status !== standalone.status ||
+    nested.extendedHours !== standalone.extendedHours ||
+    nested.trailPercentMicros !== standalone.trailPercentMicros ||
+    nested.trailPriceMicros !== standalone.trailPriceMicros ||
+    nested.highWaterMarkMicros !== standalone.highWaterMarkMicros
+  ) {
+    return false
+  }
+  // Verify exact own-property presence (distinguishing absent optional keys from explicit undefined or extra keys).
+  let expectedCount = 14
+  for (let index = 0; index < optionalProtectionChildKeys.length; index++) {
+    const key = optionalProtectionChildKeys[index]
+    if (key === undefined) continue
+    const inNested = Object.hasOwn(nested, key)
+    if (inNested !== Object.hasOwn(standalone, key)) return false
+    if (inNested) expectedCount++
+  }
+  if (
+    countKeysExcludingReadAndParent(nested) === expectedCount &&
+    countKeysExcludingReadAndParent(standalone) === expectedCount
+  ) {
+    return true
+  }
+  const { observedAt: _nestedRead, parentBrokerOrderId: _parent, ...nestedContent } = nested
+  const { observedAt: _standaloneRead, parentBrokerOrderId: _claimedParent, ...standaloneContent } = standalone
+  return isDeepStrictEqual(nestedContent, standaloneContent)
 }
 
 export const normalizeSnapshot = (
@@ -226,7 +513,7 @@ export const normalizeSnapshot = (
       account,
       cashReportingQuantumMicros: snapshot.account.value.cashReportingQuantumMicros,
       positions,
-      orderEvents: Chunk.toReadonlyArray(orders.events),
+      orderEvents: orders.events,
       protectionGroups,
       fillEvents,
       fees: snapshot.history.fees,

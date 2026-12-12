@@ -3,7 +3,7 @@ import { equityClockSession, equityFeatureSegmentStartMs } from '../../equity-ho
 
 import { canonicalHashV1Result, sha256 } from '../../hash'
 import type { IntradayBar } from '../intraday/model'
-import { intradayInstantNanos } from '../intraday/time'
+import { intradayEquityClockSession, intradayInstantNanos } from '../intraday/time'
 import { strictParseOptions, UtcInstantSchema } from '../../schemas'
 
 export enum MarketFeatureContract {
@@ -186,10 +186,10 @@ export const decodeRollingMarketFeature = (value: unknown): Result.Result<Rollin
     return feature
   })
 
+const binary64 = new DataView(new ArrayBuffer(8))
 const doubleBits = (value: number): string => {
-  const bytes = new DataView(new ArrayBuffer(8))
-  bytes.setFloat64(0, value)
-  return bytes.getBigUint64(0).toString(16).padStart(16, '0')
+  binary64.setFloat64(0, value)
+  return binary64.getBigUint64(0).toString(16).padStart(16, '0')
 }
 
 export const featureBarContentHash = (bar: IntradayBar): Result.Result<string, MarketFeatureFailure> =>
@@ -233,7 +233,7 @@ export const featureMatchesBars = (
         bar.universeId !== material.universeId ||
         bar.universeSymbolHash !== material.universeSymbolHash ||
         bar.symbol !== material.symbol ||
-        bar.marketSession !== equityClockSession(bar.eventAt) ||
+        bar.marketSession !== intradayEquityClockSession(bar.eventAt) ||
         !bar.final ||
         input.eventTimeNanos !== String(intradayInstantNanos(bar.eventAt)) ||
         input.ingestionTimeNanos !== String(intradayInstantNanos(bar.ingestedAt)) ||

@@ -53,6 +53,17 @@ export const BrokerEventInputSchema = Schema.TaggedUnion({
 })
 export type BrokerEventInput = typeof BrokerEventInputSchema.Type
 
+const AccountEventInputSchema = Schema.TaggedStruct('Account', {
+  ...CommonEventInput,
+  account: AccountSnapshotSchema,
+})
+
+const OrderEventInputSchema = Schema.TaggedStruct('Order', {
+  ...CommonEventInput,
+  sourceTimestamp: UtcOrderTimestamp,
+  order: OrderSchema,
+})
+
 export const FillEventInputSchema = Schema.TaggedStruct('Fill', {
   ...CommonEventInput,
   sourceTimestamp: UtcOrderTimestamp,
@@ -121,18 +132,17 @@ export type BrokerObservationError =
 
 const fail = <A>(error: BrokerObservationError): Result.Result<A, BrokerObservationError> => Result.fail(error)
 
-const decode =
-  <A>(target: ObservationTarget, schema: Schema.Codec<A>) =>
-  (value: unknown): Result.Result<A, BrokerObservationError> =>
+const decode = <A>(target: ObservationTarget, schema: Schema.Codec<A>) => {
+  const run = Schema.decodeUnknownResult(schema, strictParseOptions)
+  return (value: unknown): Result.Result<A, BrokerObservationError> =>
     pipe(
-      Schema.decodeUnknownResult(schema, strictParseOptions)(value),
+      run(value),
       Result.mapError((cause): BrokerObservationError => ({ _tag: 'DecodeFailed', target, cause })),
     )
+}
 
-const decodeEvent = (
-  target: Extract<ObservationTarget, 'account' | 'order'>,
-  value: unknown,
-): Result.Result<BrokerEventInput, BrokerObservationError> => decode(target, BrokerEventInputSchema)(value)
+const decodeAccount = decode('account', AccountEventInputSchema)
+const decodeOrder = decode('order', OrderEventInputSchema)
 const decodeFill = decode('fill', FillEventInputSchema)
 const decodePosition = decode('position', PositionEventInputSchema)
 const decodePositionSnapshot = decode('position-snapshot', PositionSnapshotInputSchema)
@@ -144,22 +154,28 @@ const canonicalHash = (target: ObservationTarget, value: unknown): Result.Result
   )
 
 const canonicalUnsignedIntegerPattern = /^(?:0|[1-9][0-9]*)$/
+const sourceTimestampPattern = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/
+const decodeUtcOrderTimestamp = Schema.decodeResult(UtcOrderTimestamp, strictParseOptions)
+const decodeUtcInstant = Schema.decodeResult(UtcInstant, strictParseOptions)
 
 export const sourceTimestamp = (value: string): Result.Result<string, BrokerObservationError> => {
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(value)
+  const match = sourceTimestampPattern.exec(value)
   if (match === null) return fail({ _tag: 'TimestampInvalid', value })
   return pipe(
-    Schema.decodeResult(UtcOrderTimestamp, strictParseOptions)(`${match[1]}.${(match[2] ?? '').padEnd(9, '0')}Z`),
+    decodeUtcOrderTimestamp(`${match[1]}.${(match[2] ?? '').padEnd(9, '0')}Z`),
     Result.mapError((): BrokerObservationError => ({ _tag: 'TimestampInvalid', value })),
   )
 }
 
-const canonicalInstant = (value: string): Result.Result<string, BrokerObservationError> =>
+const sourceTimestampAndInstant = (
+  value: string,
+): Result.Result<{ readonly occurredAt: string; readonly sourceTimestamp: string }, BrokerObservationError> =>
   pipe(
     sourceTimestamp(value),
     Result.flatMap((timestamp) =>
       pipe(
-        Schema.decodeResult(UtcInstant, strictParseOptions)(`${timestamp.slice(0, 23)}Z`),
+        decodeUtcInstant(`${timestamp.slice(0, 23)}Z`),
+        Result.map((occurredAt) => ({ occurredAt, sourceTimestamp: timestamp })),
         Result.mapError((): BrokerObservationError => ({ _tag: 'TimestampInvalid', value })),
       ),
     ),
@@ -322,7 +338,7 @@ export const accountObservation = (
       }),
     }),
     Result.flatMap(({ contentHash }) =>
-      decodeEvent('account', {
+      decodeAccount({
         _tag: 'Account',
         broker: Broker.Alpaca,
         accountId: account.accountId,
@@ -463,13 +479,11 @@ export const orderObservation = (
           orderType: orderType(validated.orderType),
           timeInForce: timeInForce(validated.timeInForce),
           status: orderStatus(validated.status, validated.filledQuantityAtoms, validated.quantityAtoms),
-          occurredAt: canonicalInstant(validated.updatedAt),
-          sourceTimestamp: sourceTimestamp(validated.updatedAt),
+          timestamps: sourceTimestampAndInstant(validated.updatedAt),
         }),
         Result.flatMap(
           ({
-            occurredAt,
-            sourceTimestamp,
+            timestamps: { occurredAt, sourceTimestamp: normalizedSourceTimestamp },
             orderType: normalizedOrderType,
             status,
             timeInForce: normalizedTimeInForce,
@@ -498,7 +512,7 @@ export const orderObservation = (
             return pipe(
               orderSourceContentHashResult(order, validated.updatedAt),
               Result.flatMap((contentHash) =>
-                decodeEvent('order', {
+                decodeOrder({
                   _tag: 'Order',
                   broker: Broker.Alpaca,
                   accountId: order.accountId,
@@ -506,7 +520,7 @@ export const orderObservation = (
                   contentHash,
                   occurredAt,
                   observedAt: order.observedAt,
-                  sourceTimestamp,
+                  sourceTimestamp: normalizedSourceTimestamp,
                   order,
                 }),
               ),
@@ -540,10 +554,7 @@ export const fillObservation = (
     activity.side === order.side
   return matchesOrder
     ? pipe(
-        Result.all({
-          occurredAt: canonicalInstant(activity.transactionTime),
-          sourceTimestamp: sourceTimestamp(activity.transactionTime),
-        }),
+        sourceTimestampAndInstant(activity.transactionTime),
         Result.flatMap(({ occurredAt, sourceTimestamp: normalizedSourceTimestamp }) => {
           const fill = {
             schemaVersion: 'bayn.fill.v2' as const,

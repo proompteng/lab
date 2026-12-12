@@ -82,6 +82,20 @@ describePostgres('native risk valuation index coverage', () => {
             expect(yield* peakEquityQuery(sql, 'missing-account', observedAt)).toEqual([{ equity_micros: null }])
             expect(yield* peakEquityQuery(sql, 'missing-account', observedAt, '800')).toEqual([{ equity_micros: null }])
 
+            yield* sql`CREATE TEMP TABLE reconciliations (
+              reconciliation_id text PRIMARY KEY, reconciled_at timestamptz NOT NULL
+            ) ON COMMIT DROP`
+            yield* sql`INSERT INTO reconciliations VALUES ('rec-1', ${observedAt}::timestamptz)`
+            const correlatedPeak = (account: string, floor: string) => sql`
+              SELECT (${peakEquityQuery(sql, account, sql`reconciliation.reconciled_at`, floor)}) AS equity_micros
+              FROM (VALUES (1)) AS scope(singleton)
+              LEFT JOIN reconciliations AS reconciliation ON reconciliation.reconciliation_id = 'rec-1'
+            `
+            expect(yield* explain(correlatedPeak('fixture-account', '800'))).toBeLessThan(32)
+            expect(yield* correlatedPeak('fixture-account', '800')).toEqual([{ equity_micros: '800' }])
+            expect(yield* correlatedPeak('fixture-account', '500')).toEqual([{ equity_micros: '700' }])
+            expect(yield* correlatedPeak('missing-account', '800')).toEqual([{ equity_micros: null }])
+
             // New York midnight changes offset across DST; UTC calendar dates are not substitutes.
             yield* sql`INSERT INTO valuations VALUES
               ('spring-prior', 'dst-account', '2026-03-08T04:59:59Z', 900),

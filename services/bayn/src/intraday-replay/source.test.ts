@@ -5,7 +5,11 @@ import { Clock, Deferred, Effect, Fiber, FileSystem, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import { makeReplayTimeline } from './session'
 import { sha256, canonicalHashV1Result } from '../hash'
-import { retainedReplayFixture as fixture, retainedReplayCaptureFixture } from '../testing/retained-replay-fixture'
+import {
+  retainedReplayFixture as fixture,
+  retainReplayArrivals,
+  retainedReplayCaptureFixture,
+} from '../testing/retained-replay-fixture'
 import {
   openBacktestSource,
   ReplaySourceFailure,
@@ -15,7 +19,19 @@ import {
 } from './source'
 import { cryptoMarketProfile } from '../jev/markets'
 import { backtestSourcePartitions } from './source'
-import { emptyStreamingProjection, incorporateMarketRecord } from '../market-data/streaming/projection'
+import type { IntradayQuote } from '../market-data/intraday/model'
+import { KafkaBootstrapTimestampPolicy } from '../market-data/streaming/bootstrap'
+import {
+  advanceHistoricalMarketCursor,
+  createHistoricalMarketCursor,
+  type HistoricalMarketArrival,
+  type HistoricalMarketCursor,
+} from '../market-data/streaming/historical'
+import {
+  emptyStreamingProjection,
+  incorporateMarketRecord,
+  type ObservedMarketValue,
+} from '../market-data/streaming/projection'
 import { kafkaCaptureDisposition } from '../market-data/streaming/kafka'
 import { CaptureDisposition, captureKafkaTransport } from '../market-data/streaming/transport-evidence'
 
@@ -815,4 +831,336 @@ test('native crypto source shares three raw channels with one three-partition to
     expect(Result.isFailure(validateBacktestSourceManifest({ ...manifest, marketSources: [universe] as const }))).toBe(
       true,
     )
+})
+
+test('broker observer matches projection diff across current, superseded, rejected, ignored, and non-quote arrivals', async () => {
+  const base = fixture()
+  const equitySymbols = ['AAPL', 'MSFT'] as const
+  const equitySource = {
+    universeId: 'synthetic-equity-broker-dispatch',
+    universeSymbolHash: sha256(equitySymbols.join(',')),
+    symbols: equitySymbols,
+    topics: base.manifest.marketSources[0].topics,
+  }
+  const cryptoSource = {
+    universeId: cryptoMarketProfile.universeId,
+    universeSymbolHash: cryptoMarketProfile.universeSymbolHash,
+    symbols: cryptoMarketProfile.universe,
+    topics: { ...cryptoMarketProfile.sourceTopics, features: cryptoMarketProfile.streamingInput.featureTopic },
+  }
+  const marketSources = [equitySource, cryptoSource] as const
+  const quoteTopics = new Set(marketSources.map((source) => source.topics.quotes))
+  const t0 = Date.parse('2026-09-04T14:35:00.000Z')
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const equity = (
+    availableAtMs: number,
+    channel: 'bars' | 'quotes' | 'trades',
+    partition: number,
+    offset: string,
+    symbol: string,
+    eventMs: number,
+    payload: Record<string, unknown>,
+    marketSession: 'regular' | 'pre' = 'regular',
+  ): HistoricalMarketArrival => ({
+    availableAtMs,
+    record: {
+      topic: equitySource.topics[channel],
+      partition,
+      offset,
+      value: JSON.stringify({
+        version: 2,
+        provider: 'alpaca',
+        feed: 'iex',
+        delayClass: 'real_time_exchange_only',
+        marketSession,
+        symbol,
+        eventTs: iso(eventMs),
+        ingestTs: iso(availableAtMs),
+        channel,
+        isFinal: true,
+        payload: { t: iso(eventMs), ...payload },
+      }),
+    },
+  })
+  const crypto = (
+    availableAtMs: number,
+    channel: 'quotes' | 'trades',
+    offset: string,
+    seq: number,
+    eventMs: number,
+    payload: Record<string, unknown>,
+  ): HistoricalMarketArrival => ({
+    availableAtMs,
+    record: {
+      topic: cryptoSource.topics.quotes,
+      partition: 0,
+      offset,
+      value: JSON.stringify({
+        version: 2,
+        provider: 'alpaca',
+        feed: 'us',
+        delayClass: 'real_time_crypto',
+        marketSession: 'continuous',
+        symbol: 'BTC/USD',
+        seq,
+        eventTs: iso(eventMs),
+        ingestTs: iso(availableAtMs),
+        channel,
+        isFinal: true,
+        payload: { T: channel === 'quotes' ? 'q' : 't', S: 'BTC/USD', t: iso(eventMs), ...payload },
+      }),
+    },
+  })
+
+  const arrivals: readonly HistoricalMarketArrival[] = [
+    equity(t0 + 100, 'bars', 0, '0', 'AAPL', t0 - 60_000, {
+      o: 100,
+      h: 101,
+      l: 99,
+      c: 100.5,
+      v: 500,
+      vw: 100.2,
+      n: 10,
+    }),
+    equity(t0 + 1000, 'quotes', 1, '0', 'AAPL', t0 + 1000, { bp: 100, ap: 101, bs: 100, as: 100 }),
+    equity(t0 + 1100, 'quotes', 2, '0', 'MSFT', t0 + 1100, { bp: 200, ap: 201, bs: 100, as: 100 }),
+    equity(t0 + 1200, 'quotes', 1, '1', 'AAPL', t0 + 500, { bp: 99, ap: 100, bs: 100, as: 100 }),
+    equity(t0 + 2000, 'quotes', 2, '1', 'AAPL', t0 + 2000, { bp: 101, ap: 102, bs: 100, as: 100 }),
+    equity(t0 + 2100, 'quotes', 1, '2', 'AAPL', t0 + 2000, { bp: 100.5, ap: 101.5, bs: 100, as: 100 }),
+    equity(t0 + 2200, 'quotes', 2, '2', 'AAPL', t0 + 2000, { bp: 101.2, ap: 102.2, bs: 100, as: 100 }),
+    equity(t0 + 3000, 'quotes', 2, '3', 'AAPL', t0 + 3000, { bp: 105, ap: 100, bs: 100, as: 100 }),
+    equity(t0 + 3100, 'quotes', 2, '4', 'MSFT', t0 + 3100, { bp: 200.5, ap: 201.5, bs: 100, as: 100 }, 'pre'),
+    equity(t0 + 3200, 'trades', 0, '0', 'AAPL', t0 + 3200, { p: 100.25, s: 10 }),
+    crypto(t0 + 4000, 'trades', '0', 1, t0 + 4000, { p: 65_000, s: 0.5 }),
+    crypto(t0 + 4500, 'quotes', '1', 2, t0 + 4500, { bp: 65_010, ap: 65_011, bs: 1, as: 1 }),
+    crypto(t0 + 5000, 'quotes', '2', 3, t0 + 4400, { bp: 64_900, ap: 64_901, bs: 1, as: 1 }),
+  ]
+
+  const retained = retainReplayArrivals(arrivals, marketSources, base.manifest.deliveryModel)
+  const runId = 'c'.repeat(64)
+  let referenceCursor: HistoricalMarketCursor = Result.getOrThrow(createHistoricalMarketCursor(runId, marketSources))
+  const reference: Array<{ readonly atMs: number; readonly quote: ObservedMarketValue<IntradayQuote> | null }> = []
+  for (const arrival of retained.events) {
+    const previous = referenceCursor.projection
+    referenceCursor = Result.getOrThrow(advanceHistoricalMarketCursor(referenceCursor, arrival))
+    const changed = quoteTopics.has(arrival.record.topic)
+      ? ([...referenceCursor.projection.quotes.values()].find(
+          (entry) => previous.quotes.get(entry.value.symbol) !== entry,
+        ) ?? null)
+      : null
+    reference.push({ atMs: arrival.availableAtMs, quote: changed })
+  }
+  reference.push({ atMs: retained.manifest.lastAvailableAtMs, quote: null })
+
+  const observed: Array<{ readonly atMs: number; readonly quote: ObservedMarketValue<IntradayQuote> | null }> = []
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* fs.makeTempFileScoped()
+      yield* fs.writeFile(path, gzipSync(retained.body))
+      const source = yield* openBacktestSource(path, retained.manifest, runId, retained.capture)
+      expect(source.source.sourceManifestHash).toBe(Result.getOrThrow(canonicalHashV1Result(retained.manifest)))
+      yield* source.observeBroker((atMs, quote) =>
+        Effect.sync(() => {
+          observed.push({ atMs, quote })
+        }),
+      )
+      yield* source.advanceTo(retained.manifest.lastAvailableAtMs, (work) => work)
+      yield* source.finish
+      expect((yield* source.cursor).projection.quotes).toEqual(referenceCursor.projection.quotes)
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
+  expect(observed).toEqual(reference)
+  expect(
+    observed.map(({ quote }) =>
+      quote === null ? null : `${quote.value.symbol}@p${quote.value.sourcePartition}:${quote.value.sourceOffset}`,
+    ),
+  ).toEqual([
+    null,
+    'AAPL@p1:0',
+    'MSFT@p2:0',
+    null,
+    'AAPL@p2:1',
+    null,
+    'AAPL@p2:2',
+    null,
+    null,
+    null,
+    null,
+    'BTC/USD@p0:1',
+    null,
+    null,
+  ])
+})
+
+test('original source emits null on unchanged redelivery and preserves causal frontier isolation and manifest hashes', async () => {
+  const data = fixture()
+  const market = data.manifest.marketSources[0]
+  const consumerEpoch = 'SYNTHETIC-original-frontier-and-redelivery'
+  const captureId = sha256(consumerEpoch)
+  const firstQuote = data.events.find((event) => event.record.topic === market.topics.quotes)
+  if (firstQuote === undefined) throw new Error('Missing synthetic fixture quote')
+  const tailTime = data.manifest.lastAvailableAtMs + 100
+  const postCutTime = tailTime + 100
+  const quoteKey = `${firstQuote.record.topic}:${firstQuote.record.partition}`
+  const existingBound = data.manifest.positions.find(
+    (position) => position.topic === firstQuote.record.topic && position.partition === firstQuote.record.partition,
+  )
+  if (existingBound === undefined) throw new Error('Missing quote partition bound')
+  const lastQuoteOffset = String(BigInt(existingBound.endOffsetExclusive) - 1n)
+  const nextQuoteOffset = existingBound.endOffsetExclusive
+  const parsedQuote = JSON.parse(firstQuote.record.value) as {
+    readonly payload: Record<string, unknown>
+  }
+  const nextEventIso = new Date(postCutTime).toISOString()
+  const redeliveredValue =
+    data.events.findLast(
+      ({ record }) =>
+        record.topic === firstQuote.record.topic &&
+        record.partition === firstQuote.record.partition &&
+        record.offset === lastQuoteOffset,
+    )?.record.value ?? firstQuote.record.value
+  const rawArrivals = [
+    ...data.events,
+    { availableAtMs: tailTime, record: { ...firstQuote.record, offset: lastQuoteOffset, value: redeliveredValue } },
+    {
+      availableAtMs: postCutTime,
+      record: {
+        ...firstQuote.record,
+        offset: nextQuoteOffset,
+        value: JSON.stringify({
+          ...parsedQuote,
+          eventTs: nextEventIso,
+          ingestTs: nextEventIso,
+          payload: { ...parsedQuote.payload, t: nextEventIso },
+        }),
+      },
+    },
+  ]
+
+  let projection = emptyStreamingProjection(consumerEpoch)
+  const records = rawArrivals.map((arrival, index) => {
+    const before = projection
+    projection = incorporateMarketRecord(projection, arrival.record, market, arrival.availableAtMs)
+    const raw = Buffer.from(arrival.record.value)
+    return {
+      schemaVersion: 'bayn.original-market-arrival.v2' as const,
+      availableAtMs: arrival.availableAtMs,
+      record: arrival.record,
+      originalTransport: captureKafkaTransport(undefined),
+      rawValueBase64: raw.toString('base64'),
+      receipt: {
+        captureId,
+        consumerEpoch,
+        sequence: index + 1,
+        consumerSequence: index + 1,
+        projectionSequence: projection.sequence,
+        disposition: kafkaCaptureDisposition(before, projection),
+        tombstone: false,
+        rawValueSha256: sha256(raw),
+        rawByteLength: raw.byteLength,
+      },
+    }
+  })
+
+  const positions = data.manifest.positions.map((position) =>
+    `${position.topic}:${position.partition}` === quoteKey
+      ? { ...position, endOffsetExclusive: String(BigInt(nextQuoteOffset) + 1n) }
+      : position,
+  )
+  const bytes = gzipSync(records.map((record) => JSON.stringify(record)).join('\n') + '\n')
+  const manifest = {
+    ...data.manifest,
+    transport: 'original-capture' as const,
+    dataSha256: sha256(bytes),
+    recordCount: records.length,
+    lastAvailableAtMs: postCutTime,
+    coverageEndMs: postCutTime,
+    positions,
+    nativeVisiblePartitions: positions.map(({ topic, partition }) => ({ topic, partition })),
+    deliveryModel: {
+      schemaVersion: 'bayn.original-capture-arrivals.v1' as const,
+      description: 'Synthetic original capture redelivery and benchmark frontier test',
+      tieBreak: 'availability-receipt-sequence' as const,
+      captureId,
+      consumerEpoch,
+      exportManifestHash: '4'.repeat(64),
+      intervalReceiptHash: '5'.repeat(64),
+      finalConsumerSequence: records.length,
+    },
+  }
+  const receiptText = JSON.stringify({
+    schemaVersion: 'bayn.original-capture-replay-receipt.v2',
+    recordedAt: new Date(manifest.coverageEndMs + 1).toISOString(),
+    origin: manifest.origin,
+    coverageStartMs: manifest.coverageStartMs,
+    coverageEndMs: manifest.coverageEndMs,
+    marketSources: manifest.marketSources,
+    positions: manifest.positions,
+    nativeVisiblePartitions: manifest.nativeVisiblePartitions,
+    deliveryModel: manifest.deliveryModel,
+    sourceDataSha256: manifest.dataSha256,
+  })
+  const receipt = Result.getOrThrow(validateBacktestSourceReceipt(receiptText, sha256(receiptText)))
+  const bootstrap = {
+    schemaVersion: 'bayn.kafka-bootstrap.v1' as const,
+    epoch: consumerEpoch,
+    observedAtMs: manifest.firstAvailableAtMs,
+    lowerTimestampMs: manifest.firstAvailableAtMs,
+    timestampPolicy: KafkaBootstrapTimestampPolicy.RetainedBeginning,
+    partitions: positions.map((position) => ({
+      topic: position.topic,
+      partition: position.partition,
+      logStartOffset: position.startOffset,
+      startOffset: position.startOffset,
+      endOffset: position.endOffsetExclusive,
+    })),
+  }
+  const fullCut = {
+    bootstrap,
+    sequence: projection.sequence,
+    positions: positions.map((position) => ({
+      topic: position.topic,
+      partition: position.partition,
+      offset: position.endOffsetExclusive,
+    })),
+  }
+  const redeliverySequence = records[records.length - 2]?.receipt.projectionSequence ?? 0
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* fs.makeTempFileScoped()
+      yield* fs.writeFile(path, bytes)
+
+      const observedSource = yield* openBacktestSource(path, manifest, data.input.source.runId, receipt)
+      expect(observedSource.source.sourceManifestHash).toBe(Result.getOrThrow(canonicalHashV1Result(manifest)))
+      const tailObserved: Array<{ readonly atMs: number; readonly offset: string | null }> = []
+      yield* observedSource.observeBroker((atMs, quote) =>
+        Effect.sync(() => {
+          if (atMs >= tailTime) tailObserved.push({ atMs, offset: quote?.value.sourceOffset ?? null })
+        }),
+      )
+      yield* observedSource.advanceTo(postCutTime, (work) => work)
+      yield* observedSource.finish
+      expect(tailObserved).toEqual([
+        { atMs: tailTime, offset: null },
+        { atMs: postCutTime, offset: nextQuoteOffset },
+        { atMs: postCutTime, offset: null },
+      ])
+
+      const benchmarkSource = yield* openBacktestSource(path, manifest, data.input.source.runId, receipt)
+      const frontier = yield* benchmarkSource.advanceToBenchmarkCut(tailTime, fullCut, postCutTime + 1)
+      expect(frontier.projection.sequence).toBe(fullCut.sequence)
+      expect((yield* benchmarkSource.cursor).projection.sequence).toBe(redeliverySequence)
+      expect((yield* benchmarkSource.cursor).processedRecords).toBe(records.length - 1)
+      yield* benchmarkSource.finish
+
+      const rejectedFrontier = yield* openBacktestSource(path, manifest, data.input.source.runId, receipt)
+      expect((yield* Effect.exit(rejectedFrontier.advanceToBenchmarkCut(tailTime, fullCut, postCutTime)))._tag).toBe(
+        'Failure',
+      )
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
 })

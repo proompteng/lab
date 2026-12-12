@@ -83,9 +83,14 @@ export type ControlStudyManagement =
     }
 
 export const mechanicalReplaySourceCheck = Schema.makeFilter(
-  (input: Pick<typeof BacktestInputSchema.Type, 'equityExecutionTape' | 'entrySizingControl'>) =>
-    input.equityExecutionTape === undefined && input.entrySizingControl === undefined,
-  { expected: 'a mechanical replay without a separate equity execution tape or replay entry sizing control' },
+  (input: Pick<typeof BacktestInputSchema.Type, 'equityExecutionTape' | 'entrySizingControl' | 'freshAnchorControl'>) =>
+    input.equityExecutionTape === undefined &&
+    input.entrySizingControl === undefined &&
+    input.freshAnchorControl === undefined,
+  {
+    expected:
+      'a mechanical replay without a separate equity execution tape, replay entry sizing control or replay fresh-anchor control',
+  },
 )
 
 export const ControlStudyInputSchema = Schema.Struct({
@@ -969,12 +974,17 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
         new ControlStudyFailure({ message: 'Control net outcomes require a priced data allocation' }),
       )
     const falsification = input.falsificationCandidate != null
+    const expectedHoldMinutes =
+      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
+      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v46'
+        ? 45
+        : 15
     if (
       falsification &&
       (prepared.input.cadence.pollIntervalMs !== residualShockDefinition.pollIntervalMs ||
         equityMarketProfile.maximumEntrySpreadBps !== residualShockDefinition.maximumSpreadBps ||
         momentumExitDefinition.protectiveStopBps !== residualShockDefinition.protectiveStopBps ||
-        prepared.protocol.maximumHoldingMinutes !== 15 ||
+        prepared.protocol.maximumHoldingMinutes !== expectedHoldMinutes ||
         prepared.protocol.flattenBeforeCloseMinutes !== residualShockDefinition.flattenMinutesBeforeClose)
     )
       return yield* Result.fail(
