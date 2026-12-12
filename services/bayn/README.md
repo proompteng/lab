@@ -2771,9 +2771,9 @@ None of these charts replace the durable writer fence, capital grant, broker con
 
 ### Property tests and structured fuzzing
 
-`bun run --cwd services/bayn test:property` runs the fixed seed `20261003` with 100 generated cases per property
-(20 for full streaming snapshots and acceptance bootstraps). These tests also run in the normal `test` command and
-existing Bayn CI gate.
+`bun run --cwd services/bayn test:property` uses the fixed seed `20261003`. Most properties default to 100 cases.
+More expensive campaigns, including acceptance bootstraps and verified alpha decisions, use 20 or 30 cases by
+default. These tests also run in the normal `test` command and existing Bayn CI gate.
 The generators produce valid archive rows, source envelopes, risk entries, and partial-fill lifecycles before
 mutating them. They cover strict decoding and recovery after rejection, canonical evidence identity, physical
 row-order-independent retained replay, one-atom quantity and one-micro notional boundaries, cash and cost-basis conservation,
@@ -2784,6 +2784,12 @@ and observed crypto coin/cash fee bounds with stable ledger identities across re
 Sparse history generators vary real completed-bar coverage and late historical arrivals, require the latest
 candidate and benchmark minute, reject future arrivals, and reproduce immutable snapshot evidence and common
 momentum references. First-minute exchange queries clamp history to the actual session open.
+Posted cash fee tests distinguish a retryable settlement wait from a real cash discrepancy, down to one micro-dollar.
+The v46 command model drives the replay broker through partial fills, rejects, retries, restarts and flattening.
+It supplies venue PATCH responses to the production stop-replacement and lineage checks. Live roster tests exercise
+Bayn’s aggregate 30-symbol IEX admission limit, not the upstream WebSocket. Calendar tests use provider regular
+closes across half-days and DST changes. Intraday tests mutate future bars and check decision identity, finite
+weights and funded protection under extreme prices, volumes and spreads.
 All data is synthetic; no broker, database, or live account is contacted.
 
 Run a longer, reproducible 1,000-case-per-property campaign with a new seed:
