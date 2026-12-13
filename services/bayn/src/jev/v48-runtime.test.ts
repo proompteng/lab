@@ -14,6 +14,7 @@ import { completeV48Decision, v48InferenceInWindow, v48Rotation } from './v48-de
 import { manageV48Positions, V48BookSchema, v48InventoryHash, v48Reconciled } from './v48-management'
 import { runPreparedV48Cut } from './v48-runtime'
 import { readV48ShadowDay, settleV48ShadowDay, v48Hash, v48Priors, v48Tape } from './v48-source'
+import { v48Coverage } from './v48-streams'
 import {
   acknowledgment,
   atCut,
@@ -21,6 +22,7 @@ import {
   feedFor,
   full,
   holdingCut,
+  initialNames,
   openFor,
   prepare,
   priorSource,
@@ -156,9 +158,9 @@ test('the final SPY close dampens once, missing benchmark, obstructed or unobser
     { ...cut, subscriptions: cut.subscriptions.map((ack, i) => (i === 3 ? null : ack)) },
     {
       ...cut,
-      subscriptions: cut.subscriptions.map((ack) =>
-        acknowledgment(ack!.bars, stamp(source.calendar.regularOpenAt, 0, 1)),
-      ),
+      subscriptions: cut.subscriptions.map((entry) => [
+        acknowledgment(entry![0]!.bars, stamp(source.calendar.regularOpenAt, 0, 1)),
+      ]),
     },
     { ...cut, book: { ...cut.book, availableSlots: 0 } },
     { ...cut, book: { ...cut.book, buyingPowerBps: 0 } },
@@ -224,7 +226,7 @@ test('release must be confirmed before adding; missing or stale opens, changed c
   const ack = await runCut(cut, {
     change: () => {
       changes++
-      return Effect.succeed(acknowledgment(cut.subscriptions[0]!.bars, cut.source.observedAt))
+      return Effect.succeed(acknowledgment(cut.subscriptions[0]![0]!.bars, cut.source.observedAt, { sequence: 2 }))
     },
     readOpen: notCalled,
   })
@@ -369,7 +371,12 @@ test('rejects future and shifted prints, foreign symbols, unacknowledged channel
   }
   expect(() => prepare({ ...cut, source: { ...source, five: { ...source.five, AMD: five.slice(0, 2) } } })).toThrow()
   expect(() => prepare({ ...cut, source: { ...source, one: { ...source.one, BTC: [] } } })).toThrow()
-  expect(() => prepare({ ...cut, subscriptions: cut.subscriptions.map((ack) => ({ ...ack!, quotes: [] })) })).toThrow()
+  expect(() =>
+    prepare({
+      ...cut,
+      subscriptions: cut.subscriptions.map((entry) => [{ ...entry![0]!, quotes: [] }]),
+    }),
+  ).toThrow()
   expect(Result.isFailure(decodeV48Cut({ ...cut, source: { ...source, feed: 'sip' } }))).toBe(true)
   expect(Result.isFailure(settleV48ShadowDay(source, []))).toBe(true)
   const prior = shadowHistory()[0]!
@@ -466,7 +473,7 @@ test('open preflight tracks bid and ask depth separately for opposing legs on th
     ],
   }
   const changes = v48Rotation(preparedNav, opposingProposal)
-  const acks = changes.map((c) => acknowledgment(c.expected, navCut.source.observedAt))
+  const acks = changes.map((c, i) => acknowledgment(c.expected, navCut.source.observedAt, { sequence: i + 2 }))
   const baseOpen = openFor(navCut)
   const exactDepthOpen = {
     ...baseOpen,
@@ -522,7 +529,7 @@ test('completeV48Decision rejects inverted inference clocks and mismatched jev r
   const proposal = Result.getOrThrow(replayIntradayEntries(prepared.entries!, outage))
   const changes = v48Rotation(prepared, proposal)
   const t0 = cut.source.observedAt
-  const acks = changes.map((c) => acknowledgment(c.expected, t0))
+  const acks = changes.map((c, i) => acknowledgment(c.expected, t0, { sequence: i + 2 }))
   const open = openFor(cut)
 
   const sampleInference = {
@@ -568,7 +575,7 @@ test('completeV48Decision rejects duplicate firstPrints and invalid feed quotes 
   const proposal = Result.getOrThrow(replayIntradayEntries(prepared.entries!, outage))
   const changes = v48Rotation(prepared, proposal)
   const t0 = cut.source.observedAt
-  const acks = changes.map((c) => acknowledgment(c.expected, t0))
+  const acks = changes.map((c, i) => acknowledgment(c.expected, t0, { sequence: i + 2 }))
   const open = openFor(cut)
   const duplicateOpen = { ...open, firstPrints: [...open.firstPrints, open.firstPrints[0]!] }
   const sipOpen = { ...open, quotes: open.quotes.map((q) => ({ ...q, feed: 'sip' as const })) }
@@ -635,7 +642,9 @@ test('runPreparedV48Cut advances acknowledgment window past recordInference late
         {
           change: (change) => {
             changeCalls++
-            return Effect.succeed(acknowledgment(change.expected, stamp(cut.source.observedAt, 0, 100)))
+            return Effect.succeed(
+              acknowledgment(change.expected, stamp(cut.source.observedAt, 0, 100), { sequence: 2 }),
+            )
           },
           readOpen: notCalled,
         },
@@ -1440,4 +1449,309 @@ test('prepareV48Cut decouples held-position management from missing reference li
   expect(unrelatedPrepared.document.management).toEqual([
     { slot: catchupHeld.slot, symbol: catchupHeld.symbol, action: 'flatten', closeHedge: false },
   ])
+})
+
+test('evidenced same-connection consecutive watch rotations preserve uninterrupted leader eligibility without retroactive credit', async () => {
+  const withWatchRotation = (cut: ReturnType<typeof v48Cut>) => {
+    const openAt = cut.source.calendar.regularOpenAt
+    const baseRoster = [...initialNames.slice(0, 9), 'SPY']
+    const released = baseRoster.filter((s) => s !== 'PLTR')
+    const rotated = [...released, 'AMD']
+    const step0 = acknowledgment(baseRoster, openAt, { connectionId: 'iex-conn-1', sequence: 1, requestedAt: openAt })
+    const step1 = acknowledgment(released, stamp(openAt, 1, 80), {
+      connectionId: 'iex-conn-1',
+      sequence: 2,
+      requestedAt: stamp(openAt, 1, 50),
+    })
+    const step2 = acknowledgment(rotated, stamp(openAt, 1, 100), {
+      connectionId: 'iex-conn-1',
+      sequence: 3,
+      requestedAt: stamp(openAt, 1, 80),
+    })
+    return {
+      ...cut,
+      subscriptions: cut.subscriptions.map((_, i) => (i === 0 ? [step0] : i === 1 ? [step1, step2] : [step2])),
+    }
+  }
+
+  // Minimal SPY + QQQ continuity check: SPY and leaders stay covered at minute 1, while PLTR (released) and AMD (added) do not.
+  const openingGap = withWatchRotation(v48Cut(1, 9))
+  const openingBreakout = withWatchRotation(v48Cut(5, 9))
+  const catchup = withWatchRotation(v48Cut(14))
+  const sessionOpen = Date.parse(catchup.source.calendar.sessionOpenAt)
+  const regularOpen = Date.parse(catchup.source.calendar.regularOpenAt)
+  const coverage = v48Coverage(catchup.subscriptions, sessionOpen, regularOpen, 14)
+  expect(coverage.streams[1]?.symbols).toContain('SPY')
+  expect(coverage.streams[1]?.symbols).toContain('QQQ')
+  expect(coverage.streams[1]?.symbols).toContain('SMH')
+  expect(coverage.streams[1]?.symbols).toContain('TLT')
+  expect(coverage.streams[1]?.symbols).toContain('NVDA')
+  expect(coverage.streams[1]?.symbols).toContain('XBI')
+  expect(coverage.streams[1]?.symbols).not.toContain('PLTR')
+  expect(coverage.streams[1]?.symbols).not.toContain('AMD')
+  // Active execution roster at minute 1 is distinct from continuous lookback coverage and includes newly added AMD.
+  expect(v48Coverage(openingGap.subscriptions, sessionOpen, regularOpen, 1).active?.bars).toContain('AMD')
+  // Newly added AMD earns full-minute coverage only starting at minute 2 (no retroactive credit for minute 1).
+  expect(coverage.streams[2]?.symbols).toContain('AMD')
+
+  // All sleeves (W9-1 at m=1, W8-2 at m=5, W81-01/W92-06 at m=14) remain eligible and replay bit-for-bit after a +100ms rotation.
+  for (const rotatedCut of [openingGap, openingBreakout, catchup]) {
+    const { document, cutHash } = prepare(rotatedCut)
+    expect(document.status).toBe('ready')
+    expect(document.batch!.shortlist.length).toBeGreaterThan(0)
+    const result = await runCut(rotatedCut)
+    expect(result.decision.status).toBe('admitted')
+    expect(result.decision.outcome.acknowledgments.map((ack) => [ack.connectionId, ack.sequence])).toEqual(
+      result.decision.changes.map((_, i) => ['iex-conn-1', i + 4]),
+    )
+    expect(
+      Result.getOrThrow(replayV48ShadowDecision({ ...result, document, cutHash, history: shadowHistory() })),
+    ).toEqual(result.decision)
+  }
+
+  // Legacy flat acknowledgments lacking connection/sequence/request evidence fail schema decode (no silent reinterpretation).
+  const legacyCut = {
+    ...v48Cut(1, 9),
+    subscriptions: [
+      {
+        feed: 'iex',
+        acknowledgedAt: openingGap.source.calendar.regularOpenAt,
+        bars: initialNames,
+        quotes: initialNames,
+        trades: initialNames,
+      },
+      {
+        feed: 'iex',
+        acknowledgedAt: stamp(openingGap.source.calendar.regularOpenAt, 1, 100),
+        bars: initialNames,
+        quotes: initialNames,
+        trades: initialNames,
+      },
+    ],
+  }
+  expect(Result.isFailure(decodeV48Cut(legacyCut))).toBe(true)
+})
+
+test('reconnects, intermediate leader drops, sequence gaps, partial channels, and invalid rotation clocks fail closed', async () => {
+  const cut = v48Cut(14)
+  const openAt = cut.source.calendar.regularOpenAt
+  const sessionOpen = Date.parse(cut.source.calendar.sessionOpenAt)
+  const regularOpen = Date.parse(openAt)
+  const baseAck = acknowledgment(initialNames, openAt, { connectionId: 'iex-conn-1', sequence: 1, requestedAt: openAt })
+
+  // 1) Mid-minute reconnect on a new connectionId blocks full-minute coverage even when the roster is identical.
+  const reconnected = acknowledgment(initialNames, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-2',
+    sequence: 1,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  const reconnectSubs = cut.subscriptions.map((_, i) => (i === 0 ? [baseAck] : [reconnected]))
+  const reconnectCov = v48Coverage(reconnectSubs, sessionOpen, regularOpen, 14)
+  expect(reconnectCov.streams[1]).toBeNull()
+  expect(reconnectCov.active).toEqual(reconnected)
+  expect(prepare({ ...cut, subscriptions: reconnectSubs }).document.batch).toBeNull()
+
+  // 2) Intermediate release and re-add of NVDA on the same connection excludes NVDA from minute 1 (blocking semis, keeping rates/biotech).
+  const withoutNvda = initialNames.filter((s) => s !== 'NVDA')
+  const dropNvda = acknowledgment(withoutNvda, stamp(openAt, 1, 80), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  const readdNvda = acknowledgment(initialNames, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 3,
+    requestedAt: stamp(openAt, 1, 80),
+  })
+  const nvdaFlapSubs = cut.subscriptions.map((_, i) =>
+    i === 0 ? [baseAck] : i === 1 ? [dropNvda, readdNvda] : [readdNvda],
+  )
+  const nvdaFlapCov = v48Coverage(nvdaFlapSubs, sessionOpen, regularOpen, 14)
+  expect(nvdaFlapCov.streams[1]?.symbols).not.toContain('NVDA')
+  expect(nvdaFlapCov.streams[1]?.symbols).toContain('QQQ')
+  expect(nvdaFlapCov.streams[1]?.symbols).toContain('XBI')
+  expect(nvdaFlapCov.active?.bars).toContain('NVDA')
+  const nvdaShortlist = prepare({ ...cut, subscriptions: nvdaFlapSubs }).document.batch!.shortlist.map((c) => c.symbol)
+  expect(nvdaShortlist).not.toContain('AMD')
+  expect(nvdaShortlist).not.toContain('LRCX')
+  expect(nvdaShortlist).toContain('TSLA')
+  expect(nvdaShortlist).toContain('VRTX')
+
+  // 3) Intermediate release and re-add of benchmark QQQ nulls minute 1 coverage completely.
+  const withoutQqq = initialNames.filter((s) => s !== 'QQQ')
+  const dropQqq = acknowledgment(withoutQqq, stamp(openAt, 1, 80), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  const readdQqq = acknowledgment(initialNames, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 3,
+    requestedAt: stamp(openAt, 1, 80),
+  })
+  const qqqFlapSubs = cut.subscriptions.map((_, i) =>
+    i === 0 ? [baseAck] : i === 1 ? [dropQqq, readdQqq] : [readdQqq],
+  )
+  expect(v48Coverage(qqqFlapSubs, sessionOpen, regularOpen, 14).streams[1]).toBeNull()
+  expect(prepare({ ...cut, subscriptions: qqqFlapSubs }).document.batch).toBeNull()
+
+  // 4) Newly added leader XBI at minute 1 +100ms does not receive retroactive full-minute credit (blocks biotech VRTX).
+  const withoutXbi = initialNames.filter((s) => s !== 'XBI')
+  const baseNoXbi = acknowledgment(withoutXbi, openAt, { connectionId: 'iex-conn-1', sequence: 1, requestedAt: openAt })
+  const addXbi = acknowledgment(initialNames, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  const addXbiSubs = cut.subscriptions.map((_, i) => (i === 0 ? [baseNoXbi] : [addXbi]))
+  expect(v48Coverage(addXbiSubs, sessionOpen, regularOpen, 14).streams[1]?.symbols).not.toContain('XBI')
+  expect(prepare({ ...cut, subscriptions: addXbiSubs }).document.batch!.shortlist.map((c) => c.symbol)).not.toContain(
+    'VRTX',
+  )
+
+  // 5) Null gap followed by mid-minute same-connection recovery never bridges coverage across the gap.
+  const postGapMid = acknowledgment(initialNames, stamp(openAt, 2, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 2, 50),
+  })
+  const postGapSubs = cut.subscriptions.map((_, i) => (i === 0 ? [baseAck] : i === 1 ? null : [postGapMid]))
+  const postGapCov = v48Coverage(postGapSubs, sessionOpen, regularOpen, 14)
+  expect(postGapCov.streams[1]).toBeNull()
+  expect(postGapCov.streams[2]).toBeNull()
+  expect(postGapCov.streams[3]?.symbols).toContain('QQQ')
+  expect(postGapCov.active).toEqual(postGapMid)
+
+  // 6) Sequence gap, replayed sequence, connection reuse, pre-boundary/pipelined/inverted clocks, and partial channel drops throw.
+  const seqGap = acknowledgment(initialNames, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 3,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  const replayedSeq = acknowledgment(withoutNvda, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 1,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  const reusedConn = acknowledgment(initialNames, stamp(openAt, 2, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 2, 50),
+  })
+  const preBoundaryReq = acknowledgment(withoutNvda, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 0, 59_999),
+  })
+  const invertedClock = acknowledgment(withoutNvda, stamp(openAt, 1, 50), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 1, 100),
+  })
+  const pipelinedStep2 = acknowledgment(initialNames, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 3,
+    requestedAt: stamp(openAt, 1, 79),
+  })
+  const partialChannelStep1 = { ...dropNvda, bars: initialNames }
+  for (const badPath of [
+    [[baseAck], [seqGap]],
+    [[baseAck], [replayedSeq]],
+    [[baseAck], [reconnected], [reusedConn]],
+    [[baseAck], [preBoundaryReq]],
+    [[baseAck], [invertedClock]],
+    [[baseAck], [dropNvda, pipelinedStep2]],
+    [[baseAck], [partialChannelStep1, readdNvda]],
+    [[baseAck], []],
+  ]) {
+    expect(() => v48Coverage(badPath, sessionOpen, regularOpen, badPath.length - 1)).toThrow('Unconfirmed IEX coverage')
+  }
+
+  // 7) Request/acknowledgement boundary in runPreparedV48Cut: reconnect, sequence gap, pipelining, future request, or missing proof fail closed.
+  const prepared = prepare(cut)
+  const t0 = cut.source.observedAt
+  for (const badFeed of [
+    // Reconnect on unsubscribe step
+    () => ({
+      change: ({ expected }: { readonly expected: readonly string[] }) =>
+        Effect.succeed(acknowledgment(expected, t0, { connectionId: 'iex-conn-2', sequence: 1 })),
+      readOpen: notCalled,
+    }),
+    // Sequence gap on unsubscribe step (1 -> 3)
+    () => ({
+      change: ({ expected }: { readonly expected: readonly string[] }) =>
+        Effect.succeed(acknowledgment(expected, t0, { connectionId: 'iex-conn-1', sequence: 3 })),
+      readOpen: notCalled,
+    }),
+    // Pipelined subscribe requested before unsubscribe acknowledged
+    () => {
+      let step = 0
+      return {
+        change: ({ expected }: { readonly expected: readonly string[] }) => {
+          step++
+          return step === 1
+            ? TestClock.adjust(100).pipe(
+                Effect.as(
+                  acknowledgment(expected, stamp(t0, 0, 80), {
+                    connectionId: 'iex-conn-1',
+                    sequence: 2,
+                    requestedAt: stamp(t0, 0, 10),
+                  }),
+                ),
+              )
+            : Effect.succeed(
+                acknowledgment(expected, stamp(t0, 0, 90), {
+                  connectionId: 'iex-conn-1',
+                  sequence: 3,
+                  requestedAt: stamp(t0, 0, 79),
+                }),
+              )
+        },
+        readOpen: notCalled,
+      }
+    },
+  ]) {
+    const res = await Effect.runPromise(
+      atCut(
+        t0,
+        runPreparedV48Cut(prepared, badFeed(), () => Effect.void).pipe(
+          Effect.provideService(JevClient, clientFor(cut)),
+        ),
+      ),
+    )
+    expect(res.decision.status).toBe('unacknowledged')
+    expect(res.decision.targetWeights).toEqual({})
+    expect(
+      Result.getOrThrow(
+        replayV48ShadowDecision({
+          ...res,
+          document: prepared.document,
+          cutHash: prepared.cutHash,
+          history: shadowHistory(),
+        }),
+      ),
+    ).toEqual(res.decision)
+  }
+
+  // Producer omitting connection/sequence/request proof or sending future requestedAt fails hard without inventing evidence.
+  for (const invalidAck of [
+    { feed: 'iex', acknowledgedAt: t0, bars: initialNames, quotes: initialNames, trades: initialNames },
+    acknowledgment(initialNames, stamp(t0, 0, 5), {
+      connectionId: 'iex-conn-1',
+      sequence: 2,
+      requestedAt: stamp(t0, 0, 5),
+    }),
+  ]) {
+    const failed = await Effect.runPromise(
+      atCut(
+        t0,
+        runPreparedV48Cut(
+          prepared,
+          { change: () => Effect.succeed(invalidAck), readOpen: notCalled },
+          () => Effect.void,
+        ).pipe(Effect.provideService(JevClient, clientFor(cut)), Effect.result),
+      ),
+    )
+    expect(Result.isFailure(failed)).toBe(true)
+  }
 })

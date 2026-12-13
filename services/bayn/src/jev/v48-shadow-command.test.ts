@@ -49,7 +49,10 @@ test('the isolated feed bridge sends only ordered IEX channel changes and an ope
   const cut = v48Cut()
   const reference = await runCut(cut)
   const open = openFor(cut)
-  const input = [...reference.decision.changes.map((c) => acknowledgment(c.expected, cut.source.observedAt)), open]
+  const input = [
+    ...reference.decision.changes.map((c, i) => acknowledgment(c.expected, cut.source.observedAt, { sequence: i + 2 })),
+    open,
+  ]
   const output: string[] = []
   await Effect.runPromise(
     Effect.gen(function* () {
@@ -81,7 +84,7 @@ test('the isolated feed bridge poisons after an interrupted or malformed exchang
   const cut = v48Cut()
   const reference = await runCut(cut)
   const [first, second] = reference.decision.changes
-  const delayedAck = acknowledgment(first!.expected, cut.source.observedAt)
+  const delayedAck = acknowledgment(first!.expected, cut.source.observedAt, { sequence: 2 })
   const output: string[] = []
   await Effect.runPromise(
     Effect.gen(function* () {

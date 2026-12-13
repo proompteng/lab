@@ -13,10 +13,13 @@ overnight positions; `COIN` and `MSTR` denote US-listed equities.
 ## Compiled v48 challenger identity
 
 - `schemaVersion`: `bayn.jev.protocol.v48`
-- `behaviorHash`: `476f42f01e9b6f5d989ab130de593e367816a704862b1c876354ffb2ad4ff75a`
-- `parameterHash`: `2db4b004d0c107b89f45f5c13f3a0aae6e3b6733eaa10b4479a8aca4d14de8b8`
-- `protocolHash`: `1cf5103858b662b847f86495b0e6ae22e46910763f8bce91476642c6eb86c008`
+- `behaviorHash`: `11c513bf2694cab8a668bd8b73332a52eb99136a6bfdc4ac4bbcf035733936b9`
+- `parameterHash`: `33c66eb58eb036287972502e1b8c59968852d4a19d2eab8c2341fcf9c2dcb605`
+- `protocolHash`: `6b3a1ea876fab8eac9d4cc44a9b639bac633ed70321d82aa075fec505b20ab92`
 - `inputDefinition`: `bayn.jev-intraday-cut.v1`
+- `coverage`: `evidenced-iex-connection-sequence-continuity.v1` (prior `v48_shadow_*` records keyed by the earlier
+  `protocolHash` `1cf5103858b662b847f86495b0e6ae22e46910763f8bce91476642c6eb86c008` remain isolated and are never
+  silently reinterpreted)
 - `entryQuestionPolicyHash`: `5e7c9c2ae4285e20be797a1e02149d675e6edaac879ce335e8afca1c9ae9aca9`
 - `marketProfile`: `bayn-deterministic-intraday-iex-v1` (33 US equities: 28 candidate symbols plus `QQQ`, `SMH`,
   `TLT`, `XBI`, `SPY`; `universeSymbolHash`:
@@ -41,9 +44,12 @@ without database access or provider credentials. From the repository root,
 - **Cut causality and management precedence.** [`prepareV48Cut`](../../services/bayn/src/jev/v48-cut.ts) validates
   completed native 1m/5m IEX bar prefixes, quote causality (`event_at <= ingested_at <= source.observedAt`),
   in-session pre-open obstruction coverage within the 60-bar lookback, causal `priorHashes` lineage across prior
-  shadow days, and post-gap IEX acknowledgment freshness via [`v48Coverage`](../../services/bayn/src/jev/v48-streams.ts).
-  Closing flattens (`hard_flat`/`missed_flat` at 15:55 ET regular, 12:55 ET early close) and held-position
-  management ([`manageV48Positions`](../../services/bayn/src/jev/v48-management.ts): cancellations, stops, exits,
+  shadow days, and evidenced per-symbol IEX stream continuity plus post-gap freshness via
+  [`v48Coverage`](../../services/bayn/src/jev/v48-streams.ts) (requiring same `connectionId`, strictly consecutive
+  `sequence` paths across all three channels, and confirmed `requestedAt <= acknowledgedAt` ordering, while keeping
+  the acknowledged active execution roster distinct from continuous full-minute leader lookback coverage). Closing
+  flattens (`hard_flat`/`missed_flat` at 15:55 ET regular, 12:55 ET early close) and held-position management
+  ([`manageV48Positions`](../../services/bayn/src/jev/v48-management.ts): cancellations, stops, exits,
   `reduce_half`, and once-only BE30 stop replacement) execute synchronously ahead of entry inference; closing
   flattens never block on stale quotes or missing subscriptions.
 - **Single-batch Jev entry and open preflight.** When a cut is `ready` and reconciled, at most six fundable
@@ -153,12 +159,13 @@ What these checks do **not** establish:
 4. **Modeled 2 bp shadow returns vs realized execution.** Next-day sleeve covariance reads immutable 2 bp reference
    shadow returns from completed native bars rather than live Jev-selected fills, queue-position slippage, short
    locate/borrow costs, or partial fills.
-5. **Conservative mid-minute subscription acknowledgments.** Because `V48Acknowledgment` does not distinguish an
-   incremental watch/entry rotation from a mid-minute stream reconnect, `v48Coverage` conservatively treats any
-   acknowledgment arriving after a minute's open (`acknowledgedAt > minuteStart`) as `null` full-minute leader
-   coverage for that minute. In live-clock operation, rotating subscriptions at `cutAt + epsilon` can therefore
-   pause leader-window eligibility until uninterrupted full minutes re-accumulate unless a future schema records
-   continuous per-symbol coverage across rotations.
+5. **Upstream stream continuity evidence requirement.** `V48Acknowledgment` requires the external stdio IEX producer
+   to supply upstream `connectionId`, strictly consecutive per-connection `sequence` numbers, and
+   `requestedAt <= acknowledgedAt` timestamps for every subscription transition in each minute's path (and on every
+   release/subscribe rotation acknowledgment via `v48Acknowledged`). Unchanged symbols on an uninterrupted connection
+   retain full-minute leader lookback coverage across mid-minute watch/entry rotations, while newly added or
+   removed-and-readded symbols never receive retroactive full-minute credit, and reconnects, gaps, sequence skips,
+   connection-ID reuse, clock inversions, or partial channel sets fail closed.
 
 ## Future operator-approved promotion criteria
 

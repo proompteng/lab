@@ -97,8 +97,9 @@ test('production Nix Node replays original v38 and v39 entry and exit bytes thro
   }
 }, 75_000)
 
-test('Node reproduces Bun v48 decisions, including native charts, paired targets, log1p catch-up and protection', async () => {
-  const { v48Cut, holdingCut, runCut, prepare } = await import('../src/jev/v48.test-support')
+test('Node reproduces Bun v48 decisions, including native charts, paired targets, log1p catch-up, stream continuity and protection', async () => {
+  const { acknowledgment, initialNames, stamp, v48Cut, holdingCut, runCut, prepare } =
+    await import('../src/jev/v48.test-support')
   const logRatioCut = (() => {
     const cut = v48Cut(14, 1, -1)
     const first = cut.source.five['SMH']![0]!
@@ -117,13 +118,33 @@ test('Node reproduces Bun v48 decisions, including native charts, paired targets
       },
     }
   })()
+  const rotatedCut = (() => {
+    const cut = v48Cut(5, 9)
+    const openAt = cut.source.calendar.regularOpenAt
+    const step0 = acknowledgment(initialNames, openAt, { connectionId: 'iex-conn-1', sequence: 1, requestedAt: openAt })
+    const released = initialNames.filter((s) => s !== 'PLTR')
+    const step1 = acknowledgment(released, stamp(openAt, 1, 80), {
+      connectionId: 'iex-conn-1',
+      sequence: 2,
+      requestedAt: stamp(openAt, 1, 50),
+    })
+    const step2 = acknowledgment([...released, 'AMD'], stamp(openAt, 1, 100), {
+      connectionId: 'iex-conn-1',
+      sequence: 3,
+      requestedAt: stamp(openAt, 1, 80),
+    })
+    return {
+      ...cut,
+      subscriptions: cut.subscriptions.map((_, i) => (i === 0 ? [step0] : i === 1 ? [step1, step2] : [step2])),
+    }
+  })()
   const records = []
-  for (const cut of [{ ...v48Cut(), chartSymbol: 'AMD' }, logRatioCut, v48Cut(1, 9), holdingCut()]) {
+  for (const cut of [{ ...v48Cut(), chartSymbol: 'AMD' }, logRatioCut, v48Cut(1, 9), rotatedCut, holdingCut()]) {
     const { document, cutHash } = prepare(cut)
     const result = await runCut(cut)
     records.push({ document, cutHash, ...result })
   }
-  expect(records.map((r) => r.decision.status)).toEqual(['admitted', 'admitted', 'admitted', 'manage'])
+  expect(records.map((r) => r.decision.status)).toEqual(['admitted', 'admitted', 'admitted', 'admitted', 'manage'])
   const directory = await mkdtemp(join(tmpdir(), 'bayn-v48-node-'))
   try {
     await symlink(join(import.meta.dir, '../node_modules'), join(directory, 'node_modules'), 'dir')

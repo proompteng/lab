@@ -19,6 +19,7 @@ import {
   type V48NativeSource,
   type V48ShadowDay,
 } from './v48-source'
+import { v48ActiveAcknowledgment } from './v48-streams'
 
 export const stamp = (start: string, minutes: number, ms = 0) =>
   new Date(Date.parse(start) + minutes * 60_000 + ms).toISOString()
@@ -111,8 +112,19 @@ export const shadowHistory = () => {
   while (prior.length < 40) prior.push(Result.getOrThrow(settleV48ShadowDay(priorSource(prior.length), prior)))
   return [...prior]
 }
-export const acknowledgment = (symbols: readonly string[], acknowledgedAt: string) => ({
+export const acknowledgment = (
+  symbols: readonly string[],
+  acknowledgedAt: string,
+  options?: {
+    readonly connectionId?: string
+    readonly sequence?: number
+    readonly requestedAt?: string
+  },
+) => ({
   feed: 'iex' as const,
+  connectionId: options?.connectionId ?? 'iex-conn-1',
+  sequence: options?.sequence ?? 1,
+  requestedAt: options?.requestedAt ?? acknowledgedAt,
   acknowledgedAt,
   bars: symbols,
   quotes: symbols,
@@ -143,7 +155,7 @@ export const v48Cut = (minute = 14, names = 1, sign = 1): V48Cut => {
     source,
     decisionMinute: minute,
     fallback: 'neutral',
-    subscriptions: Array.from({ length: minute + 1 }, () => acknowledgment(initialNames, half.regularOpenAt)),
+    subscriptions: Array.from({ length: minute + 1 }, () => [acknowledgment(initialNames, half.regularOpenAt)]),
     quotes: [...evidence.quotes.values()].map((q) => ({
       ...q,
       universe_id: market.universeId,
@@ -191,8 +203,8 @@ export const holdingCut = (minute = 16, peak = 100.3): V48Cut => {
     ...cut,
     source: { ...source, one: { ...source.one, [symbol]: stock } },
     book: { ...cut.book, held: [held], expectedInventoryHash: v48InventoryHash({ held: [held], working: [] }) },
-    subscriptions: cut.subscriptions.map((ack, i) =>
-      i < 15 ? ack : acknowledgment(names, stamp(half.regularOpenAt, 15)),
+    subscriptions: cut.subscriptions.map((entry, i) =>
+      i < 15 ? entry : [acknowledgment(names, stamp(half.regularOpenAt, 15), { sequence: 2 })],
     ),
     quotes: [{ ...quote, symbol, bid_price: 100.1, ask_price: 100.12 }],
   }
@@ -214,10 +226,18 @@ export const openFor = (cut: V48Cut): V48Open => ({
     priceMicros: String(Math.round((Number(q.bid_price) + Number(q.ask_price)) * 500000)),
   })),
 })
-export const feedFor = (cut: V48Cut, open: V48Open | null = openFor(cut)): V48ShadowFeed => ({
-  change: ({ expected }) => Effect.succeed(acknowledgment(expected, cut.source.observedAt)),
-  readOpen: () => Effect.succeed(open),
-})
+export const feedFor = (cut: V48Cut, open: V48Open | null = openFor(cut)): V48ShadowFeed => {
+  const active = v48ActiveAcknowledgment(cut.subscriptions[cut.decisionMinute])
+  const connectionId = active?.connectionId ?? 'iex-conn-1'
+  let sequence = active?.sequence ?? 1
+  return {
+    change: ({ expected }) => {
+      sequence++
+      return Effect.succeed(acknowledgment(expected, cut.source.observedAt, { connectionId, sequence }))
+    },
+    readOpen: () => Effect.succeed(open),
+  }
+}
 export const clientFor = (cut: V48Cut, assess: Parameters<typeof response>[1] = () => clean) => ({
   evaluate: (input: unknown) => {
     const { requestHash, request } = Result.getOrThrow(prepareJevRequest(input))

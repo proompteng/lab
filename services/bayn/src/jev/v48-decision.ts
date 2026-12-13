@@ -13,7 +13,7 @@ import { evaluateEntrySpreadGate } from './spread-gate'
 import { v48Quotes, type PreparedV48Cut } from './v48-cut'
 import { V48BookSchema } from './v48-management'
 import { v48Failure, v48Hash } from './v48-source'
-import { V48AcknowledgmentSchema, v48Acknowledged, v48StreamChanges } from './v48-streams'
+import { V48AcknowledgmentSchema, v48Acknowledged, v48ActiveAcknowledgment, v48StreamChanges } from './v48-streams'
 
 export const V48OpenSchema = Schema.Struct({
   book: V48BookSchema,
@@ -69,13 +69,9 @@ export const v48InferenceInWindow = (
 export const v48Rotation = (prepared: PreparedV48Cut, proposal: V48Proposal | null) => {
   const { watches, cut } = prepared.document
   if (proposal === null || watches === null) return []
-  return v48StreamChanges(
-    cut.subscriptions[cut.decisionMinute]!.bars,
-    proposal.streams.symbols,
-    cut.decisionMinute + 1,
-    watches.orb,
-    watches.gap,
-  )
+  const active = v48ActiveAcknowledgment(cut.subscriptions[cut.decisionMinute])
+  if (active === null) throw new RangeError('Missing active IEX acknowledgment')
+  return v48StreamChanges(active.bars, proposal.streams.symbols, cut.decisionMinute + 1, watches.orb, watches.gap)
 }
 
 const safeMicros = (raw: number | string) => {
@@ -201,13 +197,21 @@ export const completeV48Decision = (prepared: PreparedV48Cut, outcome: V48Outcom
         throw new RangeError('Unexpected v48 proposal or inference')
       if (!jevMatchesProposal(jev, proposal)) throw new RangeError('Mismatched v48 Jev receipt')
       const changes = v48Rotation(prepared, proposal)
+      let previous = v48ActiveAcknowledgment(document.cut.subscriptions[document.cut.decisionMinute])
       let ready = assessed
       let confirmed = true
       for (const [index, ack] of acknowledgments.entries()) {
         const change = changes[index]
-        if (!confirmed || change === undefined || Date.parse(ack.acknowledgedAt) > finished)
+        if (
+          !confirmed ||
+          change === undefined ||
+          previous === null ||
+          Date.parse(ack.requestedAt) > finished ||
+          Date.parse(ack.acknowledgedAt) > finished
+        )
           throw new RangeError('Unexpected IEX acknowledgment')
-        confirmed = v48Acknowledged(change, ack, ready, deadline)
+        confirmed = v48Acknowledged(change, ack, ready, deadline, previous)
+        previous = ack
         ready = Date.parse(ack.acknowledgedAt)
       }
       const acknowledged = confirmed && changes.length === acknowledgments.length
