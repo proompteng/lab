@@ -213,6 +213,12 @@ source, projection and cursor records. Verify the promoted Bayn worker and broke
 revision, then verify the new worker owns broker observations before accepting its Activity receipts. The finite
 publication range and live heartbeat must both be accepted before the feed reports Activity readiness.
 
+During a PAPER revision change, a complete activity cursor gets up to 15 seconds (at most half the operation
+timeout) for the new feed to confirm its heartbeat before the first broker read. The wait holds no database
+transaction or broker claim. An absent or incomplete cursor uses the full history read immediately. Check
+`broker.activity_handoff_wait_ms` on the poll span, the fill-history request count and the time to exact
+reconciliation. An expired wait does not authorize use of the previous revision's feed.
+
 Verify one durable cursor across a feed restart, inclusive redelivery with unchanged source and projection identities,
 and canonical PostgreSQL and TigerBeetle reconciliation for the same PAPER account. Use the
 [durable broker event architecture](../../../docs/bayn/durable-broker-event-architecture.md) for this acceptance.
