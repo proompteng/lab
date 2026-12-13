@@ -82,15 +82,88 @@ ${install.run}`,
   }
 })
 
+test('Lean installer skips apt-get when bwrap and zstd exist, installs missing tools, and always sets bwrap setuid', () => {
+  for (const scenario of ['both-present', 'missing-bwrap', 'missing-both'] as const) {
+    const directory = mkdtempSync(join(tmpdir(), 'bayn-lean-apt-'))
+    try {
+      const data = 'pinned toolchain archive fixture'
+      const archive = join(directory, `lean-${verify.env.LEAN_VERSION}-linux.tar.zst`)
+      writeFileSync(archive, data)
+      const pathFile = join(directory, 'github-path')
+      const sudoLog = join(directory, 'sudo.log')
+      const stubBin = join(directory, 'bin')
+      Bun.spawnSync(['mkdir', '-p', stubBin])
+      writeFileSync(pathFile, '')
+      writeFileSync(sudoLog, '')
+      if (scenario === 'both-present') {
+        writeFileSync(join(stubBin, 'bwrap'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 })
+        writeFileSync(join(stubBin, 'zstd'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 })
+      } else if (scenario === 'missing-bwrap') {
+        writeFileSync(join(stubBin, 'zstd'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 })
+      }
+      const result = Bun.spawnSync(
+        [
+          'bash',
+          '-c',
+          `sudo() {
+  echo "$*" >> "$SUDO_LOG"
+  if [[ "$1" == apt-get && "$2" == install ]]; then
+    for pkg in "$@"; do
+      case "$pkg" in
+        bubblewrap) printf '#!/usr/bin/env bash\\nexit 0\\n' > "$STUB_BIN/bwrap"; chmod +x "$STUB_BIN/bwrap" ;;
+        zstd) printf '#!/usr/bin/env bash\\nexit 0\\n' > "$STUB_BIN/zstd"; chmod +x "$STUB_BIN/zstd" ;;
+      esac
+    done
+  fi
+}
+command() {
+  if [[ "$1" == -v && ( "$2" == bwrap || "$2" == zstd ) ]]; then
+    [[ -x "$STUB_BIN/$2" ]] && { echo "$STUB_BIN/$2"; return 0; }
+    return 1
+  fi
+  builtin command "$@"
+}
+tar() { touch "$RUNNER_TEMP/extracted"; }
+${install.run}`,
+        ],
+        {
+          env: {
+            ...process.env,
+            RUNNER_TEMP: directory,
+            GITHUB_PATH: pathFile,
+            STUB_BIN: stubBin,
+            SUDO_LOG: sudoLog,
+            LEAN_VERSION: verify.env.LEAN_VERSION,
+            LEAN_SHA256: createHash('sha256').update(data).digest('hex'),
+          },
+        },
+      )
+      expect(result.exitCode, `${scenario}: ${result.stderr.toString()}`).toBe(0)
+      const calls = readFileSync(sudoLog, 'utf8').trim().split('\n').filter(Boolean)
+      const expected =
+        scenario === 'both-present'
+          ? [`chmod u+s ${stubBin}/bwrap`]
+          : [
+              'apt-get update -qq',
+              `apt-get install -y --no-install-recommends ${scenario === 'missing-bwrap' ? 'bubblewrap' : 'bubblewrap zstd'}`,
+              `chmod u+s ${stubBin}/bwrap`,
+            ]
+      expect(calls, scenario).toEqual(expected)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }
+})
+
 test('cache restores never select or skip the proof, TLA+, or database conformance gates', () => {
   for (const job of [verify, tla]) {
     expect(job.if).toBeUndefined()
     expect(job['continue-on-error']).toBeUndefined()
   }
   const gates = [...verify.steps, ...tla.steps].filter((step: { run?: string }) =>
-    /verify:formal|verify:tla|conform to Lean|system-assessment\/postgres\.integration/.test(step.run ?? ''),
+    /verify:formal --with-postgres|verify:tla|formal\/tsconfig\.json/.test(step.run ?? ''),
   )
-  expect(gates).toHaveLength(4)
+  expect(gates).toHaveLength(3)
   for (const gate of gates) {
     expect(gate.if).toBeUndefined()
     expect(gate['continue-on-error']).toBeUndefined()
