@@ -22,7 +22,7 @@ const persistenceRunOptions = { initialRetryInterval: 50, maxRetryInterval: 1_00
 
 export interface BrokerActivityRuntime {
   readonly verify: (candidate: unknown, nowMs: number) => Result.Result<BrokerActivityMessage, BrokerActivityError>
-  readonly cursor: (signal: AbortSignal) => Promise<BrokerActivityCursorState>
+  readonly cursor: (signal: AbortSignal) => Promise<BrokerActivityPersistenceResult<BrokerActivityCursorState>>
   readonly record: (signal: AbortSignal, event: BrokerActivityEvent) => Promise<BrokerActivityRecordResult>
   readonly completeCatchup: (
     signal: AbortSignal,
@@ -78,12 +78,14 @@ export const makeBaynBrokerActivities = (
         { ingressPrivate: false },
         async (ctx: restate.ObjectSharedContext, _candidate: unknown) => {
           verifyKey(ctx)
-          const cursor = await ctx.run(
+          const result = await ctx.run(
             'read durable broker activity cursor',
             () => runtime.cursor(ctx.request().attemptCompletedSignal),
             persistenceRunOptions,
           )
-          return { ...cursor, projectionContract: brokerActivityProjectionContract }
+          if (result._tag === 'RetiredRevision')
+            throw new restate.TerminalError('broker activity owner revision is retired', { errorCode: 409 })
+          return { ...result.receipt, projectionContract: brokerActivityProjectionContract }
         },
       ),
       ingest: restate.handlers.object.exclusive(
