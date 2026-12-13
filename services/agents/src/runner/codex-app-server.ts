@@ -49,11 +49,41 @@ import {
 } from '../workspace-cache'
 
 import { uploadOutputArtifacts } from './artifact-upload'
+import {
+  applyCodexApprovalLifecycle,
+  buildCodexClientCorrelationId,
+  extractCodexToolCallFromNotification,
+  inspectCodexNativeSession,
+  reconcileCodexCompletedTurnResult,
+  resolveCodexRecoveryCapabilities,
+  summarizeCodexTurnItems,
+  type CodexSessionRecoveryOptions,
+} from './codex-session-recovery'
 import { createCodexSteering } from './codex-steering'
 import { readRunnerDiskUsage } from './disk-usage'
 import { checkCodexAuth, checkCodexExecutable, checkWorkspaceDirectory, readRunnerInputFile } from './preflight'
 import { type CommandOptions, type CommandResult, type CommandRunner, runProcessCommand } from './process-command'
 import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
+import {
+  assertJournalSafeCheckpoint,
+  computeCanonicalInputDigest,
+  DurableSessionRecoveryError,
+  EMPTY_STEERING_RECOVERY_STATE,
+  evaluateSessionRecovery,
+  isDurableSessionRecoveryError,
+  resolveDurableWriterFenceFromEnv,
+  SESSION_CHECKPOINT_SCHEMA_VERSION,
+  verifyArtifactBodyIntegrity,
+  type LogicalOperationIdentity,
+  type NativeSessionInspection,
+  type OpaqueArtifactReference,
+  type PendingApprovalRecord,
+  type SessionCheckpoint,
+  type SessionCheckpointStatus,
+  type SessionRecoveryRefusalCode,
+  type ToolCallIdentity,
+  type TurnIdentity,
+} from './session-recovery'
 import { createRemoteFlushDeadline, runnerSignalExitCode, waitWithSignal } from './shutdown'
 import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
 import { createTrajectoryTracing } from './trajectory-tracing'
@@ -127,6 +157,9 @@ export type CodexAppServerRunnerClient = {
   getThreadGoal?: (threadId: string) => Promise<ThreadGoal | null>
   setThreadGoal?: (threadId: string, options: CodexAppServerGoalOptions) => Promise<ThreadGoal>
   getTurnItems?: (threadId: string, turnId: string) => Promise<Turn['items']>
+  readThread?: CodexAppServerClient['readThread']
+  listThreadTurns?: CodexAppServerClient['listThreadTurns']
+  inspectThreadState?: CodexAppServerClient['inspectThreadState']
   stop?: () => void
   stopAndWait?: () => Promise<void>
 }
@@ -141,6 +174,7 @@ export type RunCodexAppServerAdapterOptions = {
   steeringTransport?: SteeringTransport
   steeringPollIntervalMs?: number
   publishTelemetry?: (snapshot: RunnerTelemetry, signal?: AbortSignal) => Promise<void>
+  recovery?: CodexSessionRecoveryOptions
 }
 
 export type { CommandOptions, CommandResult, CommandRunner } from './process-command'
@@ -207,6 +241,7 @@ export type CodexRunnerError =
   | CodexRunnerStatusError
   | CodexRunnerArtifactError
   | CodexRunnerLogError
+  | DurableSessionRecoveryError
 
 export type CodexAppServerClientFactoryService = {
   create: (options: CodexAppServerOptions) => Effect.Effect<CodexAppServerRunnerClient, CodexRunnerClientError>
@@ -288,7 +323,8 @@ const isCodexRunnerError = (error: unknown): error is CodexRunnerError =>
   error instanceof CodexRunnerCancellationError ||
   error instanceof CodexRunnerStatusError ||
   error instanceof CodexRunnerArtifactError ||
-  error instanceof CodexRunnerLogError
+  error instanceof CodexRunnerLogError ||
+  isDurableSessionRecoveryError(error)
 
 const describeAbortReason = (reason: unknown): string | undefined => {
   if (typeof reason === 'string') return reason
@@ -1404,6 +1440,7 @@ const runCodexAppServerAdapterEffect = ({
   state,
   reportStartupPhase,
   logger,
+  now,
 }: {
   spec: AgentRunnerSpec
   adapter: CodexAppServerAdapterConfig
@@ -1411,6 +1448,7 @@ const runCodexAppServerAdapterEffect = ({
   state: CodexAppServerAdapterState
   reportStartupPhase: ReportStartupPhase
   logger: CodexAppServerOptions['logger']
+  now: () => Date
 }) =>
   Effect.gen(function* () {
     yield* throwIfCancelledEffect(options.abortSignal)
@@ -1428,6 +1466,94 @@ const runCodexAppServerAdapterEffect = ({
     const developerInstructions = nonBlankStringPreserve(adapter.developerInstructions)
     const goal = mergeGoals(normalizeGoal(runPayload.goal), spec.goal, adapter.goal)
     const binaryPath = resolveCodexBinaryPath(adapter)
+
+    const recovery = options.recovery
+    const recoveryFence = recovery ? resolveDurableWriterFenceFromEnv(process.env, recovery.fence) : null
+    const recoveryCapabilities = recovery ? resolveCodexRecoveryCapabilities(recovery) : null
+    const inspectNative = recovery?.inspectNativeSession ?? inspectCodexNativeSession
+    let checkpointRevision: string | null = null
+    let checkpointState: SessionCheckpoint | null = null
+    let checkpointTurns: TurnIdentity[] = []
+    let pendingApprovals: PendingApprovalRecord[] = []
+    let currentResultRef: OpaqueArtifactReference | undefined
+    let currentOperation: LogicalOperationIdentity | undefined
+    let writerFenceRejected = false
+    let activeTurnToolCalls = new Map<string, ToolCallIdentity>()
+    let checkpointChain: Promise<void> = Promise.resolve()
+    let checkpointAsyncError: unknown
+
+    const isFenceRejectionCode = (code: SessionRecoveryRefusalCode) =>
+      code === 'stale_writer_fence' ||
+      code === 'fence_agent_run_mismatch' ||
+      code === 'fence_workspace_mismatch' ||
+      code === 'provider_mismatch'
+
+    const saveRecoveryCheckpoint = async (
+      status: SessionCheckpointStatus,
+      patch?: { readonly refusalReason?: SessionRecoveryRefusalCode; readonly signal?: AbortSignal },
+    ): Promise<void> => {
+      if (!recovery || !recoveryFence || !recoveryCapabilities || writerFenceRejected) return
+      const checkpoint: SessionCheckpoint = {
+        schemaVersion: SESSION_CHECKPOINT_SCHEMA_VERSION,
+        provider: 'codex-app-server',
+        fence: recoveryFence,
+        ...(state.threadId ? { conversationId: state.threadId } : {}),
+        status,
+        ...(currentResultRef ? { resultRef: currentResultRef } : {}),
+        ...(currentOperation ? { currentOperation } : {}),
+        turns: checkpointTurns,
+        steering: state.steering?.exportRecoveryState() ?? checkpointState?.steering ?? EMPTY_STEERING_RECOVERY_STATE,
+        pendingApprovals,
+        capabilities: recoveryCapabilities,
+        updatedAt: now().toISOString(),
+        ...(patch?.refusalReason ? { refusalReason: patch.refusalReason } : {}),
+      }
+      try {
+        const saved = await recovery.checkpointStore.save(checkpoint, {
+          expectedRevision: checkpointRevision,
+          signal: patch?.signal ?? options.abortSignal,
+        })
+        checkpointRevision = saved.revision
+        checkpointState = saved.checkpoint
+      } catch (error) {
+        if (isDurableSessionRecoveryError(error) && isFenceRejectionCode(error.code)) {
+          writerFenceRejected = true
+        }
+        throw error
+      }
+    }
+
+    const runRecoveryEffect = <A>(fn: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: fn,
+        catch: (cause) =>
+          isCodexRunnerError(cause)
+            ? cause
+            : new CodexRunnerTurnError({
+                operation: 'start-turn',
+                threadId: state.threadId,
+                turnId: state.turnId,
+                cause,
+              }),
+      })
+
+    if (recovery && recoveryFence) {
+      yield* runRecoveryEffect(async () => {
+        const loaded = await recovery.checkpointStore.load(recoveryFence, options.abortSignal)
+        if (!loaded) return
+        assertJournalSafeCheckpoint(loaded.checkpoint)
+        checkpointRevision = loaded.revision
+        checkpointState = loaded.checkpoint
+        checkpointTurns = [...loaded.checkpoint.turns]
+        pendingApprovals = [...loaded.checkpoint.pendingApprovals]
+        currentResultRef = loaded.checkpoint.resultRef
+        currentOperation = loaded.checkpoint.currentOperation
+        if (loaded.checkpoint.conversationId) {
+          state.threadId = loaded.checkpoint.conversationId
+        }
+        state.steering?.hydrateRecoveryState(loaded.checkpoint.steering)
+      })
+    }
 
     const steering = state.steering
     const codexSteering = steering
@@ -1455,7 +1581,27 @@ const runCodexAppServerAdapterEffect = ({
       onNotification: (notification) => {
         state.telemetry?.observe(notification)
         codexSteering?.observe(notification)
+        if (recovery) {
+          const tool = extractCodexToolCallFromNotification(notification)
+          if (tool) activeTurnToolCalls.set(tool.toolCallId, tool)
+        }
       },
+      ...(recovery && recoveryFence
+        ? {
+            onApprovalLifecycle: (event) => {
+              pendingApprovals = applyCodexApprovalLifecycle(pendingApprovals, event, {
+                attemptGeneration: recoveryFence.attemptGeneration,
+                operationId: currentOperation?.operationId,
+                nowIso: now().toISOString(),
+              })
+              checkpointChain = checkpointChain
+                .then(() => saveRecoveryCheckpoint(event.phase === 'requested' ? 'waiting_for_approval' : 'running'))
+                .catch((error) => {
+                  checkpointAsyncError ??= error
+                })
+            },
+          }
+        : {}),
       logger,
     }
 
@@ -1517,44 +1663,261 @@ const runCodexAppServerAdapterEffect = ({
     let pending = yield* boundary()
     let nextPrompt: string | null = pending.prompt ? `${prompt}\n\n${pending.prompt}` : prompt
     let lastExplicitTurnId: string | undefined
+    let turnCounter = 0
+    let skipResultCheckpoint = false
     while (true) {
       yield* throwIfCancelledEffect(options.abortSignal, state.threadId, state.turnId)
       if (nextPrompt !== null) {
-        const turnStarted = performance.now()
-        const response = yield* startTurnStreamEffect(
-          state.client,
-          nextPrompt,
-          {
-            model: adapter.model,
-            cwd: clientOptions.cwd,
-            baseInstructions,
-            developerInstructions,
-            threadId: state.threadId ?? adapter.threadId,
-            effort: state.currentEffort,
-            goal: state.threadId ? undefined : goal,
-          },
-          options.abortSignal,
-        ).pipe(
-          Effect.tapError(() =>
-            Effect.sync(() => steering?.settle(pending.directives, 'rejected', 'Follow-up turn did not start')),
-          ),
-        )
-        if (lastExplicitTurnId === undefined) reportStartupPhase('first_turn_started', turnStarted)
-        state.threadId = response.threadId
-        state.turnId = lastExplicitTurnId = response.turnId
-        codexSteering?.turnStarted(response.threadId, response.turnId)
-        steering?.settle(pending.directives, 'applied')
-        if (controls) yield* resumeSuspendedGoal()
-        const completion = yield* consumeTurnStreamEffect({
-          stream: response.stream,
-          signal: options.abortSignal,
-          threadId: response.threadId,
-          turnId: response.turnId,
-        })
-        codexSteering?.turnCompleted(response.threadId, response.turnId)
-        state.finalTurn = completion.turn
-        state.responseText = completion.responseText
-        state.responseTruncated = completion.responseTruncated
+        const operationId = turnCounter === 0 ? (recovery?.operationId ?? 'turn-1') : `steering-turn-${turnCounter + 1}`
+        turnCounter += 1
+        let activeTurnIndex: number | undefined
+        let clientUserMessageId: string | undefined
+        let reconciledWithoutStart = false
+
+        if (recovery && recoveryFence && recoveryCapabilities) {
+          const preparation = yield* runRecoveryEffect(async () => {
+            if (checkpointState?.steering.paused && !steering) {
+              throw new DurableSessionRecoveryError(
+                'needs_reconciliation',
+                'Recovered Codex session is paused without an active steering transport to lift the pause gate',
+              )
+            }
+            const inputDigest = computeCanonicalInputDigest({
+              provider: spec.provider,
+              adapter: 'codex-app-server',
+              model: adapter.model ?? null,
+              effort: state.currentEffort ?? null,
+              cwd: clientOptions.cwd ?? null,
+              operationId,
+              prompt: nextPrompt,
+            })
+            const operation: LogicalOperationIdentity = {
+              agentRunUid: recoveryFence.agentRunUid,
+              operationId,
+              inputDigest,
+            }
+
+            let resultBodyVerified = false
+            let reusedResult:
+              | { threadId?: string; turnId?: string; responseText: string; responseTruncated: boolean }
+              | undefined
+            const matchedCompletedTurn = checkpointState?.turns.findLast(
+              (turn) => turn.operationId === operationId && turn.status === 'completed',
+            )
+            const matchedCurrentOp =
+              checkpointState?.currentOperation?.operationId === operationId
+                ? checkpointState.currentOperation
+                : undefined
+            const matchingResultRef = matchedCurrentOp
+              ? (matchedCompletedTurn?.resultRef ?? checkpointState?.resultRef)
+              : matchedCompletedTurn?.resultRef
+            const inputDigestMatches =
+              (!matchedCurrentOp || matchedCurrentOp.inputDigest === inputDigest) &&
+              (!matchedCompletedTurn || matchedCompletedTurn.inputDigest === inputDigest)
+            const isCompletedOperation =
+              Boolean(matchedCompletedTurn || (matchedCurrentOp && checkpointState?.status === 'completed')) &&
+              checkpointState?.status !== 'needs_reconciliation'
+
+            if (isCompletedOperation && inputDigestMatches && matchingResultRef) {
+              if (!recovery.checkpointStore.getResultBlob) {
+                throw new DurableSessionRecoveryError(
+                  'missing_result_body',
+                  `Completed operation ${operationId} cannot verify its result body without getResultBlob`,
+                )
+              }
+              const rawBody = await recovery.checkpointStore.getResultBlob(
+                { fence: recoveryFence, ref: matchingResultRef },
+                options.abortSignal,
+              )
+              const verifiedBytes = verifyArtifactBodyIntegrity(rawBody, matchingResultRef, 'result')
+              let parsedBody: unknown
+              try {
+                parsedBody = JSON.parse(new TextDecoder().decode(verifiedBytes))
+              } catch (error) {
+                throw new DurableSessionRecoveryError(
+                  'result_digest_mismatch',
+                  `Verified result body for operation ${operationId} is not valid JSON`,
+                  { cause: error },
+                )
+              }
+              if (!isRecord(parsedBody) || typeof parsedBody.responseText !== 'string') {
+                throw new DurableSessionRecoveryError(
+                  'result_digest_mismatch',
+                  `Verified result body for operation ${operationId} is missing responseText`,
+                )
+              }
+              reusedResult = {
+                threadId: nonEmptyString(parsedBody.threadId) ?? checkpointState?.conversationId,
+                turnId: nonEmptyString(parsedBody.turnId) ?? matchedCompletedTurn?.turnId,
+                responseText: parsedBody.responseText,
+                responseTruncated: parsedBody.responseTruncated === true,
+              }
+              resultBodyVerified = true
+            }
+
+            const candidateThreadId = checkpointState?.conversationId ?? state.threadId ?? adapter.threadId
+            let nativeState: NativeSessionInspection | null = null
+            if (candidateThreadId && !resultBodyVerified) {
+              if (recoveryCapabilities.nativeStateInspection) {
+                nativeState = await inspectNative({
+                  client: state.client!,
+                  threadId: candidateThreadId,
+                  signal: options.abortSignal,
+                })
+              } else {
+                nativeState = {
+                  provider: 'codex-app-server',
+                  available: false,
+                  unavailableReason: 'native_state_inspection_disabled',
+                  conversationId: candidateThreadId,
+                  sessionExists: false,
+                  waitingOnApproval: false,
+                  waitingOnUserInput: false,
+                  unresolvedToolCallIds: [],
+                  observedOperationCorrelationIds: [],
+                }
+              }
+            }
+
+            const decision = evaluateSessionRecovery({
+              capabilities: recoveryCapabilities,
+              fence: recoveryFence,
+              operation,
+              checkpoint: checkpointState,
+              explicitResumeConversationId: state.threadId ?? adapter.threadId,
+              nativeState,
+              resultBodyVerified,
+              canReadAuthoritativeTurnResult: Boolean(state.client?.getTurnItems),
+            })
+
+            if (decision.action === 'refuse') {
+              if (isFenceRejectionCode(decision.code)) {
+                writerFenceRejected = true
+              } else if (decision.canPersistNeedsReconciliation && checkpointState) {
+                await saveRecoveryCheckpoint('needs_reconciliation', { refusalReason: decision.code })
+              }
+              throw new DurableSessionRecoveryError(decision.code, decision.message)
+            }
+
+            return { decision, operation, reusedResult }
+          })
+
+          if (preparation.decision.action === 'reuse_completed_result' && preparation.reusedResult) {
+            state.threadId = preparation.reusedResult.threadId ?? preparation.decision.conversationId ?? state.threadId
+            state.turnId = preparation.reusedResult.turnId ?? state.turnId
+            state.responseText = preparation.reusedResult.responseText
+            state.responseTruncated = preparation.reusedResult.responseTruncated
+            skipResultCheckpoint = true
+            break
+          }
+
+          if (preparation.decision.action === 'reconcile_completed_turn') {
+            const reconciledThreadId = preparation.decision.conversationId
+            const reconciledTurnId = preparation.decision.turnId
+            if (!reconciledTurnId) {
+              return yield* Effect.fail(
+                new DurableSessionRecoveryError(
+                  'ambiguous_turn_start',
+                  `Reconciled Codex turn for operation ${operationId} is missing an authoritative turnId`,
+                ),
+              )
+            }
+            const reconciled = yield* runRecoveryEffect(() =>
+              reconcileCodexCompletedTurnResult({
+                client: state.client!,
+                threadId: reconciledThreadId,
+                turnId: reconciledTurnId,
+                signal: options.abortSignal,
+              }),
+            )
+            state.threadId = reconciledThreadId
+            state.turnId = lastExplicitTurnId = reconciledTurnId
+            state.responseText = reconciled.responseText
+            state.responseTruncated = reconciled.responseTruncated
+            currentOperation = preparation.operation
+            const matchedIdx = checkpointTurns.findLastIndex((turn) => turn.operationId === operationId)
+            if (matchedIdx >= 0 && checkpointTurns[matchedIdx]) {
+              checkpointTurns[matchedIdx] = {
+                ...checkpointTurns[matchedIdx]!,
+                turnId: reconciledTurnId,
+                status: 'completed',
+                finishedAt: now().toISOString(),
+                toolCalls: reconciled.toolCalls,
+              }
+            }
+            yield* runRecoveryEffect(() => saveRecoveryCheckpoint('idle'))
+            reconciledWithoutStart = true
+          } else {
+            if (preparation.decision.action === 'resume_turn') {
+              state.threadId = preparation.decision.conversationId
+            }
+            clientUserMessageId = buildCodexClientCorrelationId(recoveryFence.agentRunUid, operationId)
+            currentOperation = preparation.operation
+            activeTurnToolCalls = new Map()
+            activeTurnIndex = checkpointTurns.length
+            checkpointTurns.push({
+              operationId: preparation.operation.operationId,
+              inputDigest: preparation.operation.inputDigest,
+              turnSequence: activeTurnIndex + 1,
+              status: 'starting',
+              clientCorrelationId: clientUserMessageId,
+              startedAt: now().toISOString(),
+              toolCalls: [],
+            })
+            yield* runRecoveryEffect(() => saveRecoveryCheckpoint('starting'))
+          }
+        }
+
+        if (!reconciledWithoutStart) {
+          const turnStarted = performance.now()
+          const response = yield* startTurnStreamEffect(
+            state.client,
+            nextPrompt,
+            {
+              model: adapter.model,
+              cwd: clientOptions.cwd,
+              baseInstructions,
+              developerInstructions,
+              threadId: state.threadId ?? adapter.threadId,
+              effort: state.currentEffort,
+              goal: state.threadId ? undefined : goal,
+              ...(clientUserMessageId ? { clientUserMessageId } : {}),
+            },
+            options.abortSignal,
+          ).pipe(
+            Effect.tapError(() =>
+              Effect.promise(() => checkpointChain.catch(() => undefined)).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => steering?.settle(pending.directives, 'rejected', 'Follow-up turn did not start')),
+                ),
+              ),
+            ),
+          )
+          if (lastExplicitTurnId === undefined) reportStartupPhase('first_turn_started', turnStarted)
+          state.threadId = response.threadId
+          state.turnId = lastExplicitTurnId = response.turnId
+          if (recovery && activeTurnIndex !== undefined && checkpointTurns[activeTurnIndex]) {
+            checkpointTurns[activeTurnIndex] = {
+              ...checkpointTurns[activeTurnIndex]!,
+              turnId: response.turnId,
+              status: 'in_progress',
+            }
+            yield* runRecoveryEffect(() => saveRecoveryCheckpoint('running'))
+          }
+          codexSteering?.turnStarted(response.threadId, response.turnId)
+          steering?.settle(pending.directives, 'applied')
+          if (controls) yield* resumeSuspendedGoal()
+          const completion = yield* consumeTurnStreamEffect({
+            stream: response.stream,
+            signal: options.abortSignal,
+            threadId: response.threadId,
+            turnId: response.turnId,
+          }).pipe(Effect.tapError(() => Effect.promise(() => checkpointChain.catch(() => undefined))))
+          codexSteering?.turnCompleted(response.threadId, response.turnId)
+          state.finalTurn = completion.turn
+          state.responseText = completion.responseText
+          state.responseTruncated = completion.responseTruncated
+        }
       }
       const threadId = state.threadId!
       const idleResult = yield* waitForThreadIdleEffect(
@@ -1596,6 +1959,53 @@ const runCodexAppServerAdapterEffect = ({
         }
       }
 
+      if (recovery && checkpointTurns.length > 0) {
+        yield* runRecoveryEffect(async () => {
+          await checkpointChain
+          if (checkpointAsyncError) {
+            const asyncError = checkpointAsyncError
+            checkpointAsyncError = undefined
+            throw asyncError
+          }
+          const latestIndex = checkpointTurns.length - 1
+          const latestTurnRecord = checkpointTurns[latestIndex]
+          if (latestTurnRecord && latestTurnRecord.status !== 'completed') {
+            const finalItemsSummary =
+              state.finalTurn?.itemsView === 'full' ? summarizeCodexTurnItems(state.finalTurn.items).toolCalls : null
+            const mergedToolCalls = finalItemsSummary ?? [...activeTurnToolCalls.values()]
+            const hasUnfinishedTool = mergedToolCalls.some(
+              (tool) => tool.status === 'in_progress' || tool.status === 'unknown',
+            )
+            const nextStatus: TurnIdentity['status'] = hasUnfinishedTool
+              ? 'unknown'
+              : state.finalTurn?.status === 'failed'
+                ? 'failed'
+                : state.finalTurn?.status === 'interrupted'
+                  ? 'interrupted'
+                  : state.finalTurn?.status === 'inProgress'
+                    ? 'in_progress'
+                    : 'completed'
+            checkpointTurns[latestIndex] = {
+              ...latestTurnRecord,
+              ...(state.turnId ? { turnId: state.turnId } : {}),
+              status: nextStatus,
+              finishedAt: now().toISOString(),
+              toolCalls: mergedToolCalls,
+            }
+            const nextCheckpointStatus: SessionCheckpointStatus = hasUnfinishedTool
+              ? 'needs_reconciliation'
+              : nextStatus === 'completed'
+                ? 'idle'
+                : nextStatus === 'interrupted'
+                  ? 'cancelled'
+                  : 'failed'
+            await saveRecoveryCheckpoint(nextCheckpointStatus, {
+              ...(hasUnfinishedTool ? { refusalReason: 'unresolved_tool_calls' } : {}),
+            })
+          }
+        })
+      }
+
       if (!steering) break
       pending = yield* boundary()
       if (pending.prompt) nextPrompt = pending.prompt
@@ -1612,26 +2022,45 @@ const runCodexAppServerAdapterEffect = ({
 
     yield* throwIfCancelledEffect(options.abortSignal, state.threadId, state.turnId)
 
+    const resultPayload = {
+      schemaVersion: 'agents.proompteng.ai/result/v1',
+      threadId: state.threadId,
+      turnId: state.turnId,
+      responseText: state.responseText,
+      responseTruncated: state.responseTruncated,
+      trajectory: state.telemetry?.trajectorySummary(),
+    }
+
+    if (recovery && recoveryFence && !skipResultCheckpoint) {
+      yield* runRecoveryEffect(async () => {
+        if (recovery.checkpointStore.putResultBlob && currentOperation) {
+          currentResultRef = await recovery.checkpointStore.putResultBlob(
+            {
+              fence: recoveryFence,
+              operationId: currentOperation.operationId,
+              body: new TextEncoder().encode(`${stringifyRunnerOutput(resultPayload, 2)}\n`),
+              contentType: 'application/json',
+            },
+            options.abortSignal,
+          )
+          const latestIdx = checkpointTurns.findLastIndex((turn) => turn.operationId === currentOperation?.operationId)
+          if (latestIdx >= 0 && checkpointTurns[latestIdx]) {
+            checkpointTurns[latestIdx] = {
+              ...checkpointTurns[latestIdx]!,
+              resultRef: currentResultRef,
+            }
+          }
+        }
+        await saveRecoveryCheckpoint('completed')
+      })
+    }
+
     if (spec.artifacts?.resultPath) {
       const resultPath = spec.artifacts.resultPath
       yield* Effect.tryPromise({
         try: async () => {
           await ensureFileDirectory(resultPath)
-          await writeFile(
-            resultPath,
-            `${stringifyRunnerOutput(
-              {
-                schemaVersion: 'agents.proompteng.ai/result/v1',
-                threadId: state.threadId,
-                turnId: state.turnId,
-                responseText: state.responseText,
-                responseTruncated: state.responseTruncated,
-                trajectory: state.telemetry?.trajectorySummary(),
-              },
-              2,
-            )}\n`,
-            { mode: 0o600 },
-          )
+          await writeFile(resultPath, `${stringifyRunnerOutput(resultPayload, 2)}\n`, { mode: 0o600 })
         },
         catch: (cause) => new CodexRunnerArtifactError({ operation: 'write-result', cause }),
       })
@@ -1777,7 +2206,7 @@ export const runCodexAppServerAdapter = async (
     }
     void state.telemetry.start()
     exitCode = await runCodexEffectPromise(
-      runCodexAppServerAdapterEffect({ spec, adapter, options, state, reportStartupPhase, logger }),
+      runCodexAppServerAdapterEffect({ spec, adapter, options, state, reportStartupPhase, logger, now }),
     )
   } catch (error) {
     let runnerError = options.abortSignal?.aborted
