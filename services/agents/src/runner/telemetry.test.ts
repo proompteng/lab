@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { parseRunnerTelemetry } from '../runner-telemetry'
 import { createRunnerSteering } from './steering'
-import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
+import { createRunnerTelemetry, createTelemetryPublisher, redactBoundedPrefix } from './telemetry'
 
 describe('runner telemetry', () => {
   afterEach(() => {
@@ -695,5 +695,78 @@ describe('runner telemetry', () => {
     const body = fetch.mock.calls[2]?.[1]?.body as ArrayBuffer
     expect(JSON.parse(new TextDecoder().decode(body))).toMatchObject({ state: 'finished', publishErrors: 1 })
     expect(lines.join('')).toContain('"type":"telemetry_error","message":"The operation timed out."')
+  })
+
+  it('bounds large aggregatedOutput redaction while redacting credentials straddling the cutoff', async () => {
+    const pad = 'a'.repeat(65_520)
+    const straddlingUrl = `${pad} https://user:superSecretPass@github.com/org/repo\n${'tail line\n'.repeat(20_000)}`
+    const boundedUrl = redactBoundedPrefix(straddlingUrl, 65_536)
+    expect(boundedUrl.truncated).toBe(true)
+    expect(boundedUrl.text).not.toContain('superSecretPass')
+    expect(boundedUrl.text.length).toBeLessThanOrEqual(65_536)
+
+    const straddlingToken = `${pad}ghp_secretTokenAcrossBoundary123456\n${'tail line\n'.repeat(20_000)}`
+    const boundedToken = redactBoundedPrefix(straddlingToken, 65_536)
+    expect(boundedToken.truncated).toBe(true)
+    expect(boundedToken.text).not.toContain('secretTokenAcrossBoundary')
+
+    const giantSingleSecret = `https://giant-user:${'x'.repeat(80_000)}@github.com/org/repo`
+    const boundedGiant = redactBoundedPrefix(giantSingleSecret, 65_536)
+    expect(boundedGiant.truncated).toBe(true)
+    expect(boundedGiant.text).not.toContain('giant-user')
+
+    const lines: string[] = []
+    const telemetry = createRunnerTelemetry({ write: (line) => lines.push(line) })
+    telemetry.observe({ method: 'turn/started', params: { threadId: 't-1', turnId: 'turn-1' } })
+    telemetry.observe({
+      method: 'item/completed',
+      params: {
+        threadId: 't-1',
+        turnId: 'turn-1',
+        item: {
+          type: 'commandExecution',
+          id: 'cmd-1',
+          command: 'dump',
+          exitCode: 0,
+          aggregatedOutput: straddlingUrl,
+        },
+      },
+    })
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: { threadId: 't-1', turnId: 'turn-1', itemId: 'cmd-2', delta: 'Authorization: Bear' },
+    })
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: { threadId: 't-1', turnId: 'turn-1', itemId: 'cmd-2', delta: 'er chunked-secret\n' },
+    })
+    telemetry.observe({
+      method: 'item/completed',
+      params: {
+        threadId: 't-1',
+        turnId: 'turn-1',
+        item: {
+          type: 'commandExecution',
+          id: 'cmd-2',
+          command: 'streamed',
+          exitCode: 0,
+          aggregatedOutput: `ghp_shouldBeIgnoredBecauseStreamed\n${'z'.repeat(100_000)}`,
+        },
+      },
+    })
+    await telemetry.finish()
+
+    const events = lines.map((line) => JSON.parse(line).event)
+    const cmd1 = events.find((e) => e.type === 'tool' && e.id === 'cmd-1')
+    expect(cmd1).toMatchObject({ outputTruncated: true })
+    expect(cmd1.output).not.toContain('superSecretPass')
+    expect(events.find((e) => e.type === 'output' && e.id === 'cmd-2')).toMatchObject({
+      delta: 'Authorization: Bearer [REDACTED]\n',
+      truncated: false,
+    })
+    const cmd2 = events.find((e) => e.type === 'tool' && e.id === 'cmd-2')
+    expect(cmd2).not.toHaveProperty('output')
+    expect(lines.join('')).not.toContain('chunked-secret')
+    expect(lines.join('')).not.toContain('shouldBeIgnoredBecauseStreamed')
   })
 })

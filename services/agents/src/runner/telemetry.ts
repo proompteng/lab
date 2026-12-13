@@ -24,6 +24,7 @@ import { cacheHitRatio, startTrajectoryTrace, type TrajectoryRun } from './traje
 const HEARTBEAT_INTERVAL_MS = 30_000
 const TELEMETRY_PUT_TIMEOUT_MS = 8_000
 const MAX_DELTA_CHARS = 65_536
+const REDACT_LOOKAHEAD_CHARS = 4_096
 const LOOP_THRESHOLD = 3
 const MAX_TRACKED_TOOLS = 64
 const STEERING_POLL_FAILURES = 3
@@ -53,9 +54,60 @@ type Options = {
   write: (line: string) => void
 }
 
+const isCredentialDelimiter = (code: number) =>
+  code <= 0x20 || code === 0x22 || code === 0x27 || code === 0x3c || code === 0x3e || code === 0x5c
+
+// Redact only a bounded prefix so multi-MB tool output never causes unbounded regex scans
+// while still preventing credentials straddling the capture cutoff from escaping redaction.
+export const redactBoundedPrefix = (raw: string, limit: number): { text: string; truncated: boolean } => {
+  if (raw.length <= limit + REDACT_LOOKAHEAD_CHARS) {
+    const safe = redactCredentials(raw)
+    return {
+      text: safe.length > limit ? safe.slice(0, limit) : safe,
+      truncated: safe.length > limit,
+    }
+  }
+  const maxProbe = limit + REDACT_LOOKAHEAD_CHARS
+  const nextNewline = raw.indexOf('\n', limit)
+  let sliceEnd: number
+  if (nextNewline !== -1 && nextNewline < maxProbe) {
+    sliceEnd = nextNewline + 1
+  } else {
+    const prevNewline = raw.lastIndexOf('\n', limit - 1)
+    if (prevNewline !== -1) {
+      sliceEnd = prevNewline + 1
+    } else {
+      let delim = -1
+      for (let i = limit; i < maxProbe; i++) {
+        if (isCredentialDelimiter(raw.charCodeAt(i))) {
+          delim = i
+          break
+        }
+      }
+      if (delim !== -1) {
+        sliceEnd = delim
+      } else {
+        let prevDelim = -1
+        for (let i = limit - 1; i >= 0; i--) {
+          if (isCredentialDelimiter(raw.charCodeAt(i))) {
+            prevDelim = i + 1
+            break
+          }
+        }
+        sliceEnd = prevDelim !== -1 ? prevDelim : 0
+      }
+    }
+  }
+  const safe = redactCredentials(raw.slice(0, sliceEnd))
+  return {
+    text: safe.length > limit ? safe.slice(0, limit) : safe,
+    truncated: true,
+  }
+}
+
 const record = (value: unknown) => (isRecord(value) ? value : {})
 const text = (value: unknown, limit = 256) =>
-  typeof value === 'string' ? redactCredentials(value).slice(0, limit).toWellFormed() : ''
+  typeof value === 'string' ? redactBoundedPrefix(value, limit).text.toWellFormed() : ''
 const toolKind = (value: unknown): Tool['kind'] | null => {
   switch (value) {
     case 'commandExecution':
@@ -224,7 +276,10 @@ export const createRunnerTelemetry = (options: Options) => {
   const mcp = new Map<string, NonNullable<RunnerTelemetry['mcpTools']>[number]>()
   const recent: NonNullable<RunnerTelemetry['recentEvents']> = []
   const streamedOutput = new Set<string>()
-  const pending = new Map<string, { type: DeltaType; id: string; carry: string; skipLine: boolean }>()
+  const pending = new Map<
+    string,
+    { type: DeltaType; id: string; carryParts: string[]; carryLen: number; skipLine: boolean }
+  >()
   let inFlight: Promise<void> | undefined
   let timer: ReturnType<typeof setInterval> | undefined
   let completion: Promise<RunnerTelemetry> | undefined
@@ -272,11 +327,18 @@ export const createRunnerTelemetry = (options: Options) => {
       trajectory: trajectorySummary(),
       ...(traceId ? { traceId } : {}),
     })
-  const runLabels = options.run ? { agent_run: options.run.name, provider: options.run.provider } : {}
+  const runLabels = options.run
+    ? { agent_run: redactCredentials(options.run.name), provider: redactCredentials(options.run.provider) }
+    : {}
   const emit = (
     event: Record<string, unknown>,
     { ts = now().toISOString(), ...fields }: { ts?: string; trace_id?: string; level?: 'warn' } = {},
   ) => options.write(`${stringifyRunnerOutput({ ts, ...runLabels, ...fields, event })}\n`)
+  // Hot-path writer for events whose string fields are already redacted (delta / tool output).
+  const emitPreRedacted = (
+    event: Record<string, unknown>,
+    { ts = now().toISOString(), ...fields }: { ts?: string; trace_id?: string; level?: 'warn' } = {},
+  ) => options.write(`${JSON.stringify({ ts, ...runLabels, ...fields, event })}\n`)
   const remember = (type: 'reasoning' | 'tool', value: string) => {
     recent.push({ type, text: redactInspectionText(value).slice(0, 400), at: now().toISOString() })
     if (recent.length > 5) recent.shift()
@@ -289,42 +351,59 @@ export const createRunnerTelemetry = (options: Options) => {
     mcp.set(key, count)
   }
   const emitDelta = (type: DeltaType, id: string, value: string, truncated = false) => {
-    const safe = redactCredentials(value)
-    if (type === 'reasoning' && safe.trim()) remember('reasoning', safe.trim())
-    emit({
+    const bounded = redactBoundedPrefix(value, MAX_DELTA_CHARS)
+    if (type === 'reasoning' && bounded.text.trim()) remember('reasoning', bounded.text.trim())
+    emitPreRedacted({
       type,
       ...(type === 'output' ? { id } : {}),
-      delta: safe.slice(0, MAX_DELTA_CHARS),
-      truncated: truncated || safe.length > MAX_DELTA_CHARS,
+      delta: bounded.text,
+      truncated: truncated || bounded.truncated,
     })
   }
   const flushDeltas = (id?: string) => {
     for (const [key, delta] of pending) {
       if (id !== undefined && id !== delta.id) continue
-      if (delta.carry) emitDelta(delta.type, delta.id, delta.carry)
+      if (delta.carryLen > 0) emitDelta(delta.type, delta.id, delta.carryParts.join(''))
       pending.delete(key)
     }
   }
   const observeDelta = (type: DeltaType, id: string, value: string) => {
     // Credentials can span notifications. Emit complete lines, or the tail at item/turn completion.
     const key = `${type}:${id}`
-    const delta = pending.get(key) ?? { type, id, carry: '', skipLine: false }
+    const delta = pending.get(key) ?? { type, id, carryParts: [], carryLen: 0, skipLine: false }
     if (delta.skipLine) {
       const newline = value.indexOf('\n')
       if (newline === -1) return
       delta.skipLine = false
       value = value.slice(newline + 1)
     }
-    const combined = delta.carry + value
-    const end = combined.lastIndexOf('\n') + 1
-    if (end) emitDelta(type, id, combined.slice(0, end))
-    delta.carry = combined.slice(end)
-    if (delta.carry.length > MAX_DELTA_CHARS) {
-      emitDelta(type, id, '', true)
-      delta.carry = ''
-      delta.skipLine = true
+    const lastNewline = value.lastIndexOf('\n')
+    if (lastNewline !== -1) {
+      const head = value.slice(0, lastNewline + 1)
+      const complete = delta.carryLen > 0 ? (delta.carryParts.push(head), delta.carryParts.join('')) : head
+      delta.carryParts.length = 0
+      delta.carryLen = 0
+      emitDelta(type, id, complete)
+      const tail = value.slice(lastNewline + 1)
+      if (tail.length > MAX_DELTA_CHARS) {
+        emitDelta(type, id, '', true)
+        delta.skipLine = true
+      } else if (tail.length > 0) {
+        delta.carryParts.push(tail)
+        delta.carryLen = tail.length
+      }
+    } else if (value.length > 0) {
+      if (delta.carryLen + value.length > MAX_DELTA_CHARS) {
+        emitDelta(type, id, '', true)
+        delta.carryParts.length = 0
+        delta.carryLen = 0
+        delta.skipLine = true
+      } else {
+        delta.carryParts.push(value)
+        delta.carryLen += value.length
+      }
     }
-    if (delta.carry || delta.skipLine) pending.set(key, delta)
+    if (delta.carryLen > 0 || delta.skipLine) pending.set(key, delta)
     else pending.delete(key)
   }
   const recordPublishError = (error: unknown) => {
@@ -404,10 +483,18 @@ export const createRunnerTelemetry = (options: Options) => {
   const observe = ({ method, params: raw, inferredTurn }: Notification) => {
     if (completion) return
     const params = record(raw)
-    const thread = text(params.threadId) || text(record(params.thread).id)
+    const rawThread = typeof params.threadId === 'string' ? params.threadId : ''
+    const thread =
+      rawThread && rawThread === current.threadId
+        ? current.threadId
+        : rawThread
+          ? text(rawThread)
+          : text(record(params.thread).id)
     if (thread && current.threadId && thread !== current.threadId) return
     if (thread) current.threadId = thread
-    const turn = text(params.turnId) || text(record(params.turn).id)
+    const rawTurn = typeof params.turnId === 'string' ? params.turnId : ''
+    const turn =
+      rawTurn && rawTurn === current.turnId ? current.turnId : rawTurn ? text(rawTurn) : text(record(params.turn).id)
     if (turn) current.turnId = turn
     if (inferredTurn && turn && !inferredTurns.has(turn)) {
       inferredTurns.add(turn)
@@ -544,10 +631,13 @@ export const createRunnerTelemetry = (options: Options) => {
           }
         }
         remember('tool', `${started ? 'Started' : failed ? 'Failed' : 'Completed'} ${label}`)
-        const output = typeof item.aggregatedOutput === 'string' ? redactCredentials(item.aggregatedOutput) : ''
+        const boundedOutput =
+          !streamedOutput.has(id) && typeof item.aggregatedOutput === 'string' && item.aggregatedOutput.length > 0
+            ? redactBoundedPrefix(item.aggregatedOutput, MAX_DELTA_CHARS)
+            : null
         const durationMs =
           typeof item.durationMs === 'number' ? item.durationMs : started ? undefined : measuredDurationMs
-        emit({
+        emitPreRedacted({
           type: 'tool',
           id,
           kind,
@@ -557,8 +647,8 @@ export const createRunnerTelemetry = (options: Options) => {
           ...(failed ? { failed: true } : {}),
           ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
-          ...(output && !streamedOutput.has(id)
-            ? { output: output.slice(0, MAX_DELTA_CHARS), outputTruncated: output.length > MAX_DELTA_CHARS }
+          ...(boundedOutput && (boundedOutput.text || boundedOutput.truncated)
+            ? { output: boundedOutput.text, outputTruncated: boundedOutput.truncated }
             : {}),
         })
         break
