@@ -142,6 +142,7 @@ const stubObservationRuntime = (
   probeProtection: async () => undefined,
   recordNotification: async () => ({ covered: false }),
   isNotificationCovered: async () => false,
+  isSourceNotificationCovered: async () => false,
   isActivityHeartbeatCovered: async () => false,
   project: () => Promise.reject(new Error('Unexpected projection')),
   invalidate: async () => undefined,
@@ -324,6 +325,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
       },
       recordNotification: async () => ({ covered: false }),
       isNotificationCovered: async () => false,
+      isSourceNotificationCovered: async () => false,
       isActivityHeartbeatCovered: async () => false,
       project: async (_signal, eventId) => ({
         _tag: 'ReconcileRequired',
@@ -793,6 +795,335 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           expect(invalidations).toBe(1)
           expect(yield* json(`${ingress}/ActivityHandoverBridge/status`, {})).toMatchObject({
             lastSnapshotHash: '2'.padStart(64, '0'),
+            captureScheduled: false,
+          })
+        }).pipe(Effect.timeout('25 seconds')),
+      ),
+    )
+  }, 30_000)
+
+  test('queued source notification and heartbeat avoid redundant invalidation under always-replay while reconnect and activity ingest reconcile', async () => {
+    const { admin, ingress } = localTargets()
+    const overlapIdentity = Result.getOrThrow(
+      makeBrokerIdentity({
+        schemaVersion: 'bayn.broker-identity.v2',
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        accountId: randomUUID(),
+      }),
+    )
+    const overlapConfig = { ...config, controllerKey: overlapIdentity.identityHash }
+    const overlapConnection = { ...connection, identity: overlapIdentity }
+    const clock = Clock.Clock.defaultValue()
+    const cursorId = '00000000000000000000000001'
+    const completionHash = sha256('source-overlap-range')
+    const evidenceFor = (sessionId: string, requestId: string) =>
+      brokerActivitySessionEvidence({ sourceRevision, cursor: cursorId, completionHash, sessionId, requestId })
+    let currentCursor = cursorId
+    const cursorState = () => ({
+      cursor: currentCursor,
+      caughtUp: true,
+      replayFromId: '00000000000000000000000000',
+      replayUntilId: cursorId,
+      completionHash,
+      fillFeeComplete: true,
+      sourceRevision,
+    })
+    const at = new Date(clock.currentTimeMillisUnsafe()).toISOString()
+    const signedSessionReady = (sessionId: string) => {
+      const eventId = sha256(`${overlapIdentity.identityHash}\n${sessionId}\nready`)
+      const encoded = JSON.stringify({
+        _tag: 'SessionReady',
+        schemaVersion: brokerNotificationVersion,
+        eventId,
+        receivedAt: at,
+        session: {
+          identityHash: overlapIdentity.identityHash,
+          accountId: overlapIdentity.accountId,
+          environment: BrokerEnvironment.Sandbox,
+          credentialHash: sha256(reference.keyId),
+          sessionId,
+          sourceRevision,
+          verifiedAt: at,
+          authenticatedAt: at,
+          subscribedAt: at,
+        },
+      })
+      return {
+        eventId,
+        signed: {
+          schemaVersion: 'bayn.signed-broker-notification.v1',
+          message: encoded,
+          signature: createHmac('sha256', reference.secret)
+            .update(`${brokerNotificationVersion}\n${encoded}`)
+            .digest('hex'),
+        },
+      }
+    }
+    const signedHeartbeat = (sessionId: string, requestId: string) => {
+      const heartbeat: BrokerActivityHeartbeat = {
+        _tag: 'Heartbeat',
+        schemaVersion: brokerActivityVersion,
+        eventId: sha256(`${overlapIdentity.identityHash}\nactivity-heartbeat\n${sessionId}\n${cursorId}\n${at}`),
+        session: {
+          identityHash: overlapIdentity.identityHash,
+          accountId: overlapIdentity.accountId,
+          environment: BrokerEnvironment.Sandbox,
+          credentialHash: sha256(reference.keyId),
+          sessionId,
+          sourceRevision,
+          verifiedAt: at,
+          connectedAt: at,
+          requestId,
+        },
+        receivedAt: at,
+        cursor: cursorId,
+      }
+      const encoded = JSON.stringify(heartbeat)
+      return {
+        eventId: heartbeat.eventId,
+        signed: {
+          schemaVersion: 'bayn.signed-broker-activity.v1',
+          message: encoded,
+          signature: createHmac('sha256', reference.secret)
+            .update(`${brokerActivityVersion}\n${encoded}`)
+            .digest('hex'),
+        },
+      }
+    }
+    const liveActivitySourceId = '00000000000000000000000002'
+    const liveActivityRefId = '00000000-0000-4000-8000-000000000002'
+    const liveActivityJson = JSON.stringify({
+      account_id: overlapIdentity.accountId,
+      event_id: liveActivitySourceId,
+      ref_id: liveActivityRefId,
+      activity_type: 'INT',
+    })
+    const liveActivityHash = sha256(liveActivityJson)
+    const liveActivity: BrokerActivityEvent = {
+      _tag: 'Event',
+      schemaVersion: brokerActivityVersion,
+      eventId: sha256(`${overlapIdentity.identityHash}\nactivity\n${liveActivitySourceId}\n${liveActivityHash}`),
+      sourceEventId: liveActivitySourceId,
+      contentHash: liveActivityHash,
+      refId: liveActivityRefId,
+      activityType: 'INT',
+      activityJson: liveActivityJson,
+      receivedAt: at,
+      session: {
+        identityHash: overlapIdentity.identityHash,
+        accountId: overlapIdentity.accountId,
+        environment: BrokerEnvironment.Sandbox,
+        credentialHash: sha256(reference.keyId),
+        sessionId: 'overlap-act-session-1',
+        sourceRevision,
+        verifiedAt: at,
+        connectedAt: at,
+        requestId: 'overlap-act-request-1',
+      },
+    }
+    const liveActivityMessage = JSON.stringify(liveActivity)
+    const signedLiveActivity = {
+      eventId: liveActivity.eventId,
+      signed: {
+        schemaVersion: 'bayn.signed-broker-activity.v1',
+        message: liveActivityMessage,
+        signature: createHmac('sha256', reference.secret)
+          .update(`${brokerActivityVersion}\n${liveActivityMessage}`)
+          .digest('hex'),
+      },
+    }
+
+    const initialNotif = signedSessionReady('overlap-source-session-1')
+    const reconnectNotif = signedSessionReady('overlap-source-session-2')
+    const initialHb = signedHeartbeat('overlap-act-session-1', 'overlap-act-request-1')
+
+    let seq = 0
+    let available = false
+    let notificationFenceSeq = 0
+    const recordedNotifications = new Map<string, number>()
+    let activeSession: { sessionId: string; requestId: string } | undefined
+    let published: { snapshotHash: string; activityEvidence?: string } | undefined
+    const pollStarted = Promise.withResolvers<void>()
+    const sourceReconcileQueued = Promise.withResolvers<void>()
+    const heartbeatArrived = Promise.withResolvers<void>()
+    let captures = 0
+    let invalidations = 0
+    let sourceCoverageChecks = 0
+    let heartbeatCoverageChecks = 0
+
+    const activityRuntime: BrokerActivityRuntime = {
+      verify: (candidate, nowMs) => verifyBrokerActivity(candidate, overlapConnection, nowMs),
+      cursor: async () => cursorState(),
+      record: async (_signal, ev) => {
+        available = false
+        currentCursor = ev.sourceEventId
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            ...cursorState(),
+            accepted: true,
+            eventId: ev.eventId,
+            replayed: false,
+            projection: 'CanonicalOnly',
+            projectionContract: brokerActivityProjectionContract,
+          },
+        }
+      },
+      completeCatchup: () => Promise.reject(new Error('Unexpected activity catchup')),
+      heartbeat: async (_signal, hb) => {
+        const activated =
+          activeSession?.sessionId !== hb.session.sessionId || activeSession?.requestId !== hb.session.requestId
+        activeSession = { sessionId: hb.session.sessionId, requestId: hb.session.requestId }
+        if (hb.session.sessionId === 'overlap-act-session-1') heartbeatArrived.resolve()
+        return { _tag: 'Accepted', receipt: { ...cursorState(), activated } }
+      },
+    }
+    const observationRuntime = stubObservationRuntime(overlapConnection, {
+      recordNotification: async (_signal, notification) => {
+        if (!recordedNotifications.has(notification.eventId)) recordedNotifications.set(notification.eventId, ++seq)
+        const recorded = recordedNotifications.get(notification.eventId)!
+        const covered = available && notificationFenceSeq >= recorded
+        if (!covered) available = false
+        return { covered }
+      },
+      isNotificationCovered: async (_signal, eventId) => {
+        const recorded = recordedNotifications.get(eventId)
+        const covered = recorded !== undefined && available && notificationFenceSeq >= recorded
+        if (eventId === initialNotif.eventId && !covered) sourceReconcileQueued.resolve()
+        return covered
+      },
+      isSourceNotificationCovered: async (_signal, snapshotHash, eventId) => {
+        sourceCoverageChecks += 1
+        const recorded = recordedNotifications.get(eventId)
+        if (recorded === undefined || !available || published?.snapshotHash !== snapshotHash) return false
+        if (notificationFenceSeq < recorded) return false
+        for (const value of recordedNotifications.values()) if (value > notificationFenceSeq) return false
+        return true
+      },
+      isActivityHeartbeatCovered: async (_signal, snapshotHash, activityEvidence) => {
+        heartbeatCoverageChecks += 1
+        return (
+          available &&
+          activeSession !== undefined &&
+          published?.snapshotHash === snapshotHash &&
+          published.activityEvidence === activityEvidence &&
+          evidenceFor(activeSession.sessionId, activeSession.requestId) === activityEvidence
+        )
+      },
+      project: async (_signal, eventId) => ({
+        _tag: 'ReconcileRequired',
+        eventId,
+        observedAt: at,
+        reason: BrokerStreamReconciliationReason.SessionBoundary,
+      }),
+      invalidate: async () => {
+        invalidations += 1
+        available = false
+        published = undefined
+      },
+      poll: async (_signal, reservation) => {
+        if (reservation.handoff === true) {
+          pollStarted.resolve()
+          await Promise.all([sourceReconcileQueued.promise, heartbeatArrived.promise])
+          await new Promise((resolve) => setTimeout(resolve, 150))
+        }
+        const claimSeq = ++seq
+        captures += 1
+        const now = clock.currentTimeMillisUnsafe()
+        const snapshotHash = captures.toString(16).padStart(64, '0')
+        const activityEvidence =
+          activeSession === undefined ? undefined : evidenceFor(activeSession.sessionId, activeSession.requestId)
+        available = true
+        notificationFenceSeq = claimSeq
+        published = { snapshotHash, ...(activityEvidence === undefined ? {} : { activityEvidence }) }
+        return {
+          poll: {
+            _tag: 'Published',
+            snapshotHash,
+            observedAt: new Date(now).toISOString(),
+            ...(activityEvidence === undefined ? {} : { activityEvidence }),
+            nextPollNotBeforeMs: 0,
+          },
+          startedAtMs: now,
+          completedAtMs: now,
+        }
+      },
+    })
+    const callObservation = (ctx: restate.Context, method: 'activate' | 'status', parameter: unknown) =>
+      ctx.genericCall({
+        service: 'BaynBrokerObservations',
+        method,
+        key: overlapConfig.controllerKey,
+        parameter,
+        inputSerde: brokerObservationJsonSerde,
+        outputSerde: brokerObservationJsonSerde,
+      })
+    const bridge = alwaysReplay(
+      restate.service({
+        name: 'SourceOverlapBridge',
+        handlers: {
+          activate: (ctx: restate.Context) => callObservation(ctx, 'activate', { sourceRevision }),
+          status: (ctx: restate.Context) => callObservation(ctx, 'status', {}),
+        },
+      }),
+    )
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* deployRestate(admin, [
+            alwaysReplay(makeBaynBrokerActivities(overlapConfig, activityRuntime)),
+            alwaysReplay(makeBaynBrokerObservations(overlapConfig, observationRuntime)),
+            alwaysReplay(makeBaynBrokerSourceProjector(overlapConfig, observationRuntime)),
+            bridge,
+            wakeReceiver(),
+          ])
+
+          const activationFiber = yield* json(`${ingress}/SourceOverlapBridge/activate`, {}).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          )
+          yield* Effect.promise(() => pollStarted.promise)
+
+          // First enqueue source-projector reconcile behind activate, then heartbeat reconcile behind it.
+          yield* json(`${ingress}/BaynBrokerObservations/${overlapConfig.controllerKey}/notify`, initialNotif.signed)
+          yield* Effect.promise(() => sourceReconcileQueued.promise)
+          yield* Effect.sleep('100 millis')
+          yield* json(`${ingress}/BaynBrokerActivities/${overlapConfig.controllerKey}/heartbeat`, initialHb.signed, {
+            'idempotency-key': initialHb.eventId,
+          })
+
+          expect(yield* Fiber.join(activationFiber)).toMatchObject({
+            lastSnapshotHash: '1'.padStart(64, '0'),
+            captureScheduled: false,
+          })
+
+          yield* waitFor(() => Effect.sync(() => sourceCoverageChecks >= 1 && heartbeatCoverageChecks >= 1))
+          yield* Effect.sleep('300 millis')
+          expect({ invalidations, captures }).toEqual({ invalidations: 0, captures: 1 })
+          expect(yield* json(`${ingress}/SourceOverlapBridge/status`, {})).toMatchObject({
+            lastSnapshotHash: '1'.padStart(64, '0'),
+            captureScheduled: false,
+          })
+
+          // Reconnect notification after publication fails closed and reconciles once.
+          yield* json(`${ingress}/BaynBrokerObservations/${overlapConfig.controllerKey}/notify`, reconnectNotif.signed)
+          yield* waitFor(() => Effect.sync(() => captures === 2))
+          expect(invalidations).toBe(1)
+          expect(yield* json(`${ingress}/SourceOverlapBridge/status`, {})).toMatchObject({
+            lastSnapshotHash: '2'.padStart(64, '0'),
+            captureScheduled: false,
+          })
+
+          // Live activity ingest (absent from broker_source_events) fails closed and reconciles once.
+          yield* json(
+            `${ingress}/BaynBrokerActivities/${overlapConfig.controllerKey}/ingest`,
+            signedLiveActivity.signed,
+            { 'idempotency-key': signedLiveActivity.eventId },
+          )
+          yield* waitFor(() => Effect.sync(() => captures === 3))
+          expect(invalidations).toBe(2)
+          expect(yield* json(`${ingress}/SourceOverlapBridge/status`, {})).toMatchObject({
+            lastSnapshotHash: '3'.padStart(64, '0'),
             captureScheduled: false,
           })
         }).pipe(Effect.timeout('25 seconds')),
