@@ -192,10 +192,19 @@ def _matches_local(r: ExperimentRecord, family: str | None, required: set[str], 
 
 
 def _load_registry_experiments(connection: Any | None = None) -> dict[str, Any]:
+    from psycopg import Error as DatabaseError
+
     from bayn_research.experiments.store import load_experiments
 
+    try:
+        loaded = load_experiments(connection=connection)
+    except DatabaseError:
+        raise RuntimeError(
+            "registry query failed; verify BAYN_RESEARCH_DATABASE_URL, read access, and public.research_experiments"
+        ) from None
+
     records: dict[str, Any] = {}
-    for row in load_experiments(connection=connection):
+    for row in loaded:
         if records.setdefault(row.experiment_id, row) != row:
             raise ValueError(f"conflicting experiment ID in public.research_experiments: {row.experiment_id}")
     return records
@@ -318,6 +327,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 print(entry.model_dump_json())
     except (OSError, ValueError) as exc:
         parser.exit(1, f"bayn-falsifications: {exc}\n")
+    except RuntimeError:
+        parser.exit(
+            1,
+            "bayn-falsifications: registry query failed; verify BAYN_RESEARCH_DATABASE_URL, read access, "
+            "and public.research_experiments\n",
+        )
 
 
 if __name__ == "__main__":

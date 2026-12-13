@@ -602,12 +602,24 @@ def test_registry_seed_provenance_ordering_text_and_errors(tmp_path, monkeypatch
             "source": "public.research_experiments",
         }
     ]
+    from psycopg import OperationalError
+
     monkeypatch.setattr(
         "bayn_research.experiments.store.load_experiments",
-        lambda **_kw: (_ for _ in ()).throw(RuntimeError("db down")),
+        lambda **_kw: (_ for _ in ()).throw(OperationalError("synthetic-internal-detail")),
     )
-    with pytest.raises(RuntimeError, match="db down"):
+    with pytest.raises(RuntimeError, match="registry query failed") as db_err:
         query_prior_outcomes(path=path, include_registry=True)
+    assert "synthetic-internal-detail" not in str(db_err.value)
+    assert db_err.value.__cause__ is None and db_err.value.__suppress_context__
+
+    with pytest.raises(SystemExit) as cli_err:
+        main(["--ledger", str(path), "--include-registry"])
+    assert cli_err.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "registry query failed" in captured.err
+    assert "synthetic-internal-detail" not in captured.err
 
 
 @pytest.mark.parametrize(
