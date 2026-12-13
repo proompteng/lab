@@ -8,13 +8,10 @@ Complete the requested change, prove it at the requested boundary, and stop.
 - Start new work on a `codex/` branch from fresh `origin/main` without overwriting unrelated local changes.
 - Requests to build, change, fix, or ship authorize implementation, local validation, commit, push, PR, CI/review fixes,
   and merge after required gates pass. Ask before expanding scope, destructive actions, purchases, or changes to
-  credential identity, destinations, or permissions, subject to the emergency exception below.
-- During an active outage, a request to restore service authorizes immediate recovery without further approval.
-  This includes rerouting to verified current endpoints of the same service, temporary operational overrides,
-  and offline filesystem repair after verifying ownership, isolating writers, and retaining a rollback snapshot.
-  Restore normal controls, verify service through the client path, and report changes and remaining risks.
-  The exception excludes unrelated work, purchases, changes to credentials or permissions, and irreversible
-  data loss. Normal releases still follow the release boundary below.
+  credential identity, destinations, or permissions.
+- During an outage, a recovery request preauthorizes temporary overrides, routing to verified endpoints of the
+  same service, and offline repairs after confirming ownership, isolating writers, and taking a rollback snapshot.
+  Restore controls, verify client access, and report changes and risks. All other approval rules still apply.
 - Keep all run output (dumps, datasets, logs, reports) outside the checkout. Store retained output in private artifact
   storage, verify SHA-256 on readback, and commit only the URI and digest.
 - Stage explicit owned paths (never `git add -A` in a dirty checkout). Do not post `@codex review` or poll CI/review
