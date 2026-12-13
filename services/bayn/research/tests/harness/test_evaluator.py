@@ -219,6 +219,15 @@ def test_cuda_never_claimed_on_cpu():
         verify_cuda_device("cpu")
 
 
+def test_cuda_namespace_alone_does_not_prove_a_cuda_build(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "arange", lambda *a, **kw: pytest.fail("unverified accelerator"))
+    with pytest.raises(RuntimeError, match="no CPU fallback"):
+        verify_cuda_device()
+
+
 def test_torch_matrix_kernel_parity_on_cpu():
     torch = pytest.importorskip("torch")
     c, b, kw = family()

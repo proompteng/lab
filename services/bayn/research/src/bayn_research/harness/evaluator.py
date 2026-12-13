@@ -96,7 +96,7 @@ def verify_cuda_device(device: str = "cuda") -> str:
     except ImportError as exc:
         raise RuntimeError("PyTorch CUDA required") from exc
     target = torch.device(device)
-    if target.type != "cuda" or not torch.cuda.is_available():
+    if target.type != "cuda" or not torch.version.cuda or not torch.cuda.is_available():
         raise RuntimeError("CUDA device required; no CPU fallback")
     x = torch.arange(4, dtype=torch.float64, device=target).reshape(2, 2)
     result = x @ x.T
