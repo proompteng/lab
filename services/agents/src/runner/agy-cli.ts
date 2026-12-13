@@ -973,15 +973,36 @@ ${continuation}`
         const artifacts = outputArtifacts.filter((artifact) => (artifact.name === 'runner-log') === isLog)
         if (artifacts.length === 0) return
         uploadSignal.throwIfAborted()
-        const uploaded = await waitWithSignal(upload(artifacts, { env: baseEnv, signal: uploadSignal }), uploadSignal)
+        const uploaded = await waitWithSignal(
+          upload(artifacts, {
+            env: baseEnv,
+            signal: uploadSignal,
+            now,
+            ...(isLog && logPath ? { boundedTailLogPath: logPath } : {}),
+          }),
+          uploadSignal,
+        )
         outputArtifacts = outputArtifacts.map(
           (artifact) => uploaded.find((retained) => retained.name === artifact.name) ?? artifact,
         )
       }
-      await uploadMatching(true, signal)
-      if (exitCode === 0 && !options.abortSignal?.aborted) {
-        await uploadMatching(false, options.abortSignal ?? signal)
+      let logUploadError: unknown
+      try {
+        await uploadMatching(true, signal)
+      } catch (error) {
+        logUploadError = error
       }
+      if (exitCode === 0 && !options.abortSignal?.aborted) {
+        try {
+          await uploadMatching(false, options.abortSignal ?? signal)
+        } catch (artifactError) {
+          if (logUploadError) {
+            throw new Error(`${runnerErrorMessage(logUploadError)}; ${runnerErrorMessage(artifactError)}`)
+          }
+          throw artifactError
+        }
+      }
+      if (logUploadError) throw logUploadError
     }
     // Queue the terminal heartbeat in the log before closing it, then flush both in parallel.
     const [finalTelemetry] = await Promise.all([

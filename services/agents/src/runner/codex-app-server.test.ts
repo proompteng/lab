@@ -2022,6 +2022,71 @@ describe('codex app-server runner adapter', () => {
     expect(String(status.error)).toContain('s3 unavailable')
   })
 
+  it('still uploads declared output artifacts when runner-log upload fails and restricts bounded tail upload to runner-log', async () => {
+    const { dir, runPath, statusPath, logPath } = await makeRunFiles()
+    const resultPath = join(dir, 'result.json')
+    await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'upload artifact' } })}\n`, 'utf8')
+
+    const stream = async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
+      yield { type: 'message', delta: 'done' }
+      return makeTurn('completed')
+    }
+    const calls: Array<{ names: string[]; boundedTailLogPath?: string }> = []
+    const uploadArtifacts = vi.fn(
+      async (artifacts: Array<{ name: string; key?: string }>, opts?: { boundedTailLogPath?: string }) => {
+        calls.push({ names: artifacts.map((a) => a.name), boundedTailLogPath: opts?.boundedTailLogPath })
+        if (artifacts.some((a) => a.name === 'runner-log')) {
+          throw new Error('runner-log upload failed: HTTP 503')
+        }
+        return artifacts.map((a) => ({ ...a, url: `s3://agents-artifacts/${a.key ?? a.name}` }))
+      },
+    )
+
+    await expect(
+      runCodexAppServerAdapter(
+        {
+          provider: 'codex-runner',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, resultPath, logPath },
+          providerSpec: {
+            outputArtifacts: [
+              { name: 'runner-result', path: resultPath, key: 'runs/run-1/result.json' },
+              { name: 'runner-log', path: logPath },
+              { name: 'codex-artifact', path: '/workspace/artifact.json', key: 'runs/run-1/artifact.json' },
+            ],
+          },
+        },
+        { prompt: NORMALIZED_PROMPT },
+        {
+          createClient: () => ({
+            runTurnStream: async () => ({
+              stream: stream(),
+              turnId: 'turn-artifact',
+              threadId: 'thread-artifact',
+            }),
+          }),
+          uploadArtifacts,
+        },
+      ),
+    ).rejects.toBeInstanceOf(CodexRunnerArtifactError)
+
+    expect(calls).toEqual([
+      { names: ['runner-log'], boundedTailLogPath: logPath },
+      { names: ['runner-result', 'codex-artifact'], boundedTailLogPath: undefined },
+    ])
+    const status = JSON.parse(await readFile(statusPath, 'utf8')) as {
+      status: string
+      exitCode: number
+      error?: string
+      artifacts?: { outputArtifacts?: Array<{ name: string; url?: string }> }
+    }
+    expect(status).toMatchObject({ status: 'failed', exitCode: 1 })
+    expect(status.error).toContain('runner-log upload failed: HTTP 503')
+    expect(status.artifacts?.outputArtifacts).toContainEqual(
+      expect.objectContaining({ name: 'codex-artifact', url: 's3://agents-artifacts/runs/run-1/artifact.json' }),
+    )
+  })
+
   it('marks app-server interrupted final turns as cancelled without sending a second interrupt', async () => {
     const { runPath, statusPath } = await makeRunFiles()
     await writeFile(runPath, `${JSON.stringify({ implementation: { text: 'server interrupts' } })}\n`, 'utf8')

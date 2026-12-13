@@ -23,6 +23,16 @@ import type { AgentProviderOutputArtifact } from './spec'
 const RUNNER_UPLOAD_TIMEOUT_MS = 30_000
 const MAX_RUNNER_UPLOAD_429_RETRIES = 20
 const READ_GROWTH_CHUNK_BYTES = 64 * 1024
+const LOG_TAIL_MARKER_RESERVE_BYTES = 384
+
+export type RunnerArtifactUploadOptions = ArtifactUploadOptions & {
+  /**
+   * Exact path of the runner-generated `runner-log` file eligible for bounded line-aligned
+   * tail upload if the local log exceeds `MAX_RUNNER_ARTIFACT_BYTES`. All other artifacts
+   * retain strict full-file byte fidelity and fail closed when oversized.
+   */
+  boundedTailLogPath?: string
+}
 
 const normalizeNonEmpty = (value: string | undefined | null) => value?.trim() || null
 
@@ -91,7 +101,78 @@ const readBoundedHandle = async (
   return merged
 }
 
-const readStagedArtifactFile = async (filePath: string, signal?: AbortSignal) => {
+const readBoundedLogTail = async (
+  handle: Awaited<ReturnType<typeof open>>,
+  totalBytes: number,
+  now: () => Date,
+  signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> => {
+  const buffer = new Uint8Array(MAX_RUNNER_ARTIFACT_BYTES)
+  const tailCapacity = MAX_RUNNER_ARTIFACT_BYTES - LOG_TAIL_MARKER_RESERVE_BYTES
+  const readStart = Math.max(0, totalBytes - tailCapacity)
+  let totalRead = 0
+  while (totalRead < tailCapacity) {
+    signal?.throwIfAborted()
+    const { bytesRead } = await handle.read(
+      buffer,
+      LOG_TAIL_MARKER_RESERVE_BYTES + totalRead,
+      tailCapacity - totalRead,
+      readStart + totalRead,
+    )
+    if (bytesRead === 0) break
+    totalRead += bytesRead
+  }
+
+  const dataStart = LOG_TAIL_MARKER_RESERVE_BYTES
+  const dataEnd = dataStart + totalRead
+  if (readStart === 0) {
+    buffer.copyWithin(0, dataStart, dataEnd)
+    return buffer.subarray(0, totalRead)
+  }
+
+  // Align on the first newline byte (0x0a never appears inside a UTF-8 continuation sequence)
+  // so retained JSONL starts on both a valid UTF-8 boundary and a complete event line.
+  let firstNewline = -1
+  for (let i = dataStart; i < dataEnd; i++) {
+    if (buffer[i] === 0x0a) {
+      firstNewline = i
+      break
+    }
+  }
+  const tailStart = firstNewline !== -1 ? firstNewline + 1 : dataEnd
+  const retainedBytes = dataEnd - tailStart
+  const omittedBytes = readStart + (tailStart - dataStart)
+  const marker = Buffer.from(
+    `${JSON.stringify({
+      ts: now().toISOString(),
+      component: 'agent-runner',
+      event: {
+        type: 'runner_log_truncated',
+        totalBytes,
+        omittedBytes,
+        retainedBytes,
+        maxBytes: MAX_RUNNER_ARTIFACT_BYTES,
+      },
+    })}\n`,
+    'utf8',
+  )
+  if (marker.byteLength > LOG_TAIL_MARKER_RESERVE_BYTES) {
+    throw new Error('runner log truncation marker exceeds reserved byte budget')
+  }
+  const bodyStart = tailStart - marker.byteLength
+  buffer.set(marker, bodyStart)
+  const bodyLength = dataEnd - bodyStart
+  if (bodyStart > 0) {
+    buffer.copyWithin(0, bodyStart, dataEnd)
+  }
+  return buffer.subarray(0, bodyLength)
+}
+
+const readStagedArtifactFile = async (
+  filePath: string,
+  options: { signal?: AbortSignal; allowBoundedTail?: boolean; now: () => Date },
+) => {
+  const { signal, allowBoundedTail = false, now } = options
   signal?.throwIfAborted()
   if (!isSafeArtifactStagingPath(filePath)) {
     throw new Error(`artifact staging path is not allowed: ${filePath}`)
@@ -116,10 +197,15 @@ const readStagedArtifactFile = async (filePath: string, signal?: AbortSignal) =>
     if (stats.dev !== linkStats.dev || stats.ino !== linkStats.ino) {
       throw new Error(`artifact staging file changed while opening: ${filePath}`)
     }
+    let body: Uint8Array<ArrayBuffer>
     if (stats.size > MAX_RUNNER_ARTIFACT_BYTES) {
-      throw new Error(`artifact exceeds maximum size of ${MAX_RUNNER_ARTIFACT_BYTES} bytes: ${filePath}`)
+      if (!allowBoundedTail) {
+        throw new Error(`artifact exceeds maximum size of ${MAX_RUNNER_ARTIFACT_BYTES} bytes: ${filePath}`)
+      }
+      body = await readBoundedLogTail(handle, stats.size, now, signal)
+    } else {
+      body = await readBoundedHandle(handle, stats.size, filePath, signal)
     }
-    const body = await readBoundedHandle(handle, stats.size, filePath, signal)
     const sha256 = createHash('sha256').update(body).digest('hex')
     return { body, sha256 }
   } finally {
@@ -141,8 +227,9 @@ const uploadViaRunnerTransport = async (
   artifacts: AgentProviderOutputArtifact[],
   transport: RunnerArtifactTransportConfig,
   fetchImpl: typeof fetch,
-  signal?: AbortSignal,
+  options: { signal?: AbortSignal; boundedTailLogPath?: string; now: () => Date },
 ): Promise<AgentProviderOutputArtifact[]> => {
+  const { signal, boundedTailLogPath, now } = options
   const uploaded: AgentProviderOutputArtifact[] = []
   for (const artifact of artifacts) {
     signal?.throwIfAborted()
@@ -155,7 +242,9 @@ const uploadViaRunnerTransport = async (
     if (!path) {
       throw new Error(`outputArtifact ${artifact.name} declares key ${key} but no path`)
     }
-    const { body, sha256 } = await readStagedArtifactFile(path, signal)
+    const allowBoundedTail =
+      artifact.name === 'runner-log' && Boolean(boundedTailLogPath) && path === boundedTailLogPath
+    const { body, sha256 } = await readStagedArtifactFile(path, { signal, allowBoundedTail, now })
     const timeout = AbortSignal.timeout(RUNNER_UPLOAD_TIMEOUT_MS)
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout
     const uploadUrl = new URL(
@@ -224,7 +313,7 @@ const uploadViaRunnerTransport = async (
 
 export const uploadOutputArtifacts = async (
   artifacts: AgentProviderOutputArtifact[],
-  options: ArtifactUploadOptions = {},
+  options: RunnerArtifactUploadOptions = {},
 ): Promise<AgentProviderOutputArtifact[]> => {
   if (artifacts.length === 0) return []
   const keyed = artifacts.filter((artifact) => normalizeNonEmpty(artifact.key))
@@ -232,24 +321,29 @@ export const uploadOutputArtifacts = async (
 
   const env = options.env ?? process.env
   const fetchImpl = options.fetch ?? fetch
+  const now = options.now ?? (() => new Date())
   const transport = resolveRunnerArtifactTransportConfig(env)
+  const transportOptions = {
+    signal: options.signal,
+    boundedTailLogPath: normalizeNonEmpty(options.boundedTailLogPath) ?? undefined,
+    now,
+  }
   let config: ReturnType<typeof resolveArtifactUploadConfig> = null
   try {
     config = resolveArtifactUploadConfig(env)
   } catch (error) {
     if (error instanceof ArtifactUploadConfigurationError && error.missingCredentials && transport) {
-      return uploadViaRunnerTransport(artifacts, transport, fetchImpl, options.signal)
+      return uploadViaRunnerTransport(artifacts, transport, fetchImpl, transportOptions)
     }
     throw error
   }
   if (!config) {
     if (transport) {
-      return uploadViaRunnerTransport(artifacts, transport, fetchImpl, options.signal)
+      return uploadViaRunnerTransport(artifacts, transport, fetchImpl, transportOptions)
     }
     throw new Error('artifact upload is required for keyed outputArtifacts but no artifact storage config is set')
   }
 
-  const now = options.now ?? (() => new Date())
   const uploaded: AgentProviderOutputArtifact[] = []
   for (const artifact of artifacts) {
     options.signal?.throwIfAborted()

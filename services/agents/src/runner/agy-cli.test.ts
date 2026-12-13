@@ -639,4 +639,78 @@ emit({
     const stderrEvent = logEvents.find((event) => event?.type === 'stderr')
     expect(stderrEvent?.line?.length).toBeLessThanOrEqual(4096)
   })
+
+  it('still uploads declared output artifacts when runner-log upload fails while reporting the failure transparently', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-log-fail-handoff-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const proofPath = join(dir, 'proof.zip')
+    const fakeAgyPath = join(dir, 'fake-agy-ok')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Upload test' } }))
+    await writeFile(proofPath, 'zip-bytes', 'utf8')
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { readFileSync } from 'node:fs'
+readFileSync(0, 'utf8')
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-handoff', status: 'SUCCESS', response: 'DONE' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const uploadCalls: Array<{ names: string[]; boundedTailLogPath?: string }> = []
+    const uploadArtifacts = vi.fn(
+      async (artifacts: Array<{ name: string; key?: string }>, opts?: { boundedTailLogPath?: string }) => {
+        uploadCalls.push({
+          names: artifacts.map((a) => a.name),
+          boundedTailLogPath: opts?.boundedTailLogPath,
+        })
+        if (artifacts.some((a) => a.name === 'runner-log')) {
+          throw new Error('runner-log upload failed: HTTP 503')
+        }
+        return artifacts.map((a) => ({ ...a, url: `s3://agents-artifacts/${a.key ?? a.name}` }))
+      },
+    )
+
+    await expect(
+      runAgyCliAdapter(
+        {
+          provider: 'google',
+          payloads: { eventFilePath: runPath },
+          artifacts: { resultPath, statusPath, logPath },
+          providerSpec: {
+            outputArtifacts: [
+              { name: 'runner-result', path: resultPath, key: 'runs/test/result.json' },
+              { name: 'runner-log', path: logPath },
+              { name: 'proof', path: proofPath, key: 'runs/test/proof.zip' },
+            ],
+          },
+        },
+        { binaryPath: fakeAgyPath, cwd: dir, model: 'gemini-4-neon', adcAuth: false },
+        { uploadArtifacts, env: { PATH: process.env.PATH, HOME: join(dir, 'home') } },
+      ),
+    ).rejects.toThrow('runner-log upload failed: HTTP 503')
+
+    expect(uploadCalls).toEqual([
+      { names: ['runner-log'], boundedTailLogPath: logPath },
+      { names: ['runner-result', 'proof'], boundedTailLogPath: undefined },
+    ])
+    const status = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(status).toMatchObject({
+      status: 'failed',
+      exitCode: 1,
+      error: 'runner-log upload failed: HTTP 503',
+    })
+    expect(status.artifacts.outputArtifacts).toContainEqual(
+      expect.objectContaining({ name: 'proof', url: 's3://agents-artifacts/runs/test/proof.zip' }),
+    )
+    expect(status.artifacts.outputArtifacts).toContainEqual(
+      expect.objectContaining({ name: 'runner-result', url: 's3://agents-artifacts/runs/test/result.json' }),
+    )
+  })
 })

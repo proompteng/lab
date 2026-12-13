@@ -1725,18 +1725,36 @@ export const runCodexAppServerAdapter = async (
         const artifacts = state.outputArtifacts.filter((artifact) => (artifact.name === 'runner-log') === isLog)
         if (artifacts.length === 0) return
         uploadSignal.throwIfAborted()
-        const uploaded = await waitWithSignal(upload(artifacts, { signal: uploadSignal }), uploadSignal)
+        const uploaded = await waitWithSignal(
+          upload(artifacts, {
+            signal: uploadSignal,
+            now,
+            ...(isLog && logPath ? { boundedTailLogPath: logPath } : {}),
+          }),
+          uploadSignal,
+        )
         state.outputArtifacts = state.outputArtifacts.map(
           (artifact) => uploaded.find((retained) => retained.name === artifact.name) ?? artifact,
         )
       }
+      let logUploadError: unknown
       try {
         await uploadMatching(true, signal)
-        if (exitCode === 0 && !options.abortSignal?.aborted) {
-          await uploadMatching(false, options.abortSignal ?? signal)
-        }
       } catch (cause) {
-        return new CodexRunnerArtifactError({ operation: 'upload-output-artifacts', cause })
+        logUploadError = cause
+      }
+      if (exitCode === 0 && !options.abortSignal?.aborted) {
+        try {
+          await uploadMatching(false, options.abortSignal ?? signal)
+        } catch (cause) {
+          const combined = logUploadError
+            ? new Error(`${describeRunnerError(logUploadError)}; ${describeRunnerError(cause)}`)
+            : cause
+          return new CodexRunnerArtifactError({ operation: 'upload-output-artifacts', cause: combined })
+        }
+      }
+      if (logUploadError) {
+        return new CodexRunnerArtifactError({ operation: 'upload-output-artifacts', cause: logUploadError })
       }
     }
     // The terminal heartbeat is queued synchronously before closing the log for upload.
