@@ -5,6 +5,8 @@
 .header,
 .notice,
 .actions,
+.site h3,
+.live,
 .block h3 {
   display: flex;
   align-items: center;
@@ -98,7 +100,7 @@
 }
 .panel {
   z-index: 4001;
-  width: min(408px, calc(100vw - 32px));
+  width: min(432px, calc(100vw - 24px));
   max-height: calc(100dvh - 60px);
   overflow: auto;
   overscroll-behavior: contain;
@@ -112,23 +114,41 @@
   color: var(--color-zinc-100);
   line-height: 1.45;
   font-size: 13px;
-  padding: 18px;
-  border-radius: 21px;
+  padding: clamp(16px, 4.8vw, 22px);
+  border-radius: 16px;
   outline: none;
   overflow-wrap: anywhere;
 }
 .header {
-  justify-content: space-between;
-  margin: -4px -4px 6px 0;
+  margin: -5px -6px 2px 0;
+  gap: 11px;
+}
+.header .icon {
+  margin-left: auto;
+  align-self: flex-start;
+}
+.live {
+  flex: none;
+  gap: 6px;
+  color: #8adfb2;
+  font-size: 12px;
+  font-weight: 530;
+}
+.live .dot {
+  box-shadow: none;
+  width: 6px;
+  height: 6px;
 }
 .header h2 {
+  min-width: 0;
   font-weight: 600;
   letter-spacing: -0.025em;
   font-size: 17px;
 }
 .panel p,
 .block summary {
-  color: var(--color-zinc-300);
+  color: var(--color-zinc-400);
+  line-height: 1.5;
 }
 .panel .icon {
   flex: none;
@@ -137,18 +157,29 @@
   height: 32px;
 }
 .block,
+.site,
 .warning {
-  background: rgb(0 0 0 / 18%);
-  border-radius: 14px;
-  padding: 14px;
-  margin-top: 14px;
+  margin-top: 16px;
   display: grid;
-  gap: 10px;
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 7%);
+  grid-template-columns: minmax(0, 1fr);
+  gap: 11px;
 }
+.site:not([data-featured]),
+.block,
+.warning {
+  padding-top: 16px;
+  border-top: 1px solid rgb(255 255 255 / 10%);
+}
+.site h3,
 .block h3 {
   font-size: 14px;
   font-weight: 550;
+}
+.site input {
+  width: 100%;
+  font: inherit;
+  padding: 6px;
+  user-select: text;
 }
 .block summary {
   cursor: pointer;
@@ -169,26 +200,33 @@
   margin-top: 3px;
 }
 .link {
-  gap: 4px;
   justify-content: space-between;
+  gap: 8px;
+  min-height: 42px;
+  padding: 9px 11px;
+  background: rgb(255 255 255 / 5%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 9%);
   border-radius: 9px;
-  background: rgb(255 255 255 / 6%);
-  padding: 3px 3px 3px 10px;
+  color: var(--color-zinc-100);
+  font-size: 13px;
+  letter-spacing: -0.012em;
+  text-decoration: none;
 }
-.link a {
+.link svg {
+  color: var(--color-zinc-400);
+}
+.host {
   display: flex;
   min-width: 0;
-  align-items: center;
-  gap: 5px;
-  color: #9bc8ff;
-  font-size: 12px;
-  user-select: text;
+  user-select: all;
+  white-space: nowrap;
 }
-.link a span {
-  min-width: 0;
-  text-wrap: balance;
-  word-break: break-all;
-  line-height: 1.45;
+.host span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.host span:last-child {
+  flex: none;
 }
 .notice,
 .subheading {
@@ -207,16 +245,28 @@
 }
 .actions {
   justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.actions .commit {
+  margin-top: 0;
+  padding-inline: 16px;
+  min-width: 112px;
+}
+.actions .remove {
+  order: -1;
+  margin-left: -10px;
+  margin-right: auto;
+  color: var(--color-zinc-400);
+}
+.actions .danger {
+  background: rgb(239 68 68 / 14%);
 }
 .actions button,
-.block .danger,
 .warning button {
   padding-inline: 10px;
 }
-.block > .danger {
-  justify-self: start;
-  margin-inline-start: -10px;
-}
+
 .split button:disabled,
 .manage:disabled,
 .panel button:disabled {
@@ -240,8 +290,16 @@
   .panel .commit:hover:not(:disabled) {
     background-color: #dddfe2;
   }
-  .link a:hover {
-    text-decoration: underline;
+  .panel button.remove:hover:not(:disabled),
+  .panel button.danger:hover:not(:disabled) {
+    color: #ffb7b4;
+    background-color: rgb(239 68 68 / 13%);
+  }
+  .link:hover {
+    background: rgb(255 255 255 / 9%);
+  }
+  .link:hover svg {
+    color: var(--color-zinc-100);
   }
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -267,7 +325,16 @@
     transform: translate(-50%, calc(-50% + 4px)) scale(0.98);
   }
 }
+@media (max-width: 410px) {
+  .link {
+    font-size: 12px;
+    padding-inline: 9px;
+  }
+}
 @media (pointer: coarse) {
+  .link {
+    min-height: 44px;
+  }
   .panel .icon,
   .panel button,
   .manage,
