@@ -41,9 +41,11 @@ class QuoteMatches:
 
     ``price`` is the positive integer touch price only when ``status == MatchStatus.MATCHED``
     and ``-1`` otherwise; ``quote_ns`` and ``age_ns`` are ``-1`` only for ``MISSING``
-    (``age_ns`` is quote age ``target_ns - quote_ns`` for ``match`` and elapsed
-    ``quote_ns - after_ns`` for ``match_first_after``); ``available_shares`` is displayed
-    touch shares on valid eligible/fresh books and ``0`` otherwise.
+    (``age_ns`` is quote age ``target_ns - quote_ns`` for ``match``, elapsed
+    ``quote_ns - after_ns`` for ``match_first_after``, and the corresponding phase value
+    for ``match_by_deadline`` where later hits have ``quote_ns > decision_ns``);
+    ``available_shares`` is displayed touch shares on valid eligible/fresh books and ``0``
+    otherwise.
     """
 
     status: np.ndarray
@@ -104,7 +106,9 @@ def _int64_bound(value: object, name: str, *, length: int, minimum: int) -> int 
             raise ValueError(f"{name} out of range")
         return scalar
     vec = _int64_vector(value, name)
-    if vec.size != length or (vec.size and int(vec.min()) < minimum):
+    if vec.size != length or (
+        vec.size and (min(vec.tolist()) if vec.size <= _SMALL_QUERY_LIMIT else int(vec.min())) < minimum
+    ):
         raise ValueError(f"{name} must match length {length} with entries >= {minimum}")
     return vec
 
@@ -340,23 +344,14 @@ class TopOfBook:
             arr.setflags(write=False)
         return cls(*arrays)
 
-    def match(
+    def _match_validated(
         self,
-        target_ns: IntVector,
-        signed_shares: IntVector,
-        *,
-        max_age_ns: int | IntVector,
-        limit_price: IntVector | None = None,
+        t: np.ndarray,
+        q: np.ndarray,
+        max_age: int | np.ndarray,
+        lim: np.ndarray | None,
     ) -> QuoteMatches:
-        """Match signed whole-share orders (+ buy at ask, - sell at bid) as of ``target_ns`` inclusive."""
-        t, q = _validate_queries(target_ns, signed_shares, "target_ns")
         m = t.size
-        max_age = _int64_bound(max_age_ns, "max_age_ns", length=m, minimum=0)
-
-        lim = None if limit_price is None else _int64_vector(limit_price, "limit_price")
-        if lim is not None and (lim.size != m or (m and (lim <= 0).any())):
-            raise ValueError("limit_price must match target_ns length with positive integer prices")
-
         if m == 0 or self.timestamp_ns.size == 0:
             return _empty_matches(m)
 
@@ -382,6 +377,25 @@ class TopOfBook:
         status[has_depth & ~in_limit] = MatchStatus.LIMIT
         status[in_limit] = MatchStatus.MATCHED
         return QuoteMatches(status, np.where(in_limit, side_px, -1), qts, age, avail)
+
+    def match(
+        self,
+        target_ns: IntVector,
+        signed_shares: IntVector,
+        *,
+        max_age_ns: int | IntVector,
+        limit_price: IntVector | None = None,
+    ) -> QuoteMatches:
+        """Match signed whole-share orders (+ buy at ask, - sell at bid) as of ``target_ns`` inclusive."""
+        t, q = _validate_queries(target_ns, signed_shares, "target_ns")
+        m = t.size
+        max_age = _int64_bound(max_age_ns, "max_age_ns", length=m, minimum=0)
+
+        lim = None if limit_price is None else _int64_vector(limit_price, "limit_price")
+        if lim is not None and (lim.size != m or (m and (lim <= 0).any())):
+            raise ValueError("limit_price must match target_ns length with positive integer prices")
+
+        return self._match_validated(t, q, max_age, lim)
 
     def _match_first_after_small(
         self,
@@ -469,22 +483,13 @@ class TopOfBook:
                         av_mv[i] = bid_mv[idx]
         return res
 
-    def match_first_after(
+    def _match_first_after_validated(
         self,
-        after_ns: IntVector,
-        signed_shares: IntVector,
-        *,
-        deadline_ns: int | IntVector,
+        t: np.ndarray,
+        q: np.ndarray,
+        dead: int | np.ndarray,
     ) -> QuoteMatches:
-        """Match first valid full-size update strictly after ``after_ns`` up to ``deadline_ns`` inclusive.
-
-        Unfilled rows return ``MatchStatus.MISSING`` with ``price=-1``, ``quote_ns=-1``,
-        ``age_ns=-1``, and ``available_shares=0``. Matched rows report observed ``quote_ns``,
-        touch ``price``, displayed ``available_shares``, and elapsed ``quote_ns - after_ns`` in ``age_ns``.
-        """
-        t, q = _validate_queries(after_ns, signed_shares, "after_ns")
         m = t.size
-        dead = _int64_bound(deadline_ns, "deadline_ns", length=m, minimum=0)
         if m == 0 or self.timestamp_ns.size == 0:
             return _empty_matches(m)
         if m <= _SMALL_QUERY_LIMIT and (small := self._match_first_after_small(t, q, dead)) is not None:
@@ -537,4 +542,150 @@ class TopOfBook:
                 res.age_ns[matched_q] = obs_ts - t[matched_q]
                 res.available_shares[matched_q] = side_sh[book_idx]
 
+        return res
+
+    def match_first_after(
+        self,
+        after_ns: IntVector,
+        signed_shares: IntVector,
+        *,
+        deadline_ns: int | IntVector,
+    ) -> QuoteMatches:
+        """Match first valid full-size update strictly after ``after_ns`` up to ``deadline_ns`` inclusive.
+
+        Unfilled rows return ``MatchStatus.MISSING`` with ``price=-1``, ``quote_ns=-1``,
+        ``age_ns=-1``, and ``available_shares=0``. Matched rows report observed ``quote_ns``,
+        touch ``price``, displayed ``available_shares``, and elapsed ``quote_ns - after_ns`` in ``age_ns``.
+        """
+        t, q = _validate_queries(after_ns, signed_shares, "after_ns")
+        dead = _int64_bound(deadline_ns, "deadline_ns", length=t.size, minimum=0)
+        return self._match_first_after_validated(t, q, dead)
+
+    def match_by_deadline(
+        self,
+        decision_ns: IntVector,
+        signed_shares: IntVector,
+        *,
+        max_age_ns: int | IntVector,
+        deadline_ns: int | IntVector,
+    ) -> QuoteMatches:
+        """Match as of ``decision_ns`` within ``max_age_ns``, else first valid update through ``deadline_ns``.
+
+        Uses the latest unique fresh valid book at or before ``decision_ns`` when acceptable.
+        Otherwise searches strictly after ``decision_ns`` through ``deadline_ns`` inclusive
+        without looking backward or substituting ambiguous, invalid, or undersized quotes.
+        Rejects inverted bounds (``deadline_ns < decision_ns``). Callers can distinguish later
+        hits by ``quote_ns > decision_ns`` (with elapsed wait ``quote_ns - decision_ns`` in
+        ``age_ns``); still-unmatched rows retain their exact original instantaneous failure.
+        """
+        t, q = _validate_queries(decision_ns, signed_shares, "decision_ns")
+        m = t.size
+        max_age = _int64_bound(max_age_ns, "max_age_ns", length=m, minimum=0)
+        dead = _int64_bound(deadline_ns, "deadline_ns", length=m, minimum=0)
+        small = m <= _SMALL_QUERY_LIMIT
+        tl: list[int] | None = None
+        dl: list[int] | None = None
+        if m:
+            if small:
+                tl = t.tolist()
+                if isinstance(dead, int):
+                    inverted = max(tl) > dead
+                else:
+                    dl = dead.tolist()
+                    inverted = any(d < ti for d, ti in zip(dl, tl, strict=True))
+            elif isinstance(dead, int):
+                inverted = int(t.max()) > dead
+            else:
+                inverted = bool((dead < t).any())
+            if inverted:
+                raise ValueError("deadline_ns must be >= decision_ns")
+
+        if m == 0 or self.timestamp_ns.size == 0:
+            return _empty_matches(m)
+
+        res = self._match_validated(t, q, max_age, None)
+        if small:
+            assert tl is not None
+            matched = int(MatchStatus.MATCHED)
+            st_list = res.status.tolist()
+            if dl is None:
+                assert isinstance(dead, int)
+                retry = [i for i, (s, ti) in enumerate(zip(st_list, tl, strict=True)) if s != matched and ti < dead]
+            else:
+                retry = [
+                    i for i, (s, ti, di) in enumerate(zip(st_list, tl, dl, strict=True)) if s != matched and ti < di
+                ]
+            if not retry:
+                return res
+            if len(retry) == m:
+                later = self._match_first_after_validated(t, q, dead)
+            else:
+                retry_idx = np.array(retry, dtype=np.int64)
+                later_dead = dead if dl is None else dead[retry_idx]
+                later = self._match_first_after_validated(t[retry_idx], q[retry_idx], later_dead)
+            lat_st = later.status.tolist()
+            if matched not in lat_st:
+                return res
+            if len(retry) == m and all(s == matched for s in lat_st):
+                return later
+            st_mv = memoryview(res.status)
+            pr_mv = memoryview(res.price)
+            qt_mv = memoryview(res.quote_ns)
+            ag_mv = memoryview(res.age_ns)
+            av_mv = memoryview(res.available_shares)
+            lpr_mv = memoryview(later.price)
+            lqt_mv = memoryview(later.quote_ns)
+            lag_mv = memoryview(later.age_ns)
+            lav_mv = memoryview(later.available_shares)
+            for k, dst in enumerate(retry):
+                if lat_st[k] == matched:
+                    st_mv[dst] = matched
+                    pr_mv[dst] = lpr_mv[k]
+                    qt_mv[dst] = lqt_mv[k]
+                    ag_mv[dst] = lag_mv[k]
+                    av_mv[dst] = lav_mv[k]
+            return res
+
+        unmatched = res.status != MatchStatus.MATCHED
+        if not bool(unmatched.any()):
+            return res
+
+        dead_bound = np.int64(dead) if isinstance(dead, int) else dead
+        need = unmatched & (t < dead_bound)
+        if not bool(need.any()):
+            return res
+
+        if bool(need.all()):
+            later = self._match_first_after_validated(t, q, dead)
+            hit = later.status == MatchStatus.MATCHED
+            if bool(hit.all()):
+                return later
+            if bool(hit.any()):
+                hit_pos = np.flatnonzero(hit)
+                res.status[hit_pos] = MatchStatus.MATCHED
+                res.price[hit_pos] = later.price[hit_pos]
+                res.quote_ns[hit_pos] = later.quote_ns[hit_pos]
+                res.age_ns[hit_pos] = later.age_ns[hit_pos]
+                res.available_shares[hit_pos] = later.available_shares[hit_pos]
+            return res
+
+        retry_idx = np.flatnonzero(need)
+        later_dead = dead if isinstance(dead, int) else dead[retry_idx]
+        later = self._match_first_after_validated(t[retry_idx], q[retry_idx], later_dead)
+        hit = later.status == MatchStatus.MATCHED
+        if bool(hit.any()):
+            if bool(hit.all()):
+                res.status[retry_idx] = MatchStatus.MATCHED
+                res.price[retry_idx] = later.price
+                res.quote_ns[retry_idx] = later.quote_ns
+                res.age_ns[retry_idx] = later.age_ns
+                res.available_shares[retry_idx] = later.available_shares
+            else:
+                hit_pos = np.flatnonzero(hit)
+                dst = retry_idx[hit_pos]
+                res.status[dst] = MatchStatus.MATCHED
+                res.price[dst] = later.price[hit_pos]
+                res.quote_ns[dst] = later.quote_ns[hit_pos]
+                res.age_ns[dst] = later.age_ns[hit_pos]
+                res.available_shares[dst] = later.available_shares[hit_pos]
         return res
