@@ -14,9 +14,11 @@ import {
   approvalSignaturePayload,
   riskSignaturePayload,
   type ApprovalCommand,
+  type PullRequestTarget,
 } from './contracts'
 import { startGithubFixture } from './github.integration.test-support'
 import { enqueueApproval, enqueueRiskReview } from './ingress'
+import { handleReadinessEvent } from '@/webhooks/github/events/pull-request'
 
 const enabled = process.env.FROUSSARD_RESTATE_INTEGRATION === '1'
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -886,17 +888,66 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     expect(github.state.approvalPosts).toBe(1)
   }, 120_000)
 
-  it('preserves superseded check-run parity through coalesced approval', async () => {
+  it('approves on a trailing cancelled check_suite webhook after an earlier stale readiness read blocked', async () => {
+    const deliverCheckWebhook = (eventName: 'check_run' | 'check_suite', parsedPayload: unknown, deliveryId: string) =>
+      handleReadinessEvent({
+        eventName,
+        actionValue: 'completed',
+        parsedPayload,
+        headers: {},
+        deliveryId,
+        config: { github: { token: 'test-token', apiBaseUrl: github.origin, userAgent: 'froussard-test' } } as never,
+        executionContext: {
+          enqueueApproval: (target: PullRequestTarget) =>
+            enqueueApproval({
+              command: { ...target, deliveryId },
+              ingressOrigin: ingress,
+              sign: (text) => signer.sign(text),
+            }),
+          enqueueRiskReview: async () => {
+            throw new Error('Check webhook must not trigger risk review')
+          },
+        } as never,
+      })
+
+    // First delivery (check_run success) arrives before GitHub check-runs reflects the passing retry.
     github.state.checkRuns = [
-      { name: 'CI', status: 'completed', conclusion: 'cancelled', check_suite: { id: 1 } },
-      { name: 'CI', status: 'completed', conclusion: 'success', check_suite: { id: 2 } },
+      { name: 'CI', status: 'completed', conclusion: 'cancelled', check_suite: { id: 41 } },
+      { name: 'CI', status: 'in_progress', conclusion: null, check_suite: { id: 42 } },
     ]
     github.state.workflowRuns = [
-      { check_suite_id: 1, workflow_id: 10, run_number: 1, event: 'pull_request', head_branch: 'feature' },
-      { check_suite_id: 2, workflow_id: 10, run_number: 2, event: 'pull_request', head_branch: 'feature' },
+      { check_suite_id: 41, workflow_id: 10, run_number: 41, event: 'pull_request', head_branch: 'feature' },
+      { check_suite_id: 42, workflow_id: 10, run_number: 42, event: 'pull_request', head_branch: 'feature' },
     ]
-    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
-    expect(github.state.workflowRunReads).toBe(2)
+    const firstId = randomUUID()
+    await deliverCheckWebhook(
+      'check_run',
+      {
+        repository: { full_name: 'proompteng/lab' },
+        check_run: { head_sha: github.state.head, conclusion: 'success', pull_requests: [{ number }] },
+      },
+      firstId,
+    )
+    expect((await call(command(firstId))).body).toEqual({ status: 'NOT_READY' })
+    expect(github.state.approvalPosts).toBe(0)
+
+    // Current GitHub state now shows suite 42 passed while the only later delivery is check_suite cancelled for suite 41.
+    github.state.checkRuns = [
+      { name: 'CI', status: 'completed', conclusion: 'cancelled', check_suite: { id: 41 } },
+      { name: 'CI', status: 'completed', conclusion: 'success', check_suite: { id: 42 } },
+    ]
+    const secondId = randomUUID()
+    await deliverCheckWebhook(
+      'check_suite',
+      {
+        repository: { full_name: 'proompteng/lab' },
+        check_suite: { head_sha: github.state.head, conclusion: 'cancelled', pull_requests: [{ number }] },
+      },
+      secondId,
+    )
+    expect((await call(command(secondId))).body).toMatchObject({ status: 'APPROVED' })
+    expect(github.state.workflowRunReads).toBe(3)
+    expect(github.state.draftPosts).toBe(1)
     expect(github.state.approvalPosts).toBe(1)
   }, 120_000)
 

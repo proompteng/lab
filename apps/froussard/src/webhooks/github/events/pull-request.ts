@@ -64,8 +64,6 @@ export const handlePullRequestEvent = async (params: PullRequestBaseParams): Pro
   for (const result of results) if (result.status === 'rejected') throw result.reason
 }
 
-const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
-
 const PullRequestRefSchema = Schema.Struct({
   number: Schema.Int.check(Schema.isGreaterThan(0)),
   url: Schema.optional(Schema.NullOr(Schema.String)),
@@ -99,7 +97,6 @@ const ReadinessEventSchema = Schema.Struct({
   check_run: Schema.optional(
     Schema.Struct({
       head_sha: Schema.String,
-      conclusion: Schema.optional(Schema.NullOr(Schema.String)),
       pull_requests: Schema.optional(Schema.Unknown),
       check_suite: Schema.optional(Schema.NullOr(Schema.Struct({ pull_requests: Schema.optional(Schema.Unknown) }))),
     }),
@@ -107,12 +104,10 @@ const ReadinessEventSchema = Schema.Struct({
   check_suite: Schema.optional(
     Schema.Struct({
       head_sha: Schema.String,
-      conclusion: Schema.optional(Schema.NullOr(Schema.String)),
       pull_requests: Schema.optional(Schema.Unknown),
     }),
   ),
   sha: Schema.optional(Schema.String),
-  state: Schema.optional(Schema.NullOr(Schema.String)),
 })
 
 const matchesRepository = (ref: typeof PullRequestRefSchema.Type, repositoryFullName: string): boolean => {
@@ -174,15 +169,6 @@ export const handleReadinessEvent = async (params: PullRequestBaseParams & { eve
   )
     return
   if (isReview && actionValue === 'submitted' && isSelfApprovedReview(payload.review)) return
-  if (eventName === 'check_run') {
-    const conclusion = payload.check_run?.conclusion
-    if (conclusion !== undefined && (conclusion === null || !PASSING_CHECK_CONCLUSIONS.has(conclusion))) return
-  }
-  if (eventName === 'check_suite') {
-    const conclusion = payload.check_suite?.conclusion
-    if (conclusion !== undefined && (conclusion === null || !PASSING_CHECK_CONCLUSIONS.has(conclusion))) return
-  }
-  if (isStatus && payload.state !== undefined && payload.state !== 'success') return
   let pullNumbers: readonly number[]
   if (isCheck || isStatus) {
     const payloadPullNumbers = isCheck
