@@ -22,6 +22,7 @@ export interface ReadyApproval {
   repositoryFullName: string
   pullNumber: number
   headSha: string
+  baseSha: string
   body: string
 }
 export const approvalObjectKey = (command: Pick<ApprovalCommand, 'repositoryFullName' | 'pullNumber'>) =>

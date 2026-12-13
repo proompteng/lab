@@ -8,6 +8,14 @@ const DraftSchema = Schema.Struct({ commit_id: Schema.String, body: Schema.Strin
 export const startGithubFixture = async () => {
   const state = {
     head: 'a'.repeat(40),
+    base: 'c'.repeat(40),
+    path: 'services/bayn/src/execution/coordinator.ts',
+    patch: '@@ -0,0 +1 @@\n+export const count = 1',
+    assessments: [] as string[],
+    confirmations: 0,
+    compareCount: 0,
+    model: async (_role: string): Promise<unknown> => ({ risk: 'medium', findings: [] }),
+    feedback: [] as string[],
     ci: 'success',
     draft: false,
     merged: false,
@@ -22,6 +30,7 @@ export const startGithubFixture = async () => {
     reviews: new Map<number, Review>(),
     afterDraft: async () => {},
     afterSubmit: async () => {},
+    afterFeedback: async () => {},
   }
   const errors: string[] = []
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
@@ -31,6 +40,49 @@ export const startGithubFixture = async () => {
     const send = (value: unknown, status = 200) => {
       response.writeHead(status, { 'content-type': 'application/json' })
       response.end(JSON.stringify(value))
+    }
+    if (path === '/v1/chat/completions') {
+      if (request.headers.authorization) throw new Error('Credentials reached the reviewer')
+      const parts: Buffer[] = []
+      for await (const chunk of request) parts.push(Buffer.from(chunk))
+      const payload = JSON.parse(Buffer.concat(parts).toString())
+      const role = payload.response_format.json_schema.name
+      let verdict: unknown
+      if (role === 'verify') {
+        state.confirmations++
+        verdict = { confirmed: [1] }
+      } else {
+        state.assessments.push(role)
+        verdict = await state.model(role)
+      }
+      if (verdict === null) return send({}, 503)
+      return send({
+        model: payload.model,
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(verdict) } }],
+      })
+    }
+    if (path.includes('/compare/')) {
+      state.compareCount++
+      if (!path.endsWith(`/compare/${state.base}...${state.head}`)) throw new Error('Wrong comparison')
+      return send({
+        base_commit: { sha: state.base },
+        files: [
+          {
+            filename: state.path,
+            status: 'added',
+            additions: 1,
+            deletions: 0,
+            patch: state.patch,
+          },
+        ],
+      })
+    }
+    if (path.endsWith('/comments') && request.method === 'POST') {
+      const parts: Buffer[] = []
+      for await (const chunk of request) parts.push(Buffer.from(chunk))
+      state.feedback.push(JSON.parse(Buffer.concat(parts).toString()).body)
+      await state.afterFeedback()
+      return send({ html_url: 'http://github.test/comment' }, 201)
     }
     if (path === '/user') return send({ login: state.actor })
     if (path === '/graphql')
@@ -68,7 +120,7 @@ export const startGithubFixture = async () => {
         state: state.merged ? 'closed' : 'open',
         user: { login: 'gregkonush' },
         head: { ref: 'feature', sha: state.head },
-        base: { ref: 'main' },
+        base: { ref: 'main', sha: state.base },
         mergeable_state: 'clean',
         additions: 1,
         deletions: 0,
@@ -78,6 +130,7 @@ export const startGithubFixture = async () => {
       return send(state.thumbsUp ? [{ id: 1, content: '+1', user: { login: 'chatgpt-codex-connector[bot]' } }] : [])
     if (path.endsWith('/comments'))
       return send([
+        ...state.feedback.map((body) => ({ user: { login: 'tuslagch' }, body })),
         {
           user: { login: 'chatgpt-codex-connector[bot]' },
           body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: state.head, status: state.codeReviewReady ? 'completed' : 'pending', has_unresolved_findings: false } })} -->`,
