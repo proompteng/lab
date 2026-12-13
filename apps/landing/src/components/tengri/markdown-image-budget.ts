@@ -16,6 +16,10 @@ export function remarkWorkspaceImageBudget(options: { basePath?: string } = {}) 
     const definitions = new Map<string, string>()
     const identifier = (value: string) => value.trim().replace(/\s+/g, ' ').toLowerCase()
     function collect(node: MarkdownNode) {
+      if (node.url?.startsWith('sandbox:/workspace/')) {
+        const path = node.url.slice('sandbox:'.length)
+        if (parseWorkspaceFileLink(path)) node.url = path
+      }
       if (node.type === 'definition' && node.identifier && node.url && !definitions.has(identifier(node.identifier)))
         definitions.set(identifier(node.identifier), node.url)
       node.children?.forEach(collect)

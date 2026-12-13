@@ -1824,7 +1824,11 @@ class ForwarderApp(
     value: Boolean,
   ) {
     feed.kafkaReady.set(value)
-    if (feed.config.core) setKafkaReady(value)
+    if (feed.config.core) {
+      setKafkaReady(value)
+    } else if (feed.config.marketType == AlpacaMarketType.CRYPTO) {
+      refreshReadinessFromMarketDataChannels()
+    }
   }
 
   private fun setKafkaReady(value: Boolean) {
@@ -1844,6 +1848,9 @@ class ForwarderApp(
     if (value) feed.errorClass.set(null)
     if (value && !previous) metrics.recordMarketDataWsConnectSuccess(feed.config.feed)
     if (!feed.config.core) {
+      if (feed.config.marketType == AlpacaMarketType.CRYPTO) {
+        refreshReadinessFromMarketDataChannels()
+      }
       return
     }
     setWsReady(value)
@@ -1931,6 +1938,9 @@ class ForwarderApp(
     }
 
     val errorClass = currentReadinessErrorClass(value, gates) ?: ReadinessErrorClass.Unknown
+    if (gates.alpacaWs && gates.kafka && gates.tradeUpdates && !gates.marketDataChannels) {
+      readinessErrorClass.set(errorClass)
+    }
     notReadyLivenessGate.recordReadiness(
       ready = false,
       livenessFailureEligible = errorClass.shouldEscalateToLivenessFailure(),
@@ -2004,7 +2014,7 @@ class ForwarderApp(
       kafkaErrorClass = kafkaErrorClass.get(),
       tradeUpdatesErrorClass = tradeUpdatesErrorClass.get(),
       fallbackErrorClass = readinessErrorClass.get(),
-      marketDataChannelErrorClass = readinessErrorClass.get(),
+      marketDataChannelErrorClass = ReadinessErrorClass.MarketDataChannelStarvation,
     )
 
   private suspend fun DefaultClientWebSocketSession.sendSerialized(payload: JsonObject) {

@@ -470,6 +470,7 @@ export const orderObservation = (
   value: AlpacaOrder,
   evidence: ReadEvidence,
   intentId?: string,
+  verifiedReplacement?: string,
 ): Result.Result<BrokerEventInput, BrokerObservationError> =>
   pipe(
     validateOrderShape(value, evidence),
@@ -478,7 +479,12 @@ export const orderObservation = (
         Result.all({
           orderType: orderType(validated.orderType),
           timeInForce: timeInForce(validated.timeInForce),
-          status: orderStatus(validated.status, validated.filledQuantityAtoms, validated.quantityAtoms),
+          status:
+            validated.status === AlpacaOrderStatus.Replaced &&
+            verifiedReplacement === validated.replacedBy &&
+            verifiedReplacement !== undefined
+              ? Result.succeed(OrderStatus.Replaced)
+              : orderStatus(validated.status, validated.filledQuantityAtoms, validated.quantityAtoms),
           timestamps: sourceTimestampAndInstant(validated.updatedAt),
         }),
         Result.flatMap(

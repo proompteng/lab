@@ -29,7 +29,11 @@ import {
   makeBrokerObservationBudget,
 } from '../broker/alpaca/poll-budget'
 import { brokerSnapshotCacheConfig, makeBrokerObservationCapture } from '../broker/alpaca/snapshot-cache'
-import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
+import {
+  observationUnavailable,
+  type BrokerObservationTicket,
+  type ObservedBrokerSnapshot,
+} from '../broker/alpaca/observed-snapshot'
 import { BrokerPollFailureReason, BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { BrokerObservationClaimStatus, makeBrokerObservationStore } from '../db/broker-observations'
 import { BrokerProjectionStoreLive } from '../db/execution-store'
@@ -46,7 +50,13 @@ import { readProtectionRelease } from '../execution/protection-release'
 import { BrokerEnvironment } from '../broker/identity'
 import type { BrokerObservationPoll, BrokerObservationRuntime } from '../restate/restate-broker-observations'
 import { verifyBrokerNotification } from '../broker/notifications'
-import { projectBrokerActivity, verifyBrokerActivity } from '../broker/activities'
+import {
+  projectBrokerActivity,
+  verifyBrokerActivity,
+  type AccountActivityCut,
+  type AccountActivityReadState,
+  type RetainedFeeWitnesses,
+} from '../broker/activities'
 import {
   BrokerStreamReconciliationReason,
   projectBrokerTradeUpdate,
@@ -55,7 +65,7 @@ import {
 import { withObservedStage } from '../telemetry'
 import { ValkeyCache, ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { currentOpenTelemetryParentSpan } from '../restate/restate-telemetry'
-import { OrderStatus } from '../broker/alpaca/model'
+import { OrderStatus, type BrokerReadShape } from '../broker/alpaca/model'
 import {
   FillActivityRelation,
   FillMismatchOrderRole,
@@ -191,6 +201,70 @@ export const brokerPublicationFailureAnnotations = (failure: BrokerReadError): R
     return unknown
   }
 }
+
+export interface SandboxActivityBinding {
+  readonly state: Effect.Effect<AccountActivityReadState, BrokerReadError>
+  readonly ready: Effect.Effect<AccountActivityCut, BrokerReadError>
+  readonly retainedFeeWitnesses: Effect.Effect<RetainedFeeWitnesses, BrokerReadError>
+}
+
+export const captureBrokerObservationWithActivity = (
+  capture: (
+    read: BrokerReadShape,
+    ticket: BrokerObservationTicket,
+    timeoutMs: number,
+  ) => Effect.Effect<ObservedBrokerSnapshot, BrokerReadError>,
+  read: BrokerReadShape,
+  ticket: BrokerObservationTicket,
+  timeoutMs: number,
+  sandboxActivity?: SandboxActivityBinding,
+): Effect.Effect<{ readonly snapshot: ObservedBrokerSnapshot; readonly activityEvidence?: string }, BrokerReadError> =>
+  Effect.gen(function* () {
+    if (sandboxActivity === undefined) return { snapshot: yield* capture(read, ticket, timeoutMs) }
+    const durableActivity = yield* sandboxActivity.state
+    if (durableActivity._tag !== 'Ready') {
+      return {
+        snapshot: yield* capture(
+          { ...read, retainedFeeWitnesses: sandboxActivity.retainedFeeWitnesses },
+          ticket,
+          timeoutMs,
+        ),
+      }
+    }
+    const initialActivityEvidence = durableActivity.cut.sessionEvidence
+    let observedActivityEvidence = initialActivityEvidence
+    let confirmedActivityReads = 0
+    const trackedActivity = sandboxActivity.ready.pipe(
+      Effect.tap((cut) =>
+        Effect.sync(() => {
+          confirmedActivityReads += 1
+          if (
+            observedActivityEvidence === undefined ||
+            cut.sessionEvidence === undefined ||
+            cut.sessionEvidence !== initialActivityEvidence
+          )
+            observedActivityEvidence = undefined
+        }),
+      ),
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          observedActivityEvidence = undefined
+        }),
+      ),
+    )
+    const trackedRead: BrokerReadShape = {
+      ...read,
+      accountActivity: trackedActivity,
+      fillActivities: (query) =>
+        Effect.sync(() => {
+          observedActivityEvidence = undefined
+        }).pipe(Effect.andThen(read.fillActivities(query))),
+    }
+    const snapshot = yield* capture(trackedRead, ticket, timeoutMs)
+    return confirmedActivityReads > 0 && observedActivityEvidence !== undefined
+      ? { snapshot, activityEvidence: observedActivityEvidence }
+      : { snapshot }
+  })
 
 export const settleCompletedBrokerObservationPoll = <R>(
   poll: Effect.Effect<BrokerObservationPoll, BrokerReadError, R>,
@@ -370,6 +444,21 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isNotificationCovered(eventId)),
             { signal },
           ),
+        isSourceNotificationCovered: (signal, snapshotHash, eventId) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
+            { signal },
+          ),
+        isActivityEventCovered: (signal, snapshotHash, eventId, activityEvidence) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isActivityEventCovered(snapshotHash, eventId, activityEvidence)),
+            { signal },
+          ),
+        isActivityHeartbeatCovered: (signal, snapshotHash, activityEvidence) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
+            { signal },
+          ),
         project: (signal, eventId, _allowProtectionWait = true) =>
           projection.runPromise(
             Effect.gen(function* () {
@@ -483,7 +572,7 @@ export const acquireBrokerObservationRuntime = (
               if (plan.config.alpaca.environment !== BrokerEnvironment.Sandbox) return undefined
               const accountId = plan.config.alpaca.expectedAccountId
               const retained = yield* readProtectionReleaseReference(accountId, cycleId, claimId)
-              if (retained !== undefined) return retained
+              if (retained !== undefined) return { proof: retained }
               const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
               if (basis === undefined) return undefined
               const elapsed = (yield* Clock.currentTimeMillis) - Date.parse(basis.acceptedAt)
@@ -515,18 +604,22 @@ export const acquireBrokerObservationRuntime = (
                 protectionHttp.runPromiseExit(readback, { signal: readSignal }),
               ).pipe(Effect.timeoutOption(maximumReadMs))
               // Even a lost response is paid for by the durable reservation of all four requests.
-              yield* persistence.settleProtectionRead(claimId, Math.max(paidAtMs, yield* Ref.get(brokerBackoff)))
+              const nextPollNotBeforeMs = Math.ceil(Math.max(paidAtMs, yield* Ref.get(brokerBackoff)))
+              yield* persistence.settleProtectionRead(claimId, nextPollNotBeforeMs)
               if (
                 Option.isNone(observed) ||
                 Exit.isFailure(observed.value) ||
                 observed.value.value._tag !== 'VerifiedProtectionRelease'
               )
-                return undefined
+                return { nextPollNotBeforeMs }
               const proof = observed.value.value
               const proofId = yield* recordProtectionReleaseProof(basis, proof, config.maxAgeMs, claimId)
               return proofId === undefined
-                ? undefined
-                : { proofId, cycleId: basis.trigger.cycleId, checkedAt: proof.checkedAt }
+                ? { nextPollNotBeforeMs }
+                : {
+                    proof: { proofId, cycleId: basis.trigger.cycleId, checkedAt: proof.checkedAt },
+                    nextPollNotBeforeMs,
+                  }
             }).pipe(withObservedStage('bayn.broker.observation.protection-probe', { dependency: 'broker' })),
             { signal },
           ),
@@ -540,6 +633,24 @@ export const acquireBrokerObservationRuntime = (
           const poll = Effect.gen(function* () {
             // The durable claim must precede HTTP and remain outside completed-work error recovery.
             const persistence = yield* store
+            // A new PAPER feed can confirm an already complete cursor after ownership changes. Give it
+            // one heartbeat before spending quota on full fill history. Never hold a claim while waiting.
+            if (reservation.handoff === true && sandboxActivity !== undefined) {
+              const started = yield* Clock.currentTimeMillis
+              const deadline = started + Math.min(15_000, Math.floor(plan.config.operationTimeoutMs / 2))
+              while (yield* persistence.activityHandoffPending) {
+                const now = yield* Clock.currentTimeMillis
+                if (now < started)
+                  return yield* observationUnavailable('Broker clock regressed during activity handoff')
+                const remaining = deadline - now
+                if (remaining <= 0) break
+                yield* Effect.sleep(Math.min(1_000, remaining))
+              }
+              yield* Effect.annotateCurrentSpan(
+                'broker.activity_handoff_wait_ms',
+                (yield* Clock.currentTimeMillis) - started,
+              )
+            }
             const requestedAtMs = yield* Clock.currentTimeMillis
             const captureStartDeadlineMs = requestedAtMs + plan.config.operationTimeoutMs
             const interruptedNotBeforeMs =
@@ -585,15 +696,12 @@ export const acquireBrokerObservationRuntime = (
                       Effect.gen(function* () {
                         const session = yield* BrokerSession
                         sessionVerified = true
-                        if (sandboxActivity === undefined)
-                          return yield* broker.capture(session.read, ticket, captureTimeoutMs)
-                        const durableActivity = yield* sandboxActivity.state
-                        return yield* broker.capture(
-                          durableActivity._tag === 'Ready'
-                            ? { ...session.read, accountActivity: sandboxActivity.ready }
-                            : { ...session.read, retainedFeeWitnesses: sandboxActivity.retainedFeeWitnesses },
+                        return yield* captureBrokerObservationWithActivity(
+                          broker.capture,
+                          session.read,
                           ticket,
                           captureTimeoutMs,
+                          sandboxActivity,
                         )
                       }).pipe(Effect.withParentSpan(parent), Effect.annotateLogs(annotations)),
                       { signal: captureSignal },
@@ -669,9 +777,10 @@ export const acquireBrokerObservationRuntime = (
                   )
                   return { _tag: 'Unavailable', nextPollNotBeforeMs: yield* budget.nextPollNotBeforeMs } as const
                 }
+                const { snapshot, activityEvidence } = result.success
                 const nextPollNotBeforeMs = yield* budget.nextPollNotBeforeMs
                 const publication = yield* persistence
-                  .publish(ticket, result.success, nextPollNotBeforeMs, yield* budget.protectionReadAllowance)
+                  .publish(ticket, snapshot, nextPollNotBeforeMs, yield* budget.protectionReadAllowance)
                   .pipe(
                     withObservedStage('bayn.broker.observation.publish', { dependency: 'postgresql' }),
                     Effect.result,
@@ -691,8 +800,8 @@ export const acquireBrokerObservationRuntime = (
                 yield* Effect.logInfo('Broker observation published').pipe(
                   Effect.annotateLogs({
                     'broker.snapshot_hash': snapshotHash,
-                    'broker.observed_at': result.success.observedAt,
-                    'broker.pending_cash_fee_count': result.success.pendingCashFeeCount,
+                    'broker.observed_at': snapshot.observedAt,
+                    'broker.pending_cash_fee_count': snapshot.pendingCashFeeCount,
                     'broker.source_revision': plan.config.build.sourceRevision,
                     'broker.next_poll_not_before_ms': nextPollNotBeforeMs,
                   }),
@@ -700,7 +809,8 @@ export const acquireBrokerObservationRuntime = (
                 return {
                   _tag: 'Published',
                   snapshotHash,
-                  observedAt: result.success.observedAt,
+                  observedAt: snapshot.observedAt,
+                  ...(activityEvidence === undefined ? {} : { activityEvidence }),
                   nextPollNotBeforeMs,
                 } as const
               }),

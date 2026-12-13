@@ -83,6 +83,7 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
     let brokerActivations = 0
     let brokerPolls = 0
     let brokerReady = false
+    let rejectNextPublication = false
     let failedPollNotBeforeMs = 0
     const brokerPollAttempts: Array<{
       readonly startedAtMs: number
@@ -103,6 +104,26 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
             if (initialAdvanceAttempts.length === 1) throw new Error('Injected first advance failure')
           }
           advanced.push(command.sequence)
+          if (rejectNextPublication) {
+            rejectNextPublication = false
+            return {
+              completedAt: command.issuedAt,
+              observation: {
+                result: 'FAILURE',
+                observedAt: command.issuedAt,
+                operation: 'reconcile',
+                failure: 'market-data',
+                message: 'Broker cut unavailable during prewarm',
+                brokerObservationFailure: 'NO_ADMISSIBLE_CUT',
+              },
+              outcome: {
+                _tag: ExecutionControllerOutcome.Blocked,
+                receiptHash: 'c'.repeat(64),
+                nextDelayMs: 30_000,
+                nextWakeAt: new Date(Date.parse(command.issuedAt) + 30_000).toISOString(),
+              },
+            }
+          }
           return {
             completedAt: command.issuedAt,
             observation: { result: 'SUCCESS', observedAt: command.issuedAt, outcome: 'WINDOW_CLOSED' },
@@ -129,6 +150,8 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
           probeProtection: async () => undefined,
           recordNotification: async () => ({ covered: false }),
           isNotificationCovered: async () => false,
+          isSourceNotificationCovered: async () => false,
+          isActivityHeartbeatCovered: async () => false,
           project: async () => {
             throw new Error('controller integration does not project broker source events')
           },
@@ -168,7 +191,7 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
             return {
               poll: {
                 _tag: 'Published',
-                snapshotHash: 'e'.repeat(64),
+                snapshotHash: randomUUID().replaceAll('-', '').repeat(2),
                 observedAt: new Date(now).toISOString(),
                 nextPollNotBeforeMs: 0,
               },
@@ -183,8 +206,8 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
       restate.service({
         name: 'ExecutionDeploymentTestBridge',
         handlers: {
-          wake: (ctx: restate.Context, candidate: unknown) =>
-            ctx.objectClient(controller, config.controllerKey).wake(candidate),
+          refresh: (ctx: restate.Context, candidate: unknown) =>
+            ctx.objectClient(observations, config.controllerKey).refresh(candidate),
         },
       }),
     )
@@ -399,31 +422,26 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
           })
           yield* Effect.promise(() => warmingEntered)
           const beforeWarm = advanced.length
-          const eventAt = new Date(yield* Clock.currentTimeMillis).toISOString()
+          const beforeRefresh = brokerPolls
+          rejectNextPublication = true
           yield* Effect.tryPromise({
             try: async (signal) => {
-              const response = await fetch(`${ingress}/ExecutionDeploymentTestBridge/wake`, {
+              const response = await fetch(`${ingress}/ExecutionDeploymentTestBridge/refresh`, {
                 method: 'POST',
-                body: JSON.stringify({
-                  schemaVersion: 'bayn.execution-wakeup.v1',
-                  _tag: 'BrokerObservation',
-                  sourceRevision: config.sourceRevision,
-                  eventId: randomUUID().replaceAll('-', '').repeat(2),
-                  snapshotHash: '7'.repeat(64),
-                  observedAt: eventAt,
-                }),
+                body: JSON.stringify({ sourceRevision: config.sourceRevision }),
                 headers: { 'content-type': 'application/json' },
                 signal,
               })
-              if (!response.ok) throw new Error('Local explicit wake failed during activation prewarm')
+              if (!response.ok) throw new Error('Local broker refresh failed during activation prewarm')
               await response.body?.cancel()
             },
             catch: (cause) => cause,
           })
           yield* Effect.suspend(() =>
-            advanced.length > beforeWarm ? Effect.void : Effect.fail('financial wake pending'),
+            advanced.length >= beforeWarm + 2 ? Effect.void : Effect.fail('replacement broker wake pending'),
           ).pipe(Effect.retry({ schedule: Schedule.spaced('100 millis'), times: 100 }))
-          expect(advanced.length).toBeGreaterThan(beforeWarm)
+          expect(brokerPolls - beforeRefresh).toBe(2)
+          expect(advanced.length - beforeWarm).toBe(2)
           expect(controllerActivations).toBe(1)
           expect(brokerActivations).toBe(1)
           releaseWarmup()
@@ -482,6 +500,8 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
                   probeProtection: async () => undefined,
                   recordNotification: async () => ({ covered: false }),
                   isNotificationCovered: async () => false,
+                  isSourceNotificationCovered: async () => false,
+                  isActivityHeartbeatCovered: async () => false,
                   project: async () => {
                     throw new Error('controller integration does not project broker source events')
                   },
@@ -667,6 +687,8 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
             probeProtection: async () => undefined,
             recordNotification: async () => ({ covered: false }),
             isNotificationCovered: async () => false,
+            isSourceNotificationCovered: async () => false,
+            isActivityHeartbeatCovered: async () => false,
             project: async () => {
               throw new Error('Unexpected broker source event')
             },

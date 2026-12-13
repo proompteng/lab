@@ -63,26 +63,22 @@ const podSpec = struct({
   ),
 })
 
+// Kubernetes serializes an unknown metav1.Time as null after an eviction.
+const containerTime = opt(Schema.NullOr(string))
+const containerState = struct({
+  waiting: opt(Schema.Unknown),
+  running: opt(struct({ startedAt: containerTime })),
+  terminated: opt(struct({ message: opt(string), startedAt: containerTime, finishedAt: containerTime })),
+})
+export type ContainerState = typeof containerState.Type
+
 export const pod = struct({
   metadata,
   spec: opt(podSpec),
   status: opt(
     struct({
       phase: opt(string),
-      containerStatuses: opt(
-        array(
-          struct({
-            name: string,
-            state: opt(
-              struct({
-                waiting: opt(Schema.Unknown),
-                running: opt(struct({ startedAt: opt(string) })),
-                terminated: opt(struct({ message: opt(string), startedAt: opt(string), finishedAt: opt(string) })),
-              }),
-            ),
-          }),
-        ),
-      ),
+      containerStatuses: opt(array(struct({ name: string, state: opt(containerState) }))),
     }),
   ),
 })

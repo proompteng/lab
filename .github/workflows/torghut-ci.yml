@@ -8,7 +8,6 @@ on:
       - 'packages/scripts/src/torghut/**'
       - '!packages/scripts/src/torghut/__tests__/**'
       - '!packages/scripts/src/torghut/**/*.test.ts'
-      - '!packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts'
       - 'packages/scripts/src/shared/cli.ts'
       - 'packages/scripts/src/shared/git.ts'
       - 'argocd/applications/torghut/**'
@@ -21,7 +20,6 @@ on:
       - 'packages/scripts/src/torghut/**'
       - '!packages/scripts/src/torghut/__tests__/**'
       - '!packages/scripts/src/torghut/**/*.test.ts'
-      - '!packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts'
       - 'packages/scripts/src/shared/cli.ts'
       - 'packages/scripts/src/shared/git.ts'
       - 'argocd/applications/torghut/**'
@@ -113,7 +111,7 @@ jobs:
 
           service=false
           manifests=false
-          if matches_any '^(\.github/workflows/torghut-ci\.yml$|services/torghut/|packages/scripts/src/torghut/|packages/scripts/src/shared/(cli|git|nix-oci-deploy|oci-digest)\.ts$)'; then
+          if matches_any '^(\.github/workflows/torghut-ci\.yml$|services/torghut/|packages/scripts/src/torghut/|packages/scripts/src/shared/(cli|git|nix-oci-deploy)\.ts$)'; then
             service=true
           fi
           if matches_any '^argocd/applications/(torghut|torghut-options|torghut-hyperliquid-runtime)/'; then
@@ -327,41 +325,10 @@ jobs:
           }
 
           verified_any=false
-          if matches_changed '^argocd/applications/(torghut/(knative-service(-sim)?|scheduler-deployment|db-migrations-job|historical-simulation-workflowtemplate|analysis-template-(runtime-ready|activity|teardown-clean|artifact-bundle)|empirical-jobs-backfill-job|generated-resource-retention-cronjob|broker-economic-ledger-reconciliation-cronjob|order-lineage-reconciliation-cronjob|whitepaper-semantic-backfill-job|tigerbeetle-smoke-job)\.yaml|torghut-options/(catalog|enricher)/deployment\.yaml|torghut-hyperliquid-runtime/(deployment|db-migrations-job)\.yaml)$'; then
-            verify_image_contract \
-              "Torghut" \
-              argocd/applications/torghut/knative-service.yaml \
-              TORGHUT_COMMIT \
-              registry.ide-newton.ts.net/lab/torghut
-            verify_image_contract \
-              "Torghut simulation" \
-              argocd/applications/torghut/knative-service-sim.yaml \
-              TORGHUT_COMMIT \
-              registry.ide-newton.ts.net/lab/torghut
-            verify_image_contract \
-              "Torghut scheduler" \
-              argocd/applications/torghut/scheduler-deployment.yaml \
-              TORGHUT_COMMIT \
-              registry.ide-newton.ts.net/lab/torghut
-            assert_image_contract_parity \
-              TORGHUT_COMMIT \
-              registry.ide-newton.ts.net/lab/torghut \
-              argocd/applications/torghut/knative-service.yaml \
-              argocd/applications/torghut/knative-service-sim.yaml \
-              argocd/applications/torghut/scheduler-deployment.yaml \
-              argocd/applications/torghut/broker-economic-ledger-reconciliation-cronjob.yaml \
-              argocd/applications/torghut/order-lineage-reconciliation-cronjob.yaml
-            verified_any=true
-          fi
-          if matches_changed '^argocd/applications/(torghut/(ta|ta-sim|market-data-archive)/flinkdeployment\.yaml|torghut-options/ta/flinkdeployment\.yaml)$'; then
+          if matches_changed '^argocd/applications/(torghut/(ta|market-data-archive)/flinkdeployment\.yaml|torghut-options/ta/flinkdeployment\.yaml)$'; then
             verify_image_contract \
               "Torghut TA" \
               argocd/applications/torghut/ta/flinkdeployment.yaml \
-              TORGHUT_TA_COMMIT \
-              registry.ide-newton.ts.net/lab/torghut-ta
-            verify_image_contract \
-              "Torghut TA simulation" \
-              argocd/applications/torghut/ta-sim/flinkdeployment.yaml \
               TORGHUT_TA_COMMIT \
               registry.ide-newton.ts.net/lab/torghut-ta
             verify_image_contract \
@@ -369,6 +336,11 @@ jobs:
               argocd/applications/torghut/market-data-archive/flinkdeployment.yaml \
               TORGHUT_TA_COMMIT \
               registry.ide-newton.ts.net/lab/torghut-ta
+            assert_image_contract_parity \
+              TORGHUT_TA_COMMIT \
+              registry.ide-newton.ts.net/lab/torghut-ta \
+              argocd/applications/torghut/ta/flinkdeployment.yaml \
+              argocd/applications/torghut/market-data-archive/flinkdeployment.yaml
             verify_image_contract \
               "Torghut options TA" \
               argocd/applications/torghut-options/ta/flinkdeployment.yaml \

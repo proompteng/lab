@@ -13,6 +13,7 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import io.micrometer.core.instrument.Gauge
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancelAndJoin
@@ -24,7 +25,6 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import mu.KotlinLogging
-import java.util.concurrent.atomic.AtomicInteger
 import io.ktor.client.engine.cio.CIO as ClientCIO
 
 private val brokerFeedLogger = KotlinLogging.logger {}
@@ -96,14 +96,18 @@ internal suspend fun runVerifiedBrokerFeed(
   healthPort: Int = 8080,
   onHealthStarted: (Int) -> Unit = {},
 ) {
-  val tradeReady = AtomicInteger()
-  val activityReady = AtomicInteger()
-  val readiness = listOf(tradeReady, activityReady)
-  Metrics.registry.gauge("dorvud_broker_feed_ready", readiness) {
-    if (it.all { state -> state.get() == 1 }) 1.0 else 0.0
-  }
-  Metrics.registry.gauge("dorvud_broker_trade_updates_ready", tradeReady) { it.get().toDouble() }
-  Metrics.registry.gauge("dorvud_broker_activities_ready", activityReady) { it.get().toDouble() }
+  val streams = BrokerStreams()
+
+  fun gauge(
+    name: String,
+    ready: () -> Boolean,
+  ) = Gauge.builder(name) { if (ready()) 1.0 else 0.0 }.register(Metrics.registry)
+  val gauges =
+    listOf(
+      gauge("dorvud_broker_feed_ready", streams::ready),
+      gauge("dorvud_broker_trade_updates_ready") { streams.ready(BrokerStream.TRADE_UPDATES) },
+      gauge("dorvud_broker_activities_ready") { streams.ready(BrokerStream.ACTIVITIES) },
+    )
   val publications = Metrics.registry.counter("dorvud_broker_feed_publications")
   val activityHeartbeats = Metrics.registry.counter("dorvud_broker_activity_heartbeats")
   val failures = Metrics.registry.counter("dorvud_broker_feed_session_failures")
@@ -133,7 +137,7 @@ internal suspend fun runVerifiedBrokerFeed(
         routing {
           get("/healthz") { call.respondText("ok") }
           get("/readyz") {
-            val current = readiness.all { it.get() == 1 }
+            val current = streams.ready()
             call.respondText(
               if (current) "ready" else "not_ready",
               status = if (current) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable,
@@ -149,7 +153,7 @@ internal suspend fun runVerifiedBrokerFeed(
       VerifiedBrokerFeed(settings.connection, brokerClient, publish = { key, delivery, notification ->
         publisher.publish(key, delivery, notification)
         publications.increment()
-      }, onReady = { tradeReady.set(1) })
+      }, onReady = { streams.acknowledged(BrokerStream.TRADE_UPDATES) })
     val activityFeed =
       VerifiedBrokerActivityFeed(
         settings.connection,
@@ -170,41 +174,48 @@ internal suspend fun runVerifiedBrokerFeed(
           activityHeartbeats.increment()
           receipt
         },
-        onReady = { activityReady.set(1) },
+        onReady = { streams.acknowledged(BrokerStream.ACTIVITIES) },
       )
 
     suspend fun reconnect(
-      stream: String,
-      streamReady: AtomicInteger,
+      stream: BrokerStream,
       collect: suspend () -> Unit,
     ) {
-      var attempt = 0
-      while (currentCoroutineContext().isActive) {
-        try {
-          collect()
-        } catch (failure: Exception) {
-          if (failure is CancellationException) throw failure
-          failures.increment()
-          brokerFeedLogger.warn { brokerFeedFailureLog(stream, failure) }
+      try {
+        while (currentCoroutineContext().isActive) {
+          val failure =
+            try {
+              collect()
+              null
+            } catch (error: Exception) {
+              if (error is CancellationException) throw error
+              error
+            }
+          val attempt = streams.disconnected(stream)
+          if (failure != null) {
+            failures.increment()
+            brokerFeedLogger.warn { brokerFeedFailureLog(stream.name.lowercase(), failure) }
+          }
+          delay(backoff.nextDelay(attempt))
+          streams.reconnect(stream)
         }
-        val reachedReady = streamReady.getAndSet(0) == 1
-        attempt = if (reachedReady) 1 else (attempt + 1).coerceAtMost(16)
-        delay(backoff.nextDelay(attempt))
+      } finally {
+        streams.stop(stream)
       }
     }
+
     try {
       health.start(wait = false)
       onHealthStarted(health.resolvedConnectors().single().port)
       coroutineScope {
-        launch { reconnect("trade_updates", tradeReady, tradeFeed::collect) }
-        launch { reconnect("activities", activityReady, activityFeed::collect) }
+        launch { reconnect(BrokerStream.TRADE_UPDATES, tradeFeed::collect) }
+        launch { reconnect(BrokerStream.ACTIVITIES, activityFeed::collect) }
       }
     } finally {
-      tradeReady.set(0)
-      activityReady.set(0)
       health.stop(0, 1000)
     }
   } finally {
+    gauges.forEach { Metrics.registry.remove(it) }
     restateClient.close()
     brokerClient.close()
   }

@@ -114,4 +114,67 @@ describe('Kargo release smoke verification', () => {
       server.stop(true)
     }
   }, 30_000)
+
+  it('verifies disabled HTTP endpoints refuse connections while rejecting live services and missing DNS', async () => {
+    const container = templates.find((t) => t.metadata.name === 'kargo-http-inactive-smoke')!.spec.metrics[0].provider
+      .job.spec.template.spec.containers[0]
+
+    const reserveClosedPort = async () => {
+      const server = Bun.serve({ port: 0, fetch: () => new Response('ok') })
+      const port = server.port
+      await server.stop(true)
+      return port
+    }
+
+    const run = async (urls: string, extraEnv: Record<string, string> = {}) => {
+      const child = Bun.spawn(container.command, {
+        env: {
+          ...process.env,
+          SMOKE_URLS: urls,
+          SMOKE_MAX_ATTEMPTS: '3',
+          SMOKE_SLEEP_SECONDS: '0',
+          ...extraEnv,
+        },
+        stdout: 'ignore',
+        stderr: 'ignore',
+      })
+      return await child.exited
+    }
+
+    const closedA = await reserveClosedPort()
+    const closedB = await reserveClosedPort()
+    expect(await run(`http://127.0.0.1:${closedA}/livez`)).toBe(0)
+    expect(await run(`http://127.0.0.1:${closedA}/livez http://127.0.0.1:${closedB}/livez`)).toBe(0)
+    expect(await run('')).not.toBe(0)
+    expect(await run('   ')).not.toBe(0)
+    expect(await run('http://nonexistent.invalid:8080/livez')).not.toBe(0)
+
+    const liveServer = Bun.serve({
+      port: 0,
+      fetch(request) {
+        return new Response('still running', {
+          status: new URL(request.url).pathname === '/error' ? 503 : 200,
+        })
+      },
+    })
+    try {
+      expect(await run(new URL('/livez', liveServer.url).href)).not.toBe(0)
+      expect(await run(new URL('/error', liveServer.url).href)).not.toBe(0)
+      expect(await run(`http://127.0.0.1:${closedA}/livez ${new URL('/livez', liveServer.url).href}`)).not.toBe(0)
+    } finally {
+      await liveServer.stop(true)
+    }
+
+    const drainingServer = Bun.serve({ port: 0, fetch: () => new Response('draining') })
+    const drainingUrl = new URL('/livez', drainingServer.url).href
+    const timer = setTimeout(() => {
+      void drainingServer.stop(true)
+    }, 200)
+    try {
+      expect(await run(drainingUrl, { SMOKE_MAX_ATTEMPTS: '5', SMOKE_SLEEP_SECONDS: '1' })).toBe(0)
+    } finally {
+      clearTimeout(timer)
+      await drainingServer.stop(true)
+    }
+  }, 30_000)
 })

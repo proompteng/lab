@@ -1,20 +1,14 @@
-# Whitepaper Replay Workflows
+# Archived whitepaper replay
 
-This directory contains 1 deduplicated direct-intake payloads for the Torghut `whitepaper-analysis-v1` workflow.
+The synthetic issue payload and manifest record a historical intake. The Torghut whitepaper workflow
+and replay command are retired. The original issue URL and source references are preserved in the payload.
 
-- Each payload uses a synthetic issue number so the intake path creates a fresh run instead of colliding with the historical issue idempotency key.
-- Each payload preserves the real source issue URL in `issue.html_url` and lists all source issues in the body for provenance.
+Retrieve both files from the private bucket. Compare each download’s SHA-256 with the digest in its filename.
 
-Generate or refresh the bundle:
+## Manifest
 
-```bash
-bun run whitepapers:replay
-```
+`s3://agents-artifacts/whitepapers/replay-workflows/archived-outputs/929eccb683ddb2ce66600908d9f79604a96627ee833a1d5facaa3a8f89a2ac52.json`
 
-Generate and post the payloads:
+## Synthetic issue 900000004
 
-```bash
-WHITEPAPER_WORKFLOW_API_TOKEN=<token> \
-TORGHUT_BASE_URL=http://localhost:8181 \
-bun run whitepapers:replay --post
-```
+`s3://agents-artifacts/whitepapers/replay-workflows/archived-outputs/3f2894d5d1476ac5407b9436f180818e532067290132aee4070e3b5e46220c89.json`

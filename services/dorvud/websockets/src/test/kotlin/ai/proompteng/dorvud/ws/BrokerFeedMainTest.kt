@@ -2,6 +2,7 @@ package ai.proompteng.dorvud.ws
 
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
@@ -38,6 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import io.ktor.client.engine.cio.CIO as ClientCIO
 
 class BrokerFeedMainTest {
@@ -124,6 +126,30 @@ class BrokerFeedMainTest {
   }
 
   @Test
+  fun `only acknowledged streams reset retry and stopped streams cannot become ready`() {
+    val state = BrokerStreams()
+    val trades = BrokerStream.TRADE_UPDATES
+    state.acknowledged(BrokerStream.ACTIVITIES)
+    repeat(20) {
+      assertEquals(false, state.ready())
+      assertEquals((it + 1).coerceAtMost(16), state.disconnected(trades))
+      assertFailsWith<IllegalStateException> { state.acknowledged(trades) }
+      state.reconnect(trades)
+    }
+    state.acknowledged(trades)
+    assertEquals(true, state.ready())
+    assertEquals(1, state.disconnected(trades))
+    assertEquals(false, state.ready())
+    assertEquals(true, state.ready(BrokerStream.ACTIVITIES))
+    state.reconnect(trades)
+    state.acknowledged(trades)
+    state.stop(trades)
+    assertEquals(false, state.ready())
+    assertFailsWith<IllegalStateException> { state.acknowledged(trades) }
+    assertFailsWith<IllegalStateException> { state.reconnect(trades) }
+  }
+
+  @Test
   fun `a stale feed fails closed and its replacement becomes ready through owner handoff and idle reconnects`() =
     runBlocking {
       val server =
@@ -167,10 +193,29 @@ class BrokerFeedMainTest {
         while (probe.get(url).status != status) delay(10)
       }
 
+      suspend fun checkGauges(
+        url: String,
+        trades: Int,
+        activities: Int,
+      ) {
+        val metrics = probe.get(url.replace("/readyz", "/metrics")).bodyAsText()
+
+        fun gauge(name: String) =
+          metrics
+            .lineSequence()
+            .first { it.startsWith("$name ") }
+            .substringAfter(' ')
+            .toDouble()
+        assertEquals(trades.toDouble(), gauge("dorvud_broker_trade_updates_ready"))
+        assertEquals(activities.toDouble(), gauge("dorvud_broker_activities_ready"))
+        assertEquals((trades * activities).toDouble(), gauge("dorvud_broker_feed_ready"))
+      }
+
       try {
         withFeed("a".repeat(40)) { url ->
           while (cursors.get() < 2 || rejectedSessions.get() < 2) delay(10)
           assertEquals(HttpStatusCode.ServiceUnavailable, probe.get(url).status)
+          checkGauges(url, 0, 0)
           assertEquals(0, sessions.get())
           check(streams.tryReceive().isFailure)
         }
@@ -183,6 +228,7 @@ class BrokerFeedMainTest {
           assertEquals(HttpStatusCode.ServiceUnavailable, probe.get(url).status)
           live.send(Unit)
           awaitStatus(url, HttpStatusCode.OK)
+          checkGauges(url, 1, 1)
 
           // No trades for a full 20s WebSocket ping interval, beyond the ordinary 10s HTTP deadline.
           delay(21_000)
@@ -193,12 +239,14 @@ class BrokerFeedMainTest {
 
           socket.get().close()
           awaitStatus(url, HttpStatusCode.ServiceUnavailable)
+          checkGauges(url, 0, 1)
           awaitStatus(url, HttpStatusCode.OK)
           assertEquals(2, sessions.get())
 
           live.close()
           awaitStatus(url, HttpStatusCode.ServiceUnavailable)
           val resumed = streams.receive()
+          checkGauges(url, 1, 0)
           resumed.send(Unit)
           awaitStatus(url, HttpStatusCode.OK)
           assertEquals(4, heartbeats.get())

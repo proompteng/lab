@@ -44,6 +44,10 @@ service MicroVMControlPlane {
   rpc ResolveCodexApproval(ResolveCodexApprovalRequest) returns (Empty);
   rpc WatchCodexEvents(WatchCodexEventsRequest) returns (stream CodexEvent);
 
+  rpc GetAppPublications(GetAppPublicationsRequest) returns (AppPublications);
+  rpc PublishApp(PublishAppRequest) returns (AppPublication);
+  rpc UnpublishApp(UnpublishAppRequest) returns (Empty);
+  rpc FindPreviewApps(FindPreviewAppsRequest) returns (PreviewApps);
   rpc IssuePreviewSession(IssuePreviewSessionRequest) returns (PreviewSession);
   rpc IssueEditorSession(IssueDesktopSessionRequest) returns (PreviewSession);
   rpc IssueBrowserSession(IssueDesktopSessionRequest) returns (PreviewSession);
@@ -67,6 +71,58 @@ message CodexHistoryPage {
   string raw_json = 2;
   uint64 event_sequence = 3;
 }
+message GetAppPublicationsRequest {
+  string agent_id = 1;
+  // Omit both fields to manage published apps without opening the guest.
+  string registration_id = 2;
+  uint32 port = 3;
+}
+message PublishAppRequest {
+  string agent_id = 1;
+  string registration_id = 2;
+  uint32 port = 3;
+  string revision = 4;
+  // Empty means this is a new publication.
+  string expected_version = 5;
+}
+message UnpublishAppRequest {
+  string agent_id = 1;
+  string app_key = 2;
+  string expected_version = 3;
+}
+message PreparedApp {
+  string app_key = 1;
+  string name = 2;
+  string revision = 3;
+  repeated string files = 4;
+  uint32 size_bytes = 5;
+}
+message AppPublication {
+  string app_key = 1;
+  string name = 2;
+  string revision = 3;
+  string url = 4;
+  string version = 5;
+  uint32 file_count = 6;
+  uint32 size_bytes = 7;
+  string published_at = 8;
+}
+message AppPublications {
+  PreparedApp prepared = 1;
+  repeated AppPublication published = 2;
+}
+message FindPreviewAppsRequest {
+  string agent_id = 1;
+  string registration_id = 2;
+  bool include_dev_servers = 3;
+}
+message PreviewApps {
+  repeated uint32 ports = 1;
+  string snapshot = 2;
+  string path = 3;
+  string registration_id = 4;
+}
+
 message IssueDesktopSessionRequest { string agent_id = 1; string window_id = 2; bool renewal = 3; }
 
 enum Architecture {
@@ -146,13 +202,30 @@ message FileEntry {
 message StatFileRequest { string agent_id = 1; string path = 2; }
 message ListFilesRequest { string agent_id = 1; string path = 2; }
 message ListFilesResponse { string path = 1; repeated FileEntry entries = 2; }
-message ReadFileRequest { string agent_id = 1; string path = 2; }
+// Bounded reads for files under /workspace/Downloads. The first range
+// returns an opaque version used to pin subsequent reads to the same file.
+message DownloadRange {
+  uint64 offset = 1;
+  uint32 length = 2;
+  string version = 3;
+}
+message DownloadInfo {
+  uint64 offset = 1;
+  uint64 size = 2;
+  string version = 3;
+}
+message ReadFileRequest {
+  string agent_id = 1;
+  string path = 2;
+  DownloadRange download = 3;
+}
 message ReadFileResponse {
   string path = 1;
   bytes content = 2;
   string content_type = 3;
   // Strong SHA-256 revision for the returned bytes. Legacy readers may ignore this field.
   string revision = 4;
+  DownloadInfo download = 5;
 }
 message WriteFileRequest {
   string agent_id = 1;
@@ -330,6 +403,8 @@ message IssuePreviewSessionRequest {
   uint32 port = 2;
   string path = 3;
   string fragment = 4;
+  string window_id = 5;
+  bool renewal = 6;
 }
 message PreviewSession {
   string id = 1;

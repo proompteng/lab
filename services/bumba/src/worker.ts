@@ -4,41 +4,22 @@ import { createTemporalClient, type TemporalConfig, temporalCallOptions } from '
 import { alignWorkerDeploymentRouting, createWorker } from '@proompteng/temporal-bun-sdk/worker'
 
 import activities from './activities/index'
-import { createGithubEventConsumer } from './event-consumer'
+import { createGithubEventConsumer, type GithubEventConsumer } from './event-consumer'
+import { WorkerLifecycle } from './worker-lifecycle'
 
 type ActivityHandler = (...args: unknown[]) => unknown | Promise<unknown>
 
 type HealthState = {
   startedAt: number
-  running: boolean
-  shuttingDown: boolean
-  consumerRequired: boolean
-  consumerRunning: boolean
   lastHeartbeatAt: number
   lastTemporalSuccessAt: number | null
   lastTemporalFailureAt: number | null
   lastTemporalError?: string
 }
 
-type HealthServer = {
-  port: number
-  setRunning: (running: boolean) => void
-  setConsumerState: (required: boolean, running: boolean) => void
-  markShuttingDown: () => void
-  stop: () => Promise<void>
-}
-
 const parseIntEnv = (value: string | undefined, fallback: number): number => {
   const parsed = Number.parseInt(value ?? '', 10)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
-}
-
-const parseBooleanEnv = (value: string | undefined, fallback: boolean): boolean => {
-  if (!value) return fallback
-  const normalized = value.trim().toLowerCase()
-  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true
-  if (['0', 'false', 'no', 'off'].includes(normalized)) return false
-  return fallback
 }
 
 const resolveHealthConfig = () => {
@@ -57,14 +38,10 @@ const resolveHealthConfig = () => {
   }
 }
 
-const startHealthServer = async (config: TemporalConfig): Promise<HealthServer> => {
+const startHealthServer = async (config: TemporalConfig, lifecycle: WorkerLifecycle, consumer: GithubEventConsumer) => {
   const { port, checkIntervalMs, checkTimeoutMs, readyTtlMs, liveTtlMs } = resolveHealthConfig()
   const state: HealthState = {
     startedAt: Date.now(),
-    running: false,
-    shuttingDown: false,
-    consumerRequired: true,
-    consumerRunning: false,
     lastHeartbeatAt: Date.now(),
     lastTemporalSuccessAt: null,
     lastTemporalFailureAt: null,
@@ -72,7 +49,6 @@ const startHealthServer = async (config: TemporalConfig): Promise<HealthServer> 
 
   const { client } = await createTemporalClient({ config })
   let lastLogAt = 0
-  let stopped = false
 
   const checkTemporal = async () => {
     try {
@@ -90,25 +66,15 @@ const startHealthServer = async (config: TemporalConfig): Promise<HealthServer> 
     }
   }
 
-  const heartbeatIntervalMs = Math.max(1_000, Math.floor(liveTtlMs / 3))
-  const heartbeatTimer = setInterval(() => {
-    state.lastHeartbeatAt = Date.now()
-  }, heartbeatIntervalMs)
-
-  const temporalTimer = setInterval(() => {
-    void checkTemporal()
-  }, checkIntervalMs)
-
   await checkTemporal()
 
   const server = createServer((req, res) => {
     const path = (req.url ?? '/').split('?')[0]
     const now = Date.now()
     const uptimeMs = now - state.startedAt
-    const live = !state.shuttingDown && now - state.lastHeartbeatAt <= liveTtlMs
     const temporalOk = state.lastTemporalSuccessAt !== null && now - state.lastTemporalSuccessAt <= readyTtlMs
-    const consumerOk = !state.consumerRequired || state.consumerRunning
-    const ready = live && state.running && temporalOk && consumerOk
+    const consumerState = consumer.state()
+    const { live, ready } = lifecycle.health(consumerState, now - state.lastHeartbeatAt <= liveTtlMs, temporalOk)
 
     res.setHeader('Content-Type', 'application/json')
     res.setHeader('Cache-Control', 'no-store')
@@ -119,8 +85,7 @@ const startHealthServer = async (config: TemporalConfig): Promise<HealthServer> 
         JSON.stringify({
           status: live ? 'ok' : 'error',
           uptimeMs,
-          running: state.running,
-          shuttingDown: state.shuttingDown,
+          phase: lifecycle.phase,
           lastHeartbeatAt: state.lastHeartbeatAt,
         }),
       )
@@ -133,19 +98,14 @@ const startHealthServer = async (config: TemporalConfig): Promise<HealthServer> 
         JSON.stringify({
           status: ready ? 'ok' : 'error',
           uptimeMs,
-          running: state.running,
-          shuttingDown: state.shuttingDown,
+          phase: lifecycle.phase,
           temporal: {
             ok: temporalOk,
             lastSuccessAt: state.lastTemporalSuccessAt,
             lastFailureAt: state.lastTemporalFailureAt,
             lastError: state.lastTemporalError,
           },
-          consumer: {
-            required: state.consumerRequired,
-            running: state.consumerRunning,
-            ok: consumerOk,
-          },
+          consumer: consumerState,
         }),
       )
       return
@@ -155,35 +115,30 @@ const startHealthServer = async (config: TemporalConfig): Promise<HealthServer> 
     res.end(JSON.stringify({ status: 'not_found' }))
   })
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(port, '0.0.0.0', () => resolve())
-  })
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(port, '0.0.0.0', () => resolve())
+    })
+  } catch (error) {
+    await client.shutdown()
+    throw error
+  }
 
-  console.log(`Bumba health server listening on :${port}`)
+  const heartbeatIntervalMs = Math.max(1_000, Math.floor(liveTtlMs / 3))
+  const heartbeatTimer = setInterval(() => {
+    state.lastHeartbeatAt = Date.now()
+  }, heartbeatIntervalMs)
 
-  return {
-    port,
-    setRunning: (running) => {
-      state.running = running
-    },
-    setConsumerState: (required, running) => {
-      state.consumerRequired = required
-      state.consumerRunning = running
-    },
-    markShuttingDown: () => {
-      state.shuttingDown = true
-    },
-    stop: async () => {
-      if (stopped) {
-        return
-      }
-      stopped = true
-      clearInterval(heartbeatTimer)
-      clearInterval(temporalTimer)
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-      await client.shutdown()
-    },
+  const temporalTimer = setInterval(() => {
+    void checkTemporal()
+  }, checkIntervalMs)
+
+  return async () => {
+    clearInterval(heartbeatTimer)
+    clearInterval(temporalTimer)
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await client.shutdown()
   }
 }
 
@@ -193,49 +148,21 @@ const main = async () => {
     activities: activities as Record<string, ActivityHandler>,
   })
 
-  const health = await startHealthServer(config)
-  const eventConsumer = createGithubEventConsumer(config)
-  const consumerRequired = parseBooleanEnv(process.env.BUMBA_GITHUB_EVENT_CONSUMER_ENABLED, true)
-  health.setConsumerState(consumerRequired, false)
-
-  const shutdown = async (signal: string) => {
-    console.log(`Received ${signal}. Shutting down worker...`)
-    health.markShuttingDown()
-    await eventConsumer.stop()
-    health.setConsumerState(consumerRequired, false)
-    await worker.shutdown()
-    await health.stop()
-    process.exit(0)
-  }
-
-  process.on('SIGINT', () => void shutdown('SIGINT'))
-  process.on('SIGTERM', () => void shutdown('SIGTERM'))
-
-  const workerRunPromise = worker.run()
-  const workerExitDuringStartup = workerRunPromise.then(
-    () => Promise.reject(new Error('Temporal worker stopped during startup')),
-    (error) => Promise.reject(error),
-  )
-
+  const lifecycle = new WorkerLifecycle()
+  const consumer = createGithubEventConsumer(config)
+  const stopHealth = await startHealthServer(config, lifecycle, consumer)
+  process.on('SIGINT', lifecycle.drain)
+  process.on('SIGTERM', lifecycle.drain)
   try {
-    await Promise.race([
-      alignWorkerDeploymentRouting(config, { identity: `bumba-worker/${process.pid}` }),
-      workerExitDuringStartup,
-    ])
-    await eventConsumer.start()
-    health.setConsumerState(consumerRequired, eventConsumer.isRunning())
-    if (consumerRequired && !eventConsumer.isRunning()) {
-      throw new Error('GitHub event consumer did not start while it is required')
-    }
-
-    health.setRunning(true)
-    await workerRunPromise
+    await lifecycle.run({
+      worker,
+      consumer,
+      align: (signal) => alignWorkerDeploymentRouting(config, { signal, identity: `bumba-worker/${process.pid}` }),
+    })
   } finally {
-    health.setRunning(false)
-    await eventConsumer.stop()
-    health.setConsumerState(consumerRequired, false)
-    await worker.shutdown().catch(() => undefined)
-    await health.stop()
+    process.off('SIGINT', lifecycle.drain)
+    process.off('SIGTERM', lifecycle.drain)
+    await stopHealth()
   }
 }
 

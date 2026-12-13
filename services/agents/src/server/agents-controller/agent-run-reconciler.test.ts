@@ -4,6 +4,7 @@ import { createAgentRunReconciler, resolveProviderReadinessBlock } from './agent
 import { normalizeConditions } from './conditions'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import { AGENT_RUN_SPEC_HASH_ANNOTATION, buildRunSpec, makeName } from './job-runtime'
+import { RESTATE_INVOCATION, RestateDispatchError, WORKSPACE_UID } from '../durable-agent-run/launch'
 import { PROVIDER_CAPACITY_EXHAUSTED_REASON } from './provider-capacity'
 import { isKubeConflict, RESOURCE_MAP } from '../kube-types'
 import { AgentRunIndex } from './queue-state'
@@ -1029,6 +1030,191 @@ describe('agents controller agent-run reconciler', () => {
       expect.objectContaining({
         phase: 'Running',
         specHash: hashAgentRunImmutableSpec(run),
+      }),
+    )
+  })
+
+  it('rejects unsupported runtime.config.execution and incompatible runtimes without silent fallback', async () => {
+    for (const badRun of [
+      {
+        metadata: { name: 'bad-exec', namespace: 'agents', uid: '11111111-2222-4333-8444-555555555551', generation: 1 },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'job', config: { execution: 'unknown' } },
+          implementation: { inline: { text: 'test' } },
+        },
+      },
+      {
+        metadata: { name: 'bad-wf', namespace: 'agents', uid: '11111111-2222-4333-8444-555555555552', generation: 1 },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'workflow', config: { execution: 'restate' } },
+          workflow: { steps: [{ name: 'step-1' }] },
+          implementation: { inline: { text: 'test' } },
+        },
+      },
+    ]) {
+      const setStatus = vi.fn(async () => undefined)
+      const submitJobRun = vi.fn()
+      const kube = { patch: vi.fn(async () => ({})), get: vi.fn(async () => null) }
+      const reconciler = createAgentRunReconciler(createBaseDependencies({ setStatus, submitJobRun }))
+
+      await reconcileRun(reconciler, kube, badRun)
+
+      expect(submitJobRun).not.toHaveBeenCalled()
+      expect(setStatus).toHaveBeenCalledWith(
+        kube,
+        badRun,
+        expect.objectContaining({
+          phase: 'Failed',
+          conditions: expect.arrayContaining([
+            expect.objectContaining({ type: 'InvalidSpec', status: 'True', reason: 'InvalidExecutionConfig' }),
+          ]),
+        }),
+      )
+    }
+  })
+
+  it('keeps Pending and schedules retry on transient Restate dispatch outage, while failing on permanent 4xx', async () => {
+    const baseRun = {
+      metadata: {
+        name: 'durable-retry',
+        namespace: 'agents',
+        uid: '11111111-2222-4333-8444-555555555555',
+        generation: 1,
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'run task' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    const kube = {
+      patch: vi.fn(async () => ({})),
+      get: vi.fn(async (kind: string) => {
+        if (kind === RESOURCE_MAP.Agent) {
+          return {
+            metadata: { name: 'codex-agent' },
+            spec: { providerRef: { name: 'codex-runner' }, defaults: { systemPrompt: 'default system prompt' } },
+          }
+        }
+        if (kind === RESOURCE_MAP.AgentProvider) {
+          return {
+            metadata: { name: 'codex-runner' },
+            spec: { adapter: { type: 'codex-app-server' } },
+            status: { conditions: [{ type: 'Ready', status: 'True' }] },
+          }
+        }
+        return null
+      }),
+    }
+
+    const retrySetStatus = vi.fn(async () => undefined)
+    const retryReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: retrySetStatus,
+        submitJobRun: vi.fn(async () => {
+          throw new RestateDispatchError('Restate dispatch failed: 503', true)
+        }),
+      }),
+    )
+    const retryAt = await reconcileRun(retryReconciler, kube, baseRun)
+    expect(typeof retryAt).toBe('number')
+    expect(retryAt as number).toBeGreaterThan(Date.now())
+    expect(retrySetStatus).toHaveBeenCalledWith(
+      kube,
+      baseRun,
+      expect.objectContaining({
+        phase: 'Pending',
+        conditions: expect.arrayContaining([
+          expect.objectContaining({ type: 'Blocked', status: 'True', reason: 'RestateDispatchUnavailable' }),
+        ]),
+      }),
+    )
+
+    const permSetStatus = vi.fn(async () => undefined)
+    const permReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: permSetStatus,
+        submitJobRun: vi.fn(async () => {
+          throw new RestateDispatchError('Restate dispatch failed: 400', false)
+        }),
+      }),
+    )
+    const permResult = await reconcileRun(permReconciler, kube, baseRun)
+    expect(permResult).toBeUndefined()
+    expect(permSetStatus).toHaveBeenCalledWith(
+      kube,
+      baseRun,
+      expect.objectContaining({
+        phase: 'Failed',
+        conditions: expect.arrayContaining([
+          expect.objectContaining({ type: 'Failed', status: 'True', reason: 'SubmitFailed' }),
+        ]),
+      }),
+    )
+  })
+
+  it('preserves restateInvocationId and workspaceUid when recovering an existing durable Job', async () => {
+    const setStatus = vi.fn(async () => undefined)
+    const run = {
+      metadata: {
+        name: 'durable-adopted',
+        namespace: 'agents',
+        uid: '11111111-2222-4333-8444-555555555559',
+        generation: 1,
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'Durable implementation' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    const durableJob = {
+      metadata: {
+        name: 'durable-adopted-job',
+        namespace: 'agents',
+        uid: 'durable-job-uid-1',
+        labels: {
+          'agents.proompteng.ai/agent-run': 'durable-adopted',
+          'agents.proompteng.ai/run-uid': run.metadata.uid,
+        },
+        annotations: {
+          [AGENT_RUN_SPEC_HASH_ANNOTATION]: hashAgentRunImmutableSpec(run),
+          [RESTATE_INVOCATION]: 'inv_1recovered',
+          [WORKSPACE_UID]: 'pvc-uid-recovered',
+        },
+      },
+      spec: { suspend: true },
+      status: {},
+    }
+    const kube = {
+      patch: vi.fn(async () => ({})),
+      get: vi.fn(async (kind: string, name: string) =>
+        kind === 'job' && name === 'durable-adopted-job' ? durableJob : null,
+      ),
+    }
+
+    const reconciler = createAgentRunReconciler(createBaseDependencies({ setStatus }))
+    await reconcileRun(reconciler, kube, run)
+
+    expect(setStatus).toHaveBeenCalledWith(
+      kube,
+      run,
+      expect.objectContaining({
+        phase: 'Running',
+        runtimeRef: expect.objectContaining({
+          type: 'job',
+          name: 'durable-adopted-job',
+          namespace: 'agents',
+          uid: 'durable-job-uid-1',
+          restateInvocationId: 'inv_1recovered',
+          workspaceUid: 'pvc-uid-recovered',
+        }),
       }),
     )
   })

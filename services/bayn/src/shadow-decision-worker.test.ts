@@ -8,6 +8,7 @@ import { PrometheusMetrics } from 'effect/observability'
 import { TestClock } from 'effect/testing'
 
 import { constructObserveShadowDecision as constructObservation, type ExecutionDecisionInput } from './shadow-decision'
+import { decideJevEntry, isOwnedJevEntryTarget } from './jev/decision'
 import { decisionConstructionFixture } from './shadow-decision-worker.test-support'
 import { decodeCycleDecisionDocument, type ExecutionDecisionDocument } from './shadow-decision-contract'
 import { makeDecisionConstruction, type DecisionConstructionShape } from './decision-construction'
@@ -469,3 +470,127 @@ test('wrong request and mode replies fail closed and terminate the worker', asyn
     expect(worker?.threadId).toBe(-1)
   }
 }, 10_000)
+
+test('owned Jev entry target preserves exact output across worker boundary and rejects cloned, tampered, getter and proxy inputs', async () => {
+  if (input.compiledDecision.schemaVersion !== 'bayn.jev-entry-target.v7')
+    throw new Error('Expected Jev entry target fixture')
+  // Deserialized fixture copy has no owned provenance.
+  expect(isOwnedJevEntryTarget(input.compiledDecision)).toBe(false)
+
+  // Genuine decideJevEntry output is deeply frozen and carries owned provenance.
+  const ownedTarget = Result.getOrThrow(decideJevEntry(input.compiledDecision.evidence))
+  expect(isOwnedJevEntryTarget(ownedTarget)).toBe(true)
+  expect(Object.isFrozen(ownedTarget)).toBe(true)
+  expect(() => {
+    ;(ownedTarget.selectedSymbols as unknown[]).push('FAKE')
+  }).toThrow()
+  const ownedInput: ExecutionDecisionInput = { ...input, compiledDecision: ownedTarget }
+
+  // Cloned target loses ownership provenance yet reproduces identically when untampered.
+  const clonedTarget = structuredClone(ownedTarget)
+  expect(isOwnedJevEntryTarget(clonedTarget)).toBe(false)
+  const [fromOwned, fromCloned] = await Effect.runPromise(
+    usingBuilder((builder) =>
+      Effect.all([builder.execution(ownedInput), builder.execution({ ...input, compiledDecision: clonedTarget })]),
+    ),
+  )
+  expect(fromOwned).toEqual(expected)
+  expect(fromCloned).toEqual(expected)
+  expect(fromOwned.contentHash).toBe(fromCloned.contentHash)
+
+  // Verify the private worker transport marks ONLY genuine owned targets and never getter/proxy/cloned inputs.
+  const observedFlags: (boolean | undefined)[] = []
+  const inspectFlagWorker = () =>
+    new Worker(
+      `const {parentPort} = require('node:worker_threads');
+       parentPort.on('message', ({id, ownedEntryTarget}) =>
+         parentPort.postMessage({id, response: {_tag: 'Failure', failure: 'contract', message: String(ownedEntryTarget), cause: ''}, memory: undefined})
+       );`,
+      { eval: true },
+    )
+  const tamperedTarget = structuredClone(ownedTarget)
+  ;(tamperedTarget as { targetWeights: Record<string, number> }).targetWeights = {
+    ...tamperedTarget.targetWeights,
+    AAPL: 0.99,
+  }
+  let getterReads = 0
+  const { compiledDecision: _ignored, ...rest } = ownedInput
+  const getterInput = Object.defineProperty({ ...rest }, 'compiledDecision', {
+    enumerable: true,
+    get() {
+      getterReads += 1
+      return getterReads === 1 ? ownedTarget : tamperedTarget
+    },
+  }) as unknown as ExecutionDecisionInput
+  let proxyReads = 0
+  const proxyInput = new Proxy(ownedInput, {
+    get(target, prop, receiver) {
+      if (prop === 'compiledDecision') {
+        proxyReads += 1
+        return proxyReads === 1 ? ownedTarget : tamperedTarget
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  for (const candidate of [ownedInput, { ...input, compiledDecision: clonedTarget }, getterInput, proxyInput]) {
+    const probed = await Effect.runPromise(
+      usingBuilder((builder) => builder.execution(candidate), inspectFlagWorker).pipe(Effect.result),
+    )
+    expect(Result.isFailure(probed)).toBe(true)
+    if (Result.isFailure(probed)) {
+      observedFlags.push(probed.failure.message === 'true' ? true : undefined)
+    }
+  }
+  expect(observedFlags).toEqual([true, undefined, undefined, undefined])
+
+  // Tampering with cloned target material is rejected by the real worker even after caching the valid target.
+  const tamperedRejected = await Effect.runPromise(
+    usingBuilder((builder) =>
+      Effect.gen(function* () {
+        yield* builder.execution(ownedInput)
+        return yield* builder.execution({ ...input, compiledDecision: tamperedTarget }).pipe(Effect.result)
+      }),
+    ),
+  )
+  expect(Result.isFailure(tamperedRejected)).toBe(true)
+  if (Result.isFailure(tamperedRejected)) expect(tamperedRejected.failure.failure).toBe('contract')
+
+  // Real worker rejects getter- and proxy-supplied tampered targets (never granted owned provenance)
+  // and rejects stale/expired cutoffs even with an owned target.
+  const tamperedGetterInput = Object.defineProperty({ ...rest }, 'compiledDecision', {
+    enumerable: true,
+    get() {
+      return tamperedTarget
+    },
+  }) as unknown as ExecutionDecisionInput
+  const getterRejected = await Effect.runPromise(
+    usingBuilder((builder) => builder.execution(tamperedGetterInput)).pipe(Effect.result),
+  )
+  expect(Result.isFailure(getterRejected)).toBe(true)
+  if (Result.isFailure(getterRejected)) expect(getterRejected.failure.failure).toBe('contract')
+
+  const tamperedProxyInput = new Proxy(ownedInput, {
+    get(target, prop, receiver) {
+      if (prop === 'compiledDecision') return tamperedTarget
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  const proxyRejected = await Effect.runPromise(
+    usingBuilder((builder) => builder.execution(tamperedProxyInput)).pipe(Effect.result),
+  )
+  expect(Result.isFailure(proxyRejected)).toBe(true)
+  if (Result.isFailure(proxyRejected)) expect(proxyRejected.failure.failure).toBe('contract')
+
+  expect(getterReads).toBe(1)
+  expect(proxyReads).toBe(0)
+
+  const staleRejected = await Effect.runPromise(
+    usingBuilder((builder) =>
+      builder.execution({
+        ...ownedInput,
+        submissionCutoffAt: ownedTarget.observedAt,
+      }),
+    ).pipe(Effect.result),
+  )
+  expect(Result.isFailure(staleRejected)).toBe(true)
+}, 30_000)

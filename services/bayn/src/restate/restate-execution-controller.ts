@@ -23,7 +23,7 @@ import {
   executionControllerMaximumDeliveryAttempt,
   executionControllerMaximumRecoveryWindow,
   nextExecutionControllerRecoveryWindow,
-  executionControllerSuccessorPassCompleted,
+  executionDeploymentProgress,
   type ExecutionAdvanceStepResult,
   type ExecutionControllerActivation,
   type ExecutionDeploymentActivation,
@@ -31,6 +31,7 @@ import {
   type ExecutionControllerState,
   type ExecutionControllerTick,
 } from '../execution/controller'
+import { ExecutionControllerOutcome } from '../execution/controller-status'
 import { sha256 } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { BrokerObservationOwnerStateSchema, brokerObservationJsonSerde } from './restate-broker-observations'
@@ -173,6 +174,12 @@ const capitalActivationFailureCategory = (
       return 'activation-build-mismatch'
     case 'research capital preflight requires the exact empty sandbox account':
       return 'sandbox-preflight-not-exact-empty'
+    case 'source-controlled capital risk policy is invalid':
+      return 'risk-policy-invalid'
+    case 'source-controlled capital risk policy hashing failed':
+      return 'risk-policy-hashing-failed'
+    case 'research capital request uses the image build contract risk policy':
+      return 'build-contract-risk-policy'
     case 'research capital request is not bound to the current risk policy':
       return 'risk-policy-mismatch'
     case 'research capital pre-activation reconciliation was not exact':
@@ -812,6 +819,24 @@ export const makeBaynExecutionController = (
               idempotencyKey: `bayn-post-mutation-refresh-${completed.epoch}-${tick.sequence}`,
             })
 
+          if (
+            result.outcome._tag === ExecutionControllerOutcome.Blocked &&
+            result.observation?.result === 'FAILURE' &&
+            result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT' &&
+            completed.lastBrokerSnapshotHash !== undefined
+          )
+            ctx.genericSend({
+              service: executionServiceName('observations', config.servicePrefix),
+              method: 'freshness',
+              key: ctx.key,
+              parameter: {
+                sourceRevision: config.sourceRevision,
+                rejectedSnapshotHash: completed.lastBrokerSnapshotHash,
+              },
+              inputSerde: brokerObservationJsonSerde,
+              idempotencyKey: `broker-rejected:${config.sourceRevision}:${completed.lastBrokerSnapshotHash}`,
+            })
+
           // Transport timing must use a live clock: a journaled sample can precede a crash before the send is recorded.
           // SDK 1.16.5 converts delay to live invoke_time; core 7.0.2 excludes that field from send replay equality.
           // The persisted successor and its idempotency key are unchanged; this clock never authorizes execution.
@@ -1171,16 +1196,27 @@ export const makeBaynExecutionController = (
                   predecessor: decision.deactivation,
                 })
               : await client.activate(bindDeploymentActivation(decision.state, request, config))
-          if (!activated.active || !ownsControllerState(config, activated))
-            throw terminal('execution controller deployment activation did not prove the expected active binding')
           const completionBinding = {
-            epoch: activated.epoch,
-            planHash: activated.planHash,
-            sourceRevision: activated.sourceRevision,
+            epoch: expectedEpoch,
+            planHash: request.planHash,
+            sourceRevision: request.sourceRevision,
             firstSequence: Math.max(activated.initialSequence, state?.nextSequence ?? 0),
           }
           for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
-            if (executionControllerSuccessorPassCompleted(activated, completionBinding)) return activated
+            const progress = executionDeploymentProgress(activated, completionBinding)
+            switch (progress._tag) {
+              case 'Completed':
+                return progress.state
+              case 'Superseded':
+                throw terminal('execution controller deployment activation was superseded before completion')
+              case 'Inactive':
+                throw terminal('execution controller deployment activation did not prove the expected active binding')
+              case 'InconsistentSequence':
+                throw terminal('execution controller deployment activation observed inconsistent sequence evidence')
+              case 'AwaitingState':
+              case 'AwaitingPass':
+                break
+            }
             if (attempt === maximumAttempts) {
               throw terminal(
                 'execution controller deployment activation did not observe a completed durable successor pass',

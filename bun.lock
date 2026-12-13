@@ -577,6 +577,7 @@
         "@proompteng/codex": "workspace:*",
         "@proompteng/otel": "workspace:*",
         "@proompteng/temporal-bun-sdk": "workspace:*",
+        "@restatedev/restate-sdk": "1.16.5",
         "@tanstack/react-router": "1.170.8",
         "@tanstack/react-start": "1.168.13",
         "class-variance-authority": "^0.7.1",
@@ -646,6 +647,7 @@
       "dependencies": {
         "@earendil-works/pi-coding-agent": "1.7.0",
         "@modelcontextprotocol/sdk": "^1.29.0",
+        "@proompteng/agent-contracts": "workspace:*",
       },
       "devDependencies": {
         "@types/bun": "1.4.2",

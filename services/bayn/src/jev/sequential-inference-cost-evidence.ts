@@ -22,27 +22,19 @@ import { decodeJevResolution } from './resolution'
 import { jevProtocolSchemaForQuestionPolicy } from './protocol'
 import {
   RetainedChartAssessmentsSchema,
+  RetainedConditionalChartAssessmentsSchema as ChartAssessmentsSchema,
+  RetainedFundedChartAssessmentsSchema as FundedChartAssessmentsSchema,
   makeRetainedChartDecisionsRequest,
+  makeRetainedConditionalChartDecisionsRequest as makeChartDecisionsRequest,
+  makeRetainedFundedChartDecisionsRequest as makeFundedChartDecisionsRequest,
   retainedChartAssessments,
   retainedChartQuestionPolicy,
+  retainedConditionalChartAssessmentsFromResponse as chartAssessmentsFromResponse,
+  retainedConditionalChartQuestionPolicy as chartQuestionPolicy,
+  retainedFundedChartAssessmentsFromResponse as fundedChartAssessmentsFromResponse,
+  retainedFundedChartQuestionPolicy as fundedChartQuestionPolicy,
 } from './retained-chart-questions'
 import { makeRetainedEntryJudgmentRequest, retainedEntryJudgmentPolicy } from './retained-entry-questions'
-import {
-  retainedConditionalChartQuestionPolicy as chartQuestionPolicy,
-  RetainedConditionalChartAssessmentsSchema as ChartAssessmentsSchema,
-  makeRetainedConditionalChartDecisionsRequest as makeChartDecisionsRequest,
-  retainedConditionalChartAssessmentsFromResponse as chartAssessmentsFromResponse,
-} from './retained-conditional-chart-questions'
-import {
-  chartQuestionPolicy as fundedChartQuestionPolicy,
-  ChartAssessmentsSchema as FundedChartAssessmentsSchema,
-  makeChartDecisionsRequest as makeFundedChartDecisionsRequest,
-  chartAssessmentsFromResponse as fundedChartAssessmentsFromResponse,
-} from './retained-funded-chart-questions'
-import {
-  retainedFundedEntryJudgmentPolicy as entryJudgmentPolicy,
-  makeRetainedFundedEntryJudgmentRequest as makeEntryJudgmentRequest,
-} from './retained-funded-entry-questions'
 
 export const retainedSequentialQuestionPolicyHash = Result.getOrThrow(
   canonicalHashV1Result({ chart: retainedChartQuestionPolicy, jev: retainedEntryJudgmentPolicy }),
@@ -53,7 +45,7 @@ const OldInput = Schema.Struct({
   protocol: jevProtocolSchemaForQuestionPolicy(retainedSequentialQuestionPolicyHash, 'bayn.jev.protocol.v24'),
 })
 export const retainedConditionalQuestionPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result({ chart: chartQuestionPolicy, jev: entryJudgmentPolicy }),
+  canonicalHashV1Result({ chart: chartQuestionPolicy, jev: retainedEntryJudgmentPolicy }),
 )
 const ConditionalInput = Schema.Struct({
   ...CandidateEntryInferenceInputSchema.fields,
@@ -61,7 +53,7 @@ const ConditionalInput = Schema.Struct({
   protocol: jevProtocolSchemaForQuestionPolicy(retainedConditionalQuestionPolicyHash, 'bayn.jev.protocol.v24'),
 })
 export const retainedFundedQuestionPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result({ chart: fundedChartQuestionPolicy, jev: entryJudgmentPolicy }),
+  canonicalHashV1Result({ chart: fundedChartQuestionPolicy, jev: retainedEntryJudgmentPolicy }),
 )
 const FundedInput = Schema.Struct({
   ...CandidateEntryInferenceInputSchema.fields,
@@ -184,7 +176,7 @@ export const readSequentialInferenceCostEvidence = (row: {
               : conditional
                 ? chartAssessmentsFromResponse
                 : retainedChartAssessments,
-            prepareJudgments: conditional || funded ? makeEntryJudgmentRequest : makeRetainedEntryJudgmentRequest,
+            prepareJudgments: makeRetainedEntryJudgmentRequest,
           })
 
     if (
@@ -234,31 +226,4 @@ export const readSequentialInferenceCostEvidence = (row: {
     }
     const resolution = row.resolution === null ? null : yield* decodeJevResolution(request, receipt, row.resolution)
     return { request, receipt, resolution, handoff, chartRequest }
-  })
-
-export const decodeConditionalEvaluationRequest = (input: unknown) =>
-  Result.gen(function* () {
-    const graph = yield* readSequentialInferenceCostEvidence({
-      request: input,
-      receipt: null,
-      handoff: null,
-      resolution: null,
-    })
-
-    if (graph.request.request.schemaVersion !== 'bayn.entry-inference-input.v3')
-      return yield* invalid('Chart checkpoint requires the retained conditional input contract')
-    return graph.request
-  })
-
-export const decodeFundedEvaluationRequest = (input: unknown) =>
-  Result.gen(function* () {
-    const graph = yield* readSequentialInferenceCostEvidence({
-      request: input,
-      receipt: null,
-      handoff: null,
-      resolution: null,
-    })
-    if (graph.request.request.schemaVersion !== 'bayn.entry-inference-input.v4')
-      return yield* invalid('Funded financial evidence requires the retained v25 input contract')
-    return graph.request
   })

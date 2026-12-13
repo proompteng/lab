@@ -62,6 +62,12 @@ test('runtime migration loader preserves the retained controller cutover sequenc
     [239, 'native_arrival_write_throughput'],
     [240, 'v45_protocol_cutover'],
     [241, 'v46_protocol_cutover'],
+    [242, 'controller_order_evidence'],
+    [243, 'mutation_observation_fence'],
+    [244, 'paper_fee_recovery'],
+    [245, 'v47_protocol_cutover'],
+    [246, 'be30_protection'],
+    [247, 'v48_deterministic_core_shadow'],
   ])
 })
 

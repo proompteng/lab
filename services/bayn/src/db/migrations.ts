@@ -1,3 +1,9 @@
+import v48DeterministicCoreShadow from '../../migrations/0247_v48_deterministic_core_shadow'
+import be30Protection from '../../migrations/0246_be30_protection'
+import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
+import paperFeeRecovery from '../../migrations/0244_paper_fee_recovery'
+import mutationObservationFence from '../../migrations/0243_mutation_observation_fence'
+import controllerOrderEvidence from '../../migrations/0242_controller_order_evidence'
 import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
 import nativeArrivalWriteThroughput from '../../migrations/0239_native_arrival_write_throughput'
@@ -242,6 +248,12 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '246_be30_protection': be30Protection,
+  '247_v48_deterministic_core_shadow': v48DeterministicCoreShadow,
+  '245_v47_protocol_cutover': v47ProtocolCutover,
+  '244_paper_fee_recovery': paperFeeRecovery,
+  '243_mutation_observation_fence': mutationObservationFence,
+  '242_controller_order_evidence': controllerOrderEvidence,
   '241_v46_protocol_cutover': v46ProtocolCutover,
   '240_v45_protocol_cutover': v45ProtocolCutover,
   '239_native_arrival_write_throughput': nativeArrivalWriteThroughput,

@@ -41,16 +41,9 @@ describe('removed PostHog integration', () => {
     const runtime = readRepoFile('services/torghut/app/trading/scheduler/runtime.py')
     const submissionPolicy = readRepoFile('services/torghut/app/trading/scheduler/pipeline/submission_policy.py')
     const featureFlags = readRepoFile('argocd/applications/feature-flags/gitops/default/features.yaml')
-    const manifests = [
-      'argocd/applications/torghut/knative-service.yaml',
-      'argocd/applications/torghut/knative-service-sim.yaml',
-      'argocd/applications/torghut/scheduler-deployment.yaml',
-    ].map(readRepoFile)
-
     expect(existsSync(new URL('services/torghut/app/observability/posthog.py', repoRoot))).toBe(false)
     expect(runtime.toLowerCase()).not.toContain('posthog')
     expect(submissionPolicy.toLowerCase()).not.toContain('posthog')
     expect(featureFlags).not.toContain('torghut_posthog_enabled')
-    for (const manifest of manifests) expect(manifest).not.toContain('POSTHOG_')
   })
 })

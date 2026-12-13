@@ -49,9 +49,16 @@ const heldObserve: AuthorityState = {
   reason: `reconciliation discrepancy ${'f'.repeat(64)}`,
 }
 
-test.each([`reconciliation discrepancy ${'f'.repeat(64)}`, 'operator emergency stop'])(
-  'held OBSERVE reconciles repeatedly while retaining its hold and a truthful blocked receipt (%s)',
-  async (reason) => {
+test.each(
+  (['Approved', 'Rejected'] as const).flatMap((riskPolicyStatus) =>
+    [`reconciliation discrepancy ${'f'.repeat(64)}`, 'operator emergency stop'].map((reason) => ({
+      reason,
+      riskPolicyStatus,
+    })),
+  ),
+)(
+  'held OBSERVE reconciles repeatedly while retaining its hold and a truthful blocked receipt (%j)',
+  async ({ reason, riskPolicyStatus }) => {
     let reconciliations = 0
     const initial = { ...heldObserve, reason }
     await Effect.runPromise(
@@ -59,6 +66,7 @@ test.each([`reconciliation discrepancy ${'f'.repeat(64)}`, 'operator emergency s
         const state = yield* Ref.make(initial)
         const owned = yield* makeHeldObserveCycleDriver({
           authority: initial,
+          riskPolicyStatus,
           readAuthority: Ref.get(state),
           reconcile: Effect.sync(() => {
             reconciliations += 1
@@ -88,6 +96,11 @@ test.each([`reconciliation discrepancy ${'f'.repeat(64)}`, 'operator emergency s
             observation: { result: 'FAILURE' },
           })
           expect(receipt.receiptHash).toMatch(/^[0-9a-f]{64}$/)
+          if (riskPolicyStatus === 'Rejected')
+            expect(receipt.observation).toMatchObject({
+              message:
+                'OBSERVE authority remains held; configured capital risk policy is rejected; broker reconciliation completed without capital activation',
+            })
         }
         expect(yield* owned.needsRebind).toBe(false)
         expect(yield* Ref.get(state)).toEqual(initial)
@@ -106,6 +119,7 @@ test.each([
   const exit = await Effect.runPromiseExit(
     makeHeldObserveCycleDriver({
       authority: candidate,
+      riskPolicyStatus: 'Approved',
       readAuthority: Effect.die('must reject before reading authority'),
       reconcile: Effect.die('must reject before reconciling'),
       timeoutMs: 30_000,
@@ -126,6 +140,7 @@ test.each(['before', 'during'] as const)(
         const owned = yield* makeHeldObserveCycleDriver({
           authority: heldObserve,
           readAuthority: Ref.get(state),
+          riskPolicyStatus: 'Approved',
           reconcile: Effect.sync(() => {
             reconciliations += 1
           }).pipe(Effect.andThen(Ref.set(state, changed))),
@@ -164,6 +179,7 @@ test.each([
       const owned = yield* makeHeldObserveCycleDriver({
         authority: heldObserve,
         readAuthority: Effect.succeed(changed),
+        riskPolicyStatus: 'Approved',
         reconcile: Effect.die('a changed hold must be rebound before reconciliation'),
         timeoutMs: 30_000,
         reconciliationIntervalMs: 30_000,
@@ -192,6 +208,7 @@ test.each(['authority', 'reconciliation'] as const)(
         )
         const owned = yield* makeHeldObserveCycleDriver({
           authority: heldObserve,
+          riskPolicyStatus: 'Approved',
           readAuthority: Effect.suspend(() =>
             stage === 'authority' && !retry ? stalled : Effect.succeed(heldObserve),
           ),
@@ -226,6 +243,7 @@ test('held OBSERVE retries pending authoritative cash fees without fabricating a
       const owned = yield* makeHeldObserveCycleDriver({
         authority: heldObserve,
         readAuthority: Effect.succeed(heldObserve),
+        riskPolicyStatus: 'Rejected',
         reconcile: Effect.suspend(() => (++attempts === 1 ? Effect.fail(failure) : Effect.void)),
         timeoutMs: 30_000,
         reconciliationIntervalMs: 30_000,

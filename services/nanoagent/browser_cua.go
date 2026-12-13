@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -397,35 +396,19 @@ func runBrowserMCP(input io.Reader, output io.Writer, home string) error {
 			_ = response.Body.Close()
 		}
 	}()
-	scanner := bufio.NewScanner(input)
-	scanner.Buffer(make([]byte, 4096), maxComputerRequestBytes)
-	encoder := json.NewEncoder(output)
-	for scanner.Scan() {
-		var request browserMCPEnvelope
-		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
-			return err
+	return browserMCP.run(input, output, maxComputerRequestBytes, func(_ string, arguments json.RawMessage) (map[string]any, error) {
+		response, err := call(arguments)
+		if err != nil {
+			return nil, fmt.Errorf("Tengri browser control is unavailable: %w", err)
 		}
-		if len(request.ID) == 0 {
-			continue
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("invalid browser action (%d)", response.StatusCode)
 		}
-		response := browserMCPResponse(request, func(arguments json.RawMessage) (map[string]any, error) {
-			response, err := call(arguments)
-			if err != nil {
-				return nil, fmt.Errorf("Tengri browser control is unavailable: %w", err)
-			}
-			defer response.Body.Close()
-			if response.StatusCode != http.StatusOK {
-				return nil, fmt.Errorf("invalid browser action (%d)", response.StatusCode)
-			}
-			var result map[string]any
-			err = json.NewDecoder(io.LimitReader(response.Body, 12<<20)).Decode(&result)
-			return result, err
-		})
-		if err := encoder.Encode(response); err != nil {
-			return err
-		}
-	}
-	return scanner.Err()
+		var result map[string]any
+		err = json.NewDecoder(io.LimitReader(response.Body, 12<<20)).Decode(&result)
+		return result, err
+	})
 }
 
 func computerTool() map[string]any {

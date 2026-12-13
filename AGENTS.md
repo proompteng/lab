@@ -9,6 +9,9 @@ Complete the requested change, prove it at the requested boundary, and stop.
 - Requests to build, change, fix, or ship authorize implementation, local validation, commit, push, PR, CI/review fixes,
   and merge after required gates pass. Ask before expanding scope, destructive actions, purchases, or changes to
   credential identity, destinations, or permissions.
+- During an outage, a recovery request preauthorizes temporary overrides, routing to verified endpoints of the
+  same service, and offline repairs after confirming ownership, isolating writers, and taking a rollback snapshot.
+  Restore controls, verify client access, and report changes and risks. All other approval rules still apply.
 - Keep all run output (dumps, datasets, logs, reports) outside the checkout. Store retained output in private artifact
   storage, verify SHA-256 on readback, and commit only the URI and digest.
 - Stage explicit owned paths (never `git add -A` in a dirty checkout). Do not post `@codex review` or poll CI/review
