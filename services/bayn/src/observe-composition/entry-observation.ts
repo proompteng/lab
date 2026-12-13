@@ -9,7 +9,7 @@ import type { ExecutionSessionBinding } from '../execution-session'
 import { JevBatchPlanVersion } from '../jev/batch'
 import { jevFirstSignalDueMs, jevSignalDueAtMs, jevSignalIntervalMs } from '../jev/observation-query'
 import type { JevContractError } from '../jev/contract'
-import { JevDecisionEvidenceSchema, prepareJevDecisionEvidence } from '../jev/decision'
+import { prepareJevDecisionEvidence, prepareRestoredJevDecisionEvidence } from '../jev/decision'
 import { defaultJevProtocolDocument } from '../jev/protocol'
 import { JevAwaitingEvidence, evaluateJevObservationFromSnapshot } from '../jev/runtime'
 import { jevStalePricingSymbols } from '../jev/trading-signals'
@@ -19,7 +19,6 @@ import type { StrategyMarketSnapshot, VerifiedStrategyMarketSnapshot } from '../
 import { isIntradayAlphaRuntime, isRepeatedMomentumRuntime, type StrategyRuntime } from '../strategy'
 import { evaluateIntradayAlphaFromSnapshot, makeIntradayAlphaEntryQuery } from '../strategy/intraday-alpha/runtime'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
-import { strictParseOptions } from '../schemas'
 import type { ObserveDecisionAwaitingSignal } from './decision-builder'
 import type { CandidateObservationStore } from './candidate-observation'
 import { NativeAlphaBaselinePreparation } from './alpha-baseline-preparation'
@@ -113,7 +112,7 @@ export const observeChartEntry = (
     const decision = yield* Effect.gen(function* () {
       const evidence = yield* Effect.fromResult(
         preparation === undefined
-          ? Schema.decodeUnknownResult(JevDecisionEvidenceSchema, strictParseOptions)(evaluated.evidence)
+          ? prepareRestoredJevDecisionEvidence(evaluated.evidence)
           : prepareJevDecisionEvidence(preparation, evaluated.evidence.batchResult, evaluated.evidence.decidedAt),
       )
       if (Date.parse(evidence.decidedAt) >= context.admissionExpiresAt)
