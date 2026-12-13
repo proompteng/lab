@@ -23,6 +23,16 @@ export const searchArgs = [
   '--',
   '',
 ]
+// Atuin search exits 1 with neither output stream populated when there are no matches.
+export const noSearchMatches = (error: unknown) =>
+  error instanceof Error &&
+  'code' in error &&
+  error.code === 1 &&
+  'stdout' in error &&
+  error.stdout === '' &&
+  'stderr' in error &&
+  error.stderr === ''
+
 const metadata = example.omit({ command: true, source: true, exit: true })
 const prefix = 'lab-history-v1 '
 export const decode = (output: string) => {
@@ -69,7 +79,8 @@ export function commandStore(home: string, address: string, secrets: string, bin
           },
         })
       ).stdout
-    } catch {
+    } catch (error) {
+      if (args[0] === 'search' && noSearchMatches(error)) return ''
       throw new Error('Atuin client failed during ' + args[0])
     }
   }

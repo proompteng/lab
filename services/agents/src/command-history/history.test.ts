@@ -9,8 +9,17 @@ import { MEMORY_ACCESS_ANNOTATION } from '../memory-mcp/config'
 import { createMemoryMcpHandler } from '../memory-mcp/server'
 import { createRunnerTelemetry } from '../runner/telemetry'
 import { type Example, sample, recent } from './model'
-import { decode } from './store'
+import { decode, noSearchMatches } from './store'
 import { selectCommands } from './tools'
+
+it('distinguishes an empty Atuin search from a failed search', () => {
+  const empty = Object.assign(new Error(), { code: 1, stdout: '', stderr: '' })
+  expect(noSearchMatches(empty)).toBe(true)
+  expect(noSearchMatches(Object.assign(new Error(), empty, { stderr: 'database busy' }))).toBe(false)
+  expect(noSearchMatches(Object.assign(new Error(), empty, { stdout: 'partial' }))).toBe(false)
+  expect(noSearchMatches(Object.assign(new Error(), empty, { code: 2 }))).toBe(false)
+  expect(noSearchMatches(new Error('timeout'))).toBe(false)
+})
 
 const root = '/workspace/lab'
 const now = Date.now()

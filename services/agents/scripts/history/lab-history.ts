@@ -11,7 +11,7 @@ import { capture, digest, isSummary } from '@proompteng/agent-contracts/src/comm
 import { z } from 'zod'
 
 import { example, recent, type Example } from '../../src/command-history/model'
-import { commandStore, searchArgs } from '../../src/command-history/store'
+import { commandStore, noSearchMatches, searchArgs } from '../../src/command-history/store'
 import { commandTools } from '../../src/command-history/tools'
 import { shellEvent } from './agent-hook'
 
@@ -63,7 +63,8 @@ const local = async () => {
     timeout: 10000,
     maxBuffer: 64 * 1024 * 1024,
     env: { ...process.env, ATUIN_SESSION: process.env.ATUIN_SESSION || '00000000000000000000000000000000' },
-  }).catch(() => {
+  }).catch((error) => {
+    if (noSearchMatches(error)) return { stdout: '' }
     throw new Error('Could not read the local Atuin history')
   })
   const rows: Example[] = []
