@@ -2,6 +2,7 @@ import { isCelError, run as runCel, type CelInput } from '@bufbuild/cel'
 import { Effect } from 'effect'
 import { parseDeclaredOutputArtifactsParameter, RUNNER_ARTIFACT_PARAM_KEY } from '../../runner-artifacts'
 import { asRecord, asString, readNested } from '../primitives'
+import { parseProviderAuthorization } from '../provider-auth/contract'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
 import { type createKubernetesClient, RESOURCE_MAP } from '../kube-types'
 
@@ -308,6 +309,22 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
         ok: false as const,
         reason: 'MissingProvider',
         message: `agent provider ${providerName ?? 'unknown'} not found`,
+      }
+    }
+    try {
+      const providerAuth = parseProviderAuthorization(provider, namespace)
+      if (providerAuth?.requireJobRuntime) {
+        return {
+          ok: false as const,
+          reason: 'ProviderRuntimeNotAllowed',
+          message: `provider ${providerAuth.providerName} requires job runtime and cannot run as workflow`,
+        }
+      }
+    } catch (error) {
+      return {
+        ok: false as const,
+        reason: 'InvalidAuthPolicy',
+        message: error instanceof Error ? error.message : 'invalid provider authorization policy',
       }
     }
 

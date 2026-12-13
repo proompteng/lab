@@ -4,6 +4,18 @@ import { isDeepStrictEqual } from 'node:util'
 import { isKubeConflict, RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
 import { recordSwarmMonitorDiagnostic } from '../server/metrics'
 import { asString, readNested } from '../server/primitives'
+import {
+  parseProviderAuthorization,
+  PROVIDER_AUTH_LEASE_ANNOTATION,
+  PROVIDER_AUTH_MODEL_ANNOTATION,
+  ProviderAuthorizationError,
+  resolveEffectiveProviderModel,
+} from '../server/provider-auth/contract'
+import {
+  AgentProviderStage,
+  getProviderAuthorizer,
+  type AgentProviderAuthorizer,
+} from '../server/provider-auth/ofz-client'
 import { parseBooleanEnv, parsePositiveIntEnv } from '../server/runtime-env'
 import { createSteeringOperations } from '../server/v1/steering'
 import { requireSteerableRun } from '../steering/store'
@@ -54,7 +66,7 @@ const createIfAbsent = async (
   }
 }
 
-const runManifest = (swarm: Swarm, member: Member, text: string) => {
+const runManifest = (swarm: Swarm, member: Member, text: string, authBinding?: { leaseId: string; model: string }) => {
   const key = swarm.metadata
   const vcs = swarm.spec.coordination.vcs
   const labels = { [SWARM_LABEL]: key.uid, [SWARM_MEMBER]: swarmMemberLabel(member.name) }
@@ -65,7 +77,15 @@ const runManifest = (swarm: Swarm, member: Member, text: string) => {
       name: member.run?.name,
       namespace: key.namespace,
       labels,
-      annotations: { [SWARM_RUN_CONFIG]: member.run?.nonce },
+      annotations: {
+        [SWARM_RUN_CONFIG]: member.run?.nonce,
+        ...(authBinding
+          ? {
+              [PROVIDER_AUTH_LEASE_ANNOTATION]: authBinding.leaseId,
+              ...(authBinding.model ? { [PROVIDER_AUTH_MODEL_ANNOTATION]: authBinding.model } : {}),
+            }
+          : {}),
+      },
       ownerReferences: [
         { apiVersion: SWARM_API_VERSION, kind: 'Swarm', name: key.name, uid: key.uid, controller: true },
       ],
@@ -156,7 +176,13 @@ const sendSteering = async (kube: KubernetesClient, swarm: Swarm, member: Member
   )
 }
 
-const reconcileMember = async (kube: KubernetesClient, swarm: Swarm, tx: BoardTransaction, member: Member) => {
+const reconcileMember = async (
+  kube: KubernetesClient,
+  swarm: Swarm,
+  tx: BoardTransaction,
+  member: Member,
+  authorizer: AgentProviderAuthorizer,
+) => {
   const key = swarm.metadata
   const current = member.run
   const run = current ? await kube.get(RESOURCE_MAP.AgentRun, current.name, key.namespace) : null
@@ -212,7 +238,9 @@ const reconcileMember = async (kube: KubernetesClient, swarm: Swarm, tx: BoardTr
     }
     case 'createRun':
       // A rolled-back creation can leave a Pod even if the unbound AgentRun no longer exists.
-      if (!(await hasActivePod(kube, swarm, member))) await createMemberRun(kube, swarm, tx, member, plan.run)
+      if (!(await hasActivePod(kube, swarm, member))) {
+        await createMemberRun(kube, swarm, tx, member, plan.run, authorizer)
+      }
   }
 }
 
@@ -222,8 +250,53 @@ const createMemberRun = async (
   tx: BoardTransaction,
   member: Member,
   current: NonNullable<Member['run']>,
+  authorizer: AgentProviderAuthorizer,
 ) => {
   const key = swarm.metadata
+  let authBinding: { leaseId: string; model: string } | undefined
+  const providerResource = await kube.get(RESOURCE_MAP.AgentProvider, member.provider, key.namespace)
+  if (providerResource) {
+    const providerAuth = parseProviderAuthorization(providerResource, key.namespace)
+    if (providerAuth) {
+      if (!providerAuth.allowSwarmDelegation) {
+        throw new SwarmError(403, `Provider "${member.provider}" does not allow Swarm delegation`)
+      }
+      const effectiveModel = resolveEffectiveProviderModel(providerResource, member.model)
+      const lifecycleAction = member.attempt <= 1 ? 'create' : member.lastRunPhase === 'Replaced' ? 'restart' : 'resume'
+      let decision
+      try {
+        decision = await authorizer.authorize({
+          stage: AgentProviderStage.SWARM_ACTION,
+          action: lifecycleAction,
+          namespace: key.namespace,
+          swarmName: key.name,
+          swarmUid: key.uid,
+          memberName: member.name,
+          runName: current.name,
+          runNonce: current.nonce,
+          attempt: member.attempt,
+          agentRef: member.agentRef,
+          providerResourceId: providerAuth.resourceId,
+          providerAccount: providerAuth.account,
+          model: effectiveModel,
+          actorMemberName: member.spawnedBy,
+        })
+      } catch (error) {
+        if (error instanceof ProviderAuthorizationError) {
+          throw new SwarmError(error.status, error.message)
+        }
+        throw new SwarmError(503, 'Provider authorization service is unavailable')
+      }
+      if (!decision.allowed || !decision.leaseId) {
+        throw new SwarmError(
+          403,
+          decision.reason || `Ofz denied Swarm ${lifecycleAction} lease for provider ${member.provider}`,
+        )
+      }
+      current.leaseId = decision.leaseId
+      authBinding = { leaseId: decision.leaseId, model: effectiveModel }
+    }
+  }
   await ensureWorkspace(kube, swarm, member)
   const [brief, wake] = await Promise.all([
     tx.read({ seqs: [member.briefSeq] }),
@@ -252,7 +325,7 @@ const createMemberRun = async (
     RESOURCE_MAP.AgentRun,
     current.name,
     key.namespace,
-    runManifest(swarm, member, prompt),
+    runManifest(swarm, member, prompt, authBinding),
   )
   if (!belongsTo(created, key, member)) throw new SwarmError(409, 'AgentRun creation did not confirm ownership')
   const createdUid = metadata(created, 'uid')
@@ -351,6 +424,7 @@ export const reconcileCoordinatedSwarm = async (
   store: SwarmStore,
   resource: Record<string, unknown>,
   signal: AbortSignal,
+  authorizer: AgentProviderAuthorizer = getProviderAuthorizer(),
 ) => {
   const swarm = parseSwarm(resource)
   const key = swarm.metadata
@@ -363,7 +437,7 @@ export const reconcileCoordinatedSwarm = async (
       const maySteer = await store.lock(key, async (tx) => {
         if (signal.aborted) return false
         const member = tx.value.roster.members.find((entry) => entry.name === name)!
-        await reconcileMember(kube, swarm, tx, member)
+        await reconcileMember(kube, swarm, tx, member, authorizer)
         return Boolean(pendingSteering(member))
       })
       if (maySteer && !signal.aborted) {
