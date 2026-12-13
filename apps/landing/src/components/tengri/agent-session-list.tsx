@@ -170,6 +170,7 @@ export function AgentSessionList({
                   type="button"
                   variant="ghost"
                   data-conversation-id={thread.id}
+                  title={thread.title}
                   disabled={!canSelect || index.archived}
                   aria-current={active ? 'true' : undefined}
                   aria-description={busy ? status : undefined}
@@ -181,7 +182,9 @@ export function AgentSessionList({
                       : 'text-zinc-300 hover:bg-white/5 hover:text-zinc-100 dark:hover:bg-white/5',
                   )}
                 >
-                  <span className="min-w-0 flex-1 truncate text-copy-14">{thread.title}</span>
+                  <span dir="auto" className="min-w-0 flex-1 truncate text-copy-14">
+                    {thread.title}
+                  </span>
                   {unavailable ? <span className="text-label-12 text-zinc-400">Unavailable</span> : null}
                 </Button>
                 {waiting ? (
