@@ -566,6 +566,26 @@ const parseRowSourcePartition = (
   return sourcePartition
 }
 
+const normalizedIdentity = (
+  row: IntradayBarRow | IntradayQuoteRow | IntradayTradeRow,
+  sourcePartition: number,
+): IntradayRecordIdentity => ({
+  provider: row.provider,
+  universeId: row.universe_id,
+  universeSymbolHash: row.universe_symbol_hash,
+  feed: row.feed,
+  marketSession: row.market_session,
+  delayClass: row.delay_class,
+  symbol: row.symbol,
+  eventAt: row.event_at,
+  ingestedAt: row.ingested_at,
+  sourceTopic: row.source_topic,
+  sourcePartition,
+  sourceOffset: row.source_offset,
+  schemaVersion: 1,
+  ...(row.native_payload === undefined ? {} : { nativePayload: row.native_payload }),
+})
+
 export const normalizeBar = (row: IntradayBarRow): Result.Result<IntradayBar, IntradaySnapshotFailure> => {
   const sourcePartition = parseRowSourcePartition(row)
   if (typeof sourcePartition !== 'number') return Result.fail(sourcePartition)
@@ -598,20 +618,7 @@ export const normalizeBar = (row: IntradayBarRow): Result.Result<IntradayBar, In
   }
   return Result.succeed(
     Object.freeze({
-      provider: row.provider,
-      universeId: row.universe_id,
-      universeSymbolHash: row.universe_symbol_hash,
-      feed: row.feed,
-      marketSession: row.market_session,
-      delayClass: row.delay_class,
-      symbol: row.symbol,
-      eventAt: row.event_at,
-      ingestedAt: row.ingested_at,
-      sourceTopic: row.source_topic,
-      sourcePartition,
-      sourceOffset: row.source_offset,
-      schemaVersion: 1,
-      ...(row.native_payload === undefined ? {} : { nativePayload: row.native_payload }),
+      ...normalizedIdentity(row, sourcePartition),
       channel: row.channel,
       final: booleanValue(row.is_final),
       open,
@@ -641,20 +648,7 @@ export const normalizeQuote = (row: IntradayQuoteRow): Result.Result<IntradayQuo
   }
   return Result.succeed(
     Object.freeze({
-      provider: row.provider,
-      universeId: row.universe_id,
-      universeSymbolHash: row.universe_symbol_hash,
-      feed: row.feed,
-      marketSession: row.market_session,
-      delayClass: row.delay_class,
-      symbol: row.symbol,
-      eventAt: row.event_at,
-      ingestedAt: row.ingested_at,
-      sourceTopic: row.source_topic,
-      sourcePartition,
-      sourceOffset: row.source_offset,
-      schemaVersion: 1,
-      ...(row.native_payload === undefined ? {} : { nativePayload: row.native_payload }),
+      ...normalizedIdentity(row, sourcePartition),
       bidPrice,
       bidSize,
       askPrice,
@@ -672,20 +666,7 @@ export const normalizeTrade = (row: IntradayTradeRow): Result.Result<IntradayTra
   if (Number.isNaN(size)) return Result.fail(invalidNumericField('trade size', true))
   return Result.succeed(
     Object.freeze({
-      provider: row.provider,
-      universeId: row.universe_id,
-      universeSymbolHash: row.universe_symbol_hash,
-      feed: row.feed,
-      marketSession: row.market_session,
-      delayClass: row.delay_class,
-      symbol: row.symbol,
-      eventAt: row.event_at,
-      ingestedAt: row.ingested_at,
-      sourceTopic: row.source_topic,
-      sourcePartition,
-      sourceOffset: row.source_offset,
-      schemaVersion: 1,
-      ...(row.native_payload === undefined ? {} : { nativePayload: row.native_payload }),
+      ...normalizedIdentity(row, sourcePartition),
       price,
       size,
     }),
