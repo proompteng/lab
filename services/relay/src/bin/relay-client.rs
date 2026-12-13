@@ -114,6 +114,8 @@ async fn uncertain_execution(
         execution_body: String::from_utf8(body)?,
         binding: None,
         delegation_id: None,
+        reconcile: None,
+        writer_fence: None,
     };
     let observed = client
         .get_execution(request(GetExecutionRequest {
@@ -219,6 +221,7 @@ async fn handle(
                     .unwrap_or_else(|| json!({})),
                 binding: None,
                 delegation_id: None,
+                result_recovery: None,
             };
             let subject = PlatformSubject {
                 client_service: service.into(),
