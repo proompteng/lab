@@ -83,6 +83,7 @@ export interface BrokerObservationRuntime {
     notification: BrokerNotification,
   ) => Promise<{ readonly covered: boolean }>
   readonly isNotificationCovered: (signal: AbortSignal, eventId: string) => Promise<boolean>
+  readonly isSourceNotificationCovered: (signal: AbortSignal, snapshotHash: string, eventId: string) => Promise<boolean>
   readonly isActivityHeartbeatCovered: (
     signal: AbortSignal,
     snapshotHash: string,
@@ -290,22 +291,27 @@ export const makeBaynBrokerObservations = (
           )
             return
           const signal = ctx.request().attemptCompletedSignal
-          if (
-            receipt.activityEvidence !== undefined &&
-            !current.captureScheduled &&
-            current.lastSnapshotHash !== undefined
-          ) {
-            const coveredEvidence = await readActivityEvidence(ctx)
-            if (
-              coveredEvidence !== null &&
-              coveredEvidence.snapshotHash === current.lastSnapshotHash &&
-              coveredEvidence.activityEvidence === receipt.activityEvidence
-            ) {
-              const snapshotHash = current.lastSnapshotHash
-              const activityEvidence = receipt.activityEvidence
+          if (!current.captureScheduled && current.lastSnapshotHash !== undefined) {
+            const snapshotHash = current.lastSnapshotHash
+            if (receipt.activityEvidence !== undefined) {
+              const coveredEvidence = await readActivityEvidence(ctx)
+              if (
+                coveredEvidence !== null &&
+                coveredEvidence.snapshotHash === snapshotHash &&
+                coveredEvidence.activityEvidence === receipt.activityEvidence
+              ) {
+                const activityEvidence = receipt.activityEvidence
+                const covered = await ctx.run(
+                  'verify broker observation covers activity heartbeat',
+                  () => runtime.isActivityHeartbeatCovered(signal, snapshotHash, activityEvidence),
+                  persistenceRunOptions,
+                )
+                if (covered) return
+              }
+            } else {
               const covered = await ctx.run(
-                'verify broker observation covers activity heartbeat',
-                () => runtime.isActivityHeartbeatCovered(signal, snapshotHash, activityEvidence),
+                'verify broker observation covers source notification',
+                () => runtime.isSourceNotificationCovered(signal, snapshotHash, receipt.eventId),
                 persistenceRunOptions,
               )
               if (covered) return
