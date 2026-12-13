@@ -17,6 +17,11 @@ DRAWS = 10_000
 BLOCK = 5
 MAX_ACTIVE = 10
 MAX_CHANNELS = 30
+_CHUNK_BYTES = 64 * 1024 * 1024
+_MAX_CHUNK_DRAWS = 32_768
+_U_FAST_LIMIT = 0.95
+_U_TIE_MARGIN = 3e-14
+_U_FAST_MAX_BLOCKS = 4096
 
 
 @dataclass(frozen=True)
@@ -208,6 +213,20 @@ def cscv_pbo(family: torch.Tensor, *, groups: int = 10, purge: int = 5, embargo:
     return ((out > score).sum(1) >= (out < score).sum(1)).double().mean().item()
 
 
+def _sharpe_inplace(total: torch.Tensor, squares: torch.Tensor, n: int) -> torch.Tensor:
+    # Bit-exact in-place equivalent of _sharpe for 1D bootstrap totals.
+    centered = total.square()
+    centered.div_(n).neg_().add_(squares)
+    mask = centered > squares * 1e-14
+    centered.clamp_min_(0).div_(n - 1).sqrt_()
+    total.div_(n).div_(centered).mul_(math.sqrt(SESSIONS))
+    return torch.where(mask, total, total.new_zeros(()), out=total)
+
+
+def _chunk_draws(draws: int, bytes_per_draw: int) -> int:
+    return min(draws, _MAX_CHUNK_DRAWS, max(1, _CHUNK_BYTES // bytes_per_draw))
+
+
 def _draws(draws: int, block: int, seed: int, t: int) -> torch.Generator:
     if draws < 1 or not 1 <= block <= t:
         raise ValueError("require positive draws and block in [1, sessions]")
@@ -215,40 +234,138 @@ def _draws(draws: int, block: int, seed: int, t: int) -> torch.Generator:
     return torch.Generator(device="cpu").manual_seed(seed)
 
 
+@torch.no_grad()
 def circular_bootstrap(returns: torch.Tensor, *, draws: int = DRAWS, block: int = BLOCK, seed: int = 0) -> dict:
     """Circular moving-block bootstrap of the selected arm, truncated to exactly T observations."""
     r = _returns(returns, family=False)
     t = len(r)
     rng = _draws(draws, block, seed, t)
     full, tail = divmod(t, block)
-    starts = torch.randint(t, (draws, full + bool(tail)), generator=rng, device="cpu").to(r.device)
+    n_blocks = full + bool(tail)
 
-    def totals(x: torch.Tensor) -> torch.Tensor:
+    def window_sums(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         windows = torch.cat((x, x[: block - 1])).unfold(0, block, 1)
-        sums = windows.sum(1)[starts[:, :full]].sum(1)
+        return windows.sum(1), windows[:, :tail].sum(1) if tail else None
+
+    full_r, tail_r = window_sums(r)
+    full_r2, tail_r2 = window_sums(r.square())
+    table = torch.stack((full_r, full_r2), dim=1)
+    if tail:
+        assert tail_r is not None and tail_r2 is not None
+        table = torch.cat((table, torch.stack((tail_r, tail_r2), dim=1)), dim=0)
+    table = table.contiguous()
+
+    idx_dtype = torch.int32 if len(table) <= 2**31 - 1 else torch.int64
+    idx_bytes = 4 if idx_dtype == torch.int32 else 8
+    chunk = _chunk_draws(draws, (idx_bytes + 16) * n_blocks)
+    starts_cpu = torch.empty((chunk, n_blocks), dtype=idx_dtype, device="cpu")
+    total_r = torch.empty(draws, dtype=torch.float64, device=r.device)
+    total_r2 = torch.empty(draws, dtype=torch.float64, device=r.device)
+
+    for start in range(0, draws, chunk):
+        size = min(chunk, draws - start)
+        batch = starts_cpu[:size]
+        torch.randint(t, (size, n_blocks), generator=rng, out=batch)
         if tail:
-            sums += windows[:, :tail].sum(1)[starts[:, -1]]
-        return sums
+            batch[:, -1].add_(t)
+        starts = batch if r.device.type == "cpu" else batch.to(r.device)
+        sums = torch.nn.functional.embedding(starts, table).sum(1)
+        total_r[start : start + size] = sums[:, 0]
+        total_r2[start : start + size] = sums[:, 1]
 
-    sharpe = _sharpe(totals(r), totals(r.square()), t)
+    del starts_cpu
+    sharpe = _sharpe_inplace(total_r, total_r2, t)
+    del total_r2
     ci = torch.quantile(sharpe, r.new_tensor([0.05, 0.50, 0.95]))
-    return {"boot_p": (sharpe > 0).double().mean().item(), "sharpe_ci": ci.tolist()}
+    # Transfer one count to CPU so boot_p serializes identically on CPU and CUDA.
+    return {"boot_p": int((sharpe > 0).sum().item()) / draws, "sharpe_ci": ci.tolist()}
 
 
+def _exact_exceed_counts(
+    signs: torch.Tensor,
+    sums_t: torch.Tensor,
+    squares: torch.Tensor,
+    observed: torch.Tensor,
+    t: int,
+) -> torch.Tensor:
+    null = _sharpe(signs @ sums_t, squares, t).amax(1, keepdim=True)
+    exceed = (null >= observed) | torch.isclose(null, observed, rtol=1e-12, atol=1e-12)
+    return exceed.sum(dim=0)
+
+
+@torch.no_grad()
 def family_max_pvalues(family: torch.Tensor, *, draws: int = DRAWS, block: int = BLOCK, seed: int = 0) -> torch.Tensor:
     """Compare each observed Sharpe to the joint null maximum using one shared set of block signs."""
     r = _returns(family, family=True)
     t = r.size(1)
     rng = _draws(draws, block, seed, t)
     sums = torch.nn.functional.pad(r, (0, -t % block)).reshape(len(r), -1, block).sum(2)
-    signs = torch.randint(2, (draws, sums.size(1)), generator=rng, device="cpu").to(r)
-    signs.mul_(2).sub_(1)
+    arms, blocks = sums.shape
+    sums_t = sums.T.contiguous()
     squares = r.square().sum(1)
     observed = _sharpe(r.sum(1), squares, t)
-    null = _sharpe(signs @ sums.T, squares, t).amax(1, keepdim=True)
-    exceed = (null >= observed) | torch.isclose(null, observed, rtol=1e-12, atol=1e-12)
+
+    # Under fixed squares, Sharpe is strictly increasing in u = total / sqrt(t * squares) for |u| < _U_FAST_LIMIT.
+    use_u_fast = blocks <= _U_FAST_MAX_BLOCKS and bool(
+        ((squares == 0) | ((squares >= 1e-280) & torch.isfinite(squares))).all().item()
+    )
+    if use_u_fast:
+        denom = squares.sqrt() * math.sqrt(t)
+        safe_denom = torch.where(squares > 0, denom, 1.0)
+        normed_sums_t = torch.where(squares[:, None] > 0, sums / safe_denom[:, None], 0.0).T.contiguous()
+        scale = math.sqrt(SESSIONS * (t - 1) / t)
+        tol = 1e-12 + 1e-12 * observed.abs()
+        thr = observed - tol
+        u_thr = thr / torch.hypot(thr, observed.new_full((), scale))
+        u_thr_lo = u_thr - _U_TIE_MARGIN
+        u_thr_hi = u_thr + _U_TIE_MARGIN
+
+    chunk = _chunk_draws(draws, 8 * (blocks + (arms if use_u_fast else 6 * arms)))
+    on_cpu = r.device.type == "cpu"
+    signs_buf = torch.empty((chunk, blocks), dtype=torch.float64, device=r.device)
+    signs_cpu = None if on_cpu else torch.empty((chunk, blocks), dtype=torch.int8, device="cpu")
+    u_buf = torch.empty((chunk, arms), dtype=torch.float64, device=r.device) if use_u_fast else None
+    u_max_buf = torch.empty(chunk, dtype=torch.float64, device=r.device) if use_u_fast else None
+    neg_one = r.new_tensor(-1.0)
+    exceed_counts = torch.zeros(arms, dtype=torch.int64, device=r.device)
+
+    for start in range(0, draws, chunk):
+        size = min(chunk, draws - start)
+        signs = signs_buf[:size]
+        if on_cpu:
+            torch.randint(2, (size, blocks), generator=rng, out=signs)
+        else:
+            assert signs_cpu is not None
+            bits = signs_cpu[:size]
+            torch.randint(2, (size, blocks), generator=rng, out=bits)
+            signs.copy_(bits)
+        torch.add(neg_one, signs, alpha=2.0, out=signs)
+
+        if use_u_fast:
+            assert u_buf is not None and u_max_buf is not None
+            u = torch.mm(signs, normed_sums_t, out=u_buf[:size])
+            u_max = torch.amax(u, dim=1, out=u_max_buf[:size])
+            lo_m, hi_m = u_max.aminmax()
+            need_exact = (
+                hi_m.item() >= _U_FAST_LIMIT
+                or lo_m.item() <= -_U_FAST_LIMIT
+                or (lo_m.item() < 0.0 and u[u_max < 0.0].amin().item() <= -_U_FAST_LIMIT)
+            )
+            if not need_exact:
+                if on_cpu:
+                    u_max.numpy().sort()
+                    u_sorted = u_max
+                else:
+                    u_sorted = torch.sort(u_max).values
+                lo_idx = torch.searchsorted(u_sorted, u_thr_lo, side="left")
+                hi_idx = torch.searchsorted(u_sorted, u_thr_hi, side="right")
+                if torch.equal(lo_idx, hi_idx):
+                    exceed_counts.add_(size - hi_idx)
+                    continue
+        exceed_counts.add_(_exact_exceed_counts(signs, sums_t, squares, observed, t))
+
     # Transfer one count per arm and divide on CPU so the same counts serialize identically on CUDA and CPU.
-    return (1 + exceed.sum(dim=0)).cpu().double() / (draws + 1)
+    return (1 + exceed_counts).cpu().double() / (draws + 1)
 
 
 def dev_statistics(

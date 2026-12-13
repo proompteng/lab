@@ -28,6 +28,7 @@ from bayn_research.validation.cpcv import generate_cpcv_splits
 
 torch = pytest.importorskip("torch")
 
+from bayn_research.intraday import gates as intraday_gates  # noqa: E402
 from bayn_research.intraday.dataset import load_dataset  # noqa: E402
 from bayn_research.intraday.freeze import unlock_oos_after_freeze, write_freeze, write_receipt  # noqa: E402
 from bayn_research.intraday.gates import (  # noqa: E402
@@ -244,6 +245,251 @@ def test_selection_adjustment_rejects_noise_and_accepts_persistent_edge():
         cscv_pbo(family[:1])
     with pytest.raises(ValueError, match="after purging"):
         cscv_pbo(family, purge=303, embargo=303)
+
+
+def _reference_circular_bootstrap(returns: torch.Tensor, *, draws: int, block: int, seed: int) -> dict:
+    r = returns.detach().cpu().double()
+    t = len(r)
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    full, tail = divmod(t, block)
+    starts = torch.randint(t, (draws, full + bool(tail)), generator=rng, device="cpu")
+    offsets = torch.arange(block)
+    indices = (starts[:, :, None] + offsets).reshape(draws, -1)[:, :t] % t
+    sampled = r[indices]
+    total = sampled.sum(1)
+    squares = sampled.square().sum(1)
+    centered = squares - total.square() / t
+    std = (centered.clamp_min(0) / (t - 1)).sqrt()
+    sharpe = torch.where(centered > squares * 1e-14, total / t / std * math.sqrt(252), 0.0)
+    ci = torch.quantile(sharpe, torch.tensor([0.05, 0.50, 0.95], dtype=torch.float64))
+    return {"boot_p": (sharpe > 0).double().mean().item(), "sharpe_ci": ci.tolist()}
+
+
+def _reference_family_max_pvalues(family: torch.Tensor, *, draws: int, block: int, seed: int) -> torch.Tensor:
+    r = family.detach().cpu().double()
+    t = r.size(1)
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    n_blocks = (t + block - 1) // block
+    flips = torch.randint(2, (draws, n_blocks), generator=rng, device="cpu").double() * 2 - 1
+    sums = torch.nn.functional.pad(r, (0, -t % block)).reshape(len(r), -1, block).sum(2)
+    squares = r.square().sum(1)
+
+    def ref_sharpe(total: torch.Tensor) -> torch.Tensor:
+        centered = squares - total.square() / t
+        std = (centered.clamp_min(0) / (t - 1)).sqrt()
+        return torch.where(centered > squares * 1e-14, total / t / std * math.sqrt(252), 0.0)
+
+    observed = ref_sharpe(r.sum(1))
+    null = ref_sharpe(flips @ sums.T).amax(1, keepdim=True)
+    exceed = (null >= observed) | torch.isclose(null, observed, rtol=1e-12, atol=1e-12)
+    return (1 + exceed.sum(dim=0)).double() / (draws + 1)
+
+
+def test_bounded_gates_preserve_exact_cpu_rng_stream_across_chunks_and_dtypes():
+    for high, dtypes in ((2, (torch.int8, torch.float64)), (753, (torch.int32,)), (1510, (torch.int32,))):
+        for cols in (1, 7, 151, 302):
+            ref = torch.randint(high, (137, cols), generator=torch.Generator(device="cpu").manual_seed(19))
+            for dt in dtypes:
+                for chunk in (1, 13, 64, 137):
+                    gen = torch.Generator(device="cpu").manual_seed(19)
+                    buf = torch.empty((chunk, cols), dtype=dt)
+                    parts = []
+                    for start in range(0, 137, chunk):
+                        size = min(chunk, 137 - start)
+                        torch.randint(high, (size, cols), generator=gen, out=buf[:size])
+                        parts.append(buf[:size].to(torch.int64).clone())
+                    assert torch.equal(ref, torch.cat(parts, dim=0))
+
+
+@pytest.mark.parametrize(
+    ("t", "block", "draws", "seed"),
+    [
+        (2, 1, 64, 0),
+        (2, 2, 64, 1),
+        (5, 5, 50, 2),
+        (7, 5, 128, 3),
+        (11, 4, 1, 4),
+        (13, 13, 73, 5),
+        (37, 1, 97, 6),
+        (103, 5, 250, 7),
+        (105, 5, 250, 8),
+    ],
+)
+def test_bounded_gates_match_reference_on_tails_boundary_blocks_and_batch_counts(monkeypatch, t, block, draws, seed):
+    rng = np.random.default_rng(1000 + t * 31 + block * 7 + seed)
+    x = rng.normal(loc=0.0004, scale=0.01, size=(5, t))
+    x[0] += 0.001
+    fam = torch.from_numpy(x)
+
+    ref_boot = _reference_circular_bootstrap(fam[0], draws=draws, block=block, seed=seed)
+    ref_perm = _reference_family_max_pvalues(fam, draws=draws, block=block, seed=seed)
+
+    # Check both default single-batch and forced small-chunk multi-batch (including chunk=1 and uneven remainder).
+    for chunk_bytes in (intraday_gates._CHUNK_BYTES, 1024, 1):
+        monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", chunk_bytes)
+        got_boot = circular_bootstrap(fam[0], draws=draws, block=block, seed=seed)
+        assert got_boot["boot_p"] == ref_boot["boot_p"]
+        np.testing.assert_allclose(got_boot["sharpe_ci"], ref_boot["sharpe_ci"], atol=1e-13, rtol=0)
+
+        got_perm = family_max_pvalues(fam, draws=draws, block=block, seed=seed)
+        np.testing.assert_array_equal(got_perm.numpy(), ref_perm.numpy())
+
+
+def test_bounded_gates_handle_ties_degenerate_arms_extreme_scales_and_ribbon_fallback(monkeypatch):
+    rng = np.random.default_rng(909)
+    base = rng.normal(0.0, 0.01, size=67)
+
+    # 1. Zero, constant, near-constant (around 1e-14 variance cutoff), identical, and negated arms.
+    const_pos = np.full(67, 0.01)
+    const_neg = np.full(67, -0.01)
+    near_const_below = np.full(67, 1.0)
+    near_const_below[0] += 1e-9  # centered / squares ~ 1.5e-20 <= 1e-14
+    near_const_above = np.full(67, 1.0)
+    near_const_above[0] += 1e-5  # centered / squares ~ 1.5e-12 > 1e-14
+    mixed = torch.from_numpy(
+        np.stack([np.zeros(67), const_pos, const_neg, near_const_below, near_const_above, base, base, -base])
+    )
+
+    # Constant / zero bootstrap inputs always yield zero Sharpe.
+    for deg in (mixed[0], mixed[1], mixed[2], mixed[3]):
+        boot = circular_bootstrap(deg, draws=100, block=5, seed=3)
+        assert boot == {"boot_p": 0.0, "sharpe_ci": [0.0, 0.0, 0.0]}
+
+    # Mixed degenerate + tie family across default and forced multi-batch.
+    for block in (1, 5, 67):
+        ref = _reference_family_max_pvalues(mixed, draws=120, block=block, seed=11)
+        for chunk_bytes in (intraday_gates._CHUNK_BYTES, 512):
+            monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", chunk_bytes)
+            got = family_max_pvalues(mixed, draws=120, block=block, seed=11)
+            np.testing.assert_array_equal(got.numpy(), ref.numpy())
+
+    # 2. All-negative family with one constant-negative arm (null clamps to 0.0 on all-same-sign draws).
+    neg_fam = torch.from_numpy(np.stack([-np.abs(base) - 0.005, const_neg, -np.abs(base) - 0.002]))
+    ref_neg = _reference_family_max_pvalues(neg_fam, draws=80, block=67, seed=4)
+    np.testing.assert_array_equal(family_max_pvalues(neg_fam, draws=80, block=67, seed=4).numpy(), ref_neg.numpy())
+
+    # 3. Razor-edge isclose ribbon fallback: null draw lands inside the +/-3e-14 u-ribbon around observed - tol.
+    arm1 = torch.tensor([0.02, -0.01, 0.015, -0.005, 0.01, -0.002], dtype=torch.float64)
+    flipped = torch.tensor([0.02, -0.01, 0.015, 0.005, -0.01, 0.002], dtype=torch.float64)
+    s_flip = intraday_gates._sharpe(flipped.sum(), flipped.square().sum(), 6).item()
+    base0 = torch.tensor([0.01, 0.01, -0.005, 0.01, 0.01, -0.005], dtype=torch.float64)
+    lo, hi = 0.0, 0.05
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        cand = base0.clone()
+        cand[0] = cand[3] = mid
+        s = intraday_gates._sharpe(cand.sum(), cand.square().sum(), 6).item()
+        if s - (1e-12 + 1e-12 * abs(s)) < s_flip:
+            lo = mid
+        else:
+            hi = mid
+    arm0 = base0.clone()
+    arm0[0] = arm0[3] = lo
+    ribbon_fam = torch.stack([arm0, arm1])
+    fallback_calls = 0
+    orig_exact = intraday_gates._exact_exceed_counts
+
+    def spy_exact(*args, **kwargs):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    monkeypatch.setattr(intraday_gates, "_exact_exceed_counts", spy_exact)
+    got_rib = family_max_pvalues(ribbon_fam, draws=64, block=3, seed=0)
+    monkeypatch.setattr(intraday_gates, "_exact_exceed_counts", orig_exact)
+    assert fallback_calls >= 1
+    np.testing.assert_array_equal(
+        got_rib.numpy(), _reference_family_max_pvalues(ribbon_fam, draws=64, block=3, seed=0).numpy()
+    )
+
+    # 4. Extreme magnitudes (subnormal-adjacent squares and overflowing squares) + forced non-u exact chunked path.
+    for scale_factor in (1e-150, 1e155):
+        extreme = torch.from_numpy(np.stack([base, -base, base * 0.5])) * scale_factor
+        ref_ext = _reference_family_max_pvalues(extreme, draws=60, block=5, seed=2)
+        got_ext = family_max_pvalues(extreme, draws=60, block=5, seed=2)
+        np.testing.assert_array_equal(got_ext.numpy(), ref_ext.numpy())
+
+    monkeypatch.setattr(intraday_gates, "_U_FAST_MAX_BLOCKS", 2)
+    monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", 512)
+    normal_fam = torch.from_numpy(rng.normal(0.0, 0.01, size=(6, 43)))
+    ref_non_u = _reference_family_max_pvalues(normal_fam, draws=90, block=5, seed=5)
+    np.testing.assert_array_equal(family_max_pvalues(normal_fam, draws=90, block=5, seed=5).numpy(), ref_non_u.numpy())
+
+
+def test_bounded_gates_randomized_oracle_and_input_contracts(monkeypatch):
+    rng = np.random.default_rng(20261213)
+    # 30 randomized differential trials across 2..64 arms, varying T, blocks, tails, seeds, and multi-batching.
+    for trial in range(30):
+        k = int(rng.choice([2, 3, 4, 8, 16, 64]))
+        t = int(rng.integers(2, 220))
+        block = int(rng.choice([1, 2, 3, 5, min(7, t), max(1, t // 2), t]))
+        draws = int(rng.choice([1, 17, 64, 150]))
+        seed = int(rng.integers(0, 10_000))
+        arr = rng.normal(loc=0.0, scale=0.01, size=(k, t))
+        if trial % 4 == 0:
+            arr[0] += 0.002
+        if trial % 5 == 0:
+            arr[-1] = 0.0
+        if trial % 6 == 0:
+            arr[1] = arr[0]
+        if trial % 7 == 0:
+            arr[0] = 0.01
+        fam = torch.from_numpy(arr)
+
+        ref_boot = _reference_circular_bootstrap(fam[0], draws=draws, block=block, seed=seed)
+        ref_perm = _reference_family_max_pvalues(fam, draws=draws, block=block, seed=seed)
+
+        monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", 2048 if trial % 2 == 0 else intraday_gates._CHUNK_BYTES)
+        got_boot = circular_bootstrap(fam[0], draws=draws, block=block, seed=seed)
+        assert got_boot["boot_p"] == ref_boot["boot_p"], f"boot_p mismatch on trial {trial}"
+        np.testing.assert_allclose(
+            got_boot["sharpe_ci"], ref_boot["sharpe_ci"], atol=1e-12, rtol=0, err_msg=f"ci mismatch on trial {trial}"
+        )
+
+        got_perm = family_max_pvalues(fam, draws=draws, block=block, seed=seed)
+        np.testing.assert_array_equal(got_perm.numpy(), ref_perm.numpy(), err_msg=f"perm mismatch on trial {trial}")
+
+    # Natural multi-batch (without monkeypatching _CHUNK_BYTES) exceeding 64 MiB working set.
+    monkeypatch.undo()
+    nat_cb = torch.from_numpy(rng.normal(0.0003, 0.01, size=753))
+    assert intraday_gates._chunk_draws(5000, 20 * 753) < 5000
+    got_nat_cb = circular_bootstrap(nat_cb, draws=5000, block=1, seed=7)
+    ref_nat_cb = _reference_circular_bootstrap(nat_cb, draws=5000, block=1, seed=7)
+    assert got_nat_cb["boot_p"] == ref_nat_cb["boot_p"]
+    np.testing.assert_allclose(got_nat_cb["sharpe_ci"], ref_nat_cb["sharpe_ci"], atol=1e-12, rtol=0)
+
+    nat_fmp = torch.from_numpy(rng.normal(0.0, 0.01, size=(4, 1510)))
+    nat_fmp[0] += 0.001
+    assert intraday_gates._chunk_draws(6000, 8 * (1510 + 4)) < 6000
+    got_nat_fmp = family_max_pvalues(nat_fmp, draws=6000, block=1, seed=9)
+    ref_nat_fmp = _reference_family_max_pvalues(nat_fmp, draws=6000, block=1, seed=9)
+    np.testing.assert_array_equal(got_nat_fmp.numpy(), ref_nat_fmp.numpy())
+
+    # Public API contracts: float32, requires_grad, non-contiguous slices, and invalid-input ValueErrors.
+    f32_grad = torch.randn(4, 41, dtype=torch.float32, requires_grad=True)
+    out_p = family_max_pvalues(f32_grad[:, ::2], draws=32, block=3, seed=0)
+    assert out_p.dtype == torch.float64 and not out_p.requires_grad
+    np.testing.assert_array_equal(
+        out_p.numpy(), _reference_family_max_pvalues(f32_grad[:, ::2], draws=32, block=3, seed=0).numpy()
+    )
+    out_b = circular_bootstrap(f32_grad[0, ::2], draws=32, block=3, seed=0)
+    ref_b = _reference_circular_bootstrap(f32_grad[0, ::2], draws=32, block=3, seed=0)
+    assert out_b["boot_p"] == ref_b["boot_p"]
+    np.testing.assert_allclose(out_b["sharpe_ci"], ref_b["sharpe_ci"], atol=1e-13, rtol=0)
+
+    for bad_draws, bad_block in ((0, 1), (-1, 1), (10, 0), (10, 11)):
+        with pytest.raises(ValueError, match="positive draws"):
+            circular_bootstrap(torch.zeros(10), draws=bad_draws, block=bad_block)
+        with pytest.raises(ValueError, match="positive draws"):
+            family_max_pvalues(torch.zeros(2, 10), draws=bad_draws, block=bad_block)
+    with pytest.raises(ValueError, match="nonfinite"):
+        circular_bootstrap(torch.tensor([0.01, float("nan")]))
+    with pytest.raises(ValueError, match="nonfinite"):
+        family_max_pvalues(torch.tensor([[0.01, 0.02], [0.01, float("inf")]]))
+    with pytest.raises(ValueError, match="two arms"):
+        family_max_pvalues(torch.zeros(1, 10))
+    with pytest.raises(ValueError, match="two sessions"):
+        circular_bootstrap(torch.zeros(1))
 
 
 def _study(path, start):
