@@ -52,81 +52,53 @@ const FrontierRows = Schema.Array(
   }),
 )
 
-export type ReleaseFrontier = typeof FrontierRows.value.Type
+type ReleaseFrontier = typeof FrontierRows.value.Type
 
-export type ProtectionReleaseRecordRejectionReason =
-  | 'invalid-age'
-  | 'clock-skew'
-  | 'stale-readback'
-  | 'command-mismatch'
-  | 'accepted-at-mismatch'
-  | 'frontier-unavailable'
-  | 'frontier-changed'
-  | 'claim-unavailable'
-  | 'claim-conflict'
-
-export type ProtectionReleaseFrontierDiff =
-  | 'authority-generation'
-  | 'authority-version'
-  | 'cycle-version'
-  | 'reconciliation'
-  | 'observation-generation'
-  | 'broker-events'
-  | 'mutations'
-  | 'protection-commands'
-  | 'latest-command'
-  | 'notifications'
-  | 'canonical-only'
-  | 'multiple'
-
-const frontierDiffFields = [
-  ['authorityGenerationHash', 'authority-generation', 'authority_generation_changed'],
-  ['authorityVersion', 'authority-version', 'authority_version_changed'],
-  ['cycleVersion', 'cycle-version', 'cycle_version_changed'],
-  ['reconciliationId', 'reconciliation', 'reconciliation_changed'],
-  ['observationGeneration', 'observation-generation', 'observation_generation_changed'],
-  ['brokerEvents', 'broker-events', 'broker_events_changed'],
-  ['mutations', 'mutations', 'mutations_changed'],
-  ['protectionCommands', 'protection-commands', 'protection_commands_changed'],
-  ['latestCommand', 'latest-command', 'latest_command_changed'],
-  ['notifications', 'notifications', 'notifications_changed'],
+const frontierReasons = [
+  ['authorityGenerationHash', 'frontier-authority-generation'],
+  ['authorityVersion', 'frontier-authority-version'],
+  ['cycleVersion', 'frontier-cycle-version'],
+  ['reconciliationId', 'frontier-reconciliation'],
+  ['observationGeneration', 'frontier-observation-generation'],
+  ['brokerEvents', 'frontier-broker-events'],
+  ['mutations', 'frontier-mutations'],
+  ['protectionCommands', 'frontier-protection-commands'],
+  ['latestCommand', 'frontier-latest-command'],
+  ['notifications', 'frontier-notifications'],
 ] as const
 
-export const classifyProtectionReleaseFrontierMismatch = (
-  expected: ReleaseFrontier,
-  current: ReleaseFrontier,
-): Readonly<Record<string, string | boolean>> => {
-  const attributes: Record<string, string | boolean> = {
-    'bayn.protection_release.record.outcome': 'rejected',
-    'bayn.protection_release.record.reason': 'frontier-changed',
-  }
-  let changed: ProtectionReleaseFrontierDiff | undefined
-  let count = 0
-  for (const [field, diff, suffix] of frontierDiffFields) {
+const readbackRejectionReason = (
+  age: number,
+  maximumObservationAgeMs: number,
+  basis: RetainedReleaseBasis,
+  verified: typeof VerifiedProtectionReleaseSchema.Type,
+) => {
+  if (!Number.isFinite(age)) return 'invalid-age'
+  if (age < 0) return 'clock-skew'
+  if (age >= maximumObservationAgeMs) return 'stale-readback'
+  if (!canonicalJsonEqualV1(basis.command, verified.command)) return 'command-mismatch'
+  if (basis.acceptedAt !== verified.acceptedAt) return 'accepted-at-mismatch'
+  return undefined
+}
+
+const firstFrontierMismatchReason = (expected: ReleaseFrontier, current: ReleaseFrontier) => {
+  for (const [field, reason] of frontierReasons) {
     const equal =
       field === 'latestCommand'
         ? canonicalJsonEqualV1(expected.latestCommand, current.latestCommand)
         : expected[field] === current[field]
-    if (!equal) {
-      attributes[`bayn.protection_release.record.frontier.${suffix}`] = true
-      changed = diff
-      count += 1
-    }
+    if (!equal) return reason
   }
-  if (count === 0) {
-    attributes['bayn.protection_release.record.frontier_diff'] = 'canonical-only'
-    attributes['bayn.protection_release.record.frontier.canonical_only'] = true
-  } else {
-    attributes['bayn.protection_release.record.frontier_diff'] =
-      count === 1 && changed !== undefined ? changed : 'multiple'
-  }
-  return attributes
+  return 'frontier-canonical'
 }
 
-const annotateProtectionReleaseRecord = (build: () => Readonly<Record<string, string | boolean>>) =>
-  Effect.suspend(() => Effect.annotateCurrentSpan(build())).pipe(
-    Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.void)),
-  )
+const annotateProtectionReleaseRecord = (outcome: 'recorded' | 'replayed' | 'rejected', reason?: string) =>
+  Effect.suspend(() =>
+    Effect.annotateCurrentSpan({
+      'bayn.protection_release.record.outcome': outcome,
+      ...(reason === undefined ? {} : { 'bayn.protection_release.record.reason': reason }),
+    }),
+  ).pipe(Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.void)))
 
 const ProtectionReleaseEvidence = Schema.Struct({
   schemaVersion: Schema.Literal('bayn.protection-release-proof.v1'),
@@ -289,37 +261,21 @@ export const recordProtectionReleaseProof = (
   withWriterFence(
     Effect.gen(function* () {
       const sql = yield* PgClient.PgClient
-      const { command, acceptedAt, trigger, frontier } = basis
+      const { command, trigger, frontier } = basis
       const age = (yield* Clock.currentTimeMillis) - Date.parse(verified.root.evidence.observedAt)
-      const preFrontierRejection: ProtectionReleaseRecordRejectionReason | undefined = !Number.isFinite(age)
-        ? 'invalid-age'
-        : age < 0
-          ? 'clock-skew'
-          : age >= maximumObservationAgeMs
-            ? 'stale-readback'
-            : !canonicalJsonEqualV1(command, verified.command)
-              ? 'command-mismatch'
-              : acceptedAt !== verified.acceptedAt
-                ? 'accepted-at-mismatch'
-                : undefined
-      if (preFrontierRejection !== undefined) {
-        yield* annotateProtectionReleaseRecord(() => ({
-          'bayn.protection_release.record.outcome': 'rejected',
-          'bayn.protection_release.record.reason': preFrontierRejection,
-        }))
+      const rejection = readbackRejectionReason(age, maximumObservationAgeMs, basis, verified)
+      if (rejection !== undefined) {
+        yield* annotateProtectionReleaseRecord('rejected', rejection)
         return undefined
       }
       const reconciliation = trigger.evidence.portfolio.brokerState.reconciliation
       const current = yield* readReleaseFrontier(sql, command.accountId, trigger.cycleId, reconciliation.reconciledAt)
-      if (current === undefined || !canonicalJsonEqualV1(frontier, current)) {
-        yield* annotateProtectionReleaseRecord(() =>
-          current === undefined
-            ? {
-                'bayn.protection_release.record.outcome': 'rejected',
-                'bayn.protection_release.record.reason': 'frontier-unavailable',
-              }
-            : classifyProtectionReleaseFrontierMismatch(frontier, current),
-        )
+      if (current === undefined) {
+        yield* annotateProtectionReleaseRecord('rejected', 'frontier-unavailable')
+        return undefined
+      }
+      if (!canonicalJsonEqualV1(frontier, current)) {
+        yield* annotateProtectionReleaseRecord('rejected', firstFrontierMismatchReason(frontier, current))
         return undefined
       }
       const evidence = {
@@ -343,18 +299,18 @@ export const recordProtectionReleaseProof = (
         RETURNING proof_id
       `
       if (inserted !== undefined) {
-        yield* annotateProtectionReleaseRecord(() => ({ 'bayn.protection_release.record.outcome': 'recorded' }))
+        yield* annotateProtectionReleaseRecord('recorded')
         return proofId
       }
       const existing = yield* readProtectionReleaseReference(command.accountId, trigger.cycleId, claimId)
       if (existing?.proofId === proofId) {
-        yield* annotateProtectionReleaseRecord(() => ({ 'bayn.protection_release.record.outcome': 'replayed' }))
+        yield* annotateProtectionReleaseRecord('replayed')
         return proofId
       }
-      yield* annotateProtectionReleaseRecord(() => ({
-        'bayn.protection_release.record.outcome': 'rejected',
-        'bayn.protection_release.record.reason': existing === undefined ? 'claim-unavailable' : 'claim-conflict',
-      }))
+      yield* annotateProtectionReleaseRecord(
+        'rejected',
+        existing === undefined ? 'claim-unavailable' : 'claim-conflict',
+      )
       return undefined
     }),
   )
