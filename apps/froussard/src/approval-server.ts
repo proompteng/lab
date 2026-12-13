@@ -23,6 +23,8 @@ export const startApprovalServer = () => {
     webhookSecret: process.env.GITHUB_WEBHOOK_SECRET,
     requestIdentityKeys: process.env.RESTATE_REQUEST_IDENTITY_KEYS?.split(','),
   })
+  const rawCoalesceMs = process.env.FROUSSARD_APPROVAL_COALESCE_MS?.trim()
+  const coalesceDelayMs = rawCoalesceMs ? Number(rawCoalesceMs) : undefined
   const handler = createEndpointHandler({
     services: makeApprovalServices({
       github: {
@@ -32,6 +34,7 @@ export const startApprovalServer = () => {
         userAgent: 'froussard-webhook',
       },
       webhookSecret: config.webhookSecret,
+      coalesceDelayMs,
     }),
     identityKeys: [...config.requestIdentityKeys],
   })

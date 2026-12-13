@@ -30,6 +30,20 @@ export const startGithubFixture = async () => {
     advisoryFailures: 0,
     changedFiles: 1,
     ci: 'success',
+    checkSuiteId: undefined as number | undefined,
+    checkRuns: null as Array<{
+      name: string
+      status: string
+      conclusion: string | null
+      check_suite?: { id: number }
+    }> | null,
+    workflowRuns: [] as Array<{
+      check_suite_id: number
+      workflow_id: number
+      run_number: number
+      event: string
+      head_branch: string | null
+    }>,
     draft: false,
     merged: false,
     actor: 'tuslagch',
@@ -38,10 +52,20 @@ export const startGithubFixture = async () => {
     unresolved: false,
     hideSubmittedLists: true,
     requestCount: 0,
+    restRequestCount: 0,
+    graphqlReads: 0,
+    pullReads: 0,
+    checkRunReads: 0,
+    workflowRunReads: 0,
+    statusReads: 0,
+    reactionReads: 0,
+    failNextPullStatus: null as number | null,
     approvalPosts: 0,
     draftPosts: 0,
     reviews: new Map<number, Review>(),
     comments: new Map<number, Comment>(),
+    beforePullRead: async () => {},
+    beforeCheckRunsRead: async () => {},
     afterDraft: async () => {},
     afterSubmit: async () => {},
     afterFeedback: async () => {},
@@ -75,25 +99,8 @@ export const startGithubFixture = async () => {
         choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(verdict) } }],
       })
     }
-    if (path.includes('/compare/')) {
-      state.compareCount++
-      if (!path.endsWith(`/compare/${state.base}...${state.head}`)) throw new Error('Wrong comparison')
-      return send({
-        base_commit: { sha: state.base },
-        files: [
-          {
-            filename: state.path,
-            status: 'added',
-            additions: 1,
-            deletions: 0,
-            patch: state.patch,
-          },
-          ...state.assets.map((filename) => ({ filename, status: 'modified', additions: 0, deletions: 0 })),
-        ],
-      })
-    }
-    if (path === '/user') return send({ login: state.actor })
-    if (path === '/graphql')
+    if (path === '/graphql') {
+      state.graphqlReads++
       return send({
         data: {
           repository: {
@@ -117,7 +124,34 @@ export const startGithubFixture = async () => {
           },
         },
       })
-    if (/\/pulls\/\d+$/.test(path))
+    }
+    state.restRequestCount++
+    if (path.includes('/compare/')) {
+      state.compareCount++
+      if (!path.endsWith(`/compare/${state.base}...${state.head}`)) throw new Error('Wrong comparison')
+      return send({
+        base_commit: { sha: state.base },
+        files: [
+          {
+            filename: state.path,
+            status: 'added',
+            additions: 1,
+            deletions: 0,
+            patch: state.patch,
+          },
+          ...state.assets.map((filename) => ({ filename, status: 'modified', additions: 0, deletions: 0 })),
+        ],
+      })
+    }
+    if (path === '/user') return send({ login: state.actor })
+    if (/\/pulls\/\d+$/.test(path)) {
+      state.pullReads++
+      await state.beforePullRead()
+      if (state.failNextPullStatus !== null) {
+        const status = state.failNextPullStatus
+        state.failNextPullStatus = null
+        return send({ message: 'Temporary pull error' }, status)
+      }
       return send({
         number: Number(path.split('/').at(-1)),
         title: 'Change',
@@ -134,8 +168,11 @@ export const startGithubFixture = async () => {
         deletions: 0,
         changed_files: state.changedFiles,
       })
-    if (path.endsWith('/reactions'))
+    }
+    if (path.endsWith('/reactions')) {
+      state.reactionReads++
       return send(state.thumbsUp ? [{ id: 1, content: '+1', user: { login: 'chatgpt-codex-connector[bot]' } }] : [])
+    }
     const issueComments = /^(\/repos\/[^/]+\/[^/]+\/issues\/\d+)\/comments$/.exec(path)
     if (issueComments?.[1]) {
       const issueUrl = `${origin}${issueComments[1]}`
@@ -201,10 +238,27 @@ export const startGithubFixture = async () => {
       await state.afterFeedback()
       return send(comment)
     }
-    if (path.endsWith('/check-runs'))
-      return send({ check_runs: [{ name: 'CI', status: 'completed', conclusion: state.ci }] })
-    if (path.endsWith('/status')) return send({ state: 'success', statuses: [] })
-    if (path.endsWith('/actions/runs')) return send({ workflow_runs: [] })
+    if (path.endsWith('/check-runs')) {
+      state.checkRunReads++
+      const runs = state.checkRuns ?? [
+        {
+          name: 'CI',
+          status: state.ci === 'queued' || state.ci === 'in_progress' ? state.ci : 'completed',
+          conclusion: state.ci === 'queued' || state.ci === 'in_progress' ? null : state.ci,
+          ...(state.checkSuiteId !== undefined ? { check_suite: { id: state.checkSuiteId } } : {}),
+        },
+      ]
+      await state.beforeCheckRunsRead()
+      return send({ check_runs: runs })
+    }
+    if (path.endsWith('/status')) {
+      state.statusReads++
+      return send({ state: 'success', statuses: [] })
+    }
+    if (path.endsWith('/actions/runs')) {
+      state.workflowRunReads++
+      return send({ workflow_runs: state.workflowRuns })
+    }
     if (path.endsWith('/reviews') && request.method === 'GET')
       return send(
         state.hideSubmittedLists && [...state.reviews.values()].some((review) => review.state === 'APPROVED')

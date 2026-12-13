@@ -43,7 +43,7 @@ import { OrderSide } from '../execution/contracts'
 import { registeredSchedule } from './schedule'
 import { CashFlowEvidenceSchema } from './cash-flows'
 import { withProviderSessions } from '../testing/market-calendar-fixture'
-import { defaultJevProtocolDocument, decodeJevProtocol, usesJevOnlyInference } from '../jev/protocol'
+import { defaultJevProtocolDocument, decodeChartJevProtocol, usesJevOnlyInference } from '../jev/protocol'
 import { qualificationDeadlines } from './configuration'
 import { systemLatencyStressProtocolHash } from './latency-protocol'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
@@ -304,7 +304,7 @@ export const registrationFixture = (
 ): RetainedRegistration => {
   const protocol =
     version === JevAcceptanceVersion.Current
-      ? Result.getOrThrow(decodeJevProtocol(protocolDocument))
+      ? Result.getOrThrow(decodeChartJevProtocol(protocolDocument))
       : version === JevAcceptanceVersion.RetainedV5
         ? Result.getOrThrow(
             Schema.decodeUnknownResult(RetainedJevProtocolV38Schema)({

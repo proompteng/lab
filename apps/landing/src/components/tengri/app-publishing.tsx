@@ -45,6 +45,7 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
   const current = prepared ? apps?.published.find((site) => site.appKey === prepared.appKey) : undefined
   const live = Boolean(current && current.revision === prepared?.revision)
   const canPublish = prepared && !live && !loading && !error
+  const featured = current && live && !loading && !error ? current : null
   const title = live ? 'Live' : current ? 'Update' : 'Publish'
 
   useEffect(() => {
@@ -209,7 +210,15 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
           onPointerDown={(event) => event.stopPropagation()}
         >
           <div className={styles.header}>
-            <Dialog.Title>{preview ? 'Publish app' : 'Published apps'}</Dialog.Title>
+            <Dialog.Title>
+              {featured ? displayName(featured.name) : preview ? 'Publish app' : 'Published apps'}
+            </Dialog.Title>
+            {featured && (
+              <span className={styles.live}>
+                <span className={styles.dot} />
+                Live
+              </span>
+            )}
             <Dialog.Close asChild>
               <button type="button" className={styles.icon} aria-label="Close publishing" disabled={busy}>
                 <X />
@@ -217,7 +226,11 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
             </Dialog.Close>
           </div>
           <Dialog.Description>
-            Anyone with the link can open a published app, even while your workspace sleeps.
+            {featured ? (
+              <>Public build · {buildSize(featured.fileCount, featured.sizeBytes)}</>
+            ) : (
+              'Anyone with the link can open a published app, even while your workspace sleeps.'
+            )}
           </Dialog.Description>
           {loading && (
             <p role="status" className={styles.notice}>
@@ -225,8 +238,8 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
             </p>
           )}
           {message && (
-            <p role="status" className={styles.notice}>
-              <Check />
+            <p role="status" className={featured ? 'sr-only' : styles.notice}>
+              <Check aria-hidden />
               {message}
             </p>
           )}
@@ -270,7 +283,9 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
               )}
               {current && (
                 <Publication
+                  key={current.appKey}
                   site={current}
+                  featured={Boolean(featured)}
                   busy={busy}
                   removing={removing === current.appKey}
                   onRemove={unpublish}
@@ -303,15 +318,18 @@ export function AppPublishing({ agentId, principalId, disabled, preview }: Props
   )
 }
 
+function buildSize(count: number, bytes: number) {
+  const size =
+    bytes >= 1024 * 1024 ? (bytes / 1024 / 1024).toFixed(1) + ' MB' : Math.ceil(bytes / 1024).toLocaleString() + ' KB'
+  return count + (count === 1 ? ' file · ' : ' files · ') + size
+}
+
 function BuildDetails({ build }: { build: PreparedApp }) {
   return (
     <>
       <h3>{displayName(build.name)}</h3>
       <details>
-        <summary>
-          {build.files.length} {build.files.length === 1 ? 'file' : 'files'} ·{' '}
-          {Math.ceil(build.sizeBytes / 1024).toLocaleString()} KB
-        </summary>
+        <summary>{buildSize(build.files.length, build.sizeBytes)}</summary>
         <ul>
           {build.files.map((path) => (
             <li key={path}>{path}</li>
@@ -325,12 +343,14 @@ function BuildDetails({ build }: { build: PreparedApp }) {
 
 function Publication({
   site,
+  featured = false,
   busy,
   removing,
   onRemove,
   onConfirm,
 }: {
   site: AppPublication
+  featured?: boolean
   busy: boolean
   removing: boolean
   onRemove: (site: AppPublication) => void
@@ -338,6 +358,16 @@ function Publication({
 }) {
   const [copied, setCopied] = useState(false)
   const [copyError, setCopyError] = useState(false)
+  const host = new URL(site.url).host
+  const domain = host.indexOf('.')
+  const removeButton = useRef<HTMLButtonElement>(null)
+  const cancelButton = useRef<HTMLButtonElement>(null)
+  const previous = useRef(false)
+  useEffect(() => {
+    if (removing) cancelButton.current?.focus()
+    else if (previous.current) removeButton.current?.focus()
+    previous.current = removing
+  }, [removing])
   useEffect(() => {
     if (!copied) return
     const timer = window.setTimeout(() => setCopied(false), 2000)
@@ -353,32 +383,38 @@ function Publication({
     }
   }
   return (
-    <section aria-label={displayName(site.name)} className={styles.block}>
-      <h3>
-        <span className={styles.dot} />
-        {displayName(site.name)}
-      </h3>
-      <div className={styles.link}>
-        <a href={site.url} target="_blank" rel="noopener noreferrer">
-          <span>{new URL(site.url).host}</span>
-          <ArrowUpRight />
-        </a>
-        <button
-          type="button"
-          aria-label={copied ? 'Link copied' : 'Copy public link'}
-          title={copied ? 'Link copied' : 'Copy public link'}
-          className={styles.icon}
-          onClick={() => void copy()}
-        >
-          {copied ? <Check /> : <Copy />}
-        </button>
-      </div>
-      {copyError && <p role="alert">Select and copy the address above.</p>}
+    <section aria-label={displayName(site.name)} className={styles.site} data-featured={featured || undefined}>
+      {!featured && (
+        <h3>
+          <span className={styles.dot} />
+          {displayName(site.name)}
+        </h3>
+      )}
+      <a
+        href={site.url}
+        title={site.url}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={host}
+        className={styles.link}
+      >
+        <span className={styles.host}>
+          <span>{host.slice(0, domain)}</span>
+          <span>{host.slice(domain)}</span>
+        </span>
+        <ArrowUpRight aria-hidden />
+      </a>
+      {copyError && (
+        <div role="alert">
+          <p>Clipboard unavailable. Select and copy the full link.</p>
+          <input aria-label="Public URL" readOnly value={site.url} onFocus={(event) => event.currentTarget.select()} />
+        </div>
+      )}
       {removing ? (
         <>
-          <p>Take this site offline? Its link will stop working. Your local files will stay in place.</p>
+          <p>Take {displayName(site.name)} offline? The link will stop working. Your local files will stay in place.</p>
           <div className={styles.actions}>
-            <button type="button" disabled={busy} onClick={() => onConfirm('')}>
+            <button ref={cancelButton} type="button" disabled={busy} onClick={() => onConfirm('')}>
               Keep live
             </button>
             <button type="button" disabled={busy} className={styles.danger} onClick={() => onRemove(site)}>
@@ -387,9 +423,29 @@ function Publication({
           </div>
         </>
       ) : (
-        <button type="button" disabled={busy} className={styles.danger} onClick={() => onConfirm(site.appKey)}>
-          Unpublish
-        </button>
+        <>
+          {featured && <p>Anyone with the link can open this build, even while your workspace sleeps.</p>}
+          <div className={styles.actions}>
+            <button
+              type="button"
+              aria-label={copied ? 'Link copied' : 'Copy public link'}
+              className={styles.commit}
+              onClick={() => void copy()}
+            >
+              {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
+              <span aria-live="polite">{copied ? 'Copied' : 'Copy link'}</span>
+            </button>
+            <button
+              ref={removeButton}
+              type="button"
+              disabled={busy}
+              className={styles.remove}
+              onClick={() => onConfirm(site.appKey)}
+            >
+              Unpublish
+            </button>
+          </div>
+        </>
       )}
     </section>
   )

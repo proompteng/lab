@@ -12,12 +12,12 @@ export type RiskReport =
   | { status: 'unavailable'; reason: 'comparison' | 'inference' }
 
 const concerns: Record<RiskFinding['kind'], string> = {
-  'incorrect-result': 'Check the result for this input.',
+  'incorrect-result': 'This may return the wrong value.',
   'duplicate-effect': 'A retry may run this twice.',
   'lost-update': 'A concurrent write may overwrite this change.',
   'data-loss': 'This may discard data.',
   'failed-recovery': 'A failure may leave this operation stuck.',
-  'access-control': "Check the caller's permissions.",
+  'access-control': 'A caller may gain unintended access.',
   'unsafe-execution': 'Untrusted input may change what runs.',
   'exposed-secret': 'This may expose a secret.',
 }

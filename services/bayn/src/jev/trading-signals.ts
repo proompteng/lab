@@ -33,6 +33,7 @@ import {
   JevCandidateExclusionSchema,
   JevCandidatePlanStatus,
   JevEntryExclusion,
+  isVerifiedJevBatchPlan,
   prepareJevBatchPlan,
   type JevBatchPlan,
   type PreparedJevBatchCandidate,
@@ -53,11 +54,7 @@ import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-c
 import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
 import { equityClockSession } from '../equity-hours'
-import {
-  evaluateTradeAnchoredQuoteAnchor,
-  type EntryPricingMode,
-  type TradeAnchoredEntryPolicy,
-} from './trade-anchored-entry'
+import { evaluateTradeAnchoredQuoteAnchor, type TradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
 const unavailable = (message: string) => Result.fail(new JevContractError({ message }))
 const decodeCandidateExclusion = Schema.decodeUnknownResult(JevCandidateExclusionSchema, strictParseOptions)
@@ -241,7 +238,7 @@ export const jevEntryQuoteExclusion = (
   })
 
 /**
- * Opt-in free-plan IEX trade-anchored quote screening used when `pricingMode.mode === 'trade-anchored'`.
+ * Free-plan IEX trade-anchored quote screening used on v46/v47 equity protocols.
  * Recovers wide IEX spreads up to `policy.maximumDisplayedIexSpreadBps` (50 bps) when a fresh executed
  * trade sits inside `[bid, ask]` and agrees with the completed 1m bar close within `maximumTradeToBarCloseDriftBps`.
  */
@@ -821,7 +818,6 @@ const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
-  pricingMode?: EntryPricingMode,
 ) =>
   Result.gen(function* () {
     const { snapshot, protocol } = observation
@@ -897,15 +893,9 @@ const batchFromObservation = (
         }
         const quote = snapshot.latestQuotes[symbol]
         if (quote !== undefined) {
-          const effectivePricingMode: EntryPricingMode | undefined =
-            pricingMode ?? (usesTimedAlphaFilter(protocol) ? { mode: 'trade-anchored' } : undefined)
           const entryExclusion =
-            effectivePricingMode?.mode === 'trade-anchored' && instrumentMarket(symbol) === MarketKind.Equity
-              ? yield* jevTradeAnchoredQuoteExclusion({
-                  snapshot,
-                  symbol,
-                  ...(effectivePricingMode.policy === undefined ? {} : { policy: effectivePricingMode.policy }),
-                })
+            usesTimedAlphaFilter(protocol) && instrumentMarket(symbol) === MarketKind.Equity
+              ? yield* jevTradeAnchoredQuoteExclusion({ snapshot, symbol })
               : yield* jevEntryQuoteExclusion(quote)
           if (entryExclusion !== null) {
             candidates.push({
@@ -956,13 +946,9 @@ export const makeJevTradingSignalBatch = (input: {
   readonly observation: unknown
   readonly expiresAt: string
   readonly planVersion: JevBatchPlanVersion
-  /** Explicit opt-in pricing mode. Defaults to v45 quote spread gate when unset. */
-  readonly pricingMode?: EntryPricingMode
 }) =>
   reproduceJevCandidateObservation(input.observation).pipe(
-    Result.flatMap((observation) =>
-      batchFromObservation(observation, input.expiresAt, input.planVersion, input.pricingMode),
-    ),
+    Result.flatMap((observation) => batchFromObservation(observation, input.expiresAt, input.planVersion)),
     Result.map(({ plan }) => plan),
   )
 
@@ -1000,13 +986,19 @@ export const prepareJevTradingSignalBatch = (
 
 export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown, input: unknown) =>
   Result.gen(function* () {
-    const { batchId, ...material } = yield* decodeBatchPlan(input)
-    if ((yield* canonicalHashV1Result(material)) !== batchId)
-      return yield* unavailable('Stored Jev batch identity differs')
+    const plan = isVerifiedJevBatchPlan(input)
+      ? input
+      : yield* Result.gen(function* () {
+          const decoded = yield* decodeBatchPlan(input)
+          const { batchId, ...material } = decoded
+          if ((yield* canonicalHashV1Result(material)) !== batchId)
+            return yield* unavailable('Stored Jev batch identity differs')
+          return decoded
+        })
     // The matching rebuilt plan verifies the supplied requests through the original observation.
     const observation = yield* reproduceJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* batchFromObservation(observation, material.expiresAt, material.schemaVersion)
-    if (preparedPlan.plan.batchId !== batchId)
+    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion)
+    if (preparedPlan.plan.batchId !== plan.batchId)
       return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })

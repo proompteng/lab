@@ -44,10 +44,8 @@ import {
   type EntrySizingMode,
 } from './risk-parity-sizing'
 import {
-  defaultEntryPricingMode,
   evaluateTradeAnchoredEntryPrice,
   TradeAnchoredEntrySide,
-  type EntryPricingMode,
   type TradeAnchoredProposalContext,
 } from './trade-anchored-entry'
 
@@ -279,7 +277,6 @@ export const mayHaveFundableShortSource = (input: {
   readonly capitalMicros: string
   readonly displayedBidQuantityAtoms?: bigint
   readonly sizingMode?: EntrySizingMode
-  readonly pricingMode?: EntryPricingMode
   readonly tradeAnchoredContext?: TradeAnchoredProposalContext
   readonly evaluatedAt?: string
   readonly lastSameSideStopAt?: string | null
@@ -288,11 +285,8 @@ export const mayHaveFundableShortSource = (input: {
     const timedFilter = usesTimedAlphaFilter(input.protocol)
     const effectiveSizingMode: EntrySizingMode =
       input.sizingMode ?? (timedFilter ? equityRiskParityMode(input.protocol) : defaultEntrySizingMode)
-    const effectivePricingMode: EntryPricingMode =
-      input.pricingMode ??
-      (timedFilter && input.tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
-    const optInActive =
-      timedFilter || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+    const useTradeAnchored = timedFilter && input.tradeAnchoredContext !== undefined
+    const optInActive = timedFilter || effectiveSizingMode.mode === 'risk-parity'
     const economics = optInActive
       ? null
       : yield* jevShortEntryEconomics({
@@ -317,7 +311,7 @@ export const mayHaveFundableShortSource = (input: {
         stop,
         target,
         sizingMode: effectiveSizingMode,
-        pricingMode: effectivePricingMode,
+        useTradeAnchored,
       })
     if (v47) {
       const up = (price: bigint) => quantizeInstrumentPriceMicros(input.chart.symbol, price + 1n, 'UP')
@@ -370,7 +364,7 @@ export const mayHaveFundableShortSource = (input: {
     }
     if (!allowsShortBaseBreakdown(input.protocol)) return false
     const breakdownReferenceMicros =
-      effectivePricingMode.mode === 'trade-anchored' &&
+      useTradeAnchored &&
       input.tradeAnchoredContext !== undefined &&
       /^[1-9][0-9]*$/.test(input.tradeAnchoredContext.freshTrade.priceMicros)
         ? BigInt(input.tradeAnchoredContext.freshTrade.priceMicros)
@@ -423,13 +417,13 @@ const evaluateOptInShortProposal = (input: {
   readonly stop: bigint
   readonly target: bigint
   readonly sizingMode?: EntrySizingMode
-  readonly pricingMode?: EntryPricingMode
+  readonly useTradeAnchored: boolean
   readonly tradeAnchoredContext?: TradeAnchoredProposalContext
   readonly evaluatedAt?: string
   readonly lastSameSideStopAt?: string | null
 }) =>
   Result.gen(function* () {
-    const { chart, protocol, bidMicros, askMicros, capitalMicros, stop, target, sizingMode, pricingMode } = input
+    const { chart, protocol, bidMicros, askMicros, capitalMicros, stop, target, sizingMode, useTradeAnchored } = input
     const symbol = chart.symbol
     const feeAt = chart.windowEndAt
     if (instrumentMarket(symbol) !== MarketKind.Equity || bidMicros <= 0n) {
@@ -438,7 +432,6 @@ const evaluateOptInShortProposal = (input: {
       )
     }
 
-    const useTradeAnchored = pricingMode?.mode === 'trade-anchored'
     const useRiskParity = sizingMode?.mode === 'risk-parity'
 
     let minimumEntryPrice: bigint
@@ -474,7 +467,6 @@ const evaluateOptInShortProposal = (input: {
               stopPriceMicros: stop.toString(),
               takeProfitPriceMicros: target.toString(),
             },
-            ...(pricingMode.policy === undefined ? {} : { policy: pricingMode.policy }),
           }),
         catch: (cause) =>
           new JevContractError({ message: 'Trade-anchored short entry evaluation failed contract decoding', cause }),
@@ -642,9 +634,7 @@ export const makeShortEntryProposals = (input: {
   readonly displayedBidQuantityAtoms?: bigint
   /** Explicit sizing mode. Defaults to `'risk-parity'` for v46/v47 and `'equal-notional'` for v45 and earlier. */
   readonly sizingMode?: EntrySizingMode
-  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46/v47 with trade context, `'quote'` otherwise. */
-  readonly pricingMode?: EntryPricingMode
-  /** Trade-anchored quote/trade observation; required when pricing mode is `'trade-anchored'`. */
+  /** Trade-anchored quote/trade observation used for v46/v47 short proposals when present. */
   readonly tradeAnchoredContext?: TradeAnchoredProposalContext
   /** Optional evaluation instant for timed post-stop cooldown checks; defaults to observedAt or windowEndAt. */
   readonly evaluatedAt?: string
@@ -656,11 +646,8 @@ export const makeShortEntryProposals = (input: {
     const timedFilter = usesTimedAlphaFilter(protocol)
     const effectiveSizingMode: EntrySizingMode =
       input.sizingMode ?? (timedFilter ? equityRiskParityMode(protocol) : defaultEntrySizingMode)
-    const effectivePricingMode: EntryPricingMode =
-      input.pricingMode ??
-      (timedFilter && tradeAnchoredContext !== undefined ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
-    const optInActive =
-      timedFilter || effectivePricingMode.mode === 'trade-anchored' || effectiveSizingMode.mode === 'risk-parity'
+    const useTradeAnchored = timedFilter && tradeAnchoredContext !== undefined
+    const optInActive = timedFilter || effectiveSizingMode.mode === 'risk-parity'
     if (
       chart.symbol !== assessments.symbol ||
       chart.windowEndAt !== assessments.windowEndAt ||
@@ -696,7 +683,7 @@ export const makeShortEntryProposals = (input: {
             stop,
             target,
             sizingMode: effectiveSizingMode,
-            pricingMode: effectivePricingMode,
+            useTradeAnchored,
             ...(tradeAnchoredContext === undefined ? {} : { tradeAnchoredContext }),
             ...(evaluatedAt === undefined ? {} : { evaluatedAt }),
             ...(lastSameSideStopAt === undefined ? {} : { lastSameSideStopAt }),
@@ -826,7 +813,7 @@ export const makeShortEntryProposals = (input: {
         const high = yield* priceNumberToMicros(Math.max(...range.map((b) => b.high)), 'short base high', 'UP')
         const low = yield* priceNumberToMicros(Math.min(...range.map((b) => b.low)), 'short base low', 'DOWN')
         const breakdownReferenceMicros =
-          effectivePricingMode.mode === 'trade-anchored' &&
+          useTradeAnchored &&
           tradeAnchoredContext !== undefined &&
           /^[1-9][0-9]*$/.test(tradeAnchoredContext.freshTrade.priceMicros)
             ? BigInt(tradeAnchoredContext.freshTrade.priceMicros)
