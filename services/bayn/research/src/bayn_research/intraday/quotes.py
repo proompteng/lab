@@ -18,11 +18,9 @@ _INT64_MAX = np.int64(np.iinfo(np.int64).max)
 _INT64_MIN_PY = int(_INT64_MIN)
 _INT64_MAX_PY = int(_INT64_MAX)
 _INT64_DTYPE = np.dtype(np.int64)
-_BOOL_DTYPE = np.dtype(np.bool_)
-_SMALL_QUERY_THRESHOLD = 64
-_SMALL_PROBE = 12
-_SMALL_CHUNK_CAP = 1024
-_SMALL_FALLBACK_SPAN = 8192
+_SMALL_QUERY_LIMIT = 64
+_SMALL_PREFIX = 16
+_MASK_SCAN_BUDGET = 65_536
 
 
 class MatchStatus(IntEnum):
@@ -35,10 +33,6 @@ class MatchStatus(IntEnum):
     INVALID = 4
     DEPTH = 5
     LIMIT = 6
-
-
-_MATCHED_U8 = int(MatchStatus.MATCHED)
-_MISSING_U8 = int(MatchStatus.MISSING)
 
 
 @dataclass(frozen=True)
@@ -104,25 +98,13 @@ def _int64_vector(values: object, name: str) -> np.ndarray:
 
 
 def _int64_bound(value: object, name: str, *, length: int, minimum: int) -> int | np.ndarray:
-    val_type = type(value)
-    if val_type is int:
-        if not minimum <= value <= _INT64_MAX_PY:  # type: ignore[operator]
-            raise ValueError(f"{name} out of range")
-        return value  # type: ignore[return-value]
-    if val_type is np.int64:
-        scalar = int(value)  # type: ignore[arg-type]
-        if scalar < minimum:
-            raise ValueError(f"{name} out of range")
-        return scalar
     if _is_exact_int(value):
         scalar = int(value)  # type: ignore[arg-type]
         if not minimum <= scalar <= _INT64_MAX_PY:
             raise ValueError(f"{name} out of range")
         return scalar
     vec = _int64_vector(value, name)
-    if vec.size != length or (
-        vec.size and (min(vec.tolist()) < minimum if vec.size <= _SMALL_QUERY_THRESHOLD else int(vec.min()) < minimum)
-    ):
+    if vec.size != length or (vec.size and int(vec.min()) < minimum):
         raise ValueError(f"{name} must match length {length} with entries >= {minimum}")
     return vec
 
@@ -144,10 +126,10 @@ def _validate_queries(times: object, signed_shares: object, time_name: str) -> t
     if q.size != m:
         raise ValueError(f"{time_name} and signed_shares must have the same length")
     if m:
-        if m <= _SMALL_QUERY_THRESHOLD:
-            tl, ql = t.tolist(), q.tolist()
-            if min(tl) < 0:
+        if m <= _SMALL_QUERY_LIMIT:
+            if min(t.tolist()) < 0:
                 raise ValueError(f"{time_name} must be nonnegative exchange nanoseconds")
+            ql = q.tolist()
             if min(ql) == _INT64_MIN_PY or 0 in ql:
                 raise ValueError("signed_shares must be nonzero signed whole shares within int64 range")
         else:
@@ -159,13 +141,15 @@ def _validate_queries(times: object, signed_shares: object, time_name: str) -> t
 
 
 def _empty_matches(length: int) -> QuoteMatches:
-    return QuoteMatches(
-        np.full(length, MatchStatus.MISSING, dtype=np.uint8),
-        np.full(length, -1, dtype=np.int64),
-        np.full(length, -1, dtype=np.int64),
-        np.full(length, -1, dtype=np.int64),
-        np.zeros(length, dtype=np.int64),
-    )
+    status = np.empty(length, dtype=np.uint8)
+    status.fill(MatchStatus.MISSING)
+    price = np.empty(length, dtype=np.int64)
+    price.fill(-1)
+    qts = np.empty(length, dtype=np.int64)
+    qts.fill(-1)
+    age = np.empty(length, dtype=np.int64)
+    age.fill(-1)
+    return QuoteMatches(status, price, qts, age, np.zeros(length, dtype=np.int64))
 
 
 def _first_ge_via_tree(shares: np.ndarray, start: np.ndarray, req: np.ndarray) -> np.ndarray:
@@ -272,21 +256,6 @@ def _first_ge_in_window(
         if within.any():
             out[idx[within]] = cand_ok[within]
     return out
-
-
-def _scan_first_eligible_chunks(valid: np.ndarray, sh: np.ndarray, start: int, hi: int, req: int) -> int:
-    """Return smallest idx in [start, hi) with valid[idx] and sh[idx] >= req, or -1."""
-    pos = start
-    chunk = _SMALL_CHUNK_CAP
-    while pos < hi:
-        end = hi if (hi - pos) <= (chunk << 1) else (pos + chunk)
-        cond = valid[pos:end] & (sh[pos:end] >= req)
-        if cond.any():
-            return pos + int(cond.argmax())
-        pos = end
-        if chunk < 65536:
-            chunk <<= 2
-    return -1
 
 
 @dataclass(frozen=True)
@@ -414,260 +383,91 @@ class TopOfBook:
         status[in_limit] = MatchStatus.MATCHED
         return QuoteMatches(status, np.where(in_limit, side_px, -1), qts, age, avail)
 
-    def _supports_small_path(self) -> bool:
-        return (
-            type(self.timestamp_ns) is np.ndarray
-            and self.timestamp_ns.ndim == 1
-            and self.timestamp_ns.dtype == _INT64_DTYPE
-            and self.timestamp_ns.dtype.isnative
-            and type(self.valid) is np.ndarray
-            and self.valid.ndim == 1
-            and self.valid.dtype == _BOOL_DTYPE
-            and type(self.ask_shares) is np.ndarray
-            and self.ask_shares.ndim == 1
-            and self.ask_shares.dtype == _INT64_DTYPE
-            and self.ask_shares.dtype.isnative
-            and type(self.bid_shares) is np.ndarray
-            and self.bid_shares.ndim == 1
-            and self.bid_shares.dtype == _INT64_DTYPE
-            and self.bid_shares.dtype.isnative
-            and type(self.ask_price) is np.ndarray
-            and self.ask_price.ndim == 1
-            and self.ask_price.dtype == _INT64_DTYPE
-            and self.ask_price.dtype.isnative
-            and type(self.bid_price) is np.ndarray
-            and self.bid_price.ndim == 1
-            and self.bid_price.dtype == _INT64_DTYPE
-            and self.bid_price.dtype.isnative
-        )
-
-    def _match_first_after_vectorized(
-        self,
-        t: np.ndarray,
-        q: np.ndarray,
-        dead: int | np.ndarray,
-    ) -> QuoteMatches:
-        m = t.size
-        dead_bound = np.int64(dead) if isinstance(dead, int) else dead
-        active = t < dead_bound
-        if not active.any():
-            return _empty_matches(m)
-
-        ts = self.timestamp_ns
-        win_lo = int(ts.searchsorted(int(t[active].min()), side="right"))
-        max_dead = int(dead_bound) if isinstance(dead_bound, np.int64) else int(dead_bound[active].max())
-        win_hi = int(ts.searchsorted(max_dead, side="right"))
-        if win_lo >= win_hi:
-            return _empty_matches(m)
-
-        win_valid = self.valid[win_lo:win_hi]
-        if bool(win_valid.all()):
-            valid_idx: np.ndarray | None = None
-            valid_ts = ts[win_lo:win_hi]
-        else:
-            local_valid = np.flatnonzero(win_valid)
-            if local_valid.size == 0:
-                return _empty_matches(m)
-            valid_idx = win_lo + local_valid
-            valid_ts = ts[valid_idx]
-
-        res = _empty_matches(m)
-        is_buy = q > 0
-        abs_q = np.abs(q)
-
-        for side_mask, side_sh, side_px in (
-            (is_buy, self.ask_shares, self.ask_price),
-            (~is_buy, self.bid_shares, self.bid_price),
-        ):
-            q_idx = np.flatnonzero(active & side_mask)
-            if q_idx.size == 0:
-                continue
-            v_sh = side_sh[win_lo:win_hi] if valid_idx is None else side_sh[valid_idx]
-            q_dead = dead_bound if isinstance(dead_bound, np.int64) else dead_bound[q_idx]
-            pos = _first_ge_in_window(valid_ts, v_sh, t[q_idx], q_dead, abs_q[q_idx])
-            hit = pos >= 0
-            if hit.any():
-                matched_q = q_idx[hit]
-                book_idx = (win_lo + pos[hit]) if valid_idx is None else valid_idx[pos[hit]]
-                obs_ts = ts[book_idx]
-                res.status[matched_q] = MatchStatus.MATCHED
-                res.price[matched_q] = side_px[book_idx]
-                res.quote_ns[matched_q] = obs_ts
-                res.age_ns[matched_q] = obs_ts - t[matched_q]
-                res.available_shares[matched_q] = side_sh[book_idx]
-
-        return res
-
     def _match_first_after_small(
         self,
         t: np.ndarray,
         q: np.ndarray,
         dead: int | np.ndarray,
-    ) -> QuoteMatches:
+    ) -> QuoteMatches | None:
         ts = self.timestamp_ns
-        n = ts.size
-        m = t.size
+        if not (
+            self.valid.dtype == np.bool_
+            and ts.dtype == _INT64_DTYPE
+            and ts.dtype.isnative
+            and self.ask_shares.dtype.isnative
+            and self.bid_shares.dtype.isnative
+            and self.ask_price.dtype.isnative
+            and self.bid_price.dtype.isnative
+        ):
+            return None
+
+        n, m = ts.size, t.size
         ts_mv = memoryview(ts)
-        tl = t.tolist()
-        ql = q.tolist()
+        valid_mv = memoryview(self.valid)
+        ask_mv = memoryview(self.ask_shares)
+        bid_mv = memoryview(self.bid_shares)
+        tl, ql = t.tolist(), q.tolist()
         lo_list = [bisect_right(ts_mv, tl[0])] if m == 1 else ts.searchsorted(t, side="right").tolist()
-        if isinstance(dead, int):
-            hi_scalar = n if dead >= ts_mv[n - 1] else bisect_right(ts_mv, dead)
-            hi_list = None
-        else:
-            hi_scalar = 0
-            hi_list = ts.searchsorted(dead, side="right").tolist()
+        hi_scalar = (n if dead >= ts_mv[n - 1] else bisect_right(ts_mv, dead)) if isinstance(dead, int) else 0
+        hi_list = None if isinstance(dead, int) else ts.searchsorted(dead, side="right").tolist()
 
-        valid = self.valid
-        valid_mv = memoryview(valid)
-        ask_sh = self.ask_shares
-        bid_sh = self.bid_shares
-        ask_sh_mv: memoryview | None = None
-        bid_sh_mv: memoryview | None = None
-        ask_px_mv: memoryview | None = None
-        bid_px_mv: memoryview | None = None
-
-        status = np.empty(m, dtype=np.uint8)
-        price = np.empty(m, dtype=np.int64)
-        qts = np.empty(m, dtype=np.int64)
-        age = np.empty(m, dtype=np.int64)
-        avail = np.empty(m, dtype=np.int64)
-        st_mv = memoryview(status)
-        pr_mv = memoryview(price)
-        qt_mv = memoryview(qts)
-        ag_mv = memoryview(age)
-        av_mv = memoryview(avail)
-
-        rem: dict[int, list[int]] | None = None
-
+        hits = [-1] * m
+        any_hit = False
+        rem: list[int] = []
+        rem_work = 0
         for i in range(m):
             lo = lo_list[i]
             hi = hi_scalar if hi_list is None else hi_list[i]
             if lo >= hi:
-                st_mv[i] = _MISSING_U8
-                pr_mv[i] = -1
-                qt_mv[i] = -1
-                ag_mv[i] = -1
-                av_mv[i] = 0
                 continue
             qi = ql[i]
-            if qi > 0:
-                if ask_sh_mv is None:
-                    ask_sh_mv = memoryview(ask_sh)
-                    ask_px_mv = memoryview(self.ask_price)
-                sh_mv = ask_sh_mv
-                px_mv = ask_px_mv
-                req = qi
-            else:
-                if bid_sh_mv is None:
-                    bid_sh_mv = memoryview(bid_sh)
-                    bid_px_mv = memoryview(self.bid_price)
-                sh_mv = bid_sh_mv
-                px_mv = bid_px_mv
-                req = -qi
-
-            end_mv = min(hi, lo + _SMALL_PROBE)
-            hit = -1
-            for j in range(lo, end_mv):
+            sh_mv, req = (ask_mv, qi) if qi > 0 else (bid_mv, -qi)
+            end = min(hi, lo + _SMALL_PREFIX)
+            for j in range(lo, end):
                 if valid_mv[j] and sh_mv[j] >= req:
-                    hit = j
+                    hits[i] = j
+                    any_hit = True
                     break
-            if hit >= 0:
-                obs_t = ts_mv[hit]
-                st_mv[i] = _MATCHED_U8
-                pr_mv[i] = px_mv[hit]
-                qt_mv[i] = obs_t
-                ag_mv[i] = obs_t - tl[i]
-                av_mv[i] = sh_mv[hit]
-            elif end_mv >= hi:
-                st_mv[i] = _MISSING_U8
-                pr_mv[i] = -1
-                qt_mv[i] = -1
-                ag_mv[i] = -1
-                av_mv[i] = 0
             else:
-                if rem is None:
-                    rem = {}
-                rem.setdefault(qi, []).append(i)
+                if end < hi:
+                    rem_work += hi - end
+                    if rem_work > _MASK_SCAN_BUDGET:
+                        return None
+                    rem.append(i)
 
-        if rem is not None:
-            cap_scan = False
-            if len(rem) > 8:
-                min_lo = min(lo_list[i] for idxs in rem.values() for i in idxs)
-                max_hi = hi_scalar if hi_list is None else max(hi_list[i] for idxs in rem.values() for i in idxs)
-                cap_scan = (max_hi - min_lo) > _SMALL_FALLBACK_SPAN
-            fallback_idx: list[int] = []
+        for i in rem:
+            start = lo_list[i] + _SMALL_PREFIX
+            hi = hi_scalar if hi_list is None else hi_list[i]
+            qi = ql[i]
+            sh, req = (self.ask_shares, qi) if qi > 0 else (self.bid_shares, -qi)
+            mask = self.valid[start:hi] & (sh[start:hi] >= req)
+            if mask.any():
+                hits[i] = start + int(mask.argmax())
+                any_hit = True
 
-            for qi, idxs in rem.items():
-                if qi > 0:
-                    assert ask_sh_mv is not None and ask_px_mv is not None
-                    sh_arr, sh_mv, px_mv, req = ask_sh, ask_sh_mv, ask_px_mv, qi
-                else:
-                    assert bid_sh_mv is not None and bid_px_mv is not None
-                    sh_arr, sh_mv, px_mv, req = bid_sh, bid_sh_mv, bid_px_mv, -qi
-                if len(idxs) > 1:
-                    prev_lo = lo_list[idxs[0]]
-                    for k in idxs[1:]:
-                        cur_lo = lo_list[k]
-                        if cur_lo < prev_lo:
-                            idxs.sort(key=lo_list.__getitem__)
-                            break
-                        prev_lo = cur_lo
-                found_idx = -1
-                scanned_to = 0
-                for i in idxs:
-                    lo = lo_list[i] + _SMALL_PROBE
-                    hi = hi_scalar if hi_list is None else hi_list[i]
-                    if found_idx >= lo:
-                        hit = found_idx if found_idx < hi else -1
+        res = _empty_matches(m)
+        if any_hit:
+            st_mv = memoryview(res.status)
+            pr_mv = memoryview(res.price)
+            qt_mv = memoryview(res.quote_ns)
+            ag_mv = memoryview(res.age_ns)
+            av_mv = memoryview(res.available_shares)
+            ask_px_mv = memoryview(self.ask_price)
+            bid_px_mv = memoryview(self.bid_price)
+            matched = int(MatchStatus.MATCHED)
+            for i, idx in enumerate(hits):
+                if idx >= 0:
+                    obs = ts_mv[idx]
+                    st_mv[i] = matched
+                    qt_mv[i] = obs
+                    ag_mv[i] = obs - tl[i]
+                    if ql[i] > 0:
+                        pr_mv[i] = ask_px_mv[idx]
+                        av_mv[i] = ask_mv[idx]
                     else:
-                        start = lo if lo > scanned_to else scanned_to
-                        if start >= hi:
-                            hit = -1
-                        elif cap_scan and hi - start > _SMALL_CHUNK_CAP:
-                            cap_end = start + _SMALL_CHUNK_CAP
-                            hit = _scan_first_eligible_chunks(valid, sh_arr, start, cap_end, req)
-                            if hit >= 0:
-                                found_idx = hit
-                                scanned_to = hit + 1
-                            else:
-                                found_idx = -1
-                                scanned_to = cap_end
-                                fallback_idx.append(i)
-                                continue
-                        else:
-                            hit = _scan_first_eligible_chunks(valid, sh_arr, start, hi, req)
-                            if hit >= 0:
-                                found_idx = hit
-                                scanned_to = hit + 1
-                            else:
-                                found_idx = -1
-                                scanned_to = hi
-                    if hit >= 0:
-                        obs_t = ts_mv[hit]
-                        st_mv[i] = _MATCHED_U8
-                        pr_mv[i] = px_mv[hit]
-                        qt_mv[i] = obs_t
-                        ag_mv[i] = obs_t - tl[i]
-                        av_mv[i] = sh_mv[hit]
-                    else:
-                        st_mv[i] = _MISSING_U8
-                        pr_mv[i] = -1
-                        qt_mv[i] = -1
-                        ag_mv[i] = -1
-                        av_mv[i] = 0
-
-            if fallback_idx:
-                sub_idx = np.array(fallback_idx, dtype=np.int64)
-                sub_dead = dead if isinstance(dead, int) else dead[sub_idx]
-                sub_res = self._match_first_after_vectorized(t[sub_idx], q[sub_idx], sub_dead)
-                status[sub_idx] = sub_res.status
-                price[sub_idx] = sub_res.price
-                qts[sub_idx] = sub_res.quote_ns
-                age[sub_idx] = sub_res.age_ns
-                avail[sub_idx] = sub_res.available_shares
-
-        return QuoteMatches(status, price, qts, age, avail)
+                        pr_mv[i] = bid_px_mv[idx]
+                        av_mv[i] = bid_mv[idx]
+        return res
 
     def match_first_after(
         self,
@@ -687,6 +487,54 @@ class TopOfBook:
         dead = _int64_bound(deadline_ns, "deadline_ns", length=m, minimum=0)
         if m == 0 or self.timestamp_ns.size == 0:
             return _empty_matches(m)
-        if m <= _SMALL_QUERY_THRESHOLD and self._supports_small_path():
-            return self._match_first_after_small(t, q, dead)
-        return self._match_first_after_vectorized(t, q, dead)
+        if m <= _SMALL_QUERY_LIMIT and (small := self._match_first_after_small(t, q, dead)) is not None:
+            return small
+
+        dead_bound = np.int64(dead) if isinstance(dead, int) else dead
+        active = t < dead_bound
+        if not active.any():
+            return _empty_matches(m)
+
+        win_lo = int(np.searchsorted(self.timestamp_ns, int(t[active].min()), side="right"))
+        max_dead = int(dead_bound) if isinstance(dead_bound, np.int64) else int(dead_bound[active].max())
+        win_hi = int(np.searchsorted(self.timestamp_ns, max_dead, side="right"))
+        if win_lo >= win_hi:
+            return _empty_matches(m)
+
+        win_valid = self.valid[win_lo:win_hi]
+        if bool(win_valid.all()):
+            valid_idx: np.ndarray | None = None
+            valid_ts = self.timestamp_ns[win_lo:win_hi]
+        else:
+            local_valid = np.flatnonzero(win_valid)
+            if local_valid.size == 0:
+                return _empty_matches(m)
+            valid_idx = win_lo + local_valid
+            valid_ts = self.timestamp_ns[valid_idx]
+
+        res = _empty_matches(m)
+        is_buy = q > 0
+        abs_q = np.abs(q)
+
+        for side_mask, side_sh, side_px in (
+            (is_buy, self.ask_shares, self.ask_price),
+            (~is_buy, self.bid_shares, self.bid_price),
+        ):
+            q_idx = np.flatnonzero(active & side_mask)
+            if q_idx.size == 0:
+                continue
+            v_sh = side_sh[win_lo:win_hi] if valid_idx is None else side_sh[valid_idx]
+            q_dead = dead_bound if isinstance(dead_bound, np.int64) else dead_bound[q_idx]
+            pos = _first_ge_in_window(valid_ts, v_sh, t[q_idx], q_dead, abs_q[q_idx])
+            hit = pos >= 0
+            if hit.any():
+                matched_q = q_idx[hit]
+                book_idx = (win_lo + pos[hit]) if valid_idx is None else valid_idx[pos[hit]]
+                obs_ts = self.timestamp_ns[book_idx]
+                res.status[matched_q] = MatchStatus.MATCHED
+                res.price[matched_q] = side_px[book_idx]
+                res.quote_ns[matched_q] = obs_ts
+                res.age_ns[matched_q] = obs_ts - t[matched_q]
+                res.available_shares[matched_q] = side_sh[book_idx]
+
+        return res

@@ -609,12 +609,7 @@ def test_match_first_after_small_batch_oracle_and_adversarial_scans():
         ref = _reference_match_first_after(rows, list(zip(after.tolist(), qty.tolist(), dead_list, strict=True)))
         _assert_matches_contract(got, ref, m)
 
-        # Direct parity between small path and vectorized path.
-        dead_bound = int(dead) if not isinstance(dead, np.ndarray) else dead
-        vec = book._match_first_after_vectorized(after, qty, dead_bound)
-        _assert_matches_contract(vec, ref, m)
-
-    # Adversarial near-full scans across probe boundary (12), chunk boundary (1024), and fallback span (>8192).
+    # Adversarial near-full scans across short prefix (16), contiguous mask budget, and vectorized fallback.
     n_adv = 9500
     adv_ts = EPOCH_NS + np.arange(n_adv, dtype=np.int64) * 10
     adv_bp = np.full(n_adv, 10_000, dtype=np.int64)
@@ -622,11 +617,11 @@ def test_match_first_after_small_batch_oracle_and_adversarial_scans():
     adv_bs = np.full(n_adv, 5, dtype=np.int64)
     adv_as = np.full(n_adv, 5, dtype=np.int64)
     # Place sparse invalid/ambiguous spikes and deep liquidity at exact boundary offsets.
-    adv_ap[10:20] = 10_000  # locked stretch across probe boundary
-    adv_as[5], adv_bs[5] = 50, 50  # hits inside probe
-    adv_as[11], adv_bs[11] = 100, 100  # locked -> must skip
-    adv_as[25], adv_bs[25] = 100, 100  # hits in chunk 1 (offset > 12, < 1024)
-    adv_as[1040], adv_bs[1040] = 200, 200  # hits just past 1024-tick capped chunk
+    adv_ap[10:20] = 10_000  # locked stretch across prefix boundary (16)
+    adv_as[5], adv_bs[5] = 50, 50  # hits inside prefix
+    adv_as[15], adv_bs[15] = 100, 100  # locked -> must skip
+    adv_as[25], adv_bs[25] = 100, 100  # overwritten by ambiguous collision below
+    adv_as[1040], adv_bs[1040] = 200, 200  # mid-book hit past prefix
     adv_as[9499], adv_bs[9499] = 500, 500  # near-full scan hit at final tick
     # Inject an ambiguous collision at tick 25's timestamp + 5 (between ticks)
     adv_ts_all = np.concatenate([adv_ts, np.array([EPOCH_NS + 250, EPOCH_NS + 250], dtype=np.int64)])
@@ -698,8 +693,8 @@ def test_match_first_after_small_batch_oracle_and_adversarial_scans():
         adv_book.match_first_after(rep_after, rep_qty, deadline_ns=rep_scalar_dead), rep_scalar_ref, 12
     )
 
-    # 2) Many distinct signed quantities (>8, total m=48 <= 64) on >8192-tick span exercising cap_scan + fallback_idx
-    #    with mixed early hits, chunk hits, fallback near-full hits, unfilled rows, duplicates, and varied deadlines.
+    # 2) Many distinct signed quantities (>8, total m=48 <= 64) on >65,536-tick total work exercising
+    #    vectorized fallback with mixed early hits, deep hits, unfilled rows, duplicates, and varied deadlines.
     dist_qty = np.array(
         [
             *[50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 501, 600],
