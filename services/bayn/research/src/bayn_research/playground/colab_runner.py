@@ -426,85 +426,63 @@ def _payload_workload(payload: Payload, *, sleep: Callable[[float], Awaitable[No
 _JOB_RUNNER_SOURCE = """\
 import hashlib, json, os, signal, stat, subprocess, sys, time
 from pathlib import Path
-
-def _write(state_dir, name, data):
-    tmp = state_dir / f"{name}.tmp.{os.getpid()}"
-    with open(tmp, "wb") as f:
-        f.write(json.dumps(data, sort_keys=True, allow_nan=False).encode())
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, state_dir / name)
-
 def _tail(path, limit=4000):
-    if not path.is_file():
-        return ""
+    if not path.is_file(): return ""
     with path.open("rb") as f:
         f.seek(max(0, os.fstat(f.fileno()).st_size - limit))
         return f.read(limit).decode("utf-8", errors="replace")
-
-def _digest(path):
-    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("not a regular file")
-        return {"size": st.st_size, "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
-
 spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 state_dir, work_dir = Path(spec["state_dir"]), Path(spec["work_dir"])
-work_root, outputs, limit = work_dir.resolve(), list(spec["outputs"]), float(spec["max_run_seconds"])
+root, outputs, limit = work_dir.resolve(), list(spec["outputs"]), float(spec["max_run_seconds"])
 started_at, t0 = time.time(), time.monotonic()
+out_p, err_p = state_dir / "stdout.log", state_dir / "stderr.log"
 stale = [n for n in outputs if (work_dir / n).exists() or (work_dir / n).is_symlink()]
-stdout_path, stderr_path = state_dir / "stdout.log", state_dir / "stderr.log"
 exit_code, timed_out, error, files = None, False, None, {}
-if stale:
-    error = "stale_output_before_start:" + ",".join(stale)
+if stale: error = "stale_output_before_start:" + ",".join(stale)
 else:
     try:
-        with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
+        with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
             child = subprocess.Popen(
                 [sys.executable, "-u", str(state_dir / "task.py")],
                 cwd=str(work_dir), stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, start_new_session=True,
             )
-            try:
-                exit_code = child.wait(timeout=limit)
+            try: exit_code = child.wait(timeout=limit)
             except subprocess.TimeoutExpired:
                 timed_out, exit_code, error = True, 124, f"timeout_after_{limit}s"
                 for sig, grace in ((signal.SIGTERM, min(2.0, max(0.2, limit / 2.0))), (signal.SIGKILL, 2.0)):
-                    try:
-                        os.killpg(child.pid, sig)
-                    except ProcessLookupError:
-                        break
-                    try:
-                        child.wait(timeout=grace)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-    except Exception as exc:
-        error = f"runner_error:{type(exc).__name__}:{exc}"
+                    try: os.killpg(child.pid, sig)
+                    except ProcessLookupError: break
+                    try: child.wait(timeout=grace); break
+                    except subprocess.TimeoutExpired: pass
+    except Exception as exc: error = f"runner_error:{type(exc).__name__}:{exc}"
 if not timed_out and error is None and exit_code == 0:
     for n in outputs:
         target = work_dir / n
-        if target.is_symlink() or not target.is_file() or not target.resolve().is_relative_to(work_root):
-            error, files = f"missing_output:{n}", {}
-            break
+        if target.is_symlink() or not target.is_file() or not target.resolve().is_relative_to(root):
+            error, files = f"missing_output:{n}", {}; break
         try:
-            files[n] = _digest(target)
-        except (OSError, ValueError):
-            error, files = f"invalid_output:{n}", {}
-            break
-_write(state_dir, "done.json", {
+            fd = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode): raise ValueError("not a regular file")
+                files[n] = {"size": st.st_size, "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
+        except (OSError, ValueError): error, files = f"invalid_output:{n}", {}; break
+tmp = state_dir / f"done.json.tmp.{os.getpid()}"
+done = {
     "schema": "bayn.colab.run-result.v1", "run_id": spec["run_id"],
     "input_sha256": spec["input_sha256"], "spec_sha256": spec["spec_sha256"],
     "exit_code": exit_code, "timed_out": timed_out, "error": error,
     "started_at": started_at, "finished_at": time.time(), "elapsed_seconds": round(time.monotonic() - t0, 6),
-    "files": files, "stdout_tail": _tail(stdout_path), "stderr_tail": _tail(stderr_path),
-})
+    "files": files, "stdout_tail": _tail(out_p), "stderr_tail": _tail(err_p),
+}
+with open(tmp, "wb") as f:
+    f.write(json.dumps(done, sort_keys=True, allow_nan=False).encode()); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, state_dir / "done.json")
 """
 
 
 def _job_spec_sha256(run_id: str, input_sha256: str, code_sha256: str, outputs: tuple[str, ...], work_dir: str) -> str:
-    body = json.dumps(
+    raw = json.dumps(
         {
             "run_id": run_id,
             "input_sha256": input_sha256,
@@ -515,21 +493,10 @@ def _job_spec_sha256(run_id: str, input_sha256: str, code_sha256: str, outputs: 
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    return hashlib.sha256(body).hexdigest()
+    return hashlib.sha256(raw).hexdigest()
 
 
-def _job_launch_code(
-    *,
-    state_dir: str,
-    work_dir: str,
-    run_id: str,
-    input_sha256: str,
-    code_sha256: str,
-    spec_sha256: str,
-    outputs: tuple[str, ...],
-    max_run_seconds: float,
-    code: str,
-) -> str:
+def _job_launch_code(spec: dict, code: str, code_sha256: str) -> str:
     task_b64 = base64.b64encode(code.encode("utf-8")).decode("ascii")
     runner_b64 = base64.b64encode(_JOB_RUNNER_SOURCE.encode("utf-8")).decode("ascii")
     spawner = (
@@ -537,31 +504,25 @@ def _job_launch_code(
         "with open(sys.argv[2], 'ab') as log:\n"
         "    p = subprocess.Popen([sys.executable, '-u', sys.argv[1], sys.argv[3]], cwd=sys.argv[4], "
         "stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)\n"
-        "try:\n"
-        "    st = pathlib.Path(f'/proc/{p.pid}/stat').read_text('ascii').rsplit(')', 1)[1].split()[19]\n"
-        "except (OSError, IndexError):\n"
-        "    st = None\n"
+        "try: st = pathlib.Path(f'/proc/{p.pid}/stat').read_text('ascii').rsplit(')', 1)[1].split()[19]\n"
+        "except (OSError, IndexError): st = None\n"
         "print(json.dumps([p.pid, st]))\n"
     )
     return f"""\
 import base64, hashlib, json, os, subprocess, sys, time
 from pathlib import Path
-state_dir, work_dir, outputs = Path({state_dir!r}), Path({work_dir!r}), {list(outputs)!r}
-done_p, started_p, claim_p = state_dir / "done.json", state_dir / "started.json", state_dir / "launch.claim"
+spec = {spec!r}
+state_dir, work_dir, outputs = Path(spec["state_dir"]), Path(spec["work_dir"]), spec["outputs"]
+done_p, started_p, launch_p = state_dir / "done.json", state_dir / "started.json", state_dir / "launch.json"
 def _emit(data): print({_JOB_MARKER!r} + json.dumps(data, sort_keys=True, allow_nan=False), flush=True)
-def _write(path, data):
-    tmp = state_dir / f"{{path.name}}.tmp.{{os.getpid()}}"
-    with open(tmp, "wb") as f:
-        f.write(json.dumps(data, sort_keys=True, allow_nan=False).encode()); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp, path)
 def _existing():
-    for label, path, key in (
+    for state, path, key in (
         ("done", done_p, "result"),
         ("running", started_p, "started"),
-        ("starting", claim_p, "claim"),
+        ("starting", launch_p, "claim"),
     ):
         if path.exists():
-            try: _emit({{"state": label, key: json.loads(path.read_text(encoding="utf-8"))}})
+            try: _emit({{"state": state, key: json.loads(path.read_text(encoding="utf-8"))}})
             except (OSError, ValueError): _emit({{"state": "corrupt", "file": path.name}})
             return True
     return False
@@ -571,30 +532,29 @@ if not _existing():
     stale = [n for n in outputs if (work_dir / n).exists() or (work_dir / n).is_symlink()]
     if stale: _emit({{"state": "stale_output", "files": stale}})
     else:
-        meta = {{"run_id": {run_id!r}, "input_sha256": {input_sha256!r}, "spec_sha256": {spec_sha256!r}}}
-        try: fd = os.open(str(claim_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try: fd = os.open(str(launch_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError: _existing()
         else:
-            raw_claim = json.dumps({{**meta, "claimed_at": time.time()}}, sort_keys=True).encode()
             with os.fdopen(fd, "wb") as f:
-                f.write(raw_claim); f.flush(); os.fsync(f.fileno())
+                f.write(json.dumps(spec, sort_keys=True, allow_nan=False).encode()); f.flush(); os.fsync(f.fileno())
             task = base64.b64decode({task_b64!r}, validate=True)
             if hashlib.sha256(task).hexdigest() != {code_sha256!r}: raise ValueError("task code SHA-256 mismatch")
             (state_dir / "task.py").write_bytes(task)
             (state_dir / "runner.py").write_bytes(base64.b64decode({runner_b64!r}, validate=True))
-            spec = {{
-                **meta, "state_dir": str(state_dir), "work_dir": str(work_dir),
-                "outputs": outputs, "max_run_seconds": {max_run_seconds!r},
-            }}
-            _write(state_dir / "spec.json", spec)
             cmd = [
                 sys.executable, "-c", {spawner!r}, str(state_dir / "runner.py"),
-                str(state_dir / "runner.log"), str(state_dir / "spec.json"), str(work_dir),
+                str(state_dir / "runner.log"), str(launch_p), str(work_dir),
             ]
-            out = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
-            pid, pid_st = json.loads(out.stdout.strip().splitlines()[-1])
-            started = {{**meta, "pid": pid, "pid_starttime": pid_st, "started_at": time.time()}}
-            _write(started_p, started)
+            out = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30).stdout.strip()
+            pid, pid_st = json.loads(out.splitlines()[-1])
+            started = {{
+                "run_id": spec["run_id"], "input_sha256": spec["input_sha256"], "spec_sha256": spec["spec_sha256"],
+                "pid": pid, "pid_starttime": pid_st, "started_at": time.time(),
+            }}
+            tmp = state_dir / f"started.json.tmp.{{os.getpid()}}"
+            with open(tmp, "wb") as f:
+                f.write(json.dumps(started, sort_keys=True, allow_nan=False).encode()); f.flush(); os.fsync(f.fileno())
+            os.replace(tmp, started_p)
             _emit({{"state": "running", "started": started}})
 """
 
@@ -604,7 +564,7 @@ def _job_status_code(state_dir: str, work_dir: str, outputs: tuple[str, ...]) ->
 import hashlib, json, os, stat
 from pathlib import Path
 state_dir, work_dir, outputs = Path({state_dir!r}), Path({work_dir!r}), {list(outputs)!r}
-done_p, started_p, claim_p = state_dir / "done.json", state_dir / "started.json", state_dir / "launch.claim"
+done_p, started_p, launch_p = state_dir / "done.json", state_dir / "started.json", state_dir / "launch.json"
 def _emit(data): print({_JOB_MARKER!r} + json.dumps(data, sort_keys=True, allow_nan=False), flush=True)
 def _load(path):
     try: return json.loads(path.read_text(encoding="utf-8"))
@@ -624,8 +584,7 @@ def _verify():
     res, root = {{}}, work_dir.resolve()
     for n in outputs:
         t = work_dir / n
-        if t.is_symlink() or not t.is_file() or not t.resolve().is_relative_to(root):
-            res[n] = None; continue
+        if t.is_symlink() or not t.is_file() or not t.resolve().is_relative_to(root): res[n] = None; continue
         try:
             fd = os.open(str(t), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             with os.fdopen(fd, "rb") as f:
@@ -648,26 +607,24 @@ elif started_p.exists():
     elif _alive(started.get("pid"), started.get("pid_starttime")): _emit({{"state": "running", "started": started}})
     elif done_p.exists(): _emit_done()
     else: _emit({{"state": "lost", "started": started}})
-elif claim_p.exists():
-    claim = _load(claim_p)
+elif launch_p.exists():
+    claim = _load(launch_p)
     if isinstance(claim, dict): _emit({{"state": "starting", "claim": claim}})
-    else: _emit({{"state": "corrupt", "file": "launch.claim"}})
+    else: _emit({{"state": "corrupt", "file": "launch.json"}})
 else: _emit({{"state": "not_started"}})
 """
 
 
 def _parse_job_json(result: dict) -> dict:
-    out = result.get("stdout")
-    if isinstance(out, str):
-        for line in reversed(out.splitlines()):
-            if line.startswith(_JOB_MARKER):
-                try:
-                    parsed = json.loads(line[len(_JOB_MARKER) :])
-                except ValueError:
-                    break
-                if isinstance(parsed, dict):
-                    return parsed
+    for line in reversed(str(result.get("stdout") or "").splitlines()):
+        if line.startswith(_JOB_MARKER):
+            try:
+                parsed = json.loads(line[len(_JOB_MARKER) :])
+            except ValueError:
                 break
+            if isinstance(parsed, dict):
+                return parsed
+            break
     raise ColabFailure("colab_run_state_invalid")
 
 
@@ -757,28 +714,23 @@ async def run_job(
     timeout_s, poll_s = float(max_run_seconds), float(poll_interval_seconds)
     code_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
     spec_sha = _job_spec_sha256(rid, input_sha256, code_sha, outs, resolved_work)
-    launch_code = _job_launch_code(
-        state_dir=state_dir,
-        work_dir=resolved_work,
-        run_id=rid,
-        input_sha256=input_sha256,
-        code_sha256=code_sha,
-        spec_sha256=spec_sha,
-        outputs=outs,
-        max_run_seconds=timeout_s,
-        code=code,
-    )
-    status_code = _job_status_code(state_dir, resolved_work, outs)
+    spec = {
+        "run_id": rid,
+        "input_sha256": input_sha256,
+        "spec_sha256": spec_sha,
+        "state_dir": state_dir,
+        "work_dir": resolved_work,
+        "outputs": list(outs),
+        "max_run_seconds": timeout_s,
+    }
+    launch_code, status_code = _job_launch_code(spec, code, code_sha), _job_status_code(state_dir, resolved_work, outs)
 
     async def execute_on_transport(transport: ToolCall) -> dict:
         async def session_workload(execute: Execute, runtime: str, session: str, helper_sessions: list[str]) -> dict:
             if prepare is not None:
                 await prepare(execute)
             active_session: str | None = session
-            using_helper = False
-            helper_opens = 0
-            started_mono = clock()
-            waited = 0.0
+            using_helper, helper_opens, started_mono, waited = False, 0, clock(), 0.0
 
             def _check_reply(reply: dict) -> dict:
                 if reply.get("outputTruncated"):
@@ -849,8 +801,10 @@ async def run_job(
                     return _check_reply(reply)
 
             # Launch once on primary; retry only HTTP 429 with the same executionId. Never replay after 502.
-            launch_args = {"session": session, "executionId": str(uuid.uuid4()), "code": launch_code}
-            launch_rates = iter((15.0, 30.0, 60.0))
+            launch_args, launch_rates = (
+                {"session": session, "executionId": str(uuid.uuid4()), "code": launch_code},
+                iter((15.0, 30.0, 60.0)),
+            )
             while True:
                 started_mono, waited = clock(), 0.0
                 try:
@@ -879,8 +833,7 @@ async def run_job(
                     status = _parse_job_json(await _run_short(status_code))
                 break
 
-            poll_grace = min(60.0, max(poll_s * 2.0, min(10.0, timeout_s)))
-            deadline = timeout_s + poll_grace
+            deadline = timeout_s + min(60.0, max(poll_s * 2.0, min(10.0, timeout_s)))
             polls, starting_polls = 0, 0
             while (state := status.get("state")) != "done":
                 if state == "corrupt":
@@ -896,7 +849,7 @@ async def run_job(
                     _check_binding(status.get("claim"), run_id=rid, input_sha256=input_sha256, spec_sha256=spec_sha)
                     starting_polls += 1
                     if starting_polls > 3:
-                        raise ColabFailure("colab_launch_incomplete", "launch claim never produced started.json")
+                        raise ColabFailure("colab_launch_incomplete", "launch never produced started.json")
                 elif state == "running":
                     _check_binding(status.get("started"), run_id=rid, input_sha256=input_sha256, spec_sha256=spec_sha)
                     starting_polls = 0
@@ -970,10 +923,8 @@ async def run_job(
                 "helper_sessions_used": helper_opens,
                 "polls": polls,
             }
-            if on_complete is not None:
-                extra = await on_complete(_run_short, receipt)
-                if extra is not None:
-                    receipt["completed"] = extra
+            if on_complete is not None and (extra := await on_complete(_run_short, receipt)) is not None:
+                receipt["completed"] = extra
             return receipt
 
         async def _unused(_execute: Execute) -> dict:
@@ -990,9 +941,7 @@ async def run_job(
             _session_workload=session_workload,
         )
 
-    if call is not None:
-        return await execute_on_transport(call)
-    return await _with_bridge(execute_on_transport)
+    return await (execute_on_transport(call) if call is not None else _with_bridge(execute_on_transport))
 
 
 async def run_workload(

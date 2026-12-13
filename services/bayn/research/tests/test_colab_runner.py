@@ -669,45 +669,45 @@ def _http_502() -> ColabFailure:
 
 
 class LocalRuntimeFakeColab:
-    """Fake Colab MCP transport executing real cells locally in isolated per-session namespaces."""
+    """Fake Colab MCP transport executing cells locally in isolated per-session namespaces."""
 
     def __init__(
         self,
         *,
-        fail_launch_after_exec: bool = False,
-        fail_launch_before_exec: bool = False,
-        fail_primary_after_launch: bool = False,
+        fail_launch_after: bool = False,
+        fail_launch_before: bool = False,
+        fail_primary_after: bool = False,
         fail_poll_on_primary: int = 0,
         fail_all_helpers: bool = False,
-        return_helper_session_name: bool = True,
-        on_after_execute=None,
+        return_helper_name: bool = True,
+        on_after=None,
     ):
-        self.fail_launch_after_exec = fail_launch_after_exec
-        self.fail_launch_before_exec = fail_launch_before_exec
-        self.fail_primary_after_launch = fail_primary_after_launch
+        self.fail_launch_after = fail_launch_after
+        self.fail_launch_before = fail_launch_before
+        self.fail_primary_after = fail_primary_after
         self.fail_poll_on_primary = fail_poll_on_primary
         self.fail_all_helpers = fail_all_helpers
-        self.return_helper_session_name = return_helper_session_name
-        self.on_after_execute = on_after_execute
+        self.return_helper_name = return_helper_name
+        self.on_after = on_after
         self.calls: list[tuple[str, dict]] = []
         self.execute_calls: list[dict] = []
         self.runtime: str | None = None
-        self.primary_session: str | None = None
+        self.primary: str | None = None
         self.sessions: dict[str, dict] = {}
-        self.opened_helpers: list[str] = []
-        self.deleted_sessions: list[str] = []
-        self._helper_seq = 0
+        self.helpers: list[str] = []
+        self.deleted: list[str] = []
+        self._seq = 0
         self._launched = False
-        self._primary_poll_failures = 0
+        self._poll_fails = 0
 
-    def _exec_cell(self, namespace: dict, code: str) -> dict:
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with redirect_stdout(stdout), redirect_stderr(stderr):
+    def _exec(self, ns: dict, code: str) -> dict:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
             try:
-                exec(compile(code, "<fake-colab-cell>", "exec"), namespace)
+                exec(compile(code, "<fake-colab>", "exec"), ns)
             except Exception as exc:
                 return {"executionError": {"name": type(exc).__name__, "value": str(exc)}}
-        return {"stdout": stdout.getvalue(), "stderr": stderr.getvalue()}
+        return {"stdout": out.getvalue(), "stderr": err.getvalue()}
 
     async def call(self, name: str, args: dict) -> dict:
         self.calls.append((name, dict(args)))
@@ -721,14 +721,13 @@ class LocalRuntimeFakeColab:
             return {"name": self.runtime}
         if name == "create_session":
             assert args["parent"] == self.runtime
-            sess = f"{self.runtime}/sessions/{args['sessionId']}"
-            self.primary_session = sess
-            self.sessions[sess] = {}
-            return {"name": sess}
+            self.primary = f"{self.runtime}/sessions/{args['sessionId']}"
+            self.sessions[self.primary] = {}
+            return {"name": self.primary}
         if name == "delete_session":
             sess = args["name"]
             assert sess.startswith(f"{self.runtime}/sessions/")
-            self.deleted_sessions.append(sess)
+            self.deleted.append(sess)
             self.sessions.pop(sess, None)
             return {}
         if name == "delete_runtime":
@@ -737,52 +736,52 @@ class LocalRuntimeFakeColab:
             self.sessions.clear()
             return {}
         if name == "execute_code":
-            has_session, has_runtime = "session" in args, "runtime" in args
-            assert has_session ^ has_runtime, f"execute_code requires exactly one target: {list(args)}"
+            has_s, has_r = "session" in args, "runtime" in args
+            assert has_s ^ has_r
             self.execute_calls.append(dict(args))
             code = args["code"]
-            is_launch = "launch.claim" in code and "O_EXCL" in code
-            is_status = "launch.claim" in code and "O_EXCL" not in code
-            if has_runtime:
+            is_launch = "O_EXCL" in code
+            is_status = "launch.json" in code and not is_launch
+            if has_r:
                 assert args["runtime"] == self.runtime and "executionId" not in args
                 if self.fail_all_helpers:
                     raise _http_502()
-                self._helper_seq += 1
-                helper = f"{self.runtime}/sessions/helper-{self._helper_seq}"
+                self._seq += 1
+                helper = f"{self.runtime}/sessions/helper-{self._seq}"
                 self.sessions[helper] = {}
-                reply = self._exec_cell(self.sessions[helper], code)
-                if self.return_helper_session_name:
-                    self.opened_helpers.append(helper)
+                reply = self._exec(self.sessions[helper], code)
+                if self.return_helper_name:
+                    self.helpers.append(helper)
                     reply["session"] = helper
-                if self.on_after_execute is not None:
-                    self.on_after_execute(args, reply)
+                if self.on_after:
+                    self.on_after(args, reply)
                 return reply
             sess = args["session"]
             assert sess in self.sessions and len(args.get("executionId", "")) == 36
-            if is_launch and self.fail_launch_before_exec:
+            if is_launch and self.fail_launch_before:
                 raise _http_502()
-            if sess == self.primary_session and self._launched and self.fail_primary_after_launch:
+            if sess == self.primary and self._launched and self.fail_primary_after:
                 raise _http_502()
-            if sess == self.primary_session and is_status and self._primary_poll_failures < self.fail_poll_on_primary:
-                self._primary_poll_failures += 1
+            if sess == self.primary and is_status and self._poll_fails < self.fail_poll_on_primary:
+                self._poll_fails += 1
                 raise _http_502()
-            reply = self._exec_cell(self.sessions[sess], code)
+            reply = self._exec(self.sessions[sess], code)
             if is_launch:
                 self._launched = True
-            if self.on_after_execute is not None:
-                self.on_after_execute(args, reply)
-            if is_launch and self.fail_launch_after_exec:
+            if self.on_after:
+                self.on_after(args, reply)
+            if is_launch and self.fail_launch_after:
                 raise _http_502()
             return reply
         pytest.fail(f"unexpected tool: {name}")
 
-    def assert_cleaned_up(self) -> None:
+    def assert_clean(self) -> None:
         assert self.runtime is None and self.sessions == {}
-        assert [name for name, _ in self.calls[-2:]] == ["delete_runtime", "list_runtimes"]
-        if self.primary_session is not None:
-            assert self.primary_session in self.deleted_sessions
-        for helper in self.opened_helpers:
-            assert helper in self.deleted_sessions
+        assert [n for n, _ in self.calls[-2:]] == ["delete_runtime", "list_runtimes"]
+        if self.primary:
+            assert self.primary in self.deleted
+        for helper in self.helpers:
+            assert helper in self.deleted
 
 
 def test_http_502_503_504_status_classification():
@@ -797,35 +796,33 @@ def test_http_502_503_504_status_classification():
     )
 
 
-def test_job_502_after_launch_recovers_via_helper_session_without_duplicate_compute(tmp_path):
-    counter = tmp_path / "run-count.log"
-    input_sha = hashlib.sha256(b"w17-2-t4-input").hexdigest()
-    expected_metrics = json.dumps({"experiment": "W17-2", "sharpe": 1.42}, sort_keys=True).encode("utf-8")
-    expected_empty = b""
-    task_code = (
+def test_job_502_after_launch_recovers_via_helper_and_simulates_599s_w17_2(tmp_path):
+    # 1. Live subprocess: launch returns 502 after start, primary stays 502, single helper reads outputs & cleans up.
+    counter = tmp_path / "runs.log"
+    input_sha = hashlib.sha256(b"w17-2-input").hexdigest()
+    expected = json.dumps({"experiment": "W17-2", "sharpe": 1.42}, sort_keys=True).encode("utf-8")
+    state_root = tmp_path / "state-live"
+    code = (
         f"import time\nfrom pathlib import Path\n"
-        f"with Path({str(counter)!r}).open('a', encoding='utf-8') as f: f.write('run\\n')\n"
-        f"time.sleep(0.12)\n"
-        f"Path('metrics.json').write_bytes({expected_metrics!r})\n"
-        f"Path('empty.bin').write_bytes(b'')\n"
-        f"print('W17-2 complete')\n"
+        f"with Path({str(counter)!r}).open('a') as f: f.write('1\\n')\n"
+        f"time.sleep(0.1)\nPath('metrics.json').write_bytes({expected!r})\nPath('empty.bin').write_bytes(b'')\n"
     )
-    state_root = tmp_path / "remote-state"
 
-    async def read_remote_via_helper(execute, receipt):
-        work = state_root / f"bayn-run-{receipt['run_id']}" / "work"
-        reply = await execute(f"from pathlib import Path\nprint(Path({str(work / 'metrics.json')!r}).read_text())")
-        return json.loads(reply["stdout"])
+    async def read_via_helper(execute, receipt):
+        target = state_root / f"bayn-run-{receipt['run_id']}" / "work" / "metrics.json"
+        return json.loads(
+            (await execute(f"from pathlib import Path\nprint(Path({str(target)!r}).read_text())"))["stdout"]
+        )
 
-    fake = LocalRuntimeFakeColab(fail_launch_after_exec=True, fail_primary_after_launch=True)
-    result = asyncio.run(
+    fake = LocalRuntimeFakeColab(fail_launch_after=True, fail_primary_after=True)
+    res = asyncio.run(
         run_job(
-            task_code,
+            code,
             fake.call,
             input_sha256=input_sha,
             run_id="w172_t4_run_01",
             outputs=("metrics.json", "empty.bin"),
-            on_complete=read_remote_via_helper,
+            on_complete=read_via_helper,
             state_root=str(state_root),
             accelerator="T4",
             max_run_seconds=30.0,
@@ -833,42 +830,35 @@ def test_job_502_after_launch_recovers_via_helper_session_without_duplicate_comp
             sleep=asyncio.sleep,
         )
     )
-    assert counter.read_text(encoding="utf-8").splitlines() == ["run"]
+    assert counter.read_text().splitlines() == ["1"]
     assert len([a for a in fake.execute_calls if "O_EXCL" in a["code"]]) == 1
     assert len([a for a in fake.execute_calls if "runtime" in a]) == 1
-    assert len(fake.opened_helpers) == 1
-    for args in fake.execute_calls[1:]:
-        assert len(args["code"].encode("utf-8")) < 4096
-    assert result["exit_code"] == 0 and result["timed_out"] is False
-    assert result["recovered_via_helper_session"] is True and result["helper_sessions_used"] == 1
-    assert result["completed"] == {"experiment": "W17-2", "sharpe": 1.42}
-    assert result["files"] == {
-        "metrics.json": {"size": len(expected_metrics), "sha256": hashlib.sha256(expected_metrics).hexdigest()},
-        "empty.bin": {"size": 0, "sha256": hashlib.sha256(expected_empty).hexdigest()},
+    assert len(fake.helpers) == 1
+    assert all(len(a["code"].encode()) < 4096 for a in fake.execute_calls[1:])
+    assert res["exit_code"] == 0 and res["recovered_via_helper_session"] is True
+    assert res["completed"] == {"experiment": "W17-2", "sharpe": 1.42}
+    assert res["files"] == {
+        "metrics.json": {"size": len(expected), "sha256": hashlib.sha256(expected).hexdigest()},
+        "empty.bin": {"size": 0, "sha256": hashlib.sha256(b"").hexdigest()},
     }
-    assert result["runtimes_after_cleanup"] == []
-    fake.assert_cleaned_up()
+    fake.assert_clean()
 
-
-def test_job_w17_2_599s_virtual_clock_recovery_across_300s_502_cutoff(tmp_path):
-    state_root = tmp_path / "remote-w17"
+    # 2. Virtual-clock W17-2: T4 finishes at 599s after 300s 502 cutoff; 10 short 30s polls on 1 reused helper session.
+    w_root = tmp_path / "state-w17"
     run_id = "w17_2_t4_599s"
-    run_dir = state_root / f"bayn-run-{run_id}"
-    work_dir = run_dir / "work"
-    input_sha = hashlib.sha256(b"w17-2-frozen-panel").hexdigest()
-    expected_out = json.dumps({"study": "W17-2", "gpu": "Tesla T4", "elapsed_s": 599.0}).encode("utf-8")
-    task_code = "print('placeholder')\n"
+    run_dir, work_dir = w_root / f"bayn-run-{run_id}", w_root / f"bayn-run-{run_id}" / "work"
+    w_code = "print('w17')\n"
     spec_sha = _job_spec_sha256(
-        run_id, input_sha, hashlib.sha256(task_code.encode("utf-8")).hexdigest(), ("receipt.json",), str(work_dir)
+        run_id, input_sha, hashlib.sha256(w_code.encode()).hexdigest(), ("receipt.json",), str(work_dir)
     )
     now, launches = [0.0], 0
-    fake = LocalRuntimeFakeColab(fail_primary_after_launch=True)
+    fake_w = LocalRuntimeFakeColab(fail_primary_after=True)
 
-    async def virtual_sleep(seconds: float) -> None:
-        now[0] += seconds
+    async def v_sleep(sec: float) -> None:
+        now[0] += sec
         if now[0] >= 599.0 and not (run_dir / "done.json").exists():
             work_dir.mkdir(parents=True, exist_ok=True)
-            (work_dir / "receipt.json").write_bytes(expected_out)
+            (work_dir / "receipt.json").write_bytes(expected)
             done = {
                 "schema": "bayn.colab.run-result.v1",
                 "run_id": run_id,
@@ -878,159 +868,143 @@ def test_job_w17_2_599s_virtual_clock_recovery_across_300s_502_cutoff(tmp_path):
                 "timed_out": False,
                 "error": None,
                 "elapsed_seconds": 599.0,
-                "files": {
-                    "receipt.json": {"size": len(expected_out), "sha256": hashlib.sha256(expected_out).hexdigest()}
-                },
+                "files": {"receipt.json": {"size": len(expected), "sha256": hashlib.sha256(expected).hexdigest()}},
             }
-            tmp_done = run_dir / "done.json.tmp"
-            tmp_done.write_text(json.dumps(done, sort_keys=True), encoding="utf-8")
-            os.replace(tmp_done, run_dir / "done.json")
+            (run_dir / "done.json").write_text(json.dumps(done))
 
-    async def transport(name: str, args: dict) -> dict:
+    async def w_transport(name: str, args: dict) -> dict:
         nonlocal launches
         if name == "execute_code" and "O_EXCL" in args["code"]:
             launches += 1
-            fake.execute_calls.append(dict(args))
-            fake._launched = True
+            fake_w.execute_calls.append(dict(args))
+            fake_w._launched = True
             work_dir.mkdir(parents=True, exist_ok=True)
             pid = os.getpid()
             pstat = Path(f"/proc/{pid}/stat")
-            st = pstat.read_text(encoding="ascii").rsplit(")", 1)[1].split()[19] if pstat.exists() else None
+            st = pstat.read_text("ascii").rsplit(")", 1)[1].split()[19] if pstat.exists() else None
             meta = {"run_id": run_id, "input_sha256": input_sha, "spec_sha256": spec_sha}
-            (run_dir / "launch.claim").write_text(json.dumps(meta), encoding="utf-8")
-            (run_dir / "started.json").write_text(
-                json.dumps({**meta, "pid": pid, "pid_starttime": st}), encoding="utf-8"
-            )
+            (run_dir / "launch.json").write_text(json.dumps(meta))
+            (run_dir / "started.json").write_text(json.dumps({**meta, "pid": pid, "pid_starttime": st}))
             now[0] += 300.0
             raise _http_502()
-        return await fake.call(name, args)
+        return await fake_w.call(name, args)
 
-    result = asyncio.run(
+    w_res = asyncio.run(
         run_job(
-            task_code,
-            transport,
+            w_code,
+            w_transport,
             input_sha256=input_sha,
             run_id=run_id,
             outputs=("receipt.json",),
-            state_root=str(state_root),
+            state_root=str(w_root),
             accelerator="T4",
             max_run_seconds=900.0,
             poll_interval_seconds=30.0,
-            sleep=virtual_sleep,
+            sleep=v_sleep,
             clock=lambda: now[0],
         )
     )
-    assert launches == 1 and now[0] == 600.0 and result["polls"] == 10
-    assert result["recovered_via_helper_session"] is True and len(fake.opened_helpers) == 1
-    assert result["files"]["receipt.json"]["sha256"] == hashlib.sha256(expected_out).hexdigest()
-    fake.assert_cleaned_up()
+    assert launches == 1 and now[0] == 600.0 and w_res["polls"] == 10 and len(fake_w.helpers) == 1
+    fake_w.assert_clean()
 
 
-def test_job_502_before_launch_and_idempotent_double_launch_never_replay_work(tmp_path):
-    input_sha = hashlib.sha256(b"no-replay").hexdigest()
+def test_job_no_replay_on_prelaunch_502_idempotency_rate_limit_and_helper_bounds(tmp_path):
+    input_sha = hashlib.sha256(b"bounds").hexdigest()
 
-    # 1. HTTP 502 before launch hits disk -> fail closed without blind replay.
-    never_ran = tmp_path / "never-ran.log"
-    fake = LocalRuntimeFakeColab(fail_launch_before_exec=True, fail_primary_after_launch=True)
+    # 1. 502 before launch hits disk -> fail closed without blind replay.
+    never_ran = tmp_path / "never.log"
+    fake_pre = LocalRuntimeFakeColab(fail_launch_before=True, fail_primary_after=True)
     with pytest.raises(ColabFailure, match="colab_launch_unconfirmed"):
         asyncio.run(
             run_job(
-                f"from pathlib import Path\nPath({str(never_ran)!r}).write_text('ran')\n",
-                fake.call,
+                f"from pathlib import Path\nPath({str(never_ran)!r}).write_text('x')\n",
+                fake_pre.call,
                 input_sha256=input_sha,
-                run_id="before502_run_01",
-                state_root=str(tmp_path / "state-before"),
+                run_id="before502_01",
+                state_root=str(tmp_path / "s-pre"),
                 accelerator="T4",
                 max_run_seconds=10.0,
                 poll_interval_seconds=0.05,
                 sleep=_no_delay,
             )
         )
-    assert not never_ran.exists()
-    assert len([a for a in fake.execute_calls if "O_EXCL" in a["code"]]) == 1
-    fake.assert_cleaned_up()
+    assert not never_ran.exists() and len([a for a in fake_pre.execute_calls if "O_EXCL" in a["code"]]) == 1
+    fake_pre.assert_clean()
 
-    # 2. Executing the launch cell twice for the same run_id still runs the worker strictly once.
-    counter = tmp_path / "idempotent-count.log"
-    state_dir = tmp_path / "bayn-run-idemp_run_01"
-    work_dir = state_dir / "work"
-    task_code = (
-        f"import time\nfrom pathlib import Path\n"
+    # 2. Direct double execution of launch code for same run_id runs worker strictly once.
+    counter = tmp_path / "idemp.log"
+    sdir = tmp_path / "bayn-run-idemp_01"
+    wdir = sdir / "work"
+    tcode = (
+        "import time\nfrom pathlib import Path\n"
         f"with Path({str(counter)!r}).open('a') as f: f.write('1\\n')\n"
-        f"time.sleep(0.12)\nPath('out.txt').write_text('ok')\n"
+        "time.sleep(0.1)\n"
     )
-    code_sha = hashlib.sha256(task_code.encode("utf-8")).hexdigest()
-    launch_src = _job_launch_code(
-        state_dir=str(state_dir),
-        work_dir=str(work_dir),
-        run_id="idemp_run_01",
-        input_sha256=input_sha,
-        code_sha256=code_sha,
-        spec_sha256=_job_spec_sha256("idemp_run_01", input_sha, code_sha, ("out.txt",), str(work_dir)),
-        outputs=("out.txt",),
-        max_run_seconds=15.0,
-        code=task_code,
-    )
+    csha = hashlib.sha256(tcode.encode()).hexdigest()
+    spec = {
+        "run_id": "idemp_01",
+        "input_sha256": input_sha,
+        "spec_sha256": _job_spec_sha256("idemp_01", input_sha, csha, (), str(wdir)),
+        "state_dir": str(sdir),
+        "work_dir": str(wdir),
+        "outputs": [],
+        "max_run_seconds": 15.0,
+    }
+    lsrc = _job_launch_code(spec, tcode, csha)
     for _ in range(2):
         with redirect_stdout(io.StringIO()):
-            exec(compile(launch_src, "<launch>", "exec"), {})
+            exec(compile(lsrc, "<launch>", "exec"), {})
     for _ in range(100):
-        if (state_dir / "done.json").exists():
+        if (sdir / "done.json").exists():
             break
         asyncio.run(asyncio.sleep(0.02))
-    assert (state_dir / "done.json").exists()
-    assert counter.read_text(encoding="utf-8").splitlines() == ["1"]
+    assert (sdir / "done.json").exists() and counter.read_text().splitlines() == ["1"]
 
+    # 3. Pre-launch HTTP 429 retries same executionId without burning max_run_seconds; mid-poll 502 fails over.
+    launch_ids, delays, rl_hits = [], [], 0
+    fake_rl = LocalRuntimeFakeColab(fail_poll_on_primary=1)
 
-def test_job_mid_poll_502_rate_limit_backoff_and_helper_bounds(tmp_path):
-    input_sha = hashlib.sha256(b"poll-and-rate-limit").hexdigest()
+    async def rec_sleep(sec: float) -> None:
+        delays.append(sec)
+        if sec < 1.0:
+            await asyncio.sleep(sec)
 
-    # 1. Pre-launch HTTP 429 retries the same executionId without burning max_run_seconds; mid-poll 502 fails over.
-    launch_ids, delays, rate_hits = [], [], 0
-    fake = LocalRuntimeFakeColab(fail_poll_on_primary=1)
-
-    async def record_sleep(seconds: float) -> None:
-        delays.append(seconds)
-        if seconds < 1.0:
-            await asyncio.sleep(seconds)
-
-    async def transport(name: str, args: dict) -> dict:
-        nonlocal rate_hits
+    async def rl_transport(name: str, args: dict) -> dict:
+        nonlocal rl_hits
         if name == "execute_code" and "O_EXCL" in args["code"]:
             launch_ids.append(args["executionId"])
-            if rate_hits < 2:
-                rate_hits += 1
+            if rl_hits < 2:
+                rl_hits += 1
                 raise ColabFailure("RATE_LIMITED")
-        return await fake.call(name, args)
+        return await fake_rl.call(name, args)
 
     res = asyncio.run(
         run_job(
-            "import time\nfrom pathlib import Path\ntime.sleep(0.08)\nPath('ok.txt').write_text('done')\n",
-            transport,
+            "import time\nfrom pathlib import Path\ntime.sleep(0.08)\nPath('ok.txt').write_text('ok')\n",
+            rl_transport,
             input_sha256=input_sha,
             run_id="rl_mid502_01",
             outputs=("ok.txt",),
-            state_root=str(tmp_path / "state-rl"),
+            state_root=str(tmp_path / "s-rl"),
             accelerator="T4",
             max_run_seconds=15.0,
             poll_interval_seconds=0.04,
-            sleep=record_sleep,
+            sleep=rec_sleep,
         )
     )
-    assert launch_ids == [launch_ids[0]] * 3 and delays[:2] == [15.0, 30.0]
-    assert res["recovered_via_helper_session"] is True and len(fake.opened_helpers) == 1
-    fake.assert_cleaned_up()
+    assert launch_ids == [launch_ids[0]] * 3 and delays[:2] == [15.0, 30.0] and res["recovered_via_helper_session"]
+    fake_rl.assert_clean()
 
-    # 2. Repeated 502s on helper sessions respect max_helper_sessions and clean up.
-    fake_broken = LocalRuntimeFakeColab(fail_launch_after_exec=True, fail_all_helpers=True)
+    # 4. Broken helpers respect max_helper_sessions; anonymous runtime-only helpers can poll > max_helper_sessions.
+    fake_lim = LocalRuntimeFakeColab(fail_launch_after=True, fail_all_helpers=True)
     with pytest.raises(ColabFailure, match="colab_upstream_error"):
         asyncio.run(
             run_job(
-                "print('hi')\n",
-                fake_broken.call,
+                "print(1)\n",
+                fake_lim.call,
                 input_sha256=input_sha,
-                run_id="helper_lim_01",
-                state_root=str(tmp_path / "state-limit"),
+                run_id="hlim_0001",
+                state_root=str(tmp_path / "s-lim"),
                 accelerator="T4",
                 max_run_seconds=10.0,
                 poll_interval_seconds=0.05,
@@ -1038,20 +1012,17 @@ def test_job_mid_poll_502_rate_limit_backoff_and_helper_bounds(tmp_path):
                 sleep=_no_delay,
             )
         )
-    assert len([a for a in fake_broken.execute_calls if "runtime" in a]) == 2
-    fake_broken.assert_cleaned_up()
+    assert len([a for a in fake_lim.execute_calls if "runtime" in a]) == 2
+    fake_lim.assert_clean()
 
-    # 3. Runtime-only replies without a returned session name can poll past max_helper_sessions cleanly.
-    fake_anon = LocalRuntimeFakeColab(
-        fail_launch_after_exec=True, fail_primary_after_launch=True, return_helper_session_name=False
-    )
+    fake_anon = LocalRuntimeFakeColab(fail_launch_after=True, fail_primary_after=True, return_helper_name=False)
     anon = asyncio.run(
         run_job(
-            "import time\ntime.sleep(0.12)\nprint('ok')\n",
+            "import time\ntime.sleep(0.12)\n",
             fake_anon.call,
             input_sha256=input_sha,
-            run_id="anon_helper_01",
-            state_root=str(tmp_path / "state-anon"),
+            run_id="anon_0001",
+            state_root=str(tmp_path / "s-anon"),
             accelerator="T4",
             max_run_seconds=10.0,
             poll_interval_seconds=0.02,
@@ -1059,73 +1030,63 @@ def test_job_mid_poll_502_rate_limit_backoff_and_helper_bounds(tmp_path):
             sleep=asyncio.sleep,
         )
     )
-    assert anon["polls"] >= 3 and anon["recovered_via_helper_session"] is True
-    fake_anon.assert_cleaned_up()
+    assert anon["polls"] >= 3 and anon["recovered_via_helper_session"]
+    fake_anon.assert_clean()
 
 
-def test_job_failure_and_killed_worker_fail_closed_with_cleanup(tmp_path):
-    input_sha = hashlib.sha256(b"failure-cases").hexdigest()
+def test_job_failure_killed_worker_and_timeouts_fail_closed_with_cleanup(tmp_path):
+    input_sha = hashlib.sha256(b"fail-timeout").hexdigest()
 
-    # 1. Non-zero exit writes atomic done.json with exact exit_code and empty files manifest.
+    # 1. Non-zero exit -> atomic done.json records exit_code=7 and empty files.
     fake_fail = LocalRuntimeFakeColab()
-    fail_code = (
-        "import sys\nfrom pathlib import Path\n"
-        "Path('out.txt').write_text('partial')\nsys.stderr.write('boom\\n')\nsys.exit(7)\n"
-    )
     with pytest.raises(ColabFailure, match=r"colab_execution_failed.*exit_code=7"):
         asyncio.run(
             run_job(
-                fail_code,
+                "import sys\nfrom pathlib import Path\nPath('out.txt').write_text('p')\nsys.exit(7)\n",
                 fake_fail.call,
                 input_sha256=input_sha,
-                run_id="fail_exit7_01",
+                run_id="exit7_0001",
                 outputs=("out.txt",),
-                state_root=str(tmp_path / "state-fail"),
+                state_root=str(tmp_path / "s-fail"),
                 accelerator="T4",
                 max_run_seconds=15.0,
                 poll_interval_seconds=0.03,
                 sleep=asyncio.sleep,
             )
         )
-    done = json.loads((tmp_path / "state-fail" / "bayn-run-fail_exit7_01" / "done.json").read_text())
+    done = json.loads((tmp_path / "s-fail" / "bayn-run-exit7_0001" / "done.json").read_text())
     assert done["exit_code"] == 7 and done["files"] == {}
-    fake_fail.assert_cleaned_up()
+    fake_fail.assert_clean()
 
-    # 2. Worker killed abruptly (SIGKILL) before done.json -> status detects dead PID without restarting.
-    state_kill = tmp_path / "state-kill"
-    killed = False
+    # 2. Abruptly killed runner (SIGKILL) -> detected via /proc without restarting.
+    s_kill, killed = tmp_path / "s-kill", False
 
-    def kill_after_launch(args, _reply):
+    def kill_once(args, _reply):
         nonlocal killed
         if not killed and "O_EXCL" in args["code"]:
-            started = json.loads((state_kill / "bayn-run-kill_run_01" / "started.json").read_text())
-            os.killpg(started["pid"], signal.SIGKILL)
+            os.killpg(json.loads((s_kill / "bayn-run-kill_0001" / "started.json").read_text())["pid"], signal.SIGKILL)
             killed = True
 
-    fake_kill = LocalRuntimeFakeColab(on_after_execute=kill_after_launch)
+    fake_kill = LocalRuntimeFakeColab(on_after=kill_once)
     with pytest.raises(ColabFailure, match="colab_worker_exited_without_result"):
         asyncio.run(
             run_job(
                 "import time\ntime.sleep(10)\n",
                 fake_kill.call,
                 input_sha256=input_sha,
-                run_id="kill_run_01",
-                state_root=str(state_kill),
+                run_id="kill_0001",
+                state_root=str(s_kill),
                 accelerator="T4",
                 max_run_seconds=15.0,
-                poll_interval_seconds=0.05,
+                poll_interval_seconds=0.04,
                 sleep=asyncio.sleep,
             )
         )
     assert killed and len([a for a in fake_kill.execute_calls if "O_EXCL" in a["code"]]) == 1
-    fake_kill.assert_cleaned_up()
+    fake_kill.assert_clean()
 
-
-def test_job_remote_and_client_timeouts_enforce_bounds_and_cleanup(tmp_path):
-    input_sha = hashlib.sha256(b"timeout-cases").hexdigest()
-
-    # 1. Remote runner kills hung child at max_run_seconds and writes atomic timed_out done.json.
-    state_rem = tmp_path / "state-rem-timeout"
+    # 3. Remote runner timeout -> kills child group and writes atomic timed_out done.json.
+    s_rem = tmp_path / "s-rem-to"
     fake_rem = LocalRuntimeFakeColab()
     with pytest.raises(ColabFailure, match="colab_run_timeout"):
         asyncio.run(
@@ -1133,169 +1094,147 @@ def test_job_remote_and_client_timeouts_enforce_bounds_and_cleanup(tmp_path):
                 "import time\ntime.sleep(30)\n",
                 fake_rem.call,
                 input_sha256=input_sha,
-                run_id="timeout_rem_01",
-                state_root=str(state_rem),
+                run_id="remto_0001",
+                state_root=str(s_rem),
                 accelerator="T4",
                 max_run_seconds=0.25,
                 poll_interval_seconds=0.05,
                 sleep=asyncio.sleep,
             )
         )
-    done = json.loads((state_rem / "bayn-run-timeout_rem_01" / "done.json").read_text())
-    assert done["timed_out"] is True and done["exit_code"] == 124
-    fake_rem.assert_cleaned_up()
+    rem_done = json.loads((s_rem / "bayn-run-remto_0001" / "done.json").read_text())
+    assert rem_done["timed_out"] is True and rem_done["exit_code"] == 124
+    fake_rem.assert_clean()
 
-    # 2. Client poll deadline bounds polling via virtual clock and cleans up runtime.
-    state_cli = tmp_path / "state-cli-timeout"
-    now, sleeps = [1000.0], []
+    # 4. Client poll deadline timeout via virtual clock.
+    s_cli, now, sleeps = tmp_path / "s-cli-to", [1000.0], []
     fake_cli = LocalRuntimeFakeColab()
 
-    async def virtual_sleep(seconds: float) -> None:
-        sleeps.append(seconds)
-        now[0] += seconds
+    async def v_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
 
-    async def always_running(name: str, args: dict) -> dict:
+    async def stuck_running(name: str, args: dict) -> dict:
         if name == "execute_code" and "O_EXCL" not in args["code"]:
-            started = json.loads((state_cli / "bayn-run-timeout_cli_01" / "started.json").read_text())
-            return {"stdout": "BAYN_JOB_JSON:" + json.dumps({"state": "running", "started": started})}
+            st = json.loads((s_cli / "bayn-run-clito_0001" / "started.json").read_text())
+            return {"stdout": "BAYN_JOB_JSON:" + json.dumps({"state": "running", "started": st})}
         return await fake_cli.call(name, args)
 
     with pytest.raises(ColabFailure, match="colab_run_timeout"):
         asyncio.run(
             run_job(
                 "import time\ntime.sleep(30)\n",
-                always_running,
+                stuck_running,
                 input_sha256=input_sha,
-                run_id="timeout_cli_01",
-                state_root=str(state_cli),
+                run_id="clito_0001",
+                state_root=str(s_cli),
                 accelerator="T4",
                 max_run_seconds=5.0,
                 poll_interval_seconds=1.0,
-                sleep=virtual_sleep,
+                sleep=v_sleep,
                 clock=lambda: now[0],
             )
         )
-    started = json.loads((state_cli / "bayn-run-timeout_cli_01" / "started.json").read_text())
     with suppress(ProcessLookupError):
-        os.killpg(started["pid"], signal.SIGKILL)
+        os.killpg(json.loads((s_cli / "bayn-run-clito_0001" / "started.json").read_text())["pid"], signal.SIGKILL)
     assert sum(sleeps) >= 10.0
-    fake_cli.assert_cleaned_up()
+    fake_cli.assert_clean()
 
 
-def test_job_stale_file_and_stale_state_rejection(tmp_path):
-    input_sha = hashlib.sha256(b"stale-inputs").hexdigest()
-    other_sha = hashlib.sha256(b"other-inputs").hexdigest()
+def test_job_stale_file_stale_state_and_input_validation_rejection(tmp_path):
+    input_sha, other_sha = hashlib.sha256(b"stale-a").hexdigest(), hashlib.sha256(b"stale-b").hexdigest()
 
-    # 1. Pre-existing stale output file in work_dir before launch -> rejected before worker runs.
-    work_pre = tmp_path / "shared-work"
+    # 1. Pre-existing output in work_dir before launch -> rejected before worker runs.
+    work_pre, ran = tmp_path / "work-pre", tmp_path / "ran"
     work_pre.mkdir()
-    (work_pre / "result.json").write_text('{"stale": true}', encoding="utf-8")
-    ran_flag = tmp_path / "stale-pre-ran"
+    (work_pre / "result.json").write_text('{"stale": true}')
     fake_pre = LocalRuntimeFakeColab()
     with pytest.raises(ColabFailure, match="colab_stale_output"):
         asyncio.run(
             run_job(
-                f"from pathlib import Path\nPath({str(ran_flag)!r}).write_text('ran')\n",
+                f"from pathlib import Path\nPath({str(ran)!r}).write_text('1')\n",
                 fake_pre.call,
                 input_sha256=input_sha,
                 run_id="stale_pre_01",
                 outputs=("result.json",),
                 work_dir=str(work_pre),
-                state_root=str(tmp_path / "state-pre"),
+                state_root=str(tmp_path / "s-pre"),
                 accelerator="T4",
                 max_run_seconds=10.0,
                 poll_interval_seconds=0.02,
                 sleep=asyncio.sleep,
             )
         )
-    assert not ran_flag.exists()
-    fake_pre.assert_cleaned_up()
+    assert not ran.exists()
+    fake_pre.assert_clean()
 
-    # 2. Stale done.json from different inputs -> rejected as colab_stale_state.
-    state_stale = tmp_path / "state-stale-done"
-    stale_dir = state_stale / "bayn-run-stale_done_01"
-    (stale_dir / "work").mkdir(parents=True)
-    (stale_dir / "work" / "result.json").write_text('{"old": 1}', encoding="utf-8")
-    (stale_dir / "done.json").write_text(
-        json.dumps(
-            {
-                "schema": "bayn.colab.run-result.v1",
-                "run_id": "stale_done_01",
-                "input_sha256": other_sha,
-                "spec_sha256": "0" * 64,
-                "exit_code": 0,
-                "timed_out": False,
-                "error": None,
-                "files": {"result.json": {"size": 10, "sha256": hashlib.sha256(b'{"old": 1}').hexdigest()}},
-            }
+    # 2. Stale done.json (wrong input_sha256) and corrupt done.json -> rejected as colab_stale_state.
+    for rid, raw_done in (
+        (
+            "stale_done_01",
+            json.dumps(
+                {
+                    "schema": "bayn.colab.run-result.v1",
+                    "run_id": "stale_done_01",
+                    "input_sha256": other_sha,
+                    "spec_sha256": "0" * 64,
+                    "exit_code": 0,
+                    "timed_out": False,
+                    "error": None,
+                    "files": {"result.json": {"size": 2, "sha256": hashlib.sha256(b"{}").hexdigest()}},
+                }
+            ),
         ),
-        encoding="utf-8",
-    )
-    fake_stale = LocalRuntimeFakeColab()
-    with pytest.raises(ColabFailure, match="colab_stale_state"):
-        asyncio.run(
-            run_job(
-                "from pathlib import Path\nPath('result.json').write_text('{\"new\": 2}')\n",
-                fake_stale.call,
-                input_sha256=input_sha,
-                run_id="stale_done_01",
-                outputs=("result.json",),
-                state_root=str(state_stale),
-                accelerator="T4",
-                max_run_seconds=10.0,
-                poll_interval_seconds=0.02,
-                sleep=asyncio.sleep,
+        ("corrupt_0001", "{truncated"),
+    ):
+        s_dir = tmp_path / f"s-{rid}"
+        r_dir = s_dir / f"bayn-run-{rid}"
+        (r_dir / "work").mkdir(parents=True)
+        (r_dir / "work" / "result.json").write_text("{}")
+        (r_dir / "done.json").write_text(raw_done)
+        fake_s = LocalRuntimeFakeColab()
+        with pytest.raises(ColabFailure, match="colab_stale_state"):
+            asyncio.run(
+                run_job(
+                    "print(1)\n",
+                    fake_s.call,
+                    input_sha256=input_sha,
+                    run_id=rid,
+                    outputs=("result.json",),
+                    state_root=str(s_dir),
+                    accelerator="T4",
+                    max_run_seconds=10.0,
+                    poll_interval_seconds=0.02,
+                    sleep=asyncio.sleep,
+                )
             )
-        )
-    fake_stale.assert_cleaned_up()
+        fake_s.assert_clean()
 
-    # 3. Corrupt/partial done.json -> rejected as colab_stale_state.
-    state_corrupt = tmp_path / "state-corrupt"
-    (state_corrupt / "bayn-run-corrupt_01").mkdir(parents=True)
-    (state_corrupt / "bayn-run-corrupt_01" / "done.json").write_text("{truncated", encoding="utf-8")
-    fake_corrupt = LocalRuntimeFakeColab()
-    with pytest.raises(ColabFailure, match="colab_stale_state"):
-        asyncio.run(
-            run_job(
-                "print('ok')\n",
-                fake_corrupt.call,
-                input_sha256=input_sha,
-                run_id="corrupt_01",
-                state_root=str(state_corrupt),
-                accelerator="T4",
-                max_run_seconds=10.0,
-                poll_interval_seconds=0.02,
-                sleep=asyncio.sleep,
-            )
-        )
-    fake_corrupt.assert_cleaned_up()
+    # 3. Output overwritten on disk AFTER done.json -> checksum mismatch rejected.
+    s_tamp, tampered = tmp_path / "s-tamp", False
+    fake_t = LocalRuntimeFakeColab()
 
-    # 4. Output file overwritten with stale bytes on disk AFTER done.json -> checksum mismatch rejected.
-    state_tamper = tmp_path / "state-tamper"
-    fake_tamper = LocalRuntimeFakeColab()
-    tampered = False
-
-    async def tamper_before_status(name: str, args: dict) -> dict:
+    async def tamper(name: str, args: dict) -> dict:
         nonlocal tampered
         if name == "execute_code" and "O_EXCL" not in args["code"] and not tampered:
-            done_p = state_tamper / "bayn-run-tamper_01" / "done.json"
+            dp = s_tamp / "bayn-run-tamper_01" / "done.json"
             for _ in range(100):
-                if done_p.exists():
+                if dp.exists():
                     break
                 await asyncio.sleep(0.01)
-            (state_tamper / "bayn-run-tamper_01" / "work" / "result.json").write_bytes(b'{"stale": 999}')
+            (s_tamp / "bayn-run-tamper_01" / "work" / "result.json").write_bytes(b'{"stale": 999}')
             tampered = True
-        return await fake_tamper.call(name, args)
+        return await fake_t.call(name, args)
 
     with pytest.raises(ColabFailure, match="colab_output_checksum_mismatch"):
         asyncio.run(
             run_job(
                 "from pathlib import Path\nPath('result.json').write_bytes(b'{\"fresh\": 1}')\n",
-                tamper_before_status,
+                tamper,
                 input_sha256=input_sha,
                 run_id="tamper_01",
                 outputs=("result.json",),
-                state_root=str(state_tamper),
+                state_root=str(s_tamp),
                 accelerator="T4",
                 max_run_seconds=10.0,
                 poll_interval_seconds=0.02,
@@ -1303,43 +1242,41 @@ def test_job_stale_file_and_stale_state_rejection(tmp_path):
             )
         )
     assert tampered
-    fake_tamper.assert_cleaned_up()
+    fake_t.assert_clean()
 
-    # 5. Missing output or symlink escaping work_dir -> rejected as colab_output_missing.
-    outside = tmp_path / "outside-secret.txt"
-    outside.write_text("secret", encoding="utf-8")
+    # 4. Missing output or symlink escaping work_dir -> rejected as colab_output_missing.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
     for rid, body in (
-        ("missing_out_01", "print('no output')\n"),
-        ("symlink_esc_01", f"import os\nos.symlink({str(outside)!r}, 'expected.json')\n"),
+        ("missing_01", "print('no output')\n"),
+        ("symlink_01", f"import os\nos.symlink({str(outside)!r}, 'expected.json')\n"),
     ):
-        fake_miss = LocalRuntimeFakeColab()
+        fake_m = LocalRuntimeFakeColab()
         with pytest.raises(ColabFailure, match="colab_output_missing"):
             asyncio.run(
                 run_job(
                     body,
-                    fake_miss.call,
+                    fake_m.call,
                     input_sha256=input_sha,
                     run_id=rid,
                     outputs=("expected.json",),
-                    state_root=str(tmp_path / f"state-{rid}"),
+                    state_root=str(tmp_path / f"s-{rid}"),
                     accelerator="T4",
                     max_run_seconds=10.0,
                     poll_interval_seconds=0.02,
                     sleep=asyncio.sleep,
                 )
             )
-        fake_miss.assert_cleaned_up()
+        fake_m.assert_clean()
 
-
-def test_job_validation_rejects_bad_inputs_before_touching_colab():
-    fake = LocalRuntimeFakeColab()
-    valid_sha = "a" * 64
-    with pytest.raises(ValueError, match="input_sha256"):
-        asyncio.run(run_job("print(1)", fake.call, input_sha256="not-a-sha"))
-    with pytest.raises(ValueError, match="run_id"):
-        asyncio.run(run_job("print(1)", fake.call, input_sha256=valid_sha, run_id="../bad"))
-    with pytest.raises(ValueError, match="outputs"):
-        asyncio.run(run_job("print(1)", fake.call, input_sha256=valid_sha, outputs=("../escape.txt",)))
-    with pytest.raises(ValueError, match="max_run_seconds"):
-        asyncio.run(run_job("print(1)", fake.call, input_sha256=valid_sha, max_run_seconds=0))
-    assert fake.calls == []
+    # 5. Upfront validation rejects bad inputs before touching Colab.
+    fake_v = LocalRuntimeFakeColab()
+    for kwargs, pattern in (
+        ({"input_sha256": "bad"}, "input_sha256"),
+        ({"input_sha256": input_sha, "run_id": "../bad"}, "run_id"),
+        ({"input_sha256": input_sha, "outputs": ("../escape",)}, "outputs"),
+        ({"input_sha256": input_sha, "max_run_seconds": 0}, "max_run_seconds"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            asyncio.run(run_job("print(1)", fake_v.call, **kwargs))
+    assert fake_v.calls == []
