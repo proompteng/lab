@@ -8,6 +8,7 @@
   nodejs,
   buildCommands,
   runtimeInstallPhase,
+  disallowedReferences ? [ ],
 }:
 
 let
@@ -25,6 +26,11 @@ let
     else
       pathString;
   isUnder = prefix: rel: rel == prefix || lib.hasPrefix "${prefix}/" rel;
+  researchTypecheckAsset = "services/bayn/research/src/bayn_research/jev/jaggedness.json";
+  isResearchTypecheckPath =
+    rel: type:
+    rel == researchTypecheckAsset
+    || (type == "directory" && lib.hasPrefix "${rel}/" researchTypecheckAsset);
   sourcePaths = [
     "services/bayn"
     "docs/bayn/jev-migration-acceptance-v2.json"
@@ -36,6 +42,8 @@ let
         rel = relativePath path;
       in
       !(isUnder "services/bayn/formal" rel)
+      && !(isUnder "services/bayn/colab" rel)
+      && (!(isUnder "services/bayn/research" rel) || isResearchTypecheckPath rel type)
       && (
         type == "directory"
         || rel == "package.json"
@@ -126,7 +134,7 @@ let
     '';
   };
 in
-pkgs.stdenvNoCC.mkDerivation {
+pkgs.stdenvNoCC.mkDerivation ({
   pname = "bayn-runtime-root";
   version = "0";
   src = runtimeSource;
@@ -168,4 +176,6 @@ pkgs.stdenvNoCC.mkDerivation {
 
     runHook postInstall
   '';
-}
+} // lib.optionalAttrs (disallowedReferences != [ ]) {
+  inherit disallowedReferences;
+})

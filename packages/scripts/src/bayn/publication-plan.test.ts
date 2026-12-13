@@ -235,6 +235,42 @@ test('experiment evidence does not publish a cohort or hide unreleased research 
   })
 }, 15_000)
 
+test('non-shipped Python research, Colab, and standalone ontology tools do not publish while jaggedness.json still does', () => {
+  const nonShippedPaths = [
+    'services/bayn/research/src/bayn_research/experiments/ontology_bridge.py',
+    'services/bayn/research/src/bayn_research/playground/context.py',
+    'services/bayn/research/src/bayn_research/harness/seed.jsonl',
+    'services/bayn/research/tests/test_ontology_bridge.py',
+    'services/bayn/research/pyproject.toml',
+    'services/bayn/research/uv.lock',
+    'services/bayn/colab/sweep_cpcv_gpu.py',
+    'services/bayn/tools/ontology/auto-ontology-knowledge.ts',
+    'services/bayn/tools/ontology/sync-auto-ontology.ts',
+  ]
+  for (const path of nonShippedPaths) expect(matchesPaths(path, workflow.on.push.paths), path).toBe(false)
+  expect(matchesPaths('services/bayn/research/src/bayn_research/jev/jaggedness.json', workflow.on.push.paths)).toBe(
+    true,
+  )
+
+  withRepository(({ initial, commit, history, publisher, plan }) => {
+    commit({
+      'docs/bayn/ontology/README.md': 'updated ontology docs\n',
+      'services/bayn/research/src/bayn_research/experiments/ontology_bridge.py':
+        'def build_research_context_digest(): return {}\n',
+      'services/bayn/research/tests/test_ontology_bridge.py': 'def test_ok(): pass\n',
+      'services/bayn/tools/ontology/auto-ontology-knowledge.ts': 'export const ok = true\n',
+      'services/bayn/colab/sweep_cpcv_gpu.py': '# colab harness\n',
+    })
+    history([runHistory(1, initial)])
+    publisher(1, initial, 'success')
+    expect(plan()).toMatchObject({ status: 0, output: 'image=false\n' })
+
+    // A typecheck-imported JSON under services/bayn/research still triggers publication.
+    commit({ 'services/bayn/research/src/bayn_research/jev/jaggedness.json': '{}\n' })
+    expect(plan()).toMatchObject({ status: 0, output: 'image=true\n' })
+  })
+}, 15_000)
+
 test('missing history builds conservatively, but a failed history request is not an empty history', () => {
   withRepository(({ history, plan }) => {
     expect(plan()).toMatchObject({ status: 1, output: '' })
