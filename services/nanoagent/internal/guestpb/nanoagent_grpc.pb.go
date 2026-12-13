@@ -52,7 +52,7 @@ type NanoagentServiceClient interface {
 	OpenBrowser(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*Browser, error)
 	StatFile(ctx context.Context, in *Path, opts ...grpc.CallOption) (*FileEntry, error)
 	ListFiles(ctx context.Context, in *Path, opts ...grpc.CallOption) (*FileList, error)
-	ReadFile(ctx context.Context, in *Path, opts ...grpc.CallOption) (*FileContent, error)
+	ReadFile(ctx context.Context, in *FileRead, opts ...grpc.CallOption) (*FileContent, error)
 	WriteFile(ctx context.Context, in *FileWrite, opts ...grpc.CallOption) (*FileWriteResult, error)
 	CreateDirectory(ctx context.Context, in *Path, opts ...grpc.CallOption) (*FileEntry, error)
 	MoveFile(ctx context.Context, in *FileMove, opts ...grpc.CallOption) (*FileEntry, error)
@@ -127,7 +127,7 @@ func (c *nanoagentServiceClient) ListFiles(ctx context.Context, in *Path, opts .
 	return out, nil
 }
 
-func (c *nanoagentServiceClient) ReadFile(ctx context.Context, in *Path, opts ...grpc.CallOption) (*FileContent, error) {
+func (c *nanoagentServiceClient) ReadFile(ctx context.Context, in *FileRead, opts ...grpc.CallOption) (*FileContent, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(FileContent)
 	err := c.cc.Invoke(ctx, NanoagentService_ReadFile_FullMethodName, in, out, cOpts...)
@@ -300,7 +300,7 @@ type NanoagentServiceServer interface {
 	OpenBrowser(context.Context, *Empty) (*Browser, error)
 	StatFile(context.Context, *Path) (*FileEntry, error)
 	ListFiles(context.Context, *Path) (*FileList, error)
-	ReadFile(context.Context, *Path) (*FileContent, error)
+	ReadFile(context.Context, *FileRead) (*FileContent, error)
 	WriteFile(context.Context, *FileWrite) (*FileWriteResult, error)
 	CreateDirectory(context.Context, *Path) (*FileEntry, error)
 	MoveFile(context.Context, *FileMove) (*FileEntry, error)
@@ -340,7 +340,7 @@ func (UnimplementedNanoagentServiceServer) StatFile(context.Context, *Path) (*Fi
 func (UnimplementedNanoagentServiceServer) ListFiles(context.Context, *Path) (*FileList, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListFiles not implemented")
 }
-func (UnimplementedNanoagentServiceServer) ReadFile(context.Context, *Path) (*FileContent, error) {
+func (UnimplementedNanoagentServiceServer) ReadFile(context.Context, *FileRead) (*FileContent, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReadFile not implemented")
 }
 func (UnimplementedNanoagentServiceServer) WriteFile(context.Context, *FileWrite) (*FileWriteResult, error) {
@@ -494,7 +494,7 @@ func _NanoagentService_ListFiles_Handler(srv interface{}, ctx context.Context, d
 }
 
 func _NanoagentService_ReadFile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(Path)
+	in := new(FileRead)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
@@ -506,7 +506,7 @@ func _NanoagentService_ReadFile_Handler(srv interface{}, ctx context.Context, de
 		FullMethod: NanoagentService_ReadFile_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(NanoagentServiceServer).ReadFile(ctx, req.(*Path))
+		return srv.(NanoagentServiceServer).ReadFile(ctx, req.(*FileRead))
 	}
 	return interceptor(ctx, in, info, handler)
 }

@@ -439,9 +439,8 @@ fn request_target(method: &str, body: &[u8]) -> anyhow::Result<String> {
             canonical::<proto::Empty>(body)?;
             String::new()
         }
-        "StatFile" | "ListFiles" | "ReadFile" | "CreateDirectory" => {
-            canonical::<proto::Path>(body)?.path
-        }
+        "ReadFile" => canonical::<proto::FileRead>(body)?.path,
+        "StatFile" | "ListFiles" | "CreateDirectory" => canonical::<proto::Path>(body)?.path,
         "WriteFile" => canonical::<proto::FileWrite>(body)?.path,
         "MoveFile" => canonical::<proto::FileMove>(body)?.source_path,
         "DeleteFile" => canonical::<proto::FileDelete>(body)?.path,
