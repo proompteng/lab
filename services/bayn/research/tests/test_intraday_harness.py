@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import io
 import json
@@ -514,49 +513,41 @@ def test_colab_local_pins_and_cleanup_readback_are_mandatory(colab):
     assert "delete_session" in fake.calls and fake.calls[-1] == "list_runtimes"
 
 
-@pytest.mark.parametrize("size,pages", [(0, 1), (495013, 1), (1024 * 1024, 2), (1024 * 1024 + 1, 3)])
-def test_verified_result_uses_one_cell_per_page(tmp_path, size, pages):
-    from bayn_research.intraday.colab_intraday import _download
-
-    source = tmp_path / "returns.npz"
-    source.write_bytes(np.random.default_rng(11).bytes(size))
+@pytest.mark.parametrize(
+    ("size", "download_cells"),
+    [(0, 0), (495_013, 0), (1024 * 1024 - 1024, 1), (1024 * 1024 + 1, 2)],
+)
+def test_verified_result_uses_bounded_inline_and_tail_pages(tmp_path, monkeypatch, size, download_cells):
+    body = f"""
+import numpy as np
+from pathlib import Path
+Path("returns.npz").write_bytes(np.random.default_rng(11).bytes({size}))
+"""
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, script_body=body)
     target = tmp_path / "downloaded.npz"
-    kernel = dict(root=tmp_path, sha=_sha, base64=base64, json=json)
-    cells = []
-
-    async def execute(code):
-        cells.append(code)
-        with redirect_stdout(stdout := io.StringIO()):
-            exec(code, kernel)
-        return {"stdout": stdout.getvalue()}
-
-    assert asyncio.run(_download(execute, source.name, target)) == _sha(source)
-    assert target.read_bytes() == source.read_bytes()
-    assert len(cells) == pages
+    result = asyncio.run(run_colab(script, inputs, call=fake.call, fetch=[("returns.npz", target)], sleep=fake.sleep))
+    expected_bytes = np.random.default_rng(11).bytes(size)
+    assert target.read_bytes() == expected_bytes
+    assert result["outputs"]["returns.npz"] == hashlib.sha256(expected_bytes).hexdigest()
+    assert sum(1 for c in fake.calls if c == "execute_code") == 2 + download_cells
+    fake.assert_clean()
 
 
 @pytest.mark.parametrize("damage", ["changed", "truncated"])
-def test_failed_result_readback_never_publishes_partial_file(tmp_path, damage):
-    from bayn_research.intraday.colab_intraday import _download
-
-    source = tmp_path / "series.npz"
-    source.write_bytes(b"x" * 700000)
+def test_failed_result_readback_never_publishes_partial_file(tmp_path, monkeypatch, damage):
+    body = 'from pathlib import Path\nPath("series.npz").write_bytes(b"x" * 700_000)\n'
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, script_body=body)
     output = tmp_path / "result.npz"
-    kernel = dict(root=tmp_path, sha=_sha, base64=base64, json=json)
-    cells = 0
 
-    async def execute(code):
-        nonlocal cells
-        cells += 1
-        if cells == 2:
-            source.write_bytes(b"y" * (700000 if damage == "changed" else 500000))
-        with redirect_stdout(stdout := io.StringIO()):
-            exec(code, kernel)
-        return {"stdout": stdout.getvalue()}
+    async def transport(name, args):
+        if name == "execute_code" and "_chunks = []" in args["code"]:
+            (fake.kernel["root"] / "series.npz").write_bytes(b"y" * (700_000 if damage == "changed" else 500_000))
+        return await fake.call(name, args)
 
     with pytest.raises(ColabFailure, match="colab_download_digest"):
-        asyncio.run(_download(execute, source.name, output))
+        asyncio.run(run_colab(script, inputs, call=transport, fetch=[("series.npz", output)], sleep=fake.sleep))
     assert not output.exists()
+    fake.assert_clean()
 
 
 def _compact_colab_fixture(tmp_path, monkeypatch, *, npz_bytes=120_000, script_body=None):
@@ -801,7 +792,7 @@ print("once")
     fake2.assert_clean()
 
 
-@pytest.mark.parametrize("mode", ["missing", "symlink", "corrupt_inline_digest", "corrupt_batched_tail"])
+@pytest.mark.parametrize("mode", ["missing", "symlink", "fifo", "corrupt_inline_digest", "corrupt_batched_tail"])
 def test_colab_missing_symlink_or_corrupt_outputs_publish_no_local_files(tmp_path, monkeypatch, mode):
     if mode == "missing":
         body = 'from pathlib import Path\nPath("a.json").write_text("{}", encoding="utf-8")\n'
@@ -813,6 +804,13 @@ def test_colab_missing_symlink_or_corrupt_outputs_publish_no_local_files(tmp_pat
             'Path("link.json").symlink_to(Path("a.json"))\n'
         )
         fetch_names = ("a.json", "link.json")
+        match = "ValueError"
+    elif mode == "fifo":
+        body = (
+            'import os\nfrom pathlib import Path\nPath("a.json").write_text("{}", encoding="utf-8")\n'
+            'os.mkfifo("pipe.json")\n'
+        )
+        fetch_names = ("a.json", "pipe.json")
         match = "ValueError"
     elif mode == "corrupt_inline_digest":
         body = (
@@ -850,31 +848,14 @@ def test_colab_missing_symlink_or_corrupt_outputs_publish_no_local_files(tmp_pat
 
 
 def test_colab_download_halves_page_on_output_truncated_and_batches_multiple_files(tmp_path, monkeypatch):
-    from bayn_research.intraday.colab_intraday import _download_outputs
-
-    # 1. Direct _download_outputs batches multiple small files into 1 cell.
-    (tmp_path / "f1.json").write_bytes(b"1" * 10_000)
-    (tmp_path / "f2.json").write_bytes(b"2" * 20_000)
-    (tmp_path / "f3.json").write_bytes(b"3" * 30_000)
-    kernel = dict(root=tmp_path, base64=base64, json=json)
-    cells = []
-
-    async def direct_exec(code):
-        cells.append(code)
-        with redirect_stdout(stdout := io.StringIO()):
-            exec(code, kernel)
-        return {"stdout": stdout.getvalue()}
-
-    dests = [(f"f{i}.json", tmp_path / f"batched_f{i}.json") for i in (1, 2, 3)]
-    got = asyncio.run(_download_outputs(direct_exec, dests))
-    assert len(cells) == 1
-    for fname, dest in dests:
-        assert got[fname] == _sha(tmp_path / fname) == _sha(dest)
-
-    # 2. End-to-end run_colab recovers from outputTruncated during follow-up download by halving page_bytes.
+    # 1. End-to-end run_colab recovers from outputTruncated during follow-up download by halving page_bytes
+    #    while batching multiple remaining outputs together.
     sub = tmp_path / "trunc"
     sub.mkdir()
-    body = 'from pathlib import Path\nPath("big.bin").write_bytes(bytes(range(256)) * 3200)\nprint("ok")\n'
+    body = (
+        'from pathlib import Path\nPath("big.bin").write_bytes(bytes(range(256)) * 3200)\n'
+        'Path("extra.bin").write_bytes(b"e" * 30_000)\nprint("ok")\n'
+    )
     fake, script, inputs = _compact_colab_fixture(sub, monkeypatch, script_body=body)
     truncations = 0
 
@@ -887,15 +868,24 @@ def test_colab_download_halves_page_on_output_truncated_and_batches_multiple_fil
         return reply
 
     dest_big = sub / "got_big.bin"
+    dest_extra = sub / "got_extra.bin"
     result = asyncio.run(
-        run_colab(script, inputs, call=truncating_transport, fetch=[("big.bin", dest_big)], sleep=fake.sleep)
+        run_colab(
+            script,
+            inputs,
+            call=truncating_transport,
+            fetch=[("big.bin", dest_big), ("extra.bin", dest_extra)],
+            sleep=fake.sleep,
+        )
     )
     assert truncations >= 1
     assert dest_big.read_bytes() == bytes(range(256)) * 3200
+    assert dest_extra.read_bytes() == b"e" * 30_000
     assert result["outputs"]["big.bin"] == _sha(dest_big)
+    assert result["outputs"]["extra.bin"] == _sha(dest_extra)
     fake.assert_clean()
 
-    # 3. Persistent outputTruncated at MIN_DOWNLOAD_BYTES fails closed with cleanup and no partial output.
+    # 2. Persistent outputTruncated at MIN_DOWNLOAD_BYTES fails closed with cleanup and no partial output.
     sub2 = tmp_path / "trunc_floor"
     sub2.mkdir()
     fake2, script2, inputs2 = _compact_colab_fixture(sub2, monkeypatch, script_body=body)
@@ -907,12 +897,74 @@ def test_colab_download_halves_page_on_output_truncated_and_batches_multiple_fil
         return reply
 
     dest_fail = sub2 / "never_big.bin"
+    dest_fail2 = sub2 / "never_extra.bin"
     with pytest.raises(ColabFailure, match="colab_output_truncated"):
         asyncio.run(
-            run_colab(script2, inputs2, call=always_trunc_transport, fetch=[("big.bin", dest_fail)], sleep=fake2.sleep)
+            run_colab(
+                script2,
+                inputs2,
+                call=always_trunc_transport,
+                fetch=[("big.bin", dest_fail), ("extra.bin", dest_fail2)],
+                sleep=fake2.sleep,
+            )
         )
-    assert not dest_fail.exists()
+    assert not dest_fail.exists() and not dest_fail2.exists()
     fake2.assert_clean()
+
+
+@pytest.mark.parametrize(
+    ("char", "count", "expected_execs"),
+    [
+        ("\u00e9", 120_000, 2),  # 240 KB UTF-8; stays inline without \uXXXX expansion.
+        ("\x00", 120_000, 2),  # 720 KB if JSON-escaped; spills to Base64 stdout_stream in 160 KB.
+        ("\u00e9", 400_000, 3),  # 800 KB UTF-8; spills and pages remaining stdout in 1 follow-up call.
+    ],
+    ids=["120k_non_ascii", "120k_escaped_nul", "400k_non_ascii_paged"],
+)
+def test_colab_multibyte_escaped_and_oversized_stdout_stay_within_wire_budget(
+    tmp_path, monkeypatch, char, count, expected_execs
+):
+    from bayn_research.intraday.colab_intraday import INLINE_STDOUT_BYTES
+
+    text = char * count
+    body = f'from pathlib import Path\nPath("o.bin").write_bytes(b"ok")\nprint({char!r} * {count}, end="")\n'
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, script_body=body)
+    compute_wire = []
+
+    async def strict_transport(name, args):
+        reply = await fake.call(name, args)
+        if name == "execute_code":
+            wire = len(reply.get("stdout", "").encode("utf-8")) + len(reply.get("stderr", "").encode("utf-8"))
+            if "subprocess.run" in args["code"]:
+                compute_wire.append(wire)
+            if wire > INLINE_STDOUT_BYTES:
+                return {"stdout": reply["stdout"][:1024], "stderr": "", "outputTruncated": True}
+        return reply
+
+    dest = tmp_path / "got_o.bin"
+    result = asyncio.run(run_colab(script, inputs, call=strict_transport, fetch=[("o.bin", dest)], sleep=fake.sleep))
+    assert compute_wire == [compute_wire[0]] and compute_wire[0] <= INLINE_STDOUT_BYTES
+    assert sum(1 for c in fake.calls if c == "execute_code") == expected_execs
+    assert result["stdout"] == text
+    assert dest.read_bytes() == b"ok"
+    assert result["outputs"]["o.bin"] == _sha(dest)
+    fake.assert_clean()
+
+
+def test_colab_corrupt_spilled_stdout_fails_closed_without_publishing_outputs(tmp_path, monkeypatch):
+    body = 'from pathlib import Path\nPath("o.bin").write_bytes(b"ok")\nprint("\\u00e9" * 400_000, end="")\n'
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, script_body=body)
+
+    async def corrupt_stdout_tail(name, args):
+        if name == "execute_code" and "_chunks = []" in args["code"]:
+            fake.kernel["_stdout_bytes"] = b"!" * len(fake.kernel["_stdout_bytes"])
+        return await fake.call(name, args)
+
+    dest = tmp_path / "never_o.bin"
+    with pytest.raises(ColabFailure, match="colab_download_digest"):
+        asyncio.run(run_colab(script, inputs, call=corrupt_stdout_tail, fetch=[("o.bin", dest)], sleep=fake.sleep))
+    assert not dest.exists()
+    fake.assert_clean()
 
 
 def test_colab_compute_truncation_never_replays_and_publish_rolls_back_on_race(tmp_path, monkeypatch):

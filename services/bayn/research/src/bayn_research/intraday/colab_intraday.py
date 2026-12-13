@@ -59,7 +59,10 @@ def _open_output(name):
     path = root / name
     if path.is_symlink():
         raise ValueError(f"symlink output rejected: {name}")
-    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(
+        str(path),
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+    )
     f = os.fdopen(fd, "rb")
     try:
         st = os.fstat(f.fileno())
@@ -263,72 +266,99 @@ async def _upload_and_verify(
     return device, size
 
 
-async def _download_outputs(
-    execute: Execute,
-    fetch: Sequence[tuple[str, Path]],
-    *,
-    inline: dict | None = None,
-) -> dict[str, str]:
-    """Verify and publish one or more outputs using bounded batched pages."""
-    if not fetch:
-        return {}
-    names = [name for name, _ in fetch]
-    page_bytes = DOWNLOAD_BYTES
-
-    if inline is None:
-        while True:
-            try:
-                reply = await execute(f"""\
-import hashlib, os, stat
+def _compute_code(script_name: str, args: Sequence[str], fetch_names: Sequence[str]) -> str:
+    prefix = (
+        'if globals().get("_ran"):\n'
+        '    raise RuntimeError("compute already executed")\n'
+        "_ran = True\n"
+        f'cmd = [sys.executable, "-u", str(root / {script_name!r}), *{args!r}]\n'
+        "process = subprocess.run(cmd, cwd=root, capture_output=True, text=True)\n"
+        'print(process.stderr, file=sys.stderr, end="")\n'
+    )
+    if not fetch_names:
+        return prefix + 'print(process.stdout, end="")\nprocess.check_returncode()\n'
+    return (
+        prefix
+        + f"""\
+if process.returncode != 0:
+    print(process.stdout, end="")
+    process.check_returncode()
 {_OPEN_OUTPUT}
 _meta = {{}}
 _order = []
-for _name in {names!r}:
+for _name in {list(fetch_names)!r}:
     _f, _sz = _open_output(_name)
     try:
         _meta[_name] = [_sz, hashlib.file_digest(_f, "sha256").hexdigest(), ""]
     finally:
         _f.close()
     _order.append((_sz, _name))
-_rem = {page_bytes}
-for _sz, _name in sorted(_order):
-    if _sz == 0 or _rem <= 0:
+_stderr_bytes = len(process.stderr.encode("utf-8"))
+_payload = {{"stdout": process.stdout, "outputs": _meta}}
+_budget = {INLINE_STDOUT_BYTES} - len(json.dumps(_payload, ensure_ascii=False).encode("utf-8")) - 1 - _stderr_bytes
+_stdout_bytes = None
+if _budget < 0:
+    _stdout_bytes = process.stdout.encode("utf-8")
+    _payload = {{
+        "stdout": None,
+        "stdout_stream": [len(_stdout_bytes), hashlib.sha256(_stdout_bytes).hexdigest(), ""],
+        "outputs": _meta,
+    }}
+    _budget = {INLINE_STDOUT_BYTES} - len(json.dumps(_payload, ensure_ascii=False).encode("utf-8")) - 1 - _stderr_bytes
+    _order.append((len(_stdout_bytes), None))
+for _sz, _name in sorted(_order, key=lambda item: (item[0], item[1] is None, item[1] or "")):
+    if _sz == 0 or _budget < 4:
         continue
-    _take = min(_sz, _rem)
-    _f, _cur_sz = _open_output(_name)
-    try:
-        _raw = _f.read(_take)
-    finally:
-        _f.close()
-    if _cur_sz != _sz or len(_raw) != _take:
-        raise ValueError(f"output changed during readback: {{_name}}")
-    _meta[_name][2] = base64.b64encode(_raw).decode("ascii")
-    _rem -= _take
-print(json.dumps(_meta))
-""")
-            except ColabFailure as exc:
-                if exc.code != "colab_output_truncated" or page_bytes <= MIN_DOWNLOAD_BYTES:
-                    raise
-                page_bytes = max(MIN_DOWNLOAD_BYTES, page_bytes // 2)
-                continue
-            try:
-                inline = json.loads(reply.get("stdout", ""))
-            except ValueError:
-                raise ColabFailure("colab_download_digest", names[0]) from None
-            break
+    _take = min(_sz, (_budget // 4) * 3)
+    if _take <= 0:
+        continue
+    if _name is None:
+        _raw = _stdout_bytes[:_take]
+    else:
+        _f, _cur_sz = _open_output(_name)
+        try:
+            _raw = _f.read(_take)
+        finally:
+            _f.close()
+        if _cur_sz != _sz or len(_raw) != _take:
+            raise ValueError(f"output changed during readback: {{_name}}")
+    _enc = base64.b64encode(_raw).decode("ascii")
+    if _name is None:
+        _payload["stdout_stream"][2] = _enc
+    else:
+        _meta[_name][2] = _enc
+    _budget -= len(_enc)
+print(json.dumps(_payload, ensure_ascii=False))
+"""
+    )
 
+
+async def _download_outputs(
+    execute: Execute,
+    fetch: Sequence[tuple[str, Path]],
+    inline: dict,
+    *,
+    stdout_stream: object = None,
+) -> tuple[dict[str, str], str | None]:
+    """Verify inline prefixes, page any remaining bytes in bounded batches, and publish exclusively."""
+    names = [name for name, _ in fetch]
     if not isinstance(inline, dict) or set(inline) != set(names):
         raise ColabFailure("colab_download_digest", "output manifest mismatch")
 
-    sizes: dict[str, int] = {}
-    expected_hashes: dict[str, str] = {}
+    entries: list[tuple[str | None, object]] = [(name, inline[name]) for name in names]
+    if stdout_stream is not None:
+        entries.append((None, stdout_stream))
+
+    sizes: dict[str | None, int] = {}
+    expected_hashes: dict[str | None, str] = {}
     digests = {}
-    offsets: dict[str, int] = {}
+    offsets: dict[str | None, int] = {}
+    page_bytes = DOWNLOAD_BYTES
 
     with ExitStack() as stack:
-        temps: dict[str, BinaryIO] = {}
-        for name, _ in fetch:
-            entry = inline[name]
+        temps: dict[str | None, BinaryIO] = {}
+        for key, entry in entries:
+            label = "stdout" if key is None else key
             if (
                 not isinstance(entry, list)
                 or len(entry) != 3
@@ -338,48 +368,51 @@ print(json.dumps(_meta))
                 or not SHA256_HEX.fullmatch(entry[1])
                 or not isinstance(entry[2], str)
             ):
-                raise ColabFailure("colab_download_digest", name)
+                raise ColabFailure("colab_download_digest", label)
             size, expected, encoded = entry
             try:
                 raw = base64.b64decode(encoded, validate=True)
             except ValueError:
-                raise ColabFailure("colab_download_digest", name) from None
+                raise ColabFailure("colab_download_digest", label) from None
             if len(raw) > size:
-                raise ColabFailure("colab_download_digest", name)
+                raise ColabFailure("colab_download_digest", label)
             tmp = stack.enter_context(TemporaryFile())
             digest = hashlib.sha256()
             if raw:
                 digest.update(raw)
                 tmp.write(raw)
             if len(raw) == size and digest.hexdigest() != expected:
-                raise ColabFailure("colab_download_digest", name)
-            sizes[name] = size
-            expected_hashes[name] = expected
-            digests[name] = digest
-            offsets[name] = len(raw)
-            temps[name] = tmp
+                raise ColabFailure("colab_download_digest", label)
+            sizes[key] = size
+            expected_hashes[key] = expected
+            digests[key] = digest
+            offsets[key] = len(raw)
+            temps[key] = tmp
 
-        while pending := [name for name in names if offsets[name] < sizes[name]]:
-            plan: list[tuple[str, int, int]] = []
+        keys = [key for key, _ in entries]
+        while pending := [key for key in keys if offsets[key] < sizes[key]]:
+            plan: list[tuple[str | None, int, int]] = []
             rem = page_bytes
-            for name in pending:
+            for key in pending:
                 if rem <= 0:
                     break
-                take = min(rem, sizes[name] - offsets[name])
-                plan.append((name, offsets[name], take))
+                take = min(rem, sizes[key] - offsets[key])
+                plan.append((key, offsets[key], take))
                 rem -= take
             try:
                 reply = await execute(f"""\
-import os, stat
-{_OPEN_OUTPUT}
 _chunks = []
 for _name, _off, _take in {plan!r}:
-    _f, _ = _open_output(_name)
-    try:
-        _ = _f.seek(_off)
-        _chunks.append(base64.b64encode(_f.read(_take)).decode("ascii"))
-    finally:
-        _f.close()
+    if _name is None:
+        _raw = _stdout_bytes[_off : _off + _take]
+    else:
+        _f, _ = _open_output(_name)
+        try:
+            _ = _f.seek(_off)
+            _raw = _f.read(_take)
+        finally:
+            _f.close()
+    _chunks.append(base64.b64encode(_raw).decode("ascii"))
 print(json.dumps(_chunks))
 """)
             except ColabFailure as exc:
@@ -387,24 +420,34 @@ print(json.dumps(_chunks))
                     raise
                 page_bytes = max(MIN_DOWNLOAD_BYTES, page_bytes // 2)
                 continue
+            first_label = "stdout" if plan[0][0] is None else plan[0][0]
             try:
                 chunks = json.loads(reply.get("stdout", ""))
             except ValueError:
-                raise ColabFailure("colab_download_digest", plan[0][0]) from None
+                raise ColabFailure("colab_download_digest", first_label) from None
             if not isinstance(chunks, list) or len(chunks) != len(plan) or not all(isinstance(c, str) for c in chunks):
-                raise ColabFailure("colab_download_digest", plan[0][0])
-            for (name, _off, take), encoded in zip(plan, chunks, strict=True):
+                raise ColabFailure("colab_download_digest", first_label)
+            for (key, _off, take), encoded in zip(plan, chunks, strict=True):
+                label = "stdout" if key is None else key
                 try:
                     raw = base64.b64decode(encoded, validate=True)
                 except ValueError:
-                    raise ColabFailure("colab_download_digest", name) from None
+                    raise ColabFailure("colab_download_digest", label) from None
                 if len(raw) != take:
-                    raise ColabFailure("colab_download_digest", name)
-                digests[name].update(raw)
-                temps[name].write(raw)
-                offsets[name] += len(raw)
-                if offsets[name] == sizes[name] and digests[name].hexdigest() != expected_hashes[name]:
-                    raise ColabFailure("colab_download_digest", name)
+                    raise ColabFailure("colab_download_digest", label)
+                digests[key].update(raw)
+                temps[key].write(raw)
+                offsets[key] += len(raw)
+                if offsets[key] == sizes[key] and digests[key].hexdigest() != expected_hashes[key]:
+                    raise ColabFailure("colab_download_digest", label)
+
+        spilled_stdout: str | None = None
+        if stdout_stream is not None:
+            temps[None].seek(0)
+            try:
+                spilled_stdout = temps[None].read().decode("utf-8")
+            except UnicodeDecodeError:
+                raise ColabFailure("colab_download_digest", "stdout") from None
 
         written: list[Path] = []
         try:
@@ -418,11 +461,7 @@ print(json.dumps(_chunks))
                 path.unlink(missing_ok=True)
             raise
 
-    return expected_hashes
-
-
-async def _download(execute: Execute, name: str, destination: Path) -> str:
-    return (await _download_outputs(execute, [(name, destination)]))[name]
+    return {name: expected_hashes[name] for name in names}, spilled_stdout
 
 
 async def run_colab(
@@ -455,83 +494,40 @@ async def run_colab(
             raise ValueError("fetch needs an output basename and a fresh destination")
     with TemporaryFile() as bundle:
         hashes = _pack(bundle, script, inputs)
+        bundle_size = bundle.seek(0, os.SEEK_END)
         bundle.seek(0)
         digest = hashlib.file_digest(bundle, "sha256").hexdigest()
-        bundle_size = bundle.tell()
         bundle.seek(0)
         args = list(argv) if argv is not None else list(hashes)[1:]
         fetch_names = [name for name, _ in fetch]
 
         async def work(execute: Execute) -> dict:
             device, size = await _upload_and_verify(execute, bundle, bundle_size, chunk_bytes, digest, hashes)
+            result = await execute(_compute_code(script.name, args, fetch_names))
+            stderr = result.get("stderr", "")
             if not fetch:
-                result = await execute(f"""\
-if globals().get("_ran"):
-    raise RuntimeError("compute already executed")
-_ran = True
-cmd = [sys.executable, "-u", str(root / {script.name!r}), *{args!r}]
-process = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-print(process.stdout, end="")
-print(process.stderr, file=sys.stderr, end="")
-process.check_returncode()
-""")
                 stdout = result.get("stdout", "")
-                stderr = result.get("stderr", "")
                 outputs: dict[str, str] = {}
             else:
-                result = await execute(f"""\
-if globals().get("_ran"):
-    raise RuntimeError("compute already executed")
-_ran = True
-cmd = [sys.executable, "-u", str(root / {script.name!r}), *{args!r}]
-process = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-print(process.stderr, file=sys.stderr, end="")
-if process.returncode != 0:
-    print(process.stdout, end="")
-    process.check_returncode()
-{_OPEN_OUTPUT}
-_meta = {{}}
-_order = []
-for _name in {fetch_names!r}:
-    _f, _sz = _open_output(_name)
-    try:
-        _meta[_name] = [_sz, hashlib.file_digest(_f, "sha256").hexdigest(), ""]
-    finally:
-        _f.close()
-    _order.append((_sz, _name))
-_payload = {{"stdout": process.stdout, "outputs": _meta}}
-_budget = {INLINE_STDOUT_BYTES} - len(json.dumps(_payload)) - 1 - len(process.stderr.encode("utf-8"))
-for _sz, _name in sorted(_order):
-    if _sz == 0 or _budget < 4:
-        continue
-    _take = min(_sz, (_budget // 4) * 3)
-    if _take <= 0:
-        continue
-    _f, _cur_sz = _open_output(_name)
-    try:
-        _raw = _f.read(_take)
-    finally:
-        _f.close()
-    if _cur_sz != _sz or len(_raw) != _take:
-        raise ValueError(f"output changed during readback: {{_name}}")
-    _enc = base64.b64encode(_raw).decode("ascii")
-    _meta[_name][2] = _enc
-    _budget -= len(_enc)
-print(json.dumps(_payload))
-""")
                 try:
                     payload = json.loads(result.get("stdout", ""))
                 except ValueError:
                     raise ColabFailure("colab_tool_response_invalid") from None
-                if (
-                    not isinstance(payload, dict)
-                    or not isinstance(payload.get("stdout"), str)
-                    or not isinstance(payload.get("outputs"), dict)
-                ):
+                if not isinstance(payload, dict) or not isinstance(payload.get("outputs"), dict):
                     raise ColabFailure("colab_tool_response_invalid")
-                stdout = payload["stdout"]
-                stderr = result.get("stderr", "")
-                outputs = await _download_outputs(execute, fetch, inline=payload["outputs"])
+                raw_stdout = payload.get("stdout")
+                has_stream = "stdout_stream" in payload
+                if isinstance(raw_stdout, str) and not has_stream:
+                    outputs, _ = await _download_outputs(execute, fetch, payload["outputs"])
+                    stdout = raw_stdout
+                elif raw_stdout is None and has_stream:
+                    outputs, spilled = await _download_outputs(
+                        execute, fetch, payload["outputs"], stdout_stream=payload["stdout_stream"]
+                    )
+                    assert spilled is not None
+                    stdout = spilled
+                else:
+                    raise ColabFailure("colab_tool_response_invalid")
             return {
                 "device": device,
                 "bundle_sha256": digest,
