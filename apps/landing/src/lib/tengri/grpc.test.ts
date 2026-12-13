@@ -576,6 +576,40 @@ beforeAll(async () => {
         truncated: true,
       })
     },
+    getAppPublications(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      callback(null, {
+        prepared: {
+          appKey: 'a'.repeat(64),
+          name: 'Bay',
+          revision: 'b'.repeat(64),
+          files: ['index.html'],
+          sizeBytes: 148,
+        },
+        published: [],
+      })
+    },
+    publishApp(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      callback(null, {
+        appKey: 'a'.repeat(64),
+        name: 'Bay',
+        revision: 'b'.repeat(64),
+        fileCount: 1,
+        sizeBytes: 148,
+        version: 'f173046e-d6dd-4427-8ee6-b32d6d5bf2b1',
+        url: 'https://app-123456789012345678901234.example',
+        publishedAt: '2026-12-13T03:00:00Z',
+      })
+    },
+    unpublishApp(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      callback(null, {})
+    },
+    findPreviewApps(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      callback(null, { ports: [5173], snapshot: 'a'.repeat(64), path: '/menu' })
+    },
     issuePreviewSession(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
       callback(null, {
@@ -838,7 +872,7 @@ describe('Tengri gRPC BFF transport', () => {
   test('carries model and reasoning choices over protobuf for new and subsequent turns', async () => {
     const { createCodexThread, sendCodexTurn } = client
     const options = {
-      model: 'gpt-6.2-sol',
+      model: 'gpt-6.3-astra',
       reasoningEffort: 'high',
     } satisfies import('./codex-models').TengriCodexOptions
     await createCodexThread(identity, 'agent-test', options)
@@ -1160,6 +1194,22 @@ describe('Tengri gRPC BFF transport', () => {
     expect(agent.policyVersion).toBe(String(lifecycleVersion))
   })
 
+  test('cancels in-flight lifecycle waiting when the caller signal aborts', async () => {
+    const controller = new AbortController()
+    delayedRuntimeReads = 20
+    const readsBefore = agentReads
+    const pending = client.resumeAgent(identity, agentId, workspaceUid, randomUUID(), controller.signal)
+    // Abort after the first stale poll during the 250ms retry wait.
+    setTimeout(() => controller.abort(), 30)
+    const error = await withDeadline(rejection(pending), 1_000, 'Aborted resume wait did not reject promptly')
+    expect(error).toMatchObject({ name: 'AbortError', message: 'Tengri request was canceled' })
+    const readsAtAbort = agentReads
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    expect(agentReads).toBe(readsAtAbort)
+    expect(readsAtAbort - readsBefore).toBeLessThan(5)
+    staleAgents.length = 0
+  })
+
   test('rejects a superseded resume receipt after a later sleep and new epoch without executing it again', async () => {
     const { resumeAgent, sleepAgent } = client
     const originalId = randomUUID()
@@ -1445,15 +1495,49 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
-  test('keeps the preview fragment separate from the guest proxy path', async () => {
-    const session = await client.issuePreviewSession(identity, 'agent-test', 4321, '/app?mode=dev', '#editor')
+  test('sends only the approved build revision and exact publication version to the controller', async () => {
+    const signal = new AbortController().signal
+    const agentId = 'agent-test'
+    const preview = { registrationId: 'thread-1', port: 5173 }
+    const apps = await client.getAppPublications(identity, { action: 'get-app-publications', agentId, preview }, signal)
+    expect(receivedRequest).toEqual({ agentId, ...preview })
+    expect(apps.prepared?.files).toEqual(['index.html'])
+    expect(apps.published).toEqual([])
+    const publish = { agentId, ...preview, revision: 'b'.repeat(64), expectedVersion: '' }
+    const current = await client.publishApp(identity, { action: 'publish-app', ...publish }, signal)
+    expect(receivedRequest).toEqual(publish)
+    expect(current.url).toEqual('https://app-123456789012345678901234.example')
+    const remove = { agentId, appKey: current.appKey, expectedVersion: current.version }
+    await client.unpublishApp(identity, { action: 'unpublish-app', ...remove }, signal)
+    expect(receivedRequest).toEqual(remove)
+  })
 
-    expect(receivedRequest).toEqual({
+  test('looks up registered local previews without issuing a session', async () => {
+    const request = { agentId: 'agent-test', registrationId: 'thread-1', includeDevServers: false }
+    const apps = await client.findPreviewApps(
+      identity,
+      { action: 'find-preview-apps', ...request },
+      new AbortController().signal,
+    )
+    expect(receivedRequest).toEqual(request)
+    expect(apps).toEqual({ ports: [5173], snapshot: 'a'.repeat(64), path: '/menu' })
+  })
+  test('keeps the preview fragment separate from the guest proxy path', async () => {
+    const request = {
       agentId: 'agent-test',
       port: 4321,
       path: '/app?mode=dev',
       fragment: '#editor',
-    })
+      windowId: 'app-preview-window',
+      renewal: true,
+    }
+    const session = await client.issuePreviewSession(
+      identity,
+      { action: 'preview-session', ...request },
+      new AbortController().signal,
+    )
+
+    expect(receivedRequest).toEqual(request)
     expect(session).toEqual({
       id: 'preview12345678901234567',
       launchUrl: 'https://tengri.example/v1/preview/open#ticket.signature',

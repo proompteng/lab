@@ -4,6 +4,7 @@ namespace: paperless
 
 resources:
   - secrets.yaml
+  - paperless-oidc-sealedsecret.yaml
   - agent-api.yaml
   - postgres.yaml
   - backup-retention.yaml
@@ -35,6 +36,30 @@ replacements:
           name: paperless
         fieldPaths:
           - spec.template.metadata.annotations.[paperless.proompteng.ai/allowed-hosts]
+        options:
+          create: true
+  - source:
+      kind: ConfigMap
+      name: paperless-config
+      fieldPath: data.PAPERLESS_AI_LLM_MODEL
+    targets:
+      - select:
+          kind: Deployment
+          name: paperless
+        fieldPaths:
+          - spec.template.metadata.annotations.[paperless.proompteng.ai/ai-llm-model]
+        options:
+          create: true
+  - source:
+      kind: ConfigMap
+      name: paperless-config
+      fieldPath: data.PAPERLESS_APPS
+    targets:
+      - select:
+          kind: Deployment
+          name: paperless
+        fieldPaths:
+          - spec.template.metadata.annotations.[paperless.proompteng.ai/apps]
         options:
           create: true
   - source:

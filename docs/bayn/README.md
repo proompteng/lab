@@ -28,15 +28,18 @@ account, and reconciliation state before operating. Runbooks and research eviden
 - [Market-data archive](market-data-archive.md) — research storage and the separation from trading.
 - [Macro ETF core](macro-etf-core-architecture.md) — pure planning module, not a registered strategy.
 - [Coordinated macro portfolio v2](macro-portfolio-v2.md) — opt-in F4/O1 sizing, risk controls, and replay protocol.
+- [Compounding shadow advisor](compounding-shadow-advisor.md) — replay B0, Macro V3, and paper sleeves without trading authority.
 - [Test-suite audit](test-suite-audit-2026-11-27.md) — skip inventory and the fast and full CI tiers.
 
 ## Research Evidence
 
+- [Archived result files](evidence/archived-results.md) — private object locations and SHA-256 digests.
 - [Retained evidence bundles](evidence/) — study reports, frozen receipts, and active replay inputs. Large trial
   outputs and one-off runners pruned from rejected studies remain available at the historical revisions linked in the reports.
 - [Prospective registrations](prospective/) and [read-only SQL](sql/) — declared controls and audit queries.
 - [Jev study export](study-evidence-export.md) and [migration validation](jev-migration-validation.md) — retained decision
   evidence and qualification rules.
+- [Jev v44 decision calibration](jev-v44-calibration.md) — chart labels, ranking semantics and a signed matched study.
 - [Historical intraday v1 replay](intraday-alpha-v1-historical-evidence.md),
   [November 16–20 PAPER economics](session-investigation-2026-11-20.md), and
   [stock-short controls](stock-short-research-2026-11-13.md) — scoped results, not live readiness or strategy approval.

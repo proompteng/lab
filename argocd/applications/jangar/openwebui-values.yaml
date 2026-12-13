@@ -17,7 +17,7 @@ websocket:
     enabled: false
 
 image:
-  tag: v0.13.4
+  tag: v0.13.5
 
 openaiApiKey: ""
 
@@ -50,7 +50,7 @@ extraEnvVars:
   - name: OPENAI_API_KEYS
     value: ";"
   - name: DEFAULT_MODELS
-    value: gpt-6.2-sol
+    value: gpt-6.3-astra
   - name: WEBUI_AUTH
     value: "false"
   - name: ENABLE_SIGNUP

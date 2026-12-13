@@ -408,7 +408,7 @@ test('alert email uses Brevo SMTP credentials from the existing secret store', (
   expect(externalSecret.spec.dataFrom).toEqual([{ extract: { key: 'brevo' } }])
 })
 
-test('Ceph catch-up scrubs retain calibrated capacity without ineffective scrub or recovery overrides', () => {
+test('Ceph scrubs retain calibrated capacity without ineffective scrub or recovery overrides', () => {
   const values = YAML.parse(readRepoFile('argocd/applications/rook-ceph/cluster-values.yaml'))
   const config = values.cephClusterSpec.cephConfig
   for (const key of [
@@ -422,7 +422,10 @@ test('Ceph catch-up scrubs retain calibrated capacity without ineffective scrub 
   expect(config.osd.osd_mclock_profile).toBe('high_client_ops')
   expect(config.osd.osd_scrub_begin_hour).toBe('0')
   expect(config.osd.osd_scrub_end_hour).toBe('0')
-  expect(config.osd.osd_max_scrubs).toBe('3')
+  expect(config.osd.osd_max_scrubs).toBe('2')
+  expect(config.osd.osd_memory_target).toBe('51539607552')
+  expect(config.rgw.rgw_enable_usage_log).toBe('false')
+  expect(config.global.rbd_default_map_options).toBe('ms_mode=prefer-crc,read_from_replica=balance')
   expect([0, 1, 2, 3, 4, 5].map((id) => config[`osd.${id}`].osd_mclock_max_capacity_iops_hdd)).toEqual([
     '210',
     '250',

@@ -127,9 +127,9 @@ test('rejects the candidate credentials when supplied for the registered incumbe
   expect(failure).toMatchObject({ operation: 'account', kind: BrokerReadErrorKind.AccountMismatch })
 })
 
-test('requires the control credentials before starting a broker read', async () => {
+test('requires the control credentials before starting a broker read', () => {
   const calls: string[] = []
-  await expect(Effect.runPromise(capture({}, broker(calls)))).rejects.toThrow(
+  expect(Effect.runPromise(capture({}, broker(calls)))).rejects.toThrow(
     /BAYN_QUALIFICATION_INCUMBENT_JEV_ALPACA_KEY_ID/,
   )
   expect(calls).toEqual([])

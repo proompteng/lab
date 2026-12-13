@@ -1,0 +1,274 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agents-agy-ultra-configuration
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: agents
+    resourceRules:
+      - apiGroups: [agents.proompteng.ai]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [agents, agentproviders, agentruns]
+  # API-server garbage collection updates objects after an authorized deletion.
+  matchConditions:
+    - name: require-policy-for-workload-changes
+      expression: >-
+        !(request.operation == 'UPDATE' &&
+          request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' &&
+          has(oldObject.metadata.deletionTimestamp) &&
+          has(oldObject.metadata.finalizers) && 'foregroundDeletion' in oldObject.metadata.finalizers &&
+          (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+            oldObject.metadata.finalizers.filter(finalizer, finalizer != 'foregroundDeletion') &&
+          dyn(object).spec == dyn(oldObject).spec &&
+          (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+            (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+          (has(object.metadata.annotations) ? object.metadata.annotations : {}) ==
+            (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+          (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+            (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []))
+  variables:
+    - name: resource
+      expression: >-
+        request.operation == 'DELETE' ? dyn(oldObject) : dyn(object)
+    - name: owner
+      expression: request.userInfo.username in ['admin', 'oidc:greg', 'system:serviceaccount:argocd:argocd-application-controller']
+    - name: controller
+      expression: request.userInfo.username == 'system:serviceaccount:agents:agents-sa'
+    - name: protectedRun
+      expression: >-
+        request.resource.resource == 'agentruns' &&
+        (variables.resource.spec.agentRef.name == 'agy-ultra' ||
+          (oldObject != null && dyn(oldObject).spec.agentRef.name == 'agy-ultra'))
+    - name: protectedConfiguration
+      expression: >-
+        request.resource.resource != 'agentruns' &&
+        (variables.resource.metadata.name == 'agy-ultra' ||
+          (request.resource.resource == 'agents' &&
+            ((has(variables.resource.spec.providerRef) && variables.resource.spec.providerRef.name == 'agy-ultra') ||
+              (oldObject != null && has(dyn(oldObject).spec.providerRef) && dyn(oldObject).spec.providerRef.name == 'agy-ultra'))))
+  validations:
+    - expression: >-
+        !(variables.protectedRun || variables.protectedConfiguration) || variables.owner ||
+        (variables.controller &&
+          ((request.operation == 'UPDATE' && object.spec == oldObject.spec) ||
+            (variables.protectedRun && request.operation == 'DELETE' && has(dyn(oldObject).status) &&
+              has(dyn(oldObject).status.phase) && dyn(oldObject).status.phase in ['Succeeded', 'Failed', 'Cancelled'])))
+      message: The personal Ultra runner is managed by its owner.
+    - expression: >-
+        !variables.protectedRun ||
+        (variables.resource.metadata.name.startsWith('agy-ultra-') && variables.resource.spec.runtime.type == 'job')
+      message: Personal Ultra runs require the job runtime and an agy-ultra- name.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agents-agy-ultra-configuration
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  policyName: agents-agy-ultra-configuration
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agents-agy-ultra-workload
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: agents
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [jobs]
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [deployments, replicasets]
+  matchConditions:
+    - name: require-policy-for-workload-changes
+      expression: >-
+        !(request.operation == 'UPDATE' &&
+          request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' &&
+          has(oldObject.metadata.deletionTimestamp) &&
+          has(oldObject.metadata.finalizers) && 'foregroundDeletion' in oldObject.metadata.finalizers &&
+          (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+            oldObject.metadata.finalizers.filter(finalizer, finalizer != 'foregroundDeletion') &&
+          dyn(object).spec == dyn(oldObject).spec &&
+          (has(object.metadata.labels) ? object.metadata.labels : {}) ==
+            (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+          (has(object.metadata.annotations) ? object.metadata.annotations : {}) ==
+            (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+          (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+            (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []))
+  variables:
+    - name: job
+      expression: request.resource.resource == 'jobs'
+    - name: pod
+      expression: request.resource.resource == 'pods'
+    - name: podSpec
+      expression: >-
+        variables.pod ? dyn(object).spec : dyn(object).spec.template.spec
+    - name: podMetadata
+      expression: >-
+        variables.pod ? dyn(object).metadata : dyn(object).spec.template.metadata
+    - name: owner
+      expression: request.userInfo.username in ['admin', 'oidc:greg']
+    - name: gitops
+      expression: request.userInfo.username == 'system:serviceaccount:argocd:argocd-application-controller'
+    - name: jobController
+      expression: request.userInfo.username in ['system:serviceaccount:kube-system:job-controller', 'system:kube-controller-manager']
+    - name: smokeHooks
+      expression: "['agents-smoke-run', 'agents-smoke-cleanup']"
+    - name: sessionMount
+      expression: >-
+        has(variables.podSpec.volumes) && variables.podSpec.volumes.exists(volume,
+          has(volume.persistentVolumeClaim) && volume.persistentVolumeClaim.claimName == 'agy-ultra-shared-session')
+    - name: runnerAccount
+      expression: >-
+        has(variables.podSpec.serviceAccountName) && variables.podSpec.serviceAccountName == 'agy-ultra'
+    - name: runnerLabels
+      expression: >-
+        has(variables.podMetadata.labels) &&
+        'agents.proompteng.ai/agent' in variables.podMetadata.labels &&
+        variables.podMetadata.labels['agents.proompteng.ai/agent'] == 'agy-ultra' &&
+        'agents.proompteng.ai/provider' in variables.podMetadata.labels &&
+        variables.podMetadata.labels['agents.proompteng.ai/provider'] == 'agy-ultra'
+  validations:
+    - expression: >-
+        !has(variables.podSpec.serviceAccountName) || variables.podSpec.serviceAccountName != 'agents-sa' ||
+        (request.resource.resource == 'deployments' ?
+          (object.metadata.name in ['agents', 'agents-controllers'] && (variables.owner || variables.gitops)) :
+          (variables.job ? (variables.gitops && object.metadata.name in variables.smokeHooks) :
+            (has(object.metadata.ownerReferences) &&
+            (request.resource.resource == 'replicasets' ?
+              (request.userInfo.username in ['system:serviceaccount:kube-system:deployment-controller', 'system:kube-controller-manager'] &&
+                object.metadata.ownerReferences.exists(ref, ref.kind == 'Deployment' && ref.apiVersion == 'apps/v1' &&
+                  has(ref.controller) && ref.controller && ref.name in ['agents', 'agents-controllers'])) :
+              (variables.pod &&
+                object.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller &&
+                  ((ref.kind == 'ReplicaSet' && ref.apiVersion == 'apps/v1' && ref.name.matches('^agents(-controllers)?-[a-z0-9]{8,10}$') &&
+                    request.userInfo.username in ['system:serviceaccount:kube-system:replicaset-controller', 'system:kube-controller-manager']) ||
+                    (ref.kind == 'Job' && ref.apiVersion == 'batch/v1' && ref.name in variables.smokeHooks && variables.jobController))))))))
+      message: The Agents control-plane identity is reserved for managed Deployments and GitOps hooks.
+    - expression: >-
+        !(variables.sessionMount || variables.runnerAccount || variables.runnerLabels) ||
+        (object.metadata.name.startsWith('agy-ultra-') &&
+          (variables.owner || (variables.runnerAccount && variables.runnerLabels &&
+            variables.podSpec.volumes.all(volume, !has(volume.persistentVolumeClaim) ||
+              volume.persistentVolumeClaim.claimName != 'agy-ultra-shared-session' ||
+              (has(volume.persistentVolumeClaim.readOnly) && volume.persistentVolumeClaim.readOnly)) &&
+            has(object.metadata.ownerReferences) &&
+            (variables.job ?
+              (request.userInfo.username == 'system:serviceaccount:agents:agents-sa' &&
+                object.metadata.ownerReferences.exists(ref, ref.kind == 'AgentRun' &&
+                  ref.apiVersion == 'agents.proompteng.ai/v1alpha1' && ref.name.startsWith('agy-ultra-') &&
+                  'agents.proompteng.ai/agent-run' in variables.podMetadata.labels &&
+                  variables.podMetadata.labels['agents.proompteng.ai/agent-run'] == ref.name)) :
+              (variables.jobController &&
+                object.metadata.ownerReferences.exists(ref, ref.kind == 'Job' && ref.apiVersion == 'batch/v1' &&
+                  ref.name.startsWith('agy-ultra-') && has(ref.controller) && ref.controller))))))
+      message: The personal Ultra session volume and runner identity are reserved for owner-created or controller-managed Ultra workloads.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agents-agy-ultra-workload
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  policyName: agents-agy-ultra-workload
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agents-agy-ultra-pod-access
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: agents
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [CONNECT]
+        resources: [pods/attach, pods/exec, pods/portforward, pods/proxy]
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [pods/ephemeralcontainers]
+  validations:
+    - expression: >-
+        !(request.name.contains('agy-ultra-') || request.name.matches('^(https?:)?agents((-controllers)?-[a-z0-9]{8,10}|-smoke-(run|cleanup))-[a-z0-9]{5}(:[0-9]+)?$')) ||
+        request.userInfo.username in ['admin', 'oidc:greg']
+      message: Only the owner may access Ultra and Agents control-plane containers.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agents-agy-ultra-pod-access
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  policyName: agents-agy-ultra-pod-access
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agents-agy-ultra-session-copy
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: agents
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [persistentvolumeclaims]
+      - apiGroups: [snapshot.storage.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [volumesnapshots]
+  validations:
+    - expression: >-
+        request.userInfo.username in ['admin', 'oidc:greg'] ||
+        (request.resource.resource == 'persistentvolumeclaims' ?
+          ((!has(dyn(object).spec.dataSource) || dyn(object).spec.dataSource.name != 'agy-ultra-shared-session') &&
+            (!has(dyn(object).spec.dataSourceRef) || dyn(object).spec.dataSourceRef.name != 'agy-ultra-shared-session')) :
+          (!has(dyn(object).spec.source.persistentVolumeClaimName) ||
+            dyn(object).spec.source.persistentVolumeClaimName != 'agy-ultra-shared-session'))
+      message: Only the personal Ultra session owner may copy its credential volume.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agents-agy-ultra-session-copy
+  annotations:
+    argocd.argoproj.io/sync-wave: '-2'
+spec:
+  policyName: agents-agy-ultra-session-copy
+  validationActions: [Deny]

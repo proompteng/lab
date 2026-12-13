@@ -5,7 +5,10 @@ The production Codex Job uses the single `agents-codex-runner` Nix image. Its to
 
 The image includes the official Codex executable and app-server adapter, Bun and Node, the repository's Nix-pinned
 Rust compiler/Cargo/rustfmt/Clippy, Buf, the C/C++ compiler, CMake, protobuf compiler, OpenSSL, UUID tools, ripgrep,
-the existing patch helper and standard `/usr/bin/env` interpreter path.
+the existing patch helper and standard `/usr/bin/env` interpreter path. The image includes `uv`,
+`python3`, `git`, `gh`, and `jq` on its configured PATH. It provides the standard glibc loader path
+for uv-managed Linux CPython and puts the Nix GCC runtime and zlib on `LD_LIBRARY_PATH` for
+manylinux wheels. Installing a wheel does not require locating libraries under `/nix/store`.
 
 The runner shares the pinned `pstack` bundle from agents-shell at `/opt/agents-shell/pstack`. Before starting Codex
 app-server it links the bundled skills into the pod's writable `$CODEX_HOME/skills` (normally `~/.codex/skills`),
@@ -27,8 +30,9 @@ contract when changing the checkout's Playwright dependency. A checkout with a d
 
 ## Acceptance
 
-Run `agentrun-acceptance --smoke` to verify executable availability, certificate generation, Rust compilation and a
-real browser-rendered PNG. Agents image CI runs it in a fresh Pod for runner image changes.
+Run `agentrun-acceptance --smoke` to verify executable availability, library loading in a new uv virtual environment,
+certificate generation, Rust compilation and a real browser-rendered PNG. Agents image CI runs it in a fresh Pod
+for runner image changes.
 
 Run `agentrun-acceptance /workspace/lab /workspace/.agent/acceptance` for full checkout acceptance. It installs locked
 workspace JavaScript dependencies, runs the real Chromium admin fixture, captures screenshots and runs the platform,

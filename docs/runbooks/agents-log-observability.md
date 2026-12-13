@@ -109,3 +109,28 @@ Use `agent_run` as a metadata filter, not in the stream selector. Revert the fla
    - `alloy-deployment.yaml`
 2. Sync `agents` app.
 3. Leave alerts muted until collector is intentionally re-enabled.
+
+## Trajectory triage
+
+Open **Agents Trajectories & Harness Health** in Grafana. Active phases come from controller snapshots.
+Terminal outcomes and duration are recorded after the controller commits an AgentRun status transition.
+Token totals, cache hit percentages, and command failure rates use terminal runner receipts; a pod
+that dies without a receipt is not counted as zero tokens or zero failed tools.
+
+- For evictions or OOM kills, inspect the Job pod status and node pressure. The disk panel measures only
+  allocated space in controller-managed, disk-backed scratch volumes. It excludes tmpfs, writable
+  image layers, logs and custom volumes. The 75% warning compares that sample with the configured
+  ephemeral-storage limit. Missing samples mean the runner could not measure this scope.
+- For high telemetry error rates, filter Loki by `event.type = telemetry_error`, then check the
+  reported dependency or notification. `artifact_upload_disabled_missing_credentials` is a one-time
+  notice for optional snapshots; explicit keyed outputs still require artifact storage credentials.
+- For MCP timeouts, compare the server-specific call panels with the Auto Ontology gateway's
+  `auto_ontology_mcp_call` events. An upstream timeout after headers points to result generation.
+  Check the frontend, model, and embedding dependencies before retrying. Do not raise the Codex
+  deadline to hide a slow dependency.
+
+For an individual Job, open its heartbeat in Loki and follow **View trace** to Tempo.
+Turn and tool spans appear as they finish. The root run span appears after the terminal receipt.
+No trace is expected when tracing is disabled or the
+collector is unreachable. To disable new runner exports without changing controller lifecycle spans,
+set `telemetry.runnerTracingEnabled: false` in the Agents Helm values.

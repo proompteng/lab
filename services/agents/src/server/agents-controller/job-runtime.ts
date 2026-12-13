@@ -4,13 +4,21 @@ import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
 import {
   MEMORY_MCP_AUDIENCE,
+  MEMORY_ACCESS_ANNOTATION,
   MEMORY_MCP_MOUNT_PATH,
   MEMORY_MCP_SERVER,
   MEMORY_MCP_TOKEN_PATH,
   memoryMcpUrl,
 } from '../../memory-mcp/config'
 import { memoryMcpBridge, memoryMcpDescriptor, withMemoryProtocol } from '../../memory-mcp/projection'
-import { STEERING_AUDIENCE, STEERING_TOKEN_PATH } from '../../steering/schema'
+import {
+  mergeDeclaredOutputArtifacts,
+  parseDeclaredOutputArtifactsParameter,
+  RUNNER_ARTIFACT_PARAM_KEY,
+  type DeclaredOutputArtifact,
+  type RunArtifactScope,
+} from '../../runner-artifacts'
+import { STEERING_AUDIENCE, STEERING_TOKEN_PATH, steeringReasoningEffortSchema } from '../../steering/schema'
 import { addSwarmRunnerFiles, projectSwarmAdapter, SWARM_BRIDGE_ENV } from '../../swarm/projection'
 import { validateSwarmLaunch } from '../../swarm/resources'
 import {
@@ -25,6 +33,15 @@ import {
 } from '../../swarm/schema'
 
 import { asRecord, asString, readNested } from '../primitives'
+import {
+  WORKSPACE_UID,
+  RESTATE_INVOCATION,
+  durableJobPolicy,
+  prepareDurableJob,
+  sendExecution,
+  durableJobReference,
+  validateExecutionConfig,
+} from '../durable-agent-run/launch'
 import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
 import type { createKubernetesClient } from '../kube-types'
 import { isGitHubCloneBaseUrl, LAB_REPOSITORY, SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../../workspace-cache'
@@ -223,6 +240,47 @@ const buildJobResources = (
   }
 }
 
+const isPositiveIntegerQuantity = (quantity: string | undefined) =>
+  typeof quantity === 'string' && /^[1-9]\d*$/.test(quantity.trim())
+
+const requestsNvidiaGpu = (resources: { requests?: Record<string, string>; limits?: Record<string, string> }) =>
+  isPositiveIntegerQuantity(resources.limits?.['nvidia.com/gpu']) ||
+  isPositiveIntegerQuantity(resources.requests?.['nvidia.com/gpu'])
+
+const NVIDIA_HOST_LIBRARY_DIR = '/usr/local/lib'
+
+const ensureNvidiaGpuLibraryPath = (entries: EnvVar[]): EnvVar[] => {
+  let index = -1
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]?.name === 'LD_LIBRARY_PATH') {
+      index = i
+      break
+    }
+  }
+  if (index === -1) {
+    return [...entries, { name: 'LD_LIBRARY_PATH', value: NVIDIA_HOST_LIBRARY_DIR }]
+  }
+  const existing = entries[index]!
+  if (typeof existing.value !== 'string') return entries
+  const segments = existing.value.split(':').filter((segment) => segment.length > 0)
+  if (segments.includes(NVIDIA_HOST_LIBRARY_DIR)) return entries
+  const next = [...entries]
+  next[index] = { ...existing, value: [...segments, NVIDIA_HOST_LIBRARY_DIR].join(':') }
+  return next
+}
+
+const ensureNvidiaGpuToleration = (tolerations: unknown[] | null) => {
+  const existing = tolerations ? [...tolerations] : []
+  const hasGpuToleration = existing.some((entry) => {
+    const record = asRecord(entry)
+    return record?.key === 'nvidia.com/gpu' && (record.effect === undefined || record.effect === 'NoSchedule')
+  })
+  if (!hasGpuToleration) {
+    existing.push({ effect: 'NoSchedule', key: 'nvidia.com/gpu', operator: 'Exists' })
+  }
+  return existing
+}
+
 const buildProviderSecretEnv = (providerSpec: Record<string, unknown>): EnvVar[] => {
   const secretEnv = resolveProviderSecretEnv(providerSpec)
   return secretEnv
@@ -250,13 +308,35 @@ const buildProviderSecretEnv = (providerSpec: Record<string, unknown>): EnvVar[]
 
 const { buildEventPayload } = createImplementationContractTools(resolveParam)
 
-export const renderProviderOutputArtifacts = (
+const isAgentRunnerBinary = (binary: string | null) =>
+  !binary || binary === '/usr/local/bin/agent-runner' || binary.endsWith('/agent-runner')
+
+const resolveProviderAdapterType = (providerSpec: Record<string, unknown>): 'codex-app-server' | 'agy-cli' | 'exec' => {
+  const explicitType = asString(readNested(providerSpec, ['adapter', 'type']))
+  if (explicitType === 'exec') return 'exec'
+  if (explicitType === 'agy-cli') return 'agy-cli'
+  if (explicitType === 'codex-app-server') return 'codex-app-server'
+  return isAgentRunnerBinary(asString(providerSpec.binary)) ? 'codex-app-server' : 'exec'
+}
+
+const resolveEffectiveProviderOutputArtifacts = (providerSpec: Record<string, unknown>): unknown[] => {
+  if (resolveProviderAdapterType(providerSpec) === 'exec') {
+    const explicitExecArtifacts = readNested(providerSpec, ['adapter', 'exec', 'outputArtifacts'])
+    if (Array.isArray(explicitExecArtifacts)) {
+      return explicitExecArtifacts
+    }
+  }
+  return Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+}
+
+const normalizeProviderOutputArtifacts = (
   providerSpec: Record<string, unknown>,
-  context: Record<string, unknown>,
-): Array<Record<string, unknown>> => {
-  const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+  context?: Record<string, unknown>,
+): DeclaredOutputArtifact[] => {
+  const outputArtifacts = resolveEffectiveProviderOutputArtifacts(providerSpec)
+  const render = (value: string) => (context ? renderTemplate(value, context) : value)
   return outputArtifacts
-    .map((artifact): Record<string, unknown> | null => {
+    .map((artifact): DeclaredOutputArtifact | null => {
       const record = asRecord(artifact)
       const name = asString(record?.name)?.trim()
       if (!name) return null
@@ -265,12 +345,45 @@ export const renderProviderOutputArtifacts = (
       const url = asString(record?.url)
       return {
         name,
-        ...(path ? { path: renderTemplate(path, context) } : {}),
-        ...(key ? { key: renderTemplate(key, context) } : {}),
-        ...(url ? { url: renderTemplate(url, context) } : {}),
+        ...(path ? { path: render(path) } : {}),
+        ...(key ? { key: render(key) } : {}),
+        ...(url ? { url: render(url) } : {}),
       }
     })
-    .filter((artifact): artifact is Record<string, unknown> => artifact !== null)
+    .filter((artifact): artifact is DeclaredOutputArtifact => artifact !== null)
+}
+
+export const renderProviderOutputArtifacts = (
+  providerSpec: Record<string, unknown>,
+  context: Record<string, unknown>,
+): Array<Record<string, unknown>> => normalizeProviderOutputArtifacts(providerSpec, context)
+
+const runScopeFromContext = (context: Record<string, unknown>): RunArtifactScope | null => {
+  const agentRun = asRecord(context.agentRun)
+  const namespace = asString(agentRun?.namespace)?.trim() ?? ''
+  const name = asString(agentRun?.name)?.trim() ?? ''
+  const uid = asString(agentRun?.uid)?.trim() ?? ''
+  if (!namespace || !name || !uid) return null
+  return { namespace, name, uid }
+}
+
+export const resolveRunOutputArtifacts = (
+  providerSpec: Record<string, unknown>,
+  context: Record<string, unknown>,
+  parameters: Record<string, string>,
+) => {
+  const renderedProvider = normalizeProviderOutputArtifacts(providerSpec, context)
+  const rawProvider = normalizeProviderOutputArtifacts(providerSpec)
+  const parameterArtifacts = parseDeclaredOutputArtifactsParameter(
+    parameters[RUNNER_ARTIFACT_PARAM_KEY],
+    runScopeFromContext(context),
+  )
+  return {
+    declaredArtifacts: mergeDeclaredOutputArtifacts(renderedProvider, parameterArtifacts) as Array<
+      Record<string, unknown>
+    >,
+    runnerProviderOutputArtifacts: mergeDeclaredOutputArtifacts(rawProvider, parameterArtifacts),
+  }
 }
 
 export const buildRunSpec = (
@@ -307,8 +420,12 @@ export const buildRunSpec = (
   }
 }
 
-const buildVolumeSpecs = (workload: Record<string, unknown>) => {
-  const volumes = Array.isArray(workload.volumes) ? (workload.volumes as Record<string, unknown>[]) : []
+const buildVolumeSpecs = (workload: Record<string, unknown>, provider: Record<string, unknown>) => {
+  const providerVolumes = readNested(provider, ['spec', 'workload', 'volumes'])
+  const volumes = [
+    ...(Array.isArray(providerVolumes) ? providerVolumes : []),
+    ...(Array.isArray(workload.volumes) ? workload.volumes : []),
+  ]
   const volumeSpecs: Array<{ name: string; spec: Record<string, unknown> }> = []
   const volumeMounts: Array<Record<string, unknown>> = []
 
@@ -439,17 +556,6 @@ const createRunSpecConfigMap = async (
   return configName
 }
 
-const isAgentRunnerBinary = (binary: string | null) =>
-  !binary || binary === '/usr/local/bin/agent-runner' || binary.endsWith('/agent-runner')
-
-const resolveProviderAdapterType = (providerSpec: Record<string, unknown>): 'codex-app-server' | 'agy-cli' | 'exec' => {
-  const explicitType = asString(readNested(providerSpec, ['adapter', 'type']))
-  if (explicitType === 'exec') return 'exec'
-  if (explicitType === 'agy-cli') return 'agy-cli'
-  if (explicitType === 'codex-app-server') return 'codex-app-server'
-  return isAgentRunnerBinary(asString(providerSpec.binary)) ? 'codex-app-server' : 'exec'
-}
-
 const sanitizeProviderAdapterForRunner = (adapter: Record<string, unknown>) => {
   const { secretEnv: _secretEnv, codex, agy, ...rest } = adapter
   const codexRecord = asRecord(codex)
@@ -461,7 +567,7 @@ const sanitizeProviderAdapterForRunner = (adapter: Record<string, unknown>) => {
   }
 }
 
-const DEFAULT_CODEX_APP_SERVER_MODEL = 'gpt-6.2-sol'
+const DEFAULT_CODEX_APP_SERVER_MODEL = 'gpt-6.3-astra'
 const DEFAULT_CODEX_APP_SERVER_EFFORT = 'high'
 const DEFAULT_CODEX_APP_SERVER_SANDBOX = 'danger-full-access'
 const DEFAULT_CODEX_APP_SERVER_APPROVAL = 'never'
@@ -529,11 +635,17 @@ const buildCodexAppServerAdapterForRunner = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
   const codex = asRecord(explicitAdapter.codex) ?? {}
   const context = buildRunnerTemplateContext(runSpec, parameters)
+  const effortKey = parameters.reasoningEffort === undefined ? 'effort' : 'reasoningEffort'
+  const effort = steeringReasoningEffortSchema.optional().safeParse(parameters[effortKey])
+  if (!effort.success) {
+    throw new Error(`parameters.${effortKey} must be one of: ${steeringReasoningEffortSchema.options.join(', ')}`)
+  }
   const renderedBaseInstructions = renderOptionalString(codex.baseInstructions, context)
   const bootstrapTimeoutMs = parseOptionalNumber(codex.bootstrapTimeoutMs)
   const threadConfig = resolveCodexThreadConfig(codex.threadConfig)
@@ -546,7 +658,7 @@ const buildCodexAppServerAdapterForRunner = (
       cliConfigOverrides: renderOptionalStringArray(codex.cliConfigOverrides, context),
       cwd: renderOptionalString(codex.cwd, context),
       model: renderOptionalString(codex.model, context) ?? DEFAULT_CODEX_APP_SERVER_MODEL,
-      effort: renderOptionalString(codex.effort, context) ?? DEFAULT_CODEX_APP_SERVER_EFFORT,
+      effort: effort.data ?? renderOptionalString(codex.effort, context) ?? DEFAULT_CODEX_APP_SERVER_EFFORT,
       sandbox: renderOptionalString(codex.sandbox, context) ?? DEFAULT_CODEX_APP_SERVER_SANDBOX,
       approval: renderOptionalString(codex.approval, context) ?? DEFAULT_CODEX_APP_SERVER_APPROVAL,
       threadId: renderOptionalString(codex.threadId, context),
@@ -569,7 +681,7 @@ const buildCodexAppServerAdapterForRunner = (
       bootstrapTimeoutMs,
       baseInstructions: renderedBaseInstructions,
       developerInstructions: renderOptionalString(codex.developerInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       goal: asRecord(codex.goal) ?? undefined,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
@@ -585,6 +697,7 @@ const buildAgyCliAdapterForRunner = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -595,6 +708,21 @@ const buildAgyCliAdapterForRunner = (
       ? renderOptionalString(agy.settings, context)
       : (asRecord(agy.settings) ?? undefined)
   const prompt = resolveCodexPrompt(agy, runSpec, context)
+  if (agy.adcAuth !== undefined && typeof agy.adcAuth !== 'boolean') {
+    throw new Error('agy-cli adapter adcAuth must be a boolean')
+  }
+  const adcAuth = agy.adcAuth === true
+  const quotaProject = renderOptionalString(agy.quotaProject, context)
+  const credentialsEnvVar = renderOptionalString(agy.credentialsEnvVar, context)
+  if (agy.quotaProject !== undefined && !quotaProject?.trim()) {
+    throw new Error('agy-cli adapter quotaProject must be a non-empty string when provided')
+  }
+  if (agy.credentialsEnvVar !== undefined && !credentialsEnvVar?.trim()) {
+    throw new Error('agy-cli adapter credentialsEnvVar must be a non-empty string when provided')
+  }
+  if (!adcAuth && (quotaProject !== undefined || credentialsEnvVar !== undefined)) {
+    throw new Error('agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true')
+  }
 
   return {
     type: 'agy-cli',
@@ -610,15 +738,48 @@ const buildAgyCliAdapterForRunner = (
       disableSlashCommands: copyBoolean(agy.disableSlashCommands),
       settings,
       baseInstructions: renderOptionalString(agy.baseInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt) : prompt,
+      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
-      adcAuth: copyBoolean(agy.adcAuth) ?? true,
-      quotaProject: renderOptionalString(agy.quotaProject, context),
-      location: renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION,
-      credentialsEnvVar: renderOptionalString(agy.credentialsEnvVar, context),
+      adcAuth,
+      quotaProject,
+      location: adcAuth
+        ? (renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION)
+        : renderOptionalString(agy.location, context),
+      credentialsEnvVar,
       threadId: renderOptionalString(agy.threadId, context),
     }),
+  }
+}
+
+const buildExecAdapterForRunner = (
+  providerSpec: Record<string, unknown>,
+  outputArtifacts: readonly DeclaredOutputArtifact[],
+) => {
+  const explicitAdapter = asRecord(providerSpec.adapter)
+  if (!explicitAdapter) {
+    const binary = asString(providerSpec.binary)
+    return {
+      type: 'exec',
+      exec: {
+        binary,
+        ...(Array.isArray(providerSpec.argsTemplate) ? { argsTemplate: providerSpec.argsTemplate } : {}),
+        ...(asRecord(providerSpec.envTemplate) ? { envTemplate: providerSpec.envTemplate } : {}),
+        ...(Array.isArray(providerSpec.inputFiles) ? { inputFiles: providerSpec.inputFiles } : {}),
+        ...(outputArtifacts.length > 0 ? { outputArtifacts } : {}),
+      },
+    }
+  }
+  const sanitized: Record<string, unknown> = sanitizeProviderAdapterForRunner(explicitAdapter)
+  const explicitExec = asRecord(sanitized.exec)
+  if (!explicitExec) return sanitized
+  const { outputArtifacts: _ignoredExplicitArtifacts, ...execRest } = explicitExec
+  return {
+    ...sanitized,
+    exec: {
+      ...execRest,
+      ...(outputArtifacts.length > 0 ? { outputArtifacts } : {}),
+    },
   }
 }
 
@@ -632,35 +793,18 @@ const buildAgentRunnerSpec = (
     systemPromptPath?: string
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
+    memoryReadOnly?: boolean
+    outputArtifacts?: DeclaredOutputArtifact[]
   } = {},
 ) => {
-  const explicitAdapter = asRecord(providerSpec.adapter)
-  const binary = asString(providerSpec.binary)
-  const outputArtifacts = Array.isArray(providerSpec.outputArtifacts) ? providerSpec.outputArtifacts : []
+  const outputArtifacts = options.outputArtifacts ?? normalizeProviderOutputArtifacts(providerSpec)
   const adapterType = resolveProviderAdapterType(providerSpec)
-  const defaultAdapter =
-    adapterType === 'exec'
-      ? {
-          type: 'exec',
-          exec: {
-            binary,
-            ...(Array.isArray(providerSpec.argsTemplate) ? { argsTemplate: providerSpec.argsTemplate } : {}),
-            ...(asRecord(providerSpec.envTemplate) ? { envTemplate: providerSpec.envTemplate } : {}),
-            ...(Array.isArray(providerSpec.inputFiles) ? { inputFiles: providerSpec.inputFiles } : {}),
-            ...(Array.isArray(providerSpec.outputArtifacts) ? { outputArtifacts: providerSpec.outputArtifacts } : {}),
-          },
-        }
-      : adapterType === 'agy-cli'
-        ? buildAgyCliAdapterForRunner(runSpec, parameters, providerSpec, options)
-        : buildCodexAppServerAdapterForRunner(runSpec, parameters, providerSpec, options)
   const adapter =
     adapterType === 'codex-app-server'
       ? buildCodexAppServerAdapterForRunner(runSpec, parameters, providerSpec, options)
       : adapterType === 'agy-cli'
         ? buildAgyCliAdapterForRunner(runSpec, parameters, providerSpec, options)
-        : explicitAdapter
-          ? sanitizeProviderAdapterForRunner(explicitAdapter)
-          : defaultAdapter
+        : buildExecAdapterForRunner(providerSpec, outputArtifacts)
 
   return {
     schemaVersion: 'agents.proompteng.ai/runner/v1',
@@ -734,6 +878,7 @@ const getExistingAgentRunJobRef = async (
   namespace: string,
   agentRun: Record<string, unknown>,
   runtimeType: 'job' | 'workflow',
+  durable = false,
 ) => {
   const existing = await kube.get('job', jobName, namespace)
   if (!existing) return null
@@ -742,7 +887,15 @@ const getExistingAgentRunJobRef = async (
     throw new Error(`job ${namespace}/${jobName} already exists but is not owned by this AgentRun`)
   }
 
-  return buildRuntimeRef(runtimeType, jobName, namespace, { uid: asString(readNested(existing, ['metadata', 'uid'])) })
+  const durableRef = durableJobReference(existing)
+  if (durable && (!durableRef.restateInvocationId || !durableRef.workspaceUid)) {
+    throw new Error(`job ${namespace}/${jobName} is missing Restate durable execution metadata`)
+  }
+
+  return buildRuntimeRef(runtimeType, jobName, namespace, {
+    uid: asString(readNested(existing, ['metadata', 'uid'])),
+    ...durableRef,
+  })
 }
 
 const isKubeNotFoundMessage = (error: unknown) => {
@@ -818,8 +971,12 @@ export const submitJobRun = async (
   const binary = asString(providerSpec.binary) ?? '/usr/local/bin/agent-runner'
   const providerName = asString(readNested(provider, ['metadata', 'name'])) ?? ''
   const configuredMemoryUrl = process.env.AGENTS_MEMORY_MCP_URL?.trim()
+  const memoryReadOnly =
+    implementation.memoryReadOnly === true ||
+    readNested(agentRun, ['metadata', 'annotations', MEMORY_ACCESS_ANNOTATION]) === 'read-only'
+  const memoryAllowed = process.env.AGENTS_MEMORY_MCP_NAMESPACES?.split(',').some((name) => name.trim() === namespace)
   const memoryUrl =
-    configuredMemoryUrl && asString(readNested(agentRun, ['metadata', 'uid']))
+    configuredMemoryUrl && memoryAllowed && asString(readNested(agentRun, ['metadata', 'uid']))
       ? memoryMcpUrl(configuredMemoryUrl).href
       : undefined
   if (
@@ -833,7 +990,11 @@ export const submitJobRun = async (
   const vcsContext = options.vcs?.context ?? null
   const vcsRuntime = options.vcs?.runtime ?? null
   const context = buildRunSpecContext(agentRun, agent, implementation, parameters, memory, vcsContext)
-  const outputArtifacts = renderProviderOutputArtifacts(providerSpec, context)
+  const { declaredArtifacts: outputArtifacts, runnerProviderOutputArtifacts } = resolveRunOutputArtifacts(
+    providerSpec,
+    context,
+    parameters,
+  )
 
   const argsTemplate = Array.isArray(providerSpec.argsTemplate) ? providerSpec.argsTemplate : []
   const args = argsTemplate.map((arg) => renderTemplate(String(arg), context))
@@ -866,14 +1027,16 @@ export const submitJobRun = async (
     ? {
         ...baseRunSpec,
         mcpServers: { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) },
-        ...(adapterType === 'exec' && { prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {})) }),
+        ...(adapterType === 'exec' && {
+          prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {}), memoryReadOnly),
+        }),
       }
     : baseRunSpec
   const runSecrets = parseStringList(readNested(agentRun, ['spec', 'secrets']))
   const envFrom = runSecrets.map((name) => ({ secretRef: { name } }))
   const usesControllerAuthSecret = providerUsesControllerAuthSecret(provider)
   const authSecret = usesControllerAuthSecret ? resolveAuthSecretConfig() : null
-  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload)
+  const { volumeSpecs, volumeMounts } = buildVolumeSpecs(workload, provider)
   const blockedSecrets = collectBlockedSecrets(
     [
       ...runSecrets,
@@ -931,6 +1094,8 @@ export const submitJobRun = async (
         ...(options.systemPromptRef ? { systemPromptPath: '/workspace/.codex/system-prompt.txt' } : {}),
         systemPromptExpectedHash: options.systemPromptHash,
         memoryMcpUrl: memoryUrl,
+        memoryReadOnly,
+        outputArtifacts: runnerProviderOutputArtifacts,
       })
     : null
   const serviceAccount = resolveRunnerServiceAccount(runtimeConfig, provider)
@@ -963,6 +1128,10 @@ export const submitJobRun = async (
     const binding = [
       { name: 'AGENTS_MEMORY_MCP_URL', value: memoryUrl },
       { name: 'AGENTS_MEMORY_MCP_TOKEN_PATH', value: MEMORY_MCP_TOKEN_PATH },
+      {
+        name: 'AGENTS_COMMAND_HISTORY',
+        value: !memoryReadOnly && process.env.AGENTS_ATUIN_ENABLED === 'true' ? 'enabled' : 'disabled',
+      },
     ]
     for (const entry of binding) {
       if (env.some(({ name }) => name === entry.name)) throw new Error(`${entry.name} is reserved by the controller`)
@@ -982,12 +1151,20 @@ export const submitJobRun = async (
   const usesStandardRunner = workloadImage === runnerDefaultsConfig.defaultRunnerImage
   const runnerAdapterType = asString(readNested(agentRunnerSpec, ['adapter', 'type']))
   const usesManagedRunnerAdapter = runnerAdapterType === 'codex-app-server' || runnerAdapterType === 'agy-cli'
+  const explicitVcsPolicyNone = asString(readNested(agentRun, ['spec', 'vcsPolicy', 'mode'])) === 'none'
+  const effectiveVcsRepository =
+    asString(vcsContext?.repository) ??
+    (explicitVcsPolicyNone || asString(vcsContext?.mode) === 'none' ? null : asString(parameters.repository))
+  const effectiveVcsCloneBaseUrl =
+    asString(vcsContext?.cloneBaseUrl) ??
+    env.find((entry) => entry.name === 'VCS_CLONE_BASE_URL')?.value ??
+    'https://github.com'
   const usesStandardLabRunner =
     usesStandardRunner &&
     usesManagedRunnerAdapter &&
     swarm?.workspaceMode !== 'branch' &&
-    vcsContext?.repository === LAB_REPOSITORY &&
-    isGitHubCloneBaseUrl(asString(vcsContext.cloneBaseUrl))
+    effectiveVcsRepository === LAB_REPOSITORY &&
+    isGitHubCloneBaseUrl(effectiveVcsCloneBaseUrl)
   const nodeSelector =
     asRecord(runtimeConfig.nodeSelector) ??
     runnerDefaultsConfig.nodeSelector ??
@@ -1029,8 +1206,19 @@ export const submitJobRun = async (
   const metadata = asRecord(agentRun.metadata) ?? {}
   const runName = asString(metadata.name) ?? 'agentrun'
   const runUid = asString(metadata.uid)
+  const rawWorkflowSteps = readNested(agentRun, ['spec', 'workflow', 'steps'])
+  const durable = validateExecutionConfig({
+    runtimeType,
+    runtimeConfig,
+    hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
+    isSwarm: Boolean(swarm),
+    nameSuffix: options.nameSuffix,
+  })
+  if (durable && (!process.env.AGENTS_RESTATE_INGRESS_URL?.trim() || !runUid)) {
+    throw new Error('Restate execution requires a configured ingress and an assigned AgentRun UID')
+  }
   const jobName = makeName(runName, options.nameSuffix ?? 'job')
-  const existingJobRef = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType)
+  const existingJobRef = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType, durable)
 
   const agentName = asString(readNested(agent, ['metadata', 'name']))
   const implName = asString(readNested(agentRun, ['spec', 'implementationSpecRef', 'name']))
@@ -1073,6 +1261,8 @@ export const submitJobRun = async (
   if (existingJobRef) return existingJobRef
 
   const resources = buildJobResources(workload, provider, runtimeConfig)
+  const usesNvidiaGpu = requestsNvidiaGpu(resources)
+  const effectiveTolerations = usesNvidiaGpu ? ensureNvidiaGpuToleration(tolerations) : tolerations
   const memoryLimit = resources.limits?.memory
   const memoryLimitBytes = usesStandardRunner ? resourceQuantityBytes(memoryLimit) : 0
   const tmpfs = (sizeGiB: number) => ({
@@ -1089,11 +1279,18 @@ export const submitJobRun = async (
 
   const configVolumeMounts = [] as Record<string, unknown>[]
   const volumes = [...volumeSpecs]
+  const diskScratch: string[] = []
 
   if (usesStandardRunner) {
+    const workspaceScratchGiB =
+      usesNvidiaGpu &&
+      useDiskScratch &&
+      resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 48 * GIB_BYTES
+        ? 24
+        : 16
     const declaredMounts = [...volumeMounts, ...(vcsRuntime?.volumeMounts ?? [])]
     for (const [suffix, mountPath, sizeGiB] of [
-      ['scratch-workspace', '/workspace', 16],
+      ['scratch-workspace', '/workspace', workspaceScratchGiB],
       ['scratch-tmp', '/tmp', 6],
       ['scratch-bun-cache', '/opt/bun/install/cache', 8],
     ] as const) {
@@ -1107,7 +1304,9 @@ export const submitJobRun = async (
       ) {
         continue
       }
-      const emptyDir = useDiskScratch && mountPath !== '/tmp' ? { sizeLimit: `${sizeGiB}Gi` } : tmpfs(sizeGiB)
+      const diskBacked = useDiskScratch && mountPath !== '/tmp'
+      const emptyDir = diskBacked ? { sizeLimit: `${sizeGiB}Gi` } : tmpfs(sizeGiB)
+      if (diskBacked) diskScratch.push(mountPath)
       volumes.push({ name, spec: { emptyDir } })
       volumeMounts.push({ name, mountPath })
     }
@@ -1358,6 +1557,31 @@ export const submitJobRun = async (
   }
 
   const sharedCacheHostPath = runnerDefaultsConfig.sharedCacheHostPath
+  const cacheEnv: EnvVar[] = []
+  const packageCache = '/var/cache/agents-runner'
+  if (
+    usesStandardRunner &&
+    resourceQuantityBytes(resources.requests?.['ephemeral-storage']) >= 8 * GIB_BYTES &&
+    resourceQuantityBytes(resources.limits?.['ephemeral-storage']) >= 48 * GIB_BYTES &&
+    !hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], packageCache)
+  ) {
+    const name = makeName(runName, 'package-cache')
+    // GPU wheel extraction can stall etcd on a shared system disk. Keep the cache bounded
+    // and charge it to the runner only when the Pod has the large GPU memory budget.
+    const memoryBacked =
+      usesStandardLabRunner &&
+      usesNvidiaGpu &&
+      resourceQuantityBytes(resources.requests?.memory) >= 16 * GIB_BYTES &&
+      memoryLimitBytes >= 64 * GIB_BYTES
+    volumes.push({ name, spec: { emptyDir: memoryBacked ? tmpfs(8) : { sizeLimit: '8Gi' } } })
+    volumeMounts.push({ name, mountPath: packageCache })
+    cacheEnv.push(
+      { name: 'UV_CACHE_DIR', value: `${packageCache}/uv` },
+      { name: 'PIP_CACHE_DIR', value: `${packageCache}/pip` },
+      { name: 'HF_HOME', value: `${packageCache}/hf` },
+      { name: 'BAYN_RESEARCH_CACHE_DIR', value: `${packageCache}/bayn` },
+    )
+  }
   if (sharedCacheHostPath && usesStandardLabRunner) {
     const name = makeName(runName, 'shared-workspace-cache')
     if (
@@ -1368,6 +1592,7 @@ export const submitJobRun = async (
       // On nodes without the refresher, kubelet can mount an empty cache instead of blocking the Job.
       volumes.push({ name, spec: { hostPath: { path: sharedCacheHostPath, type: 'DirectoryOrCreate' } } })
       volumeMounts.push({ name, mountPath: SHARED_WORKSPACE_CACHE_MOUNT_PATH, readOnly: true })
+      cacheEnv.push({ name: 'BAYN_RESEARCH_SHARED_CACHE_DIR', value: `${SHARED_WORKSPACE_CACHE_MOUNT_PATH}/bayn` })
     }
   }
 
@@ -1376,6 +1601,7 @@ export const submitJobRun = async (
     ? (
         [
           { name: 'AGENT_RUN_NAMESPACE', value: namespace },
+          { name: 'AGENT_RUN_NAME', value: runName },
           { name: 'AGENT_RUN_UID', value: runUid },
           { name: 'AGENT_RUN_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
         ] satisfies EnvVar[]
@@ -1384,12 +1610,67 @@ export const submitJobRun = async (
   const steeringEnv: EnvVar[] = steeringUrl
     ? (
         [
-          { name: 'AGENT_RUN_NAME', value: runName },
           { name: 'AGENTS_STEERING_RUNNER_URL', value: steeringUrl },
           { name: 'AGENTS_STEERING_TOKEN_PATH', value: STEERING_TOKEN_PATH },
         ] satisfies EnvVar[]
       ).filter((entry) => !providerEnvNames.has(entry.name))
     : []
+  const ephemeralLimit = resourceQuantityBytes(resources.limits?.['ephemeral-storage'])
+  const otlpEndpoint = process.env.AGENTS_CODEX_RUNNER_OTLP_ENDPOINT?.trim()
+  const tracePodEnv: EnvVar[] =
+    runnerAdapterType === 'codex-app-server' && usesStandardRunner
+      ? [
+          { name: 'AGENTS_POD_NAMESPACE', valueFrom: { fieldRef: { fieldPath: 'metadata.namespace' } } },
+          { name: 'AGENTS_POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+          { name: 'AGENTS_POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+          ...(!providerEnvNames.has('OTEL_RESOURCE_ATTRIBUTES')
+            ? [
+                {
+                  name: 'OTEL_RESOURCE_ATTRIBUTES',
+                  value:
+                    'k8s.namespace.name=$(AGENTS_POD_NAMESPACE),k8s.pod.name=$(AGENTS_POD_NAME),k8s.pod.uid=$(AGENTS_POD_UID)',
+                },
+              ]
+            : []),
+        ]
+      : []
+  const tracePodEnvNames = new Set(tracePodEnv.map(({ name }) => name))
+  const trajectoryEnv: EnvVar[] =
+    runnerAdapterType === 'codex-app-server'
+      ? (
+          [
+            ...(usesStandardRunner && otlpEndpoint
+              ? [{ name: 'OTEL_EXPORTER_OTLP_ENDPOINT', value: otlpEndpoint }]
+              : []),
+            ...(diskScratch.length ? [{ name: 'AGENTS_RUNNER_DISK_SCRATCH', value: diskScratch.join(',') }] : []),
+            ...(ephemeralLimit > 0 ? [{ name: 'AGENTS_RUNNER_DISK_LIMIT_BYTES', value: String(ephemeralLimit) }] : []),
+          ] satisfies EnvVar[]
+        ).filter((entry) => !providerEnvNames.has(entry.name))
+      : []
+
+  const containerEnv: EnvVar[] = [
+    { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
+    { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
+    ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
+    ...runIdentityEnv,
+    ...trajectoryEnv,
+    ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
+    ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
+    ...env.filter(({ name }) => !tracePodEnvNames.has(name)),
+    ...steeringEnv,
+    ...swarmEnv.filter(({ name }) => !tracePodEnvNames.has(name)),
+    ...tracePodEnv,
+    ...(systemPromptRef ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }] : []),
+    ...(options.systemPromptHash
+      ? [
+          { name: 'CODEX_SYSTEM_PROMPT_EXPECTED_HASH', value: options.systemPromptHash },
+          { name: 'CODEX_SYSTEM_PROMPT_REQUIRED', value: 'true' },
+        ]
+      : []),
+  ]
+
+  const mounts = [...volumeMounts, ...configVolumeMounts]
+  const workspace = durable ? await prepareDurableJob(kube, agentRun, { mounts, volumes, env: containerEnv }) : null
 
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
@@ -1401,28 +1682,10 @@ export const submitJobRun = async (
         image: workloadImage,
         command: [binary],
         args,
-        env: [
-          { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
-          { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
-          ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
-          ...runIdentityEnv,
-          ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
-          ...env,
-          ...steeringEnv,
-          ...swarmEnv,
-          ...(systemPromptRef
-            ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
-            : []),
-          ...(options.systemPromptHash
-            ? [
-                { name: 'CODEX_SYSTEM_PROMPT_EXPECTED_HASH', value: options.systemPromptHash },
-                { name: 'CODEX_SYSTEM_PROMPT_REQUIRED', value: 'true' },
-              ]
-            : []),
-        ],
+        env: usesNvidiaGpu ? ensureNvidiaGpuLibraryPath(containerEnv) : containerEnv,
         envFrom: envFrom.length > 0 ? envFrom : undefined,
         resources,
-        volumeMounts: [...volumeMounts, ...configVolumeMounts],
+        volumeMounts: mounts,
         terminationMessagePath: '/workspace/.agent/status.json',
         terminationMessagePolicy: 'File',
       },
@@ -1430,11 +1693,14 @@ export const submitJobRun = async (
     volumes: volumes.map((volume) => ({ name: volume.name, ...volume.spec })),
   }
 
+  if (usesNvidiaGpu) {
+    jobPodSpec.runtimeClassName = 'nvidia'
+  }
   if (nodeSelector && Object.keys(nodeSelector).length > 0) {
     jobPodSpec.nodeSelector = nodeSelector
   }
-  if (tolerations && tolerations.length > 0) {
-    jobPodSpec.tolerations = tolerations
+  if (effectiveTolerations && effectiveTolerations.length > 0) {
+    jobPodSpec.tolerations = effectiveTolerations
   }
   if (topologySpreadConstraints && topologySpreadConstraints.length > 0) {
     jobPodSpec.topologySpreadConstraints = topologySpreadConstraints
@@ -1456,6 +1722,7 @@ export const submitJobRun = async (
   }
 
   const acceptanceSpecHash = asString(options.specHash) ?? hashAgentRunImmutableSpec(agentRun)
+  const invocation = workspace ? await sendExecution(agentRun) : null
   const jobResource = {
     apiVersion: 'batch/v1',
     kind: 'Job',
@@ -1465,6 +1732,8 @@ export const submitJobRun = async (
       labels: mergedLabels,
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
+        ...(workspace && invocation ? { [WORKSPACE_UID]: workspace.uid, [RESTATE_INVOCATION]: invocation } : {}),
+        ...(memoryReadOnly ? { [MEMORY_ACCESS_ANNOTATION]: 'read-only' } : {}),
       },
       ...(runUid
         ? {
@@ -1480,7 +1749,7 @@ export const submitJobRun = async (
         : {}),
     },
     spec: {
-      backoffLimit,
+      ...(durable ? durableJobPolicy : { backoffLimit }),
       ...(activeDeadlineSeconds === undefined ? {} : { activeDeadlineSeconds }),
       template: {
         metadata: {
@@ -1493,12 +1762,18 @@ export const submitJobRun = async (
 
   let applied: Record<string, unknown>
   try {
-    applied = await kube.apply(jobResource)
+    // Never re-apply suspend=true to a Job already released by Restate.
+    applied = durable
+      ? await kube.createManifest(JSON.stringify(jobResource), namespace)
+      : await kube.apply(jobResource)
   } catch (error) {
     // The API server may have created the Job even if the request failed locally.
-    const recovered = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType)
+    const recovered = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType, durable)
     if (recovered) return recovered
     throw error
   }
-  return buildRuntimeRef(runtimeType, jobName, namespace, { uid: asString(readNested(applied, ['metadata', 'uid'])) })
+  return buildRuntimeRef(runtimeType, jobName, namespace, {
+    uid: asString(readNested(applied, ['metadata', 'uid'])),
+    ...durableJobReference(applied),
+  })
 }

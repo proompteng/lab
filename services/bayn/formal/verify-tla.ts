@@ -103,7 +103,16 @@ const check = (name: string, directory: string, expectedViolation?: string) => {
   }
 }
 
-for (const name of ['Controller', 'EntryRecovery', 'MutationLedger', 'RecoveryScheduler', 'CancellationAdmission']) {
+for (const name of [
+  'Controller',
+  'EntryRecovery',
+  'MutationLedger',
+  'RecoveryScheduler',
+  'CancellationAdmission',
+  'PositionExitLiveness',
+  'BrokerExecutionRaces',
+  'SelfImprovementGate',
+]) {
   const directory = join(output, name)
   mkdirSync(directory, { recursive: true })
   writeFileSync(join(directory, `${name}.tla`), readFileSync(join(models, `${name}.tla`)))
@@ -189,6 +198,134 @@ const faults = [
     after: "postedA' = postedA + 1",
     violation: 'Invariant NoDuplicatePosting is violated.',
   },
+  {
+    model: 'PositionExitLiveness',
+    name: 'unsuppressed-expired-close-wake',
+    before: "  /\\ marketWakeSuppressed' = TRUE",
+    after: "  /\\ marketWakeSuppressed' = FALSE",
+    violation: 'Invariant ExpiredLeaseSuppressesMarketWakes is violated.',
+  },
+  {
+    model: 'PositionExitLiveness',
+    name: 'unfair-close-clock',
+    before: ' /\\ WF_vars(Tick)',
+    after: '',
+    violation: 'Temporal properties were violated.',
+  },
+  {
+    model: 'PositionExitLiveness',
+    name: 'skip-healthy-exit-until-expiry',
+    before: '        /\\ ~(now + 1 = LeaseEnd /\\ brokerCutReady /\\ closeAttempts <= now)\n',
+    after: '',
+    violation: 'Temporal properties were violated.',
+  },
+  {
+    model: 'PositionExitLiveness',
+    name: 'unfair-healthy-exit-attempt',
+    before: ' /\\ WF_vars(AttemptExit)',
+    after: '',
+    violation: 'Temporal properties were violated.',
+  },
+  {
+    model: 'BrokerExecutionRaces',
+    name: 'unguarded-close-only-under-kill',
+    before: '  /\\ IF closeOnly THEN ReducesPosition ELSE ~killed',
+    after: '  /\\ (closeOnly \\/ ~killed)',
+    violation: 'Invariant NoRiskIncreasingCloseUnderKill is violated.',
+  },
+  {
+    model: 'BrokerExecutionRaces',
+    name: 'silent-unreconciled-async-fill',
+    before:
+      '  /\\ brokerPhase = "SUBMIT_UNKNOWN"\n  /\\ brokerPhase\' = "FILLED"\n  /\\ position\' = position + SignedDelta\n  /\\ reconcileRequired\' = TRUE',
+    after:
+      '  /\\ brokerPhase = "SUBMIT_UNKNOWN"\n  /\\ brokerPhase\' = "FILLED"\n  /\\ position\' = position + SignedDelta\n  /\\ reconcileRequired\' = FALSE',
+    violation: 'Invariant UnreconciledFillRequiresReconciliation is violated.',
+  },
+  {
+    model: 'SelfImprovementGate',
+    name: 'stale-epoch-promotion',
+    before: '  /\\ reqEpoch = killEpoch\n',
+    after: '',
+    violation: 'Invariant RevocationFencesNewRisk is violated.',
+  },
+  {
+    model: 'SelfImprovementGate',
+    name: 'mutated-policy-reuses-certificate',
+    before: `MutatePolicy(s) ==
+  /\\ manifestGen[s] = 0
+  /\\ manifestGen' = [manifestGen EXCEPT ![s] = 1]
+  /\\ evidenceApplied' = [evidenceApplied EXCEPT ![s] = FALSE]
+  /\\ liveAuthorized' = [liveAuthorized EXCEPT ![s] = FALSE]
+  /\\ alloc' = [alloc EXCEPT ![s] = 0]
+  /\\ state' = [state EXCEPT ![s] = IF pendingExposure[s] > 0 THEN "Draining" ELSE "PaperShadow"]
+  /\\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner`,
+    after: `MutatePolicy(s) ==
+  /\\ manifestGen[s] = 0
+  /\\ manifestGen' = [manifestGen EXCEPT ![s] = 1]
+  /\\ evidenceApplied' = evidenceApplied
+  /\\ liveAuthorized' = liveAuthorized
+  /\\ alloc' = alloc
+  /\\ state' = state
+  /\\ symbolOwner' = symbolOwner`,
+    violation: 'Invariant EvidenceMatchesCandidate is violated.',
+  },
+  {
+    model: 'SelfImprovementGate',
+    name: 'release-symbol-while-draining',
+    before: `DecayDemote(s) ==
+  /\\ state[s] \\in {"AuthorizedMicro", "Qualified", "CapitalAuthorized"}
+  /\\ liveAuthorized' = [liveAuthorized EXCEPT ![s] = FALSE]
+  /\\ alloc' = [alloc EXCEPT ![s] = 0]
+  /\\ state' = [state EXCEPT ![s] = IF pendingExposure[s] > 0 THEN "Draining" ELSE "Retired"]
+  /\\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner`,
+    after: `DecayDemote(s) ==
+  /\\ state[s] \\in {"AuthorizedMicro", "Qualified", "CapitalAuthorized"}
+  /\\ liveAuthorized' = [liveAuthorized EXCEPT ![s] = FALSE]
+  /\\ alloc' = [alloc EXCEPT ![s] = 0]
+  /\\ state' = [state EXCEPT ![s] = IF pendingExposure[s] > 0 THEN "Draining" ELSE "Retired"]
+  /\\ symbolOwner' = IF symbolOwner = s THEN "NONE" ELSE symbolOwner`,
+    violation: 'Invariant DrainingRetainsOwnership is violated.',
+  },
+  {
+    model: 'SelfImprovementGate',
+    name: 'unbounded-micro-experiment',
+    before: '  /\\ ExpReserved + targetWeight <= MaxExpBudget\n',
+    after: '',
+    violation: 'Invariant AggregateExperimentBudget is violated.',
+  },
+  {
+    model: 'SelfImprovementGate',
+    name: 'paper-mints-live-authority',
+    before: `QualifyPaper(s) ==
+  /\\ state[s] \\in {"PaperShadow", "AuthorizedMicro"}
+  /\\ evidenceApplied[s] = TRUE
+  /\\ evidenceGen[s] = manifestGen[s]
+  /\\ state' = [state EXCEPT ![s] = "Qualified"]
+  /\\ alloc' = [alloc EXCEPT ![s] = 0]
+  /\\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner
+  /\\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, globalKilled, liveAuthorized, floorEpoch, marketAvailable>>`,
+    after: `QualifyPaper(s) ==
+  /\\ state[s] \\in {"PaperShadow", "AuthorizedMicro"}
+  /\\ evidenceApplied[s] = TRUE
+  /\\ evidenceGen[s] = manifestGen[s]
+  /\\ state' = [state EXCEPT ![s] = "Qualified"]
+  /\\ alloc' = [alloc EXCEPT ![s] = 0]
+  /\\ liveAuthorized' = [liveAuthorized EXCEPT ![s] = TRUE]
+  /\\ symbolOwner' = IF pendingExposure[s] > 0 THEN s ELSE IF symbolOwner = s THEN "NONE" ELSE symbolOwner
+  /\\ UNCHANGED <<manifestGen, evidenceGen, evidenceApplied, pendingExposure, allocEpoch, killEpoch, globalKilled, floorEpoch, marketAvailable>>`,
+    violation: 'Invariant PaperCannotMintLiveAuthority is violated.',
+  },
+  {
+    model: 'SelfImprovementGate',
+    name: 'allocate-while-global-killed',
+    before: `AuthorizeMicroExperiment(s, targetWeight) ==
+  /\\ state[s] = "PaperShadow"
+  /\\ globalKilled = FALSE`,
+    after: `AuthorizeMicroExperiment(s, targetWeight) ==
+  /\\ state[s] = "PaperShadow"`,
+    violation: 'Invariant KillDominatesAllocation is violated.',
+  },
 ]
 for (const fault of faults) {
   const directory = join(output, fault.name)
@@ -269,8 +406,15 @@ const productionFaults = [
   {
     name: 'unauthorized-dispatch',
     file: 'src/execution/mutations/decisions.ts',
-    before: '  if (authority.maximum !== Authority.Execution) {',
-    after: '  if (false) {',
+    before: '    observeCeiling: ({ event }) => event.authority.maximum !== Authority.Execution,',
+    after: '    observeCeiling: () => false,',
+    test: 'mutation authority, immutable start replay and every reachable outcome agree with production',
+  },
+  {
+    name: 'operator-hold-close',
+    file: 'src/execution/mutations/decisions.ts',
+    before: '      isExecutionMandateRecoveryRestriction(event.authority.reason),',
+    after: '      true,',
     test: 'mutation authority, immutable start replay and every reachable outcome agree with production',
   },
   {
@@ -279,6 +423,41 @@ const productionFaults = [
     before: '  actual.amount === expected.amount &&\n',
     after: '',
     test: 'every reachable partial ledger posting uses production preflight and exact metadata verification',
+  },
+  {
+    name: 'unsuppressed-close-window-expiry',
+    file: 'src/execution/controller.ts',
+    before: "    (result.observation.waitReason === 'CLOSE_WINDOW_EXPIRED' ||\n",
+    after: '    (false ||\n',
+    test: 'position exit liveness throttles unavailable close data and suppresses expired close-window wakes',
+  },
+  {
+    name: 'wrong-side-short-protection-close',
+    file: 'src/execution/protection-close-basis.ts',
+    before: '      : intent.side === OrderSide.Buy && quantity <= -inventory)',
+    after: '      : quantity <= -inventory)',
+    test: 'broker execution races enforce signed position reduction on both long and short close orders',
+  },
+  {
+    name: 'bypass-aggregate-experiment-cap',
+    file: 'src/compounding/meta-allocator.ts',
+    before: '  const expBudget = globalKillActive ? 0n : minBigInt(totalCap, aggregateExperimentCap)',
+    after: '  const expBudget = globalKillActive ? 0n : totalCap',
+    test: 'self-improvement gate enforces aggregate experiment budget, kill dominance and disjoint symbol ownership',
+  },
+  {
+    name: 'ignore-global-kill',
+    file: 'src/compounding/meta-allocator.ts',
+    before: '  const globalKillActive = request.globalKill',
+    after: '  const globalKillActive = false',
+    test: 'self-improvement gate enforces aggregate experiment budget, kill dominance and disjoint symbol ownership',
+  },
+  {
+    name: 'allow-overlapping-symbol-writers',
+    file: 'src/compounding/meta-allocator.ts',
+    before: '        if (existing !== undefined && existing !== sleeve.sleeveId) {',
+    after: '        if (false && existing !== undefined && existing !== sleeve.sleeveId) {',
+    test: 'self-improvement gate enforces aggregate experiment budget, kill dominance and disjoint symbol ownership',
   },
 ]
 for (const fault of productionFaults) {

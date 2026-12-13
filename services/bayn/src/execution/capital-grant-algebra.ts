@@ -51,6 +51,7 @@ export interface ObserveGenerationRequest {
   readonly generationHash: string
   readonly maximum: Authority.Observe
   readonly preserveCyclePlanHash?: string
+  readonly feeRecoveryRequestHash?: string
 }
 
 export type ObserveGenerationDecision =
@@ -187,12 +188,14 @@ export const validateObserveGenerationRequest = (input: {
   readonly generationHash: string
   readonly maximum: Authority
   readonly preserveCyclePlanHash?: string
+  readonly feeRecoveryRequestHash?: string
 }): Result.Result<ObserveGenerationRequest, CapitalGrantAlgebraFailure> =>
   input.maximum === Authority.Observe
     ? Result.succeed({
         generationHash: input.generationHash,
         maximum: Authority.Observe,
         ...(input.preserveCyclePlanHash === undefined ? {} : { preserveCyclePlanHash: input.preserveCyclePlanHash }),
+        ...(input.feeRecoveryRequestHash === undefined ? {} : { feeRecoveryRequestHash: input.feeRecoveryRequestHash }),
       })
     : fail({ _tag: 'ObserveMaximumRequired', maximum: input.maximum })
 

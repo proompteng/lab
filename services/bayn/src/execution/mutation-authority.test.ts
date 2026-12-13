@@ -482,7 +482,7 @@ test.each([
           fractionable: true,
           marginable: true,
           shortable: scenario !== 'borrow-revoked' && !covering,
-          easy_to_borrow: scenario !== 'borrow-revoked' && !covering,
+          borrow_status: scenario !== 'borrow-revoked' && !covering ? 'easy_to_borrow' : 'hard_to_borrow',
         },
         'AMD',
         scenario === 'stale-asset' ? stale : at,

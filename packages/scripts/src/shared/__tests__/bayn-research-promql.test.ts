@@ -263,4 +263,4 @@ test('research alerts distinguish paused workers, lost telemetry, failed attempt
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)

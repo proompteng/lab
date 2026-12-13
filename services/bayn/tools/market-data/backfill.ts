@@ -209,6 +209,7 @@ export const backfillAlpacaHistory = (input: unknown, directory: string) =>
       retrievedAt: string
     }[] = []
     const coverage: ReturnType<typeof historicalCoverage> = []
+    yield* fs.makeDirectory(`${directory}/chunks`, { recursive: true })
     for (const session of sessions) {
       if (session === undefined) return yield* new HistoricalDatasetFailure({ message: 'Calendar session is absent' })
       const sessionDate = yield* Schema.decodeUnknownEffect(IsoDateSchema)(session.date)
@@ -227,36 +228,44 @@ export const backfillAlpacaHistory = (input: unknown, directory: string) =>
             ])
           : []),
       ]
-      for (const query of queries) {
-        const capture = yield* historical.capture({
-          ...query,
-          sessionDate,
-          sessionOpenAt: session.openAt,
-          sessionCloseAt: session.closeAt,
-          startAt: query.startAt,
-          endAt: query.endAt,
-          cacheDirectory: `${directory}/pages`,
-        })
-        const file = `chunks/${capture.queryHash}.json`
-        const text = yield* encode({
-          kind: capture.kind,
-          rows: capture.rows,
-          provenance: capture.provenance,
-          provenanceHash: capture.provenanceHash,
-        })
-        yield* fs.makeDirectory(`${directory}/chunks`, { recursive: true })
-        yield* writeImmutableDatasetFile(`${directory}/${file}`, text)
-        chunks.push({
-          path: file,
-          sha256: sha256(text),
-          queryHash: capture.queryHash,
-          normalizedHash: capture.provenance.normalizedHash,
-          kind: capture.kind,
-          sessionDate: session.date,
-          rowCount: capture.rows.length,
-          retrievedAt: capture.provenance.retrievedAt,
-        })
-        coverage.push(...historicalCoverage(capture))
+      const retained = yield* Effect.forEach(
+        queries,
+        (query) =>
+          Effect.gen(function* () {
+            const capture = yield* historical.capture({
+              ...query,
+              sessionDate,
+              sessionOpenAt: session.openAt,
+              sessionCloseAt: session.closeAt,
+              cacheDirectory: `${directory}/pages`,
+            })
+            const file = `chunks/${capture.queryHash}.json`
+            const text = yield* encode({
+              kind: capture.kind,
+              rows: capture.rows,
+              provenance: capture.provenance,
+              provenanceHash: capture.provenanceHash,
+            })
+            yield* writeImmutableDatasetFile(`${directory}/${file}`, text)
+            return {
+              chunk: {
+                path: file,
+                sha256: sha256(text),
+                queryHash: capture.queryHash,
+                normalizedHash: capture.provenance.normalizedHash,
+                kind: capture.kind,
+                sessionDate: session.date,
+                rowCount: capture.rows.length,
+                retrievedAt: capture.provenance.retrievedAt,
+              },
+              coverage: historicalCoverage(capture),
+            }
+          }),
+        { concurrency: 3 },
+      )
+      for (const capture of retained) {
+        chunks.push(capture.chunk)
+        coverage.push(...capture.coverage)
       }
       yield* Effect.logInfo('Alpaca historical session retained').pipe(
         Effect.annotateLogs({

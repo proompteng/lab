@@ -5,9 +5,20 @@ metadata:
   namespace: coder
 spec:
   instances: 2
+  resources:
+    requests:
+      memory: 512Mi
+    limits:
+      memory: 2Gi
   postgresql:
     parameters:
+      shared_buffers: 512MB
+      effective_cache_size: 1536MB
       wal_buffers: 16MB
+      wal_compression: lz4
+      max_wal_size: 1GB
+      checkpoint_timeout: 15min
+      checkpoint_completion_target: "0.9"
   imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
   primaryUpdateMethod: switchover
   inheritedMetadata:

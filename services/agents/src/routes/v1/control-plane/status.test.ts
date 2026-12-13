@@ -7,7 +7,7 @@ import {
 } from '../../../server/control-plane-status'
 import type { GrpcStatus } from '../../../server/control-plane-grpc'
 import type { ControlPlaneRuntimeEvidence } from '../../../server/control-plane-runtime-evidence'
-import type { ControlPlaneWatchReliability } from '../../../server/control-plane-status-contract'
+import type { ControlPlaneWatchReliability } from '@proompteng/agent-contracts'
 import { buildControlPlaneStatusResponse } from './status'
 
 const grpc: GrpcStatus = {

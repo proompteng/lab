@@ -19,7 +19,7 @@ build without a root daemon. Project files, sessions and credentials persist on 
 additional tools built into the container layer reset on rollout. The research container
 keeps its read-only root filesystem.
 
-Flamingo (`flamingo/qwen38-flamingo`) is the default. Native tools remain enabled.
+Flamingo (`flamingo/qwen38-flash-next-flamingo`) is the default. Native tools remain enabled.
 Its reasoning picker uses Qwen3.8's native `low`, `medium`, and `xhigh` efforts.
 The generic OpenAI-compatible `high` effort is invalid for this checkpoint.
 After refreshing an existing browser session, select `Medium` or `Xhigh`.

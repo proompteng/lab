@@ -92,12 +92,12 @@ spec:
                 - name: APCA_API_KEY_ID
                   valueFrom:
                     secretKeyRef:
-                      name: torghut-alpaca
+                      name: signal-publisher-alpaca
                       key: APCA_API_KEY_ID
                 - name: APCA_API_SECRET_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: torghut-alpaca
+                      name: signal-publisher-alpaca
                       key: APCA_API_SECRET_KEY
                 - name: SIGNAL_CALENDAR_VERSION
                   value: alpaca-us-equity-calendar-v1

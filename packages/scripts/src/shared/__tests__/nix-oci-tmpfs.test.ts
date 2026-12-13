@@ -75,6 +75,7 @@ describe('Nix OCI build runner storage', () => {
   })
 
   it.each([
+    ['agents-build-push.yml', 'runner-image'],
     ['arc-runner-build-push.yml', 'nix-image'],
     ['attic-build-push.yaml', 'build-and-push'],
     ['attic-build-push.yaml', 'validate'],

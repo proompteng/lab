@@ -4,6 +4,7 @@ import { Authority, KillState, OrderSide, RiskOutcome } from '../../src/executio
 import { MutationOperation } from '../../src/broker/alpaca-mutations/model'
 import { orderRequestBody } from '../../src/broker/alpaca-mutations/decisions'
 import { mutationIdResult } from '../../src/execution/mutations/decisions'
+import { isExecutionMandateRecoveryRestriction } from '../../src/execution/mandate'
 import { MutationEventSchema, MutationEventType } from '../../src/execution/mutations/model'
 import { nativeOrderSafetyFixture } from '../../src/system-assessment/operational-safety-orders.test-support'
 import { testHash } from '../../src/system-assessment/fixtures.test-support'
@@ -44,6 +45,7 @@ formal('native auditor consumes original admission and routing evidence', () => 
           generationHash: row.foreign ? testHash('foreign') : f.authority.generation_hash,
           generationMaximum: Authority.Execution,
           generationAccountId: f.target.accountId,
+          systemRecovery: isExecutionMandateRecoveryRestriction(f.authority.reason ?? undefined),
         },
       })),
     )

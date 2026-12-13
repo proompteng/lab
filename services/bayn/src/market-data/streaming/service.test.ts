@@ -34,6 +34,7 @@ test('readiness validates the owner without transferring a retained cut and pres
           return fail ? Effect.fail(unavailable) : Effect.void
         }),
         read: () => Effect.die('Readiness must not transfer the retained projection'),
+        hasEntryFeature: () => Effect.die('Service readiness must not check entry features'),
         status: Effect.succeed({ epoch: 'source-epoch', ready: false, sequence: 0, bootstrapDeadlineAtMs: null }),
       }),
     ),
@@ -72,6 +73,7 @@ test('reuses an exact captured cut without reconstructing it again and still rej
                 startWakeups: () => Effect.void,
                 check: Effect.void,
                 read: () => Effect.succeed(fixture.cut),
+                hasEntryFeature: () => Effect.succeed(true),
                 status: Effect.succeed({
                   epoch: 'fixture-epoch',
                   ready: true,

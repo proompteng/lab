@@ -308,7 +308,8 @@ describe('native Jev entry and position observations', () => {
 
   test('the development protocol covers all available non-benchmark symbols without changing broker execution terms', () => {
     const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
-    expect(protocol.candidateSymbols).toHaveLength(13)
+    expect(protocol.candidateSymbols).toHaveLength(10)
+    expect(protocol.candidateSymbols.every((symbol) => !symbol.includes('/') && symbol !== 'SPY')).toBe(true)
     expect(protocol.maximumPositions).toBe(1)
     expect(protocol.executionModel.order.timeInForce).toBe('asset-session')
     expect(Result.isFailure(decodeJevProtocol({ ...protocol, candidateSymbols: ['AAPL', 'AAPL'] }))).toBe(true)

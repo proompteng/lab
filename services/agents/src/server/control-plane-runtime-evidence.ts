@@ -1,4 +1,4 @@
-import { Context, Data, Effect, Layer } from 'effect'
+import { Data, Effect } from 'effect'
 
 import type {
   ControlPlaneRolloutHealth,
@@ -18,7 +18,6 @@ type EnvSource = Record<string, string | undefined>
 export type {
   ControlPlaneRolloutHealth,
   DeploymentRolloutStatus,
-  WorkflowFailureReason,
   WorkflowsReliabilityStatus,
 } from '@proompteng/agent-contracts'
 
@@ -40,16 +39,11 @@ export class ControlPlaneRuntimeEvidenceError extends Data.TaggedError('ControlP
   readonly retryable: boolean
 }> {}
 
-export type ControlPlaneRuntimeEvidenceService = {
+type ControlPlaneRuntimeEvidenceService = {
   collect: (
     input: CollectControlPlaneRuntimeEvidenceInput,
   ) => Effect.Effect<ControlPlaneRuntimeEvidence, ControlPlaneRuntimeEvidenceError>
 }
-
-export class ControlPlaneRuntimeEvidenceApi extends Context.Service<
-  ControlPlaneRuntimeEvidenceApi,
-  ControlPlaneRuntimeEvidenceService
->()('ControlPlaneRuntimeEvidenceApi') {}
 
 export type ControlPlaneRuntimeEvidenceDependencies = {
   kubeGateway?: Pick<KubeGateway, 'listJobs' | 'listDeployments'>
@@ -369,13 +363,3 @@ export const createControlPlaneRuntimeEvidenceService = (
       catch: (error) => categorizeEvidenceError('collectRuntimeEvidence', input.namespace, error),
     }),
 })
-
-export const ControlPlaneRuntimeEvidenceApiLive = Layer.succeed(
-  ControlPlaneRuntimeEvidenceApi,
-  createControlPlaneRuntimeEvidenceService(),
-)
-
-export const collectControlPlaneRuntimeEvidence = (
-  input: CollectControlPlaneRuntimeEvidenceInput,
-  deps: ControlPlaneRuntimeEvidenceDependencies = {},
-) => Effect.runPromise(createControlPlaneRuntimeEvidenceService(deps).collect(input))

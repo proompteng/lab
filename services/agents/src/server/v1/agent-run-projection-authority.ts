@@ -4,7 +4,6 @@ import type {
   AgentsAgentRunProjectionAuthorityClaim,
   AgentsAgentRunProjectionAuthorityResult,
   AgentsProjectionAuthorityState,
-  AgentsProjectionValueGate,
 } from '@proompteng/agent-contracts'
 import { Context, Data, Effect, Layer } from 'effect'
 
@@ -248,7 +247,7 @@ export const classifyAgentRunProjectionAuthorityClaim = (
 const parseRequest = (
   request: Request,
 ): Effect.Effect<ProjectionAuthorityRequest, AgentRunProjectionAuthorityInvalidRequestError> =>
-  Effect.gen(function* () {
+  Effect.sync(() => {
     const url = new URL(request.url)
     const limit = parseLimit(url.searchParams.get('limit'))
     const agentName = asString(url.searchParams.get('agentName')) ?? asString(url.searchParams.get('agentId'))

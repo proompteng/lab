@@ -151,7 +151,8 @@ export const cyclePassObservationSchemaForHold = <Hold extends { readonly eviden
           if (observation.outcome === 'ALREADY_TERMINAL' && observation.readiness !== undefined)
             return (
               observation.waitReason === undefined &&
-              observation.readiness.reason === DecisionReadinessReason.SignalWindowObserved &&
+              (observation.readiness.reason === DecisionReadinessReason.SignalWindowObserved ||
+                observation.readiness.reason === DecisionReadinessReason.NoEligibleCandidate) &&
               observation.readiness.availableAt !== undefined &&
               observation.readiness.availableAt > observation.observedAt
             )

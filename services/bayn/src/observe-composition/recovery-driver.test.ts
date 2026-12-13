@@ -7,7 +7,10 @@ import { TestClock } from 'effect/testing'
 import { BrokerReadError, BrokerReadErrorKind } from '../broker/alpaca/failures'
 import { CycleRunnerError } from '../cycle/runner/model'
 import { CycleStoreError } from '../cycle/store/model'
+import { ExecutionStoreError } from '../db/execution-store/contract'
+import { ReconciliationStoreError } from '../db/reconciliation'
 import { operationalError } from '../errors'
+import { WriterFenceError } from '../execution/writer-fence'
 import { IntradaySnapshotFailure } from '../market-data/intraday/model'
 import { IntradayIngestionDelayDirection } from '../market-data/intraday/model'
 import { ObserveDecisionAwaitingSignal, decisionBuildError, reconciliationRunnerError } from './decision-builder'
@@ -106,6 +109,27 @@ test('preserves only retryable broker reads through reconciliation error wrappin
 
   expect(shouldRestrictMutationLoopFailure(reconciliationError(true))).toBe(false)
   expect(shouldRestrictMutationLoopFailure(reconciliationError(false))).toBe(true)
+})
+
+test.each([
+  ['preparation-contention', false],
+  ['query', true],
+] as const)('preserves the reconciliation authority decision for store failure %s', (failure, restricted) => {
+  const error = reconciliationRunnerError(
+    new ExecutionStoreError({
+      operation: 'reconciliation',
+      failure: 'query',
+      message: 'reconciliation store operation failed',
+      cause: new ReconciliationStoreError({
+        operation: 'reconcile',
+        failure,
+        message: 'reconciliation failed',
+        cause: new WriterFenceError({ operation: 'transaction', failure: 'busy', message: 'writer lease held' }),
+      }),
+    }),
+  )
+
+  expect(shouldRestrictMutationLoopFailure(error)).toBe(restricted)
 })
 
 test('maps an expected armed-entry wait to a non-terminal decision outcome', () => {

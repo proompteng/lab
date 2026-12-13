@@ -60,7 +60,6 @@ test('the checked-in seed decodes strictly and every analysis uses the shared bi
     'VWAP',
     'MOO',
     'MOC',
-    'CNPG',
     'OrderChurn',
     'ExecutionSlippage',
     'FillFeeDrag',
@@ -94,11 +93,25 @@ test('the published delta wire schema matches Effect and rejects unverified shap
     changes: [{ kind: 'acronym', ...seed.acronyms[0] }],
   }
   expect(Result.isSuccess(decode(proposal))).toBe(true)
+  expect(
+    Result.isSuccess(
+      decode({ ...proposal, verificationNote: 'Review risk-adjusted returns and risk-reducing exits.' }),
+    ),
+  ).toBe(true)
   for (const change of [
     { sourceCommit: 'main' },
     { referencedTables: ['pg_catalog.pg_user'] },
     { referencedTables: undefined },
     { verificationNote: ' ' },
+    { verificationNote: 'risk-adjusted returns\nsk-' + 'x'.repeat(8) },
+    { verificationNote: 'risk-adjusted (' + 'sk-' + 'x'.repeat(8) + ')' },
+    { verificationNote: 'prefixsk-proj-' + 'x'.repeat(10) },
+    { verificationNote: 'prefix_sk-' + 'x'.repeat(8) },
+    { verificationNote: 'prefix2sk-' + 'x'.repeat(8) },
+    { verificationNote: 'prefixsk-ant-' + 'x'.repeat(12) },
+    { verificationNote: 'prefixsk-svcacct-' + 'x'.repeat(12) },
+    { verificationNote: 'prefixsk-' + 'x'.repeat(20) },
+    { verificationNote: 'prefixsk-' + 'x'.repeat(48) },
     { verificationNote: 'not allowed: auto_ontology_test-leak' },
     { verificationNote: 'not allowed: reviewer@example.test' },
     { verificationNote: 'postgres://user:pass@host/db' },
@@ -147,6 +160,31 @@ test('relation allowlist is exact: nonexistent, omitted, or extraneous dependenc
   expect(Result.isFailure(verifyReferences(prepared, tables.slice(1)))).toBe(true)
   expect(Result.isFailure(verifyReferences(prepared, ['public.nonexistent', ...tables.slice(1)]))).toBe(true)
   expect(Result.isFailure(verifyReferences(prepared, ['pg_catalog.pg_class', ...tables]))).toBe(true)
+})
+
+test('publishing Bayn preserves the published Agents glossary', async () => {
+  const agentsSeed = new URL('../../../../docs/agents/ontology/agents-knowledge.json', import.meta.url)
+  const entry = Schema.Struct({ name: Schema.String, description: Schema.String })
+  const { acronyms } = Schema.decodeUnknownSync(Schema.Struct({ acronyms: Schema.Array(entry) }))(
+    await Bun.file(agentsSeed).json(),
+  )
+  const catalog = { ...empty, acronyms: acronyms.map((row) => ({ ...row, id: row.name })) }
+  const writes = Result.getOrThrow(planUpserts(seed, catalog))
+  expect(writes.filter((write) => write.method !== 'POST')).toEqual([])
+})
+
+test('publishes the research verdict filter without labeling it as an account ID', () => {
+  const analyses = Result.getOrThrow(planUpserts(seed, empty))
+    .filter(({ resource }) => resource === 'custom-analyses')
+    .map(({ body }, index) => Schema.decodeUnknownSync(AnalysisRow)({ id: String(index), ...body }))
+  const ledger = analyses.find(({ name }) => name === 'Bayn: Alpha research experiment ledger')
+  expect(ledger?.description).toContain('Bind $1 to ALL, PROMOTED, NO_PROMOTION, or RUNNING')
+  expect(ledger?.description).not.toContain('$1: account ID')
+  expect(
+    analyses
+      .filter(({ name }) => name !== ledger?.name)
+      .every(({ description }) => description?.includes('$1: account ID')),
+  ).toBe(true)
 })
 
 test('plans creates, minimal updates, and no writes for the same catalog without removing unrelated records', () => {

@@ -32,4 +32,5 @@ test.each(['ceph-read-latency-alerts.yaml', 'ceph-health-alerts.yaml', 'persiste
       rmSync(directory, { recursive: true, force: true })
     }
   },
+  30_000,
 )

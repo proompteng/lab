@@ -3,6 +3,7 @@ import { Effect, Option, Result } from 'effect'
 import type { SqlError } from 'effect/sql/SqlError'
 
 import { MutationOperation } from '../../../broker/alpaca-mutations/model'
+import type { ExecutionBuild } from '../../../build'
 import {
   decideMutationAuthority,
   decideMutationContainment,
@@ -58,6 +59,7 @@ export const makeMutationStartPostgres = (
   sql: PgClient.PgClient,
   fence: WriterFenceService,
   events: MutationEventPostgres,
+  executionBuild?: ExecutionBuild,
 ): MutationStartPostgres => {
   // All events for a mutation belong to one intent. Discard terminal intents before ranking
   // their history, but apply the outcome predicate only to the newest event of each mutation.
@@ -98,6 +100,7 @@ export const makeMutationStartPostgres = (
       generation_account_id: string | null
       generation_maximum: string | null
       kill_state: string
+      reason: string | null
       maximum: string
       unresolved: boolean
     }>`
@@ -105,6 +108,7 @@ export const makeMutationStartPostgres = (
         authority.maximum,
         authority.effective,
         authority.kill_state,
+        authority.reason,
         authority.generation_hash,
         generation.maximum AS generation_maximum,
         generation.account_id AS generation_account_id,
@@ -292,6 +296,7 @@ export const makeMutationStartPostgres = (
         startStoreOperationFor(operation),
         decision.event,
         operation === MutationOperation.Submit,
+        decision.executionBuildAttribution,
       )
       if (decision.intentTransition !== undefined) yield* transitionSubmitStart(input, decision.intentTransition)
       return { event: decision.event, started: true } satisfies StartReceipt
@@ -318,6 +323,7 @@ export const makeMutationStartPostgres = (
         ...(closeOnly === true ? { closeOnly: true as const } : {}),
         ...(expiredEntryCancellation === undefined ? {} : { expiredEntryCancellation }),
         ...(protectionClose === undefined ? {} : { protectionProofId: protectionClose.proofId }),
+        ...(executionBuild === undefined ? {} : { executionBuild }),
       }),
     ).pipe(
       Effect.flatMap((input) =>

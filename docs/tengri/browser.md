@@ -57,8 +57,8 @@ its native tabs, history, address bar, cookies, JavaScript, forms, and downloads
 sandbox enabled. The display uses X11 at `:91`, resizes to the preview, and streams through
 [noVNC's RFB client](https://novnc.com/noVNC/docs/API.html). Mac Command shortcuts delivered to the preview map to
 Chromium's Linux Control shortcuts. The outer browser can reserve shortcuts such as Command-L; click the remote
-address bar to navigate. Text paste uses the browser's clipboard permission, and received text has an explicit copy
-control. The display does not forward audio.
+address bar to navigate. The preview forwards plain text from the browser's native paste event for the focused guest
+field. Received text has an explicit copy control. The display does not forward audio.
 
 ## Persistent installation
 

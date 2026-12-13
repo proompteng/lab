@@ -6,6 +6,7 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { canonicalHashV1Result } from '../hash'
 import { JevClient, JevClientLive, JevError } from './client'
 import { JevFailure, jevEndpoint } from './contract'
+import { entryCompletionFixture, entryEvaluationRequestFixture } from './entry-inference.test-support'
 import { requestFixture, responseFixture } from './test-support'
 
 const key = Redacted.make('test-secret-never-log')
@@ -88,6 +89,7 @@ describe('Jev inference transport', () => {
       calls += 1
       expect(url.toString()).toBe(jevEndpoint)
       expect(request.method).toBe('POST')
+      expect(request.headers['typesafe-danger-zone-images']).toBeUndefined()
       expect(request.headers['authorization']).toBe(`Bearer ${Redacted.value(key)}`)
       return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(JSON.stringify(responseFixture()))))
     })
@@ -114,6 +116,34 @@ describe('Jev inference transport', () => {
       run(JevClient.pipe(Effect.flatMap((client) => client.evaluate(input, 1000))), http),
     )
     expect(result.requestHash).toBe(Result.getOrThrow(canonicalHashV1Result(input)))
+  })
+
+  test('sends one image-enabled Jev 1.14.0 request for all Stage-2 judgments without Box questions', async () => {
+    const { handoff, jev } = entryCompletionFixture(entryEvaluationRequestFixture())
+    if (handoff.disposition.status !== 'READY' || jev.status !== 'RECEIVED')
+      throw new Error('Missing composite handoff')
+    const { jevRequest } = handoff.disposition
+    expect(
+      Object.values(jevRequest.questions)
+        .map((question) => question.type)
+        .toSorted(),
+    ).toEqual(['choice', 'noul', 'noul', 'noul', 'noul', 'score', 'score', 'score', 'score', 'score', 'score'])
+    let calls = 0
+    const http = HttpClient.make((request, url) => {
+      calls++
+      expect(url.toString()).toBe(jevEndpoint)
+      expect(request.headers['typesafe-danger-zone-images']).toBe('true')
+      expect(request.body._tag).toBe('Uint8Array')
+      if (request.body._tag === 'Uint8Array')
+        expect(JSON.parse(new TextDecoder().decode(request.body.body))).toEqual(jevRequest)
+      return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(JSON.stringify(jev.inference.response))))
+    })
+    const result = await Effect.runPromise(
+      run(JevClient.pipe(Effect.flatMap((client) => client.evaluate(jevRequest, 1000))), http),
+    )
+    expect(calls).toBe(1)
+    expect(result.response).toEqual(jev.inference.response)
+    expect(result.response.model).toBe('jev-1.14.0')
   })
 
   test.each([401, 422, 429, 529])('retains status %i without retry or alternate model', async (status) => {

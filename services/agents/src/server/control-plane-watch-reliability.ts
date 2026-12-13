@@ -1,6 +1,6 @@
-import { Context, Data, Effect, Layer } from 'effect'
+import { Data, Effect } from 'effect'
 
-import type { ControlPlaneWatchReliability } from './control-plane-status-contract'
+import type { ControlPlaneWatchReliability } from '@proompteng/agent-contracts'
 
 type EnvSource = Record<string, string | undefined>
 
@@ -40,7 +40,7 @@ export type ControlPlaneWatchReliabilityDependencies = {
   store?: WatchReliabilityStore
 }
 
-export type ControlPlaneWatchReliabilityService = {
+type ControlPlaneWatchReliabilityService = {
   recordEvent: (labels: Omit<WatchReliabilityLabels, 'reason'>) => Effect.Effect<void>
   recordError: (labels: WatchReliabilityLabels) => Effect.Effect<void>
   recordRestart: (labels: WatchReliabilityLabels) => Effect.Effect<void>
@@ -52,11 +52,6 @@ export class ControlPlaneWatchReliabilityError extends Data.TaggedError('Control
   readonly operation: string
   readonly message: string
 }> {}
-
-export class ControlPlaneWatchReliabilityApi extends Context.Service<
-  ControlPlaneWatchReliabilityApi,
-  ControlPlaneWatchReliabilityService
->()('ControlPlaneWatchReliabilityApi') {}
 
 const DEFAULT_WATCH_WINDOW_MINUTES = 15
 const DEFAULT_WATCH_STREAM_LIMIT = 20
@@ -277,11 +272,6 @@ export const createControlPlaneWatchReliabilityService = ({
     }),
   clear: () => Effect.sync(() => store.clear()),
 })
-
-export const ControlPlaneWatchReliabilityApiLive = Layer.succeed(
-  ControlPlaneWatchReliabilityApi,
-  createControlPlaneWatchReliabilityService(),
-)
 
 const defaultService = () => createControlPlaneWatchReliabilityService()
 

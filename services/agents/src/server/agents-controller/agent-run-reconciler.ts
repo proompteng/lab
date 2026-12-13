@@ -1,16 +1,23 @@
 import { asRecord, asString, readNested } from '../primitives'
+import {
+  durableJobReference,
+  isRetryableRestateDispatchError,
+  validateExecutionConfig,
+} from '../durable-agent-run/launch'
+import { isWorkspaceClaimBindingPendingError } from '../durable-agent-run/workspace'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
 import { type createKubernetesClient, isKubeConflict, RESOURCE_MAP } from '../kube-types'
 
 import { type Condition, upsertCondition } from './conditions'
 import { parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
+import { referencedImplementation } from './implementation-contract'
 import {
   buildRunSpecContext,
   getJobAcceptanceSpecHash,
   isJobOwnedByAgentRun,
   makeName,
-  renderProviderOutputArtifacts,
+  resolveRunOutputArtifacts,
   verifyJobConfigMaps,
 } from './job-runtime'
 import type { AgentsPrimitivesStoreRef } from './mutable-state'
@@ -26,7 +33,12 @@ import {
   validateProviderSecretEnvPolicy,
 } from './policy'
 import { extractProviderAwareJobFailure, isNonRetryableProviderFailure } from './provider-capacity'
-import { type AgentRunIndex, type RepoConcurrencyConfig, resolveRepoConcurrencyLimit } from './queue-state'
+import {
+  type AgentRunIndex,
+  type RepoConcurrencyConfig,
+  isUncappedAgent,
+  resolveRepoConcurrencyLimit,
+} from './queue-state'
 import {
   type ControllerRateState,
   type RateLimitBlock,
@@ -45,7 +57,7 @@ import {
   resolveRunRepository,
 } from './run-utils'
 import {
-  extractRunnerStatusFromJobPods,
+  observeJobRunner,
   mergeAgentRunArtifacts,
   parseRunnerTerminalStatus,
   runnerStatusForAgentRunStatus,
@@ -64,6 +76,7 @@ type ConcurrencyConfig = {
   perNamespace: number
   perAgent: number
   cluster: number
+  uncappedAgents: ReadonlySet<string>
   repoConcurrency: RepoConcurrencyConfig
 }
 
@@ -220,7 +233,8 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     const phase = asString(readNested(run, ['status', 'phase']))
     if (!idempotencyKey || !agentName || !isAgentRunTerminalPhase(phase) || !isAgentRunIdempotencyEnabled()) return
     const metadata = asRecord(run.metadata) ?? {}
-    if (metadata.deletionTimestamp || isAgentRunTemplate(metadata)) return
+    const agentRunUid = asString(metadata.uid)
+    if (!agentRunUid || metadata.deletionTimestamp || isAgentRunTemplate(metadata)) return
     const store = await getPrimitivesStore()
     if (!store) return
     try {
@@ -228,6 +242,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         namespace,
         agentName,
         idempotencyKey,
+        agentRunUid,
         terminalPhase: phase,
         terminalAt: asString(readNested(run, ['status', 'finishedAt'])),
       })
@@ -451,7 +466,10 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const job = await kube.get('job', jobName, namespace)
       if (job && isJobOwnedByAgentRun(job, agentRun)) {
         recoveredJob = job
-        runtimeRef = buildRuntimeRef('job', jobName, namespace, { uid: asString(readNested(job, ['metadata', 'uid'])) })
+        runtimeRef = buildRuntimeRef('job', jobName, namespace, {
+          uid: asString(readNested(job, ['metadata', 'uid'])),
+          ...durableJobReference(job),
+        })
       }
     }
 
@@ -529,7 +547,8 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
 
     const normalizedRepo = normalizeRepository(repository)
     const admission = runs.admission(namespace, name, agentName, normalizedRepo)
-    if (shouldSubmit && agentName && admission.runningAgent >= concurrency.perAgent) {
+    const checkConcurrency = shouldSubmit && !isUncappedAgent(concurrency.uncappedAgents, namespace, agentName)
+    if (checkConcurrency && agentName && admission.runningAgent >= concurrency.perAgent) {
       const message = `Agent ${agentName} reached concurrency limit`
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
@@ -543,7 +562,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     }
 
     const repoLimit = resolveRepoConcurrencyLimit(repository, concurrency.repoConcurrency)
-    if (shouldSubmit && repoLimit !== null) {
+    if (checkConcurrency && repoLimit !== null) {
       if (admission.runningRepo >= repoLimit) {
         const message = `Repository ${repository} reached concurrency limit`
         const updated = upsertCondition(conditions, {
@@ -558,7 +577,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       }
     }
 
-    if (shouldSubmit && admission.runningNamespace >= concurrency.perNamespace) {
+    if (checkConcurrency && admission.runningNamespace >= concurrency.perNamespace) {
       const message = `Namespace ${namespace} reached concurrency limit`
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
@@ -571,7 +590,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       return
     }
 
-    if (shouldSubmit && admission.runningCluster >= concurrency.cluster) {
+    if (checkConcurrency && admission.runningCluster >= concurrency.cluster) {
       const message = 'Cluster concurrency limit reached'
       const updated = upsertCondition(conditions, {
         type: 'Blocked',
@@ -668,6 +687,31 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         })
         logInvalidSpec('MissingRuntime', message)
         await setStatus(kube, agentRun, { observedGeneration, conditions: updated, phase: 'Failed' })
+        return
+      }
+
+      const rawWorkflowSteps = readNested(spec, ['workflow', 'steps'])
+      try {
+        validateExecutionConfig({
+          runtimeType,
+          runtimeConfig,
+          hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const updated = upsertCondition(conditions, {
+          type: 'InvalidSpec',
+          status: 'True',
+          reason: 'InvalidExecutionConfig',
+          message,
+        })
+        logInvalidSpec('InvalidExecutionConfig', message)
+        await setStatus(kube, agentRun, {
+          observedGeneration,
+          phase: 'Failed',
+          finishedAt: nowIso(),
+          conditions: updated,
+        })
         return
       }
 
@@ -902,7 +946,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         const implRefName = asString(readNested(spec, ['implementationSpecRef', 'name']))
         if (implRefName) {
           const impl = await kube.get(RESOURCE_MAP.ImplementationSpec, implRefName, namespace)
-          implResource = asRecord(impl?.spec) ?? null
+          implResource = referencedImplementation(impl)
         }
       }
 
@@ -1159,10 +1203,32 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const vcsContext = vcsResolution.context ?? null
       const vcsStatus = vcsResolution.status ?? undefined
       const resolvedParameters = applyVcsMetadataToParameters(parameters, vcsContext)
-      const declaredArtifacts = renderProviderOutputArtifacts(
-        asRecord(resolvedProvider.spec) ?? {},
-        buildRunSpecContext(agentRun, resolvedAgent, implResource, resolvedParameters, memory, vcsContext),
-      )
+      let declaredArtifacts: Array<Record<string, unknown>>
+      try {
+        declaredArtifacts = resolveRunOutputArtifacts(
+          asRecord(resolvedProvider.spec) ?? {},
+          buildRunSpecContext(agentRun, resolvedAgent, implResource, resolvedParameters, memory, vcsContext),
+          resolvedParameters,
+        ).declaredArtifacts
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const updated = upsertCondition(baseConditions, {
+          type: 'InvalidSpec',
+          status: 'True',
+          reason: 'InvalidOutputArtifacts',
+          message,
+        })
+        logInvalidSpec('InvalidOutputArtifacts', message)
+        await setStatus(kube, agentRun, {
+          observedGeneration,
+          phase: 'Failed',
+          finishedAt: nowIso(),
+          conditions: updated,
+          vcs: vcsStatus ?? undefined,
+          contract: contractStatus,
+        })
+        return
+      }
 
       const reservation = await reserveStart()
       if (!reservation.ok) return reservation.retryAt
@@ -1214,6 +1280,26 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       } catch (error) {
         reservation.release()
         const message = error instanceof Error ? error.message : String(error)
+        if (isRetryableRestateDispatchError(error) || isWorkspaceClaimBindingPendingError(error)) {
+          const reason = isWorkspaceClaimBindingPendingError(error)
+            ? 'WorkspaceBindingPending'
+            : 'RestateDispatchUnavailable'
+          const updated = upsertCondition(baseConditions, {
+            type: 'Blocked',
+            status: 'True',
+            reason,
+            message,
+          })
+          logBlocked(reason, message)
+          await setStatus(kube, agentRun, {
+            observedGeneration,
+            phase: 'Pending',
+            conditions: updated,
+            vcs: vcsStatus ?? undefined,
+            contract: contractStatus,
+          })
+          return Date.now() + 5_000
+        }
         const updated = upsertCondition(baseConditions, {
           type: 'Failed',
           status: 'True',
@@ -1434,9 +1520,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const jobStatus = asRecord(job.status) ?? {}
       const succeeded = Number(jobStatus.succeeded ?? 0)
       if (succeeded > 0 || isJobComplete(job)) {
-        const runnerStatus = jobName
-          ? await extractRunnerStatusFromJobPods(kube, jobNamespace, jobName, ['succeeded', 'failed', 'cancelled'])
-          : null
+        const runnerStatus = jobName ? (await observeJobRunner(kube, jobNamespace, jobName, 'Complete')).status : null
         const runnerOutcome = runnerStatus ? runnerStatusToTerminalOutcome(runnerStatus) : null
         const terminalPhase = runnerOutcome?.phase ?? 'Succeeded'
         const terminalReason = runnerOutcome?.reason ?? 'Completed'
@@ -1471,12 +1555,13 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         })
         await applyJobTtlAfterStatus(kube, job, jobNamespace, runtimeConfig)
       } else if (isJobFailed(job)) {
-        const runnerStatus = jobName
-          ? await extractRunnerStatusFromJobPods(kube, jobNamespace, jobName, ['failed', 'cancelled'])
-          : null
+        const { status: runnerStatus, podFailure } = jobName
+          ? await observeJobRunner(kube, jobNamespace, jobName, 'Failed')
+          : { status: null, podFailure: null }
         const runnerOutcome =
           runnerStatus && runnerStatus.status !== 'succeeded' ? runnerStatusToTerminalOutcome(runnerStatus) : null
         const failureDetail =
+          podFailure ??
           runnerOutcome ??
           (await extractProviderAwareJobFailure(kube, jobNamespace, jobName, job, {
             reason: 'JobFailed',
@@ -1484,12 +1569,12 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           }))
         const terminalMessage = failureDetail.message ?? `job ${asString(runtimeRef.name) ?? 'unknown'} failed`
         const updated = upsertCondition(conditions, {
-          type: runnerOutcome?.conditionType ?? 'Failed',
+          type: podFailure ? 'Failed' : (runnerOutcome?.conditionType ?? 'Failed'),
           status: 'True',
           reason: failureDetail.reason,
           message: terminalMessage,
         })
-        const terminalPhase = runnerOutcome?.phase ?? 'Failed'
+        const terminalPhase = podFailure ? 'Failed' : (runnerOutcome?.phase ?? 'Failed')
         const runnerArtifacts = runnerStatus ? runnerStatusOutputArtifacts(runnerStatus) : []
         logTerminalOutcome(terminalPhase, failureDetail.reason, terminalMessage)
         await setStatus(kube, agentRun, {

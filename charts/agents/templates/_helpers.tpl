@@ -186,6 +186,68 @@ url
 {{- join "," $namespaces -}}
 {{- end -}}
 
+{{- define "agents.memoryMcpNamespaces" -}}
+{{- if .Values.memoryMcpGateway.namespaces -}}
+{{- join "," .Values.memoryMcpGateway.namespaces -}}
+{{- else -}}
+{{- include "agents.controllerNamespaces" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "agents.additionalMcpGatewayRoles" -}}
+{{- range $namespace, $providers := .bindings }}
+{{- if ne $namespace $.gatewayNamespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.gateway }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get"]
+  - apiGroups: ["agents.proompteng.ai"]
+    resources: ["agentruns", "agents"]
+    verbs: ["get"]
+  - apiGroups: ["agents.proompteng.ai"]
+    resources: ["agentproviders"]
+    resourceNames: {{ keys $providers | sortAlpha | toJson }}
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.gateway }}
+  namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.gateway }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.gateway }}
+    namespace: {{ $.gatewayNamespace }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "agents.additionalMcpGatewayIngress" -}}
+{{- range $namespace, $providers := . }}
+- namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ $namespace }}
+  podSelector:
+    matchExpressions:
+      - key: agents.proompteng.ai/provider
+        operator: In
+        values: {{ keys $providers | sortAlpha | toJson }}
+{{- end }}
+{{- end }}
+
 {{- define "agents.supportingNamespaces" -}}
 {{- $namespaces := .Values.supportingController.namespaces | default (list) -}}
 {{- if or (not $namespaces) (eq (len $namespaces) 0) -}}

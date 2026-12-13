@@ -36,7 +36,7 @@ Bayn's `walStorage`. Adding `walStorage` is a separate, one-way CloudNativePG ch
 existing cluster. Preserve the old PGDATA PVCs and let the operator move WAL during its managed rollout. Storage
 class readiness alone does not establish commit latency, native decision timeliness or 99.9% reliability.
 
-References: [local-path v0.0.37 configuration](https://github.com/rancher/local-path-provisioner/tree/v0.0.37#configuration),
+References: [local-path v0.0.38 configuration](https://github.com/rancher/local-path-provisioner/tree/v0.0.38#configuration),
 [CloudNativePG WAL volumes](https://cloudnative-pg.io/docs/1.30/storage/#volume-for-wal),
 [required synchronous durability](https://cloudnative-pg.io/docs/1.30/replication/#data-durability-and-synchronous-replication).
 

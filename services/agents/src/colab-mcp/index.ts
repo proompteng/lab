@@ -1,16 +1,37 @@
-import { createMcpRunIdentityVerifier } from '../server/mcp-run-identity'
+import { createKubernetesClient } from '../server/kube-types'
+import { createMcpRunIdentityVerifier, resolveMcpRunnerBindings } from '../server/mcp-run-identity'
 import { COLAB_AUDIENCE, COLAB_GATEWAY_NAME, resolveColabGatewayConfig } from './config'
+import { createColabRuntimeReaper } from './expiry'
 import { createColabTokenProvider } from './oauth'
 import { COLAB_MAX_REQUEST_BYTES, createColabGatewayHandler } from './server'
 import { createColabUpstream } from './upstream'
 
 const config = resolveColabGatewayConfig()
 const tokens = createColabTokenProvider(config.adcPath)
+const upstream = createColabUpstream({ tokens, quotaProject: config.quotaProject })
+const kube = createKubernetesClient()
+const reaper = createColabRuntimeReaper(upstream, kube)
 const handle = createColabGatewayHandler({
-  verify: createMcpRunIdentityVerifier({ ...config, audience: COLAB_AUDIENCE }),
-  upstream: createColabUpstream({ tokens, quotaProject: config.quotaProject }),
+  verify: createMcpRunIdentityVerifier(
+    {
+      audience: COLAB_AUDIENCE,
+      runnerBindings: resolveMcpRunnerBindings(
+        config.namespace,
+        config.serviceAccountsByProvider,
+        config.additionalRunnerBindings,
+      ),
+    },
+    kube,
+  ),
+  rememberOwner: reaper.rememberOwner,
+  upstream,
   credentialsReady: tokens.credentialsReady,
   maxConcurrentRuntimes: config.maxConcurrentRuntimes,
+  rateLimits: {
+    createRuntimePerMinute: config.createRuntimePerMinute,
+    executeCodePerMinute: config.executeCodePerMinute,
+  },
+  audit: (event) => console.info(JSON.stringify({ component: COLAB_GATEWAY_NAME, ...event })),
 })
 const server = Bun.serve({
   port: config.port,
@@ -23,6 +44,26 @@ const server = Bun.serve({
 })
 console.info(`[${COLAB_GATEWAY_NAME}] listening on port ${server.port}`)
 
-const stop = () => void server.stop(false)
+const expiryAbort = new AbortController()
+let sweeping = false
+const expire = async () => {
+  if (sweeping || expiryAbort.signal.aborted) return
+  sweeping = true
+  try {
+    const reaped = await reaper.sweep(expiryAbort.signal)
+    if (reaped) console.info(JSON.stringify({ component: COLAB_GATEWAY_NAME, reapedRuntimes: reaped }))
+  } catch {
+    if (!expiryAbort.signal.aborted) console.warn(`[${COLAB_GATEWAY_NAME}] Colab runtime sweep incomplete`)
+  } finally {
+    sweeping = false
+  }
+}
+const sweep = setInterval(() => void expire(), 60_000)
+void expire()
+const stop = () => {
+  clearInterval(sweep)
+  expiryAbort.abort()
+  void server.stop(false)
+}
 process.once('SIGTERM', stop)
 process.once('SIGINT', stop)

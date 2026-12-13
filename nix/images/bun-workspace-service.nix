@@ -21,6 +21,7 @@
   env ? [ ],
   labels ? { },
   extraContents ? [ ],
+  runtimePathPrefix ? [ ],
   exposedPorts ? { },
   workingDir ? "/app",
   maxLayers ? 24,
@@ -283,7 +284,7 @@ let
     pkgs.busybox
     pkgs.coreutils
   ] ++ extraContents;
-  runtimePath = lib.makeBinPath runtimeTools;
+  runtimePath = lib.concatStringsSep ":" (runtimePathPrefix ++ [ (lib.makeBinPath runtimeTools) ]);
 in
 if returnRuntimeRoot then builtRuntimeRoot else pkgs.dockerTools.buildLayeredImage {
   name = "registry.ide-newton.ts.net/lab/${imageName}";

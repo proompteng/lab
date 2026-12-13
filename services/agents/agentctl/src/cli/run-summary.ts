@@ -2,6 +2,7 @@ import { Argument, Command, Flag } from 'effect/cli'
 import * as Effect from 'effect/Effect'
 import { resolveRunHeadBranch } from '../../../src/server/agents-controller/run-utils'
 import { asRecord, asString } from '../../../src/server/primitives'
+import type { ContainerState } from '../kube/resources'
 import { isTerminalPhase, readRunObservation, type RunObservation } from '../kube/runs'
 import { outputResource, readNestedValue } from '../runtime'
 import { TransportService } from '../transport'
@@ -243,7 +244,7 @@ export const parseRunLogs = (logs: string, status?: unknown, knownToken?: string
       } else {
         const isAgyRun =
           asString(terminal?.adapter) === 'agy-cli' ||
-          asString(terminal?.provider) === 'google' ||
+          asString(terminal?.provider) === 'agy-ultra' ||
           agyModel !== null ||
           agyResult !== null
         if (isAgyRun && candidates.length > 1) {
@@ -321,7 +322,7 @@ const summarize = (
   logs: string,
   status: unknown,
   knownToken?: string,
-  containerState?: { running?: { startedAt?: string }; terminated?: { startedAt?: string; finishedAt?: string } },
+  containerState?: ContainerState,
 ) => {
   const { run, name, agent, phase, observedPhase, node, head } = observation
   const parsed = parseRunLogs(logs, status, knownToken)

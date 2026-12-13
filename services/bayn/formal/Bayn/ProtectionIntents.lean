@@ -19,6 +19,7 @@ structure ProtectionOwner where
 structure ProtectionEntry where
   owner : ProtectionOwner
   dispatchable : Bool
+  short : Bool := false
   maximumQuantity : Int
   stop : Int
   stopLimit : Int
@@ -51,6 +52,7 @@ structure ProtectionIntentEvidence where
   expectedReplan : String
   side : String
   kind : String
+  short : Bool := false
   orderType : String
   timeInForce : String
   quantity : Int
@@ -78,13 +80,16 @@ def protectionClockAdmissible (entry : ProtectionEntry) (e : ProtectionIntentEvi
   e.expiresAt - e.decidedAt ≤ entry.maximumRiskTtl
 
 def protectionTermsAdmissible (entry : ProtectionEntry) (e : ProtectionIntentEvidence) : Prop :=
-  e.side = "SELL" ∧ 0 < e.quantity ∧ e.quantity ≤ entry.maximumQuantity ∧ e.stop = entry.stop ∧
-  if e.kind = "Oco" then
+  e.side = (if entry.short then "BUY" else "SELL") ∧ e.short = entry.short ∧
+  0 < e.quantity ∧ e.quantity ≤ entry.maximumQuantity ∧ e.stop = entry.stop ∧
+  if e.kind = "Oco" ∨ e.kind = "EquityShortOco" then
+    e.kind = (if entry.short then "EquityShortOco" else "Oco") ∧
     e.orderType = "LIMIT" ∧ e.timeInForce = "DAY" ∧ e.quantity % 1000000000 = 0 ∧
     entry.owner.symbol.toList.contains '/' = false ∧ e.limitPrice = entry.profit ∧
     e.stopLimit = entry.stopLimit ∧ e.profit = entry.profit
   else
-    e.kind = "StopLimit" ∧ e.orderType = "STOP_LIMIT" ∧
+    e.kind = (if entry.short then "EquityShortStopLimit" else "StopLimit") ∧
+    e.orderType = "STOP_LIMIT" ∧
     e.timeInForce = (if entry.owner.symbol.toList.contains '/' then "GTC" else "DAY") ∧
     e.limitPrice = entry.stopLimit
 
@@ -103,10 +108,24 @@ theorem admitted_protection_requires_approved_risk (entry : ProtectionEntry) (e 
 
 theorem admitted_protection_is_bounded_by_entry (entry : ProtectionEntry) (e : ProtectionIntentEvidence)
     (h : supportedProtectionIntent entry e) : 0 < e.quantity ∧ e.quantity ≤ entry.maximumQuantity :=
-  ⟨h.2.2.2.1, h.2.2.2.2.1⟩
+  ⟨h.2.2.2.2.1, h.2.2.2.2.2.1⟩
 
 theorem admitted_protection_preserves_sealed_stop (entry : ProtectionEntry) (e : ProtectionIntentEvidence)
-    (h : supportedProtectionIntent entry e) : e.stop = entry.stop := h.2.2.2.2.2.1
+    (h : supportedProtectionIntent entry e) : e.stop = entry.stop := h.2.2.2.2.2.2.1
+
+theorem admitted_short_protection_requires_buy_side (entry : ProtectionEntry) (e : ProtectionIntentEvidence)
+    (short : entry.short = true) (h : supportedProtectionIntent entry e) :
+    e.side = "BUY" ∧ e.short = true := by
+  have terms := h.2.2
+  simp only [protectionTermsAdmissible, short, ite_true] at terms
+  exact ⟨terms.1, terms.2.1⟩
+
+theorem admitted_long_protection_requires_sell_side (entry : ProtectionEntry) (e : ProtectionIntentEvidence)
+    (long : entry.short = false) (h : supportedProtectionIntent entry e) :
+    e.side = "SELL" ∧ e.short = false := by
+  have terms := h.2.2
+  simp only [protectionTermsAdmissible, long, Bool.false_eq_true, ite_false] at terms
+  exact ⟨terms.1, terms.2.1⟩
 
 theorem admitted_protection_has_fresh_reconciliation (entry : ProtectionEntry) (e : ProtectionIntentEvidence)
     (h : supportedProtectionIntent entry e) :
@@ -124,22 +143,24 @@ theorem admitted_protection_has_original_bounded_approval (entry : ProtectionEnt
   omega
 
 theorem admitted_oco_preserves_sealed_exit_prices (entry : ProtectionEntry) (e : ProtectionIntentEvidence)
-    (h : supportedProtectionIntent entry e) (kind : e.kind = "Oco") :
+    (h : supportedProtectionIntent entry e) (kind : e.kind = "Oco" ∨ e.kind = "EquityShortOco") :
     e.limitPrice = entry.profit ∧ e.stopLimit = entry.stopLimit ∧ e.profit = entry.profit := by
   have terms := h.2.2
   simp only [protectionTermsAdmissible, kind, ite_true] at terms
-  exact terms.2.2.2.2.2.2.2.2
+  rcases terms with ⟨_, _, _, _, _, _, _, _, _, _, hlim, hsl, hprof⟩
+  exact ⟨hlim, hsl, hprof⟩
 
 theorem admitted_crypto_stop_retains_gtc (entry : ProtectionEntry) (e : ProtectionIntentEvidence)
-    (h : supportedProtectionIntent entry e) (kind : e.kind ≠ "Oco")
+    (h : supportedProtectionIntent entry e) (kind : ¬(e.kind = "Oco" ∨ e.kind = "EquityShortOco"))
     (crypto : entry.owner.symbol.toList.contains '/' = true) : e.timeInForce = "GTC" := by
   have terms := h.2.2
   simp only [protectionTermsAdmissible, kind, ite_false, crypto, ite_true] at terms
-  exact terms.2.2.2.2.2.2.1
+  rcases terms with ⟨_, _, _, _, _, _, _, htif, _⟩
+  exact htif
 
 def reachableProtectionEntry : ProtectionEntry :=
   ⟨⟨"account", "cycle", "decision", "policy", "jev", "generation", "entry", "AAPL"⟩,
-    true, 2000000000, 90, 89, 110, 0, 1000, 5000⟩
+    true, false, 2000000000, 90, 89, 110, 0, 1000, 5000⟩
 
 def reachableProtectionIntent : ProtectionIntentEvidence := {
   owner := reachableProtectionEntry.owner,
@@ -149,13 +170,27 @@ def reachableProtectionIntent : ProtectionIntentEvidence := {
   reconciliationId := "reconciliation", expectedReconciliationId := "reconciliation",
   reconciliationHash := "reconciled", expectedReconciliationHash := "reconciled",
   reconciliationAccount := "account", reconciliationStatus := "EXACT", replan := "replan", expectedReplan := "replan",
-  side := "SELL", kind := "Oco", orderType := "LIMIT", timeInForce := "DAY", quantity := 2000000000,
+  side := "SELL", kind := "Oco", short := false, orderType := "LIMIT", timeInForce := "DAY", quantity := 2000000000,
   limitPrice := 110, stop := 90, stopLimit := 89, profit := 110,
   createdAt := 1, decidedAt := 2, expiresAt := 10, reconciledAt := 0
 }
 
 theorem independent_oco_has_reachable_success :
     supportedProtectionIntent reachableProtectionEntry reachableProtectionIntent := by decide
+
+theorem independent_short_oco_has_reachable_success :
+    supportedProtectionIntent
+      { reachableProtectionEntry with short := true, stop := 110, stopLimit := 111, profit := 90 }
+      { reachableProtectionIntent with
+        side := "BUY", kind := "EquityShortOco", short := true,
+        limitPrice := 90, stop := 110, stopLimit := 111, profit := 90 } := by decide
+
+theorem independent_short_stop_has_reachable_success :
+    supportedProtectionIntent
+      { reachableProtectionEntry with short := true, stop := 110, stopLimit := 111, profit := 90 }
+      { reachableProtectionIntent with
+        side := "BUY", kind := "EquityShortStopLimit", short := true,
+        orderType := "STOP_LIMIT", limitPrice := 111, stop := 110, stopLimit := 111, profit := 90 } := by decide
 
 theorem fractional_crypto_stop_has_reachable_success :
     let owner := { reachableProtectionEntry.owner with symbol := "BTC/USD" }

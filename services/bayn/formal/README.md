@@ -31,10 +31,19 @@ checksum-verified TLC, verifies deliberate faults are detected, and compares eve
 TypeScript. Both commands are mandatory in formal CI and before exact-revision image publication. Neither checker
 runs in the trading runtime. See the [TLA+ model boundaries and assumptions](tla/README.md#bounds-assumptions-and-limits).
 
-`check.sh` verifies the source and toolchain mounts are read-only inside the build sandbox, then builds the executable
-and every tracked model module, including roots outside the default target graph. It passes the retained export to
-pinned `lake check --from-export ... --paranoid` before the production conformance suite runs. Formal CI also runs the
-PostgreSQL handoff, recovery, and assessment suites against its isolated database.
+`check.sh` verifies the source and toolchain mounts are read-only inside the build sandbox, then builds `bayn-model`,
+`bayn-export` and every tracked model module, including roots outside the default target graph. CI caches the Lake
+build by architecture, toolchain digest, project pins and Lean sources, never the verdict. The native exporter
+regenerates the scope and proof stream on every run. Conformance starts once both are complete. Formal CI also runs
+the PostgreSQL handoff, recovery, and assessment suites against its isolated database.
+
+`check-kernels.sh` runs the six checks of [Lake 4.35.0's `--paranoid` mode](https://github.com/leanprover/lean4/blob/v4.35.0/src/lake/Lake/CLI/Check.lean)
+in two groups of three over the same file. `lake check --from-export` runs the default kernel and checks the axiom
+allowlist alongside Lean paranoid and Lean4Lean. Nanoda, con-leche and con-ron run together next. Each checker runs
+in its own sandbox and every exit status is required. On toolchain upgrades compare the commands, sandbox and
+Nanoda configuration with Lake's `bundledKernels` and `runExternalKernel` before updating the version guard.
+Fixtures compare native and interpreted exports and exercise both the parallel runner and stock `--paranoid`.
+
 Every tracked model module is included. `Export.lean` selects every logical declaration by its defining module, including
 private declarations and namespaces outside `Bayn`. The pinned exporter includes their complete transitive dependencies.
 Compiler-generated unsafe or partial implementations are recorded separately; their total logical definitions remain
@@ -43,11 +52,8 @@ implementation for the logical definition it implements.
 Selection affects roots only; the pinned exporter's dependency traversal is unchanged.
 Unreferenced theorems from imported libraries are not additional roots. The generated scope manifest records every
 selected declaration and module; regression fixtures exercise private roots, foreign namespaces, used dependencies,
-unrelated library axioms and rejection of an owned nonstandard axiom. All six checkers and the axiom allowlist remain
-mandatory. This separates the
-export from Lake's pipe transport, which stalled locally while the child was blocked writing stdout. Build/export
-and checker sandboxes retain read-only inputs, a writable build cache and no network. The exported environment is rechecked with the
-official kernel, its hardened allocator variant, Lean4Lean, Nanoda, con-leche and con-ron. All must accept. Con-leche
+unrelated library axioms and rejection of an owned nonstandard axiom. Keeping the export on disk avoids stalling
+on Lake's stdout pipe. All sandboxes disable networking; only build/export can write to the build cache. Con-leche
 has a machine-checked consistency proof; con-ron verifies a Rust implementation against its checking algorithm,
 providing a different compiler and runtime. Con-ron's proof still trusts the Aeneas translation and unverified driver.
 The complete suite also provides other checking implementations; these are offline build checks and add no trading
@@ -394,12 +400,14 @@ source instead of decompressing a maximum observation for every prior cycle. Man
 unbound blocked attempt before the original submission cutoff gets an immediate continuation. All successor
 admission and authority checks run again; the ended lease is never extended.
 
-`source_wait_reuse_preserves_authority_and_original_freshness` maps
-`canReuseSourceWaitReconciliation` in the recovery driver. The executable comparison covers all 256 combinations
-of exactness, accounting, generation/version identity, positions, unresolved mutations, pending orders and unknown
-orders across original freshness boundaries. `source_wait_cannot_reuse_at_original_freshness_boundary` excludes
-reuse at expiry. This proves the read predicate; serialized-driver regressions separately verify periodic refresh
-and discard after mutation, bound cycles and failures. Reuse never changes final submission authority.
+`source_wait_reuse_preserves_broker_cut_authority_and_original_freshness` maps `sourceWaitReconciliationVersion`
+and the recovery driver's current broker observation check. The executable comparison covers all 1,024 combinations
+of exactness, accounting, authority generation and version, broker cut and reconciliation identity, positions,
+unresolved mutations, pending orders, and unknown orders across original freshness boundaries.
+`source_wait_cannot_reuse_at_original_freshness_boundary` excludes reuse at expiry. PostgreSQL integration tests
+verify the current-cut predicates on real rows. Serialized-driver regressions exercise periodic refresh,
+discard after mutation, and preflight before decision work when the cut changes. Final submission checks its own
+mutation reservation and broker evidence.
 
 `source_window_wake_preserves_original_admission` covers a committed, source-excluded window with a known next
 signal time. `evaluateJevObservationFromSnapshot` retains the source failure and supplies that time from the consumed
@@ -666,3 +674,39 @@ six safety classes, proves missing evidence and known violations cannot pass, an
 Executable conformance covers every omitted class and each check status. PostgreSQL integration exercises the
 journals in real admission transactions, including concurrent authority writes, rollback, append-only rejection and
 historical receipt replay. These proofs do not authenticate provider receipts; that assumption is recorded in each audit.
+
+## Sequential statistics, multiplicative compounding, active strategies and meta-allocation
+
+- **Signed equity-short parity** (`Valuation.lean`, `NativeOrders.lean`, `ProtectionIntents.lean`, `Execution.lean`):
+  Extended valuation, protection terms, order groups, and conditional pricing realism to cover equity shorts using
+  ask-quoted ceiling liabilities (`signedMarkedValue`), BUY exit legs, and `EquityShortBracket`/`EquityShortOco` /
+  `EquityShortStopLimit` tags while explicitly forbidding short crypto positions (`short_crypto_cannot_be_marked`).
+- **Anytime-valid sequential statistics and FDR control** (`Bayn/SequentialConfidence.lean`, `BaynProbability.lean`,
+  `src/system-assessment/sequential-confidence.ts`, `conformance/sequential-confidence.test.ts`):
+  Proves conservative directed floor/ceil return quantization (`directed_quantization_sandwiches_exact`), integer-floor
+  supermartingale preservation (`step_e_value_conservative`, `discretized_e_process_dominated_by_continuous`), single-step
+  betting supermartingales (`betting_wealth_step_condExp_le`), Ville's anytime-valid inequality (`ville_anytime_valid_type_i_bound`),
+  global-filtration stopped e-value validity (`stopped_supermartingale_valid_e_value`), first-selection witness cumulative
+  Wang–Ramdas e-BH FDR control (`e_bh_fdr_control`, `first_selection_witness_fdr`), recursive cohort alpha-budget FDR
+  (`cohort_cumulative_fdp_le_sum`), convex e-value mixtures (`e_value_convex_mixture_valid`), Ramdas–Wang peak adjustment
+  (`adjusted_peak_squared_bound`), per-witness `W0` scale-invariant normalized e-BH (`e_bh_normalized_witness_scale_invariant`),
+  and heavy-tail rational Catoni e-factors (`catoni_rational_factor_condExp_le`).
+  Raw diagnostic peaks are separated by type from validated normalized `{ wealth, initialWealth }` selector e-values;
+  Page-CUSUM decay tracking provides an e-detector ARL guarantee rather than a lifetime Type-I error bound.
+- **Multiplicative compounding kernel and active strategy invariants** (`Bayn/CompoundingKernel.lean`,
+  `Bayn/ActiveStrategies.lean`, `BaynProbability.lean`, `src/compounding/kernel.ts`, `conformance/compounding.test.ts`):
+  Proves exact integer CPPI drawdown-barrier survival (`cppi_drawdown_barrier_guarantees_survival`,
+  `cppi_net_cost_reserved_survival`), quadratic Kelly optimality / half-Kelly efficiency / overbetting destruction,
+  certified cubic remainder log-growth bounds (`log_one_plus_quadratic_lower_bound`), capacity drag monotonicity,
+  marginal log-growth orthogonality, `etf-noise-area` breakout mutual exclusion / exact collar bounds / price-dependent
+  inward Alpaca tick-quantized stop-limit collar bounds across both sides of `$1.00`
+  (`noise_area_short_alpaca_quantized_collar_bounds`, `noise_area_long_alpaca_quantized_collar_bounds` — explicitly
+  recording that production inward tick rounding strictly enforces `maxCollarBps` while permitting `< 1` actual limit
+  tick underrun below `minCollarBps`, e.g., `49.0244 bps` on the `$103.49 / $1 ATR` fill) / budget conservation,
+  `macro-etf-core` deadband and SHY residual carry, and `protection-close-basis` signed exposure reduction without sign flip.
+- **Two-tier water-filling meta-allocator** (`Bayn/MetaAllocator.lean`, `src/compounding/meta-allocator.ts`,
+  `conformance/compounding.test.ts`):
+  Proves global capital conservation (`meta_allocation_conserves_capital`), portfolio-wide aggregate experiment budgeting
+  (`experiment_allocation_respects_aggregate_budget`), kill/decay zeroing, per-sleeve caps, iterative water-filling
+  without capital stranding, and log-gradient score floors. All outputs are strictly advisory sizing evidence and never
+  grant broker or live capital authority.

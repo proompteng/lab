@@ -254,11 +254,12 @@ export function ReadyDesktop({
   user: TengriUser
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null)
-  const desktopRef = useRef<HTMLElement | null>(null)
+  const desktopRef = useRef<HTMLDivElement | null>(null)
   const desktopViewportRef = useRef<Bounds>({ x: 0, y: 0, width: 1_280, height: 760 })
   const [windowState, dispatch] = useReducer(windowReducer, desktopViewportRef.current, (viewport) =>
     initialWindowState(viewport, ['finder', 'tengri']),
   )
+  const focusDesktopWindow = useCallback((id: string) => dispatch({ type: 'focus', id }), [])
   const [busyAction, setBusyAction] = useState<'delete' | 'sign-out' | 'sleep' | null>(null)
   useEffect(() => {
     if (busyAction !== null) return
@@ -820,30 +821,30 @@ export function ReadyDesktop({
 
   if (!layoutReady) {
     return (
-      <main
-        ref={desktopRef}
-        data-tengri-desktop
-        className="font-geist relative h-[var(--tengri-viewport-height,100dvh)] min-h-0 w-screen overflow-hidden bg-[#142849] text-white"
-      >
-        <DesktopWallpaper />
-        <div ref={stageRef} className="absolute inset-x-0 top-[30px] bottom-0 grid place-items-center">
-          <p className="flex items-center gap-2 text-sm text-white/62" role="status">
-            <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
-            Restoring desktop…
-          </p>
-        </div>
-      </main>
+      <div className="contents" ref={desktopRef}>
+        <main
+          data-tengri-desktop
+          className="font-geist relative h-[var(--tengri-viewport-height,100dvh)] min-h-0 w-screen overflow-hidden bg-[#161827] text-white"
+        >
+          <DesktopWallpaper />
+          <div ref={stageRef} className="absolute inset-x-0 top-[30px] bottom-0 grid place-items-center">
+            <p className="flex items-center gap-2 text-sm text-white/62" role="status">
+              <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+              Restoring desktop…
+            </p>
+          </div>
+        </main>
+      </div>
     )
   }
 
   return (
-    <>
+    <div className="contents" ref={desktopRef}>
       <main
-        ref={desktopRef}
         data-tengri-desktop
         aria-hidden={confirmOpen || spotlightOpen || undefined}
         inert={confirmOpen || spotlightOpen || undefined}
-        className="tengri-theme font-geist relative isolate h-[var(--tengri-viewport-height,100dvh)] min-h-0 w-screen overflow-clip bg-[#142849] text-white selection:bg-[#78a9ff]/35"
+        className="tengri-theme font-geist relative isolate h-[var(--tengri-viewport-height,100dvh)] min-h-0 w-screen overflow-clip bg-[#161827] text-white selection:bg-[#78a9ff]/35"
       >
         <DesktopWallpaper />
         <MenuBar
@@ -910,7 +911,14 @@ export function ReadyDesktop({
                   previewGatewayOrigin={previewGatewayOrigin}
                 />
               ) : desktopWindow.app === 'tengri' ? (
-                <MemoizedAgentChat active={desktopWindow.id === windowState.activeWindowId} agentId={agent.id} />
+                <MemoizedAgentChat
+                  desktopId={desktopId}
+                  active={desktopWindow.id === windowState.activeWindowId}
+                  agentId={agent.id}
+                  previewGatewayOrigin={previewGatewayOrigin}
+                  windowId={desktopWindow.id}
+                  onFocus={focusDesktopWindow}
+                />
               ) : desktopWindow.app === 'code' ? (
                 <MemoizedCodeEditor
                   key={JSON.stringify([user.id, agent.id, agent.createdAt])}
@@ -921,7 +929,7 @@ export function ReadyDesktop({
                   registerGuard={registerCodeGuard}
                   lifecycleBusy={busyAction !== null}
                   previewGatewayOrigin={previewGatewayOrigin}
-                  onFocus={(id) => dispatch({ type: 'focus', id })}
+                  onFocus={focusDesktopWindow}
                   onDirtyChange={handleCodeDirtyChange}
                   request={codeRequest?.targetWindowId === desktopWindow.id ? codeRequest : null}
                   windowId={desktopWindow.id}
@@ -987,14 +995,14 @@ export function ReadyDesktop({
 
       <ConfirmationDialog
         busy={busyAction === 'delete'}
-        description="This permanently removes the microVM and its persistent workspace, including files and Codex state. This cannot be undone."
+        description="This permanently deletes the workspace, including its files, chats and published apps. This cannot be undone."
         error={error}
         onCancel={() => setConfirmOpen(false)}
         onConfirm={() => void mutate('delete-agent')}
         open={confirmOpen}
         title={`Delete “${agent.displayName}”?`}
       />
-    </>
+    </div>
   )
 }
 
@@ -1022,7 +1030,7 @@ function LifecycleTransitionScreen({
         : 'Tengri is closing this authenticated desktop session.'
 
   return (
-    <main className="font-geist relative grid h-[100dvh] min-h-[520px] w-screen place-items-center overflow-hidden bg-[#142849] px-5 text-white">
+    <main className="font-geist relative grid h-[100dvh] min-h-[520px] w-screen place-items-center overflow-hidden bg-[#161827] px-5 text-white">
       <DesktopWallpaper />
       <header className="absolute inset-x-0 top-0 z-20 flex h-[30px] items-center border-b border-white/10 bg-[rgba(16,20,31,0.5)] px-4 text-xs font-semibold text-white/90 backdrop-blur-2xl">
         <span className="mr-2">
@@ -1059,7 +1067,7 @@ function DesktopWallpaper() {
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute inset-0 bg-[#142849] bg-[url('/tengri/wallpaper.webp')] bg-cover bg-center"
+      className="pointer-events-none absolute inset-0 bg-[#161827] bg-[url('/tengri/wallpaper.webp')] bg-cover bg-center"
     />
   )
 }

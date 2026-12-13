@@ -8,7 +8,11 @@ resources:
   - tailscale-ingress.yaml
   - server-upgrade-backup.yaml
   - auto-ontology-db-networkpolicy.yaml
+  - glitchtip-audit-ro-db-sealedsecret.yaml
   - glitchtip-audit-views-job.yaml
+  - auto-ontology-public-ca.yaml
+  - glitchtip-oidc-sealedsecret.yaml
+  - glitchtip-oidc-bootstrap-job.yaml
 
 configMapGenerator:
   - name: glitchtip-scheduler-health
@@ -57,9 +61,21 @@ patches:
           volumeSnapshot:
             className: rook-ceph-block
             snapshotOwnerReference: backup
+        resources:
+          requests:
+            cpu: 100m
+            memory: 512Mi
+          limits:
+            memory: 2Gi
         postgresql:
           parameters:
+            shared_buffers: 512MB
+            effective_cache_size: 1536MB
             wal_buffers: 16MB
+            wal_compression: lz4
+            max_wal_size: 2GB
+            checkpoint_timeout: 15min
+            checkpoint_completion_target: "0.9"
   - target:
       kind: Job
       name: glitchtip-migrate

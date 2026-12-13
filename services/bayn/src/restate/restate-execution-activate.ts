@@ -8,7 +8,7 @@ import { embeddedBuildMetadata } from '../build'
 import { executionControllerConfig } from '../composition/native-execution-runtime'
 import {
   decodeExecutionControllerState,
-  executionControllerSuccessorPassCompleted,
+  executionDeploymentProgress,
   type ExecutionControllerState,
 } from '../execution/controller'
 import { sha256 } from '../hash'
@@ -111,13 +111,14 @@ export const verifyRestateExecutionActivation = (
     )
   }
   const state = decoded.success
-  return executionControllerSuccessorPassCompleted(state, {
+  const progress = executionDeploymentProgress(state, {
     epoch: state.epoch,
     firstSequence: state.initialSequence,
     planHash: config.planHash,
     sourceRevision: config.sourceRevision,
   })
-    ? Result.succeed(state)
+  return progress._tag === 'Completed'
+    ? Result.succeed(progress.state)
     : Result.fail(
         new RestateExecutionActivationError({
           operation: 'verify',

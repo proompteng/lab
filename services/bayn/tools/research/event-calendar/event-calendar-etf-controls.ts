@@ -1,4 +1,4 @@
-import { etfs, mix, trialId } from '@/tools/etf-canary-macro-protocol'
+import { etfs, mix } from '@/tools/etf-canary-macro-protocol'
 import { marks, replay as replayCanary } from '@/tools/etf-canary-macro-replay'
 import { features, targets } from '@/tools/etf-canary-macro-signals'
 import { baskets, capital, createReplay, type Day, netAt, prepare, splits } from '@/tools/noise-area-study-replay'
@@ -8,13 +8,9 @@ import { sum, wealth } from '@/tools/research-lib/statistics'
 import { assets, type Session } from '@/tools/vol-regime-carry-data'
 import { replay as replayCarry } from '@/tools/vol-regime-carry-replay'
 import { signalModel, type Trial } from '@/tools/vol-regime-carry-signals'
-import type { DailyReturn } from '@/tools/research/event-calendar/event-calendar-etf-replay'
 
 const f4 = { family: 'F4', cadence: 42, power: 1, credit: 'LQD', mix: 'parity' } satisfies Trial
-export const controlIds = { SPY: 'buy-and-hold', F4: 'F4-42-1-LQD-parity', O1: trialId(mix), B0: base.id }
-const controlOrder = ['SPY', 'F4', 'O1', 'B0'] as const
-export type Control = (typeof controlOrder)[number]
-export const controls = controlOrder
+type Control = 'B0' | 'F4' | 'O1'
 
 // Independent published control oracles, in Train / Validation / Holdout / Full order.
 const b0Dollars = [
@@ -41,7 +37,7 @@ export const prepareControls = (daily: readonly Session[], intraday: readonly Da
   const check = (
     id: Control,
     references: readonly (readonly [number, readonly number[]])[],
-    path: (cost: number) => readonly DailyReturn[],
+    path: (cost: number) => readonly { readonly net: number }[],
     aggregate: (returns: readonly number[]) => number,
     tolerance: number,
   ) =>

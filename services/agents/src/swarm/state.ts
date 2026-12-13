@@ -62,25 +62,6 @@ export const workspaceClaim = (swarm: SwarmKey, member: string) =>
     .digest('hex')
     .slice(0, 24)}`
 
-export const transition = (member: Member, state: Member['state']) => {
-  if (member.state !== state) member.stateSince = nowIso()
-  member.state = state
-  if (state !== 'waiting') delete member.wait
-}
-
-export const schedule = (member: Member, through: string) => {
-  member.attempt += 1
-  member.run = {
-    name: `${member.workspaceClaim}-${member.attempt}`,
-    nonce: crypto.randomUUID(),
-    provider: member.provider,
-    activatedThrough: through,
-  }
-  delete member.replace
-  delete member.pendingSteer
-  transition(member, 'working')
-}
-
 export const mentionsOf = (value: string) => [
   ...new Set(
     [...value.matchAll(/(?<!\[REDACTED\])(?<![a-zA-Z0-9_@.+/-])@([a-z0-9][a-z0-9_-]{0,23})(?![a-zA-Z0-9_-])/g)].map(

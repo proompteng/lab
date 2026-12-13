@@ -70,7 +70,6 @@ smcrakp.properties
 **/_generated/
 !argocd/applications/*/generated/**
 !packages/backend/convex/_generated/
-!services/jangar/convex/_generated/
 argocd/applications/*/charts/
 argocd/applications/**/charts/
 

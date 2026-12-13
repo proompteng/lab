@@ -68,6 +68,9 @@ spec:
             - name: opencode
               containerPort: 3129
               protocol: TCP
+            - name: jev-replay
+              containerPort: 3131
+              protocol: TCP
           resources:
             requests:
               cpu: 25m
@@ -159,6 +162,10 @@ spec:
     - name: opencode
       port: 3129
       targetPort: opencode
+      protocol: TCP
+    - name: jev-replay
+      port: 3131
+      targetPort: jev-replay
       protocol: TCP
 ---
 apiVersion: policy/v1

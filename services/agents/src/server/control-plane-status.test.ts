@@ -8,7 +8,7 @@ import {
 } from './control-plane-status'
 import type { GrpcStatus } from './control-plane-grpc'
 import type { ControlPlaneRuntimeEvidence } from './control-plane-runtime-evidence'
-import type { ControlPlaneWatchReliability } from './control-plane-status-contract'
+import type { ControlPlaneWatchReliability } from '@proompteng/agent-contracts'
 
 const now = new Date('2026-05-19T12:00:00.000Z')
 

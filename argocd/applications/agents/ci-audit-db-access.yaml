@@ -1,0 +1,101 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ci-audit-db-access
+  namespace: agents
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  ttlSecondsAfterFinished: 3600
+  activeDeadlineSeconds: 300
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ci-audit-db-access
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 26
+        runAsGroup: 26
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: grant-ci-audit-access
+          image: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
+          env:
+            - name: PGHOST
+              value: agents-db-next-rw.agents.svc.cluster.local
+            - name: PGDATABASE
+              value: agents
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: agents-db-app
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: agents-db-app
+                  key: password
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGSSLROOTCERT
+              value: /etc/postgres-ca/ca.crt
+            - name: PGCONNECT_TIMEOUT
+              value: "5"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: postgres-ca
+              mountPath: /etc/postgres-ca
+              readOnly: true
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              exec psql --no-psqlrc --no-password --set=ON_ERROR_STOP=1 --set=VERBOSITY=terse <<'SQL'
+              BEGIN;
+              SET LOCAL search_path = pg_catalog;
+              SET LOCAL lock_timeout = '5s';
+              SET LOCAL statement_timeout = '30s';
+              DO $check$
+              BEGIN
+                IF current_database() <> 'agents' OR current_user <> 'agents' OR pg_is_in_recovery() THEN
+                  RAISE EXCEPTION 'Run as the Agents owner on the primary';
+                END IF;
+                IF NOT EXISTS (
+                  SELECT 1 FROM pg_roles
+                  WHERE rolname = 'ci_audit_writer' AND rolcanlogin
+                    AND NOT (rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+                    AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid)
+                ) THEN
+                  RAISE EXCEPTION 'The scoped CNPG writer is not ready';
+                END IF;
+              END;
+              $check$;
+              GRANT USAGE ON SCHEMA ci_audit TO ci_audit_writer, agents_audit_ro;
+              GRANT SELECT, INSERT, UPDATE, DELETE ON
+                ci_audit.workflow_runs, ci_audit.job_runs, ci_audit.failure_clusters TO ci_audit_writer;
+              GRANT SELECT ON
+                ci_audit.workflow_runs, ci_audit.job_runs, ci_audit.failure_clusters TO agents_audit_ro;
+              COMMIT;
+              SQL
+      volumes:
+        - name: postgres-ca
+          secret:
+            secretName: agents-db-next-ca
+            items:
+              - key: ca.crt
+                path: ca.crt

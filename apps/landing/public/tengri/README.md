@@ -1,11 +1,12 @@
 # Desktop wallpaper
 
-`wallpaper.webp` is the dark image (frame 1) from Apple's **Big Sur Graphic** desktop picture. The original artwork is
-copyright Apple Inc. The asset is bundled locally; the desktop does not contact a wallpaper service.
+The desktop ships a local copy of the dark **macOS Golden Gate** wallpaper. The artwork is
+copyright Apple Inc. Loading the desktop never contacts the source site.
 
-- Catalog: <https://mesu.apple.com/assets/macos/com_apple_MobileAsset_DesktopPicture/com_apple_MobileAsset_DesktopPicture.xml>
-- Original archive: <https://updates.cdn-apple.com/2025/mobileassets/072-29818/74AF556A-DC02-429B-894B-23AB61E2A5F9/com_apple_MobileAsset_DesktopPicture/2d33861f84f21757db8d5cc656ae09b1143a2c73.zip>
-- Retrieved September 5, 2026. Extracted `AssetData/Big Sur Graphic.heic` with macOS ImageIO, selected its dark frame,
-  converted to sRGB, and encoded at 3200 × 3200 as WebP quality 90 with Sharp. No artwork was redrawn.
+- [Artwork and source notes](https://basicappleguy.com/haberdashery/macosgoldengate) identify the macOS 27 beta 1 extraction.
+- [Original 6016 × 4147 PNG](https://basicappleguy.com/s/Golden_Dark_6k.png) retrieved December 13, 2026.
+  SHA-256 `f08677f5d6937874ce869f706457189a34815e507d34b8e7372555f930af4924`.
+- Sharp encoded `wallpaper.webp` in sRGB at 3200 × 2206 with the original aspect ratio, WebP quality 92 and effort 6.
+  SHA-256 `e48c162500db0cdfaecf9e7e9215211366b8582417da7c3ae3e5743e27554407`.
 
 Application icon sources are documented in [icons/README.md](icons/README.md).

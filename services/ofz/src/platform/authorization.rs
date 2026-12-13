@@ -442,7 +442,7 @@ pub async fn check(
     receipt.platform_request_hash = request.request_hash.clone();
     let recorded = if initial.allowed {
         database
-            .observation_audit(&receipt, &target, &request.audit_receipt_id)
+            .observation_audit(&receipt, &target, &request.audit_receipt_id, true)
             .await?
     } else {
         database.audit(&receipt, &target).await?;

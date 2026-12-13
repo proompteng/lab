@@ -121,19 +121,16 @@ spec:
                 WHERE NOT p.is_deleted
                 GROUP BY a.project_id, a.date;
 
-                CREATE OR REPLACE VIEW glitchtip_audit.release_activity AS
-                SELECT date_trunc('hour', r.released, 'UTC') AS release_hour, COUNT(*) AS releases
-                FROM public.releases_release AS r
-                WHERE r.released IS NOT NULL
-                GROUP BY 1;
+                DROP VIEW IF EXISTS glitchtip_audit.project_release_activity;
+                DROP VIEW IF EXISTS glitchtip_audit.release_activity;
 
-                CREATE OR REPLACE VIEW glitchtip_audit.project_release_activity AS
-                SELECT rp.project_id, date_trunc('hour', r.released, 'UTC') AS release_hour, COUNT(*) AS releases
+                CREATE OR REPLACE VIEW glitchtip_audit.project_release_revisions AS
+                SELECT rp.project_id, r.id AS release_id, right(r.version, 40) AS source_revision,
+                  date_trunc('hour', r.created, 'UTC') AS first_recorded_hour
                 FROM public.releases_release_projects AS rp
                 JOIN public.releases_release AS r ON r.id = rp.release_id
                 JOIN public.projects_project AS p ON p.id = rp.project_id AND p.organization_id = r.organization_id
-                WHERE r.released IS NOT NULL AND NOT p.is_deleted
-                GROUP BY rp.project_id, 2;
+                WHERE NOT p.is_deleted AND r.version ~ '^([a-zA-Z0-9._-]+@)?[0-9a-f]{40}$';
 
                 -- The database owner keeps access; revoking from only the audit role would leave PUBLIC defaults.
                 REVOKE CREATE, TEMPORARY ON DATABASE glitchtip FROM PUBLIC, glitchtip_audit_ro;
@@ -154,7 +151,7 @@ spec:
                 GRANT USAGE ON SCHEMA glitchtip_audit TO glitchtip_audit_ro;
                 GRANT SELECT ON glitchtip_audit.project_issue_counts, glitchtip_audit.unresolved_issue_aging,
                   glitchtip_audit.issue_hourly_events, glitchtip_audit.project_hourly_errors,
-                  glitchtip_audit.release_activity, glitchtip_audit.project_release_activity TO glitchtip_audit_ro;
+                  glitchtip_audit.project_release_revisions TO glitchtip_audit_ro;
               END;
               $audit$;
               SQL

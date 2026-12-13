@@ -1,16 +1,45 @@
 import { AuthorizationV1Api, type V1ResourceAttributes } from '@kubernetes/client-node'
 
-import { STEERING_AUDIENCE } from '../../steering/schema'
+import { STEERING_AUDIENCE, steeringNamespaceSchema, steeringRunNameSchema } from '../../steering/schema'
 import { createKubernetesTokenReviewer, type TokenReviewIdentity } from '../../linear-mcp/identity'
 import { SteeringError, type RunIdentity, type SteeringTarget } from '../../steering/store'
 import { getNativeKubeClients, type KubernetesClient } from '../kube-types'
 import { makeApiClientWithTransport, shouldUseBunKubernetesTransport } from '../kubernetes-bun-transport'
 import { asRecord, asString, readNested } from '../primitives'
 
+export const steeringTarget = (name: unknown, namespace: unknown): SteeringTarget => {
+  const parsedName = steeringRunNameSchema.safeParse(name)
+  const parsedNamespace = steeringNamespaceSchema.safeParse(namespace ?? process.env.AGENTS_NAMESPACE ?? 'agents')
+  if (!parsedName.success || !parsedNamespace.success)
+    throw new SteeringError(400, 'Invalid AgentRun name or namespace')
+  return { name: parsedName.data, namespace: parsedNamespace.data }
+}
+
 export const steeringBearer = (request: Request) => {
   const token = /^Bearer ([^\s]+)$/i.exec(request.headers.get('authorization') ?? '')?.[1]
   if (!token || token.length > 16_384) throw new SteeringError(401, 'Steering bearer token required')
   return token
+}
+
+export const parseBoundedContentLength = (
+  request: Request,
+  maxBytes: number,
+  tooLargeMessage: string,
+  invalidMessage = 'Invalid Content-Length header',
+): number | null => {
+  const raw = request.headers.get('content-length')
+  if (raw === null) return null
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    void request.body?.cancel().catch(() => undefined)
+    throw new SteeringError(400, invalidMessage)
+  }
+  const bytes = Number(trimmed)
+  if (!Number.isSafeInteger(bytes) || bytes > maxBytes) {
+    void request.body?.cancel().catch(() => undefined)
+    throw new SteeringError(413, tooLargeMessage)
+  }
+  return bytes
 }
 
 type Run = {

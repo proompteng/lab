@@ -9,7 +9,7 @@ resources:
 helmCharts:
   - name: base
     repo: https://blob.istio.io/istio-release/charts
-    version: 1.32.0
+    version: 1.32.1
     releaseName: istio-base
     namespace: istio-system
     includeCRDs: true
@@ -17,7 +17,7 @@ helmCharts:
       defaultRevision: default
   - name: istiod
     repo: https://blob.istio.io/istio-release/charts
-    version: 1.32.0
+    version: 1.32.1
     releaseName: istiod
     namespace: istio-system
     valuesInline:
@@ -43,6 +43,6 @@ helmCharts:
                     readOnly: true
   - name: cni
     repo: https://blob.istio.io/istio-release/charts
-    version: 1.32.0
+    version: 1.32.1
     releaseName: istio-cni
     namespace: istio-system

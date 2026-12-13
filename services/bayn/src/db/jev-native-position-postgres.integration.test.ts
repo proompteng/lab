@@ -508,7 +508,7 @@ describeNativeJevPostgres((postgres) => {
       await postgres.runtime.runPromise(
         Effect.gen(function* () {
           const { portfolio, managed } = yield* seedManagedPosition(
-            reason === JevExitReason.MaximumHold ? { heldMinutes: 15 } : {},
+            reason === JevExitReason.MaximumHold ? { heldMinutes: fixture.protocol.maximumHoldingMinutes } : {},
           )
           const cycle = Option.getOrThrow(yield* (yield* CycleStore).read(nativeInput.cycleId))
           const target = yield* evaluateJevPositionManagement({

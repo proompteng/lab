@@ -24,7 +24,7 @@ AutoResearch prompts and metadata are now driven by environment variables so you
 - `AUTO_RESEARCH_OPERATOR_GUIDANCE` – Fallback guidance appended when the caller omits `user_prompt`.
 - `AUTO_RESEARCH_DEFAULT_GOALS` – Newline-separated numbered goals inserted below the GOALS heading.
 
-Update the Graf Knative service (for example via `bun packages/scripts/src/graf/deploy-service.ts`) anytime these values change so the running service picks them up. Coordinate with Graf deploy owners before switching stage/stream labels that instrumentation or dashboards depend on.
+Coordinate with Graf deploy owners before switching stage/stream labels that instrumentation or dashboards depend on.
 
 ## Architecture Overview
 

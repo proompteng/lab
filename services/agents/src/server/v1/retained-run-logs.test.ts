@@ -180,4 +180,334 @@ describe('retained runner log transport', () => {
     expect(response.status).toBe(502)
     expect(await response.json()).toMatchObject({ error: 'retained log response exceeds its byte budget' })
   })
+
+  it('reads a verified controller-retained scoped runner-log for a credential-free run after Pod deletion', async () => {
+    const f = fixture()
+    const key = 'agentruns/agents/run-1/uid-1/logs/runner.log'
+    const url = `s3://agents-artifacts/${key}`
+    const sha256 = createHash('sha256').update('{"event":"last"}\n').digest('hex')
+    const deps = {
+      ...f.deps,
+      storeFactory: () => ({
+        ready: Promise.resolve(),
+        close: f.close,
+        getAgentRunByExternalRunId: async () => ({
+          id: 'record-cred-free',
+          agentName: 'agy-ultra',
+          deliveryId: 'delivery-cred-free',
+          provider: 'job',
+          status: 'Succeeded',
+          externalRunId: 'run-1',
+          payload: {
+            request: { namespace: 'agents' },
+            resource: {
+              metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
+              spec: {
+                parameters: {
+                  outputArtifacts: JSON.stringify([
+                    { name: 'runner-log', path: '/workspace/.agent/runner.log', key: 'logs/runner.log' },
+                  ]),
+                },
+              },
+              status: {
+                artifacts: [
+                  { name: 'runner-log', path: '/workspace/.agent/runner.log', key },
+                  { name: 'runner-log', path: '/workspace/.agent/runner.log', key, url },
+                ],
+                runner: {
+                  status: 'succeeded',
+                  telemetry: { podName: 'run-1-job-pod' },
+                  artifacts: {
+                    outputArtifacts: [
+                      {
+                        name: 'runner-log',
+                        path: '/workspace/.agent/runner.log',
+                        key,
+                        url,
+                        sha256,
+                        bytes: 17,
+                        verifiedReadback: true,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        }),
+      }),
+    }
+
+    const response = await getAgentRunLogsHandler(
+      new Request('http://test/v1/control-plane/logs?name=run-1&namespace=agents&tailLines=1'),
+      deps,
+    )
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      source: 'artifact',
+      logs: '{"event":"last"}\n',
+      truncated: true,
+      pod: 'run-1-job-pod',
+      artifact: { name: 'runner-log', key, url },
+    })
+    expect(f.kube.get).toHaveBeenCalledWith('secret', 'agents-artifacts', 'agents')
+    expect(requests).toEqual([
+      {
+        path: `/agents-artifacts/${key}`,
+        authorization: expect.stringContaining('AWS4-HMAC-SHA256 Credential=test-access/'),
+        range: 'bytes=-524288',
+      },
+    ])
+    expect(f.kube.logs).not.toHaveBeenCalled()
+  })
+
+  it('rejects unverified declared keys, unknown/mismatched keys, cross-run keys, and out-of-scope namespaces for credential-free runs without reading credentials or S3', async () => {
+    const sha256 = createHash('sha256').update('log').digest('hex')
+    const validKey = 'agentruns/agents/run-1/uid-1/logs/runner.log'
+    const cases: Array<{
+      label: string
+      expectedStatus: number
+      namespace?: string
+      env?: NodeJS.ProcessEnv
+      resource: Record<string, unknown>
+    }> = [
+      {
+        label: 'declared runner-result key only (unverified)',
+        expectedStatus: 404,
+        resource: {
+          metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
+          spec: {
+            parameters: {
+              outputArtifacts: JSON.stringify([
+                { name: 'runner-result', path: '/workspace/.agent/result.json', key: 'result.json' },
+              ]),
+            },
+          },
+          status: {
+            artifacts: [
+              {
+                name: 'runner-result',
+                path: '/workspace/.agent/result.json',
+                key: 'agentruns/agents/run-1/uid-1/result.json',
+              },
+            ],
+            runner: { telemetry: { podName: 'run-1-job-pod' } },
+          },
+        },
+      },
+      {
+        label: 'declared runner-log key without url or verified receipt',
+        expectedStatus: 404,
+        resource: {
+          metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
+          spec: {
+            parameters: {
+              outputArtifacts: JSON.stringify([
+                { name: 'runner-log', path: '/workspace/.agent/runner.log', key: 'logs/runner.log' },
+              ]),
+            },
+          },
+          status: {
+            artifacts: [{ name: 'runner-log', path: '/workspace/.agent/runner.log', key: validKey }],
+            runner: { telemetry: { podName: 'run-1-job-pod' } },
+          },
+        },
+      },
+      {
+        label: 'observed runner-log url without verifiedReadback receipt',
+        expectedStatus: 502,
+        resource: {
+          metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
+          spec: {},
+          status: {
+            artifacts: [{ name: 'runner-log', key: validKey, url: `s3://agents-artifacts/${validKey}` }],
+            runner: {
+              telemetry: { podName: 'run-1-job-pod' },
+              artifacts: {
+                outputArtifacts: [{ name: 'runner-log', key: validKey, url: `s3://agents-artifacts/${validKey}` }],
+              },
+            },
+          },
+        },
+      },
+      {
+        label: 'unknown key differing from declared runner-log parameter',
+        expectedStatus: 502,
+        resource: {
+          metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
+          spec: {
+            parameters: {
+              outputArtifacts: JSON.stringify([
+                { name: 'runner-log', path: '/workspace/.agent/runner.log', key: 'logs/expected.log' },
+              ]),
+            },
+          },
+          status: {
+            artifacts: [
+              {
+                name: 'runner-log',
+                key: 'agentruns/agents/run-1/uid-1/logs/unknown.log',
+                url: 's3://agents-artifacts/agentruns/agents/run-1/uid-1/logs/unknown.log',
+              },
+            ],
+            runner: {
+              telemetry: { podName: 'run-1-job-pod' },
+              artifacts: {
+                outputArtifacts: [
+                  {
+                    name: 'runner-log',
+                    key: 'agentruns/agents/run-1/uid-1/logs/unknown.log',
+                    url: 's3://agents-artifacts/agentruns/agents/run-1/uid-1/logs/unknown.log',
+                    sha256,
+                    bytes: 3,
+                    verifiedReadback: true,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      {
+        label: 'cross-artifact key pointing at another declared artifact',
+        expectedStatus: 502,
+        resource: {
+          metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
+          spec: {
+            parameters: {
+              outputArtifacts: JSON.stringify([
+                { name: 'canonical-scores', path: '/tmp/scores.json', key: 'scores.json' },
+              ]),
+            },
+          },
+          status: {
+            artifacts: [
+              { name: 'canonical-scores', key: 'agentruns/agents/run-1/uid-1/scores.json' },
+              {
+                name: 'runner-log',
+                key: 'agentruns/agents/run-1/uid-1/scores.json',
+                url: 's3://agents-artifacts/agentruns/agents/run-1/uid-1/scores.json',
+              },
+            ],
+            runner: {
+              telemetry: { podName: 'run-1-job-pod' },
+              artifacts: {
+                outputArtifacts: [
+                  {
+                    name: 'runner-log',
+                    key: 'agentruns/agents/run-1/uid-1/scores.json',
+                    url: 's3://agents-artifacts/agentruns/agents/run-1/uid-1/scores.json',
+                    sha256,
+                    bytes: 3,
+                    verifiedReadback: true,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      {
+        label: 'cross-run scoped key belonging to another run UID',
+        expectedStatus: 502,
+        resource: {
+          metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
+          spec: {},
+          status: {
+            artifacts: [
+              {
+                name: 'runner-log',
+                key: 'agentruns/agents/run-1/other-uid/logs/runner.log',
+                url: 's3://agents-artifacts/agentruns/agents/run-1/other-uid/logs/runner.log',
+              },
+            ],
+            runner: {
+              telemetry: { podName: 'run-1-job-pod' },
+              artifacts: {
+                outputArtifacts: [
+                  {
+                    name: 'runner-log',
+                    key: 'agentruns/agents/run-1/other-uid/logs/runner.log',
+                    url: 's3://agents-artifacts/agentruns/agents/run-1/other-uid/logs/runner.log',
+                    sha256,
+                    bytes: 3,
+                    verifiedReadback: true,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      {
+        label: 'namespace outside AGENTS_CONTROLLER_NAMESPACES policy',
+        expectedStatus: 502,
+        namespace: 'other-ns',
+        env: {
+          AGENTS_ARTIFACTS_ENDPOINT: endpoint,
+          AGENTS_ARTIFACTS_BUCKET: 'agents-artifacts',
+          AGENTS_CONTROLLER_NAMESPACES: 'agents',
+        },
+        resource: {
+          metadata: { name: 'run-1', namespace: 'other-ns', uid: 'uid-1' },
+          spec: {},
+          status: {
+            artifacts: [
+              {
+                name: 'runner-log',
+                key: 'agentruns/other-ns/run-1/uid-1/logs/runner.log',
+                url: 's3://agents-artifacts/agentruns/other-ns/run-1/uid-1/logs/runner.log',
+              },
+            ],
+            runner: {
+              telemetry: { podName: 'run-1-job-pod' },
+              artifacts: {
+                outputArtifacts: [
+                  {
+                    name: 'runner-log',
+                    key: 'agentruns/other-ns/run-1/uid-1/logs/runner.log',
+                    url: 's3://agents-artifacts/agentruns/other-ns/run-1/uid-1/logs/runner.log',
+                    sha256,
+                    bytes: 3,
+                    verifiedReadback: true,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    ]
+
+    for (const testCase of cases) {
+      const f = fixture()
+      const targetNamespace = testCase.namespace ?? 'agents'
+      const response = await getAgentRunLogsHandler(
+        new Request(`http://test/v1/control-plane/logs?name=run-1&namespace=${targetNamespace}`),
+        {
+          ...f.deps,
+          ...(testCase.env ? { env: testCase.env } : {}),
+          storeFactory: () => ({
+            ready: Promise.resolve(),
+            close: f.close,
+            getAgentRunByExternalRunId: async () => ({
+              id: 'record-denied',
+              agentName: 'agy-ultra',
+              deliveryId: 'delivery-denied',
+              provider: 'job',
+              status: 'Succeeded',
+              externalRunId: 'run-1',
+              payload: {
+                request: { namespace: targetNamespace },
+                resource: testCase.resource,
+              },
+            }),
+          }),
+        },
+      )
+      expect(response.status, testCase.label).toBe(testCase.expectedStatus)
+      expect(f.kube.get, testCase.label).not.toHaveBeenCalled()
+      expect(requests, testCase.label).toEqual([])
+    }
+  })
 })

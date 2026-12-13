@@ -20,7 +20,3 @@ export const resolveAgentsMigrationsConfig = (env: EnvSource = process.env): Age
     skipMigrations: normalizeEnvValue(env.AGENTS_SKIP_MIGRATIONS) === '1' || mode === 'skip',
   }
 }
-
-export const validateAgentsMigrationsConfig = (env: EnvSource = process.env) => {
-  resolveAgentsMigrationsConfig(env)
-}

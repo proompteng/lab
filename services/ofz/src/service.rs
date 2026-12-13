@@ -171,7 +171,7 @@ impl Service {
         receipt.recovery_generation = after.recovery_generation;
         let audited = self
             .database
-            .observation_audit(&receipt, target, stream_receipt_id)
+            .observation_audit(&receipt, target, stream_receipt_id, false)
             .await?;
         let audit_receipt_id = audited.id;
         let recheck = self.database.state().await?;

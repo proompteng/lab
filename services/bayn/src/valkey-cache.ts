@@ -22,7 +22,12 @@ const reads = Metric.counter('bayn_valkey_reads_total', { incremental: true })
 const failures = Metric.counter('bayn_valkey_failures_total', { incremental: true })
 const lastFailure = Metric.gauge('bayn_valkey_last_failure_timestamp_seconds')
 const replicaWaits = Metric.counter('bayn_valkey_unacknowledged_waits_total', { incremental: true })
-type CacheOperation = 'get' | 'put' | 'remove'
+type CacheOperation = 'get' | 'exists' | 'put' | 'remove'
+
+type VersionedRead =
+  | { readonly _tag: 'Missing' }
+  | { readonly _tag: 'Unchanged' }
+  | { readonly _tag: 'Value'; readonly value: string; readonly version: symbol }
 
 export enum ValkeyFailureCategory {
   ReplicaAcknowledgement = 'replica_acknowledgement',
@@ -75,6 +80,10 @@ export class ValkeyCache extends Context.Service<
   ValkeyCache,
   {
     readonly get: (key: string) => Effect.Effect<Option.Option<string>, ValkeyCacheError | ValkeyCacheInputError>
+    readonly getVersioned: (
+      key: string,
+      version?: symbol,
+    ) => Effect.Effect<VersionedRead, ValkeyCacheError | ValkeyCacheInputError>
     readonly put: (input: typeof ValkeyWrite.Type) => Effect.Effect<void, ValkeyCacheError | ValkeyCacheInputError>
     readonly putAll: (
       input: readonly (typeof ValkeyWrite.Type)[],
@@ -99,7 +108,31 @@ type ValkeyClientOptions = NonNullable<Parameters<typeof NodeRedis.layer>[0]>
 export const makeValkeyCache = Effect.gen(function* () {
   const { client } = yield* NodeRedis.NodeRedis
   const commands = yield* Semaphore.make(1)
+  const tracking = client.options?.emitInvalidate === true
+  const versions = new Map<string, symbol>()
+  const clearVersions = () => versions.clear()
+  const invalidateVersion = (key: string | Buffer | null) => {
+    if (key === null) clearVersions()
+    else versions.delete(key.toString())
+  }
+  if (tracking) {
+    client
+      .on('invalidate', invalidateVersion)
+      .on('connect', clearVersions)
+      .on('end', clearVersions)
+      .on('error', clearVersions)
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        client
+          .off('invalidate', invalidateVersion)
+          .off('connect', clearVersions)
+          .off('end', clearVersions)
+          .off('error', clearVersions)
+      }),
+    )
+  }
   const destroy = Effect.sync(() => {
+    clearVersions()
     if (client.isOpen) client.destroy()
   })
   // Native close waits for replies; cache scope exit and cancellation must abort stalled sockets.
@@ -154,7 +187,7 @@ export const makeValkeyCache = Effect.gen(function* () {
       Effect.tapError((error) => {
         const attributes = {
           namespace: 'bayn',
-          operation,
+          operation: error.operation,
           category: error.category ?? ValkeyFailureCategory.CommandFailed,
           cause_category: error.causeCategory ?? error.category ?? ValkeyFailureCategory.CommandFailed,
         }
@@ -171,6 +204,59 @@ export const makeValkeyCache = Effect.gen(function* () {
   const key = (operation: string, input: string) =>
     Schema.decodeUnknownEffect(ValkeyKey)(input).pipe(
       Effect.mapError(() => new ValkeyCacheInputError({ operation, message: 'Cache keys must use the bayn: prefix' })),
+    )
+
+  const get = (key: string) => invoke('get', (signal) => client.withAbortSignal(signal).get(key))
+  const recordRead = (hit: boolean) =>
+    Metric.update(reads.pipe(Metric.withAttributes({ namespace: 'bayn', outcome: hit ? 'hit' : 'miss' })), 1)
+
+  const loadVersioned = (key: string) =>
+    Effect.gen(function* () {
+      // Bound the local tracking table. Dropping a token only forces another verified GET.
+      versions.delete(key)
+      if (versions.size >= 16) {
+        const oldest = versions.keys().next().value
+        if (oldest !== undefined) versions.delete(oldest)
+      }
+      const version = Symbol()
+      versions.set(key, version)
+      const value = yield* get(key)
+      if (value !== null) return { _tag: 'Value', value, version } as const
+      versions.delete(key)
+      return { _tag: 'Missing' } as const
+    })
+
+  const getVersioned: ValkeyCache['Service']['getVersioned'] = (input, version) =>
+    key('get', input).pipe(
+      Effect.flatMap((key) =>
+        Effect.suspend(() => {
+          if (!tracking)
+            return Effect.fail(
+              new ValkeyCacheError({ operation: 'get', message: 'Versioned reads require Valkey tracking' }),
+            )
+          if (version === undefined || versions.get(key) !== version) return command('get', loadVersioned(key))
+          return command(
+            'exists',
+            Effect.gen(function* () {
+              if (versions.get(key) === version) {
+                const exists = yield* invoke('exists', (signal) => client.withAbortSignal(signal).exists(key))
+                if (exists === 0) {
+                  versions.delete(key)
+                  return { _tag: 'Missing' } as const
+                }
+                // EXISTS alone would accept overwritten bytes. RESP3 invalidations for prior
+                // writes arrive on this same socket; a reconnect also revokes every version.
+                if (exists === 1 && versions.get(key) === version) return { _tag: 'Unchanged' } as const
+              }
+              // Reverification still owns the same connection and one-second command budget.
+              return yield* loadVersioned(key).pipe(
+                withObservedStage('bayn.valkey.get', { dependency: 'valkey', slowAfterMs: 250 }),
+              )
+            }),
+          )
+        }),
+      ),
+      Effect.tap((result) => recordRead(result._tag !== 'Missing')),
     )
 
   const putAll = (input: readonly (typeof ValkeyWrite.Type)[]) =>
@@ -191,7 +277,11 @@ export const makeValkeyCache = Effect.gen(function* () {
           Effect.forEach(
             writes,
             ({ key, value, ttlMs }) =>
-              invoke('put', (signal) => client.withAbortSignal(signal).set(key, value, { PX: ttlMs })),
+              Effect.sync(() => versions.delete(key)).pipe(
+                Effect.andThen(
+                  invoke('put', (signal) => client.withAbortSignal(signal).set(key, value, { PX: ttlMs })),
+                ),
+              ),
             { concurrency: 2, discard: true },
           ).pipe(
             withObservedStage('bayn.valkey.set', { dependency: 'valkey', slowAfterMs: 250 }),
@@ -215,25 +305,11 @@ export const makeValkeyCache = Effect.gen(function* () {
   return ValkeyCache.of({
     get: (input) =>
       key('get', input).pipe(
-        Effect.flatMap((key) =>
-          command(
-            'get',
-            invoke('get', (signal) => client.withAbortSignal(signal).get(key)),
-          ),
-        ),
+        Effect.flatMap((key) => command('get', get(key))),
         Effect.map(Option.fromNullishOr),
-        Effect.tap((value) =>
-          Metric.update(
-            reads.pipe(
-              Metric.withAttributes({
-                namespace: 'bayn',
-                outcome: Option.isSome(value) ? 'hit' : 'miss',
-              }),
-            ),
-            1,
-          ),
-        ),
+        Effect.tap((value) => recordRead(Option.isSome(value))),
       ),
+    getVersioned,
     put: (input) => putAll([input]),
     putAll,
     remove: (input) =>
@@ -241,7 +317,9 @@ export const makeValkeyCache = Effect.gen(function* () {
         Effect.flatMap((key) =>
           command(
             'remove',
-            invoke('remove', (signal) => client.withAbortSignal(signal).del(key)),
+            Effect.sync(() => versions.delete(key)).pipe(
+              Effect.andThen(invoke('remove', (signal) => client.withAbortSignal(signal).del(key))),
+            ),
           ),
         ),
         Effect.asVoid,
@@ -272,6 +350,8 @@ export const valkeyClientOptions = Effect.gen(function* () {
     key: readTls('tls.key'),
   })
   return {
+    RESP: 3,
+    emitInvalidate: true,
     username: config.username,
     password: Redacted.value(config.password),
     disableOfflineQueue: true,

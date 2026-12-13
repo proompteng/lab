@@ -3,7 +3,11 @@ import { Effect, Result, Schema, Stream } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { streamNativeArrivalChunkPage, readNativeArrivalEpoch } from '../db/native-arrival-postgres'
-import type { NativeArrival, NativeArrivalEpoch } from '../market-data/streaming/native-arrival'
+import {
+  decodeNativeArrivalChunk,
+  type NativeArrival,
+  type NativeArrivalEpoch,
+} from '../market-data/streaming/native-arrival'
 import { CaptureDisposition, restoreKafkaTransportTimestamp } from '../market-data/streaming/transport-evidence'
 import { decodeRawMarketRecord, marketSourceForTopic, RawMarketEventKind } from '../market-data/streaming/raw-events'
 import { compareCurrentMarketRecord, type ObservedMarketValue } from '../market-data/streaming/projection'
@@ -122,7 +126,8 @@ export const readValuationQuotes = (
                 chunk.header.firstAvailableAtMs < previousAvailableAtMs
               )
                 return yield* new SystemAssessmentError({ message: 'Valuation quote journal has an incomplete prefix' })
-              for (const arrival of chunk.records) {
+              const records = yield* Effect.fromResult(decodeNativeArrivalChunk(chunk, epoch))
+              for (const arrival of records) {
                 const next = instants[nextInstant]
                 if (next !== undefined && next.ms < arrival.availableAtMs)
                   yield* retainBefore({

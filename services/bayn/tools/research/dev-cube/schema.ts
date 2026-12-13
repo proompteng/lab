@@ -64,7 +64,6 @@ export const CubeSchemaVersionSchema = Schema.Enum(CubeSchemaVersion)
 export const CubeFormatSchema = Schema.Enum(CubeFormat)
 export const CubeFileKindSchema = Schema.Enum(CubeFileKind)
 export const BaselineSeriesSchema = Schema.Enum(BaselineSeries)
-export const CubeExportErrorReasonSchema = Schema.Enum(CubeExportErrorReason)
 
 const DailyBarRowSchema = Schema.Struct({
   date: IsoDateSchema,
@@ -143,7 +142,6 @@ export const DevCubeManifestSchema = Schema.Struct({
   files: Schema.Array(ManifestFileSchema),
 })
 
-export type DevCubeManifestFile = typeof ManifestFileSchema.Type
 export type DevCubeManifest = typeof DevCubeManifestSchema.Type
 
 export interface DevCubeInputDataset {

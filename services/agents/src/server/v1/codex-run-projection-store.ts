@@ -252,7 +252,5 @@ export const makeCodexRunProjectionStoreService = (
 export const makeCodexRunProjectionStoreLayer = (storeFactory?: CodexRunProjectionStoreFactory) =>
   Layer.succeed(CodexRunProjectionStoreService, makeCodexRunProjectionStoreService(storeFactory))
 
-export const CodexRunProjectionStoreLive = makeCodexRunProjectionStoreLayer()
-
 export const describeCodexRunProjectionStorageError = (error: CodexRunProjectionStorageError) =>
   `Codex run projection ${error.operation} failed: ${error.message || toErrorMessage(error.cause)}`

@@ -13,6 +13,8 @@ spec:
       app.kubernetes.io/name: agents-alloy
   template:
     metadata:
+      annotations:
+        agents.proompteng.ai/alloy-config-sha256: c737c6289ff2007549030240f8502b75fc3130de5c2135613cf4cf81fc2cbaa3
       labels:
         app.kubernetes.io/name: agents-alloy
         app.kubernetes.io/component: observability

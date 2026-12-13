@@ -1,27 +1,97 @@
-import { DateTime, Option, Schema } from 'effect'
+import { Schema } from 'effect'
 
 export const strictParseOptions = { onExcessProperty: 'error' } as const
 
-const isIsoDate = (value: string): value is `${number}-${number}-${number}` => {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const date = DateTime.make(`${value}T00:00:00.000Z`)
-  return Option.isSome(date) && DateTime.formatIsoDate(date.value) === value
+const daysInMonth = (year: number, month: number): number => {
+  switch (month) {
+    case 2:
+      return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30
+    default:
+      return 31
+  }
 }
 
-const isUtcInstant = (value: string): boolean => {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false
-  const date = DateTime.make(value)
-  return Option.isSome(date) && DateTime.formatIso(date.value) === value
+const digit = (value: string, index: number): number => value.charCodeAt(index) - 48
+
+const parse2Digits = (value: string, offset: number): number => {
+  const tens = digit(value, offset)
+  const ones = digit(value, offset + 1)
+  return tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9 ? tens * 10 + ones : -1
 }
 
-const isUtcOrderTimestamp = (value: string): boolean => {
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d{9})Z$/.exec(value)
-  if (match === null) return false
-  const [, seconds, fractional] = match
-  if (seconds === undefined || fractional === undefined) return false
-  const date = DateTime.make(`${seconds}.${fractional.slice(0, 3)}Z`)
-  return Option.isSome(date) && DateTime.formatIso(date.value).slice(0, 19) === seconds
+const parse4Digits = (value: string, offset: number): number => {
+  const high = parse2Digits(value, offset)
+  const low = parse2Digits(value, offset + 2)
+  return high >= 0 && low >= 0 ? high * 100 + low : -1
 }
+
+const hasValidDatePrefix = (value: string): boolean => {
+  if (value.charCodeAt(4) !== 45 || value.charCodeAt(7) !== 45) return false
+  const year = parse4Digits(value, 0)
+  const month = parse2Digits(value, 5)
+  const day = parse2Digits(value, 8)
+  return year >= 0 && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month)
+}
+
+const hasValidDateTimePrefix = (value: string): boolean => {
+  if (
+    !hasValidDatePrefix(value) ||
+    value.charCodeAt(10) !== 84 ||
+    value.charCodeAt(13) !== 58 ||
+    value.charCodeAt(16) !== 58
+  ) {
+    return false
+  }
+  const hour = parse2Digits(value, 11)
+  const minute = parse2Digits(value, 14)
+  const second = parse2Digits(value, 17)
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
+}
+
+const hasAsciiDigits = (value: string, start: number, end: number): boolean => {
+  for (let index = start; index < end; index++) {
+    const code = value.charCodeAt(index)
+    if (code < 48 || code > 57) return false
+  }
+  return true
+}
+
+export const isIsoDate = (value: string): value is `${number}-${number}-${number}` =>
+  value.length === 10 && hasValidDatePrefix(value)
+
+export const isUtcInstant = (value: string): boolean =>
+  value.length === 24 &&
+  value.charCodeAt(19) === 46 &&
+  value.charCodeAt(23) === 90 &&
+  hasValidDateTimePrefix(value) &&
+  hasAsciiDigits(value, 20, 23)
+
+export const isUtcOrderTimestamp = (value: string): boolean =>
+  value.length === 30 &&
+  value.charCodeAt(19) === 46 &&
+  value.charCodeAt(29) === 90 &&
+  hasValidDateTimePrefix(value) &&
+  hasAsciiDigits(value, 20, 29)
+
+export const isUtcSourceTimestamp = (value: string): boolean => {
+  const length = value.length
+  if (length < 20 || length > 30 || value.charCodeAt(length - 1) !== 90) return false
+  if (!hasValidDateTimePrefix(value)) return false
+  if (length === 20) return true
+  return length >= 22 && value.charCodeAt(19) === 46 && hasAsciiDigits(value, 20, length - 1)
+}
+
+export const isStrictNonEmptyString = (value: string): boolean =>
+  value.length > 0 && value.trim() === value && value.isWellFormed()
+
+const sha256Pattern = /^[a-f0-9]{64}$/
+
+export const isSha256 = (value: string): boolean => sha256Pattern.test(value)
 
 export const StrictNonEmptyStringSchema = Schema.String.check(
   Schema.makeFilter((value: string) => value.length > 0 && value.trim() === value, {
@@ -42,7 +112,11 @@ export const UtcDatabaseInstantSchema = Schema.String.check(
   Schema.makeFilter(
     (value: string) =>
       isUtcInstant(value) ||
-      (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(value) && isUtcInstant(`${value.slice(0, 23)}Z`)),
+      (value.length === 27 &&
+        value.charCodeAt(19) === 46 &&
+        value.charCodeAt(26) === 90 &&
+        hasValidDateTimePrefix(value) &&
+        hasAsciiDigits(value, 20, 26)),
     { expected: 'a valid UTC database instant with three or six fractional digits' },
   ),
 )
@@ -52,13 +126,9 @@ export const UtcOrderTimestampSchema = Schema.String.check(
   }),
 )
 export const UtcSourceTimestampSchema = Schema.String.check(
-  Schema.makeFilter(
-    (value: string) => {
-      const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(value)
-      return match !== null && isUtcOrderTimestamp(`${match[1]}.${(match[2] ?? '').padEnd(9, '0')}Z`)
-    },
-    { expected: 'a valid UTC source timestamp with up to nine fractional digits' },
-  ),
+  Schema.makeFilter(isUtcSourceTimestamp, {
+    expected: 'a valid UTC source timestamp with up to nine fractional digits',
+  }),
 )
 export const Sha256Schema = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))
 export const ImageDigestSchema = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/))

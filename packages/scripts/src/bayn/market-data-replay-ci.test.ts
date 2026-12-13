@@ -16,7 +16,14 @@ interface WorkflowJob {
     readonly 'fail-fast'?: boolean
     readonly matrix?: { readonly group?: readonly string[]; readonly shard?: readonly number[] }
   }
-  readonly steps: readonly { readonly name?: string; readonly run?: string; readonly env?: Record<string, string> }[]
+  readonly steps: readonly {
+    readonly name?: string
+    readonly uses?: string
+    readonly with?: Record<string, unknown>
+    readonly 'working-directory'?: string
+    readonly run?: string
+    readonly env?: Record<string, string>
+  }[]
 }
 const workflow = YAML.parse(
   readFileSync(join(import.meta.dir, '../../../../.github/workflows/bayn-ci.yml'), 'utf8'),
@@ -87,6 +94,7 @@ const successful = {
   EXACT_REVISION: 'false',
   CHANGES_RESULT: 'success',
   FULL_RELEVANT: 'true',
+  LEDGER_RELEVANT: 'true',
   FAST_RELEVANT: 'false',
   FAST_RESULT: 'skipped',
   PR_CHECKS_RELEVANT: 'true',
@@ -121,6 +129,7 @@ const skippedRuntime = Object.fromEntries(
 const noChecks = {
   ...skippedRuntime,
   FULL_RELEVANT: 'false',
+  LEDGER_RELEVANT: 'false',
   PR_CHECKS_RELEVANT: 'false',
   PR_CHECKS_RESULT: 'skipped',
   POSTGRES_RELEVANT: 'false',
@@ -149,7 +158,7 @@ const run = async (overrides: Record<string, string>) => {
 test('exact-revision callers must select full validation and all specialty suites', async () => {
   expect(gate.env?.EXACT_REVISION).toBe("${{ github.event_name != 'pull_request' }}")
   expect((await run({ EXACT_REVISION: 'true' })).exit).toBe(0)
-  for (const flag of ['FULL_RELEVANT', 'FORMAL_RELEVANT', 'GEPA_RELEVANT', 'RESEARCH_RELEVANT']) {
+  for (const flag of ['FULL_RELEVANT', 'LEDGER_RELEVANT', 'FORMAL_RELEVANT', 'GEPA_RELEVANT', 'RESEARCH_RELEVANT']) {
     const failed = await run({ EXACT_REVISION: 'true', [flag]: 'false' })
     expect(failed.exit).toBe(1)
     expect(failed.stderr).toContain(
@@ -234,12 +243,9 @@ test('native replay cases run in isolated required groups without extending thei
   expect(ledger?.strategy?.matrix?.group).toEqual([
     'runtime',
     'backtest',
-    'latency-jev',
-    'latency-ablation',
-    'latency-momentum',
+    'latency-non-trading',
     'latency-momentum-trading',
     'frozen-control',
-    'restart',
     'inference',
   ])
   expect(ledger?.strategy?.['fail-fast']).toBe(false)
@@ -247,6 +253,15 @@ test('native replay cases run in isolated required groups without extending thei
   expect(
     ledger?.steps.find((step) => step.name === 'Verify replay accounting with PostgreSQL and TigerBeetle')?.run,
   ).toBe('bun run --cwd services/bayn test:ledger ${{ matrix.group }}')
+  const ledgerScript = readFileSync(join(import.meta.dir, '../../../../services/bayn/tools/ci/test-ledger.ts'), 'utf8')
+  for (const file of [
+    'src/intraday-replay/latency-cli-jev.integration.test.ts',
+    'src/intraday-replay/latency-cli-ablation.integration.test.ts',
+    'src/intraday-replay/latency-cli-momentum.integration.test.ts',
+    'src/intraday-replay/latency-cli-momentum-trading.integration.test.ts',
+    'src/intraday-replay/restart.integration.test.ts',
+  ])
+    expect(ledgerScript).toContain(file)
   expect(required.needs).toContain('ledger-integration')
   expect(gate.env?.LEDGER_RESULT).toBe('${{ needs.ledger-integration.result }}')
 })
@@ -331,7 +346,7 @@ test('market-data fixture runs for Bayn changes and participates in the existing
     ['formal-verification', 'FORMAL_RESULT', 'formal'],
     ['unit-tests', 'UNIT_RESULT'],
     ['archive-integration', 'ARCHIVE_RESULT', 'archive'],
-    ['ledger-integration', 'LEDGER_RESULT'],
+    ['ledger-integration', 'LEDGER_RESULT', 'ledger'],
     ['postgres-integration', 'POSTGRES_RESULT', 'postgres'],
     ['market-data-replay', 'MARKET_DATA_REPLAY_RESULT'],
     ['replay-execution-observer', 'REPLAY_EXECUTION_RESULT'],
@@ -433,4 +448,32 @@ test('research-only changes require a successful Python research result independ
     expect(result.exit).not.toBe(0)
     expect(result.stderr).toContain('RESEARCH_RESULT must be success')
   }
+})
+
+test('shared image helper changes can skip ledger shards while requiring full runtime checks', async () => {
+  expect(gate.env?.LEDGER_RELEVANT).toBe('${{ needs.changes.outputs.ledger }}')
+  expect((await run({ LEDGER_RELEVANT: 'false', LEDGER_RESULT: 'skipped' })).exit).toBe(0)
+  expect((await run({ ...noChecks, LEDGER_RELEVANT: 'true', LEDGER_RESULT: 'success' })).exit).toBe(1)
+})
+
+test('archive-integration isolates its Dorvud Flink Gradle cache from broker-feed validation', () => {
+  const archive = workflow.jobs['archive-integration']
+  const javaSteps = archive?.steps.filter((step) => step.uses?.startsWith('actions/setup-java@')) ?? []
+  expect(javaSteps).toHaveLength(1)
+  const javaStep = javaSteps[0]
+  expect(javaStep?.uses).toBe('actions/setup-java@v5')
+  expect(javaStep?.with?.cache).toBe('gradle')
+
+  const rawDependencyPath = javaStep?.with?.['cache-dependency-path']
+  const dependencyPaths =
+    typeof rawDependencyPath === 'string' ? rawDependencyPath.trim().split('\n').filter(Boolean) : []
+  expect(dependencyPaths).toContain('services/dorvud/technical-analysis-flink/build.gradle.kts')
+  expect(dependencyPaths).toContain('services/dorvud/gradle/wrapper/gradle-wrapper.properties')
+  expect(dependencyPaths.every((path) => path.startsWith('services/dorvud/') && !path.includes('*'))).toBe(true)
+  expect(dependencyPaths.some((path) => path.includes('websockets'))).toBe(false)
+  expect(archive?.steps.some((step) => step.uses?.startsWith('actions/cache@'))).toBe(false)
+
+  const buildStep = archive?.steps.find((step) => step.name === 'Build the production Dorvud feature jar')
+  expect(buildStep?.['working-directory']).toBe('services/dorvud')
+  expect(buildStep?.run).toBe('./gradlew :technical-analysis-flink:uberJar')
 })

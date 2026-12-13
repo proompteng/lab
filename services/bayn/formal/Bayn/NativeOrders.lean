@@ -30,9 +30,9 @@ structure NativeOrderReceipt where
 
 inductive NativeProtectionTerms where
   | none
-  | stopLimit (stop : Int)
-  | bracket (stop stopLimit profit : Int)
-  | oco (stop stopLimit profit : Int)
+  | stopLimit (stop : Int) (short : Bool := false)
+  | bracket (stop stopLimit profit : Int) (short : Bool := false)
+  | oco (stop stopLimit profit : Int) (short : Bool := false)
   deriving Repr, BEq, DecidableEq
 
 structure NativeOrderTarget where
@@ -51,6 +51,9 @@ inductive NativeOrderBinding where
   | bound (quantity limitPrice : Int) (protection : String)
   deriving Repr, BEq, DecidableEq
 
+def nativeExitSide (short : Bool) : String :=
+  if short then "BUY" else "SELL"
+
 def nativeOwnerAgrees (target : NativeOrderTarget) (row : NativeOrderReceipt) : Bool :=
   decide (row.owner = target.owner) && row.orderIntent == some target.owner.intent
 
@@ -63,8 +66,8 @@ def nativeExitPricesAgree (stop profit : NativeOrderReceipt) (trigger limit targ
   stop.stopPrice == some trigger && stop.limitPrice == some limit &&
   profit.limitPrice == some target && profit.stopPrice == none
 
-def nativeProtectionLegAdmissible (maximum : Int) (row : NativeOrderReceipt) : Bool :=
-  row.side == "SELL" && row.timeInForce == "DAY" && row.notional == none &&
+def nativeProtectionLegAdmissible (maximum : Int) (short : Bool) (row : NativeOrderReceipt) : Bool :=
+  row.side == nativeExitSide short && row.timeInForce == "DAY" && row.notional == none &&
   decide (0 < row.quantity.getD 0) && decide (row.quantity.getD 0 ≤ maximum)
 
 def nativeOrderIdsUnique (rows : List NativeOrderReceipt) : Bool :=
@@ -72,32 +75,35 @@ def nativeOrderIdsUnique (rows : List NativeOrderReceipt) : Bool :=
   (rows.map (·.clientId)).eraseDups.length == rows.length
 
 def nativeProtectionGroupAdmissible (root : NativeOrderReceipt) (children : List NativeOrderReceipt)
-    (target : NativeOrderTarget) (stop profit : NativeOrderReceipt) (bracket : Bool)
+    (target : NativeOrderTarget) (stop profit : NativeOrderReceipt) (bracket short : Bool)
     (trigger limit profitPrice : Int) : Bool :=
   children.length == (if bracket then 2 else 1) && decide (0 < target.quantity) &&
-  target.quantity % 1000000000 == 0 && root.side == (if bracket then "BUY" else "SELL") &&
+  target.quantity % 1000000000 == 0 &&
+  root.side == (if bracket then (if short then "SELL" else "BUY") else nativeExitSide short) &&
   root.orderType == "LIMIT" && root.timeInForce == "DAY" && root.stopPrice == none &&
   nativeOrderIdsUnique (root :: children) && children.all (·.parentId == some root.brokerId) &&
-  nativeProtectionLegAdmissible target.quantity stop && nativeProtectionLegAdmissible target.quantity profit &&
+  nativeProtectionLegAdmissible target.quantity short stop &&
+  nativeProtectionLegAdmissible target.quantity short profit &&
   nativeExitPricesAgree stop profit trigger limit profitPrice
 
 def bindNativeProtectionOrder (id : String) (root : NativeOrderReceipt)
     (children : List NativeOrderReceipt) (target : NativeOrderTarget) (order : NativeOrderReceipt) : NativeOrderBinding :=
   let isRoot := id == root.brokerId
   match target.protection with
-  | .none | .stopLimit _ =>
-    let expectedStop := match target.protection with | .stopLimit stop => some stop | _ => none
+  | .none | .stopLimit _ _ =>
+    let expectedStop := match target.protection with | .stopLimit stop _ => some stop | _ => none
     if children.isEmpty && isRoot && root.stopPrice == expectedStop
       then .bound target.quantity target.limitPrice "NONE" else .invalid
-  | .bracket trigger limit profitPrice | .oco trigger limit profitPrice =>
+  | .bracket trigger limit profitPrice short | .oco trigger limit profitPrice short =>
     let bracket := match target.protection with | .bracket .. => true | _ => false
     let expected := if bracket then 2 else 1
     if children.length < expected then .missing else
       match children.find? (·.orderType == "STOP_LIMIT"),
           (if bracket then children.find? (·.orderType == "LIMIT") else some root) with
       | some stop, some profit =>
-        if nativeProtectionGroupAdmissible root children target stop profit bracket trigger limit profitPrice then
-          let kind := if bracket then "Bracket" else "Oco"
+        if nativeProtectionGroupAdmissible root children target stop profit bracket short trigger limit profitPrice then
+          let kind := if bracket then (if short then "EquityShortBracket" else "Bracket")
+            else (if short then "EquityShortOco" else "Oco")
           if isRoot then .bound target.quantity target.limitPrice kind else
             if order.brokerId == stop.brokerId || order.brokerId == profit.brokerId then
               match order.quantity, order.limitPrice with
@@ -127,9 +133,14 @@ theorem admitted_native_exits_preserve_both_sealed_prices (stop profit : NativeO
     stop.stopPrice = some trigger ∧ stop.limitPrice = some limit ∧ profit.limitPrice = some target := by
   simp_all [nativeExitPricesAgree]
 
-theorem admitted_native_leg_cannot_exceed_parent (maximum : Int) (leg : NativeOrderReceipt)
-    (h : nativeProtectionLegAdmissible maximum leg = true) :
+theorem admitted_native_leg_cannot_exceed_parent (maximum : Int) (short : Bool) (leg : NativeOrderReceipt)
+    (h : nativeProtectionLegAdmissible maximum short leg = true) :
     0 < leg.quantity.getD 0 ∧ leg.quantity.getD 0 ≤ maximum := by
+  simp_all [nativeProtectionLegAdmissible]
+
+theorem admitted_native_leg_preserves_exit_side (maximum : Int) (short : Bool) (leg : NativeOrderReceipt)
+    (h : nativeProtectionLegAdmissible maximum short leg = true) :
+    leg.side = nativeExitSide short := by
   simp_all [nativeProtectionLegAdmissible]
 
 theorem admitted_native_owner_is_exact (target : NativeOrderTarget) (row : NativeOrderReceipt)
@@ -166,25 +177,25 @@ theorem resolved_native_order_requires_every_owner (id : String) (root : NativeO
     next => contradiction
 
 theorem incomplete_bracket_cannot_bind (id : String) (root order : NativeOrderReceipt)
-    (children : List NativeOrderReceipt) (target : NativeOrderTarget) (trigger limit profit : Int)
-    (kind : target.protection = .bracket trigger limit profit) (short : children.length < 2) :
+    (children : List NativeOrderReceipt) (target : NativeOrderTarget) (trigger limit profit : Int) (short : Bool)
+    (kind : target.protection = .bracket trigger limit profit short) (shortLen : children.length < 2) :
     bindNativeProtectionOrder id root children target order = .missing := by
-  simp [bindNativeProtectionOrder, kind, short]
+  simp [bindNativeProtectionOrder, kind, shortLen]
 
 theorem admitted_native_group_preserves_exit_prices (root stop profit : NativeOrderReceipt)
-    (children : List NativeOrderReceipt) (target : NativeOrderTarget) (bracket : Bool) (trigger limit price : Int)
-    (h : nativeProtectionGroupAdmissible root children target stop profit bracket trigger limit price = true) :
+    (children : List NativeOrderReceipt) (target : NativeOrderTarget) (bracket short : Bool) (trigger limit price : Int)
+    (h : nativeProtectionGroupAdmissible root children target stop profit bracket short trigger limit price = true) :
     nativeExitPricesAgree stop profit trigger limit price = true := by
   simp only [nativeProtectionGroupAdmissible, Bool.and_eq_true] at h
   exact h.2
 
 theorem bound_bracket_requires_admitted_group (id : String) (root order : NativeOrderReceipt)
     (children : List NativeOrderReceipt) (target : NativeOrderTarget) (trigger limit price quantity boundPrice : Int)
-    (kind : String) (protection : target.protection = .bracket trigger limit price)
+    (short : Bool) (kind : String) (protection : target.protection = .bracket trigger limit price short)
     (h : bindNativeProtectionOrder id root children target order = .bound quantity boundPrice kind) :
     ∃ stop profit, children.find? (·.orderType == "STOP_LIMIT") = some stop ∧
       children.find? (·.orderType == "LIMIT") = some profit ∧
-      nativeProtectionGroupAdmissible root children target stop profit true trigger limit price = true := by
+      nativeProtectionGroupAdmissible root children target stop profit true short trigger limit price = true := by
   simp only [bindNativeProtectionOrder, protection, ite_true] at h
   split at h
   next => contradiction
@@ -202,10 +213,10 @@ theorem bound_bracket_requires_admitted_group (id : String) (root order : Native
 
 theorem bound_oco_requires_admitted_group (id : String) (root order : NativeOrderReceipt)
     (children : List NativeOrderReceipt) (target : NativeOrderTarget) (trigger limit price quantity boundPrice : Int)
-    (kind : String) (protection : target.protection = .oco trigger limit price)
+    (short : Bool) (kind : String) (protection : target.protection = .oco trigger limit price short)
     (h : bindNativeProtectionOrder id root children target order = .bound quantity boundPrice kind) :
     ∃ stop, children.find? (·.orderType == "STOP_LIMIT") = some stop ∧
-      nativeProtectionGroupAdmissible root children target stop root false trigger limit price = true := by
+      nativeProtectionGroupAdmissible root children target stop root false short trigger limit price = true := by
   simp only [bindNativeProtectionOrder, protection, Bool.false_eq_true, ite_false] at h
   split at h
   next => contradiction
@@ -232,39 +243,54 @@ theorem resolved_native_order_has_bound_helper (id : String) (root : NativeOrder
 
 theorem resolved_bracket_preserves_sealed_exit_prices (id : String) (root : NativeOrderReceipt)
     (children : List NativeOrderReceipt) (target : NativeOrderTarget) (trigger limit price quantity boundPrice : Int)
-    (kind : String) (protection : target.protection = .bracket trigger limit price)
+    (short : Bool) (kind : String) (protection : target.protection = .bracket trigger limit price short)
     (h : resolveNativeOrderGroup id root children target = .bound quantity boundPrice kind) :
     ∃ stop profit, children.find? (·.orderType == "STOP_LIMIT") = some stop ∧
       children.find? (·.orderType == "LIMIT") = some profit ∧
       stop.stopPrice = some trigger ∧ stop.limitPrice = some limit ∧ profit.limitPrice = some price := by
   obtain ⟨order, helper⟩ := resolved_native_order_has_bound_helper id root children target quantity boundPrice kind h
   obtain ⟨stop, profit, stopCase, profitCase, group⟩ :=
-    bound_bracket_requires_admitted_group id root order children target trigger limit price quantity boundPrice kind protection helper
+    bound_bracket_requires_admitted_group id root order children target trigger limit price quantity boundPrice short kind protection helper
   have prices := admitted_native_exits_preserve_both_sealed_prices stop profit trigger limit price
-    (admitted_native_group_preserves_exit_prices root stop profit children target true trigger limit price group)
+    (admitted_native_group_preserves_exit_prices root stop profit children target true short trigger limit price group)
   exact ⟨stop, profit, stopCase, profitCase, prices⟩
+
+theorem resolved_short_bracket_requires_buy_exit_legs (id : String) (root : NativeOrderReceipt)
+    (children : List NativeOrderReceipt) (target : NativeOrderTarget) (trigger limit price quantity boundPrice : Int)
+    (kind : String) (protection : target.protection = .bracket trigger limit price true)
+    (h : resolveNativeOrderGroup id root children target = .bound quantity boundPrice kind) :
+    ∃ stop profit, children.find? (·.orderType == "STOP_LIMIT") = some stop ∧
+      children.find? (·.orderType == "LIMIT") = some profit ∧
+      stop.side = "BUY" ∧ profit.side = "BUY" := by
+  obtain ⟨order, helper⟩ := resolved_native_order_has_bound_helper id root children target quantity boundPrice kind h
+  obtain ⟨stop, profit, stopCase, profitCase, group⟩ :=
+    bound_bracket_requires_admitted_group id root order children target trigger limit price quantity boundPrice true kind protection helper
+  simp only [nativeProtectionGroupAdmissible, Bool.and_eq_true] at group
+  exact ⟨stop, profit, stopCase, profitCase,
+    admitted_native_leg_preserves_exit_side target.quantity true stop group.1.1.2,
+    admitted_native_leg_preserves_exit_side target.quantity true profit group.1.2⟩
 
 theorem resolved_oco_preserves_sealed_exit_prices (id : String) (root : NativeOrderReceipt)
     (children : List NativeOrderReceipt) (target : NativeOrderTarget) (trigger limit price quantity boundPrice : Int)
-    (kind : String) (protection : target.protection = .oco trigger limit price)
+    (short : Bool) (kind : String) (protection : target.protection = .oco trigger limit price short)
     (h : resolveNativeOrderGroup id root children target = .bound quantity boundPrice kind) :
     ∃ stop, children.find? (·.orderType == "STOP_LIMIT") = some stop ∧
       stop.stopPrice = some trigger ∧ stop.limitPrice = some limit ∧ root.limitPrice = some price := by
   obtain ⟨order, helper⟩ := resolved_native_order_has_bound_helper id root children target quantity boundPrice kind h
   obtain ⟨stop, stopCase, group⟩ :=
-    bound_oco_requires_admitted_group id root order children target trigger limit price quantity boundPrice kind protection helper
+    bound_oco_requires_admitted_group id root order children target trigger limit price quantity boundPrice short kind protection helper
   have prices := admitted_native_exits_preserve_both_sealed_prices stop root trigger limit price
-    (admitted_native_group_preserves_exit_prices root stop root children target false trigger limit price group)
+    (admitted_native_group_preserves_exit_prices root stop root children target false short trigger limit price group)
   exact ⟨stop, stopCase, prices⟩
 
 theorem admitted_native_group_bounds_both_legs (root stop profit : NativeOrderReceipt)
-    (children : List NativeOrderReceipt) (target : NativeOrderTarget) (bracket : Bool) (trigger limit price : Int)
-    (h : nativeProtectionGroupAdmissible root children target stop profit bracket trigger limit price = true) :
+    (children : List NativeOrderReceipt) (target : NativeOrderTarget) (bracket short : Bool) (trigger limit price : Int)
+    (h : nativeProtectionGroupAdmissible root children target stop profit bracket short trigger limit price = true) :
     (0 < stop.quantity.getD 0 ∧ stop.quantity.getD 0 ≤ target.quantity) ∧
     (0 < profit.quantity.getD 0 ∧ profit.quantity.getD 0 ≤ target.quantity) := by
   simp only [nativeProtectionGroupAdmissible, Bool.and_eq_true] at h
-  exact ⟨admitted_native_leg_cannot_exceed_parent target.quantity stop h.1.1.2,
-    admitted_native_leg_cannot_exceed_parent target.quantity profit h.1.2⟩
+  exact ⟨admitted_native_leg_cannot_exceed_parent target.quantity short stop h.1.1.2,
+    admitted_native_leg_cannot_exceed_parent target.quantity short profit h.1.2⟩
 
 def nativeBracketExampleOwner : NativeOrderOwner := ⟨"intent", "decision", "generation", "account", "AAPL"⟩
 def nativeBracketExampleParent : NativeOrderReceipt := {
@@ -281,12 +307,27 @@ def nativeBracketExampleStop : NativeOrderReceipt := { nativeBracketExampleParen
 }
 def nativeBracketExampleTarget : NativeOrderTarget := {
   owner := nativeBracketExampleOwner, side := "BUY", orderType := "LIMIT", timeInForce := "DAY",
-  quantity := 1000000000, limitPrice := 100, protection := .bracket 90 89 110
+  quantity := 1000000000, limitPrice := 100, protection := .bracket 90 89 110 false
 }
 
 theorem native_parent_has_reachable_binding :
     resolveNativeOrderGroup "parent" nativeBracketExampleParent [nativeBracketExampleProfit, nativeBracketExampleStop]
       nativeBracketExampleTarget = .bound 1000000000 100 "Bracket" := by decide
+
+theorem native_short_bracket_has_reachable_binding :
+    let shortParent := { nativeBracketExampleParent with side := "SELL" }
+    let shortProfit := { nativeBracketExampleProfit with side := "BUY", limitPrice := some 90 }
+    let shortStop := { nativeBracketExampleStop with side := "BUY", limitPrice := some 111, stopPrice := some 110 }
+    let shortTarget := { nativeBracketExampleTarget with side := "SELL", protection := .bracket 110 111 90 true }
+    resolveNativeOrderGroup "stop" shortParent [shortProfit, shortStop] shortTarget =
+      .bound 500000000 111 "EquityShortBracket" := by decide
+
+theorem native_short_oco_has_reachable_binding :
+    let shortProfit := { nativeBracketExampleProfit with parentId := none, side := "BUY", limitPrice := some 90 }
+    let shortStop := { nativeBracketExampleStop with parentId := some "profit", side := "BUY", limitPrice := some 111, stopPrice := some 110 }
+    let shortTarget := { nativeBracketExampleTarget with side := "BUY", limitPrice := 90, protection := .oco 110 111 90 true }
+    resolveNativeOrderGroup "stop" shortProfit [shortStop] shortTarget =
+      .bound 500000000 111 "EquityShortOco" := by decide
 
 theorem broker_adjusted_fractional_stop_has_reachable_binding :
     resolveNativeOrderGroup "stop" nativeBracketExampleParent [nativeBracketExampleProfit, nativeBracketExampleStop]
@@ -299,14 +340,14 @@ theorem missing_sibling_is_detected_in_reachable_group :
 theorem native_oco_has_reachable_binding :
     resolveNativeOrderGroup "stop" { nativeBracketExampleProfit with parentId := none }
       [{ nativeBracketExampleStop with parentId := some "profit" }]
-      { nativeBracketExampleTarget with side := "SELL", limitPrice := 110, protection := .oco 90 89 110 }
+      { nativeBracketExampleTarget with side := "SELL", limitPrice := 110, protection := .oco 90 89 110 false }
       = .bound 500000000 89 "Oco" := by decide
 
 theorem standalone_fractional_stop_has_reachable_binding :
     resolveNativeOrderGroup "stop" { nativeBracketExampleStop with parentId := none, timeInForce := "GTC" } []
       { nativeBracketExampleTarget with
         side := "SELL", orderType := "STOP_LIMIT", timeInForce := "GTC",
-        quantity := 500000000, limitPrice := 89, protection := .stopLimit 90 }
+        quantity := 500000000, limitPrice := 89, protection := .stopLimit 90 false }
       = .bound 500000000 89 "NONE" := by decide
 
 def protectiveDisposalBudget (available disposed quantity : Int) : Bool :=

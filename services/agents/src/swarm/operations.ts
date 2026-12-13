@@ -1,6 +1,7 @@
 import type { z } from 'zod'
 
 import type { KubernetesClient } from '../server/kube-types'
+import { advanceMember, canReplaceMember, isAssigned, reservation } from './member-machine'
 import { resolveProfile, swarmModels, type Swarm } from './resources'
 import {
   MAX_MEMBERS,
@@ -16,13 +17,10 @@ import {
 } from './schema'
 import type { SwarmSignals } from './signals'
 import {
-  addressedTo,
   after,
   memberSnapshot,
   nowIso,
   redactBoardText,
-  schedule,
-  transition,
   workspaceClaim,
   type Actor,
   type Member,
@@ -33,13 +31,7 @@ import type { BoardTransaction, SwarmStore } from './store'
 export const requireMember = (actor: Actor, roster: Roster) => {
   if (!('run' in actor)) return undefined
   const member = roster.members.find(({ name }) => name === actor.name)
-  if (
-    !member ||
-    member.state === 'killed' ||
-    member.replace ||
-    member.run?.name !== actor.run.name ||
-    member.run.uid !== actor.run.uid
-  ) {
+  if (!member || !isAssigned(member) || member.run?.name !== actor.run.name || member.run.uid !== actor.run.uid) {
     throw new SwarmError(403, 'Runner is no longer the active member')
   }
   return member
@@ -106,7 +98,7 @@ const spawn = async (tx: BoardTransaction, swarm: Swarm, input: MemberInput, sen
     unresolved: true,
   }
   tx.value.roster.members.push(member)
-  schedule(member, brief.seq)
+  advanceMember(member, { type: 'assign', seq: brief.seq, ...reservation(brief.createdAt) })
   return memberSnapshot(member)
 }
 
@@ -137,15 +129,7 @@ export const publish = async (
 ) => {
   const post = await tx.append(sender, kind, text)
   for (const member of tx.value.roster.members) {
-    if (member.name === sender) {
-      member.lastPost = { seq: post.seq, at: post.createdAt }
-      if (kind === 'handoff') member.unresolved = false
-    }
-    if (member.state === 'killed' || !addressedTo(post, member.name)) continue
-    member.addressed = post.seq
-    if (kind === 'message' || kind === 'brief') member.unresolved = true
-    if (member.state === 'stopped' && !member.run && !member.replace) schedule(member, post.seq)
-    if (member.state === 'working' && steer) member.pendingSteer = post.seq
+    advanceMember(member, { type: 'post', post, urgent: steer, nonce: crypto.randomUUID() })
   }
   return post
 }
@@ -239,37 +223,35 @@ export const createSwarmOperations = (
       if (input.action === 'kill') {
         if (input.cleanupWorkspace && actor.name !== 'human')
           throw new SwarmError(403, 'Only a Kubernetes operator may delete a retained workspace')
-        transition(member, 'killed')
-        member.unresolved = false
-        member.workspaceCleanup =
-          member.workspaceCleanup === 'deleted'
-            ? 'deleted'
-            : input.cleanupWorkspace || member.workspaceCleanup === 'requested'
-              ? 'requested'
-              : 'retained'
+        advanceMember(member, { type: 'kill', cleanupWorkspace: input.cleanupWorkspace, at: nowIso() })
         tx.notify()
         return { member: memberSnapshot(member) }
       }
-      if (member.state === 'killed' || member.replace || (member.state === 'working' && member.name !== actor.name)) {
+      if (!canReplaceMember(member, actor.name)) {
         throw new SwarmError(409, 'Model changes require a waiting or stopped member, or the current caller')
       }
       const profile = await resolveProfile(kube, key, config, input.provider ?? member.provider, input.model)
       if (profile.provider === member.provider && profile.model === member.model)
         throw new SwarmError(409, 'The requested model and provider are already selected')
-      Object.assign(member, profile)
       const notice = await tx.append(
         actor.name,
         'status',
         `@${member.name} switching to ${profile.provider}${profile.model ? ` / ${profile.model}` : ''}: ${input.reason}`,
       )
-      if (caller) caller.lastPost = { seq: notice.seq, at: notice.createdAt }
-      member.addressed = notice.seq
-      if (member.run) {
-        member.replace = true
-        transition(member, 'stopped')
-      } else {
-        schedule(member, notice.seq)
-      }
+      if (caller)
+        advanceMember(caller, {
+          type: 'post',
+          post: notice,
+          urgent: false,
+          nonce: crypto.randomUUID(),
+        })
+      advanceMember(member, {
+        type: 'replace',
+        by: actor.name,
+        seq: notice.seq,
+        profile,
+        ...reservation(notice.createdAt),
+      })
       return { member: memberSnapshot(member) }
     })
   },
@@ -292,18 +274,19 @@ export const createSwarmOperations = (
                 400,
                 'Wait cursor must be at or after the last acknowledged sequence and no later than the head',
               )
-            member.seen = input.since
           } else if (member.wait?.id !== id) {
             throw new SwarmError(409, 'Wait was replaced by another call')
           }
           const posts = await tx.sinceOnMatch(member.name, input.since, input.mentions_only)
-          if (posts) {
-            transition(member, 'working')
-            return { posts }
-          }
-          transition(member, 'waiting')
-          member.wait = { id, since: input.since, mentionsOnly: input.mentions_only }
-          return null
+          advanceMember(member, {
+            type: 'wait',
+            wait: { id, since: input.since, mentionsOnly: input.mentions_only },
+            previousId: begin ? undefined : id,
+            runNonce: member.run!.nonce,
+            ready: posts !== null,
+            at: nowIso(),
+          })
+          return posts ? { posts } : null
         })
         if (result) return result
         begin = false

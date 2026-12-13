@@ -51,7 +51,6 @@ const kustomization = YAML.parse(readRepoFile('argocd/applications/kargo/kustomi
   resources?: string[]
 }
 const stagesSource = readRepoFile('argocd/applications/kargo/stages.yaml')
-const torghutMigrationJob = YAML.parse(readRepoFile('argocd/applications/torghut/db-migrations-job.yaml')) as Manifest
 const torghutVerifierWorkflow = readRepoFile('.github/workflows/torghut-post-deploy-verify.yml')
 const agentsBuildWorkflow = YAML.parse(readRepoFile('.github/workflows/agents-build-push.yml')) as Record<string, any>
 const productNixWorkflow = YAML.parse(readRepoFile('.github/workflows/product-nix-images.yml')) as Record<string, any>
@@ -507,7 +506,7 @@ const expected = {
       imageRepo('agents-codex-runner'),
       imageRepo('anypi'),
     ],
-    apps: ['agents'],
+    apps: ['agents', 'atuin'],
     includePaths: [
       'packages/agent-contracts',
       'packages/codex',
@@ -526,6 +525,9 @@ const expected = {
       'nix/images/antigravity-cli.nix',
       'nix/images/openai-codex-cli.nix',
       'nix/images/agentrun-tools.nix',
+      'nix/images/agentrun-bayn-uv.sh',
+      'services/bayn/research/pyproject.toml',
+      'services/bayn/research/uv.lock',
       'argocd/applications/agents',
       'docs/agents/ontology',
       'charts/agents',
@@ -651,7 +653,7 @@ describe('Kargo direct-push GitOps contract', () => {
   })
 
   it('uses the current Kargo patch and persists Argo resource health for Stage checks', () => {
-    expect(kargoHelmElement?.version).toBe('1.12.7')
+    expect(kargoHelmElement?.version).toBe('1.12.8')
     expect(kargoHelmValues.global.systemResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global.sharedResources).toEqual({ namespace: 'kargo', createNamespace: false })
     expect(kargoHelmValues.global).not.toHaveProperty('clusterSecretsNamespace')
@@ -909,6 +911,34 @@ describe('Kargo direct-push GitOps contract', () => {
     expect(git?.excludePaths).toEqual(excludePaths)
   })
 
+  it('withholds all five Agents aliases until the Nix receipts, rendered values and Anypi succeed', () => {
+    const values = agentsBuildWorkflow.jobs['write-values']
+    const publish = agentsBuildWorkflow.jobs['publish-kargo-receipts']
+    expect(values.needs).toEqual(['controller-image', 'control-plane-image', 'agents-shell-image', 'runner-image'])
+    expect(publish.needs).toEqual(['write-values', 'anypi-image'])
+    for (const job of [values, publish]) {
+      expect(job.if).toBe(
+        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'",
+      )
+      expect(job['continue-on-error']).toBeUndefined()
+    }
+    expect(values.steps.at(-1)).toMatchObject({
+      uses: 'actions/upload-artifact@v6',
+      with: { name: 'agents-values', 'if-no-files-found': 'error' },
+    })
+    expect(values.steps.at(-1).if).toBeUndefined()
+    expect(values.steps.at(-1)['continue-on-error']).toBeUndefined()
+    expect(publish.steps.at(-2)).toMatchObject({
+      id: 'anypi-receipt',
+      run: expect.stringContaining('--defer-kargo-tag'),
+    })
+    expect(
+      publish.steps.at(-1).run.match(/^\s*publish_receipt "\$\{[A-Z_]+_IMAGE\}" "\$\{[A-Z_]+_REFERENCE\}"$/gm),
+    ).toHaveLength(5)
+    expect(publish.steps.at(-1).if).toBeUndefined()
+    expect(publish.steps.at(-1)['continue-on-error']).toBeUndefined()
+  })
+
   it('pairs promoted Redis bootstrap selection with the matching publisher and Warehouse', () => {
     for (const [name, workflowPath] of [
       ['buzz', '.github/workflows/buzz-relay-build-push.yml'],
@@ -1062,15 +1092,13 @@ describe('Kargo direct-push GitOps contract', () => {
     }
   })
 
-  it('lets the Torghut Kargo sync outlast its migration and verifier windows', () => {
+  it('lets the Torghut Kargo sync outlast the verifier window', () => {
     const torghut = byName(stages).get('torghut')
     const steps = torghut?.spec?.promotionTemplate?.spec?.steps as Array<Record<string, any>>
     const timeout = String(steps.find((step) => step.uses === 'argocd-update')?.retry?.timeout ?? '')
     const timeoutSeconds = parseHmsDurationSeconds(timeout)
-    const migrationDeadlineSeconds = Number(torghutMigrationJob.spec?.activeDeadlineSeconds)
     const verifierTimeoutSeconds = Number(torghutVerifierWorkflow.match(/ARGO_SYNC_TIMEOUT_SECONDS=(\d+)/)?.[1])
 
-    expect(timeoutSeconds).toBeGreaterThanOrEqual(migrationDeadlineSeconds + 900)
     expect(timeoutSeconds).toBeGreaterThanOrEqual(verifierTimeoutSeconds + 600)
   })
 
@@ -1164,44 +1192,46 @@ describe('Kargo direct-push GitOps contract', () => {
     expectYamlUpdate('bumba', './out/argocd/applications/bumba/deployment.yaml', [
       'spec.template.spec.containers.0.env.6.value',
     ])
-    expectYamlUpdate('jangar', './out/argocd/applications/jangar/deployment.yaml', [
-      'spec.template.spec.containers.0.env.129.value',
-      'spec.template.spec.containers.0.env.130.value',
-      'spec.template.spec.containers.0.env.131.value',
-      'spec.template.spec.containers.0.env.132.value',
-      'spec.template.spec.containers.0.env.133.value',
-    ])
     const jangarSteps = stageMap.get('jangar')?.spec?.promotionTemplate?.spec?.steps as Array<Record<string, any>>
-    const jangarProofUpdate = jangarSteps.find(
+    const readEnv = jangarSteps.find((step) => step.uses === 'yaml-parse' && step.as === 'jangarDeployment')
+    const writeEnv = jangarSteps.find(
       (step) => step.uses === 'yaml-update' && step.config?.path === './out/argocd/applications/jangar/deployment.yaml',
     )
-    const jangarProofValues = Object.fromEntries(
-      (jangarProofUpdate?.config?.updates ?? []).map((update: Record<string, any>) => [update.key, update.value]),
-    )
-    expect(jangarProofValues['spec.template.spec.containers.0.env.129.value']).toBe(
-      "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-run-id']) }}",
-    )
-    expect(jangarProofValues['spec.template.spec.containers.0.env.130.value']).toBe(
-      "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-build-conclusion']) }}",
-    )
-    for (const key of [
-      'spec.template.spec.containers.0.env.2.value',
-      'spec.template.spec.containers.0.env.3.value',
-      'spec.template.spec.containers.0.env.132.value',
-    ]) {
-      expect(jangarProofValues[key]).toBe('${{ commitFrom(vars.gitRepo).ID }}')
+    expect(readEnv?.config?.path).toBe('./src/argocd/applications/jangar/deployment.yaml')
+    expect(jangarSteps.indexOf(readEnv!)).toBeLessThan(jangarSteps.indexOf(writeEnv!))
+    const jangar = YAML.parse(readRepoFile('argocd/applications/jangar/deployment.yaml')) as Manifest
+    const env = jangar.spec?.template.spec.containers[0].env as Array<{ name: string }>
+    const commit = '${{ commitFrom(vars.gitRepo).ID }}'
+    const digest = '${{ imageFrom(vars.imageRepo).Digest }}'
+    const proof = [
+      ['sourceHead', 'JANGAR_SOURCE_HEAD_SHA', commit],
+      ['gitopsRevision', 'JANGAR_GITOPS_REVISION', commit],
+      [
+        'sourceRun',
+        'JANGAR_SOURCE_CI_RUN_ID',
+        "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-run-id']) }}",
+      ],
+      [
+        'sourceConclusion',
+        'JANGAR_SOURCE_CI_CONCLUSION',
+        "${{ quote(imageFrom(vars.imageRepo).Annotations['ai.proompteng.github-actions-build-conclusion']) }}",
+      ],
+      ['manifestDigest', 'JANGAR_MANIFEST_IMAGE_DIGEST', digest],
+      ['servingCommit', 'JANGAR_SERVING_BUILD_COMMIT', commit],
+      ['servingDigest', 'JANGAR_SERVING_IMAGE_DIGEST', digest],
+    ] as const
+    for (const [index, name, value] of proof) {
+      expect(env.filter((entry) => entry.name === name)).toHaveLength(1)
+      expect(readEnv?.config.outputs).toContainEqual({
+        name: index,
+        fromExpression: `string(findIndex(spec.template.spec.containers[0].env, .name == '${name}'))`,
+      })
+      expect(writeEnv?.config.updates).toContainEqual({
+        key: `\${{ 'spec.template.spec.containers.0.env.' + string(outputs.jangarDeployment.${index}) + '.value' }}`,
+        value,
+      })
     }
-    const jangarDeployment = YAML.parse(readRepoFile('argocd/applications/jangar/deployment.yaml')) as Manifest
-    const jangarEnv = jangarDeployment.spec?.template.spec.containers[0].env as Array<{ name: string }>
-    expect(Object.keys(jangarProofValues).map((key) => jangarEnv[Number(key.split('.')[6])]?.name)).toEqual([
-      'JANGAR_SOURCE_HEAD_SHA',
-      'JANGAR_GITOPS_REVISION',
-      'JANGAR_SOURCE_CI_RUN_ID',
-      'JANGAR_SOURCE_CI_CONCLUSION',
-      'JANGAR_MANIFEST_IMAGE_DIGEST',
-      'JANGAR_SERVING_BUILD_COMMIT',
-      'JANGAR_SERVING_IMAGE_DIGEST',
-    ])
+    expect(writeEnv?.config.updates).toHaveLength(proof.length)
     expectYamlUpdate('agents', './out/argocd/applications/agents/values.yaml', [
       'controllers.image.repository',
       'controllers.image.tag',
@@ -1241,10 +1271,24 @@ describe('Kargo direct-push GitOps contract', () => {
         value: '${{ vars.anypiImage }}:${{ imageFrom(vars.anypiImage).Tag }}@${{ imageFrom(vars.anypiImage).Digest }}',
       },
     ])
-    expectYamlUpdate('torghut', './out/argocd/applications/torghut/knative-service.yaml', [
-      'spec.template.spec.containers.0.env.179.value',
-      'spec.template.spec.containers.0.env.180.value',
-    ])
+    const torghutSteps = stageMap.get('torghut')?.spec?.promotionTemplate?.spec?.steps as Array<Record<string, any>>
+    const targets = torghutSteps.filter((step) => step.uses === 'yaml-update').map((step) => step.config.path)
+    const root = './out/argocd/applications/torghut/'
+    expect(targets).toEqual(
+      [
+        'notebooks/values.yaml',
+        'clickhouse/kustomization.yaml',
+        'clickhouse/signal-publisher-cronjob.yaml',
+        'ta/flinkdeployment.yaml',
+        'market-data-archive/flinkdeployment.yaml',
+        'ws/deployment.yaml',
+      ].map((path) => root + path),
+    )
+    const active = YAML.parse(readRepoFile('argocd/applications/torghut/kustomization.yaml')).resources
+    for (const target of targets) expect(active).toContain(target.slice(root.length).split('/')[0])
+    const torghutApp = applicationSetElements.find((app) => app.name === 'torghut')
+    expect(torghutApp).toBeDefined()
+    expect(torghutApp).not.toHaveProperty('ignoreDifferences')
     expect(stagesSource).not.toContain('restartNonce')
     expect(stagesSource).not.toContain('restartedAt')
     expect(stagesSource).not.toContain('updateTimestamp')

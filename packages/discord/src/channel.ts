@@ -291,7 +291,7 @@ const discordFetch = async (config: DiscordConfig, path: string, init: RequestIn
   const request = (attempt: number): Effect.Effect<Response, DiscordChannelError> =>
     Effect.gen(function* () {
       const response = yield* Effect.tryPromise(() =>
-        fetch(url, { ...init, headers: { ...buildHeaders(config), ...(init.headers ?? {}) } }),
+        fetch(url, { ...init, headers: { ...buildHeaders(config), ...init.headers } }),
       )
 
       if (response.status === 429) {

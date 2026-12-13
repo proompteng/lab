@@ -1,3 +1,17 @@
+import v48DeterministicCoreShadow from '../../migrations/0247_v48_deterministic_core_shadow'
+import be30Protection from '../../migrations/0246_be30_protection'
+import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
+import paperFeeRecovery from '../../migrations/0244_paper_fee_recovery'
+import mutationObservationFence from '../../migrations/0243_mutation_observation_fence'
+import controllerOrderEvidence from '../../migrations/0242_controller_order_evidence'
+import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
+import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
+import nativeArrivalWriteThroughput from '../../migrations/0239_native_arrival_write_throughput'
+import researchWriterGrants from '../../migrations/0238_research_writer_grants'
+import mutationEventExecutionBuild from '../../migrations/0237_mutation_event_execution_build'
+import intradayAlphaV3PaperSettlement from '../../migrations/0236_intraday_alpha_v3_paper_settlement'
+import alphaBaselineRegularSession from '../../migrations/0235_alpha_baseline_regular_session'
+import researchWriterRole from '../../migrations/0234_research_writer_role'
 import researchExperiments from '../../migrations/0233_research_experiments'
 import executionDecisionReferenceTargets from '../../migrations/0232_execution_decision_reference_targets'
 import executionQualityBenchmarkNotional from '../../migrations/0231_execution_quality_benchmark_notional'
@@ -234,6 +248,20 @@ import brokerCashSettlements from '../../migrations/0112_broker_cash_settlements
 import partialIocCompletion from '../../migrations/0064_partial_ioc_completion'
 
 export const migrationLoader = PgMigrator.fromRecord({
+  '246_be30_protection': be30Protection,
+  '247_v48_deterministic_core_shadow': v48DeterministicCoreShadow,
+  '245_v47_protocol_cutover': v47ProtocolCutover,
+  '244_paper_fee_recovery': paperFeeRecovery,
+  '243_mutation_observation_fence': mutationObservationFence,
+  '242_controller_order_evidence': controllerOrderEvidence,
+  '241_v46_protocol_cutover': v46ProtocolCutover,
+  '240_v45_protocol_cutover': v45ProtocolCutover,
+  '239_native_arrival_write_throughput': nativeArrivalWriteThroughput,
+  '238_research_writer_grants': researchWriterGrants,
+  '237_mutation_event_execution_build': mutationEventExecutionBuild,
+  '235_alpha_baseline_regular_session': alphaBaselineRegularSession,
+  '236_intraday_alpha_v3_paper_settlement': intradayAlphaV3PaperSettlement,
+  '234_research_writer_role': researchWriterRole,
   '233_research_experiments': researchExperiments,
   '232_execution_decision_reference_targets': executionDecisionReferenceTargets,
   '231_execution_quality_benchmark_notional': executionQualityBenchmarkNotional,

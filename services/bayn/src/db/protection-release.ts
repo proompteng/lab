@@ -393,6 +393,7 @@ export const readCurrentProtectionClose = (
   reference: ProtectionReleaseReference,
   accountId: string,
   maximumObservationAgeMs: number,
+  replayOpeningPeakMicros?: string,
 ) =>
   withCurrentProtectionReleaseProof({ ...reference, accountId }, maximumObservationAgeMs, (evidence, trigger) =>
     Effect.gen(function* () {
@@ -414,6 +415,7 @@ export const readCurrentProtectionClose = (
         accountId,
         evidence.baselineReconciledAt,
         0,
+        replayOpeningPeakMicros,
       )
       if (
         riskContext.authority?.generationHash !== basis.success.authorityGenerationHash ||

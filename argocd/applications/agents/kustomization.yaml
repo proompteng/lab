@@ -5,11 +5,16 @@ transformers:
 resources:
   - postgres-upgrade-backup.yaml
   - agents-audit-ro-db-sealedsecret.yaml
+  - agents-ci-audit-writer-db-sealedsecret.yaml
+  - bayn-research-writer-db-sealedsecret.yaml
+  - ci-audit-db-access.yaml
+  - ci-audit-public-ca.yaml
   - postgres-cluster.yaml
+  - atuin-shared-sealedsecret.yaml
+  - command-history-relay.yaml
   - codex-auth-master-externalsecret.yaml
   - codex-auth-externalsecret.yaml
   - codex-auth-refresher.yaml
-  - google-adc-externalsecret.yaml
   - colab-mcp-adc-externalsecret.yaml
   - workspace-cache-daemonset.yaml
   - hf-router-token-sealedsecret.yaml
@@ -27,9 +32,8 @@ resources:
   - codex-smoke-implspec.yaml
   - anypi-agentprovider.yaml
   - anypi-agent.yaml
-  - google-secretbinding.yaml
-  - google-agentprovider.yaml
-  - google-agent.yaml
+  - agy-ultra-admission.yaml
+  - agy-ultra-agent.yaml
   - codex-agentprovider.yaml
   - runner-steering-service.yaml
   - agentrun-triage-rbac.yaml
@@ -66,8 +70,11 @@ resources:
   - colab-mcp-networkpolicy.yaml
   - auto-ontology-db-networkpolicy.yaml
   - auto-ontology-sync-cronjob.yaml
+  - ci-release-evidence-implspec.yaml
+  - fleet-observability-evidence-implspec.yaml
   - health-probe-networkpolicy.yaml
   - alloy-rbac.yaml
+  - agentrun-cluster-reader.yaml
   - alloy-configmap.yaml
   - alloy-deployment.yaml
 replacements:
@@ -104,6 +111,49 @@ replacements:
         options:
           create: true
 patches:
+  - target:
+      kind: Deployment
+      name: agents-memory-mcp-gateway
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agents-memory-mcp-gateway
+      spec:
+        template:
+          spec:
+            securityContext:
+              fsGroup: 1000
+            # Reach the SPIRE discovery service over the private TLS ingress.
+            hostAliases:
+              - ip: 100.100.244.181
+                hostnames: [oidc.proompteng.ai]
+            containers:
+              - name: gateway
+                ports:
+                  - name: history-relay
+                    containerPort: 8081
+                env:
+                  - name: AGENTS_ATUIN_RELAY
+                    value: enabled
+                  - name: AGENTS_ATUIN_HOME
+                    value: /var/lib/atuin
+                  - name: AGENTS_ATUIN_URL
+                    value: http://atuin.atuin.svc.cluster.local:8888
+                volumeMounts:
+                  - name: atuin
+                    mountPath: /var/lib/atuin
+                  - name: atuin-account
+                    mountPath: /var/run/secrets/atuin-account
+                    readOnly: true
+            volumes:
+              - name: atuin
+                emptyDir:
+                  sizeLimit: 1Gi
+              - name: atuin-account
+                secret:
+                  secretName: atuin-shared
+                  defaultMode: 0440
   - target:
       kind: Deployment
       name: agents-shell

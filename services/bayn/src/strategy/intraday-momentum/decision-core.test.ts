@@ -1,8 +1,10 @@
-import { decodeIntradayMomentumProtocol, defaultIntradayMomentumProtocolDocument } from './protocol'
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
+import fc from 'fast-check'
 
+import { checkProperty } from '../../testing/property-test-support'
 import { decideIntradayMomentumCore, type IntradayMomentumCoreInput } from './decision-core'
+import { decodeIntradayMomentumProtocol, defaultIntradayMomentumProtocolDocument } from './protocol'
 
 const success = <A, E>(result: Result.Result<A, E>): A => Result.getOrThrow(result)
 
@@ -220,4 +222,48 @@ describe('prepared rolling feature strategy inputs', () => {
       bidPriceMicros: '100995000',
     })
   })
+})
+
+test('property: momentum bounds gap and spread exposure and rejects unrepresentable quotes', () => {
+  const input = makeInput(101)
+  const { protocol } = input
+  const candidate = input.latestQuotes['AAPL']!
+  const trade = input.latestTrades['AAPL']!
+  checkProperty(
+    'momentum-price-extremes',
+    fc.property(
+      fc.record({
+        bid: fc.oneof(fc.constant(101), fc.integer({ min: 1, max: 100_000_000 })),
+        spread: fc.oneof(fc.constant(0), fc.nat({ max: 100_000_000 })),
+        bidSize: fc.oneof(fc.constant(0), fc.nat()),
+        askSize: fc.oneof(fc.constant(0), fc.nat()),
+        field: fc.constantFrom('askPrice', 'bidPrice', 'askSize', 'bidSize'),
+        corrupt: fc.constantFrom(NaN, Infinity, -Infinity, Number.MAX_VALUE),
+      }),
+      ({ bid, spread, bidSize, askSize, field, corrupt }) => {
+        const quote = { ...candidate, bidPrice: bid, askPrice: bid + spread, bidSize, askSize }
+        const market = {
+          ...input,
+          latestQuotes: { ...input.latestQuotes, AAPL: quote },
+          latestTrades: { ...input.latestTrades, AAPL: { ...trade, price: bid + spread / 2 } },
+        }
+        const decision = success(decideIntradayMomentumCore(market))
+        const weights = Object.values(decision.targetWeights)
+        for (const weight of weights) {
+          expect(Number.isFinite(weight)).toBe(true)
+          expect(weight).toBeGreaterThanOrEqual(0)
+          expect(weight).toBeLessThanOrEqual(protocol.maximumSymbolWeight)
+        }
+        expect(weights.reduce((sum, w) => sum + w, 0)).toBeLessThanOrEqual(protocol.maximumGrossWeight)
+        if (!bidSize || !askSize || spread * 20_000 > protocol.maximumSpreadBps * (2 * bid + spread)) {
+          expect(decision.targetWeights['AAPL']).toBe(0)
+        }
+        const invalid = decideIntradayMomentumCore({
+          ...market,
+          latestQuotes: { ...market.latestQuotes, AAPL: { ...quote, [field]: corrupt } },
+        })
+        expect(invalid).toMatchObject({ _tag: 'Failure', failure: { reason: 'market-value', symbol: 'AAPL' } })
+      },
+    ),
+  )
 })

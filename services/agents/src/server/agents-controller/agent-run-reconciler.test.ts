@@ -4,11 +4,31 @@ import { createAgentRunReconciler, resolveProviderReadinessBlock } from './agent
 import { normalizeConditions } from './conditions'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
 import { AGENT_RUN_SPEC_HASH_ANNOTATION, buildRunSpec, makeName } from './job-runtime'
+import { RESTATE_INVOCATION, RestateDispatchError, WORKSPACE_UID } from '../durable-agent-run/launch'
 import { PROVIDER_CAPACITY_EXHAUSTED_REASON } from './provider-capacity'
 import { isKubeConflict, RESOURCE_MAP } from '../kube-types'
 import { AgentRunIndex } from './queue-state'
 import { resolveParameters } from './run-utils'
 import { createTemporalRuntimeTools } from './temporal-runtime'
+
+const concurrency = {
+  perNamespace: 10,
+  perAgent: 10,
+  cluster: 10,
+  uncappedAgents: new Set<string>(),
+  repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map<string, number>() },
+}
+
+const reconcileRun = (
+  reconciler: ReturnType<typeof createAgentRunReconciler>,
+  kube: unknown,
+  run: Record<string, unknown>,
+) => reconciler.reconcileAgentRun(kube as never, run, 'agents', [], new AgentRunIndex(), concurrency)
+
+const readConditions = (resource: Record<string, unknown>) =>
+  normalizeConditions((resource.status as Record<string, unknown> | undefined)?.conditions)
+
+const NOW = '2026-05-18T14:00:00.000Z'
 
 describe('agents controller agent-run reconciler', () => {
   afterEach(() => {
@@ -16,7 +36,7 @@ describe('agents controller agent-run reconciler', () => {
   })
   const createBaseDependencies = (overrides: Partial<Parameters<typeof createAgentRunReconciler>[0]> = {}) => ({
     setStatus: vi.fn(async () => undefined),
-    nowIso: () => '2026-05-18T14:00:00.000Z',
+    nowIso: () => NOW,
     isKubeNotFoundError: () => false,
     resolveJobImage: () => 'registry.example/runner:latest',
     getAgentRunRetentionDecision: () => ({ eligible: false }),
@@ -126,12 +146,7 @@ describe('agents controller agent-run reconciler', () => {
       'agents',
       [],
       new AgentRunIndex(),
-      {
-        perNamespace: 10,
-        perAgent: 10,
-        cluster: 10,
-        repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-      },
+      concurrency,
     )
 
     expect(submitJobRun).not.toHaveBeenCalled()
@@ -205,12 +220,7 @@ describe('agents controller agent-run reconciler', () => {
       'agents',
       [],
       new AgentRunIndex(),
-      {
-        perNamespace: 10,
-        perAgent: 10,
-        cluster: 10,
-        repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-      },
+      concurrency,
     )
 
     expect(resolveJobImage).toHaveBeenCalledWith({}, expect.objectContaining({ metadata: { name: 'anypi' } }))
@@ -276,12 +286,7 @@ describe('agents controller agent-run reconciler', () => {
       'agents',
       [],
       new AgentRunIndex(),
-      {
-        perNamespace: 10,
-        perAgent: 10,
-        cluster: 10,
-        repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-      },
+      concurrency,
     )
 
     expect(submitJobRun).not.toHaveBeenCalled()
@@ -347,12 +352,7 @@ describe('agents controller agent-run reconciler', () => {
       'agents',
       [],
       new AgentRunIndex(),
-      {
-        perNamespace: 10,
-        perAgent: 10,
-        cluster: 10,
-        repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-      },
+      concurrency,
     )
 
     expect(kube.get).toHaveBeenCalledWith('job', 'run-1-job', 'agents')
@@ -414,12 +414,7 @@ describe('agents controller agent-run reconciler', () => {
         'agents',
         [],
         new AgentRunIndex(),
-        {
-          perNamespace: 10,
-          perAgent: 10,
-          cluster: 10,
-          repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-        },
+        concurrency,
       )
     } finally {
       infoSpy.mockRestore()
@@ -472,12 +467,7 @@ describe('agents controller agent-run reconciler', () => {
       'agents',
       [],
       new AgentRunIndex(),
-      {
-        perNamespace: 10,
-        perAgent: 10,
-        cluster: 10,
-        repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-      },
+      concurrency,
     )
 
     expect(kube.get).toHaveBeenCalledWith('job', 'run-1-job', 'agents')
@@ -533,12 +523,7 @@ describe('agents controller agent-run reconciler', () => {
       'agents',
       [],
       new AgentRunIndex(),
-      {
-        perNamespace: 10,
-        perAgent: 10,
-        cluster: 10,
-        repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-      },
+      concurrency,
     )
 
     expect(kube.get).toHaveBeenCalledWith('job', 'run-1-job', 'agents')
@@ -610,9 +595,8 @@ describe('agents controller agent-run reconciler', () => {
       resolveParameters,
       buildRunSpec,
       makeName,
-      buildConditions: (resource) =>
-        normalizeConditions((resource.status as Record<string, unknown> | undefined)?.conditions),
-      nowIso: () => '2026-05-18T14:00:00.000Z',
+      buildConditions: readConditions,
+      nowIso: () => NOW,
       setStatus: setStatus as never,
     })
 
@@ -620,17 +604,11 @@ describe('agents controller agent-run reconciler', () => {
       createBaseDependencies({
         setStatus,
         submitCustomRun: temporalTools.submitCustomRun,
-        buildConditions: (resource) =>
-          normalizeConditions((resource.status as Record<string, unknown> | undefined)?.conditions),
+        buildConditions: readConditions,
       }),
     )
 
-    await reconciler.reconcileAgentRun(kube as never, initialRun, 'agents', [], new AgentRunIndex(), {
-      perNamespace: 10,
-      perAgent: 10,
-      cluster: 10,
-      repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-    })
+    await reconcileRun(reconciler, kube, initialRun)
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(kube.get).toHaveBeenCalledWith(RESOURCE_MAP.AgentRun, 'custom-run', 'agents')
@@ -730,9 +708,8 @@ describe('agents controller agent-run reconciler', () => {
       resolveParameters,
       buildRunSpec,
       makeName,
-      buildConditions: (resource) =>
-        normalizeConditions((resource.status as Record<string, unknown> | undefined)?.conditions),
-      nowIso: () => '2026-05-18T14:00:00.000Z',
+      buildConditions: readConditions,
+      nowIso: () => NOW,
       setStatus: setStatus as never,
     })
 
@@ -741,17 +718,11 @@ describe('agents controller agent-run reconciler', () => {
         setStatus,
         getTemporalClient: async () => temporalClient,
         submitTemporalRun: temporalTools.submitTemporalRun,
-        buildConditions: (resource) =>
-          normalizeConditions((resource.status as Record<string, unknown> | undefined)?.conditions),
+        buildConditions: readConditions,
       }),
     )
 
-    await reconciler.reconcileAgentRun(kube as never, initialRun, 'agents', [], new AgentRunIndex(), {
-      perNamespace: 10,
-      perAgent: 10,
-      cluster: 10,
-      repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-    })
+    await reconcileRun(reconciler, kube, initialRun)
 
     expect(start).toHaveBeenCalledTimes(1)
     expect(temporalClient.workflow.cancel).not.toHaveBeenCalled()
@@ -834,12 +805,7 @@ describe('agents controller agent-run reconciler', () => {
       }),
     )
 
-    await reconciler.reconcileAgentRun(kube as never, initialRun, 'agents', [], new AgentRunIndex(), {
-      perNamespace: 10,
-      perAgent: 10,
-      cluster: 10,
-      repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-    })
+    await reconcileRun(reconciler, kube, initialRun)
 
     expect(submitTemporalRun).toHaveBeenCalledTimes(1)
     expect(setStatus).toHaveBeenCalledTimes(1)
@@ -905,12 +871,7 @@ describe('agents controller agent-run reconciler', () => {
 
     let caught: unknown
     try {
-      await reconciler.reconcileAgentRun(kube as never, baseRun, 'agents', [], new AgentRunIndex(), {
-        perNamespace: 10,
-        perAgent: 10,
-        cluster: 10,
-        repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-      })
+      await reconcileRun(reconciler, kube, baseRun)
     } catch (error) {
       caught = error
     }
@@ -974,18 +935,12 @@ describe('agents controller agent-run reconciler', () => {
       createBaseDependencies({
         setStatus,
         submitJobRun,
-        buildConditions: (resource) =>
-          normalizeConditions((resource.status as Record<string, unknown> | undefined)?.conditions),
+        buildConditions: readConditions,
       }),
     )
 
     // Step 1: Initial Running status write was lost; reconciler adopts the orphaned Job and restores status.specHash.
-    await reconciler.reconcileAgentRun(kube as never, originalRun, 'agents', [], new AgentRunIndex(), {
-      perNamespace: 10,
-      perAgent: 10,
-      cluster: 10,
-      repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-    })
+    await reconcileRun(reconciler, kube, originalRun)
 
     expect(submitJobRun).not.toHaveBeenCalled()
     expect(persistedStatuses).toHaveLength(1)
@@ -1015,12 +970,7 @@ describe('agents controller agent-run reconciler', () => {
       status: persistedStatuses[0],
     }
 
-    await reconciler.reconcileAgentRun(kube as never, mutatedRun, 'agents', [], new AgentRunIndex(), {
-      perNamespace: 10,
-      perAgent: 10,
-      cluster: 10,
-      repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-    })
+    await reconcileRun(reconciler, kube, mutatedRun)
 
     expect(kube.delete).toHaveBeenCalledWith('job', 'adopted-run-job', 'agents', { wait: false })
     expect(persistedStatuses).toHaveLength(2)
@@ -1072,12 +1022,7 @@ describe('agents controller agent-run reconciler', () => {
 
     const reconciler = createAgentRunReconciler(createBaseDependencies({ setStatus }))
 
-    await reconciler.reconcileAgentRun(kube as never, run, 'agents', [], new AgentRunIndex(), {
-      perNamespace: 10,
-      perAgent: 10,
-      cluster: 10,
-      repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map() },
-    })
+    await reconcileRun(reconciler, kube, run)
 
     expect(setStatus).toHaveBeenCalledWith(
       kube,
@@ -1085,6 +1030,191 @@ describe('agents controller agent-run reconciler', () => {
       expect.objectContaining({
         phase: 'Running',
         specHash: hashAgentRunImmutableSpec(run),
+      }),
+    )
+  })
+
+  it('rejects unsupported runtime.config.execution and incompatible runtimes without silent fallback', async () => {
+    for (const badRun of [
+      {
+        metadata: { name: 'bad-exec', namespace: 'agents', uid: '11111111-2222-4333-8444-555555555551', generation: 1 },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'job', config: { execution: 'unknown' } },
+          implementation: { inline: { text: 'test' } },
+        },
+      },
+      {
+        metadata: { name: 'bad-wf', namespace: 'agents', uid: '11111111-2222-4333-8444-555555555552', generation: 1 },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'workflow', config: { execution: 'restate' } },
+          workflow: { steps: [{ name: 'step-1' }] },
+          implementation: { inline: { text: 'test' } },
+        },
+      },
+    ]) {
+      const setStatus = vi.fn(async () => undefined)
+      const submitJobRun = vi.fn()
+      const kube = { patch: vi.fn(async () => ({})), get: vi.fn(async () => null) }
+      const reconciler = createAgentRunReconciler(createBaseDependencies({ setStatus, submitJobRun }))
+
+      await reconcileRun(reconciler, kube, badRun)
+
+      expect(submitJobRun).not.toHaveBeenCalled()
+      expect(setStatus).toHaveBeenCalledWith(
+        kube,
+        badRun,
+        expect.objectContaining({
+          phase: 'Failed',
+          conditions: expect.arrayContaining([
+            expect.objectContaining({ type: 'InvalidSpec', status: 'True', reason: 'InvalidExecutionConfig' }),
+          ]),
+        }),
+      )
+    }
+  })
+
+  it('keeps Pending and schedules retry on transient Restate dispatch outage, while failing on permanent 4xx', async () => {
+    const baseRun = {
+      metadata: {
+        name: 'durable-retry',
+        namespace: 'agents',
+        uid: '11111111-2222-4333-8444-555555555555',
+        generation: 1,
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'run task' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    const kube = {
+      patch: vi.fn(async () => ({})),
+      get: vi.fn(async (kind: string) => {
+        if (kind === RESOURCE_MAP.Agent) {
+          return {
+            metadata: { name: 'codex-agent' },
+            spec: { providerRef: { name: 'codex-runner' }, defaults: { systemPrompt: 'default system prompt' } },
+          }
+        }
+        if (kind === RESOURCE_MAP.AgentProvider) {
+          return {
+            metadata: { name: 'codex-runner' },
+            spec: { adapter: { type: 'codex-app-server' } },
+            status: { conditions: [{ type: 'Ready', status: 'True' }] },
+          }
+        }
+        return null
+      }),
+    }
+
+    const retrySetStatus = vi.fn(async () => undefined)
+    const retryReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: retrySetStatus,
+        submitJobRun: vi.fn(async () => {
+          throw new RestateDispatchError('Restate dispatch failed: 503', true)
+        }),
+      }),
+    )
+    const retryAt = await reconcileRun(retryReconciler, kube, baseRun)
+    expect(typeof retryAt).toBe('number')
+    expect(retryAt as number).toBeGreaterThan(Date.now())
+    expect(retrySetStatus).toHaveBeenCalledWith(
+      kube,
+      baseRun,
+      expect.objectContaining({
+        phase: 'Pending',
+        conditions: expect.arrayContaining([
+          expect.objectContaining({ type: 'Blocked', status: 'True', reason: 'RestateDispatchUnavailable' }),
+        ]),
+      }),
+    )
+
+    const permSetStatus = vi.fn(async () => undefined)
+    const permReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: permSetStatus,
+        submitJobRun: vi.fn(async () => {
+          throw new RestateDispatchError('Restate dispatch failed: 400', false)
+        }),
+      }),
+    )
+    const permResult = await reconcileRun(permReconciler, kube, baseRun)
+    expect(permResult).toBeUndefined()
+    expect(permSetStatus).toHaveBeenCalledWith(
+      kube,
+      baseRun,
+      expect.objectContaining({
+        phase: 'Failed',
+        conditions: expect.arrayContaining([
+          expect.objectContaining({ type: 'Failed', status: 'True', reason: 'SubmitFailed' }),
+        ]),
+      }),
+    )
+  })
+
+  it('preserves restateInvocationId and workspaceUid when recovering an existing durable Job', async () => {
+    const setStatus = vi.fn(async () => undefined)
+    const run = {
+      metadata: {
+        name: 'durable-adopted',
+        namespace: 'agents',
+        uid: '11111111-2222-4333-8444-555555555559',
+        generation: 1,
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'Durable implementation' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    const durableJob = {
+      metadata: {
+        name: 'durable-adopted-job',
+        namespace: 'agents',
+        uid: 'durable-job-uid-1',
+        labels: {
+          'agents.proompteng.ai/agent-run': 'durable-adopted',
+          'agents.proompteng.ai/run-uid': run.metadata.uid,
+        },
+        annotations: {
+          [AGENT_RUN_SPEC_HASH_ANNOTATION]: hashAgentRunImmutableSpec(run),
+          [RESTATE_INVOCATION]: 'inv_1recovered',
+          [WORKSPACE_UID]: 'pvc-uid-recovered',
+        },
+      },
+      spec: { suspend: true },
+      status: {},
+    }
+    const kube = {
+      patch: vi.fn(async () => ({})),
+      get: vi.fn(async (kind: string, name: string) =>
+        kind === 'job' && name === 'durable-adopted-job' ? durableJob : null,
+      ),
+    }
+
+    const reconciler = createAgentRunReconciler(createBaseDependencies({ setStatus }))
+    await reconcileRun(reconciler, kube, run)
+
+    expect(setStatus).toHaveBeenCalledWith(
+      kube,
+      run,
+      expect.objectContaining({
+        phase: 'Running',
+        runtimeRef: expect.objectContaining({
+          type: 'job',
+          name: 'durable-adopted-job',
+          namespace: 'agents',
+          uid: 'durable-job-uid-1',
+          restateInvocationId: 'inv_1recovered',
+          workspaceUid: 'pvc-uid-recovered',
+        }),
       }),
     )
   })

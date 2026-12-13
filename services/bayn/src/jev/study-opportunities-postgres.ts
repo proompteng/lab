@@ -1,3 +1,4 @@
+import { attachBe30Receipts } from '../db/be30-receipts'
 import { isBracketProtection } from '../execution/contracts'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
@@ -17,6 +18,7 @@ import type { JevStudyInventory } from './study-inventory'
 import {
   JevStudyOpportunityFailure,
   JevStudyIntentSchema,
+  JevStudyCycleSourcesSchema,
   makeJevStudyCycleOpportunity,
   makeJevStudyInferenceOpportunity,
   type JevStudyBatchDescription,
@@ -333,7 +335,16 @@ export const writeJevStudyOpportunities = <E>(
             decisions,
             protectionIntents,
             intents,
-            orders,
+            orders: yield* attachBe30Receipts(
+              sql,
+              yield* Schema.decodeUnknownEffect(JevStudyCycleSourcesSchema.fields.orders, strictParseOptions)(orders),
+              (row) => ({
+                intentId: row.intent_id,
+                accountId: row.account_id,
+                status: row.status,
+                observedAt: row.observed_at.toISOString(),
+              }),
+            ),
             fills,
             mutations: yield* Effect.fromResult(decodeStoredEvents(mutationRows)),
             transactions: transactions.map(accountingTransactionFromRow),

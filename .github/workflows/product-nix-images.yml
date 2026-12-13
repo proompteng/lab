@@ -61,7 +61,6 @@ on:
       - 'nix/images/synthesis.nix'
       - 'nix/packages.nix'
       - 'nix/tengri-schema-hash.py'
-      - 'packages/backend/**'
       - 'packages/design/**'
       - 'packages/scripts/src/tengri/**'
       - '!packages/scripts/src/tengri/__tests__/**'
@@ -163,7 +162,7 @@ jobs:
         with:
           dependency-aware-push: 'true'
           workspaces: |
-            proompteng: ['', 'apps/landing', 'packages/backend', 'packages/design']
+            proompteng: ['', 'apps/landing', 'packages/design']
             app: ['', 'apps/app', 'packages/design']
             synthesis: ['', 'apps/synthesis', 'packages/design']
             docs: ['', 'apps/docs', 'packages/design']
@@ -192,7 +191,6 @@ jobs:
               - 'nix/images/proompteng.nix'
               - 'nix/packages.nix'
               - 'nix/tengri-schema-hash.py'
-              - 'packages/backend/**'
               - 'packages/design/**'
               - 'packages/scripts/src/tengri/**'
               - '!packages/scripts/src/tengri/__tests__/**'

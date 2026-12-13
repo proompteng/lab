@@ -30,8 +30,6 @@ export type ExecutionMutationExecutor<E, R> = {
   readonly recover: (intentId: string, operation: MutationOperation) => Effect.Effect<MutationEvent, E, R>
 }
 
-export { mutationConsistencyDelayMs } from '../broker/alpaca/model'
-
 export interface MutationRunnerErrorInput {
   readonly operation?: CycleRunnerError['operation']
   readonly message: string

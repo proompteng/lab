@@ -94,7 +94,7 @@ export interface DryRunSubmitDecision extends EncodedOrder {
 export type SubmitPersistenceDecision =
   | {
       readonly _tag: 'SubmitAccepted'
-      readonly brokerOrderId: string
+      readonly order: Order
       readonly evidence: MutationEvidence
       readonly terminalOutcome?: TerminalOutcome
     }
@@ -374,7 +374,7 @@ export const decideSubmitSuccess = (
   const outcome = terminalOutcome(receipt.order.status)
   return {
     _tag: 'SubmitAccepted',
-    brokerOrderId: receipt.order.brokerOrderId,
+    order: receipt.order,
     evidence: receipt.evidence,
     ...(outcome === undefined ? {} : { terminalOutcome: outcome }),
   }
@@ -544,6 +544,7 @@ export const decideRecoverySuccess = (
         _tag: 'RecoveryFound',
         brokerOrderId: result.value.brokerOrderId,
         evidence,
+        ...(matchesIntent ? { order: result.value } : {}),
         ...(outcome === undefined ? {} : { terminalOutcome: outcome }),
       }
 }

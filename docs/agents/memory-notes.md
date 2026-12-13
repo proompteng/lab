@@ -49,6 +49,8 @@ The MCP reply budget includes structured and text content plus transport metadat
 
 Before substantial work, search for the task and its identifiers. Scope the repository and tags when known.
 Search combines semantic and lexical candidates, ranks their relevance, and can return fewer results than requested.
+Notes with zero-vector embeddings can still match when most query terms appear in the note. Those matches have
+no semantic distance.
 An unrelated request should return no notes.
 
 ```sh
@@ -61,7 +63,7 @@ For recent changes, list by creation time instead of using a semantic query:
 
 ```sh
 bun run --cwd services/memories retrieve-memory --latest \
-  --repository proompteng/lab --model qwen38-flamingo --after 2026-11-01 --limit 5 --json
+  --repository proompteng/lab --model qwen38-flash-next-flamingo --after 2026-11-01 --limit 5 --json
 ```
 
 `--after` is inclusive and `--before` is exclusive. Both accept ISO dates or timestamps with a time zone.

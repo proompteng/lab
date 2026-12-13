@@ -27,6 +27,25 @@ export const readReadyApproval = async (options: ApprovalReadinessOptions): Prom
     if (isRetryableGitHubFailure(result))
       throw new Error(`GitHub ${stage} read failed: ${result.reason} ${result.status ?? ''}`)
   }
+  const logBlocked = (details: {
+    headSha: string
+    draft: boolean
+    mergeableState: string | null
+    blockingChecks?: Array<{ name: string; conclusion?: string }>
+    unresolvedThreadCount?: number
+    hasThumbsUpReaction?: boolean
+    authorLogin?: string | null
+  }) => {
+    logger.info(
+      {
+        repository: repoFullName,
+        pullNumber,
+        deliveryId,
+        ...details,
+      },
+      'ready approval blocked',
+    )
+  }
   logger.info({ repository: repoFullName, pullNumber, action: 'reconcile' }, 'processing pull request')
   const pullResult = await runGithub(() =>
     githubService.fetchPullRequest({
@@ -60,6 +79,22 @@ export const readReadyApproval = async (options: ApprovalReadinessOptions): Prom
     return null
   }
 
+  const mergeableState = pull.mergeableState ? pull.mergeableState.toLowerCase() : null
+  // GitHub also reports 'blocked' when this approval is the missing requirement.
+  const mergeStateRequiresAttention = mergeableState
+    ? !['clean', 'unstable', 'blocked', 'unknown'].includes(mergeableState)
+    : false
+  const isSelfAuthored = pull.authorLogin?.toLowerCase() === 'tuslagch'
+  if (pull.draft || mergeStateRequiresAttention || isSelfAuthored) {
+    logBlocked({
+      headSha: pull.headSha,
+      draft: pull.draft,
+      mergeableState,
+      ...(isSelfAuthored ? { authorLogin: pull.authorLogin } : {}),
+    })
+    return null
+  }
+
   const threadsResult = await runGithub(() =>
     githubService.listPullRequestReviewThreads({
       repositoryFullName: repoFullName,
@@ -75,10 +110,22 @@ export const readReadyApproval = async (options: ApprovalReadinessOptions): Prom
     return null
   }
 
+  const unresolvedThreads = threadsResult.threads
+  if (unresolvedThreads.length > 0) {
+    logBlocked({
+      headSha: pull.headSha,
+      draft: pull.draft,
+      mergeableState,
+      unresolvedThreadCount: unresolvedThreads.length,
+    })
+    return null
+  }
+
   const checksResult = await runGithub(() =>
     githubService.listPullRequestBlockingChecks({
       repositoryFullName: repoFullName,
       headSha: pull.headSha,
+      stopOnBlockingCheck: true,
       token: github.token,
       apiBaseUrl: github.apiBaseUrl,
       userAgent: github.userAgent,
@@ -87,6 +134,18 @@ export const readReadyApproval = async (options: ApprovalReadinessOptions): Prom
 
   if (!checksResult.ok) {
     logReadFailure('checks', checksResult)
+    return null
+  }
+
+  const blockingChecks = checksResult.checks
+  if (blockingChecks.length > 0) {
+    logBlocked({
+      headSha: pull.headSha,
+      draft: pull.draft,
+      mergeableState,
+      unresolvedThreadCount: 0,
+      blockingChecks: blockingChecks.map(({ name, conclusion }) => ({ name, conclusion })),
+    })
     return null
   }
 
@@ -106,42 +165,22 @@ export const readReadyApproval = async (options: ApprovalReadinessOptions): Prom
     logReadFailure('reactions', reactionsResult)
   }
 
-  const unresolvedThreads = threadsResult.threads
-  const blockingChecks = checksResult.checks
-  const mergeableState = pull.mergeableState ? pull.mergeableState.toLowerCase() : null
-  // GitHub also reports 'blocked' when this approval is the missing requirement.
-  const mergeStateRequiresAttention = mergeableState
-    ? !['clean', 'unstable', 'blocked', 'unknown'].includes(mergeableState)
-    : false
-  const hasMergeConflicts = mergeableState === 'dirty'
-  const outstandingWork = unresolvedThreads.length > 0 || blockingChecks.length > 0 || hasMergeConflicts
-
-  const readyApproval: ReadyApproval | undefined =
-    hasThumbsUpReaction && !mergeStateRequiresAttention && !outstandingWork && !pull.draft
-      ? {
-          repositoryFullName: repoFullName,
-          pullNumber,
-          headSha: pull.headSha,
-          body: approvalBody(pull.headSha),
-        }
-      : undefined
-
-  if (!readyApproval) {
-    logger.info(
-      {
-        repository: repoFullName,
-        pullNumber,
-        headSha: pull.headSha,
-        deliveryId,
-        blockingChecks: blockingChecks.map(({ name, conclusion }) => ({ name, conclusion })),
-        unresolvedThreadCount: unresolvedThreads.length,
-        hasThumbsUpReaction,
-        draft: pull.draft,
-        mergeableState,
-      },
-      'ready approval blocked',
-    )
+  if (!hasThumbsUpReaction) {
+    logBlocked({
+      headSha: pull.headSha,
+      draft: pull.draft,
+      mergeableState,
+      unresolvedThreadCount: 0,
+      blockingChecks: [],
+      hasThumbsUpReaction: false,
+    })
     return null
   }
-  return readyApproval
+
+  return {
+    repositoryFullName: repoFullName,
+    pullNumber,
+    headSha: pull.headSha,
+    body: approvalBody(pull.headSha),
+  }
 }

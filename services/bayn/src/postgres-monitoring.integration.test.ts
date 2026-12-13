@@ -57,7 +57,9 @@ describePostgres('PostgreSQL 18 monitoring query execution', () => {
             expect(version[0]?.version).toBeLessThan(190000)
             for (const [name, query] of Object.entries(queries)) {
               expect(query.target_databases).toEqual(
-                name === 'bayn_generation_index' || name === 'bayn_native_arrivals' ? ['bayn'] : undefined,
+                name === 'bayn_generation_index' || name === 'bayn_native_arrivals' || name === 'bayn_table_storage'
+                  ? ['bayn']
+                  : undefined,
               )
               const rows = yield* sql.unsafe<Record<string, unknown>>(query.query)
               expect(rows.length).toBeGreaterThan(0)

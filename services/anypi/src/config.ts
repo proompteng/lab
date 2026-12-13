@@ -145,7 +145,7 @@ export const resolveConfig = (env: NodeJS.ProcessEnv = process.env): AnypiConfig
     statusPath: readEnv(env, 'ANYPI_STATUS_PATH', resolve(workspace, '.agent/status.json')),
     logPath: readEnv(env, 'ANYPI_LOG_PATH', resolve(workspace, '.agent/runner.log')),
     provider: readEnv(env, 'ANYPI_PROVIDER', 'flamingo'),
-    model: (swarmBridge && env.AGENTS_SWARM_MODEL) || readEnv(env, 'ANYPI_MODEL', 'qwen38-flamingo'),
+    model: (swarmBridge && env.AGENTS_SWARM_MODEL) || readEnv(env, 'ANYPI_MODEL', 'qwen38-flash-next-flamingo'),
     baseUrl: readEnv(env, 'ANYPI_BASE_URL', 'http://flamingo.flamingo.svc.cluster.local/v1'),
     apiKey: readEnv(env, 'ANYPI_API_KEY', 'flamingo-local'),
     modelReadyTimeoutSeconds: readNumber(env, 'ANYPI_MODEL_READY_TIMEOUT_SECONDS', 1800),

@@ -24,6 +24,10 @@ pub struct RpcClient {
 }
 
 impl RpcClient {
+    pub(crate) fn claim(&self) -> &crate::slot::Claim {
+        self.issuer.claim()
+    }
+
     pub(crate) async fn preview_headers(
         &self,
         method: &http::Method,

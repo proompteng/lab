@@ -155,7 +155,7 @@ export async function handlePlatformAuth(request: Request) {
           code_challenge_method: 'S256',
           kc_idp_hint: 'github',
           acr_values: '2',
-          max_age: '28800',
+          max_age: '43200',
         }).toString()
         if (url.pathname !== '/api/auth/login') {
           authorize.searchParams.set('prompt', 'login')

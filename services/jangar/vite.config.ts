@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module'
+import { dirname } from 'node:path'
 import tailwindcss from '@tailwindcss/vite'
 import { devtools } from '@tanstack/devtools-vite'
 import viteReact from '@vitejs/plugin-react'
@@ -38,7 +40,15 @@ const stubServerRoutesForClient = () => ({
   },
 })
 
+const resolvePackage = createRequire(import.meta.url).resolve
+
 const config = defineConfig({
+  resolve: {
+    alias: {
+      react: dirname(resolvePackage('react/package.json')),
+      'react-dom': dirname(resolvePackage('react-dom/package.json')),
+    },
+  },
   server: {
     allowedHosts: ['host.docker.internal', 'localhost-docker.internal', 'jangar', 'jangar.ide-newton.ts.net'],
     proxy: {
