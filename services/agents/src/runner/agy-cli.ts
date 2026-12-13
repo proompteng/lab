@@ -597,89 +597,72 @@ export const runAgyCliAdapter = async (
               })
             }
           } else if (stepType === 'tool') {
-            const alreadyFinished = finishedSteps.has(stepId)
-            if (!alreadyFinished) {
-              const alreadyStarted = startedSteps.has(stepId)
-              const toolInfo = isRecord(step.tool_info) ? step.tool_info : {}
-              const exitCodeField = asNumber(toolInfo.exit_code)
-              const failed =
-                ['FAILED', 'ERROR'].includes(state ?? '') ||
-                toolInfo.is_error === true ||
-                Boolean(toolInfo.error ?? step.error) ||
-                (exitCodeField ?? 0) !== 0
-              const shouldStart = state === 'ACTIVE' && !alreadyStarted
-              const shouldFinish = state === 'DONE' || failed
-              if (shouldStart || shouldFinish) {
-                const toolName = nonEmptyString(step.tool_name) ?? 'tool'
-                const params = isRecord(toolInfo.parameters) ? toolInfo.parameters : {}
-                const commandTitle = nonEmptyString(params.CommandLine) ?? nonEmptyString(params.Path) ?? toolName
-                const kind = mapAgyToolKind(toolName)
-                const server =
-                  kind === 'mcpToolCall'
-                    ? (nonEmptyString(
-                        toolInfo.server_name ?? toolInfo.server ?? params.ServerName ?? params.server_name,
-                      ) ??
-                      /^mcp__(.+?)__/.exec(toolName)?.[1] ??
-                      /^mcp_(colab|auto_ontology)(?:_|$)/.exec(toolName)?.[1])
-                    : undefined
-                const item = {
-                  id: stepId,
-                  type: kind,
-                  tool: toolName,
-                  command: commandTitle,
-                  server,
-                  arguments: params,
-                }
-                if (shouldStart) {
-                  startedSteps.add(stepId)
-                  telemetry?.observe({
-                    method: 'item/started',
-                    params: {
-                      threadId: conversationId ?? 'agy-session',
-                      turnId,
-                      item,
-                    },
-                  })
-                } else {
-                  finishedSteps.add(stepId)
-                  if (!alreadyStarted) {
-                    startedSteps.add(stepId)
-                    telemetry?.observe({
-                      method: 'item/started',
-                      params: {
-                        threadId: conversationId ?? 'agy-session',
-                        turnId,
-                        item,
-                      },
-                    })
-                  }
-                  const durationMs =
-                    asNumber(step.duration_seconds) !== null
-                      ? Math.round((asNumber(step.duration_seconds) ?? 0) * 1000)
-                      : undefined
-                  telemetry?.observe({
-                    method: 'item/completed',
-                    params: {
-                      threadId: conversationId ?? 'agy-session',
-                      turnId,
-                      item: {
-                        ...item,
-                        cwd: nonEmptyString(params.Cwd) ?? adapter.cwd,
-                        exitCode: exitCodeField ?? (failed ? 1 : 0),
-                        toolStatus: exitCodeField === null,
-                        ...(failed
-                          ? {
-                              status: 'failed',
-                              error: toolInfo.error ?? step.error,
-                            }
-                          : {}),
-                        aggregatedOutput: asString(toolInfo.output) ?? '',
-                        ...(durationMs !== undefined ? { durationMs } : {}),
-                      },
-                    },
-                  })
-                }
+            const toolName = nonEmptyString(step.tool_name) ?? 'tool'
+            const toolInfo = isRecord(step.tool_info) ? step.tool_info : {}
+            const params = isRecord(toolInfo.parameters) ? toolInfo.parameters : {}
+            const commandTitle = nonEmptyString(params.CommandLine) ?? nonEmptyString(params.Path) ?? toolName
+            const output = asString(toolInfo.output) ?? ''
+            const kind = mapAgyToolKind(toolName)
+            const server =
+              kind === 'mcpToolCall'
+                ? (nonEmptyString(toolInfo.server_name ?? toolInfo.server ?? params.ServerName ?? params.server_name) ??
+                  /^mcp__(.+?)__/.exec(toolName)?.[1] ??
+                  /^mcp_(colab|auto_ontology)(?:_|$)/.exec(toolName)?.[1])
+                : undefined
+            const item = { id: stepId, type: kind, tool: toolName, command: commandTitle, server, arguments: params }
+            const failed =
+              ['FAILED', 'ERROR'].includes(state ?? '') ||
+              toolInfo.is_error === true ||
+              Boolean(toolInfo.error ?? step.error) ||
+              (asNumber(toolInfo.exit_code) ?? 0) !== 0
+            const durationMs =
+              asNumber(step.duration_seconds) !== null
+                ? Math.round((asNumber(step.duration_seconds) ?? 0) * 1000)
+                : undefined
+            if (state === 'ACTIVE' && !startedSteps.has(stepId)) {
+              startedSteps.add(stepId)
+              telemetry?.observe({
+                method: 'item/started',
+                params: {
+                  threadId: conversationId ?? 'agy-session',
+                  turnId,
+                  item,
+                },
+              })
+            } else if ((state === 'DONE' || failed) && !finishedSteps.has(stepId)) {
+              finishedSteps.add(stepId)
+              if (!startedSteps.has(stepId)) {
+                startedSteps.add(stepId)
+                telemetry?.observe({
+                  method: 'item/started',
+                  params: {
+                    threadId: conversationId ?? 'agy-session',
+                    turnId,
+                    item,
+                  },
+                })
               }
+              telemetry?.observe({
+                method: 'item/completed',
+                params: {
+                  threadId: conversationId ?? 'agy-session',
+                  turnId,
+                  item: {
+                    ...item,
+                    cwd: nonEmptyString(params.Cwd) ?? adapter.cwd,
+                    exitCode: asNumber(toolInfo.exit_code) ?? (failed ? 1 : 0),
+                    toolStatus: asNumber(toolInfo.exit_code) === null,
+                    ...(failed
+                      ? {
+                          status: 'failed',
+                          error: toolInfo.error ?? step.error,
+                        }
+                      : {}),
+                    aggregatedOutput: output,
+                    ...(durationMs !== undefined ? { durationMs } : {}),
+                  },
+                },
+              })
             }
           } else if (stepType === 'thinking' || stepType === 'agent_thought') {
             telemetry?.observe({

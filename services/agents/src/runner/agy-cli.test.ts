@@ -541,7 +541,7 @@ console.log('{malformed-json-terminal-line')
     expect(stderrLines).toEqual(['a'.repeat(32), 'second line'])
   })
 
-  it('preserves authoritative terminal result.response after >64 KiB of intermediate narration and ignores redundant ACTIVE tool updates', async () => {
+  it('preserves authoritative terminal result.response after >64 KiB of intermediate narration and bounds oversized stderr lines', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agents-agy-large-result-'))
     onTestFinished(() => rm(dir, { recursive: true, force: true }))
     const runPath = join(dir, 'run.json')
