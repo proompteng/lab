@@ -72,6 +72,8 @@ Do not manually bump release digests or apply production workload manifests from
 pending events, failed events and oldest pending age. `/metrics` exposes the same gauges with the
 `agents_memory_knowledge_` prefix. `/health/live` is process liveness; `/health/ready` checks recent DB work.
 The memory gateway `/readyz` checks both the canonical database and authenticated Hindsight bank.
+Cluster Alloy scrapes both projectors into Mimir. Alerts cover loss of every projector and pending revisions
+without progress; the availability alert activates after the deployment exists.
 
 Full migration acceptance requires `current == notes`, `pending == 0`, `failed == 0` at the observation cut,
 then successful scoped recall, reflection, page refresh/read, and retirement exclusion through the deployed
