@@ -68,6 +68,134 @@ def test_historical_seed_ids_pins_and_unknowns(tmp_path):
     assert not entries["BAYN-W17-3-PASSIVE-EXECUTION-20261213"].holdout_metrics
 
 
+def test_w17_w18_w19_negative_research_pins_scope_and_verdicts(tmp_path):
+    entries = load_ledger(tmp_path / "ledger.jsonl")
+    expected = {
+        "BAYN-W17-1-NONTECH-PODS-COMPLETION-20261213": (
+            "c4df522a-d41a-4c1a-be82-9ecea1687cf9",
+            "s3://agents-artifacts/bayn-research/2026-12-13/wave17/w17-1-nontech-pods/receipt.json",
+            "e08a86f8e8abdd390534e28ee4617d0c4504f4e2d66f134468b5b19e2d94451d",
+            4,
+        ),
+        "BAYN-W17-2-BROAD-MULTISECTOR-STATARB-TWAP-CUDA-20261213": (
+            "3c91fcc9-cb42-4081-8135-abe94dc1a721",
+            "s3://agents-artifacts/bayn-research/2026-12-13/wave17/w17-2-broad-statarb/receipt.json",
+            "0c6d1db7a7dd8cbe6548e8a17a8d9cfb34af1f0799c797e1ed1ebdb72f448098",
+            5,
+        ),
+        "BAYN-W17-6-BLACKWELL-LEADLAG-BVC-HKS30M-20261213": (
+            "8e2f5b54-a2a0-456b-844e-5668dba71474",
+            "s3://agents-artifacts/bayn-research/2026-12-13/w17-6-blackwell-leadlag-bvc-hks30m/receipt.json",
+            "fa0a5641f4be510a1cdae6c9a56bc3f80ab4008c175c8e7609dcd4789da7da9b",
+            4,
+        ),
+        "BAYN-W17-4R-BLACKWELL-MACRO-DIFFUSION-META-20261213": (
+            "e82b7c44-f24e-48a3-8a9e-753a133f0010",
+            "s3://agents-artifacts/bayn-research/2026-12-13/w174r-completion/receipt.json",
+            "958e9c3a9d9b1644f6ec211355226505258e1d834b9becd9e5d7325ca397dec0",
+            3,
+        ),
+        "BAYN-W18-1-TAIL-EOD-CONVEXITY-REV-20261213": (
+            "70fc7530-2820-4b26-9cda-13b7b84a9aab",
+            "s3://agents-artifacts/bayn-research/2026-12-13/w18-1-tail-eod-convexity-rev/receipt.json",
+            "ca91a685f0eec07a47d79338b27d931eafa400fc40a009a1a31521ef3c93853b",
+            4,
+        ),
+        "BAYN-W18-2-SPARSE-LIQUIDATION-SHOCK-20261213": (
+            "672618a8-400b-4021-8bfd-149b97d9e0d2",
+            "s3://agents-artifacts/bayn-research/2026-12-13/w18-2-sparse-liquidation-shock/receipt.json",
+            "b590cf64d16245b83e898b58e52fc82e08f24331c4c009df1cb4da744baeb85d",
+            4,
+        ),
+        "BAYN-INCREMENTAL-W18-AUDIT-20261213": (
+            "778b615a-c084-490e-8ac5-5817e0f3040c",
+            "s3://agents-artifacts/bayn-research/2026-12-13/incremental-w18-audit/conclusion.json",
+            "5868df0479d602e618212b74660bd71ea2c1f0398d60e1513dd995d0b9e8b428",
+            4,
+        ),
+        "BAYN-W18-CAUSAL-REPAIR-AND-W10-AUDIT-20261213": (
+            "e06d4ef8-6920-411c-87ef-16b916dd8f09",
+            "s3://agents-artifacts/bayn-research/2026-12-13/w18-causal-repair/conclusion.json",
+            "8f7dec40e4d6fb98dcd51f543098f52fbc46a3b9b85304ba008239f2a634ee96",
+            4,
+        ),
+        "BAYN-W19-PAIRED-DEVELOPMENT-SCREEN-20261213": (
+            "9b47059d-418f-461f-b791-2e1a611162c4",
+            "s3://agents-artifacts/bayn-research-results/BAYN-INTRADAY-EXECUTION-20261212/"
+            "a8c200745490f747ac2f72d9a26ed7910c5c17a2ff0c25b93db8f71bdb9e14e3.zip",
+            "a8c200745490f747ac2f72d9a26ed7910c5c17a2ff0c25b93db8f71bdb9e14e3",
+            7,
+        ),
+    }
+
+    pinned_uris: set[str] = set()
+    for exp_id, (mem_id, receipt_uri, receipt_sha, pin_count) in expected.items():
+        entry = entries[exp_id]
+        assert entry.status == "NO_PROMOTION"
+        assert entry.holdout_metrics == {}
+        assert entry.all_in_cost_usd is None
+        assert str(entry.source_memory_id) == mem_id
+        assert entry.s3_artifacts[receipt_uri] == receipt_sha
+        assert len(entry.s3_artifacts) == pin_count
+        assert entry.failure_modes
+        assert any(isinstance(v, (int, float)) for v in entry.dev_metrics.values())
+        pinned_uris.update(entry.s3_artifacts)
+    assert len(pinned_uris) == 39
+
+    w17_1 = entries["BAYN-W17-1-NONTECH-PODS-COMPLETION-20261213"]
+    assert str(w17_1.source_memory_id) != "cfde1532-653e-41a1-9421-a5cd977e6775"
+
+    w17_4r = entries["BAYN-W17-4R-BLACKWELL-MACRO-DIFFUSION-META-20261213"]
+    assert any("prereg repo base" in msg and "proof.zip" in msg for msg in w17_4r.failure_modes)
+
+    repair_id = "BAYN-W18-CAUSAL-REPAIR-AND-W10-AUDIT-20261213"
+    for contaminated_id in (
+        "BAYN-W18-1-TAIL-EOD-CONVEXITY-REV-20261213",
+        "BAYN-W18-2-SPARSE-LIQUIDATION-SHOCK-20261213",
+    ):
+        contaminated = entries[contaminated_id]
+        assert "contaminated" in contaminated.tags
+        assert any("CONTAMINATED ORIGINAL" in msg and repair_id in msg for msg in contaminated.failure_modes)
+    assert {r.experiment_id for r in query_prior_falsifications(tags=("contaminated",), path=tmp_path / "l.jsonl")} == {
+        "BAYN-W18-1-TAIL-EOD-CONVEXITY-REV-20261213",
+        "BAYN-W18-2-SPARSE-LIQUIDATION-SHOCK-20261213",
+    }
+
+    w18_paired = entries["BAYN-INCREMENTAL-W18-AUDIT-20261213"]
+    assert w18_paired.dev_metrics["source_bugs_found"] == 6
+    assert any("MISSING_W10_01_DAILY_SERIES" in msg for msg in w18_paired.failure_modes)
+
+    w18_repair = entries[repair_id]
+    assert set(w18_repair.parent_ids) == {
+        "BAYN-W18-1-TAIL-EOD-CONVEXITY-REV-20261213",
+        "BAYN-W18-2-SPARSE-LIQUIDATION-SHOCK-20261213",
+        "BAYN-INCREMENTAL-W18-AUDIT-20261213",
+        "BAYN-W10-1-4SLEEVE-ORTHOGONAL-INTRADAY-20261212",
+    }
+    assert w18_repair.dev_metrics["w18_1_delay0_changed_trades"] == 0
+    assert w18_repair.dev_metrics["w18_2_backward_exit_fallbacks"] == 0
+    assert w18_repair.dev_metrics["repaired_c1_fw24_p_2bp"] > 0.05
+
+    w19 = entries["BAYN-W19-PAIRED-DEVELOPMENT-SCREEN-20261213"]
+    assert w19.dev_metrics["passed_dev"] == 0
+    assert w19.dev_metrics["min_bonferroni_adj_p_2bp"] == 1.0
+    assert w19.dev_metrics["best_paired_family_max_p_2bp"] > 0.05
+    assert w19.dev_metrics["best_paired_delta_sr_2023_2024_2bp"] < 0
+    assert any("Post hoc diagnostic only" in msg for msg in w19.failure_modes)
+    assert any("orchestrator lab baseline only" in msg for msg in w19.failure_modes)
+
+    payload = w19.ontology_record(
+        date="2026-12-13",
+        git_commit="8ce267709a14f9f0fb41e7788a1799a23f9f778d",
+        compute_target="CPU Python",
+        universe=["SPY", "TLT"],
+        artifact_uri=expected["BAYN-W19-PAIRED-DEVELOPMENT-SCREEN-20261213"][1],
+    )
+    assert payload["verdict"] == "NO_PROMOTION"
+    assert payload["holdout_cost_surface"] == {}
+    assert json.loads(payload["notes"])["evidence_scope"] == "development"
+
+
 @pytest.mark.parametrize(
     "changes",
     [
