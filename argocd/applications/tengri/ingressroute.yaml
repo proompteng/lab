@@ -36,6 +36,14 @@ spec:
   routes:
     - kind: Rule
       syntax: v3
+      match: HostRegexp(`^app-[a-f0-9]{24}\.proompteng\.ai$`)
+      middlewares:
+        - name: tengri-rate-limit
+      services:
+        - name: tengri-preview
+          port: 8081
+    - kind: Rule
+      syntax: v3
       match: HostRegexp(`^tengri-[a-z0-9]{24}\.proompteng\.ai$`)
       middlewares:
         - name: tengri-rate-limit

@@ -91,6 +91,7 @@ async function fixture(req, res, path) {
       'search-files': { entries: [], path: data.path },
       'list-threads': { threads: [], nextCursor: null },
       'codex-models': { models: codexModelFixtures, nextCursor: null },
+      'get-app-publications': { prepared: null, published: [] },
       'find-preview-apps': { ports: [], snapshot: '', path: '' },
     }
     if (Object.hasOwn(catalog, data.action)) return json(res, { result: catalog[data.action] })

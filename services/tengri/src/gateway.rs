@@ -222,6 +222,19 @@ impl PreviewOrigin {
         self.template.replace(PREVIEW_SESSION_MARKER, session_id)
     }
 
+    pub(crate) fn app_origin(&self, slug: &str) -> String {
+        self.origin(slug).replacen("://tengri-", "://app-", 1)
+    }
+
+    fn publication_slug<'a>(&self, authority: &'a str) -> Option<&'a str> {
+        let slug = authority.strip_prefix("app-")?.split_once('.')?.0;
+        if slug.len() != 24 || !slug.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) {
+            return None;
+        }
+        let origin = self.app_origin(slug);
+        (origin.split_once("://")?.1 == authority).then_some(slug)
+    }
+
     fn session_id(&self, authority: &str) -> Option<String> {
         let url = reqwest::Url::parse(&format!("http://{authority}")).ok()?;
         let host = url.host_str()?;
@@ -271,6 +284,10 @@ pub fn preview_router(state: GatewayState) -> Router {
         .route("/_tengri/vscode.js", get(serve_vscode_bridge_script))
         .route("/_tengri/preview/open", get(open_preview_session_bootstrap))
         .fallback(preview_host_proxy)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            published_app,
+        ))
         .with_state(state)
         .layer(axum::middleware::from_fn(
             crate::telemetry::response_trace_id,
@@ -280,6 +297,22 @@ pub fn preview_router(state: GatewayState) -> Router {
                 .make_span_with(crate::telemetry::RequestSpan)
                 .on_failure(crate::telemetry::http_failure),
         )
+}
+
+// Apply this host check before every private route, including bootstrap,
+// bridge scripts and the fallback. Public hosts never reach a guest.
+async fn published_app(
+    State(state): State<GatewayState>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response<Body> {
+    if let Some(authority) = request_authority(&request)
+        && let Some(slug) = state.preview_origin.publication_slug(&authority)
+    {
+        let origin = state.preview_origin.app_origin(slug);
+        return crate::publications::serve(state.tickets.database(), &origin, slug, request).await;
+    }
+    next.run(request).await
 }
 
 async fn readiness(State(state): State<GatewayState>) -> StatusCode {
@@ -1644,6 +1677,8 @@ fn forward_response_header(name: &HeaderName) -> bool {
 mod editor_browser_fixture;
 #[cfg(test)]
 mod preview_transport_test;
+#[cfg(test)]
+mod publication_test;
 
 #[cfg(test)]
 mod tests {
@@ -1695,7 +1730,7 @@ mod tests {
         .expect("gateway state")
     }
 
-    async fn shared_gateway_state(client: Client) -> GatewayState {
+    pub(super) async fn shared_gateway_state(client: Client) -> GatewayState {
         let mut state = test_gateway_state(client);
         state.tickets = TicketStore::new(
             "https://tengri.proompteng.ai".into(),
@@ -1885,7 +1920,7 @@ mod tests {
         }
     }
 
-    async fn router_response(router: Router, path: &str, host: &str) -> Response<Body> {
+    pub(super) async fn router_response(router: Router, path: &str, host: &str) -> Response<Body> {
         router
             .oneshot(
                 Request::builder()

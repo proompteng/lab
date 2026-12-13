@@ -1,5 +1,7 @@
 'use client'
 
+import { AppPublishing } from './app-publishing'
+
 import { Tooltip, TooltipContent, TooltipTrigger } from '@proompteng/design/ui'
 import {
   ArrowRight,
@@ -532,6 +534,11 @@ export function AppPreview({
           onClick={() => setInspect(inspect ? '' : crypto.randomUUID())}
         />
         <DevicePicker device={device} onChange={setDevice} />
+        <AppPublishing
+          key={JSON.stringify([agentId, target.port, discovery.registrationId])}
+          agentId={agentId}
+          preview={{ port: target.port, registrationId: discovery.registrationId, visible, onPrepare: onComment }}
+        />
       </Toolbar>
       {saved && (
         <div className="flex min-h-9 items-center justify-between gap-2 border-b border-white/10 px-3 text-label-12 text-zinc-300">

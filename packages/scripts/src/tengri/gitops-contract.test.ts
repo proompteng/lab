@@ -387,10 +387,13 @@ test('public control and preview traffic use isolated Services and routes', () =
     (document) => document.kind === 'IngressRoute' && document.metadata?.name === 'tengri-preview',
   )
   const gatewayRoute = gatewayIngress?.spec?.routes?.[0]
-  const previewRoute = previewIngress?.spec?.routes?.[0]
+  const [publishedRoute, previewRoute] = previewIngress?.spec?.routes ?? []
+  expect(previewIngress?.spec?.routes).toHaveLength(2)
   expect(gatewayRoute?.match).toContain('Host(`tengri.proompteng.ai`)')
   expect(gatewayRoute?.match).not.toContain('HostRegexp')
   expect(gatewayRoute?.services).toEqual([{ name: 'tengri-gateway', port: 8080 }])
+  expect(publishedRoute?.match).toBe('HostRegexp(`^app-[a-f0-9]{24}\\.proompteng\\.ai$`)')
+  expect(publishedRoute?.services).toEqual([{ name: 'tengri-preview', port: 8081 }])
   expect(previewRoute?.match).toBe('HostRegexp(`^tengri-[a-z0-9]{24}\\.proompteng\\.ai$`)')
   expect(previewRoute?.services).toEqual([{ name: 'tengri-preview', port: 8081 }])
 })
