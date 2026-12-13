@@ -273,6 +273,23 @@ class MemoryMcpRenderTest(unittest.TestCase):
             MEMORY_NAMESPACES,
         )
         self.assertNotIn(("IngressRoute", "agents", GATEWAY), docs)
+        self.assertEqual(env["AGENTS_ATUIN_RELAY"]["value"], "enabled")
+        history = docs["Service", "agents", "agents-command-history"]["spec"]
+        self.assertEqual(
+            history["ports"],
+            [{"name": "history-relay", "port": 8081, "targetPort": "history-relay"}],
+        )
+        self.assertIn({"containerPort": 8081, "name": "history-relay"}, container["ports"])
+        routes = docs["IngressRoute", "agents", "agents-api"]["spec"]["routes"]
+        (route,) = [
+            r for r in routes if any(s["name"] == "agents-command-history" for s in r["services"])
+        ]
+        self.assertEqual(
+            route["match"],
+            "Host(`agents.k8s.proompteng.ai`) && Path(`/mcp/relay/history`) && Method(`POST`)",
+        )
+        self.assertEqual(route["services"], [{"name": "agents-command-history", "port": 8081}])
+        self.assertFalse(any(s["name"] == GATEWAY for r in routes for s in r["services"]))
         self.assertNotIn(("NetworkPolicy", "agents", "agentrun-triage-egress"), docs)
 
         shared_values = yaml.safe_load((ROOT / "argocd/applications/agents/values.yaml").read_text())
@@ -581,6 +598,20 @@ class MemoryMcpRenderTest(unittest.TestCase):
             "app.kubernetes.io/name": GATEWAY,
             "app.kubernetes.io/instance": "agents",
         }
+
+        proxy = {"app.kubernetes.io/name": "traefik"}
+        self.assertTrue(
+            _connection_allowed(policies, "traefik", proxy, "agents", gateway_labels, 8081)
+        )
+        self.assertFalse(
+            _connection_allowed(policies, "traefik", proxy, "agents", gateway_labels, 8080)
+        )
+        for namespace, labels in [
+            ("tengri", {}), ("default", proxy), ("agents", {RUN_LABEL: "run-123"})
+        ]:
+            self.assertFalse(
+                _connection_allowed(policies, namespace, labels, "agents", gateway_labels, 8081)
+            )
 
         # Verify kube-router rollout allow-all does not override gateway, AgentRuns, or bayn-db.
         allow_all = {

@@ -9,7 +9,7 @@ import { MEMORY_ACCESS_ANNOTATION } from '../memory-mcp/config'
 import { createMemoryMcpHandler } from '../memory-mcp/server'
 import { createRunnerTelemetry } from '../runner/telemetry'
 import { type Example, sample, recent } from './model'
-import { decode, noSearchMatches } from './store'
+import { commandStore, decode, noSearchMatches } from './store'
 import { selectCommands } from './tools'
 
 it('distinguishes an empty Atuin search from a failed search', () => {
@@ -19,6 +19,41 @@ it('distinguishes an empty Atuin search from a failed search', () => {
   expect(noSearchMatches(Object.assign(new Error(), empty, { stdout: 'partial' }))).toBe(false)
   expect(noSearchMatches(Object.assign(new Error(), empty, { code: 2 }))).toBe(false)
   expect(noSearchMatches(new Error('timeout'))).toBe(false)
+})
+
+it('uses the private volume for SQLite and repairs incomplete syncs before serving a search', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'history-index-'))
+  const url = 'https://history.invalid'
+  const binary = join(home, 'client')
+  try {
+    await writeFile(join(home, 'authenticated'), url)
+    await writeFile(
+      binary,
+      `#!/bin/sh
+set -eu
+test "$TMPDIR" = "$HOME"
+case "$1" in
+  sync)
+    if [ ! -e "$HOME/downloaded" ]; then
+      touch "$HOME/downloaded"
+      echo "warning: failed to build history: disk I/O error" >&2
+    fi ;;
+  store)
+    test "$*" = "store rebuild history"
+    if [ ! -e "$HOME/retry" ]; then touch "$HOME/retry"; exit 2; fi
+    touch "$HOME/ready" ;;
+  search) test -e "$HOME/ready" || exit 2 ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o700 },
+    )
+    const store = commandStore(home, url, home, binary)
+    await expect(store.read()).rejects.toThrow('Atuin client failed during store')
+    await expect(store.read()).resolves.toEqual([])
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
 const root = '/workspace/lab'
