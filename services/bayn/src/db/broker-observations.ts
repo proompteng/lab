@@ -47,6 +47,7 @@ import {
   brokerActivityPrefixEvidence,
   brokerActivityProjectionContract,
   brokerActivityRangeRequestHash,
+  brokerActivitySessionEvidence,
   decideBrokerActivityCatchup,
   decideBrokerActivityEvent,
   decideBrokerActivityHeartbeat,
@@ -129,6 +130,22 @@ const ActivityFillRows = Schema.Array(
 )
 
 const ActivityFeeRows = Schema.Array(Schema.Struct({ sourceEventId: Schema.String, key: Schema.String }))
+
+const ActivityHeartbeatCoverageRows = Schema.Array(
+  Schema.Struct({
+    available: Schema.Boolean,
+    cursor: Schema.NullOr(Schema.String),
+    sourceRevision: Schema.String,
+    caughtUp: Schema.Boolean,
+    replayFromId: Schema.NullOr(Schema.String),
+    replayUntilId: Schema.NullOr(Schema.String),
+    completionHash: Schema.NullOr(Schema.String),
+    fillFeeComplete: Schema.Boolean,
+    fresh: Schema.Boolean,
+    sessionId: Schema.NullOr(Schema.String),
+    requestId: Schema.NullOr(Schema.String),
+  }),
+).check(Schema.isMaxLength(1))
 
 const activityProjectionReceipt = (
   outcome: 'FILL' | 'FEE' | 'BUST' | 'CANONICAL_ONLY' | 'DUPLICATE' | 'RECONCILE_REQUIRED',
@@ -922,10 +939,12 @@ export const makeBrokerObservationStore = (
   const readReadyAccountActivity = (cursor: BrokerActivityReadyCursorState) =>
     Effect.gen(function* () {
       const version = sha256(`${cursor.cursor ?? 'empty'}\n${cursor.sourceRevision}`)
+      const sessionEvidence = brokerActivitySessionEvidence(cursor)
       // At a verified cursor the projections are immutable. Liveness still comes from the fresh cursor read.
       if (activityView?.version === version)
         return {
           ...activityView,
+          sessionEvidence,
           evidence: { ...activityView.evidence, requestId: cursor.requestId, observedAt: yield* currentUtcInstant },
         }
       const fills = yield* sql`SELECT projection.fill, event.request_id AS "requestId",
@@ -952,6 +971,7 @@ export const makeBrokerObservationStore = (
         return yield* observationUnavailable('Durable Activity SSE prefix changed while materializing its projection')
       const observedAt = yield* currentUtcInstant
       const { feeVersion, feeCounts } = summarizeActivityFees(fees)
+      const confirmedSessionEvidence = brokerActivitySessionEvidence(confirmedCursor)
       activityView = {
         version,
         feeVersion,
@@ -967,7 +987,9 @@ export const makeBrokerObservationStore = (
           observedAt,
         },
       }
-      return activityView
+      return confirmedSessionEvidence === sessionEvidence
+        ? { ...activityView, sessionEvidence: confirmedSessionEvidence }
+        : activityView
     })
   const readAccountActivity: Effect.Effect<AccountActivityCut, BrokerReadError> = run(
     Effect.gen(function* () {
@@ -1539,6 +1561,41 @@ export const makeBrokerObservationStore = (
         return row.reusable
       }),
     )
+  const isActivityHeartbeatCovered = (snapshotHash: string, activityEvidence: string) =>
+    run(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT
+            EXISTS (
+              SELECT 1 FROM broker_observations
+              WHERE ${availableProjection(null)}
+                AND snapshot_hash = ${snapshotHash}
+                AND observed_at <= ${now}::timestamptz
+                AND observed_at > ${now}::timestamptz - ${maximumAgeMs}::bigint * interval '1 millisecond'
+            ) AS available,
+            cursor.last_source_event_id AS cursor,
+            cursor.source_revision AS "sourceRevision",
+            (cursor.coverage_status = 'COMPLETE') AS "caughtUp",
+            cursor.replay_from_id AS "replayFromId",
+            cursor.replay_until_id AS "replayUntilId",
+            cursor.completion_hash AS "completionHash",
+            cursor.fill_fee_complete AS "fillFeeComplete",
+            cursor.heartbeat_at IS NOT NULL
+              AND cursor.heartbeat_at >= clock_timestamp() - (${brokerActivityHeartbeatFreshnessMs} * interval '1 millisecond') AS fresh,
+            cursor.session_id AS "sessionId",
+            cursor.request_id AS "requestId"
+          FROM broker_activity_cursors AS cursor
+          WHERE cursor.account_id = ${accountId}
+        `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ActivityHeartbeatCoverageRows, strictParseOptions)))
+        return (
+          row !== undefined &&
+          row.available &&
+          brokerActivityCursorIsReady(row, sourceRevision) &&
+          brokerActivitySessionEvidence(row) === activityEvidence
+        )
+      }),
+    )
   const requireSettled = (pending: boolean) =>
     pending
       ? Effect.fail(
@@ -1624,6 +1681,7 @@ export const makeBrokerObservationStore = (
     readRetainedFeeWitnesses,
     readAccountActivityState,
     activityHandoffPending,
+    isActivityHeartbeatCovered,
     isNotificationCovered,
     isSessionBoundaryCovered,
     readNotification,

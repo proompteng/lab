@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http2'
 import { describe, expect, test } from 'bun:test'
 import * as restate from '@restatedev/restate-sdk'
-import { Clock, Config, Effect, Exit, Option, Redacted, Schedule, Schema, Scope, Result } from 'effect'
+import { Clock, Config, Effect, Exit, Fiber, Option, Redacted, Schedule, Schema, Scope, Result } from 'effect'
 
 import { makeBrokerIdentity, BrokerEnvironment, BrokerProvider } from '../broker/identity'
 import {
@@ -16,9 +16,11 @@ import { sha256 } from '../hash'
 import { BrokerStreamReconciliationReason } from '../broker/trade-update-projection'
 import {
   brokerActivityProjectionContract,
+  brokerActivitySessionEvidence,
   brokerActivityVersion,
   verifyBrokerActivity,
   type BrokerActivityEvent,
+  type BrokerActivityHeartbeat,
 } from '../broker/activities'
 import { ProtectionReleaseReferenceSchema, type ProtectionReleaseReference } from '../execution/events'
 import { acquireRestateHttp2Server } from './restate-http2-server'
@@ -299,6 +301,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
       },
       recordNotification: async () => ({ covered: false }),
       isNotificationCovered: async () => false,
+      isActivityHeartbeatCovered: async () => false,
       project: async (_signal, eventId) => ({
         _tag: 'ReconcileRequired',
         eventId,
@@ -531,6 +534,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           probeProtection: async () => undefined,
           recordNotification: async () => ({ covered: false }),
           isNotificationCovered: async () => false,
+          isActivityHeartbeatCovered: async () => false,
           project: async (_signal, eventId) => ({
             _tag: 'ReconcileRequired',
             eventId,
@@ -605,4 +609,242 @@ describeRestate('Real always-replay Restate broker ingress', () => {
       ),
     )
   }, 15_000)
+
+  test('queued activation heartbeat avoids redundant invalidation under always-replay while a reconnect reconciles', async () => {
+    const { admin, ingress } = localTargets()
+    const handoverIdentity = Result.getOrThrow(
+      makeBrokerIdentity({
+        schemaVersion: 'bayn.broker-identity.v2',
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        accountId: randomUUID(),
+      }),
+    )
+    const handoverConfig = { ...config, controllerKey: handoverIdentity.identityHash }
+    const handoverConnection = { ...connection, identity: handoverIdentity }
+    const clock = Clock.Clock.defaultValue()
+    const cursorId = '00000000000000000000000001'
+    const completionHash = sha256('handover-range')
+    const signHeartbeat = (sessionId: string, requestId: string, receivedAt: string) => {
+      const messageObj: BrokerActivityHeartbeat = {
+        _tag: 'Heartbeat',
+        schemaVersion: brokerActivityVersion,
+        eventId: sha256(
+          `${handoverIdentity.identityHash}\nactivity-heartbeat\n${sessionId}\n${cursorId}\n${receivedAt}`,
+        ),
+        session: {
+          identityHash: handoverIdentity.identityHash,
+          accountId: handoverIdentity.accountId,
+          environment: BrokerEnvironment.Sandbox,
+          credentialHash: sha256(reference.keyId),
+          sessionId,
+          sourceRevision,
+          verifiedAt: receivedAt,
+          connectedAt: receivedAt,
+          requestId,
+        },
+        receivedAt,
+        cursor: cursorId,
+      }
+      const encoded = JSON.stringify(messageObj)
+      return {
+        heartbeat: messageObj,
+        signed: {
+          schemaVersion: 'bayn.signed-broker-activity.v1',
+          message: encoded,
+          signature: createHmac('sha256', reference.secret)
+            .update(`${brokerActivityVersion}\n${encoded}`)
+            .digest('hex'),
+        },
+      }
+    }
+    const at = new Date(clock.currentTimeMillisUnsafe()).toISOString()
+    const initialHb = signHeartbeat('handover-session-1', 'handover-request-1', at)
+    const reconnectHb = signHeartbeat('handover-session-2', 'handover-request-2', at)
+    let activeSession: { sessionId: string; requestId: string } | undefined
+    const heartbeatArrived = Promise.withResolvers<void>()
+    let captures = 0
+    let invalidations = 0
+    let coverageChecks = 0
+    let publishedSnapshotHash: string | undefined
+    let publishedActivityEvidence: string | undefined
+
+    const activityRuntime: BrokerActivityRuntime = {
+      verify: (candidate, nowMs) => verifyBrokerActivity(candidate, handoverConnection, nowMs),
+      cursor: async () => ({
+        cursor: cursorId,
+        caughtUp: true,
+        replayFromId: '00000000000000000000000000',
+        replayUntilId: cursorId,
+        completionHash,
+        fillFeeComplete: true,
+        sourceRevision,
+      }),
+      record: async () => {
+        throw new Error('Unexpected activity ingest')
+      },
+      completeCatchup: async () => {
+        throw new Error('Unexpected activity catchup')
+      },
+      heartbeat: async (_signal, hb) => {
+        const activated =
+          activeSession?.sessionId !== hb.session.sessionId || activeSession?.requestId !== hb.session.requestId
+        activeSession = { sessionId: hb.session.sessionId, requestId: hb.session.requestId }
+        if (hb.session.sessionId === initialHb.heartbeat.session.sessionId) heartbeatArrived.resolve()
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            cursor: cursorId,
+            caughtUp: true,
+            replayFromId: '00000000000000000000000000',
+            replayUntilId: cursorId,
+            completionHash,
+            fillFeeComplete: true,
+            sourceRevision,
+            activated,
+          },
+        }
+      },
+    }
+    const observationRuntime: BrokerObservationRuntime = {
+      verifyNotification: (candidate, nowMs) => verifyBrokerNotification(candidate, handoverConnection, nowMs),
+      probeProtection: async () => undefined,
+      recordNotification: async () => ({ covered: false }),
+      isNotificationCovered: async () => false,
+      isActivityHeartbeatCovered: async (_signal, snapshotHash, activityEvidence) => {
+        coverageChecks += 1
+        if (activeSession === undefined || publishedSnapshotHash !== snapshotHash) return false
+        return (
+          publishedActivityEvidence === activityEvidence &&
+          brokerActivitySessionEvidence({
+            sourceRevision,
+            cursor: cursorId,
+            completionHash,
+            sessionId: activeSession.sessionId,
+            requestId: activeSession.requestId,
+          }) === activityEvidence
+        )
+      },
+      project: async () => {
+        throw new Error('Unexpected projection')
+      },
+      invalidate: async () => {
+        invalidations += 1
+        publishedSnapshotHash = undefined
+      },
+      activate: async () => undefined,
+      poll: async (_signal, reservation) => {
+        if (reservation.handoff === true && activeSession === undefined) {
+          await heartbeatArrived.promise
+          // Allow BaynBrokerActivities.heartbeat to enqueue observations.reconcile behind activate.
+          await new Promise((resolve) => setTimeout(resolve, 150))
+        }
+        captures += 1
+        const now = clock.currentTimeMillisUnsafe()
+        const snapshotHash = captures.toString(16).padStart(64, '0')
+        const evidence =
+          activeSession === undefined
+            ? undefined
+            : brokerActivitySessionEvidence({
+                sourceRevision,
+                cursor: cursorId,
+                completionHash,
+                sessionId: activeSession.sessionId,
+                requestId: activeSession.requestId,
+              })
+        publishedSnapshotHash = snapshotHash
+        publishedActivityEvidence = evidence
+        return {
+          poll: {
+            _tag: 'Published',
+            snapshotHash,
+            observedAt: new Date(now).toISOString(),
+            ...(evidence === undefined ? {} : { activityEvidence: evidence }),
+            nextPollNotBeforeMs: 0,
+          },
+          startedAtMs: now,
+          completedAtMs: now,
+        }
+      },
+    }
+    const bridge = alwaysReplay(
+      restate.service({
+        name: 'ActivityHandoverBridge',
+        handlers: {
+          activate: (ctx: restate.Context) =>
+            ctx.genericCall({
+              service: 'BaynBrokerObservations',
+              method: 'activate',
+              key: handoverConfig.controllerKey,
+              parameter: { sourceRevision },
+              inputSerde: brokerObservationJsonSerde,
+              outputSerde: brokerObservationJsonSerde,
+            }),
+          status: (ctx: restate.Context) =>
+            ctx.genericCall({
+              service: 'BaynBrokerObservations',
+              method: 'status',
+              key: handoverConfig.controllerKey,
+              parameter: {},
+              inputSerde: brokerObservationJsonSerde,
+              outputSerde: brokerObservationJsonSerde,
+            }),
+        },
+      }),
+    )
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const server = createServer(
+            restate.createEndpointHandler({
+              services: [
+                alwaysReplay(makeBaynBrokerActivities(handoverConfig, activityRuntime)),
+                alwaysReplay(makeBaynBrokerObservations(handoverConfig, observationRuntime)),
+                bridge,
+                wakeReceiver(),
+              ],
+            }),
+          )
+          yield* acquireRestateHttp2Server(server, 0)
+          const address = server.address()
+          if (address === null || typeof address === 'string') throw new Error('Missing endpoint address')
+          yield* json(`${admin}/deployments`, { uri: `http://host.docker.internal:${address.port}`, force: true })
+
+          const activationFiber = yield* json(`${ingress}/ActivityHandoverBridge/activate`, {}).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          )
+          yield* Effect.sleep('150 millis')
+          yield* json(`${ingress}/BaynBrokerActivities/${handoverConfig.controllerKey}/heartbeat`, initialHb.signed, {
+            'idempotency-key': initialHb.heartbeat.eventId,
+          })
+          const activated = yield* Fiber.join(activationFiber)
+          expect(activated).toMatchObject({
+            lastSnapshotHash: '1'.padStart(64, '0'),
+            captureScheduled: false,
+          })
+
+          // Wait until the queued reconcile from initialHb has completed its coverage check.
+          yield* waitFor(() => Effect.sync(() => coverageChecks >= 1))
+          yield* Effect.sleep('300 millis')
+          expect(invalidations).toBe(0)
+          expect(captures).toBe(1)
+          expect(yield* json(`${ingress}/ActivityHandoverBridge/status`, {})).toMatchObject({
+            lastSnapshotHash: '1'.padStart(64, '0'),
+            captureScheduled: false,
+          })
+
+          // A reconnect heartbeat with a new session MUST invalidate and trigger a fresh capture.
+          yield* json(`${ingress}/BaynBrokerActivities/${handoverConfig.controllerKey}/heartbeat`, reconnectHb.signed, {
+            'idempotency-key': reconnectHb.heartbeat.eventId,
+          })
+          yield* waitFor(() => Effect.sync(() => captures === 2))
+          expect(invalidations).toBe(1)
+          expect(yield* json(`${ingress}/ActivityHandoverBridge/status`, {})).toMatchObject({
+            lastSnapshotHash: '2'.padStart(64, '0'),
+            captureScheduled: false,
+          })
+        }).pipe(Effect.timeout('25 seconds')),
+      ),
+    )
+  }, 30_000)
 })

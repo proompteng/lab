@@ -3,6 +3,7 @@ import { ValkeyCacheError } from '../valkey-cache'
 import { valkeyFixture } from '../testing/valkey-fixture'
 import { randomUUID } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
+import type { ObjectContext } from '@restatedev/restate-sdk'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient, PgMigrator } from '@effect/sql-pg'
 import { Clock, Deferred, Effect, Fiber, Layer, ManagedRuntime, Redacted, Ref, Result, Schema, Tracer } from 'effect'
@@ -48,6 +49,7 @@ import {
   brokerActivityCompletionHash,
   brokerActivityPrefixEvidence,
   brokerActivityRangeRequestHash,
+  brokerActivitySessionEvidence,
   projectBrokerActivity,
   type BrokerActivityCatchupComplete,
   type BrokerActivityCursorState,
@@ -66,6 +68,8 @@ import { migrationLoader } from './migrations'
 import { makeAuthorityPostgres } from './execution-store/authority-shared'
 import { makeObserveAuthorityInterpreter } from './execution-store/observe-authority'
 import { restrictAuthority } from './reconciliation'
+import { makeBaynBrokerActivities } from '../restate/restate-broker-activities'
+import { makeBaynBrokerObservations } from '../restate/restate-broker-observations'
 
 let cacheFixture = valkeyFixture()
 const accountId = 'broker-observations-test-account'
@@ -3353,5 +3357,517 @@ describePostgres('Durable per-account broker observations', () => {
       )
       expect(Result.isFailure(yield* store.read.pipe(Effect.result))).toBe(true)
       expect(yield* store.publish(ticket, snapshot(ticket), 0)).toBeUndefined()
+    }))
+
+  test('a queued successor heartbeat behind an activation capture that already included it preserves the published cut and readiness', async () =>
+    run(function* (sql, predecessor) {
+      const successorRevision = 'c'.repeat(40)
+      const successor = observationStore(sql, { revision: successorRevision })
+      const controllerKey = activitySession.identityHash
+      const capture = yield* makeBrokerObservationCapture
+
+      // Predecessor establishes a complete caught-up live Activity SSE cursor.
+      yield* predecessor.activate(0)
+      const initial = canonicalActivityEvent(1, 1)
+      accepted<BrokerActivityReceipt>(yield* predecessor.recordActivity(initial, projectBrokerActivity(initial)))
+      accepted<BrokerActivityCursorState>(yield* predecessor.recordActivityCatchup(activityCatchup([initial])))
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* predecessor.recordActivityHeartbeat(activityHeartbeat(initial.sourceEventId)),
+      )
+
+      const successorHeartbeat: BrokerActivityHeartbeat = {
+        ...activityHeartbeat(initial.sourceEventId),
+        session: {
+          ...activitySession,
+          sourceRevision: successorRevision,
+          sessionId: 'successor-live-session',
+          requestId: 'successor-live-request',
+        },
+      }
+      const queuedDeliveries: Array<{ service: string; method: string; parameter: unknown; idempotencyKey: string }> =
+        []
+      const ownerConfig = {
+        controllerKey,
+        sourceRevision: successorRevision,
+        maxAgeMs: 60_000,
+        freshnessLeadMs: 30_000,
+        operationTimeoutMs: 30_000,
+      }
+      const makeCtx = (durable: Map<string, unknown>, id: string): ObjectContext =>
+        ({
+          key: controllerKey,
+          date: { now: async () => Date.now() },
+          console: { warn: () => undefined },
+          request: () => ({ id, attemptCompletedSignal: new AbortController().signal }),
+          get: async (k: string) => durable.get(k) ?? null,
+          set: (k: string, v: unknown) => durable.set(k, v),
+          clear: (k: string) => durable.delete(k),
+          run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+          sleep: async () => undefined,
+          genericSend: (delivery: { service: string; method: string; parameter: unknown; idempotencyKey: string }) =>
+            queuedDeliveries.push(delivery),
+        }) as unknown as ObjectContext
+
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      const activities = makeBaynBrokerActivities(ownerConfig, {
+        verify: () => Result.succeed(successorHeartbeat),
+        cursor: () => runEffect(successor.readActivityCursor),
+        record: () => Promise.reject(new Error('unexpected record')),
+        completeCatchup: () => Promise.reject(new Error('unexpected catchup')),
+        heartbeat: (_signal, hb) => runEffect(successor.recordActivityHeartbeat(hb)),
+      })
+      const activityHandlers = (
+        activities as unknown as {
+          object: { heartbeat: (ctx: ObjectContext, candidate: unknown) => Promise<unknown> }
+        }
+      ).object
+
+      let invalidations = 0
+      const obsDurable = new Map<string, unknown>([
+        [
+          'observation',
+          {
+            sourceRevision: revision,
+            epoch: 1,
+            sequence: 1,
+            captureScheduled: false,
+            nextCaptureNotBeforeMs: 0,
+            lastSnapshotHash: '1'.repeat(64),
+            lastObservedAt: new Date().toISOString(),
+          },
+        ],
+      ])
+      const observations = makeBaynBrokerObservations(ownerConfig, {
+        verifyNotification: () => {
+          throw new Error('unexpected notification')
+        },
+        activate: (_signal, nextPollNotBeforeMs) => runEffect(successor.activate(nextPollNotBeforeMs)),
+        recordNotification: async () => ({ covered: false }),
+        isNotificationCovered: async () => false,
+        isActivityHeartbeatCovered: (_signal, snapshotHash, activityEvidence) =>
+          runEffect(successor.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
+        project: async () => {
+          throw new Error('unexpected project')
+        },
+        invalidate: async () => {
+          invalidations += 1
+          await runEffect(successor.invalidate)
+        },
+        probeProtection: async () => undefined,
+        poll: async (_signal, reservation) => {
+          expect(reservation.handoff).toBe(true)
+          expect(await runEffect(successor.activityHandoffPending)).toBe(true)
+          // Successor's first live heartbeat arrives during activate's handoff wait and queues reconcile behind activate.
+          await activityHandlers.heartbeat(makeCtx(new Map(), 'hb-1'), successorHeartbeat)
+          expect(await runEffect(successor.activityHandoffPending)).toBe(false)
+
+          const startedAtMs = Date.now()
+          const reserved = await runEffect(successor.begin(reservation.captureId, 0))
+          if (reserved.status !== BrokerObservationClaimStatus.Reserved)
+            throw new Error(`Expected RESERVED claim, got ${reserved.status}`)
+          const ticket = reserved.ticket
+          await runEffect(advanceToTicket(ticket))
+          const activityState = await runEffect(successor.readAccountActivityState)
+          expect(activityState._tag).toBe('Ready')
+          const initialEvidence = activityState._tag === 'Ready' ? activityState.cut.sessionEvidence : undefined
+          let confirmedEvidence = initialEvidence
+          const trackedActivity = successor.readAccountActivity.pipe(
+            Effect.tap((cut) =>
+              Effect.sync(() => {
+                if (confirmedEvidence === undefined || cut.sessionEvidence !== initialEvidence)
+                  confirmedEvidence = undefined
+              }),
+            ),
+          )
+          const at = ticket.startedAt
+          const template = observedBrokerSnapshotFixture(accountId, at, at)
+          const ev = (requestId: string) => ({ requestId, status: 200, contentHash: '0'.repeat(64), observedAt: at })
+          const sourceRead: BrokerReadShape = {
+            account: Effect.succeed(template.snapshot.account),
+            accountConfiguration: Effect.succeed(template.configuration),
+            assetBySymbol: () => Effect.die('unexpected assetBySymbol'),
+            positions: Effect.succeed({ value: [], evidence: ev('positions') }),
+            orders: () => Effect.succeed({ value: [], evidence: ev('orders') }),
+            orderById: () => Effect.die('unexpected orderById'),
+            orderByClientId: () => Effect.die('unexpected orderByClientId'),
+            fillActivities: () => Effect.die('handoff capture must reuse ready Activity SSE'),
+            feeActivities: () => Effect.succeed({ value: { items: [] }, evidence: ev('fees') }),
+            marketCalendar: () => Effect.die('unexpected marketCalendar'),
+          }
+          const captured = await runEffect(capture({ ...sourceRead, accountActivity: trackedActivity }, ticket, 15_000))
+          const snapshotHash = await runEffect(successor.publish(ticket, captured, Date.now() + 14_000))
+          if (snapshotHash === undefined) throw new Error('Expected activation publish to succeed')
+          return {
+            poll: {
+              _tag: 'Published',
+              snapshotHash,
+              observedAt: captured.observedAt,
+              ...(confirmedEvidence === undefined ? {} : { activityEvidence: confirmedEvidence }),
+              nextPollNotBeforeMs: Date.now() + 14_000,
+            },
+            startedAtMs,
+            completedAtMs: Date.now(),
+          }
+        },
+      })
+      const obsHandlers = (
+        observations as unknown as {
+          object: {
+            activate: (ctx: ObjectContext, candidate: unknown) => Promise<{ lastSnapshotHash?: string }>
+            reconcile: (ctx: ObjectContext, candidate: unknown) => Promise<void>
+          }
+        }
+      ).object
+
+      const activated = yield* Effect.promise(() =>
+        obsHandlers.activate(makeCtx(obsDurable, 'act-1'), { sourceRevision: successorRevision }),
+      )
+      expect(activated.lastSnapshotHash).toBeDefined()
+
+      const reconciles = queuedDeliveries.filter(
+        (delivery) => delivery.service === 'BaynBrokerObservations' && delivery.method === 'reconcile',
+      )
+      expect(reconciles).toHaveLength(1)
+      for (const delivery of reconciles) {
+        yield* Effect.promise(() => obsHandlers.reconcile(makeCtx(obsDurable, 'rec-1'), delivery.parameter))
+      }
+
+      const reconciliationRead = yield* Effect.result(successor.readForReconciliation)
+      const readiness = yield* rolloutReadiness(sql, successor)
+      const extraCaptures = queuedDeliveries.filter(
+        (delivery) => delivery.service === 'BaynBrokerObservations' && delivery.method === 'capture',
+      )
+
+      expect({
+        invalidations,
+        extraCaptures: extraCaptures.length,
+        reconciliationRead: Result.isSuccess(reconciliationRead) ? 'SUCCESS' : reconciliationRead.failure.message,
+        tradingStatus: readiness.trading.status,
+      }).toEqual({
+        invalidations: 0,
+        extraCaptures: 0,
+        reconciliationRead: 'SUCCESS',
+        tradingStatus: 200,
+      })
+    }))
+
+  test('activity heartbeat coverage fails closed on REST fallback, reconnect, later or conflicting events, mutations, notifications, and expiry', async () =>
+    run(function* (sql, predecessor) {
+      const successorRevision = 'c'.repeat(40)
+      const successor = observationStore(sql, { revision: successorRevision })
+      yield* predecessor.activate(0)
+      const first = activityEvent(1, 1, 'fill')
+      accepted<BrokerActivityReceipt>(yield* predecessor.recordActivity(first, projectBrokerActivity(first)))
+      const boundary = activityCatchup([first])
+      accepted<BrokerActivityCursorState>(yield* predecessor.recordActivityCatchup(boundary))
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* predecessor.recordActivityHeartbeat(activityHeartbeat(first.sourceEventId)),
+      )
+
+      yield* successor.activate(0)
+      const hb1: BrokerActivityHeartbeat = {
+        ...activityHeartbeat(first.sourceEventId),
+        session: {
+          ...activitySession,
+          sourceRevision: successorRevision,
+          sessionId: 'succ-session-1',
+          requestId: 'succ-request-1',
+        },
+      }
+      const hb1Receipt = accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(hb1))
+      const evidence1 = brokerActivitySessionEvidence({
+        sourceRevision: successorRevision,
+        cursor: hb1Receipt.cursor,
+        completionHash: hb1Receipt.completionHash!,
+        sessionId: hb1.session.sessionId,
+        requestId: hb1.session.requestId,
+      })
+
+      // Publish a fresh cut covering hb1.
+      const ticket = yield* claim(successor)
+      yield* advanceToTicket(ticket)
+      const hash = yield* successor.publish(ticket, snapshot(ticket), 0)
+      if (hash === undefined) throw new Error('Expected publish to succeed')
+      expect(yield* successor.isActivityHeartbeatCovered(hash, evidence1)).toBe(true)
+
+      // Wrong snapshot hash or wrong evidence never qualifies.
+      expect(yield* successor.isActivityHeartbeatCovered('f'.repeat(64), evidence1)).toBe(false)
+      expect(yield* successor.isActivityHeartbeatCovered(hash, 'f'.repeat(64))).toBe(false)
+
+      // Snapshot expiry (age >= 60_000ms) fails closed immediately.
+      yield* advanceToTicket(ticket, 60_000)
+      expect(yield* successor.isActivityHeartbeatCovered(hash, evidence1)).toBe(false)
+      yield* advanceToTicket(ticket, 0)
+      expect(yield* successor.isActivityHeartbeatCovered(hash, evidence1)).toBe(true)
+
+      // Stale activity heartbeat (> 45s) fails closed even while observation itself is fresh.
+      yield* sql`UPDATE broker_activity_cursors SET heartbeat_at = clock_timestamp() - interval '60 seconds'
+        WHERE account_id = ${accountId}`
+      expect(yield* successor.isActivityHeartbeatCovered(hash, evidence1)).toBe(false)
+      accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(hb1))
+      expect(yield* successor.isActivityHeartbeatCovered(hash, evidence1)).toBe(true)
+
+      // Reconnect (new sessionId/requestId) invalidates old evidence immediately.
+      const hb2: BrokerActivityHeartbeat = {
+        ...activityHeartbeat(first.sourceEventId),
+        session: {
+          ...activitySession,
+          sourceRevision: successorRevision,
+          sessionId: 'succ-session-2',
+          requestId: 'succ-request-2',
+        },
+      }
+      accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(hb2))
+      expect(yield* successor.isActivityHeartbeatCovered(hash, evidence1)).toBe(false)
+      const evidence2 = brokerActivitySessionEvidence({
+        sourceRevision: successorRevision,
+        cursor: hb1Receipt.cursor,
+        completionHash: hb1Receipt.completionHash!,
+        sessionId: hb2.session.sessionId,
+        requestId: hb2.session.requestId,
+      })
+
+      // Republishing under hb2 makes evidence2 current.
+      const ticket2 = yield* claim(successor)
+      yield* advanceToTicket(ticket2)
+      const hash2 = yield* successor.publish(ticket2, snapshot(ticket2), 0)
+      if (hash2 === undefined) throw new Error('Expected publish under hb2 to succeed')
+      expect(yield* successor.isActivityHeartbeatCovered(hash2, evidence2)).toBe(true)
+
+      // Concurrent trade_updates notification fails closed.
+      const notif = sourceEvent('7'.repeat(64), ticket2.startedAt)
+      yield* successor.recordNotification({
+        ...notif,
+        session: { ...notif.session, sourceRevision: successorRevision },
+      })
+      expect(yield* successor.isActivityHeartbeatCovered(hash2, evidence2)).toBe(false)
+
+      // Genuine later activity event advances cursor and revokes observation.
+      const ticket3 = yield* claim(successor)
+      yield* advanceToTicket(ticket3)
+      const hash3 = yield* successor.publish(ticket3, snapshot(ticket3), 0)
+      if (hash3 === undefined) throw new Error('Expected publish before later event to succeed')
+      expect(yield* successor.isActivityHeartbeatCovered(hash3, evidence2)).toBe(true)
+      const laterBase = canonicalActivityEvent(2, 2)
+      const laterEvent: BrokerActivityEvent = {
+        ...laterBase,
+        session: { ...hb2.session },
+      }
+      accepted<BrokerActivityReceipt>(yield* successor.recordActivity(laterEvent, projectBrokerActivity(laterEvent)))
+      expect(yield* successor.isActivityHeartbeatCovered(hash3, evidence2)).toBe(false)
+
+      // Advance heartbeat to later cursor, publish, then verify SourceConflict independently fails closed.
+      const hb3: BrokerActivityHeartbeat = {
+        ...activityHeartbeat(laterEvent.sourceEventId),
+        session: { ...hb2.session },
+      }
+      accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(hb3))
+      const evidence3 = brokerActivitySessionEvidence({
+        sourceRevision: successorRevision,
+        cursor: laterEvent.sourceEventId,
+        completionHash: hb1Receipt.completionHash!,
+        sessionId: hb3.session.sessionId,
+        requestId: hb3.session.requestId,
+      })
+      const ticket4 = yield* claim(successor)
+      yield* advanceToTicket(ticket4)
+      const hash4 = yield* successor.publish(ticket4, snapshot(ticket4), 0)
+      if (hash4 === undefined) throw new Error('Expected publish before conflict to succeed')
+      expect(yield* successor.isActivityHeartbeatCovered(hash4, evidence3)).toBe(true)
+      const conflict = {
+        ...conflictingSourceActivity(first),
+        session: { ...hb2.session },
+      }
+      expect(yield* successor.recordActivity(conflict, projectBrokerActivity(conflict))).toEqual({
+        _tag: 'SourceConflict',
+        eventId: conflict.eventId,
+      })
+      expect(yield* successor.isActivityHeartbeatCovered(hash4, evidence3)).toBe(false)
+    }))
+
+  test.each(['mutation', 'broker-event', 'coverage-conflict'] as const)(
+    'activity heartbeat coverage fails closed after concurrent %s',
+    async (fence) =>
+      run(function* (sql, store) {
+        yield* store.activate(0)
+        const first = activityEvent(1, 1, 'fill')
+        accepted<BrokerActivityReceipt>(yield* store.recordActivity(first, projectBrokerActivity(first)))
+        const boundary = activityCatchup([first])
+        accepted<BrokerActivityCursorState>(yield* store.recordActivityCatchup(boundary))
+        const hb = activityHeartbeat(first.sourceEventId)
+        const receipt = accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(hb))
+        const evidence = brokerActivitySessionEvidence({
+          sourceRevision: revision,
+          cursor: receipt.cursor,
+          completionHash: receipt.completionHash!,
+          sessionId: hb.session.sessionId,
+          requestId: hb.session.requestId,
+        })
+        const ticket = yield* claim(store)
+        yield* advanceToTicket(ticket)
+        const hash = yield* store.publish(ticket, snapshot(ticket), 0)
+        if (hash === undefined) throw new Error('Expected publish to succeed')
+        expect(yield* store.isActivityHeartbeatCovered(hash, evidence)).toBe(true)
+
+        const at = utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 1)
+        if (fence === 'mutation') {
+          yield* reserve(sql, '8'.repeat(64), at)
+        } else if (fence === 'broker-event') {
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`INSERT INTO broker_events (event_id, schema_version, content_hash, event_kind, broker, account_id,
+                source_event_id, source_sequence, occurred_at, observed_at) VALUES (${'7'.repeat(64)}, 'bayn.paper-broker-event.v1',
+                ${'7'.repeat(64)}, 'FILL', 'ALPACA', ${accountId}, 'new-fill', 1, ${at}, ${at})`
+              yield* sql`INSERT INTO fills (event_id, account_id, schema_version, fill_id, broker_order_id, client_order_id,
+                symbol, side, quantity_atoms, price_atoms, fee_micros, source_timestamp)
+                VALUES (${'7'.repeat(64)}, ${accountId}, 'bayn.fill.v2', 'new-fill', 'new-order', 'new-client',
+                'AAPL', 'BUY', '1000000000', '100000000000', '0', ${at.replace('Z', '000000Z')})`
+            }),
+          )
+        } else {
+          expect(
+            (yield* store.recordActivityCatchup({ ...boundary, eventId: 'f'.repeat(64), prefixHash: 'f'.repeat(64) }))
+              ._tag,
+          ).toBe('CoverageConflict')
+        }
+        expect(yield* store.isActivityHeartbeatCovered(hash, evidence)).toBe(false)
+      }),
+  )
+
+  test('a heartbeat arriving mid-REST-fallback capture (earlier timestamp than completion) is never treated as covered', async () =>
+    run(function* (sql, predecessor) {
+      const successorRevision = 'c'.repeat(40)
+      const successor = observationStore(sql, { revision: successorRevision })
+      const controllerKey = activitySession.identityHash
+      yield* predecessor.activate(0)
+      const initial = canonicalActivityEvent(1, 1)
+      accepted<BrokerActivityReceipt>(yield* predecessor.recordActivity(initial, projectBrokerActivity(initial)))
+      accepted<BrokerActivityCursorState>(yield* predecessor.recordActivityCatchup(activityCatchup([initial])))
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* predecessor.recordActivityHeartbeat(activityHeartbeat(initial.sourceEventId)),
+      )
+
+      const successorHeartbeat: BrokerActivityHeartbeat = {
+        ...activityHeartbeat(initial.sourceEventId),
+        session: {
+          ...activitySession,
+          sourceRevision: successorRevision,
+          sessionId: 'late-successor-session',
+          requestId: 'late-successor-request',
+        },
+      }
+      const queuedDeliveries: Array<{ service: string; method: string; parameter: unknown; idempotencyKey: string }> =
+        []
+      const ownerConfig = {
+        controllerKey,
+        sourceRevision: successorRevision,
+        maxAgeMs: 60_000,
+        freshnessLeadMs: 30_000,
+        operationTimeoutMs: 30_000,
+      }
+      const makeCtx = (durable: Map<string, unknown>, id: string): ObjectContext =>
+        ({
+          key: controllerKey,
+          date: { now: async () => Date.now() },
+          console: { warn: () => undefined },
+          request: () => ({ id, attemptCompletedSignal: new AbortController().signal }),
+          get: async (k: string) => durable.get(k) ?? null,
+          set: (k: string, v: unknown) => durable.set(k, v),
+          clear: (k: string) => durable.delete(k),
+          run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+          sleep: async () => undefined,
+          genericSend: (delivery: { service: string; method: string; parameter: unknown; idempotencyKey: string }) =>
+            queuedDeliveries.push(delivery),
+        }) as unknown as ObjectContext
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      const activities = makeBaynBrokerActivities(ownerConfig, {
+        verify: () => Result.succeed(successorHeartbeat),
+        cursor: () => runEffect(successor.readActivityCursor),
+        record: () => Promise.reject(new Error('unexpected record')),
+        completeCatchup: () => Promise.reject(new Error('unexpected catchup')),
+        heartbeat: (_signal, hb) => runEffect(successor.recordActivityHeartbeat(hb)),
+      })
+      const activityHandlers = (
+        activities as unknown as {
+          object: { heartbeat: (ctx: ObjectContext, candidate: unknown) => Promise<unknown> }
+        }
+      ).object
+
+      let invalidations = 0
+      const obsDurable = new Map<string, unknown>()
+      const observations = makeBaynBrokerObservations(ownerConfig, {
+        verifyNotification: () => {
+          throw new Error('unexpected notification')
+        },
+        activate: (_signal, nextPollNotBeforeMs) => runEffect(successor.activate(nextPollNotBeforeMs)),
+        recordNotification: async () => ({ covered: false }),
+        isNotificationCovered: async () => false,
+        isActivityHeartbeatCovered: (_signal, snapshotHash, activityEvidence) =>
+          runEffect(successor.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
+        project: async () => {
+          throw new Error('unexpected project')
+        },
+        invalidate: async () => {
+          invalidations += 1
+          await runEffect(successor.invalidate)
+        },
+        probeProtection: async () => undefined,
+        poll: async (_signal, reservation) => {
+          const startedAtMs = Date.now()
+          const reserved = await runEffect(successor.begin(reservation.captureId, 0))
+          if (reserved.status !== BrokerObservationClaimStatus.Reserved)
+            throw new Error(`Expected RESERVED claim, got ${reserved.status}`)
+          const ticket = reserved.ticket
+          // Handoff timed out: capture read RetainedFeesOnly (predecessor cursor), NOT successorHeartbeat.
+          const activityState = await runEffect(successor.readAccountActivityState)
+          expect(activityState._tag).toBe('RetainedFeesOnly')
+          // Heartbeat arrives DURING REST fallback capture (timestamp earlier than completion!).
+          await activityHandlers.heartbeat(makeCtx(new Map(), 'hb-late'), successorHeartbeat)
+          await runEffect(advanceToTicket(ticket, 500))
+          const snap = observedBrokerSnapshotFixture(
+            accountId,
+            ticket.startedAt,
+            utcInstantFromEpochMillis(Date.parse(ticket.startedAt) + 500),
+          )
+          const snapshotHash = await runEffect(successor.publish(ticket, snap, 0))
+          if (snapshotHash === undefined) throw new Error('Expected fallback publish to succeed')
+          return {
+            poll: {
+              _tag: 'Published',
+              snapshotHash,
+              observedAt: snap.observedAt,
+              // No activityEvidence because capture used REST fallback.
+              nextPollNotBeforeMs: 0,
+            },
+            startedAtMs,
+            completedAtMs: Date.now(),
+          }
+        },
+      })
+      const obsHandlers = (
+        observations as unknown as {
+          object: {
+            activate: (ctx: ObjectContext, candidate: unknown) => Promise<{ lastSnapshotHash?: string }>
+            reconcile: (ctx: ObjectContext, candidate: unknown) => Promise<void>
+          }
+        }
+      ).object
+
+      yield* Effect.promise(() =>
+        obsHandlers.activate(makeCtx(obsDurable, 'act-fallback'), { sourceRevision: successorRevision }),
+      )
+      const reconciles = queuedDeliveries.filter(
+        (delivery) => delivery.service === 'BaynBrokerObservations' && delivery.method === 'reconcile',
+      )
+      expect(reconciles).toHaveLength(1)
+      for (const delivery of reconciles) {
+        yield* Effect.promise(() => obsHandlers.reconcile(makeCtx(obsDurable, 'rec-late'), delivery.parameter))
+      }
+      expect(invalidations).toBe(1)
+      expect(
+        queuedDeliveries.filter(
+          (delivery) => delivery.service === 'BaynBrokerObservations' && delivery.method === 'capture',
+        ),
+      ).toHaveLength(1)
     }))
 })

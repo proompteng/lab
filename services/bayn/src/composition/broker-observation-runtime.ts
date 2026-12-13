@@ -370,6 +370,11 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isNotificationCovered(eventId)),
             { signal },
           ),
+        isActivityHeartbeatCovered: (signal, snapshotHash, activityEvidence) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
+            { signal },
+          ),
         project: (signal, eventId, _allowProtectionWait = true) =>
           projection.runPromise(
             Effect.gen(function* () {
@@ -594,6 +599,7 @@ export const acquireBrokerObservationRuntime = (
             return yield* settleCompletedBrokerObservationPoll(
               Effect.gen(function* () {
                 let sessionVerified = false
+                let capturedActivityEvidence: string | undefined
                 const capture = Effect.gen(function* () {
                   const broker = yield* ScopedRef.get(brokerRuntimes)
                   const parent = yield* Effect.currentSpan.pipe(Effect.orDie)
@@ -606,13 +612,36 @@ export const acquireBrokerObservationRuntime = (
                         if (sandboxActivity === undefined)
                           return yield* broker.capture(session.read, ticket, captureTimeoutMs)
                         const durableActivity = yield* sandboxActivity.state
-                        return yield* broker.capture(
+                        const initialActivityEvidence =
+                          durableActivity._tag === 'Ready' ? durableActivity.cut.sessionEvidence : undefined
+                        let observedActivityEvidence = initialActivityEvidence
+                        let confirmedActivityReads = 0
+                        const trackedActivity =
                           durableActivity._tag === 'Ready'
-                            ? { ...session.read, accountActivity: sandboxActivity.ready }
+                            ? sandboxActivity.ready.pipe(
+                                Effect.tap((cut) =>
+                                  Effect.sync(() => {
+                                    confirmedActivityReads += 1
+                                    if (
+                                      observedActivityEvidence === undefined ||
+                                      cut.sessionEvidence === undefined ||
+                                      cut.sessionEvidence !== initialActivityEvidence
+                                    )
+                                      observedActivityEvidence = undefined
+                                  }),
+                                ),
+                              )
+                            : undefined
+                        const captured = yield* broker.capture(
+                          trackedActivity !== undefined
+                            ? { ...session.read, accountActivity: trackedActivity }
                             : { ...session.read, retainedFeeWitnesses: sandboxActivity.retainedFeeWitnesses },
                           ticket,
                           captureTimeoutMs,
                         )
+                        if (confirmedActivityReads > 0 && observedActivityEvidence !== undefined)
+                          capturedActivityEvidence = observedActivityEvidence
+                        return captured
                       }).pipe(Effect.withParentSpan(parent), Effect.annotateLogs(annotations)),
                       { signal: captureSignal },
                     ),
@@ -719,6 +748,7 @@ export const acquireBrokerObservationRuntime = (
                   _tag: 'Published',
                   snapshotHash,
                   observedAt: result.success.observedAt,
+                  ...(capturedActivityEvidence === undefined ? {} : { activityEvidence: capturedActivityEvidence }),
                   nextPollNotBeforeMs,
                 } as const
               }),

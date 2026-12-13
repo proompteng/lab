@@ -4,6 +4,7 @@ import { Result } from 'effect'
 
 import {
   brokerActivityProjectionContract,
+  brokerActivitySessionEvidence,
   brokerActivityVersion,
   type BrokerActivityCatchupComplete,
   type BrokerActivityEvent,
@@ -241,7 +242,87 @@ describe('durable broker activity owner', () => {
         service: 'BaynBrokerObservations',
         method: 'reconcile',
         idempotencyKey: `broker-activity-reconcile:${heartbeat.eventId}`,
+        parameter: {
+          eventId: heartbeat.eventId,
+          activityEvidence: brokerActivitySessionEvidence({
+            sourceRevision,
+            cursor: null,
+            completionHash,
+            sessionId: heartbeat.session.sessionId,
+            requestId: heartbeat.session.requestId,
+          }),
+        },
       }),
     ])
+  })
+
+  test('omits heartbeat activity evidence when fill-fee completeness is impaired and never reconciles steady heartbeats', async () => {
+    const completionHash = 'f'.repeat(64)
+    const heartbeat: BrokerActivityHeartbeat = {
+      _tag: 'Heartbeat',
+      schemaVersion: brokerActivityVersion,
+      eventId: '5'.repeat(64),
+      session: { ...event.session, sessionId: 'live-session', requestId: 'live-request' },
+      receivedAt: at,
+      cursor: event.sourceEventId,
+    }
+    let nextReceipt = {
+      cursor: event.sourceEventId,
+      caughtUp: true,
+      replayFromId: '00000000000000000000000000',
+      replayUntilId: event.sourceEventId,
+      completionHash,
+      fillFeeComplete: false,
+      sourceRevision,
+      activated: true,
+    }
+    const deliveries: Delivery[] = []
+    const object = makeBaynBrokerActivities(
+      { controllerKey, sourceRevision, maxAgeMs: 60_000, freshnessLeadMs: 30_000, operationTimeoutMs: 30_000 },
+      {
+        verify: (candidate) => Result.succeed(candidate as BrokerActivityMessage),
+        cursor: async () => ({
+          cursor: event.sourceEventId,
+          caughtUp: true,
+          replayFromId: '00000000000000000000000000',
+          replayUntilId: event.sourceEventId,
+          completionHash,
+          fillFeeComplete: false,
+          sourceRevision,
+        }),
+        record: async () => {
+          throw new Error('unexpected event')
+        },
+        completeCatchup: async () => {
+          throw new Error('unexpected catchup')
+        },
+        heartbeat: async () => ({ _tag: 'Accepted', receipt: nextReceipt }),
+      },
+    )
+    const handlers = (
+      object as unknown as {
+        object: { heartbeat: (context: ObjectContext, candidate: unknown) => Promise<unknown> }
+      }
+    ).object
+    const context = {
+      key: controllerKey,
+      request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+      run: async (_name: string, action: () => Promise<unknown>) => action(),
+      genericSend: (delivery: Delivery) => deliveries.push(delivery),
+    } as unknown as ObjectContext
+
+    await handlers.heartbeat(context, heartbeat)
+    expect(deliveries).toEqual([
+      expect.objectContaining({
+        service: 'BaynBrokerObservations',
+        method: 'reconcile',
+        idempotencyKey: `broker-activity-reconcile:${heartbeat.eventId}`,
+        parameter: { eventId: heartbeat.eventId },
+      }),
+    ])
+
+    nextReceipt = { ...nextReceipt, fillFeeComplete: true, activated: false }
+    await handlers.heartbeat(context, heartbeat)
+    expect(deliveries).toHaveLength(1)
   })
 })

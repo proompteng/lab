@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { brokerActivitySessionEvidence } from '../broker/activities'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
 import { ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { BrokerPollFailureReason } from '../broker/alpaca/failures'
@@ -436,21 +437,30 @@ test.each(['invalid-response', 'defect', 'interruption'])(
   },
 )
 
+const expectedActivityEvidence = brokerActivitySessionEvidence({
+  sourceRevision: 'b'.repeat(40),
+  cursor: '00000000000000000000000002',
+  completionHash: '3'.repeat(64),
+  sessionId: 'activity-session',
+  requestId: 'activity-request',
+})
+
 const activityStates = [
-  ['predecessor-revision', 2, 0],
-  ['ready', 0, 0],
-  ['db-failure', 0, 0],
-  ['handoff-arrives', 0, 12_000],
-  ['handoff-ready', 0, 0],
-  ['handoff-stale', 2, 15_000],
-  ['handoff-absent', 2, 0],
-  ['handoff-incomplete', 2, 0],
-  ['handoff-missing-fees', 2, 0],
-] satisfies Array<[mode: string, restFillCalls: number, claimAtMs: number]>
+  ['predecessor-revision', 2, 0, null],
+  ['ready', 0, 0, expectedActivityEvidence],
+  ['db-failure', 0, 0, null],
+  ['handoff-arrives', 0, 12_000, expectedActivityEvidence],
+  ['handoff-ready', 0, 0, expectedActivityEvidence],
+  ['handoff-session-changed', 0, 0, null],
+  ['handoff-stale', 2, 15_000, null],
+  ['handoff-absent', 2, 0, null],
+  ['handoff-incomplete', 2, 0, null],
+  ['handoff-missing-fees', 2, 0, null],
+] satisfies Array<[mode: string, restFillCalls: number, claimAtMs: number, activityEvidence: string | null]>
 
 test.each(activityStates)(
   'sandbox polling admits the correct activity source and preserves retained fees for %s',
-  async (mode, restFillCalls, claimAtMs) => {
+  async (mode, restFillCalls, claimAtMs, activityEvidence) => {
     const child = Bun.spawn(['bun', `${import.meta.dir}/broker-observation-activity-fallback.test-support.ts`, mode], {
       stdout: 'pipe',
       stderr: 'pipe',
@@ -467,6 +477,7 @@ test.each(activityStates)(
     const failed = mode === 'db-failure'
     expect(result).toEqual({
       claimAtMs,
+      activityEvidence,
       restFillCalls,
       pollTag: failed ? 'Unavailable' : 'Published',
       publications: failed ? 0 : 1,
