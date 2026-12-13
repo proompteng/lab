@@ -122,6 +122,12 @@ for an HTML response on a non-reserved workspace HTTP port and optional path. It
 the page body. The desktop uses the port and path to obtain its own authenticated
 [app preview](../../docs/tengri/agent-chat.md#preview-an-app-while-codex-builds-it) session.
 
+Use `navigate_app` with an `address` such as `5174` or `localhost:5174/play` to switch apps or revisit a local
+route. Include the matching `registration` from `show_app` to keep its prepared build available. A Codex process
+without this MCP tool can run `nanoagent preview 5174/play [registration]` with the current `CODEX_THREAD_ID`.
+The desktop reads that conversation's private pointer after the command succeeds. It ignores the command's
+arguments and output when deciding which page to show.
+
 Supply `snapshot` with an absolute path to a self-contained HTML build under `/workspace` (up to 4 MiB) to save
 a private, content-addressed copy. The structured result includes its registration key. The desktop can restore
 it after a cold start. For guests predating the tool, write `{"port":5173}` to

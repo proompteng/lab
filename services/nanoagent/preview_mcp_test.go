@@ -69,7 +69,7 @@ func TestAppPreviewMCP(t *testing.T) {
 				t.Fatal("missing preview instructions")
 			}
 		case 2:
-			if len(result.Tools) != 2 || result.Tools[0].Name != "show_app" || result.Tools[1].Name != "inspect_app" {
+			if len(result.Tools) != 3 || result.Tools[0].Name != "show_app" || result.Tools[1].Name != "inspect_app" || result.Tools[2].Name != "navigate_app" {
 				t.Fatal("unexpected preview tools")
 			}
 		case 3:

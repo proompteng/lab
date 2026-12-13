@@ -120,14 +120,15 @@ pub(crate) async fn find(
     if !include_dev_servers {
         return Ok(PreviewApps::default());
     }
-    let results = futures::future::try_join_all([5173, 3000, 4173].map(|port| async move {
-        Ok::<_, Status>(
-            serves_html(guest, port, "/")
-                .await?
-                .then_some(u32::from(port)),
-        )
-    }))
-    .await?;
+    let results =
+        futures::future::try_join_all([5173, 5174, 5175, 3000, 4173].map(|port| async move {
+            Ok::<_, Status>(
+                serves_html(guest, port, "/")
+                    .await?
+                    .then_some(u32::from(port)),
+            )
+        }))
+        .await?;
     Ok(PreviewApps {
         ports: results.into_iter().flatten().collect(),
         path: "/".to_string(),
