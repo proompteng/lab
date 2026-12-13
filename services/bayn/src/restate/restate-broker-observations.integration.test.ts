@@ -311,7 +311,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           expect(yield* json(`${base}/cursor`, {})).toMatchObject({ cursor: activity.sourceEventId })
           yield* waitFor(() => Effect.sync(() => reconciliations.length > 0))
           expect(attempts).toBe(2)
-          expect(reconciliations).toEqual([{ eventId: activity.eventId }])
+          expect(reconciliations).toEqual([{ eventId: activity.eventId, activityEvent: true }])
         }).pipe(Effect.timeout('20 seconds')),
       ),
     )
