@@ -21,7 +21,7 @@ const identity = {
   agentRun: 'example-run',
   agentRunUid: 'example-run-uid',
   namespace: 'agents',
-  serviceAccount: 'google-triage-runner',
+  serviceAccount: 'codex-auto-ontology-runner',
 }
 const runCaller = `${identity.namespace}/${identity.agentRun}/${identity.agentRunUid}`
 const runPrefix = ownerPrefix(runCaller)
