@@ -5,10 +5,10 @@ import {
   RetainedJevProtocolV36Schema,
 } from '../jev/protocol'
 import {
-  chartInferenceFixture as retainedInference,
-  entryEvaluationRequestFixture as retainedRequest,
-} from '../jev/conditional-entry.test-support'
-import { makeRetainedConditionalChartDecisionsRequest } from '../jev/retained-conditional-chart-questions'
+  conditionalChartInferenceFixture as retainedInference,
+  conditionalEntryRequestFixture as retainedRequest,
+} from '../jev/retained-sequential-entry.test-support'
+import { makeRetainedConditionalChartDecisionsRequest } from '../jev/retained-chart-questions'
 import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 

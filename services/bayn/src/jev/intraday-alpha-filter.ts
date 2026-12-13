@@ -1,8 +1,7 @@
 import { Result, Schema } from 'effect'
 
-import { type Fill, type Order, OrderSide, OrderType } from '../execution/contracts'
 import { canonicalHashV1Result } from '../hash'
-import { compareIntradayInstants, intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
+import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import {
   NonNegativeIntegerSchema,
   PositiveIntegerSchema,
@@ -13,7 +12,6 @@ import {
   UtcSourceTimestampSchema,
   strictParseOptions,
 } from '../schemas'
-import { accountTradingDate } from '../time'
 import { AlphaGateSide, ShortBidDepthGateEvaluationSchema, evaluateShortDisplayedBidDepthGate } from './alpha-gates'
 import { JevContractError } from './contract'
 
@@ -137,9 +135,6 @@ export const timedCooldownIntradayAlphaFilterPolicy: IntradayAlphaFilterPolicy =
 
 export const defaultIntradayAlphaFilterPolicyHash = Result.getOrThrow(
   canonicalHashV1Result(defaultIntradayAlphaFilterPolicy),
-)
-export const timedCooldownIntradayAlphaFilterPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result(timedCooldownIntradayAlphaFilterPolicy),
 )
 
 export const IntradayAlphaFilterCandidateSchema = Schema.Struct({
@@ -409,38 +404,6 @@ export const evaluateTimedPostStopCooldownGate = (input: {
     cooldownMs,
     elapsedMsFloor: elapsedMsFloor.toString(),
   }
-}
-
-/**
- * Derive the latest protective `STOP_LIMIT` fill timestamp in the current Eastern Time session
- * for a specific `(symbol, side)` pair. Profit-target (`LIMIT`) and time-stop exits are ignored.
- */
-export const latestSameSideStopTimestamp = (input: {
-  readonly orders: readonly Order[]
-  readonly fills: readonly Fill[]
-  readonly sessionDate: string
-  readonly symbol: string
-  readonly side: IntradayAlphaSide
-}): string | null => {
-  const stopOrderSide = input.side === IntradayAlphaSide.Long ? OrderSide.Sell : OrderSide.Buy
-  const matchingStopOrderIds = new Set<string>()
-  for (const order of input.orders) {
-    if (order.orderType === OrderType.StopLimit && order.symbol === input.symbol && order.side === stopOrderSide) {
-      matchingStopOrderIds.add(order.brokerOrderId)
-    }
-  }
-  if (matchingStopOrderIds.size === 0) return null
-
-  let latest: string | null = null
-  for (const fill of input.fills) {
-    if (BigInt(fill.quantityAtoms) <= 0n) continue
-    if (!matchingStopOrderIds.has(fill.brokerOrderId)) continue
-    if (accountTradingDate(fill.occurredAt) !== input.sessionDate) continue
-    if (latest === null || compareIntradayInstants(fill.occurredAt, latest) > 0) {
-      latest = fill.occurredAt
-    }
-  }
-  return latest
 }
 
 /**

@@ -48,7 +48,7 @@ import {
 
 import { quantityFromNumber } from './quantity'
 import { makeStrategyProtocolHashResult } from './contracts'
-import { defaultFreePlanAlphaGatePolicy } from './jev/alpha-gates'
+import { defaultMinimumShortBidDepthCoverageBps } from './jev/alpha-gates'
 import { JevEntryExclusion } from './jev/batch'
 import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './jev/decision'
 import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './jev/entry-sizing'
@@ -1583,7 +1583,7 @@ const jevEntryEvidenceIssues = (
             precision: observation.protocol.executionModel.precision,
             ...(isIntradayAlphaTarget(target) ? { ignoreDisplayedBidSize: true } : {}),
             ...(hasShortBidDepthGateProtocol(observation.protocol) && !isIntradayAlphaTarget(target)
-              ? { minimumBidDepthCoverageBps: defaultFreePlanAlphaGatePolicy.minimumShortBidDepthCoverageBps }
+              ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps }
               : {}),
             ...(useRiskParity ? { sizingMode: equityRiskParityMode(observation.protocol) } : {}),
           }),
