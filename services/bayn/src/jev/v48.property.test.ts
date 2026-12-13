@@ -12,6 +12,7 @@ import { completeV48Decision, v48Budget, v48Rotation } from './v48-decision'
 import { v48Acknowledged, v48StreamChanges } from './v48-streams'
 import {
   acknowledgment,
+  full,
   holdingCut,
   initialNames,
   openFor,
@@ -20,6 +21,7 @@ import {
   stamp,
   v48Cut,
 } from './v48.test-support'
+import { v48Tape } from './v48-source'
 
 const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
 
@@ -272,4 +274,44 @@ test('v48 cut invalidates stale pre-gap acknowledgments and rejects duplicate re
     hold.source.observedAt,
   )
   expect(Result.isFailure(dup)).toBe(true)
+})
+
+test('property: sparse null masks fail closed and short vs full calendars enforce exact cut bounds', () => {
+  const cut = v48Cut(14)
+  checkProperty(
+    'v48-sparse-null-mask',
+    fc.property(fc.integer({ min: 0, max: 14 }), (missingMinute) => {
+      const sparseTsla = cut.source.one['TSLA']!.map((bar, i) => (i === missingMinute ? null : bar))
+      const res = prepare({ ...cut, source: { ...cut.source, one: { ...cut.source.one, TSLA: sparseTsla } } })
+      expect(res.document.status).toBe('ready')
+      expect(res.document.batch!.shortlist.map((c) => c.symbol)).not.toContain('TSLA')
+    }),
+    15,
+  )
+
+  // Early-close (210m) rejects minute 210 and hard-flats at 12:55 ET (minute 204), while full (390m) stays open.
+  const halfOpen = cut.source.calendar.regularOpenAt
+  const fullOpen = full.regularOpenAt
+  const emptyAt = (calendar: typeof full, minute: number) => ({
+    ...cut,
+    decisionMinute: minute,
+    source: {
+      ...cut.source,
+      calendar,
+      observedAt: stamp(calendar.regularOpenAt, minute + 1, 2),
+      one: {},
+      five: {},
+      preOpen: {},
+    },
+    quotes: [],
+    subscriptions: Array.from({ length: minute + 1 }, () => acknowledgment(initialNames, calendar.regularOpenAt)),
+    book: { ...cut.book, asOf: stamp(calendar.regularOpenAt, minute + 1, 2) },
+  })
+  expect(prepare(emptyAt(cut.source.calendar, 204)).document.status).toBe('hard_flat')
+  expect(prepare(emptyAt(full, 204)).document.status).toBe('ready')
+  expect(prepare(emptyAt(full, 384)).document.status).toBe('hard_flat')
+  expect(() => v48Tape(emptyAt(cut.source.calendar, 210).source, 210)).toThrow()
+  expect(v48Tape(emptyAt(full, 210).source, 210).minutes).toBe(390)
+  expect(Date.parse(halfOpen) % 60_000).toBe(0)
+  expect(Date.parse(fullOpen) % 60_000).toBe(0)
 })
