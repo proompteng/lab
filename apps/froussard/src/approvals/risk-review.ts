@@ -13,15 +13,7 @@ import {
 } from './contracts'
 import { flamingoEndpoint, flamingoModel, reviewWithFlamingo, type RiskFinding } from './flamingo'
 import { publishReview, readPlan, readTarget } from './risk-github'
-import {
-  higherRisk,
-  requiredReviewers,
-  pathRisk,
-  sameTarget,
-  type Reviewer,
-  type ReviewTarget,
-  type Risk,
-} from './risk-policy'
+import { higherRisk, requiredReviewers, sameTarget, type Reviewer, type ReviewTarget, type Risk } from './risk-policy'
 import type { RiskReport } from './risk-report'
 
 const policy = `v3:${flamingoModel}`
@@ -79,12 +71,7 @@ const assess = async (
     if (!(error instanceof restate.TerminalError)) throw error
     return { status: 'unavailable', reason: 'inference' }
   }
-  const examples = plan.batches
-    .flat()
-    .flatMap((file) => (file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]))
-    .filter((path) => pathRisk(path) === plan.risk)
-    .slice(0, 2)
-  return { status: 'reviewed', risk, pathRisk: plan.risk, examples, findings, reviewers, noTextDiff: plan.noTextDiff }
+  return { status: 'reviewed', risk, findings, reviewers, noTextDiff: plan.noTextDiff }
 }
 
 export const makeRiskReviewer = (
