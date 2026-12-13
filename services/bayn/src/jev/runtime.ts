@@ -71,6 +71,7 @@ import {
   decodeJevBatchPlan,
   decodeJevBatchResult,
   usableEntryBatchInferences,
+  usablePreparedJevBatchInferences,
 } from './batch'
 import {
   evaluateJevBatch,
@@ -404,7 +405,13 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
           ),
         ),
       )
-      return { snapshot, observation, batchPlan: batch.plan, saved, preparation: undefined }
+      return {
+        snapshot,
+        observation,
+        batchPlan: batch.plan,
+        saved,
+        preparation: saved.plan.batchId === batch.plan.batchId ? batch : undefined,
+      }
     })
     yield* Effect.logInfo(candidateObservationLog(observation))
     const decidedAt = yield* currentUtcInstant
@@ -426,7 +433,10 @@ export const evaluateJevObservationFromSnapshot = <E, R>(
             : DecisionReadinessReason.InferenceUnavailable,
       })
     }
-    const availability = usableEntryBatchInferences(saved.plan, saved.result, decidedAtMs, planVersion)
+    const availability =
+      preparation !== undefined && preparation.plan.batchId === saved.plan.batchId
+        ? usablePreparedJevBatchInferences(preparation.preparedPlan, saved.result, decidedAtMs, planVersion)
+        : usableEntryBatchInferences(saved.plan, saved.result, decidedAtMs, planVersion)
     if (Result.isFailure(availability)) {
       // Explain verified source exclusions without reclassifying expired or corrupt evidence.
       // This remains a failed observation and cannot authorize a no-entry decision or an order.
