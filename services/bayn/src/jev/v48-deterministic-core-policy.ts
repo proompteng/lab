@@ -62,6 +62,13 @@ export const makeV48DeterministicCoreProtocol = () =>
       limitSlippageBps: 5,
       evidence: 'contiguous-full-post-fill-bars.v1',
     },
+    corporateActions: {
+      schemaVersion: 'bayn.v48-corporate-actions.v1',
+      adjustment: 'explicit-as-of-split-only',
+      inferFromJump: false,
+      unknownMeansClear: false,
+      preserveRawExecution: true,
+    },
   } as const)
 
 export const v48DeterministicCoreProtocolDocument = makeV48DeterministicCoreProtocol()
@@ -73,7 +80,7 @@ export const V48DeterministicCoreProtocolSchema = Schema.declare<V48Deterministi
 )
 
 const schemaVersion = v48DeterministicCoreProtocolDocument.schemaVersion
-const behaviorHash = sha256('bayn.deterministic-intraday-core.single-batch-jev.behavior.v2')
+const behaviorHash = sha256('bayn.deterministic-intraday-core.single-batch-jev.behavior.v3')
 const parameterHash = Result.getOrThrow(canonicalHashV1Result(v48DeterministicCoreProtocolDocument))
 export const v48DeterministicCoreIdentity = Object.freeze({
   schemaVersion,

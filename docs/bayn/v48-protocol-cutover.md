@@ -13,13 +13,16 @@ overnight positions; `COIN` and `MSTR` denote US-listed equities.
 ## Compiled v48 challenger identity
 
 - `schemaVersion`: `bayn.jev.protocol.v48`
-- `behaviorHash`: `11c513bf2694cab8a668bd8b73332a52eb99136a6bfdc4ac4bbcf035733936b9`
-- `parameterHash`: `33c66eb58eb036287972502e1b8c59968852d4a19d2eab8c2341fcf9c2dcb605`
-- `protocolHash`: `6b3a1ea876fab8eac9d4cc44a9b639bac633ed70321d82aa075fec505b20ab92`
+- `behaviorHash`: `1c898c323777165d636f8bab48e1e7f992052a4fe63daf6f501d55cf178d602e`
+- `parameterHash`: `03d2a8ea04cb311c73cc23089d4c9e2cc19b0f69a30cf6564f77b555976777ab`
+- `protocolHash`: `ae63fab8fe201e1d46558505faed97cd00e13bcc380ed7c28e414fd8fbf0bf7a`
 - `inputDefinition`: `bayn.jev-intraday-cut.v1`
-- `coverage`: `evidenced-iex-connection-sequence-continuity.v1` (prior `v48_shadow_*` records keyed by the earlier
-  `protocolHash` `1cf5103858b662b847f86495b0e6ae22e46910763f8bce91476642c6eb86c008` remain isolated and are never
-  silently reinterpreted)
+- `coverage`: `evidenced-iex-connection-sequence-continuity.v1`
+- `corporateActions`: `bayn.v48-corporate-actions.v1` (`explicit-as-of-split-only`, `inferFromJump: false`,
+  `unknownMeansClear: false`, `preserveRawExecution: true`; prior `v48_shadow_*` records keyed by earlier
+  `protocolHash` values `1cf5103858b662b847f86495b0e6ae22e46910763f8bce91476642c6eb86c008` and
+  `6b3a1ea876fab8eac9d4cc44a9b639bac633ed70321d82aa075fec505b20ab92` remain isolated and are never silently
+  reinterpreted)
 - `entryQuestionPolicyHash`: `5e7c9c2ae4285e20be797a1e02149d675e6edaac879ce335e8afca1c9ae9aca9`
 - `marketProfile`: `bayn-deterministic-intraday-iex-v1` (33 US equities: 28 candidate symbols plus `QQQ`, `SMH`,
   `TLT`, `XBI`, `SPY`; `universeSymbolHash`:
@@ -60,6 +63,17 @@ without database access or provider credentials. From the repository root,
   [`completeV48Decision`](../../services/bayn/src/jev/v48-decision.ts) open preflight (matching reconciled book,
   first-print window, fresh non-withdrawn uncrossed IEX quotes, passive quote-side stop/target brackets, borrowable
   short check, and separate bid/ask depth accounting per symbol and side).
+- **Explicit as-of corporate-action continuity.**
+  [`v48-corporate-actions.ts`](../../services/bayn/src/jev/v48-corporate-actions.ts) binds
+  `bayn.v48-corporate-actions.v1` evidence (`asOf <= source.observedAt`, strictly increasing weekday regular-session
+  `calendar`, per-symbol verified coverage windows across the full 33-symbol universe and active lookback interval, and
+  explicit `split` / `unsupported` events with `knownAt <= asOf`) directly to `V48NativeSource`. Verified forward,
+  reverse, and composed stock splits adjust only the ephemeral historical OHLC/VWAP/share-volume/previous-close views
+  fed into the 14-session opening and 40-session catch-up calculations; raw bars, prior settled rows, realized returns,
+  and current execution prices remain untouched. Splits are never inferred from price jumps, unknown evidence is never
+  treated as clear, contradictory/future-known evidence fails closed, and unavailable/incomplete/unsupported evidence
+  blocks settlement and new entries (`reconcile`, `batch: null`) while preserving held-risk control
+  ([`manageV48HeldRiskWithoutContinuity`](../../services/bayn/src/jev/v48-management.ts)) and closing flattens.
 - **Additive detached persistence (`0247`).**
   [`0247_v48_deterministic_core_shadow.ts`](../../services/bayn/migrations/0247_v48_deterministic_core_shadow.ts)
   creates five append-only tables (`v48_shadow_history`, `v48_shadow_cuts`, `v48_shadow_inferences`,
@@ -123,7 +137,8 @@ What the verification suite establishes:
 - **Cross-runtime Bun/Node replay parity.**
   [`retained-jev-node.test.ts`](../../services/bayn/scripts/retained-jev-node.test.ts) verifies that compiled Node
   24.11.1 reproduces Bun 1.4.2 v48 cut and decision hashes bit-for-bit across native `PNG_UP_RLE_V1` charts,
-  paired QQQ hedges, `log1p` catch-up ratios, and BE30 protection management.
+  paired QQQ hedges, `log1p` catch-up ratios, per-symbol stream continuity rotations, composed splits, and BE30
+  protection management.
 - **Persistence, concurrency, and schema invariants.**
   [`v48-shadow-postgres.integration.test.ts`](../../services/bayn/src/db/v48-shadow-postgres.integration.test.ts)
   exercises migration `0247` on PostgreSQL 18 (including exclusive-lock preservation of v47 PAPER authority rows,
@@ -142,12 +157,11 @@ What these checks do **not** establish:
 
 ## Known limitations
 
-1. **Corporate actions and stock splits across immutable shadow history.** `v48_shadow_history` stores immutable raw
-   `V48ShadowDay` bars and `previousClose` values. An unadjusted forward or reverse split within the 14-session
-   opening-hour window or 40-session catch-up window distorts ATR, opening gaps, share volume / RVOL ratios, and
-   catch-up regressions. Operational shadow evaluation across split dates requires explicit
-   [corporate-action hygiene](corporate-action-hygiene.md) controls before interpreting signals or settling across
-   split boundaries.
+1. **Non-split corporate actions fail closed.** `bayn.v48-corporate-actions.v1` adjusts verified forward, reverse, and
+   composed stock splits across immutable raw shadow history without reinterpreting legacy `protocolHash` records.
+   Unsupported events (such as cash dividends, spinoffs, mergers, reorganizations, or symbol changes) and missing or
+   unavailable archive coverage intentionally block new entries and daily settlement (while never suppressing held-risk
+   management or closing flattens) rather than guessing adjustments or treating unknown evidence as clear.
 2. **Unfillable reference hard-flat prints on IEX during historical settlement.** Strict historical replay and daily
    reference settlement (`settleV48ShadowDay` → `settleIntradaySession` → `replayIntradayCore` with default
    `requireReferenceLiquidation: true`) intentionally fail closed (`RangeError`) if a reference opening-hour
@@ -182,9 +196,9 @@ following in separate, operator-reviewed changes:
    and deterministic-only) against incumbent `v47` under identical cost accounting. Clear preregistered net Sharpe,
    drawdown, and turnover gates (reversing Wave 10's `NO_PROMOTION`) under the
    [paper-to-live graduation discipline](paper-to-live-graduation-gate.md).
-2. **Operational defect closure for live execution.** Add explicit corporate-action split continuity handling for
-   the 14/40-session history window and define missing-print handling for daily shadow settlement when a reference
-   symbol lacks an executable print at its reference hard-flat minute.
+2. **Operational defect closure for live execution.** Resolve any remaining non-split corporate-action policy (if
+   needed beyond split-only fail-closed handling) and define missing-print handling for daily shadow settlement when a
+   reference symbol lacks an executable print at its reference hard-flat minute.
 3. **Reviewed controller, ledger, and formal integration.** Build and verify the Restate execution controller,
    TigerBeetle ledger, broker protection-group/BE30 execution wiring, and Lean/TLA+ formal coverage for multi-slot
    intraday execution and paired QQQ hedges.

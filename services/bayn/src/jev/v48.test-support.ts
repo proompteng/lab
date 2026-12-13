@@ -1,6 +1,8 @@
 import { Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import type { IsoDate } from '../schemas'
+
 import { bar, followers, history, leaders, panel } from '../strategy/deterministic-intraday-core/core-test-support'
 import { checkpoint, clean, response } from '../strategy/deterministic-intraday-core/jev/decision-test-support'
 import type { IntradayBar, IntradayTape } from '../strategy/deterministic-intraday-core'
@@ -8,6 +10,7 @@ import { JevClient } from './client'
 import { prepareJevRequest } from './contract'
 import { v48EquityMarketProfile as market } from './markets'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
+import type { V48CorporateActionEvent, V48CorporateActions } from './v48-corporate-actions'
 import { decodeV48Cut, prepareV48Cut, type V48Cut } from './v48-cut'
 import type { V48Open } from './v48-decision'
 import { v48InventoryHash } from './v48-management'
@@ -32,6 +35,32 @@ export const full: V48NativeSource['calendar'] = {
   regularCloseAt: '2026-11-30T21:00:00.000Z',
   sessionCloseAt: '2026-11-30T22:00:00.000Z',
 }
+export const priorDates = Array.from({ length: 40 }, (_, i) =>
+  Schema.decodeUnknownSync(V48NativeSourceSchema.fields.calendar.fields.date)(
+    new Date(Date.UTC(2026, 8, 1 + i + 2 * Math.floor((i + 1) / 5))).toISOString().slice(0, 10),
+  ),
+)
+
+export const corporateActionsFor = (
+  date: IsoDate,
+  asOf: string,
+  events: readonly V48CorporateActionEvent[] = [],
+  extraDates: readonly IsoDate[] = [],
+): V48CorporateActions => {
+  const sessions: IsoDate[] = [
+    ...new Set([...priorDates.filter((d) => d <= date), ...extraDates.filter((d) => d <= date), date]),
+  ].sort()
+  const from = sessions[0]!
+  const through = sessions[sessions.length - 1]!
+  return {
+    schemaVersion: 'bayn.v48-corporate-actions.v1',
+    asOf,
+    calendar: sessions,
+    coverage: Object.fromEntries(market.universe.map((symbol) => [symbol, { from, through }])),
+    events: [...events],
+  }
+}
+
 const native = (
   tape: IntradayTape,
   calendar: V48NativeSource['calendar'],
@@ -74,10 +103,12 @@ const native = (
       Array.from({ length: Math.floor(count / 5) }, (_, i) => timed(tape.core[symbol]?.[i] ?? null, 5 * i, 5)),
     ]),
   )
+  const observedAt = stamp(calendar.regularOpenAt, count, 2)
   return {
     calendar,
     feed: 'iex',
-    observedAt: stamp(calendar.regularOpenAt, count, 2),
+    observedAt,
+    corporateActions: corporateActionsFor(calendar.date, observedAt),
     previousClose: Object.fromEntries(Object.entries(tape.previousClose).map(([k, v]) => [k, v ?? null])),
     preOpen: Object.fromEntries(
       [...names].map((symbol) => [
@@ -91,9 +122,7 @@ const native = (
 }
 export const priorSource = (i: number) => {
   // Synthetic weekdays before the daylight saving transition.
-  const date = Schema.decodeUnknownSync(V48NativeSourceSchema.fields.calendar.fields.date)(
-    new Date(Date.UTC(2026, 8, 1 + i + 2 * Math.floor((i + 1) / 5))).toISOString().slice(0, 10),
-  )
+  const date = priorDates[i]!
   return native(
     history[i]!,
     {
