@@ -86,21 +86,25 @@ const isValidStateMaterialization = (value: unknown): value is typeof StateMater
   return typeof snapshotHash === 'string' && stateHashPattern.test(snapshotHash) && isValidObservedBrokerState(state)
 }
 
+const activityCursorFields = {
+  cursor: Schema.NullOr(Schema.String),
+  sourceRevision: Schema.String,
+  caughtUp: Schema.Boolean,
+  replayFromId: Schema.NullOr(Schema.String),
+  replayUntilId: Schema.NullOr(Schema.String),
+  completionHash: Schema.NullOr(Schema.String),
+  fillFeeComplete: Schema.Boolean,
+  fresh: Schema.Boolean,
+  sessionId: Schema.NullOr(Schema.String),
+  requestId: Schema.NullOr(Schema.String),
+}
+
 const ActivityCursorRows = Schema.Array(
   Schema.Struct({
-    cursor: Schema.NullOr(Schema.String),
-    sourceRevision: Schema.String,
-    caughtUp: Schema.Boolean,
-    replayFromId: Schema.NullOr(Schema.String),
-    replayUntilId: Schema.NullOr(Schema.String),
+    ...activityCursorFields,
     bootstrapEventCount: Schema.NullOr(Schema.BigInt),
     bootstrapPrefixHash: Schema.NullOr(Schema.String),
     rangeRequestHash: Schema.NullOr(Schema.String),
-    completionHash: Schema.NullOr(Schema.String),
-    fillFeeComplete: Schema.Boolean,
-    fresh: Schema.Boolean,
-    sessionId: Schema.NullOr(Schema.String),
-    requestId: Schema.NullOr(Schema.String),
   }),
 ).check(Schema.isMaxLength(1))
 
@@ -134,16 +138,7 @@ const ActivityFeeRows = Schema.Array(Schema.Struct({ sourceEventId: Schema.Strin
 const ActivityHeartbeatCoverageRows = Schema.Array(
   Schema.Struct({
     available: Schema.Boolean,
-    cursor: Schema.NullOr(Schema.String),
-    sourceRevision: Schema.String,
-    caughtUp: Schema.Boolean,
-    replayFromId: Schema.NullOr(Schema.String),
-    replayUntilId: Schema.NullOr(Schema.String),
-    completionHash: Schema.NullOr(Schema.String),
-    fillFeeComplete: Schema.Boolean,
-    fresh: Schema.Boolean,
-    sessionId: Schema.NullOr(Schema.String),
-    requestId: Schema.NullOr(Schema.String),
+    ...activityCursorFields,
   }),
 ).check(Schema.isMaxLength(1))
 
@@ -419,17 +414,21 @@ export const makeBrokerObservationStore = (
         }),
       ),
     )
-  const cursorRows = sql`SELECT last_source_event_id AS cursor, source_revision AS "sourceRevision",
+  const activityCursorColumns = () => sql`last_source_event_id AS cursor, source_revision AS "sourceRevision",
       (coverage_status = 'COMPLETE') AS "caughtUp",
       replay_from_id AS "replayFromId",
-      replay_until_id AS "replayUntilId", bootstrap_event_count AS "bootstrapEventCount",
-      bootstrap_prefix_hash AS "bootstrapPrefixHash", range_request_hash AS "rangeRequestHash",
+      replay_until_id AS "replayUntilId",
       completion_hash AS "completionHash",
       fill_fee_complete AS "fillFeeComplete",
       heartbeat_at IS NOT NULL AND heartbeat_at >= clock_timestamp() - (${brokerActivityHeartbeatFreshnessMs} * interval '1 millisecond') AS fresh,
-      session_id AS "sessionId", request_id AS "requestId"
-    FROM broker_activity_cursors WHERE account_id = ${accountId}`.pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(ActivityCursorRows, strictParseOptions)),
+      session_id AS "sessionId", request_id AS "requestId"`
+  const cursorRows = Effect.suspend(() =>
+    sql`SELECT ${activityCursorColumns()},
+        bootstrap_event_count AS "bootstrapEventCount",
+        bootstrap_prefix_hash AS "bootstrapPrefixHash", range_request_hash AS "rangeRequestHash"
+      FROM broker_activity_cursors WHERE account_id = ${accountId}`.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(ActivityCursorRows, strictParseOptions)),
+    ),
   )
   const activityOwnerRows = sql`SELECT source_revision AS "sourceRevision"
     FROM broker_observations WHERE account_id = ${accountId}`.pipe(
@@ -1574,19 +1573,9 @@ export const makeBrokerObservationStore = (
                 AND observed_at <= ${now}::timestamptz
                 AND observed_at > ${now}::timestamptz - ${maximumAgeMs}::bigint * interval '1 millisecond'
             ) AS available,
-            cursor.last_source_event_id AS cursor,
-            cursor.source_revision AS "sourceRevision",
-            (cursor.coverage_status = 'COMPLETE') AS "caughtUp",
-            cursor.replay_from_id AS "replayFromId",
-            cursor.replay_until_id AS "replayUntilId",
-            cursor.completion_hash AS "completionHash",
-            cursor.fill_fee_complete AS "fillFeeComplete",
-            cursor.heartbeat_at IS NOT NULL
-              AND cursor.heartbeat_at >= clock_timestamp() - (${brokerActivityHeartbeatFreshnessMs} * interval '1 millisecond') AS fresh,
-            cursor.session_id AS "sessionId",
-            cursor.request_id AS "requestId"
-          FROM broker_activity_cursors AS cursor
-          WHERE cursor.account_id = ${accountId}
+            ${activityCursorColumns()}
+          FROM broker_activity_cursors
+          WHERE account_id = ${accountId}
         `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ActivityHeartbeatCoverageRows, strictParseOptions)))
         return (
           row !== undefined &&

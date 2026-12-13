@@ -419,6 +419,7 @@ export const makeBaynBrokerObservations = (
               { maxRetryAttempts: 0 },
             )
             ctx.clear(budgetKey)
+            ctx.clear(activityEvidenceKey)
           }
           const binding: Tick = {
             sourceRevision: config.sourceRevision,

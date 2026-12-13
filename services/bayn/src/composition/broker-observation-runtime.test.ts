@@ -1,16 +1,23 @@
 import { expect, test } from 'bun:test'
-import { brokerActivitySessionEvidence } from '../broker/activities'
+import { Effect, Result } from 'effect'
+import { brokerActivitySessionEvidence, type AccountActivityCut } from '../broker/activities'
 import { observationUnavailable } from '../broker/alpaca/observed-snapshot'
+import { observedBrokerSnapshotFixture } from '../broker/alpaca/observed-snapshot.fixture'
 import { ValkeyCacheError, ValkeyCacheInputError, ValkeyFailureCategory } from '../valkey-cache'
 import { BrokerPollFailureReason } from '../broker/alpaca/failures'
-import { OrderStatus } from '../broker/alpaca/model'
+import { OrderStatus, type BrokerReadShape } from '../broker/alpaca/model'
 import {
   FillActivityRelation,
   FillMismatchOrderRole,
   ReconciliationError,
   snapshotFailure,
 } from '../simulation-reconciliation/broker-reconciler-model'
-import { brokerPollFailureAnnotations, brokerPublicationFailureAnnotations } from './broker-observation-runtime'
+import {
+  brokerPollFailureAnnotations,
+  brokerPublicationFailureAnnotations,
+  captureBrokerObservationWithActivity,
+  type SandboxActivityBinding,
+} from './broker-observation-runtime'
 
 test.each([
   'retryable',
@@ -486,3 +493,72 @@ test.each(activityStates)(
     })
   },
 )
+
+test('captureBrokerObservationWithActivity drops activity proof on retry, fallback, or ready-read error', async () => {
+  const at = '2026-12-09T03:28:50.000Z'
+  const snap = observedBrokerSnapshotFixture('test-account', at, at)
+  const ticket = { captureId: 'cap-1', generation: 1, startedAt: at }
+  const evidence = { status: 200, requestId: 'req', contentHash: '3'.repeat(64), observedAt: at }
+  const cut = (sessionEvidence?: string): AccountActivityCut => ({
+    version: '1'.repeat(64),
+    feeVersion: '2'.repeat(64),
+    fills: [],
+    feeCounts: new Map(),
+    evidence,
+    ...(sessionEvidence === undefined ? {} : { sessionEvidence }),
+  })
+  const baseRead = {
+    fillActivities: () => Effect.succeed({ value: { items: [] }, evidence }),
+  } as unknown as BrokerReadShape
+  const retained = { feeVersion: '2'.repeat(64), feeCounts: new Map<string, number>() }
+  const runCapture = (
+    capture: Parameters<typeof captureBrokerObservationWithActivity>[0],
+    binding: { state: SandboxActivityBinding['state']; ready?: SandboxActivityBinding['ready'] },
+  ) =>
+    Effect.runPromise(
+      Effect.result(
+        captureBrokerObservationWithActivity(capture, baseRead, ticket, 5_000, {
+          state: binding.state,
+          ready: binding.ready ?? Effect.succeed(cut(expectedActivityEvidence)),
+          retainedFeeWitnesses: Effect.succeed(retained),
+        }),
+      ),
+    )
+
+  // Attempt 1 fails after reading Ready; attempt 2 falls back to RetainedFeesOnly -> no stale proof.
+  let attempt = 0
+  const retryState = Effect.sync(() =>
+    ++attempt === 1
+      ? ({ _tag: 'Ready', cut: cut(expectedActivityEvidence) } as const)
+      : ({ _tag: 'RetainedFeesOnly', witnesses: retained } as const),
+  )
+  const failed = await runCapture(
+    (read) => read.accountActivity!.pipe(Effect.andThen(Effect.fail(observationUnavailable('transient')))),
+    { state: retryState },
+  )
+  expect(Result.isFailure(failed)).toBe(true)
+  const fallback = await runCapture(() => Effect.succeed(snap), { state: retryState })
+  expect(Result.isSuccess(fallback) && fallback.success.activityEvidence).toBeUndefined()
+
+  // Ready capture surviving an internal accountActivity error or touching REST fillActivities drops proof.
+  const readyState = Effect.succeed({ _tag: 'Ready', cut: cut(expectedActivityEvidence) } as const)
+  let readyCalls = 0
+  const afterError = await runCapture(
+    (read) => Effect.result(read.accountActivity!).pipe(Effect.andThen(read.accountActivity!), Effect.as(snap)),
+    {
+      state: readyState,
+      ready: Effect.suspend(() =>
+        ++readyCalls === 1
+          ? Effect.fail(observationUnavailable('blip'))
+          : Effect.succeed(cut(expectedActivityEvidence)),
+      ),
+    },
+  )
+  expect(Result.isSuccess(afterError) && afterError.success.activityEvidence).toBeUndefined()
+
+  const restTouched = await runCapture(
+    (read) => read.accountActivity!.pipe(Effect.andThen(read.fillActivities({})), Effect.as(snap)),
+    { state: readyState },
+  )
+  expect(Result.isSuccess(restTouched) && restTouched.success.activityEvidence).toBeUndefined()
+})
