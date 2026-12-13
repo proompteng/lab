@@ -1,4 +1,5 @@
 import { Schema } from 'effect'
+import { riskRepository } from '@/approvals/contracts'
 import { deriveRepositoryFullName, type GithubRepository } from '@/github-payload'
 import type { WebhookConfig } from '../../types'
 import { shouldHandlePullRequestAction } from '../helpers'
@@ -51,7 +52,16 @@ export const handlePullRequestEvent = async (params: PullRequestBaseParams): Pro
     return
   }
 
-  await executionContext.enqueueApproval({ repositoryFullName: repoFullName, pullNumber })
+  const target = { repositoryFullName: repoFullName, pullNumber }
+  const deliveries = [executionContext.enqueueApproval(target)]
+  if (
+    !skipActionCheck &&
+    repoFullName.toLowerCase() === riskRepository &&
+    ['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited', 'review_requested'].includes(actionValue ?? '')
+  )
+    deliveries.push(executionContext.enqueueRiskReview(target))
+  const results = await Promise.allSettled(deliveries)
+  for (const result of results) if (result.status === 'rejected') throw result.reason
 }
 
 const ReadinessEventSchema = Schema.Struct({

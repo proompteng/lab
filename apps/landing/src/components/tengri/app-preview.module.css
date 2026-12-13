@@ -79,14 +79,6 @@
   height: 14px;
 }
 
-.address .submit {
-  width: 34px;
-  height: 34px;
-  margin: 4px;
-  color: var(--color-zinc-950);
-  background: var(--color-zinc-100);
-}
-
 .toolbar .address {
   flex: 1 1 0;
   margin-inline: 2px;
@@ -123,11 +115,6 @@
   .sizeMenu:hover {
     background-color: rgb(255 255 255 / 9%);
     color: white;
-  }
-
-  .address .submit:hover {
-    color: black;
-    background-color: white;
   }
 }
 
@@ -169,7 +156,7 @@
   }
 }
 
-@container preview (width < 31rem) {
+@container preview (width < 41rem) {
   .sizes {
     display: none;
   }
@@ -179,7 +166,7 @@
   }
 }
 
-@container preview (width < 24rem) {
+@container preview (width < 32rem) {
   .toolbar {
     flex-wrap: wrap;
     gap: 4px;
@@ -192,7 +179,7 @@
     margin: 0;
   }
 
-  .inspect {
+  .comment {
     margin-inline-start: auto;
   }
 }

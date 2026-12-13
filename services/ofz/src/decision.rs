@@ -457,6 +457,9 @@ pub async fn evaluate(
         .as_ref()
         .ok_or_else(|| Status::unauthenticated("actor required"))?;
     let (actor_kind, subject) = actor.subject()?;
+    if action == Action::AppPublish && actor_kind != "human" {
+        return Err(Status::permission_denied("workspace owner required"));
+    }
     if kind == "workspace" && context.workspace_uid != resource.id {
         return Err(Status::permission_denied(
             "workspace context binding mismatch",

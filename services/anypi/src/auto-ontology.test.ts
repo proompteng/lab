@@ -97,7 +97,10 @@ test('a Pi model can call a discovered gateway tool after the workload token rot
       mock.mockRestore()
     }
   } finally {
-    await new Promise<void>((resolve, reject) => gateway.close((error) => (error ? reject(error) : resolve())))
+    await new Promise<void>((resolve, reject) => {
+      gateway.close((error) => (error ? reject(error) : resolve()))
+      gateway.closeAllConnections()
+    })
     await rm(directory, { recursive: true, force: true })
   }
 })

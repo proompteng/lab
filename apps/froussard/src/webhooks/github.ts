@@ -1,4 +1,5 @@
-import { enqueueApproval } from '@/approvals/ingress'
+import type { PullRequestTarget } from '@/approvals/contracts'
+import { enqueueApproval, enqueueRiskReview } from '@/approvals/ingress'
 import { randomUUID } from 'node:crypto'
 
 import type { Webhooks } from '@octokit/webhooks'
@@ -387,6 +388,11 @@ export const createGithubWebhookHandler = ({
     const agentRunIdentifier =
       process.env.AGENT_RUN_NAME ?? process.env.AGENT_RUN_UID ?? process.env.AGENT_RUN_NAMESPACE ?? null
 
+    const delivery = (command: PullRequestTarget) => ({
+      command: { ...command, deliveryId },
+      ingressOrigin: config.restate.ingressOrigin,
+      sign: (text: string) => webhooks.sign(text),
+    })
     const executionContext: WorkflowExecutionContext = {
       runtime,
       githubService,
@@ -401,12 +407,8 @@ export const createGithubWebhookHandler = ({
       deliveryId,
       agentRunIdentifier,
       submitAgentRun: makeAgentsServiceSubmitter(config.agents),
-      enqueueApproval: (command) =>
-        enqueueApproval({
-          command: { ...command, deliveryId },
-          ingressOrigin: config.restate.ingressOrigin,
-          sign: (text) => webhooks.sign(text),
-        }),
+      enqueueApproval: (command) => enqueueApproval(delivery(command)),
+      enqueueRiskReview: (command) => enqueueRiskReview(delivery(command)),
     }
 
     let codexStageTriggered: WorkflowStage | null = null

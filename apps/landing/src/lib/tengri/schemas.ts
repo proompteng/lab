@@ -80,6 +80,7 @@ const terminalCreationId = z
   .max(128)
   .regex(/^[A-Za-z0-9_-]+$/)
 const previewPort = z.number().int().min(1024).max(65535).refine(appPreviewPort, 'This port is reserved for Nanoagent')
+const buildDigest = z.string().regex(/^[a-f0-9]{64}$/)
 const previewWindowId = z.string().regex(/^[a-zA-Z0-9_-]{16,128}$/)
 const previewSessionId = z.string().regex(/^[a-z0-9]{24}$/)
 const previewPath = z
@@ -224,6 +225,31 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
       'approve-network-policy-amendment',
       'deny',
     ]),
+  }),
+  z.strictObject({
+    action: z.literal('get-app-publications'),
+    agentId,
+    preview: z.strictObject({ registrationId: codexId, port: previewPort }).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('publish-app'),
+    agentId,
+    registrationId: codexId,
+    port: previewPort,
+    revision: buildDigest,
+    expectedVersion: z.union([z.literal(''), z.uuid()]),
+  }),
+  z.strictObject({
+    action: z.literal('unpublish-app'),
+    agentId,
+    appKey: buildDigest,
+    expectedVersion: z.uuid(),
+  }),
+  z.strictObject({
+    action: z.literal('find-preview-apps'),
+    agentId,
+    registrationId: codexId.optional(),
+    includeDevServers: z.boolean(),
   }),
   z.strictObject({
     action: z.literal('preview-session'),

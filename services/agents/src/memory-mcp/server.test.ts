@@ -97,10 +97,10 @@ const experiment = {
   corr_vs_b0: -0.1,
   corr_vs_macro_v3: null,
   verdict: 'NO_PROMOTION',
-  holdout_cost_surface: { '5bp': { sharpe: 0.81, status: 'dev only', cagr: null } },
+  holdout_cost_surface: { '5bp': { sharpe: 0.81, status: 'sealed evaluation', cagr: null } },
   artifact_s3_uri: 's3://bayn-research/receipts/alpha-experiment.json',
   artifact_sha256: 'b'.repeat(64),
-  notes: 'No sealed holdout evaluation.',
+  notes: 'The sealed evaluation missed the return hurdle.',
 }
 const memoryId = '11111111-1111-4111-8111-111111111111'
 const setupWriter = () => {
@@ -514,6 +514,28 @@ it('exposes the strict schema and saves the Bayn row before acknowledging the me
   })
 })
 
+const developmentNotes = (changes: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    evidence_scope: 'development',
+    dev_metrics: { pnl_usd: 0, sharpe: null, trial: 'first' },
+    failure_modes: ['Costs erased gross returns.'],
+    ...changes,
+  })
+
+it('keeps development-only measurements out of the holdout on both writes', async () => {
+  const { handle, query, store } = setupWriter()
+  const notes = developmentNotes()
+  const args = { ...experiment, holdout_cost_surface: {}, notes }
+  const { result } = await (await handle(toolCall(experimentTool, args))).json()
+  expect(result.structuredContent.verdict).toBe('NO_PROMOTION')
+  expect(query).toHaveBeenCalledTimes(1)
+  const parameters = query.mock.calls[0]?.[1]
+  expect(parameters?.[10]).toBe('{}')
+  expect(parameters?.[14]).toBe(notes)
+  expect(store.persist).toHaveBeenCalledTimes(1)
+  expect(JSON.parse(store.persist.mock.calls[0][0].content)).toMatchObject({ evidence_scope: 'development' })
+})
+
 it('does not let anonymous or inactive runs reach the writer', async () => {
   const { handle, query, store, run } = setupWriter()
   const args = { name: experimentTool, arguments: experiment }
@@ -539,6 +561,15 @@ it.each([
   ['empty universe', { universe: [] }],
   ['blank universe item', { universe: [' '] }],
   ['empty cost tiers', { holdout_cost_surface: {} }],
+  ['status-only promotion', { verdict: 'PROMOTED', holdout_cost_surface: { sealed_holdout: { status: 'untouched' } } }],
+  ['development promotion', { verdict: 'PROMOTED', holdout_cost_surface: {}, notes: developmentNotes() }],
+  ['contradictory holdout', { notes: developmentNotes() }],
+  ['unknown scope', { holdout_cost_surface: {}, notes: developmentNotes({ evidence_scope: 'validation' }) }],
+  ['missing measurement', { holdout_cost_surface: {}, notes: developmentNotes({ dev_metrics: { pnl: null } }) }],
+  ['only text', { holdout_cost_surface: {}, notes: developmentNotes({ dev_metrics: { pnl: 'unknown' } }) }],
+  ['bad measurement', { holdout_cost_surface: {}, notes: developmentNotes({ dev_metrics: { n: 1, ok: true } }) }],
+  ['missing reason', { holdout_cost_surface: {}, notes: developmentNotes({ failure_modes: [] }) }],
+  ['blank reason', { holdout_cost_surface: {}, notes: developmentNotes({ failure_modes: ['  '] }) }],
   ['empty tier metrics', { holdout_cost_surface: { '5bp': {} } }],
   ['blank metric name', { holdout_cost_surface: { '5bp': { ' ': null } } }],
   ['non-scalar metric', { holdout_cost_surface: { '5bp': { sharpe: [1] } } }],
@@ -561,6 +592,10 @@ it('rejects sensitive keys and values even when omitted from the memory summary'
   const secret = 'ghp_testCredential'
   for (const patch of [
     { notes: secret },
+    {
+      holdout_cost_surface: {},
+      notes: developmentNotes({ failure_modes: [secret] }).replace('ghp_', 'ghp\\u005f'),
+    },
     { holdout_cost_surface: { '5bp': { status: secret } } },
     { holdout_cost_surface: { '5bp': { [secret]: 'dev only' } } },
   ]) {

@@ -21,6 +21,7 @@ import { BrokerAccess, grantedCapitalAuthority, makeExecutionAuthority } from '.
 import { reconcileBe30 } from '../execution/be30-reconciliation'
 import { makeBrokerStateCache } from '../execution/broker-state-cache'
 import {
+  isBracketProtection,
   OrderStatus as Status,
   OrderType as Type,
   OrderSide as Side,
@@ -64,11 +65,28 @@ export const verifyBe30Dispatch = ({
     const sql = yield* PgClient.PgClient
     const intentId = document.orderedIntentIds[0]
     const levels = portfolio.exitPolicy.plans['AAPL']?.levels
-    const filled = portfolio.brokerState.orders[0]
+    const parent = portfolio.brokerState.orders[0]
     const risk = document.deltaRisk[0]
-    const quantityAtoms = filled?.quantityAtoms
-    if (!intentId || !levels || !filled || !quantityAtoms || !risk) throw new Error('Missing filled bracket parent')
-    const parent = { ...filled, limitPriceMicros: risk.limitPriceMicros }
+    const quantityAtoms = parent?.quantityAtoms
+    if (
+      !intentId ||
+      !levels ||
+      !parent?.limitPriceMicros ||
+      !quantityAtoms ||
+      !risk ||
+      !isBracketProtection(risk.protection)
+    )
+      throw new Error('Missing filled bracket parent')
+    expect(parent.limitPriceMicros).toBe(risk.limitPriceMicros)
+    const short = parent.side === Side.Sell
+    const position = portfolio.brokerState.positions[0]
+    if (!position) throw new Error('Missing BE30 inventory')
+    expect(BigInt(position.quantityAtoms)).toBe(BigInt(quantityAtoms) * (short ? -1n : 1n))
+    expect(parent.side).toBe(document.targetPlan.intentTargets[0]?.side)
+    const fill = BigInt(position.averageEntryPriceMicros)
+    const limit = BigInt(parent.limitPriceMicros)
+    if (short) expect(fill).toBeGreaterThanOrEqual(limit)
+    else expect(fill).toBeLessThanOrEqual(limit)
     const at = yield* currentUtcInstant
     const accountId = replayAccountId
     const symbol = 'AAPL'
@@ -82,7 +100,7 @@ export const verifyBe30Dispatch = ({
       parentBrokerOrderId: parent.brokerOrderId,
       filledQuantityAtoms: '0',
       status: Status.New,
-      side: Side.Sell,
+      side: short ? Side.Buy : Side.Sell,
       orderType: Type.Limit,
       limitPriceMicros: levels.profitLimitPriceMicros,
       observedAt: at,
@@ -96,11 +114,12 @@ export const verifyBe30Dispatch = ({
       stopPriceMicros: levels.stopPriceMicros,
     }
     const terms = {
-      _tag: 'Bracket',
+      _tag: short ? 'EquityShortBracket' : 'Bracket',
       profitLimitPriceMicros: levels.profitLimitPriceMicros,
       stopPriceMicros: levels.stopPriceMicros,
       stopLimitPriceMicros: levels.stopLimitPriceMicros,
     } as const
+    expect(terms).toEqual(risk.protection)
     const common = {
       accountId,
       assetId: '30000000-0000-4000-8000-000000000001',
@@ -120,7 +139,7 @@ export const verifyBe30Dispatch = ({
       brokerOrderId: profitId,
       clientOrderId: profit.clientOrderId,
       parentBrokerOrderId: parent.brokerOrderId,
-      side: OrderSide.Sell,
+      side: short ? OrderSide.Buy : OrderSide.Sell,
       orderType: OrderType.Limit,
       limitPriceMicros: terms.profitLimitPriceMicros,
       filledQuantityAtoms: '0',
@@ -138,11 +157,11 @@ export const verifyBe30Dispatch = ({
       ...common,
       brokerOrderId: parent.brokerOrderId,
       clientOrderId: parent.clientOrderId,
-      side: OrderSide.Buy,
+      side: short ? OrderSide.Sell : OrderSide.Buy,
       orderType: OrderType.Limit,
       limitPriceMicros: parent.limitPriceMicros,
       filledQuantityAtoms: quantityAtoms,
-      filledAveragePriceMicros: '100000000',
+      filledAveragePriceMicros: position.averageEntryPriceMicros,
       status: OrderStatus.Filled,
       legs: [takeProfitLeg, original],
     }
@@ -324,7 +343,8 @@ export const verifyBe30Dispatch = ({
     })
     const command = yield* bindings()
     if (command === undefined) throw new Error('Missing BE30 reservation')
-    expect(command.stopPriceMicros).toBe('100050000')
+    expect(command.stopPriceMicros).toBe(short ? '101940000' : '100050000')
+    expect(command.stopLimitPriceMicros).toBe(short ? '101990000' : '100000000')
     yield* advance(facts)
     expect(patches).toHaveLength(1)
     const patch = patches[0]

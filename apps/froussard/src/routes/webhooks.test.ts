@@ -69,7 +69,7 @@ vi.mock('@/codex-workflow', () => ({
 }))
 
 vi.mock('@/github-payload', () => ({
-  deriveRepositoryFullName: vi.fn(() => 'owner/repo'),
+  deriveRepositoryFullName: vi.fn((repository?: { full_name?: string }) => repository?.full_name ?? 'owner/repo'),
   isGithubIssueEvent: vi.fn((payload: unknown) => Boolean((payload as { issue?: unknown }).issue)),
   isGithubIssueCommentEvent: vi.fn((payload: unknown) => Boolean((payload as { issue?: unknown }).issue)),
 }))
@@ -501,6 +501,32 @@ describe('createWebhookHandler', () => {
       },
     },
   ]
+
+  it('delivers a lab push to two independent Restate handlers and keeps review events approval-only', async () => {
+    const handler = createWebhookHandler({ runtime, webhooks: webhooks as never, config: baseConfig })
+    const send = (event: string, action: string) =>
+      handler(
+        buildRequest(
+          {
+            repository: { full_name: 'proompteng/lab' },
+            action,
+            pull_request: { number: 9 },
+          },
+          scenarioHeaders(event, action),
+        ),
+        'github',
+      )
+    expect((await send('pull_request', 'synchronize')).status).toBe(202)
+    expect(fetchMock.mock.calls.map(([url]) => String(url)).sort()).toEqual([
+      'http://restate.test/FroussardApprovals/proompteng%2Flab%239/approve/send',
+      'http://restate.test/FroussardRiskReviews/proompteng%2Flab%239/assess/send',
+    ])
+    fetchMock.mockClear()
+    expect((await send('pull_request_review', 'submitted')).status).toBe(202)
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'http://restate.test/FroussardApprovals/proompteng%2Flab%239/approve/send',
+    ])
+  })
 
   it.each([
     ['check_run', 'completed', { check_run: { head_sha: 'cleansha', pull_requests: [] } }],

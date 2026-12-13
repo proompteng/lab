@@ -1,5 +1,7 @@
 'use client'
 
+import { AppPublishing } from './app-publishing'
+
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Bot, CircleAlert, CircleUserRound, Cloud, LoaderCircle, Moon, Play, RotateCw, Trash2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
@@ -461,6 +463,7 @@ function SleepingAgentWindow({
       error={error}
       actionIcon={<Play aria-hidden="true" className="h-4 w-4 fill-current" />}
       actionBusy={busy}
+      secondaryAction={<AppPublishing key={agent.uid} agentId={agent.id} principalId={principalId} disabled={busy} />}
       actionLabel="Resume Agent"
       onAction={() => void resume()}
     />
@@ -526,7 +529,7 @@ function FailedAgentWindow({
       </div>
       <ConfirmationDialog
         busy={deleteBusy}
-        description="This removes the failed microVM and its persistent workspace so a clean agent can be created. This cannot be undone."
+        description="This permanently deletes the failed workspace, its files and all its published apps. This cannot be undone."
         error={error}
         onCancel={() => setConfirmOpen(false)}
         onConfirm={() => void deleteAgent()}

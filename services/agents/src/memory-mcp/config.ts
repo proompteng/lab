@@ -135,20 +135,4 @@ export const baynResearchWriterPoolConfig = (
   }
 }
 
-export const memoryMcpUrl = (value: string) => {
-  const url = new URL(value)
-  if (
-    url.pathname !== '/mcp' ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    !(
-      url.protocol === 'https:' ||
-      (url.protocol === 'http:' &&
-        (url.hostname.endsWith('.svc.cluster.local') || url.hostname.endsWith('.svc') || url.hostname === '127.0.0.1'))
-    )
-  )
-    throw new Error('Memory MCP requires a credential-free HTTPS or cluster-local /mcp URL')
-  return url
-}
+export { memoryMcpUrl } from '@proompteng/agent-contracts/src/command-history'

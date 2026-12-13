@@ -51,7 +51,7 @@ import {
   type FinalSubmitAuthorizationFailure,
   type ExecutionBrokerSubmitSnapshot,
 } from './mutation-authority'
-import { WriterFenceError, type WriterFenceService } from './writer-fence'
+import { WriterFence, WriterFenceError, type WriterFenceService } from './writer-fence'
 
 import type { BrokerStateCache, BrokerStateVersion } from './broker-state-cache'
 import { withObservedStage } from '../telemetry'
@@ -347,6 +347,7 @@ const provideCoordinatorDependencies = <A, E, R>(
     Effect.provideService(BrokerMutation, dependencies.brokerMutation),
     Effect.provideService(IntentStore, dependencies.intentStore),
     Effect.provideService(MutationStore, dependencies.mutationStore),
+    Effect.provideService(WriterFence, dependencies.writerFence),
   )
 
 const earlierDefinedInstant = (left: string | undefined, right: string | undefined): string | undefined => {

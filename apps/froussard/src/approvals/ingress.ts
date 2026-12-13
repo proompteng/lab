@@ -5,6 +5,8 @@ import {
   approvalObjectKey,
   approvalServiceName,
   approvalSignaturePayload,
+  riskServiceName,
+  riskSignaturePayload,
   type ApprovalCommand,
 } from './contracts'
 
@@ -13,12 +15,24 @@ const ReceiptSchema = Schema.Struct({
   status: Schema.Literals(['Accepted', 'PreviouslyAccepted']),
 })
 
-export const enqueueApproval = async (options: {
+interface Delivery {
   command: ApprovalCommand
   ingressOrigin: string
   sign: (text: string) => Promise<string>
   fetchImplementation?: (input: URL, init: RequestInit) => Promise<Response>
-}): Promise<void> => {
+}
+
+export const enqueueApproval = (options: Delivery) =>
+  enqueue(options, approvalServiceName, 'approve', approvalSignaturePayload)
+export const enqueueRiskReview = (options: Delivery) =>
+  enqueue(options, riskServiceName, 'assess', riskSignaturePayload)
+
+const enqueue = async (
+  options: Delivery,
+  service: string,
+  handler: string,
+  payload: (command: ApprovalCommand) => string,
+): Promise<void> => {
   const command = Schema.decodeUnknownSync(ApprovalCommandSchema, { onExcessProperty: 'error' })(options.command)
   const origin = new URL(options.ingressOrigin)
   if (
@@ -31,15 +45,15 @@ export const enqueueApproval = async (options: {
   )
     throw new Error('Restate ingress must be an HTTP origin without credentials or a path')
   const response = await (options.fetchImplementation ?? fetch)(
-    new URL(`/${approvalServiceName}/${encodeURIComponent(approvalObjectKey(command))}/approve/send`, origin),
+    new URL(`/${service}/${encodeURIComponent(approvalObjectKey(command))}/${handler}/send`, origin),
     {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'idempotency-key': command.deliveryId },
-      body: JSON.stringify({ ...command, signature: await options.sign(approvalSignaturePayload(command)) }),
+      body: JSON.stringify({ ...command, signature: await options.sign(payload(command)) }),
       signal: AbortSignal.timeout(10_000),
     },
   )
-  if (response.status !== 202) throw new Error(`Restate rejected approval delivery with HTTP ${response.status}`)
+  if (response.status !== 202) throw new Error(`Restate rejected ${handler} delivery with HTTP ${response.status}`)
   const receipt = Schema.decodeUnknownSync(ReceiptSchema)(await response.json())
   logger.info(
     {
@@ -48,6 +62,6 @@ export const enqueueApproval = async (options: {
       deliveryId: command.deliveryId,
       invocationId: receipt.invocationId,
     },
-    'ready approval durably enqueued',
+    handler === 'approve' ? 'ready approval durably enqueued' : 'risk review durably enqueued',
   )
 }

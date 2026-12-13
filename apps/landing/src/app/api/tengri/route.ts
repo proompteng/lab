@@ -8,6 +8,10 @@ import {
   createTerminal,
   deleteAgent,
   deleteFile,
+  findPreviewApps,
+  getAppPublications,
+  publishApp,
+  unpublishApp,
   getCodexAccount,
   getCodexLogin,
   getCodexRun,
@@ -265,6 +269,19 @@ async function runAction(request: Request) {
           action.decision,
         )
         result = null
+        break
+      case 'get-app-publications':
+        result = await getAppPublications(identity, action, request.signal)
+        break
+      case 'publish-app':
+        result = await publishApp(identity, action, request.signal)
+        break
+      case 'unpublish-app':
+        await unpublishApp(identity, action, request.signal)
+        result = null
+        break
+      case 'find-preview-apps':
+        result = await findPreviewApps(identity, action, request.signal)
         break
       case 'preview-session':
         result = await issuePreviewSession(identity, action, request.signal)
