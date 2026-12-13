@@ -150,6 +150,7 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
           probeProtection: async () => undefined,
           recordNotification: async () => ({ covered: false }),
           isNotificationCovered: async () => false,
+          isSourceNotificationCovered: async () => false,
           isActivityHeartbeatCovered: async () => false,
           project: async () => {
             throw new Error('controller integration does not project broker source events')
@@ -499,6 +500,7 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
                   probeProtection: async () => undefined,
                   recordNotification: async () => ({ covered: false }),
                   isNotificationCovered: async () => false,
+                  isSourceNotificationCovered: async () => false,
                   isActivityHeartbeatCovered: async () => false,
                   project: async () => {
                     throw new Error('controller integration does not project broker source events')
@@ -685,6 +687,7 @@ describeRestate('Real always-replay Restate execution deployment activation', ()
             probeProtection: async () => undefined,
             recordNotification: async () => ({ covered: false }),
             isNotificationCovered: async () => false,
+            isSourceNotificationCovered: async () => false,
             isActivityHeartbeatCovered: async () => false,
             project: async () => {
               throw new Error('Unexpected broker source event')

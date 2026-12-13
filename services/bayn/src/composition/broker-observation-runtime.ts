@@ -444,6 +444,11 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isNotificationCovered(eventId)),
             { signal },
           ),
+        isSourceNotificationCovered: (signal, snapshotHash, eventId) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
+            { signal },
+          ),
         isActivityHeartbeatCovered: (signal, snapshotHash, activityEvidence) =>
           managed.runPromise(
             Effect.flatMap(store, (value) => value.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
