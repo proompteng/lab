@@ -245,6 +245,22 @@ let
 
   runnerUv = runnerTools.baynUv { inherit repoRoot; python = runnerPython; };
 
+  atuinArch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+  atuinCli = pkgs.stdenvNoCC.mkDerivation {
+    pname = "atuin";
+    version = "18.28.0";
+    src = pkgs.fetchurl {
+      url = "https://github.com/atuinsh/atuin/releases/download/v18.28.0/atuin-${atuinArch}-unknown-linux-musl.tar.gz";
+      sha256 = {
+        x86_64 = "f497f5c9af88c45f2015683330d292939ede572283f86b11bf97102d221e0119";
+        aarch64 = "8848770807b2a9916d644ab84353f6f897b00ed5f9607d9c06b00d24d48621ba";
+      }.${atuinArch};
+    };
+    dontConfigure = true;
+    dontBuild = true;
+    installPhase = ''install -Dm755 atuin "$out/bin/atuin"'';
+  };
+
   natsCliVersion = "0.4.0";
   natsCliArch =
     {
@@ -320,6 +336,7 @@ let
   ];
 
   runnerSourcePaths = [
+    "packages/agent-contracts/src/command-history.ts"
     "packages/codex"
     "packages/otel"
     "services/agents/package.json"
@@ -819,6 +836,7 @@ in
   "agents-controller-image" = mkImage {
     serviceName = "agents-controller";
     imageName = "agents-controller";
+    extraContents = commonContents ++ [ atuinCli ];
     command = [
       "bun"
       "run"

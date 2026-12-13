@@ -78,10 +78,11 @@ const audit = (session: Session, slipBps: number, stranded: boolean, net = 925_0
   const fill = { symbol: 'QQQ', quantityAtoms: order.quantityAtoms, feeMicros: '20000' }
   const input = Result.getOrThrow(
     decodeAuditInput({
-      schemaVersion: 'bayn.live-profitability-evidence.v2',
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
       sessions: [
         {
           date,
+          expectedSession: null,
           dayStartAt: `${date}T05:00:00.000Z`,
           asOf: closeAt,
           calendar: { openAt, closeAt },
@@ -106,7 +107,7 @@ const audit = (session: Session, slipBps: number, stranded: boolean, net = 925_0
           controller: [
             {
               id: 'pass',
-              at: closeAt,
+              at: plus(openAt, 1),
               noAdmissibleCut: false,
               closeMarketDataUnavailable: false,
               closeWindowExpired: false,
@@ -447,7 +448,7 @@ type Fixture = Omit<typeof original, 'policy'> & {
 }
 const files = ({ auditRows, plans, settlement, policy, sip }: Fixture) => ({
   audits: auditRows.map((session) =>
-    encode({ schemaVersion: 'bayn.live-profitability-audit.v3', sessions: [session] }),
+    encode({ schemaVersion: 'bayn.live-profitability-audit.v4', sessions: [session] }),
   ),
   sleeveReceipts: [
     ...plans.map(encode),
