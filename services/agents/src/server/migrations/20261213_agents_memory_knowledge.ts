@@ -7,6 +7,8 @@ export const up = async (db: Db) => {
   // not invalidate knowledge; source, scope and retirement changes always do.
   await sql`
     ALTER TABLE memories.entries ADD COLUMN knowledge_revision bigint NOT NULL DEFAULT 1;
+  `.execute(db)
+  await sql`
     CREATE TABLE memories.knowledge_events (
       id bigserial PRIMARY KEY,
       note_id uuid NOT NULL REFERENCES memories.entries(id),
@@ -24,8 +26,12 @@ export const up = async (db: Db) => {
       UNIQUE (note_id, revision),
       UNIQUE (operation_id)
     );
+  `.execute(db)
+  await sql`
     CREATE INDEX knowledge_events_pending ON memories.knowledge_events(next_attempt_at, id)
       WHERE completed_at IS NULL;
+  `.execute(db)
+  await sql`
     CREATE TABLE memories.knowledge_pages (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
       repository text NOT NULL,
@@ -40,6 +46,8 @@ export const up = async (db: Db) => {
       last_error text,
       UNIQUE (repository, name)
     );
+  `.execute(db)
+  await sql`
     CREATE FUNCTION memories.version_knowledge_note() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
       IF ROW(NEW.task_name, NEW.content, NEW.summary, NEW.tags, NEW.metadata, NEW.created_at,
@@ -53,6 +61,8 @@ export const up = async (db: Db) => {
       END IF;
       RETURN NEW;
     END $$;
+  `.execute(db)
+  await sql`
     CREATE FUNCTION memories.enqueue_knowledge_note() RETURNS trigger LANGUAGE plpgsql AS $$
     DECLARE source jsonb;
     BEGIN
@@ -65,10 +75,16 @@ export const up = async (db: Db) => {
       ON CONFLICT (note_id, revision) DO NOTHING;
       RETURN NEW;
     END $$;
+  `.execute(db)
+  await sql`
     CREATE TRIGGER version_knowledge_note BEFORE UPDATE ON memories.entries
       FOR EACH ROW EXECUTE FUNCTION memories.version_knowledge_note();
+  `.execute(db)
+  await sql`
     CREATE TRIGGER enqueue_knowledge_note AFTER INSERT OR UPDATE ON memories.entries
       FOR EACH ROW EXECUTE FUNCTION memories.enqueue_knowledge_note();
+  `.execute(db)
+  await sql`
     -- Triggers and backfill are installed in the same migration transaction.
     -- The unique revision key makes concurrent saves and backfill converge.
     INSERT INTO memories.knowledge_events(note_id, revision, snapshot, checksum)

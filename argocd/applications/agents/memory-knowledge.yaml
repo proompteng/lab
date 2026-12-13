@@ -94,7 +94,8 @@ spec:
   backupOwnerReference: self
   cluster: {name: agents-db-next}
   method: volumeSnapshot
-  online: true
+  target: prefer-standby
+  online: false
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
@@ -106,7 +107,8 @@ spec:
   backupOwnerReference: self
   cluster: {name: agents-hindsight-db}
   method: volumeSnapshot
-  online: true
+  target: prefer-standby
+  online: false
 ---
 apiVersion: v1
 kind: ConfigMap

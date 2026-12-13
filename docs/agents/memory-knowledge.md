@@ -58,7 +58,9 @@ limit Hindsight clients and restrict provider/database egress; there is no publi
 
 Canonical `agents-db-next` and derived `agents-hindsight-db` each run three CNPG instances on distinct hosts.
 Quorum synchronous replication requires one standby acknowledgement, with failover quorum enabled. Daily
-Ceph volume snapshots are scheduled for both. Snapshots share the storage failure domain and are retained by
+cold Ceph volume snapshots prefer a standby, temporarily fencing that instance while the other two serve.
+WAL is colocated with PGDATA, making each cold snapshot independently restorable without a WAL archive.
+If no suitable standby exists, CNPG's prefer-standby policy falls back to the primary. Snapshots share the storage failure domain and are retained by
 their Backup resources; they are not an independently stored disaster-recovery archive. The canonical store
 and outbox must be restored together. Hindsight can then be rebuilt from that restored authority.
 
