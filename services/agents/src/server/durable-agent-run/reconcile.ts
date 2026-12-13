@@ -11,7 +11,12 @@ import {
   durableJobReference,
   type executionIdentity,
 } from './launch'
-import { DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH, runWorkspaceClaimName, validateRunWorkspaceClaim } from './workspace'
+import {
+  DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH,
+  isWorkspaceClaimBindingPendingError,
+  runWorkspaceClaimName,
+  validateRunWorkspaceClaim,
+} from './workspace'
 
 const RUN_API_VERSION = 'agents.proompteng.ai/v1alpha1'
 
@@ -141,7 +146,8 @@ export const reconcileExecution = async (
   const claim = await kube.get(RESOURCE_MAP.PersistentVolumeClaim, claimName, namespace)
   try {
     validateRunWorkspaceClaim(claim, run, workspaceUid)
-  } catch {
+  } catch (error) {
+    if (isWorkspaceClaimBindingPendingError(error)) return 1000
     return 'Superseded'
   }
 

@@ -4,8 +4,10 @@ import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import {
   DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH,
   ensureRunWorkspace,
+  isWorkspaceClaimBindingPendingError,
   runWorkspaceClaimName,
   validateRunWorkspaceClaim,
+  WorkspaceClaimBindingPendingError,
   type RunWorkspaceKubeClient,
 } from './workspace'
 
@@ -658,6 +660,33 @@ describe('durable AgentRun workspace claim helper', () => {
       mutate(cluster.getRaw('agents', created.claimName)!)
 
       await expect(ensureRunWorkspace(cluster.kube, run)).rejects.toThrow('failed validation')
+    })
+
+    it('signals retryable WorkspaceClaimBindingPendingError during normal controller binding transition while rejecting mismatched claims', async () => {
+      const cluster = createFakePvcCluster()
+      const run = makeAgentRun()
+      const created = await ensureRunWorkspace(cluster.kube, run)
+      const raw = cluster.getRaw('agents', created.claimName)!
+      ;(raw.metadata as Record<string, unknown>).annotations = {
+        'pv.kubernetes.io/bind-completed': 'yes',
+        'pv.kubernetes.io/bound-by-controller': 'yes',
+      }
+      ;(raw.spec as Record<string, unknown>).volumeName = `pvc-${created.uid}`
+      raw.status = { phase: 'Pending' }
+
+      let caught: unknown
+      try {
+        validateRunWorkspaceClaim(raw, run, created.uid)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(WorkspaceClaimBindingPendingError)
+      expect(isWorkspaceClaimBindingPendingError(caught)).toBe(true)
+
+      // Wrong UID or missing bound-by-controller must NOT be classified as retryable binding transition.
+      expect(() => validateRunWorkspaceClaim(raw, run, 'different-pvc-uid')).toThrow('failed validation')
+      ;(raw.metadata as Record<string, unknown>).annotations = { 'pv.kubernetes.io/bind-completed': 'yes' }
+      expect(() => validateRunWorkspaceClaim(raw, run, created.uid)).toThrow('failed validation')
     })
 
     it('accepts canonical equivalent 16Gi request (16384Mi) and CSI-rounded capacity (>= 16Gi)', async () => {

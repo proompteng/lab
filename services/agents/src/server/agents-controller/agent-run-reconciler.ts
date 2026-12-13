@@ -4,6 +4,7 @@ import {
   isRetryableRestateDispatchError,
   validateExecutionConfig,
 } from '../durable-agent-run/launch'
+import { isWorkspaceClaimBindingPendingError } from '../durable-agent-run/workspace'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
 import { type createKubernetesClient, isKubeConflict, RESOURCE_MAP } from '../kube-types'
 
@@ -1279,14 +1280,17 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       } catch (error) {
         reservation.release()
         const message = error instanceof Error ? error.message : String(error)
-        if (isRetryableRestateDispatchError(error)) {
+        if (isRetryableRestateDispatchError(error) || isWorkspaceClaimBindingPendingError(error)) {
+          const reason = isWorkspaceClaimBindingPendingError(error)
+            ? 'WorkspaceBindingPending'
+            : 'RestateDispatchUnavailable'
           const updated = upsertCondition(baseConditions, {
             type: 'Blocked',
             status: 'True',
-            reason: 'RestateDispatchUnavailable',
+            reason,
             message,
           })
-          logBlocked('RestateDispatchUnavailable', message)
+          logBlocked(reason, message)
           await setStatus(kube, agentRun, {
             observedGeneration,
             phase: 'Pending',

@@ -15,6 +15,16 @@ export const DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH = 'checkout'
 export type RunWorkspaceKubeClient = Pick<KubernetesClient, 'get' | 'createManifest'>
 export type RunWorkspaceClaim = { claimName: string; uid: string }
 
+export class WorkspaceClaimBindingPendingError extends Error {
+  constructor(namespace: string, claimName: string) {
+    super(`Workspace PVC ${namespace}/${claimName} is mid-controller-binding transition`)
+    this.name = 'WorkspaceClaimBindingPendingError'
+  }
+}
+
+export const isWorkspaceClaimBindingPendingError = (error: unknown): error is WorkspaceClaimBindingPendingError =>
+  error instanceof WorkspaceClaimBindingPendingError
+
 const isUid = (v: unknown): v is string => typeof v === 'string' && UID_RE.test(v)
 const isRwop = (v: unknown) => Array.isArray(v) && v.length === 1 && v[0] === ACCESS_MODE
 const isObjOrNull = (v: unknown) => v == null || Boolean(asRecord(v))
@@ -89,8 +99,7 @@ const checkClaim = (candidate: unknown, run: ReturnType<typeof parseRun>, expect
       spec?.dataSource == null &&
       spec?.dataSourceRef == null &&
       spec?.selector == null,
-    spec?.volumeName == null ||
-      (phase === 'Bound' && typeof spec.volumeName === 'string' && Boolean(spec.volumeName) && ctrl === 'yes'),
+    spec?.volumeName == null || (typeof spec.volumeName === 'string' && Boolean(spec.volumeName) && ctrl === 'yes'),
     (ctrl == null || ctrl === 'yes') && (ann?.['pv.kubernetes.io/bind-completed'] !== 'yes' || ctrl === 'yes'),
     typeof sc === 'string' && sc.length > 0 && sc === sc.trim(),
     ann?.['volume.beta.kubernetes.io/storage-class'] == null || ann['volume.beta.kubernetes.io/storage-class'] === sc,
@@ -108,6 +117,10 @@ const checkClaim = (candidate: unknown, run: ReturnType<typeof parseRun>, expect
       (cap == null || (bytes(cap) ?? -1n) >= STORAGE_BYTES),
   ]
   if (!checks.every(Boolean)) throw new Error(`Workspace PVC ${run.namespace}/${run.claimName} failed validation`)
+  // K8s pv-controller updates spec.volumeName + bound-by-controller before status.phase becomes Bound.
+  if (spec?.volumeName != null && phase !== 'Bound') {
+    throw new WorkspaceClaimBindingPendingError(run.namespace, run.claimName)
+  }
   return { claimName: run.claimName, uid: uid as string }
 }
 

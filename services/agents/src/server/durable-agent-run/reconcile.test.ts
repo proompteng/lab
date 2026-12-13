@@ -206,4 +206,41 @@ describe('durable AgentRun activation', () => {
     expect(await execute()).toBe('Superseded')
     expect(patch).not.toHaveBeenCalled()
   })
+
+  it('retries PVC observed mid-controller-binding transition without releasing a mismatched claim', async () => {
+    const { pvc, execute, patch } = fixture()
+    const pvcRecord = pvc as Record<string, unknown>
+    const meta = pvcRecord.metadata as Record<string, unknown>
+    const spec = pvcRecord.spec as Record<string, unknown>
+    const status = pvcRecord.status as Record<string, unknown>
+
+    // Normal K8s 1.35 binder transition: spec.volumeName + controller-binding annotations written before status.phase=Bound.
+    meta.annotations = {
+      'pv.kubernetes.io/bind-completed': 'yes',
+      'pv.kubernetes.io/bound-by-controller': 'yes',
+    }
+    spec.volumeName = 'pvc-pvc-uid-1'
+    status.phase = 'Pending'
+
+    expect(await execute()).toBe(1000)
+    expect(patch).not.toHaveBeenCalled()
+
+    // Mismatched UID during the same intermediate state is still fenced as Superseded, never retried.
+    const wrongUid = fixture()
+    const wrongPvc = wrongUid.pvc as Record<string, unknown>
+    ;(wrongPvc.metadata as Record<string, unknown>).uid = 'wrong-pvc-uid'
+    ;(wrongPvc.metadata as Record<string, unknown>).annotations = {
+      'pv.kubernetes.io/bind-completed': 'yes',
+      'pv.kubernetes.io/bound-by-controller': 'yes',
+    }
+    ;(wrongPvc.spec as Record<string, unknown>).volumeName = 'pvc-wrong-pvc-uid'
+    ;(wrongPvc.status as Record<string, unknown>).phase = 'Pending'
+    expect(await wrongUid.execute()).toBe('Superseded')
+    expect(wrongUid.patch).not.toHaveBeenCalled()
+
+    // Once Kubernetes updates status.phase to Bound, the next retry unsuspends the Job.
+    status.phase = 'Bound'
+    expect(await execute()).toBe(5000)
+    expect(patch).toHaveBeenCalledTimes(1)
+  })
 })
