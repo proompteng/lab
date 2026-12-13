@@ -16,6 +16,13 @@ import {
   verifyJobConfigMaps,
 } from '~/server/agents-controller/job-runtime'
 import { hashAgentRunImmutableSpec } from '~/server/agents-controller/immutable-spec'
+import {
+  DURABLE_CHECKOUT_MOUNT_PATH,
+  DURABLE_CHECKOUT_VOLUME,
+  RESTATE_INVOCATION,
+  WORKSPACE_UID,
+} from '~/server/durable-agent-run/launch'
+import { DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH, runWorkspaceClaimName } from '~/server/durable-agent-run/workspace'
 import * as swarmResources from '~/swarm/resources'
 
 const captureJobManifests = () => {
@@ -1291,99 +1298,35 @@ describe('agents controller job-runtime module', () => {
       'agents.proompteng.ai/colab-mcp',
       'agents.proompteng.ai/memory-mcp',
     ])
-    expect(runner?.env.map(({ name }) => name)).not.toContain('GOOGLE_APPLICATION_CREDENTIALS_JSON')
+    const runSpec = applied.find(({ kind, data }) => kind === 'ConfigMap' && 'agent-runner.json' in (data as object))
+    const spec = JSON.parse((runSpec?.data as Record<string, string> | undefined)?.['agent-runner.json'] ?? '{}')
+    expect(spec.adapter).toMatchObject({
+      type: 'agy-cli',
+      agy: {
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        adcAuth: false,
+        cwd: '/workspace/lab',
+        prompt: expect.stringMatching(/Task:\nReply OK$/),
+      },
+    })
+    expect(spec.adapter.agy).not.toHaveProperty('quotaProject')
+    expect(JSON.stringify(pod)).not.toMatch(
+      /google-adc-auth|colab-mcp-adc|codex-auth|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT/,
+    )
+    expect(runner?.env).toContainEqual({ name: 'AGENT_RUN_NAMESPACE', value: namespace })
+    expect(runner?.env).toContainEqual({ name: 'AGENT_RUN_UID', value: 'run-uid' })
+    expect(mounts).toContainEqual(expect.objectContaining({ mountPath: '/root/.gemini/config/mcp_config.json' }))
+    for (const name of ['auto-ontology', 'colab']) {
+      expect(mounts).toContainEqual(
+        expect.objectContaining({ mountPath: '/var/run/secrets/agents-' + name + '-mcp', readOnly: true }),
+      )
+    }
     const inputs = applied.find(
       ({ kind, metadata }) => kind === 'ConfigMap' && (metadata as { name?: string }).name === 'personal-agy-inputs',
     )
     const config = JSON.parse((inputs?.data as Record<string, string> | undefined)?.['input-0'] ?? '{}')
     expect(Object.keys(config.mcpServers).sort()).toEqual(['agents_memory', 'auto_ontology', 'colab'])
-  })
-
-  it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {
-    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
-    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'synthesis')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', 'auth.json')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
-
-    const { kube, applied } = captureJobManifests()
-
-    const google = parse(
-      readFileSync(
-        new URL('../../../../../argocd/applications/agents/google-agentprovider.yaml', import.meta.url),
-        'utf8',
-      ),
-    ) as Record<string, unknown>
-    await submitJobRun(
-      kube as never,
-      { metadata: { name: 'google-run-1', uid: 'google-uid-1', namespace: 'agents' }, spec: {} },
-      { metadata: { name: 'google-agent' }, spec: {} },
-      google,
-      { text: 'Verify Gemini 4 Neon runner' },
-      null,
-      'agents',
-      'registry.example/agents-codex-runner:standard',
-      'job',
-    )
-
-    const specConfigMap = applied.find(
-      (resource) => resource.kind === 'ConfigMap' && 'agent-runner.json' in (resource.data as object),
-    ) as { data?: Record<string, string> } | undefined
-    const runnerSpec = JSON.parse(specConfigMap?.data?.['agent-runner.json'] ?? '{}') as Record<string, unknown>
-    expect(runnerSpec.adapter).toEqual({
-      type: 'agy-cli',
-      agy: {
-        cwd: '/workspace/lab',
-        model: 'gemini-4-neon',
-        effort: 'high',
-        dangerouslySkipPermissions: true,
-        prompt: 'Verify Gemini 4 Neon runner',
-        adcAuth: true,
-        quotaProject: 'proompteng',
-        location: 'global',
-      },
-    })
-
-    const job = applied.find((resource) => resource.kind === 'Job') as {
-      spec: {
-        template: {
-          spec: {
-            automountServiceAccountToken: boolean
-            serviceAccountName: string
-            containers: Array<{
-              env: Array<{ name: string; value?: string; valueFrom?: Record<string, unknown> }>
-              volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }>
-            }>
-            volumes: Array<{ name: string; secret?: { secretName?: string }; projected?: unknown }>
-          }
-        }
-      }
-    }
-    const pod = job.spec.template.spec
-    const container = pod.containers[0]
-    expect(pod.serviceAccountName).toBe('google-triage-runner')
-    expect(pod.automountServiceAccountToken).toBe(true)
-    expect(container.env.find((entry) => entry.name === 'CODEX_HOME')).toBeUndefined()
-    expect(container.env.find((entry) => entry.name === 'CODEX_AUTH')).toBeUndefined()
-    expect(container.env).toContainEqual({ name: 'AGENT_RUN_NAMESPACE', value: 'agents' })
-    expect(container.env).toContainEqual({ name: 'AGENT_RUN_UID', value: 'google-uid-1' })
-    expect(container.env).toContainEqual({
-      name: 'GOOGLE_APPLICATION_CREDENTIALS_JSON',
-      valueFrom: { secretKeyRef: { name: 'google-adc-auth', key: 'credentials.json' } },
-    })
-    expect(container.volumeMounts.find((mount) => mount.mountPath === '/root/.codex/auth.json')).toBeUndefined()
-    expect(container.volumeMounts.find((mount) => mount.mountPath === '/root/.gemini')).toBeDefined()
-    expect(
-      container.volumeMounts.find((mount) => mount.mountPath === '/root/.gemini/config/mcp_config.json'),
-    ).toBeDefined()
-    for (const name of ['auto-ontology', 'colab']) {
-      const mount = container.volumeMounts.find((entry) => entry.mountPath === `/var/run/secrets/agents-${name}-mcp`)
-      expect(mount?.readOnly).toBe(true)
-      expect(pod.volumes.find((volume) => volume.name === mount?.name)?.projected).toMatchObject({
-        sources: [{ serviceAccountToken: { audience: `agents.proompteng.ai/${name}-mcp`, path: 'token' } }],
-      })
-    }
-    expect(JSON.stringify(pod)).not.toMatch(/colab-mcp-adc|codex-auth/)
   })
 
   it('rejects attempts to mount the gateway ADC as a runner workload volume or environment', async () => {
@@ -1815,6 +1758,369 @@ describe('agents controller job-runtime module', () => {
       expect(resolved.type).toBe('exec')
       if (resolved.type !== 'exec') throw new Error('expected exec adapter')
       expect(resolved.provider.outputArtifacts).toEqual(expected)
+    }
+  })
+
+  describe('Restate durable execution', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    it.each([
+      {
+        label: 'codex-app-server',
+        provider: {
+          metadata: { name: 'codex-runner' },
+          spec: { binary: '/usr/local/bin/agent-runner', adapter: { type: 'codex-app-server' } },
+        },
+      },
+      {
+        label: 'agy-cli',
+        provider: {
+          metadata: { name: 'agy-ultra' },
+          spec: { binary: '/usr/local/bin/agent-runner', adapter: { type: 'agy-cli' } },
+        },
+      },
+      {
+        label: 'exec',
+        provider: {
+          metadata: { name: 'custom-exec' },
+          spec: { binary: '/usr/local/bin/custom-exec', adapter: { type: 'exec' } },
+        },
+      },
+    ])('submits a suspended durable Job with RWOP checkout PVC for $label providers', async ({ provider }) => {
+      vi.stubEnv('AGENTS_RESTATE_INGRESS_URL', 'http://restate.restate.svc.cluster.local:8080')
+      const callOrder: string[] = []
+      const createdManifests: Record<string, unknown>[] = []
+      const runUid = '11111111-2222-4333-8444-555555555555'
+      const expectedClaim = runWorkspaceClaimName(runUid)
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        callOrder.push('restate-dispatch')
+        expect(String(input)).toBe(`http://restate.restate.svc.cluster.local:8080/AgentRunExecution/${runUid}/run/send`)
+        expect(JSON.parse(String(init?.body))).toEqual({
+          namespace: 'agents',
+          name: 'durable-run',
+          uid: runUid,
+        })
+        return new Response(JSON.stringify({ invocationId: 'inv_1durabletest', status: 'Accepted' }), { status: 202 })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const kube = {
+        get: vi.fn(async () => null),
+        apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+        createManifest: vi.fn(async (manifestText: string) => {
+          const parsed = JSON.parse(manifestText) as Record<string, unknown>
+          createdManifests.push(parsed)
+          if (parsed.kind === 'PersistentVolumeClaim') {
+            callOrder.push('pvc-create')
+            return {
+              ...parsed,
+              metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'pvc-uid-1' },
+              spec: { ...(parsed.spec as Record<string, unknown>), storageClassName: 'rook-ceph-block' },
+              status: { phase: 'Pending' },
+            }
+          }
+          callOrder.push('job-create')
+          return {
+            ...parsed,
+            metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'job-uid-1' },
+          }
+        }),
+      }
+
+      const agentRun = {
+        apiVersion: 'agents.proompteng.ai/v1alpha1',
+        kind: 'AgentRun',
+        metadata: { name: 'durable-run', uid: runUid, namespace: 'agents' },
+        spec: {
+          agentRef: { name: 'demo-agent' },
+          runtime: { type: 'job', config: { execution: 'restate' } },
+          secrets: ['runner-creds'],
+        },
+      }
+
+      const ref = await submitJobRun(
+        kube as never,
+        agentRun,
+        { metadata: { name: 'demo-agent' }, spec: {} },
+        provider,
+        { text: 'secret prompt must never cross Restate journal' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+      )
+
+      expect(callOrder).toEqual(['pvc-create', 'restate-dispatch', 'job-create'])
+      expect(ref).toEqual({
+        type: 'job',
+        name: 'durable-run-job',
+        namespace: 'agents',
+        uid: 'job-uid-1',
+        restateInvocationId: 'inv_1durabletest',
+        workspaceUid: 'pvc-uid-1',
+      })
+      const job = createdManifests.find((entry) => entry.kind === 'Job')
+      expect(job).toBeDefined()
+      expect((job?.metadata as Record<string, unknown> | undefined)?.annotations).toMatchObject({
+        [WORKSPACE_UID]: 'pvc-uid-1',
+        [RESTATE_INVOCATION]: 'inv_1durabletest',
+      })
+      expect(job?.spec).toMatchObject({
+        suspend: true,
+        backoffLimit: 1,
+        podReplacementPolicy: 'Failed',
+      })
+      const podSpec = readJobPodSpec(job)
+      expect(podSpec.volumes).toEqual(
+        expect.arrayContaining([
+          { name: DURABLE_CHECKOUT_VOLUME, persistentVolumeClaim: { claimName: expectedClaim } },
+        ]),
+      )
+      const container = (podSpec.containers as Record<string, unknown>[])[0]!
+      expect(container.volumeMounts).toEqual(
+        expect.arrayContaining([
+          {
+            name: DURABLE_CHECKOUT_VOLUME,
+            mountPath: DURABLE_CHECKOUT_MOUNT_PATH,
+            subPath: DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH,
+          },
+        ]),
+      )
+      expect(container.env).toEqual(
+        expect.arrayContaining([{ name: 'AGENTS_DURABLE_WORKSPACE', value: DURABLE_CHECKOUT_MOUNT_PATH }]),
+      )
+    })
+
+    it('recovers an existing durable Job without recreating it and rejects missing durable metadata', async () => {
+      vi.stubEnv('AGENTS_RESTATE_INGRESS_URL', 'http://restate.restate.svc.cluster.local:8080')
+      const runUid = '11111111-2222-4333-8444-555555555555'
+      const agentRun = {
+        apiVersion: 'agents.proompteng.ai/v1alpha1',
+        kind: 'AgentRun',
+        metadata: { name: 'durable-recover', uid: runUid, namespace: 'agents' },
+        spec: {
+          agentRef: { name: 'demo-agent' },
+          runtime: { type: 'job', config: { execution: 'restate' } },
+        },
+      }
+      const existingJob = {
+        apiVersion: 'batch/v1',
+        kind: 'Job',
+        metadata: {
+          name: 'durable-recover-job',
+          namespace: 'agents',
+          uid: 'job-uid-existing',
+          labels: {
+            'agents.proompteng.ai/agent-run': 'durable-recover',
+            'agents.proompteng.ai/run-uid': runUid,
+          },
+          annotations: {
+            [WORKSPACE_UID]: 'pvc-uid-existing',
+            [RESTATE_INVOCATION]: 'inv_1existing',
+          },
+        },
+        spec: { suspend: false },
+      }
+      const fetchMock = vi.fn()
+      vi.stubGlobal('fetch', fetchMock)
+
+      const kube = {
+        get: vi.fn(async (kind: string) => (kind === 'job' ? existingJob : null)),
+        apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+        createManifest: vi.fn(),
+      }
+
+      const ref = await submitJobRun(
+        kube as never,
+        agentRun,
+        { metadata: { name: 'demo-agent' }, spec: {} },
+        { metadata: { name: 'codex-runner' }, spec: { adapter: { type: 'codex-app-server' } } },
+        { text: 'resume' },
+        null,
+        'agents',
+        'registry.example/runner:latest',
+        'job',
+      )
+
+      expect(ref).toEqual({
+        type: 'job',
+        name: 'durable-recover-job',
+        namespace: 'agents',
+        uid: 'job-uid-existing',
+        restateInvocationId: 'inv_1existing',
+        workspaceUid: 'pvc-uid-existing',
+      })
+      expect(kube.createManifest).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      const incompleteKube = {
+        ...kube,
+        get: vi.fn(async (kind: string) =>
+          kind === 'job'
+            ? {
+                ...existingJob,
+                metadata: { ...existingJob.metadata, annotations: {} },
+              }
+            : null,
+        ),
+      }
+      await expect(
+        submitJobRun(
+          incompleteKube as never,
+          agentRun,
+          { metadata: { name: 'demo-agent' }, spec: {} },
+          { metadata: { name: 'codex-runner' }, spec: { adapter: { type: 'codex-app-server' } } },
+          { text: 'resume' },
+          null,
+          'agents',
+          'registry.example/runner:latest',
+          'job',
+        ),
+      ).rejects.toThrow('missing Restate durable execution metadata')
+    })
+
+    it('avoids creating a stranded Job when Restate dispatch fails and rejects colliding mounts', async () => {
+      vi.stubEnv('AGENTS_RESTATE_INGRESS_URL', 'http://restate.restate.svc.cluster.local:8080')
+      const runUid = '11111111-2222-4333-8444-555555555555'
+      const agentRun = {
+        apiVersion: 'agents.proompteng.ai/v1alpha1',
+        kind: 'AgentRun',
+        metadata: { name: 'durable-fail', uid: runUid, namespace: 'agents' },
+        spec: {
+          agentRef: { name: 'demo-agent' },
+          runtime: { type: 'job', config: { execution: 'restate' } },
+        },
+      }
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('upstream unavailable', { status: 503 })),
+      )
+      const createdKinds: string[] = []
+      const kube = {
+        get: vi.fn(async () => null),
+        apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+        createManifest: vi.fn(async (manifestText: string) => {
+          const parsed = JSON.parse(manifestText) as Record<string, unknown>
+          createdKinds.push(String(parsed.kind))
+          return {
+            ...parsed,
+            metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'pvc-uid-1' },
+            spec: { ...(parsed.spec as Record<string, unknown>), storageClassName: 'rook-ceph-block' },
+            status: { phase: 'Pending' },
+          }
+        }),
+      }
+
+      await expect(
+        submitJobRun(
+          kube as never,
+          agentRun,
+          { metadata: { name: 'demo-agent' }, spec: {} },
+          { metadata: { name: 'codex-runner' }, spec: { adapter: { type: 'codex-app-server' } } },
+          { text: 'fail' },
+          null,
+          'agents',
+          'registry.example/runner:latest',
+          'job',
+        ),
+      ).rejects.toThrow('Restate execution dispatch returned HTTP 503')
+      expect(createdKinds).toEqual(['PersistentVolumeClaim'])
+
+      await expect(
+        submitJobRun(
+          kube as never,
+          agentRun,
+          { metadata: { name: 'demo-agent' }, spec: {} },
+          {
+            metadata: { name: 'colliding-runner' },
+            spec: {
+              adapter: { type: 'exec' },
+              workload: {
+                volumes: [{ name: 'ro-ws', type: 'emptyDir', mountPath: '/workspace', readOnly: true }],
+              },
+            },
+          },
+          { text: 'collide' },
+          null,
+          'agents',
+          'registry.example/runner:latest',
+          'job',
+        ),
+      ).rejects.toThrow('The durable checkout mount and environment are reserved')
+    })
+  })
+
+  it('defaults agy-cli adcAuth to false and rejects malformed or implicit paid ADC config', async () => {
+    const { kube, applied } = captureJobManifests()
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'agy-missing-bool', uid: 'uid-missing-bool', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'agy-ultra' }, spec: {} },
+      {
+        metadata: { name: 'agy-ultra' },
+        spec: {
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', effort: 'xhigh', cwd: '/workspace/lab' } },
+          workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+        },
+      },
+      { text: 'Reply OK' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+
+    const specMap = applied.find(
+      (resource) =>
+        resource.kind === 'ConfigMap' &&
+        typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+    )
+    const runnerSpec = JSON.parse(
+      ((specMap?.data as Record<string, string> | undefined)?.['agent-runner.json'] as string) ?? '{}',
+    ) as { adapter?: { type?: string; agy?: Record<string, unknown> } }
+    expect(runnerSpec.adapter?.type).toBe('agy-cli')
+    expect(runnerSpec.adapter?.agy?.adcAuth).toBe(false)
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('location')
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('quotaProject')
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('credentialsEnvVar')
+
+    const rejectCases: Array<{ agy: Record<string, unknown>; error: string }> = [
+      { agy: { adcAuth: 'false' }, error: 'agy-cli adapter adcAuth must be a boolean' },
+      { agy: { adcAuth: 'true' }, error: 'agy-cli adapter adcAuth must be a boolean' },
+      {
+        agy: { quotaProject: 'proompteng' },
+        error: 'agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true',
+      },
+      {
+        agy: { adcAuth: false, credentialsEnvVar: 'CUSTOM_ADC_JSON' },
+        error: 'agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true',
+      },
+    ]
+
+    for (const { agy, error } of rejectCases) {
+      const rejectKube = { get: vi.fn(async () => null), apply: vi.fn() }
+      await expect(
+        submitJobRun(
+          rejectKube as never,
+          { metadata: { name: 'agy-invalid', uid: 'uid-invalid', namespace: 'agents' }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          {
+            metadata: { name: 'agy-ultra' },
+            spec: {
+              adapter: { type: 'agy-cli', agy },
+              workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+            },
+          },
+          { text: 'Reply OK' },
+          null,
+          'agents',
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(error)
+      expect(rejectKube.apply).not.toHaveBeenCalled()
     }
   })
 })

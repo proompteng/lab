@@ -92,7 +92,7 @@ export const IntradayBarRowSchema = Schema.Struct({
   ),
 )
 
-const IntradayQuoteRowSchema = Schema.Struct({
+export const IntradayQuoteRowSchema = Schema.Struct({
   ...identityFields,
   bid_price: NumericSchema,
   bid_size: NumericSchema,

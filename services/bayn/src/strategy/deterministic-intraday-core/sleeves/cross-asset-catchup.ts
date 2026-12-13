@@ -26,6 +26,14 @@ const groups = [
 ] as const
 type Group = (typeof groups)[number]
 
+export const catchupGroups = groups.map(({ leaders, coefficients, followers, panel, slot }) => ({
+  leaders,
+  coefficients,
+  followers,
+  panel,
+  slot,
+}))
+
 export const matchesCatchupSlot = (c: DeterministicIntradayCandidate) =>
   groups.some(
     (group) =>
@@ -36,13 +44,18 @@ export const matchesCatchupSlot = (c: DeterministicIntradayCandidate) =>
       group.leaders.every((name, i) => name === c.leaders[i]),
   )
 
+const logReturn = (close: number, open: number) => {
+  const ratio = close / open
+  return ratio < 0.5 ? -Math.log1p(open / close - 1) : Math.log1p(ratio - 1)
+}
+
 const impulse = (series: Series, b: number) => {
   const a = series[b - 2],
     middle = series[b - 1],
     last = series[b]
   if (a == null || middle == null || last == null) return null
   return {
-    move: Math.log(last.close / a.open),
+    move: logReturn(last.close, a.open),
     volume: a.volume + middle.volume + last.volume,
     dollars: a.volume * a.vwap + middle.volume * middle.vwap + last.volume * last.vwap,
   }
@@ -245,6 +258,7 @@ const observeFiveMinuteOrder = (
   candidate: DeterministicIntradayCandidate,
   bars: Series,
   through: number,
+  requireReferenceLiquidation = true,
 ): NativeOrder => {
   const { entryMinute, exitByMinute, sessionFlatMinute } = candidate
   const printed = (m: number) => {
@@ -262,7 +276,11 @@ const observeFiveMinuteOrder = (
         break
       }
     }
-    if (exitFillMinute === null && through >= sessionFlatMinute)
+    if (
+      requireReferenceLiquidation &&
+      exitFillMinute === null &&
+      (through >= sessionFlatMinute + 4 || (through >= sessionFlatMinute && bars.length > sessionFlatMinute / 5))
+    )
       throw new RangeError('Unfilled catch-up liquidation at hard flat')
   }
   return {
@@ -276,7 +294,12 @@ const observeFiveMinuteOrder = (
   }
 }
 
-export const crossAssetCatchup = (today: IntradayTape, prior: readonly IntradayTape[], through: number) => {
+export const crossAssetCatchup = (
+  today: IntradayTape,
+  prior: readonly IntradayTape[],
+  through: number,
+  requireReferenceLiquidation = true,
+) => {
   const orders: NativeOrder[] = []
   if (prior.length < 40 || through < 14) return orders
   const selectors = groups.map((group) => prepareGroup(group, prior))
@@ -306,6 +329,7 @@ export const crossAssetCatchup = (today: IntradayTape, prior: readonly IntradayT
             { ...proposal, nativeWeight, intent: Math.sign(proposal.intent) * nativeWeight },
             bars,
             through,
+            requireReferenceLiquidation,
           ),
         )
       }

@@ -2,7 +2,8 @@ import { DecisionConstruction } from '../decision-construction'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
 import { EntryInferenceJournalLive } from './entry-inference-postgres'
 import { afterAll, afterEach, beforeAll, beforeEach, describe } from 'bun:test'
-import { PgClient } from '@effect/sql-pg'
+import { PgClient, PgMigrator } from '@effect/sql-pg'
+import { migrationLoader } from './migrations'
 import { Effect, Layer, ManagedRuntime, Redacted, Result } from 'effect'
 import { TestClock } from 'effect/testing'
 import { NodeServices } from '@effect/platform-node'
@@ -396,7 +397,11 @@ export type NativeJevPostgres = {
   readonly makeAdditionalRuntime: () => ReturnType<typeof makeRuntime>
 }
 
-export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostgres) => void, paper = false) => {
+export const describeNativeJevPostgres = (
+  defineTests: (postgres: NativeJevPostgres) => void,
+  paper = false,
+  throughMigration?: number,
+) => {
   describePostgres('PostgreSQL native Jev execution decisions', () => {
     let template: PostgresTestTemplate
     let database: PostgresTestDatabase
@@ -408,7 +413,12 @@ export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostg
           await schema.runPromise(
             Effect.gen(function* () {
               const sql = yield* PgClient.PgClient
-              yield* postgresMigrations
+              if (throughMigration === undefined) yield* postgresMigrations
+              else
+                yield* PgMigrator.run({
+                  loader: migrationLoader.pipe(Effect.map((rows) => rows.filter(([id]) => id <= throughMigration))),
+                  table: 'schema_migrations',
+                })
               yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
               VALUES (${replayAccountId}, ${'e'.repeat(64)}, ${fixture.draft.window.executionOpenAt})`
               const initial = new Date(

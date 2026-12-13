@@ -12,10 +12,10 @@ import {
 } from '../inference-expense'
 import { decodeJevEvaluationRequest } from './evidence'
 import {
-  entryEvaluationRequestFixture,
-  entryCompletionFixture,
-  makeFundedEvaluationReceipt,
-} from './funded-entry.test-support'
+  fundedEntryCompletionFixture as entryCompletionFixture,
+  fundedEntryRequestFixture as entryEvaluationRequestFixture,
+  makeSequentialEvaluationReceipt as makeFundedEvaluationReceipt,
+} from './retained-sequential-entry.test-support'
 import {
   readSequentialInferenceCostEvidence,
   retainedFundedQuestionPolicyHash,

@@ -559,6 +559,153 @@ describe('createWebhookHandler', () => {
     expect(publishedMessages).toHaveLength(1)
   })
 
+  it.each([
+    [
+      'check_run',
+      'completed',
+      {
+        check_run: {
+          head_sha: 'cleansha',
+          conclusion: 'success',
+          pull_requests: [{ number: 9, url: 'https://api.github.com/repos/proompteng/lab/pulls/9' }],
+        },
+      },
+    ],
+    [
+      'check_run',
+      'completed',
+      {
+        check_run: {
+          head_sha: 'cleansha',
+          conclusion: 'neutral',
+          pull_requests: [],
+          check_suite: {
+            pull_requests: [{ number: 9, base: { repo: { url: 'https://api.github.com/repos/proompteng/lab' } } }],
+          },
+        },
+      },
+    ],
+    [
+      'check_suite',
+      'completed',
+      {
+        check_suite: {
+          head_sha: 'cleansha',
+          conclusion: 'skipped',
+          pull_requests: [{ number: 9, base: { repo: { full_name: 'proompteng/lab' } } }],
+        },
+      },
+    ],
+  ] as const)(
+    'uses same-repo pull_requests from %s %s without calling listCommitPullRequests or risk review',
+    async (event, action, fields) => {
+      const handler = createWebhookHandler({ runtime, webhooks: webhooks as never, config: baseConfig })
+      const response = await handler(
+        buildRequest(
+          { repository: { full_name: 'proompteng/lab' }, action, ...fields },
+          scenarioHeaders(event, action),
+        ),
+        'github',
+      )
+      expect(response.status).toBe(202)
+      expect(githubServiceMock.listCommitPullRequests).not.toHaveBeenCalled()
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        'http://restate.test/FroussardApprovals/proompteng%2Flab%239/approve/send',
+      ])
+    },
+  )
+
+  it('falls back to listCommitPullRequests when check_run pull_requests reference another repository', async () => {
+    githubServiceMock.listCommitPullRequests.mockReturnValue(Effect.succeed({ ok: true, pullNumbers: [12] }))
+    const handler = createWebhookHandler({ runtime, webhooks: webhooks as never, config: baseConfig })
+    const response = await handler(
+      buildRequest(
+        {
+          repository: { full_name: 'proompteng/lab' },
+          action: 'completed',
+          check_run: {
+            head_sha: 'cleansha',
+            conclusion: 'success',
+            pull_requests: [{ number: 9, base: { repo: { full_name: 'other/fork' } } }],
+          },
+        },
+        scenarioHeaders('check_run', 'completed'),
+      ),
+      'github',
+    )
+    expect(response.status).toBe(202)
+    expect(githubServiceMock.listCommitPullRequests).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'http://restate.test/FroussardApprovals/proompteng%2Flab%2312/approve/send',
+    ])
+  })
+
+  it.each([
+    [
+      'check_run',
+      'completed',
+      { check_run: { head_sha: 'sha1', conclusion: 'failure', pull_requests: [{ number: 9 }] } },
+    ],
+    [
+      'check_suite',
+      'completed',
+      { check_suite: { head_sha: 'sha1', conclusion: 'cancelled', pull_requests: [{ number: 9 }] } },
+    ],
+    ['status', undefined, { sha: 'sha1', state: 'pending' }],
+  ] as const)(
+    'retains %s %s deliveries regardless of payload conclusion or state so current GitHub state decides readiness',
+    async (event, action, fields) => {
+      githubServiceMock.listCommitPullRequests.mockReturnValue(Effect.succeed({ ok: true, pullNumbers: [9] }))
+      const handler = createWebhookHandler({ runtime, webhooks: webhooks as never, config: baseConfig })
+      const response = await handler(
+        buildRequest(
+          { repository: { full_name: 'proompteng/lab' }, action, ...fields },
+          scenarioHeaders(event, action),
+        ),
+        'github',
+      )
+      expect(response.status).toBe(202)
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        'http://restate.test/FroussardApprovals/proompteng%2Flab%239/approve/send',
+      ])
+    },
+  )
+
+  it('skips tuslagch self-approved review echo but still enqueues when approval is dismissed', async () => {
+    const handler = createWebhookHandler({ runtime, webhooks: webhooks as never, config: baseConfig })
+    const echo = await handler(
+      buildRequest(
+        {
+          repository: { full_name: 'proompteng/lab' },
+          action: 'submitted',
+          pull_request: { number: 9 },
+          review: { state: 'approved', user: { login: 'tuslagch' } },
+        },
+        scenarioHeaders('pull_request_review', 'submitted'),
+      ),
+      'github',
+    )
+    expect(echo.status).toBe(202)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    const dismissed = await handler(
+      buildRequest(
+        {
+          repository: { full_name: 'proompteng/lab' },
+          action: 'dismissed',
+          pull_request: { number: 9 },
+          review: { state: 'dismissed', user: { login: 'tuslagch' } },
+        },
+        scenarioHeaders('pull_request_review', 'dismissed'),
+      ),
+      'github',
+    )
+    expect(dismissed.status).toBe(202)
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'http://restate.test/FroussardApprovals/proompteng%2Flab%239/approve/send',
+    ])
+  })
+
   it('returns failure when durable enqueue is rejected and permits redelivery', async () => {
     fetchMock.mockResolvedValueOnce(new Response('unavailable', { status: 503 }))
     const handler = createWebhookHandler({ runtime, webhooks: webhooks as never, config: baseConfig })

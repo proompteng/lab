@@ -9,31 +9,22 @@ import {
   RiskParityRejectionReason,
   RiskParitySide,
   RiskParitySizingDecisionSchema,
-  conservativeRiskParitySizingPolicy,
-  conservativeRiskParitySizingPolicyHash,
   decodeRiskParitySizingCandidate,
   decodeRiskParitySizingPolicy,
   defaultRiskParitySizingPolicy,
-  defaultRiskParitySizingPolicyHash,
   evaluateEffectiveStopFloorGuard,
   evaluateRiskParityEntrySizing,
   riskParitySizingPolicyHash,
 } from './risk-parity-sizing'
 
 describe('inverse-stop-distance risk-parity sizing and post-drift stop guard', () => {
-  it('validates default and conservative presets with deterministic canonical SHA-256 hashes', () => {
+  it('validates the default policy with a deterministic canonical SHA-256 hash', () => {
     const decodedDefault = Result.getOrThrow(decodeRiskParitySizingPolicy(defaultRiskParitySizingPolicy))
-    const decodedConservative = Result.getOrThrow(decodeRiskParitySizingPolicy(conservativeRiskParitySizingPolicy))
+    const hash = Result.getOrThrow(riskParitySizingPolicyHash(decodedDefault))
 
     expect(decodedDefault).toEqual(defaultRiskParitySizingPolicy)
-    expect(decodedConservative).toEqual(conservativeRiskParitySizingPolicy)
-    expect(defaultRiskParitySizingPolicyHash).toMatch(/^[a-f0-9]{64}$/)
-    expect(conservativeRiskParitySizingPolicyHash).toMatch(/^[a-f0-9]{64}$/)
-    expect(defaultRiskParitySizingPolicyHash).not.toBe(conservativeRiskParitySizingPolicyHash)
-    expect(Result.getOrThrow(riskParitySizingPolicyHash(decodedDefault))).toBe(defaultRiskParitySizingPolicyHash)
-    expect(Result.getOrThrow(riskParitySizingPolicyHash(decodedConservative))).toBe(
-      conservativeRiskParitySizingPolicyHash,
-    )
+    expect(hash).toMatch(/^[a-f0-9]{64}$/)
+    expect(Result.getOrThrow(riskParitySizingPolicyHash(defaultRiskParitySizingPolicy))).toBe(hash)
   })
 
   it('rejects malformed policies (inverted bounds, out-of-range bps, floats, excess fields)', () => {
@@ -224,7 +215,7 @@ describe('inverse-stop-distance risk-parity sizing and post-drift stop guard', (
       expect(nvda.estimatedStopLossMicros).toBe('111100000') // $111.10 <= $111.605448 risk budget
       expect(nvda.riskBudgetExceededByMinWeightFloor).toBe(false)
 
-      // Conservative 10 bps preset sizes NVDA to 84 shares ($92.40 max stop loss)
+      // 10 bps risk budget sizes NVDA to 84 shares ($92.40 max stop loss)
       const nvdaConservative = Result.getOrThrow(
         evaluateRiskParityEntrySizing(
           {
@@ -234,7 +225,7 @@ describe('inverse-stop-distance risk-parity sizing and post-drift stop guard', (
             effectiveEntryPriceMicros: '124710000',
             stopPriceMicros: '125810000',
           },
-          conservativeRiskParitySizingPolicy,
+          { ...defaultRiskParitySizingPolicy, riskBudgetBps: 10 },
         ),
       )
       expect(nvdaConservative.admitted).toBe(true)
