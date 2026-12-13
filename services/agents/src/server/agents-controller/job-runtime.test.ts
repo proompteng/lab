@@ -518,11 +518,12 @@ describe('agents controller job-runtime module', () => {
 
   it.each([
     { name: 'lab parameters without vcsRef', repository: 'proompteng/lab', enabled: true },
+    { name: 'GPU without vcsRef', repository: 'proompteng/lab', enabled: true, gpu: true },
     { name: 'explicit vcsPolicy mode none', repository: 'proompteng/lab', vcsPolicyMode: 'none', enabled: false },
     { name: 'other repository without vcsRef', repository: 'org/other', enabled: false },
   ])(
     'applies shared workspace cache and disk scratch for standard runners without vcsRef ($name)',
-    async ({ repository, vcsPolicyMode, enabled }) => {
+    async ({ repository, vcsPolicyMode, enabled, gpu }) => {
       const standardImage = 'registry.example/agents-codex-runner:standard'
       vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
       vi.stubEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', '/var/lib/agents-workspace-cache')
@@ -540,11 +541,22 @@ describe('agents controller job-runtime module', () => {
           metadata: { name: 'param-cache-run', namespace: 'agents', uid: 'param-cache-uid' },
           spec: {
             parameters: { repository },
+            workload: gpu
+              ? {
+                  resources: {
+                    requests: { memory: '16Gi', 'nvidia.com/gpu': '1' },
+                    limits: { memory: '64Gi', 'nvidia.com/gpu': '1' },
+                  },
+                }
+              : undefined,
             ...(vcsPolicyMode ? { vcsPolicy: { mode: vcsPolicyMode } } : {}),
           },
         },
-        { metadata: { name: 'codex-agent' } },
-        { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+        { metadata: { name: gpu ? 'google-agent' : 'codex-agent' } },
+        {
+          metadata: { name: gpu ? 'google' : 'codex' },
+          spec: { adapter: { type: gpu ? 'agy-cli' : 'codex-app-server' } },
+        },
         { summary: 'Run summary' },
         null,
         'agents',
@@ -571,18 +583,36 @@ describe('agents controller job-runtime module', () => {
       expect(container.env.find((entry) => entry.name === 'BAYN_RESEARCH_SHARED_CACHE_DIR')?.value).toBe(
         enabled ? '/var/cache/agents-shared/bayn' : undefined,
       )
-      expect(scratchAt('/workspace')).toEqual(enabled ? { sizeLimit: '16Gi' } : { medium: 'Memory', sizeLimit: '16Gi' })
+      expect(scratchAt('/workspace')).toEqual(
+        enabled ? { sizeLimit: gpu ? '24Gi' : '16Gi' } : { medium: 'Memory', sizeLimit: '16Gi' },
+      )
+      expect(scratchAt('/var/cache/agents-runner')).toEqual(
+        gpu ? { medium: 'Memory', sizeLimit: '8Gi' } : { sizeLimit: '8Gi' },
+      )
     },
   )
 
   it.each([
-    { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true, packages: true },
-    { name: 'cache disabled', disk: true, packages: true },
+    { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true, packages: 'disk' },
+    { name: 'cache disabled', disk: true, packages: 'disk' },
+    { name: 'GPU with reserved RAM', disk: true, gpu: true, request: '16Gi', limit: '64Gi', packages: 'memory' },
+    { name: 'GPU with small request', disk: true, gpu: true, request: '15Gi', limit: '64Gi', packages: 'disk' },
+    { name: 'GPU with small limit', disk: true, gpu: true, request: '16Gi', limit: '63Gi', packages: 'disk' },
+    { name: 'CPU with reserved RAM', disk: true, request: '16Gi', limit: '64Gi', packages: 'disk' },
     { name: 'existing storage budget', storageLimit: '16Gi', disk: true },
     { name: 'low disk request', storageRequest: '4Gi', disk: false },
     { name: 'low disk limit', storageLimit: '15.5Gi', disk: false },
     { name: 'no disk budget', noBudget: true, disk: false },
-    { name: 'another repository', repository: 'org/other', disk: false, packages: true },
+    { name: 'another repository', repository: 'org/other', disk: false, packages: 'disk' },
+    {
+      name: 'GPU in another repository',
+      repository: 'org/other',
+      disk: false,
+      gpu: true,
+      request: '16Gi',
+      limit: '64Gi',
+      packages: 'disk',
+    },
   ])('keeps Lab checkout and Bun cache off tmpfs when disk is budgeted ($name)', async (testCase) => {
     const standardImage = 'registry.example/agents-codex-runner:standard'
     vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
@@ -606,8 +636,12 @@ describe('agents controller job-runtime module', () => {
         spec: {
           workload: {
             resources: {
-              requests: { 'ephemeral-storage': testCase.storageRequest },
-              limits: { 'ephemeral-storage': testCase.storageLimit },
+              requests: { 'ephemeral-storage': testCase.storageRequest, memory: testCase.request },
+              limits: {
+                'ephemeral-storage': testCase.storageLimit,
+                memory: testCase.limit,
+                ...(testCase.gpu ? { 'nvidia.com/gpu': '1' } : {}),
+              },
             },
           },
         },
@@ -615,7 +649,10 @@ describe('agents controller job-runtime module', () => {
       { metadata: { name: 'codex-agent' } },
       {
         metadata: { name: 'codex' },
-        spec: { adapter: { type: 'codex-app-server' }, env: [{ name: 'AGENTS_POD_UID', value: 'provider-value' }] },
+        spec: {
+          adapter: { type: 'codex-app-server' },
+          env: [{ name: 'AGENTS_POD_UID', value: 'provider-value' }],
+        },
       },
       { summary: 'Run summary' },
       null,
@@ -644,7 +681,7 @@ describe('agents controller job-runtime module', () => {
       return volumes.find((volume) => volume.name === mount?.name)?.emptyDir
     }
     const medium = testCase.disk ? {} : { medium: 'Memory' }
-    expect(scratchAt('/workspace')).toEqual({ ...medium, sizeLimit: '16Gi' })
+    expect(scratchAt('/workspace')).toEqual({ ...medium, sizeLimit: testCase.gpu && testCase.disk ? '24Gi' : '16Gi' })
     expect(scratchAt('/opt/bun/install/cache')).toEqual({ ...medium, sizeLimit: '8Gi' })
     expect(scratchAt('/tmp')).toEqual({ medium: 'Memory', sizeLimit: '6Gi' })
     const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]))
@@ -665,7 +702,10 @@ describe('agents controller job-runtime module', () => {
     if (testCase.disk) {
       expect(env.AGENTS_RUNNER_DISK_LIMIT_BYTES).toBe(String((testCase.storageLimit ? 16 : 48) * 1024 ** 3))
     }
-    expect(scratchAt('/var/cache/agents-runner')).toEqual(testCase.packages ? { sizeLimit: '8Gi' } : undefined)
+    const packageMedium = testCase.packages === 'memory' ? { medium: 'Memory' } : {}
+    expect(scratchAt('/var/cache/agents-runner')).toEqual(
+      testCase.packages ? { ...packageMedium, sizeLimit: '8Gi' } : undefined,
+    )
     for (const [name, dir] of Object.entries({
       UV_CACHE_DIR: 'uv',
       PIP_CACHE_DIR: 'pip',
