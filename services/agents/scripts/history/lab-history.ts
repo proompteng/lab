@@ -10,11 +10,11 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { capture, digest, isSummary } from '@proompteng/agent-contracts/src/command-history'
 import { z } from 'zod'
 
-import { example, pickerHistory, recent, type Example } from '../../src/command-history/model'
+import { example, recent, type Example } from '../../src/command-history/model'
 import { commandStore, noSearchMatches, searchArgs } from '../../src/command-history/store'
 import { commandTools } from '../../src/command-history/tools'
 import { shellEvent } from './agent-hook'
-import { formatPicker } from './picker'
+import { indexHistory } from './native'
 import { grantDirectory, picker, publish, withRelay } from './tengri'
 
 const home = join(homedir(), '.local/share/lab-history')
@@ -152,16 +152,8 @@ async function exchange() {
   }
   await upload(128, store.add)
   const shared = await store.read()
-  const ids = new Set(rows.map((row) => row.id))
-  const remote = pickerHistory(
-    shared.filter((row) => !ids.has(row.id)),
-    5000,
-  )
-  const { commands, activity } = formatPicker(remote)
   await atomic('shared.json', JSON.stringify(shared))
-  await atomic('shared.fzf', commands)
-  await atomic('activity.fzf', activity)
-  return { added, shared: shared.length, suggestions: remote.results.length, summaries: remote.activity.length }
+  return { added, shared: shared.length }
 }
 
 const modified = async (name: string) => {
@@ -209,6 +201,46 @@ async function sync(force = false) {
   } finally {
     await rmdir(lock)
   }
+}
+
+async function nativeSearch() {
+  if (tengri) throw new Error('Native search needs a local Atuin sync client')
+  const dir = join(home, 'native')
+  const target = join(dir, 'history.db')
+  const personal = await historyPath()
+  if (personal === target) throw new Error('The search index cannot replace personal history')
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  if (!existsSync(target)) {
+    await exec(atuin, ['history', 'list', '--cmd-only'], {
+      env: {
+        ...process.env,
+        ATUIN_DATA_DIR: dir,
+        ATUIN_DB_PATH: target,
+        ATUIN_AUTO_SYNC: 'false',
+        ATUIN_DAEMON__ENABLED: 'false',
+        ATUIN_UPDATE_CHECK: 'false',
+      },
+      timeout: 5000,
+    })
+  }
+  // Every search requests a server sync. A slow connection can finish in the
+  // background while the native UI uses the last confirmed download.
+  const before = await modified(join(home, 'shared.json'))
+  const sync = Bun.spawn([join(homedir(), '.local/bin/lab-history'), 'sync'], {
+    stdin: 'ignore',
+    stdout: 'ignore',
+    stderr: 'ignore',
+  })
+  sync.unref()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), 1500)
+  })
+  const exit = await Promise.race([sync.exited, limit])
+  clearTimeout(timer)
+  if (exit !== 0 || (await modified(join(home, 'shared.json'))) <= before)
+    console.error('Atuin is using the last downloaded shared history.')
+  indexHistory(target, personal, await cached())
 }
 
 async function examples() {
@@ -278,8 +310,11 @@ async function serve() {
 process.umask(0o077)
 await mkdir(home, { recursive: true, mode: 0o700 })
 switch (operation) {
+  case 'native':
+    await nativeSearch()
+    break
   case 'picker':
-    if (!tengri) throw new Error('Use the local picker on a Mac')
+    if (!tengri) throw new Error('Use native on a Mac')
     process.stdout.write(await withRelay('recent_commands', picker))
     break
   case 'agent-hook':
@@ -315,5 +350,5 @@ switch (operation) {
     break
   }
   default:
-    throw new Error('Use mcp, query, status, sync, refresh or agent-hook')
+    throw new Error('Use native, mcp, query, status, sync, refresh or agent-hook')
 }
