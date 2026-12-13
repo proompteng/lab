@@ -708,6 +708,21 @@ const buildAgyCliAdapterForRunner = (
       ? renderOptionalString(agy.settings, context)
       : (asRecord(agy.settings) ?? undefined)
   const prompt = resolveCodexPrompt(agy, runSpec, context)
+  if (agy.adcAuth !== undefined && typeof agy.adcAuth !== 'boolean') {
+    throw new Error('agy-cli adapter adcAuth must be a boolean')
+  }
+  const adcAuth = agy.adcAuth === true
+  const quotaProject = renderOptionalString(agy.quotaProject, context)
+  const credentialsEnvVar = renderOptionalString(agy.credentialsEnvVar, context)
+  if (agy.quotaProject !== undefined && !quotaProject?.trim()) {
+    throw new Error('agy-cli adapter quotaProject must be a non-empty string when provided')
+  }
+  if (agy.credentialsEnvVar !== undefined && !credentialsEnvVar?.trim()) {
+    throw new Error('agy-cli adapter credentialsEnvVar must be a non-empty string when provided')
+  }
+  if (!adcAuth && (quotaProject !== undefined || credentialsEnvVar !== undefined)) {
+    throw new Error('agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true')
+  }
 
   return {
     type: 'agy-cli',
@@ -726,10 +741,12 @@ const buildAgyCliAdapterForRunner = (
       prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
-      adcAuth: copyBoolean(agy.adcAuth) ?? true,
-      quotaProject: renderOptionalString(agy.quotaProject, context),
-      location: renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION,
-      credentialsEnvVar: renderOptionalString(agy.credentialsEnvVar, context),
+      adcAuth,
+      quotaProject,
+      location: adcAuth
+        ? (renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION)
+        : renderOptionalString(agy.location, context),
+      credentialsEnvVar,
       threadId: renderOptionalString(agy.threadId, context),
     }),
   }

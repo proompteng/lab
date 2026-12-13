@@ -296,35 +296,53 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
       await pending
     }
     expect(github.state.feedback).toHaveLength(1)
-    expect(github.state.feedback[0]).toContain('I found no correctness issues')
+    expect(github.state.feedback[0]).toContain('No issues found in 1 file.')
   }, 120_000)
 
-  it('publishes findings once as a comment without changing the approval decision', async () => {
+  it('publishes findings once as a single edited PR comment without changing the approval decision', async () => {
     github.state.model = async (role) => ({
       risk: 'medium',
       findings:
         role === 'reliability' ? [{ file: 1, line: 1, kind: 'duplicate-effect', reason: 'Retry sends twice' }] : [],
     })
-    expect((await review()).body).toMatchObject({ status: 'reviewed', risk: 'high', findings: 1 })
-    expect((await review()).body).toMatchObject({ status: 'reviewed', risk: 'high', findings: 1 })
+    const first = await review()
+    expect(first.body).toMatchObject({ status: 'reviewed', risk: 'high', findings: 1 })
+    const commentId = (first.body as { commentId?: number }).commentId
+    expect(commentId).toBeGreaterThan(1000)
+    expect((await review()).body).toMatchObject({ status: 'reviewed', risk: 'high', findings: 1, commentId })
     expect(github.state.assessments.sort()).toEqual(['correctness', 'reliability'])
     expect(github.state.draftPosts).toBe(0)
     expect(github.state.approvalPosts).toBe(0)
     expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(0)
     expect(github.state.feedback[0]).toContain(github.state.head)
+    expect(github.state.feedback[0]).toContain('1 issue found in 1 file.')
     expect(github.state.feedback[0]).toContain('coordinator.ts:1')
     expect(github.state.feedback[0]).toContain('twice')
     expect(github.state.feedback[0]).not.toContain('Retry sends twice')
+    expect(github.state.feedback[0]).not.toMatch(/High risk|I found/)
     expect(github.state.confirmations).toBe(1)
     expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
-    expect([...github.state.reviews.values()].map((r) => r.state)).toEqual(['COMMENTED', 'APPROVED'])
+    expect([...github.state.reviews.values()].map((r) => r.state)).toEqual(['APPROVED'])
     expect(github.state.approvalPosts).toBe(1)
     github.state.head = 'b'.repeat(40)
     github.state.model = async () => ({ risk: 'medium', findings: [] })
-    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0 })
+    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0, commentId })
     expect(github.state.assessments).toHaveLength(4)
-    expect(github.state.feedback).toHaveLength(2)
-    expect(github.state.feedback[1]).toContain('I found no correctness or reliability issues')
+    expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(1)
+    expect(github.state.feedback[0]).toContain('b'.repeat(40))
+    expect(github.state.feedback[0]).not.toContain('a'.repeat(40))
+    expect(github.state.feedback[0]).toContain('No issues found in 1 file.')
+    expect(github.state.feedback[0]).not.toMatch(/High risk|Medium risk|I found|correctness|reliability/)
+    github.state.head = 'e'.repeat(40)
+    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0, commentId })
+    expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(2)
+    expect(github.state.feedback[0]).toContain('e'.repeat(40))
     expect(github.state.approvalPosts).toBe(1)
   }, 120_000)
 
@@ -351,8 +369,10 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
       release.resolve()
     }
     expect((await pending).body).toMatchObject({ status: 'reviewed', risk: 'critical' })
-    expect(github.state.feedback[0]).toContain('I found no correctness, reliability, or security issues')
-    expect(github.state.feedback[0]).not.toContain('infra/permissions.yaml')
+    expect(github.state.feedback[0]).toContain('No issues found in 1 file.')
+    expect(github.state.feedback[0]).not.toMatch(
+      /Critical risk|I found|correctness|reliability|security|infra\/permissions\.yaml/,
+    )
     expect(github.state.approvalPosts).toBe(0)
   }, 120_000)
 
@@ -385,7 +405,8 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     github.state.model = async (role) => ({ risk: role === 'correctness' ? 'critical' : 'low', findings: [] })
     expect((await review()).body).toMatchObject({ status: 'reviewed', risk: 'critical' })
     expect(github.state.feedback).toHaveLength(1)
-    expect(github.state.feedback[0]).toContain('**Critical risk.**')
+    expect(github.state.feedback[0]).toContain('No issues found in 1 file.')
+    expect(github.state.feedback[0]).not.toContain('Critical risk')
     expect((await call(command())).body).toMatchObject({ status: 'NOT_READY' })
     expect(github.state.assessments.sort()).toEqual(['adversarial', 'correctness', 'reliability'])
     github.state.ci = 'success'
@@ -403,10 +424,9 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     github.state.changedFiles = 2
     expect((await review()).body).toMatchObject({ status: 'reviewed', risk: 'medium', filesWithoutText: 1 })
     expect(github.state.assessments).toEqual(['correctness'])
-    expect(github.state.feedback[0]).toContain('in 1 of 2 files')
-    expect(github.state.feedback[0]).toContain('GitHub provided no text diff for `items.png`.')
-    expect(github.state.feedback[0]).toContain('I found no correctness issues')
-    expect(github.state.feedback[0]).not.toContain('Review incomplete')
+    expect(github.state.feedback[0]).toContain('No issues found in 1 of 2 files.')
+    expect(github.state.feedback[0]).toContain('No text diff for `items.png`.')
+    expect(github.state.feedback[0]).not.toMatch(/Review incomplete|Medium risk|I found/)
     expect(github.state.approvalPosts).toBe(0)
     expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
   }, 120_000)
@@ -415,7 +435,8 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     github.state.path = 'docs/project.md'
     github.state.thumbsUp = false
     expect((await review()).body).toMatchObject({ status: 'reviewed', risk: 'low' })
-    expect(github.state.feedback[0]).toContain('**Low risk.** I checked file paths only.')
+    expect(github.state.feedback[0]).toContain('Checked file paths only (1 file).')
+    expect(github.state.feedback[0]).not.toMatch(/Low risk|No issues found|I checked|Flamingo|;/)
     expect((await call(command())).body).toMatchObject({ status: 'NOT_READY' })
     github.state.thumbsUp = true
     expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
@@ -423,38 +444,87 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
   }, 120_000)
 
   it.each(['comparison', 'inference'] as const)(
-    'reports unavailable %s, keeps approval independent and repairs the same review',
+    'reports unavailable %s, keeps approval independent and repairs the same comment',
     async (reason) => {
       github.state.path = 'src/worker.ts'
       const patch = github.state.patch
       if (reason === 'comparison') github.state.patch = ''
       else github.state.model = async () => null
-      expect((await review()).body).toMatchObject({ status: 'unavailable', reason })
+      const incomplete = await review()
+      expect(incomplete.body).toMatchObject({ status: 'unavailable', reason })
+      const commentId = (incomplete.body as { commentId?: number }).commentId
       expect(github.state.assessments).toEqual(reason === 'comparison' ? [] : ['correctness', 'correctness'])
-      expect(github.state.feedback[0]).toContain('Review incomplete')
-      expect(github.state.feedback[0]).not.toContain('I found no correctness issues')
+      expect(github.state.feedback[0]).toContain(
+        reason === 'comparison'
+          ? 'Review incomplete. Full diff unavailable.'
+          : 'Review incomplete. Automated review unavailable.',
+      )
+      expect(github.state.feedback[0]).not.toMatch(/No issues found|Flamingo|;/)
       expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
       github.state.patch = patch
       github.state.model = async () => ({ risk: 'medium', findings: [] })
-      expect((await review()).body).toMatchObject({ status: 'reviewed' })
+      expect((await review()).body).toMatchObject({ status: 'reviewed', commentId })
       expect(github.state.feedback).toHaveLength(1)
+      expect(github.state.feedbackPosts).toBe(1)
       expect(github.state.feedbackEdits).toBe(1)
-      expect(github.state.feedback[0]).toContain('I found no correctness issues')
+      expect(github.state.feedback[0]).toContain('No issues found in 1 file.')
       expect(github.state.approvalPosts).toBe(1)
     },
     120_000,
   )
 
+  it('invalidates the cached receipt across A -> incomplete B -> force-push A so the single comment is repaired', async () => {
+    const headA = github.state.head
+    const headB = 'b'.repeat(40)
+    const patch = github.state.patch
+
+    const first = await review()
+    expect(first.body).toMatchObject({ status: 'reviewed', findings: 0 })
+    const commentId = (first.body as { commentId?: number }).commentId
+    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0, commentId })
+    expect(github.state.compareCount).toBe(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(0)
+
+    github.state.head = headB
+    github.state.patch = ''
+    expect((await review()).body).toMatchObject({ status: 'unavailable', reason: 'comparison', commentId })
+    expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(1)
+    expect(github.state.feedback[0]).toContain(headB)
+    expect(github.state.feedback[0]).toContain('Review incomplete. Full diff unavailable.')
+
+    github.state.head = headA
+    github.state.patch = patch
+    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0, commentId })
+    expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(2)
+    expect(github.state.feedback[0]).toContain(headA)
+    expect(github.state.feedback[0]).toContain('No issues found in 1 file.')
+    expect(github.state.compareCount).toBe(3)
+
+    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0, commentId })
+    expect(github.state.compareCount).toBe(3)
+    expect(github.state.feedbackEdits).toBe(2)
+  }, 120_000)
+
   it('reassesses a changed base without invalidating an approval on the same head', async () => {
-    expect((await review()).body).toMatchObject({ status: 'reviewed' })
+    const first = await review()
+    expect(first.body).toMatchObject({ status: 'reviewed' })
+    const commentId = (first.body as { commentId?: number }).commentId
     github.state.afterDraft = async () => {
       github.state.base = 'd'.repeat(40)
     }
     expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
-    expect((await review()).body).toMatchObject({ status: 'reviewed' })
+    expect((await review()).body).toMatchObject({ status: 'reviewed', commentId })
     expect(github.state.assessments).toHaveLength(4)
     expect(github.state.compareCount).toBe(2)
-    expect(github.state.feedback).toHaveLength(2)
+    expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(1)
+    expect(github.state.feedback[0]).toContain('d'.repeat(40))
     expect(github.state.approvalPosts).toBe(1)
   }, 120_000)
 
@@ -463,6 +533,8 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     const results = await Promise.all([review(), review(), review()])
     expect(results.every((r) => r.status === 200)).toBe(true)
     expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(0)
     expect(github.state.compareCount).toBe(1)
     expect(github.state.assessments).toHaveLength(2)
     expect(github.state.approvalPosts).toBe(0)
@@ -528,6 +600,8 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
       if (stage === 'feedback') {
         expect(result.body).toMatchObject({ status: 'reviewed', findings: 1 })
         expect(github.state.feedback).toHaveLength(1)
+        expect(github.state.feedbackPosts).toBe(1)
+        expect(github.state.feedbackEdits).toBe(0)
         expect(github.state.draftPosts).toBe(0)
         expect(github.state.approvalPosts).toBe(0)
         return

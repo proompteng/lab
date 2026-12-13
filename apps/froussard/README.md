@@ -40,20 +40,27 @@ flowchart TD
   R --> Paths{Highest path risk}
   Paths -->|Low| Report
   Paths -->|Medium to critical| Model[Internal Flamingo]
-  Model -->|Verify findings and escalate if needed| Report[Tuslagch COMMENT]
+  Model -->|Verify findings and escalate if needed| Report[Tuslagch PR comment]
   R -->|Incomplete comparison or inference| Report
 ```
 
 The two objects share a worker and run independently. The approval handler
-never waits for the model or consumes the review. The risk handler posts a
-GitHub review with `event: COMMENT` on the reviewed commit. It creates no
-inline threads, approval or change request. A clean review fits on one line.
+never waits for the model or consumes the review. The risk handler maintains one
+`tuslagch` conversation comment per PR, identified by a stable HTML marker
+(`<!-- froussard:risk:v3 -->`) with hidden `base...head` revision metadata. It
+creates the comment once and edits it in place across head/base updates,
+incomplete-review repairs, and reruns without touching PR approvals, human
+comments, other bot comments, or historical `v2` reviews. A clean review fits on
+one line.
 
-> **Medium risk.** I found no correctness issues in 5 files.
+> No issues found in 14 files.
 
-Findings include a file, line number and short description. The review says
-when only paths were checked or the review failed. Retries update the same
-comment for that base and head.
+Findings list the count and compact `path:line` concern bullets. Paths-only,
+missing-diff, and incomplete runs state their exact scope without risk alarms or
+false all-clears; risk level and specialist routing remain in structured logs
+and Restate receipts. Existing open PRs keep their cached Restate receipt for an
+unchanged target so rollouts do not post a second active notice; later pushes
+create one `v3` comment and leave prior `v2` reviews as immutable history.
 
 | Minimum risk | Examples                                           | Flamingo reviewers                       |
 | ------------ | -------------------------------------------------- | ---------------------------------------- |
@@ -73,8 +80,11 @@ the diff. GitHub receives sanitized locations and a fixed description of each
 confirmed defect type. The worker never publishes model-generated prose.
 
 Restate journals the comparison for replay. The cache records the latest
-completed review ID and its base, head, counts, model and policy. Bump the
-policy in `src/approvals/risk-review.ts` when changing the review rules.
+completed comment ID (and preserves pre-cutover review receipts) along with its
+base, head, counts, model and policy, and clears any prior receipt on a cache
+miss before publishing so incomplete or unacknowledged updates cannot leave a
+stale comment on a force-push back to an earlier head. Bump the policy in
+`src/approvals/risk-review.ts` when changing the review rules.
 The worker runs up to three model requests concurrently, with a 60-second
 timeout per request and two attempts per review step. It packs whole files
 in batches of at most 192 KiB, with a 1 MiB total limit. Oversized or incomplete
