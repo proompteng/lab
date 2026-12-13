@@ -1598,13 +1598,31 @@ data:
               runbook_url: docs/torghut/storage-write-pressure-remediation-design.md
       - name: symphony-fleet.rules
         rules:
-          - alert: SymphonyNoLeader
+          - record: symphony_deployment_enabled
             expr: |
               max by (instance) (
-                symphony_leader_state{
-                  instance=~"symphony|symphony-jangar|symphony-torghut"
-                }
-              ) != 1
+                label_replace(
+                  kube_deployment_spec_replicas{
+                    namespace=~"jangar|torghut",
+                    deployment=~"symphony|symphony-jangar|symphony-torghut"
+                  },
+                  "instance",
+                  "$1",
+                  "deployment",
+                  "(.*)"
+                )
+              ) > bool 0
+          - alert: SymphonyNoLeader
+            expr: |
+              (
+                max by (instance) (
+                  symphony_leader_state{
+                    instance=~"symphony|symphony-jangar|symphony-torghut"
+                  }
+                ) != 1
+              )
+              and on (instance)
+              (symphony_deployment_enabled == 1)
             for: 5m
             labels:
               severity: critical
@@ -1615,11 +1633,15 @@ data:
                 Dispatch and reconciliation for that lane are likely stalled.
           - alert: SymphonyPollStalled
             expr: |
-              time() - max by (instance) (
-                symphony_last_successful_poll_timestamp_seconds{
-                  instance=~"symphony|symphony-jangar|symphony-torghut"
-                }
-              ) > 300
+              (
+                time() - max by (instance) (
+                  symphony_last_successful_poll_timestamp_seconds{
+                    instance=~"symphony|symphony-jangar|symphony-torghut"
+                  }
+                ) > 300
+              )
+              and on (instance)
+              (symphony_deployment_enabled == 1)
             for: 5m
             labels:
               severity: warning
@@ -1629,11 +1651,15 @@ data:
                 A Symphony instance has not completed a successful poll tick for more than 5 minutes.
           - alert: SymphonyRetryBacklogStuck
             expr: |
-              max by (instance) (
-                symphony_retry_queue_size{
-                  instance=~"symphony|symphony-jangar|symphony-torghut"
-                }
-              ) > 0
+              (
+                max by (instance) (
+                  symphony_retry_queue_size{
+                    instance=~"symphony|symphony-jangar|symphony-torghut"
+                  }
+                ) > 0
+              )
+              and on (instance)
+              (symphony_deployment_enabled == 1)
             for: 15m
             labels:
               severity: warning
@@ -1643,14 +1669,18 @@ data:
                 A Symphony instance has had retry work queued continuously for 15 minutes.
           - alert: SymphonyWorkerFailuresHigh
             expr: |
-              sum by (instance) (
-                increase(
-                  symphony_worker_outcomes_total{
-                    instance=~"symphony|symphony-jangar|symphony-torghut",
-                    outcome=~"failed|stalled"
-                  }[15m]
-                )
-              ) >= 3
+              (
+                sum by (instance) (
+                  increase(
+                    symphony_worker_outcomes_total{
+                      instance=~"symphony|symphony-jangar|symphony-torghut",
+                      outcome=~"failed|stalled"
+                    }[15m]
+                  )
+                ) >= 3
+              )
+              and on (instance)
+              (symphony_deployment_enabled == 1)
             for: 15m
             labels:
               severity: warning
@@ -1660,11 +1690,15 @@ data:
                 A Symphony instance has recorded at least 3 failed or stalled worker outcomes in the last 15 minutes.
           - alert: SymphonyTargetHealthBlocked
             expr: |
-              max by (instance) (
-                symphony_target_health_ready{
-                  instance=~"symphony|symphony-jangar|symphony-torghut"
-                }
-              ) == 0
+              (
+                max by (instance) (
+                  symphony_target_health_ready{
+                    instance=~"symphony|symphony-jangar|symphony-torghut"
+                  }
+                ) == 0
+              )
+              and on (instance)
+              (symphony_deployment_enabled == 1)
             for: 10m
             labels:
               severity: warning
@@ -1672,6 +1706,32 @@ data:
               summary: Symphony dispatch is blocked by target health
               description: |
                 A Symphony instance has reported target health not ready for dispatch for 10 minutes.
+          - alert: SymphonyDisabledDeploymentRunning
+            expr: |
+              (
+                max by (instance) (
+                  label_replace(
+                    kube_deployment_status_replicas_available{
+                      namespace=~"jangar|torghut",
+                      deployment=~"symphony|symphony-jangar|symphony-torghut"
+                    },
+                    "instance",
+                    "$1",
+                    "deployment",
+                    "(.*)"
+                  )
+                ) > 0
+              )
+              and on (instance)
+              (symphony_deployment_enabled == 0)
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: Disabled Symphony deployment still has available replicas
+              description: |
+                Symphony deployment {{ $labels.instance }} desires 0 replicas but has reported available replicas for 5 minutes.
+                Inspect Argo CD sync state, pod termination, and cluster automation.
       - name: torghut-ws.rules
         rules:
           - alert: TorghutWSForwarderDown
