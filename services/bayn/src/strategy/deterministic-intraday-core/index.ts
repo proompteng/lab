@@ -14,8 +14,11 @@ import {
   type IntradayChart,
   type UnavailablePolicy,
 } from './jev/jev-decision-improver'
-import type { DeterministicIntradayCandidate, IntradaySession, Series } from './model'
-import { openingExitSignals } from './sleeves/opening-hour-momentum'
+import type { DeterministicIntradayCandidate, IntradaySession, IntradayTape, Series } from './model'
+import { catchupExitDeadline } from './sleeves/cross-asset-catchup'
+import { openingExitDeadline, openingExitSignals } from './sleeves/opening-hour-momentum'
+
+export { openingGapSlotStart, openingRunnerSlotStart } from './sleeves/opening-hour-momentum'
 
 export { screenIntradayCandidate, type EntryEvidence, type ScreenedCandidate } from './allocator/entry-evidence'
 export {
@@ -46,6 +49,21 @@ export {
   type Sleeve,
 } from './model'
 export { replayIntradayCore, settleIntradaySession } from './replay'
+
+/**
+ * Authoritative split-invariant exit deadline for any strategy slot (0..33).
+ * Catch-up slots (0..9) derive directly from `catchupGroups` horizons; opening slots (10..33) derive directly
+ * from `opening-hour-momentum` (including the 115 vs 119 W8-2 deadline based on 14-session non-null bar coverage).
+ */
+export const intradaySlotExitDeadline = (input: {
+  readonly slot: number
+  readonly symbol: string
+  readonly entryMinute: number
+  readonly sessionMinutes: IntradayTape['minutes']
+  readonly prior: readonly IntradayTape[]
+}): number | null =>
+  catchupExitDeadline(input.slot, input.entryMinute, input.sessionMinutes) ??
+  openingExitDeadline(input.slot, input.symbol, input.prior)
 
 /** For a held ticket, including its hedge. Flatten and unconfirmed scale-out intents persist until reconciliation confirms them. */
 export const planIntradayExit = (input: {
