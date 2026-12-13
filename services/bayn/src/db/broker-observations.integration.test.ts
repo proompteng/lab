@@ -821,7 +821,7 @@ describePostgres('Durable per-account broker observations', () => {
         projection: 'Bust',
       })
       expect((yield* store.readAccountActivity).fills).toEqual([])
-      expect(yield* store.readActivityCursor).toEqual({
+      expect(accepted<BrokerActivityCursorState>(yield* store.readActivityCursor)).toEqual({
         cursor: bust.sourceEventId,
         caughtUp: true,
         replayFromId: activityCursor(0),
@@ -986,7 +986,7 @@ describePostgres('Durable per-account broker observations', () => {
       expect(
         yield* sql`SELECT source_event_hash,activity_json FROM broker_activity_events WHERE account_id = ${accountId}`,
       ).toEqual([{ source_event_hash: original.contentHash, activity_json: original.activityJson }])
-      expect((yield* store.readActivityCursor).fillFeeComplete).toBe(false)
+      expect(accepted<BrokerActivityCursorState>(yield* store.readActivityCursor).fillFeeComplete).toBe(false)
     }),
   )
 
@@ -1150,7 +1150,7 @@ describePostgres('Durable per-account broker observations', () => {
           accepted<BrokerActivityHeartbeatReceipt>(yield* store.recordActivityHeartbeat(heartbeat)).fillFeeComplete,
         ).toBe(false)
       }
-      expect((yield* store.readActivityCursor).fillFeeComplete).toBe(false)
+      expect(accepted<BrokerActivityCursorState>(yield* store.readActivityCursor).fillFeeComplete).toBe(false)
       expect(Result.isFailure(yield* store.readAccountActivity.pipe(Effect.result))).toBe(true)
     }),
   )
@@ -1384,12 +1384,158 @@ describePostgres('Durable per-account broker observations', () => {
       const retired = observationStore(sql, { revision: retiredRevision })
       const current = activityEvent(1, 1, 'fill')
       const event = { ...current, session: { ...current.session, sourceRevision: retiredRevision } }
+      expect(yield* retired.readActivityCursor).toEqual({
+        _tag: 'RetiredRevision',
+        activeSourceRevision: revision,
+      })
       expect(yield* retired.recordActivity(event, projectBrokerActivity(event))).toEqual({
         _tag: 'RetiredRevision',
         activeSourceRevision: revision,
       })
       expect(yield* sql`SELECT count(*)::integer AS count FROM broker_activity_events`).toEqual([{ count: 0 }])
       expect(yield* sql`SELECT count(*)::integer AS count FROM broker_activity_cursors`).toEqual([{ count: 0 }])
+    }))
+
+  test('fences successor cursor read before owner activation and admits cursor, ingest, and heartbeat immediately after', async () =>
+    run(function* (sql, predecessor) {
+      const successorRevision = 'c'.repeat(40)
+      const successor = observationStore(sql, { revision: successorRevision })
+      const controllerKey = 'a'.repeat(64)
+      const [clockRow] = yield* Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ nowIso: Schema.String })]))(
+        yield* sql`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "nowIso"`,
+      )
+      const nowIso = clockRow.nowIso
+
+      // Predecessor owns broker_observations with a caught-up Activity SSE cursor.
+      yield* predecessor.activate(0)
+      const original = activityEvent(1, 1, 'fill')
+      const liveEvent: BrokerActivityEvent = {
+        ...original,
+        receivedAt: nowIso,
+        session: { ...original.session, verifiedAt: nowIso, connectedAt: nowIso },
+      }
+      accepted<BrokerActivityReceipt>(yield* predecessor.recordActivity(liveEvent, projectBrokerActivity(liveEvent)))
+      const catchup = {
+        ...activityCatchup([liveEvent]),
+        receivedAt: nowIso,
+        session: liveEvent.session,
+      }
+      accepted<BrokerActivityCursorState>(yield* predecessor.recordActivityCatchup(catchup))
+      const oldHeartbeat: BrokerActivityHeartbeat = {
+        ...activityHeartbeat(liveEvent.sourceEventId),
+        receivedAt: nowIso,
+        session: liveEvent.session,
+      }
+      accepted<BrokerActivityHeartbeatReceipt>(yield* predecessor.recordActivityHeartbeat(oldHeartbeat))
+
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      const makeCtx = () =>
+        ({
+          key: controllerKey,
+          request: () => ({ attemptCompletedSignal: new AbortController().signal }),
+          run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+          genericSend: () => undefined,
+        }) as unknown as ObjectContext
+      const successorActivities = (
+        makeBaynBrokerActivities(
+          {
+            controllerKey,
+            sourceRevision: successorRevision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verify: (candidate) =>
+              Result.succeed(
+                candidate as BrokerActivityEvent | BrokerActivityCatchupComplete | BrokerActivityHeartbeat,
+              ),
+            cursor: () => runEffect(successor.readActivityCursor),
+            record: (_signal, ev) => runEffect(successor.recordActivity(ev, projectBrokerActivity(ev))),
+            completeCatchup: (_signal, ev) => runEffect(successor.recordActivityCatchup(ev)),
+            heartbeat: (_signal, hb) => runEffect(successor.recordActivityHeartbeat(hb)),
+          },
+        ) as unknown as {
+          object: {
+            cursor: (ctx: ObjectSharedContext, input: unknown) => Promise<unknown>
+            ingest: (ctx: ObjectContext, input: unknown) => Promise<unknown>
+            heartbeat: (ctx: ObjectContext, input: unknown) => Promise<unknown>
+          }
+        }
+      ).object
+
+      // Before successor.activate(0), Restate pins BaynBrokerActivities to successor while predecessor still owns
+      // broker_observations. Cursor read must reject with 409 so Dorvud never opens SSE or calls ingest prematurely.
+      expect(yield* successor.readActivityCursor).toEqual({
+        _tag: 'RetiredRevision',
+        activeSourceRevision: revision,
+      })
+      const preActivationError = yield* Effect.promise(() =>
+        successorActivities.cursor(makeCtx() as unknown as ObjectSharedContext, {}).catch((error: unknown) => error),
+      )
+      expect(preActivationError).toMatchObject({
+        code: 409,
+        message: 'broker activity owner revision is retired',
+      })
+
+      // Direct ingest before owner activation remains independently fenced with 409.
+      const successorEvent: BrokerActivityEvent = {
+        ...liveEvent,
+        session: {
+          ...liveEvent.session,
+          sourceRevision: successorRevision,
+          sessionId: 'successor-session-1',
+          requestId: 'successor-request-1',
+        },
+      }
+      const preActivationIngestError = yield* Effect.promise(() =>
+        successorActivities.ingest(makeCtx(), successorEvent).catch((error: unknown) => error),
+      )
+      expect(preActivationIngestError).toMatchObject({
+        code: 409,
+        message: 'broker activity owner revision is retired',
+      })
+
+      // Owner activation flips broker_observations.source_revision to successor without waiting on the feed.
+      yield* successor.activate(0)
+      expect(yield* successor.activityHandoffPending).toBe(true)
+
+      // Immediately after owner activation, successor cursor succeeds, inclusive ingest replays cleanly, and
+      // heartbeat completes handoff while predecessor cursor and writes fail closed with RetiredRevision.
+      const cursorReceipt = yield* Effect.promise(() =>
+        successorActivities.cursor(makeCtx() as unknown as ObjectSharedContext, {}),
+      )
+      expect(cursorReceipt).toMatchObject({
+        cursor: liveEvent.sourceEventId,
+        caughtUp: true,
+        fillFeeComplete: true,
+        sourceRevision: successorRevision,
+      })
+      const ingestReceipt = yield* Effect.promise(() => successorActivities.ingest(makeCtx(), successorEvent))
+      expect(ingestReceipt).toMatchObject({
+        accepted: true,
+        eventId: successorEvent.eventId,
+        cursor: liveEvent.sourceEventId,
+        replayed: true,
+        sourceRevision: successorRevision,
+      })
+      const successorHeartbeat: BrokerActivityHeartbeat = {
+        ...oldHeartbeat,
+        eventId: sha256(
+          `${controllerKey}\nactivity-heartbeat\nsuccessor-session-1\n${liveEvent.sourceEventId}\n${nowIso}`,
+        ),
+        session: successorEvent.session,
+      }
+      yield* Effect.promise(() => successorActivities.heartbeat(makeCtx(), successorHeartbeat))
+      expect(yield* successor.activityHandoffPending).toBe(false)
+      expect(yield* predecessor.readActivityCursor).toEqual({
+        _tag: 'RetiredRevision',
+        activeSourceRevision: successorRevision,
+      })
+      expect(yield* predecessor.recordActivity(liveEvent, projectBrokerActivity(liveEvent))).toEqual({
+        _tag: 'RetiredRevision',
+        activeSourceRevision: successorRevision,
+      })
     }))
 
   test('serializes activity append behind the same writer fence as final order authorization', async () =>
