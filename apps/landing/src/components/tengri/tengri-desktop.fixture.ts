@@ -277,6 +277,9 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
         agent = { ...readyAgent, displayName: String(action.displayName) }
         result = agent
         break
+      case 'get-app-publications':
+        result = { prepared: null, published: [] }
+        break
       case 'find-preview-apps':
         result = { ports: [], snapshot: '' }
         break

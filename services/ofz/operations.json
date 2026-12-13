@@ -202,6 +202,21 @@
   },
   {
     "surface": "controller",
+    "operation": "GetAppPublications",
+    "action": "ACTION_APP_PUBLISH"
+  },
+  {
+    "surface": "controller",
+    "operation": "PublishApp",
+    "action": "ACTION_APP_PUBLISH"
+  },
+  {
+    "surface": "controller",
+    "operation": "UnpublishApp",
+    "action": "ACTION_APP_PUBLISH"
+  },
+  {
+    "surface": "controller",
     "operation": "FindPreviewApps",
     "action": "ACTION_PREVIEW_ACCESS"
   },
@@ -589,6 +604,21 @@
   },
   {
     "surface": "bff",
+    "operation": "get-app-publications",
+    "action": "ACTION_APP_PUBLISH"
+  },
+  {
+    "surface": "bff",
+    "operation": "publish-app",
+    "action": "ACTION_APP_PUBLISH"
+  },
+  {
+    "surface": "bff",
+    "operation": "unpublish-app",
+    "action": "ACTION_APP_PUBLISH"
+  },
+  {
+    "surface": "bff",
     "operation": "find-preview-apps",
     "action": "ACTION_PREVIEW_ACCESS"
   },
@@ -646,6 +676,16 @@
     "surface": "gateway",
     "operation": "POST /_tengri/bootstrap",
     "action": "ACTION_PREVIEW_ACCESS"
+  },
+  {
+    "surface": "gateway",
+    "operation": "GET {*published_app}",
+    "public": true
+  },
+  {
+    "surface": "gateway",
+    "operation": "HEAD {*published_app}",
+    "public": true
   },
   {
     "surface": "gateway",

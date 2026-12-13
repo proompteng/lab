@@ -93,6 +93,29 @@ describe('Tengri BFF action schema', () => {
       registrationId: 'thread-123',
       includeDevServers: false,
     }
+    const preview = { registrationId: find.registrationId, port: 5173 }
+    const agentId = find.agentId
+    const revision = 'e'.repeat(64)
+    const version = 'f173046e-d6dd-4427-8ee6-b32d6d5bf2b1'
+    accepts({ action: 'get-app-publications', agentId })
+    accepts({ action: 'get-app-publications', agentId, preview })
+    rejects({ action: 'get-app-publications', agentId, preview: { port: 5173 } })
+    const publish = { action: 'publish-app', agentId, ...preview, revision, expectedVersion: '' }
+    accepts(publish)
+    accepts({ ...publish, expectedVersion: version })
+    for (const invalid of [
+      { registrationId: '../../private' },
+      { port: 8080 },
+      { revision: 'missing' },
+      { host: 'other' },
+      { content: 'private' },
+      { expectedVersion: 'stale' },
+    ])
+      rejects({ ...publish, ...invalid })
+    const unpublish = { action: 'unpublish-app', agentId, appKey: revision, expectedVersion: version }
+    accepts(unpublish)
+    rejects({ ...unpublish, expectedVersion: '' })
+    rejects({ ...unpublish, appKey: 'bogus' })
     accepts(find)
     accepts({ ...find, registrationId: 'a'.repeat(64) + '-5173' })
     rejects({ ...find, registrationId: '../secret' })
