@@ -233,6 +233,7 @@ export type TengriAction =
         | 'approve-network-policy-amendment'
         | 'deny'
     }
+  | { action: 'find-preview-apps'; agentId: string; registrationId?: string; includeDevServers: boolean }
   | ({
       action: 'preview-session'
       agentId: string

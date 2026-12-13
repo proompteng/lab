@@ -84,6 +84,7 @@ export function PreviewPane({
       <section
         ref={pane}
         id={id}
+        data-app-preview={visible}
         aria-label="App preview"
         tabIndex={-1}
         inert={inert || undefined}

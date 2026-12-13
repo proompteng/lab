@@ -396,7 +396,7 @@ func runBrowserMCP(input io.Reader, output io.Writer, home string) error {
 			_ = response.Body.Close()
 		}
 	}()
-	return browserMCP.run(input, output, maxComputerRequestBytes, func(arguments json.RawMessage) (map[string]any, error) {
+	return browserMCP.run(input, output, maxComputerRequestBytes, func(_ string, arguments json.RawMessage) (map[string]any, error) {
 		response, err := call(arguments)
 		if err != nil {
 			return nil, fmt.Errorf("Tengri browser control is unavailable: %w", err)
