@@ -12,6 +12,11 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
     ...sessions.flatMap((session) => {
       const { slippageGate: gate, evidence, decisionPriceSensitivity: sensitivity } = session
       const { sipFillSensitivity: sip, extraCostSensitivity: cost } = session
+      const window = session.controller.window
+      const coverage =
+        window === null
+          ? 'No regular hours or controller schedule retained.'
+          : `${window.passes} passes during ${window.source === 'REGULAR_SESSION' ? 'regular hours' : 'the scheduled observation window'} (${window.startAt} to ${window.endAt}). ${window.longestGapMs === null ? 'Window has yet to start.' : `Longest gap through the cut was ${window.longestGapMs / 1_000} seconds.`}`
       const rows = [
         { name: 'Session', ...session.metrics },
         ...session.bySleeve.map((row) => ({ name: row.sleeve, ...row })),
@@ -33,7 +38,8 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         `- Decision quotes cover ${sensitivity.coveredFills}/${session.metrics.fills} fills ($${money(sensitivity.coveredTradedNotionalMicros)} traded). Signed slippage in USD ${money(sensitivity.referenceSlippageMicros)}. Net in USD at those quotes ${money(sensitivity.repricedNetRealizedMicros)}. Other fills, sizes and fees stay fixed.`,
         `- Break-even cost on recorded fills is ${bps(cost.breakEvenBpsPerSide)} bp per side. Net after another 1 bp per side is USD ${money(cost.netAfterOneBpPerSideMicros)}. Both exclude operating costs.`,
         `- Prior SIP quotes cover ${sip.coveredFills}/${session.metrics.fills} fills (USD ${money(sip.coveredTradedNotionalMicros)} traded). Signed slippage is USD ${money(sip.touchSlippageMicros)}. Holding other prices, sizes and fees fixed gives USD ${money(sip.repricedNetRealizedMicros)} net. Fills exceeded displayed size on ${sip.overdrawnQuoteSides} quote sides by USD ${money(sip.excessNotionalMicros)}. Prices for ${sip.outsideRecordedLimitFills} fills were outside their recorded order limits.`,
-        `- Controller: ${session.controller.passes} passes; NO_ADMISSIBLE_CUT: ${session.controller.noAdmissibleCut}; CLOSE_MARKET_DATA_UNAVAILABLE: ${session.controller.closeMarketDataUnavailable}; CLOSE_WINDOW_EXPIRED: ${session.controller.closeWindowExpired}.`,
+        `- Controller completed ${session.controller.passes} passes across the day. ${coverage}`,
+        `- Passes with NO_ADMISSIBLE_CUT (${session.controller.noAdmissibleCut}), CLOSE_MARKET_DATA_UNAVAILABLE (${session.controller.closeMarketDataUnavailable}) or CLOSE_WINDOW_EXPIRED (${session.controller.closeWindowExpired}).`,
         `- Alerts: ${session.alerts.join(', ') || 'none observed'}.`,
         `- Reconciliation: ${evidence.reconciliationExact === null ? 'unavailable' : evidence.reconciliationExact ? 'exact' : 'discrepancy'} at ${evidence.reconciliationAt ?? 'unknown'}; broker positions: ${evidence.brokerPositionCount ?? 'unknown'} at ${evidence.positionsAt ?? 'unknown'}; fresh EOD position evidence: ${evidence.eodEvidence ? 'yes' : 'no'}; pending fees: ${evidence.pendingFees}; working orders: ${evidence.unresolvedOrders}; unverified decisions / missing fill events / unresolved fills: ${evidence.unverifiedDecisions} / ${evidence.missingFillEvents} / ${evidence.unresolvedFills}.`,
         ...session.positions

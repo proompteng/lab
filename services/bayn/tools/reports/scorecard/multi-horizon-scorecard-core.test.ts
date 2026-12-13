@@ -45,11 +45,12 @@ const calendar = days.map((date) => ({
 const report = ({ date, openAt, closeAt }: (typeof calendar)[number], pnl = '2000000') => {
   const input = Result.getOrThrow(
     decodeAuditInput({
-      schemaVersion: 'bayn.live-profitability-evidence.v2',
+      schemaVersion: 'bayn.live-profitability-evidence.v3',
       sessions: [
         {
           date,
           asOf: at(date, '22:05:00.000'),
+          expectedSession: null,
           dayStartAt: at(date, '05:00:00.000'),
           calendar: { openAt: openAt.replace(/\.0+Z$/, '.000Z'), closeAt },
           openingEquityMicros: '100000000000',
@@ -123,7 +124,7 @@ const report = ({ date, openAt, closeAt }: (typeof calendar)[number], pnl = '200
           controller: [
             {
               id: 'pass',
-              at: at(date, '21:01:00.000'),
+              at: at(date, '15:01:00.000'),
               noAdmissibleCut: false,
               closeMarketDataUnavailable: false,
               closeWindowExpired: false,
@@ -403,6 +404,29 @@ test('missing calendar days, proof, receipts and raw samples cannot silently qua
   expect(score(campaign(19)).QUALIFICATION_GATE).toBe(Gate.Incomplete)
   const { qualification: _qualification, ...diagnostic } = data
   expect(score(diagnostic).QUALIFICATION_GATE).toBe(Gate.Incomplete)
+})
+
+test('a day with preopen checks alone fails even when the audit omits its controller alert', () => {
+  const data = campaign(20)
+  changeAudit(data, 0, (audit) => {
+    const window = audit.controller.window
+    if (window === null) throw new Error('Missing fixture session')
+    window.passes = 0
+    window.longestGapMs = Date.parse(window.endAt) - Date.parse(window.startAt)
+  })
+  const result = score(data)
+  expect(result.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(result.blockingReasons.join('\n')).toContain('NO_SESSION_CONTROLLER_PASSES')
+})
+
+test('rejects controller coverage inflated beyond the number of daily passes', () => {
+  const data = campaign(20)
+  changeAudit(data, 0, (audit) => {
+    audit.controller.passes = 0
+  })
+  const result = score(data)
+  expect(result.QUALIFICATION_GATE).toBe(Gate.Fail)
+  expect(result.blockingReasons.join('\n')).toContain('Controller coverage conflicts')
 })
 
 test('flags actionable overlaps, observed anomalies and both gross cap violations even with other gaps', () => {
