@@ -2021,6 +2021,12 @@ startup, readiness or recovery events can still wake the owner immediately. Prov
 unrelated decision failures do not acquire this marker from their message text, and every retry
 performs the normal fresh financial checks.
 
+A blocked pass with that marker and a known broker snapshot also asks the observation owner to
+refresh the rejected snapshot. The owner accepts only the current revision and snapshot hash.
+It keeps the existing projection and broker quota deadline, coalesces requests behind any pending
+capture and leaves the controller's recovery deadline intact. Only a new publication can trigger
+a broker wake through this path.
+
 For equities, the first observation is one minute and two seconds after the exchange opens, bounded below
 by submission opening. Continuous crypto admissions immediately use their completed rolling history; their first
 observation time equals submission opening. Both calculations use the persisted `executionCalendarSchemaVersion`,
