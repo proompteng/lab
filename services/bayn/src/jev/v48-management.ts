@@ -240,3 +240,58 @@ export const manageV48Positions = (
   )
   return [...working, ...held.filter((item) => item.action !== 'hold')]
 }
+
+/** Fail-safe held-risk control when corporate-action continuity is unavailable, incomplete, or unsupported. */
+export const manageV48HeldRiskWithoutContinuity = (
+  book: V48Book,
+  tape: IntradayTape,
+  quotes: ReadonlyMap<string, IntradayQuoteRow>,
+  openMs: number,
+  throughMinute: number,
+  observedAt: string,
+  reconciled: boolean,
+) => {
+  const held = book.held.map((position) => {
+    const { slot, symbol, protection } = position
+    const ticket = { slot, symbol }
+    const close = { ...ticket, action: 'flatten' as const, closeHedge: position.hedgeWeightBps > 0 }
+    const reconcile = { ...ticket, action: 'reconcile' as const }
+    if (position.session !== tape.session) return close
+    if (position.exitPending) return reconcile
+    if (protection === null) return close
+    const fill = Date.parse(position.filledAt)
+    if (fill > Date.parse(book.asOf) || fill < openMs) return reconcile
+    const entryMinute = Math.floor((fill - openMs) / 60_000)
+    if (entryMinute > throughMinute) return reconcile
+    const exitByMinute =
+      slot >= 22
+        ? 60
+        : slot >= 10
+          ? 119
+          : slot >= 4
+            ? Math.min(tape.minutes - 5, entryMinute + 45)
+            : Math.min(tape.minutes - 5, entryMinute + 60)
+    if (throughMinute + 1 >= Math.min(exitByMinute, tape.minutes - 5)) return close
+    if (!position.fullyFilled || !reconciled) return reconcile
+    const quote = quotes.get(symbol)
+    if (freshManagementQuote(quote, observedAt)) {
+      const long = position.side === 'LONG'
+      const market = Math.round(Number(long ? quote.bid_price : quote.ask_price) * 1_000_000)
+      if (Number.isSafeInteger(market) && market > 0) {
+        const currentMarketPriceMicros = BigInt(market)
+        const currentStopPriceMicros = BigInt(protection.stopPriceMicros)
+        if (
+          long ? currentMarketPriceMicros <= currentStopPriceMicros : currentMarketPriceMicros >= currentStopPriceMicros
+        )
+          return close
+      }
+    }
+    return reconcile
+  })
+  const working = book.working.map((order) =>
+    order.entryMinute <= throughMinute
+      ? cancel(order)
+      : { slot: order.slot, symbol: order.symbol, action: 'reconcile' as const },
+  )
+  return [...working, ...held]
+}

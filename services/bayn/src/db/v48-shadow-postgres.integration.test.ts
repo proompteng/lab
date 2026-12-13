@@ -13,10 +13,12 @@ import {
   atCut,
   clientFor,
   completedHalf,
+  corporateActionsFor,
   feedFor,
   full,
   holdingCut,
   initialNames,
+  priorDates,
   priorSource,
   stamp,
   v48Cut,
@@ -50,7 +52,7 @@ const cutAtMinute = (minute: number) => {
   return {
     ...base,
     decisionMinute: minute,
-    source: { ...base.source, observedAt, one, five },
+    source: { ...base.source, observedAt, corporateActions: corporateActionsFor(calendar.date, observedAt), one, five },
     subscriptions: Array.from({ length: count }, () => [acknowledgment(initialNames, calendar.regularOpenAt)]),
     quotes: base.quotes.map((quote) => ({ ...quote, event_at: observedAt, ingested_at: observedAt })),
     book: { ...base.book, asOf: observedAt },
@@ -68,12 +70,14 @@ const shiftCutToCalendar = (cut: ReturnType<typeof v48Cut>, calendar: typeof ful
         ),
       ]),
     )
+  const observedAt = shift(cut.source.observedAt)
   return {
     ...cut,
     source: {
       ...cut.source,
       calendar,
-      observedAt: shift(cut.source.observedAt),
+      observedAt,
+      corporateActions: corporateActionsFor(calendar.date, observedAt, [], ['2026-11-27']),
       preOpen: shiftPanel(cut.source.preOpen!),
       one: shiftPanel(cut.source.one),
       five: shiftPanel(cut.source.five),
@@ -623,10 +627,12 @@ describeNativeJevPostgres(
           expect(prepLater5.entries?.batch).not.toBeNull()
           expect(yield* store.reserve(prepLater5)).toBe(true)
           const infLater5 = yield* clientFor(cutLater5).evaluate(prepLater5.entries!.batch!.request)
+          const laterFullObservedAt = stamp(full.regularCloseAt, 0, 2)
           const laterFullSettlement = {
             ...fullSettlement,
             calendar: full,
-            observedAt: stamp(full.regularCloseAt, 0, 2),
+            observedAt: laterFullObservedAt,
+            corporateActions: corporateActionsFor(full.date, laterFullObservedAt, [], ['2026-11-27']),
             preOpen: Object.fromEntries(
               Object.entries(fullSettlement.preOpen ?? {}).map(([symbol, series]) => [
                 symbol,
@@ -1054,6 +1060,241 @@ describeNativeJevPostgres(
           expect(yield* runtime.replay(day, flatMinute)).toEqual(flattened.decision)
         }),
       )
+    }, 60000)
+
+    test('PG replay across composed forward/reverse splits, legacy protocolHash separation, and mid-day CA outage held-risk continuity', async () => {
+      const before = await postgres.runtime.runPromise(authority)
+      const legacyProtocolHash = '1cf5103858b662b847f86495b0e6ae22e46910763f8bce91476642c6eb86c008'
+      const priorIexContinuityProtocolHash = '6b3a1ea876fab8eac9d4cc44a9b639bac633ed70321d82aa075fec505b20ab92'
+      const splits = [
+        { symbol: 'AMD', session: priorDates[25]!, fromShares: 1, toShares: 2 },
+        { symbol: 'AMD', session: priorDates[35]!, fromShares: 2, toShares: 3 },
+        { symbol: 'TSLA', session: '2026-11-27' as const, fromShares: 5, toShares: 1 },
+      ]
+      const scaleSource = (src: ReturnType<typeof priorSource>) => {
+        const date = src.calendar.date
+        const ratioFor = (symbol: string, inclusive: boolean) => {
+          let price = 1
+          let volume = 1
+          for (const s of splits) {
+            if (s.symbol === symbol && (inclusive ? s.session >= date : s.session > date)) {
+              price *= s.toShares / s.fromShares
+              volume *= s.fromShares / s.toShares
+            }
+          }
+          return { price, volume }
+        }
+        const scalePanel = (panel: typeof src.one) =>
+          Object.fromEntries(
+            Object.entries(panel).map(([sym, series]) => {
+              const { price, volume } = ratioFor(sym, false)
+              return [
+                sym,
+                price === 1 && volume === 1
+                  ? series
+                  : series.map((b) =>
+                      b === null
+                        ? null
+                        : {
+                            ...b,
+                            open: b.open * price,
+                            high: b.high * price,
+                            low: b.low * price,
+                            close: b.close * price,
+                            vwap: b.vwap * price,
+                            volume: b.volume * volume,
+                          },
+                    ),
+              ]
+            }),
+          )
+        return {
+          ...src,
+          corporateActions: corporateActionsFor(
+            date,
+            src.observedAt,
+            splits
+              .filter((s) => s.session <= date)
+              .map((s) => ({
+                symbol: s.symbol,
+                session: s.session,
+                knownAt: `${s.session}T12:00:00.000Z`,
+                kind: 'split' as const,
+                split: { fromShares: s.fromShares, toShares: s.toShares },
+              })),
+          ),
+          previousClose: Object.fromEntries(
+            Object.entries(src.previousClose).map(([sym, close]) => [
+              sym,
+              close === null ? null : close * ratioFor(sym, true).price,
+            ]),
+          ),
+          ...(src.preOpen === undefined ? {} : { preOpen: scalePanel(src.preOpen) }),
+          one: scalePanel(src.one),
+          five: scalePanel(src.five),
+        }
+      }
+
+      const day = '2026-11-27'
+      const baseCut14 = v48Cut(14)
+      const splitCut14 = { ...baseCut14, source: scaleSource(baseCut14.source) }
+      const legacyRowDoc = (() => {
+        const { corporateActions: _omit, ...legacySrc } = priorSource(0)
+        return {
+          protocolHash: legacyProtocolHash,
+          source: legacySrc,
+          roundTripBps: 2,
+          returns: [0, 0, 0, 0],
+          priorHashes: [],
+        }
+      })()
+      const legacyHistoryHash = 'c'.repeat(64)
+      const priorIexRowDoc = { ...legacyRowDoc, protocolHash: priorIexContinuityProtocolHash }
+      const priorIexHistoryHash = 'd'.repeat(64)
+
+      const recorded = await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          yield* postgresMigrations
+          const sql = yield* PgClient.PgClient
+          // Seed pre-split-hygiene legacy v48 rows under both earlier protocolHashes (no corporateActions field).
+          yield* sql`INSERT INTO v48_shadow_history (protocol_hash, session_date, history_hash, document)
+            VALUES
+              (${legacyProtocolHash}, ${priorDates[0]!}::date, ${legacyHistoryHash}, ${sql.json(legacyRowDoc)}),
+              (${priorIexContinuityProtocolHash}, ${priorDates[0]!}::date, ${priorIexHistoryHash}, ${sql.json(priorIexRowDoc)})`
+
+          const runtime = yield* makeV48ShadowRuntime
+          const settledHashes: string[] = []
+          for (let i = 0; i < 40; i++) {
+            const settled = yield* runtime.settle(scaleSource(priorSource(i)))
+            settledHashes.push(settled.hash)
+          }
+          const first = yield* atCut(
+            splitCut14.source.observedAt,
+            runtime.run(splitCut14, feedFor(splitCut14)).pipe(Effect.provideService(JevClient, clientFor(splitCut14))),
+          )
+          expect(first.decision.status).toBe('admitted')
+
+          // Mid-day corporate-action outage (corporateActions: null) while holding TSLA still flattens on live stop breach.
+          const baseHold16 = holdingCut(16)
+          const outageHold16 = {
+            ...baseHold16,
+            source: { ...scaleSource(baseHold16.source), corporateActions: null },
+            quotes: baseHold16.quotes.map((q) => ({ ...q, bid_price: 99.6, ask_price: 99.62 })),
+          }
+          const outageResult = yield* atCut(
+            outageHold16.source.observedAt,
+            runtime
+              .run(outageHold16, feedFor(outageHold16))
+              .pipe(Effect.provideService(JevClient, { evaluate: neverDispatch })),
+          )
+          expect(outageResult.decision.status).toBe('manage')
+          expect(outageResult.decision.management).toEqual([
+            { slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+          ])
+
+          // Contradicting minute 14's split evidence across the null-outage gap at minute 17 must fail closed!
+          const baseHold17 = holdingCut(17)
+          const contradicting17 = {
+            ...baseHold17,
+            source: {
+              ...scaleSource(baseHold17.source),
+              corporateActions: corporateActionsFor(
+                day,
+                baseHold17.source.observedAt,
+                splits
+                  .filter((s) => s.session < day)
+                  .map((s) => ({
+                    symbol: s.symbol,
+                    session: s.session,
+                    knownAt: `${s.session}T12:00:00.000Z`,
+                    kind: 'split' as const,
+                    split: { fromShares: s.fromShares, toShares: s.toShares },
+                  })),
+              ),
+            },
+          }
+          expect(
+            Result.isFailure(
+              yield* Effect.result(
+                atCut(
+                  contradicting17.source.observedAt,
+                  runtime
+                    .run(contradicting17, feedFor(contradicting17))
+                    .pipe(Effect.provideService(JevClient, { evaluate: neverDispatch })),
+                ),
+              ),
+            ),
+          ).toBe(true)
+
+          // Compatible recovery at minute 17 succeeds; settlement contradicting minute 14 fails; compatible settlement succeeds.
+          const recovered17 = { ...baseHold17, source: scaleSource(baseHold17.source) }
+          const recoveredResult = yield* atCut(
+            recovered17.source.observedAt,
+            runtime
+              .run(recovered17, feedFor(recovered17))
+              .pipe(Effect.provideService(JevClient, { evaluate: neverDispatch })),
+          )
+          expect(recoveredResult.decision.status).toBe('manage')
+
+          const halfSource = scaleSource(completedHalf())
+          const revisedHalf = {
+            ...halfSource,
+            corporateActions: {
+              ...halfSource.corporateActions!,
+              asOf: stamp(splitCut14.source.observedAt, 0, -1),
+            },
+          }
+          expect(
+            Result.isFailure(yield* Effect.result(atCut(revisedHalf.observedAt, runtime.settle(revisedHalf)))),
+          ).toBe(true)
+          const settledDay = yield* atCut(halfSource.observedAt, runtime.settle(halfSource))
+          expect(settledDay.session).toBe(day)
+          return { first, outageResult, recoveredResult, settledHashes }
+        }),
+      )
+
+      await postgres.restartRuntime()
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* PgClient.PgClient
+          const runtime = yield* makeV48ShadowRuntime
+          // Cold SET TRANSACTION READ ONLY replay reproduces both the split cut and the mid-day outage manage cut.
+          const [replayed14, replayed16, replayed17] = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`SET TRANSACTION READ ONLY`
+              return [
+                yield* runtime.replay(day, 14),
+                yield* runtime.replay(day, 16),
+                yield* runtime.replay(day, 17),
+              ] as const
+            }),
+          )
+          expect(replayed14).toEqual(recorded.first.decision)
+          expect(replayed16).toEqual(recorded.outageResult.decision)
+          expect(replayed17).toEqual(recorded.recoveredResult.decision)
+
+          // Both legacy protocolHash rows remain completely isolated and byte-identical; prior history rows remained immutable.
+          const legacyRows = yield* sql<{ protocol_hash: string; history_hash: string; document: unknown }>`
+            SELECT protocol_hash, history_hash, document FROM v48_shadow_history
+            WHERE protocol_hash IN (${legacyProtocolHash}, ${priorIexContinuityProtocolHash})
+            ORDER BY protocol_hash ASC`
+          expect(legacyRows).toEqual([
+            { protocol_hash: legacyProtocolHash, history_hash: legacyHistoryHash, document: legacyRowDoc },
+            {
+              protocol_hash: priorIexContinuityProtocolHash,
+              history_hash: priorIexHistoryHash,
+              document: priorIexRowDoc,
+            },
+          ])
+          const newHistoryRows = yield* sql<{ history_hash: string }>`
+            SELECT history_hash FROM v48_shadow_history
+            WHERE protocol_hash NOT IN (${legacyProtocolHash}, ${priorIexContinuityProtocolHash})
+              AND session_date < ${day}::date
+            ORDER BY session_date ASC`
+          expect(newHistoryRows.map((r) => r.history_hash)).toEqual(recorded.settledHashes)
+        }),
+      )
+      expect(await postgres.runtime.runPromise(authority)).toEqual(before)
     }, 60000)
   },
   true,

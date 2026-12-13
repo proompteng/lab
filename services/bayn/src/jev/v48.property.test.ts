@@ -3,6 +3,7 @@ import { Result } from 'effect'
 import fc from 'fast-check'
 
 import { replayIntradayEntries } from '../strategy/deterministic-intraday-core'
+import type { IsoDate } from '../schemas'
 import { leaders } from '../strategy/deterministic-intraday-core/core-test-support'
 import { checkProperty } from '../testing/property-test-support'
 import { JevFailure } from './contract'
@@ -12,16 +13,19 @@ import { completeV48Decision, v48Budget, v48Rotation } from './v48-decision'
 import { v48Acknowledged, v48Coverage, v48StreamChanges } from './v48-streams'
 import {
   acknowledgment,
+  corporateActionsFor,
   full,
   holdingCut,
   initialNames,
   openFor,
   prepare,
+  priorDates,
+  priorSource,
   shadowHistory,
   stamp,
   v48Cut,
 } from './v48.test-support'
-import { v48Tape } from './v48-source'
+import { settleV48ShadowDay, v48Tape, type V48NativeSource, type V48ShadowDay } from './v48-source'
 
 const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
 
@@ -363,21 +367,25 @@ test('property: sparse null masks fail closed and short vs full calendars enforc
   // Early-close (210m) rejects minute 210 and hard-flats at 12:55 ET (minute 204), while full (390m) stays open.
   const halfOpen = cut.source.calendar.regularOpenAt
   const fullOpen = full.regularOpenAt
-  const emptyAt = (calendar: typeof full, minute: number) => ({
-    ...cut,
-    decisionMinute: minute,
-    source: {
-      ...cut.source,
-      calendar,
-      observedAt: stamp(calendar.regularOpenAt, minute + 1, 2),
-      one: {},
-      five: {},
-      preOpen: {},
-    },
-    quotes: [],
-    subscriptions: Array.from({ length: minute + 1 }, () => [acknowledgment(initialNames, calendar.regularOpenAt)]),
-    book: { ...cut.book, asOf: stamp(calendar.regularOpenAt, minute + 1, 2) },
-  })
+  const emptyAt = (calendar: typeof full, minute: number) => {
+    const observedAt = stamp(calendar.regularOpenAt, minute + 1, 2)
+    return {
+      ...cut,
+      decisionMinute: minute,
+      source: {
+        ...cut.source,
+        calendar,
+        observedAt,
+        corporateActions: corporateActionsFor(calendar.date, observedAt),
+        one: {},
+        five: {},
+        preOpen: {},
+      },
+      quotes: [],
+      subscriptions: Array.from({ length: minute + 1 }, () => [acknowledgment(initialNames, calendar.regularOpenAt)]),
+      book: { ...cut.book, asOf: observedAt },
+    }
+  }
   expect(prepare(emptyAt(cut.source.calendar, 204)).document.status).toBe('hard_flat')
   expect(prepare(emptyAt(full, 204)).document.status).toBe('ready')
   expect(prepare(emptyAt(full, 384)).document.status).toBe('hard_flat')
@@ -385,4 +393,108 @@ test('property: sparse null masks fail closed and short vs full calendars enforc
   expect(v48Tape(emptyAt(full, 210).source, 210).minutes).toBe(390)
   expect(Date.parse(halfOpen) % 60_000).toBe(0)
   expect(Date.parse(fullOpen) % 60_000).toBe(0)
+})
+
+test('property: v48 split continuity preserves dimensionless signal invariance and raw execution pricing across random forward, reverse, and composed splits', () => {
+  const baseDays = shadowHistory()
+  const baseCut = v48Cut(5, 1)
+  const refPrepared = prepare(baseCut, baseCut.source.observedAt, baseDays)
+  const refCand = refPrepared.document.batch!.shortlist[0]!
+  const ratios = [
+    [1, 2],
+    [1, 4],
+    [2, 1],
+    [4, 1],
+    [5, 1],
+    [1, 5],
+    [2, 3],
+    [3, 2],
+  ] as const
+  const scaleSource = (
+    src: V48NativeSource,
+    events: readonly { readonly session: IsoDate; readonly fromShares: number; readonly toShares: number }[],
+  ): V48NativeSource => {
+    const date = src.calendar.date
+    const ratioFor = (inclusive: boolean) => {
+      let price = 1
+      let volume = 1
+      for (const s of events) {
+        if (inclusive ? s.session >= date : s.session > date) {
+          price *= s.toShares / s.fromShares
+          volume *= s.fromShares / s.toShares
+        }
+      }
+      return { price, volume }
+    }
+    const barScale = ratioFor(false)
+    const prevScale = ratioFor(true)
+    const scaleSeries = (series: V48NativeSource['one'][string]) =>
+      series.map((b) =>
+        b === null
+          ? null
+          : {
+              ...b,
+              open: b.open * barScale.price,
+              high: b.high * barScale.price,
+              low: b.low * barScale.price,
+              close: b.close * barScale.price,
+              vwap: b.vwap * barScale.price,
+              volume: b.volume * barScale.volume,
+            },
+      )
+    return {
+      ...src,
+      corporateActions: corporateActionsFor(
+        date,
+        src.observedAt,
+        events
+          .filter((e) => e.session <= date)
+          .map((e) => ({
+            symbol: 'AMD',
+            session: e.session,
+            knownAt: `${e.session}T12:00:00.000Z`,
+            kind: 'split' as const,
+            split: { fromShares: e.fromShares, toShares: e.toShares },
+          })),
+      ),
+      previousClose: {
+        ...src.previousClose,
+        AMD: src.previousClose['AMD'] == null ? null : src.previousClose['AMD']! * prevScale.price,
+      },
+      ...(src.preOpen?.['AMD'] === undefined
+        ? {}
+        : { preOpen: { ...src.preOpen, AMD: scaleSeries(src.preOpen['AMD']!) } }),
+      one: { ...src.one, AMD: scaleSeries(src.one['AMD']!) },
+      five: src.five['AMD'] === undefined ? src.five : { ...src.five, AMD: scaleSeries(src.five['AMD']!) },
+    }
+  }
+  const splitDates = [priorDates[26]!, priorDates[30]!, priorDates[35]!, '2026-11-27'] as const
+  checkProperty(
+    'v48-split-invariance',
+    fc.property(
+      fc.uniqueArray(fc.constantFrom(...splitDates), { minLength: 1, maxLength: 2 }),
+      fc.array(fc.constantFrom(...ratios), { minLength: 2, maxLength: 2 }),
+      (dates, chosenRatios) => {
+        const events = dates
+          .toSorted()
+          .map((session, i) => ({ session, fromShares: chosenRatios[i]![0], toShares: chosenRatios[i]![1] }))
+        const days: V48ShadowDay[] = []
+        for (let i = 26; i < 40; i++) {
+          days.push(Result.getOrThrow(settleV48ShadowDay(scaleSource(priorSource(i), events), days)))
+        }
+        const cut = { ...baseCut, source: scaleSource(baseCut.source, events) }
+        const prepared = prepare(cut, cut.source.observedAt, days)
+        expect(prepared.document.corporateActions.status).toBe('verified')
+        expect(prepared.document.batch!.requestHash).toBe(refPrepared.document.batch!.requestHash)
+        const cand = prepared.document.batch!.shortlist[0]!
+        expect(cand.entryPriceMicros).toBe(refCand.entryPriceMicros)
+        expect(cand.stopPriceMicros).toBe(refCand.stopPriceMicros)
+        expect(cand.targetPriceMicros).toBe(refCand.targetPriceMicros)
+        expect(Math.abs(cand.deterministicEdgeBps - refCand.deterministicEdgeBps)).toBeLessThan(1e-10)
+        expect(Math.abs(cand.nativeWeight - refCand.nativeWeight)).toBeLessThan(1e-12)
+        expect(Math.abs(cand.relativeVolume - refCand.relativeVolume)).toBeLessThan(1e-12)
+      },
+    ),
+    20,
+  )
 })
