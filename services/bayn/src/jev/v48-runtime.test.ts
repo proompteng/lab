@@ -1,14 +1,17 @@
 import { expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { replayV48ShadowDecision } from '../intraday-replay/v48'
+import { replayIntradayEntries } from '../strategy/deterministic-intraday-core'
 import { clean } from '../strategy/deterministic-intraday-core/jev/decision-test-support'
 import { JevClient, JevError } from './client'
 import { JevFailure, prepareJevRequest } from './contract'
 import { makeJevDefinition } from './decision'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
 import { decodeV48Cut, prepareV48Cut } from './v48-cut'
-import { v48InventoryHash } from './v48-management'
+import { completeV48Decision, v48InferenceInWindow, v48Rotation } from './v48-decision'
+import { manageV48Positions, v48InventoryHash, v48Reconciled } from './v48-management'
 import { runPreparedV48Cut } from './v48-runtime'
 import { readV48ShadowDay, settleV48ShadowDay, v48Hash } from './v48-source'
 import {
@@ -373,4 +376,548 @@ test('rejects future and shifted prints, foreign symbols, unacknowledged channel
   expect(() => readV48ShadowDay({ ...prior.document, returns: [1, 2, 3, 4] }, prior.hash)).toThrow()
   expect(Result.isFailure(settleV48ShadowDay(priorSource(0), [prior]))).toBe(true)
   expect(() => prepare(cut, source.observedAt, [{ ...prior, tape: { ...prior.tape, one: {} } }])).toThrow()
+})
+
+test('open preflight rejects withdrawn or sub-micro quotes without failing the cut', async () => {
+  const cut = v48Cut()
+  const open = openFor(cut)
+  const { document, cutHash } = prepare(cut)
+  const firstShortlist = document.batch!.shortlist[0]!
+  for (const quotes of [
+    open.quotes.map((q) => (q.symbol === firstShortlist.symbol ? { ...q, ask_price: 0, ask_size: 0 } : q)),
+    open.quotes.map((q) => (q.symbol === firstShortlist.symbol ? { ...q, bid_price: 0, bid_size: 0 } : q)),
+    open.quotes.map((q) =>
+      q.symbol === firstShortlist.symbol ? { ...q, bid_price: 0.0000001, ask_price: 0.0000001 } : q,
+    ),
+  ]) {
+    const result = await runCut(cut, feedFor(cut, { ...open, quotes }))
+    expect(result.decision.status).toBe('preflight')
+    expect(result.decision.targetWeights).toEqual({})
+    expect(
+      Result.getOrThrow(replayV48ShadowDecision({ ...result, document, cutHash, history: shadowHistory() })),
+    ).toEqual(result.decision)
+  }
+})
+
+test('open preflight rejects passive quote stop breaches on both long and short entries', async () => {
+  const cut = v48Cut()
+  const open = openFor(cut)
+  const firstShortlist = prepare(cut).document.batch!.shortlist[0]!
+  const stopLong = BigInt(firstShortlist.stopPriceMicros)
+  const longPassiveBreach = {
+    ...open,
+    quotes: open.quotes.map((q) =>
+      q.symbol === firstShortlist.symbol
+        ? { ...q, bid_price: Number(stopLong - 10_000n) / 1_000_000, ask_price: Number(stopLong + 20_000n) / 1_000_000 }
+        : q,
+    ),
+    firstPrints: open.firstPrints.map((p) =>
+      p.symbol === firstShortlist.symbol ? { ...p, priceMicros: (stopLong + 10_000n).toString() } : p,
+    ),
+  }
+  const longResult = await runCut(cut, feedFor(cut, longPassiveBreach))
+  expect(longResult.decision.status).toBe('preflight')
+  expect(longResult.decision.targetWeights).toEqual({})
+
+  const shortCut = v48Cut(14, 1, -1)
+  const shortOpen = openFor(shortCut)
+  const shortFirst = prepare(shortCut).document.batch!.shortlist[0]!
+  const stopShort = BigInt(shortFirst.stopPriceMicros)
+  const shortPassiveBreach = {
+    ...shortOpen,
+    quotes: shortOpen.quotes.map((q) =>
+      q.symbol === shortFirst.symbol
+        ? {
+            ...q,
+            bid_price: Number(stopShort - 20_000n) / 1_000_000,
+            ask_price: Number(stopShort + 10_000n) / 1_000_000,
+          }
+        : q,
+    ),
+    firstPrints: shortOpen.firstPrints.map((p) =>
+      p.symbol === shortFirst.symbol ? { ...p, priceMicros: (stopShort - 10_000n).toString() } : p,
+    ),
+  }
+  const shortResult = await runCut(shortCut, feedFor(shortCut, shortPassiveBreach))
+  expect(shortResult.decision.status).toBe('preflight')
+  expect(shortResult.decision.targetWeights).toEqual({})
+})
+
+test('open preflight tracks bid and ask depth separately for opposing legs on the same symbol', () => {
+  const cut = v48Cut()
+  const navCut = { ...cut, book: { ...cut.book, openingNavMicros: '200000000000' } }
+  const preparedNav = prepare(navCut)
+  const firstShortlist = preparedNav.document.batch!.shortlist[0]!
+  const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
+  const baseProposal = Result.getOrThrow(replayIntradayEntries(preparedNav.entries!, outage))
+  const longEntry = baseProposal.entries.find((e) => e.decision.candidate.symbol === firstShortlist.symbol)!
+  if (longEntry.decision.candidate.intentUnits !== 'signed_notional') throw new Error('Expected catchup candidate')
+  const shortCandidate = {
+    ...longEntry.decision.candidate,
+    side: 'SHORT' as const,
+    stopPriceMicros: longEntry.decision.candidate.targetPriceMicros,
+    targetPriceMicros: longEntry.decision.candidate.stopPriceMicros,
+  }
+  const opposingProposal = {
+    ...baseProposal,
+    entries: [
+      { decision: { ...longEntry.decision, candidate: shortCandidate }, weightBps: 500, qqqWeightBps: 0 },
+      { ...longEntry, weightBps: 500, qqqWeightBps: 0 },
+    ],
+  }
+  const changes = v48Rotation(preparedNav, opposingProposal)
+  const acks = changes.map((c) => acknowledgment(c.expected, navCut.source.observedAt))
+  const baseOpen = openFor(navCut)
+  const exactDepthOpen = {
+    ...baseOpen,
+    quotes: baseOpen.quotes.map((q) =>
+      q.symbol === firstShortlist.symbol
+        ? { ...q, bid_price: 100.0, ask_price: 100.01, bid_size: 100, ask_size: 100 }
+        : q,
+    ),
+    firstPrints: baseOpen.firstPrints.map((p) =>
+      p.symbol === firstShortlist.symbol ? { ...p, priceMicros: '100005000' } : p,
+    ),
+  }
+  const opposingAdmitted = Result.getOrThrow(
+    completeV48Decision(
+      preparedNav,
+      {
+        dispatchAt: navCut.source.observedAt,
+        assessedAt: navCut.source.observedAt,
+        finishedAt: navCut.source.observedAt,
+        jev: outage,
+        acknowledgments: acks,
+        open: exactDepthOpen,
+      },
+      opposingProposal,
+    ),
+  )
+  expect(opposingAdmitted.decision.status).toBe('admitted')
+  const thinBidOpen = {
+    ...exactDepthOpen,
+    quotes: exactDepthOpen.quotes.map((q) => (q.symbol === firstShortlist.symbol ? { ...q, bid_size: 99 } : q)),
+  }
+  const thinBidResult = Result.getOrThrow(
+    completeV48Decision(
+      preparedNav,
+      {
+        dispatchAt: navCut.source.observedAt,
+        assessedAt: navCut.source.observedAt,
+        finishedAt: navCut.source.observedAt,
+        jev: outage,
+        acknowledgments: acks,
+        open: thinBidOpen,
+      },
+      opposingProposal,
+    ),
+  )
+  expect(thinBidResult.decision.status).toBe('preflight')
+})
+
+test('completeV48Decision rejects inverted inference clocks and mismatched jev receipts', () => {
+  const cut = v48Cut()
+  const prepared = prepare(cut)
+  const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
+  const proposal = Result.getOrThrow(replayIntradayEntries(prepared.entries!, outage))
+  const changes = v48Rotation(prepared, proposal)
+  const t0 = cut.source.observedAt
+  const acks = changes.map((c) => acknowledgment(c.expected, t0))
+  const open = openFor(cut)
+
+  const sampleInference = {
+    requestHash: prepared.document.batch!.requestHash,
+    responseHash: '0'.repeat(64),
+    startedAt: stamp(t0, 0, 400),
+    completedAt: stamp(t0, 0, 100),
+    response: { model: protocol.model, answers: {}, usage: { input_tokens: 0, output_tokens: 0 } },
+  }
+  expect(v48InferenceInWindow(prepared, t0, stamp(t0, 0, 500), sampleInference)).toBe(false)
+
+  expect(
+    Result.isFailure(
+      completeV48Decision(
+        prepared,
+        { dispatchAt: t0, assessedAt: t0, finishedAt: t0, jev: null, acknowledgments: acks, open },
+        proposal,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      completeV48Decision(
+        prepare(holdingCut()),
+        {
+          dispatchAt: holdingCut().source.observedAt,
+          assessedAt: holdingCut().source.observedAt,
+          finishedAt: holdingCut().source.observedAt,
+          jev: outage,
+          acknowledgments: [],
+          open: null,
+        },
+        null,
+      ),
+    ),
+  ).toBe(true)
+})
+
+test('completeV48Decision rejects duplicate firstPrints and invalid feed quotes even on expired or reconcile cuts', () => {
+  const cut = v48Cut()
+  const prepared = prepare(cut)
+  const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
+  const proposal = Result.getOrThrow(replayIntradayEntries(prepared.entries!, outage))
+  const changes = v48Rotation(prepared, proposal)
+  const t0 = cut.source.observedAt
+  const acks = changes.map((c) => acknowledgment(c.expected, t0))
+  const open = openFor(cut)
+  const duplicateOpen = { ...open, firstPrints: [...open.firstPrints, open.firstPrints[0]!] }
+  const sipOpen = { ...open, quotes: open.quotes.map((q) => ({ ...q, feed: 'sip' as const })) }
+  for (const badOpen of [duplicateOpen, sipOpen]) {
+    expect(
+      Result.isFailure(
+        completeV48Decision(
+          prepared,
+          {
+            dispatchAt: t0,
+            assessedAt: t0,
+            finishedAt: prepared.document.deadline,
+            jev: outage,
+            acknowledgments: acks,
+            open: badOpen,
+          },
+          proposal,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        completeV48Decision(
+          prepared,
+          {
+            dispatchAt: t0,
+            assessedAt: t0,
+            finishedAt: t0,
+            jev: outage,
+            acknowledgments: acks,
+            open: { ...badOpen, book: { ...badOpen.book, buyingPowerBps: 0 } },
+          },
+          proposal,
+        ),
+      ),
+    ).toBe(true)
+  }
+})
+
+test('runPreparedV48Cut fails closed before dispatch on noncausal clock', async () => {
+  const cut = v48Cut()
+  const preparedLater = prepare(cut, stamp(cut.source.observedAt, 0, 50))
+  const noncausal = await Effect.runPromise(
+    atCut(
+      cut.source.observedAt,
+      runPreparedV48Cut(preparedLater, { change: notCalled, readOpen: notCalled }, () => Effect.sync(notCalled)).pipe(
+        Effect.provideService(JevClient, { evaluate: notCalled }),
+        Effect.result,
+      ),
+    ),
+  )
+  expect(Result.isFailure(noncausal)).toBe(true)
+})
+
+test('runPreparedV48Cut advances acknowledgment window past recordInference latency', async () => {
+  const cut = v48Cut()
+  const prepared = prepare(cut)
+  let changeCalls = 0
+  const staleDuringPersist = await Effect.runPromise(
+    atCut(
+      cut.source.observedAt,
+      runPreparedV48Cut(
+        prepared,
+        {
+          change: (change) => {
+            changeCalls++
+            return Effect.succeed(acknowledgment(change.expected, stamp(cut.source.observedAt, 0, 100)))
+          },
+          readOpen: notCalled,
+        },
+        () => TestClock.adjust(500),
+      ).pipe(Effect.provideService(JevClient, clientFor(cut))),
+    ),
+  )
+  expect(changeCalls).toBe(1)
+  expect(staleDuringPersist.decision.status).toBe('unacknowledged')
+  expect(staleDuringPersist.decision.targetWeights).toEqual({})
+  expect(
+    Result.getOrThrow(
+      replayV48ShadowDecision({
+        ...staleDuringPersist,
+        document: prepared.document,
+        cutHash: prepared.cutHash,
+        history: shadowHistory(),
+      }),
+    ),
+  ).toEqual(staleDuringPersist.decision)
+})
+
+test('v48Reconciled rejects duplicate slots across held and working books', () => {
+  const cut = holdingCut()
+  const held = cut.book.held[0]!
+  const working = [{ slot: held.slot, symbol: held.symbol, entryMinute: 15, weightBps: 500, hedgeWeightBps: 0 }]
+  const book = {
+    ...cut.book,
+    working,
+    expectedInventoryHash: v48InventoryHash({ held: cut.book.held, working }),
+  }
+  expect(v48Reconciled(book)).toBe(false)
+})
+
+test('manageV48Positions reconciles future working orders and noncausal held fills instead of admitting entries', () => {
+  const entry = v48Cut()
+  const futureWorking = [{ slot: 1, symbol: 'PLTR', entryMinute: 15, weightBps: 500, hedgeWeightBps: 0 }]
+  const withFutureWorking = {
+    ...entry,
+    book: {
+      ...entry.book,
+      working: futureWorking,
+      expectedInventoryHash: v48InventoryHash({ held: [], working: futureWorking }),
+    },
+  }
+  const workingPrepared = prepare(withFutureWorking)
+  expect(workingPrepared.document.status).toBe('manage')
+  expect(workingPrepared.document.batch).toBeNull()
+  expect(workingPrepared.document.management).toEqual([{ slot: 1, symbol: 'PLTR', action: 'reconcile' }])
+
+  const tslaHeld = {
+    session: entry.source.calendar.date,
+    slot: 2,
+    symbol: 'TSLA',
+    side: 'LONG' as const,
+    entryPriceMicros: '100000000',
+    filledAt: stamp(entry.source.calendar.regularOpenAt, 15, 1),
+    fullyFilled: true,
+    exitPending: false,
+    protection: { brokerOrderId: 'stop-1', clientOrderId: 'client-1', stopPriceMicros: '99710000', replaces: null },
+    weightBps: 500,
+    hedgeWeightBps: 0,
+  }
+  const withFutureHeld = {
+    ...entry,
+    book: {
+      ...entry.book,
+      held: [tslaHeld],
+      expectedInventoryHash: v48InventoryHash({ held: [tslaHeld], working: [] }),
+    },
+  }
+  const heldPrepared = prepare(withFutureHeld)
+  expect(heldPrepared.document.status).toBe('manage')
+  expect(heldPrepared.document.batch).toBeNull()
+  expect(heldPrepared.document.management).toEqual([{ slot: 2, symbol: 'TSLA', action: 'reconcile' }])
+})
+
+test('manageV48Positions reconciles same-session exitPending without protection and flattens overnight holdings', () => {
+  const cut = holdingCut()
+  const held = cut.book.held[0]!
+  const withHeld = (position: typeof held) =>
+    prepare({
+      ...cut,
+      book: {
+        ...cut.book,
+        held: [position],
+        expectedInventoryHash: v48InventoryHash({ held: [position], working: [] }),
+      },
+    }).document.management
+  expect(withHeld({ ...held, exitPending: true, protection: null })).toEqual([
+    { slot: held.slot, symbol: held.symbol, action: 'reconcile' },
+  ])
+  expect(withHeld({ ...held, session: '2026-11-26', exitPending: true, protection: null })).toEqual([
+    { slot: held.slot, symbol: held.symbol, action: 'flatten', closeHedge: false },
+  ])
+})
+
+test('manageV48Positions flattens on stop breach and BE30 retrace under wide or thin fresh quotes while stale or zero-size quotes reconcile', () => {
+  const cut = holdingCut()
+  const quote = cut.quotes[0]!
+  const withQuote = (patch: Partial<typeof quote>, peak = 100.3) => {
+    const base = holdingCut(16, peak)
+    return prepare({ ...base, quotes: [{ ...base.quotes[0]!, ...patch }] }).document.management
+  }
+  // Wide spread (10 bps > 5 bps entry cap) and thin positive size (< 10) must not suppress stop flatten or BE30 retrace.
+  expect(withQuote({ bid_price: 99.6, ask_price: 99.7 }, 100.1)).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  expect(withQuote({ bid_price: 99.6, ask_price: 99.62, bid_size: 5, ask_size: 5 }, 100.1)).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  expect(withQuote({ bid_price: 99.9, ask_price: 100.0 }, 100.35)).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  // Stale or zero-size quotes still fail closed to reconcile.
+  expect(withQuote({ bid_price: 99.6, ask_price: 99.62, bid_size: 0 }, 100.1)).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'reconcile' },
+  ])
+  expect(
+    withQuote(
+      {
+        bid_price: 99.6,
+        ask_price: 99.62,
+        event_at: stamp(cut.source.observedAt, 0, -2_000),
+        ingested_at: stamp(cut.source.observedAt, 0, -1_500),
+      },
+      100.1,
+    ),
+  ).toEqual([{ slot: 2, symbol: 'TSLA', action: 'reconcile' }])
+})
+
+test('manageV48Positions prioritizes live stop breach and replacement lineage over reduce_half and rejects duplicate slot replacements', () => {
+  const cut = holdingCut()
+  const held = cut.book.held[0]!
+  const command = prepare(cut).document.management[0]!
+  if (command.action !== 'replace') throw new Error('Expected BE30 replace')
+  const confirmedProtection = {
+    brokerOrderId: 'new-stop',
+    replaces: command.brokerOrderId,
+    clientOrderId: command.clientOrderId,
+    stopPriceMicros: command.stopPriceMicros,
+  }
+  const confirmedBook = {
+    ...cut.book,
+    held: [{ ...held, protection: confirmedProtection }],
+    expectedInventoryHash: v48InventoryHash({ held: [{ ...held, protection: confirmedProtection }], working: [] }),
+  }
+  expect(
+    Result.isFailure(
+      prepareV48Cut(
+        { ...cut, book: confirmedBook },
+        shadowHistory(),
+        [command, { ...command, brokerOrderId: 'stop-2' }],
+        cut.source.observedAt,
+      ),
+    ),
+  ).toBe(true)
+
+  // W8-2 position touching +2R (reduce_half) while live bid breaches active BE30 stop must flatten, not reduce_half.
+  const openCut = v48Cut(6, 9)
+  const openMs = Date.parse(openCut.source.calendar.regularOpenAt)
+  const w82Candidate = {
+    session: openCut.source.calendar.date,
+    slot: 11,
+    symbol: 'TSLA',
+    sleeve: 'W8-2' as const,
+    side: 'LONG' as const,
+    decisionMinute: 5,
+    entryMinute: 6,
+    exitByMinute: 119,
+    sessionFlatMinute: 205,
+    entryPriceMicros: 100_000_000n,
+    stopPriceMicros: 99_500_000n,
+    targetPriceMicros: 102_000_000n,
+    deterministicEdgeBps: 200,
+    nativeWeight: 0.1,
+    intentUnits: 'shares' as const,
+    intent: 0.001,
+    atrFraction: 0.025,
+    qqqIntentShares: 0,
+    expectedCatchupBps: null,
+    openingDriveBps: 50,
+    vwapExtensionBps: 20,
+    relativeVolume: 2,
+    leaders: ['QQQ', 'SMH', 'TLT'],
+  }
+  const oneBars = Array.from({ length: 7 }, (_, i) =>
+    i === 6
+      ? { open: 100, high: 101.1, low: 99.9, close: 100.1, vwap: 100.2, volume: 1000 }
+      : { open: 100, high: 100.1, low: 99.9, close: 100, vwap: 100, volume: 1000 },
+  )
+  const tape = {
+    session: openCut.source.calendar.date,
+    minutes: 210 as const,
+    previousClose: {},
+    one: { TSLA: oneBars },
+    core: {},
+    sectors: {},
+  }
+  const w82Held = {
+    session: openCut.source.calendar.date,
+    slot: 11,
+    symbol: 'TSLA',
+    side: 'LONG' as const,
+    entryPriceMicros: '100000000',
+    filledAt: stamp(openCut.source.calendar.regularOpenAt, 6, 2),
+    fullyFilled: true,
+    exitPending: false,
+    protection: {
+      brokerOrderId: 'stop-new',
+      clientOrderId: 'client-be30',
+      stopPriceMicros: '100000000',
+      replaces: 'stop-orig',
+    },
+    weightBps: 500,
+    hedgeWeightBps: 0,
+  }
+  const w82Book = {
+    ...openCut.book,
+    asOf: openCut.source.observedAt,
+    held: [w82Held],
+    expectedInventoryHash: v48InventoryHash({ held: [w82Held], working: [] }),
+  }
+  const baseQuote = openCut.quotes.find((q) => q.symbol === 'TSLA') ?? openCut.quotes[0]!
+  const prior = [{ slot: 11, brokerOrderId: 'stop-orig', clientOrderId: 'client-be30', stopPriceMicros: '100000000' }]
+  const breachedQuotes = new Map([['TSLA', { ...baseQuote, symbol: 'TSLA', bid_price: 99.9, ask_price: 99.92 }]])
+  expect(
+    manageV48Positions(
+      w82Book,
+      tape,
+      [w82Candidate],
+      breachedQuotes,
+      openMs,
+      6,
+      openCut.source.observedAt,
+      prior,
+      true,
+    ),
+  ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'flatten', closeHedge: false }])
+
+  const healthyQuotes = new Map([['TSLA', { ...baseQuote, symbol: 'TSLA', bid_price: 101.0, ask_price: 101.02 }]])
+  const unconfirmedBook = {
+    ...w82Book,
+    held: [
+      {
+        ...w82Held,
+        protection: {
+          brokerOrderId: 'stop-orig',
+          clientOrderId: 'client-1',
+          stopPriceMicros: '99500000',
+          replaces: null,
+        },
+      },
+    ],
+  }
+  expect(
+    manageV48Positions(
+      unconfirmedBook,
+      tape,
+      [w82Candidate],
+      healthyQuotes,
+      openMs,
+      6,
+      openCut.source.observedAt,
+      prior,
+      true,
+    ),
+  ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reconcile' }])
+  expect(
+    manageV48Positions(
+      w82Book,
+      tape,
+      [w82Candidate],
+      healthyQuotes,
+      openMs,
+      6,
+      openCut.source.observedAt,
+      [prior[0]!, { ...prior[0]!, brokerOrderId: 'stop-2' }],
+      true,
+    ),
+  ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reconcile' }])
+  expect(
+    manageV48Positions(w82Book, tape, [w82Candidate], healthyQuotes, openMs, 6, openCut.source.observedAt, prior, true),
+  ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reduce_half' }])
 })

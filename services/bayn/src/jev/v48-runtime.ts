@@ -42,17 +42,22 @@ export const runPreparedV48Cut = <E>(
 ) =>
   Effect.gen(function* () {
     const dispatchAt = yield* currentUtcInstant
+    if (Date.parse(dispatchAt) < Date.parse(prepared.document.preparedAt))
+      return yield* v48Failure('Noncausal v48 dispatch clock')
     const budgetMs = v48Budget(prepared, dispatchAt)
     const proposal =
       prepared.entries === null || budgetMs <= 0 ? null : yield* planIntradayEntries({ ...prepared.entries, budgetMs })
-    const assessedAt = yield* currentUtcInstant
+    const evaluatedAt = yield* currentUtcInstant
+    if (Date.parse(evaluatedAt) < Date.parse(dispatchAt)) return yield* v48Failure('Noncausal v48 assessment clock')
     const assessment = proposal?.assessment
     if (assessment?.inference != null) {
       const inference = yield* Schema.decodeUnknownEffect(JevInferenceSchema, strictParseOptions)(assessment.inference)
-      if (!v48InferenceInWindow(prepared, dispatchAt, assessedAt, inference))
+      if (!v48InferenceInWindow(prepared, dispatchAt, evaluatedAt, inference))
         return yield* v48Failure('Inference outside the v48 dispatch window')
       yield* recordInference(prepared.cutHash, inference)
     }
+    const assessedAt = yield* currentUtcInstant
+    if (Date.parse(assessedAt) < Date.parse(evaluatedAt)) return yield* v48Failure('Noncausal v48 assessment clock')
     const jev =
       assessment == null
         ? null

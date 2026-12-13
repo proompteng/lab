@@ -1,4 +1,17 @@
-import { Clock, Config, Context, Effect, FileSystem, Layer, Pull, Redacted, Schema, Stdio, Stream } from 'effect'
+import {
+  Clock,
+  Config,
+  Context,
+  Effect,
+  FileSystem,
+  Layer,
+  Pull,
+  Redacted,
+  Schema,
+  type Scope,
+  Stdio,
+  Stream,
+} from 'effect'
 
 import { PostgresClientLive } from '../db/postgres-client'
 import { IsoDateSchema } from '../schemas'
@@ -33,13 +46,23 @@ const print = (stdio: Stdio.Stdio, message: unknown) =>
 export const makeV48FeedBridge = Effect.gen(function* () {
   const stdio = yield* Stdio.Stdio
   const pull = yield* Stream.toPull(stdio.stdin.pipe(Stream.decodeText(), Stream.splitLines, Stream.rechunk(1)))
+  let poisoned = false
   const exchange = (message: unknown) =>
     Effect.gen(function* () {
+      if (poisoned) return yield* v48Failure('v48 feed bridge closed after interrupted or failed exchange')
+      poisoned = true
       yield* print(stdio, message)
       const line = yield* pull.pipe(Pull.catchDone(() => Effect.void))
-      if (line === undefined) return null
-      return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(line[0])
-    }).pipe(Effect.mapError(() => v48Failure('Invalid v48 feed exchange')))
+      if (line === undefined) {
+        poisoned = false
+        return null
+      }
+      const decoded = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(line[0])
+      poisoned = false
+      return decoded
+    }).pipe(
+      Effect.mapError((cause) => (cause instanceof JevContractError ? cause : v48Failure('Invalid v48 feed exchange'))),
+    )
   return {
     change: ({ action, bars, quotes, trades }) => exchange({ action, bars, quotes, trades }),
     readOpen: (symbols) => exchange({ action: 'read_open', symbols }),
@@ -65,19 +88,37 @@ const postgres = (readOnly: boolean) =>
     }),
   )
 
+const buildDefaultEntryClient = (): Effect.Effect<
+  typeof JevClient.Service,
+  Config.ConfigError | JevError,
+  Scope.Scope
+> =>
+  Effect.gen(function* () {
+    const key = yield* Config.Redacted('BAYN_V48_SHADOW_JEV_API_KEY')
+    const proxy = yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')
+    const context = yield* Layer.build(
+      JevClientLive(key, protocol.jev.maxBudgetMs).pipe(Layer.provide(JevHttpClientLive(proxy))),
+    )
+    return Context.get(context, JevClient)
+  })
+
 // Missing entry credentials, provider startup and network delays cannot defer an exit or a stop plan.
-const entryClient: typeof JevClient.Service = {
+export const makeV48EntryClient = (
+  buildClient: () => Effect.Effect<
+    typeof JevClient.Service,
+    Config.ConfigError | JevError,
+    Scope.Scope
+  > = buildDefaultEntryClient,
+): typeof JevClient.Service => ({
   evaluate: (request, budgetMs) =>
     Effect.gen(function* () {
+      if (!Number.isSafeInteger(budgetMs) || budgetMs <= 0 || budgetMs > protocol.jev.maxBudgetMs)
+        return yield* new JevError({ failure: JevFailure.Request, message: 'Invalid shadow entry budget' })
       const deadline = (yield* Clock.currentTimeMillis) + budgetMs
-      const key = yield* Config.Redacted('BAYN_V48_SHADOW_JEV_API_KEY')
-      const proxy = yield* Config.NonEmptyString('BAYN_EGRESS_PROXY')
-      const context = yield* Layer.build(
-        JevClientLive(key, protocol.jev.maxBudgetMs).pipe(Layer.provide(JevHttpClientLive(proxy))),
-      )
-      const remaining = deadline - (yield* Clock.currentTimeMillis)
+      const client = yield* buildClient()
+      const remaining = Math.min(budgetMs, deadline - (yield* Clock.currentTimeMillis))
       if (remaining <= 0) return yield* new JevError({ failure: JevFailure.Timeout, message: 'Entry window closed' })
-      return yield* Context.get(context, JevClient).evaluate(request, remaining)
+      return yield* client.evaluate(request, remaining)
     }).pipe(
       Effect.scoped,
       Effect.mapError((cause) =>
@@ -90,7 +131,9 @@ const entryClient: typeof JevClient.Service = {
             }),
       ),
     ),
-}
+})
+
+const entryClient = makeV48EntryClient()
 
 export const runV48ShadowCommand = (args: readonly string[]) =>
   Effect.gen(function* () {

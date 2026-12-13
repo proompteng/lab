@@ -6,7 +6,6 @@ import { IntradayQuoteRowSchema } from '../market-data/intraday/rows'
 import { intradayAgeNanos, millisecondsAsNanos } from '../market-data/intraday/time'
 import { NonNegativeIntegerSchema, PositiveMicrosSchema, SignalRowSymbolSchema, UtcInstantSchema } from '../schemas'
 import { replayIntradayEntries, type IntradayAllocation } from '../strategy/deterministic-intraday-core'
-import { micros } from '../strategy/deterministic-intraday-core/model'
 import type { JevInference } from './client'
 import { JevFailure, JevInferenceSchema } from './contract'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
@@ -63,6 +62,7 @@ export const v48InferenceInWindow = (
   inference: JevInference,
 ) =>
   inference.startedAt >= dispatchAt &&
+  inference.startedAt <= inference.completedAt &&
   inference.completedAt <= assessedAt &&
   Date.parse(inference.completedAt) - Date.parse(dispatchAt) < v48Budget(prepared, dispatchAt)
 
@@ -78,22 +78,46 @@ export const v48Rotation = (prepared: PreparedV48Cut, proposal: V48Proposal | nu
   )
 }
 
+const safeMicros = (raw: number | string) => {
+  const value = Math.round(Number(raw) * 1_000_000)
+  return Number.isSafeInteger(value) && value > 0 ? BigInt(value) : null
+}
+
+const readOpenMaps = (open: V48Open) => {
+  const quotes = v48Quotes(open.quotes)
+  const prints = new Map(open.firstPrints.map((print) => [print.symbol, print]))
+  if (prints.size !== open.firstPrints.length) throw new RangeError('Ambiguous next open')
+  return { quotes, prints }
+}
+
+const jevMatchesProposal = (jev: V48Outcome['jev'], proposal: V48Proposal | null) => {
+  const assessment = proposal?.assessment
+  if (assessment == null) return jev === null
+  if (assessment.inference === null)
+    return (
+      jev !== null &&
+      jev.inference === null &&
+      jev.unavailable === assessment.unavailable &&
+      jev.status === assessment.status
+    )
+  return jev?.inference != null && canonicalJsonEqualV1(jev.inference, assessment.inference)
+}
+
 // Read back the same reconciled exposure and reprice both legs. Never infer an open or fill from the clock.
 const checkOpen = (
   entries: readonly IntradayAllocation[],
   prepared: PreparedV48Cut,
   outcome: V48Outcome,
   ready: number,
+  maps: ReturnType<typeof readOpenMaps> | null,
 ) => {
   const { open } = outcome
-  if (open === null) return 'missed_open'
+  if (open === null || maps === null) return 'missed_open'
   const { asOf, ...current } = open.book
   const { asOf: _asOf, ...before } = prepared.document.cut.book
   const at = Date.parse(asOf)
   if (!canonicalJsonEqualV1(current, before) || at < ready || at > Date.parse(outcome.finishedAt)) return 'reconcile'
-  const quotes = v48Quotes(open.quotes)
-  const prints = new Map(open.firstPrints.map((print) => [print.symbol, print]))
-  if (prints.size !== open.firstPrints.length) throw new RangeError('Ambiguous next open')
+  const { quotes, prints } = maps
   const consumed = new Map<string, number>()
   for (const {
     decision: { candidate },
@@ -101,7 +125,7 @@ const checkOpen = (
     qqqWeightBps,
   } of entries) {
     const legs = [{ symbol: candidate.symbol, bps: weightBps, short: candidate.side === 'SHORT' }]
-    if (qqqWeightBps !== 0) legs.push({ symbol: 'QQQ', bps: -qqqWeightBps, short: true })
+    if (qqqWeightBps !== 0) legs.push({ symbol: 'QQQ', bps: Math.abs(qqqWeightBps), short: qqqWeightBps < 0 })
     for (const { symbol, bps, short } of legs) {
       const quote = quotes.get(symbol)
       const print = prints.get(symbol)
@@ -120,12 +144,18 @@ const checkOpen = (
         (short && !open.borrowable.includes(symbol))
       )
         return 'preflight'
-      const price = micros(Number(short ? quote.bid_price : quote.ask_price))
+      const bid = safeMicros(quote.bid_price)
+      const ask = safeMicros(quote.ask_price)
+      if (bid === null || ask === null || ask < bid) return 'preflight'
+      const price = short ? bid : ask
       const stop = candidate.stopPriceMicros,
         target = candidate.targetPriceMicros
       const sign = short ? -1n : 1n
       const stock = symbol === candidate.symbol
-      if (stock && [price, BigInt(print.priceMicros)].some((p) => sign * (p - stop) <= 0n || sign * (target - p) <= 0n))
+      if (
+        stock &&
+        [bid, ask, BigInt(print.priceMicros)].some((p) => sign * (p - stop) <= 0n || sign * (target - p) <= 0n)
+      )
         return 'preflight'
       const remaining = sign * (target - price)
       const reward = sign * (target - candidate.entryPriceMicros)
@@ -140,8 +170,9 @@ const checkOpen = (
         }).admitted
       )
         return 'preflight'
-      const used = (consumed.get(symbol) ?? 0) + bps
-      consumed.set(symbol, used)
+      const depthKey = `${symbol}:${short ? 'SHORT' : 'LONG'}`
+      const used = (consumed.get(depthKey) ?? 0) + bps
+      consumed.set(depthKey, used)
       const depth = BigInt(Math.floor(Number(short ? quote.bid_size : quote.ask_size)))
       if (BigInt(used) * BigInt(current.openingNavMicros) > depth * price * 10_000n) return 'preflight'
     }
@@ -163,6 +194,12 @@ export const completeV48Decision = (prepared: PreparedV48Cut, outcome: V48Outcom
         (jev?.inference != null && !v48InferenceInWindow(prepared, dispatchAt, assessedAt, jev.inference))
       )
         throw new RangeError('Noncausal v48 decision clocks')
+      if (
+        (document.status !== 'ready' || prepared.entries === null || v48Budget(prepared, dispatchAt) <= 0) &&
+        (proposal !== null || jev !== null)
+      )
+        throw new RangeError('Unexpected v48 proposal or inference')
+      if (!jevMatchesProposal(jev, proposal)) throw new RangeError('Mismatched v48 Jev receipt')
       const changes = v48Rotation(prepared, proposal)
       let ready = assessed
       let confirmed = true
@@ -177,6 +214,7 @@ export const completeV48Decision = (prepared: PreparedV48Cut, outcome: V48Outcom
       const proposed = proposal?.entries ?? []
       if (outcome.open !== null && (!acknowledged || proposed.length === 0))
         throw new RangeError('Unexpected execution readback')
+      const openMaps = outcome.open === null ? null : readOpenMaps(outcome.open)
       const status =
         document.status !== 'ready'
           ? document.status
@@ -186,7 +224,7 @@ export const completeV48Decision = (prepared: PreparedV48Cut, outcome: V48Outcom
               ? 'unacknowledged'
               : proposed.length === 0
                 ? 'no_entry'
-                : checkOpen(proposed, prepared, outcome, ready)
+                : checkOpen(proposed, prepared, outcome, ready, openMaps)
       const targetWeights: Record<string, number> = {}
       const allocations = proposed.map(({ decision: { candidate }, weightBps, qqqWeightBps }) => {
         const { symbol, side, slot, sleeve, entryMinute, exitByMinute } = candidate
