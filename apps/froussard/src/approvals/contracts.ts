@@ -21,6 +21,11 @@ export const ApprovalStateSchema = Schema.Struct({
   state: Schema.Literals(['PENDING', 'APPROVED']),
 })
 export type ApprovalState = typeof ApprovalStateSchema.Type
+export const PendingApprovalSchema = Schema.Struct({
+  command: SignedApprovalCommandSchema,
+  reconcileKey: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+})
+export type PendingApproval = typeof PendingApprovalSchema.Type
 export interface ReadyApproval {
   repositoryFullName: string
   pullNumber: number

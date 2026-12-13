@@ -158,10 +158,34 @@ describe('advisory PR comment', () => {
         '',
         '- `src/jobs.ts:11` A retry may run this twice.',
         '- `src/jobs.ts:11` A concurrent write may overwrite this change.',
-        "- `src/auth.ts:42` Check the caller's permissions.",
+        '- `src/auth.ts:42` A caller may gain unintended access.',
       ].join('\n'),
     )
     expect(visibleBody(text)).not.toMatch(/High risk|Critical risk|I found|;/i)
+  })
+
+  it('renders plain specific consequences for incorrect-result and access-control findings', () => {
+    const text = reviewBody(
+      { ...target, changedFiles: 2 },
+      {
+        ...report,
+        risk: 'high',
+        reviewers: ['correctness', 'adversarial'],
+        findings: [
+          { reviewer: 'correctness', kind: 'incorrect-result', path: 'src/calc.ts', line: 19 },
+          { reviewer: 'adversarial', kind: 'access-control', path: 'src/policy.ts', line: 87 },
+        ],
+      },
+    )
+    expect(text).toMatchInlineSnapshot(`
+      "<!-- froussard:risk:v3 -->
+      <!-- froussard:risk:revision cccccccccccccccccccccccccccccccccccccccc...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->
+      2 issues found in 2 files.
+
+      - \`src/calc.ts:19\` This may return the wrong value.
+      - \`src/policy.ts:87\` A caller may gain unintended access."
+    `)
+    expect(visibleBody(text)).not.toMatch(/Check the result|Check the caller/i)
   })
 
   it('reports paths-only and missing diffs plainly without false all-clears or semicolons', () => {
