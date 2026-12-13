@@ -289,6 +289,14 @@ const baynRelevantProductCases: Array<[string, string | null]> = [
     ),
   ],
   [
+    'Bayn retry sync options mutation',
+    mutateUnique(
+      currentProductApplicationSet,
+      '\n                  - RespectIgnoreDifferences=true',
+      '\n                  - RespectIgnoreDifferences=true\n                  - ApplyOutOfSyncOnly=true',
+    ),
+  ],
+  [
     'Bayn managedNamespaceMetadata mutation',
     mutateUnique(
       currentProductApplicationSet,
@@ -322,7 +330,11 @@ const baynRelevantProductCases: Array<[string, string | null]> = [
   ],
   [
     'shared template mutation',
-    mutateUnique(currentProductApplicationSet, '- RespectIgnoreDifferences=true', '- RespectIgnoreDifferences=false'),
+    mutateUnique(
+      currentProductApplicationSet,
+      '\n          - RespectIgnoreDifferences=true',
+      '\n          - RespectIgnoreDifferences=false',
+    ),
   ],
   ['shared templatePatch mutation', mutateUnique(currentProductApplicationSet, 'maxDuration: 3m', 'maxDuration: 5m')],
   [
