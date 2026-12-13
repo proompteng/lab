@@ -29,6 +29,10 @@ const TickSchema = Schema.Struct({
   epoch: Schema.Int.check(Schema.isGreaterThan(0)),
   sequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
 })
+const FreshnessSchema = Schema.Union([
+  TickSchema,
+  Schema.Struct({ ...BindingSchema.fields, rejectedSnapshotHash: Sha256Schema }),
+])
 const PreviousOwnerSchema = Schema.Struct({
   ...TickSchema.fields,
   lastSnapshotHash: Schema.optionalKey(Sha256Schema),
@@ -113,12 +117,13 @@ export const makeBaynBrokerObservations = (
     const stored = await ctx.get<unknown>(key)
     return stored === null ? null : decode(BrokerObservationOwnerStateSchema, stored)
   }
-  const matches = (state: State | null, tick: Tick): state is State =>
+  const matches = (state: State | null, request: typeof FreshnessSchema.Type): state is State =>
     state !== null &&
-    tick.sourceRevision === config.sourceRevision &&
+    request.sourceRevision === config.sourceRevision &&
     state.sourceRevision === config.sourceRevision &&
-    tick.epoch === state.epoch &&
-    tick.sequence === state.sequence
+    ('rejectedSnapshotHash' in request
+      ? request.rejectedSnapshotHash === state.lastSnapshotHash
+      : request.epoch === state.epoch && request.sequence === state.sequence)
   // Delay only controls delivery. Quota and snapshot deadlines remain journaled values.
   // SDK 1.16.5 encodes delay as invoke_time; core 7.0.2 excludes it from send replay equality.
   const schedule = (ctx: restate.ObjectContext, method: 'capture' | 'freshness', state: State, dueAt: number) =>
@@ -378,9 +383,10 @@ export const makeBaynBrokerObservations = (
         { ingressPrivate: true },
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
-          const tick = decode(TickSchema, candidate)
+          const request = decode(FreshnessSchema, candidate)
           const current = await read(ctx)
-          if (!matches(current, tick) || current.captureScheduled) return
+          // A rejected publication can bring forward only its own timer. Keep the quota and any in-flight capture.
+          if (!matches(current, request) || current.captureScheduled) return
           const state: State = { ...current, sequence: current.sequence + 1, captureScheduled: true }
           ctx.set(key, state)
           schedule(ctx, 'capture', state, Math.max(await ctx.date.now(), state.nextCaptureNotBeforeMs))
