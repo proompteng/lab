@@ -7,6 +7,7 @@ import { extractProviderSecretEnvNames } from '../agents-controller/policy'
 import { isUncappedAgent } from '../agents-controller/queue-state'
 import { resolveAgentRunnerDefaultsConfig } from '../agents-controller/runtime-config'
 import { resolveWorkloadImage } from '../agents-controller/workload-image'
+import { validateExecutionConfig } from '../durable-agent-run/launch'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
 import { asRecord, asString, normalizeNamespace, readNested } from '../primitives'
@@ -597,6 +598,14 @@ const parseAgentRunPayload = (payload: Record<string, unknown>): AgentRunPayload
   }
 
   const config = asRecord(runtime.config) ?? undefined
+  if (runtime.config != null && !config) {
+    throw new Error('runtime.config must be an object')
+  }
+  validateExecutionConfig({
+    runtimeType,
+    runtimeConfig: config,
+    hasWorkflow: Boolean(workflowSteps && workflowSteps.length > 0),
+  })
   if (runtimeType === 'job' || runtimeType === 'workflow') {
     validateJobKeys(config?.nodeSelector, 'runtime.config.nodeSelector')
     validateResourceKeys(config?.resources, 'runtime.config.resources')
