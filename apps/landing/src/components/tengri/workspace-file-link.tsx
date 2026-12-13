@@ -1,7 +1,6 @@
 'use client'
 
 import {
-  createContext,
   memo,
   useCallback,
   useContext,
@@ -20,6 +19,12 @@ import { remarkWorkspaceImageBudget } from './markdown-image-budget'
 import { isWorkspaceImagePath, parseCodexGeneratedImagePath } from '@/lib/tengri/codex-images'
 import { runTengriAction } from './client'
 import { FINDER_WORKSPACE_PATH, finderCanPreviewText } from './finder-model'
+import {
+  WorkspaceAgentContext,
+  WorkspaceFileLinkContext,
+  WorkspaceResourcesContext,
+  useWorkspaceResources,
+} from './workspace-file-context'
 import { parseWorkspaceFileLink, type WorkspaceFileTarget as FileTarget } from './workspace-file-link-model'
 import {
   emptyWorkspaceResources,
@@ -31,19 +36,6 @@ import {
   writeWorkspaceResources,
 } from './workspace-resource-storage'
 
-const WorkspaceFileLinkContext = createContext<((file: FileTarget) => void) | null>(null)
-const WorkspaceAgentContext = createContext<string | null>(null)
-const WorkspaceResourcesContext = createContext<{
-  agentId: string
-  files: FileTarget[]
-  pins: FileTarget[]
-  activePath: string | null
-  storageAvailable: boolean
-  openFile: (file: FileTarget) => void
-  closeFile: (path: string) => void
-  showChat: () => void
-  togglePin: (file: FileTarget) => void
-} | null>(null)
 const MAX_PREVIEW_CHARACTERS = 200_000
 const MAX_PREVIEW_LINES = 5_000
 
@@ -124,22 +116,23 @@ export function WorkspaceFileLinkProvider({
   )
 }
 
-export function useWorkspaceResources() {
-  const context = useContext(WorkspaceResourcesContext)
-  if (!context) throw new Error('Workspace resources require their provider')
-  return context
-}
-
 export function WorkspacePinnedResources({ onOpen }: { onOpen: () => void }) {
   const { pins, openFile, togglePin, storageAvailable } = useWorkspaceResources()
   return (
     <>
       {pins.length ? (
-        <nav aria-label="Pinned resources" className="shrink-0 border-b border-white/[0.06] px-1.5 pb-2">
-          <h2 className="px-2.5 py-2 text-label-12 text-zinc-400">Pinned</h2>
-          <ul>
+        <nav
+          aria-label="Pinned resources"
+          className="mb-1.5 flex max-h-[40%] shrink-0 flex-col border-b border-white/[0.06] pl-2.5"
+        >
+          <h2 className="shrink-0 px-2 py-2 text-label-12 text-zinc-400">Pinned</h2>
+          {/* Limit the scroll area to four rows. Keep the final focus ring inside the scroller. */}
+          <ul className="tengri-chat-scrollbar box-content max-h-32 min-h-0 overflow-y-auto pb-1.5 [scrollbar-gutter:stable] [@media(pointer:coarse)]:max-h-44">
             {pins.map((file) => (
-              <li key={file.path} className="group flex min-w-0 items-center rounded-md hover:bg-white/[0.03]">
+              <li
+                key={file.path}
+                className="group flex w-[calc(100cqw-1.25rem)] max-w-full items-center rounded-lg hover:bg-white/5"
+              >
                 <button
                   type="button"
                   aria-label={`Open ${file.path}`}
@@ -148,16 +141,16 @@ export function WorkspacePinnedResources({ onOpen }: { onOpen: () => void }) {
                     openFile(file)
                     onOpen()
                   }}
-                  className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-2 text-left text-label-12 text-zinc-400 outline-none hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400"
+                  className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left text-label-12 text-zinc-400 outline-none hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 [@media(pointer:coarse)]:min-h-11"
                 >
-                  <FileText className="size-3.5 shrink-0" aria-hidden="true" />
+                  <FileText className="size-4 shrink-0" aria-hidden="true" />
                   <span className="truncate">{file.path.split('/').at(-1)}</span>
                 </button>
                 <button
                   type="button"
                   aria-label={`Unpin resource ${file.path}`}
                   onClick={() => togglePin(file)}
-                  className="mr-1 grid size-7 shrink-0 place-items-center rounded text-zinc-500 outline-none hover:bg-white/[0.06] hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400"
+                  className="mr-1 grid size-7 shrink-0 place-items-center rounded text-zinc-500 outline-none hover:bg-white/[0.06] hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 [@media(pointer:coarse)]:size-11"
                 >
                   <PinOff className="size-3" aria-hidden="true" />
                 </button>
