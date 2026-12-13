@@ -356,6 +356,10 @@ providerAuthorization:
   spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
   webhook:
     enabled: false
+    # Set false during Stage 0 rollout to deploy the HA webhook Deployment/Service/TLS
+    # without registering ValidatingWebhookConfiguration before Ofz principal bindings and
+    # provider grants exist.
+    registerValidatingWebhook: true
     replicaCount: 2
     port: 8443
     servicePort: 443

@@ -322,7 +322,7 @@ type AgentProviderSpec struct {
 	SecretEnv       []SecretEnvVar           `json:"secretEnv,omitempty"`
 	InputFiles      []InputFile              `json:"inputFiles,omitempty"`
 	OutputArtifacts []Artifact               `json:"outputArtifacts,omitempty"`
-	Health          *AgentProviderHealthSpec        `json:"health,omitempty"`
+	Health          *AgentProviderHealthSpec `json:"health,omitempty"`
 	// Authorization configures provider-neutral authorization enforced by Ofz and Kubernetes admission.
 	Authorization *AgentProviderAuthorizationSpec `json:"authorization,omitempty"`
 	// Workload contains provider-owned defaults for AgentRuns that use this provider.

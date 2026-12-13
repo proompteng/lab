@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it, vi } from 'vitest'
 import { parseAllDocuments } from 'yaml'
@@ -36,17 +37,33 @@ import {
   type AgentProviderAuthorizer,
   type AuthorizeAgentProviderInput,
   type AuthorizeAgentProviderResult,
+  type RevokeAgentProviderGrantInput,
 } from './ofz-client'
 
 const agyUltraManifests = parseAllDocuments(
   readFileSync(new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
 ).map((doc) => doc.toJS() as Record<string, unknown>)
 
-const agyUltraProvider = {
+const agyUltraStage0Provider: Record<string, unknown> = {
   ...agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!,
   metadata: {
     ...(agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!.metadata as Record<string, unknown>),
     namespace: 'agents',
+  },
+}
+
+const agyUltraProvider = {
+  ...agyUltraStage0Provider,
+  spec: {
+    ...(agyUltraStage0Provider.spec as Record<string, unknown>),
+    authorization: {
+      mode: 'ofz',
+      resourceId: 'agents/agy-ultra',
+      account: 'personal-google-ai',
+      allowSwarmDelegation: true,
+      requireJobRuntime: true,
+      protectedVolumes: ['agy-ultra-shared-session'],
+    },
   },
 }
 const agyUltraAgent = {
@@ -134,6 +151,7 @@ const createStatefulFakeOfz = () => {
   let seq = 0
   let unavailable = false
   const calls: AuthorizeAgentProviderInput[] = []
+  const revokes: RevokeAgentProviderGrantInput[] = []
 
   const deny = (reason: string): AuthorizeAgentProviderResult => ({
     allowed: false,
@@ -271,6 +289,7 @@ const createStatefulFakeOfz = () => {
     },
 
     async revoke(req) {
+      revokes.push(req)
       let revokedGrants = 0
       let revokedLeases = 0
       for (const grant of grants.values()) {
@@ -297,6 +316,7 @@ const createStatefulFakeOfz = () => {
   return {
     authorizer,
     calls,
+    revokes,
     setUnavailable: (value: boolean) => {
       unavailable = value
     },
@@ -368,8 +388,9 @@ const review = (req: NonNullable<AdmissionReview['request']>): AdmissionReview =
 
 describe('provider-auth contract and bundled proto parity', () => {
   it('keeps bundled provider-auth proto files byte-for-byte identical to canonical repository protos', () => {
-    const repoRoot = resolve(import.meta.dir, '../../../../..')
-    const bundledRoot = resolve(import.meta.dir, 'proto')
+    const testDir = dirname(fileURLToPath(import.meta.url))
+    const repoRoot = resolve(testDir, '../../../../..')
+    const bundledRoot = resolve(testDir, 'proto')
     const pairs: [string, string][] = [
       ['proto/proompteng/authz/v1/authz.proto', 'proompteng/authz/v1/authz.proto'],
       ['proto/proompteng/authz/v1/platform.proto', 'proompteng/authz/v1/platform.proto'],
@@ -380,6 +401,10 @@ describe('provider-auth contract and bundled proto parity', () => {
       const bundled = readFileSync(resolve(bundledRoot, bundledRel), 'utf8')
       expect(bundled).toBe(canonical)
     }
+  })
+
+  it('keeps Stage 0 agy-ultra GitOps provider gated until Stage 1 bindings and grants exist', () => {
+    expect(parseProviderAuthorization(agyUltraStage0Provider)).toBeNull()
   })
 
   it('parses provider authorization neutrally and fails closed on invalid configs', () => {
@@ -1170,6 +1195,108 @@ describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authori
     )
     expect(httpResp.status).toBe(200)
     expect(((await httpResp.json()) as AdmissionReview).response?.allowed).toBe(true)
+
+    // Restore Ofz availability before testing /readyz, dryRun, and Swarm DELETE authorization
+    ofz.setUnavailable(false)
+
+    // /readyz enforces live readiness checks while /healthz stays liveness-only
+    const notReadyHandler = createProviderAdmissionHttpHandler({
+      kube,
+      authorizer: ofz.authorizer,
+      checkReady: async () => {
+        throw new Error('SPIFFE workload identity is unavailable')
+      },
+    })
+    expect((await notReadyHandler(new Request('https://webhook.local/healthz'))).status).toBe(200)
+    expect((await notReadyHandler(new Request('https://webhook.local/readyz'))).status).toBe(503)
+
+    const readyHandler = createProviderAdmissionHttpHandler({
+      kube,
+      authorizer: ofz.authorizer,
+      checkReady: async () => {},
+    })
+    expect((await readyHandler(new Request('https://webhook.local/readyz'))).status).toBe(200)
+
+    // dryRun=true forwards dryRun to Ofz without mutating/revoking grants on DELETE
+    const dryRunCreate = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-dry-create',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'dry-run-ultra',
+        dryRun: true,
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          apiVersion: 'agents.proompteng.ai/v1alpha1',
+          kind: 'AgentRun',
+          metadata: { name: 'dry-run-ultra', namespace: 'agents', uid: 'run-uid-dry' },
+          spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+        },
+      }),
+      deps,
+    )
+    expect(dryRunCreate.response?.allowed).toBe(true)
+    expect(ofz.calls.at(-1)?.dryRun).toBe(true)
+
+    // Swarm DELETE denies unauthorized caller without revoking, and allows owner
+    const swarmObj = {
+      apiVersion: SWARM_API_VERSION,
+      kind: 'Swarm',
+      metadata: { name: 'protected-swarm', namespace: 'agents', uid: 'swarm-uid-del' },
+      spec: {
+        coordination: {
+          providers: [{ name: 'agy-ultra', agentRef: 'agy-ultra', models: ['gemini-4-neon'] }],
+        },
+      },
+    }
+    const revokesBefore = ofz.revokes.length
+    const deniedSwarmDel = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-swarm-del-deny',
+        operation: 'DELETE',
+        namespace: 'agents',
+        name: 'protected-swarm',
+        resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+        userInfo: { username: 'oidc:mallory' },
+        oldObject: swarmObj,
+      }),
+      deps,
+    )
+    expect(deniedSwarmDel.response?.allowed).toBe(false)
+    expect(ofz.revokes.length).toBe(revokesBefore)
+
+    const drySwarmDel = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-swarm-del-dry',
+        operation: 'DELETE',
+        namespace: 'agents',
+        name: 'protected-swarm',
+        dryRun: true,
+        resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+        userInfo: { username: 'oidc:greg' },
+        oldObject: swarmObj,
+      }),
+      deps,
+    )
+    expect(drySwarmDel.response?.allowed).toBe(true)
+    expect(ofz.revokes.length).toBe(revokesBefore)
+    expect(ofz.calls.at(-1)?.dryRun).toBe(true)
+
+    const realSwarmDel = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-swarm-del-allow',
+        operation: 'DELETE',
+        namespace: 'agents',
+        name: 'protected-swarm',
+        resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+        userInfo: { username: 'oidc:greg' },
+        oldObject: swarmObj,
+      }),
+      deps,
+    )
+    expect(realSwarmDel.response?.allowed).toBe(true)
+    expect(ofz.revokes.length).toBe(revokesBefore + 1)
   })
 })
 

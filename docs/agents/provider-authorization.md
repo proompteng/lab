@@ -110,33 +110,42 @@ No production bindings, grants, cluster modifications, or live policy changes ar
 
 ## Staged Fail-Closed Rollout
 
-Roll out in stages so naming-based authorization and blanket Swarm exclusion are replaced **only after** the fail-closed
-webhook is live and serving:
+Roll out in stages so naming-based authorization and blanket Swarm exclusion are replaced **only after** Ofz migration
+`0010`, SPIRE identities, live human bindings/grants, and the fail-closed webhook pods are all verified ready:
 
-1. **Stage 0 — Ofz & SPIRE Foundation:**
-   - Release Ofz (migration `0010`, updated schema/policies/services, `ofz-api` NetworkPolicy) and `spire-server`
-     `ClusterSPIFFEID` entries.
-   - Verify `ofz-api` readiness, migration version `9` applied, and `spire-server` entries active.
-   - Existing `agy-ultra` standalone behavior is completely unchanged at this stage.
-2. **Stage 1 — Principal Binding & SpiceDB Grants:**
-   - Execute reviewed `PutPrincipalBinding` calls and SpiceDB `agents_provider:agents/agy-ultra` grants.
-   - Audit-verify `ofz.audit` receipts and confirm zero grants exist for unauthorized humans or control-plane SAs.
-3. **Stage 2 — Agents Webhook & Zero-Window Cutover (Argo CD Sync Waves):**
-   - Promote the new `agents-controller` and `agents-control-plane` images via Kargo.
-   - Argo CD reconciles `argocd/applications/agents/` in strict sync-wave order:
-     - **Wave `-10`:** Updates `agentproviders.agents.proompteng.ai` CRD with `spec.authorization`.
-     - **Wave `-5`:** Creates `provider-admission-certificate` self-signed CA + `ServiceAccount`, `ClusterRole`,
-       `ClusterRoleBinding`, `Service`, and `NetworkPolicy` for `agents-provider-admission`.
-     - **Wave `-4`:** Issues `Certificate/agents-provider-admission-tls`, deploys `Deployment/agents-provider-admission`
-       (2 HA replicas + PDB, SPIRE CSI mount), and updates `AgentProvider/agy-ultra` with `spec.authorization.mode: ofz`
-       (permitted for Argo CD under the existing VAP). Argo CD waits for `Deployment/agents-provider-admission` to become
-       Healthy before advancing.
-     - **Wave `-3`:** Activates `ValidatingWebhookConfiguration/agents-provider-authorization` (`failurePolicy: Fail`)
-       pointing to the already-Healthy webhook Pods.
-     - **Wave `-2`:** Transitions `ValidatingAdmissionPolicy` (`agy-ultra-admission.yaml`) to remove `agy-ultra-*`
-       naming requirements and allow controller Swarm-leased `AgentRun` creation and launch-receipted `Job` creation.
-     - **Wave `0`:** Rolls out `Deployment/agents-controllers`, `Deployment/agents-swarm`, and `Deployment/agents` with
-       SPIFFE CSI mounts and Ofz enforcement.
+1. **Stage 0 — Foundation, SPIRE, and Live Webhook Readiness (Deployed by this PR):**
+   - Release Ofz (migration `0010_agent_provider_authz.sql`, updated `schema.zed`/`policies.json`/`services.json`,
+     `ofz-api` NetworkPolicy ingress from namespace `agents`) and `spire-server` `ClusterSPIFFEID` entries.
+   - Release Agents with `AgentProvider.spec.authorization` CRD, `provider-admission-certificate.yaml`,
+     `providerAuthorization.enabled: true`, `providerAuthorization.webhook.enabled: true`, and
+     `providerAuthorization.webhook.registerValidatingWebhook: false` in `argocd/applications/agents/values.yaml`.
+   - `Deployment/agents-provider-admission` (2 HA replicas, cert-manager TLS cert, live SPIRE SVID verified by
+     `/readyz`), `Service/agents-provider-admission`, `PodDisruptionBudget`, `NetworkPolicy`, and SPIRE CSI mounts on
+     `agents-controllers` and `agents-swarm` all deploy and become Ready.
+   - `argocd/applications/agents/agy-ultra-agent.yaml` leaves `spec.authorization` unset, and
+     `argocd/applications/agents/agy-ultra-admission.yaml` keeps the existing static fail-closed owner VAPs active while
+     immediately reserving the `agents-swarm` and `agents-provider-admission` control-plane service accounts and Pods.
+   - Existing `agy-ultra` standalone entitlements, `codex`, and `anypi` continue uninterrupted with zero risk of lock-out.
+2. **Stage 1 — Principal Binding & SpiceDB Grants (Gated on Platform Admin Fresh-MFA Approval):**
+   - Execute reviewed `PutPrincipalBinding` calls (`issuer_namespace: "kubernetes"`, approved `principal` -> `human_id`)
+     and SpiceDB `agents_provider:agents/agy-ultra` tuples (`user`, `delegator`, `interactive_user`, `administrator`).
+   - Audit-verify `ofz.audit` receipts, confirm zero bindings exist for `agents-sa`, `agents-swarm`, or
+     `agents-provider-admission`, and run non-mutating `AuthorizeAgentProvider(dry_run: true)` / webhook checks.
+3. **Stage 2 — Zero-Window Admission Cutover (Follow-Up GitOps PR after Stage 1):**
+   - Confirm Ofz migration `0010`, SPIRE SVIDs, Stage 1 grants, and `Deployment/agents-provider-admission` `/readyz` are
+     all Ready.
+   - Open a reviewed 3-file GitOps cutover PR:
+     1. `argocd/applications/agents/values.yaml`: set `providerAuthorization.webhook.registerValidatingWebhook: true`.
+     2. `argocd/applications/agents/agy-ultra-agent.yaml`: add `spec.authorization` (`mode: ofz`,
+        `resourceId: agents/agy-ultra`, `account: personal-google-ai`, `allowSwarmDelegation: true`,
+        `requireJobRuntime: true`, `protectedVolumes: [agy-ultra-shared-session]`).
+     3. `argocd/applications/agents/agy-ultra-admission.yaml`: transition the static owner/`agy-ultra-*` VAP rules to
+        service-account/controller isolation invariants (requiring `spec.authorization.mode == 'ofz'`, `job`-only
+        immutable specs, Swarm ownerRef + Ofz lease for controller `AgentRun` creation, and Ofz launch receipt for
+        controller `Job` creation).
+   - Argo CD reconciles in strict sync-wave order: Wave `-4` updates `AgentProvider/agy-ultra` (with webhook pods
+     already Healthy) -> Wave `-3` registers `ValidatingWebhookConfiguration/agents-provider-authorization`
+     (`failurePolicy: Fail`) -> Wave `-2` transitions `agy-ultra-admission.yaml`.
 4. **Stage 3 — Post-Cutover Acceptance Verification:**
    - Authorized owner submits a standalone `agy-ultra` `AgentRun` with a non-`agy-ultra-` name -> admitted, launched with
      `agents.proompteng.ai/provider-auth-receipt`, mounts `agy-ultra-shared-session` read-only.
@@ -150,18 +159,21 @@ webhook is live and serving:
 
 ## Safe Fail-Closed Rollback
 
-> **CRITICAL:** Never delete `ValidatingWebhookConfiguration/agents-provider-authorization` while the post-cutover
-> `agy-ultra-admission.yaml` policies are active — doing so would leave non-`system:` human calls unchecked by Ofz.
+> **CRITICAL:** Never set `registerValidatingWebhook: false` or delete `ValidatingWebhookConfiguration/agents-provider-authorization`
+> while the Stage 2 post-cutover `agy-ultra-admission.yaml` policies are active — doing so would leave non-`system:`
+> human calls unchecked by Ofz.
 
 Execute rollback in reverse fail-closed order:
 
-1. **Restore static VAP isolation first:** Revert `argocd/applications/agents/agy-ultra-admission.yaml` to the previous
-   static owner + `agy-ultra-*` naming VAPs and wait for Argo CD to reconcile sync-wave `-2` cleanly.
+1. **Restore static VAP isolation first:** Revert `argocd/applications/agents/agy-ultra-admission.yaml` to the Stage 0
+   static owner + `agy-ultra-*` naming VAPs (keeping `agents-swarm`/`agents-provider-admission` reservation) and wait
+   for Argo CD to reconcile sync-wave `-2` cleanly.
 2. **Revoke active Swarm grants (if disabling Swarm Ultra access):** Call `RevokeAgentProviderGrant` for any active
    `agents/agy-ultra` Swarm grants so in-flight leases and launch receipts immediately fail closed.
-3. **Disable webhook and Ofz provider config:** In a follow-up commit, set `providerAuthorization.webhook.enabled: false`
-   and `providerAuthorization.enabled: false` in `argocd/applications/agents/values.yaml` and remove `spec.authorization`
-   from `argocd/applications/agents/agy-ultra-agent.yaml`.
+3. **Unregister webhook and unset provider authorization:** In a follow-up commit, set
+   `providerAuthorization.webhook.registerValidatingWebhook: false` (or `webhook.enabled: false` / `enabled: false`) in
+   `argocd/applications/agents/values.yaml` and remove `spec.authorization` from
+   `argocd/applications/agents/agy-ultra-agent.yaml`.
 4. **Leave additive Ofz schema in place:** Migration `0010_agent_provider_authz.sql` and the `agents_provider` SpiceDB
    definition are strictly additive and safe to leave deployed without destructive database rollback.
 

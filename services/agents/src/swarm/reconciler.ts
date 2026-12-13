@@ -255,47 +255,48 @@ const createMemberRun = async (
   const key = swarm.metadata
   let authBinding: { leaseId: string; model: string } | undefined
   const providerResource = await kube.get(RESOURCE_MAP.AgentProvider, member.provider, key.namespace)
-  if (providerResource) {
-    const providerAuth = parseProviderAuthorization(providerResource, key.namespace)
-    if (providerAuth) {
-      if (!providerAuth.allowSwarmDelegation) {
-        throw new SwarmError(403, `Provider "${member.provider}" does not allow Swarm delegation`)
-      }
-      const effectiveModel = resolveEffectiveProviderModel(providerResource, member.model)
-      const lifecycleAction = member.attempt <= 1 ? 'create' : member.lastRunPhase === 'Replaced' ? 'restart' : 'resume'
-      let decision
-      try {
-        decision = await authorizer.authorize({
-          stage: AgentProviderStage.SWARM_ACTION,
-          action: lifecycleAction,
-          namespace: key.namespace,
-          swarmName: key.name,
-          swarmUid: key.uid,
-          memberName: member.name,
-          runName: current.name,
-          runNonce: current.nonce,
-          attempt: member.attempt,
-          agentRef: member.agentRef,
-          providerResourceId: providerAuth.resourceId,
-          providerAccount: providerAuth.account,
-          model: effectiveModel,
-          actorMemberName: member.spawnedBy,
-        })
-      } catch (error) {
-        if (error instanceof ProviderAuthorizationError) {
-          throw new SwarmError(error.status, error.message)
-        }
-        throw new SwarmError(503, 'Provider authorization service is unavailable')
-      }
-      if (!decision.allowed || !decision.leaseId) {
-        throw new SwarmError(
-          403,
-          decision.reason || `Ofz denied Swarm ${lifecycleAction} lease for provider ${member.provider}`,
-        )
-      }
-      current.leaseId = decision.leaseId
-      authBinding = { leaseId: decision.leaseId, model: effectiveModel }
+  if (!providerResource) {
+    throw new SwarmError(409, `Configured swarm AgentProvider "${member.provider}" is unavailable`)
+  }
+  const providerAuth = parseProviderAuthorization(providerResource, key.namespace)
+  if (providerAuth) {
+    if (!providerAuth.allowSwarmDelegation) {
+      throw new SwarmError(403, `Provider "${member.provider}" does not allow Swarm delegation`)
     }
+    const effectiveModel = resolveEffectiveProviderModel(providerResource, member.model)
+    const lifecycleAction = member.attempt <= 1 ? 'create' : member.lastRunPhase === 'Replaced' ? 'restart' : 'resume'
+    let decision
+    try {
+      decision = await authorizer.authorize({
+        stage: AgentProviderStage.SWARM_ACTION,
+        action: lifecycleAction,
+        namespace: key.namespace,
+        swarmName: key.name,
+        swarmUid: key.uid,
+        memberName: member.name,
+        runName: current.name,
+        runNonce: current.nonce,
+        attempt: member.attempt,
+        agentRef: member.agentRef,
+        providerResourceId: providerAuth.resourceId,
+        providerAccount: providerAuth.account,
+        model: effectiveModel,
+        actorMemberName: member.spawnedBy,
+      })
+    } catch (error) {
+      if (error instanceof ProviderAuthorizationError) {
+        throw new SwarmError(error.status, error.message)
+      }
+      throw new SwarmError(503, 'Provider authorization service is unavailable')
+    }
+    if (!decision.allowed || !decision.leaseId) {
+      throw new SwarmError(
+        403,
+        decision.reason || `Ofz denied Swarm ${lifecycleAction} lease for provider ${member.provider}`,
+      )
+    }
+    current.leaseId = decision.leaseId
+    authBinding = { leaseId: decision.leaseId, model: effectiveModel }
   }
   await ensureWorkspace(kube, swarm, member)
   const [brief, wake] = await Promise.all([

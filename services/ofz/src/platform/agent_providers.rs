@@ -94,8 +94,8 @@ async fn resolve_principal(
     connection: &tokio_postgres::Client,
     principal: Option<&proto::AgentProviderPrincipal>,
 ) -> Result<(String, String), Status> {
-    let principal =
-        principal.ok_or_else(|| Status::unauthenticated("verified originating principal required"))?;
+    let principal = principal
+        .ok_or_else(|| Status::unauthenticated("verified originating principal required"))?;
     if !matches!(principal.issuer_namespace.as_str(), "kubernetes" | "oidc")
         || !valid_token(&principal.principal, 256)
     {
@@ -145,21 +145,38 @@ fn audit_context(
     }
 }
 
-async fn record_decision(
-    database: &Database,
-    native: &Native,
-    peer: &str,
-    context: &proto::RequestContext,
-    operation_id: &str,
-    platform_action: &str,
+struct DecisionAudit<'a> {
+    peer: &'a str,
+    context: &'a proto::RequestContext,
+    operation_id: &'a str,
+    platform_action: &'a str,
     resources: Vec<String>,
-    target: &str,
-    checks: &[Check],
-    initial_state: &State,
+    target: &'a str,
+    checks: &'a [Check],
+    initial_state: &'a State,
     allowed: bool,
     revision: String,
     valid_until: u64,
+}
+
+async fn record_decision(
+    database: &Database,
+    native: &Native,
+    audit: DecisionAudit<'_>,
 ) -> Result<proto::PlatformDecision, Status> {
+    let DecisionAudit {
+        peer,
+        context,
+        operation_id,
+        platform_action,
+        resources,
+        target,
+        checks,
+        initial_state,
+        allowed,
+        revision,
+        valid_until,
+    } = audit;
     let mut receipt = store::receipt(
         context,
         peer,
@@ -212,7 +229,10 @@ async fn record_decision(
     })
 }
 
-fn require_role(peer: &str, allowed_roles: &[&str]) -> Result<&'static registry::ServiceRegistration, Status> {
+fn require_role(
+    peer: &str,
+    allowed_roles: &[&str],
+) -> Result<&'static registry::ServiceRegistration, Status> {
     let registry = registry::configured()?;
     let service = registry
         .service(peer)
@@ -330,38 +350,47 @@ async fn authorize_direct_permission(
         .get()
         .await
         .map_err(|_| Status::unavailable("provider authorization database pool unavailable"))?;
-    let (human_id, principal_name) = match resolve_principal(&connection, request.principal.as_ref()).await {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
-            let decision = record_decision(
-                database,
-                native,
-                peer,
-                &context,
-                &request.operation_id,
-                platform_action,
-                vec![format!(
-                    "agents.provider/{}#{}",
-                    request.provider_resource_id, request.provider_account
-                )],
-                &format!(
-                    "{}:{}/{}",
-                    platform_action, request.namespace, request.resource_name
-                ),
-                &[],
-                state,
-                false,
-                String::new(),
-                state.now_ms,
-            )
-            .await?;
-            return Ok(denied_response(decision, error.message()));
-        }
-    };
+    let (human_id, principal_name) =
+        match resolve_principal(&connection, request.principal.as_ref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
+                let decision = record_decision(
+                    database,
+                    native,
+                    DecisionAudit {
+                        peer,
+                        context: &context,
+                        operation_id: &request.operation_id,
+                        platform_action,
+                        resources: vec![format!(
+                            "agents.provider/{}#{}",
+                            request.provider_resource_id, request.provider_account
+                        )],
+                        target: &format!(
+                            "{}:{}/{}",
+                            platform_action, request.namespace, request.resource_name
+                        ),
+                        checks: &[],
+                        initial_state: state,
+                        allowed: false,
+                        revision: String::new(),
+                        valid_until: state.now_ms,
+                    },
+                )
+                .await?;
+                return Ok(denied_response(decision, error.message()));
+            }
+        };
     let checks = provider_checks(&request.provider_resource_id, &human_id, &[permission])?;
     let (allowed, revision) = native.check(&checks).await?;
-    let context = audit_context(Some(&human_id), peer, &request.operation_id, "", state.now_ms);
+    let context = audit_context(
+        Some(&human_id),
+        peer,
+        &request.operation_id,
+        "",
+        state.now_ms,
+    );
     let valid_until = state.now_ms + 30_000;
     let target = serde_json::to_string(&(
         platform_action,
@@ -375,20 +404,22 @@ async fn authorize_direct_permission(
     let decision = record_decision(
         database,
         native,
-        peer,
-        &context,
-        &request.operation_id,
-        platform_action,
-        vec![format!(
-            "agents.provider/{}#{}",
-            request.provider_resource_id, request.provider_account
-        )],
-        &target,
-        &checks,
-        state,
-        allowed,
-        revision,
-        valid_until,
+        DecisionAudit {
+            peer,
+            context: &context,
+            operation_id: &request.operation_id,
+            platform_action,
+            resources: vec![format!(
+                "agents.provider/{}#{}",
+                request.provider_resource_id, request.provider_account
+            )],
+            target: &target,
+            checks: &checks,
+            initial_state: state,
+            allowed,
+            revision,
+            valid_until,
+        },
     )
     .await?;
     if !allowed {
@@ -452,38 +483,41 @@ async fn authorize_swarm_admission(
         .get()
         .await
         .map_err(|_| Status::unavailable("provider authorization database pool unavailable"))?;
-    let (human_id, principal_name) = match resolve_principal(&connection, request.principal.as_ref()).await {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
-            let decision = record_decision(
-                database,
-                native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.swarm.create",
-                request
-                    .swarm_scopes
-                    .iter()
-                    .map(|scope| {
-                        format!(
-                            "agents.provider/{}#{}",
-                            scope.provider_resource_id, scope.provider_account
-                        )
-                    })
-                    .collect(),
-                &format!("swarm:{}/{}", request.namespace, request.resource_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                state.now_ms,
-            )
-            .await?;
-            return Ok(denied_response(decision, error.message()));
-        }
-    };
+    let (human_id, principal_name) =
+        match resolve_principal(&connection, request.principal.as_ref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
+                let decision = record_decision(
+                    database,
+                    native,
+                    DecisionAudit {
+                        peer,
+                        context: &context,
+                        operation_id: &request.operation_id,
+                        platform_action: "agents.provider.swarm.create",
+                        resources: request
+                            .swarm_scopes
+                            .iter()
+                            .map(|scope| {
+                                format!(
+                                    "agents.provider/{}#{}",
+                                    scope.provider_resource_id, scope.provider_account
+                                )
+                            })
+                            .collect(),
+                        target: &format!("swarm:{}/{}", request.namespace, request.resource_uid),
+                        checks: &[],
+                        initial_state: state,
+                        allowed: false,
+                        revision: String::new(),
+                        valid_until: state.now_ms,
+                    },
+                )
+                .await?;
+                return Ok(denied_response(decision, error.message()));
+            }
+        };
     let mut checks = vec![Check::new("platform", "lab", "admit", "human", &human_id)];
     for scope in &request.swarm_scopes {
         checks.push(Check::new(
@@ -522,21 +556,29 @@ async fn authorize_swarm_admission(
     ))
     .map_err(|_| Status::invalid_argument("invalid swarm audit binding"))?;
     if !allowed {
-        let context = audit_context(Some(&human_id), peer, &request.operation_id, "", state.now_ms);
+        let context = audit_context(
+            Some(&human_id),
+            peer,
+            &request.operation_id,
+            "",
+            state.now_ms,
+        );
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            "agents.provider.swarm.create",
-            resources,
-            &target,
-            &checks,
-            state,
-            false,
-            revision,
-            state.now_ms,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: "agents.provider.swarm.create",
+                resources,
+                target: &target,
+                checks: &checks,
+                initial_state: state,
+                allowed: false,
+                revision,
+                valid_until: state.now_ms,
+            },
         )
         .await?;
         return Ok(denied_response(
@@ -553,72 +595,74 @@ async fn authorize_swarm_admission(
     let allowed_actions = store::encode(&vec![
         "create", "add", "model", "restart", "resume", "delegate", "launch", "board", "update",
     ])?;
-    let tx = connection.transaction().await.map_err(sql_error)?;
     let mut primary_grant_id = String::new();
-    for (index, scope) in request.swarm_scopes.iter().enumerate() {
-        let grant_id = Uuid::new_v4();
-        let scope_operation_id = if index == 0 {
-            operation_uuid
-        } else {
-            Uuid::new_v4()
-        };
-        let mut agents = scope.allowed_agents.clone();
-        agents.sort();
-        agents.dedup();
-        let mut models = scope.allowed_models.clone();
-        models.sort();
-        models.dedup();
-        let existing = tx
-            .query_opt(
-                "SELECT id,issuer_human_id,expires_at_ms,revoked,recovery_generation FROM ofz.agent_provider_grants WHERE subject_kind='swarm' AND namespace=$1 AND resource_uid=$2 AND provider_resource_id=$3 AND provider_account=$4",
-                &[
-                    &request.namespace,
-                    &request.resource_uid,
-                    &scope.provider_resource_id,
-                    &scope.provider_account,
-                ],
-            )
-            .await
-            .map_err(sql_error)?;
-        let effective_id = if let Some(row) = existing {
-            if row.get::<_, String>(1) != human_id
-                || row.get::<_, bool>(3)
-                || row.get::<_, i64>(4) as u64 != state.recovery_generation
-            {
-                return Err(Status::permission_denied(
-                    "conflicting or revoked Swarm provider grant already exists",
-                ));
+    if !request.dry_run {
+        let tx = connection.transaction().await.map_err(sql_error)?;
+        for (index, scope) in request.swarm_scopes.iter().enumerate() {
+            let grant_id = Uuid::new_v4();
+            let scope_operation_id = if index == 0 {
+                operation_uuid
+            } else {
+                Uuid::new_v4()
+            };
+            let mut agents = scope.allowed_agents.clone();
+            agents.sort();
+            agents.dedup();
+            let mut models = scope.allowed_models.clone();
+            models.sort();
+            models.dedup();
+            let existing = tx
+                .query_opt(
+                    "SELECT id,issuer_human_id,expires_at_ms,revoked,recovery_generation FROM ofz.agent_provider_grants WHERE subject_kind='swarm' AND namespace=$1 AND resource_uid=$2 AND provider_resource_id=$3 AND provider_account=$4",
+                    &[
+                        &request.namespace,
+                        &request.resource_uid,
+                        &scope.provider_resource_id,
+                        &scope.provider_account,
+                    ],
+                )
+                .await
+                .map_err(sql_error)?;
+            let effective_id = if let Some(row) = existing {
+                if row.get::<_, String>(1) != human_id
+                    || row.get::<_, bool>(3)
+                    || row.get::<_, i64>(4) as u64 != state.recovery_generation
+                {
+                    return Err(Status::permission_denied(
+                        "conflicting or revoked Swarm provider grant already exists",
+                    ));
+                }
+                row.get::<_, Uuid>(0)
+            } else {
+                tx.execute(
+                    "INSERT INTO ofz.agent_provider_grants(id,operation_id,subject_kind,namespace,resource_name,resource_uid,issuer_human_id,originating_principal,provider_resource_id,provider_account,allowed_agents,allowed_models,allowed_actions,expires_at_ms,recovery_generation) VALUES($1,$2,'swarm',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+                    &[
+                        &grant_id,
+                        &scope_operation_id,
+                        &request.namespace,
+                        &request.resource_name,
+                        &request.resource_uid,
+                        &human_id,
+                        &principal_name,
+                        &scope.provider_resource_id,
+                        &scope.provider_account,
+                        &store::encode(&agents)?,
+                        &store::encode(&models)?,
+                        &allowed_actions,
+                        &(expires_at_ms as i64),
+                        &(state.recovery_generation as i64),
+                    ],
+                )
+                .await
+                .map_err(sql_error)?;
+                grant_id
+            };
+            if index == 0 {
+                primary_grant_id = effective_id.to_string();
             }
-            row.get::<_, Uuid>(0)
-        } else {
-            tx.execute(
-                "INSERT INTO ofz.agent_provider_grants(id,operation_id,subject_kind,namespace,resource_name,resource_uid,issuer_human_id,originating_principal,provider_resource_id,provider_account,allowed_agents,allowed_models,allowed_actions,expires_at_ms,recovery_generation) VALUES($1,$2,'swarm',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
-                &[
-                    &grant_id,
-                    &scope_operation_id,
-                    &request.namespace,
-                    &request.resource_name,
-                    &request.resource_uid,
-                    &human_id,
-                    &principal_name,
-                    &scope.provider_resource_id,
-                    &scope.provider_account,
-                    &store::encode(&agents)?,
-                    &store::encode(&models)?,
-                    &allowed_actions,
-                    &(expires_at_ms as i64),
-                    &(state.recovery_generation as i64),
-                ],
-            )
-            .await
-            .map_err(sql_error)?;
-            grant_id
-        };
-        if index == 0 {
-            primary_grant_id = effective_id.to_string();
         }
+        tx.commit().await.map_err(sql_error)?;
     }
-    tx.commit().await.map_err(sql_error)?;
     let context = audit_context(
         Some(&human_id),
         peer,
@@ -629,17 +673,19 @@ async fn authorize_swarm_admission(
     let decision = record_decision(
         database,
         native,
-        peer,
-        &context,
-        &request.operation_id,
-        "agents.provider.swarm.create",
-        resources,
-        &target,
-        &checks,
-        state,
-        true,
-        revision,
-        expires_at_ms,
+        DecisionAudit {
+            peer,
+            context: &context,
+            operation_id: &request.operation_id,
+            platform_action: "agents.provider.swarm.create",
+            resources,
+            target: &target,
+            checks: &checks,
+            initial_state: state,
+            allowed: true,
+            revision,
+            valid_until: expires_at_ms,
+        },
     )
     .await?;
     Ok(proto::AuthorizeAgentProviderResponse {
@@ -700,20 +746,25 @@ async fn authorize_run_admission(
                 let decision = record_decision(
                     database,
                     native,
-                    peer,
-                    &context,
-                    &request.operation_id,
-                    "agents.provider.swarm.run.admit",
-                    resources,
-                    &format!("run:{}/{}", request.namespace, request.resource_uid),
-                    &[],
-                    state,
-                    false,
-                    String::new(),
-                    state.now_ms,
+                    DecisionAudit {
+                        peer,
+                        context: &context,
+                        operation_id: &request.operation_id,
+                        platform_action: "agents.provider.swarm.run.admit",
+                        resources,
+                        target: &format!("run:{}/{}", request.namespace, request.resource_uid),
+                        checks: &[],
+                        initial_state: state,
+                        allowed: false,
+                        revision: String::new(),
+                        valid_until: state.now_ms,
+                    },
                 )
                 .await?;
-                return Ok(denied_response(decision, "malformed Swarm provider lease id"));
+                return Ok(denied_response(
+                    decision,
+                    "malformed Swarm provider lease id",
+                ));
             }
         };
         let tx = connection.transaction().await.map_err(sql_error)?;
@@ -730,20 +781,25 @@ async fn authorize_run_admission(
             let decision = record_decision(
                 database,
                 native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.swarm.run.admit",
-                resources,
-                &format!("run:{}/{}", request.namespace, request.resource_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                state.now_ms,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.swarm.run.admit",
+                    resources,
+                    target: &format!("run:{}/{}", request.namespace, request.resource_uid),
+                    checks: &[],
+                    initial_state: state,
+                    allowed: false,
+                    revision: String::new(),
+                    valid_until: state.now_ms,
+                },
             )
             .await?;
-            return Ok(denied_response(decision, "unknown or absent Swarm provider lease"));
+            return Ok(denied_response(
+                decision,
+                "unknown or absent Swarm provider lease",
+            ));
         };
         let grant_id: Uuid = row.get(0);
         let issuer_human_id: String = row.get(14);
@@ -762,7 +818,9 @@ async fn authorize_run_admission(
             || row.get::<_, String>(8) != request.provider_resource_id
             || row.get::<_, String>(9) != request.provider_account
             || row.get::<_, String>(10) != request.model
-            || !allowed_agents.iter().any(|agent| agent == &request.agent_ref)
+            || !allowed_agents
+                .iter()
+                .any(|agent| agent == &request.agent_ref)
             || !model_permitted(&allowed_models, &request.model);
         let stale_or_revoked = row.get::<_, bool>(13)
             || row.get::<_, bool>(17)
@@ -787,17 +845,19 @@ async fn authorize_run_admission(
             let decision = record_decision(
                 database,
                 native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.swarm.run.admit",
-                resources,
-                &format!("run:{}/{}", request.namespace, request.resource_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                effective_expiry,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.swarm.run.admit",
+                    resources,
+                    target: &format!("run:{}/{}", request.namespace, request.resource_uid),
+                    checks: &[],
+                    initial_state: state,
+                    allowed: false,
+                    revision: String::new(),
+                    valid_until: effective_expiry,
+                },
             )
             .await?;
             return Ok(denied_response(decision, reason));
@@ -820,17 +880,19 @@ async fn authorize_run_admission(
             let decision = record_decision(
                 database,
                 native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.swarm.run.admit",
-                resources,
-                &format!("run:{}/{}", request.namespace, request.resource_uid),
-                &checks,
-                state,
-                false,
-                revision,
-                effective_expiry,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.swarm.run.admit",
+                    resources,
+                    target: &format!("run:{}/{}", request.namespace, request.resource_uid),
+                    checks: &checks,
+                    initial_state: state,
+                    allowed: false,
+                    revision,
+                    valid_until: effective_expiry,
+                },
             )
             .await?;
             return Ok(denied_response(
@@ -838,15 +900,19 @@ async fn authorize_run_admission(
                 "Swarm issuer no longer holds provider use and delegate authority",
             ));
         }
-        if bound_run_uid.is_empty() {
-            tx.execute(
-                "UPDATE ofz.agent_provider_leases SET run_uid=$2, bound_at_ms=ofz.now_ms() WHERE id=$1 AND run_uid=''",
-                &[&lease_uuid, &request.resource_uid],
-            )
-            .await
-            .map_err(sql_error)?;
+        if request.dry_run {
+            tx.rollback().await.map_err(sql_error)?;
+        } else {
+            if bound_run_uid.is_empty() {
+                tx.execute(
+                    "UPDATE ofz.agent_provider_leases SET run_uid=$2, bound_at_ms=ofz.now_ms() WHERE id=$1 AND run_uid=''",
+                    &[&lease_uuid, &request.resource_uid],
+                )
+                .await
+                .map_err(sql_error)?;
+            }
+            tx.commit().await.map_err(sql_error)?;
         }
-        tx.commit().await.map_err(sql_error)?;
         let context = audit_context(
             Some(&issuer_human_id),
             peer,
@@ -869,17 +935,19 @@ async fn authorize_run_admission(
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            "agents.provider.swarm.run.admit",
-            resources,
-            &target,
-            &checks,
-            state,
-            true,
-            revision,
-            effective_expiry,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: "agents.provider.swarm.run.admit",
+                resources,
+                target: &target,
+                checks: &checks,
+                initial_state: state,
+                allowed: true,
+                revision,
+                valid_until: effective_expiry,
+            },
         )
         .await?;
         return Ok(proto::AuthorizeAgentProviderResponse {
@@ -893,29 +961,32 @@ async fn authorize_run_admission(
     }
 
     // Standalone AgentRun CREATE: verified human principal required (never controller SA!).
-    let (human_id, principal_name) = match resolve_principal(&connection, request.principal.as_ref()).await {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
-            let decision = record_decision(
-                database,
-                native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.run.create",
-                resources,
-                &format!("run:{}/{}", request.namespace, request.resource_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                state.now_ms,
-            )
-            .await?;
-            return Ok(denied_response(decision, error.message()));
-        }
-    };
+    let (human_id, principal_name) =
+        match resolve_principal(&connection, request.principal.as_ref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let context = audit_context(None, peer, &request.operation_id, "", state.now_ms);
+                let decision = record_decision(
+                    database,
+                    native,
+                    DecisionAudit {
+                        peer,
+                        context: &context,
+                        operation_id: &request.operation_id,
+                        platform_action: "agents.provider.run.create",
+                        resources,
+                        target: &format!("run:{}/{}", request.namespace, request.resource_uid),
+                        checks: &[],
+                        initial_state: state,
+                        allowed: false,
+                        revision: String::new(),
+                        valid_until: state.now_ms,
+                    },
+                )
+                .await?;
+                return Ok(denied_response(decision, error.message()));
+            }
+        };
     let checks = provider_checks(&request.provider_resource_id, &human_id, &["use"])?;
     let (allowed, revision) = native.check(&checks).await?;
     let target = serde_json::to_string(&(
@@ -931,21 +1002,29 @@ async fn authorize_run_admission(
     ))
     .map_err(|_| Status::invalid_argument("invalid audit binding"))?;
     if !allowed {
-        let context = audit_context(Some(&human_id), peer, &request.operation_id, "", state.now_ms);
+        let context = audit_context(
+            Some(&human_id),
+            peer,
+            &request.operation_id,
+            "",
+            state.now_ms,
+        );
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            "agents.provider.run.create",
-            resources,
-            &target,
-            &checks,
-            state,
-            false,
-            revision,
-            state.now_ms,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: "agents.provider.run.create",
+                resources,
+                target: &target,
+                checks: &checks,
+                initial_state: state,
+                allowed: false,
+                revision,
+                valid_until: state.now_ms,
+            },
         )
         .await?;
         return Ok(denied_response(
@@ -953,7 +1032,11 @@ async fn authorize_run_admission(
             "originating principal lacks provider use permission",
         ));
     }
-    let ttl_ms = clamp_ttl_ms(request.ttl_seconds, DEFAULT_RUN_GRANT_TTL_MS, MAX_GRANT_TTL_MS);
+    let ttl_ms = clamp_ttl_ms(
+        request.ttl_seconds,
+        DEFAULT_RUN_GRANT_TTL_MS,
+        MAX_GRANT_TTL_MS,
+    );
     let expires_at_ms = state.now_ms + ttl_ms;
     let allowed_agents = store::encode(&vec![request.agent_ref.clone()])?;
     let allowed_models = if request.model.is_empty() {
@@ -962,55 +1045,59 @@ async fn authorize_run_admission(
         store::encode(&vec![request.model.clone()])?
     };
     let allowed_actions = store::encode(&vec!["create", "launch"])?;
-    let existing = connection
-        .query_opt(
-            "SELECT id,issuer_human_id,expires_at_ms,revoked,recovery_generation FROM ofz.agent_provider_grants WHERE subject_kind='agent_run' AND namespace=$1 AND resource_uid=$2 AND provider_resource_id=$3 AND provider_account=$4",
-            &[
-                &request.namespace,
-                &request.resource_uid,
-                &request.provider_resource_id,
-                &request.provider_account,
-            ],
-        )
-        .await
-        .map_err(sql_error)?;
-    let grant_id = if let Some(row) = existing {
-        if row.get::<_, String>(1) != human_id
-            || row.get::<_, bool>(3)
-            || row.get::<_, i64>(4) as u64 != state.recovery_generation
-        {
-            return Err(Status::permission_denied(
-                "conflicting or revoked AgentRun provider grant already exists",
-            ));
-        }
-        row.get::<_, Uuid>(0)
+    let grant_id_str = if request.dry_run {
+        String::new()
     } else {
-        let grant_id = Uuid::new_v4();
-        connection
-            .execute(
-                "INSERT INTO ofz.agent_provider_grants(id,operation_id,subject_kind,namespace,resource_name,resource_uid,issuer_human_id,originating_principal,provider_resource_id,provider_account,allowed_agents,allowed_models,allowed_actions,expires_at_ms,recovery_generation) VALUES($1,$2,'agent_run',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+        let existing = connection
+            .query_opt(
+                "SELECT id,issuer_human_id,expires_at_ms,revoked,recovery_generation FROM ofz.agent_provider_grants WHERE subject_kind='agent_run' AND namespace=$1 AND resource_uid=$2 AND provider_resource_id=$3 AND provider_account=$4",
                 &[
-                    &grant_id,
-                    &operation_uuid,
                     &request.namespace,
-                    &request.resource_name,
                     &request.resource_uid,
-                    &human_id,
-                    &principal_name,
                     &request.provider_resource_id,
                     &request.provider_account,
-                    &allowed_agents,
-                    &allowed_models,
-                    &allowed_actions,
-                    &(expires_at_ms as i64),
-                    &(state.recovery_generation as i64),
                 ],
             )
             .await
             .map_err(sql_error)?;
-        grant_id
+        let grant_id = if let Some(row) = existing {
+            if row.get::<_, String>(1) != human_id
+                || row.get::<_, bool>(3)
+                || row.get::<_, i64>(4) as u64 != state.recovery_generation
+            {
+                return Err(Status::permission_denied(
+                    "conflicting or revoked AgentRun provider grant already exists",
+                ));
+            }
+            row.get::<_, Uuid>(0)
+        } else {
+            let grant_id = Uuid::new_v4();
+            connection
+                .execute(
+                    "INSERT INTO ofz.agent_provider_grants(id,operation_id,subject_kind,namespace,resource_name,resource_uid,issuer_human_id,originating_principal,provider_resource_id,provider_account,allowed_agents,allowed_models,allowed_actions,expires_at_ms,recovery_generation) VALUES($1,$2,'agent_run',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+                    &[
+                        &grant_id,
+                        &operation_uuid,
+                        &request.namespace,
+                        &request.resource_name,
+                        &request.resource_uid,
+                        &human_id,
+                        &principal_name,
+                        &request.provider_resource_id,
+                        &request.provider_account,
+                        &allowed_agents,
+                        &allowed_models,
+                        &allowed_actions,
+                        &(expires_at_ms as i64),
+                        &(state.recovery_generation as i64),
+                    ],
+                )
+                .await
+                .map_err(sql_error)?;
+            grant_id
+        };
+        grant_id.to_string()
     };
-    let grant_id_str = grant_id.to_string();
     let context = audit_context(
         Some(&human_id),
         peer,
@@ -1021,17 +1108,19 @@ async fn authorize_run_admission(
     let decision = record_decision(
         database,
         native,
-        peer,
-        &context,
-        &request.operation_id,
-        "agents.provider.run.create",
-        resources,
-        &target,
-        &checks,
-        state,
-        true,
-        revision,
-        expires_at_ms,
+        DecisionAudit {
+            peer,
+            context: &context,
+            operation_id: &request.operation_id,
+            platform_action: "agents.provider.run.create",
+            resources,
+            target: &target,
+            checks: &checks,
+            initial_state: state,
+            allowed: true,
+            revision,
+            valid_until: expires_at_ms,
+        },
     )
     .await?;
     Ok(proto::AuthorizeAgentProviderResponse {
@@ -1059,7 +1148,9 @@ async fn authorize_swarm_action(
         action,
         "create" | "add" | "model" | "restart" | "resume" | "delegate" | "board" | "update"
     ) {
-        return Err(Status::invalid_argument("unsupported Swarm provider action"));
+        return Err(Status::invalid_argument(
+            "unsupported Swarm provider action",
+        ));
     }
     if is_controller && !matches!(action, "create" | "restart" | "resume") {
         return Err(Status::permission_denied(
@@ -1087,7 +1178,10 @@ async fn authorize_swarm_action(
             "member assignment, run name, run nonce and agentRef required to issue Swarm lease",
         ));
     }
-    let checks_scope = matches!(action, "create" | "add" | "model" | "restart" | "resume" | "delegate");
+    let checks_scope = matches!(
+        action,
+        "create" | "add" | "model" | "restart" | "resume" | "delegate"
+    );
     if checks_scope && !valid_token(&request.agent_ref, 253) {
         return Err(Status::invalid_argument(
             "agentRef required for provider-scoped Swarm action",
@@ -1119,17 +1213,19 @@ async fn authorize_swarm_action(
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            &format!("agents.provider.swarm.{action}"),
-            resources,
-            &format!("swarm:{}/{}", request.namespace, request.swarm_uid),
-            &[],
-            state,
-            false,
-            String::new(),
-            state.now_ms,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: &format!("agents.provider.swarm.{action}"),
+                resources,
+                target: &format!("swarm:{}/{}", request.namespace, request.swarm_uid),
+                checks: &[],
+                initial_state: state,
+                allowed: false,
+                revision: String::new(),
+                valid_until: state.now_ms,
+            },
         )
         .await?;
         return Ok(denied_response(
@@ -1163,17 +1259,19 @@ async fn authorize_swarm_action(
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            &format!("agents.provider.swarm.{action}"),
-            resources,
-            &format!("swarm:{}/{}", request.namespace, request.swarm_uid),
-            &[],
-            state,
-            false,
-            String::new(),
-            grant_expires,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: &format!("agents.provider.swarm.{action}"),
+                resources,
+                target: &format!("swarm:{}/{}", request.namespace, request.swarm_uid),
+                checks: &[],
+                initial_state: state,
+                allowed: false,
+                revision: String::new(),
+                valid_until: grant_expires,
+            },
         )
         .await?;
         return Ok(denied_response(
@@ -1182,7 +1280,9 @@ async fn authorize_swarm_action(
         ));
     }
     if checks_scope
-        && (!allowed_agents.iter().any(|agent| agent == &request.agent_ref)
+        && (!allowed_agents
+            .iter()
+            .any(|agent| agent == &request.agent_ref)
             || !model_permitted(&allowed_models, &request.model))
     {
         let context = audit_context(
@@ -1195,20 +1295,22 @@ async fn authorize_swarm_action(
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            &format!("agents.provider.swarm.{action}"),
-            resources,
-            &format!(
-                "swarm:{}/{}:agent={}:model={}",
-                request.namespace, request.swarm_uid, request.agent_ref, request.model
-            ),
-            &[],
-            state,
-            false,
-            String::new(),
-            grant_expires,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: &format!("agents.provider.swarm.{action}"),
+                resources,
+                target: &format!(
+                    "swarm:{}/{}:agent={}:model={}",
+                    request.namespace, request.swarm_uid, request.agent_ref, request.model
+                ),
+                checks: &[],
+                initial_state: state,
+                allowed: false,
+                revision: String::new(),
+                valid_until: grant_expires,
+            },
         )
         .await?;
         return Ok(denied_response(
@@ -1240,17 +1342,22 @@ async fn authorize_swarm_action(
                         let decision = record_decision(
                             database,
                             native,
-                            peer,
-                            &context,
-                            &request.operation_id,
-                            &format!("agents.provider.swarm.{action}"),
-                            resources,
-                            &format!("swarm:{}/{}", request.namespace, request.swarm_uid),
-                            &[],
-                            state,
-                            false,
-                            String::new(),
-                            grant_expires,
+                            DecisionAudit {
+                                peer,
+                                context: &context,
+                                operation_id: &request.operation_id,
+                                platform_action: &format!("agents.provider.swarm.{action}"),
+                                resources,
+                                target: &format!(
+                                    "swarm:{}/{}",
+                                    request.namespace, request.swarm_uid
+                                ),
+                                checks: &[],
+                                initial_state: state,
+                                allowed: false,
+                                revision: String::new(),
+                                valid_until: grant_expires,
+                            },
                         )
                         .await?;
                         return Ok(denied_response(decision, error.message()));
@@ -1258,7 +1365,13 @@ async fn authorize_swarm_action(
                 };
             if actor_human_id != issuer_human_id {
                 // Only the Swarm's originating owner or an explicit provider administrator may manage it.
-                checks.push(Check::new("platform", "lab", "admit", "human", &actor_human_id));
+                checks.push(Check::new(
+                    "platform",
+                    "lab",
+                    "admit",
+                    "human",
+                    &actor_human_id,
+                ));
                 checks.push(Check::new(
                     "agents_provider",
                     &request.provider_resource_id,
@@ -1301,17 +1414,19 @@ async fn authorize_swarm_action(
                     let decision = record_decision(
                         database,
                         native,
-                        peer,
-                        &context,
-                        &request.operation_id,
-                        &format!("agents.provider.swarm.{action}"),
-                        resources,
-                        &format!("swarm:{}/{}", request.namespace, request.swarm_uid),
-                        &[],
-                        state,
-                        false,
-                        String::new(),
-                        grant_expires,
+                        DecisionAudit {
+                            peer,
+                            context: &context,
+                            operation_id: &request.operation_id,
+                            platform_action: &format!("agents.provider.swarm.{action}"),
+                            resources,
+                            target: &format!("swarm:{}/{}", request.namespace, request.swarm_uid),
+                            checks: &[],
+                            initial_state: state,
+                            allowed: false,
+                            revision: String::new(),
+                            valid_until: grant_expires,
+                        },
                     )
                     .await?;
                     return Ok(denied_response(
@@ -1320,7 +1435,10 @@ async fn authorize_swarm_action(
                     ));
                 }
             }
-            delegated_by = format!("member:{}:{}", request.actor_member_name, request.actor_run_uid);
+            delegated_by = format!(
+                "member:{}:{}",
+                request.actor_member_name, request.actor_run_uid
+            );
         } else {
             return Err(Status::unauthenticated(
                 "Swarm action requires a verified operator principal or active runner identity",
@@ -1359,17 +1477,19 @@ async fn authorize_swarm_action(
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            &format!("agents.provider.swarm.{action}"),
-            resources,
-            &target,
-            &checks,
-            state,
-            false,
-            revision,
-            grant_expires,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: &format!("agents.provider.swarm.{action}"),
+                resources,
+                target: &target,
+                checks: &checks,
+                initial_state: state,
+                allowed: false,
+                revision,
+                valid_until: grant_expires,
+            },
         )
         .await?;
         return Ok(denied_response(
@@ -1387,33 +1507,35 @@ async fn authorize_swarm_action(
             MAX_MEMBER_LEASE_TTL_MS,
         );
         effective_expiry = (state.now_ms + lease_ttl).min(grant_expires);
-        let lease_uuid = Uuid::new_v4();
-        connection
-            .execute(
-                "INSERT INTO ofz.agent_provider_leases(id,grant_id,operation_id,lease_kind,namespace,swarm_uid,member_name,run_name,run_uid,run_nonce,attempt,agent_ref,provider_resource_id,provider_account,model,action,delegated_by,expires_at_ms,recovery_generation) VALUES($1,$2,$3,'swarm_member',$4,$5,$6,$7,'',$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
-                &[
-                    &lease_uuid,
-                    &grant_id,
-                    &operation_uuid,
-                    &request.namespace,
-                    &request.swarm_uid,
-                    &request.member_name,
-                    &request.run_name,
-                    &request.run_nonce,
-                    &(request.attempt as i32),
-                    &request.agent_ref,
-                    &request.provider_resource_id,
-                    &request.provider_account,
-                    &request.model,
-                    &action,
-                    &delegated_by,
-                    &(effective_expiry as i64),
-                    &(state.recovery_generation as i64),
-                ],
-            )
-            .await
-            .map_err(sql_error)?;
-        lease_id_str = lease_uuid.to_string();
+        if !request.dry_run {
+            let lease_uuid = Uuid::new_v4();
+            connection
+                .execute(
+                    "INSERT INTO ofz.agent_provider_leases(id,grant_id,operation_id,lease_kind,namespace,swarm_uid,member_name,run_name,run_uid,run_nonce,attempt,agent_ref,provider_resource_id,provider_account,model,action,delegated_by,expires_at_ms,recovery_generation) VALUES($1,$2,$3,'swarm_member',$4,$5,$6,$7,'',$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+                    &[
+                        &lease_uuid,
+                        &grant_id,
+                        &operation_uuid,
+                        &request.namespace,
+                        &request.swarm_uid,
+                        &request.member_name,
+                        &request.run_name,
+                        &request.run_nonce,
+                        &(request.attempt as i32),
+                        &request.agent_ref,
+                        &request.provider_resource_id,
+                        &request.provider_account,
+                        &request.model,
+                        &action,
+                        &delegated_by,
+                        &(effective_expiry as i64),
+                        &(state.recovery_generation as i64),
+                    ],
+                )
+                .await
+                .map_err(sql_error)?;
+            lease_id_str = lease_uuid.to_string();
+        }
     }
 
     let context = audit_context(
@@ -1426,17 +1548,19 @@ async fn authorize_swarm_action(
     let decision = record_decision(
         database,
         native,
-        peer,
-        &context,
-        &request.operation_id,
-        &format!("agents.provider.swarm.{action}"),
-        resources,
-        &target,
-        &checks,
-        state,
-        true,
-        revision,
-        effective_expiry,
+        DecisionAudit {
+            peer,
+            context: &context,
+            operation_id: &request.operation_id,
+            platform_action: &format!("agents.provider.swarm.{action}"),
+            resources,
+            target: &target,
+            checks: &checks,
+            initial_state: state,
+            allowed: true,
+            revision,
+            valid_until: effective_expiry,
+        },
     )
     .await?;
     Ok(proto::AuthorizeAgentProviderResponse {
@@ -1503,20 +1627,25 @@ async fn authorize_launch_recheck(
                 let decision = record_decision(
                     database,
                     native,
-                    peer,
-                    &context,
-                    &request.operation_id,
-                    "agents.provider.launch",
-                    resources,
-                    &format!("launch:{}/{}", request.namespace, request.run_uid),
-                    &[],
-                    state,
-                    false,
-                    String::new(),
-                    state.now_ms,
+                    DecisionAudit {
+                        peer,
+                        context: &context,
+                        operation_id: &request.operation_id,
+                        platform_action: "agents.provider.launch",
+                        resources,
+                        target: &format!("launch:{}/{}", request.namespace, request.run_uid),
+                        checks: &[],
+                        initial_state: state,
+                        allowed: false,
+                        revision: String::new(),
+                        valid_until: state.now_ms,
+                    },
                 )
                 .await?;
-                return Ok(denied_response(decision, "malformed Swarm provider lease id"));
+                return Ok(denied_response(
+                    decision,
+                    "malformed Swarm provider lease id",
+                ));
             }
         };
         let row = connection
@@ -1531,17 +1660,19 @@ async fn authorize_launch_recheck(
             let decision = record_decision(
                 database,
                 native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.launch",
-                resources,
-                &format!("launch:{}/{}", request.namespace, request.run_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                state.now_ms,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.launch",
+                    resources,
+                    target: &format!("launch:{}/{}", request.namespace, request.run_uid),
+                    checks: &[],
+                    initial_state: state,
+                    allowed: false,
+                    revision: String::new(),
+                    valid_until: state.now_ms,
+                },
             )
             .await?;
             return Ok(denied_response(decision, "Swarm member lease not found"));
@@ -1566,7 +1697,9 @@ async fn authorize_launch_recheck(
             && row.get::<_, i64>(12) as u64 == state.recovery_generation
             && row.get::<_, i64>(16) as u64 == state.recovery_generation
             && effective > state.now_ms
-            && allowed_agents.iter().any(|agent| agent == &request.agent_ref)
+            && allowed_agents
+                .iter()
+                .any(|agent| agent == &request.agent_ref)
             && model_permitted(&allowed_models, &request.model);
         if !valid {
             let grant_id: Uuid = row.get(0);
@@ -1581,17 +1714,19 @@ async fn authorize_launch_recheck(
             let decision = record_decision(
                 database,
                 native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.launch",
-                resources,
-                &format!("launch:{}/{}", request.namespace, request.run_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                effective,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.launch",
+                    resources,
+                    target: &format!("launch:{}/{}", request.namespace, request.run_uid),
+                    checks: &[],
+                    initial_state: state,
+                    allowed: false,
+                    revision: String::new(),
+                    valid_until: effective,
+                },
             )
             .await?;
             return Ok(denied_response(
@@ -1624,17 +1759,19 @@ async fn authorize_launch_recheck(
             let decision = record_decision(
                 database,
                 native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.launch",
-                resources,
-                &format!("launch:{}/{}", request.namespace, request.run_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                state.now_ms,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.launch",
+                    resources,
+                    target: &format!("launch:{}/{}", request.namespace, request.run_uid),
+                    checks: &[],
+                    initial_state: state,
+                    allowed: false,
+                    revision: String::new(),
+                    valid_until: state.now_ms,
+                },
             )
             .await?;
             return Ok(denied_response(
@@ -1649,7 +1786,9 @@ async fn authorize_launch_recheck(
             && !row.get::<_, bool>(7)
             && row.get::<_, i64>(6) as u64 == state.recovery_generation
             && grant_expires > state.now_ms
-            && allowed_agents.iter().any(|agent| agent == &request.agent_ref)
+            && allowed_agents
+                .iter()
+                .any(|agent| agent == &request.agent_ref)
             && model_permitted(&allowed_models, &request.model);
         if !valid {
             let grant_id: Uuid = row.get(0);
@@ -1664,17 +1803,19 @@ async fn authorize_launch_recheck(
             let decision = record_decision(
                 database,
                 native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.launch",
-                resources,
-                &format!("launch:{}/{}", request.namespace, request.run_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                grant_expires,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.launch",
+                    resources,
+                    target: &format!("launch:{}/{}", request.namespace, request.run_uid),
+                    checks: &[],
+                    initial_state: state,
+                    allowed: false,
+                    revision: String::new(),
+                    valid_until: grant_expires,
+                },
             )
             .await?;
             return Ok(denied_response(
@@ -1722,17 +1863,19 @@ async fn authorize_launch_recheck(
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            "agents.provider.launch",
-            resources,
-            &target,
-            &checks,
-            state,
-            false,
-            revision,
-            parent_expires,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: "agents.provider.launch",
+                resources,
+                target: &target,
+                checks: &checks,
+                initial_state: state,
+                allowed: false,
+                revision,
+                valid_until: parent_expires,
+            },
         )
         .await?;
         return Ok(denied_response(
@@ -1742,32 +1885,37 @@ async fn authorize_launch_recheck(
     }
 
     let receipt_expires = (state.now_ms + LAUNCH_RECEIPT_TTL_MS).min(parent_expires);
-    let receipt_uuid = Uuid::new_v4();
-    connection
-        .execute(
-            "INSERT INTO ofz.agent_provider_leases(id,grant_id,operation_id,lease_kind,namespace,swarm_uid,member_name,run_name,run_uid,run_nonce,attempt,agent_ref,provider_resource_id,provider_account,model,action,delegated_by,expires_at_ms,recovery_generation,bound_at_ms) VALUES($1,$2,$3,'launch_receipt',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'launch',$15,$16,$17,ofz.now_ms())",
-            &[
-                &receipt_uuid,
-                &grant_id,
-                &operation_uuid,
-                &request.namespace,
-                &request.swarm_uid,
-                &request.member_name,
-                &request.run_name,
-                &request.run_uid,
-                &request.run_nonce,
-                &(request.attempt as i32),
-                &request.agent_ref,
-                &request.provider_resource_id,
-                &request.provider_account,
-                &request.model,
-                &delegated_by,
-                &(receipt_expires as i64),
-                &(state.recovery_generation as i64),
-            ],
-        )
-        .await
-        .map_err(sql_error)?;
+    let receipt_id_str = if request.dry_run {
+        String::new()
+    } else {
+        let receipt_uuid = Uuid::new_v4();
+        connection
+            .execute(
+                "INSERT INTO ofz.agent_provider_leases(id,grant_id,operation_id,lease_kind,namespace,swarm_uid,member_name,run_name,run_uid,run_nonce,attempt,agent_ref,provider_resource_id,provider_account,model,action,delegated_by,expires_at_ms,recovery_generation,bound_at_ms) VALUES($1,$2,$3,'launch_receipt',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'launch',$15,$16,$17,ofz.now_ms())",
+                &[
+                    &receipt_uuid,
+                    &grant_id,
+                    &operation_uuid,
+                    &request.namespace,
+                    &request.swarm_uid,
+                    &request.member_name,
+                    &request.run_name,
+                    &request.run_uid,
+                    &request.run_nonce,
+                    &(request.attempt as i32),
+                    &request.agent_ref,
+                    &request.provider_resource_id,
+                    &request.provider_account,
+                    &request.model,
+                    &delegated_by,
+                    &(receipt_expires as i64),
+                    &(state.recovery_generation as i64),
+                ],
+            )
+            .await
+            .map_err(sql_error)?;
+        receipt_uuid.to_string()
+    };
     let context = audit_context(
         Some(&issuer_human_id),
         peer,
@@ -1778,23 +1926,25 @@ async fn authorize_launch_recheck(
     let decision = record_decision(
         database,
         native,
-        peer,
-        &context,
-        &request.operation_id,
-        "agents.provider.launch",
-        resources,
-        &target,
-        &checks,
-        state,
-        true,
-        revision,
-        receipt_expires,
+        DecisionAudit {
+            peer,
+            context: &context,
+            operation_id: &request.operation_id,
+            platform_action: "agents.provider.launch",
+            resources,
+            target: &target,
+            checks: &checks,
+            initial_state: state,
+            allowed: true,
+            revision,
+            valid_until: receipt_expires,
+        },
     )
     .await?;
     Ok(proto::AuthorizeAgentProviderResponse {
         decision: Some(decision),
         grant_id: grant_id_str,
-        lease_id: receipt_uuid.to_string(),
+        lease_id: receipt_id_str,
         issuer_human_id,
         expires_at_unix_ms: receipt_expires,
         reason: String::new(),
@@ -1833,17 +1983,19 @@ async fn authorize_job_admission(
             let decision = record_decision(
                 database,
                 native,
-                peer,
-                &context,
-                &request.operation_id,
-                "agents.provider.job.admit",
-                resources,
-                &format!("job:{}/{}", request.namespace, request.run_uid),
-                &[],
-                state,
-                false,
-                String::new(),
-                state.now_ms,
+                DecisionAudit {
+                    peer,
+                    context: &context,
+                    operation_id: &request.operation_id,
+                    platform_action: "agents.provider.job.admit",
+                    resources,
+                    target: &format!("job:{}/{}", request.namespace, request.run_uid),
+                    checks: &[],
+                    initial_state: state,
+                    allowed: false,
+                    revision: String::new(),
+                    valid_until: state.now_ms,
+                },
             )
             .await?;
             return Ok(denied_response(decision, "malformed launch receipt id"));
@@ -1866,20 +2018,25 @@ async fn authorize_job_admission(
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            "agents.provider.job.admit",
-            resources,
-            &format!("job:{}/{}", request.namespace, request.run_uid),
-            &[],
-            state,
-            false,
-            String::new(),
-            state.now_ms,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: "agents.provider.job.admit",
+                resources,
+                target: &format!("job:{}/{}", request.namespace, request.run_uid),
+                checks: &[],
+                initial_state: state,
+                allowed: false,
+                revision: String::new(),
+                valid_until: state.now_ms,
+            },
         )
         .await?;
-        return Ok(denied_response(decision, "unknown or absent launch receipt"));
+        return Ok(denied_response(
+            decision,
+            "unknown or absent launch receipt",
+        ));
     };
     let grant_id: Uuid = row.get(0);
     let grant_id_str = grant_id.to_string();
@@ -1913,17 +2070,19 @@ async fn authorize_job_admission(
         let decision = record_decision(
             database,
             native,
-            peer,
-            &context,
-            &request.operation_id,
-            "agents.provider.job.admit",
-            resources,
-            &format!("job:{}/{}", request.namespace, request.run_uid),
-            &[],
-            state,
-            false,
-            String::new(),
-            effective,
+            DecisionAudit {
+                peer,
+                context: &context,
+                operation_id: &request.operation_id,
+                platform_action: "agents.provider.job.admit",
+                resources,
+                target: &format!("job:{}/{}", request.namespace, request.run_uid),
+                checks: &[],
+                initial_state: state,
+                allowed: false,
+                revision: String::new(),
+                valid_until: effective,
+            },
         )
         .await?;
         return Ok(denied_response(
@@ -1959,17 +2118,19 @@ async fn authorize_job_admission(
     let decision = record_decision(
         database,
         native,
-        peer,
-        &context,
-        &request.operation_id,
-        "agents.provider.job.admit",
-        resources,
-        &target,
-        &checks,
-        state,
-        allowed,
-        revision,
-        effective,
+        DecisionAudit {
+            peer,
+            context: &context,
+            operation_id: &request.operation_id,
+            platform_action: "agents.provider.job.admit",
+            resources,
+            target: &target,
+            checks: &checks,
+            initial_state: state,
+            allowed,
+            revision,
+            valid_until: effective,
+        },
     )
     .await?;
     if !allowed {
@@ -1998,7 +2159,11 @@ pub async fn revoke(
     let _operation_uuid = decision::parse_uuid(&request.operation_id)?;
     let caller = require_role(
         peer,
-        &["platform.administration", "agents.admission", "agents.swarm"],
+        &[
+            "platform.administration",
+            "agents.admission",
+            "agents.swarm",
+        ],
     )?;
     let state = database.state().await?;
     if state.fenced {
@@ -2209,7 +2374,9 @@ pub async fn put_principal_binding(
     let (context, state, _) =
         authorization::human_context(database, session, &request.operation_id, true).await?;
     if state.fenced || !state.archive_healthy {
-        return Err(Status::unavailable("principal binding administration is fenced"));
+        return Err(Status::unavailable(
+            "principal binding administration is fenced",
+        ));
     }
     let mut checks = vec![Check::new(
         "platform",

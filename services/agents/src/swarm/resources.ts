@@ -172,7 +172,9 @@ export const resolveSwarmProtectedProviders = async (
   const byKey = new Map<string, AgentProviderAuthorizationConfig>()
   for (const entry of swarm.spec.coordination.providers) {
     const provider = await kube.get(RESOURCE_MAP.AgentProvider, entry.name, swarm.metadata.namespace)
-    if (!provider) continue
+    if (!provider) {
+      throw new SwarmError(409, `Configured swarm AgentProvider "${entry.name}" is unavailable`)
+    }
     const auth = parseProviderAuthorization(provider, swarm.metadata.namespace)
     if (auth) {
       byKey.set(`${auth.resourceId}#${auth.account}`, auth)

@@ -207,7 +207,7 @@ spec:
               scheme: HTTPS
             initialDelaySeconds: 3
             periodSeconds: 5
-            timeoutSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 3
           {{- with $webhook.resources }}
           resources:
@@ -300,6 +300,11 @@ spec:
           port: 443
         - protocol: TCP
           port: 6443
+{{- $registerWebhook := true }}
+{{- if hasKey $webhook "registerValidatingWebhook" }}
+{{- $registerWebhook = $webhook.registerValidatingWebhook }}
+{{- end }}
+{{- if $registerWebhook }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
@@ -366,4 +371,5 @@ webhooks:
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["volumesnapshots"]
+{{- end }}
 {{- end }}

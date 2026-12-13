@@ -612,6 +612,7 @@ message AuthorizeAgentProviderRequest {
   string actor_run_uid = 21;
   repeated AgentProviderScope swarm_scopes = 22;
   uint64 ttl_seconds = 23;
+  bool dry_run = 24;
 }
 
 message AuthorizeAgentProviderResponse {

@@ -75,6 +75,7 @@ export type AdmissionWebhookDeps = {
   authorizer: AgentProviderAuthorizer
   gitopsPrincipals?: ReadonlySet<string>
   managedNamespaces?: ReadonlySet<string>
+  checkReady?: () => Promise<void>
 }
 
 const reviewResponse = (
@@ -223,6 +224,7 @@ const authorizePrincipalPermission = async (
   resourceName: string,
   auth: AgentProviderAuthorizationConfig,
   username: string,
+  dryRun = false,
 ) => {
   if (!username) {
     throw new ProviderAuthorizationError(403, 'Authenticated principal required')
@@ -235,6 +237,7 @@ const authorizePrincipalPermission = async (
     providerResourceId: auth.resourceId,
     providerAccount: auth.account,
     principal: { issuerNamespace: 'kubernetes', principal: username },
+    dryRun,
   })
   if (!decision.allowed) {
     throw new ProviderAuthorizationError(
@@ -274,6 +277,7 @@ const handleAgentProviderReview = async (
       req.name || auth.providerName,
       auth,
       username,
+      req.dryRun === true,
     )
   }
 }
@@ -312,6 +316,7 @@ const handleAgentReview = async (req: AdmissionReviewRequest, namespace: string,
       targetName,
       auth,
       username,
+      req.dryRun === true,
     )
   }
 }
@@ -385,18 +390,56 @@ const collectSwarmProtectedScopes = async (
 
 const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string, deps: AdmissionWebhookDeps) => {
   const username = req.userInfo?.username ?? ''
+  const gitops = deps.gitopsPrincipals ?? new Set([ARGOCD_CONTROLLER_SA])
+  const dryRun = req.dryRun === true
   if (req.operation === 'DELETE') {
     const oldObj = asRecord(req.oldObject)
     if (!oldObj) return
     const { auths } = await collectSwarmProtectedScopes(deps.kube, namespace, oldObj)
     if (auths.length === 0) return
+    const swarmName = asString(readNested(oldObj, ['metadata', 'name'])) || req.name || 'swarm'
+    if (username !== AGENTS_CONTROLLER_SA && !gitops.has(username)) {
+      if (!username) {
+        throw new ProviderAuthorizationError(403, 'Authenticated principal required to delete a protected Swarm')
+      }
+      for (const auth of auths) {
+        const adminCheck = await deps.authorizer.authorize({
+          stage: AgentProviderStage.PROVIDER_ADMIN,
+          action: 'administer',
+          namespace,
+          resourceName: swarmName,
+          providerResourceId: auth.resourceId,
+          providerAccount: auth.account,
+          principal: { issuerNamespace: 'kubernetes', principal: username },
+          dryRun,
+        })
+        if (!adminCheck.allowed) {
+          const useCheck = await deps.authorizer.authorize({
+            stage: AgentProviderStage.INTERACTIVE_ACCESS,
+            action: 'interactive',
+            namespace,
+            resourceName: swarmName,
+            providerResourceId: auth.resourceId,
+            providerAccount: auth.account,
+            principal: { issuerNamespace: 'kubernetes', principal: username },
+            dryRun,
+          })
+          if (!useCheck.allowed) {
+            throw new ProviderAuthorizationError(
+              403,
+              'Only an authorized provider owner or administrator may delete a protected Swarm',
+            )
+          }
+        }
+      }
+    }
     const swarmUid = asString(readNested(oldObj, ['metadata', 'uid'])) ?? ''
-    if (!req.dryRun && swarmUid) {
+    if (!dryRun && swarmUid) {
       await deps.authorizer.revoke({
         subjectKind: 'swarm',
         namespace,
         resourceUid: swarmUid,
-        reason: `Swarm ${namespace}/${req.name ?? ''} deleted by ${username}`,
+        reason: `Swarm ${namespace}/${swarmName} deleted by ${username}`,
       })
     }
     return
@@ -429,6 +472,7 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
         asString(readNested(obj, ['metadata', 'name'])) || req.name || 'swarm',
         auth,
         username,
+        dryRun,
       )
     }
     return
@@ -442,7 +486,7 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
     )
   }
   const swarmName = asString(readNested(obj, ['metadata', 'name'])) || req.name || ''
-  const swarmUid = asString(readNested(obj, ['metadata', 'uid'])) || (req.dryRun ? `dryrun-${req.uid}` : '')
+  const swarmUid = asString(readNested(obj, ['metadata', 'uid'])) || (dryRun ? `dryrun-${req.uid}` : '')
   if (!swarmName || !swarmUid) {
     throw new ProviderAuthorizationError(400, 'Swarm creation requires immutable metadata.name and metadata.uid')
   }
@@ -454,6 +498,7 @@ const handleSwarmReview = async (req: AdmissionReviewRequest, namespace: string,
     resourceUid: swarmUid,
     principal: { issuerNamespace: 'kubernetes', principal: username },
     swarmScopes: scopes,
+    dryRun,
   })
   if (!decision.allowed) {
     throw new ProviderAuthorizationError(
@@ -521,11 +566,13 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
       runName,
       auth,
       username,
+      req.dryRun === true,
     )
     return
   }
 
   if (req.operation === 'DELETE') {
+    const dryRun = req.dryRun === true
     const phase = asString(readNested(targetObj, ['status', 'phase'])) ?? ''
     if (username === AGENTS_CONTROLLER_SA) {
       if (TERMINAL_PHASES.has(phase) || Boolean(swarmOwner)) return
@@ -543,6 +590,7 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
       providerResourceId: auth.resourceId,
       providerAccount: auth.account,
       principal: { issuerNamespace: 'kubernetes', principal: username },
+      dryRun,
     })
     if (!adminCheck.allowed) {
       const useCheck = await deps.authorizer.authorize({
@@ -553,6 +601,7 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
         providerResourceId: auth.resourceId,
         providerAccount: auth.account,
         principal: { issuerNamespace: 'kubernetes', principal: username },
+        dryRun,
       })
       if (!useCheck.allowed) {
         throw new ProviderAuthorizationError(
@@ -561,7 +610,7 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
         )
       }
     }
-    if (!req.dryRun && runUid && !swarmOwner) {
+    if (!dryRun && runUid && !swarmOwner) {
       await deps.authorizer.revoke({
         subjectKind: 'agent_run',
         namespace,
@@ -631,6 +680,7 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
       providerAccount: auth.account,
       model,
       leaseId,
+      dryRun: req.dryRun === true,
     })
     if (!decision.allowed) {
       throw new ProviderAuthorizationError(
@@ -663,6 +713,7 @@ const handleAgentRunReview = async (req: AdmissionReviewRequest, namespace: stri
     providerAccount: auth.account,
     model,
     principal: { issuerNamespace: 'kubernetes', principal: username },
+    dryRun: req.dryRun === true,
   })
   if (!decision.allowed) {
     throw new ProviderAuthorizationError(
@@ -813,6 +864,7 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
       providerAccount: runChain.auth.account,
       model,
       leaseId: receiptId,
+      dryRun: req.dryRun === true,
     })
     if (!decision.allowed) {
       throw new ProviderAuthorizationError(
@@ -835,6 +887,7 @@ const handleJobReview = async (req: AdmissionReviewRequest, namespace: string, d
       asString(readNested(obj, ['metadata', 'name'])) || req.name || 'job',
       match.auth,
       username,
+      req.dryRun === true,
     )
   }
 }
@@ -919,6 +972,7 @@ const handlePodReview = async (req: AdmissionReviewRequest, namespace: string, d
       asString(readNested(obj, ['metadata', 'name'])) || req.name || 'pod',
       match.auth,
       username,
+      req.dryRun === true,
     )
   }
 }
@@ -977,6 +1031,7 @@ const handlePodSubresourceReview = async (
         podName,
         entry.auth,
         username,
+        req.dryRun === true,
       )
     }
     return
@@ -993,6 +1048,7 @@ const handlePodSubresourceReview = async (
       podName,
       match.auth,
       username,
+      req.dryRun === true,
     )
   }
 }
@@ -1028,6 +1084,7 @@ const handleStorageCopyReview = async (
         asString(readNested(obj, ['metadata', 'name'])) || req.name || resource,
         auth,
         username,
+        req.dryRun === true,
       )
     }
   }
@@ -1111,7 +1168,19 @@ export const createProviderAdmissionHttpHandler =
   (deps: AdmissionWebhookDeps) =>
   async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url)
-    if (request.method === 'GET' && (pathname === '/healthz' || pathname === '/readyz')) {
+    if (request.method === 'GET' && pathname === '/healthz') {
+      return new Response('ok', { status: 200 })
+    }
+    if (request.method === 'GET' && pathname === '/readyz') {
+      const checkReady = deps.checkReady ?? deps.authorizer.checkReady?.bind(deps.authorizer)
+      if (checkReady) {
+        try {
+          await checkReady()
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'Provider admission webhook is not ready'
+          return new Response(message, { status: 503 })
+        }
+      }
       return new Response('ok', { status: 200 })
     }
     if (request.method !== 'POST' || pathname !== '/validate') {
@@ -1165,11 +1234,14 @@ export const startProviderAdmissionServer = () => {
       .map((entry) => entry.trim())
       .filter(Boolean),
   )
+  const authorizer = getProviderAuthorizer()
+  void authorizer.checkReady?.().catch(() => undefined)
   const handler = createProviderAdmissionHttpHandler({
     kube: createKubernetesClient(),
-    authorizer: getProviderAuthorizer(),
+    authorizer,
     managedNamespaces,
     gitopsPrincipals,
+    checkReady: authorizer.checkReady ? () => authorizer.checkReady!() : undefined,
   })
   const server = Bun.serve({
     port,

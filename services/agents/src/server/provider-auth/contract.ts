@@ -35,7 +35,7 @@ export type AgentProviderAuthorizationConfig = {
 }
 
 const VALID_PROVIDER_RESOURCE_ID = /^[A-Za-z0-9/_|=+-]{1,256}$/
-const VALID_ACCOUNT = /^[^\s\0-\x1f\x7f]{1,256}$/
+const VALID_ACCOUNT = /^[\x21-\x7e]{1,256}$/
 const VALID_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const VALID_POD_NAME = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/
 

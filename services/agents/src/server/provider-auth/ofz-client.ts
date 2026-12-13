@@ -71,6 +71,7 @@ export type AuthorizeAgentProviderInput = {
   actorRunUid?: string
   swarmScopes?: AgentProviderScopeInput[]
   ttlSeconds?: number
+  dryRun?: boolean
 }
 
 export type AuthorizeAgentProviderResult = {
@@ -105,6 +106,7 @@ export type RevokeAgentProviderGrantResult = {
 export interface AgentProviderAuthorizer {
   authorize(request: AuthorizeAgentProviderInput, signal?: AbortSignal): Promise<AuthorizeAgentProviderResult>
   revoke(request: RevokeAgentProviderGrantInput, signal?: AbortSignal): Promise<RevokeAgentProviderGrantResult>
+  checkReady?(): Promise<void>
 }
 
 const moduleDir = dirname(fileURLToPath(import.meta.url))
@@ -330,6 +332,7 @@ export const createOfzProviderAuthorizer = (
           allowed_models: scope.allowedModels,
         })),
         ttl_seconds: request.ttlSeconds ?? 0,
+        dry_run: request.dryRun === true,
       }
       const raw = await invoke<typeof wire, Record<string, unknown>>(service.AuthorizeAgentProvider, wire, signal)
       const decision = (raw.decision as Record<string, unknown> | undefined) ?? {}
@@ -370,6 +373,11 @@ export const createOfzProviderAuthorizer = (
         revokedGrants: Number(raw.revoked_grants ?? 0),
         revokedLeases: Number(raw.revoked_leases ?? 0),
       }
+    },
+
+    async checkReady() {
+      loadPlatformServiceDefinition()
+      await connect()
     },
   }
 }

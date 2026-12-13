@@ -577,14 +577,18 @@
 {{- end -}}
 
 {{- if .Values.providerAuthorization.webhook.enabled -}}
+{{- $registerWebhook := true -}}
+{{- if hasKey .Values.providerAuthorization.webhook "registerValidatingWebhook" -}}
+{{- $registerWebhook = .Values.providerAuthorization.webhook.registerValidatingWebhook -}}
+{{- end -}}
 {{- if not .Values.providerAuthorization.enabled -}}
 {{- $errors = append $errors "providerAuthorization.webhook.enabled requires providerAuthorization.enabled=true." -}}
 {{- end -}}
 {{- if not (trim (default "" .Values.providerAuthorization.webhook.tlsSecretName)) -}}
 {{- $errors = append $errors "providerAuthorization.webhook.tlsSecretName must be set when providerAuthorization.webhook.enabled=true." -}}
 {{- end -}}
-{{- if and (not (trim (default "" .Values.providerAuthorization.webhook.caBundle))) (not (trim (default "" .Values.providerAuthorization.webhook.certManagerInjectCaFrom))) -}}
-{{- $errors = append $errors "providerAuthorization.webhook requires either caBundle or certManagerInjectCaFrom when enabled." -}}
+{{- if and $registerWebhook (not (trim (default "" .Values.providerAuthorization.webhook.caBundle))) (not (trim (default "" .Values.providerAuthorization.webhook.certManagerInjectCaFrom))) -}}
+{{- $errors = append $errors "providerAuthorization.webhook requires either caBundle or certManagerInjectCaFrom when registerValidatingWebhook=true." -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.providerAuthorization.enabled -}}

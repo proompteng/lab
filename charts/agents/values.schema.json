@@ -1679,6 +1679,7 @@
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" },
+            "registerValidatingWebhook": { "type": "boolean" },
             "replicaCount": { "type": "integer", "minimum": 1 },
             "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
             "servicePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
