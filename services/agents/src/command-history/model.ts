@@ -22,6 +22,8 @@ export const example = sample.extend({
   source: z.enum([
     'shell',
     'codex',
+    'tengri-shell',
+    'tengri-codex',
     'agentrun',
     'agentrun-codex',
     'agentrun-anypi',

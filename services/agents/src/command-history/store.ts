@@ -142,7 +142,7 @@ export function commandStore(home: string, address: string, secrets: string, bin
                 '--author',
                 row.source,
                 '--author-kind',
-                row.source === 'shell' ? 'user' : 'agent',
+                row.source === 'shell' || row.source === 'tengri-shell' ? 'user' : 'agent',
                 '--intent',
                 prefix +
                   JSON.stringify({

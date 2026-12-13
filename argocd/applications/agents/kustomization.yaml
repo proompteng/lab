@@ -11,6 +11,7 @@ resources:
   - ci-audit-public-ca.yaml
   - postgres-cluster.yaml
   - atuin-shared-sealedsecret.yaml
+  - command-history-relay.yaml
   - codex-auth-master-externalsecret.yaml
   - codex-auth-externalsecret.yaml
   - codex-auth-refresher.yaml
@@ -127,9 +128,18 @@ patches:
           spec:
             securityContext:
               fsGroup: 1000
+            # Reach the SPIRE discovery service over the private TLS ingress.
+            hostAliases:
+              - ip: 100.100.244.181
+                hostnames: [oidc.proompteng.ai]
             containers:
               - name: gateway
+                ports:
+                  - name: history-relay
+                    containerPort: 8081
                 env:
+                  - name: AGENTS_ATUIN_RELAY
+                    value: enabled
                   - name: AGENTS_ATUIN_HOME
                     value: /var/lib/atuin
                   - name: AGENTS_ATUIN_URL
