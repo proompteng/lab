@@ -43,6 +43,7 @@ spec:
   instances: 3
   imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
   primaryUpdateStrategy: unsupervised
+  primaryUpdateMethod: switchover
   affinity:
     enablePodAntiAffinity: true
     podAntiAffinityType: required
@@ -140,6 +141,9 @@ data:
   HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
   HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL: qwen3-embedding-saigak:8b
   HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS: "1024"
+  # Release the shared GPU between inputs so bulk retention cannot queue a large batch ahead of queries.
+  HINDSIGHT_API_EMBEDDINGS_OPENAI_BATCH_SIZE: "1"
+  HINDSIGHT_API_EMBEDDINGS_MAX_CONCURRENT_REQUESTS: "1"
   HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY: local
   HINDSIGHT_API_EMBEDDINGS_OPENAI_EXTRA_BODY: '{"encoding_format":"float"}'
   HINDSIGHT_API_RERANKER_PROVIDER: rrf

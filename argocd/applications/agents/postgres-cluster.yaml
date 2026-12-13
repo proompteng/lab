@@ -58,6 +58,7 @@ spec:
       memory: "8Gi"
   imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:13f5dc1b42c5d96233724be976740df031136ca013f98a56a2877a62b362b453
   primaryUpdateStrategy: unsupervised
+  primaryUpdateMethod: switchover
   storage:
     storageClass: rook-ceph-block
     size: 50Gi
