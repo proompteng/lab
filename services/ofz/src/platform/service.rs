@@ -1,5 +1,5 @@
 use super::{
-    authorization, catalog, connections, executions,
+    agent_providers, authorization, catalog, connections, executions,
     mutations::{self, Command},
     onboarding,
     providers::Providers,
@@ -688,5 +688,49 @@ impl PlatformAuthorizationService for Service {
                 .decision,
             ),
         }))
+    }
+    async fn authorize_agent_provider(
+        &self,
+        request: Request<proto::AuthorizeAgentProviderRequest>,
+    ) -> Result<Response<proto::AuthorizeAgentProviderResponse>, Status> {
+        let peer = transport::peer(&request)?;
+        let _permit = self
+            .capacity
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("agent provider authorization is busy"))?;
+        agent_providers::authorize(&self.database, &self.native, &peer, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+    async fn revoke_agent_provider_grant(
+        &self,
+        request: Request<proto::RevokeAgentProviderGrantRequest>,
+    ) -> Result<Response<proto::RevokeAgentProviderGrantResponse>, Status> {
+        let peer = transport::peer(&request)?;
+        let _permit = self
+            .capacity
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("agent provider revocation is busy"))?;
+        agent_providers::revoke(&self.database, &self.native, &peer, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+    async fn put_principal_binding(
+        &self,
+        request: Request<proto::PutPrincipalBindingRequest>,
+    ) -> Result<Response<proto::PutPrincipalBindingResponse>, Status> {
+        let peer = transport::peer(&request)?;
+        let _permit = self
+            .capacity
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("principal binding administration is busy"))?;
+        agent_providers::put_principal_binding(
+            &self.database,
+            &self.native,
+            &peer,
+            request.into_inner(),
+        )
+        .await
+        .map(Response::new)
     }
 }
