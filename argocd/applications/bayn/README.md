@@ -157,8 +157,10 @@ the feed's `DORVUD_SOURCE_REVISION` from the selected image. Use the
 Rollout order and acceptance:
 
 1. Verify successful immutable publication of all three images, matching source/run annotations, the selected Freight,
-   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. After the
-   controller registers, Argo starts the feed and activation hook in the same sync wave. If the hook stalls after
+   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. Bayn uses full
+   syncs so retries still wait for the wave -1 controller to register with Restate after its manifest matches Git.
+   With `ApplyOutOfSyncOnly`, a retry can skip that health check and pin the Job's activation to the old controller.
+   After registration, Argo starts the feed and activation hook in the same sync wave. If the hook stalls after
    binding broker ownership, the feed can still deliver to the new revision. Feed readiness does not prove activation.
 2. After the streaming endpoint registers, retire any obsolete broker polling invocations using the procedure below.
    A removed handler can hold the account object lock and block activation even though the replacement pod is healthy.

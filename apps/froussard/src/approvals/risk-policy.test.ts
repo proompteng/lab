@@ -57,9 +57,31 @@ describe('review depth', () => {
     ).toBe('high')
   })
 
+  it('keeps every text patch and the highest path risk when GitHub reports a file with no text changes', () => {
+    const image = { filename: 'infra/logo.png', status: 'modified', additions: 0, deletions: 0 }
+    const mixed = { ...target, changedFiles: 2 }
+    const plan = reviewPlan(mixed, compare([image, file]))
+    expect(plan?.risk).toBe('high')
+    expect(plan?.noTextDiff).toEqual([image.filename])
+    expect(plan?.batches.flat().map((item) => item.filename)).toEqual([file.filename])
+    expect(reviewPlan(mixed, compare([{ ...image, additions: 1 }, file]))).toBeNull()
+    expect(reviewPlan({ ...mixed, additions: 2 }, compare([{ ...image, additions: 1 }, file]))).toBeNull()
+    expect(reviewPlan(mixed, compare([image, { ...file, patch: undefined }]))).toBeNull()
+    expect(reviewPlan(mixed, compare([{ ...image, patch: 'invalid' }, file]))).toBeNull()
+  })
+
+  it('schedules no inference batches when GitHub supplies only zero-line assets', () => {
+    const asset = { filename: 'docs/image.png', status: 'added', additions: 0, deletions: 0 }
+    expect(reviewPlan({ ...target, additions: 0, deletions: 0 }, compare([asset]))).toEqual({
+      risk: 'medium',
+      noTextDiff: [asset.filename],
+      batches: [],
+    })
+  })
+
   it('validates the full comparison before exempting documentation', () => {
     const docs = { ...file, filename: 'docs/readme.md' }
-    expect(reviewPlan(target, compare([docs]))).toEqual({ risk: 'low', batches: [] })
+    expect(reviewPlan(target, compare([docs]))).toEqual({ risk: 'low', noTextDiff: [], batches: [] })
     expect(reviewPlan(target, compare([{ ...docs, patch: undefined }]))).toBeNull()
     expect(reviewPlan({ ...target, changedFiles: 2 }, compare([docs]))).toBeNull()
   })

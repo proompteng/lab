@@ -15,6 +15,7 @@ export const startGithubFixture = async () => {
     base: 'c'.repeat(40),
     path: 'services/bayn/src/execution/coordinator.ts',
     patch: '@@ -0,0 +1 @@\n+export const count = 1',
+    assets: [] as string[],
     assessments: [] as string[],
     confirmations: 0,
     compareCount: 0,
@@ -81,6 +82,7 @@ export const startGithubFixture = async () => {
             deletions: 0,
             patch: state.patch,
           },
+          ...state.assets.map((filename) => ({ filename, status: 'modified', additions: 0, deletions: 0 })),
         ],
       })
     }
