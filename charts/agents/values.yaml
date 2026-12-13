@@ -145,6 +145,9 @@ autoOntologyMcpGateway:
       memory: 512Mi
 
 # Requires the memory gateway and bridge in the promoted controller and runner images.
+memoryKnowledge:
+  enabled: false
+
 memoryMcpGateway:
   enabled: false
   replicaCount: 2
