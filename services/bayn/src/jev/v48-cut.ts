@@ -2,7 +2,15 @@ import { Result, Schema } from 'effect'
 
 import { freezeEvidence } from '../immutable-evidence'
 import { IntradayQuoteRowSchema, type IntradayQuoteRow } from '../market-data/intraday/rows'
-import { NonNegativeIntegerSchema, SignalRowSymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
+import { compareIntradayInstants } from '../market-data/intraday/time'
+import {
+  NonNegativeIntegerSchema,
+  SignalRowSymbolSchema,
+  UtcInstantSchema,
+  isUtcInstant,
+  isUtcOrderTimestamp,
+  strictParseOptions,
+} from '../schemas'
 import {
   intradaySleeveRisk,
   prepareIntradayEntries,
@@ -49,7 +57,11 @@ export const decodeV48Cut = (input: unknown) =>
     Result.mapError((cause) => v48Failure('Invalid v48 cut', cause)),
   )
 
-export const v48Quotes = (rows: readonly IntradayQuoteRow[]) => {
+const isQuoteTimestamp = (value: string) => isUtcInstant(value) || isUtcOrderTimestamp(value)
+
+export const v48Quotes = (rows: readonly IntradayQuoteRow[], observedAt?: string) => {
+  if (observedAt !== undefined && !isUtcInstant(observedAt))
+    throw new RangeError('Expected a canonical snapshot instant for IEX quotes')
   const quotes = new Map<string, IntradayQuoteRow>()
   for (const quote of rows) {
     if (
@@ -57,9 +69,13 @@ export const v48Quotes = (rows: readonly IntradayQuoteRow[]) => {
       quote.feed !== market.feed ||
       quote.universe_id !== market.universeId ||
       quote.universe_symbol_hash !== market.universeSymbolHash ||
-      !market.universe.some((symbol) => symbol === quote.symbol)
+      !market.universe.some((symbol) => symbol === quote.symbol) ||
+      !isQuoteTimestamp(quote.event_at) ||
+      !isQuoteTimestamp(quote.ingested_at) ||
+      compareIntradayInstants(quote.ingested_at, quote.event_at) < 0 ||
+      (observedAt !== undefined && compareIntradayInstants(quote.ingested_at, observedAt) > 0)
     )
-      throw new RangeError('Expected one quote per symbol from the registered IEX snapshot')
+      throw new RangeError('Expected one causal quote per symbol from the registered IEX snapshot')
     quotes.set(quote.symbol, quote)
   }
   return quotes
@@ -79,12 +95,22 @@ const benchmark = (source: V48Cut['source'], open: number, minute: number): Entr
 }
 
 // An incomplete window is unchecked, not clear. Include the target itself when looking for a blocking pivot.
-const obstructions = (source: V48Cut['source'], candidates: readonly DeterministicIntradayCandidate[]) => {
+const obstructions = (
+  source: V48Cut['source'],
+  open: number,
+  sessionOpen: number,
+  candidates: readonly DeterministicIntradayCandidate[],
+) => {
+  const availablePre = Math.min(protocol.native.preOpenMinutes, Math.max(0, Math.floor((open - sessionOpen) / 60_000)))
   const levels = new Map<number, bigint | null>()
   for (const candidate of candidates) {
     const series = source.one[candidate.symbol]
     if (series === undefined) continue
-    const bars = [...(source.preOpen?.[candidate.symbol] ?? []), ...series].slice(-protocol.obstruction.lookback)
+    const neededPre = Math.min(availablePre, Math.max(0, protocol.obstruction.lookback - series.length))
+    const preSeries = source.preOpen?.[candidate.symbol]
+    if (neededPre > 0 && preSeries === undefined) continue
+    const preBars = neededPre > 0 ? preSeries!.slice(-neededPre) : []
+    const bars = [...preBars, ...series].slice(-protocol.obstruction.lookback)
     if (bars.length < protocol.obstruction.minimumBars || bars.includes(null)) continue
     const long = candidate.side === 'LONG'
     let nearest: bigint | null = null
@@ -149,6 +175,7 @@ export const prepareV48Cut = (
       const { source, book, decisionMinute } = cut
       const tape = v48Tape(source, decisionMinute)
       const open = Date.parse(source.calendar.regularOpenAt)
+      const sessionOpen = Date.parse(source.calendar.sessionOpenAt)
       const cutMs = open + (decisionMinute + 1) * 60_000
       const flatMs = Date.parse(source.calendar.regularCloseAt) - protocol.hardFlatBeforeCloseMinutes * 60_000
       const deadline = Math.min(cutMs + protocol.maximumDecisionLagMs, flatMs)
@@ -156,6 +183,8 @@ export const prepareV48Cut = (
       const observed = Date.parse(source.observedAt)
       if (!Schema.is(UtcInstantSchema)(preparedAt) || !(now >= observed && observed >= Date.parse(book.asOf)))
         throw new RangeError('Future snapshot or broker cut')
+      if (new Set(replacements.map((item) => item.slot)).size !== replacements.length)
+        throw new RangeError('Duplicate v48 stop replacement slot')
       const prior = v48Priors(history, source)
       const risk = intradaySleeveRisk(prior.returns, tape.session, protocol.risk.lookback)
       const cutAt = utcInstantFromEpochMillis(cutMs)
@@ -197,7 +226,7 @@ export const prepareV48Cut = (
         return seal(now > flatMs && unresolved ? 'missed_flat' : 'hard_flat', actions)
       }
       const replay = replayIntradayCore(tape, prior.tapes, decisionMinute)
-      const quotes = v48Quotes(cut.quotes)
+      const quotes = v48Quotes(cut.quotes, source.observedAt)
       const reconciled =
         book.asOf >= cutAt && now - Date.parse(book.asOf) < protocol.maximumDecisionLagMs && v48Reconciled(book)
       const management = manageV48Positions(
@@ -214,17 +243,25 @@ export const prepareV48Cut = (
       if (management.length > 0) return seal('manage', management)
       if (now >= deadline) return seal('expired', [])
       if (!reconciled) return seal('reconcile', [])
-      const { streams, active } = v48Coverage(
-        cut.subscriptions,
-        Date.parse(source.calendar.sessionOpenAt),
-        open,
-        decisionMinute,
-      )
+      const { streams, active } = v48Coverage(cut.subscriptions, sessionOpen, open, decisionMinute)
+      // A null observation breaks coverage until a fresh acknowledgment arrives at or after that minute closes.
+      let unconfirmedUntil = Number.NEGATIVE_INFINITY
+      const causalStreams = streams.map((stream, minute) => {
+        const ack = cut.subscriptions[minute]
+        if (ack == null) {
+          unconfirmedUntil = open + (minute + 1) * 60_000
+          return null
+        }
+        if (Date.parse(ack.acknowledgedAt) < unconfirmedUntil) return null
+        unconfirmedUntil = Number.NEGATIVE_INFINITY
+        return stream
+      })
+      const causalActive = active == null || Date.parse(active.acknowledgedAt) < unconfirmedUntil ? null : active
       const exposure = v48Exposure(book)
       if (
-        active == null ||
+        causalActive == null ||
         ![...book.reservedSymbols, ...exposure.map((item) => item.symbol)].every((symbol) =>
-          active.bars.includes(symbol),
+          causalActive.bars.includes(symbol),
         )
       )
         return seal('unacknowledged', [])
@@ -237,7 +274,7 @@ export const prepareV48Cut = (
           account: {
             session: tape.session,
             decisionMinute,
-            streams,
+            streams: causalStreams,
             exposure,
             grossCapBps: Math.min(
               book.grossCapBps,
@@ -255,7 +292,7 @@ export const prepareV48Cut = (
             policy: protocol.spread,
             quotes,
             spy: benchmark(source, open, decisionMinute),
-            obstructionBySlot: obstructions(source, candidates),
+            obstructionBySlot: obstructions(source, open, sessionOpen, candidates),
           },
           ...(cut.chartSymbol === undefined ? {} : { chart: chartAt(tape, cut.chartSymbol, cutAt) }),
         }),
