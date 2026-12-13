@@ -125,10 +125,15 @@ export const MarketEvidence = Schema.Struct({
       feed: Feed,
       bidMicros: Price,
       askMicros: Price,
+      bidShares: Count,
+      askShares: Count,
     }).check(
       Schema.makeFilter(
-        (row) => row.bidMicros === null || row.askMicros === null || BigInt(row.bidMicros) <= BigInt(row.askMicros),
-        { expected: 'uncrossed quote' },
+        (row) =>
+          (row.bidMicros === null) === (row.bidShares === 0) &&
+          (row.askMicros === null) === (row.askShares === 0) &&
+          (row.bidMicros === null || row.askMicros === null || BigInt(row.bidMicros) <= BigInt(row.askMicros)),
+        { expected: 'uncrossed quote with whole shares and zero size for each withdrawn side' },
       ),
     ),
   ),
@@ -206,7 +211,7 @@ const Session = Schema.Struct({
 const unique = (keys: readonly string[]) => new Set(keys).size === keys.length
 
 export const AuditInput = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.live-profitability-evidence.v1'),
+  schemaVersion: Schema.Literal('bayn.live-profitability-evidence.v2'),
   sessions: Schema.Array(Session),
 }).check(Schema.makeFilter((row) => unique(row.sessions.map(({ date }) => date)), { expected: 'unique session dates' }))
 export const decodeAuditInput = Schema.decodeUnknownResult(AuditInput, strictParseOptions)

@@ -21,7 +21,8 @@ const add = (values: readonly bigint[]) => values.reduce((sum, value) => sum + v
 const sign = (side: OrderSide) => (side === OrderSide.Buy ? 1n : -1n)
 const ratio = (n: number, d: number) => (d === 0 ? null : n / d)
 const round = (value: number) => Number(value.toFixed(6))
-const usdMicros = (notional: bigint) => notional / ((priceScale / 1_000_000n) * quantityScale)
+const notionalPerMicro = (priceScale / 1_000_000n) * quantityScale
+const usdMicros = (notional: bigint) => notional / notionalPerMicro
 const fillNotional = (fill: Fill) => BigInt(fill.priceAtoms) * BigInt(fill.quantityAtoms)
 const quantity = (fills: readonly Fill[]) => add(fills.map((fill) => BigInt(fill.quantityAtoms)))
 const delta = (fill: Fill) => sign(fill.side) * BigInt(fill.quantityAtoms)
@@ -76,6 +77,96 @@ const group = <A>(rows: readonly A[], key: (row: A) => string) => {
     else values.push(row)
   }
   return groups
+}
+
+type Quote = Session['market']['quotes'][number]
+
+const pastLimit = (order: Order, price: string) =>
+  order.limitMicros !== null && sign(order.side) * (BigInt(price) - BigInt(order.limitMicros)) > 0n
+
+const sipFillSensitivity = (
+  fills: readonly Fill[],
+  bySymbol: ReadonlyMap<string, readonly Fill[]>,
+  quotes: ReadonlyMap<string, readonly Quote[]>,
+  boundOrder: (fill: Fill) => Order | undefined,
+  calendar: Session['calendar'],
+  net: bigint | null,
+) => {
+  const prices = new Map<string, string>()
+  let overdrawnQuoteSides = 0
+  let outsideRecordedLimitFills = 0
+  let excess = 0n
+  if (calendar !== null) {
+    for (const [symbol, executions] of bySymbol) {
+      const book = (quotes.get(symbol) ?? []).filter((row) => row.feed === 'sip' && atOrBefore(calendar.openAt, row.at))
+      let next = 0
+      let last: Quote | undefined
+      let conflict = false
+      let bid = 0n
+      let ask = 0n
+      for (const fill of executions) {
+        if (!before(fill.at, calendar.closeAt)) break
+        while (next < book.length && before(book[next]!.at, fill.at)) {
+          const quote = book[next++]!
+          if (last !== undefined && compareIntradayInstants(quote.at, last.at) === 0) {
+            conflict ||=
+              quote.bidMicros !== last.bidMicros ||
+              quote.askMicros !== last.askMicros ||
+              quote.bidShares !== last.bidShares ||
+              quote.askShares !== last.askShares
+            continue
+          }
+          last = quote
+          conflict = false
+          bid = BigInt(quote.bidShares) * quantityScale
+          ask = BigInt(quote.askShares) * quantityScale
+        }
+        if (
+          last === undefined ||
+          conflict ||
+          last.bidMicros === null ||
+          last.askMicros === null ||
+          BigInt(last.bidMicros) >= BigInt(last.askMicros) ||
+          intradayAgeNanos(fill.at, last.at) > millisecondsAsNanos(2_000)
+        )
+          continue
+        const buy = fill.side === OrderSide.Buy
+        const price = buy ? last.askMicros : last.bidMicros
+        const available = buy ? ask : bid
+        const quantity = BigInt(fill.quantityAtoms)
+        prices.set(fill.id, price)
+        const order = boundOrder(fill)
+        if (order !== undefined && pastLimit(order, price)) outsideRecordedLimitFills++
+        if (quantity > available) {
+          if (available >= 0n) overdrawnQuoteSides++
+          excess += (available < 0n ? quantity : quantity - available) * BigInt(price)
+        }
+        if (buy) ask -= quantity
+        else bid -= quantity
+      }
+    }
+  }
+  const { coveredFills, traded, adverse } = benchmarkFills(fills, (fill) => prices.get(fill.id) ?? null)
+  const slippage = coveredFills === 0 ? null : usdMicros(adverse)
+  return {
+    coveredFills,
+    coveredTradedNotionalMicros: usdMicros(traded).toString(),
+    overdrawnQuoteSides,
+    outsideRecordedLimitFills,
+    excessNotionalMicros: coveredFills === 0 ? null : (excess / quantityScale).toString(),
+    touchSlippageMicros: slippage?.toString() ?? null,
+    repricedNetRealizedMicros: net === null || slippage === null ? null : (net + slippage).toString(),
+  }
+}
+
+const extraCostSensitivity = (fills: readonly Fill[], net: bigint | null) => {
+  const turnover = add(fills.map(fillNotional))
+  if (net === null || turnover === 0n) return { breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null }
+  const denominator = notionalPerMicro * 10_000n
+  return {
+    breakEvenBpsPerSide: round(Number(net * denominator) / Number(turnover)),
+    netAfterOneBpPerSideMicros: (net - (turnover + denominator - 1n) / denominator).toString(),
+  }
 }
 
 const marketDrift = (session: Session) => {
@@ -146,8 +237,6 @@ const auditSession = (session: Session) => {
   const marks = group(session.positionMarks, ({ symbol }) => symbol)
   const oppositePrice = (order: Order, quote: Session['market']['quotes'][number]) =>
     order.side === OrderSide.Buy ? quote.askMicros : quote.bidMicros
-  const pastLimit = (order: Order, price: string) =>
-    order.limitMicros !== null && sign(order.side) * (BigInt(price) - BigInt(order.limitMicros)) > 0n
   const orderFills = (order: Order) => (fillsByOrder.get(order.id) ?? []).filter((fill) => boundOrder(fill) === order)
   const entryReports = session.entries
     .toSorted((a, b) => byKey(a.id, b.id))
@@ -543,6 +632,7 @@ const auditSession = (session: Session) => {
     unresolvedOrders === 0 &&
     session.unverifiedDecisions === 0 &&
     session.pendingFees === 0
+  const settledNet = settledFlat && all.netRealizedMicros !== null ? BigInt(all.netRealizedMicros) : null
   const losses = all.netRealizedMicros !== null && BigInt(all.netRealizedMicros) < 0n
   return {
     date: session.date,
@@ -555,14 +645,14 @@ const auditSession = (session: Session) => {
           ? 'INSUFFICIENT_EVIDENCE'
           : 'PASS',
     metrics: all,
+    extraCostSensitivity: extraCostSensitivity(fills, settledNet),
+    sipFillSensitivity: sipFillSensitivity(fills, symbolFills, quotes, boundOrder, session.calendar, settledNet),
     decisionPriceSensitivity: {
       coveredFills,
       coveredTradedNotionalMicros: usdMicros(traded).toString(),
       referenceSlippageMicros: referenceSlippage?.toString() ?? null,
       repricedNetRealizedMicros:
-        settledFlat && all.netRealizedMicros !== null && referenceSlippage !== null
-          ? (BigInt(all.netRealizedMicros) + referenceSlippage).toString()
-          : null,
+        settledNet === null || referenceSlippage === null ? null : (settledNet + referenceSlippage).toString(),
     },
     bySleeve: [
       ...new Set([
@@ -611,6 +701,6 @@ const auditSession = (session: Session) => {
 }
 
 export const analyzeProfitability = ({ sessions }: AuditInput) => ({
-  schemaVersion: 'bayn.live-profitability-audit.v2' as const,
+  schemaVersion: 'bayn.live-profitability-audit.v3' as const,
   sessions: sessions.toSorted((a, b) => byKey(a.date, b.date)).map(auditSession),
 })
