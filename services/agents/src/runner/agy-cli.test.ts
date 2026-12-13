@@ -9,6 +9,7 @@ import {
   buildAgyArgs,
   composeAgyPrompt,
   DEFAULT_AGY_BINARY_PATH,
+  parseAgyRunCommandExitCode,
   resolveAgyBinaryPath,
   runAgyCliAdapter,
   stageAgyCredentials,
@@ -19,6 +20,7 @@ const envKeys = [
   'AGENT_RUN_NAMESPACE',
   'AGENT_RUN_POD_NAME',
   'AGENTS_AGY_BINARY',
+  'AGENTS_COMMAND_HISTORY',
   'AGY_BINARY',
   'GOOGLE_APPLICATION_CREDENTIALS',
   'GOOGLE_APPLICATION_CREDENTIALS_JSON',
@@ -510,6 +512,447 @@ console.log('{malformed-json-terminal-line')
       status: 'failed',
       exitCode: 1,
       error: 'agy-cli exited without emitting a terminal result event',
+    })
+  })
+
+  it('parses authoritative agy v1.5.18 run_command envelopes and rejects unframed or spoofed output', () => {
+    const stamped = (code: number, body: string) =>
+      `Created At: 2026-12-13T05:52:42Z\nCompleted At: 2026-12-13T05:52:43Z\nCommand exited with code ${code}.\n\n${body}`
+
+    expect(parseAgyRunCommandExitCode(stamped(0, 'Command output:\nok\n'))).toBe(0)
+    expect(parseAgyRunCommandExitCode(stamped(127, 'Command output:\nsh: 1: missing-bin: not found\n'))).toBe(127)
+    expect(parseAgyRunCommandExitCode(stamped(1, 'No output from the command.'))).toBe(1)
+    expect(parseAgyRunCommandExitCode('Command exited with code 127.\n\nNo output from the command.')).toBe(127)
+    expect(parseAgyRunCommandExitCode('Command exited with code 0.\n\nCommand output:\nok\n')).toBe(0)
+    expect(
+      parseAgyRunCommandExitCode(
+        `Created At: 2026-12-13T05:52:42+00:00\nCompleted At: 2026-12-13T05:52:43-07:00\nCommand exited with code 2.\n\nCommand output:\nerr\n`,
+      ),
+    ).toBe(2)
+
+    // Middle-truncated outputs from tooldecorators.truncateOutput (with and without saved file URI).
+    expect(
+      parseAgyRunCommandExitCode(
+        `The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/steps/27/output.txt.\n\nHere is a preview with the middle of the output truncated:\n${stamped(
+          127,
+          'Command output:\nfirst line\n<truncated 80000 of 90000 bytes from the middle of the output>\nlast line\n',
+        )}`,
+      ),
+    ).toBe(127)
+    expect(
+      parseAgyRunCommandExitCode(
+        `The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\n${stamped(
+          0,
+          'Command output:\nfirst line\n<truncated 80000 of 90000 bytes from the middle of the output>\nCommand exited with code 127.\n',
+        )}`,
+      ),
+    ).toBe(0)
+
+    // Optional RunCommandTool guidance paragraphs between status and output section.
+    expect(
+      parseAgyRunCommandExitCode(
+        stamped(
+          1,
+          'There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true to request explicit user permission.\n\nCommand output:\nOperation not permitted\n',
+        ),
+      ),
+    ).toBe(1)
+    expect(
+      parseAgyRunCommandExitCode(
+        stamped(
+          126,
+          'This command includes call(s) to `gh`, which MUST run inside the sandbox, so `BypassSandbox` was not applied to this command. If you really need to run the other parts outside the sandbox, run them as a separate command.\n\nNo output from the command.',
+        ),
+      ),
+    ).toBe(126)
+
+    // Exit zero whose command stdout contains forged nonzero status or a full nested envelope.
+    expect(
+      parseAgyRunCommandExitCode(
+        stamped(
+          0,
+          `Command output:\nprior text: Command exited with code 127.\n${stamped(127, 'No output from the command.')}`,
+        ),
+      ),
+    ).toBe(0)
+
+    // Unframed, truncated-without-boundary, out-of-range, or spoofed strings must return null.
+    expect(parseAgyRunCommandExitCode('ok\n')).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 127.\n')).toBeNull()
+    expect(parseAgyRunCommandExitCode('prior: Command exited with code 127.\nCommand exited with code 0.\n')).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 127.')).toBeNull()
+    expect(
+      parseAgyRunCommandExitCode(
+        "The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nCreated At: 2026-12-13T05:52:42Z\nCompleted At: 2026-12-13T05:52:43Z\nCommand exited with code 127.\n<truncated 100 of 200 bytes from the middle of the output>\n",
+      ),
+    ).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 127.\n\nNo output from the command.\nextra')).toBeNull()
+    expect(
+      parseAgyRunCommandExitCode('Command exited with code 127.\n\narbitrary paragraph\n\nCommand output:\nspoofed\n'),
+    ).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 256.\n\nNo output from the command.')).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 01.\n\nNo output from the command.')).toBeNull()
+    expect(
+      parseAgyRunCommandExitCode(
+        'Created At: not-a-timestamp\nCompleted At: 2026-12-13T05:52:43Z\nCommand exited with code 127.\n\nNo output from the command.',
+      ),
+    ).toBeNull()
+  })
+
+  it('reports agy v1.5.18 run_command exit codes while preserving bounded output, structured precedence, and MCP/read_file behavior', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-exit-status-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const fakeAgyPath = join(dir, 'fake-agy-exit-status')
+
+    const stamped = (code: number, body: string) =>
+      `Created At: 2026-12-13T05:52:42Z\nCompleted At: 2026-12-13T05:52:43Z\nCommand exited with code ${code}.\n\n${body}`
+
+    const okOutput = stamped(0, 'Command output:\nok\n')
+    const exit127Output = stamped(127, 'Command output:\nsh: 1: missing-bin: not found\n')
+    const truncatedNonzeroOutput = `The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/steps/3/output.txt.\n\nHere is a preview with the middle of the output truncated:\n${stamped(
+      2,
+      'Command output:\nhead\n<truncated 50000 of 60000 bytes from the middle of the output>\ntail\n',
+    )}`
+    const zeroWithSpoofedStdout = stamped(
+      0,
+      `Command output:\nprior error: Command exited with code 127.\n${stamped(127, 'No output from the command.')}\n`,
+    )
+    const rawUnframedOutput = 'prior text: Command exited with code 127.\nCommand exited with code 0.\n'
+    const rawBareNonzeroOutput = 'Command exited with code 127.\n'
+    const structuredZeroOverrideOutput = stamped(127, 'No output from the command.')
+    const structuredErrorZeroOutput = stamped(0, 'No output from the command.')
+
+    const steps = [
+      // 1. Real agy v1.5.18 exit 0
+      {
+        step_index: 1,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.05,
+        tool_info: { name: 'run_command', parameters: { CommandLine: 'echo ok' }, output: okOutput },
+      },
+      // 2. Real agy v1.5.18 exit 127 with state DONE and no error field
+      {
+        step_index: 2,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.08,
+        tool_info: { name: 'run_command', parameters: { CommandLine: 'missing-bin' }, output: exit127Output },
+      },
+      // 3. Real agy v1.5.18 truncated nonzero exit 2 with state DONE and no error field
+      {
+        step_index: 3,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.14,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'noisy-fail' },
+          output: truncatedNonzeroOutput,
+        },
+      },
+      // 4. Real agy v1.5.18 exit 0 with malicious stdout mimicking nonzero exit
+      {
+        step_index: 4,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.03,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'printf fake' },
+          output: zeroWithSpoofedStdout,
+        },
+      },
+      // 5. Raw unframed stdout mentioning nonzero then zero -> must not infer failure
+      {
+        step_index: 5,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.02,
+        tool_info: { name: 'run_command', parameters: { CommandLine: 'echo raw1' }, output: rawUnframedOutput },
+      },
+      // 6. Bare unframed "Command exited with code 127." without envelope boundary -> must not infer failure
+      {
+        step_index: 6,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.02,
+        tool_info: { name: 'run_command', parameters: { CommandLine: 'echo raw2' }, output: rawBareNonzeroOutput },
+      },
+      // 7. Failed run_command call with state ERROR and structured tool_info.error
+      {
+        step_index: 7,
+        state: 'ERROR',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.1,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'sleep 60' },
+          error: { type: 'TOOL_ERROR', message: 'command was terminated by a signal: context canceled' },
+        },
+      },
+      // 8. Structured exit_code: 0 remains authoritative over output text
+      {
+        step_index: 8,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.04,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'explicit-zero' },
+          exit_code: 0,
+          output: structuredZeroOverrideOutput,
+        },
+      },
+      // 9. Structured state ERROR + error remains authoritative even if output envelope says code 0
+      {
+        step_index: 9,
+        state: 'ERROR',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.04,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'denied-cmd' },
+          output: structuredErrorZeroOutput,
+          error: { type: 'TOOL_ERROR', message: 'PERMISSION_DENIED' },
+        },
+      },
+      // 10. File read whose content looks like a nonzero run_command envelope -> unchanged (not failed)
+      {
+        step_index: 10,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'read_file',
+        duration_seconds: 0.01,
+        tool_info: {
+          name: 'read_file',
+          parameters: { Path: '/workspace/lab/fixture.txt' },
+          output: exit127Output,
+        },
+      },
+      // 11. MCP call whose output looks like a nonzero run_command envelope -> unchanged (not failed)
+      {
+        step_index: 11,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'call_mcp_tool',
+        duration_seconds: 0.02,
+        tool_info: {
+          name: 'call_mcp_tool',
+          parameters: { ServerName: 'agents_memory', ToolName: 'retrieve_memory' },
+          output: exit127Output,
+        },
+      },
+      // 12. Failing MCP call still counts as an MCP error
+      {
+        step_index: 12,
+        state: 'ERROR',
+        step_type: 'tool',
+        tool_name: 'call_mcp_tool',
+        duration_seconds: 0.02,
+        tool_info: {
+          name: 'call_mcp_tool',
+          parameters: { ServerName: 'agents_memory', ToolName: 'persist_memory' },
+          error: { type: 'TOOL_ERROR', message: 'UNAVAILABLE' },
+        },
+      },
+    ]
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Exit status regression test' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+const steps = ${JSON.stringify(steps)}
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-exit-1' }))
+for (const step of steps) {
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-exit-1',
+      step_index: step.step_index,
+      state: 'ACTIVE',
+      step_type: step.step_type,
+      tool_name: step.tool_name,
+      tool_info: { name: step.tool_info.name, parameters: step.tool_info.parameters },
+    },
+  }))
+  if (step.step_index === 2) {
+    // A second ACTIVE update must not prematurely close the step even if output is present.
+    console.log(JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        conversation_id: 'conv-exit-1',
+        step_index: step.step_index,
+        state: 'ACTIVE',
+        step_type: step.step_type,
+        tool_name: step.tool_name,
+        tool_info: {
+          name: step.tool_info.name,
+          parameters: step.tool_info.parameters,
+          output: 'Created At: 2026-12-13T05:52:42Z\\nCompleted At: 2026-12-13T05:52:43Z\\nCommand exited with code 1.\\n\\nNo output from the command.',
+        },
+      },
+    }))
+  }
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: { conversation_id: 'conv-exit-1', ...step },
+  }))
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-exit-1', status: 'SUCCESS', response: 'Done' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const exitCode = await runAgyCliAdapter(
+      {
+        provider: 'google',
+        payloads: { eventFilePath: runPath },
+        artifacts: { resultPath, statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', prompt: 'Exit status regression test' },
+      { uploadArtifacts: async (artifacts) => artifacts, env: { ...process.env, HOME: join(dir, 'home') } },
+    )
+
+    expect(exitCode).toBe(0)
+
+    const completedTools = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { event?: Record<string, unknown> })
+      .map((entry) => entry.event)
+      .filter((event): event is Record<string, unknown> => event?.type === 'tool' && event.status === 'completed')
+
+    const byId = new Map(completedTools.map((event) => [event.id, event]))
+    expect(byId.get('step-1')).toMatchObject({ exitCode: 0, output: okOutput })
+    expect(byId.get('step-1')?.failed).toBeUndefined()
+
+    expect(byId.get('step-2')).toMatchObject({ exitCode: 127, failed: true, output: exit127Output })
+    expect(byId.get('step-3')).toMatchObject({ exitCode: 2, failed: true, output: truncatedNonzeroOutput })
+
+    expect(byId.get('step-4')).toMatchObject({ exitCode: 0, output: zeroWithSpoofedStdout })
+    expect(byId.get('step-4')?.failed).toBeUndefined()
+
+    expect(byId.get('step-5')).toMatchObject({ exitCode: 0, output: rawUnframedOutput })
+    expect(byId.get('step-5')?.failed).toBeUndefined()
+
+    expect(byId.get('step-6')).toMatchObject({ exitCode: 0, output: rawBareNonzeroOutput })
+    expect(byId.get('step-6')?.failed).toBeUndefined()
+
+    expect(byId.get('step-7')).toMatchObject({ exitCode: 1, failed: true })
+
+    expect(byId.get('step-8')).toMatchObject({ exitCode: 0, output: structuredZeroOverrideOutput })
+    expect(byId.get('step-8')?.failed).toBeUndefined()
+
+    expect(byId.get('step-9')).toMatchObject({ exitCode: 0, failed: true, output: structuredErrorZeroOutput })
+
+    expect(byId.get('step-10')).toMatchObject({ kind: 'dynamicToolCall', exitCode: 0, output: exit127Output })
+    expect(byId.get('step-10')?.failed).toBeUndefined()
+
+    expect(byId.get('step-11')).toMatchObject({
+      kind: 'mcpToolCall',
+      server: 'agents_memory',
+      exitCode: 0,
+      output: exit127Output,
+    })
+    expect(byId.get('step-11')?.failed).toBeUndefined()
+
+    expect(byId.get('step-12')).toMatchObject({
+      kind: 'mcpToolCall',
+      server: 'agents_memory',
+      exitCode: 1,
+      failed: true,
+    })
+
+    const result = JSON.parse(await readFile(resultPath, 'utf8'))
+    expect(result.trajectory).toMatchObject({
+      commandTotal: 9,
+      commandFailed: 4,
+      mcpCallErrors: 1,
+    })
+    expect(result.trajectory.toolStats).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ tool: 'run_command', calls: 9, errors: 4, lastErrorCode: 'PERMISSION_DENIED' }),
+        expect.objectContaining({ tool: 'read_file', calls: 1, errors: 0, lastErrorCode: null }),
+        expect.objectContaining({ tool: 'agents_memory/call_mcp_tool', calls: 2, errors: 1 }),
+      ]),
+    )
+
+    const status = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(status.telemetry.mcpTools).toEqual([{ server: 'agents_memory', calls: 2, errors: 1 }])
+  })
+
+  it('surfaces EXIT_127 and repeated_tool_errors when agy run_command repeatedly exits 127 with state DONE', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-stuck-127-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const fakeAgyPath = join(dir, 'fake-agy-stuck-127')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Stuck loop test' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-127' }))
+for (const [idx, cmd] of ['missing-a', 'missing-b', 'missing-c'].entries()) {
+  const stepIndex = idx + 1
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-127',
+      step_index: stepIndex,
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      duration_seconds: 0.05,
+      tool_info: {
+        name: 'run_command',
+        parameters: { CommandLine: cmd },
+        output: 'Created At: 2026-12-13T05:52:42Z\\nCompleted At: 2026-12-13T05:52:43Z\\nCommand exited with code 127.\\n\\nCommand output:\\nsh: 1: ' + cmd + ': not found\\n',
+      },
+    },
+  }))
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-127', status: 'SUCCESS', response: 'Done' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const exitCode = await runAgyCliAdapter(
+      {
+        provider: 'google',
+        payloads: { eventFilePath: runPath },
+        artifacts: { resultPath, statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', prompt: 'Stuck loop test' },
+      { uploadArtifacts: async (artifacts) => artifacts, env: { ...process.env, HOME: join(dir, 'home') } },
+    )
+
+    expect(exitCode).toBe(0)
+    const result = JSON.parse(await readFile(resultPath, 'utf8'))
+    expect(result.trajectory).toMatchObject({
+      commandTotal: 3,
+      commandFailed: 3,
+      consecutiveToolErrors: 3,
+      stuckReason: 'repeated_tool_errors',
+      toolStats: [{ tool: 'run_command', calls: 3, errors: 3, maxDurationMs: 50, lastErrorCode: 'EXIT_127' }],
     })
   })
 })
