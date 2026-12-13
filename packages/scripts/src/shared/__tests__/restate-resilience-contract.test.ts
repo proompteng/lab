@@ -325,6 +325,103 @@ echo 'INVOCATION_ROWS'
   }
 })
 
+test.each([
+  { name: 'partitions marker before large trailing output', partitionsFirst: true },
+  { name: 'invocation_rows marker before large trailing output', partitionsFirst: false },
+])(
+  'Restate recovery proof rejects failed or incomplete output and accepts large multi-line output without pipefail retries: $name',
+  ({ partitionsFirst }) => {
+    const configMap = YAML.parse(readRepoFile('argocd/applications/restate/resilience-scripts-configmap.yaml')) as {
+      data: Record<string, string>
+    }
+    const script = configMap.data['snapshot-restore.sh']
+    const tempDir = mkdtempSync('/tmp/restate-restore-proof-')
+    const doctor = `${tempDir}/restate-doctor`
+    const sleep = `${tempDir}/sleep`
+    const rmStub = `${tempDir}/rm`
+    const attempts = `${tempDir}/attempts`
+    const trailing = `${tempDir}/trailing.txt`
+    const realRm = Bun.which('rm') ?? '/bin/rm'
+
+    try {
+      writeFileSync(trailing, 'partition checkpoint verified 0123456789abcdef\n'.repeat(1600))
+      const successBody = partitionsFirst
+        ? `echo 'Found 24 partition(s): 0-23'\necho 'INVOCATION_ROWS'\ncat "${trailing}"`
+        : `echo 'INVOCATION_ROWS'\ncat "${trailing}"\necho 'Found 24 partition(s): 0-23'`
+      writeFileSync(
+        doctor,
+        `#!/bin/sh
+set -eu
+n=$(cat "${attempts}" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" >"${attempts}"
+case "$n" in
+  1)
+    echo 'Found 24 partition(s): 0-23'
+    echo 'INVOCATION_ROWS'
+    exit 17
+    ;;
+  2)
+    echo 'Found 24 partition(s): 0-23'
+    exit 0
+    ;;
+  3)
+    echo 'INVOCATION_ROWS'
+    exit 0
+    ;;
+  4)
+    ${successBody}
+    exit 0
+    ;;
+  *)
+    echo 'Found 24 partition(s): 0-23'
+    echo 'INVOCATION_ROWS'
+    exit 0
+    ;;
+esac
+`,
+      )
+      writeFileSync(sleep, '#!/bin/sh\nexit 0\n')
+      writeFileSync(
+        rmStub,
+        `#!/bin/sh
+set -eu
+if [ "$*" = "-rf /tmp/restate-snapshot-restore" ]; then
+  exec "${realRm}" -rf "${tempDir}/cache"
+fi
+exec "${realRm}" "$@"
+`,
+      )
+      chmodSync(doctor, 0o755)
+      chmodSync(sleep, 0o755)
+      chmodSync(rmStub, 0o755)
+
+      const result = Bun.spawnSync(['/bin/bash', '-ceu', script], {
+        env: {
+          ...process.env,
+          AWS_REGION: 'us-east-1',
+          TMPDIR: tempDir,
+          PATH: `${tempDir}:${process.env.PATH ?? ''}`,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+
+      const retryMatches =
+        result.stderr.toString().match(/Snapshot repository is not complete yet; retrying isolated restore proof/g) ??
+        []
+      expect(result.exitCode).toBe(0)
+      expect(readFileSync(attempts, 'utf8').trim()).toBe('4')
+      expect(retryMatches).toHaveLength(3)
+      expect(result.stdout.toString()).toContain(
+        'All 24 latest Restate partition snapshots opened in an isolated read-only store',
+      )
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  },
+)
+
 const activePartition = {
   generation: 'N1:91',
   state: 'alive',
