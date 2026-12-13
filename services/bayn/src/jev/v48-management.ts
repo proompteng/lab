@@ -148,12 +148,15 @@ export const manageV48Positions = (
 
     const entry = BigInt(position.entryPriceMicros)
     const bars = tape.one[symbol] ?? []
+    // Exclude the partial minute containing a mid-bar fill; exact-at-open fills keep the entry bar.
+    const firstPostFillMinute = Math.ceil((fill - openMs) / 60_000)
     const exit = planIntradayExit({
       candidate,
       session: tape,
       throughMinute,
       entryFillPriceMicros: entry,
       oneMinuteBars: bars,
+      firstPostFillMinute,
     })
     if (exit === 'flatten') return close
     if (!position.fullyFilled || !reconciled) return reconcile
@@ -188,7 +191,7 @@ export const manageV48Positions = (
 
     // Exclude the partial minute containing a mid-bar fill. A missing full bar breaks the proof.
     const completedBars = []
-    for (let m = Math.ceil((fill - openMs) / 60_000); m <= throughMinute; m++) {
+    for (let m = firstPostFillMinute; m <= throughMinute; m++) {
       const bar = bars[m]
       if (bar == null) return reconcile
       completedBars.push({

@@ -54,13 +54,19 @@ export const planIntradayExit = (input: {
   readonly throughMinute: number
   readonly entryFillPriceMicros: bigint
   readonly oneMinuteBars: Series
+  readonly firstPostFillMinute?: number
 }) => {
   const { candidate, session, throughMinute, entryFillPriceMicros, oneMinuteBars } = input
+  const firstPostFillMinute = input.firstPostFillMinute ?? candidate.entryMinute
   if (
     candidate.session !== session.session ||
     candidate.sessionFlatMinute !== session.minutes - 5 ||
+    candidate.entryMinute !== candidate.decisionMinute + 1 ||
     !Number.isInteger(throughMinute) ||
     throughMinute < candidate.decisionMinute ||
+    !Number.isInteger(firstPostFillMinute) ||
+    firstPostFillMinute < candidate.entryMinute ||
+    firstPostFillMinute > candidate.entryMinute + 1 ||
     entryFillPriceMicros <= 0n ||
     throughMinute + 1 >= Math.min(candidate.exitByMinute, session.minutes - 5)
   )
@@ -72,6 +78,7 @@ export const planIntradayExit = (input: {
     oneMinuteBars,
     Number(entryFillPriceMicros) / 1_000_000,
     throughMinute,
+    firstPostFillMinute,
   )
   if (exitDecisionMinute !== null) return 'flatten'
   return scaleOutDecisionMinute === throughMinute ? 'reduce_half' : 'hold'

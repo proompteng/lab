@@ -141,7 +141,13 @@ const findGap = (today: IntradayTape, stock: Stock, through: number) => {
   return null
 }
 
-export const openingExitSignals = (candidate: OpeningCandidate, bars: Series, price: number, through: number) => {
+export const openingExitSignals = (
+  candidate: OpeningCandidate,
+  bars: Series,
+  price: number,
+  through: number,
+  firstPostFillMinute = candidate.entryMinute,
+) => {
   const { entryMinute, exitByMinute, sleeve, atrFraction: atr } = candidate
   const risk = bars[entryMinute - 1]!.close * (0.2 * atr)
   let peak = 0,
@@ -150,7 +156,7 @@ export const openingExitSignals = (candidate: OpeningCandidate, bars: Series, pr
     under = false
   let scaleOutDecisionMinute = null,
     exitDecisionMinute = null
-  for (let b = entryMinute; b <= through; b++) {
+  for (let b = Math.max(entryMinute, firstPostFillMinute); b <= through; b++) {
     const bar = bars[b]
     if (b >= exitByMinute - 1) {
       exitDecisionMinute = b

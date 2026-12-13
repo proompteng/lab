@@ -141,6 +141,16 @@ test('runner scales at the next open, and never applies this bar’s newly armed
   expect(planIntradayExit({ ...held, throughMinute: 6 })).toBe('reduce_half')
   expect(planIntradayExit({ ...held, throughMinute: 7 })).toBe('flatten')
   expect(planIntradayExit({ ...held, entryFillPriceMicros: 102_000_000n, throughMinute: 6 })).toBe('flatten')
+  // Mid-bar fills exclude the partial entry bar while exact-at-open preserves it and invalid bounds fail closed.
+  expect(planIntradayExit({ ...held, throughMinute: 6, firstPostFillMinute: 6 })).toBe('reduce_half')
+  expect(planIntradayExit({ ...held, throughMinute: 6, firstPostFillMinute: 7 })).toBe('hold')
+  expect(planIntradayExit({ ...held, throughMinute: 7, firstPostFillMinute: 7 })).toBe('hold')
+  expect(
+    planIntradayExit({ ...held, entryFillPriceMicros: 102_000_000n, throughMinute: 6, firstPostFillMinute: 7 }),
+  ).toBe('hold')
+  for (const invalid of [5, 8, 6.5, Number.NaN]) {
+    expect(planIntradayExit({ ...held, throughMinute: 6, firstPostFillMinute: invalid })).toBe('flatten')
+  }
 })
 
 test('the broker ledger nets simultaneous sleeves, counts a separate paired hedge and closes every leg', () => {

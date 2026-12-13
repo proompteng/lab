@@ -841,7 +841,7 @@ test('manageV48Positions prioritizes live stop breach and replacement lineage ov
     symbol: 'TSLA',
     side: 'LONG' as const,
     entryPriceMicros: '100000000',
-    filledAt: stamp(openCut.source.calendar.regularOpenAt, 6, 2),
+    filledAt: stamp(openCut.source.calendar.regularOpenAt, 6),
     fullyFilled: true,
     exitPending: false,
     protection: {
@@ -920,4 +920,296 @@ test('manageV48Positions prioritizes live stop breach and replacement lineage ov
   expect(
     manageV48Positions(w82Book, tape, [w82Candidate], healthyQuotes, openMs, 6, openCut.source.observedAt, prior, true),
   ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reduce_half' }])
+})
+
+test('manageV48Positions excludes pre-fill partial entry bars while keeping exact-at-open, post-fill, and SHORT/LONG boundaries', () => {
+  const openCut = v48Cut(6, 9)
+  const openAt = openCut.source.calendar.regularOpenAt
+  const openMs = Date.parse(openAt)
+  const flatBar = { open: 100, high: 100.1, low: 99.9, close: 100, vwap: 100, volume: 1000 }
+  const baseQuote = openCut.quotes.find((q) => q.symbol === 'TSLA') ?? openCut.quotes[0]!
+  const quoteMap = (symbol: string, bid: number, ask: number, observedAt: string) =>
+    new Map([
+      [
+        symbol,
+        {
+          ...baseQuote,
+          symbol,
+          bid_price: bid,
+          ask_price: ask,
+          event_at: observedAt,
+          ingested_at: observedAt,
+        },
+      ],
+    ])
+  const makeTape = (symbol: string, bars: readonly (typeof flatBar)[]) => ({
+    session: openCut.source.calendar.date,
+    minutes: 210 as const,
+    previousClose: {},
+    one: { [symbol]: bars },
+    core: {},
+    sectors: {},
+  })
+
+  // 1) W8-2 (LONG): entryMinute = 6, risk = 100 * 0.2 * 0.025 = 0.5 (+1R=100.5, +2R=101.0, +4R=102.0, stop=99.5).
+  const w82Candidate = {
+    session: openCut.source.calendar.date,
+    slot: 11,
+    symbol: 'TSLA',
+    sleeve: 'W8-2' as const,
+    side: 'LONG' as const,
+    decisionMinute: 5,
+    entryMinute: 6,
+    exitByMinute: 119,
+    sessionFlatMinute: 205,
+    entryPriceMicros: 100_000_000n,
+    stopPriceMicros: 99_500_000n,
+    targetPriceMicros: 102_000_000n,
+    deterministicEdgeBps: 200,
+    nativeWeight: 0.1,
+    intentUnits: 'shares' as const,
+    intent: 0.001,
+    atrFraction: 0.025,
+    qqqIntentShares: 0,
+    expectedCatchupBps: null,
+    openingDriveBps: 50,
+    vwapExtensionBps: 20,
+    relativeVolume: 2,
+    leaders: ['QQQ', 'SMH', 'TLT'],
+  }
+  const runW82 = (
+    bars: readonly (typeof flatBar)[],
+    throughMinute: number,
+    fillOffsetMs: number,
+    bid = 100.1,
+    ask = 100.12,
+  ) => {
+    const observedAt = stamp(openAt, throughMinute + 1)
+    const held = {
+      session: openCut.source.calendar.date,
+      slot: 11,
+      symbol: 'TSLA',
+      side: 'LONG' as const,
+      entryPriceMicros: '100000000',
+      filledAt: stamp(openAt, 6, fillOffsetMs),
+      fullyFilled: true,
+      exitPending: false,
+      protection: {
+        brokerOrderId: 'stop-w82',
+        clientOrderId: 'client-w82',
+        stopPriceMicros: '99500000',
+        replaces: null,
+      },
+      weightBps: 500,
+      hedgeWeightBps: 0,
+    }
+    const book = {
+      ...openCut.book,
+      asOf: observedAt,
+      held: [held],
+      expectedInventoryHash: v48InventoryHash({ held: [held], working: [] }),
+    }
+    return manageV48Positions(
+      book,
+      makeTape('TSLA', bars),
+      [w82Candidate],
+      quoteMap('TSLA', bid, ask, observedAt),
+      openMs,
+      throughMinute,
+      observedAt,
+      [],
+      true,
+    )
+  }
+
+  // W8-2 +2R spike on bar 6: partial entry holds at minute 6 and still allows genuine post-fill reduce_half at minute 7.
+  const prefix = Array.from({ length: 6 }, () => flatBar)
+  const w82ScaleBars = [
+    ...prefix,
+    { open: 100, high: 101.1, low: 99.9, close: 100.1, vwap: 100.2, volume: 1000 },
+    { open: 100.1, high: 101.1, low: 99.9, close: 100.2, vwap: 100.2, volume: 1000 },
+  ]
+  expect(runW82(w82ScaleBars, 6, 2)).toEqual([])
+  expect(runW82(w82ScaleBars, 6, 0)).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reduce_half' }])
+  expect(runW82(w82ScaleBars, 7, 2)).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reduce_half' }])
+
+  // W8-2 +4R and stop breach on bar 6: partial entry ignores pre-fill bar extrema but live bid breach still flattens.
+  const w82ExtremeBars = [...prefix, { open: 100, high: 102.2, low: 99.3, close: 100.1, vwap: 100.1, volume: 1000 }]
+  expect(runW82(w82ExtremeBars, 6, 2)).toEqual([])
+  expect(runW82(w82ExtremeBars, 6, 2, 99.4, 99.42)).toEqual([
+    { slot: 11, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  expect(runW82(w82ExtremeBars, 6, 0)).toEqual([{ slot: 11, symbol: 'TSLA', action: 'flatten', closeHedge: false }])
+
+  // W8-2 +1R trailing-stop arming on bar 6: partial entry does not arm trail; exact-at-open and post-fill bar 7 do.
+  const w82TrailPreFillBars = [
+    ...prefix,
+    { open: 100, high: 100.9, low: 99.9, close: 100.6, vwap: 100.4, volume: 1000 },
+    { open: 100.1, high: 100.2, low: 99.9, close: 100.1, vwap: 100.1, volume: 1000 },
+  ]
+  expect(runW82(w82TrailPreFillBars, 7, 2)).toEqual([])
+  expect(runW82(w82TrailPreFillBars, 7, 0)).toEqual([
+    { slot: 11, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  const w82TrailPostFillBars = [
+    ...prefix,
+    flatBar,
+    { open: 100, high: 100.9, low: 99.9, close: 100.6, vwap: 100.4, volume: 1000 },
+    { open: 100.1, high: 100.2, low: 99.9, close: 100.1, vwap: 100.1, volume: 1000 },
+  ]
+  expect(runW82(w82TrailPostFillBars, 8, 2)).toEqual([
+    { slot: 11, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+
+  // 2) W9-1 (LONG hedged opening gap): atr = 0.025 (-0.2 ATR = -0.5% => 99.5, +0.3 ATR = +0.75% => 100.75).
+  const w91Candidate = {
+    ...w82Candidate,
+    slot: 23,
+    sleeve: 'W9-1' as const,
+    exitByMinute: 60,
+    targetPriceMicros: 100_750_000n,
+    qqqIntentShares: -0.001,
+    leaders: ['QQQ'],
+  }
+  const runW91 = (bars: readonly (typeof flatBar)[], throughMinute: number, fillOffsetMs: number) => {
+    const observedAt = stamp(openAt, throughMinute + 1)
+    const held = {
+      session: openCut.source.calendar.date,
+      slot: 23,
+      symbol: 'TSLA',
+      side: 'LONG' as const,
+      entryPriceMicros: '100000000',
+      filledAt: stamp(openAt, 6, fillOffsetMs),
+      fullyFilled: true,
+      exitPending: false,
+      protection: {
+        brokerOrderId: 'stop-w91',
+        clientOrderId: 'client-w91',
+        stopPriceMicros: '99500000',
+        replaces: null,
+      },
+      weightBps: 500,
+      hedgeWeightBps: 500,
+    }
+    const book = {
+      ...openCut.book,
+      asOf: observedAt,
+      held: [held],
+      expectedInventoryHash: v48InventoryHash({ held: [held], working: [] }),
+    }
+    return manageV48Positions(
+      book,
+      makeTape('TSLA', bars),
+      [w91Candidate],
+      quoteMap('TSLA', 100.05, 100.07, observedAt),
+      openMs,
+      throughMinute,
+      observedAt,
+      [],
+      true,
+    )
+  }
+
+  // W9-1 -0.2 ATR flatten: excluded on partial bar 6, active on exact-at-open bar 6 and full post-fill bar 7.
+  const w91StopBars = [
+    ...prefix,
+    { open: 100, high: 100.1, low: 99.4, close: 99.4, vwap: 99.8, volume: 1000 },
+    { open: 99.6, high: 99.8, low: 99.4, close: 99.4, vwap: 99.6, volume: 1000 },
+  ]
+  expect(runW91(w91StopBars, 6, 2)).toEqual([])
+  expect(runW91(w91StopBars, 6, 0)).toEqual([{ slot: 23, symbol: 'TSLA', action: 'flatten', closeHedge: true }])
+  expect(runW91(w91StopBars, 7, 2)).toEqual([{ slot: 23, symbol: 'TSLA', action: 'flatten', closeHedge: true }])
+
+  // W9-1 peak giveback (peak >= 0.3 ATR then close <= 0.5 * peak): excluded when peak occurred only on partial bar 6.
+  const w91GivebackBars = [
+    ...prefix,
+    { open: 100, high: 101.0, low: 100.0, close: 101.0, vwap: 100.5, volume: 1000 },
+    { open: 100.1, high: 100.2, low: 100.0, close: 100.15, vwap: 100.1, volume: 1000 },
+  ]
+  expect(runW91(w91GivebackBars, 7, 2)).toEqual([])
+  expect(runW91(w91GivebackBars, 7, 0)).toEqual([{ slot: 23, symbol: 'TSLA', action: 'flatten', closeHedge: true }])
+
+  // W9-1 two-bar below-VWAP streak: partial bar 6 does not start the streak; bars 7 and 8 post-fill do.
+  const w91VwapBars = [
+    ...prefix,
+    { open: 100, high: 100.0, low: 99.8, close: 99.8, vwap: 100.0, volume: 1000 },
+    { open: 99.9, high: 100.0, low: 99.8, close: 99.8, vwap: 100.0, volume: 1000 },
+    { open: 99.9, high: 100.0, low: 99.8, close: 99.8, vwap: 100.0, volume: 1000 },
+  ]
+  expect(runW91(w91VwapBars, 7, 2)).toEqual([])
+  expect(runW91(w91VwapBars, 7, 0)).toEqual([{ slot: 23, symbol: 'TSLA', action: 'flatten', closeHedge: true }])
+  expect(runW91(w91VwapBars, 8, 2)).toEqual([{ slot: 23, symbol: 'TSLA', action: 'flatten', closeHedge: true }])
+
+  // 3) SHORT catch-up (W81-01): shared firstPostFillMinute keeps BE30 causal on SHORT partial vs exact-at-open fills.
+  const shortCandidate = {
+    session: openCut.source.calendar.date,
+    slot: 2,
+    symbol: 'TSLA',
+    sleeve: 'W81-01' as const,
+    side: 'SHORT' as const,
+    decisionMinute: 14,
+    entryMinute: 15,
+    exitByMinute: 75,
+    sessionFlatMinute: 205,
+    entryPriceMicros: 100_000_000n,
+    stopPriceMicros: 100_500_000n,
+    targetPriceMicros: 99_000_000n,
+    deterministicEdgeBps: 100,
+    nativeWeight: 0.1,
+    intentUnits: 'signed_notional' as const,
+    intent: -0.1,
+    qqqIntentShares: 0 as const,
+    expectedCatchupBps: 100,
+    openingDriveBps: null,
+    vwapExtensionBps: -10,
+    relativeVolume: 1.5,
+    leaders: ['QQQ', 'SMH', 'TLT'],
+  }
+  const shortBars = [
+    ...Array.from({ length: 15 }, () => flatBar),
+    { open: 100, high: 100.1, low: 99.6, close: 99.9, vwap: 99.85, volume: 1000 },
+    { open: 99.9, high: 100.0, low: 99.6, close: 99.9, vwap: 99.85, volume: 1000 },
+  ]
+  const runShort = (throughMinute: number, fillOffsetMs: number, bid = 99.88, ask = 99.9) => {
+    const observedAt = stamp(openAt, throughMinute + 1)
+    const held = {
+      session: openCut.source.calendar.date,
+      slot: 2,
+      symbol: 'TSLA',
+      side: 'SHORT' as const,
+      entryPriceMicros: '100000000',
+      filledAt: stamp(openAt, 15, fillOffsetMs),
+      fullyFilled: true,
+      exitPending: false,
+      protection: {
+        brokerOrderId: 'stop-short',
+        clientOrderId: 'client-short',
+        stopPriceMicros: '100500000',
+        replaces: null,
+      },
+      weightBps: 500,
+      hedgeWeightBps: 0,
+    }
+    const book = {
+      ...openCut.book,
+      asOf: observedAt,
+      held: [held],
+      expectedInventoryHash: v48InventoryHash({ held: [held], working: [] }),
+    }
+    return manageV48Positions(
+      book,
+      makeTape('TSLA', shortBars),
+      [shortCandidate],
+      quoteMap('TSLA', bid, ask, observedAt),
+      openMs,
+      throughMinute,
+      observedAt,
+      [],
+      true,
+    )
+  }
+  expect(runShort(15, 2)).toEqual([])
+  expect(runShort(15, 0)).toMatchObject([{ slot: 2, symbol: 'TSLA', action: 'replace', stopPriceMicros: '100000000' }])
+  expect(runShort(15, 2, 100.53, 100.55)).toEqual([{ slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false }])
+  expect(runShort(16, 2)).toMatchObject([{ slot: 2, symbol: 'TSLA', action: 'replace', stopPriceMicros: '100000000' }])
 })
