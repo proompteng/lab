@@ -32,7 +32,7 @@ export class ShadowQuoteError extends Data.TaggedError('ShadowQuoteError')<{
 
 export const maxShadowQuoteWindowMs = 60_000 as const
 export const shadowQuotePageLimit = 10_000 as const
-export const maxShadowQuotePages = 10 as const
+export const maxShadowQuotePages = 20 as const
 
 const alpacaQuotesEndpoint = 'https://data.alpaca.markets/v2/stocks/quotes' as const
 const alpacaFeed = 'iex' as const

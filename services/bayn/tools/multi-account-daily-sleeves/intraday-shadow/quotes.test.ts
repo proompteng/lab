@@ -452,7 +452,7 @@ describe('shadowQuotes IEX reader', () => {
     const steps: ScriptedStep[] = Array.from({ length: maxShadowQuotePages - 1 }, (_, i) => ({
       body: {
         quotes: {
-          AMD: [wireQuote(`2026-12-10T14:35:0${i}.100Z`, { bp: 130 + i, ap: 130.1 + i })],
+          AMD: [wireQuote(`2026-12-10T14:35:00.${String(i + 1).padStart(3, '0')}Z`, { bp: 130 + i, ap: 130.1 + i })],
         },
         next_page_token: `tok-${i + 1}`,
       },
@@ -477,7 +477,7 @@ describe('shadowQuotes IEX reader', () => {
     const steps: ScriptedStep[] = Array.from({ length: maxShadowQuotePages }, (_, i) => ({
       body: {
         quotes: {
-          AMD: [wireQuote(`2026-12-10T14:35:0${i}.100Z`, { bp: 130 + i, ap: 130.1 + i })],
+          AMD: [wireQuote(`2026-12-10T14:35:00.${String(i + 1).padStart(3, '0')}Z`, { bp: 130 + i, ap: 130.1 + i })],
         },
         next_page_token: `tok-${i + 1}`,
       },
@@ -489,6 +489,30 @@ describe('shadowQuotes IEX reader', () => {
     const { error, rendered } = expectShadowQuoteError(exit)
     expect(error.reason).toBe('pagination')
     expect(rendered).not.toContain('tok-')
+  })
+
+  test('handles dense opening-window IEX timestamps with nanosecond precision', async () => {
+    const openAfter = Date.UTC(2026, 11, 11, 14, 30, 0, 0)
+    const openThrough = Date.UTC(2026, 11, 11, 14, 30, 10, 0)
+    const mock = makeMockHttp([
+      {
+        body: {
+          quotes: {
+            AMD: [wireQuote('2026-12-11T14:30:00.050112345Z', { bp: 132.1, bs: 100, ap: 132.15, as: 200 })],
+            NVDA: [wireQuote('2026-12-11T14:30:00.025998877Z', { bp: 141.5, bs: 300, ap: 141.52, as: 100 })],
+            QQQ: [wireQuote('2026-12-11T14:30:00.010064202Z', { bp: 521.4, bs: 400, ap: 521.41, as: 500 })],
+          },
+          next_page_token: null,
+        },
+      },
+    ])
+
+    const result = await runQuotes(['QQQ', 'NVDA', 'AMD'], openAfter, openThrough, mock.client)
+    expect(result).toEqual({
+      AMD: { at: '2026-12-11T14:30:00.050112345Z', bid: 132.1, ask: 132.15, bidSize: 100, askSize: 200 },
+      NVDA: { at: '2026-12-11T14:30:00.025998877Z', bid: 141.5, ask: 141.52, bidSize: 300, askSize: 100 },
+      QQQ: { at: '2026-12-11T14:30:00.010064202Z', bid: 521.4, ask: 521.41, bidSize: 400, askSize: 500 },
+    })
   })
 
   test('fails on pagination token loops and empty continuations', async () => {
