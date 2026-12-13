@@ -7,6 +7,11 @@ metadata:
     argocd.argoproj.io/sync-wave: "-5"
 spec:
   postgresql:
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+      failoverQuorum: true
     parameters:
       max_connections: "250"
       shared_buffers: 1GB
@@ -17,7 +22,11 @@ spec:
       max_wal_size: 4GB
       checkpoint_timeout: 15min
       checkpoint_completion_target: "0.9"
-  instances: 1
+  instances: 3
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
   managed:
     roles:
       - name: agents_audit_ro
