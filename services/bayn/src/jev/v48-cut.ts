@@ -34,7 +34,7 @@ import {
   type V48Replacement,
 } from './v48-management'
 import { v48Failure, v48Hash, v48Priors, v48Tape, V48NativeSourceSchema, type V48ShadowDay } from './v48-source'
-import { V48AcknowledgmentSchema, v48Coverage } from './v48-streams'
+import { V48SubscriptionPathSchema, v48Coverage } from './v48-streams'
 
 export const V48CutSchema = Schema.Struct({
   schemaVersion: Schema.Literal(protocol.inputDefinition),
@@ -42,7 +42,7 @@ export const V48CutSchema = Schema.Struct({
   decisionMinute: NonNegativeIntegerSchema.check(Schema.isLessThan(390)),
   book: V48BookSchema,
   quotes: Schema.Array(IntradayQuoteRowSchema),
-  subscriptions: Schema.Array(Schema.NullOr(V48AcknowledgmentSchema)),
+  subscriptions: Schema.Array(Schema.NullOr(V48SubscriptionPathSchema)),
   chartSymbol: Schema.optionalKey(SignalRowSymbolSchema),
   fallback: Schema.Literals([protocol.jev.fallback, protocol.jev.restrictedFallback]),
 })

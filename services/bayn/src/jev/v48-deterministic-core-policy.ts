@@ -54,6 +54,7 @@ export const makeV48DeterministicCoreProtocol = () =>
     native: { openingMinutes: 120, preOpenMinutes: 5, missingPrint: 'null', decisionCut: 'immutable-prefix' },
     obstruction: { kind: 'nearest-strict-three-bar-pivot-through-target', minimumBars: 5, lookback: 60 },
     admission: 'acknowledged-iex-reconciled-book-first-print-all-legs',
+    coverage: 'evidenced-iex-connection-sequence-continuity.v1',
     spy: { ...defaultCrossAssetLeadLagPolicy, maxLookbackToleranceMs: 0, maxBenchmarkBarAgeMs: 0 },
     protection: {
       kind: 'atomic-stop-replace-once',
@@ -72,7 +73,7 @@ export const V48DeterministicCoreProtocolSchema = Schema.declare<V48Deterministi
 )
 
 const schemaVersion = v48DeterministicCoreProtocolDocument.schemaVersion
-const behaviorHash = sha256('bayn.deterministic-intraday-core.single-batch-jev.behavior.v1')
+const behaviorHash = sha256('bayn.deterministic-intraday-core.single-batch-jev.behavior.v2')
 const parameterHash = Result.getOrThrow(canonicalHashV1Result(v48DeterministicCoreProtocolDocument))
 export const v48DeterministicCoreIdentity = Object.freeze({
   schemaVersion,

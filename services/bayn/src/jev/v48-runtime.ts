@@ -20,7 +20,13 @@ import {
   type V48Outcome,
 } from './v48-decision'
 import { v48Failure } from './v48-source'
-import { V48AcknowledgmentSchema, v48Acknowledged, type V48Acknowledgment, type V48StreamChange } from './v48-streams'
+import {
+  V48AcknowledgmentSchema,
+  v48Acknowledged,
+  v48ActiveAcknowledgment,
+  type V48Acknowledgment,
+  type V48StreamChange,
+} from './v48-streams'
 
 /** A shadow feed can attest a subscription or a next-open print, never submit a broker mutation. */
 export interface V48ShadowFeed {
@@ -67,6 +73,7 @@ export const runPreparedV48Cut = <E>(
     const deadline = Date.parse(prepared.document.deadline)
     const acknowledgments: V48Acknowledgment[] = []
     const changes = v48Rotation(prepared, proposal)
+    let previous = v48ActiveAcknowledgment(prepared.document.cut.subscriptions[prepared.document.cut.decisionMinute])
     let ready = Date.parse(assessedAt)
     let confirmed = 0
     for (const change of changes) {
@@ -76,10 +83,13 @@ export const runPreparedV48Cut = <E>(
       )
       if (raw === null) break
       const ack = yield* Schema.decodeUnknownEffect(V48AcknowledgmentSchema, strictParseOptions)(raw)
-      if (Date.parse(ack.acknowledgedAt) > (yield* Clock.currentTimeMillis))
+      const now = yield* Clock.currentTimeMillis
+      if (now < ready) return yield* v48Failure('Noncausal v48 acknowledgment clock')
+      if (Date.parse(ack.requestedAt) > now || Date.parse(ack.acknowledgedAt) > now)
         return yield* v48Failure('Future subscription acknowledgment')
       acknowledgments.push(ack)
-      if (!v48Acknowledged(change, ack, ready, deadline)) break
+      if (previous === null || !v48Acknowledged(change, ack, ready, deadline, previous)) break
+      previous = ack
       ready = Date.parse(ack.acknowledgedAt)
       confirmed++
     }
