@@ -75,6 +75,7 @@ test('native image jobs prepare only platform tags', () => {
     const image = workflow.jobs[member]
     expect(image.uses).toBe('./.github/workflows/nix-oci-build-common.yml')
     expect(image.with).toMatchObject({
+      tmpfs: false,
       publish_index: false,
       publish_kargo_tag: false,
       publish_on_dispatch: false,
@@ -82,6 +83,53 @@ test('native image jobs prepare only platform tags', () => {
       source_revision: '${{ github.sha }}',
     })
     expect(image['continue-on-error']).toBeUndefined()
+  }
+})
+
+test('cohort platform builds use the warm 64Gi tmpfs arc-amd64 and arc-arm64 runner pools', () => {
+  const common = YAML.parse(
+    readFileSync(new URL('../../../../.github/workflows/nix-oci-build-common.yml', import.meta.url), 'utf8'),
+  )
+  const arc = YAML.parse(
+    readFileSync(new URL('../../../../argocd/applications/arc/application.yaml', import.meta.url), 'utf8'),
+  )
+  const expression = String(common.jobs['build-platform']['runs-on']).replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const matrix = common.jobs['build-platform'].strategy.matrix.include as Array<{ arch: string; runner: string }>
+
+  for (const member of imageJobs) {
+    const inputs = {
+      tmpfs: Boolean(workflow.jobs[member].with.tmpfs),
+      amd64_tmpfs_large: Boolean(workflow.jobs[member].with.amd64_tmpfs_large),
+    }
+    const labels = matrix.map((entry) =>
+      runInNewContext(expression, {
+        format: (_pattern: string, runner: string, suffix: string) => runner + suffix,
+        inputs,
+        matrix: entry,
+      }),
+    )
+    expect(labels).toEqual(['arc-amd64', 'arc-arm64'])
+  }
+
+  for (const label of ['arc-amd64', 'arc-arm64']) {
+    const source = (
+      arc.spec.sources as Array<{
+        helm?: {
+          valuesObject?: {
+            runnerScaleSetName?: string
+            minRunners?: number
+            template?: {
+              spec?: { volumes?: Array<{ name?: string; emptyDir?: { medium?: string; sizeLimit?: string } }> }
+            }
+          }
+        }
+      }>
+    ).find((item) => item.helm?.valuesObject?.runnerScaleSetName === label)
+    expect(source?.helm?.valuesObject?.minRunners).toBeGreaterThanOrEqual(5)
+    expect(source?.helm?.valuesObject?.template?.spec?.volumes).toContainEqual({
+      name: 'scratch',
+      emptyDir: { medium: 'Memory', sizeLimit: '64Gi' },
+    })
   }
 })
 
