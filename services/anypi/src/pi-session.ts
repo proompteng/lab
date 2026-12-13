@@ -14,6 +14,7 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 
+import { createCommandRecorder, normalizeCommand } from '@proompteng/agent-contracts/src/command-history'
 import type { AnypiConfig } from './config'
 import { writeModelsFile } from './config'
 import { connectAutoOntology } from './auto-ontology'
@@ -290,6 +291,8 @@ const runPiSession = async (
       // Usage reporting is best-effort and must not disrupt the turn.
     }
   }
+  const recorder = createCommandRecorder(config.worktree)
+  const commands = new Map<string, { command: string; start: number }>()
   const unsubscribe = session.subscribe((event) => {
     if (event.type === 'message_update') {
       if (event.assistantMessageEvent.type === 'text_delta') {
@@ -302,11 +305,27 @@ const runPiSession = async (
       }
     }
     if (event.type === 'tool_execution_start') {
+      if (recorder && event.toolName === 'bash') {
+        const command = normalizeCommand(event.args?.command)
+        if (command) commands.set(event.toolCallId, { command, start: Date.now() })
+      }
       const summary = formatToolExecutionSummary(event.toolName, event.args)
       options.telemetry?.toolStarted({ id: event.toolCallId, toolName: event.toolName, summary })
       void log(`tool start: ${event.toolName}${summary ? ` ${summary}` : ''}`)
     }
     if (event.type === 'tool_execution_end') {
+      const started = commands.get(event.toolCallId)
+      if (started) {
+        commands.delete(event.toolCallId)
+        const reported = event.result?.details?.exitCode
+        const exitCode = typeof reported === 'number' ? reported : event.isError ? 1 : 0
+        recorder?.record(
+          { command: started.command, exitCode, toolStatus: typeof reported !== 'number' },
+          event.toolCallId,
+          new Date().toISOString(),
+          Date.now() - started.start,
+        )
+      }
       options.telemetry?.toolCompleted({ id: event.toolCallId, toolName: event.toolName, isError: event.isError })
       void log(`tool end: ${event.toolName} ${event.isError ? 'error' : 'ok'}`)
     }
@@ -354,5 +373,6 @@ const runPiSession = async (
     options.telemetry?.turnCompleted()
     unsubscribe()
     session.dispose()
+    await recorder?.flush(options.abortSignal)
   }
 }

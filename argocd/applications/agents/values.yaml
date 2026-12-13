@@ -49,6 +49,16 @@ memoryMcpGateway:
     key: fqdn-uri
   egress:
     - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: atuin
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: atuin
+      ports:
+        - port: 8888
+          protocol: TCP
+    - to:
         - podSelector:
             matchLabels:
               cnpg.io/cluster: agents-db-next
@@ -374,7 +384,7 @@ readinessProbe:
 controller:
   admissionPolicy:
     secrets:
-      blocked: [agents-db-app, auto-ontology-mcp-token, bayn-research-writer-db]
+      blocked: [agents-db-app, atuin-shared, auto-ontology-mcp-token, bayn-research-writer-db]
   defaultWorkload:
     nodeSelector: {}
     tolerations:
@@ -507,6 +517,7 @@ grpc:
 env:
   vars:
     AGENTS_GRPC_ENABLED: "true"
+    AGENTS_ATUIN_ENABLED: "true"
     AGENTS_GRPC_HOST: 0.0.0.0
     AGENTS_GRPC_PORT: "50051"
     AGENTS_GITHUB_REPOS_ALLOWED: proompteng/lab

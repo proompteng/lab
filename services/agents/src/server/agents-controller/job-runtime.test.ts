@@ -49,6 +49,7 @@ describe('agents controller job-runtime module', () => {
     vi.stubEnv('AGENTS_STEERING_RUNNER_URL', undefined)
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', undefined)
     vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'agents')
+    vi.stubEnv('AGENTS_ATUIN_ENABLED', 'true')
     vi.stubEnv('AGENTS_SWARM_RUNNER_URL', undefined)
   })
 
@@ -209,6 +210,10 @@ describe('agents controller job-runtime module', () => {
     const data = resources.find(({ data }) => Boolean((data as Record<string, string>)?.['agent-runner.json']))
       ?.data as Record<string, string>
     const prompt = JSON.parse(data['agent-runner.json']!).adapter.codex.prompt
+    const pod = readJobPodSpec(resources.find(({ kind }) => kind === 'Job'))
+    expect(pod.containers).toContainEqual(
+      expect.objectContaining({ env: expect.arrayContaining([{ name: 'AGENTS_COMMAND_HISTORY', value: 'disabled' }]) }),
+    )
     expect(prompt).toContain('Memory access is read-only for this run.')
     expect(prompt).not.toContain('persist_memory')
   })
@@ -295,6 +300,7 @@ describe('agents controller job-runtime module', () => {
       expect(env).toMatchObject({
         AGENTS_MEMORY_MCP_URL: memoryUrl,
         AGENTS_MEMORY_MCP_TOKEN_PATH: '/var/run/secrets/agents-memory-mcp/token',
+        AGENTS_COMMAND_HISTORY: 'enabled',
         AGENTS_SWARM_NAME: 'release-test',
         AGENTS_SWARM_MEMBER: 'worker-a',
         AGENTS_SWARM_UID: 'swarm-uid',
