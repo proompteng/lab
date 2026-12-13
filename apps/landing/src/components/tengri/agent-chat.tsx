@@ -227,9 +227,11 @@ function AgentChatView({
   const [models, setModels] = useState<TengriCodexModel[] | null>(null)
   const [modelError, setModelError] = useState('')
   const [modelReload, setModelReload] = useState(0)
-  const [selection, setSelection] = useState<TengriCodexSelection>(defaultCodexSelection)
+  const [selection, setSelection] = useState<TengriCodexSelection>(() => readStoredSelection(agentId))
   const [selectionWarning, setSelectionWarning] = useState('')
-  const [threadId, setThreadId] = useState('')
+  // AgentChat keys this subtree by workspace. Restore once per mount so Fast Refresh
+  // can re-run effects without discarding a draft or switching conversations.
+  const [threadId, setThreadId] = useState(() => readStoredThread(conversationKey))
   const [threadReady, setThreadReady] = useState(false)
   const [activeTurnId, setActiveTurnId] = useState('')
   const [runId, setRunId] = useState('')
@@ -247,7 +249,7 @@ function AgentChatView({
   const [events, setEvents] = useState<CodexBufferedEvent[]>([])
   const retainedEvents = useRef<CodexBufferedEvent[]>([])
   const [submittedPrompts, setSubmittedPrompts] = useState<SubmittedPrompt[]>([])
-  const [approvalMode, setApprovalMode] = useState<ApprovalMode>('ask')
+  const [approvalMode, setApprovalMode] = useState<ApprovalMode>(() => readApprovalMode(agentId))
   const autoApprovalAttempts = useRef(new Set<string>())
   const resolvedApprovals = useRef(new Set<string>())
   const [resolvedAsyncQuestions, setResolvedAsyncQuestions] = useState<ReadonlyMap<string, ReadonlySet<string>>>(
@@ -300,7 +302,7 @@ function AgentChatView({
   const completedTurns = useRef(new Set<string>())
   const clientTurnIds = useRef(new Map<string, string>())
   const loginIdRef = useRef('')
-  const threadIdRef = useRef('')
+  const threadIdRef = useRef(threadId)
   const activeTurnIdRef = useRef('')
   const lastEventSequence = useRef(0)
   const lastTurnLifecycleSequence = useRef(0)
@@ -717,53 +719,6 @@ function AgentChatView({
     },
     [recoverLogin, refreshAccount],
   )
-
-  useEffect(() => {
-    recoverInitialRun.current = !side
-    setWorkspaceRuns([])
-    setAccount(null)
-    setModels(null)
-    setModelError('')
-    setSelection(readStoredSelection(agentId))
-    setSelectionWarning('')
-    loginIdRef.current = ''
-    setLogin(null)
-    setThreadReady(false)
-    setCurrentActiveTurnId('')
-    setHistoryItems([])
-    setRestoredHistorySequence(0)
-    setEvents([])
-    retainedEvents.current = []
-    setSubmittedPrompts([])
-    setApprovalMode(readApprovalMode(agentId))
-    autoApprovalAttempts.current.clear()
-    resolvedApprovals.current.clear()
-    draftsRef.current.clear()
-    creatingDraftRef.current = null
-    setRecoverableDrafts([])
-    lastScrollTop.current = 0
-    setPrompt('')
-    commitElement(undefined)
-    setFollowingConversation(true)
-    setReplayRecovering(false)
-    setRecoveryFailed(false)
-    setError('')
-    setEventStreamState('connecting')
-    completedTurns.current.clear()
-    clientTurnIds.current.clear()
-    lastEventSequence.current = 0
-    lastTurnLifecycleSequence.current = 0
-    restoredHistoryRef.current = new Map()
-    restoredItemSequencesRef.current = new Map()
-    restoredHistorySequenceRef.current = 0
-    replayRecoveryRef.current = false
-    threadResumeGeneration.current += 1
-    const stored = readStoredThread(conversationKey)
-    threadIdRef.current = stored
-    setThreadId(stored)
-    setSessionRevision(0)
-    setArchivedThread('')
-  }, [agentId, conversationKey, side, setCurrentActiveTurnId])
 
   useLayoutEffect(() => {
     const root = rootRef.current
