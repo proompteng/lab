@@ -591,8 +591,10 @@ access. Uncertain dispatch is reconciled through its exact native operation rece
 
 Recovery preserves the accepted turn ID. Expired authority produces `authorization_required`; **Reconnect**
 hands the workflow the current authenticated session through `RecoverCodexRun`, without sending another turn.
-Execution reconciliation backs off from two seconds to one minute. An authorization wait checks once a minute;
-a fresh recovery or Stop control wakes it immediately. Stop retains authorization and reconciliation states instead
+Execution reconciliation backs off from two seconds to one minute. The run handler's 90-second inactivity timeout
+keeps it attached through the one-minute authorization wait. Reconnect or Stop can wake it early. If the timer
+wins, the worker checks the same promise for a response that arrived during replay before starting another wait.
+Stop retains authorization and reconciliation states instead
 of masking them as cancellation. Neither action releases a conversation whose effects remain unknown.
 Drain old active workflows before changing the workflow journal or snapshot contract. Keep their journals on the
 workers that started them and preserve any native terminal receipts.
