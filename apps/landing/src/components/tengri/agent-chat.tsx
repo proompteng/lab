@@ -38,6 +38,7 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
+import { ReplyDraft } from './replies/context'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from 'react'
 import {
   codexOptionsForSelection,
@@ -301,6 +302,15 @@ function AgentChatView({
   const lastScrollTop = useRef(0)
   const conversationContentRef = useRef<HTMLDivElement | null>(null)
   const promptRef = useRef<HTMLTextAreaElement | null>(null)
+  const appendSuggestion = useCallback((text: string) => {
+    setPrompt((current) => (current.trim() ? current.trimEnd() + '\n' + text : text))
+    requestAnimationFrame(() => {
+      const field = promptRef.current
+      if (!field) return
+      field.focus({ preventScroll: true })
+      field.setSelectionRange(field.value.length, field.value.length)
+    })
+  }, [])
   const imagePicker = useRef<HTMLInputElement | null>(null)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const focusComposerRequested = useRef(false)
@@ -2197,17 +2207,7 @@ function AgentChatView({
                 </div>
               ) : null}
               {(!threadId || threadReady) && transcriptCards.length === 0 && !responsePending ? (
-                <EmptyConversation
-                  onSelectPrompt={(suggestion) => {
-                    const text = prompt.trim() ? `${prompt.trimEnd()}\n${suggestion}` : suggestion
-                    setPrompt(text)
-                    requestAnimationFrame(() => {
-                      const textarea = promptRef.current
-                      textarea?.focus({ preventScroll: true })
-                      textarea?.setSelectionRange(text.length, text.length)
-                    })
-                  }}
-                />
+                <EmptyConversation onSelectPrompt={appendSuggestion} />
               ) : null}
               <div
                 ref={conversationContentRef}
@@ -2218,21 +2218,23 @@ function AgentChatView({
                 aria-live="polite"
                 aria-relevant="additions text"
               >
-                {groupCodexActivity(transcriptCards).map((group) =>
-                  group.activity ? (
-                    <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
-                      {group.items.map((item) => item.card)}
-                    </ToolActivityGroup>
-                  ) : group.items[0].appPreview ? (
-                    <AppPreviewLink
-                      key={group.id}
-                      target={group.items[0].appPreview}
-                      onOpen={onPreview ?? preview.open}
-                    />
-                  ) : (
-                    group.items[0].card
-                  ),
-                )}
+                <ReplyDraft.Provider value={appendSuggestion}>
+                  {groupCodexActivity(transcriptCards).map((group) =>
+                    group.activity ? (
+                      <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
+                        {group.items.map((item) => item.card)}
+                      </ToolActivityGroup>
+                    ) : group.items[0].appPreview ? (
+                      <AppPreviewLink
+                        key={group.id}
+                        target={group.items[0].appPreview}
+                        onOpen={onPreview ?? preview.open}
+                      />
+                    ) : (
+                      group.items[0].card
+                    ),
+                  )}
+                </ReplyDraft.Provider>
                 {runMatchesThread && run?.state.phase === 'unconfirmed' ? (
                   <p className="text-copy-14 text-zinc-400" role="status">
                     <span className="font-medium text-zinc-300">Response interrupted.</span> {run.state.reason}

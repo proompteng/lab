@@ -145,6 +145,27 @@ Use **Comment on preview** in the outer window to select an inner control and se
 agent editing the checkout. Save a change in `apps/landing/src`, wait for Fast Refresh, and inspect
 the same control again. Stop the development preview with Ctrl+C.
 
+To exercise real chat rendering with local sample history, start
+`bun run --cwd apps/landing dev:preview 4173 --examples` and open `localhost:4173/examples`.
+Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
+The special route and the three conversations exist only in this development mode. To inspect the
+first sample, run `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]'`.
+
+## Interactive responses
+
+Ask for a comparison, a chart, a calculator or a checklist in the conversation. The assistant can read
+`tengri_preview.reply_guide` for the supported [reply formats](../../services/nanoagent/reply-guide.md).
+Use Markdown for headings, links, task lists, tables, code, equations, image galleries and Mermaid diagrams.
+Tables support filtering, sorting and downloading the current rows as CSV. For a chart, focus the plot
+and press the arrow keys to inspect values, or choose **Data** to see the measurements as a table.
+
+Interactive blocks require a closed `tengri` fence in an assistant message with a supported JSON object.
+Unfinished and invalid blocks retain their original data. Controls work locally while the response is
+mounted. Save or copy edits before leaving the chat. A suggested question appends to your draft and
+waits for you to send it. External links require a click. These blocks do not execute scripts, connect to
+live feeds or publish apps. Information cards and maps show the data in the response. The map uses
+a bundled outline from [Natural Earth](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/).
+
 ## Model and reasoning selection
 
 The chat defaults to `gpt-6.3-astra` with High reasoning. Its **Model** selector reads the signed-in guest's paginated

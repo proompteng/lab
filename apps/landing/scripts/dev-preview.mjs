@@ -11,6 +11,7 @@ import next from 'next'
 import { codexModelFixtures } from '../src/components/tengri/codex-models.fixture.ts'
 import { readyAgent, user } from '../src/components/tengri/desktop.fixture.ts'
 
+const examples = process.argv.includes('--examples') ? await import('./reply-examples.mjs') : null
 const port = Number(process.argv[2] || 4173)
 if (!Number.isInteger(port) || port < 1024 || port > 65535 || [8080, 8443, 13337, 13338, 13339].includes(port)) {
   throw new Error('Choose an available app preview port.')
@@ -25,6 +26,7 @@ for (const file of ['oidc-secret', 'TENGRI_INTERNAL_HMAC_SECRET']) {
 Object.assign(process.env, {
   NODE_ENV: 'development',
   NEXT_TELEMETRY_DISABLED: '1',
+  TENGRI_LOCAL_PREVIEW: '1',
   TENGRI_BFF_SECRET_DIR: directory,
   PLATFORM_WEB_ORIGIN: 'https://desktop.invalid',
   PLATFORM_OIDC_ISSUER: 'https://issuer.invalid',
@@ -83,6 +85,12 @@ async function fixture(req, res, path) {
       if (data.kind === 'reconcile') return json(res, { connections: [], recoveryGeneration: '1' })
       return json(res, { error: unavailable }, 403)
     }
+    if (examples && path === '/api/tengri' && data.action === 'resume-thread') {
+      const history = examples.sampleHistory(data.threadId)
+      if (!history) return json(res, { error: unavailable }, 404)
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' })
+      return res.end(history)
+    }
     const catalog = {
       'codex-account': { authenticated: true, email: sampleUser.email, plan: 'local' },
       'codex-login-status': { active: false },
@@ -90,7 +98,7 @@ async function fixture(req, res, path) {
       'list-terminals': { sessions: [] },
       'list-files': { entries: [], path: data.path },
       'search-files': { entries: [], path: data.path },
-      'list-threads': { threads: [], nextCursor: null },
+      'list-threads': { threads: data.archived ? [] : (examples?.sampleThreads ?? []), nextCursor: null },
       'codex-models': { models: codexModelFixtures, nextCursor: null },
       'get-app-publications': { prepared: null, published: [] },
       'find-preview-apps': { ports: [], snapshot: '', path: '' },
@@ -116,6 +124,13 @@ const server = createServer(
     const url = URL.parse(req.url, local)
     if (!url || url.origin !== local) return json(res, { error: 'Invalid preview URL' }, 400)
     const path = url.pathname
+    if (examples && req.method === 'GET' && path === '/examples') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(
+        `<!doctype html><title>Tengri local examples</title><script>localStorage.setItem("tengri-thread:${sampleAgent.id}","${examples.sampleThreads[0].id}");location.replace("/")</script>`,
+      )
+      return
+    }
     if (path.startsWith('/api/')) {
       return fixture(req, res, path).catch(() => json(res, { error: 'Invalid preview request' }, 400))
     }

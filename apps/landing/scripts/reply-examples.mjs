@@ -1,0 +1,227 @@
+// Sample history for the local desktop. The normal app and production image
+// don't import this module or return these records.
+const block = (value) => ['```tengri', JSON.stringify(value), '```'].join('\n')
+const examples = [
+  {
+    id: 'preview-basics',
+    title: 'Preview and publish',
+    question: 'What’s the difference between previewing and publishing?',
+    parts: [
+      '## App previews and deploys\n\nPreview as many projects as you need in one conversation. Give each one a separate port and build folder. Use **Switch app** to choose what you see.',
+      {
+        type: 'cards',
+        title: 'Where an app runs',
+        items: [
+          {
+            title: 'Private preview',
+            note: 'Try changes before sharing.',
+            facts: [
+              { label: 'Access', value: 'Workspace only' },
+              { label: 'Source', value: 'Development server' },
+              { label: 'Live edits', value: 'Yes', tone: 'positive' },
+            ],
+          },
+          {
+            title: 'Published site',
+            note: 'The owner shares a compiled version.',
+            facts: [
+              { label: 'Access', value: 'Anyone with the link' },
+              { label: 'Source', value: 'Static build' },
+              { label: 'Live edits', value: 'After Update' },
+            ],
+          },
+        ],
+      },
+      {
+        type: 'timeline',
+        title: 'From a draft to a live app',
+        items: [
+          { time: '01', label: 'Start the app', note: 'The agent opens the confirmed port beside your chat.' },
+          {
+            time: '02',
+            label: 'Review the right version',
+            note: 'Switch apps, try a phone width, then select an element or mark a region.',
+          },
+          { time: '03', label: 'Build', note: 'Keep a separate output folder and entry file for each project.' },
+          { time: '04', label: 'Publish', note: 'Only the owner can share the prepared build.', tone: 'positive' },
+          { time: '05', label: 'Update or unpublish', note: 'An update keeps the same link. Unpublishing revokes it.' },
+        ],
+      },
+      {
+        type: 'details',
+        title: 'Publishing questions',
+        items: [
+          {
+            label: 'Will a public site sleep?',
+            text: 'A published static site stays online when the workspace sleeps.',
+          },
+          {
+            label: 'Can I run a server on it?',
+            text: 'A published static build contains files. An API needs its own service.',
+          },
+        ],
+      },
+      'A workspace can host **12 public sites** at once. The quota applies to published sites. A private preview takes no public slots.',
+      {
+        type: 'checklist',
+        title: 'Before publishing',
+        items: [
+          { label: 'Confirm the selected app and path', done: true },
+          { label: 'Check phone and desktop layouts' },
+          { label: 'Review the compiled files for private content' },
+          { label: 'Open the public link outside the workspace' },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'build-review',
+    title: 'Build report',
+    question: 'How would a build report look in chat?',
+    parts: [
+      '## Example build report',
+      {
+        type: 'dashboard',
+        title: 'Release overview',
+        items: [
+          {
+            type: 'metrics',
+            title: 'Static build',
+            items: [
+              { label: 'Bundle size', value: '2.4 MiB', note: '20% of the size limit' },
+              { label: 'Build time', value: '12.8 s', note: '1.5 s faster', tone: 'positive' },
+              { label: 'Smoke tests', value: '24 / 24', tone: 'positive' },
+            ],
+          },
+          {
+            type: 'chart',
+            kind: 'area',
+            title: 'Bundle size by build',
+            labels: ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'],
+            series: [
+              { label: 'JavaScript', values: [1.1, 1.5, 1.45, 1.66, 2.76, 2.54, 2.14, 2.26, 1.86, 1.7, 1.5, 1.6] },
+              { label: 'Media', values: [0.9, 1.25, 1.1, 0.92, 1.2, 1.32, 0.95, 0.7, 0.75, 0.8, 0.81, 0.8] },
+            ],
+            unit: ' MiB',
+          },
+          {
+            type: 'progress',
+            title: 'Publishing limits',
+            items: [
+              { label: 'Files', value: 18, max: 128 },
+              { label: 'Largest file', value: 1.6, max: 4, unit: ' MiB', note: 'Up to 4 MiB per file' },
+              { label: 'Total size', value: 2.4, max: 12, unit: ' MiB', note: 'Up to 12 MiB per build' },
+            ],
+          },
+        ],
+        note: 'Local sample data. You can inspect the graph, switch to the table or download a CSV.',
+      },
+      {
+        type: 'calculator',
+        title: 'Will the build fit?',
+        inputs: [
+          { id: 'asset', label: 'Average asset size', value: 320, min: 64, max: 1024, step: 16, unit: ' KiB' },
+          { id: 'count', label: 'Number of assets', value: 24, min: 1, max: 127, step: 1 },
+        ],
+        outputs: [
+          { label: 'Total size', formula: 'asset*count/1024+0.25', digits: 2, unit: ' MiB' },
+          { label: 'Remaining space', formula: '12-asset*count/1024-0.25', unit: ' MiB', digits: 2 },
+        ],
+        plot: 'count',
+        note: 'Assumes a 256 KiB HTML file. A negative balance exceeds the 12 MiB total.',
+      },
+    ],
+  },
+  {
+    id: 'response-tools',
+    title: 'Interactive replies',
+    question: 'Show me examples of interactive replies.',
+    parts: [
+      '## Local examples\n\nThese controls run in this view. They do not change a workspace or deploy a site.',
+      {
+        type: 'tabs',
+        title: 'Viewport checks',
+        items: [
+          { type: 'metrics', title: 'Phone', items: [{ label: 'Viewport width', value: '390 px' }] },
+          { type: 'metrics', title: 'Laptop', items: [{ label: 'Viewport width', value: '1440 px' }] },
+        ],
+      },
+      {
+        type: 'table',
+        title: 'Asset sizes',
+        columns: ['Name', 'Size (KiB)', 'Status'],
+        rows: [
+          ['index.html', 256, 'Ready'],
+          ['style.css', 130, 'Ready'],
+          ['bundle.js', 1680, 'Review'],
+        ],
+      },
+      {
+        type: 'form',
+        title: 'Example export settings',
+        fields: [
+          { id: 'quality', kind: 'select', label: 'Quality', options: ['Draft', 'Full'], value: 'Full' },
+          { id: 'retina', label: 'High resolution', kind: 'toggle', value: true },
+          { id: 'size', kind: 'range', label: 'Width', min: 320, max: 1440, step: 10, value: 640, unit: ' px' },
+        ],
+      },
+      {
+        type: 'gantt',
+        title: 'Sample roadmap',
+        labels: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+        items: [
+          { label: 'Design', start: 0, end: 1 },
+          { label: 'Build', start: 1, end: 3, tone: 'positive' },
+          { label: 'Review', start: 3, end: 4 },
+          { label: 'Launch', start: 4, end: 4, tone: 'warning' },
+        ],
+      },
+      {
+        type: 'map',
+        title: 'Sample locations',
+        items: [
+          { label: 'Reykjavík', lat: 64.14, lon: -21.94 },
+          { label: 'Lisbon', lat: 38.72, lon: -9.13 },
+          { label: 'Kyoto', lat: 35.01, lon: 135.77 },
+          { label: 'Sydney', lat: -33.86, lon: 151.2 },
+        ],
+      },
+      {
+        type: 'writing',
+        title: 'Release notes',
+        text: 'This version adds a compact layout and improves the tablet view.',
+      },
+      {
+        type: 'quiz',
+        title: 'Quick check',
+        question: 'Which action keeps the current public link?',
+        options: ['Publish a different app', 'Update this site', 'Unpublish and publish again'],
+        answer: 1,
+        explanation: 'Update replaces the build at the existing address.',
+      },
+    ],
+  },
+]
+export const sampleThreads = examples.map(({ id, title }, i) => ({ id, title, updatedAt: Date.now() - i * 60000 }))
+
+export function sampleHistory(threadId) {
+  const example = examples.find((e) => e.id === threadId)
+  if (!example) return null
+  const turnId = 'example-turn'
+  const text = example.parts.map((p) => (typeof p === 'string' ? p : block(p))).join('\n\n')
+  const items = [
+    { id: 'example-question', type: 'userMessage', content: [{ type: 'text', text: example.question }] },
+    { id: 'example-reply', type: 'agentMessage', text },
+  ]
+  const record = (part, obj) => JSON.stringify({ type: 'page', part, eventSequence: 0, rawJson: JSON.stringify(obj) })
+  return [
+    record('thread', { thread: { id: threadId, historyMode: 'paginated', turns: [] } }),
+    record('items', { data: items.map((item) => ({ turnId, item })), nextCursor: null }),
+    record('turns', {
+      data: [{ id: turnId, status: 'completed', items: [], itemsView: 'notLoaded' }],
+      nextCursor: null,
+    }),
+    JSON.stringify({ type: 'complete' }),
+    '',
+  ].join('\n')
+}

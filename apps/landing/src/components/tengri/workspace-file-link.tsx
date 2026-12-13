@@ -604,7 +604,17 @@ export function WorkspaceFileLink({
   )
 }
 
-export function WorkspaceImage({ src, alt, basePath }: { src?: string; alt?: string; basePath?: string }) {
+export function WorkspaceImage({
+  src,
+  alt,
+  basePath,
+  onZoom,
+}: {
+  src?: string
+  alt?: string
+  basePath?: string
+  onZoom?: (trigger: HTMLButtonElement) => void
+}) {
   const agentId = useContext(WorkspaceAgentContext)
   const file = src ? parseWorkspaceFileLink(src, basePath) : null
   const generated = src ? parseCodexGeneratedImagePath(src) : null
@@ -632,7 +642,7 @@ export function WorkspaceImage({ src, alt, basePath }: { src?: string; alt?: str
         </button>
       </span>
     )
-  return (
+  const image = (
     <img
       src={url}
       alt={alt || path.split('/').at(-1) || 'Agent image'}
@@ -641,5 +651,12 @@ export function WorkspaceImage({ src, alt, basePath }: { src?: string; alt?: str
       className="my-2 max-h-[32rem] max-w-full rounded-lg object-contain"
       onError={() => setFailedSource(url)}
     />
+  )
+  return onZoom ? (
+    <button type="button" title="Enlarge image" onClick={(e) => onZoom(e.currentTarget)}>
+      {image}
+    </button>
+  ) : (
+    image
   )
 }
