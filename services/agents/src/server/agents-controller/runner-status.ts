@@ -153,6 +153,8 @@ const listJobPods = async (kube: Pick<KubernetesClient, 'list'>, namespace: stri
   return []
 }
 
+class RunnerLogUnavailable extends Error {}
+
 const collectPodRunnerStatuses = async (
   pod: Record<string, unknown>,
   kube: Pick<KubernetesClient, 'logs'>,
@@ -185,13 +187,17 @@ const collectPodRunnerStatuses = async (
       const podName = asString(readNested(pod, ['metadata', 'name']))
       const containerName = asString(container.name)
       if (!podName || !containerName) throw new Error('runner status reference has no Pod/container identity')
-      const logs = await kube.logs({
-        pod: podName,
-        namespace,
-        container: containerName,
-        tailLines: 100,
-        limitBytes: RUNNER_STATUS_LOG_BYTES,
-      })
+      const logs = await kube
+        .logs({
+          pod: podName,
+          namespace,
+          container: containerName,
+          tailLines: 100,
+          limitBytes: RUNNER_STATUS_LOG_BYTES,
+        })
+        .catch((cause: unknown) => {
+          throw new RunnerLogUnavailable('runner status log read failed', { cause })
+        })
       let resolved: RunnerTerminalStatus | null = null
       for (const line of logs.trimEnd().split('\n').reverse()) {
         let value: unknown
@@ -207,7 +213,7 @@ const collectPodRunnerStatuses = async (
         resolved = parseRunnerTerminalStatus(status)
         if (resolved) break
       }
-      if (!resolved) throw new Error('runner status log reference could not be resolved')
+      if (!resolved) throw new RunnerLogUnavailable('runner status log reference could not be resolved')
       statuses.push(resolved)
     }
   }
@@ -218,7 +224,7 @@ export const observeJobRunner = async (
   kube: Pick<KubernetesClient, 'list' | 'logs'>,
   namespace: string,
   jobName: string,
-  preferredStatuses: RunnerTerminalPhase[] = [],
+  jobCondition: 'Complete' | 'Failed',
 ) => {
   const pods = await listJobPods(kube, namespace, jobName)
   const candidates: RunnerTerminalStatus[] = []
@@ -231,9 +237,21 @@ export const observeJobRunner = async (
       : readNested(runner, ['state', 'terminated', 'reason']) === 'OOMKilled'
         ? { reason: 'OOMKilled', message: 'AgentRun runner exceeded its memory budget' }
         : null
+  // A terminal Job failure and its latest Pod identify an eviction or OOM
+  // independently of runner logs. Never attribute a previous attempt's output to it.
+  if (jobCondition === 'Failed' && pod && podFailure) {
+    try {
+      const [status] = await collectPodRunnerStatuses(pod, kube, namespace)
+      return { status: status ?? null, podFailure }
+    } catch (error) {
+      if (!(error instanceof RunnerLogUnavailable)) throw error
+      return { status: null, podFailure: { ...podFailure, message: `${podFailure.message.trim()} (${error.message})` } }
+    }
+  }
   for (const pod of pods) {
     candidates.push(...(await collectPodRunnerStatuses(pod, kube, namespace)))
   }
+  const preferredStatuses = jobCondition === 'Complete' ? ['succeeded', 'failed', 'cancelled'] : ['failed', 'cancelled']
   for (const preferred of preferredStatuses) {
     const match = candidates.find((candidate) => candidate.status === preferred)
     if (match) return { status: match, podFailure }

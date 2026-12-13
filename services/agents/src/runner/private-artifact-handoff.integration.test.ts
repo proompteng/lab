@@ -655,6 +655,7 @@ describe('agy-ultra private artifact handoff integration', () => {
       },
       'agents',
       'agy-ultra-scores-job',
+      'Complete',
     )
     const runnerArtifacts = runnerStatusOutputArtifacts(observed.status!)
     expect(runnerArtifacts).toContainEqual({
@@ -1543,6 +1544,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-r
       },
       'agents',
       'agy-ultra-retained-log-job',
+      'Complete',
     )
     expect(observed.status).not.toBeNull()
     const mergedArtifacts = mergeAgentRunArtifacts(runSpec.artifacts, runnerStatusOutputArtifacts(observed.status!))
