@@ -21,7 +21,7 @@ from bayn_research.playground.colab_runner import (
     payload_for,
     run_payload,
 )
-from bayn_research.playground.dev_pack import build_pack, sha256_file
+from bayn_research.playground.dev_pack import sha256_file
 
 DATES = np.array(["2023-12-28", "2023-12-29"])
 
@@ -41,8 +41,8 @@ def _rewrite_payload(payload, **changes):
     return replace(payload, packed=raw, sha256=hashlib.sha256(raw).hexdigest())
 
 
-def test_extra_npz_is_verified_locally_and_in_the_launcher(tmp_path, monkeypatch):
-    pack = build_pack(tmp_path / "cache", synthetic=True)
+def test_extra_npz_is_verified_locally_and_in_the_launcher(tmp_path, monkeypatch, synthetic_pack):
+    pack = synthetic_pack
     extra = tmp_path / "extra.npz"
     fundamentals = np.asfortranarray(np.arange(6).reshape(2, 3))
     extra.write_bytes(_npz(dates=DATES, fundamentals=fundamentals))
@@ -91,16 +91,16 @@ def benchmark(daily, program, repetitions, digest):
         (b"invalid ZIP", "invalid Colab extra NPZ"),
     ],
 )
-def test_extra_npz_fails_closed_on_invalid_members(tmp_path, payload, error):
-    pack = build_pack(tmp_path / "cache", synthetic=True)
+def test_extra_npz_fails_closed_on_invalid_members(tmp_path, synthetic_pack, payload, error):
+    pack = synthetic_pack
     path = tmp_path / "extra.npz"
     path.write_bytes(payload)
     with pytest.raises(ValueError, match=error):
         payload_for(pack, extra_npz=path)
 
 
-def test_extra_npz_near_64_mib_fits_gateway_requests_and_rejects_larger_files(tmp_path, monkeypatch):
-    pack = build_pack(tmp_path / "cache", synthetic=True)
+def test_extra_npz_near_64_mib_fits_gateway_requests_and_rejects_larger_files(tmp_path, monkeypatch, synthetic_pack):
+    pack = synthetic_pack
     extra = tmp_path / "intraday.npz"
     np.savez(extra, dates=DATES, intraday=np.zeros((2, MAX_EXTRA_BYTES // 2 - 512), dtype="uint8"))
     assert MAX_EXTRA_BYTES - 1024 < extra.stat().st_size <= MAX_EXTRA_BYTES
@@ -224,9 +224,11 @@ async def _no_delay(_):
         ("A100", ("A100", "L4"), (), ["A100"]),
     ],
 )
-def test_eligible_gpu_choice_and_owned_runtime_cleanup(tmp_path, monkeypatch, requested, available, rejected, attempts):
+def test_eligible_gpu_choice_and_owned_runtime_cleanup(
+    synthetic_payload, monkeypatch, requested, available, rejected, attempts
+):
     monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    payload = synthetic_payload
     fake = FakeColab(payload, available, a100_reject=rejected)
     result = asyncio.run(run_payload(payload, fake.call, accelerator=requested, lease_minutes=60, sleep=_no_delay))
     assert result["accelerator"] == attempts[-1]
@@ -262,10 +264,10 @@ def test_eligible_gpu_choice_and_owned_runtime_cleanup(tmp_path, monkeypatch, re
     ],
 )
 def test_auto_never_downgrades_on_uncertain_creation_or_failed_execution(
-    tmp_path, monkeypatch, accelerator, available, reject, execution, leftover, error, attempts
+    synthetic_payload, monkeypatch, accelerator, available, reject, execution, leftover, error, attempts
 ):
     monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    payload = synthetic_payload
     fake = FakeColab(payload, available, a100_reject=reject, execution_failure=execution, leftover=leftover)
     with pytest.raises(ColabFailure, match=error):
         asyncio.run(run_payload(payload, fake.call, accelerator=accelerator, sleep=_no_delay))
@@ -276,9 +278,9 @@ def test_auto_never_downgrades_on_uncertain_creation_or_failed_execution(
         assert [name for name, _ in fake.calls[-3:]] == ["delete_session", "delete_runtime", "list_runtimes"]
 
 
-def test_auto_prefers_h100_g4_and_highmem_shapes_before_standard(tmp_path, monkeypatch):
+def test_auto_prefers_h100_g4_and_highmem_shapes_before_standard(synthetic_payload, monkeypatch):
     monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    payload = synthetic_payload
     specs = [
         {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
         {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
@@ -314,9 +316,9 @@ def test_auto_prefers_h100_g4_and_highmem_shapes_before_standard(tmp_path, monke
     ]
 
 
-def test_explicit_accelerator_prefers_highmem_and_falls_back_to_standard(tmp_path, monkeypatch):
+def test_explicit_accelerator_prefers_highmem_and_falls_back_to_standard(synthetic_payload, monkeypatch):
     monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    payload = synthetic_payload
     specs = [
         {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
         {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
@@ -337,9 +339,9 @@ def test_explicit_accelerator_prefers_highmem_and_falls_back_to_standard(tmp_pat
     assert attempted == [("T4", "SHAPE_HIGHMEM"), ("T4", "SHAPE_STANDARD")]
 
 
-def test_auto_retries_rate_limited_create_and_paces_between_fallbacks(tmp_path, monkeypatch):
+def test_auto_retries_rate_limited_create_and_paces_between_fallbacks(synthetic_payload, monkeypatch):
     monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    payload = synthetic_payload
     specs = [
         {"eligible": True, "key": {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
         {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
@@ -364,8 +366,8 @@ def test_auto_retries_rate_limited_create_and_paces_between_fallbacks(tmp_path, 
 
 
 @pytest.mark.parametrize("minutes", [0, 61, True])
-def test_invalid_leases_never_reach_colab(tmp_path, minutes):
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+def test_invalid_leases_never_reach_colab(synthetic_payload, minutes):
+    payload = synthetic_payload
     fake = FakeColab(payload, ("L4",))
     with pytest.raises(ValueError, match=r"1\.\.60 minutes"):
         asyncio.run(run_payload(payload, fake.call, lease_minutes=minutes))
@@ -386,8 +388,8 @@ def test_structured_rpc_status_preserves_rate_limits_and_creation_uncertainty(lo
     assert _mcp_failure(error).code == expected
 
 
-def test_rate_limited_chunk_retries_with_same_execution_id_and_long_backoff(tmp_path):
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+def test_rate_limited_chunk_retries_with_same_execution_id_and_long_backoff(synthetic_payload):
+    payload = synthetic_payload
     fake = FakeColab(payload, ("L4",))
     attempted = []
     delays = []
@@ -411,8 +413,8 @@ def test_rate_limited_chunk_retries_with_same_execution_id_and_long_backoff(tmp_
 @pytest.mark.parametrize(
     ("chunks", "interval", "seconds", "pause_after"), [(6, 6, 10, []), (13, 6, 10, [6, 12]), (8, 3, 5, [3, 6])]
 )
-def test_long_transfers_pause_at_chunk_boundaries(tmp_path, chunks, interval, seconds, pause_after):
-    base = payload_for(build_pack(tmp_path, synthetic=True))
+def test_long_transfers_pause_at_chunk_boundaries(synthetic_payload, chunks, interval, seconds, pause_after):
+    base = synthetic_payload
     raw = bytes(chunks * 1024)
     payload = replace(base, packed=raw, chunk_bytes=1024, chunk_pause_every=interval, chunk_pause_seconds=seconds)
     fake = FakeColab(payload, ("L4",))
@@ -439,9 +441,9 @@ def test_default_and_max_chunks_fit_a_four_mib_request():
         replace(payload, chunk_bytes=MAX_CHUNK_BYTES + 1)
 
 
-def test_wait_for_capacity_retries_full_ladder_until_slot_opens_and_respects_deadline(tmp_path, monkeypatch):
+def test_wait_for_capacity_retries_full_ladder_until_slot_opens_and_respects_deadline(synthetic_payload, monkeypatch):
     monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    payload = synthetic_payload
     specs = [
         {"eligible": True, "key": {"accelerator": "A100", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
         {"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
@@ -552,9 +554,9 @@ def test_wait_for_capacity_retries_full_ladder_until_slot_opens_and_respects_dea
     assert 60.0 not in uncertain_delays
 
 
-def test_wait_for_capacity_waits_on_gateway_runtime_limit_without_hammering_ladder(tmp_path, monkeypatch):
+def test_wait_for_capacity_waits_on_gateway_runtime_limit_without_hammering_ladder(synthetic_payload, monkeypatch):
     monkeypatch.setattr("bayn_research.playground.colab_runner.time.time", lambda: 1795920000)
-    payload = payload_for(build_pack(tmp_path, synthetic=True))
+    payload = synthetic_payload
     specs = [
         {"eligible": True, "key": {"accelerator": "A100", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
         {"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
