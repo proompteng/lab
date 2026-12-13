@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1625,6 +1625,9 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-ultra-53m57s', s
       const oauthSeedPath = join(oauthDir, 'antigravity-oauth-token')
       await mkdir(oauthDir, { recursive: true })
       await writeFile(oauthSeedPath, oauthPayload, { mode: 0o600 })
+      const workspaceAliasDir = join(f.dir, 'workspace-link')
+      await symlink(f.workspaceDir, workspaceAliasDir)
+      const canonicalWorkspaceDir = await realpath(f.workspaceDir)
 
       const snapshots: RunnerTelemetry[] = []
       let queuedResolve = () => {}
@@ -1637,7 +1640,7 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-ultra-53m57s', s
         f.spec,
         {
           binaryPath: f.fakeAgyPath,
-          cwd: f.workspaceDir,
+          cwd: workspaceAliasDir,
           model: 'gemini-4-neon',
           effort: 'xhigh',
           adcAuth: false,
@@ -1680,10 +1683,14 @@ console.log(${JSON.stringify(agyResult({ conversation_id: 'conv-ultra-53m57s', s
         workspaceProgressPresent: boolean
       }>()
       expect(invocations).toHaveLength(2)
-      expect(invocations[0]).toMatchObject({ cwd: f.workspaceDir, oauthIntact: true, workspaceProgressPresent: false })
+      expect(invocations[0]).toMatchObject({
+        cwd: canonicalWorkspaceDir,
+        oauthIntact: true,
+        workspaceProgressPresent: false,
+      })
       expect(invocations[0].args).not.toContain('--resume')
       expect(invocations[1]).toMatchObject({
-        cwd: f.workspaceDir,
+        cwd: canonicalWorkspaceDir,
         oauthIntact: true,
         workspaceProgressPresent: true,
         args: [...invocations[0].args, '--resume', 'conv-ultra-53m57s'],
