@@ -802,14 +802,22 @@ def test_job_502_after_launch_recovers_via_helper_and_simulates_599s_w17_2(tmp_p
     input_sha = hashlib.sha256(b"w17-2-input").hexdigest()
     expected = json.dumps({"experiment": "W17-2", "sharpe": 1.42}, sort_keys=True).encode("utf-8")
     state_root = tmp_path / "state-live"
+    staged_work = state_root / "bayn-run-w172_t4_run_01" / "work"
     code = (
-        f"import time\nfrom pathlib import Path\n"
+        f"import time\nfrom pathlib import Path\nfrom staged_helper import SHARPE\n"
         f"with Path({str(counter)!r}).open('a') as f: f.write('1\\n')\n"
+        f"assert SHARPE == 1.42\n"
         f"time.sleep(0.1)\nPath('metrics.json').write_bytes({expected!r})\nPath('empty.bin').write_bytes(b'')\n"
     )
 
+    async def stage_helper(execute):
+        await execute(
+            f"from pathlib import Path\nPath({str(staged_work)!r}).mkdir(parents=True, exist_ok=True)\n"
+            f"Path({str(staged_work / 'staged_helper.py')!r}).write_text('SHARPE = 1.42\\n')\n"
+        )
+
     async def read_via_helper(execute, receipt):
-        target = state_root / f"bayn-run-{receipt['run_id']}" / "work" / "metrics.json"
+        target = staged_work / "metrics.json"
         return json.loads(
             (await execute(f"from pathlib import Path\nprint(Path({str(target)!r}).read_text())"))["stdout"]
         )
@@ -822,6 +830,7 @@ def test_job_502_after_launch_recovers_via_helper_and_simulates_599s_w17_2(tmp_p
             input_sha256=input_sha,
             run_id="w172_t4_run_01",
             outputs=("metrics.json", "empty.bin"),
+            prepare=stage_helper,
             on_complete=read_via_helper,
             state_root=str(state_root),
             accelerator="T4",
@@ -834,7 +843,7 @@ def test_job_502_after_launch_recovers_via_helper_and_simulates_599s_w17_2(tmp_p
     assert len([a for a in fake.execute_calls if "O_EXCL" in a["code"]]) == 1
     assert len([a for a in fake.execute_calls if "runtime" in a]) == 1
     assert len(fake.helpers) == 1
-    assert all(len(a["code"].encode()) < 4096 for a in fake.execute_calls[1:])
+    assert all(len(a["code"].encode()) < 4096 for a in fake.execute_calls if "O_EXCL" not in a["code"])
     assert res["exit_code"] == 0 and res["recovered_via_helper_session"] is True
     assert res["completed"] == {"experiment": "W17-2", "sharpe": 1.42}
     assert res["files"] == {
@@ -1085,25 +1094,46 @@ def test_job_failure_killed_worker_and_timeouts_fail_closed_with_cleanup(tmp_pat
     assert killed and len([a for a in fake_kill.execute_calls if "O_EXCL" in a["code"]]) == 1
     fake_kill.assert_clean()
 
-    # 3. Remote runner timeout -> kills child group and writes atomic timed_out done.json.
+    # 3. Remote timeout -> kills leader and any SIGTERM-ignoring process-group worker, writes timed_out done.json.
     s_rem = tmp_path / "s-rem-to"
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    grandchild_sigterm_file = tmp_path / "grandchild.sigterm"
+    worker_src = (
+        "import os, signal, time\n"
+        "from pathlib import Path\n"
+        f"signal.signal(signal.SIGTERM, lambda *_: Path({str(grandchild_sigterm_file)!r}).write_text('ignored'))\n"
+        f"Path({str(grandchild_pid_file)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(30)\n"
+    )
+    stubborn_task = (
+        f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {worker_src!r}])\ntime.sleep(30)\n"
+    )
     fake_rem = LocalRuntimeFakeColab()
     with pytest.raises(ColabFailure, match="colab_run_timeout"):
         asyncio.run(
             run_job(
-                "import time\ntime.sleep(30)\n",
+                stubborn_task,
                 fake_rem.call,
                 input_sha256=input_sha,
                 run_id="remto_0001",
                 state_root=str(s_rem),
                 accelerator="T4",
-                max_run_seconds=0.25,
+                max_run_seconds=1.0,
                 poll_interval_seconds=0.05,
                 sleep=asyncio.sleep,
             )
         )
     rem_done = json.loads((s_rem / "bayn-run-remto_0001" / "done.json").read_text())
     assert rem_done["timed_out"] is True and rem_done["exit_code"] == 124
+    assert grandchild_sigterm_file.read_text() == "ignored"
+    grandchild_pid = int(grandchild_pid_file.read_text().strip())
+    try:
+        state = Path(f"/proc/{grandchild_pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+    else:
+        assert state in {"Z", "X"}
     fake_rem.assert_clean()
 
     # 4. Client poll deadline timeout via virtual clock.

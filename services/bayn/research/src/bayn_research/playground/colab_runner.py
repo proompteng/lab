@@ -438,22 +438,48 @@ started_at, t0 = time.time(), time.monotonic()
 out_p, err_p = state_dir / "stdout.log", state_dir / "stderr.log"
 stale = [n for n in outputs if (work_dir / n).exists() or (work_dir / n).is_symlink()]
 exit_code, timed_out, error, files = None, False, None, {}
+def pgid_alive(pgid):
+    try: os.killpg(pgid, 0)
+    except ProcessLookupError: return False
+    if not Path("/proc").is_dir(): return True
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit(): continue
+        try:
+            s = (p / "stat").read_text().rsplit(")", 1)[1].split()
+            if int(s[2]) == pgid and s[0] not in ("Z", "X"): return True
+        except (OSError, IndexError, ValueError): pass
+    return False
 if stale: error = "stale_output_before_start:" + ",".join(stale)
 else:
     try:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(work_dir) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
             child = subprocess.Popen(
                 [sys.executable, "-u", str(state_dir / "task.py")],
-                cwd=str(work_dir), stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, start_new_session=True,
+                cwd=str(work_dir), env=env, stdin=subprocess.DEVNULL,
+                stdout=out_f, stderr=err_f, start_new_session=True,
             )
             try: exit_code = child.wait(timeout=limit)
             except subprocess.TimeoutExpired:
                 timed_out, exit_code, error = True, 124, f"timeout_after_{limit}s"
-                for sig, grace in ((signal.SIGTERM, min(2.0, max(0.2, limit / 2.0))), (signal.SIGKILL, 2.0)):
-                    try: os.killpg(child.pid, sig)
-                    except ProcessLookupError: break
-                    try: child.wait(timeout=grace); break
-                    except subprocess.TimeoutExpired: pass
+                grace = min(2.0, max(0.2, limit / 2.0))
+                try: os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError: pass
+                end = time.monotonic() + grace
+                try: child.wait(timeout=grace)
+                except subprocess.TimeoutExpired: pass
+                while pgid_alive(child.pid):
+                    if time.monotonic() >= end:
+                        try: os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError: pass
+                        try: child.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired: pass
+                        kill_end = time.monotonic() + 2.0
+                        while time.monotonic() < kill_end and pgid_alive(child.pid):
+                            time.sleep(0.02)
+                        break
+                    time.sleep(0.02)
     except Exception as exc: error = f"runner_error:{type(exc).__name__}:{exc}"
 if not timed_out and error is None and exit_code == 0:
     for n in outputs:
@@ -833,7 +859,7 @@ async def run_job(
                     status = _parse_job_json(await _run_short(status_code))
                 break
 
-            deadline = timeout_s + min(60.0, max(poll_s * 2.0, min(10.0, timeout_s)))
+            deadline = timeout_s + min(60.0, max(5.0, poll_s * 2.0))
             polls, starting_polls = 0, 0
             while (state := status.get("state")) != "done":
                 if state == "corrupt":
