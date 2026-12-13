@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
-import { Cause, ConfigProvider, Deferred, Effect, Exit, Fiber, Option } from 'effect'
+import { Cause, Clock, ConfigProvider, Deferred, Effect, Exit, Fiber, Option } from 'effect'
+import { TestClock } from 'effect/testing'
 import { FetchHttpClient, Headers, HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
 
 import { v48EquityMarketProfile } from '@/src/jev/markets'
@@ -10,6 +11,7 @@ import {
   maxShadowQuoteWindowMs,
   shadowQuotePageLimit,
   shadowQuotes,
+  shadowAuditQuotes,
   type ShadowQuote,
 } from './quotes'
 
@@ -845,4 +847,31 @@ describe('shadowQuotes IEX reader', () => {
     expect(exit).toBeUndefined()
     expect(aborted).toBe(true)
   })
+})
+
+test('consolidated marks wait for the embargo and keep non-IEX quotes out of forward fills', async () => {
+  const t = '2026-12-10T14:35:00.000000031Z'
+  const quote = wireQuote(t, { bx: 'Q', ax: 'P' })
+  const page = { body: { quotes: { AMD: [quote] }, next_page_token: null } }
+  const { client, recorded } = makeMockHttp([page, page])
+  const read = (now: number) =>
+    Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const clock = yield* TestClock.make()
+        yield* clock.setTime(now)
+        return yield* shadowAuditQuotes(['AMD'], afterMs, throughMs).pipe(Effect.provideService(Clock.Clock, clock))
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, client),
+        Effect.provideService(ConfigProvider.ConfigProvider, defaultCredentials),
+        Effect.scoped,
+      ),
+    )
+  const released = throughMs + 16 * 60_000
+  expect(expectShadowQuoteError(await read(released - 1)).error.reason).toBe('invalid-input')
+  expect(recorded).toHaveLength(0)
+  const result = await read(released)
+  if (Exit.isFailure(result)) throw new Error(Cause.pretty(result.cause))
+  expect(result.value['AMD']?.at).toBe(t)
+  expect(await runQuotes(['AMD'], afterMs, throughMs, client)).toEqual({ AMD: null })
+  expect(recorded.map((r) => r.url.searchParams.get('feed'))).toEqual(['sip', 'iex'])
 })

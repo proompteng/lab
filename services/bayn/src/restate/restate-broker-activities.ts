@@ -58,12 +58,16 @@ export const makeBaynBrokerActivities = (
       throw new restate.TerminalError('broker activity source revision mismatch', { errorCode: 409 })
     return result.activity
   }
-  const reconcile = (ctx: restate.ObjectContext, eventId: string, activityEvidence?: string) =>
+  const reconcile = (
+    ctx: restate.ObjectContext,
+    eventId: string,
+    coverage?: { readonly activityEvidence: string } | { readonly activityEvent: true },
+  ) =>
     ctx.genericSend({
       service: executionServiceName('observations', config.servicePrefix),
       method: 'reconcile',
       key: ctx.key,
-      parameter: activityEvidence === undefined ? { eventId } : { eventId, activityEvidence },
+      parameter: coverage === undefined ? { eventId } : { eventId, ...coverage },
       inputSerde: brokerObservationJsonSerde,
       idempotencyKey: `broker-activity-reconcile:${eventId}`,
     })
@@ -115,7 +119,14 @@ export const makeBaynBrokerActivities = (
             })
           }
           const receipt = result.receipt
-          if (receipt.caughtUp) reconcile(ctx, receipt.eventId)
+          if (receipt.caughtUp) {
+            const activityEventCovered =
+              receipt.fillFeeComplete &&
+              receipt.completionHash !== null &&
+              receipt.projection !== 'CanonicalOnly' &&
+              receipt.projection !== 'ReconcileRequired'
+            reconcile(ctx, receipt.eventId, activityEventCovered ? { activityEvent: true } : undefined)
+          }
           return receipt
         },
       ),
@@ -175,7 +186,7 @@ export const makeBaynBrokerActivities = (
                     requestId: activity.session.requestId,
                   })
                 : undefined
-            reconcile(ctx, activity.eventId, activityEvidence)
+            reconcile(ctx, activity.eventId, activityEvidence === undefined ? undefined : { activityEvidence })
           }
           return {
             accepted: true,
