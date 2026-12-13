@@ -3,12 +3,11 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from '@proompteng/design/ui'
 import {
   ArrowRight,
-  ChevronDown,
   ChevronLeft,
-  Expand,
+  ChevronRight,
+  ChevronDown,
   LoaderCircle,
   MessageSquarePlus,
-  Minimize,
   Monitor,
   MousePointer2,
   PanelsTopLeft,
@@ -34,6 +33,7 @@ import { cn } from '@/lib/utils'
 import { useDesktopPreview } from './use-desktop-preview'
 import { PreviewComments } from './preview-comments'
 import { validSelector } from './preview-feedback'
+import { workspaceDestination } from './workspace-tools-model'
 import styles from './app-preview.module.css'
 
 const devices = [
@@ -83,14 +83,11 @@ type PreviewProps = {
   agentId: string
   addressRef: RefObject<HTMLInputElement | null>
   previewGatewayOrigin: string
-  target: AppPreviewTarget | null
+  target: AppPreviewTarget
   visible: boolean
-  compact: boolean
-  expanded: boolean
   onChange: (target: AppPreviewTarget) => void
-  onChat: () => void
+  onBrowse: (url: string) => void
   onClose: () => void
-  onExpand: () => void
   onSelect: (element: PreviewElement) => void
   onComment: (text: string) => Promise<void>
   onFocus: () => void
@@ -173,36 +170,9 @@ function Control({
   )
 }
 
-export function AppPreview(props: PreviewProps) {
-  if (props.target) return <LivePreview {...props} target={props.target} />
-
-  return (
-    <>
-      <Toolbar>
-        {props.compact && <Control icon={ChevronLeft} label="Back to chat" onClick={props.onChat} />}
-        <span className="ml-1 flex-1 text-heading-14">Preview</span>
-        <Control icon={X} label="Close preview" onClick={props.onClose} />
-      </Toolbar>
-      <div className="grid min-h-0 flex-1 place-items-center overflow-auto p-6">
-        <div className="flex w-full max-w-xs flex-col items-center text-center">
-          <PanelsTopLeft className="mb-4 size-8 text-zinc-500" strokeWidth={1.4} aria-hidden />
-          <h3 className="text-heading-16">Preview a local app</h3>
-          <p className="mt-2 mb-5 text-copy-14 text-pretty text-zinc-400">
-            Ask Codex to build a web app and it will appear here. If one is already running, enter its port or local
-            URL.
-          </p>
-          <AddressForm inputRef={props.addressRef} value="" onSubmit={props.onChange} />
-          {props.discovery.apps.map((app) => (
-            <AppPreviewLink key={app.port} target={app} onOpen={props.onChange} />
-          ))}
-        </div>
-      </div>
-    </>
-  )
-}
-
 function AddressForm({
   value,
+  onBrowse,
   onSubmit,
   inputRef,
   ready,
@@ -211,8 +181,9 @@ function AddressForm({
   value: string
   onSubmit: (target: AppPreviewTarget) => void
   inputRef: RefObject<HTMLInputElement | null>
-  ready?: boolean
-  onReload?: () => void
+  ready: boolean
+  onBrowse: (url: string) => void
+  onReload: () => void
 }) {
   const [draft, setDraft] = useState<string | null>(null)
   const [invalid, setInvalid] = useState(false)
@@ -224,25 +195,26 @@ function AddressForm({
   return (
     <form
       className={styles.address}
-      aria-label="Open local app"
+      aria-label="Open an app or website"
       onBlur={(event) => {
-        if (value && !event.currentTarget.contains(event.relatedTarget)) reset()
+        if (!event.currentTarget.contains(event.relatedTarget)) reset()
       }}
       onSubmit={(event) => {
         event.preventDefault()
-        const parsed = parseAppAddress(draft ?? value)
-        setInvalid(!parsed)
-        if (!parsed) return
+        const destination = workspaceDestination(draft ?? value)
+        if (destination.kind !== 'app' && destination.kind !== 'browser') {
+          setInvalid(true)
+          return
+        }
         reset()
-        onSubmit(parsed)
+        if (destination.kind === 'browser') onBrowse(destination.url)
+        else onSubmit(destination.target)
       }}
     >
-      {value && (
-        <span
-          aria-hidden
-          className={cn('ml-3 size-1.5 shrink-0 rounded-full', ready ? 'bg-emerald-400' : 'bg-zinc-500')}
-        />
-      )}
+      <span
+        aria-hidden
+        className={cn('ml-3 size-1.5 shrink-0 rounded-full', ready ? 'bg-emerald-400' : 'bg-zinc-500')}
+      />
       <input
         ref={inputRef}
         type="text"
@@ -257,7 +229,7 @@ function AddressForm({
         aria-invalid={invalid}
         aria-describedby={invalid ? messageId : undefined}
         placeholder="localhost:5173"
-        className={cn('text-zinc-200 placeholder:text-zinc-500', value ? 'text-label-12' : 'text-label-14')}
+        className="text-label-12 text-zinc-200 placeholder:text-zinc-500"
         value={draft ?? value}
         onFocus={(event) => event.currentTarget.select()}
         onKeyDown={(event) => {
@@ -271,13 +243,13 @@ function AddressForm({
           setDraft(event.target.value)
         }}
       />
-      {onReload && draft === null ? (
+      {draft === null ? (
         <Control label="Reload preview" icon={RefreshCw} disabled={!ready} onClick={onReload} />
       ) : (
         <button
           type="submit"
           onMouseDown={(event) => event.preventDefault()}
-          className={cn(styles.control, !value && styles.submit)}
+          className={styles.control}
           aria-label="Open app"
         >
           <ArrowRight aria-hidden />
@@ -285,7 +257,7 @@ function AddressForm({
       )}
       {invalid && (
         <p role="alert" id={messageId} className={cn(styles.error, 'text-left text-copy-12 text-red-200')}>
-          Enter a local port like 5173 or an address like localhost:5173/about. System ports are reserved.
+          Enter a workspace port like 5173 or a web address. System ports are reserved.
         </p>
       )}
     </form>
@@ -328,23 +300,20 @@ function DevicePicker({ device, onChange }: { device: Device | null; onChange: (
   )
 }
 
-function LivePreview({
+export function AppPreview({
   discovery,
   agentId,
   addressRef,
   previewGatewayOrigin,
   target,
   visible,
-  expanded,
-  compact,
   onChange,
-  onChat,
+  onBrowse,
   onClose,
-  onExpand,
   onSelect,
   onComment,
   onFocus,
-}: PreviewProps & { target: AppPreviewTarget }) {
+}: PreviewProps) {
   const frame = useRef<HTMLIFrameElement>(null)
   const [windowId] = useState(() => crypto.randomUUID())
   const preview = useDesktopPreview({
@@ -361,6 +330,7 @@ function LivePreview({
   const [inspect, setInspect] = useState('')
   const [commenting, setCommenting] = useState(false)
   const [phase, setPhase] = useState<'loading' | 'ready' | 'unavailable' | 'timeout'>('loading')
+  const [history, setHistory] = useState({ back: false, forward: false })
   const [navigation, setNavigation] = useState<{ id: number; destination: string } | null>(null)
   const ready = phase === 'ready' && !preview.error
 
@@ -389,6 +359,13 @@ function LivePreview({
     return () => controller.abort()
   }, [visible, phase, saved, recheck])
 
+  function traverse(step: -1 | 1) {
+    if (!session || !ready) return
+    frame.current?.contentWindow?.postMessage(
+      { channel: 'tengri-preview-v1', sessionId: session.id, type: 'traverse', step },
+      session.previewOrigin,
+    )
+  }
   function navigate(next: AppPreviewTarget) {
     if (next.port !== target.port || !session || preview.error || phase === 'loading') {
       onChange(next)
@@ -466,6 +443,10 @@ function LivePreview({
       const next = parseAppAddress(`${target.port}${url.pathname}${url.search}${url.hash}`)
       if (!next) return
       setPhase('ready')
+      setHistory({
+        back: 'canGoBack' in msg && msg.canGoBack === true,
+        forward: 'canGoForward' in msg && msg.canGoForward === true,
+      })
       setCurrent(next)
       if ('mode' in msg && msg.mode === 'load') setInspect('')
     } else if (!visible || !ready) return
@@ -505,12 +486,28 @@ function LivePreview({
   return (
     <>
       <Toolbar>
-        {compact && <Control icon={ChevronLeft} label="Back to chat" onClick={onChat} />}
+        {(history.back || history.forward) && (
+          <div className="flex items-center" role="group" aria-label="Preview history">
+            <Control
+              label="Go back"
+              icon={ChevronLeft}
+              disabled={!ready || !history.back}
+              onClick={() => traverse(-1)}
+            />
+            <Control
+              label="Go forward"
+              icon={ChevronRight}
+              disabled={!ready || !history.forward}
+              onClick={() => traverse(1)}
+            />
+          </div>
+        )}
         <AddressForm
           inputRef={addressRef}
           value={appAddress(current)}
           ready={ready}
           onReload={() => navigate(current)}
+          onBrowse={onBrowse}
           onSubmit={navigate}
         />
         <Control
@@ -535,14 +532,6 @@ function LivePreview({
           onClick={() => setInspect(inspect ? '' : crypto.randomUUID())}
         />
         <DevicePicker device={device} onChange={setDevice} />
-        {!compact && (
-          <Control
-            icon={expanded ? Minimize : Expand}
-            label={expanded ? 'Show chat' : 'Expand preview'}
-            onClick={onExpand}
-          />
-        )}
-        <Control icon={X} label="Close preview" onClick={onClose} />
       </Toolbar>
       {saved && (
         <div className="flex min-h-9 items-center justify-between gap-2 border-b border-white/10 px-3 text-label-12 text-zinc-300">

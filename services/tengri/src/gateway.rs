@@ -961,6 +961,16 @@ async fn proxy_http(
     let status = upstream.status();
     let headers = upstream.headers().clone();
     let is_editor = session.port == crate::guest::EDITOR_PORT;
+    let browser_client = session.port == crate::guest::BROWSER_PORT
+        && parts.uri.path() == "/browser.js"
+        && request_method == Method::GET
+        && status == StatusCode::OK
+        && !headers.contains_key(header::CONTENT_ENCODING)
+        && headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+            value
+                .to_str()
+                .is_ok_and(|mime| mime.split(';').next() == Some("text/javascript"))
+        });
     let inject_bridge = session.port != crate::guest::BROWSER_PORT
         && should_inject_preview_bridge(&request_method, status, &headers);
     if let Err(error) = access.require().await {
@@ -985,7 +995,7 @@ async fn proxy_http(
     } else {
         "/_tengri/bridge.js"
     };
-    let (body, bridge_nonce) = if inject_bridge {
+    let (body, bridge_nonce) = if inject_bridge || browser_client {
         let bytes = match to_bytes(Body::from_stream(upstream_body), MAX_PROXY_BODY).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -996,9 +1006,24 @@ async fn proxy_http(
                     .into_response();
             }
         };
-        match inject_preview_script(&bytes, bridge_path) {
-            Some((bytes, nonce)) => (Body::from(bytes), Some(nonce)),
-            None => (Body::from(bytes), None),
+        if browser_client {
+            let mut script = bytes.to_vec();
+            script.push(b'\n');
+            script.extend_from_slice(
+                include_str!("browser_navigation.js")
+                    .replace(
+                        "__TENGRI_DESKTOP_ORIGIN_JSON__",
+                        &serde_json::to_string(state.preview_origin.desktop_origin.as_ref())
+                            .expect("desktop origin"),
+                    )
+                    .as_bytes(),
+            );
+            (Body::from(script), None)
+        } else {
+            match inject_preview_script(&bytes, bridge_path) {
+                Some((bytes, nonce)) => (Body::from(bytes), Some(nonce)),
+                None => (Body::from(bytes), None),
+            }
         }
     } else {
         (Body::from_stream(upstream_body), None)
@@ -1014,7 +1039,7 @@ async fn proxy_http(
     for (name, value) in &headers {
         if forward_response_header(name)
             && name != header::CACHE_CONTROL
-            && !(bridge_nonce.is_some() && stale_after_bridge_injection(name))
+            && !((browser_client || bridge_nonce.is_some()) && stale_after_bridge_injection(name))
         {
             if name == header::SET_COOKIE {
                 if let Ok(value) = value.to_str()
