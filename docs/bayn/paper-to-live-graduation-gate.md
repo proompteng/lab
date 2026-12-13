@@ -45,7 +45,7 @@ elapsed; a digest stays stable while the readiness of the same input can expire.
 
 ## Collect the evidence
 
-1. **B0 audit (`--audit`).** Supply current `bayn.live-profitability-audit.v2` reports with individual
+1. **B0 audit (`--audit`).** Supply current `bayn.live-profitability-audit.v4` reports with individual
    `slippageGate.roundTripBps` samples. Use retained **Paper** observations and the auditor's
    [offline mode](live-profitability-audit-runbook.md#offline-replay-and-optional-market-data) if the live audit
    connection is live-account-only. A report by itself does not identify the account or prove the session used SIP.

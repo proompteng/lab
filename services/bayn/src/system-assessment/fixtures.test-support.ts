@@ -136,7 +136,7 @@ const baseRegistrationFixture = (
     registeredAt: '2026-10-30T12:00:00.000Z',
     calendar: {
       referenceMarket: 'US_EQUITIES',
-      tradingMarkets: [MarketKind.Equity, MarketKind.Crypto],
+      tradingMarkets: protocol.marketProfiles.map((profile) => profile.market),
       operatingHours: 'REGULAR_SESSION',
       sourceHash: sha256('synthetic calendar'),
       sessions: Array.from({ length: sessionCount }, (_, i) => {

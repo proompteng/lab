@@ -44,6 +44,7 @@ const ControllerRow = Schema.Struct({
   id: nullableId,
   at: Schema.NullOr(ControllerPass.fields.at),
   observation: ControllerRef,
+  expectedSession: Session.fields.expectedSession,
   inWindow: Schema.Boolean,
 })
 const StoredOrder = Schema.Struct({
@@ -247,9 +248,11 @@ const readController = (
   date: string,
   { startAt, endAt }: typeof CutRow.Type,
   refs: readonly (typeof ControllerRef.Type)[],
+  calendar: typeof Calendar.Type,
 ) =>
   Effect.gen(function* () {
     const passes = new Map<string, Omit<typeof ControllerPass.Type, 'id'> | null>()
+    let expectedSession: typeof Session.fields.expectedSession.Type = null
     for (let offset = 0; offset < refs.length; offset += controllerBatchSize) {
       const batch = refs.slice(offset, offset + controllerBatchSize)
       const expected = new Map(batch.map(({ id, version }) => [id, version]))
@@ -257,14 +260,16 @@ const readController = (
         sql`
           WITH projected AS (
             SELECT e.observation_id,e.xmin::text AS version,e.controller_key,r.last_receipt_hash AS receipt,r.last_pass,
-              CASE WHEN r.last_receipt_hash IS NOT NULL AND jsonb_typeof(r.last_pass)='object'
+              CASE WHEN r.active AND r.expected_session->>'date'=${calendar === null ? date : null}
+                THEN r.expected_session END AS "expectedSession",
+              CASE WHEN e.recorded_at>=${startAt} AND r.last_receipt_hash IS NOT NULL AND jsonb_typeof(r.last_pass)='object'
                 THEN r.completed_at::timestamptz END AS completed
             FROM execution_controller_observations e
-            CROSS JOIN LATERAL jsonb_to_record(e.status) AS r(last_receipt_hash text,completed_at text,last_pass jsonb)
+            CROSS JOIN LATERAL jsonb_to_record(e.status) AS r(last_receipt_hash text,completed_at text,last_pass jsonb,active boolean,expected_session jsonb)
             WHERE e.observation_id=ANY(${batch.map(({ id }) => id)}::bigint[])
           )
           SELECT jsonb_build_object('id',observation_id::text,'version',version) AS observation,
-            controller_key || ':' || receipt AS id,
+            controller_key || ':' || receipt AS id, "expectedSession",
             to_char(completed AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at,
             coalesce(completed>=${startAt} AND completed<${endAt},false) AS "inWindow",
             coalesce(last_pass->>'brokerObservationFailure'='NO_ADMISSIBLE_CUT',false) AS "noAdmissibleCut",
@@ -273,10 +278,20 @@ const readController = (
           FROM projected ORDER BY observation_id
         `.pipe(read(ControllerRow)),
       )
-      for (const { observation, id, at, inWindow, ...pass } of rows) {
+      for (const { observation, id, at, inWindow, expectedSession: schedule, ...pass } of rows) {
         if (expected.get(observation.id) !== observation.version)
           return yield* new AuditScopeError({ message: `Controller observation changed during audit for ${date}` })
         expected.delete(observation.id)
+        if (schedule !== null) {
+          if (
+            expectedSession !== null &&
+            (expectedSession.firstObservationAt !== schedule.firstObservationAt ||
+              expectedSession.submissionCutoffAt !== schedule.submissionCutoffAt ||
+              expectedSession.submissionOpenAt !== schedule.submissionOpenAt)
+          )
+            return yield* new AuditScopeError({ message: `Conflicting controller schedules for ${date}` })
+          expectedSession = schedule
+        }
         if (id === null || at === null) continue
         // Later copies take precedence, including a copy whose completion is outside the session cut.
         passes.set(id, inWindow ? { at, ...pass } : null)
@@ -284,7 +299,10 @@ const readController = (
       if (expected.size > 0)
         return yield* new AuditScopeError({ message: `Controller observations disappeared during audit for ${date}` })
     }
-    return [...passes].flatMap(([id, pass]) => (pass === null ? [] : [{ id, ...pass }]))
+    return {
+      expectedSession,
+      controller: [...passes].flatMap(([id, pass]) => (pass === null ? [] : [{ id, ...pass }])),
+    }
   })
 
 const readSession = (
@@ -453,10 +471,19 @@ const readSession = (
 
     // Controller payloads are large. Capture their row identities with the ledger before reading the payloads in batches.
     const controllerRefs = yield* sql`
-      SELECT observation_id::text AS id,xmin::text AS version
-      FROM execution_controller_observations
-      WHERE controller_key=ANY(${controllerKeys}::text[]) AND recorded_at>=${startAt} AND recorded_at<${endAt}
-      ORDER BY observation_id
+      WITH retained AS (
+        SELECT observation_id,xmin FROM execution_controller_observations
+        WHERE controller_key=ANY(${controllerKeys}::text[]) AND recorded_at>=${startAt} AND recorded_at<${endAt}
+        UNION ALL
+        -- A complete outage can leave the final prediction from the preceding day as the sole schedule.
+        SELECT prior.* FROM unnest(${calendar === undefined ? controllerKeys : []}::text[]) AS owner(key)
+        CROSS JOIN LATERAL (
+          SELECT observation_id,xmin FROM execution_controller_observations
+          WHERE controller_key=owner.key AND recorded_at<${startAt}
+          ORDER BY recorded_at DESC, observation_id DESC LIMIT 1
+        ) AS prior
+      )
+      SELECT observation_id::text AS id,xmin::text AS version FROM retained ORDER BY observation_id
     `.pipe(read(ControllerRef))
 
     const [fees] = yield* sql`
@@ -537,6 +564,8 @@ const readMarket = (
           const quotes = includeQuotes
             ? yield* sql`
       SELECT DISTINCT raw->>'symbol' AS symbol,raw->>'event_at' AS at,raw->>'feed' AS feed,
+        (raw->>'bid_size')::double precision AS "bidShares",
+        (raw->>'ask_size')::double precision AS "askShares",
         CASE WHEN (raw->>'bid_size')::numeric>0 THEN round((raw->>'bid_price')::numeric * 1000000)::text END AS "bidMicros",
         CASE WHEN (raw->>'ask_size')::numeric>0 THEN round((raw->>'ask_price')::numeric * 1000000)::text END AS "askMicros"
       FROM intraday_candidate_observations o
@@ -551,7 +580,10 @@ const readMarket = (
       )
       for (const row of market.bars) bars.set(JSON.stringify([row.symbol, row.at, row.feed, row.closeMicros]), row)
       for (const row of market.quotes)
-        quotes.set(JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros]), row)
+        quotes.set(
+          JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros, row.bidShares, row.askShares]),
+          row,
+        )
     }
     return { bars: [...bars.values()], quotes: [...quotes.values()] }
   })
@@ -603,7 +635,7 @@ export const readProfitability = (
         const { observations, controllerRefs, ...session } = yield* auditSnapshot(sql)(
           readSession(sql, account, date, keys, cut, refs, decisions),
         )
-        const controller = yield* readController(sql, date, cut, controllerRefs)
+        const timing = yield* readController(sql, date, cut, controllerRefs, session.calendar)
         const marketSymbols = [
           ...new Set([
             'QQQ',
@@ -613,11 +645,11 @@ export const readProfitability = (
           ]),
         ]
         const market = yield* readMarket(sql, date, cut, observations, marketSymbols, session.orders.length > 0)
-        return { ...session, controller, market }
+        return { ...session, ...timing, market }
       }),
     )
     return {
-      schemaVersion: 'bayn.live-profitability-evidence.v1' as const,
+      schemaVersion: 'bayn.live-profitability-evidence.v3' as const,
       sessions: sessions.filter((row) => row !== null),
     }
   })

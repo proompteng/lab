@@ -7,6 +7,7 @@ import {
   ChevronLeft,
   Expand,
   LoaderCircle,
+  MessageSquarePlus,
   Minimize,
   Monitor,
   MousePointer2,
@@ -28,9 +29,11 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import { appAddress, parseAppAddress, type AppPreviewTarget } from '@/lib/tengri/app-preview'
+import { appAddress, isSavedPreview, parseAppAddress, type AppPreviewTarget } from '@/lib/tengri/app-preview'
 import { cn } from '@/lib/utils'
 import { useDesktopPreview } from './use-desktop-preview'
+import { PreviewComments } from './preview-comments'
+import { validSelector } from './preview-feedback'
 import styles from './app-preview.module.css'
 
 const devices = [
@@ -76,6 +79,7 @@ export function PreviewAttachment({ element, onRemove }: { element: PreviewEleme
 }
 
 type PreviewProps = {
+  discovery: ReturnType<typeof import('./use-app-preview').useAppDiscovery>
   agentId: string
   addressRef: RefObject<HTMLInputElement | null>
   previewGatewayOrigin: string
@@ -88,6 +92,7 @@ type PreviewProps = {
   onClose: () => void
   onExpand: () => void
   onSelect: (element: PreviewElement) => void
+  onComment: (text: string) => Promise<void>
   onFocus: () => void
 }
 
@@ -187,6 +192,9 @@ export function AppPreview(props: PreviewProps) {
             URL.
           </p>
           <AddressForm inputRef={props.addressRef} value="" onSubmit={props.onChange} />
+          {props.discovery.apps.map((app) => (
+            <AppPreviewLink key={app.port} target={app} onOpen={props.onChange} />
+          ))}
         </div>
       </div>
     </>
@@ -240,6 +248,9 @@ function AddressForm({
         type="text"
         spellCheck={false}
         autoComplete="off"
+        data-1p-ignore
+        data-lpignore="true"
+        data-bwignore
         autoCapitalize="off"
         enterKeyHint="go"
         aria-label="App address"
@@ -318,6 +329,7 @@ function DevicePicker({ device, onChange }: { device: Device | null; onChange: (
 }
 
 function LivePreview({
+  discovery,
   agentId,
   addressRef,
   previewGatewayOrigin,
@@ -330,6 +342,7 @@ function LivePreview({
   onClose,
   onExpand,
   onSelect,
+  onComment,
   onFocus,
 }: PreviewProps & { target: AppPreviewTarget }) {
   const frame = useRef<HTMLIFrameElement>(null)
@@ -346,9 +359,35 @@ function LivePreview({
   const [current, setCurrent] = useState(target)
   const [device, setDevice] = useState<Device | null>(null)
   const [inspect, setInspect] = useState('')
+  const [commenting, setCommenting] = useState(false)
   const [phase, setPhase] = useState<'loading' | 'ready' | 'unavailable' | 'timeout'>('loading')
   const [navigation, setNavigation] = useState<{ id: number; destination: string } | null>(null)
   const ready = phase === 'ready' && !preview.error
+
+  const saved = isSavedPreview(current.path)
+  const [recheck, setRecheck] = useState(0)
+  const [checking, setChecking] = useState(false)
+  const [unreachable, setUnreachable] = useState(false)
+  const restore = useEffectEvent(async (signal: AbortSignal) => {
+    setChecking(true)
+    setUnreachable(false)
+    try {
+      const found = await discovery.registered(current.port, signal)
+      if (signal.aborted) return
+      if (found && saved !== isSavedPreview(found.path)) onChange(found)
+      else setUnreachable(true)
+    } catch {
+      if (!signal.aborted) setUnreachable(true)
+    } finally {
+      if (!signal.aborted) setChecking(false)
+    }
+  })
+  useEffect(() => {
+    if (!visible || !(saved ? recheck > 0 : phase === 'unavailable' || phase === 'timeout')) return
+    const controller = new AbortController()
+    void restore(controller.signal)
+    return () => controller.abort()
+  }, [visible, phase, saved, recheck])
 
   function navigate(next: AppPreviewTarget) {
     if (next.port !== target.port || !session || preview.error || phase === 'loading') {
@@ -370,6 +409,7 @@ function LivePreview({
   useLayoutEffect(() => {
     setPhase('loading')
     setInspect('')
+    setCommenting(false)
   }, [session, navigation])
   useEffect(() => {
     if (!session || phase !== 'loading') return
@@ -474,10 +514,22 @@ function LivePreview({
           onSubmit={navigate}
         />
         <Control
+          icon={MessageSquarePlus}
+          label="Comment on preview"
+          className={styles.comment}
+          disabled={!ready}
+          pressed={commenting}
+          hint={commenting ? 'Cancel comment · Esc' : 'Comment on an element or area'}
+          onClick={() => {
+            setInspect('')
+            setCommenting(!commenting)
+          }}
+        />
+        <Control
           icon={MousePointer2}
           label="Select element"
           className={styles.inspect}
-          disabled={!ready}
+          disabled={!ready || commenting}
           pressed={Boolean(inspect)}
           hint={inspect ? 'Cancel selection · Esc' : 'Select an element for chat'}
           onClick={() => setInspect(inspect ? '' : crypto.randomUUID())}
@@ -492,6 +544,19 @@ function LivePreview({
         )}
         <Control icon={X} label="Close preview" onClick={onClose} />
       </Toolbar>
+      {saved && (
+        <div className="flex min-h-9 items-center justify-between gap-2 border-b border-white/10 px-3 text-label-12 text-zinc-300">
+          <span role="status">{unreachable ? 'Saved preview · Server offline' : 'Saved preview'}</span>
+          <button
+            type="button"
+            disabled={checking}
+            className="rounded-md px-2 py-1 text-blue-300 hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-blue-400"
+            onClick={() => setRecheck((n) => n + 1)}
+          >
+            {checking ? 'Checking…' : 'Check live app'}
+          </button>
+        </div>
+      )}
       <div className="relative min-h-0 flex-1">
         <Viewport device={device}>
           {src && (
@@ -507,6 +572,18 @@ function LivePreview({
           )}
         </Viewport>
         {preview.renewalFrame}
+        {session && ready && commenting && (
+          <PreviewComments
+            frame={frame}
+            session={session}
+            app={current}
+            onCancel={() => setCommenting(false)}
+            onSend={async (text) => {
+              preview.recordActivity()
+              await onComment(text)
+            }}
+          />
+        )}
         {inspect && (
           <p
             role="status"
@@ -549,11 +626,6 @@ function LivePreview({
       </div>
     </>
   )
-}
-
-function validSelector(value: string) {
-  const parts = value.split(' > ')
-  return parts.length <= 8 && parts.every((part) => /^[a-z][a-z0-9-]{0,39}:nth-of-type\([1-9]\d{0,5}\)$/.test(part))
 }
 
 function Viewport({ device, children }: { device: Device | null; children: ReactNode }) {

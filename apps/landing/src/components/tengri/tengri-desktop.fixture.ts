@@ -304,6 +304,9 @@ export async function mockTengri(page: Page, options: MockOptions = {}) {
         agent = { ...readyAgent, displayName: String(action.displayName) }
         result = agent
         break
+      case 'find-preview-apps':
+        result = { ports: [], snapshot: '' }
+        break
       case 'stat-file': {
         const path = String(action.path)
         result = files.find((entry) => entry.path === path) ?? {

@@ -72,6 +72,15 @@ export const currentJevCandidateSymbols = Object.freeze(
   currentJevMarketProfiles.flatMap((profile) => profile.candidateSymbols).sort(),
 )
 
+export const equityOnlyJevMarketProfiles = Object.freeze([currentEquityMarketProfile])
+const equityProfilesHash = Result.getOrThrow(canonicalHashV1Result(equityOnlyJevMarketProfiles))
+export const EquityOnlyJevMarketProfilesSchema = Schema.declare<readonly JevMarketProfile[]>(
+  (input): input is readonly JevMarketProfile[] => {
+    const hash = canonicalHashV1Result(input)
+    return Result.isSuccess(hash) && hash.success === equityProfilesHash
+  },
+)
+
 const profilesHash = Result.getOrThrow(canonicalHashV1Result(jevMarketProfiles))
 export const JevMarketProfilesSchema = Schema.declare<readonly JevMarketProfile[]>(
   (input): input is readonly JevMarketProfile[] => {

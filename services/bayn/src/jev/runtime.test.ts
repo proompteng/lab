@@ -32,7 +32,7 @@ import {
 import { ActiveExecutionStages, type ActiveExecutionStage } from '../telemetry'
 import { utcInstantFromEpochMillis } from '../time'
 import { reconciledStateHash } from '../simulation-reconciliation/broker-model'
-import { defaultJevProtocolDocument } from './protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from './protocol'
 
 const scenario = (
   options: {
@@ -48,7 +48,12 @@ const scenario = (
     readonly advanceMs?: number
   } = {},
 ) => {
-  const fixture = nativeJevFixture(JevPurpose.Manage, options.observedAt ?? '2026-09-04T14:30:32.000Z')
+  const fixture = nativeJevFixture(
+    JevPurpose.Manage,
+    options.observedAt ?? '2026-09-04T14:30:32.000Z',
+    undefined,
+    options.symbol === undefined ? defaultJevProtocolDocument : retainedJevProtocolV46Document,
+  )
   const original = fixture.portfolio
   if (original.purpose !== JevPurpose.Manage) throw new Error('Expected held-position fixture')
   const at = utcInstantFromEpochMillis(

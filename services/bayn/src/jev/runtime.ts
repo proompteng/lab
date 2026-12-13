@@ -1,3 +1,5 @@
+import { equityRiskParityMode } from './v47-equity-policy'
+import { isJevProtocolV47, usesTimedAlphaFilter } from './protocol-features'
 import { isIntradayAlphaTarget } from '../strategy/runtime-decision'
 import type { ProtectedEntryTarget } from '../strategy/runtime-decision'
 import { quantizeInstrumentPriceMicros } from '../broker/alpaca-price'
@@ -95,7 +97,7 @@ import {
 import { JevPositionStore, JevPurpose, jevManagedExitPlan } from './portfolio'
 import { jevProtectiveQuoteDiagnostics } from './quote-diagnostics'
 import { decideJevPositionHold, type JevPositionHold } from './hold'
-import { hasShortBidDepthGateProtocol, isJevProtocolV46, type JevProtocol } from './protocol'
+import { hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
 
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
@@ -110,6 +112,9 @@ export class JevAwaitingFreshWindow extends Data.TaggedError('JevAwaitingFreshWi
   readonly availableAt: string
 }> {}
 
+const outsideEquitySession = (cycle: Pick<AutonomousCycle, 'window'>, calendar: MarketHours) =>
+  isContinuousMarket(calendar) || jevMarketForCycle(cycle).market !== MarketKind.Equity
+
 export const jevObservationQuery = (
   cycle: Pick<AutonomousCycle, 'identity' | 'window' | 'schemaVersion'>,
   protocol: JevProtocol,
@@ -122,6 +127,10 @@ export const jevObservationQuery = (
   if (
     cycle.identity.strategyName !== 'jev' ||
     cycle.schemaVersion !== 'bayn.autonomous-cycle.v4' ||
+    (isJevProtocolV47(protocol) &&
+      (outsideEquitySession(cycle, calendar) ||
+        candidates.length === 0 ||
+        candidates.some((symbol) => !protocol.candidateSymbols.includes(symbol)))) ||
     observedAt < cycle.window.submissionOpenAt ||
     observedAt >= (purpose === JevPurpose.Entry ? cycle.window.submissionCutoffAt : cycle.window.executionCloseAt)
   )
@@ -165,6 +174,7 @@ export const jevPricingQuery = (
     )
   if (
     cycle.identity.strategyName !== 'jev' ||
+    (isJevProtocolV47(protocol) && outsideEquitySession(cycle, calendar)) ||
     symbols.length === 0 ||
     new Set(symbols).size !== symbols.length ||
     symbols.some((symbol) => !protocol.universe.includes(symbol)) ||
@@ -476,9 +486,9 @@ export const evaluateJevObservation = (input: Parameters<typeof makeOwnedJevObse
   ).pipe(Effect.map(({ evidence }) => evidence))
 
 export interface CompileJevEntryOptions {
-  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46 equity and `'equal-notional'` otherwise. */
+  /** Explicit sizing mode. Defaults to `'risk-parity'` for v46/v47 equity and `'equal-notional'` otherwise. */
   readonly sizingMode?: EntrySizingMode
-  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46 equity and `'quote'` otherwise. */
+  /** Explicit pricing mode. Defaults to `'trade-anchored'` for v46/v47 equity and `'quote'` otherwise. */
   readonly pricingMode?: EntryPricingMode
   /** Optional remaining portfolio gross exposure budget in micros for risk-parity sizing. */
   readonly remainingGrossExposureMicros?: string
@@ -505,14 +515,14 @@ export const compileJevEntry = (
     const planningTargetWeights = jevPlanningTargetWeights(decision)
     const isIntradayAlpha = isIntradayAlphaTarget(decision)
     const protocol = decision.evidence.observation.protocol
-    const isV46Equity =
+    const usesEquityFunding =
       !isIntradayAlpha &&
-      isJevProtocolV46(protocol) &&
+      usesTimedAlphaFilter(protocol) &&
       symbols.some((symbol) => instrumentMarket(symbol) === MarketKind.Equity)
     const effectivePricingMode: EntryPricingMode =
-      options?.pricingMode ?? (isV46Equity ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
+      options?.pricingMode ?? (usesEquityFunding ? { mode: 'trade-anchored' } : defaultEntryPricingMode)
     const effectiveSizingMode: EntrySizingMode =
-      options?.sizingMode ?? (isV46Equity ? { mode: 'risk-parity' } : defaultEntrySizingMode)
+      options?.sizingMode ?? (usesEquityFunding ? equityRiskParityMode(protocol) : defaultEntrySizingMode)
     const useTradeAnchored = !isIntradayAlpha && effectivePricingMode.mode === 'trade-anchored'
     const useRiskParity = !isIntradayAlpha && effectiveSizingMode.mode === 'risk-parity'
     const tradeAnchoredDecisions: Record<string, TradeAnchoredEntryDecision> = {}
@@ -950,7 +960,7 @@ export const evaluateJevPositionManagement = (input: {
             message: 'Held position has no executable bid quantity',
             readiness: DecisionReadinessReason.SnapshotStale,
           })
-        const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels)
+        const stopped = jevProtectiveStopCrossed(bid, exitPlan.levels, portfolio)
         const reason = stopped
           ? JevExitReason.ProtectiveStop
           : (yield* Effect.fromResult(jevProfitTargetCrossed(portfolio, bid, position.symbol)))

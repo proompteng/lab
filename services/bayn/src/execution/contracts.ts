@@ -147,6 +147,7 @@ export enum TimeInForce {
 }
 
 export enum OrderStatus {
+  Replaced = 'REPLACED',
   New = 'NEW',
   PartiallyFilled = 'PARTIALLY_FILLED',
   Filled = 'FILLED',
@@ -300,6 +301,15 @@ export const OrderSchema = OrderBase.check(
     ) {
       issues.push({ path: ['filledQuantityAtoms'], issue: 'must be positive for a filled notional order' })
     }
+    if (
+      order.status === OrderStatus.Replaced &&
+      (order.parentBrokerOrderId === undefined ||
+        order.intentId === undefined ||
+        order.orderType !== OrderType.StopLimit ||
+        order.quantityAtoms === undefined ||
+        filledQuantity !== 0n)
+    )
+      issues.push({ path: ['status'], issue: 'only a bound unfilled protective stop may be superseded' })
     if ((order.status === OrderStatus.New || order.status === OrderStatus.Pending) && filledQuantity !== 0n) {
       issues.push({ path: ['filledQuantityAtoms'], issue: 'must be zero before any fill' })
     }

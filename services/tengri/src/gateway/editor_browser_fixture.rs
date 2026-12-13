@@ -139,6 +139,26 @@ async fn editor_browser_acceptance_fixture() {
             )
         }
     });
+    let discovery_state = state.clone();
+    let discover = get(move |Query(query): Query<HashMap<String, String>>| {
+        let state = discovery_state.clone();
+        async move {
+            let guest = state
+                .guests
+                .for_agent(
+                    "editor-fixture",
+                    None,
+                    crate::guest::authorization::GuestAuthority::fixture_authorization(),
+                )
+                .await
+                .unwrap();
+            let id = uuid::Uuid::parse_str(&query["registration"]).unwrap();
+            let apps = crate::grpc::preview_apps::find(&guest, &id.to_string(), false)
+                .await
+                .unwrap();
+            axum::Json(json!({"ports":apps.ports,"snapshot":apps.snapshot,"path":apps.path}))
+        }
+    });
     let files_state = state.clone();
     let files = get(move |Query(query): Query<HashMap<String, String>>| {
         let state = files_state.clone();
@@ -195,6 +215,7 @@ async fn editor_browser_acceptance_fixture() {
         .route("/_test/app", app.merge(revoke(app_principal)))
         .route("/_test/browser", browser)
         .route("/_test/files", files)
+        .route("/_test/discover", discover)
         .route(
             "/_test/revoke",
             revoke(|| fixture_principal(crate::ofz::proto::Action::PreviewAccess)),

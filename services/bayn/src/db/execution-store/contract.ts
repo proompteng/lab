@@ -35,6 +35,7 @@ export interface EnsureAuthorityGenerationInput {
   readonly generationHash: string
   readonly maximum: Authority
   readonly preserveCyclePlanHash?: string
+  readonly feeRecoveryRequestHash?: string
 }
 
 export interface AuthorityGenerationLineage {
