@@ -5232,6 +5232,54 @@ test('keeps Mermaid configuration and markup from enabling active content', asyn
   expect(dialogs).toEqual([])
 })
 
+for (const touch of [false, true]) {
+  test.describe(touch ? 'Touch conversation sidebar' : 'Desktop conversation sidebar', () => {
+    test.use({ hasTouch: touch, viewport: { width: touch ? 390 : 1440, height: touch ? 844 : 900 } })
+
+    test('aligns New chat and the archive with a scrolling conversation list', async ({ page }) => {
+      const threads = Array.from({ length: 30 }, (_, i) => savedChat('chat-' + i, 'Conversation ' + i, 30 - i))
+      await page.addInitScript(() => {
+        const pins = Array.from({ length: 20 }, (_, i) => ({ path: '/workspace/file-' + i + '.ts' }))
+        localStorage.setItem('tengri-resource-pins:microvm-ada', JSON.stringify(pins))
+      })
+      await visitDesktop(page, { threadStore: { threads }, preserveDraftStorageOnReload: true })
+      const chat = desktopWindow(page, 'Tengri')
+      if (touch) await exactButton(chat, 'Show conversations').click()
+      const sidebar = chat.getByTestId('agent-conversation-sidebar')
+      const create = exactButton(sidebar, 'New conversation')
+      const archive = exactButton(sidebar, 'Archived chats')
+      const first = sidebar.locator('[data-conversation-id="chat-0"]')
+      const list = sidebar.getByRole('navigation', { name: 'Conversations' })
+      const lastPin = exactButton(sidebar, 'Open /workspace/file-19.ts')
+      await lastPin.focus()
+      await expect(lastPin).toBeInViewport({ ratio: 1 })
+      await expect(first).toBeInViewport({ ratio: 1 })
+      expect(await list.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true)
+      const row = (await first.boundingBox())!
+      const { radius, padding } = await first.evaluate((el) => {
+        const style = getComputedStyle(el)
+        return { radius: style.borderRadius, padding: style.paddingLeft }
+      })
+      expect(row.height).toBe(touch ? 44 : 32)
+      for (const control of [create, archive]) {
+        const box = (await control.boundingBox())!
+        expect(box.height).toBe(row.height)
+        expect(box.x + box.width).toBeCloseTo(row.x + row.width)
+        if (!touch || control === archive) expect(box.x).toBeCloseTo(row.x)
+        await expect(control).toHaveCSS('border-radius', radius)
+        await expect(control).toHaveCSS('padding-left', padding)
+      }
+      await expect(create).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+      const last = sidebar.locator('[data-conversation-id="chat-29"]')
+      await last.focus()
+      await expect(last).toBeInViewport({ ratio: 1 })
+      await expect(lastPin).toBeInViewport({ ratio: 1 })
+      await expect(create).toBeInViewport({ ratio: 1 })
+      await expect(archive).toBeInViewport({ ratio: 1 })
+    })
+  })
+}
+
 test('lists native sessions in the sidebar and switches or starts a new one', async ({ page }) => {
   const mock = await visitDesktop(page, {
     savedThread: 'thread-alpha',

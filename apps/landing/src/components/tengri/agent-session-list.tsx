@@ -142,19 +142,20 @@ export function AgentSessionList({
       <nav
         aria-label={index.archived ? 'Archived chats' : 'Conversations'}
         aria-busy={recovering}
-        className="tengri-chat-scrollbar min-h-0 flex-1 overflow-auto py-1 [scrollbar-gutter:stable]"
+        className="tengri-chat-scrollbar min-h-0 flex-1 overflow-auto pb-1 pl-2.5 [scrollbar-gutter:stable]"
       >
-        {index.archived ? <p className="px-4 py-2 text-label-12 text-zinc-400">Archived chats</p> : null}
+        {index.archived ? <p className="px-2 py-2 text-label-12 text-zinc-400">Archived chats</p> : null}
         {recovering && !threads.length ? (
-          <div role="status" aria-label="Loading chats" className="space-y-3 px-4 py-3">
+          <div role="status" aria-label="Loading chats" className="space-y-3 px-2 py-3">
             {[0, 1, 2].map((row) => (
               <Skeleton key={row} className="h-3 w-4/5 rounded bg-zinc-800 motion-reduce:animate-none" />
             ))}
           </div>
         ) : !threads.length && index.phase === 'ready' && index.archived ? (
-          <p className="px-4 py-2 text-label-12 text-zinc-400">No archived chats</p>
+          <p className="px-2 py-2 text-label-12 text-zinc-400">No archived chats</p>
         ) : null}
-        <ul className="px-1.5">
+        {/* Keep both edges aligned with New chat whether the scrollbar overlays the list or takes up space. */}
+        <ul className="w-[calc(100cqw-1.25rem)] max-w-full">
           {threads.map((thread) => {
             const unavailable = thread.id === selected?.id && selected.unavailable
             const active = thread.id === selected?.id && !index.archived
@@ -176,7 +177,7 @@ export function AgentSessionList({
                   aria-description={busy ? status : undefined}
                   onClick={() => onSelect(thread.id)}
                   className={cn(
-                    'h-8 min-w-0 flex-1 justify-start gap-2 rounded-lg pl-2.5 pr-8 text-left transition-none active:bg-white/[0.12] dark:active:bg-white/[0.12] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:pr-12',
+                    'h-8 min-w-0 flex-1 justify-start gap-2 rounded-lg border-0 pl-2 pr-8 text-left transition-none focus-visible:ring-inset focus-visible:ring-blue-400 active:bg-white/[0.12] dark:active:bg-white/[0.12] [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:pr-12',
                     active
                       ? 'bg-white/10 text-zinc-100 hover:bg-white/10 hover:text-zinc-100 dark:hover:bg-white/10'
                       : 'text-zinc-300 hover:bg-white/5 hover:text-zinc-100 dark:hover:bg-white/5',
@@ -231,7 +232,7 @@ export function AgentSessionList({
           })}
         </ul>
         {index.phase === 'error' ? (
-          <div className="px-4 py-2 text-label-12 text-zinc-400">
+          <div className="px-2 py-2 text-label-12 text-zinc-400">
             <p role="alert">{index.error}</p>
             <button
               type="button"
@@ -247,7 +248,7 @@ export function AgentSessionList({
             type="button"
             disabled={recovering}
             onClick={() => void load(index.nextCursor ?? undefined)}
-            className="mx-4 my-2 rounded text-label-12 text-zinc-400 outline-none hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 disabled:opacity-40"
+            className="mx-2 my-2 rounded text-label-12 text-zinc-400 outline-none hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 disabled:opacity-40"
           >
             Load older chats
           </button>
@@ -256,12 +257,12 @@ export function AgentSessionList({
       <button
         type="button"
         onClick={() => setIndex({ archived: !index.archived, phase: 'loading', threads: [], nextCursor: null })}
-        className="m-2 flex shrink-0 items-center gap-2 rounded-md px-2.5 py-2 text-label-12 text-zinc-400 outline-none hover:bg-white/[0.04] hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400"
+        className="mx-2.5 my-1.5 flex min-h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-label-12 text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 active:bg-white/[0.12] [@media(pointer:coarse)]:min-h-11"
       >
         {index.archived ? (
-          <ArrowLeft className="size-3.5" aria-hidden="true" />
+          <ArrowLeft className="size-4" aria-hidden="true" />
         ) : (
-          <Archive className="size-3.5" aria-hidden="true" />
+          <Archive className="size-4" aria-hidden="true" />
         )}
         {index.archived ? 'Back to chats' : 'Archived chats'}
       </button>
