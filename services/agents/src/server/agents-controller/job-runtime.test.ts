@@ -1443,9 +1443,85 @@ describe('agents controller job-runtime module', () => {
     expect(podSpec?.tolerations).toEqual(
       expect.arrayContaining([{ effect: 'NoSchedule', key: 'nvidia.com/gpu', operator: 'Exists' }]),
     )
-    const containers = podSpec?.containers as Array<{ resources?: Record<string, Record<string, string>> }>
+    const containers = podSpec?.containers as Array<{
+      env?: Array<{ name: string; value?: string }>
+      resources?: Record<string, Record<string, string>>
+    }>
     expect(containers[0]?.resources?.limits?.['nvidia.com/gpu']).toBe('1')
     expect(containers[0]?.resources?.requests?.['nvidia.com/gpu']).toBe('1')
+    expect(containers[0]?.env).toEqual(expect.arrayContaining([{ name: 'LD_LIBRARY_PATH', value: '/usr/local/lib' }]))
+  })
+
+  it('preserves existing LD_LIBRARY_PATH entries when appending the NVIDIA host library dir', async () => {
+    const { kube, applied } = captureJobManifests()
+    const agentRun = {
+      metadata: { name: 'gpu-run-custom-ld', uid: 'gpu-uid-2', namespace: 'agents' },
+      spec: {
+        agentRef: { name: 'google-agent' },
+        runtime: { type: 'job' },
+        workload: {
+          resources: {
+            requests: { 'nvidia.com/gpu': '1' },
+            limits: { 'nvidia.com/gpu': '1' },
+          },
+        },
+        implementation: { inline: { text: 'Run Blackwell GPU study' } },
+      },
+    }
+
+    await submitJobRun(
+      kube as never,
+      agentRun,
+      { metadata: { name: 'google-agent' }, spec: {} },
+      { metadata: { name: 'google' }, spec: { envTemplate: { LD_LIBRARY_PATH: '/opt/custom/lib' } } },
+      { text: 'Run Blackwell GPU study' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+
+    const job = applied.find((resource) => resource.kind === 'Job')
+    const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
+    const containers = podSpec?.containers as Array<{ env?: Array<{ name: string; value?: string }> }>
+    const ldEntries = (containers[0]?.env ?? []).filter((entry) => entry.name === 'LD_LIBRARY_PATH')
+    expect(ldEntries).toEqual([{ name: 'LD_LIBRARY_PATH', value: '/opt/custom/lib:/usr/local/lib' }])
+  })
+
+  it('does not duplicate /usr/local/lib when already present in LD_LIBRARY_PATH', async () => {
+    const { kube, applied } = captureJobManifests()
+    const agentRun = {
+      metadata: { name: 'gpu-run-existing-ld', uid: 'gpu-uid-3', namespace: 'agents' },
+      spec: {
+        agentRef: { name: 'google-agent' },
+        runtime: { type: 'job' },
+        workload: {
+          resources: {
+            requests: { 'nvidia.com/gpu': '1' },
+            limits: { 'nvidia.com/gpu': '1' },
+          },
+        },
+        implementation: { inline: { text: 'Run Blackwell GPU study' } },
+      },
+    }
+
+    await submitJobRun(
+      kube as never,
+      agentRun,
+      { metadata: { name: 'google-agent' }, spec: {} },
+      { metadata: { name: 'google' }, spec: { envTemplate: { LD_LIBRARY_PATH: '/usr/local/lib:/opt/cuda' } } },
+      { text: 'Run Blackwell GPU study' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+
+    const job = applied.find((resource) => resource.kind === 'Job')
+    const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
+    const containers = podSpec?.containers as Array<{ env?: Array<{ name: string; value?: string }> }>
+    const ldEntries = (containers[0]?.env ?? []).filter((entry) => entry.name === 'LD_LIBRARY_PATH')
+    expect(ldEntries).toEqual([{ name: 'LD_LIBRARY_PATH', value: '/usr/local/lib:/opt/cuda' }])
   })
 
   it('does not set nvidia runtimeClassName when nvidia.com/gpu is absent or zero', async () => {
@@ -1476,6 +1552,8 @@ describe('agents controller job-runtime module', () => {
       const job = applied.find((resource) => resource.kind === 'Job')
       const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
       expect(podSpec?.runtimeClassName).toBeUndefined()
+      const containers = podSpec?.containers as Array<{ env?: Array<{ name: string; value?: string }> }>
+      expect((containers[0]?.env ?? []).some((entry) => entry.name === 'LD_LIBRARY_PATH')).toBe(false)
     }
   })
 
