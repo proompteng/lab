@@ -14,6 +14,7 @@ import {
   type RunnerToolStats,
 } from '../runner-telemetry'
 import type { AgentRunSteeringDirective } from '../steering/schema'
+import { createCommandRecorder } from '@proompteng/agent-contracts/src/command-history'
 import { diskWarnAt75Pct } from './disk-usage'
 import { waitWithSignal } from './shutdown'
 import { isRecord } from './spec'
@@ -34,6 +35,7 @@ type ActiveTool = { tool: Tool; server: string; display: string; signature: stri
 type Trajectory = NonNullable<RunnerTelemetry['trajectory']>
 type DeltaType = 'output' | 'message' | 'reasoning'
 type Options = {
+  cwd?: string | null
   model?: string
   effort?: string
   now?: () => Date
@@ -208,6 +210,7 @@ const fitTelemetry = (value: RunnerTelemetry): RunnerTelemetry => {
 }
 
 export const createRunnerTelemetry = (options: Options) => {
+  const commands = createCommandRecorder(options.cwd)
   const now = options.now ?? (() => new Date())
   const startedAt = now().toISOString()
   const active = new Map<string, ActiveTool>()
@@ -519,6 +522,7 @@ export const createRunnerTelemetry = (options: Options) => {
             at,
           })
           if (kind === 'commandExecution') {
+            if (!failed || item.exitCode !== 0) commands?.record(item, id, at, measuredDurationMs)
             trajectory.commandTotal++
             if (failed) trajectory.commandFailed++
           }
@@ -616,6 +620,7 @@ export const createRunnerTelemetry = (options: Options) => {
   }
   const finish = async (signal?: AbortSignal) => {
     if (timer) clearInterval(timer)
+    const drained = commands?.flush(signal)
     flushDeltas()
     active.clear()
     finishTurn(now().getTime(), 'incomplete')
@@ -634,6 +639,7 @@ export const createRunnerTelemetry = (options: Options) => {
     } catch (error) {
       recordPublishError(error)
     }
+    await drained
     return snapshot()
   }
   const setEffort = (nextEffort: string) => {

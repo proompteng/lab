@@ -1,5 +1,6 @@
 import { Pool } from 'pg'
 
+import { commandStore } from '../command-history/store'
 import { createKyselyDb } from '../server/db'
 import { validateMemoryConfig } from '../server/memory-config'
 import { createPostgresMemoriesStore } from '../server/memory-notes-store'
@@ -14,6 +15,10 @@ if (namespaces.some((name) => !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(name)
 }
 
 validateMemoryConfig()
+const history =
+  process.env.AGENTS_ATUIN_HOME && process.env.AGENTS_ATUIN_URL
+    ? commandStore(process.env.AGENTS_ATUIN_HOME, process.env.AGENTS_ATUIN_URL, '/var/run/secrets/atuin-account')
+    : undefined
 const writerPoolConfig = baynResearchWriterPoolConfig(process.env.BAYN_RESEARCH_WRITER_DATABASE_URL, process.env)
 const writerPool = writerPoolConfig ? new Pool(writerPoolConfig) : undefined
 writerPool?.on('error', () => console.warn(`[${MEMORY_MCP_GATEWAY}] Bayn research writer idle connection failed`))
@@ -25,6 +30,7 @@ const server = Bun.serve({
   fetch: createMemoryMcpHandler({
     verify: createMemoryMcpIdentityVerifier(namespaces),
     store,
+    history,
     upsertExperiment: writerPool
       ? createResearchExperimentUpsert((text, values) => writerPool.query(text, values))
       : undefined,

@@ -1071,6 +1071,10 @@ export const submitJobRun = async (
     const binding = [
       { name: 'AGENTS_MEMORY_MCP_URL', value: memoryUrl },
       { name: 'AGENTS_MEMORY_MCP_TOKEN_PATH', value: MEMORY_MCP_TOKEN_PATH },
+      {
+        name: 'AGENTS_COMMAND_HISTORY',
+        value: !memoryReadOnly && process.env.AGENTS_ATUIN_ENABLED === 'true' ? 'enabled' : 'disabled',
+      },
     ]
     for (const entry of binding) {
       if (env.some(({ name }) => name === entry.name)) throw new Error(`${entry.name} is reserved by the controller`)
