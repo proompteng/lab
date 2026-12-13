@@ -5,11 +5,16 @@ import {
   ChevronRight,
   FileDiff,
   ListChecks,
+  MousePointer2,
   LoaderCircle,
   Search,
   TerminalSquare,
   Wrench,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react'
+import * as Dialog from '@radix-ui/react-dialog'
 import { memo, useRef, useState, type ReactNode } from 'react'
 import { Button, Card, CardContent } from '@proompteng/design/ui'
 import ReactMarkdown from 'react-markdown'
@@ -18,6 +23,7 @@ import remarkGfm from 'remark-gfm'
 import { remarkWorkspaceImageBudget } from './markdown-image-budget'
 
 import { cn } from '@/lib/utils'
+import { splitPreviewComment } from './preview-feedback'
 import type { TengriCodexEventKind } from '@/lib/tengri/types'
 import type { CodexApprovalDecision } from './codex-events'
 import { AgentRunCard } from './agent-run-card'
@@ -82,7 +88,8 @@ export const CodexEventCard = memo(function CodexEventCard({
   }
   if (kind === 'user-message') {
     const attachments = agentId ? codexMessageAttachments(text) : { text, paths: [] }
-    const body = images?.length ? text.replace(/\[Image\]/g, '').trim() : attachments.text
+    const body = images?.length ? attachments.text.replace(/\[Image\]/g, '').trim() : attachments.text
+    const selection = splitPreviewComment(body)
     const sources = images?.length
       ? images.map(codexImageUrl)
       : attachments.paths.map((path) => `/api/tengri/attachments?${new URLSearchParams({ agentId: agentId!, path })}`)
@@ -92,13 +99,27 @@ export const CodexEventCard = memo(function CodexEventCard({
         className="ml-auto w-fit min-w-0 max-w-[min(85%,456px)] rounded-2xl bg-white/[0.04] px-3.5 py-2 text-left text-copy-14 text-zinc-100"
       >
         {sources.length ? (
-          <div className="mb-2 flex flex-wrap gap-2" aria-label="Sent images">
+          <div className={cn('flex flex-wrap justify-end gap-2', body && 'mb-2')} aria-label="Sent images">
             {sources.map((src, index) => (
               <MessageImage key={`${index}:${src}`} src={src} index={index} />
             ))}
           </div>
         ) : null}
-        {body ? <Markdown text={codexAsyncQuestionReplyDisplayText(body)} /> : null}
+        {body ? <Markdown text={codexAsyncQuestionReplyDisplayText(selection?.message ?? body)} /> : null}
+        {selection && (
+          <details className="group mt-2 max-w-full rounded-lg text-copy-12 text-zinc-300">
+            <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg bg-blue-400/10 px-2 text-blue-200 hover:bg-blue-400/15 focus-visible:outline-2 focus-visible:outline-blue-400 [@media(pointer:coarse)]:min-h-10">
+              <MousePointer2 className="size-3.5 shrink-0" aria-hidden />
+              <span className="truncate">{selection.name}</span>
+              <span className="shrink-0 text-blue-200/80">· {selection.width}px</span>
+              <ChevronRight
+                aria-hidden
+                className="ml-auto size-3.5 shrink-0 group-open:rotate-90 motion-safe:transition-transform"
+              />
+            </summary>
+            <p className="mt-1.5 wrap-anywhere">{selection.details}</p>
+          </details>
+        )}
       </article>
     )
   }
@@ -310,19 +331,62 @@ export const CodexEventCard = memo(function CodexEventCard({
 
 function MessageImage({ src, index }: { src: string; index: number }) {
   const [failed, setFailed] = useState(false)
+  const [zoom, setZoom] = useState(false)
+  const label = 'Attached image ' + (index + 1)
   return failed ? (
     <span role="status" className="text-label-12 text-zinc-400">
       Image {index + 1} unavailable
     </span>
   ) : (
-    <img
-      src={src}
-      alt={`Attached image ${index + 1}`}
-      loading="lazy"
-      referrerPolicy="no-referrer"
-      className="max-h-64 max-w-full rounded-lg object-contain"
-      onError={() => setFailed(true)}
-    />
+    <Dialog.Root onOpenChange={() => setZoom(false)}>
+      <Dialog.Trigger
+        aria-label={'View attached image ' + (index + 1)}
+        className="max-w-full cursor-zoom-in overflow-hidden rounded-xl bg-black/15 outline-none ring-1 ring-inset ring-white/10 hover:brightness-110 focus-visible:ring-2 focus-visible:ring-blue-400 motion-safe:transition-[scale,filter] motion-safe:active:scale-[.985]"
+      >
+        <img
+          src={src}
+          alt={label}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          className="max-h-64 max-w-full object-contain"
+          onError={() => setFailed(true)}
+        />
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[6800] bg-black/75 backdrop-blur-md" />
+        <Dialog.Content
+          data-tengri-modal="true"
+          aria-describedby={undefined}
+          className="fixed inset-0 z-[6801] m-auto flex h-[92dvh] w-[94vw] flex-col items-center gap-2 text-white outline-none"
+        >
+          <div className="flex w-full items-center justify-end gap-2">
+            <Dialog.Title className="mr-auto text-label-14">{label}</Dialog.Title>
+            <button
+              type="button"
+              className="grid size-10 place-items-center rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-blue-400"
+              aria-label={zoom ? 'Fit image' : 'View actual size'}
+              onClick={() => setZoom(!zoom)}
+            >
+              {zoom ? <ZoomOut aria-hidden className="size-5" /> : <ZoomIn aria-hidden className="size-5" />}
+            </button>
+            <Dialog.Close
+              aria-label="Close image"
+              className="grid size-10 place-items-center rounded-full bg-white/10 hover:bg-white/20 focus-visible:outline-2 focus-visible:outline-blue-400"
+            >
+              <X aria-hidden className="size-5" />
+            </Dialog.Close>
+          </div>
+          <div className="flex min-h-0 w-full flex-1 overflow-auto overscroll-contain rounded-xl">
+            <img
+              src={src}
+              alt={label}
+              referrerPolicy="no-referrer"
+              className={cn('m-auto shrink-0 rounded-lg', zoom ? 'max-w-none' : 'max-h-full max-w-full object-contain')}
+            />
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   )
 }
 

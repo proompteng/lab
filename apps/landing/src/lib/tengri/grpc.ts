@@ -19,6 +19,7 @@ import { z } from 'zod'
 import type {
   AgentArchitecture,
   AgentPhase,
+  TengriAction,
   TengriAgent,
   TengriCodexAccount,
   TengriCodexEvent,
@@ -32,6 +33,8 @@ import type {
   TengriFileEvent,
   TengriFileEventKind,
   TengriFileSearchResult,
+  AppPublication,
+  AppPublications,
   TengriPreviewSession,
   TengriTerminalSession,
   TengriTerminalTicket,
@@ -919,14 +922,70 @@ export async function resolveCodexApproval(
   await unary('resolveCodexApproval', { agentId, approvalId, runId, operationId, decision: wireDecision }, identity)
 }
 
+export async function getAppPublications(
+  identity: PlatformIdentity,
+  { agentId, preview }: Extract<TengriAction, { action: 'get-app-publications' }>,
+  signal: AbortSignal,
+): Promise<AppPublications> {
+  const result = await unary<AppPublications>(
+    'getAppPublications',
+    { agentId, ...preview },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  return { prepared: result.prepared ?? null, published: result.published ?? [] }
+}
+
+export async function publishApp(
+  identity: PlatformIdentity,
+  { agentId, registrationId, port, revision, expectedVersion }: Extract<TengriAction, { action: 'publish-app' }>,
+  signal: AbortSignal,
+) {
+  return unary<AppPublication>(
+    'publishApp',
+    { agentId, registrationId, port, revision, expectedVersion },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+}
+
+export async function unpublishApp(
+  identity: PlatformIdentity,
+  { agentId, appKey, expectedVersion }: Extract<TengriAction, { action: 'unpublish-app' }>,
+  signal: AbortSignal,
+) {
+  await unary('unpublishApp', { agentId, appKey, expectedVersion }, identity, TENGRI_UNARY_TIMEOUT_MS, signal)
+}
+
+export async function findPreviewApps(
+  identity: PlatformIdentity,
+  { agentId, registrationId, includeDevServers }: Extract<TengriAction, { action: 'find-preview-apps' }>,
+  signal: AbortSignal,
+) {
+  const result = await unary<{ ports: number[]; snapshot: string; path: string }>(
+    'findPreviewApps',
+    { agentId, registrationId, includeDevServers },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  return { ports: result.ports ?? [], snapshot: result.snapshot ?? '', path: result.path || '/' }
+}
+
 export async function issuePreviewSession(
   identity: PlatformIdentity,
-  agentId: string,
-  port: number,
-  path: string,
-  fragment: string,
+  { agentId, port, path, fragment, windowId, renewal }: Extract<TengriAction, { action: 'preview-session' }>,
+  signal: AbortSignal,
 ): Promise<TengriPreviewSession> {
-  const response = await unary<RawRecord>('issuePreviewSession', { agentId, port, path, fragment }, identity)
+  const response = await unary<RawRecord>(
+    'issuePreviewSession',
+    { agentId, port, path, fragment, windowId, renewal },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
   return {
     id: stringValue(response.id),
     launchUrl: stringValue(response.launchUrl),

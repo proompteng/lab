@@ -1,10 +1,13 @@
 'use client'
 
+import { AppPublishing } from './app-publishing'
+
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Bot, CircleAlert, CircleUserRound, Cloud, LoaderCircle, Moon, Play, RotateCw, Trash2 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type { ReactNode } from 'react'
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { preload } from 'react-dom'
 import { useForm } from 'react-hook-form'
 
 import { startSignIn } from '@/lib/platform/auth-client'
@@ -34,6 +37,7 @@ import { WindowControls } from './window-controls'
 const RecoveryOwnerContext = createContext<string | undefined>(undefined)
 
 export default function DesktopOnboarding() {
+  preload('/tengri/wallpaper.webp', { as: 'image', type: 'image/webp' })
   const mounted = useRef(false)
   const requestSequence = useRef(0)
   const snapshotRef = useRef<TengriDesktopSnapshot | null>(null)
@@ -172,7 +176,10 @@ export default function DesktopOnboarding() {
 
   return (
     <RecoveryOwnerContext value={recoveryOwnerId}>
-      <main className="font-geist relative min-h-[100svh] overflow-hidden bg-[#080b13] text-white selection:bg-[#6da8ff]/35">
+      <main
+        className="font-geist relative min-h-[100svh] overflow-hidden bg-[#161827] text-white selection:bg-[#6da8ff]/35"
+        style={gate.kind === 'loading' ? { fontFamily: 'system-ui, sans-serif' } : undefined}
+      >
         <div aria-hidden="true" className="absolute inset-0 bg-[url('/tengri/wallpaper.webp')] bg-cover bg-center" />
         <div aria-hidden="true" className="absolute inset-0 bg-black/10" />
         <header className="absolute inset-x-0 top-0 z-20 flex h-8 items-center justify-between border-b border-white/10 bg-white/[0.055] px-4 text-[12px] text-white/72 backdrop-blur-2xl">
@@ -180,7 +187,7 @@ export default function DesktopOnboarding() {
             <TengriMark />
             Tengri
           </div>
-          <span>{snapshot?.authenticated ? snapshot.user?.name || 'GitHub user' : 'Private microVM workspace'}</span>
+          <span>{snapshot?.authenticated ? snapshot.user?.name || 'GitHub user' : 'Private workspace'}</span>
         </header>
         <div className="relative z-10 grid min-h-[100svh] place-items-center px-5 pt-12 pb-8">
           <AnimatePresence mode="wait">
@@ -458,6 +465,7 @@ function SleepingAgentWindow({
       error={error}
       actionIcon={<Play aria-hidden="true" className="h-4 w-4 fill-current" />}
       actionBusy={busy}
+      secondaryAction={<AppPublishing key={agent.uid} agentId={agent.id} principalId={principalId} disabled={busy} />}
       actionLabel="Resume Agent"
       onAction={() => void resume()}
     />
@@ -523,7 +531,7 @@ function FailedAgentWindow({
       </div>
       <ConfirmationDialog
         busy={deleteBusy}
-        description="This removes the failed microVM and its persistent workspace so a clean agent can be created. This cannot be undone."
+        description="This permanently deletes the failed workspace, its files and all its published apps. This cannot be undone."
         error={error}
         onCancel={() => setConfirmOpen(false)}
         onConfirm={() => void deleteAgent()}
@@ -608,7 +616,7 @@ function LifecycleWindow({
       data-tengri-modal={interactive ? 'true' : undefined}
       aria-label={title}
       tabIndex={interactive ? -1 : undefined}
-      className="w-full max-w-lg overflow-hidden rounded-2xl border border-white/18 bg-zinc-800/90 text-white shadow-[0_48px_140px_rgba(0,0,0,0.58),inset_0_1px_0_rgba(255,255,255,0.17)] backdrop-blur-3xl"
+      className="w-full max-w-lg overflow-hidden rounded-[22px] border border-white/18 bg-zinc-800/85 text-white shadow-[0_48px_140px_rgba(0,0,0,0.58),inset_0_1px_0_rgba(255,255,255,0.17)] backdrop-blur-3xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-800"
       initial={reducedMotion ? false : { opacity: 0, scale: 0.97, y: 14 }}
       animate={{ opacity: 1, scale: 1, y: 0 }}
       exit={reducedMotion ? undefined : { opacity: 0, scale: 0.985, y: -6 }}
@@ -621,7 +629,7 @@ function LifecycleWindow({
           {title}
         </span>
       </div>
-      <div className="p-7">{children}</div>
+      <div className="p-5 sm:p-7">{children}</div>
       <CodeDraftRecoveryNotice ownerId={recoveryOwnerId} placement="inline" />
     </motion.section>
   )

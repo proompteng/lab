@@ -16,7 +16,8 @@ import numpy as np
 from bayn_research.data.alpha37 import DEV_END, SESSIONS, STOCKS, Panel, load_panel
 from bayn_research.experiments.alpha37_colab import SPECS
 from bayn_research.experiments.alpha37_fit import FIRST_REFIT
-from bayn_research.experiments.run_alpha37 import _git, _json
+from bayn_research.experiments.layout import archived_repo_path, archived_revision
+from bayn_research.experiments.run_alpha37 import PROTOCOL, _git, _json
 from bayn_research.models.alpha37_sdf_gan_kelly import EMBARGO, GRID, PRIMARY, PURGE, SEEDS
 from bayn_research.playground.dev_pack import ROOT, sha256_file
 from bayn_research.playground.store import upload_receipt
@@ -269,8 +270,11 @@ def _verify(directory: Path) -> tuple[Path, dict, dict, dict, Panel]:
         or set(gpu["checkpoints"]) != set(LABELS)
     ):
         raise ValueError("canonical evidence or CUDA scope does not match the candidate")
+    protocol = archived_repo_path(PROTOCOL).as_posix()
+    archive_commit = archived_revision()
     for relative, expected in binding["source_sha256"].items():
-        if hashlib.sha256(_git("show", f"{binding['commit']}:{relative}")).hexdigest() != expected:
+        revision = archive_commit if relative == protocol else binding["commit"]
+        if hashlib.sha256(_git("show", f"{revision}:{relative}")).hexdigest() != expected:
             raise ValueError(f"CUDA source mismatch at {relative}")
     for label, info in gpu["checkpoints"].items():
         if (

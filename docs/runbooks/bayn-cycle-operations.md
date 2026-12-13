@@ -190,10 +190,29 @@ no-trade records remain readable for investigation; reading one grants no permis
 2. Inspect `bayn.execution.submit` with `bayn.operation=entry` or `close`. Slow and failed submission logs include
    `intentId` and `closeOnly`. Use the durable intent/mutation history to bind its request and order afterward.
    Keep the identifiers in log payloads and persisted evidence, not Prometheus or Loki labels.
-3. Compare intent commit, final authorization and persistence with `bayn.alpaca.mutation`, whose
-   `bayn.operation` is `SUBMIT` or `CANCEL`. The broker stage includes response-body completion and classification.
-   Its duration is not time from signal to order acknowledgement. An interrupted or unknown response still needs
-   durable recovery; do not transmit a replacement order from a timing diagnosis.
+3. Compare intent commit, final authorization and persistence with `bayn.alpaca.mutation`. Its `bayn.operation`
+   and `broker.operation` are `SUBMIT` or `CANCEL`. Join traces to durable `mutation_events` or
+   `native_protection_cancel_receipts` using exact request and receipt identity: `broker.operation`,
+   `broker.mutation.request_hash`, `broker.request_id`, `broker.status`, and `broker.content_hash`. Do not join
+   repeated `CANCEL` attempts by `broker.mutation.request_hash` alone (cancels on the same `brokerOrderId` share
+   one hash) or by `bayn.native_wall.started_at` (which can drift from `routing.startedAt`). Attribute builds with
+   `mutation_events.execution_build` / `execution_build_digest` (`readMutationExecutionBuildWitnesses` and
+   `matchedMutationExecutionBuild`, leaving pre-`0237` rows unknown) and cross-check trace resource
+   `service.version`, `bayn.execution_build.image_repository`, and `bayn.execution_build.image_digest` (when
+   present) against the running pod image digest. `bayn.alpaca.mutation` annotates observed response attributes,
+   `broker.mutation.response_observed_at`, and monotonic `broker.mutation.after_response_ms` inside `Effect.onExit`,
+   so post-response defects (such as PostgreSQL failover in projection invalidation) and external interruptions
+   retain observed response facts while `bayn.stage.outcome` stays `failed` or `interrupted`; fields before an
+   earlier cancellation, header failure, or stalled body remain absent. Keep clocks separate:
+   `bayn.alpaca.mutation.headers` (`broker.transport.phase`, `last_pre_dispatch_ms`, `last_response_wait_ms`)
+   reports Undici event-loop transport boundaries (`before_dispatch` with `started=0` can occur even when durable
+   `routing.requestDispatchedAt` is non-null, `waiting_response` marks Undici `onRequestStart` before wire writes,
+   and `last_response_wait_ms` absorbs event-loop stalls); `bayn.alpaca.mutation.body` and
+   `broker.mutation.response_observed_at` / `after_response_ms` measure application body completion and monotonic
+   post-response classification plus projection invalidation; durable `routing.{startedAt, requestDispatchedAt,
+   completedAt}` and `SUBMIT_ACCEPTED.occurred_at` remain wall-clock boundaries that exclude final-authorization
+   and receipt commit. Reconcile an interrupted or unknown response through durable recovery before considering
+   another order.
 4. Distinguish connection acquisition, writer-lease acquisition/check, `BEGIN`, `COMMIT` and `ROLLBACK` spans.
    Broker persistence reuses its owned writer transaction; healthy native snapshot passes need no nested savepoints.
    Standalone store mutations acquire their own fence. A held-lock check remains a real database round trip.
@@ -265,6 +284,17 @@ Confirm the current Restate registration's label selector before comparing worke
 - `BaynEgressProxyReplicaTargetMissed`: compare the `bayn-egress-proxy` Deployment's desired and available replicas.
   Preserve both stateless proxy replicas and their hostname spread so one node loss does not remove broker read
   connectivity. Do not bypass the proxy or broaden broker egress.
+- `BaynBrokerEgressTunnelFailures`: inspect `kubectl -n bayn logs -l app.kubernetes.io/name=bayn-egress-proxy -c squid --since=15m --tail=-1 --prefix`
+  for `TCP_TUNNEL/503` and compare the affected hosts and pods. TCP readiness does not prove upstream connectivity.
+  The native access fields are followed by Squid's `error` code and `dns_ms`, the DNS lookup time in milliseconds.
+  In `bayn_egress_proxy_connect_failures_total`, `ERR_DNS_FAIL` and `ERR_CONNECT_FAIL` identify the failure Squid
+  reported; `other` includes all other codes and logs predating the added fields. A 503 alone does not identify the
+  underlying cause. Correlate with broker-feed and execution-controller logs and provider status. Alloy seeds a zero
+  at the creation time of each counter, so the first scrape can count a burst. The alert excludes logs older than
+  five minutes at collection time; recent replay can still count. Use the original timestamps in Loki for incident
+  timelines, not the counter.
+  Verify fresh authenticated broker reads, exact reconciliation, and the next controller deadline after recovery.
+  Do not bypass egress restrictions or alter execution authority to recover connectivity.
 - `BaynBrokerFeedUnavailable`: verify the single `bayn-broker-feed` pod's account check, authenticated WebSocket,
   exact source revision, and `bayn.broker-source-projection.v1` acknowledgement. Readiness proves connection and
   durable source acceptance only; use PostgreSQL source/projection evidence and canonical reconciliation before

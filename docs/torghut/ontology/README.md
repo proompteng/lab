@@ -5,10 +5,10 @@
 
 ## ClickHouse access contract
 
-- Provision `torghut/torghut-audit-ro-clickhouse` through the approved secret-sync path **before** the ClickHouse
+- Sync the reviewed SealedSecret for `torghut/torghut-audit-ro-clickhouse` **before** the ClickHouse
   Installation reconciles. The Secret's `password_sha256_hex` key holds the 64-character SHA-256 hex digest of a
-  dedicated password. The operator reads the digest via SecretKeyRef; Auto Ontology logs in as `torghut_audit_ro`
-  with the original password from the secret manager. Do not log or commit either value or a connection string.
+  dedicated password. The operator reads the digest via SecretKeyRef. Auto Ontology logs in as `torghut_audit_ro`
+  using the original password from its mounted Secret. Keep both values and the connection string out of Git and logs.
 - The [ClickHouse Installation](../../../argocd/applications/torghut/clickhouse/clickhouse-cluster.yaml) binds
   `torghut_audit_ro` to `auto_ontology_ro`: `readonly=1`, a 30-second execution limit, a 50,000-row result threshold,
   and 2 GiB of query memory. The connector's result settings match the profile; it can lower the deadline to 1–30
@@ -28,9 +28,8 @@
    the [Galactic access runbook](../../runbooks/galactic-kubernetes-access.md) to verify the target context.
 2. In [Auto Ontology](https://auto-ontology.ide-newton.ts.net), open **Settings → Connections** and test a ClickHouse
    connection to host `torghut-clickhouse.torghut.svc.cluster.local`, port `8123`, database `signal`, and user
-   `torghut_audit_ro`. This HTTP port is for in-cluster use only. Inject the password through the approved connection
-   workflow; review the [connector's credential storage contract](https://github.com/NVIDIA/auto-ontology/blob/v1.3.0/docs/connections.md)
-   before adding it. Never reuse an application credential.
+   `torghut_audit_ro`. This HTTP port is for in-cluster use only. Enter `mounted-audit-reader` in the catalog password
+   field so the connector reads the actual password from its Secret.
 3. Verify `SHOW GRANTS` exposes only the eight source grants, a bounded read of `signal.intraday_bars_1m_v2`
    succeeds, and `CHECK GRANT INSERT ON signal.intraday_bars_1m_v2` returns 0. Ingest only the `signal` schema and
    confirm that it is unique in the catalog and contains only the intended source tables. Verify **Settings →

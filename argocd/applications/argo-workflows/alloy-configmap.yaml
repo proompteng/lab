@@ -74,20 +74,31 @@ data:
       forward_to      = [prometheus.remote_write.mimir.receiver]
     }
 
+    discovery.relabel "argo_workflows" {
+      targets = discovery.kubernetes.argo_workflows.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+    }
+
     loki.source.kubernetes "argo_workflows" {
-      targets              = discovery.kubernetes.argo_workflows.targets
+      targets              = discovery.relabel.argo_workflows.output
       forward_to           = [loki.process.argo_workflows.receiver]
     }
 
     loki.process "argo_workflows" {
-      stage.labels {
-        values = {
-          namespace = "{{ .Labels.namespace }}",
-          pod       = "{{ .Labels.pod }}",
-          container = "{{ .Labels.container }}",
-        }
-      }
-
       stage.static_labels {
         values = {
           job = "argo-workflows",

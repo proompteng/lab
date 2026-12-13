@@ -290,6 +290,8 @@ describe('native Restate execution server', () => {
             probeProtection: async () => undefined,
             recordNotification: async () => ({ covered: false }),
             isNotificationCovered: async () => false,
+            isSourceNotificationCovered: async () => false,
+            isActivityHeartbeatCovered: async () => false,
             project: async () => {
               throw new Error('endpoint discovery does not project broker source events')
             },
@@ -509,6 +511,8 @@ describe('native Restate execution server', () => {
           probeProtection: async () => undefined,
           recordNotification: async () => ({ covered: false }),
           isNotificationCovered: async () => false,
+          isSourceNotificationCovered: async () => false,
+          isActivityHeartbeatCovered: async () => false,
           project: async () => {
             throw new Error('endpoint discovery does not project broker source events')
           },

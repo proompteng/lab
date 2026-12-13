@@ -44,6 +44,12 @@ The worker starts its Temporal poller, aligns the Worker Deployment to its confi
 waits for `routingConfigUpdateState=COMPLETED`. Only then does it report ready or start the GitHub event consumer. Routing
 alignment has no bypass toggle.
 
+The health endpoints report the worker phase. Startup progresses through `starting`, `aligning`, and
+`starting-consumer` to `running`. Both shutdown signals and worker exit enter `draining` before cleanup.
+`/livez` requires a fresh heartbeat and fails during shutdown. `/readyz` and `/healthz` also require a running
+worker, recent Temporal success and a consumer state of `running` or `disabled`. A required consumer that
+reports `stopped` blocks readiness.
+
 If propagation is stuck, inspect the Worker Deployment. Delete a stale version only when it is not current or ramping, is
 drained, and Temporal reports zero pinned workflows. Do not relax the `COMPLETED` gate. See
 `../../docs/runbooks/bumba-temporal-failure-modes.md`.

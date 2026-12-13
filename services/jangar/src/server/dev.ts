@@ -1,6 +1,6 @@
 import { createServer as createViteServer } from 'vite'
 
-import { bootRuntimeProfile } from './runtime-boot'
+import { validateRuntimeProfileConfiguration } from './runtime-validation'
 import { JANGAR_RUNTIME_PROFILES } from './runtime-profile'
 import { resolveHttpServerListenConfig } from './runtime-entry-config'
 
@@ -9,7 +9,7 @@ type JangarRuntime = Awaited<ReturnType<typeof import('./app').createJangarRunti
 const { port, hostname, idleTimeoutSeconds } = resolveHttpServerListenConfig(process.env, { dev: true })
 const runtimeProfile = JANGAR_RUNTIME_PROFILES.viteDevApi
 
-bootRuntimeProfile(runtimeProfile)
+validateRuntimeProfileConfiguration(runtimeProfile)
 
 const vite = await createViteServer({
   configFile: './vite.server.config.ts',

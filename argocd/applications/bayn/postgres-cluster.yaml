@@ -42,6 +42,19 @@ spec:
         comment: Read-only profitability audit and observation evidence
         passwordSecret:
           name: bayn-audit-ro-db
+      - name: bayn_research_writer
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 6
+        comment: Scoped Alpha research experiment ledger writer
+        passwordSecret:
+          name: bayn-research-writer-db
   primaryUpdateStrategy: unsupervised
   primaryUpdateMethod: switchover
   affinity:

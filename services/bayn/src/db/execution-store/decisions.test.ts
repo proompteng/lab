@@ -202,6 +202,14 @@ describe('ExecutionStore decisions', () => {
     expect(failure(decideBrokerEventAppend(input, [stored, stored]))).toMatchObject({ failure: 'invariant' })
   })
 
+  test('rejects conflicting historical order versions in either arrival order', () => {
+    const early = orderEvent('2026-07-22T15:30:00.500100000Z')
+    const latest = orderEvent('2026-07-22T15:30:00.500900000Z')
+    const differentId = orderEvent(early.sourceTimestamp, 'order:broker-order-1:2026-07-22T15:30:00.500100Z')
+    expect(failure(selectLatestOrderVersions([latest, early, differentId]))).toMatchObject({ failure: 'conflict' })
+    expect(failure(selectLatestOrderVersions([early, latest, differentId]))).toMatchObject({ failure: 'conflict' })
+  })
+
   test('orders provider versions independently of millisecond event time and local arrival', () => {
     const currentEvent = orderEvent('2026-07-22T15:30:00.500900000Z')
     const current: CurrentOrderVersionRow = {
@@ -300,6 +308,27 @@ describe('ExecutionStore decisions', () => {
         ),
       ),
     ).toMatchObject({ failure: 'conflict' })
+
+    // Repeated precision-equivalent checks with refreshed observedAt stay valid while any semantic drift fails closed.
+    const refreshedTruncated = {
+      ...truncated,
+      observedAt: '2026-07-22T15:35:00.000Z',
+      order: { ...truncated.order, observedAt: '2026-07-22T15:35:00.000Z' },
+    }
+    expect(value(decideOrderVersion(refreshedTruncated, retained))).toMatchObject({
+      _tag: 'RetainEquivalentOrderVersion',
+    })
+    expect(
+      value(
+        decideOrderVersion(
+          { ...refreshedTruncated, order: { ...refreshedTruncated.order, quantityAtoms: '2000000000' } },
+          retained,
+        ),
+      ),
+    ).toMatchObject({ _tag: 'SupersedeOrderVersion' })
+    expect(value(decideOrderVersion(refreshedTruncated, { ...retained, content_hash: 'f'.repeat(64) }))).toMatchObject({
+      _tag: 'SupersedeOrderVersion',
+    })
   })
 
   test('derives source sequences without a hidden partial bigint conversion', () => {

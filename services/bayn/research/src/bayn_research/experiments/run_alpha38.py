@@ -20,6 +20,7 @@ from bayn_research.data.alpha38 import DEV_END, ETFS, N_STOCKS, align_accounting
 from bayn_research.data.xbrl_payout import sector_roster
 from bayn_research.experiments.alpha38_colab import bridge, device_matches
 from bayn_research.experiments.alpha38_worker import ARTIFACT_ARCHIVE
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.playground.colab_runner import ColabFailure, Execute, Payload
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
 
@@ -31,6 +32,8 @@ REMOTE_SOURCES = (
     "experiments/alpha38_gpu.py",
     "experiments/alpha38_remote.py",
     "experiments/alpha38_worker.py",
+    "experiments/layout.py",
+    "research_paths.py",
     "experiments/ledger.py",
     "experiments/ontology_bridge.py",
     "experiments/store.py",
@@ -110,12 +113,12 @@ def payload_for(work: Path) -> tuple[Payload, dict]:
     repo = ROOT.parents[2]
     paths = [ROOT / "src" / "bayn_research" / name for name in REMOTE_SOURCES]
     strategy = ROOT / "scripts" / "alpha38-strategy.py"
-    prereg = ROOT / "experiments" / "studies" / "alpha38" / "preregistration.md"
+    prereg = EXPERIMENTS_DIR / "studies" / "alpha38" / "preregistration.md"
     launchers = [
         ROOT / "src" / "bayn_research" / "experiments" / name for name in ("run_alpha38.py", "alpha38_colab.py")
     ]
     for path in (*paths, strategy, prereg, *launchers):
-        committed = subprocess.check_output(["git", "show", f"HEAD:{path.relative_to(repo)}"], cwd=repo)
+        committed = committed_study_bytes(archived_revision() if path == prereg else "HEAD", path)
         if committed != path.read_bytes():
             raise ValueError(f"commit exact preregistered source before provisioning: {path.name}")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()

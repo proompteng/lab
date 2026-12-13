@@ -39,7 +39,7 @@ from bayn_research.experiments.alpha38_gpu import (  # noqa: E402
 from bayn_research.models.alpha38_master_factorvae import WIDTH, Attention, Inputs, Master, target  # noqa: E402
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def sample() -> Panel:
     rng = np.random.default_rng(38)
     dates = (np.datetime64("2020-02-14") + np.arange(82)).astype(str)
@@ -53,7 +53,15 @@ def sample() -> Panel:
     )
     bars[(dates >= "2020-03-31") & (dates <= "2020-04-03"), N_STOCKS - 1] = np.nan
     accounting = rng.normal(0, 0.02, (len(dates), N_STOCKS, 7))
-    return Panel(dates, symbols, sectors, bars, rng.normal(0, 0.01, (len(dates), 2)), accounting)
+    baseline = rng.normal(0, 0.01, (len(dates), 2))
+    for arr in (dates, bars, baseline, accounting):
+        arr.flags.writeable = False
+    return Panel(dates, symbols, sectors, bars, baseline, accounting)
+
+
+@pytest.fixture(scope="module")
+def sample_inputs(sample):
+    return Inputs.build(sample, sample.bars, torch.device("cpu"))
 
 
 def test_cutoff_is_checked_before_untrusted_market_arrays():
@@ -67,8 +75,8 @@ def test_cutoff_is_checked_before_untrusted_market_arrays():
         load_panel(raw)
 
 
-def test_mask_excludes_rtx_from_temporal_keys_and_stock_attention(sample):
-    inputs = Inputs.build(sample, sample.bars, torch.device("cpu"))
+def test_mask_excludes_rtx_from_temporal_keys_and_stock_attention(sample, sample_inputs):
+    inputs = sample_inputs
     gap = np.flatnonzero((sample.dates >= "2020-03-31") & (sample.dates <= "2020-04-03"))
     end = gap[-1] + 1
     x, market, valid, order, last = inputs.window(torch.tensor([gap[-1], end]))
@@ -85,8 +93,8 @@ def test_mask_excludes_rtx_from_temporal_keys_and_stock_attention(sample):
     assert torch.equal(before, after)
 
 
-def test_training_posterior_labels_do_not_change_the_prior_or_eval(sample):
-    inputs = Inputs.build(sample, sample.bars, torch.device("cpu"))
+def test_training_posterior_labels_do_not_change_the_prior_or_eval(sample_inputs):
+    inputs = sample_inputs
     args = inputs.window(torch.tensor([60]))
     model = Master(inputs.stock.shape[-1], inputs.macro.shape[-1], factorvae=True).train()
     outcome = torch.linspace(-1, 1, N_STOCKS)[None, :]
@@ -102,8 +110,8 @@ def test_training_posterior_labels_do_not_change_the_prior_or_eval(sample):
         model(*args, realized=outcome, label_valid=observed)
 
 
-def test_differentiable_projection_has_exact_neutrality_and_risk_cap(sample):
-    inputs = Inputs.build(sample, sample.bars, torch.device("cpu"))
+def test_differentiable_projection_has_exact_neutrality_and_risk_cap(sample, sample_inputs):
+    inputs = sample_inputs
     torch.manual_seed(71)
     alpha = (0.006 * torch.randn(len(sample.dates), N_STOCKS)).requires_grad_()
     weights = target(
@@ -338,7 +346,9 @@ def test_worker_survives_detached_observer_and_has_one_launch(monkeypatch, tmp_p
     child_code = """
 import pathlib, sys, time
 work = pathlib.Path(sys.argv[1])
-time.sleep(0.15)
+deadline = time.monotonic() + 5.0
+while not (work / 'release').exists() and time.monotonic() < deadline:
+    time.sleep(0.005)
 with (work / 'worker-result.json').open('x') as result:
     result.write('{"state":"completed","readbacks":{"canonical.json":{"bytes":1}}}')
 """
@@ -351,6 +361,7 @@ with (work / 'worker-result.json').open('x') as result:
     monkeypatch.setattr(alpha38_worker.subprocess, "Popen", launch)
     monkeypatch.setattr(alpha38_worker, "WAIT_SECONDS", 0.0)
     assert alpha38_worker.observe(tmp_path)["state"] == "running"
+    (tmp_path / "release").write_text("go")
     monkeypatch.setattr(alpha38_worker, "WAIT_SECONDS", 2.0)
     expected = {"state": "completed", "readbacks": {"canonical.json": {"bytes": 1}}}
     assert alpha38_worker.observe(tmp_path) == expected

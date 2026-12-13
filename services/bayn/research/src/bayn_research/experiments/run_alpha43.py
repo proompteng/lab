@@ -28,6 +28,7 @@ from bayn_research.experiments.alpha43_protocol import (
     TRIALS,
     encoder_precision,
 )
+from bayn_research.experiments.layout import EXPERIMENTS_DIR, archived_revision, committed_study_bytes
 from bayn_research.experiments.run_alpha39 import (
     REPO,
     ROOT,
@@ -41,8 +42,8 @@ from bayn_research.experiments.run_alpha39 import (
 from bayn_research.playground.store import _UPLOAD_RECEIPT, upload_receipt
 from bayn_research.validation.portfolio import OpeningReplay
 
-REGISTRY = ROOT / "experiments/studies/alpha43/cohort.json"
-PREREGISTRATION = ROOT / "experiments/studies/alpha43/preregistration.md"
+REGISTRY = EXPERIMENTS_DIR / "studies/alpha43/cohort.json"
+PREREGISTRATION = EXPERIMENTS_DIR / "studies/alpha43/preregistration.md"
 
 
 def stage(work: Path) -> dict:
@@ -50,7 +51,7 @@ def stage(work: Path) -> dict:
     load(work / "study.zip", paths["study.zip"], work / "alpha43.npz", paths["alpha43.npz"])
     commit = _git("rev-parse", "HEAD").decode().strip()
     for path in (PREREGISTRATION, REGISTRY):
-        if _git("show", f"{commit}:{path.relative_to(REPO)}") != path.read_bytes():
+        if committed_study_bytes(archived_revision(), path) != path.read_bytes():
             raise ValueError(f"commit the ALPHA-43 {path.name} before scoring")
     source = ROOT.relative_to(REPO) / "src"
     if _git("status", "--porcelain", "--", str(source)):

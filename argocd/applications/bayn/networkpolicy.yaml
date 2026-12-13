@@ -237,6 +237,13 @@ spec:
       ports:
         - port: 3129
           protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bayn-jev-replay
+      ports:
+        - port: 3131
+          protocol: TCP
   egress:
     - to:
         - namespaceSelector:

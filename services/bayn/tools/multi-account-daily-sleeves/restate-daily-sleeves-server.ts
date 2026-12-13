@@ -316,6 +316,7 @@ const makeLiveDailySleevesRuntime = (accounts: {
       await runWithLayer(
         runScorecard([
           '--postgres',
+          ...(receipts.sessionDate === undefined ? [] : ['--session', receipts.sessionDate]),
           '--macro-core-dir',
           coreDir,
           '--macro-canary-dir',

@@ -152,13 +152,13 @@ def bind(work, *, study=STUDY):
     commit = source_commit(
         [
             Path(__file__),
-            REGISTRATION,
             *(PACKAGE / name for name in study.sources),
             PACKAGE / "experiments/layout.py",
             PACKAGE / "experiments/run_alpha42.py",
             PACKAGE / "experiments/run_alpha44.py",
             PACKAGE / "playground/colab_runner.py",
-        ]
+        ],
+        registration_path=REGISTRATION,
     )
     input_hashes = {name: digest(work / name) for name in ("equity.npz", "companions.npz")}
     if input_hashes != INPUT_HASHES:

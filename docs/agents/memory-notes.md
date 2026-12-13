@@ -49,6 +49,8 @@ The MCP reply budget includes structured and text content plus transport metadat
 
 Before substantial work, search for the task and its identifiers. Scope the repository and tags when known.
 Search combines semantic and lexical candidates, ranks their relevance, and can return fewer results than requested.
+Notes with zero-vector embeddings can still match when most query terms appear in the note. Those matches have
+no semantic distance.
 An unrelated request should return no notes.
 
 ```sh

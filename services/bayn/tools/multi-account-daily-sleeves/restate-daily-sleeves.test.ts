@@ -467,7 +467,7 @@ describe('BaynDailySleeves virtual object', () => {
       v3: unusedOps,
       runScorecard: async () => ({ ok: false, ranAt: scheduledFor, error: 'unused' }),
     })
-    await expect(handlers.runScheduled(ctx as unknown as restate.ObjectContext, { scheduledFor })).rejects.toThrow(
+    expect(handlers.runScheduled(ctx as unknown as restate.ObjectContext, { scheduledFor })).rejects.toThrow(
       'simulated terminal Restate step failure',
     )
     expect(sends).toEqual([
@@ -476,6 +476,32 @@ describe('BaynDailySleeves virtual object', () => {
         parameter: { scheduledFor: '2026-12-02T01:20:00.000Z' },
       }),
     ])
+  })
+
+  test('pins scorecard sessionDate to scheduledFor even when runScheduled executes after midnight Eastern', async () => {
+    const scheduledFor = '2026-12-11T01:20:00.000Z' // 20:20 EST on 2026-12-10
+    const afterMidnightEt = Date.parse('2026-12-11T05:05:00.000Z') // 00:05 EST on 2026-12-11
+    const { ctx } = createMockContext(afterMidnightEt, { nextScheduledFor: scheduledFor })
+    const unusedOps = {
+      observeExecution: unusedObservation,
+      plan: async () => ({ ok: false as const, ranAt: '2026-12-11T05:05:01.000Z', error: 'unused' }),
+      verifyWindow: async () => ({ ok: false as const, error: 'unused' }),
+      submitOrder: async () => ({ ok: false as const, error: 'unused' }),
+    }
+    const seenSessionDates: (string | undefined)[] = []
+    const handlers = makeBaynDailySleevesHandlers({
+      runCore: async () => ({ ok: true, ranAt: '2026-12-11T05:05:00.000Z' }),
+      canary: unusedOps,
+      v3: unusedOps,
+      runScorecard: async (receipts) => {
+        seenSessionDates.push(receipts.sessionDate)
+        return { ok: true, ranAt: '2026-12-11T05:05:02.000Z', scorecard: { sessionDate: receipts.sessionDate } }
+      },
+    })
+    const outcome = await handlers.runScheduled(ctx as unknown as restate.ObjectContext, { scheduledFor })
+    expect(outcome.skipped).toBe(false)
+    expect('result' in outcome ? outcome.result?.scorecard.ok : false).toBe(true)
+    expect(seenSessionDates).toEqual(['2026-12-10'])
   })
 
   test('ensureScheduled is idempotent and arms Restate delayed self-send once', async () => {
@@ -614,9 +640,7 @@ describe('versioned schedule bootstrap', () => {
         ctx.genericSend(call)
       },
     }
-    await expect(handlers.ensureScheduled(failing as unknown as restate.ObjectContext)).rejects.toThrow(
-      'Recovery failed',
-    )
+    expect(handlers.ensureScheduled(failing as unknown as restate.ObjectContext)).rejects.toThrow('Recovery failed')
   })
 
   test('interruption aborts the in-flight bootstrap request without another attempt', async () => {

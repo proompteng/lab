@@ -1,10 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { retainedJevProtocolV46Document } from './protocol'
 import { canonicalHashV1Result } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import {
   decodeJevBatchPlan,
   decodeJevBatchResult,
+  isVerifiedJevBatchPlan,
+  isVerifiedJevBatchResult,
   JevBatchPlanVersion,
   JevCandidatePlanStatus,
   JevCandidateResultStatus,
@@ -13,12 +17,30 @@ import {
   makeJevBatchPlan,
   jevBatchQuestionSetHash,
   makeJevBatchResult,
+  prepareJevBatchPlan,
   usableEntryBatchInferences,
+  usablePreparedJevBatchInferences,
   type JevBatchPlan,
+  type PreparedJevBatchCandidate,
+  type PreparedJevBatchPlan,
 } from './batch'
 import { JevFailure } from './contract'
-import { JevOutcome, makeJevEvaluationReceipt, makeJevEvaluationRequest } from './evidence'
-import { prepareEntryInferenceInput } from './entry-inference-input'
+import {
+  decodePreparedJevEvaluationReceipt,
+  JevAvailabilityReason,
+  JevOutcome,
+  makeJevEvaluationReceipt,
+  makeJevEvaluationRequest,
+  prepareJevEvaluationRequest,
+  type PreparedJevEvaluationRequest,
+} from './evidence'
+import { decodePreparedEntryInferenceCompletion } from './entry-inference-evidence'
+import {
+  prepareEntryInferenceInput,
+  preparedEntryInferenceSource,
+  type PreparedEntryInferenceInput,
+  type PreparedEntryInferenceSource,
+} from './entry-inference-input'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { makeInitialChartStageRequest, stagedChartQuestionPolicy } from './staged-chart-questions'
 import { entryJudgmentPolicy, symmetricEntryJudgmentPolicy } from './entry-questions'
@@ -56,7 +78,7 @@ const planMaterial = {
 }
 const plan = Result.getOrThrow(makeJevBatchPlan(planMaterial))
 test('120-bar funded batch admission binds bounded CHART and complete selected-start policy', () => {
-  const original = entryEvaluationRequestFixture()
+  const original = entryEvaluationRequestFixture(undefined, undefined, undefined, retainedJevProtocolV46Document)
   const bars = Array.from({ length: 120 }, (_, index) => ({
     minuteBeforeWindowEnd: 120 - index,
     open: 100,
@@ -409,5 +431,242 @@ describe('complete Jev batch evidence', () => {
       const result = Result.getOrThrow(makeJevBatchResult(plan, { ...changed, completedAt: at(11000) }))
       expect(Result.isFailure(usableEntryBatchInferences(plan, result, time(11000), JevBatchPlanVersion.V8))).toBe(true)
     }
+  })
+
+  test('prepared evidence reuse authenticates ownership at runtime and rejects forged or malformed tokens', () => {
+    const preparedInput = Result.getOrThrow(prepareEntryInferenceInput(request.request))
+    const preparedSecondInput = Result.getOrThrow(prepareEntryInferenceInput(second.request))
+    const requestBinding = {
+      schemaVersion: request.schemaVersion,
+      cycleId: request.cycleId,
+      authorityGenerationHash: request.authorityGenerationHash,
+      snapshotId: request.snapshotId,
+      symbol: request.symbol,
+      observedAt: request.observedAt,
+      expiresAt: request.expiresAt,
+    }
+    const preparedReq = Result.getOrThrow(prepareJevEvaluationRequest(requestBinding, preparedInput))
+    const preparedSecondReq = Result.getOrThrow(
+      prepareJevEvaluationRequest(
+        {
+          schemaVersion: second.schemaVersion,
+          cycleId: second.cycleId,
+          authorityGenerationHash: second.authorityGenerationHash,
+          snapshotId: second.snapshotId,
+          symbol: second.symbol,
+          observedAt: second.observedAt,
+          expiresAt: second.expiresAt,
+        },
+        preparedSecondInput,
+      ),
+    )
+    const planBinding = {
+      schemaVersion: planMaterial.schemaVersion,
+      cycleId: planMaterial.cycleId,
+      authorityGenerationHash: planMaterial.authorityGenerationHash,
+      observationHash: planMaterial.observationHash,
+      protocolHash: planMaterial.protocolHash,
+      snapshotId: planMaterial.snapshotId,
+      observedAt: planMaterial.observedAt,
+      expiresAt: planMaterial.expiresAt,
+    }
+    const excludedCandidate = {
+      symbol: 'NVDA',
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevSourceExclusion.NotReady,
+      message: 'No complete window',
+    } as const
+    const preparedBatch = Result.getOrThrow(
+      prepareJevBatchPlan(planBinding, [
+        { symbol: 'AAPL', status: JevCandidatePlanStatus.Requested, request: preparedReq },
+        { symbol: 'AMZN', status: JevCandidatePlanStatus.Requested, request: preparedSecondReq },
+        excludedCandidate,
+      ]),
+    )
+    expect(preparedBatch.plan).toEqual(plan)
+
+    const result = Result.getOrThrow(makeJevBatchResult(plan, resultMaterial()))
+    const firstCandidate = result.candidates[0]
+    if (
+      firstCandidate?.status !== JevCandidateResultStatus.Resolved ||
+      firstCandidate.receipt === null ||
+      firstCandidate.receipt.outcome.status !== JevOutcome.Completed
+    )
+      throw new Error('Expected completed candidate receipt')
+
+    // Genuine prepared tokens reproduce exact inferences and receipts.
+    expect(Result.getOrThrow(decodePreparedJevEvaluationReceipt(preparedReq, firstCandidate.receipt))).toEqual(
+      firstCandidate.receipt,
+    )
+    expect(
+      Result.getOrThrow(usablePreparedJevBatchInferences(preparedBatch, result, time(450), JevBatchPlanVersion.V8)),
+    ).toEqual(Result.getOrThrow(usableEntryBatchInferences(plan, result, time(450), JevBatchPlanVersion.V8)))
+
+    // Forged or shallow-copied PreparedEntryInferenceInput is rejected.
+    const forgedInput = {
+      input: { ...request.request, funding: { ...request.request.funding, cryptoFeeTier: 4 } },
+      body: '{}',
+      requestHash: '0'.repeat(64),
+    } as unknown as PreparedEntryInferenceInput
+    const copiedInput = { ...preparedInput } as unknown as PreparedEntryInferenceInput
+    expect(Result.isFailure(prepareJevEvaluationRequest(requestBinding, forgedInput))).toBe(true)
+    expect(Result.isFailure(prepareJevEvaluationRequest(requestBinding, copiedInput))).toBe(true)
+    expect(Result.isFailure(prepareJevEvaluationRequest(requestBinding, null as never))).toBe(true)
+    expect(Result.isFailure(preparedEntryInferenceSource(forgedInput))).toBe(true)
+
+    // Forged or shallow-copied PreparedEntryInferenceSource is rejected.
+    const forgedSource = {
+      input: request.request,
+      requestHash: request.requestHash,
+    } as unknown as PreparedEntryInferenceSource
+    const copiedSource = { ...preparedReq.input } as unknown as PreparedEntryInferenceSource
+    const entrySource = {
+      requestId: request.requestId,
+      observedAt: request.observedAt,
+      expiresAt: request.expiresAt,
+    }
+    expect(
+      Result.isFailure(
+        decodePreparedEntryInferenceCompletion(entrySource, forgedSource, firstCandidate.receipt.outcome.completion),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decodePreparedEntryInferenceCompletion(entrySource, copiedSource, firstCandidate.receipt.outcome.completion),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        decodePreparedEntryInferenceCompletion(entrySource, null as never, firstCandidate.receipt.outcome.completion),
+      ),
+    ).toBe(true)
+
+    // Forged PreparedJevEvaluationRequest (duck-typed { request, input } or raw request) is rejected.
+    const forgedReq = {
+      request,
+      input: preparedReq.input,
+    } as unknown as PreparedJevEvaluationRequest
+    expect(Result.isFailure(decodePreparedJevEvaluationReceipt(forgedReq, firstCandidate.receipt))).toBe(true)
+    expect(Result.isFailure(decodePreparedJevEvaluationReceipt(null as never, firstCandidate.receipt))).toBe(true)
+    expect(
+      Result.isFailure(
+        prepareJevBatchPlan(planBinding, [
+          { symbol: 'AAPL', status: JevCandidatePlanStatus.Requested, request: forgedReq },
+        ]),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        prepareJevBatchPlan(planBinding, [
+          { symbol: 'AAPL', status: JevCandidatePlanStatus.Requested, request: request as never },
+        ]),
+      ),
+    ).toBe(true)
+
+    // Excess properties on Requested candidates and malformed Excluded candidates are rejected.
+    expect(
+      Result.isFailure(
+        prepareJevBatchPlan(planBinding, [
+          {
+            symbol: 'AAPL',
+            status: JevCandidatePlanStatus.Requested,
+            request: preparedReq,
+            extraField: 'injected',
+          } as unknown as PreparedJevBatchCandidate,
+        ]),
+      ),
+    ).toBe(true)
+    for (const badExcluded of [
+      { symbol: 'AAPL', status: JevCandidatePlanStatus.Excluded, reason: 'FORGED_REASON', message: 'bad' },
+      { symbol: 'AAPL', status: JevCandidatePlanStatus.Excluded, reason: JevSourceExclusion.NotReady, message: '' },
+      { ...excludedCandidate, extraField: 'injected' },
+    ]) {
+      expect(
+        Result.isFailure(prepareJevBatchPlan(planBinding, [badExcluded as unknown as PreparedJevBatchCandidate])),
+      ).toBe(true)
+    }
+
+    // Forged or copied PreparedJevBatchPlan is rejected with InvalidEvidence.
+    const forgedBatch = {
+      plan: { ...plan, questionSetHash: 'f'.repeat(64) },
+      requests: preparedBatch.requests,
+    } as unknown as PreparedJevBatchPlan
+    const copiedBatch = { ...preparedBatch } as unknown as PreparedJevBatchPlan
+    for (const invalidBatch of [forgedBatch, copiedBatch, null as never]) {
+      const check = usablePreparedJevBatchInferences(invalidBatch, result, time(450), JevBatchPlanVersion.V8)
+      expect(Result.isFailure(check)).toBe(true)
+      expect(check).toMatchObject({ failure: { availabilityReason: JevAvailabilityReason.InvalidEvidence } })
+    }
+  })
+
+  test('verified frozen batch plans and results reject cloning, alteration, cross-batch reuse, expiry, policy mismatch and proxies', () => {
+    const plan = Result.getOrThrow(makeJevBatchPlan(planMaterial))
+    const decodedPlan = Result.getOrThrow(decodeJevBatchPlan(JSON.parse(JSON.stringify(plan))))
+    const result = Result.getOrThrow(makeJevBatchResult(plan, resultMaterial(plan)))
+    const decodedResult = Result.getOrThrow(decodeJevBatchResult(decodedPlan, JSON.parse(JSON.stringify(result))))
+
+    expect(isVerifiedJevBatchPlan(plan)).toBe(true)
+    expect(isVerifiedJevBatchPlan(decodedPlan)).toBe(true)
+    expect(isVerifiedJevBatchResult(plan, result)).toBe(true)
+    expect(isVerifiedJevBatchResult(plan, decodedResult)).toBe(true)
+    expect(() => (plan.candidates as unknown[]).push(null)).toThrow()
+    expect(() => (result.candidates as unknown[]).push(null)).toThrow()
+
+    // Cloning loses verified provenance and altered copies are rejected.
+    const clonedPlan = structuredClone(plan)
+    const clonedResult = structuredClone(result)
+    expect(isVerifiedJevBatchPlan(clonedPlan)).toBe(false)
+    expect(isVerifiedJevBatchResult(plan, clonedResult)).toBe(false)
+    expect(isVerifiedJevBatchResult(clonedPlan, result)).toBe(false)
+
+    const alteredResult = structuredClone(result)
+    const first = alteredResult.candidates[0]
+    if (first?.status === JevCandidateResultStatus.Resolved) {
+      ;(first as { requestId: string }).requestId = '0'.repeat(64)
+    }
+    expect(Result.isFailure(decodeJevBatchResult(plan, alteredResult))).toBe(true)
+    expect(Result.isFailure(usableEntryBatchInferences(plan, alteredResult, time(450), JevBatchPlanVersion.V8))).toBe(
+      true,
+    )
+
+    // A result verified for one plan cannot be reused against a different plan.
+    const otherMaterial = {
+      ...planMaterial,
+      observationHash: '9'.repeat(64),
+    }
+    const otherPlan = Result.getOrThrow(makeJevBatchPlan(otherMaterial))
+    expect(isVerifiedJevBatchResult(otherPlan, result)).toBe(false)
+    expect(Result.isFailure(decodeJevBatchResult(otherPlan, result))).toBe(true)
+    expect(Result.isFailure(usableEntryBatchInferences(otherPlan, result, time(450), JevBatchPlanVersion.V8))).toBe(
+      true,
+    )
+
+    // Dynamic checks remain enforced on verified frozen plans/results.
+    expect(usableEntryBatchInferences(plan, result, time(399), JevBatchPlanVersion.V8)).toMatchObject({
+      _tag: 'Failure',
+      failure: { availabilityReason: JevAvailabilityReason.OutsideValidityWindow },
+    })
+    expect(usableEntryBatchInferences(plan, result, Date.parse(plan.expiresAt), JevBatchPlanVersion.V8)).toMatchObject({
+      _tag: 'Failure',
+      failure: { availabilityReason: JevAvailabilityReason.OutsideValidityWindow },
+    })
+    expect(usableEntryBatchInferences(plan, result, time(450), JevBatchPlanVersion.Ablation)).toMatchObject({
+      _tag: 'Failure',
+      failure: { availabilityReason: JevAvailabilityReason.PolicyMismatch },
+    })
+
+    // Proxies and getter-backed objects are never marked as frozen evidence.
+    const proxied = freezeEvidence(new Proxy({ a: 1 }, {}))
+    expect(isFrozenEvidence(proxied)).toBe(false)
+    const nestedProxied = freezeEvidence({ nested: new Proxy({ a: 1 }, {}) })
+    expect(isFrozenEvidence(nestedProxied)).toBe(false)
+    let reads = 0
+    const getterBacked = freezeEvidence({
+      get value() {
+        reads += 1
+        return reads
+      },
+    })
+    expect(isFrozenEvidence(getterBacked)).toBe(false)
   })
 })

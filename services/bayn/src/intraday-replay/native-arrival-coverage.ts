@@ -109,11 +109,14 @@ export const auditNativeArrivalCoverage = (input: unknown) =>
       const retained = request.headers[row.header.ordinal]
       if (row.header.ordinal !== firstChunk.header.ordinal + index || retained?.contentHash !== row.contentHash)
         return yield* fail('Selected chunks are not a contiguous part of the verified header chain')
-      const records = yield* decodeNativeArrivalChunk({
-        header: row.header,
-        contentHash: row.contentHash,
-        compressed: Buffer.from(row.compressedBase64, 'base64'),
-      })
+      const records = yield* decodeNativeArrivalChunk(
+        {
+          header: row.header,
+          contentHash: row.contentHash,
+          compressed: Buffer.from(row.compressedBase64, 'base64'),
+        },
+        epoch,
+      )
       for (const record of records) {
         if (record.receipt.consumerEpoch !== epoch.bootstrap.epoch)
           return yield* fail('Original arrival belongs to another consumer epoch')

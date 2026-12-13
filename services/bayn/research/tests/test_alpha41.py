@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -29,6 +28,7 @@ from bayn_research.experiments.alpha41_spec import (
     registration_bytes,
     training_origins,
 )
+from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.experiments.run_alpha41 import (
     ACCELERATORS,
     PACKAGE,
@@ -214,7 +214,7 @@ def test_formal_liquidity_does_not_use_pre_ipo_missing_volume():
 
 
 def test_preregistration_and_gpu_selection_are_exact():
-    file = Path(__file__).parents[1] / "experiments/studies/alpha41/preregistration.json"
+    file = EXPERIMENTS_DIR / "studies/alpha41/preregistration.json"
     assert json.loads(file.read_bytes()) == json.loads(registration_bytes())
     specs = [
         {"eligible": True, "key": {"accelerator": gpu, "shape": shape, "variant": "VARIANT_GPU"}}

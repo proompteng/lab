@@ -27,6 +27,7 @@ from bayn_research.experiments.alpha51_protocol import (
     SEC_SHA256,
     registration,
 )
+from bayn_research.experiments.layout import EXPERIMENTS_DIR
 from bayn_research.experiments.run_alpha49 import ALPHA49
 from bayn_research.models.alpha42_features import WARMUP
 from bayn_research.playground.colab_runner import (
@@ -39,7 +40,7 @@ from bayn_research.playground.colab_runner import (
     _accelerator_rank,
     _shape_rank,
 )
-from bayn_research.playground.dev_pack import ROOT, open_pack
+from bayn_research.playground.dev_pack import open_pack
 
 SPEC_ORDER = tuple(
     sorted(product(AUTO_ACCELERATORS, AUTO_SHAPES), key=lambda pair: (_accelerator_rank(pair[0]), _shape_rank(pair[1])))
@@ -50,7 +51,7 @@ ALPHA51 = run_alpha44.Study(
     labels=LABELS,
     warmup=WARMUP,
     protocol=registration,
-    registration_path=ROOT / "experiments" / "studies" / "alpha51" / "preregistration.json",
+    registration_path=EXPERIMENTS_DIR / "studies" / "alpha51" / "preregistration.json",
     runner_path=Path(__file__),
     sources=tuple(
         sorted(

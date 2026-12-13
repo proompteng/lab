@@ -1,10 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 
 import { NodeFileSystem } from '@effect/platform-node'
-import { Duration, Effect, FileSystem, Redacted } from 'effect'
+import { Clock, Deferred, Duration, Effect, Exit, Fiber, FileSystem, Redacted } from 'effect'
 import { HttpClient, HttpClientError, HttpClientResponse } from 'effect/http'
+import { TestClock } from 'effect/testing'
 
-import { AlpacaHistoricalKind, decodeAlpacaHistoricalQuery, type AlpacaHistoricalQuery } from './model'
+import {
+  AlpacaHistoricalKind,
+  alpacaHistoricalRateLimitPerMinute,
+  decodeAlpacaHistoricalQuery,
+  type AlpacaHistoricalQuery,
+} from './model'
 import { makeAlpacaHistoricalClient } from './client'
 
 const sessionQuery = (kind: AlpacaHistoricalKind, cacheDirectory: string): AlpacaHistoricalQuery => ({
@@ -109,6 +115,137 @@ const credentials = {
 const json = (value: unknown): string => JSON.stringify(value)
 
 describe('Alpaca historical vendor capture', () => {
+  test('captures independent windows concurrently and shares an identical window through its cache', async () => {
+    await withTempDirectory((cacheDirectory) =>
+      runCapture(
+        Effect.gen(function* () {
+          const started = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const requests: string[] = []
+          const http = HttpClient.make((request, url) =>
+            Effect.gen(function* () {
+              const symbol = url.searchParams.get('symbols') ?? ''
+              requests.push(symbol)
+              if (requests.length === 2) yield* Deferred.succeed(started, undefined)
+              yield* Deferred.await(release)
+              const body = { bars: { [symbol]: [bar('2026-06-01T13:30:00Z', 100)] }, next_page_token: null }
+              return HttpClientResponse.fromWeb(request, new Response(json(body)))
+            }),
+          )
+          const client = yield* makeAlpacaHistoricalClient(http, credentials)
+          const base = sessionQuery(AlpacaHistoricalKind.Bars, cacheDirectory)
+          const aapl = { ...base, symbols: ['AAPL'] }
+          const msft = { ...base, symbols: ['MSFT'] }
+          const pending = yield* Effect.forkScoped(
+            Effect.all([client.capture(aapl), client.capture(aapl), client.capture(msft)], { concurrency: 3 }),
+          )
+          yield* Deferred.await(started).pipe(Effect.timeout('2 seconds'))
+          expect(requests.toSorted()).toEqual(['AAPL', 'MSFT'])
+          yield* Deferred.succeed(release, undefined)
+          const [first, repeated, independent] = yield* Fiber.join(pending)
+          expect(repeated).toEqual(first)
+          expect(independent.queryHash).not.toEqual(first.queryHash)
+          expect(requests).toHaveLength(2)
+        }).pipe(Effect.scoped),
+      ),
+    )
+  })
+
+  test('finishes an in-flight page commit before a duplicate takes over on interruption', async () => {
+    await withTempDirectory((cacheDirectory) =>
+      runCapture(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem
+          const committing = yield* Deferred.make<void>()
+          const finishCommit = yield* Deferred.make<void>()
+          const scripted = makeScriptedClient([
+            { body: json({ bars: { AAPL: [bar('2026-06-01T13:30:00Z', 100)] }, next_page_token: null }) },
+          ])
+          const client = yield* makeAlpacaHistoricalClient(scripted.client, credentials, { maximumAttempts: 1 })
+          const query = sessionQuery(AlpacaHistoricalKind.Bars, cacheDirectory)
+          const owner = yield* client.capture(query).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              rename: (from, to) =>
+                to.endsWith('.receipt.json')
+                  ? Deferred.succeed(committing, undefined).pipe(
+                      Effect.andThen(Deferred.await(finishCommit)),
+                      Effect.andThen(fs.rename(from, to)),
+                    )
+                  : fs.rename(from, to),
+            }),
+            Effect.forkScoped,
+          )
+          yield* Deferred.await(committing).pipe(Effect.timeout('2 seconds'))
+          const duplicate = yield* Effect.forkScoped(client.capture(query), { startImmediately: true })
+          const interrupting = yield* Effect.forkScoped(Fiber.interrupt(owner), { startImmediately: true })
+          yield* Deferred.succeed(finishCommit, undefined)
+          yield* Fiber.join(interrupting)
+
+          expect(Exit.hasInterrupts(yield* Fiber.await(owner))).toBeTrue()
+          const captured = yield* Fiber.join(duplicate)
+          expect(captured.rows).toHaveLength(1)
+          expect(captured.provenance.pageReceipts).toHaveLength(1)
+          expect(scripted.requests).toHaveLength(1)
+        }).pipe(Effect.scoped),
+      ),
+    )
+  })
+
+  test('shares the rolling request cap across concurrent page chains, including retries', async () => {
+    await withTempDirectory((cacheDirectory) =>
+      runCapture(
+        Effect.gen(function* () {
+          const clock = yield* TestClock.make()
+          const waitingForBudget = yield* Deferred.make<void>()
+          const requestTimes: number[] = []
+          const pagesPerWindow = alpacaHistoricalRateLimitPerMinute / 2
+          const http = HttpClient.make((request, url) =>
+            Effect.gen(function* () {
+              requestTimes.push(yield* Clock.currentTimeMillis)
+              if (requestTimes.length === 1) {
+                return HttpClientResponse.fromWeb(
+                  request,
+                  new Response('{}', { status: 429, headers: { 'retry-after': '0' } }),
+                )
+              }
+              const page = Number(url.searchParams.get('page_token') ?? '0')
+              const body = { bars: {}, next_page_token: page + 1 < pagesPerWindow ? String(page + 1) : null }
+              return HttpClientResponse.fromWeb(request, new Response(json(body)))
+            }),
+          )
+          const client = yield* makeAlpacaHistoricalClient(http, credentials)
+          const query = sessionQuery(AlpacaHistoricalKind.Bars, cacheDirectory)
+          const running = yield* Effect.forEach(
+            ['AAPL', 'MSFT'],
+            (symbol) => client.capture({ ...query, symbols: [symbol] }),
+            { concurrency: 2 },
+          ).pipe(
+            Effect.provideService(Clock.Clock, {
+              ...clock,
+              sleep: (duration) =>
+                Duration.toMillis(duration) === 60_000
+                  ? Deferred.succeed(waitingForBudget, undefined).pipe(Effect.andThen(clock.sleep(duration)))
+                  : clock.sleep(duration),
+            }),
+            Effect.forkScoped,
+          )
+          yield* clock.withLive(Deferred.await(waitingForBudget).pipe(Effect.timeout('3 seconds')))
+          yield* clock.adjust(59_999)
+          expect(requestTimes).toEqual(Array<number>(alpacaHistoricalRateLimitPerMinute).fill(0))
+          yield* clock.adjust(1)
+          const captured = yield* Fiber.join(running)
+          expect(requestTimes).toHaveLength(alpacaHistoricalRateLimitPerMinute + 1)
+          expect(requestTimes.at(-1)).toBe(60_000)
+          expect(captured.map(({ provenance }) => provenance.pageReceipts.length)).toEqual([
+            pagesPerWindow,
+            pagesPerWindow,
+          ])
+        }).pipe(Effect.scoped),
+      ),
+    )
+  })
+
   test('orders millisecond and nanosecond query boundaries by instant', () => {
     const query = sessionQuery(AlpacaHistoricalKind.Quotes, '/tmp/unused-cache')
     expect(

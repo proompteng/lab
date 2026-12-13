@@ -23,6 +23,7 @@ spec:
       min-non-active-revisions: "2"
       max-non-active-revisions: "5"
     features:
+      kubernetes.podspec-fieldref: "enabled"
       kubernetes.podspec-nodeselector: "enabled"
     certmanager:
       issuerRef: |

@@ -157,13 +157,8 @@ export const buildNixRolloutReport = (input: {
   const missingBuildContracts = nixImages.flatMap((entry) => {
     const missing = []
     if (!entry.nixImageAttr) missing.push('nix attr')
-    if (!entry.buildScriptPath && !entry.workflowPaths.includes('argocd/applications/kargo')) {
-      missing.push('manual build script')
-    }
-    if (!entry.deployScriptPath && !entry.workflowPaths.includes('argocd/applications/kargo')) {
-      missing.push('manual deploy script')
-    }
-    if (entry.workflowPaths.length === 0) missing.push('workflow')
+    if (!entry.workflowPaths.includes('argocd/applications/kargo')) missing.push('Kargo promotion')
+    if (!entry.workflowPaths.some((path) => path.startsWith('.github/workflows/'))) missing.push('workflow')
     return missing.length > 0 ? [`${entry.name}: missing ${missing.join(', ')}`] : []
   })
   const evaluatedContracts = releaseContracts.map((contract) => ({
@@ -224,14 +219,13 @@ export const formatNixRolloutReportMarkdown = (report: NixRolloutReport): string
     '',
     '## Nix Image Apps',
     '',
-    '| App | Nix Attr | Manual Build | Manual Deploy | Workflows |',
-    '| --- | --- | --- | --- | --- |',
+    '| App | Nix Attr | Manual Build | Workflows |',
+    '| --- | --- | --- | --- |',
     ...report.nixImages.map((entry) =>
       [
         `| ${entry.name}`,
         entry.nixImageAttr ?? '',
         entry.buildScriptPath ?? '',
-        entry.deployScriptPath ?? '',
         `${entry.workflowPaths.join('<br>')} |`,
       ].join(' | '),
     ),

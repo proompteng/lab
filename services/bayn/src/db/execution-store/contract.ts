@@ -1,5 +1,6 @@
 import { Context, Data, Effect } from 'effect'
 
+import type { BrokerReadError } from '../../broker/alpaca/failures'
 import type { BrokerEventInput, FillEventInput, PositionSnapshotInput, ValuationInput } from '../../broker/observations'
 import type { RuntimeConfig } from '../../config/model'
 import type {
@@ -34,6 +35,7 @@ export interface EnsureAuthorityGenerationInput {
   readonly generationHash: string
   readonly maximum: Authority
   readonly preserveCyclePlanHash?: string
+  readonly feeRecoveryRequestHash?: string
 }
 
 export interface AuthorityGenerationLineage {
@@ -86,7 +88,7 @@ export interface ReconciliationStoreShape {
   readonly reconcile: <E, R>(
     accountId: string,
     ingestSnapshot: Effect.Effect<ReconciliationIngestion, E, R>,
-  ) => Effect.Effect<ReconciledBrokerSnapshot, E | ExecutionStoreError, R>
+  ) => Effect.Effect<ReconciledBrokerSnapshot, E | ExecutionStoreError | BrokerReadError, R>
 }
 
 export interface IntentBindingStoreShape {

@@ -59,6 +59,7 @@ export const nativeAlphaDecisionFixture = async (
     readonly baselinePreparation?: RecordedAlphaBaselinePreparation
     readonly heldSymbol?: 'QQQ' | 'SMH'
     readonly decisionFinalizationHeadroomMs?: number
+    readonly constructExecution?: typeof constructExecutionDecision
   } = {},
 ) => {
   const accountId = options.accountId ?? 'alpha-test-account'
@@ -337,7 +338,7 @@ export const nativeAlphaDecisionFixture = async (
           }),
           Layer.succeed(DecisionConstruction, {
             observe: constructObserveShadowDecision,
-            execution: constructExecutionDecision,
+            execution: options.constructExecution ?? constructExecutionDecision,
           }),
           TestClock.layer(),
         ),

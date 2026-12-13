@@ -96,8 +96,10 @@ do not replace an AgentRun proof.
 
 ### AgentRun triage access
 
-`codex-agent` and `google-agent` in `agents` use dedicated accounts bound only to the `agentrun-triage` ClusterRole.
-The kubelet projects their normal Kubernetes API tokens. Codex keeps its separate Auto Ontology token.
+In `agents`, only `codex-auto-ontology-runner` has the dedicated `agentrun-triage` binding.
+The kubelet projects the normal Kubernetes API token for Codex alongside its separate Auto Ontology token.
+Use `agentctl run submit --agent agy-ultra --runtime job` for Google subscription runs. The runner
+uses a read-only session seed with ADC disabled and no automatic Kubernetes API token mount.
 The observability proxy at `http://agents-observability-query.agents.svc.cluster.local:8080` accepts only GET requests
 to explicit query paths. It sets the Mimir and Alertmanager tenant to `anonymous`. The dashboards, ingestion, and
 administration services are not replaced.
@@ -149,11 +151,6 @@ Render and lint the chart locally:
 helm lint charts/agents
 helm template agents charts/agents --namespace agents
 ```
-
-The local helper `packages/scripts/src/agents/deploy-service.ts` may build and apply a
-local service for isolated development. It is not a production release path and must not
-be pointed at the production `agents` namespace. Use `bun run packages/scripts/src/agents/deploy-service.ts`
-only with an explicitly disposable namespace and local values.
 
 The Application renders `argocd/applications/agents` with Kustomize's Helm integration and
 the production overlay. For a source-backed render matching Argo:

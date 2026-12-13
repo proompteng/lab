@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import subprocess
@@ -12,7 +13,7 @@ from urllib.parse import urlsplit
 import numpy as np
 import pytest
 
-from bayn_research.playground.dev_pack import build_pack, load_daily
+from bayn_research.playground.dev_pack import load_daily
 from bayn_research.playground.evaluate import evaluate
 from bayn_research.playground.formal_gate import COHORT_REGISTRY, REPOSITORY, RUNNER, formal_evaluate
 from bayn_research.playground.store import upload_receipt
@@ -31,8 +32,8 @@ def _returns(seed: int, mean: float, amplitude: float) -> list[float]:
     return rows
 
 
-@pytest.fixture
-def evidence():
+@pytest.fixture(scope="module")
+def _evidence_template():
     registry = json.loads(COHORT_REGISTRY.read_bytes())
     registered = registry["records"][0]
     cohort = registered["cohort"]
@@ -74,6 +75,11 @@ def evidence():
         "incumbentPortfolioReturns": [(a + b) / 2 for a, b in zip(b0, macro, strict=True)],
         "totalTrialsEvaluated": 6,
     }, cohort
+
+
+@pytest.fixture
+def evidence(_evidence_template):
+    return copy.deepcopy(_evidence_template)
 
 
 def _write(path, payload):
@@ -243,7 +249,7 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
             pass
 
     with HTTPServer(("127.0.0.1", 0), S3) as server:
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
             monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", f"http://127.0.0.1:{server.server_port}")
@@ -267,8 +273,8 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
             thread.join()
 
 
-def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(tmp_path, monkeypatch):
-    pack = build_pack(tmp_path, synthetic=True)
+def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(synthetic_pack, monkeypatch):
+    pack = synthetic_pack
     daily = load_daily(pack)
     missing = 125
     daily["equity_bars"][missing, 0] = np.nan
@@ -310,3 +316,9 @@ def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(
     assert report["verdict"] == "NO_PROMOTION"
     assert not report["eligible_to_request_sealed"]
     assert report["cost_surface"]["5"]["sharpe"] is not None
+
+
+def test_formal_gate_rejects_a_mismatched_archive_pin(monkeypatch, tmp_path):
+    monkeypatch.setenv("BAYN_RESEARCH_COHORT_REGISTRY_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="configured archive SHA-256"):
+        formal_evaluate(tmp_path / "unopened-request.json")

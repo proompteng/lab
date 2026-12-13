@@ -1,13 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import YAML from 'yaml'
-import {
-  buildAgentRunSpec,
-  buildAgentRunYaml,
-  DEFAULT_GOOGLE_AGENT,
-  GITHUB_TOKEN_SECRET,
-  GOOGLE_ADC_SECRET,
-  resolveGoogleRunSecrets,
-} from '../templates/agent-run'
+import { buildAgentRunSpec, buildAgentRunYaml } from '../templates/agent-run'
 import { buildImplementationSpecYaml } from '../templates/implementation-spec'
 
 type ImplementationSpecManifest = {
@@ -78,40 +71,24 @@ describe('templates', () => {
     expect(parsed.spec?.runtime?.config?.foo).toBe('bar')
   })
 
-  it('wires and deduplicates google-agent secrets without adding runtime serviceAccount config', () => {
-    expect(resolveGoogleRunSecrets({})).toEqual([GOOGLE_ADC_SECRET])
-    expect(resolveGoogleRunSecrets({ repository: 'proompteng/lab' })).toEqual([GOOGLE_ADC_SECRET, GITHUB_TOKEN_SECRET])
-    expect(
-      resolveGoogleRunSecrets({
-        repository: 'proompteng/lab',
-        vcsPolicyMode: 'read-write',
-        secrets: ['agents-artifacts', GOOGLE_ADC_SECRET, GITHUB_TOKEN_SECRET],
-      }),
-    ).toEqual([GOOGLE_ADC_SECRET, GITHUB_TOKEN_SECRET, 'agents-artifacts'])
-    expect(
-      resolveGoogleRunSecrets({
-        repository: 'proompteng/lab',
-        vcsPolicyMode: 'read-only',
-        secrets: ['agents-artifacts'],
-      }),
-    ).toEqual([GOOGLE_ADC_SECRET, 'agents-artifacts'])
-    expect(resolveGoogleRunSecrets({ repository: 'proompteng/lab', vcsPolicyMode: 'none' })).toEqual([
-      GOOGLE_ADC_SECRET,
-    ])
-
+  it('builds a credentialless agy-ultra job spec without implicit secrets or runtime serviceAccount config', () => {
     const spec = buildAgentRunSpec({
-      agentName: DEFAULT_GOOGLE_AGENT,
-      runtimeType: 'workflow',
-      implementationText: 'Verify google-agent dispatch.',
-      parameters: { repository: 'proompteng/lab', base: 'main', head: 'google/test' },
-      secrets: resolveGoogleRunSecrets({
-        repository: 'proompteng/lab',
-        secrets: ['agents-artifacts', GOOGLE_ADC_SECRET],
-      }),
+      agentName: 'agy-ultra',
+      runtimeType: 'job',
+      implementationText: 'Verify agy-ultra subscription dispatch.',
+      parameters: { repository: 'proompteng/lab', base: 'main', head: 'codex/ultra-test' },
     })
-    expect(spec.agentRef).toEqual({ name: 'google-agent' })
-    expect(spec.secrets).toEqual(['google-adc-auth', 'github-token', 'agents-artifacts'])
-    expect(spec.runtime).toEqual({ type: 'workflow' })
+    expect(spec.agentRef).toEqual({ name: 'agy-ultra' })
+    expect(spec.runtime).toEqual({ type: 'job' })
     expect('config' in spec.runtime).toBe(false)
+    expect('secrets' in spec).toBe(false)
+
+    const withExplicitSecrets = buildAgentRunSpec({
+      agentName: 'codex-agent',
+      runtimeType: 'job',
+      implementationText: 'Verify explicit secret deduplication.',
+      secrets: ['agents-artifacts', 'agents-artifacts', 'github-token'],
+    })
+    expect(withExplicitSecrets.secrets).toEqual(['agents-artifacts', 'github-token'])
   })
 })

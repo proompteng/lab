@@ -1,15 +1,99 @@
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 
-import { prepareCashSettlement, StoredCashSettlementSchema, verifyCashSettlement } from '../accounting/cash-settlement'
+import {
+  prepareCashSettlement,
+  StoredCashSettlementSchema,
+  verifyCashSettlement,
+  type CashSettlementData,
+  type StoredCashSettlement,
+} from '../accounting/cash-settlement'
 import { SignedMicrosSchema } from '../execution/contracts'
-import { hashLedgerPlanResult } from '../ledger-plan'
+import { hashLedgerPlanResult, type LedgerPlan } from '../ledger-plan'
 import type { JournalService } from '../ledger'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import type { BrokerSnapshot } from './reconciliation'
 import { ReconciliationStoreError } from './reconciliation'
+import {
+  createBoundedLruMap,
+  MAX_ACCOUNT_CACHE_ENTRIES,
+  MAX_ROW_CACHE_ENTRIES,
+  valuesDeepEqual,
+  type BoundedLruMap,
+  type ReconciliationTableFingerprints,
+} from './reconciliation-cache'
 
 type Identity = { readonly clusterId: bigint; readonly ledger: number }
+
+export interface CashSettlementAccounting {
+  readonly plans: readonly LedgerPlan[]
+  readonly settlements: readonly CashSettlementData[]
+  readonly cashDeltaMicros: string
+}
+
+type ResultValue<R> = R extends Result.Result<infer A, infer _E> ? A : never
+type VerifiedCashSettlement = ResultValue<ReturnType<typeof verifyCashSettlement>>
+
+const verifiedRowCache = createBoundedLruMap<
+  string,
+  { readonly record: Omit<StoredCashSettlement, 'posted'>; readonly verified: Omit<VerifiedCashSettlement, 'posted'> }
+>(MAX_ROW_CACHE_ENTRIES)
+
+const freezeVerifiedSettlement = (verified: VerifiedCashSettlement): Omit<VerifiedCashSettlement, 'posted'> => {
+  verified.plan.accounts.forEach(Object.freeze)
+  verified.plan.transfers.forEach(Object.freeze)
+  Object.freeze(verified.plan.accounts)
+  Object.freeze(verified.plan.transfers)
+  Object.freeze(verified.plan)
+  Object.freeze(verified.data)
+  const { posted: _posted, ...rest } = verified
+  return Object.freeze(rest)
+}
+
+const verifyCashSettlementCached = (
+  record: StoredCashSettlement,
+  accountId: string,
+  identity: Identity,
+): ReturnType<typeof verifyCashSettlement> => {
+  const key = `${accountId}\0${identity.clusterId.toString()}\0${identity.ledger}\0${record.settlement_id}`
+  const { posted, ...immutableRecord } = record
+  const cached = verifiedRowCache.get(key)
+  if (cached !== undefined && valuesDeepEqual(immutableRecord, cached.record)) {
+    return Result.succeed({ ...cached.verified, posted })
+  }
+  const result = verifyCashSettlement(record, accountId, identity)
+  if (Result.isSuccess(result)) {
+    const frozen = freezeVerifiedSettlement(result.success)
+    verifiedRowCache.set(key, {
+      record: { ...immutableRecord, data: { ...immutableRecord.data } },
+      verified: frozen,
+    })
+    return Result.succeed({ ...frozen, posted })
+  }
+  return result
+}
+
+interface CashSettlementClientCache {
+  readonly cleanPrepareKeys: BoundedLruMap<string, string>
+  readonly postedSettlements: BoundedLruMap<string, { readonly key: string; readonly result: CashSettlementAccounting }>
+}
+
+const clientCaches = new WeakMap<PgClient.PgClient, CashSettlementClientCache>()
+
+const getClientCache = (sql: PgClient.PgClient): CashSettlementClientCache => {
+  let cache = clientCaches.get(sql)
+  if (cache === undefined) {
+    cache = {
+      cleanPrepareKeys: createBoundedLruMap<string, string>(MAX_ACCOUNT_CACHE_ENTRIES),
+      postedSettlements: createBoundedLruMap<
+        string,
+        { readonly key: string; readonly result: CashSettlementAccounting }
+      >(MAX_ACCOUNT_CACHE_ENTRIES),
+    }
+    clientCaches.set(sql, cache)
+  }
+  return cache
+}
 
 const invariant = (cause: unknown) =>
   new ReconciliationStoreError({
@@ -43,13 +127,32 @@ export const readCashSettlements = (sql: PgClient.PgClient, accountId: string) =
     FROM broker_cash_settlements WHERE account_id=${accountId} ORDER BY transaction_id COLLATE "C"
   `.pipe(Effect.flatMap(decodeStored), Effect.mapError(queryFailure))
 
-export const prepareCashSettlements = (sql: PgClient.PgClient, snapshot: BrokerSnapshot, identity: Identity) =>
+export const prepareCashSettlementsTracked = (
+  sql: PgClient.PgClient,
+  snapshot: BrokerSnapshot,
+  identity: Identity,
+  fingerprints?: ReconciliationTableFingerprints,
+): Effect.Effect<boolean, ReconciliationStoreError> =>
   Effect.gen(function* () {
+    const accountId = snapshot.account.accountId
+    const clientCache = fingerprints === undefined ? undefined : getClientCache(sql)
+    const cleanKey =
+      fingerprints === undefined
+        ? undefined
+        : `${fingerprints.txFp}|${fingerprints.settlementsFp}|${snapshot.cashReportingQuantumMicros}`
+    if (
+      clientCache !== undefined &&
+      cleanKey !== undefined &&
+      clientCache.cleanPrepareKeys.get(accountId) === cleanKey
+    ) {
+      return false
+    }
+
     const transactions = yield* sql`
       SELECT t.transaction_id,t.content_hash,t.broker_event_id,t.cash_delta_micros::text AS cash_delta_micros,
         to_char(t.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS occurred_at
       FROM accounting_transactions t
-      WHERE t.account_id=${snapshot.account.accountId}
+      WHERE t.account_id=${accountId}
         AND mod(t.cash_delta_micros,${snapshot.cashReportingQuantumMicros}::numeric)<>0
         AND NOT EXISTS(SELECT 1 FROM broker_cash_settlements s WHERE s.transaction_id=t.transaction_id)
       ORDER BY t.transaction_id COLLATE "C"
@@ -71,12 +174,18 @@ export const prepareCashSettlements = (sql: PgClient.PgClient, snapshot: BrokerS
         ),
       ),
     )
+    if (transactions.length === 0) {
+      if (clientCache !== undefined && cleanKey !== undefined) {
+        clientCache.cleanPrepareKeys.set(accountId, cleanKey)
+      }
+      return false
+    }
     for (const transaction of transactions) {
       const prepared = yield* fromResult(
         prepareCashSettlement(
           {
             schemaVersion: 'bayn.broker-cash-settlement.v1',
-            accountId: snapshot.account.accountId,
+            accountId,
             transactionId: transaction.transaction_id,
             transactionContentHash: transaction.content_hash,
             brokerEventId: transaction.broker_event_id,
@@ -92,11 +201,15 @@ export const prepareCashSettlements = (sql: PgClient.PgClient, snapshot: BrokerS
       const planHash = yield* fromResult(hashLedgerPlanResult(prepared.plan))
       yield* sql`INSERT INTO broker_cash_settlements(settlement_id,transaction_id,account_id,precision_account_event_id,
         rounding_delta_micros,data,content_hash,ledger_plan_hash,tigerbeetle_cluster_id,tigerbeetle_ledger)
-        VALUES(${prepared.settlementId},${transaction.transaction_id},${snapshot.account.accountId},${snapshot.accountEventId},
+        VALUES(${prepared.settlementId},${transaction.transaction_id},${accountId},${snapshot.accountEventId},
           ${prepared.roundingDeltaMicros},${sql.json(prepared.data)},${prepared.contentHash},${planHash},
           ${identity.clusterId.toString()},${identity.ledger})`
     }
+    return true
   }).pipe(Effect.mapError(queryFailure))
+
+export const prepareCashSettlements = (sql: PgClient.PgClient, snapshot: BrokerSnapshot, identity: Identity) =>
+  prepareCashSettlementsTracked(sql, snapshot, identity).pipe(Effect.asVoid)
 
 export const postCashSettlements = (
   sql: PgClient.PgClient,
@@ -104,11 +217,28 @@ export const postCashSettlements = (
   accountId: string,
   identity: Identity,
   mode: 'post' | 'verify-only' = 'post',
-) =>
+  fingerprints?: ReconciliationTableFingerprints,
+): Effect.Effect<CashSettlementAccounting, ReconciliationStoreError> =>
   Effect.gen(function* () {
+    const clientCache = fingerprints === undefined ? undefined : getClientCache(sql)
+    const cacheKey =
+      fingerprints === undefined
+        ? undefined
+        : `${fingerprints.settlementsFp}|${identity.clusterId.toString()}|${identity.ledger}`
+    if (clientCache !== undefined && cacheKey !== undefined) {
+      const cached = clientCache.postedSettlements.get(accountId)
+      if (cached !== undefined && cached.key === cacheKey) {
+        return {
+          plans: [...cached.result.plans],
+          settlements: [...cached.result.settlements],
+          cashDeltaMicros: cached.result.cashDeltaMicros,
+        }
+      }
+    }
+
     const records = yield* readCashSettlements(sql, accountId)
     const verified = yield* Effect.forEach(records, (record) =>
-      fromResult(verifyCashSettlement(record, accountId, identity)),
+      fromResult(verifyCashSettlementCached(record, accountId, identity)),
     )
     const posted: string[] = []
     for (const settlement of verified) {
@@ -131,13 +261,22 @@ export const postCashSettlements = (
     if (posted.length > 0)
       yield* sql`UPDATE broker_cash_settlements SET posted_at=clock_timestamp()
       WHERE account_id=${accountId} AND settlement_id IN ${sql.in(posted)} AND posted_at IS NULL`
-    return {
+    const result = {
       plans: verified.map((settlement) => settlement.plan),
       settlements: verified.map((settlement) => settlement.data),
       cashDeltaMicros: verified
         .reduce((sum, settlement) => sum + BigInt(settlement.roundingDeltaMicros), 0n)
         .toString(),
     }
+    if (clientCache !== undefined && cacheKey !== undefined && posted.length === 0) {
+      clientCache.postedSettlements.set(accountId, {
+        key: cacheKey,
+        result: {
+          plans: Object.freeze([...result.plans]),
+          settlements: Object.freeze([...result.settlements]),
+          cashDeltaMicros: result.cashDeltaMicros,
+        },
+      })
+    }
+    return result
   }).pipe(Effect.mapError(queryFailure))
-
-export type CashSettlementAccounting = Effect.Success<ReturnType<typeof postCashSettlements>>

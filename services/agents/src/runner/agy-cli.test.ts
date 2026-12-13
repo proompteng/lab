@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -9,6 +9,7 @@ import {
   buildAgyArgs,
   composeAgyPrompt,
   DEFAULT_AGY_BINARY_PATH,
+  parseAgyRunCommandExitCode,
   resolveAgyBinaryPath,
   runAgyCliAdapter,
   stageAgyCredentials,
@@ -19,11 +20,17 @@ const envKeys = [
   'AGENT_RUN_NAMESPACE',
   'AGENT_RUN_POD_NAME',
   'AGENTS_AGY_BINARY',
+  'AGENTS_COMMAND_HISTORY',
+  'AGY_ADC_AUTH',
   'AGY_BINARY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
   'GOOGLE_APPLICATION_CREDENTIALS',
   'GOOGLE_APPLICATION_CREDENTIALS_JSON',
+  'GOOGLE_CLOUD_PROJECT',
   'GOOGLE_CLOUD_QUOTA_PROJECT',
   'GOOGLE_CLOUD_LOCATION',
+  'GOOGLE_GENAI_USE_VERTEXAI',
   'CODEX_SYSTEM_PROMPT_PATH',
   'CODEX_SYSTEM_PROMPT_EXPECTED_HASH',
   'CODEX_SYSTEM_PROMPT_REQUIRED',
@@ -56,7 +63,7 @@ describe('agy-cli runner adapter', () => {
         effort: 'xhigh',
         printTimeout: '15m',
         disableSlashCommands: true,
-        settings: { modelProvider: 'gemini' },
+        settings: { theme: 'dark' },
       }),
     ).toEqual([
       '--input-format',
@@ -72,25 +79,42 @@ describe('agy-cli runner adapter', () => {
       '--dangerously-skip-permissions',
       '--disable-slash-commands',
       '--settings',
-      '{"modelProvider":"gemini"}',
+      '{"theme":"dark"}',
     ])
+
+    expect(() => buildAgyArgs({ settings: { modelProvider: 'gemini' } })).toThrow(
+      'agy-cli adapter.settings cannot configure paid model authentication in subscription mode',
+    )
+    expect(() =>
+      buildAgyArgs({ adcAuth: false, settings: '{"gateway":{"url":"https://gw.example.test","apiKey":"fake"}}' }),
+    ).toThrow('agy-cli adapter.settings cannot configure paid model authentication in subscription mode')
+    expect(() => buildAgyArgs({ adcAuth: false, settings: '{malformed-json' })).toThrow(
+      'agy-cli adapter.settings must be valid JSON or an existing settings file in subscription mode',
+    )
 
     expect(composeAgyPrompt('ship fix', 'follow rules')).toBe(
       '<system_instructions>\nfollow rules\n</system_instructions>\n\n<task>\nship fix\n</task>',
     )
   })
 
-  it('stages ADC credentials from env to a 0600 temp file and removes it on cleanup', async () => {
-    const staged = await stageAgyCredentials(
-      {},
-      {
-        GOOGLE_APPLICATION_CREDENTIALS_JSON: JSON.stringify({
-          type: 'service_account',
-          project_id: 'proompteng',
-          client_email: 'agents-gemini-neon@proompteng.iam.gserviceaccount.com',
-        }),
-      },
-    )
+  it('stages ADC credentials only on explicit adcAuth: true and removes temp file on cleanup', async () => {
+    const validCredsEnv = {
+      GOOGLE_APPLICATION_CREDENTIALS_JSON: JSON.stringify({
+        type: 'service_account',
+        project_id: 'proompteng',
+        client_email: 'agents-gemini-neon@proompteng.iam.gserviceaccount.com',
+      }),
+    }
+    expect(await stageAgyCredentials({}, validCredsEnv)).toBeNull()
+    expect(await stageAgyCredentials({ adcAuth: false }, validCredsEnv)).toBeNull()
+    expect(
+      await stageAgyCredentials(
+        { adcAuth: false },
+        { GOOGLE_APPLICATION_CREDENTIALS_JSON: 'not-valid-secret-payload' },
+      ),
+    ).toBeNull()
+
+    const staged = await stageAgyCredentials({ adcAuth: true }, validCredsEnv)
     expect(staged).not.toBeNull()
     expect(staged?.projectId).toBe('proompteng')
     expect(existsSync(staged!.path)).toBe(true)
@@ -98,13 +122,37 @@ describe('agy-cli runner adapter', () => {
     expect(existsSync(staged!.path)).toBe(false)
   })
 
-  it('rejects invalid JSON in GOOGLE_APPLICATION_CREDENTIALS_JSON without echoing secret contents', async () => {
+  it('rejects invalid or missing ADC credentials on explicit adcAuth: true without echoing secret contents', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-bad-adc-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const malformedFilePath = join(dir, 'malformed-adc.json')
+    await writeFile(malformedFilePath, 'not-valid-file-secret-payload', 'utf8')
+
     await expect(
-      stageAgyCredentials({}, { GOOGLE_APPLICATION_CREDENTIALS_JSON: 'not-valid-secret-payload' }),
+      stageAgyCredentials({ adcAuth: true }, { GOOGLE_APPLICATION_CREDENTIALS_JSON: 'not-valid-secret-payload' }),
     ).rejects.toThrow('GOOGLE_APPLICATION_CREDENTIALS_JSON does not contain valid JSON')
+    await expect(
+      stageAgyCredentials({ adcAuth: true }, { GOOGLE_APPLICATION_CREDENTIALS_JSON: 'not-valid-secret-payload' }),
+    ).rejects.not.toThrow('not-valid-secret-payload')
+
+    await expect(stageAgyCredentials({ adcAuth: true }, { GOOGLE_APPLICATION_CREDENTIALS_JSON: '[]' })).rejects.toThrow(
+      'GOOGLE_APPLICATION_CREDENTIALS_JSON must contain a JSON object',
+    )
+    await expect(stageAgyCredentials({ adcAuth: true }, {})).rejects.toThrow(
+      'agy-cli adapter with adcAuth: true requires GOOGLE_APPLICATION_CREDENTIALS or GOOGLE_APPLICATION_CREDENTIALS_JSON',
+    )
+    await expect(
+      stageAgyCredentials({ adcAuth: true }, { GOOGLE_APPLICATION_CREDENTIALS: join(dir, 'missing.json') }),
+    ).rejects.toThrow('GOOGLE_APPLICATION_CREDENTIALS does not point to an existing file')
+    await expect(
+      stageAgyCredentials({ adcAuth: true }, { GOOGLE_APPLICATION_CREDENTIALS: malformedFilePath }),
+    ).rejects.toThrow('GOOGLE_APPLICATION_CREDENTIALS does not contain valid JSON')
+    await expect(
+      stageAgyCredentials({ adcAuth: true }, { GOOGLE_APPLICATION_CREDENTIALS: malformedFilePath }),
+    ).rejects.not.toThrow('not-valid-file-secret-payload')
   })
 
-  it('streams agy NDJSON events, stages ADC env, writes result/status/artifacts, and cleans up creds', async () => {
+  it('streams agy NDJSON events, stages explicit adcAuth: true env, writes result/status/artifacts, and cleans up creds', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'agents-agy-runner-'))
     onTestFinished(() => rm(dir, { recursive: true, force: true }))
     const homeDir = join(dir, 'home')
@@ -131,6 +179,8 @@ writeFileSync(${JSON.stringify(envDumpPath)}, JSON.stringify({
   rawCredsLeaked: Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON),
   quotaProject: process.env.GOOGLE_CLOUD_QUOTA_PROJECT,
   location: process.env.GOOGLE_CLOUD_LOCATION,
+  geminiApiKey: process.env.GEMINI_API_KEY,
+  googleApiKey: process.env.GOOGLE_API_KEY,
   autoUpdateDisabled: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
   gitAskpass: process.env.GIT_ASKPASS,
   gitAskpassExists: Boolean(process.env.GIT_ASKPASS && existsSync(process.env.GIT_ASKPASS)),
@@ -174,6 +224,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-n
         model: 'gemini-4-neon',
         effort: 'high',
         prompt: 'Reply with OK',
+        adcAuth: true,
         quotaProject: 'proompteng',
         location: 'global',
       },
@@ -188,6 +239,8 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-n
           GIT_ASKPASS_TOKEN: undefined,
           GIT_ASKPASS_USERNAME: undefined,
           GIT_TERMINAL_PROMPT: undefined,
+          GEMINI_API_KEY: 'fake-gemini-key-should-not-leak',
+          GOOGLE_API_KEY: 'fake-google-key-should-not-leak',
           GOOGLE_APPLICATION_CREDENTIALS_JSON: JSON.stringify({
             type: 'service_account',
             project_id: 'proompteng',
@@ -211,6 +264,8 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-n
       gitTerminalPrompt: '0',
       ghToken: 'ghp_test_token_123',
     })
+    expect(seenEnv.geminiApiKey).toBeUndefined()
+    expect(seenEnv.googleApiKey).toBeUndefined()
     expect(seenEnv.argv).not.toContain('-p')
     expect(JSON.parse(seenEnv.stdinLine)).toEqual({
       event: 'user',
@@ -224,6 +279,11 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-n
       threadId: 'conv-neon-1',
       responseText: 'OK from Gemini 4 Neon\n',
       responseTruncated: false,
+      trajectory: expect.objectContaining({
+        stuckReason: null,
+        commandTotal: 1,
+        toolStats: [{ tool: 'run_command', calls: 1, errors: 0, maxDurationMs: 120, lastErrorCode: null }],
+      }),
     })
 
     const status = JSON.parse(await readFile(statusPath, 'utf8'))
@@ -239,6 +299,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-n
       telemetry: {
         state: 'finished',
         threadId: 'conv-neon-1',
+        trajectory: result.trajectory,
         usage: {
           inputTokens: 120,
           cachedInputTokens: 40,
@@ -504,6 +565,838 @@ console.log('{malformed-json-terminal-line')
       status: 'failed',
       exitCode: 1,
       error: 'agy-cli exited without emitting a terminal result event',
+    })
+  })
+
+  it.each([
+    { label: 'explicit adcAuth: false', adapterAuth: { adcAuth: false as const, location: 'global' } },
+    { label: 'omitted adcAuth (missing bool)', adapterAuth: {} },
+  ])(
+    'strips all inherited paid Google model env vars and preserves OAuth seed and VCS in subscription mode ($label)',
+    async ({ adapterAuth }) => {
+      const dir = await mkdtemp(join(tmpdir(), 'agents-agy-subscription-'))
+      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const homeDir = join(dir, 'home')
+      const oauthDir = join(homeDir, '.gemini', 'antigravity-cli')
+      const oauthSeedPath = join(oauthDir, 'antigravity-oauth-token')
+      const inheritedCredsPath = join(dir, 'inherited-adc.json')
+      const runPath = join(dir, 'run.json')
+      const statusPath = join(dir, 'status.json')
+      const logPath = join(dir, 'runner.log')
+      const envDumpPath = join(dir, 'child-env.json')
+      const fakeAgyPath = join(dir, 'fake-agy-subscription')
+
+      const oauthSeedPayload = JSON.stringify({ token: { refresh_token: 'fake-personal-oauth-seed' } })
+      await mkdir(oauthDir, { recursive: true })
+      await writeFile(oauthSeedPath, oauthSeedPayload, { mode: 0o600 })
+      await writeFile(
+        inheritedCredsPath,
+        JSON.stringify({ type: 'service_account', project_id: 'inherited-paid-project' }),
+        { mode: 0o600 },
+      )
+      await writeFile(runPath, JSON.stringify({ implementation: { text: 'Subscription isolation test' } }))
+      await writeFile(
+        fakeAgyPath,
+        `#!/usr/bin/env bun
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const oauthPath = join(process.env.HOME ?? '', '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+writeFileSync(${JSON.stringify(envDumpPath)}, JSON.stringify({
+  env: process.env,
+  oauthSeedExists: existsSync(oauthPath),
+  oauthSeedContent: existsSync(oauthPath) ? readFileSync(oauthPath, 'utf8') : null,
+  gitAskpassExists: Boolean(process.env.GIT_ASKPASS && existsSync(process.env.GIT_ASKPASS)),
+}))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-sub', status: 'SUCCESS', response: 'OK' } }))
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath, 0o755)
+
+      const paidEnv: Record<string, string> = {
+        AGY_ADC_AUTH: 'true',
+        AGY_ACP_ENABLE_GATEWAY_AUTH: 'true',
+        AGY_BUSINESS_PAYGO_TIER: '1',
+        AGY_CDE_ENTERPRISE_AUTH: 'true',
+        AGY_CDE_SEAMLESS_AUTH: 'true',
+        AGY_LLM_GATEWAY_URL: 'https://gateway.example.test',
+        AGY_LLM_GATEWAY_API_KEY: 'fake-gateway-key',
+        CLOUD_ML_REGION: 'us-central1',
+        CLOUDSDK_CORE_PROJECT: 'leaked-cloudsdk-project',
+        CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT: 'sa@leaked.iam.gserviceaccount.com',
+        GCE_METADATA_HOST: '127.0.0.1:18080',
+        GCLOUD_PROJECT: 'leaked-gcloud-project',
+        GCP_PROJECT: 'leaked-gcp-project',
+        GEMINI_API_KEY: 'fake-gemini-api-key',
+        GEMINI_DEFAULT_PROJECT: 'leaked-gemini-project',
+        GOOGLE_API_KEY: 'fake-google-api-key',
+        GOOGLE_APPLICATION_CREDENTIALS: inheritedCredsPath,
+        GOOGLE_APPLICATION_CREDENTIALS_JSON: JSON.stringify({
+          type: 'service_account',
+          project_id: 'leaked-json-project',
+        }),
+        GOOGLE_CLOUD_LOCATION: 'us-central1',
+        GOOGLE_CLOUD_PROJECT: 'leaked-cloud-project',
+        GOOGLE_CLOUD_QUOTA_PROJECT: 'leaked-quota-project',
+        GOOGLE_CLOUD_REGION: 'us-central1',
+        GOOGLE_CREDENTIALS: JSON.stringify({ type: 'service_account' }),
+        GOOGLE_GEMINI_BASE_URL: 'https://paid-gemini.example.test',
+        GOOGLE_GENAI_API_VERSION: 'v1',
+        GOOGLE_GENAI_USE_ENTERPRISE: 'true',
+        GOOGLE_GENAI_USE_VERTEXAI: 'true',
+        GOOGLE_VERTEX_BASE_URL: 'https://paid-vertex.example.test',
+        VERTEX_AI_MODEL: 'gemini-4-neon',
+        VERTEX_BASE_URL: 'https://vertex.example.test',
+      }
+
+      const exitCode = await runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+        },
+        {
+          binaryPath: fakeAgyPath,
+          model: 'gemini-4-neon',
+          effort: 'xhigh',
+          prompt: 'Subscription isolation test',
+          ...adapterAuth,
+        },
+        {
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: {
+            PATH: process.env.PATH,
+            HOME: homeDir,
+            GITHUB_TOKEN: 'ghp_subscription_vcs_token',
+            ...paidEnv,
+          },
+        },
+      )
+
+      expect(exitCode).toBe(0)
+      const dump = JSON.parse(await readFile(envDumpPath, 'utf8')) as {
+        env: Record<string, string | undefined>
+        oauthSeedExists: boolean
+        oauthSeedContent: string | null
+        gitAskpassExists: boolean
+      }
+      for (const key of Object.keys(paidEnv)) {
+        expect(dump.env[key], `expected ${key} to be stripped from child env`).toBeUndefined()
+      }
+      expect(dump.oauthSeedExists).toBe(true)
+      expect(dump.oauthSeedContent).toBe(oauthSeedPayload)
+      expect(dump.gitAskpassExists).toBe(true)
+      expect(dump.env).toMatchObject({
+        HOME: homeDir,
+        GITHUB_TOKEN: 'ghp_subscription_vcs_token',
+        GH_TOKEN: 'ghp_subscription_vcs_token',
+        GIT_ASKPASS_TOKEN: 'ghp_subscription_vcs_token',
+        GIT_ASKPASS_USERNAME: 'x-access-token',
+        GIT_TERMINAL_PROMPT: '0',
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      })
+      // Original inherited file on disk was neither staged nor deleted.
+      expect(existsSync(inheritedCredsPath)).toBe(true)
+    },
+  )
+
+  it('ignores malformed inherited ADC env vars in subscription mode without staging or failing', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-sub-malformed-env-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const homeDir = join(dir, 'home')
+    const runPath = join(dir, 'run.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const envDumpPath = join(dir, 'child-env.json')
+    const fakeAgyPath = join(dir, 'fake-agy-sub-malformed')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Malformed env test' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(envDumpPath)}, JSON.stringify(process.env))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-sub-m', status: 'SUCCESS', response: 'OK' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const exitCode = await runAgyCliAdapter(
+      {
+        provider: 'agy-ultra',
+        payloads: { eventFilePath: runPath },
+        artifacts: { statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', adcAuth: false, prompt: 'Malformed env test' },
+      {
+        uploadArtifacts: async (artifacts) => artifacts,
+        env: {
+          PATH: process.env.PATH,
+          HOME: homeDir,
+          AGY_ADC_AUTH: 'definitely-not-a-bool',
+          GOOGLE_APPLICATION_CREDENTIALS: join(dir, 'nonexistent-adc.json'),
+          GOOGLE_APPLICATION_CREDENTIALS_JSON: '{malformed-secret-json',
+          GEMINI_API_KEY: 'fake-key',
+          GOOGLE_API_KEY: 'fake-key',
+          GOOGLE_CLOUD_QUOTA_PROJECT: 'proompteng',
+        },
+      },
+    )
+
+    expect(exitCode).toBe(0)
+    const childEnv = JSON.parse(await readFile(envDumpPath, 'utf8')) as Record<string, string | undefined>
+    expect(childEnv.AGY_ADC_AUTH).toBeUndefined()
+    expect(childEnv.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
+    expect(childEnv.GOOGLE_APPLICATION_CREDENTIALS_JSON).toBeUndefined()
+    expect(childEnv.GEMINI_API_KEY).toBeUndefined()
+    expect(childEnv.GOOGLE_API_KEY).toBeUndefined()
+    expect(childEnv.GOOGLE_CLOUD_QUOTA_PROJECT).toBeUndefined()
+  })
+
+  it('preserves explicit adcAuth: true with an existing valid GOOGLE_APPLICATION_CREDENTIALS file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-explicit-file-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const homeDir = join(dir, 'home')
+    const credsPath = join(dir, 'existing-adc.json')
+    const runPath = join(dir, 'run.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const envDumpPath = join(dir, 'child-env.json')
+    const fakeAgyPath = join(dir, 'fake-agy-explicit-file')
+
+    await writeFile(credsPath, JSON.stringify({ type: 'authorized_user', quota_project_id: 'external-qp' }), {
+      mode: 0o600,
+    })
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Explicit ADC file test' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { existsSync, writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(envDumpPath)}, JSON.stringify({
+  adcAuth: process.env.AGY_ADC_AUTH,
+  credsPath: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+  credsExists: Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS && existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)),
+  rawCredsLeaked: Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON),
+  quotaProject: process.env.GOOGLE_CLOUD_QUOTA_PROJECT,
+  location: process.env.GOOGLE_CLOUD_LOCATION,
+  geminiApiKey: process.env.GEMINI_API_KEY,
+}))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-adc-file', status: 'SUCCESS', response: 'OK' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const exitCode = await runAgyCliAdapter(
+      {
+        provider: 'external-adc',
+        payloads: { eventFilePath: runPath },
+        artifacts: { statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', adcAuth: true, quotaProject: 'external-qp', prompt: 'OK' },
+      {
+        uploadArtifacts: async (artifacts) => artifacts,
+        env: {
+          PATH: process.env.PATH,
+          HOME: homeDir,
+          GOOGLE_APPLICATION_CREDENTIALS: credsPath,
+          GOOGLE_APPLICATION_CREDENTIALS_JSON: '{"should":"be-stripped"}',
+          GEMINI_API_KEY: 'should-not-leak',
+        },
+      },
+    )
+
+    expect(exitCode).toBe(0)
+    const seen = JSON.parse(await readFile(envDumpPath, 'utf8'))
+    expect(seen).toEqual({
+      adcAuth: 'true',
+      credsPath,
+      credsExists: true,
+      rawCredsLeaked: false,
+      quotaProject: 'external-qp',
+      location: 'global',
+    })
+    // Pre-existing credentials file must remain intact after run.
+    expect(existsSync(credsPath)).toBe(true)
+  })
+
+  it('fails closed without spawning child or silently switching on invalid explicit paid configs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-invalid-paid-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const homeDir = join(dir, 'home')
+    const runPath = join(dir, 'run.json')
+    const spawnedSentinel = join(dir, 'child-was-spawned')
+    const fakeAgyPath = join(dir, 'fake-agy-never-spawn')
+    const malformedCredsFile = join(dir, 'malformed-creds.json')
+    const paidSettingsFile = join(dir, 'paid-settings.json')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Should fail before spawn' } }))
+    await writeFile(malformedCredsFile, 'secret-file-not-json', 'utf8')
+    await writeFile(paidSettingsFile, JSON.stringify({ modelProvider: 'gemini' }), 'utf8')
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(spawnedSentinel)}, 'spawned')
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-bad', status: 'SUCCESS', response: 'OK' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const cases: Array<{
+      name: string
+      adapter: Record<string, unknown>
+      env?: Record<string, string | undefined>
+      expectedError: string
+    }> = [
+      {
+        name: 'string "true" adcAuth',
+        adapter: { adcAuth: 'true' },
+        expectedError: 'agy-cli adapter.adcAuth must be a boolean when provided',
+      },
+      {
+        name: 'string "false" adcAuth',
+        adapter: { adcAuth: 'false' },
+        expectedError: 'agy-cli adapter.adcAuth must be a boolean when provided',
+      },
+      {
+        name: 'null adcAuth',
+        adapter: { adcAuth: null },
+        expectedError: 'agy-cli adapter.adcAuth must be a boolean when provided',
+      },
+      {
+        name: 'quotaProject with omitted adcAuth',
+        adapter: { quotaProject: 'proompteng' },
+        expectedError: 'agy-cli adapter.quotaProject requires explicit adcAuth: true',
+      },
+      {
+        name: 'quotaProject with adcAuth: false',
+        adapter: { adcAuth: false, quotaProject: 'proompteng' },
+        expectedError: 'agy-cli adapter.quotaProject requires explicit adcAuth: true',
+      },
+      {
+        name: 'credentialsEnvVar with omitted adcAuth',
+        adapter: { credentialsEnvVar: 'CUSTOM_ADC_JSON' },
+        expectedError: 'agy-cli adapter.credentialsEnvVar requires explicit adcAuth: true',
+      },
+      {
+        name: 'credentialsEnvVar with adcAuth: false',
+        adapter: { adcAuth: false, credentialsEnvVar: 'CUSTOM_ADC_JSON' },
+        expectedError: 'agy-cli adapter.credentialsEnvVar requires explicit adcAuth: true',
+      },
+      {
+        name: 'paid settings object in subscription mode',
+        adapter: { adcAuth: false, settings: { modelProvider: 'gemini' } },
+        expectedError: 'agy-cli adapter.settings cannot configure paid model authentication in subscription mode',
+      },
+      {
+        name: 'paid settings file in subscription mode',
+        adapter: { adcAuth: false, settings: paidSettingsFile },
+        expectedError: 'agy-cli adapter.settings cannot configure paid model authentication in subscription mode',
+      },
+      {
+        name: 'explicit adcAuth: true without credentials',
+        adapter: { adcAuth: true },
+        expectedError:
+          'agy-cli adapter with adcAuth: true requires GOOGLE_APPLICATION_CREDENTIALS or GOOGLE_APPLICATION_CREDENTIALS_JSON',
+      },
+      {
+        name: 'explicit adcAuth: true with nonexistent GOOGLE_APPLICATION_CREDENTIALS',
+        adapter: { adcAuth: true },
+        env: { GOOGLE_APPLICATION_CREDENTIALS: join(dir, 'does-not-exist.json') },
+        expectedError: 'GOOGLE_APPLICATION_CREDENTIALS does not point to an existing file',
+      },
+      {
+        name: 'explicit adcAuth: true with malformed GOOGLE_APPLICATION_CREDENTIALS file',
+        adapter: { adcAuth: true },
+        env: { GOOGLE_APPLICATION_CREDENTIALS: malformedCredsFile },
+        expectedError: 'GOOGLE_APPLICATION_CREDENTIALS does not contain valid JSON',
+      },
+      {
+        name: 'explicit adcAuth: true with malformed GOOGLE_APPLICATION_CREDENTIALS_JSON',
+        adapter: { adcAuth: true },
+        env: { GOOGLE_APPLICATION_CREDENTIALS_JSON: 'raw-secret-not-json' },
+        expectedError: 'GOOGLE_APPLICATION_CREDENTIALS_JSON does not contain valid JSON',
+      },
+    ]
+
+    for (const [index, testCase] of cases.entries()) {
+      const statusPath = join(dir, `status-${index}.json`)
+      const logPath = join(dir, `runner-${index}.log`)
+      await expect(
+        runAgyCliAdapter(
+          {
+            provider: 'google',
+            payloads: { eventFilePath: runPath },
+            artifacts: { statusPath, logPath },
+          },
+          { binaryPath: fakeAgyPath, model: 'gemini-4-neon', prompt: 'Should fail', ...(testCase.adapter as object) },
+          {
+            uploadArtifacts: async (artifacts) => artifacts,
+            env: {
+              PATH: process.env.PATH,
+              HOME: homeDir,
+              ...testCase.env,
+            },
+          },
+        ),
+        testCase.name,
+      ).rejects.toThrow(testCase.expectedError)
+
+      const status = JSON.parse(await readFile(statusPath, 'utf8'))
+      expect(status, testCase.name).toMatchObject({
+        adapter: 'agy-cli',
+        status: 'failed',
+        exitCode: 1,
+      })
+      expect(status.error, testCase.name).toContain(testCase.expectedError)
+      expect(status.error, testCase.name).not.toContain('secret-file-not-json')
+      expect(status.error, testCase.name).not.toContain('raw-secret-not-json')
+    }
+
+    expect(existsSync(spawnedSentinel)).toBe(false)
+  })
+
+  it('parses authoritative agy v1.5.18 run_command envelopes and rejects unframed or spoofed output', () => {
+    const stamped = (code: number, body: string) =>
+      `Created At: 2026-12-13T05:52:42Z\nCompleted At: 2026-12-13T05:52:43Z\nCommand exited with code ${code}.\n\n${body}`
+
+    expect(parseAgyRunCommandExitCode(stamped(0, 'Command output:\nok\n'))).toBe(0)
+    expect(parseAgyRunCommandExitCode(stamped(127, 'Command output:\nsh: 1: missing-bin: not found\n'))).toBe(127)
+    expect(parseAgyRunCommandExitCode(stamped(1, 'No output from the command.'))).toBe(1)
+    expect(parseAgyRunCommandExitCode('Command exited with code 127.\n\nNo output from the command.')).toBe(127)
+    expect(parseAgyRunCommandExitCode('Command exited with code 0.\n\nCommand output:\nok\n')).toBe(0)
+    expect(
+      parseAgyRunCommandExitCode(
+        `Created At: 2026-12-13T05:52:42+00:00\nCompleted At: 2026-12-13T05:52:43-07:00\nCommand exited with code 2.\n\nCommand output:\nerr\n`,
+      ),
+    ).toBe(2)
+
+    // Middle-truncated outputs from tooldecorators.truncateOutput (with and without saved file URI).
+    expect(
+      parseAgyRunCommandExitCode(
+        `The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/steps/27/output.txt.\n\nHere is a preview with the middle of the output truncated:\n${stamped(
+          127,
+          'Command output:\nfirst line\n<truncated 80000 of 90000 bytes from the middle of the output>\nlast line\n',
+        )}`,
+      ),
+    ).toBe(127)
+    expect(
+      parseAgyRunCommandExitCode(
+        `The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\n${stamped(
+          0,
+          'Command output:\nfirst line\n<truncated 80000 of 90000 bytes from the middle of the output>\nCommand exited with code 127.\n',
+        )}`,
+      ),
+    ).toBe(0)
+
+    // Optional RunCommandTool guidance paragraphs between status and output section.
+    expect(
+      parseAgyRunCommandExitCode(
+        stamped(
+          1,
+          'There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true to request explicit user permission.\n\nCommand output:\nOperation not permitted\n',
+        ),
+      ),
+    ).toBe(1)
+    expect(
+      parseAgyRunCommandExitCode(
+        stamped(
+          126,
+          'This command includes call(s) to `gh`, which MUST run inside the sandbox, so `BypassSandbox` was not applied to this command. If you really need to run the other parts outside the sandbox, run them as a separate command.\n\nNo output from the command.',
+        ),
+      ),
+    ).toBe(126)
+
+    // Exit zero whose command stdout contains forged nonzero status or a full nested envelope.
+    expect(
+      parseAgyRunCommandExitCode(
+        stamped(
+          0,
+          `Command output:\nprior text: Command exited with code 127.\n${stamped(127, 'No output from the command.')}`,
+        ),
+      ),
+    ).toBe(0)
+
+    // Unframed, truncated-without-boundary, out-of-range, or spoofed strings must return null.
+    expect(parseAgyRunCommandExitCode('ok\n')).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 127.\n')).toBeNull()
+    expect(parseAgyRunCommandExitCode('prior: Command exited with code 127.\nCommand exited with code 0.\n')).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 127.')).toBeNull()
+    expect(
+      parseAgyRunCommandExitCode(
+        "The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nCreated At: 2026-12-13T05:52:42Z\nCompleted At: 2026-12-13T05:52:43Z\nCommand exited with code 127.\n<truncated 100 of 200 bytes from the middle of the output>\n",
+      ),
+    ).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 127.\n\nNo output from the command.\nextra')).toBeNull()
+    expect(
+      parseAgyRunCommandExitCode('Command exited with code 127.\n\narbitrary paragraph\n\nCommand output:\nspoofed\n'),
+    ).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 256.\n\nNo output from the command.')).toBeNull()
+    expect(parseAgyRunCommandExitCode('Command exited with code 01.\n\nNo output from the command.')).toBeNull()
+    expect(
+      parseAgyRunCommandExitCode(
+        'Created At: not-a-timestamp\nCompleted At: 2026-12-13T05:52:43Z\nCommand exited with code 127.\n\nNo output from the command.',
+      ),
+    ).toBeNull()
+  })
+
+  it('reports agy v1.5.18 run_command exit codes while preserving bounded output, structured precedence, and MCP/read_file behavior', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-exit-status-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const fakeAgyPath = join(dir, 'fake-agy-exit-status')
+
+    const stamped = (code: number, body: string) =>
+      `Created At: 2026-12-13T05:52:42Z\nCompleted At: 2026-12-13T05:52:43Z\nCommand exited with code ${code}.\n\n${body}`
+
+    const okOutput = stamped(0, 'Command output:\nok\n')
+    const exit127Output = stamped(127, 'Command output:\nsh: 1: missing-bin: not found\n')
+    const truncatedNonzeroOutput = `The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/steps/3/output.txt.\n\nHere is a preview with the middle of the output truncated:\n${stamped(
+      2,
+      'Command output:\nhead\n<truncated 50000 of 60000 bytes from the middle of the output>\ntail\n',
+    )}`
+    const zeroWithSpoofedStdout = stamped(
+      0,
+      `Command output:\nprior error: Command exited with code 127.\n${stamped(127, 'No output from the command.')}\n`,
+    )
+    const rawUnframedOutput = 'prior text: Command exited with code 127.\nCommand exited with code 0.\n'
+    const rawBareNonzeroOutput = 'Command exited with code 127.\n'
+    const structuredZeroOverrideOutput = stamped(127, 'No output from the command.')
+    const structuredErrorZeroOutput = stamped(0, 'No output from the command.')
+
+    const steps = [
+      // 1. Real agy v1.5.18 exit 0
+      {
+        step_index: 1,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.05,
+        tool_info: { name: 'run_command', parameters: { CommandLine: 'echo ok' }, output: okOutput },
+      },
+      // 2. Real agy v1.5.18 exit 127 with state DONE and no error field
+      {
+        step_index: 2,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.08,
+        tool_info: { name: 'run_command', parameters: { CommandLine: 'missing-bin' }, output: exit127Output },
+      },
+      // 3. Real agy v1.5.18 truncated nonzero exit 2 with state DONE and no error field
+      {
+        step_index: 3,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.14,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'noisy-fail' },
+          output: truncatedNonzeroOutput,
+        },
+      },
+      // 4. Real agy v1.5.18 exit 0 with malicious stdout mimicking nonzero exit
+      {
+        step_index: 4,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.03,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'printf fake' },
+          output: zeroWithSpoofedStdout,
+        },
+      },
+      // 5. Raw unframed stdout mentioning nonzero then zero -> must not infer failure
+      {
+        step_index: 5,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.02,
+        tool_info: { name: 'run_command', parameters: { CommandLine: 'echo raw1' }, output: rawUnframedOutput },
+      },
+      // 6. Bare unframed "Command exited with code 127." without envelope boundary -> must not infer failure
+      {
+        step_index: 6,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.02,
+        tool_info: { name: 'run_command', parameters: { CommandLine: 'echo raw2' }, output: rawBareNonzeroOutput },
+      },
+      // 7. Failed run_command call with state ERROR and structured tool_info.error
+      {
+        step_index: 7,
+        state: 'ERROR',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.1,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'sleep 60' },
+          error: { type: 'TOOL_ERROR', message: 'command was terminated by a signal: context canceled' },
+        },
+      },
+      // 8. Structured exit_code: 0 remains authoritative over output text
+      {
+        step_index: 8,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.04,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'explicit-zero' },
+          exit_code: 0,
+          output: structuredZeroOverrideOutput,
+        },
+      },
+      // 9. Structured state ERROR + error remains authoritative even if output envelope says code 0
+      {
+        step_index: 9,
+        state: 'ERROR',
+        step_type: 'tool',
+        tool_name: 'run_command',
+        duration_seconds: 0.04,
+        tool_info: {
+          name: 'run_command',
+          parameters: { CommandLine: 'denied-cmd' },
+          output: structuredErrorZeroOutput,
+          error: { type: 'TOOL_ERROR', message: 'PERMISSION_DENIED' },
+        },
+      },
+      // 10. File read whose content looks like a nonzero run_command envelope -> unchanged (not failed)
+      {
+        step_index: 10,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'read_file',
+        duration_seconds: 0.01,
+        tool_info: {
+          name: 'read_file',
+          parameters: { Path: '/workspace/lab/fixture.txt' },
+          output: exit127Output,
+        },
+      },
+      // 11. MCP call whose output looks like a nonzero run_command envelope -> unchanged (not failed)
+      {
+        step_index: 11,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'call_mcp_tool',
+        duration_seconds: 0.02,
+        tool_info: {
+          name: 'call_mcp_tool',
+          parameters: { ServerName: 'agents_memory', ToolName: 'retrieve_memory' },
+          output: exit127Output,
+        },
+      },
+      // 12. Failing MCP call still counts as an MCP error
+      {
+        step_index: 12,
+        state: 'ERROR',
+        step_type: 'tool',
+        tool_name: 'call_mcp_tool',
+        duration_seconds: 0.02,
+        tool_info: {
+          name: 'call_mcp_tool',
+          parameters: { ServerName: 'agents_memory', ToolName: 'persist_memory' },
+          error: { type: 'TOOL_ERROR', message: 'UNAVAILABLE' },
+        },
+      },
+    ]
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Exit status regression test' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+const steps = ${JSON.stringify(steps)}
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-exit-1' }))
+for (const step of steps) {
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-exit-1',
+      step_index: step.step_index,
+      state: 'ACTIVE',
+      step_type: step.step_type,
+      tool_name: step.tool_name,
+      tool_info: { name: step.tool_info.name, parameters: step.tool_info.parameters },
+    },
+  }))
+  if (step.step_index === 2) {
+    // A second ACTIVE update must not prematurely close the step even if output is present.
+    console.log(JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        conversation_id: 'conv-exit-1',
+        step_index: step.step_index,
+        state: 'ACTIVE',
+        step_type: step.step_type,
+        tool_name: step.tool_name,
+        tool_info: {
+          name: step.tool_info.name,
+          parameters: step.tool_info.parameters,
+          output: 'Created At: 2026-12-13T05:52:42Z\\nCompleted At: 2026-12-13T05:52:43Z\\nCommand exited with code 1.\\n\\nNo output from the command.',
+        },
+      },
+    }))
+  }
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: { conversation_id: 'conv-exit-1', ...step },
+  }))
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-exit-1', status: 'SUCCESS', response: 'Done' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const exitCode = await runAgyCliAdapter(
+      {
+        provider: 'google',
+        payloads: { eventFilePath: runPath },
+        artifacts: { resultPath, statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', prompt: 'Exit status regression test' },
+      { uploadArtifacts: async (artifacts) => artifacts, env: { ...process.env, HOME: join(dir, 'home') } },
+    )
+
+    expect(exitCode).toBe(0)
+
+    const completedTools = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { event?: Record<string, unknown> })
+      .map((entry) => entry.event)
+      .filter((event): event is Record<string, unknown> => event?.type === 'tool' && event.status === 'completed')
+
+    const byId = new Map(completedTools.map((event) => [event.id, event]))
+    expect(byId.get('step-1')).toMatchObject({ exitCode: 0, output: okOutput })
+    expect(byId.get('step-1')?.failed).toBeUndefined()
+
+    expect(byId.get('step-2')).toMatchObject({ exitCode: 127, failed: true, output: exit127Output })
+    expect(byId.get('step-3')).toMatchObject({ exitCode: 2, failed: true, output: truncatedNonzeroOutput })
+
+    expect(byId.get('step-4')).toMatchObject({ exitCode: 0, output: zeroWithSpoofedStdout })
+    expect(byId.get('step-4')?.failed).toBeUndefined()
+
+    expect(byId.get('step-5')).toMatchObject({ exitCode: 0, output: rawUnframedOutput })
+    expect(byId.get('step-5')?.failed).toBeUndefined()
+
+    expect(byId.get('step-6')).toMatchObject({ exitCode: 0, output: rawBareNonzeroOutput })
+    expect(byId.get('step-6')?.failed).toBeUndefined()
+
+    expect(byId.get('step-7')).toMatchObject({ exitCode: 1, failed: true })
+
+    expect(byId.get('step-8')).toMatchObject({ exitCode: 0, output: structuredZeroOverrideOutput })
+    expect(byId.get('step-8')?.failed).toBeUndefined()
+
+    expect(byId.get('step-9')).toMatchObject({ exitCode: 0, failed: true, output: structuredErrorZeroOutput })
+
+    expect(byId.get('step-10')).toMatchObject({ kind: 'dynamicToolCall', exitCode: 0, output: exit127Output })
+    expect(byId.get('step-10')?.failed).toBeUndefined()
+
+    expect(byId.get('step-11')).toMatchObject({
+      kind: 'mcpToolCall',
+      server: 'agents_memory',
+      exitCode: 0,
+      output: exit127Output,
+    })
+    expect(byId.get('step-11')?.failed).toBeUndefined()
+
+    expect(byId.get('step-12')).toMatchObject({
+      kind: 'mcpToolCall',
+      server: 'agents_memory',
+      exitCode: 1,
+      failed: true,
+    })
+
+    const result = JSON.parse(await readFile(resultPath, 'utf8'))
+    expect(result.trajectory).toMatchObject({
+      commandTotal: 9,
+      commandFailed: 4,
+      mcpCallErrors: 1,
+    })
+    expect(result.trajectory.toolStats).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ tool: 'run_command', calls: 9, errors: 4, lastErrorCode: 'PERMISSION_DENIED' }),
+        expect.objectContaining({ tool: 'read_file', calls: 1, errors: 0, lastErrorCode: null }),
+        expect.objectContaining({ tool: 'agents_memory/call_mcp_tool', calls: 2, errors: 1 }),
+      ]),
+    )
+
+    const status = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(status.telemetry.mcpTools).toEqual([{ server: 'agents_memory', calls: 2, errors: 1 }])
+  })
+
+  it('surfaces EXIT_127 and repeated_tool_errors when agy run_command repeatedly exits 127 with state DONE', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-stuck-127-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const fakeAgyPath = join(dir, 'fake-agy-stuck-127')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Stuck loop test' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-127' }))
+for (const [idx, cmd] of ['missing-a', 'missing-b', 'missing-c'].entries()) {
+  const stepIndex = idx + 1
+  console.log(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-127',
+      step_index: stepIndex,
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      duration_seconds: 0.05,
+      tool_info: {
+        name: 'run_command',
+        parameters: { CommandLine: cmd },
+        output: 'Created At: 2026-12-13T05:52:42Z\\nCompleted At: 2026-12-13T05:52:43Z\\nCommand exited with code 127.\\n\\nCommand output:\\nsh: 1: ' + cmd + ': not found\\n',
+      },
+    },
+  }))
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-127', status: 'SUCCESS', response: 'Done' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const exitCode = await runAgyCliAdapter(
+      {
+        provider: 'google',
+        payloads: { eventFilePath: runPath },
+        artifacts: { resultPath, statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', prompt: 'Stuck loop test' },
+      { uploadArtifacts: async (artifacts) => artifacts, env: { ...process.env, HOME: join(dir, 'home') } },
+    )
+
+    expect(exitCode).toBe(0)
+    const result = JSON.parse(await readFile(resultPath, 'utf8'))
+    expect(result.trajectory).toMatchObject({
+      commandTotal: 3,
+      commandFailed: 3,
+      consecutiveToolErrors: 3,
+      stuckReason: 'repeated_tool_errors',
+      toolStats: [{ tool: 'run_command', calls: 3, errors: 3, maxDurationMs: 50, lastErrorCode: 'EXIT_127' }],
     })
   })
 })

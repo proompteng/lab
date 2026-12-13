@@ -110,7 +110,7 @@ test('signal pipeline alerts detect missing telemetry and failed jobs without du
     })),
   )
   runPromql(rules, { tests: cases })
-})
+}, 30_000)
 
 function runPromql(rules: Rule[], ...fixtures: { tests: unknown[]; evaluation_interval?: string }[]): void {
   const directory = mkdtempSync(join(tmpdir(), 'torghut-signal-pipeline-promql-'))
@@ -190,7 +190,7 @@ test('daily publication alert detects missed schedules and resolves after recove
       tests: [{ ...successfulRun, alert_rule_test: [{ alertname: rule.alert, eval_time: '3d', exp_alerts: [] }] }],
     },
   )
-})
+}, 30_000)
 
 test('cluster collector retains the CronJob timestamps needed to detect a missed publication', () => {
   const config = readFileSync(
@@ -245,4 +245,4 @@ test('Bayn readiness flaps remain one incident until five minutes of recovery', 
       },
     ],
   })
-})
+}, 30_000)

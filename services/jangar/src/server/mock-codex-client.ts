@@ -28,12 +28,6 @@ type MockRunResult = Awaited<ReturnType<CodexAppServerClient['runTurnStream']>>
 const MOCK_THREAD_ID = 'mock-openwebui-thread'
 const STREAM_DELAY_MS = 5
 
-const parseBooleanEnv = (value: string | undefined) => {
-  if (!value) return false
-  const normalized = value.trim().toLowerCase()
-  return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on'
-}
-
 export const shouldUseMockCodexClient = () => resolveMockCodexConfig(process.env).enabled
 
 const resolveMockCodexScenario = () => resolveMockCodexConfig(process.env).scenario

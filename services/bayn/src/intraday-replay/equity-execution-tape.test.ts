@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { gzipSync } from 'node:zlib'
 import { Deferred, Effect, Fiber, Result, Stream } from 'effect'
 import { canonicalHashV1Result, sha256 } from '../hash'
-import { readEquityExecutionTape } from './equity-execution-tape'
+import { readEquityExecutionTape, verifyPinnedEquityExecutionTape } from './equity-execution-tape'
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 
 const range = { startAt: '2023-11-27T14:30:00.000Z', endAt: '2023-11-27T14:31:00.000Z' }
@@ -88,4 +88,32 @@ test('interrupting tape preflight releases the unfinished source once', async ()
     }),
   )
   expect(finalized).toBe(1)
+})
+
+test('verifyPinnedEquityExecutionTape reads the verified header range and rejects tampered digests or headers', async () => {
+  const valid = equityExecutionTapeFixture(range, [quote, trade, nextTrade])
+  const tape = await Effect.runPromise(
+    verifyPinnedEquityExecutionTape(Stream.make(valid.bytes), valid.reference.sha256, scope),
+  )
+  expect(tape.hash).toBe(valid.reference.sha256)
+  expect(tape.startAt).toBe(range.startAt)
+  expect(tape.endAt).toBe(range.endAt)
+  expect(tape.symbols).toEqual(['AAPL'])
+
+  const wrongDigest = await Effect.runPromise(
+    Effect.result(verifyPinnedEquityExecutionTape(Stream.make(valid.bytes), 'b'.repeat(64), scope)),
+  )
+  expect(Result.isFailure(wrongDigest) && wrongDigest.failure.message).toContain('digest differs')
+
+  const badInterval = equityExecutionTapeFixture({ startAt: range.endAt, endAt: range.startAt }, [quote])
+  const badIntervalResult = await Effect.runPromise(
+    Effect.result(verifyPinnedEquityExecutionTape(Stream.make(badInterval.bytes), badInterval.reference.sha256, scope)),
+  )
+  expect(Result.isFailure(badIntervalResult) && badIntervalResult.failure.message).toContain('interval differs')
+
+  const emptyBytes = gzipSync('')
+  const emptyResult = await Effect.runPromise(
+    Effect.result(verifyPinnedEquityExecutionTape(Stream.make(emptyBytes), sha256(emptyBytes), scope)),
+  )
+  expect(Result.isFailure(emptyResult) && emptyResult.failure.message).toContain('missing symbol quotes')
 })

@@ -143,6 +143,7 @@ test('SQL routing and non-reasoning thinking are patched on the backend image fr
   expect(spec.initContainers[0].args?.join('\n')).toContain(
     'cp -R /app/auto_ontology/retrieval/entity_coverage/. /work/original-entity-coverage/',
   )
+  expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/model-error-propagation.patch')
   expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/non-reasoning-thinking.patch')
   expect(spec.initContainers[1].args?.join('\n')).toContain('patch -p1 -i /config/entity-coverage-non-reasoning.patch')
   expect(backend?.volumeMounts).toContainEqual({
@@ -167,6 +168,7 @@ test('SQL routing and non-reasoning thinking are patched on the backend image fr
   expect(name).toMatch(/^auto-ontology-sql-routing-[a-z0-9]+$/)
   const configMap = resource<Resource & { data: Record<string, string> }>('ConfigMap', name!)
   expect(configMap.data['sql-routing.patch']).toContain('def resolve_connector_for_sql(')
+  expect(configMap.data['model-error-propagation.patch']).toContain('class UpstreamModelError(')
   expect(configMap.data['non-reasoning-thinking.patch']).toContain('def _with_thinking_disabled(')
   expect(configMap.data['non-reasoning-thinking.patch']).toContain('AUTO_ONTOLOGY_NON_REASONING_DISABLE_THINKING')
   expect(configMap.data['entity-coverage-non-reasoning.patch']).toContain('get_non_reasoning_llm_client()')
@@ -190,10 +192,10 @@ test('ingestion loads the corrected client from its own pinned image', () => {
 test.each([
   ['auto-ontology', 'backend', 'copy-sql-runtime', 'sql-runtime'],
   ['ingestion', 'ingestion', 'configure-nvidia-timeout', 'ingestion-client'],
-])('%s uses the patched PostgreSQL connector and GlitchTip public CA', (deployment, container, init, volume) => {
+])('%s uses the patched connector, standby CAs and sealed audit credentials', (deployment, container, init, volume) => {
   const { spec } = resource<Workload & WithInitContainers>('Deployment', deployment).spec.template
   expect(spec.initContainers.find(({ name }) => name === init)?.args?.join('\n')).toContain(
-    '/config/glitchtip-postgres.py',
+    '/config/connection-factory.py',
   )
   const mount = spec.containers.find(({ name }) => name === container)?.volumeMounts
   expect(mount).toContainEqual({
@@ -207,4 +209,23 @@ test.each([
     name: 'glitchtip-ca',
     secret: { secretName: 'glitchtip-ontology-ca', optional: true },
   })
+  const ca = spec.volumes?.find((entry) => entry.name === 'jangar-ca')?.configMap?.name
+  expect(ca).toMatch(/^jangar-ontology-ca-[a-z0-9]+$/)
+  expect(mount).toContainEqual({ name: 'jangar-ca', mountPath: '/etc/jangar-ca', readOnly: true })
+  const config = resource<Resource & { data: Record<string, string> }>('ConfigMap', ca!)
+  expect(config.data['ca.crt']).toMatch(/^-----BEGIN CERTIFICATE-----/)
+  expect(mount).toContainEqual({
+    name: 'audit-reader-passwords',
+    mountPath: '/etc/audit-reader-passwords',
+    readOnly: true,
+  })
+  expect(spec.volumes).toContainEqual({
+    name: 'audit-reader-passwords',
+    secret: { secretName: 'audit-reader-passwords' },
+  })
+  const sealed = resource<Resource & { spec: { encryptedData: Record<string, string> } }>(
+    'SealedSecret',
+    'audit-reader-passwords',
+  )
+  expect(Object.keys(sealed.spec.encryptedData).sort()).toEqual(['jangar', 'torghut'])
 })

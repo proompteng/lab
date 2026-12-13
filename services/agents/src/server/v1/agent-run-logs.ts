@@ -326,6 +326,7 @@ export const getAgentRunLogsHandler = async (request: Request, deps: AgentRunLog
       const kube = deps.kubeClient ?? deps.kubeClientFactory?.() ?? createKubernetesClient()
       const retained = await readRetainedRunLogs({
         record,
+        name: parsed.name,
         namespace: parsed.namespace,
         kube,
         env: deps.env,

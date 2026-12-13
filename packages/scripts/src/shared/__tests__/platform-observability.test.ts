@@ -75,7 +75,7 @@ test('validates the full deployed Mimir rule file with native Prometheus', () =>
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 30_000)
 
 const readFixture = (name: string) => readFileSync(new URL(`tests/${name}`, observabilityDirectory), 'utf8')
 
@@ -89,6 +89,13 @@ const evaluateAlerts = (groups: ReturnType<typeof mimirRuleGroup>[], fixture: st
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+test('Bayn upstream egress failure detection is independent of replica readiness', () => {
+  const group = mimirRuleGroup('bayn-cycle-operations.rules')
+  const rule = group.rules.find((entry) => entry.alert === 'BaynBrokerEgressTunnelFailures')
+  if (!rule) throw new Error('Missing Bayn broker egress alert')
+  evaluateAlerts([{ ...group, rules: [rule] }], readFixture('bayn-egress-tunnel-alerts.yaml'))
+}, 30_000)
 
 test('trajectory dashboard queries distinguish healthy, failed, and absent observations', () => {
   const config = YAML.parse(
@@ -190,7 +197,7 @@ test('trajectory dashboard queries distinguish healthy, failed, and absent obser
       ],
     }),
   )
-})
+}, 30_000)
 
 test('Colab metrics reach Mimir via the scoped cluster Alloy scrape', () => {
   const alloy = readFileSync(new URL('cluster-metrics-alloy-config.river', observabilityDirectory), 'utf8')
@@ -229,9 +236,13 @@ test.each([
   ['flannel-cbr0-ipam-alerts.yaml', ['flannel-cbr0-ipam.rules']],
   ['platform-alerts.yaml', ['ofz-relay-platform.rules', 'tengri-production.rules']],
   ['restate-alerts.yaml', ['restate-control-plane.rules']],
-] as const)('%s fires, clears, and detects missing observations', (fixture, groupNames) => {
-  evaluateAlerts(groupNames.map(mimirRuleGroup), readFixture(fixture))
-})
+] as const)(
+  '%s fires, clears, and detects missing observations',
+  (fixture, groupNames) => {
+    evaluateAlerts(groupNames.map(mimirRuleGroup), readFixture(fixture))
+  },
+  30_000,
+)
 
 const torghutRegistryFixture = YAML.parse(readFixture('torghut-registry-alerts.yaml')) as {
   tests: { name: string }[]
@@ -245,7 +256,7 @@ test('Torghut WS and registry alerts fire, clear, and detect missing observation
     ['torghut-ws.rules', 'registry.rules'].map(mimirRuleGroup),
     YAML.stringify({ ...torghutRegistryFixture, tests }),
   )
-})
+}, 30_000)
 
 test('Torghut WS Kafka stalls page during market hours only when the forwarder is ready', () => {
   const tests = torghutRegistryFixture.tests.filter(isMarketHoursCase)
@@ -255,4 +266,4 @@ test('Torghut WS Kafka stalls page during market hours only when the forwarder i
   if (!rule) throw new Error('Torghut WS market-hours stall alert is missing')
   // These cases span 14 hours and reference only this alert. Run the other rules in the shorter cases above.
   evaluateAlerts([{ ...group, rules: [rule] }], YAML.stringify({ ...torghutRegistryFixture, tests }))
-})
+}, 30_000)

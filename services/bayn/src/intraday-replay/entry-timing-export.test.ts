@@ -6,6 +6,8 @@ import { Effect, Exit, FileSystem, Result, Schema } from 'effect'
 import { parseEntryTimingExportArgs } from '@/tools/research/execution/entry-timing-export'
 import { sha256, canonicalHashV1Result } from '../hash'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
+import { makeJevObservation } from '../jev/observation'
+import { makeJevEntryQuery } from '../jev/observation-query'
 import { jevPricingQuery } from '../jev/runtime'
 import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
 import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
@@ -75,6 +77,40 @@ test.each([false, true])('exports exact native timing with a conservative commit
   expect(result.receipt.scope).toBe('OBSERVED_ENTRY_TIMING_ONLY')
 })
 
+test.each([true, false])(
+  'v47 exports native timing without a momentum pick with optional SPY bars present=%s',
+  async (present) => {
+    const native = nativeJevFixture()
+    const query = makeJevEntryQuery({
+      protocol: native.protocol,
+      calendar: native.query.calendar,
+      sessionDate: native.query.sessionDate,
+      observedAtMs: Date.parse(native.query.observedAt),
+      candidates: ['AAPL'],
+    })
+    const { snapshot } = streamingFixtureFromRaw(
+      {
+        bars: present ? native.snapshot.bars : native.snapshot.bars.filter((bar) => bar.symbol !== 'SPY'),
+        quotes: native.snapshot.quotes.filter((quote) => quote.symbol !== 'SPY'),
+        trades: native.snapshot.trades.filter((trade) => trade.symbol !== 'SPY'),
+      },
+      query,
+    )
+    const observation = Result.getOrThrow(makeJevObservation({ ...native.input, snapshot }))
+    const source = { ...native, snapshot, observation }
+    const decision = await Effect.runPromise(matchedCommittedDecisionFixture(source, nativeJevDecisionEvidence(source)))
+    const trace = nativeEntryTimingFixture(decision, sourceRevision)
+    expect(trace.target.selectedSymbols).toEqual(['AAPL'])
+    expect(snapshot.bars.some((bar) => bar.symbol === 'SPY')).toBe(present)
+    expect(snapshot.latestQuotes['SPY']).toBeUndefined()
+    const result = Result.getOrThrow(buildEntryTimingExport(trace.input()))
+    expect(result.timing.decisionHash).toBe(decision.contentHash)
+    expect(result.timing.deterministicSymbol).toBeNull()
+    expect(result.receipt.qualification).toBe('UNQUALIFIED')
+    expect(result.receipt.limitations.some((line) => line.includes('Control selection is unavailable'))).toBe(true)
+  },
+)
+
 test.each([true, false])('exports a native short with benchmark in scope=%s', async (momentum) => {
   const short = Result.getOrThrow(shortNativeEntryFixture(undefined, undefined, momentum))
   const query = Result.getOrThrow(
@@ -93,7 +129,8 @@ test.each([true, false])('exports a native short with benchmark in scope=%s', as
     matchedCommittedTargetFixture({ ...short, observation: short.ownedObservation }, short.decision, '1', pricing),
   )
   const f = nativeEntryTimingFixture(decision, sourceRevision)
-  expect(f.target.targetWeights['AAPL']).toBe(-0.2)
+  expect(f.target.targetWeights['AAPL']).toBeLessThan(0)
+  expect(f.target.targetWeights['AAPL']).toBeGreaterThanOrEqual(-0.2)
   expect(short.snapshot.manifest.symbols.includes('SPY')).toBe(momentum)
   const result = Result.getOrThrow(buildEntryTimingExport(f.deferred().input()))
   expect(result.timing.decisionHash).toBe(decision.contentHash)

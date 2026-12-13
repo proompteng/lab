@@ -118,7 +118,9 @@ export const makeStreamingReplaySession = <SourceError, BrokerError>(events: {
                 break
               default: {
                 const unhandled: never = reason
-                return yield* new ReplayBrokerFailure({ message: `Unsupported decision readiness ${unhandled}` })
+                return yield* new ReplayBrokerFailure({
+                  message: `Unsupported decision readiness ${String(unhandled)}`,
+                })
               }
             }
           }
@@ -221,7 +223,7 @@ export const driveReplaySession = <E>(
             break
           default: {
             const unhandled: never = reason
-            return yield* new ReplayBrokerFailure({ message: `Unsupported decision readiness ${unhandled}` })
+            return yield* new ReplayBrokerFailure({ message: `Unsupported decision readiness ${String(unhandled)}` })
           }
         }
       }

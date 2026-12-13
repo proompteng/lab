@@ -41,6 +41,9 @@ const fail = (message: string, cause?: unknown) =>
   new IntradaySnapshotFailure({ reason: 'hash', message, ...(cause === undefined ? {} : { cause }) })
 const coordinate = (topic: string, partition: number, offset: string) =>
   `${topicPartitionKey(topic, partition)}:${offset}`
+const decodeManifest = Schema.decodeUnknownResult(StrategySnapshotManifestSchema, strictParseOptions)
+const decodeStreamingEvidence = Schema.decodeUnknownResult(StreamingSnapshotEvidenceSchema, strictParseOptions)
+const decodeSimulatedEvidence = Schema.decodeUnknownResult(SimulatedSnapshotEvidenceSchema, strictParseOptions)
 
 const matchesReproducedManifest = (
   manifest: StreamingSnapshotManifest | SimulatedSnapshotManifest,
@@ -65,13 +68,12 @@ export const reproduceStrategySnapshot = (
   rows: PersistedIntradaySnapshotRows,
 ): Result.Result<StrategyMarketSnapshot, IntradaySnapshotFailure> =>
   Result.gen(function* () {
-    const manifest = yield* Schema.decodeUnknownResult(
-      StrategySnapshotManifestSchema,
-      strictParseOptions,
-    )(input).pipe(Result.mapError((cause) => fail('Recorded market snapshot manifest is invalid', cause)))
+    const manifest = yield* decodeManifest(input).pipe(
+      Result.mapError((cause) => fail('Recorded market snapshot manifest is invalid', cause)),
+    )
     return yield* manifest.schemaVersion === 'bayn.streaming-market-snapshot.v1'
-      ? reproduceStreamingSnapshot(manifest, rows)
-      : reproduceSimulatedSnapshot(manifest, rows)
+      ? replayStreaming(manifest, rows, manifest.streaming)
+      : replaySimulated(manifest, rows, manifest.streaming)
   })
 
 /** Reproduces a saved cut; this does not grant a replay document live source authority. */
@@ -79,11 +81,17 @@ export const reproduceStreamingSnapshot = (
   manifest: StreamingSnapshotManifest,
   rows: PersistedIntradaySnapshotRows,
 ): Result.Result<StreamingMarketSnapshot, IntradaySnapshotFailure> =>
+  decodeStreamingEvidence(manifest.streaming).pipe(
+    Result.mapError((cause) => fail('Invalid recorded streaming evidence', cause)),
+    Result.flatMap((evidence) => replayStreaming(manifest, rows, evidence)),
+  )
+
+const replayStreaming = (
+  manifest: StreamingSnapshotManifest,
+  rows: PersistedIntradaySnapshotRows,
+  evidence: typeof StreamingSnapshotEvidenceSchema.Type,
+): Result.Result<StreamingMarketSnapshot, IntradaySnapshotFailure> =>
   Result.gen(function* () {
-    const evidence = yield* Schema.decodeUnknownResult(StreamingSnapshotEvidenceSchema)(
-      manifest.streaming,
-      strictParseOptions,
-    ).pipe(Result.mapError((cause) => fail('Invalid recorded streaming evidence', cause)))
     const featureTopics = [...new Set(evidence.features.map((feature) => feature.topic))]
     const rawTopics = new Set(Object.values(manifest.sourceTopics))
     const bootstrapFeatureTopics = [
@@ -193,13 +201,14 @@ const restoreRecordedProjection = (
       ...(evidence.technical?.features ?? []).map((receipt) => ({ kind: 'technical' as const, receipt })),
       ...(evidence.webull?.captures ?? []).map((receipt) => ({ kind: 'webull' as const, receipt })),
     ].toSorted((a, b) => a.receipt.sequence - b.receipt.sequence)
+    const observedAtMs = Date.parse(manifest.observedAt)
     let previousSequence = 0
     for (const delivery of deliveries) {
       const receipt = delivery.receipt
       if (
         receipt.sequence <= previousSequence ||
         receipt.sequence > evidence.sequence ||
-        receipt.availableAtMs > Date.parse(manifest.observedAt)
+        receipt.availableAtMs > observedAtMs
       )
         return yield* Result.fail(fail('Recorded delivery sequence or availability lies outside the snapshot cut'))
       previousSequence = receipt.sequence
@@ -242,11 +251,9 @@ const restoreRecordedProjection = (
       }
     }
     if (evidence.webull !== undefined) {
-      const bars = yield* restoreWebullBars(
-        evidence.webull,
-        Date.parse(manifest.rangeEndAt),
-        Date.parse(manifest.observedAt),
-      ).pipe(Result.mapError((message) => fail(message)))
+      const bars = yield* restoreWebullBars(evidence.webull, Date.parse(manifest.rangeEndAt), observedAtMs).pipe(
+        Result.mapError((message) => fail(message)),
+      )
       if (bars.some((bar) => !manifest.symbols.includes(bar.value.symbol)))
         return yield* Result.fail(fail('Recorded Webull symbol lies outside the snapshot'))
       // A compacted cut retains positive observations only, including their native proof.
@@ -263,11 +270,17 @@ export const reproduceSimulatedSnapshot = (
   manifest: SimulatedSnapshotManifest,
   rows: PersistedIntradaySnapshotRows,
 ): Result.Result<SimulatedMarketSnapshot, IntradaySnapshotFailure> =>
+  decodeSimulatedEvidence(manifest.streaming).pipe(
+    Result.mapError((cause) => fail('Invalid simulated input cut', cause)),
+    Result.flatMap((evidence) => replaySimulated(manifest, rows, evidence)),
+  )
+
+const replaySimulated = (
+  manifest: SimulatedSnapshotManifest,
+  rows: PersistedIntradaySnapshotRows,
+  evidence: typeof SimulatedSnapshotEvidenceSchema.Type,
+): Result.Result<SimulatedMarketSnapshot, IntradaySnapshotFailure> =>
   Result.gen(function* () {
-    const evidence = yield* Schema.decodeUnknownResult(
-      SimulatedSnapshotEvidenceSchema,
-      strictParseOptions,
-    )(manifest.streaming).pipe(Result.mapError((cause) => fail('Invalid simulated input cut', cause)))
     if (canonicalPositions(evidence.positions).some((position, index) => position !== evidence.positions[index]))
       return yield* Result.fail(fail('Simulated source positions are not canonical'))
     const {

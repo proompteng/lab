@@ -42,6 +42,8 @@ import type {
   ThreadItemsListResponse,
   ThreadResumeParams,
   ThreadResumeResponse,
+  ThreadSettingsUpdateParams,
+  ThreadSettingsUpdateResponse,
   ThreadStartParams,
   ThreadStartResponse,
   ThreadStatus,
@@ -72,6 +74,7 @@ type JsonRpcRequestMethod =
   | 'initialize'
   | 'thread/start'
   | 'thread/resume'
+  | 'thread/settings/update'
   | 'thread/items/list'
   | 'thread/goal/set'
   | 'thread/goal/get'
@@ -313,6 +316,11 @@ const jsonRpcErrorToError = (error: unknown): Error => {
   return new Error(String(error))
 }
 
+const isUnsupportedMethod = (error: unknown, method: JsonRpcRequestMethod) =>
+  error instanceof Error &&
+  'code' in error &&
+  (error.code === -32601 || (error.code === -32600 && error.message.includes(`unknown variant \`${method}\``)))
+
 const streamErrorToError = (payload: unknown): Error => {
   if (payload instanceof Error) return payload
   if (typeof payload === 'object' && payload !== null) {
@@ -542,7 +550,7 @@ export class CodexAppServerClient {
     cwd,
     sandbox = 'danger-full-access',
     approval = 'never',
-    defaultModel = 'gpt-6.2-sol',
+    defaultModel = 'gpt-6.3-astra',
     defaultEffort = DEFAULT_EFFORT,
     threadConfig,
     experimentalRawEvents = false,
@@ -962,6 +970,20 @@ export class CodexAppServerClient {
     })
   }
 
+  async updateThreadSettings(
+    threadId: string,
+    params: Omit<ThreadSettingsUpdateParams, 'threadId'>,
+  ): Promise<'applied' | 'unsupported'> {
+    await this.ensureReady()
+    try {
+      await this.request<ThreadSettingsUpdateResponse>('thread/settings/update', { threadId, ...params })
+      return 'applied'
+    } catch (error) {
+      if (isUnsupportedMethod(error, 'thread/settings/update')) return 'unsupported'
+      throw error
+    }
+  }
+
   async steerTurn(threadId: string, turnId: string, prompt: string): Promise<'applied' | 'unsupported' | 'inactive'> {
     await this.ensureReady()
     const params: TurnSteerParams = {
@@ -973,10 +995,8 @@ export class CodexAppServerClient {
       await this.request<TurnSteerResponse>('turn/steer', params)
       return 'applied'
     } catch (error) {
+      if (isUnsupportedMethod(error, 'turn/steer')) return 'unsupported'
       const rpc = error as (Error & { code?: number }) | undefined
-      if (rpc?.code === -32601 || (rpc?.code === -32600 && rpc.message.includes('unknown variant `turn/steer`'))) {
-        return 'unsupported'
-      }
       if (rpc?.code === -32600 && rpc.message.startsWith('no active turn to steer')) return 'inactive'
       throw error
     }
@@ -1584,6 +1604,9 @@ export class CodexAppServerClient {
         })
         break
       }
+      case 'thread/settings/updated':
+        this.log('debug', 'thread settings updated', { threadId })
+        break
       case 'thread/status/changed': {
         const params = notification.params as ThreadStatusChangedNotification
         this.threadStatuses.set(params.threadId, params.status)

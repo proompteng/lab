@@ -21,6 +21,12 @@ from bayn_research.experiments.alpha37_colab import (
     UPLOAD_CHUNK,
     run_bridge,
 )
+from bayn_research.experiments.layout import (
+    EXPERIMENTS_DIR,
+    archived_repo_path,
+    archived_revision,
+    committed_study_bytes,
+)
 from bayn_research.kernels.xbrl_factor_ops import align_alpha37_quality, fetch_company_facts, load_company_facts
 from bayn_research.playground.colab_runner import Payload
 from bayn_research.playground.dev_pack import ROOT, open_pack, sha256_file
@@ -32,6 +38,8 @@ REMOTE_MODULES = (
     "data/dev_cube.py",
     "experiments/alpha37_cuda.py",
     "experiments/alpha37_fit.py",
+    "experiments/layout.py",
+    "research_paths.py",
     "experiments/ledger.py",
     "experiments/store.py",
     "experiments/ontology_bridge.py",
@@ -48,7 +56,7 @@ REMOTE_MODULES = (
     "validation/cpcv.py",
     "validation/portfolio.py",
 )
-PROTOCOL = ROOT / "experiments/studies/alpha37/preregistration.md"
+PROTOCOL = EXPERIMENTS_DIR / "studies/alpha37/preregistration.md"
 LOCAL_MODULES = (
     "experiments/alpha37_colab.py",
     "experiments/run_alpha37.py",
@@ -141,13 +149,17 @@ def _binding(directory: Path) -> tuple[dict, dict[str, bytes]]:
     metadata = json.loads((directory / "input.json").read_bytes())
     if sha256_file(directory / "panel.npz") != metadata["panel_sha256"]:
         raise ValueError("ALPHA-37 panel does not match prepared inputs")
-    revision = _git("log", "--follow", "-1", "--diff-filter=A", "--format=%H", "--", str(PROTOCOL)).decode().strip()
+    revision = (
+        _git("log", "--follow", "-1", "--diff-filter=A", "--format=%H", "--", str(archived_repo_path(PROTOCOL)))
+        .decode()
+        .strip()
+    )
     if not revision:
         raise ValueError("commit the ALPHA-37 preregistration before scoring")
     files, hashes = {}, {}
     for path in (*[SOURCE / module for module in (*REMOTE_MODULES, *LOCAL_MODULES)], PROTOCOL):
-        relative = path.relative_to(ROOT.parents[2]).as_posix()
-        raw = _git("show", f"{commit}:{relative}")
+        relative = archived_repo_path(path).as_posix()
+        raw = committed_study_bytes(archived_revision() if path == PROTOCOL else commit, path)
         if raw != path.read_bytes():
             raise ValueError(f"worktree differs from committed ALPHA-37 source: {relative}")
         hashes[relative] = hashlib.sha256(raw).hexdigest()

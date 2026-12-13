@@ -13,7 +13,8 @@ import type { BrokerProvider } from '../connection'
 import type { EquityProviderSession } from '../../equity-hours'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../../hash'
 import { BrokerReadError } from './failures'
-import type { ObservedBrokerState } from './observed-snapshot'
+import type { BrokerObservationCut, ObservedBrokerState } from './observed-snapshot'
+import type { BrokerStateVersion } from '../../execution/broker-state-cache'
 
 import type { CashReportingQuantum } from './cash-reporting'
 import { CryptoFeeTierSchema, type CryptoFeeTier } from '../crypto-fees'
@@ -380,6 +381,11 @@ export interface MarketCalendarQuery {
   readonly end: string
 }
 
+export enum AssetReadPurpose {
+  EntryEligibility = 'entry-eligibility',
+  ExecutionAuthorization = 'execution-authorization',
+}
+
 export interface AssetObservation {
   readonly schemaVersion: typeof assetObservationSchemaVersion
   readonly source: typeof assetObservationSource
@@ -484,15 +490,23 @@ export interface BrokerSubmissionSnapshot {
   readonly openOrders: ReadResult<readonly Order[]>
 }
 
+/** Replay brokers retain their observation cut in process. */
+export type BrokerReconciliationCut = BrokerObservationCut | symbol
+
 export interface BrokerReadProjection {
   readonly healthSnapshot?: Effect.Effect<ObservedBrokerState, BrokerReadError>
   readonly reconciliationSnapshot: Effect.Effect<
     {
       readonly snapshot: StableBrokerSnapshot
       readonly complete: Effect.Effect<void, BrokerReadError>
+      readonly cut?: BrokerReconciliationCut
     },
     BrokerReadError
   >
+  readonly isReconciliationCurrent?: (
+    cut: BrokerReconciliationCut,
+    version: BrokerStateVersion,
+  ) => Effect.Effect<boolean, BrokerReadError>
   readonly submissionSnapshot: (intentId: string) => Effect.Effect<BrokerSubmissionSnapshot, BrokerReadError>
   readonly fresh: BrokerReadShape
   readonly invalidate: Effect.Effect<void>
@@ -503,7 +517,10 @@ export interface BrokerReadShape {
   readonly projection?: BrokerReadProjection
   readonly account: Effect.Effect<ReadResult<Account>, BrokerReadError>
   readonly accountConfiguration: Effect.Effect<ReadResult<AccountConfigurationObservation>, BrokerReadError>
-  readonly assetBySymbol: (symbol: string) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
+  readonly assetBySymbol: (
+    symbol: string,
+    purpose: AssetReadPurpose,
+  ) => Effect.Effect<ReadResult<AssetObservation>, BrokerReadError>
   readonly positions: Effect.Effect<ReadResult<readonly Position[]>, BrokerReadError>
   readonly orders: (query?: OrdersQuery) => Effect.Effect<ReadResult<readonly Order[]>, BrokerReadError>
   readonly orderById: (orderId: string) => Effect.Effect<ReadResult<Order>, BrokerReadError>
@@ -511,6 +528,7 @@ export interface BrokerReadShape {
   readonly feeActivities: (query?: FeeActivitiesQuery) => Effect.Effect<ReadResult<FeeActivityPage>, BrokerReadError>
   readonly fillActivities: (query?: FillActivitiesQuery) => Effect.Effect<ReadResult<FillActivityPage>, BrokerReadError>
   readonly accountActivity?: Effect.Effect<import('../activities').AccountActivityCut, BrokerReadError>
+  readonly retainedFeeWitnesses?: Effect.Effect<import('../activities').RetainedFeeWitnesses, BrokerReadError>
   readonly marketCalendar: (
     query: MarketCalendarQuery,
   ) => Effect.Effect<ReadResult<MarketCalendarObservation>, BrokerReadError>

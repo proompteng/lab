@@ -1,5 +1,5 @@
 import { ArtifactStorageError, getS3ObjectTail } from '../artifact-storage'
-import { parseRunnerTelemetry, runnerTelemetryKey } from '../runner-telemetry'
+import { parseRunnerTelemetry, RUNNER_TELEMETRY_MAX_BYTES, runnerTelemetryKey } from '../runner-telemetry'
 
 import type { KubernetesClient } from './kube-types'
 import { asRecord, asString, readNested } from './primitives'
@@ -25,7 +25,7 @@ export const withRunnerTelemetry = async (
     key: runnerTelemetryKey(namespace, uid),
     fetch: options.fetch ?? fetch,
     now: new Date(),
-    maxBytes: 32768,
+    maxBytes: RUNNER_TELEMETRY_MAX_BYTES,
   }).catch((error: unknown) => {
     if (error instanceof ArtifactStorageError && error.status === 404) return null
     throw error

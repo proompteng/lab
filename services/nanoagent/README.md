@@ -117,6 +117,25 @@ Mutation acknowledgement includes syncing affected directory metadata. A storage
 can leave the mutation visible despite an error response. Re-read the affected path before retrying; an error does
 not imply rollback. Retaining the PVC across sleep and releases does not replace an independent backup policy.
 
+Codex also starts `nanoagent preview-mcp` over local stdio, independently of Chrome. Its `show_app` tool checks
+for an HTML response on a non-reserved workspace HTTP port and optional path. It never follows redirects or returns
+the page body. The desktop uses the port and path to obtain its own authenticated
+[app preview](../../docs/tengri/agent-chat.md#preview-an-app-while-codex-builds-it) session.
+
+Supply `snapshot` with an absolute path to a self-contained HTML build under `/workspace` (up to 4 MiB) to save
+a private, content-addressed copy. The structured result includes its registration key. The desktop can restore
+it after a cold start. For guests predating the tool, write `{"port":5173}` to
+`/workspace/.tengri-previews/$CODEX_THREAD_ID.json` after starting a server. A registration can include the verified app `path`
+(such as `/menu`, without query or fragment, default `/`) and a `snapshot` field containing the lowercase SHA-256 of `/workspace/.tengri-previews/<sha256>.html`. The controller
+checks file access separately and verifies the digest before serving a saved build on a leased origin.
+
+Use `inspect_app` with the port, optional path, viewport width and height, and a selector or x/y coordinates.
+It uses the pinned headless browser in a fresh profile, masks form fields in the image, limits requests to local
+GET and HEAD resources and returns a screenshot, element geometry, computed styles and error counts.
+Interactive state from an existing Chrome session is unavailable. For canvas picking, handle the synchronous
+`tengri:pick` event on the canvas and set `event.detail.label` from `detail.clientX` and `detail.clientY`.
+The browser's HTTP MCP endpoint exposes only `computer`.
+
 Preview requests can reach only `127.0.0.1`, reject privileged and reserved ports, strip credentials and hop-by-hop or
 forwarding headers, and support WebSocket upgrades for development-server HMR. Nanoagent never proxies arbitrary
 hosts, Kubernetes APIs, cluster addresses, LAN services, metadata endpoints, or Tailscale peers.
@@ -262,7 +281,7 @@ guest has Linux administration capabilities inside the VM. The host VMM runs wit
 default seccomp filter, and with no host namespace or filesystem mounts in its Pod. Codex threads and turns use
 `danger-full-access` inside the guest.
 
-Nanoagent starts Codex with `gpt-6.2-sol` as its default model. Explicit thread and turn options override that default;
+Nanoagent starts Codex with `gpt-6.3-astra` as its default model. Explicit thread and turn options override that default;
 omitted options preserve an existing thread's settings.
 
 The operating-system root is the private 1.5 GiB Firecracker disk. Snapshot sleep/resume retains its changes and running
@@ -272,8 +291,8 @@ installed system packages consume root-filesystem space. Image builds exercise p
 `/usr/local`, and a real `apt` package installation through `test-guest-admin.sh`. Its `--runtime` mode requires an independently provisioned real guest to exercise mounts and network administration;
 the container-based KVM fixture has been removed.
 
-On first boot, `bootstrap-codex` downloads the architecture-specific Codex 0.172.0 package from the npm registry,
-verifies its pinned SHA-512 digest, and atomically installs the complete native package under the 32 GiB PVC-backed
+On first boot, `bootstrap-codex` downloads the architecture-specific Codex 0.177.3 package from the npm registry,
+verifies its pinned SHA-256 digest, and atomically installs the complete native package under the 32 GiB PVC-backed
 `~/.tengri/codex` directory. Subsequent boots reuse that verified install. Nanoagent does not become ready until the
 Codex app server is available. Preparing a vacant slot allows 35 minutes for language-toolchain, developer-tool,
 and Codex cold installation, before any user can claim it. The language toolchain has a two-minute deadline, developer tools fifteen

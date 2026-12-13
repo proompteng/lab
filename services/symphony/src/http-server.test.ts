@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 
+import { trace, SpanStatusCode } from '@proompteng/otel/api'
+import { TracerProvider, NoopTracerProvider, type SpanData } from '@proompteng/otel/sdk-trace'
 import { Effect, Layer, ManagedRuntime } from 'effect'
+import { __private } from './instrumentation'
 
 import { SymphonyHttpServer, parseIssueIdentifierPath } from './http-server'
 import { createLogger } from './logger'
@@ -105,6 +108,40 @@ describe('http request parsing', () => {
 
   test('rejects empty issue identifier paths', () => {
     expect(parseIssueIdentifierPath('/api/v1/')).toBeNull()
+  })
+
+  test('sends normal requests and failed probes to Tempo, skipping successful probes', async () => {
+    const ended: SpanData[] = []
+    const provider = new TracerProvider()
+    provider.addSpanProcessor({
+      onStart: () => {},
+      onEnd: (span) => ended.push(span),
+      shutdown: async () => {},
+      forceFlush: async () => {},
+    })
+    trace.setGlobalTracerProvider(provider)
+    __private.rebindTelemetryBindingsForTests()
+    const runtime = makeRuntime()
+    server = new SymphonyHttpServer(runtime, createLogger({ test: 'http-server' }))
+    const origin = 'http://127.0.0.1:' + server.start(0, '127.0.0.1')
+    try {
+      for (const path of ['/readyz', '/livez?probe=1']) {
+        const response = await fetch(origin + path)
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual({ ok: true })
+      }
+      expect(ended).toHaveLength(0)
+      expect((await fetch(origin + '/api/v1/state')).status).toBe(200)
+      await runtime.dispose()
+      expect((await fetch(origin + '/readyz')).status).toBe(500)
+      expect(ended.map((span) => span.name)).toEqual(['symphony.http.state', 'symphony.http.readyz'])
+      expect(ended[1]?.status?.code).toBe(SpanStatusCode.ERROR)
+      expect(ended[1]?.attributes?.['http.status_code']).toBe(500)
+    } finally {
+      trace.setGlobalTracerProvider(new NoopTracerProvider())
+      __private.resetTelemetryStateForTests()
+      await runtime.dispose()
+    }
   })
 
   test('serves enriched runtime state and issue detail payloads', async () => {

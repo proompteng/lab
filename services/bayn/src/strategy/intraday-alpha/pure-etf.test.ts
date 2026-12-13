@@ -112,8 +112,8 @@ test('a later checkpoint persists an SMH entry while QQQ is already held', async
   expect(Result.isSuccess(decodeExecutionDecisionDocument(JSON.parse(JSON.stringify(document))))).toBe(true)
 })
 
-test('a later checkpoint with no new signal leaves admission unbound while QQQ is protected', async () => {
-  await expect(
+test('a later checkpoint with no new signal leaves admission unbound while QQQ is protected', () => {
+  expect(
     nativeAlphaDecisionFixture({
       pureEtf: true,
       heldSymbol: 'QQQ',

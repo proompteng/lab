@@ -12,6 +12,7 @@ const install = verify.steps.find((step: { name?: string }) => step.name === 'In
 const pins =
   "${{ hashFiles('services/bayn/formal/lean-toolchain', 'services/bayn/formal/lake-manifest.json', 'services/bayn/formal/lakefile.toml') }}"
 const proofs = "${{ hashFiles('services/bayn/formal/**/*.lean') }}"
+const native = 'bayn-lean-linux-${{ runner.arch }}-${{ env.LEAN_SHA256 }}'
 
 test('keys the verified toolchain by its pin and Lake by both its pins and proof sources', () => {
   const version = readFileSync(new URL('services/bayn/formal/lean-toolchain', root), 'utf8')
@@ -30,8 +31,8 @@ test('keys the verified toolchain by its pin and Lake by both its pins and proof
     },
     {
       path: 'services/bayn/formal/.lake',
-      key: `bayn-lean-linux-${pins}-${proofs}`,
-      'restore-keys': `bayn-lean-linux-${pins}-`,
+      key: `${native}-${pins}-${proofs}`,
+      'restore-keys': `${native}-${pins}-`,
     },
   ])
 })
@@ -95,3 +96,57 @@ test('cache restores never select or skip the proof, TLA+, or database conforman
     expect(gate['continue-on-error']).toBeUndefined()
   }
 })
+
+test('schedules the critical-path verify job ahead of tla and caches Temurin by its pinned SHA-256', () => {
+  const workflow = YAML.parse(readFileSync(new URL('.github/workflows/bayn-formal.yml', root), 'utf8'))
+  expect(Object.keys(workflow.jobs)).toEqual(['verify', 'tla'])
+  expect(tla.env.TEMURIN_SHA256).toMatch(/^[0-9a-f]{64}$/)
+  expect(
+    tla.steps
+      .filter((step: { uses?: string }) => step.uses === 'actions/cache@v4')
+      .map((step: { with: unknown }) => step.with),
+  ).toEqual([
+    {
+      path: '${{ runner.temp }}/temurin-${{ env.TEMURIN_VERSION }}.tar.gz',
+      key: 'bayn-temurin-linux-${{ env.TEMURIN_VERSION }}-${{ env.TEMURIN_SHA256 }}',
+    },
+  ])
+})
+
+test.each(['miss', 'hit', 'corrupt'])(
+  'Temurin installer handles a cache %s without bypassing the checksum',
+  (state) => {
+    const download = tla.steps.find((step: { name?: string }) => step.name === 'Download pinned Temurin 21.0.9 archive')
+    const directory = mkdtempSync(join(tmpdir(), 'bayn-temurin-cache-'))
+    try {
+      const data = 'pinned temurin archive fixture'
+      const archive = join(directory, `temurin-${tla.env.TEMURIN_VERSION}.tar.gz`)
+      if (state !== 'miss') writeFileSync(archive, state === 'hit' ? data : 'corrupt cache entry')
+      const result = Bun.spawnSync(
+        [
+          'bash',
+          '-c',
+          `curl() {
+  [[ "$1" = --fail && "$2" = --location && "$3" = --retry && "$5" = --output ]] || return 2
+  touch "$RUNNER_TEMP/downloaded"
+  printf '%s' "$ARCHIVE_DATA" > "$6"
+}
+${download.run}`,
+        ],
+        {
+          env: {
+            ...process.env,
+            RUNNER_TEMP: directory,
+            TEMURIN_VERSION: tla.env.TEMURIN_VERSION,
+            TEMURIN_SHA256: createHash('sha256').update(data).digest('hex'),
+            ARCHIVE_DATA: data,
+          },
+        },
+      )
+      expect(result.exitCode).toBe(state === 'corrupt' ? 1 : 0)
+      expect(existsSync(join(directory, 'downloaded'))).toBe(state === 'miss')
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  },
+)

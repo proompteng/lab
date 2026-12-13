@@ -50,7 +50,7 @@ extraEnvVars:
   - name: OPENAI_API_KEYS
     value: ";"
   - name: DEFAULT_MODELS
-    value: gpt-6.2-sol
+    value: gpt-6.3-astra
   - name: WEBUI_AUTH
     value: "false"
   - name: ENABLE_SIGNUP

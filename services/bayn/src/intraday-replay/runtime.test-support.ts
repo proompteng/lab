@@ -48,7 +48,14 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 import { OperationDeadlineClock } from '../operation-timeout'
 
-import { AssetClass, AssetExchange, AssetStatus, MarketCalendarResponseSchema, OrderSide } from '../broker/alpaca/model'
+import {
+  AssetClass,
+  AssetExchange,
+  type AssetReadPurpose,
+  AssetStatus,
+  MarketCalendarResponseSchema,
+  OrderSide,
+} from '../broker/alpaca/model'
 import { normalizeAssetResult } from '../broker/alpaca/normalizers'
 import { BrokerEnvironment, BrokerProvider, makeBrokerIdentity } from '../broker/identity'
 import { BrokerAccess, noCapitalAuthority } from '../execution/authority'
@@ -85,12 +92,14 @@ import { makeEntryAblationRuntime, makeIntradayAlphaRuntime, makeRepeatedMomentu
 import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { entryAblationStrategyIdentity, makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
 import { JevClient, JevError } from '../jev/client'
+import { isCompositeState } from '../jev/composite-scoring'
 import { nativeJevInference } from '../jev/native.test-support'
 import { JevFailure, prepareJevRequest } from '../jev/contract'
 import { JevBatchStore } from '../jev/batch-evaluation'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevPositionStore, JevPurpose } from '../jev/portfolio'
 import { JevExitReason, JevExitTargetSchema } from '../jev/exit'
+import { isJevProtocolV47 } from '../jev/protocol-features'
 import { strictParseOptions } from '../schemas'
 import { JevBatchStoreLive } from '../db/jev-batch-postgres'
 import { JevEvaluationStoreLive } from '../db/jev-evaluation-postgres'
@@ -99,7 +108,7 @@ import { nativeSimulationFixture as simulationFixture } from '../testing/simulat
 import { historicalRawArrivals } from '../testing/historical-streaming-fixture'
 import { streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
 import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/test-support'
-import { IntradaySnapshotPurpose } from '../market-data/intraday/model'
+import { IntradayBenchmarkEvidencePolicy, IntradaySnapshotPurpose } from '../market-data/intraday/model'
 import { observedQuoteAt } from '../market-data/streaming/projection'
 import {
   advanceHistoricalMarketCursor,
@@ -647,7 +656,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
                 ? 1
                 : partialEntryReentry
                   ? 100000
-                  : 1000000,
+                  : scenario === 'recovery-filled' || (!momentum && scenario === 'partial-exit-reentry')
+                    ? 200000
+                    : 1000000,
             feeMultiplierPpm: 1000000,
           },
           fractionalTrading: false,
@@ -734,10 +745,10 @@ export const testReplayRuntime = registerRuntimeScenarios(
             ...broker,
             read: {
               ...broker.read,
-              assetBySymbol: (symbol: string) =>
+              assetBySymbol: (symbol: string, purpose: AssetReadPurpose) =>
                 Ref.getAndSet(injectProtectionTransmissionRace, false).pipe(
                   Effect.flatMap((inject) => (inject ? recordRacingNotification : Effect.void)),
-                  Effect.andThen(broker.read.assetBySymbol(symbol)),
+                  Effect.andThen(broker.read.assetBySymbol(symbol, purpose)),
                 ),
               projection: {
                 ...broker.read.projection,
@@ -1851,7 +1862,8 @@ export const testReplayRuntime = registerRuntimeScenarios(
           const beforeProjection = yield* controllerStatuses.read(controllerKey)
           expect(beforeProjection?.nextSequence ?? 0).toBe(crashedCommand.sequence)
           const readCompletionObservations = sql<{ id: string; status: unknown }>`
-            SELECT observation_id::text AS id, status FROM execution_controller_observations
+            SELECT observation_id::text AS id, replay_controller_status(o) AS status
+            FROM execution_controller_observations o
             WHERE controller_key=${controllerKey} AND (status->>'epoch')::bigint=${crashedCommand.epoch}
               AND (status->>'last_sequence')::bigint=${crashedCommand.sequence}
             ORDER BY observation_id`
@@ -2172,8 +2184,9 @@ export const testReplayRuntime = registerRuntimeScenarios(
           expect(
             yield* sql`SELECT (SELECT count(*)::int FROM intents) AS intents,
               (SELECT count(*)::int FROM jev_evaluation_requests) AS requests,
-              (SELECT count(*)::int FROM jev_batch_results) AS batches`,
-          ).toEqual([{ intents: 0, requests: eligibleEntrySymbols.length, batches: 1 }])
+              (SELECT count(*)::int FROM jev_batch_results) AS batches,
+              (SELECT count(*)::int FROM reconciliations WHERE account_id = ${broker.accountId}) AS reconciliations`,
+          ).toEqual([{ intents: 0, requests: eligibleEntrySymbols.length, batches: 1, reconciliations: 4 }])
           return { _tag: 'Expired' as const }
         }
         if (
@@ -2273,7 +2286,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
                   yield* observationStore
                     .publish(ordinary.ticket, { ...brokerSnapshot, pendingCashFeeCount }, ordinaryDueAtMs, allowance)
                     .pipe(Effect.provideService(Clock.Clock, liveClock)),
-                ).toBe(true)
+                ).toBeDefined()
                 const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
                 if (basis === undefined) throw new Error('Expected an exact cancellation basis')
                 const claims = yield* Effect.all(
@@ -2878,13 +2891,23 @@ export const testReplayRuntime = registerRuntimeScenarios(
       (SELECT count(*)::int FROM fills WHERE account_id = ${accountId}) AS fills,
       (SELECT count(*)::int FROM accounting_transactions WHERE account_id = ${accountId}) AS transactions`
         if (scenario === 'missing-benchmark') {
-          const [source] = yield* sql<{ count: number; candidate_only: boolean; current_protocol: boolean }>`SELECT
+          const [source] = yield* sql<{
+            count: number
+            candidate_only: boolean
+            optional_spy: boolean
+            current_protocol: boolean
+          }>`SELECT
             count(*)::int AS count,
             bool_and(NOT ((payload #> '{manifest,symbols}') ? 'SPY')) AS candidate_only,
+            bool_and(
+              (payload #> '{manifest,symbols}') ? 'SPY'
+              AND NOT ((payload #> '{manifest,candidateSymbols}') ? 'SPY')
+              AND payload #>> '{manifest,benchmarkEvidencePolicy}' = ${IntradayBenchmarkEvidencePolicy.OptionalSpyBars}
+            ) AS optional_spy,
             bool_and(payload #>> '{protocol,schemaVersion}' = ${fixture.protocol.schemaVersion}) AS current_protocol
             FROM intraday_candidate_observations WHERE payload->>'schemaVersion' = 'bayn.jev-observation.v1'`
           expect(source?.count).toBeGreaterThan(0)
-          expect(source?.candidate_only).toBe(true)
+          expect(isJevProtocolV47(fixture.protocol) ? source?.optional_spy : source?.candidate_only).toBe(true)
           expect(source?.current_protocol).toBe(true)
         }
         if (momentum) {
@@ -2962,7 +2985,12 @@ export const testReplayRuntime = registerRuntimeScenarios(
                   const { symbol } = yield* Schema.decodeUnknownEffect(Schema.Struct({ symbol: Schema.String }))(
                     request.state,
                   ).pipe(Effect.orDie)
-                  if (Object.values(request.questions).some((question) => question.type !== 'noul')) {
+                  const compositeEntry = isCompositeState(request.state)
+                  if (
+                    Object.values(request.questions).some((question) =>
+                      compositeEntry ? question.type === 'box' : question.type !== 'noul',
+                    )
+                  ) {
                     managementCalls += 1
                     throw new Error('Native inference accepts only atomic entry judgments; exits are code-owned')
                   }

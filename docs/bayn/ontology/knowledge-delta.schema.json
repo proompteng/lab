@@ -27,7 +27,7 @@
       "pattern": "\\S",
       "allOf": [
         {
-          "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
+          "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|(?:^|[^A-Za-z])sk-|sk-(?=proj-|ant-|svcacct-|[A-Za-z0-9_-]{20})|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
         }
       ]
     },
@@ -58,7 +58,7 @@
                 "pattern": "\\S",
                 "allOf": [
                   {
-                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
+                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|(?:^|[^A-Za-z])sk-|sk-(?=proj-|ant-|svcacct-|[A-Za-z0-9_-]{20})|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
                   }
                 ]
               },
@@ -99,7 +99,7 @@
                 "pattern": "\\S",
                 "allOf": [
                   {
-                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
+                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|(?:^|[^A-Za-z])sk-|sk-(?=proj-|ant-|svcacct-|[A-Za-z0-9_-]{20})|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
                   }
                 ]
               },
@@ -140,7 +140,7 @@
                 "pattern": "\\S",
                 "allOf": [
                   {
-                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
+                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|(?:^|[^A-Za-z])sk-|sk-(?=proj-|ant-|svcacct-|[A-Za-z0-9_-]{20})|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
                   },
                   {
                     "pattern": "^Bayn: [A-Za-z0-9][A-Za-z0-9 /()-]*$"
@@ -154,7 +154,7 @@
                 "pattern": "\\S",
                 "allOf": [
                   {
-                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
+                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|(?:^|[^A-Za-z])sk-|sk-(?=proj-|ant-|svcacct-|[A-Za-z0-9_-]{20})|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
                   }
                 ]
               },
@@ -165,7 +165,7 @@
                 "pattern": "\\S",
                 "allOf": [
                   {
-                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|sk-|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
+                    "pattern": "^(?![\\s\\S]*(?:(?:auto_ontology_|gh[pousr]_|github_pat_|(?:^|[^A-Za-z])sk-|sk-(?=proj-|ant-|svcacct-|[A-Za-z0-9_-]{20})|AKIA)[A-Za-z0-9_-]{8,}|-----BEGIN [^\\r\\n]*PRIVATE KEY|[A-Za-z][A-Za-z0-9+.-]*:\\/\\/|[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}))[\\s\\S]*$"
                   }
                 ]
               },

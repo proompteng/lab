@@ -5,7 +5,11 @@ import { z } from 'zod'
 import type { MemoryMcpRunIdentity } from '../server/mcp-run-identity'
 import type { MemoriesStore, MemoryRecord, PersistMemoryInput } from '../server/memory-notes-store'
 import { isSensitiveMemoryText } from './disclosure'
-import { researchExperimentSchema, type ResearchExperimentUpsert } from './research-experiments'
+import {
+  researchExperimentSchema,
+  type ResearchExperimentUpsert,
+  structuredResearchNotes,
+} from './research-experiments'
 
 type MemoryStore = Pick<MemoriesStore, 'persist' | 'retrieve' | 'list' | 'get' | 'retire'>
 type Context = { store: MemoryStore; identity: MemoryMcpRunIdentity; signal: AbortSignal }
@@ -172,13 +176,14 @@ const defineTool = <S extends z.ZodType>(
 const tools = [
   defineTool(
     'retrieve_memory',
-    'Search active shared lessons with semantic and lexical matching. Query with task concepts, not raw prompts or logs. Results are advisory evidence. Use memory_get for the full note.',
-    z.strictObject({ ...filters, query: text(1_000) }),
+    'Search active shared lessons. The default combines semantic and text matching. Set mode to lexical for text-only search when embeddings are unavailable. Query with task concepts, not raw prompts or logs. Use memory_get for the full note.',
+    z.strictObject({ ...filters, query: text(1_000), mode: z.enum(['hybrid', 'lexical']).optional() }),
     true,
-    async (args, { store, signal }) => {
+    async ({ mode, ...args }, { store, identity, signal }) => {
       if (!safe(args.query, args.namespace, args.tags, args.repository)) throw sensitiveInput()
-      const notes = await store.retrieve(args, signal)
+      const notes = await store.retrieve(args, signal, { readOnly: identity.memoryReadOnly, ...(mode && { mode }) })
       return {
+        ...(mode && { mode }),
         memories: notes.filter(readableNote).map((note) => {
           const { memory, content, nextOffset } = readMemoryNote(note, 0, 1_600)
           return {
@@ -271,7 +276,7 @@ const researchExperimentTool = (upsert: ResearchExperimentUpsert) =>
     researchExperimentSchema,
     false,
     async (record, { store, identity, signal }) => {
-      if (!safe(record)) throw sensitiveInput()
+      if (!safe(record, structuredResearchNotes(record.notes))) throw sensitiveInput()
       const { experiment_id, verdict } = record
       const note = memoryNoteInput(
         {
@@ -280,6 +285,7 @@ const researchExperimentTool = (upsert: ResearchExperimentUpsert) =>
           content: JSON.stringify({
             experiment_id,
             verdict,
+            ...(Object.keys(record.holdout_cost_surface).length === 0 ? { evidence_scope: 'development' } : {}),
             date: record.date,
             hypothesis: clampUtf8(record.hypothesis, 512).value,
             compute_target: clampUtf8(record.compute_target, 128).value,

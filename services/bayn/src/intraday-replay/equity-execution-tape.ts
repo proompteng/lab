@@ -90,15 +90,20 @@ type TapeScope = {
 const maxLineBytes = 4096
 
 /** Verify the compressed tape before exposing it. Compact rows preserve ordinal lookup for checkpoint verification. */
-export const readEquityExecutionTape = <E, R>(
+const readVerifiedEquityExecutionTape = <E, R>(
   compressed: Stream.Stream<Uint8Array, E, R>,
-  reference: EquityExecutionTapeReference,
+  pin:
+    | { readonly sha256: string; readonly startAt: string; readonly endAt: string }
+    | { readonly sha256: string; readonly startAt?: undefined; readonly endAt?: undefined },
   universe: TapeScope,
 ) =>
   Effect.gen(function* () {
-    const startNs = intradayInstantNanos(reference.startAt)
-    const endNs = intradayInstantNanos(reference.endAt)
-    if (startNs >= endNs)
+    yield* Schema.decodeUnknownEffect(Sha256Schema)(pin.sha256)
+    let resolvedStartAt = pin.startAt
+    let resolvedEndAt = pin.endAt
+    let startNs = resolvedStartAt === undefined ? 0n : intradayInstantNanos(resolvedStartAt)
+    let endNs = resolvedEndAt === undefined ? 0n : intradayInstantNanos(resolvedEndAt)
+    if (resolvedStartAt !== undefined && resolvedEndAt !== undefined && startNs >= endNs)
       return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape interval differs' })
 
     const symbols = [...universe.symbols].sort()
@@ -143,8 +148,20 @@ export const readEquityExecutionTape = <E, R>(
       Effect.gen(function* () {
         if (!headerSeen) {
           const header = yield* decodeHeader(line)
-          if (header.startAt !== reference.startAt || header.endAt !== reference.endAt)
-            return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape interval differs' })
+          if (resolvedStartAt !== undefined && resolvedEndAt !== undefined) {
+            if (header.startAt !== resolvedStartAt || header.endAt !== resolvedEndAt)
+              return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape interval differs' })
+          } else {
+            const headerStartNs = intradayInstantNanos(header.startAt)
+            const headerEndNs = intradayInstantNanos(header.endAt)
+            if (headerStartNs >= headerEndNs)
+              return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape interval differs' })
+            resolvedStartAt = header.startAt
+            resolvedEndAt = header.endAt
+            startNs = headerStartNs
+            endNs = headerEndNs
+            previousNs = headerStartNs
+          }
           headerSeen = true
           return
         }
@@ -196,9 +213,15 @@ export const readEquityExecutionTape = <E, R>(
         count++
       }),
     )
-    if (digest.digest('hex') !== reference.sha256)
+    if (digest.digest('hex') !== pin.sha256)
       return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape digest differs' })
-    if (count === 0 || quoteIndices.some((indices) => indices.length === 0))
+    if (
+      !headerSeen ||
+      resolvedStartAt === undefined ||
+      resolvedEndAt === undefined ||
+      count === 0 ||
+      quoteIndices.some((indices) => indices.length === 0)
+    )
       return yield* new EquityExecutionTapeFailure({ message: 'Equity execution tape has missing symbol quotes' })
 
     const blockAt = (index: number) =>
@@ -258,9 +281,9 @@ export const readEquityExecutionTape = <E, R>(
     }
 
     return {
-      hash: reference.sha256,
-      startAt: reference.startAt,
-      endAt: reference.endAt,
+      hash: pin.sha256,
+      startAt: resolvedStartAt,
+      endAt: resolvedEndAt,
       universeId: universe.universeId,
       universeSymbolHash: universe.universeSymbolHash,
       symbols: Object.freeze(symbols),
@@ -316,6 +339,19 @@ export const readEquityExecutionTape = <E, R>(
         : new EquityExecutionTapeFailure({ message: 'Invalid equity execution tape', cause }),
     ),
   )
+
+export const readEquityExecutionTape = <E, R>(
+  compressed: Stream.Stream<Uint8Array, E, R>,
+  reference: EquityExecutionTapeReference,
+  universe: TapeScope,
+) => readVerifiedEquityExecutionTape(compressed, reference, universe)
+
+/** Stream-verify a SHA-256-pinned compressed tape and read its declared interval from the verified header. */
+export const verifyPinnedEquityExecutionTape = <E, R>(
+  compressed: Stream.Stream<Uint8Array, E, R>,
+  expectedSha256: string,
+  universe: TapeScope,
+) => readVerifiedEquityExecutionTape(compressed, { sha256: expectedSha256 }, universe)
 
 export type EquityExecutionTape = Effect.Success<ReturnType<typeof readEquityExecutionTape>>
 

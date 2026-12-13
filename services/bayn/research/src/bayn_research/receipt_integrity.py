@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
 from pathlib import Path
 
-EXPERIMENTS = Path(__file__).resolve().parents[2] / "experiments"
-STUDIES = EXPERIMENTS / "studies"
+from bayn_research.research_paths import ARCHIVED_RESEARCH_PATH, EXPERIMENTS_DIR, REPO_ROOT
+
+EXPERIMENTS = EXPERIMENTS_DIR
 
 ALLOWED_ROOT_ENTRIES = frozenset({"README.md", "cohort-registry.json", "ledger.jsonl", "studies"})
 STUDY_DIR_RE = re.compile(r"^alpha\d+[a-z]?$")
@@ -30,7 +32,7 @@ ALPHA14_AUXILIARY_NAMES = frozenset({"development-cpu.json", "knowledge-delta.js
 
 REPORT_BINDING = re.compile(
     r"\b(?:artifact_sha256|artifact (?:hash|digest))\s+"
-    r"(?:binds|hashes|is the sha-?256 of)\s+(?:the\s+)?(?:(?:checked-in|experiment|markdown)\s+)*report\b",
+    r"(?:binds|hashes|is the sha-?256 of)\s+(?:the\s+)?(?:(?:checked-in|archived|experiment|markdown)\s+)*report\b",
     re.IGNORECASE,
 )
 
@@ -135,8 +137,16 @@ def check_report_binding(payload: dict[str, object], report: Path) -> None:
 
 
 if __name__ == "__main__":
-    for receipt in receipt_paths():
-        try:
-            check_report_binding(read_receipt(receipt.read_bytes()), report_path_for_receipt(receipt))
-        except (ValueError, OSError) as error:
-            raise SystemExit(f"{receipt}: {error}") from error
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive-dir", type=Path, help="verify the records in a materialized private archive")
+    args = parser.parse_args()
+    if args.archive_dir is None:
+        checkout = REPO_ROOT / ARCHIVED_RESEARCH_PATH
+        if checkout.exists() and any(checkout.iterdir()):
+            raise SystemExit("Generated Bayn experiment records belong in the private artifact bucket")
+    else:
+        for receipt in receipt_paths(args.archive_dir):
+            try:
+                check_report_binding(read_receipt(receipt.read_bytes()), report_path_for_receipt(receipt))
+            except (ValueError, OSError) as error:
+                raise SystemExit(f"{receipt}: {error}") from error

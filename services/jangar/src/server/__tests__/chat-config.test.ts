@@ -3,6 +3,13 @@ import { describe, expect, it } from 'vitest'
 import { resolveChatConfig, resolveOpenWebUIRenderRuntime, validateChatConfig } from '~/server/chat-config'
 
 describe('chat-config', () => {
+  it('defaults to GPT-6.3 Astra without model overrides', () => {
+    const config = resolveChatConfig({})
+
+    expect(config.defaultModel).toBe('gpt-6.3-astra')
+    expect(config.models).toEqual(['gpt-6.3-astra'])
+  })
+
   it('normalizes model config and preserves the configured default model', () => {
     const config = resolveChatConfig({
       JANGAR_MODELS: 'alpha, beta',

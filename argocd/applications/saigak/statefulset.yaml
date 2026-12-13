@@ -85,15 +85,21 @@ spec:
               value: "-1"
             - name: OLLAMA_MAX_LOADED_MODELS
               value: "1"
-          livenessProbe:
-            exec:
-              command:
-                - ollama
-                - list
-            initialDelaySeconds: 30
-            periodSeconds: 30
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: 11434
+            periodSeconds: 15
             timeoutSeconds: 10
-            failureThreshold: 6
+            failureThreshold: 20
+          livenessProbe:
+            # The proxy checks the served vector even when Ollama itself accepts HTTP requests.
+            httpGet:
+              path: /readyz
+              port: 11434
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 4
           resources:
             requests:
               cpu: "4"
