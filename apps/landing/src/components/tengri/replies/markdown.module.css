@@ -59,9 +59,13 @@
   background: #ffffff12;
   color: #94c1ff;
 }
-.codeBlock pre {
-  line-height: 1.65;
+.codeBlock pre,
+.codeBlock pre code {
+  font-family: var(--font-geist-mono);
+  line-height: 18px;
   font-size: 13px;
+}
+.codeBlock pre {
   tab-size: 2;
   padding: 14px 16px;
   overflow: auto;
@@ -70,6 +74,14 @@
   font-variant-ligatures: none;
   scrollbar-width: thin;
   letter-spacing: 0;
+}
+li.task {
+  list-style: none;
+  margin-inline-start: -1.2rem;
+}
+.task input {
+  vertical-align: middle;
+  cursor: pointer;
 }
 .wrap {
   white-space: pre-wrap;

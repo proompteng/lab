@@ -133,7 +133,11 @@ function elements(children: ReactNode) {
 function textOf(children: ReactNode): string {
   return Children.toArray(children)
     .map((v) =>
-      isValidElement<{ children?: ReactNode; alt?: string }>(v) ? (v.props.alt ?? textOf(v.props.children)) : String(v),
+      isValidElement<{ children?: ReactNode; alt?: string }>(v)
+        ? (v.props.alt ?? textOf(v.props.children))
+        : typeof v === 'object'
+          ? ''
+          : String(v),
     )
     .join('')
 }
@@ -192,6 +196,7 @@ export const replyComponents: Components = {
   pre: Fenced,
   table: Table,
   a: InlineLink,
+  li: ({ className, children }) => <li className={className === 'task-list-item' ? s.task : className}>{children}</li>,
   input: ({ type, checked }) => (type === 'checkbox' ? <Task key={String(checked)} checked={!!checked} /> : null),
   p: ({ node, children }) => {
     const content = node?.children.filter(
@@ -207,7 +212,7 @@ export const replyComponents: Components = {
   },
   code: ({ children, className }) =>
     className === 'reply-math-inline' || className === 'reply-math-block' ? (
-      math(String(children), className === 'reply-math-block')
+      math(textOf(children), className === 'reply-math-block')
     ) : (
       <code className={className}>{children}</code>
     ),

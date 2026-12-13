@@ -362,6 +362,7 @@
 }
 .config pre,
 .reply .formula code {
+  font-family: var(--font-geist-mono);
   font-size: 12px;
   line-height: 1.6;
   white-space: pre-wrap;
