@@ -402,12 +402,38 @@ def test_bounded_gates_handle_ties_degenerate_arms_extreme_scales_and_ribbon_fal
         got_rib.numpy(), _reference_family_max_pvalues(ribbon_fam, draws=64, block=3, seed=0).numpy()
     )
 
-    # 4. Extreme magnitudes (subnormal-adjacent squares and overflowing squares) + forced non-u exact chunked path.
+    # 4. Extreme magnitudes: subnormal-adjacent squares, finite squares with overflowing total.square(),
+    #    boundary around sys.float_info.max / (4 * t), overflowing squares, and forced non-u exact chunked path.
     for scale_factor in (1e-150, 1e155):
         extreme = torch.from_numpy(np.stack([base, -base, base * 0.5])) * scale_factor
         ref_ext = _reference_family_max_pvalues(extreme, draws=60, block=5, seed=2)
         got_ext = family_max_pvalues(extreme, draws=60, block=5, seed=2)
         np.testing.assert_array_equal(got_ext.numpy(), ref_ext.numpy())
+
+    # Finite squares (~1e308) whose total.square() overflows float64 even when |u| < 0.95.
+    overflow_const = torch.full((2, 100), 1e153, dtype=torch.float64)
+    assert torch.isfinite(overflow_const.square().sum(1)).all()
+    ref_ovf = _reference_family_max_pvalues(overflow_const, draws=200, block=1, seed=0)
+    orig_chunk_bytes = intraday_gates._CHUNK_BYTES
+    for chunk_bytes in (orig_chunk_bytes, 1024):
+        monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", chunk_bytes)
+        np.testing.assert_array_equal(
+            family_max_pvalues(overflow_const, draws=200, block=1, seed=0).numpy(), ref_ovf.numpy()
+        )
+    monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", orig_chunk_bytes)
+    ovf_boot = circular_bootstrap(overflow_const[0], draws=120, block=1, seed=0)
+    assert ovf_boot == _reference_circular_bootstrap(overflow_const[0], draws=120, block=1, seed=0)
+
+    # Mixed-sign family with finite squares (~1e308) and straddling the upper safe-square guard.
+    raw_100 = rng.normal(0.0, 1.0, size=(4, 100))
+    unit_100 = torch.from_numpy(raw_100 / np.sqrt((raw_100**2).sum(axis=1, keepdims=True)))
+    max_sq = sys.float_info.max / (4 * 100)
+    for target_sq in (1e308, max_sq * 1.01, max_sq * 0.99):
+        scaled = unit_100 * math.sqrt(target_sq)
+        assert torch.isfinite(scaled.square().sum(1)).all()
+        ref_sc = _reference_family_max_pvalues(scaled, draws=150, block=1, seed=6)
+        got_sc = family_max_pvalues(scaled, draws=150, block=1, seed=6)
+        np.testing.assert_array_equal(got_sc.numpy(), ref_sc.numpy())
 
     monkeypatch.setattr(intraday_gates, "_U_FAST_MAX_BLOCKS", 2)
     monkeypatch.setattr(intraday_gates, "_CHUNK_BYTES", 512)

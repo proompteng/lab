@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 
@@ -305,9 +306,11 @@ def family_max_pvalues(family: torch.Tensor, *, draws: int = DRAWS, block: int =
     squares = r.square().sum(1)
     observed = _sharpe(r.sum(1), squares, t)
 
-    # Under fixed squares, Sharpe is strictly increasing in u = total / sqrt(t * squares) for |u| < _U_FAST_LIMIT.
+    # Under fixed squares, Sharpe is strictly increasing in u = total / sqrt(t * squares) for |u| < _U_FAST_LIMIT,
+    # provided total.square() <= t * squares cannot overflow float64 and squares * 1e-14 stays above subnormals.
+    max_square = sys.float_info.max / (4 * t)
     use_u_fast = blocks <= _U_FAST_MAX_BLOCKS and bool(
-        ((squares == 0) | ((squares >= 1e-280) & torch.isfinite(squares))).all().item()
+        ((squares == 0) | ((squares >= 1e-280) & (squares <= max_square))).all().item()
     )
     if use_u_fast:
         denom = squares.sqrt() * math.sqrt(t)
