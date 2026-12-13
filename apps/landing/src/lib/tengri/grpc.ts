@@ -1,3 +1,5 @@
+import type { DownloadPart } from './artifact-transfer'
+import { isDownloadPath } from './artifact-path'
 import { PlatformRequestError } from '@/lib/platform/http'
 import 'server-only'
 
@@ -469,6 +471,46 @@ async function readFileBytes(identity: PlatformIdentity, agentId: string, filePa
     contentType: stringValue(response.contentType, 'application/octet-stream'),
     revision,
   }
+}
+
+export async function readDownload(
+  identity: PlatformIdentity,
+  agentId: string,
+  filePath: string,
+  part: DownloadPart,
+  signal: AbortSignal,
+) {
+  if (!isDownloadPath(filePath)) throw new TengriUnavailableError('Choose a file in Downloads.', 400)
+  const response = await unary<{
+    path?: string
+    content?: Uint8Array
+    revision?: string
+    download?: { offset?: number; size?: number; version?: string }
+  }>(
+    'readFile',
+    { agentId, path: filePath, download: canonicalizeProto3Request({ ...part }) },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  const content = response.content ?? new Uint8Array()
+  const info = response.download
+  if (!info) throw new TengriUnavailableError('Resume the workspace with the latest guest to download files.', 409)
+  const size = Number(info.size ?? 0)
+  const version = info.version ?? ''
+  if (
+    response.path !== filePath ||
+    Number(info.offset ?? 0) !== part.offset ||
+    !Number.isSafeInteger(size) ||
+    size < part.offset ||
+    !/^[0-9a-f]{64}$/.test(version) ||
+    (part.version && part.version !== version) ||
+    content.length !== Math.min(part.length, size - part.offset) ||
+    response.revision !== createHash('sha256').update(content).digest('hex')
+  ) {
+    throw new TengriUnavailableError('The download could not be verified. Try again.', 409)
+  }
+  return { content, version, size }
 }
 
 export async function writeFile(

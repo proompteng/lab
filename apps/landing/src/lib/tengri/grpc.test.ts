@@ -498,6 +498,20 @@ beforeAll(async () => {
     },
     readFile(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
+      if (call.request.download) {
+        const data = Buffer.from('demo')
+        const part = call.request.download as { offset?: string; length: number }
+        const offset = Number(part.offset ?? 0)
+        const content = data.subarray(offset, offset + part.length)
+        return callback(null, {
+          path: call.request.path,
+          content,
+          revision: String(call.request.path).endsWith('damaged.bin')
+            ? 'd'.repeat(64)
+            : createHash('sha256').update(content).digest('hex'),
+          download: { offset, size: data.length, version: 'a'.repeat(64) },
+        })
+      }
       if (
         String(call.request.path).startsWith('/workspace/.tengri-attachments/') ||
         call.request.path === '/workspace/chart.png'
@@ -1362,6 +1376,25 @@ describe('Tengri gRPC BFF transport', () => {
       cleanupUnavailable = false
       removedAgent = false
     }
+  })
+
+  test('bounds browser downloads by path and verifies every chunk against the signed requested slice', async () => {
+    const path = '/workspace/Downloads/clip.mp4'
+    const read = (file: string, offset = 0, version?: string) =>
+      client.readDownload(identity, 'agent-test', file, { offset, length: 2, version }, new AbortController().signal)
+    const start = await read(path)
+    expect(Buffer.from(start.content).toString()).toBe('de')
+    expect(start.size).toBe(4)
+    expect(start.version).toBe('a'.repeat(64))
+    expect(Buffer.from((await read(path, 2, start.version)).content).toString()).toBe('mo')
+    expect(receivedRequest).toMatchObject({
+      agentId: 'agent-test',
+      path,
+      download: { length: 2, version: start.version },
+    })
+    await expectFailure(read(path, 2, '9'.repeat(64)), { status: 409 })
+    await expectFailure(read('/workspace/Downloads/damaged.bin'), { status: 409 })
+    await expectFailure(read('/workspace/Downloads/../private.txt'), { status: 400 })
   })
 
   test('serves only verified retained image attachments through the signed file contract', async () => {

@@ -2140,6 +2140,7 @@ async fn text_only_ready_dispatch_acquires_guest_once_validates_images_and_recon
             reads.fetch_add(1, Ordering::SeqCst);
             let content = stored_image.lock().unwrap().clone();
             Ok(proto::FileContent {
+                download: None,
                 revision: format!("{:x}", Sha256::digest(&content)),
                 content_type: "image/png".into(),
                 content,
