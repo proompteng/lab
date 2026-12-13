@@ -8,7 +8,6 @@ import type * as restate from '@restatedev/restate-sdk'
 import { SignJWT } from 'jose'
 
 import type { TokenReviewIdentity } from '../../../linear-mcp/identity'
-import type { CommandRunner } from '../../../runner/codex-app-server'
 import { STEERING_AUDIENCE } from '../../../steering/schema'
 import { createAgentRunReconciler } from '../../agents-controller/agent-run-reconciler'
 import { normalizeConditions } from '../../agents-controller/conditions'
@@ -26,6 +25,25 @@ import {
 import { createExecutionControllerHandler, DURABLE_EXECUTION_RECONCILE_PATH } from '../controller-http'
 import { createRemoteExecutionReconciler } from '../server'
 import { createAgentRunExecution, type AgentRunExecutionDecision, type AgentRunExecutionIdentity } from '../workflow'
+
+export type AcceptanceCommandOptions = {
+  cwd?: string
+  env?: Record<string, string>
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+export type AcceptanceCommandResult = {
+  exitCode: number
+  stdout: string
+  stderr: string
+}
+
+export type AcceptanceCommandRunner = (
+  command: string,
+  args: string[],
+  options?: AcceptanceCommandOptions,
+) => Promise<AcceptanceCommandResult>
 
 export const RUN_API_VERSION = 'agents.proompteng.ai/v1alpha1'
 export const ACCEPTANCE_NAMESPACE = 'agents'
@@ -1186,7 +1204,7 @@ export const createAcceptanceGitFixture = async () => {
   const initialSha = await commitFile(upstreamDir, 'README.md', '# acceptance baseline\n', 'baseline commit')
 
   const commands: string[][] = []
-  const runner: CommandRunner = async (command, args, opts) => {
+  const runner: AcceptanceCommandRunner = async (command, args, opts) => {
     commands.push([command, ...args])
     const result = runGitSync(args, opts?.cwd ?? rootDir, opts?.env)
     return { exitCode: result.status ?? 1, stdout: result.stdout, stderr: result.stderr }
