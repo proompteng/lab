@@ -15,11 +15,16 @@ EPOCH_NS = 1_796_826_600_000_000_000  # > 2**53; float64 loses ns precision
 INT64_MIN, INT64_MAX = np.iinfo(np.int64).min, np.iinfo(np.int64).max
 
 
-def _reference_match(rows, queries):
+def _collapse_rows(rows):
     by_ts: dict[int, set[tuple[int, int, int, int]]] = {}
     for ts, bp, ap, bs, a_s, scale in rows:
         by_ts.setdefault(ts, set()).add((bp, ap, bs * scale, a_s * scale))
-    uniq, out = sorted(by_ts), []
+    return by_ts, sorted(by_ts)
+
+
+def _reference_match(rows, queries):
+    by_ts, uniq = _collapse_rows(rows)
+    out = []
     for target, qty, max_age, limit in queries:
         pos = bisect.bisect_right(uniq, target) - 1
         if pos < 0:
@@ -42,6 +47,46 @@ def _reference_match(rows, queries):
             else:
                 out.append((MatchStatus.MATCHED, px, qts, age, avail))
     return out
+
+
+def _reference_match_first_after(rows, queries):
+    by_ts, uniq = _collapse_rows(rows)
+    out = []
+    for after, qty, deadline in queries:
+        if after >= deadline:
+            out.append((MatchStatus.MISSING, -1, -1, -1, 0))
+            continue
+        req = abs(qty)
+        pos = bisect.bisect_right(uniq, after)
+        hit = (MatchStatus.MISSING, -1, -1, -1, 0)
+        while pos < len(uniq) and uniq[pos] <= deadline:
+            qts = uniq[pos]
+            pos += 1
+            if len(by_ts[qts]) > 1:
+                continue
+            bp, ap, bsh, ash = next(iter(by_ts[qts]))
+            if bp <= 0 or ap <= bp or bsh <= 0 or ash <= 0:
+                continue
+            avail, px = (ash, ap) if qty > 0 else (bsh, bp)
+            if avail >= req:
+                hit = (MatchStatus.MATCHED, px, qts, qts - after, avail)
+                break
+        out.append(hit)
+    return out
+
+
+def _as_tuples(res):
+    return [
+        (MatchStatus(int(s)), p, qn, ag, av)
+        for s, p, qn, ag, av in zip(
+            res.status.tolist(),
+            res.price.tolist(),
+            res.quote_ns.tolist(),
+            res.age_ns.tolist(),
+            res.available_shares.tolist(),
+            strict=True,
+        )
+    ]
 
 
 def test_boundaries_signs_depth_limits_and_empty_book():
@@ -198,6 +243,25 @@ def test_ambiguity_permutations_and_pre_post_invariance():
         ("match", {"max_age_ns": np.array([2**64 - 1], dtype=">u8")}),
         ("match", {"limit_price": [0]}),
         ("match", {"limit_price": [100, 101]}),
+        ("first_after", {"after_ns": [10.0]}),
+        ("first_after", {"after_ns": [True]}),
+        ("first_after", {"after_ns": [-1]}),
+        ("first_after", {"after_ns": np.ma.array([10], mask=[True])}),
+        ("first_after", {"after_ns": np.array([np.datetime64("NaT")]).astype(np.int64)}),
+        ("first_after", {"after_ns": np.array([2**64 - 1], dtype=">u8")}),
+        ("first_after", {"after_ns": np.array([np.timedelta64(1, "ns")])}),
+        ("first_after", {"signed_shares": [0]}),
+        ("first_after", {"signed_shares": [INT64_MIN]}),
+        ("first_after", {"signed_shares": [1, 2]}),
+        ("first_after", {"signed_shares": np.array([2**64 - 1], dtype=">u8")}),
+        ("first_after", {"signed_shares": np.array([np.timedelta64(1, "ns")])}),
+        ("first_after", {"deadline_ns": -1}),
+        ("first_after", {"deadline_ns": False}),
+        ("first_after", {"deadline_ns": np.uint64(2**63)}),
+        ("first_after", {"deadline_ns": np.timedelta64(1, "ns")}),
+        ("first_after", {"deadline_ns": np.array([2**64 - 1], dtype=">u8")}),
+        ("first_after", {"deadline_ns": [10, 20]}),
+        ("first_after", {"deadline_ns": [-1]}),
     ],
 )
 def test_rejects_malformed_inputs(target, kwargs):
@@ -205,10 +269,130 @@ def test_rejects_malformed_inputs(target, kwargs):
         base = {"timestamp_ns": [10], "bid_price": [100], "ask_price": [102], "bid_size": [5], "ask_size": [5]}
         with pytest.raises(ValueError):
             TopOfBook.from_quotes(**(base | {"shares_per_unit": 1} | kwargs))
-    else:
+    elif target == "match":
         book = TopOfBook.from_quotes([10], [100], [102], [5], [5], shares_per_unit=1)
         with pytest.raises(ValueError):
             book.match(**({"target_ns": [10], "signed_shares": [1], "max_age_ns": 5, "limit_price": None} | kwargs))
+    else:
+        book = TopOfBook.from_quotes([10], [100], [102], [5], [5], shares_per_unit=1)
+        with pytest.raises(ValueError):
+            book.match_first_after(**({"after_ns": [10], "signed_shares": [1], "deadline_ns": 20} | kwargs))
+
+
+def test_match_first_after_skips_boundaries_mutation_and_int64_edges():
+    # Book containing exact-ts match, conflict, locked, crossed, zero-size, insufficient-size, valid, and post-cutoff.
+    rows = [
+        (EPOCH_NS, 10_000, 10_002, 5, 5, 100),  # == after_ns -> must skip
+        (EPOCH_NS + 1, 10_000, 10_002, 5, 5, 100),
+        (EPOCH_NS + 1, 10_000, 10_003, 5, 5, 100),  # conflict -> AMBIGUOUS, skip
+        (EPOCH_NS + 2, 10_002, 10_002, 5, 5, 100),  # locked -> skip
+        (EPOCH_NS + 3, 10_005, 10_004, 5, 5, 100),  # crossed -> skip
+        (EPOCH_NS + 4, 10_000, 10_002, 0, 5, 100),  # zero bid size -> skip
+        (EPOCH_NS + 5, 10_000, 10_002, 5, 0, 100),  # zero ask size -> skip
+        (EPOCH_NS + 6, 10_000, 10_002, 1, 4, 100),  # valid: bid=100, ask=400
+        (EPOCH_NS + 7, 10_001, 10_004, 3, 2, 100),  # valid: bid=300, ask=200
+        (EPOCH_NS + 8, 10_003, 10_006, 6, 6, 100),  # valid: bid=600, ask=600
+        (EPOCH_NS + 15, 10_010, 10_012, 9, 9, 100),  # after cutoff for deadline EPOCH_NS + 8
+    ]
+    ts, bp, ap, bs, a_s, sc = (list(c) for c in zip(*rows, strict=True))
+    book = TopOfBook.from_quotes(ts, bp, ap, bs, a_s, shares_per_unit=sc)
+
+    # Strict as-of match remains unchanged (does not recover or skip past ambiguous/invalid).
+    assert book.match([EPOCH_NS + 1, EPOCH_NS + 2], [100, -100], max_age_ns=5).status.tolist() == [
+        MatchStatus.AMBIGUOUS,
+        MatchStatus.INVALID,
+    ]
+
+    # Exact boundaries, both directions, ties, skips, after-cutoff requests, and scalar/vector deadlines.
+    after = [
+        EPOCH_NS,  # buy 400 -> exact depth tie at +6
+        EPOCH_NS,  # sell -300 -> skips +6 (bid 100), exact depth tie at +7
+        EPOCH_NS,  # buy 600 -> exact deadline tie at +8
+        EPOCH_NS,  # buy 601 -> skips all up to +8; +15 is past cutoff -> MISSING
+        EPOCH_NS + 8,  # after_ns == deadline_ns -> empty window -> MISSING
+        EPOCH_NS + 9,  # after_ns > deadline_ns -> empty window -> MISSING
+        EPOCH_NS + 7,  # sell -600 -> exact deadline tie at +8
+        EPOCH_NS + 8,  # buy 900 with deadline +14 -> +15 is after cutoff -> MISSING
+        EPOCH_NS + 8,  # buy 900 with deadline +15 -> exact boundary at +15
+    ]
+    qty = [400, -300, 600, 601, 100, -100, -600, 900, 900]
+    deadlines = [EPOCH_NS + 8] * 7 + [EPOCH_NS + 14, EPOCH_NS + 15]
+    res = book.match_first_after(after, qty, deadline_ns=deadlines)
+    assert _as_tuples(res) == [
+        (MatchStatus.MATCHED, 10_002, EPOCH_NS + 6, 6, 400),
+        (MatchStatus.MATCHED, 10_001, EPOCH_NS + 7, 7, 300),
+        (MatchStatus.MATCHED, 10_006, EPOCH_NS + 8, 8, 600),
+        (MatchStatus.MISSING, -1, -1, -1, 0),
+        (MatchStatus.MISSING, -1, -1, -1, 0),
+        (MatchStatus.MISSING, -1, -1, -1, 0),
+        (MatchStatus.MATCHED, 10_003, EPOCH_NS + 8, 1, 600),
+        (MatchStatus.MISSING, -1, -1, -1, 0),
+        (MatchStatus.MATCHED, 10_012, EPOCH_NS + 15, 7, 900),
+    ]
+    assert res.matched.tolist() == [True, True, True, False, False, False, True, False, True]
+
+    # Scalar deadline_ns + cutoff/pre-window invariance + permutation invariance of conflicting rows.
+    scalar_res = book.match_first_after(after[:7], qty[:7], deadline_ns=EPOCH_NS + 8)
+    assert _as_tuples(scalar_res) == _as_tuples(res)[:7]
+    for perm in itertools.permutations(rows[1:3]):
+        p_rows = [rows[0], *perm, *rows[3:], (EPOCH_NS + 9, 9_000, 9_001, 999, 999, 100)]
+        p_ts, p_bp, p_ap, p_bs, p_as, p_sc = (list(c) for c in zip(*p_rows, strict=True))
+        p_book = TopOfBook.from_quotes(p_ts, p_bp, p_ap, p_bs, p_as, shares_per_unit=p_sc)
+        assert _as_tuples(p_book.match_first_after(after[:7], qty[:7], deadline_ns=EPOCH_NS + 8)) == _as_tuples(res)[:7]
+
+    # Empty book, all-invalid book, empty queries, non-native byte order, INT64_MAX edges.
+    empty = TopOfBook.from_quotes([], [], [], [], [], shares_per_unit=1)
+    assert _as_tuples(empty.match_first_after([0], [1], deadline_ns=10)) == [(MatchStatus.MISSING, -1, -1, -1, 0)]
+    all_bad = TopOfBook.from_quotes(
+        [5, 5, 6], [100, 100, 105], [102, 103, 104], [5, 5, 5], [5, 5, 5], shares_per_unit=1
+    )
+    assert _as_tuples(all_bad.match_first_after([0], [1], deadline_ns=10)) == [(MatchStatus.MISSING, -1, -1, -1, 0)]
+    assert _as_tuples(book.match_first_after([], [], deadline_ns=10)) == []
+    assert _as_tuples(book.match_first_after([], [], deadline_ns=[])) == []
+
+    be = book.match_first_after(
+        np.array([EPOCH_NS, EPOCH_NS], dtype=">u8"),
+        np.array([400, -300], dtype=">i8"),
+        deadline_ns=np.array([EPOCH_NS + 8, EPOCH_NS + 8], dtype=">u8"),
+    )
+    assert _as_tuples(be) == _as_tuples(res)[:2]
+
+    edge_book = TopOfBook.from_quotes(
+        [0, INT64_MAX], [100, 200], [101, 201], [INT64_MAX, INT64_MAX], [INT64_MAX, INT64_MAX], shares_per_unit=1
+    )
+    edge_res = edge_book.match_first_after(
+        [0, 0, INT64_MAX], [INT64_MAX, -INT64_MAX, 1], deadline_ns=[INT64_MAX, 0, INT64_MAX]
+    )
+    assert _as_tuples(edge_res) == [
+        (MatchStatus.MATCHED, 201, INT64_MAX, INT64_MAX, INT64_MAX),
+        (MatchStatus.MISSING, -1, -1, -1, 0),
+        (MatchStatus.MISSING, -1, -1, -1, 0),
+    ]
+
+    # Caller mutation safety: quote buffers, query buffers (including read-only), and returned arrays.
+    q_ts = np.array([10, 20, 30], dtype=np.int64)
+    q_bp = np.array([100, 101, 102], dtype=np.int64)
+    q_ap = np.array([102, 103, 104], dtype=np.int64)
+    q_bs = np.array([1, 2, 5], dtype=np.int64)
+    q_as = np.array([1, 5, 2], dtype=np.int64)
+    snap = TopOfBook.from_quotes(q_ts, q_bp, q_ap, q_bs, q_as, shares_per_unit=1)
+    q_ts[:], q_bp[:], q_ap[:], q_bs[:], q_as[:] = 0, 200, 99, 0, 0
+
+    in_after = np.array([10, 10], dtype=np.int64)
+    in_qty = np.array([5, -5], dtype=np.int64)
+    in_dead = np.array([30, 30], dtype=np.int64)
+    in_after.setflags(write=False)
+    in_qty.setflags(write=False)
+    in_dead.setflags(write=False)
+    first = snap.match_first_after(in_after, in_qty, deadline_ns=in_dead)
+    expected = [
+        (MatchStatus.MATCHED, 103, 20, 10, 5),
+        (MatchStatus.MATCHED, 102, 30, 20, 5),
+    ]
+    assert _as_tuples(first) == expected
+    first.price[:] = 0
+    first.quote_ns[:] = 0
+    assert _as_tuples(snap.match_first_after(in_after, in_qty, deadline_ns=in_dead)) == expected
 
 
 def test_randomized_parity_explicit_kwargs_fills_and_colab(tmp_path):
@@ -216,41 +400,89 @@ def test_randomized_parity_explicit_kwargs_fills_and_colab(tmp_path):
         TopOfBook.from_quotes([10], [100], [101], [5], [5])  # type: ignore[call-arg]
     with pytest.raises(TypeError, match="max_age_ns"):
         TopOfBook.from_quotes([10], [100], [101], [5], [5], shares_per_unit=1).match([10], [1])  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="deadline_ns"):
+        TopOfBook.from_quotes([10], [100], [101], [5], [5], shares_per_unit=1).match_first_after([10], [1])  # type: ignore[call-arg]
 
     rng = np.random.default_rng(20261213)
-    for trial in range(25):
-        n, m = int(rng.integers(0, 60)), int(rng.integers(0, 80))
-        ts = EPOCH_NS + rng.integers(0, 25, size=n, dtype=np.int64)
+    for trial in range(30):
+        n = trial + 1 if trial < 10 else int(rng.integers(0, 70))
+        m = int(rng.integers(0, 140))
+        ts = EPOCH_NS + rng.integers(0, max(1, n // 2 + 10), size=n, dtype=np.int64)
         bp, ap = (rng.choice([-1, 0, 999, 1000, 1001, 1002], size=n).astype(np.int64) for _ in range(2))
-        bs, a_s = (rng.choice([-1, 0, 1, 2, 5, 10], size=n).astype(np.int64) for _ in range(2))
+        bs, a_s = (rng.choice([-1, 0, 1, 2, 5, 10, 25, 50], size=n).astype(np.int64) for _ in range(2))
         scale = int(rng.choice([1, 10, 100])) if trial % 2 == 0 else rng.choice([1, 10, 100], size=n).astype(np.int64)
-        targets = EPOCH_NS + rng.integers(-3, 32, size=m, dtype=np.int64)
-        qty = rng.choice([-500, -100, -10, -1, 1, 10, 100, 500], size=m).astype(np.int64)
+        targets = EPOCH_NS + rng.integers(-3, max(8, n // 2 + 16), size=m, dtype=np.int64)
+        if trial % 3 == 0:
+            # Repeated sizes (exercises grouped path)
+            qty = rng.choice([-500, -100, 100, 500], size=m).astype(np.int64)
+        else:
+            # Varying sizes (exercises binary max-tree + mixed path)
+            signs = rng.choice([-1, 1], size=m).astype(np.int64)
+            qty = signs * rng.integers(1, 6000, size=m, dtype=np.int64)
         max_age = int(rng.integers(0, 8)) if trial % 3 == 0 else rng.integers(0, 8, size=m).astype(np.int64)
         limits = rng.choice([999, 1000, 1001, 1002], size=m).astype(np.int64) if trial % 2 else None
-
-        got = TopOfBook.from_quotes(ts, bp, ap, bs, a_s, shares_per_unit=scale).match(
-            targets, qty, max_age_ns=max_age, limit_price=limits
+        deadlines = (
+            int(EPOCH_NS + rng.integers(0, max(5, n // 2 + 12)))
+            if trial % 3 == 0
+            else (targets + rng.integers(-2, 12, size=m, dtype=np.int64))
         )
+
+        book = TopOfBook.from_quotes(ts, bp, ap, bs, a_s, shares_per_unit=scale)
+        got = book.match(targets, qty, max_age_ns=max_age, limit_price=limits)
+        got_after = book.match_first_after(targets, qty, deadline_ns=deadlines)
+
         scales = [scale] * n if isinstance(scale, int) else scale.tolist()
         max_ages = [max_age] * m if isinstance(max_age, int) else max_age.tolist()
         lim_list = limits.tolist() if limits is not None else [None] * m
-        ref = _reference_match(
-            list(zip(ts.tolist(), bp.tolist(), ap.tolist(), bs.tolist(), a_s.tolist(), scales, strict=True)),
-            list(zip(targets.tolist(), qty.tolist(), max_ages, lim_list, strict=True)),
+        dead_list = [deadlines] * m if isinstance(deadlines, int) else deadlines.tolist()
+        rows = list(zip(ts.tolist(), bp.tolist(), ap.tolist(), bs.tolist(), a_s.tolist(), scales, strict=True))
+        ref = _reference_match(rows, list(zip(targets.tolist(), qty.tolist(), max_ages, lim_list, strict=True)))
+        ref_after = _reference_match_first_after(
+            rows, list(zip(targets.tolist(), qty.tolist(), dead_list, strict=True))
         )
-        actual = [
-            (MatchStatus(int(s)), p, qn, ag, av)
-            for s, p, qn, ag, av in zip(
-                got.status.tolist(),
-                got.price.tolist(),
-                got.quote_ns.tolist(),
-                got.age_ns.tolist(),
-                got.available_shares.tolist(),
-                strict=True,
-            )
+        assert _as_tuples(got) == ref
+        assert _as_tuples(got_after) == ref_after
+
+        # Query-order invariance for match_first_after
+        if m > 1:
+            perm = rng.permutation(m)
+            p_dead = deadlines if isinstance(deadlines, int) else deadlines[perm]
+            p_after = book.match_first_after(targets[perm], qty[perm], deadline_ns=p_dead)
+            assert _as_tuples(p_after) == [ref_after[int(i)] for i in perm]
+
+    # Exercise the general max-tree path (>8 distinct sizes/side) on an odd-length book with skipped crossed quotes.
+    n_mix = 131
+    mix_ts = EPOCH_NS + np.arange(n_mix, dtype=np.int64) * 10
+    mix_bp = np.where(np.arange(n_mix) % 11 == 0, 1005, 1000).astype(np.int64)
+    mix_ap = np.full(n_mix, 1002, dtype=np.int64)  # crossed every 11th row
+    mix_bs = rng.integers(1, 500, size=n_mix, dtype=np.int64)
+    mix_as = rng.integers(1, 500, size=n_mix, dtype=np.int64)
+    mix_book = TopOfBook.from_quotes(mix_ts, mix_bp, mix_ap, mix_bs, mix_as, shares_per_unit=1)
+    mix_after = EPOCH_NS + rng.integers(-20, n_mix * 10, size=240, dtype=np.int64)
+    mix_dead = mix_after + rng.integers(0, 400, size=240, dtype=np.int64)
+    mix_qty = np.concatenate(
+        [
+            np.full(90, 450, dtype=np.int64),
+            np.full(90, -450, dtype=np.int64),
+            np.arange(350, 380, dtype=np.int64),
+            -np.arange(350, 380, dtype=np.int64),
         ]
-        assert actual == ref
+    )
+    mix_rows = list(
+        zip(
+            mix_ts.tolist(),
+            mix_bp.tolist(),
+            mix_ap.tolist(),
+            mix_bs.tolist(),
+            mix_as.tolist(),
+            [1] * n_mix,
+            strict=True,
+        )
+    )
+    mix_ref = _reference_match_first_after(
+        mix_rows, list(zip(mix_after.tolist(), mix_qty.tolist(), mix_dead.tolist(), strict=True))
+    )
+    assert _as_tuples(mix_book.match_first_after(mix_after, mix_qty, deadline_ns=mix_dead)) == mix_ref
 
     script = tmp_path / "study.py"
     script.write_text("from bayn_research.intraday.quotes import TopOfBook\n", encoding="utf-8")
@@ -295,3 +527,18 @@ def test_randomized_parity_explicit_kwargs_fills_and_colab(tmp_path):
     ev = _score(res.price[ok], signed[ok], [1, 2])
     assert ev.total_round_trips == 1 and isinstance(ev.net_returns[2], torch.Tensor)
     assert ev.net_returns[2].tolist() == pytest.approx([0.001 - 0.401 * 2 / 20_000])
+
+    # Unfilled match_first_after rows also fail closed in evaluate_fills; matched rows score cleanly.
+    after_res = book.match_first_after(
+        [EPOCH_NS - 1, EPOCH_NS + 59_000_000_000, EPOCH_NS + 119_000_000_000],
+        signed,
+        deadline_ns=EPOCH_NS + 125_000_000_000,
+    )
+    with pytest.raises(ValueError, match="positive fill prices"):
+        _score(after_res.price, signed, [1, 2, 3])
+    ok_after = after_res.matched
+    assert ok_after.tolist() == [True, True, False]
+    ev_after = _score(after_res.price[ok_after], signed[ok_after], [1, 2])
+    assert ev_after.total_round_trips == 1 and ev_after.net_returns[2].tolist() == pytest.approx(
+        ev.net_returns[2].tolist()
+    )
