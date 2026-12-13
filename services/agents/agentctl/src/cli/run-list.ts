@@ -27,7 +27,7 @@ export const selectorOption = Flag.optional(
 
 export const runFilters = {
   agent: Flag.optional(
-    Flag.String('agent').pipe(Flag.withDescription('Filter by Agent name (e.g. codex-agent, google-agent).')),
+    Flag.String('agent').pipe(Flag.withDescription('Filter by Agent name (e.g. codex-agent, agy-ultra).')),
   ),
   phase: Flag.optional(Flag.String('phase').pipe(Flag.withDescription('Filter by AgentRun CR phase.'))),
   runtime: Flag.optional(Flag.String('runtime').pipe(Flag.withDescription('Filter by AgentRun runtime type.'))),

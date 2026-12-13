@@ -79,6 +79,3 @@ subjects:
   - kind: ServiceAccount
     name: codex-auto-ontology-runner
     namespace: agents
-  - kind: ServiceAccount
-    name: google-triage-runner
-    namespace: agents

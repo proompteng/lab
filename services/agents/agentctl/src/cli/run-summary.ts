@@ -244,7 +244,7 @@ export const parseRunLogs = (logs: string, status?: unknown, knownToken?: string
       } else {
         const isAgyRun =
           asString(terminal?.adapter) === 'agy-cli' ||
-          asString(terminal?.provider) === 'google' ||
+          asString(terminal?.provider) === 'agy-ultra' ||
           agyModel !== null ||
           agyResult !== null
         if (isAgyRun && candidates.length > 1) {
