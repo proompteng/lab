@@ -122,6 +122,17 @@ const containsPaidSettingsKey = (value: unknown, seen = new Set<unknown>()): boo
 const MAX_RESULT_RESPONSE_CHARS = 64_000
 const MAX_STDERR_CHARS = 8_192
 
+export const MAX_AGY_QUOTA_RESET_MS = 60 * 60 * 1000
+export const DEFAULT_AGY_QUOTA_RESET_BUFFER_MS = 5_000
+const MAX_AGY_QUOTA_RECOVERIES = 1
+
+const AGY_SUBSCRIPTION_QUOTA_PREFIX = 'Individual quota reached.'
+const AGY_SUBSCRIPTION_QUOTA_ERROR_RE =
+  /^Individual quota reached\.(?: Please upgrade your subscription to increase your limits\.)? Resets in ((?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?)\.?$/
+const AGY_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/
+const AGY_QUOTA_CONTINUATION_PROMPT =
+  'The previous turn stopped because subscription quota was reached, and the quota window has now reset. Continue the existing task in this same workspace from your current state. Inspect the workspace and conversation history before acting, do not redo completed changes, and do not replay already-completed external actions.'
+
 const AGY_TRUNCATION_PLAIN_PREFIX =
   "The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\n"
 const AGY_TRUNCATION_FILE_PREFIX =
@@ -172,6 +183,14 @@ export type RunAgyCliAdapterOptions = {
   sigkillGraceMs?: number
   steeringTransport?: SteeringTransport
   steeringPollIntervalMs?: number
+  quotaResetBufferMs?: number
+  maxQuotaResetMs?: number
+  waitForQuotaReset?: (waitMs: number, signal?: AbortSignal) => Promise<void>
+}
+
+export type AgySubscriptionQuotaReset = {
+  resetMs: number
+  resetText: string
 }
 
 type StagedCredentials = {
@@ -182,10 +201,77 @@ type StagedCredentials = {
 
 type AgyStreamResult = {
   conversationId?: string
+  resultConversationId?: string
   status?: string
   response?: string
   error?: string
   usage?: Record<string, unknown>
+  finishedReason?: string
+}
+
+export const isAgySubscriptionQuotaError = (error: string | undefined): boolean => {
+  if (typeof error !== 'string' || error.includes('\n') || error.includes('\r')) return false
+  return error.trim().startsWith(AGY_SUBSCRIPTION_QUOTA_PREFIX)
+}
+
+export const isValidAgyConversationId = (value: string | undefined | null): value is string =>
+  typeof value === 'string' && AGY_CONVERSATION_ID_RE.test(value)
+
+const parseQuotaDurationComponent = (raw: string | undefined, maxExclusive?: number): number | null => {
+  if (raw === undefined) return 0
+  if (!/^\d{1,4}$/.test(raw)) return null
+  if (raw.length > 2 && raw.startsWith('0')) return null
+  const parsed = Number(raw)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null
+  if (maxExclusive !== undefined && parsed >= maxExclusive) return null
+  return parsed
+}
+
+export const parseAgySubscriptionQuotaReset = (
+  error: string | undefined,
+  maxResetMs = MAX_AGY_QUOTA_RESET_MS,
+): AgySubscriptionQuotaReset | null => {
+  if (typeof error !== 'string' || error.includes('\n') || error.includes('\r')) return null
+  if (!Number.isFinite(maxResetMs) || maxResetMs <= 0) return null
+  const trimmed = error.trim()
+  const match = AGY_SUBSCRIPTION_QUOTA_ERROR_RE.exec(trimmed)
+  if (!match) return null
+  const [, resetText, rawHours, rawMinutes, rawSeconds] = match
+  if (!resetText) return null
+  const hours = parseQuotaDurationComponent(rawHours)
+  const minutes = parseQuotaDurationComponent(rawMinutes, rawHours !== undefined ? 60 : undefined)
+  const seconds = parseQuotaDurationComponent(
+    rawSeconds,
+    rawHours !== undefined || rawMinutes !== undefined ? 60 : undefined,
+  )
+  if (hours === null || minutes === null || seconds === null) return null
+  const totalSeconds = hours * 3600 + minutes * 60 + seconds
+  if (!Number.isSafeInteger(totalSeconds) || totalSeconds <= 0) return null
+  const resetMs = totalSeconds * 1000
+  if (!Number.isSafeInteger(resetMs) || resetMs <= 0 || resetMs > maxResetMs) return null
+  return { resetMs, resetText }
+}
+
+const waitForQuotaResetDelay = (waitMs: number, signal?: AbortSignal): Promise<void> =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('aborted'))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, waitMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+
+const buildQuotaResetContinuationPrompt = (directives: Parameters<typeof steeringPrompt>[0]): string => {
+  const steeringText = steeringPrompt(directives)
+  return steeringText ? `${AGY_QUOTA_CONTINUATION_PROMPT}\n\n${steeringText}` : AGY_QUOTA_CONTINUATION_PROMPT
 }
 
 const nonEmptyString = (value: unknown): string | null => {
@@ -673,6 +759,37 @@ export const runAgyCliAdapter = async (
       exitCode = 130
       throw new Error('agent runner cancelled before launching agy')
     }
+
+    const maxQuotaResetMs =
+      options.maxQuotaResetMs !== undefined && Number.isFinite(options.maxQuotaResetMs) && options.maxQuotaResetMs > 0
+        ? Math.min(Math.trunc(options.maxQuotaResetMs), MAX_AGY_QUOTA_RESET_MS)
+        : MAX_AGY_QUOTA_RESET_MS
+    const quotaResetBufferMs =
+      options.quotaResetBufferMs !== undefined &&
+      Number.isFinite(options.quotaResetBufferMs) &&
+      options.quotaResetBufferMs >= 0
+        ? Math.trunc(options.quotaResetBufferMs)
+        : DEFAULT_AGY_QUOTA_RESET_BUFFER_MS
+    const waitForQuotaReset = options.waitForQuotaReset ?? waitForQuotaResetDelay
+    const runLabels = baseEnv.AGENT_RUN_NAME
+      ? { agent_run: redactCredentials(baseEnv.AGENT_RUN_NAME), provider: redactCredentials(spec.provider) }
+      : {}
+    const writeQuotaEvent = (event: Record<string, unknown>) => {
+      write(
+        `${stringifyRunnerOutput({
+          ts: now().toISOString(),
+          component: 'agent-runner',
+          ...runLabels,
+          event,
+        })}\n`,
+      )
+    }
+
+    const initialThreadId = nonEmptyString(adapter.threadId) ?? undefined
+    let ownedConversationId = initialThreadId && isValidAgyConversationId(initialThreadId) ? initialThreadId : undefined
+    let ownedConversationIdInvalid = initialThreadId !== undefined && !isValidAgyConversationId(initialThreadId)
+    let ownedConversationIdConflict = false
+
     const runTurn = async (
       turnNumber: number,
       nextPrompt: string,
@@ -685,12 +802,43 @@ export const runAgyCliAdapter = async (
       const turnStarted = performance.now()
       let started = false
       const streamState: { terminalResult: AgyStreamResult | null } = { terminalResult: null }
+      let resultEventCount = 0
+      let turnConversationId = ownedConversationId
+      let hasEstablishedPrimaryId = Boolean(ownedConversationId)
+      let conversationIdInvalid = ownedConversationIdInvalid
+      let conversationIdConflict = ownedConversationIdConflict
       let stderrTail = ''
       let stdoutBuffer = ''
       let stderrBuffer = ''
       const startedSteps = new Set<string>()
       const finishedSteps = new Set<string>()
       const sigkillGraceMs = options.sigkillGraceMs ?? RUNNER_PROCESS_TERM_GRACE_MS
+
+      const establishPrimaryConversationId = (candidate: string | null) => {
+        if (!candidate) return
+        if (!isValidAgyConversationId(candidate)) {
+          conversationIdInvalid = true
+          return
+        }
+        if (turnConversationId && turnConversationId !== candidate) {
+          conversationIdConflict = true
+          return
+        }
+        turnConversationId = candidate
+        hasEstablishedPrimaryId = true
+      }
+
+      const confirmTerminalConversationId = (candidate: string | null) => {
+        if (!candidate) return
+        if (!isValidAgyConversationId(candidate)) {
+          conversationIdInvalid = true
+          return
+        }
+        if (!hasEstablishedPrimaryId || !turnConversationId) return
+        if (turnConversationId !== candidate) {
+          conversationIdConflict = true
+        }
+      }
 
       const turnId = `turn-${turnNumber}`
       const startReported = () => {
@@ -729,7 +877,10 @@ export const runAgyCliAdapter = async (
         const eventType = asString(parsed.event)
         if (eventType === 'init') {
           const initConversationId = nonEmptyString(parsed.conversation_id)
-          if (initConversationId) conversationId = initConversationId
+          if (initConversationId) {
+            conversationId = initConversationId
+            establishPrimaryConversationId(initConversationId)
+          }
           startReported()
           return
         }
@@ -737,7 +888,10 @@ export const runAgyCliAdapter = async (
         if (eventType === 'step_update' && isRecord(parsed.step_update)) {
           const step = parsed.step_update
           const stepConversationId = nonEmptyString(step.conversation_id)
-          if (stepConversationId && !conversationId) conversationId = stepConversationId
+          if (stepConversationId) {
+            if (!conversationId) conversationId = stepConversationId
+            if (!step.subagent_info) establishPrimaryConversationId(stepConversationId)
+          }
           startReported()
           const stepType = asString(step.step_type)
           const state = asString(step.state)
@@ -850,15 +1004,23 @@ export const runAgyCliAdapter = async (
         }
 
         if (eventType === 'result' && isRecord(parsed.result)) {
+          resultEventCount += 1
           const res = parsed.result
+          const topConversationId = nonEmptyString(parsed.conversation_id)
           const resConversationId = nonEmptyString(res.conversation_id)
-          if (resConversationId) conversationId = resConversationId
+          if (topConversationId) confirmTerminalConversationId(topConversationId)
+          if (resConversationId) {
+            conversationId = resConversationId
+            confirmTerminalConversationId(resConversationId)
+          }
           const result: AgyStreamResult = {
             conversationId: resConversationId ?? conversationId,
+            resultConversationId: resConversationId ?? undefined,
             status: nonEmptyString(res.status) ?? undefined,
             response: asString(res.response) ?? undefined,
             error: nonEmptyString(res.error) ?? undefined,
             usage: isRecord(res.usage) ? res.usage : undefined,
+            finishedReason: nonEmptyString(res.finished_reason) ?? undefined,
           }
           streamState.terminalResult = result
           if (result.status === 'SUCCESS') startReported()
@@ -990,8 +1152,65 @@ export const runAgyCliAdapter = async (
         })
       })
 
+      let unfinishedToolStepCount = 0
+      for (const stepId of startedSteps) {
+        if (!finishedSteps.has(stepId)) unfinishedToolStepCount += 1
+      }
+
       if (!started) steering?.settle(directives, 'rejected', 'Follow-up session did not start')
-      return { ...childResult, interrupted, terminalResult: streamState.terminalResult, stderrTail }
+      return {
+        ...childResult,
+        interrupted,
+        started,
+        terminalResult: streamState.terminalResult,
+        resultEventCount,
+        ownedConversationId:
+          !conversationIdInvalid && !conversationIdConflict && hasEstablishedPrimaryId ? turnConversationId : undefined,
+        conversationIdInvalid,
+        conversationIdConflict,
+        unfinishedToolStepCount,
+        stderrTail,
+      }
+    }
+
+    const evaluateQuotaRecovery = (
+      result: Awaited<ReturnType<typeof runTurn>>,
+      quotaRecoveriesUsed: number,
+    ):
+      | { eligible: true; reset: AgySubscriptionQuotaReset; conversationId: string }
+      | { eligible: false; reason: string } => {
+      if (adcAuth) return { eligible: false, reason: 'adc_auth_enabled' }
+      if (quotaRecoveriesUsed >= MAX_AGY_QUOTA_RECOVERIES) {
+        return { eligible: false, reason: 'quota_retry_limit_reached' }
+      }
+      if (
+        result.signal !== null ||
+        (result.code !== 0 && result.code !== 1) ||
+        result.terminalResult?.finishedReason === 'print_timeout' ||
+        result.terminalResult?.finishedReason === 'interrupted'
+      ) {
+        return { eligible: false, reason: 'non_recoverable_exit' }
+      }
+      if (!result.started) return { eligible: false, reason: 'session_not_started' }
+      if (result.resultEventCount !== 1) return { eligible: false, reason: 'ambiguous_terminal_result' }
+      if (result.conversationIdInvalid) return { eligible: false, reason: 'invalid_owned_thread' }
+      if (result.conversationIdConflict) return { eligible: false, reason: 'thread_id_mismatch' }
+      const resultConversationId = result.terminalResult?.resultConversationId
+      if (
+        !result.ownedConversationId ||
+        !resultConversationId ||
+        resultConversationId !== result.ownedConversationId ||
+        !isValidAgyConversationId(resultConversationId)
+      ) {
+        return { eligible: false, reason: 'missing_owned_thread' }
+      }
+      if (result.unfinishedToolStepCount > 0) return { eligible: false, reason: 'unfinished_tool_steps' }
+      const reset = parseAgySubscriptionQuotaReset(result.terminalResult?.error, maxQuotaResetMs)
+      if (!reset) {
+        const unbounded = parseAgySubscriptionQuotaReset(result.terminalResult?.error, Number.MAX_SAFE_INTEGER)
+        return { eligible: false, reason: unbounded ? 'reset_exceeds_max' : 'invalid_or_missing_reset' }
+      }
+      return { eligible: true, reset, conversationId: resultConversationId }
     }
 
     steering?.start()
@@ -1001,7 +1220,8 @@ export const runAgyCliAdapter = async (
 
 ${steeringPrompt(directives)}`
       : effectivePrompt
-    let resume = nonEmptyString(adapter.threadId) ?? undefined
+    let resume = initialThreadId
+    let quotaRecoveriesUsed = 0
     for (let turnNumber = 1; ; turnNumber++) {
       options.abortSignal?.throwIfAborted()
       const result = await runTurn(turnNumber, nextPrompt, resume, directives).catch((error: unknown) => {
@@ -1010,6 +1230,11 @@ ${steeringPrompt(directives)}`
       })
       exitCode = result.code
       exitSignal = result.signal
+      if (result.conversationIdInvalid) ownedConversationIdInvalid = true
+      if (result.conversationIdConflict) ownedConversationIdConflict = true
+      if (!ownedConversationIdInvalid && !ownedConversationIdConflict && result.ownedConversationId) {
+        ownedConversationId = result.ownedConversationId
+      }
       if (result.interrupted && !result.terminalResult) {
         telemetry?.observe({
           method: 'turn/completed',
@@ -1020,7 +1245,104 @@ ${steeringPrompt(directives)}`
           },
         })
       }
-      directives = (await steering?.boundary()) ?? []
+      const terminalResult = result.terminalResult
+      if (terminalResult?.status === 'ERROR' && isAgySubscriptionQuotaError(terminalResult.error)) {
+        if (options.abortSignal?.aborted) {
+          steering?.seal()
+          exitCode = 130
+          throw new Error(`agy-cli cancelled${exitSignal ? ` (${exitSignal})` : ''}`)
+        }
+        const decision = evaluateQuotaRecovery(result, quotaRecoveriesUsed)
+        if (!decision.eligible) {
+          writeQuotaEvent({
+            type: 'quota_reset_wait_skipped',
+            adapter: 'agy-cli',
+            threadId: result.ownedConversationId ?? conversationId ?? null,
+            turnId: `turn-${turnNumber}`,
+            reason: decision.reason,
+          })
+          steering?.seal()
+          exitCode = exitCode || 1
+          throw new Error(terminalResult.error)
+        }
+        const waitStartedAtMs = now().getTime()
+        const waitMs = Math.min(decision.reset.resetMs + quotaResetBufferMs, maxQuotaResetMs)
+        const resumeAtMs = waitStartedAtMs + waitMs
+        const attempt = quotaRecoveriesUsed + 1
+        telemetry?.observe({
+          method: 'account/rateLimits/updated',
+          params: {
+            threadId: decision.conversationId,
+            turnId: `turn-${turnNumber}`,
+            rateLimits: {
+              limitId: 'agy-subscription',
+              limitName: 'Individual quota',
+              primary: {
+                usedPercent: 100,
+                windowDurationMins: null,
+                resetsAt: Math.max(0, Math.ceil(resumeAtMs / 1000)),
+              },
+              secondary: null,
+            },
+          },
+        })
+        writeQuotaEvent({
+          type: 'quota_reset_wait_queued',
+          adapter: 'agy-cli',
+          threadId: decision.conversationId,
+          turnId: `turn-${turnNumber}`,
+          attempt,
+          maxAttempts: MAX_AGY_QUOTA_RECOVERIES,
+          resetText: decision.reset.resetText,
+          resetMs: decision.reset.resetMs,
+          waitMs,
+          resumeAt: new Date(resumeAtMs).toISOString(),
+        })
+        const abortQuotaWait = (): never => {
+          writeQuotaEvent({
+            type: 'quota_reset_wait_cancelled',
+            adapter: 'agy-cli',
+            threadId: decision.conversationId,
+            turnId: `turn-${turnNumber}`,
+            attempt,
+            waitedMs: Math.max(0, now().getTime() - waitStartedAtMs),
+            reason: 'aborted',
+          })
+          steering?.seal()
+          exitCode = 130
+          throw new Error('agy-cli cancelled while waiting for subscription quota reset')
+        }
+        void telemetry?.flush()
+        try {
+          await waitForQuotaReset(waitMs, options.abortSignal)
+        } catch (waitError) {
+          if (options.abortSignal?.aborted) abortQuotaWait()
+          throw waitError
+        }
+        if (options.abortSignal?.aborted) abortQuotaWait()
+        const waitFinishedAtMs = now().getTime()
+        directives = (await steering?.boundary()) ?? []
+        if (options.abortSignal?.aborted) {
+          steering?.seal()
+          exitCode = 130
+          throw new Error('agy-cli cancelled while waiting for subscription quota reset')
+        }
+        quotaRecoveriesUsed = attempt
+        writeQuotaEvent({
+          type: 'quota_reset_continuation_started',
+          adapter: 'agy-cli',
+          threadId: decision.conversationId,
+          previousTurnId: `turn-${turnNumber}`,
+          turnId: `turn-${turnNumber + 1}`,
+          attempt,
+          waitedMs: Math.max(0, waitFinishedAtMs - waitStartedAtMs),
+          steeringDirectives: directives.length,
+        })
+        resume = decision.conversationId
+        nextPrompt = buildQuotaResetContinuationPrompt(directives)
+        continue
+      }
+      directives = options.abortSignal?.aborted ? [] : ((await steering?.boundary()) ?? [])
       if (directives.length && !options.abortSignal?.aborted) {
         const tools = telemetry
           ?.snapshot()
@@ -1047,7 +1369,6 @@ ${continuation}`
         continue
       }
       steering?.seal()
-      const terminalResult = result.terminalResult
       if (
         options.abortSignal?.aborted ||
         terminalResult?.status === 'CANCELED' ||
