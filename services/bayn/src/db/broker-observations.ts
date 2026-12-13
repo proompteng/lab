@@ -110,6 +110,18 @@ const ActivityCursorRows = Schema.Array(
 
 const ActivityOwnerRows = Schema.Array(Schema.Struct({ sourceRevision: Schema.String })).check(Schema.isMaxLength(1))
 
+const ActivityCursorOwnerRow = Schema.Tuple([
+  Schema.Struct({
+    activeSourceRevision: Schema.NullOr(Schema.String),
+    cursor: Schema.NullOr(Schema.String),
+    caughtUp: Schema.Boolean,
+    replayFromId: Schema.NullOr(Schema.String),
+    replayUntilId: Schema.NullOr(Schema.String),
+    completionHash: Schema.NullOr(Schema.String),
+    fillFeeComplete: Schema.Boolean,
+  }),
+])
+
 const ActivityPrefixRows = Schema.Array(Schema.Struct({ sourceEventId: Schema.String, sourceEventHash: Schema.String }))
 
 const ActivityProjectionRows = Schema.Array(
@@ -430,27 +442,47 @@ export const makeBrokerObservationStore = (
       Effect.flatMap(Schema.decodeUnknownEffect(ActivityCursorRows, strictParseOptions)),
     ),
   )
-  const activityOwnerRows = sql`SELECT source_revision AS "sourceRevision"
-    FROM broker_observations WHERE account_id = ${accountId}`.pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(ActivityOwnerRows, strictParseOptions)),
-  )
-  const retiredActivityRevision = (rows: readonly { readonly sourceRevision: string }[]) => {
-    const activeSourceRevision = rows[0]?.sourceRevision ?? null
-    return activeSourceRevision === null || activeSourceRevision === sourceRevision
+  const retiredActivityRevision = (activeSourceRevision: string | null) =>
+    activeSourceRevision === null || activeSourceRevision === sourceRevision
       ? undefined
       : ({ _tag: 'RetiredRevision', activeSourceRevision } as const)
-  }
-  const readActivityCursor: Effect.Effect<BrokerActivityCursorState, BrokerReadError> = run(
-    cursorRows.pipe(
-      Effect.map((rows) => ({
-        cursor: rows[0]?.cursor ?? null,
-        caughtUp: rows[0]?.caughtUp ?? false,
-        replayFromId: rows[0]?.replayFromId ?? null,
-        replayUntilId: rows[0]?.replayUntilId ?? null,
-        completionHash: rows[0]?.completionHash ?? null,
-        fillFeeComplete: rows[0]?.fillFeeComplete ?? true,
-        sourceRevision,
-      })),
+  const activeOwnerRevision = sql`SELECT source_revision AS "sourceRevision"
+    FROM broker_observations WHERE account_id = ${accountId}`.pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(ActivityOwnerRows, strictParseOptions)),
+    Effect.map((rows) => retiredActivityRevision(rows[0]?.sourceRevision ?? null)),
+  )
+  const readActivityCursor: Effect.Effect<
+    BrokerActivityPersistenceResult<BrokerActivityCursorState>,
+    BrokerReadError
+  > = run(
+    sql`SELECT
+        owner.source_revision AS "activeSourceRevision",
+        cursor.last_source_event_id AS cursor,
+        COALESCE(cursor.coverage_status = 'COMPLETE', false) AS "caughtUp",
+        cursor.replay_from_id AS "replayFromId",
+        cursor.replay_until_id AS "replayUntilId",
+        cursor.completion_hash AS "completionHash",
+        COALESCE(cursor.fill_fee_complete, true) AS "fillFeeComplete"
+      FROM (SELECT ${accountId}::text AS account_id) AS target
+      LEFT JOIN broker_observations AS owner USING (account_id)
+      LEFT JOIN broker_activity_cursors AS cursor USING (account_id)`.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(ActivityCursorOwnerRow, strictParseOptions)),
+      Effect.map(([row]) => {
+        const retired = retiredActivityRevision(row.activeSourceRevision)
+        if (retired !== undefined) return retired
+        return {
+          _tag: 'Accepted',
+          receipt: {
+            cursor: row.cursor,
+            caughtUp: row.caughtUp,
+            replayFromId: row.replayFromId,
+            replayUntilId: row.replayUntilId,
+            completionHash: row.completionHash,
+            fillFeeComplete: row.fillFeeComplete,
+            sourceRevision,
+          },
+        } satisfies BrokerActivityPersistenceResult<BrokerActivityCursorState>
+      }),
     ),
   )
   const retainedActivityProjection = (event: BrokerActivityEvent) =>
@@ -487,7 +519,7 @@ export const makeBrokerObservationStore = (
       sql.withTransaction(
         Effect.gen(function* () {
           yield* acquireExecutionWriterFence(sql)
-          const retired = retiredActivityRevision(yield* activityOwnerRows)
+          const retired = yield* activeOwnerRevision
           if (retired !== undefined) return retired
           yield* sql`INSERT INTO broker_activity_cursors(account_id,source_revision)
             VALUES (${accountId},${sourceRevision}) ON CONFLICT (account_id) DO NOTHING`
@@ -740,7 +772,7 @@ export const makeBrokerObservationStore = (
       sql.withTransaction(
         Effect.gen(function* () {
           yield* acquireExecutionWriterFence(sql)
-          const retired = retiredActivityRevision(yield* activityOwnerRows)
+          const retired = yield* activeOwnerRevision
           if (retired !== undefined) return retired
           yield* sql`INSERT INTO broker_activity_cursors(account_id,source_revision)
             VALUES (${accountId},${sourceRevision}) ON CONFLICT (account_id) DO NOTHING`
@@ -840,7 +872,7 @@ export const makeBrokerObservationStore = (
       sql.withTransaction(
         Effect.gen(function* () {
           yield* acquireExecutionWriterFence(sql)
-          const retired = retiredActivityRevision(yield* activityOwnerRows)
+          const retired = yield* activeOwnerRevision
           if (retired !== undefined) return retired
           const locked = yield* sql`SELECT last_source_event_id AS cursor, source_revision AS "sourceRevision",
               (coverage_status = 'COMPLETE') AS "caughtUp",
