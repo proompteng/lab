@@ -321,6 +321,8 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     feed: 'iex' as const,
     bidMicros: '271080000',
     askMicros: '271090000',
+    bidShares: 100,
+    askShares: 100,
   }
   const observations = Array.from({ length: 17 }, (_, index) => `obs-${index + 1}`)
   let marketReads = 0

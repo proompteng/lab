@@ -15,6 +15,15 @@ import { renderAuditJson, renderAuditMarkdown } from '@/tools/reports/live-profi
 type Session = typeof AuditInput.fields.sessions.value.Type
 type Order = Session['orders'][number]
 type Fill = Session['fills'][number]
+const iex = (symbol: string, at: string, bidMicros: string, askMicros: string | null) => ({
+  symbol,
+  at,
+  feed: 'iex' as const,
+  bidMicros,
+  askMicros,
+  bidShares: 100,
+  askShares: askMicros === null ? 0 : 100,
+})
 const blackFriday = '2026-11-27'
 const monday = '2026-11-30'
 const at = (time: string, date = blackFriday) => `${date}T${time}:00.000Z`
@@ -54,7 +63,7 @@ const session = {
 } satisfies Session
 
 const wrap = (...sessions: Session[]): AuditInput => ({
-  schemaVersion: 'bayn.live-profitability-evidence.v1',
+  schemaVersion: 'bayn.live-profitability-evidence.v2',
   sessions,
 })
 const audited = (fixture: Session) => {
@@ -287,8 +296,8 @@ test('a qualifying quote is reported instead of the broker mark, with its feed a
     market: {
       bars: [],
       quotes: [
-        { symbol: 'GOOGL', at: at('15:25'), feed: 'iex', bidMicros: '275290000', askMicros: '275300000' },
-        { symbol: 'GOOGL', at: at('15:26'), feed: 'iex', bidMicros: '275650000', askMicros: '275660000' },
+        iex('GOOGL', at('15:25'), '275290000', '275300000'),
+        iex('GOOGL', at('15:26'), '275650000', '275660000'),
       ],
     },
   })
@@ -405,9 +414,7 @@ test('collar misses require executable-side evidence near submission, not just e
       orders: [order({ entryId: base.id, status: OrderStatus.Expired })],
       market: {
         bars: [],
-        quotes: withQuote
-          ? [{ symbol: 'QQQ', at: at('15:00'), feed: 'iex', bidMicros: '100010000', askMicros: '100030000' }]
-          : [],
+        quotes: withQuote ? [iex('QQQ', at('15:00'), '100010000', '100030000')] : [],
       },
     })
   expect(audit(true).metrics).toMatchObject({ entryFillRate: 0, collarMissRate: 1, entryFullFillRate: 0 })
@@ -424,21 +431,9 @@ test('uses the latest retained quote before a microsecond submission, not a quot
     market: {
       bars: [],
       quotes: [
-        {
-          symbol: 'QQQ',
-          at: '2026-11-27T15:00:00.123456001Z',
-          feed: 'iex',
-          bidMicros: '100014000',
-          askMicros: '100015000',
-        },
-        { symbol: 'QQQ', at: '2026-11-27T15:00:00.123Z', feed: 'iex', bidMicros: '100018000', askMicros: '100019000' },
-        {
-          symbol: 'QQQ',
-          at: '2026-11-27T15:00:00.123455999Z',
-          feed: 'iex',
-          bidMicros: '100010000',
-          askMicros: '100030000',
-        },
+        iex('QQQ', '2026-11-27T15:00:00.123456001Z', '100014000', '100015000'),
+        iex('QQQ', '2026-11-27T15:00:00.123Z', '100018000', '100019000'),
+        iex('QQQ', '2026-11-27T15:00:00.123455999Z', '100010000', '100030000'),
       ],
     },
   })
@@ -467,10 +462,10 @@ test('preserves nanoseconds when ordering stop crossings and excluding quotes at
     market: {
       bars: [],
       quotes: [
-        { symbol: 'QQQ', at: '2026-11-27T15:30:00.123456999Z', feed: 'iex', bidMicros: '97000000', askMicros: null },
-        { symbol: 'QQQ', at: '2026-11-27T15:30:00.123457Z', feed: 'iex', bidMicros: '96500000', askMicros: null },
-        { symbol: 'QQQ', at: '2026-11-27T15:30:00.123456998Z', feed: 'iex', bidMicros: '98500000', askMicros: null },
-        { symbol: 'QQQ', at: '2026-11-27T15:30:00.122999999Z', feed: 'iex', bidMicros: '96000000', askMicros: null },
+        iex('QQQ', '2026-11-27T15:30:00.123456999Z', '97000000', null),
+        iex('QQQ', '2026-11-27T15:30:00.123457Z', '96500000', null),
+        iex('QQQ', '2026-11-27T15:30:00.123456998Z', '98500000', null),
+        iex('QQQ', '2026-11-27T15:30:00.122999999Z', '96000000', null),
       ],
     },
   })
@@ -506,10 +501,7 @@ test('long protective stop fills on a crossing; later quotes cannot invent a gap
     ),
     market: {
       ...healthy.market,
-      quotes: [
-        { symbol: 'QQQ', at: at('15:30'), feed: 'iex', bidMicros: '101995000', askMicros: '102001000' },
-        { symbol: 'QQQ', at: at('15:32'), feed: 'iex', bidMicros: '101000000', askMicros: '101010000' },
-      ],
+      quotes: [iex('QQQ', at('15:30'), '101995000', '102001000'), iex('QQQ', at('15:32'), '101000000', '101010000')],
     },
   }
   expect(audited(withStop).metrics).toMatchObject({
@@ -552,7 +544,7 @@ test('JSON is invariant to row ordering and rejects duplicate and malformed boun
     controller: [],
   }
   const full = analyzeProfitability(wrap(later, healthy))
-  expect(full.schemaVersion).toBe('bayn.live-profitability-audit.v2')
+  expect(full.schemaVersion).toBe('bayn.live-profitability-audit.v3')
   expect(renderAuditJson(full)).toBe(renderAuditJson(analyzeProfitability(wrap(reversed, later))))
   expect(Result.isFailure(decodeAuditInput(wrap(healthy, healthy)))).toBe(true)
   expect(Result.isFailure(decodeAuditInput({ ...wrap(healthy), extraField: true }))).toBe(true)
@@ -673,6 +665,16 @@ test('keep protective fills and missing references at their actual prices withou
   })
 })
 
+const sip = {
+  symbol: 'QQQ',
+  feed: 'sip' as const,
+  at: '2026-11-27T15:00:59.999999999Z',
+  bidMicros: '99990000',
+  askMicros: '100000000',
+  bidShares: 12,
+  askShares: 7,
+}
+
 test('withhold repriced profit on unsettled, unresolved or non-flat books', () => {
   for (const input of [
     { ...healthy, pendingFees: 1 },
@@ -684,7 +686,10 @@ test('withhold repriced profit on unsettled, unresolved or non-flat books', () =
     { ...healthy, fills: healthy.fills.filter((row) => row.id !== 'QQQ-out') },
     { ...healthy, fills: healthy.fills.map((row) => ({ ...row, realizedMicros: null })) },
   ]) {
-    expect(audited(input).decisionPriceSensitivity.repricedNetRealizedMicros).toBeNull()
+    const result = audited({ ...input, market: { bars: [], quotes: [sip] } })
+    expect(result.decisionPriceSensitivity.repricedNetRealizedMicros).toBeNull()
+    expect(result.sipFillSensitivity.repricedNetRealizedMicros).toBeNull()
+    expect(result.extraCostSensitivity).toEqual({ breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null })
   }
 })
 
@@ -726,4 +731,167 @@ test('favorable short entry and cover can explain more than the observed net gai
     referenceSlippageMicros: '-3000000',
     repricedNetRealizedMicros: '-2040000',
   })
+})
+
+test('reprice against the strictly prior SIP touch and consume displayed shares once across partial fills', () => {
+  const exit = { ...sip, at: '2026-11-27T15:30:58Z', bidMicros: '102000000', askMicros: '102010000' }
+  const scored = audited({
+    ...healthy,
+    market: {
+      bars: [],
+      quotes: [
+        exit,
+        { ...sip, at: at('15:01'), askMicros: '100500000' },
+        { ...sip, feed: 'iex', askMicros: '100300000' },
+        sip,
+        { ...sip },
+      ],
+    },
+  })
+  expect(scored.sipFillSensitivity).toEqual({
+    coveredFills: 3,
+    coveredTradedNotionalMicros: '2020050000',
+    overdrawnQuoteSides: 1,
+    outsideRecordedLimitFills: 0,
+    excessNotionalMicros: '300000000',
+    touchSlippageMicros: '150000',
+    repricedNetRealizedMicros: '39680000',
+  })
+  expect(scored.extraCostSensitivity).toEqual({
+    breakEvenBpsPerSide: 97.844113,
+    netAfterOneBpPerSideMicros: '39125990',
+  })
+  expect(scored.verdict).toBe('PASS')
+})
+
+test('do not substitute IEX, stale, ambiguous, locked or withdrawn quotes for an executable SIP touch', () => {
+  for (const quotes of [
+    [{ ...sip, feed: 'iex' as const }],
+    [{ ...sip, at: '2026-11-27T15:00:57.999999999Z' }],
+    [{ ...sip, at: at('15:01') }],
+    [sip, { ...sip, askShares: 8 }],
+    [sip, { ...sip, bidMicros: '99950000' }],
+    [sip, { ...sip, at: '2026-11-27T15:00:59.999999999Z', askMicros: null, askShares: 0 }],
+    [{ ...sip, bidMicros: sip.askMicros }],
+    [{ ...sip, bidMicros: null, bidShares: 0 }],
+    [{ ...sip, symbol: 'AAPL' }],
+  ]) {
+    expect(audited({ ...healthy, market: { bars: [], quotes } }).sipFillSensitivity).toEqual({
+      coveredFills: 0,
+      coveredTradedNotionalMicros: '0',
+      overdrawnQuoteSides: 0,
+      outsideRecordedLimitFills: 0,
+      excessNotionalMicros: null,
+      touchSlippageMicros: null,
+      repricedNetRealizedMicros: null,
+    })
+  }
+})
+
+test('reject inconsistent size and price pairs, and fractional displayed equity shares', () => {
+  for (const invalid of [{ askShares: 0 }, { bidShares: -1 }, { bidMicros: null }, { askShares: 0.5 }]) {
+    expect(
+      Result.isFailure(decodeAuditInput(wrap({ ...healthy, market: { bars: [], quotes: [{ ...sip, ...invalid }] } }))),
+    ).toBe(true)
+  }
+})
+
+test('a short sale spends bid shares while its protected cover spends ask shares', () => {
+  const result = audited({
+    ...session,
+    entries: [
+      {
+        id: 'entry',
+        symbol: 'QQQ',
+        sleeve: 'JEV_V47',
+        side: OrderSide.Sell,
+        quantityAtoms: atoms(10),
+        referenceMicros: '100100000',
+        signalMicros: null,
+        holdMinutes: 45,
+      },
+    ],
+    orders: [
+      order({ side: OrderSide.Sell, limitMicros: '99970000' }),
+      order({
+        id: 'cover',
+        entryId: null,
+        parentId: 'entry',
+        protective: true,
+        openedAt: at('15:01'),
+        terminalAt: at('15:11'),
+        limitMicros: '99980000',
+      }),
+    ],
+    fills: [
+      fill({ side: OrderSide.Sell, priceAtoms: '100030000000' }),
+      fill({ id: 'closed', orderId: 'cover', at: at('15:11'), priceAtoms: '99980000000', realizedMicros: '500000' }),
+    ],
+    market: {
+      bars: [],
+      quotes: [sip, { ...sip, at: '2026-11-27T15:10:59Z', bidMicros: '99950000', askMicros: '99960000', askShares: 6 }],
+    },
+  })
+  expect(result.metrics.netRealizedMicros).toBe('460000')
+  expect(result.sipFillSensitivity).toMatchObject({
+    coveredFills: 2,
+    overdrawnQuoteSides: 1,
+    outsideRecordedLimitFills: 0,
+    excessNotionalMicros: '399840000',
+    touchSlippageMicros: '-200000',
+    repricedNetRealizedMicros: '260000',
+  })
+  expect(result.extraCostSensitivity.netAfterOneBpPerSideMicros).toBe('259990')
+  expect(result.bySleeve.map((row) => row.sleeve)).toEqual(['JEV_V47'])
+})
+
+test('a withdrawn or conflicting quote blocks older depth until a newer timestamp arrives', () => {
+  const older = { ...sip, at: '2026-11-27T15:00:59Z' }
+  for (const quotes of [
+    [older, { ...sip, askMicros: null, askShares: 0 }],
+    [older, { ...sip, bidMicros: sip.askMicros }],
+    [older, { ...older, at: '2026-11-27T15:00:59.000000000Z', askShares: 6 }, older],
+  ])
+    expect(audited({ ...healthy, market: { bars: [], quotes } }).sipFillSensitivity.coveredFills).toBe(0)
+  const result = audited({ ...healthy, market: { bars: [], quotes: [sip, older, { ...older, askShares: 4 }] } })
+  expect(result.sipFillSensitivity.coveredFills).toBe(2)
+  expect(result.sipFillSensitivity.excessNotionalMicros).toBe('300000000')
+})
+
+test('exclude off-session fills and quotes and leave absent turnover unmeasured', () => {
+  const book = { bars: [], quotes: [sip] }
+  const closed = audited({ ...healthy, calendar: { ...session.calendar, closeAt: at('15:01') }, market: book })
+  const lateOpen = audited({ ...healthy, calendar: { ...session.calendar, openAt: at('15:01') }, market: book })
+  for (const report of [closed, lateOpen]) expect(report.sipFillSensitivity.coveredFills).toBe(0)
+  expect(audited(session).extraCostSensitivity).toEqual({ breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null })
+})
+
+test('round adverse cost up once across both sides and preserve a negative break-even', () => {
+  const result = audited({
+    ...healthy,
+    postedFeeDebitMicros: '41000000',
+    fills: healthy.fills.map((f, i) => (i === 0 ? { ...f, priceAtoms: '100005000001' } : f)),
+  })
+  expect(result.metrics.netRealizedMicros).toBe('-1420000')
+  expect(result.extraCostSensitivity.breakEvenBpsPerSide).toBeLessThan(0)
+  expect(result.extraCostSensitivity.netAfterOneBpPerSideMicros).toBe('-1824011')
+})
+
+test('retain price stress while identifying both buy and sell quotes outside the recorded limits', () => {
+  const quotes = [
+    { ...sip, askMicros: '100020001' },
+    { ...sip, at: '2026-11-27T15:30:59Z', bidMicros: '101979999', askMicros: '102000000' },
+  ]
+  const result = audited({ ...healthy, market: { bars: [], quotes } })
+  expect(result.sipFillSensitivity).toMatchObject({
+    coveredFills: 3,
+    outsideRecordedLimitFills: 3,
+    overdrawnQuoteSides: 1,
+    touchSlippageMicros: '-250020',
+  })
+  const exact = audited({
+    ...healthy,
+    market: { bars: [], quotes: quotes.map((q) => ({ ...q, bidMicros: '99990000', askMicros: '100020000' })) },
+  })
+  expect(exact.sipFillSensitivity.outsideRecordedLimitFills).toBe(1)
 })
