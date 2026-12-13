@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
-import { readFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { artifactResponse, type DownloadPart } from '../../lib/tengri/artifact-transfer'
 import { agentMessage, codexHistory, completedTurn } from './codex.fixture'
 import { desktopWindow, mockTengri } from './tengri-desktop.fixture'
 
@@ -66,4 +68,60 @@ test('restored downloads keep their bytes and players stay closed until requeste
   expect(reads.every((value) => value === path)).toBeTruthy()
   await win.getByRole('button', { name: 'Close player for ' + media }).click()
   await expect(show).toBeFocused()
+})
+
+test('the real guest serves a private download across the editor limit @vscode', async ({ page }) => {
+  test.skip(process.env.TENGRI_EDITOR_BROWSER_FIXTURE !== '1', 'Requires the real guest and workspace gateway')
+  const home = process.env.TENGRI_EDITOR_TEST_HOME
+  if (!home) throw new Error('Missing fixture home')
+  const name = 'browser-review.mp4'
+  const path = '/workspace/Downloads/' + name
+  mkdirSync(home + '/workspace/Downloads', { recursive: true })
+  const bytes = randomBytes(4 * 1024 * 1024 + 71)
+  writeFileSync(home + path, bytes)
+  const message = '[Motion review](sandbox:' + path + ')'
+  await mockTengri(page, {
+    savedThread: 'thread-1',
+    resumeThreadRawJson: codexHistory([completedTurn('turn-1', [agentMessage('review', message)])]),
+  })
+  const seen: DownloadPart[] = []
+  await page.context().route('**/api/tengri/artifacts?**', async (route) => {
+    expect(new URL(route.request().url()).searchParams.get('path')).toBe(path)
+    const response = await artifactResponse(
+      new Request(route.request().url(), { headers: route.request().headers() }),
+      path,
+      bytes.length,
+      async (part) => {
+        seen.push(part)
+        const url = new URL('http://127.0.0.1:18082/_test/download')
+        url.searchParams.set('offset', String(part.offset))
+        url.searchParams.set('length', String(part.length))
+        if (part.version) url.searchParams.set('version', part.version)
+        const result = await fetch(url)
+        expect(result.ok).toBe(true)
+        return {
+          content: new Uint8Array(await result.arrayBuffer()),
+          size: Number(result.headers.get('x-file-size')),
+          version: result.headers.get('x-file-version') ?? '',
+        }
+      },
+    )
+    await route.fulfill({
+      status: response.status,
+      headers: Object.fromEntries(response.headers),
+      body: Buffer.from(await response.arrayBuffer()),
+    })
+  })
+  await page.goto('/')
+  const started = page.waitForEvent('download')
+  await desktopWindow(page, 'Tengri')
+    .getByRole('link', { name: 'Download ' + name })
+    .click()
+  const download = await started
+  expect(download.suggestedFilename()).toBe(name)
+  expect(readFileSync(await download.path()).equals(bytes)).toBe(true)
+  expect(seen.map((p) => p.offset)).toEqual([0, 2 << 20, 4 << 20])
+  expect(seen[0].version).toBeUndefined()
+  expect(seen[1].version).toMatch(/^[0-9a-f]{64}$/)
+  expect(seen[2].version).toBe(seen[1].version)
 })

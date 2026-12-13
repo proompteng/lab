@@ -1,3 +1,4 @@
+import { rejects } from 'node:assert/strict'
 import { expect, test } from 'bun:test'
 import { artifactURL, isDownloadPath, playableType } from './artifact-path'
 import { artifactResponse, type DownloadPart } from './artifact-transfer'
@@ -96,7 +97,7 @@ test('a partial stream rejects replacement, size churn, missing bytes and stops 
       ...(await serve(p)),
       ...(p.offset ? changed : {}),
     }))
-    await expect(reply.arrayBuffer()).rejects.toThrow('file changed')
+    await rejects(reply.arrayBuffer(), /file changed/)
   }
   let calls = 0
   const r = await artifactResponse(request(), path, content.length, async (p) => {
@@ -129,5 +130,5 @@ test('a change before the first read reports a conflict and abort during a read 
       return serve(part)
     },
   )
-  await expect(reply.arrayBuffer()).rejects.toThrow()
+  await rejects(reply.arrayBuffer(), { name: 'AbortError' })
 })
