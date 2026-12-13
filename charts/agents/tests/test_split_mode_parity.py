@@ -290,11 +290,7 @@ class SplitModeParityTest(unittest.TestCase):
                         }
                     ],
                 )
-                self.assertFalse(
-                    manifests["ServiceAccount", "google-triage-runner"][
-                        "automountServiceAccountToken"
-                    ]
-                )
+                self.assertNotIn(("ServiceAccount", "google-triage-runner"), manifests)
                 self.assertFalse(
                     manifests["ServiceAccount", "codex-auto-ontology-runner"][
                         "automountServiceAccountToken"

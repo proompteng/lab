@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 import zipfile
 from dataclasses import replace
@@ -291,41 +292,54 @@ def tensors(n=26, a=5):
     )
 
 
-def test_retaining_activations_preserves_encoder_values_and_gradients():
+@pytest.fixture(scope="module")
+def masked_microstructure():
     tape = tensors(n=12, a=2)
     tape.dollars[1, 1] = 0  # An entirely masked stock-day and the early close both cross the same encoder.
-    torch.manual_seed(321)
     features = microstructure(tape, tape.moves // 2, torch.zeros(len(tape.dates)), "cpu")
-    model = Microstructure(PRIMARY).double()
-    features = replace(features, slots=features.slots.double(), daily=features.daily.double())
-    packed = {}
-    for mode, encode in ENCODERS.items():
-        out = encode(model, features, 0, len(tape.dates), training=True)
-        grads = torch.autograd.grad(out.square().mean(), model.scale.parameters())
-        packed[mode] = out, torch.cat([g.flatten() for g in grads])
-    for mode in ("retained", "packed"):
-        torch.testing.assert_close(packed[mode], packed["checkpointed"], rtol=1e-11, atol=1e-13)
+    return tape, replace(features, slots=features.slots.double(), daily=features.daily.double())
+
+
+def test_retaining_activations_preserves_encoder_values_and_gradients(masked_microstructure):
+    tape, features = masked_microstructure
+    previous = torch.get_num_threads()
+    torch.set_num_threads(min(3, os.cpu_count() or 1))
+    try:
+        torch.manual_seed(321)
+        model = Microstructure(PRIMARY).double()
+        packed = {}
+        for mode, encode in ENCODERS.items():
+            out = encode(model, features, 0, len(tape.dates), training=True)
+            grads = torch.autograd.grad(out.square().mean(), model.scale.parameters())
+            packed[mode] = out, torch.cat([g.flatten() for g in grads])
+        for mode in ("retained", "packed"):
+            torch.testing.assert_close(packed[mode], packed["checkpointed"], rtol=1e-11, atol=1e-13)
+    finally:
+        torch.set_num_threads(previous)
 
 
 @pytest.mark.parametrize("arm", ARMS)
-def test_channels_last_encoder_preserves_same_filters_scores_and_gradients(arm):
-    tape = tensors(n=12, a=2)
-    tape.dollars[1, 1] = 0
-    f = microstructure(tape, tape.moves // 2, torch.zeros(len(tape.dates)), "cpu")
+def test_channels_last_encoder_preserves_same_filters_scores_and_gradients(arm, masked_microstructure):
+    _, f = masked_microstructure
     listed = f.observed.any(-1)
-    torch.manual_seed(42)
-    reference = Microstructure(arm).double()
-    torch.manual_seed(42)
-    trial = Microstructure(arm, convolution=channels_last_time_conv).double()
-    torch.testing.assert_close(reference.state_dict(), trial.state_dict(), rtol=0, atol=0)
+    previous = torch.get_num_threads()
+    torch.set_num_threads(min(3, os.cpu_count() or 1))
+    try:
+        torch.manual_seed(42)
+        reference = Microstructure(arm).double()
+        torch.manual_seed(42)
+        trial = Microstructure(arm, convolution=channels_last_time_conv).double()
+        torch.testing.assert_close(reference.state_dict(), trial.state_dict(), rtol=0, atol=0)
 
-    def values(model):
-        emb = model.day_embeddings(f.slots.double(), f.observed, f.daily.double())
-        scores = model.score(emb, listed).double()
-        grads = torch.autograd.grad(scores.square().mean(), tuple(model.parameters()))
-        return emb, scores, grads
+        def values(model):
+            emb = model.day_embeddings(f.slots, f.observed, f.daily)
+            scores = model.score(emb, listed).double()
+            grads = torch.autograd.grad(scores.square().mean(), tuple(model.parameters()))
+            return emb, scores, grads
 
-    torch.testing.assert_close(values(trial), values(reference), rtol=1e-8, atol=1e-11)
+        torch.testing.assert_close(values(trial), values(reference), rtol=1e-8, atol=1e-11)
+    finally:
+        torch.set_num_threads(previous)
 
 
 def test_nhwc_requires_parity_and_complete_direct_tensor_coverage_for_each_window():

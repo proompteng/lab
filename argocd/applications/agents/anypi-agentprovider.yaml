@@ -5,7 +5,7 @@ metadata:
 spec:
   binary: /usr/local/bin/anypi-runner
   workload:
-    image: registry.ide-newton.ts.net/lab/anypi:kargo-sha-8ce267709a14f9f0fb41e7788a1799a23f9f778d-run-49072805958@sha256:7681961aeec0ceab6090b643cc16d5e1154ebfb9c8a85396d7a1ff0a16b2664f
+    image: registry.ide-newton.ts.net/lab/anypi:kargo-sha-5b3281f9e8ce1e714e2a464578fe8b451fa1b4d1-run-49077916182@sha256:8e5bd5ff4a241b03acc9ef3fdf35e6ef3c47cd47825af794064b4f832df3be01
     serviceAccountName: anypi-auto-ontology-runner
     automountServiceAccountToken: false
     serviceAccountToken:

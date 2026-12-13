@@ -174,9 +174,9 @@ agentctl apply -f workspace.yaml
 agentctl run submit --agent <name> --impl <name> --runtime <type>
 agentctl init run --apply --wait
 agentctl run codex --prompt-file task.md --repo owner/repo --base main --head codex/task --verify
-agentctl run google --prompt-file task.md --repo owner/repo --base main --head google/task --verify
+agentctl run submit --agent agy-ultra --runtime job --prompt-file task.md --repo owner/repo --base main --head codex/task --verify
 agentctl run batch --spec runs.yaml --verify --concurrency 8
-agentctl run list --agent google-agent --stale -o wide
+agentctl run list --agent agy-ultra --stale -o wide
 agentctl run summary <name> --json
 agentctl inspect <name> [--json]
 agentctl steer <name> --message "Use the existing test fixture." --wait --timeout 30
@@ -276,6 +276,7 @@ agentctl --grpc --server 127.0.0.1:50051 status
 - `agentctl impl create` → `agentctl create impl`
 - `agentctl run get/describe/watch` → `agentctl get|describe|watch run`; `run list` is an alias for `list run`.
 - `agentctl run init` → `agentctl init run`
+- `agentctl run google` → removed; use `agentctl run submit --agent agy-ultra --runtime job` (no implicit secret injection).
 
 ## Build
 
@@ -321,9 +322,9 @@ agentctl swarm status platform-review
 agentctl swarm board platform-review --since 0 --limit 20
 agentctl swarm board platform-review --seqs 2,7
 agentctl swarm post platform-review --text '@verifier check the evidence in #7'
-agentctl swarm add platform-review review --provider google --brief 'Verify each slice' --task api --task helm
+agentctl swarm add platform-review review --provider anypi --brief 'Verify each slice' --task api --task helm
 agentctl swarm models platform-review --all
-agentctl swarm model platform-review review-1 --provider codex --reason 'Google quota exhausted'
+agentctl swarm model platform-review review-1 --provider codex --reason 'Switch review shard to Codex'
 agentctl swarm kill platform-review review-2
 ```
 

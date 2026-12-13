@@ -154,13 +154,18 @@ def test_cancel_during_allocation_waits_for_and_deletes_the_owned_lease():
         async def workload(_):
             pytest.fail("cancelled allocation must not launch a workload")
 
-        task = asyncio.create_task(allocate(workload, call, courtesy_seconds=75, max_wait_seconds=3600))
+        waits = []
+
+        async def sleep(seconds):
+            waits.append(seconds)
+
+        task = asyncio.create_task(allocate(workload, call, sleep=sleep, courtesy_seconds=75, max_wait_seconds=3600))
         await started.wait()
         task.cancel()
         finish.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert len(deleted) == 1 and not active
+        assert len(deleted) == 1 and not active and 0.5 in waits
 
     asyncio.run(exercise())
 
