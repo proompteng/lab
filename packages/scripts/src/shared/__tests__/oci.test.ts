@@ -96,7 +96,6 @@ const headlampBuildScript = readRepoFile('packages/scripts/src/headlamp/build-im
 const symphonyBuildScript = readRepoFile('packages/scripts/src/symphony/build-image.ts')
 const sagBuildScript = readRepoFile('packages/scripts/src/sag/build-image.ts')
 const jangarBuildScript = readRepoFile('packages/scripts/src/jangar/build-image.ts')
-const jangarUpdateScript = readRepoFile('packages/scripts/src/jangar/update-manifests.ts')
 const agentsBuildScript = readRepoFile('packages/scripts/src/agents/build-image.ts')
 const torghutBuildScript = readRepoFile('packages/scripts/src/torghut/build-image.ts')
 const torghutImageBuildersScript = readRepoFile('packages/scripts/src/torghut/image-builders.ts')
@@ -1628,9 +1627,9 @@ ${prepare}`,
       expect(script).not.toContain('buildAndPushDockerImage')
       expect(script).not.toContain('inspectImageDigest')
     }
-    expect(jangarUpdateScript).not.toContain("from '../shared/docker'")
-    expect(jangarUpdateScript).not.toContain('inspectImageDigest')
-    expect(jangarUpdateScript).toContain('requireDigest')
+    for (const service of ['jangar', 'symphony']) {
+      expect(repoFileExists(`packages/scripts/src/${service}/update-manifests.ts`)).toBe(false)
+    }
     for (const command of [
       'deploy-service',
       'deploy-ta',

@@ -28,7 +28,7 @@ import { WriterFenceLive } from '../execution/writer-fence'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { JevClient } from '../jev/client'
 import { decodeJevResponse, prepareJevRequest } from '../jev/contract'
-import { entryProviderFixture } from '../jev/entry-inference.test-support'
+import { fixtureShortAnswers, entryProviderFixture } from '../jev/entry-inference.test-support'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { buildMutationShadowCycleDecision } from '../observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
@@ -531,20 +531,7 @@ integration('native equity short PostgreSQL execution', () => {
                   const response = yield* Effect.fromResult(
                     decodeJevResponse(prepared.request, {
                       model: prepared.request.model,
-                      answers: Object.fromEntries(
-                        Object.keys(prepared.request.questions).map((name) => [
-                          name,
-                          {
-                            type: 'noul',
-                            noul:
-                              selected &&
-                              (name.includes('resistance_rejection') || name.includes('base_breakdown')) &&
-                              !name.endsWith('_target_obstructed')
-                                ? 0.9
-                                : 0.1,
-                          },
-                        ]),
-                      ),
+                      answers: fixtureShortAnswers(prepared.request, selected),
                       usage: { input_tokens: 200, output_tokens: 0 },
                     }),
                   )

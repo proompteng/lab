@@ -1,3 +1,4 @@
+import { appPreviewPath, appPreviewPort } from './app-preview'
 import { codexInputResponseSchema } from './codex-input'
 import { z } from 'zod'
 import { codexModelIdSchema, codexReasoningEffortSchema } from './codex-models'
@@ -78,22 +79,15 @@ const terminalCreationId = z
   .min(16)
   .max(128)
   .regex(/^[A-Za-z0-9_-]+$/)
-const previewPort = z
-  .number()
-  .int()
-  .min(1024)
-  .max(65535)
-  .refine((value) => ![8080, 13337, 13338, 13339].includes(value), 'This port is reserved for Nanoagent')
+const previewPort = z.number().int().min(1024).max(65535).refine(appPreviewPort, 'This port is reserved for Nanoagent')
+const previewWindowId = z.string().regex(/^[a-zA-Z0-9_-]{16,128}$/)
 const previewSessionId = z.string().regex(/^[a-z0-9]{24}$/)
 const previewPath = z
   .string()
   .startsWith('/')
   .max(4096)
   .refine((value) => Buffer.byteLength(value, 'utf8') <= 4096, 'Preview path exceeds 4096 bytes')
-  .refine(
-    (value) => !value.includes('\u0000') && !value.includes('\r') && !value.includes('\n') && !value.includes('#'),
-    'Invalid preview path',
-  )
+  .refine(appPreviewPath, 'Invalid preview path')
 const previewFragment = z
   .string()
   .max(4096)
@@ -233,6 +227,8 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
   }),
   z.strictObject({
     action: z.literal('preview-session'),
+    windowId: previewWindowId,
+    renewal: z.boolean(),
     agentId,
     port: previewPort,
     path: previewPath,
@@ -241,14 +237,14 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
   z.strictObject({
     action: z.literal('editor-session'),
     agentId,
-    windowId: z.string().regex(/^[a-zA-Z0-9_-]{16,128}$/),
+    windowId: previewWindowId,
     renewal: z.boolean(),
   }),
   z.strictObject({ action: z.literal('revoke-editor-sessions') }),
   z.strictObject({
     action: z.literal('browser-session'),
     agentId,
-    windowId: z.string().regex(/^[a-zA-Z0-9_-]{16,128}$/),
+    windowId: previewWindowId,
     renewal: z.boolean(),
   }),
   z.strictObject({

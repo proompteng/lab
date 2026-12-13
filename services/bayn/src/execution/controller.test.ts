@@ -51,9 +51,14 @@ const completedResult: ExecutionAdvanceStepResult = {
 }
 
 describe('execution controller decisions', () => {
-  test.each([undefined, '2026-08-13T18:01:00.000Z'])(
-    'broker reconciliation market gate preserves explicit deadline %s',
-    (nextWakeAt) => {
+  test.each([
+    { operation: 'reconcile', failure: 'market-data', nextWakeAt: undefined },
+    { operation: 'reconcile', failure: 'market-data', nextWakeAt: '2026-08-13T18:01:00.000Z' },
+    { operation: 'read-authority-slot', failure: 'context', nextWakeAt: undefined },
+    { operation: 'read-authority-slot', failure: 'context', nextWakeAt: '2026-08-13T18:01:00.000Z' },
+  ] as const)(
+    '$operation market gate preserves explicit deadline $nextWakeAt and clears after progress',
+    ({ operation, failure, nextWakeAt }) => {
       const state = Result.getOrThrow(
         completeExecutionControllerTick(
           activated(),
@@ -63,9 +68,9 @@ describe('execution controller decisions', () => {
             observation: {
               result: 'FAILURE',
               observedAt: '2026-08-13T18:00:00.000Z',
-              operation: 'reconcile',
-              failure: 'market-data',
-              message: 'Unavailable broker observation',
+              operation,
+              failure,
+              message: 'The diagnostic text does not determine scheduling',
             },
             outcome: {
               _tag: ExecutionControllerOutcome.Blocked,
@@ -92,8 +97,8 @@ describe('execution controller decisions', () => {
       expect(recovered.nextDueAt).toBeUndefined()
     },
   )
-  describe.each(['failed', 'pending', 'decision', 'containment', 'database'] as const)(
-    'broker recovery deadline after a %s observation',
+  describe.each(['failed', 'pending', 'decision', 'containment', 'database', 'authority'] as const)(
+    'recovery deadline after a %s observation',
     (kind) => {
       const at = (seconds: number) => new Date(Date.parse('2026-08-13T18:00:00.000Z') + seconds * 1_000).toISOString()
 
@@ -102,6 +107,7 @@ describe('execution controller decisions', () => {
         { name: 'completion at the deadline', completed: 30, previous: 30, candidate: 60, expected: 60 },
         { name: 'completion after the deadline', completed: 35, previous: 30, candidate: 65, expected: 65 },
         { name: 'earlier new obligation', completed: 12, previous: 30, candidate: 20, expected: 20 },
+        { name: 'immediate authority rebind', completed: 12, previous: 30, candidate: 12.001, expected: 12.001 },
         { name: 'same obligation', completed: 12, previous: 30, candidate: 30, expected: 30 },
         { name: 'first obligation', completed: 12, previous: undefined, candidate: 42, expected: 42 },
         { name: 'no new obligation', completed: 12, previous: 30, candidate: undefined, expected: undefined },
@@ -123,9 +129,20 @@ describe('execution controller decisions', () => {
                   ? {
                       result: 'FAILURE',
                       observedAt: completedAt,
-                      operation: kind === 'decision' ? 'build-decision' : 'reconcile',
+                      operation:
+                        kind === 'decision'
+                          ? 'build-decision'
+                          : kind === 'authority'
+                            ? 'read-authority-slot'
+                            : 'reconcile',
                       failure:
-                        kind === 'containment' ? 'operational' : kind === 'database' ? 'database' : 'market-data',
+                        kind === 'authority'
+                          ? 'context'
+                          : kind === 'containment'
+                            ? 'operational'
+                            : kind === 'database'
+                              ? 'database'
+                              : 'market-data',
                       message: 'Broker observation is unavailable or invalidated by a mutation',
                       ...(kind === 'decision' ? { brokerObservationFailure: 'NO_ADMISSIBLE_CUT' as const } : {}),
                     }
@@ -156,9 +173,16 @@ describe('execution controller decisions', () => {
     },
   )
 
-  test.each(['market-data', 'database', 'operational'] as const)(
-    'an unrelated %s decision failure remains eligible for a market wake',
-    (failure) => {
+  test.each([
+    { operation: 'build-decision', failure: 'market-data' },
+    { operation: 'build-decision', failure: 'database' },
+    { operation: 'build-decision', failure: 'operational' },
+    { operation: 'build-decision', failure: 'context' },
+    { operation: 'read-authority-slot', failure: 'store' },
+    { operation: 'read-authority-slot', failure: 'operational' },
+  ] as const)(
+    'an unrelated $operation/$failure failure remains eligible for a market wake',
+    ({ operation, failure }) => {
       const nextWakeAt = '2026-08-13T18:00:30.000Z'
       const state = Result.getOrThrow(
         completeExecutionControllerTick(
@@ -169,7 +193,7 @@ describe('execution controller decisions', () => {
             observation: {
               result: 'FAILURE',
               observedAt: completedResult.completedAt,
-              operation: 'build-decision',
+              operation,
               failure,
               message: 'Broker observation is unavailable or invalidated by a mutation',
             },

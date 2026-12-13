@@ -90,9 +90,11 @@ describe('Tengri BFF action schema', () => {
     for (const windowId of ['short', '../arbitrary-window-path', 'a'.repeat(129)]) {
       rejects({ ...editor, windowId })
     }
-    for (const port of [13337, 13338, 13339]) {
+    for (const port of [8080, 8443, 13337, 13338, 13339]) {
       rejects({
         action: 'preview-session',
+        windowId: 'app-preview-window',
+        renewal: false,
         agentId: 'agent-test',
         port,
         path: '/',
@@ -139,12 +141,29 @@ describe('Tengri BFF action schema', () => {
     }
     rejects({ ...approval, decision: 'always-approve' })
 
-    const preview = { action: 'preview-session', agentId: 'agent-123', port: 4321, path: '/', fragment: '' }
+    const preview = {
+      action: 'preview-session',
+      agentId: 'agent-123',
+      port: 4321,
+      path: '/',
+      fragment: '',
+      windowId: 'app-preview-window',
+      renewal: false,
+    }
+    accepts({ ...preview, renewal: true })
+    rejects({ ...preview, windowId: '../bad' })
     const exact = 'é'.repeat(2047) + 'x'
     accepts({ ...preview, path: '/app?mode=dev', fragment: '#editor' })
-    rejects({ action: 'preview-session', agentId: preview.agentId, port: 22 })
-    rejects({ ...preview, port: 8080, fragment: undefined })
-    for (const path of ['https://example.test/app', '/app#ticket', '/app\u0000private', `/${exact}é`]) {
+    for (const port of [22, 8080, 8443, 13337, 13338, 13339, 65536]) rejects({ ...preview, port })
+    rejects({ ...preview, renewal: undefined })
+    for (const path of [
+      'https://example.test/app',
+      '//example.test',
+      '/../_tengri/bootstrap',
+      '/app#ticket',
+      '/app\u0000private',
+      `/${exact}é`,
+    ]) {
       rejects({ ...preview, path })
     }
     for (const fragment of ['editor', '#editor\nprivate', `#${'é'.repeat(2048)}`]) {

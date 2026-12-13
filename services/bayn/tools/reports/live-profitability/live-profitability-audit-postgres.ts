@@ -13,7 +13,7 @@ import { isContinuousMarket, regularEquitySessions } from '@/src/market-hours'
 import { StrictNonEmptyStringSchema, strictParseOptions } from '@/src/schemas'
 import { priceNumberToMicros } from '@/src/strategy/execution-model/fixed-point'
 import { IntradayAlphaPhase } from '@/src/strategy/intraday-alpha/constants'
-import { AuditInput, jevV44Sleeve } from '@/tools/reports/live-profitability/evidence'
+import { AuditInput, jevAuditSleeve } from '@/tools/reports/live-profitability/evidence'
 
 const Session = AuditInput.fields.sessions.value
 const Calendar = Session.fields.calendar
@@ -190,13 +190,9 @@ const readDecisions = (
           continue
         let sleeve: typeof Entry.fields.sleeve.Type
         if (target.schemaVersion === 'bayn.jev-entry-target.v7') {
-          if (
-            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
-            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
-            target.evidence.observation.protocol.schemaVersion !== 'bayn.jev.protocol.v46'
-          )
-            continue
-          sleeve = jevV44Sleeve
+          const version = jevAuditSleeve(target.evidence.observation.protocol.schemaVersion)
+          if (version === undefined) continue
+          sleeve = version
         } else {
           if (
             !('phase' in target) ||
@@ -541,6 +537,8 @@ const readMarket = (
           const quotes = includeQuotes
             ? yield* sql`
       SELECT DISTINCT raw->>'symbol' AS symbol,raw->>'event_at' AS at,raw->>'feed' AS feed,
+        (raw->>'bid_size')::double precision AS "bidShares",
+        (raw->>'ask_size')::double precision AS "askShares",
         CASE WHEN (raw->>'bid_size')::numeric>0 THEN round((raw->>'bid_price')::numeric * 1000000)::text END AS "bidMicros",
         CASE WHEN (raw->>'ask_size')::numeric>0 THEN round((raw->>'ask_price')::numeric * 1000000)::text END AS "askMicros"
       FROM intraday_candidate_observations o
@@ -555,7 +553,10 @@ const readMarket = (
       )
       for (const row of market.bars) bars.set(JSON.stringify([row.symbol, row.at, row.feed, row.closeMicros]), row)
       for (const row of market.quotes)
-        quotes.set(JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros]), row)
+        quotes.set(
+          JSON.stringify([row.symbol, row.at, row.feed, row.bidMicros, row.askMicros, row.bidShares, row.askShares]),
+          row,
+        )
     }
     return { bars: [...bars.values()], quotes: [...quotes.values()] }
   })
@@ -621,7 +622,7 @@ export const readProfitability = (
       }),
     )
     return {
-      schemaVersion: 'bayn.live-profitability-evidence.v1' as const,
+      schemaVersion: 'bayn.live-profitability-evidence.v2' as const,
       sessions: sessions.filter((row) => row !== null),
     }
   })

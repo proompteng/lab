@@ -2916,6 +2916,13 @@ describePostgres('Durable per-account broker observations', () => {
         if (Result.isFailure(result)) {
           expect(result.failure.kind).toBe(BrokerReadErrorKind.Timeout)
           expect(result.failure.observationFailure).toBe('NO_ADMISSIBLE_CUT')
+          expect(result.failure.message).toContain(
+            condition === 'foreign-revision'
+              ? 'source revision differs'
+              : condition === 'expired'
+                ? 'expired'
+                : 'invalid-clock',
+          )
         }
         expect(attributes).toEqual({})
       }),
@@ -2981,8 +2988,9 @@ describePostgres('Durable per-account broker observations', () => {
               'bayn.broker.observation.pending.newer_notification': mask === 4,
             })
             expect(reads).toHaveLength(2)
-            const pending = reads[1]
-            if (pending === undefined) throw new Error('Expected the existing pending query')
+            const [admission, pending] = reads
+            if (admission === undefined || pending === undefined)
+              throw new Error('Expected admission and pending queries')
             const [query, parameters] = pending.compile()
             // PostgreSQL prunes the three unused diagnostic projections here;
             // the parameters, predicates, selected row and snapshot stay identical.
@@ -2999,8 +3007,8 @@ describePostgres('Durable per-account broker observations', () => {
             const baselineRows = yield* sql.unsafe(baselineQuery, parameters).pipe(Effect.flatMap(decodeCut))
             const diagnosticRows = yield* sql.unsafe(query, parameters).pipe(Effect.flatMap(decodeCut))
             expect(diagnosticRows).toEqual(baselineRows)
-            const explain = (statement: string) =>
-              sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`, parameters).pipe(
+            const explain = (statement: string, args = parameters, expectedRows = 1) =>
+              sql.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`, args).pipe(
                 Effect.flatMap(
                   Schema.decodeUnknownEffect(
                     Schema.Array(
@@ -3024,10 +3032,18 @@ describePostgres('Durable per-account broker observations', () => {
                     'Local Hit Blocks',
                     'Local Read Blocks',
                   ].reduce((sum, key) => sum + Number(plan.Plan[key] ?? 0), 0)
-                  expect(plan.Plan['Actual Rows']).toBe(1)
+                  expect(plan.Plan['Actual Rows']).toBe(expectedRows)
                   return { blocks, executionMs: plan['Execution Time'], plan: plan.Plan }
                 }),
               )
+            const [admissionQuery, admissionArgs] = admission.compile()
+            const rejected = yield* explain(admissionQuery, admissionArgs, 0)
+            yield* Effect.logInfo('Broker admission with retained history', {
+              mask,
+              blocks: rejected.blocks,
+              executionMs: rejected.executionMs,
+            })
+            expect(rejected.blocks).toBeLessThanOrEqual(64)
             for (const reversed of [false, true, false]) {
               const first = yield* explain(reversed ? query : baselineQuery)
               const second = yield* explain(reversed ? baselineQuery : query)
@@ -3083,7 +3099,9 @@ describePostgres('Durable per-account broker observations', () => {
           ${first.startedAt}::timestamptz + interval '1001 milliseconds' - clock_timestamp())))`
       const second = yield* claim(store)
       yield* store.failed(second, 0)
-      expect((yield* Effect.flip(store.read)).kind).toBe(BrokerReadErrorKind.Timeout)
+      const failed = yield* Effect.flip(store.read)
+      expect(failed.kind).toBe(BrokerReadErrorKind.Timeout)
+      expect(failed.message).toContain('incomplete')
     }))
   test.each(['failed', 'interrupted'] as const)(
     'status routing stays independent of exact-revision trading readiness through a %s handoff poll',
@@ -3174,24 +3192,54 @@ describePostgres('Durable per-account broker observations', () => {
       expect(yield* sql`SELECT * FROM authority_generations ORDER BY generation_hash`).toEqual(authorityBefore)
     }))
 
-  test.each(['absent', 'same-revision', 'foreign-revision'] as const)(
-    'unavailable observation identifies only a verified foreign revision: %s',
-    async (state) =>
-      run(function* (sql, store) {
-        if (state === 'same-revision') yield* store.activate(0)
-        if (state === 'foreign-revision') yield* observationStore(sql, { revision: 'b'.repeat(40) }).activate(0)
-        const unavailable = yield* Effect.flip(store.readState)
-        expect(unavailable.kind).toBe(BrokerReadErrorKind.Timeout)
-        expect(unavailable.retryable).toBe(true)
-        expect(unavailable.observationFailure).toBe('NO_ADMISSIBLE_CUT')
-        expect(unavailable.message).toBe(
-          state === 'foreign-revision'
-            ? 'Broker observation source revision differs from this runtime'
-            : 'Broker observation is unavailable or invalidated by a mutation',
-        )
-        expect(unavailable.message).not.toContain(accountId)
-      }),
+  test.each([
+    ['absent', 'absent'],
+    ['same-revision', 'unpublished'],
+    ['foreign-revision', 'source revision differs from this runtime'],
+  ] as const)('identifies the latest rejected broker projection: %s', async (state, reason) =>
+    run(function* (sql, store) {
+      if (state === 'same-revision') yield* store.activate(0)
+      if (state === 'foreign-revision') yield* observationStore(sql, { revision: 'b'.repeat(40) }).activate(0)
+      const reads: Statement<unknown>[] = []
+      const unavailable = yield* Effect.flip(store.readState).pipe(
+        Effect.provideService(CurrentTransformer, (statement) =>
+          Effect.sync(() => {
+            reads.push(statement)
+            return statement
+          }),
+        ),
+      )
+      expect(reads).toHaveLength(2)
+      expect(unavailable.kind).toBe(BrokerReadErrorKind.Timeout)
+      expect(unavailable.retryable).toBe(true)
+      expect(unavailable.observationFailure).toBe('NO_ADMISSIBLE_CUT')
+      expect(unavailable.message).toContain(reason)
+      expect(unavailable.message).not.toContain(accountId)
+      expect(unavailable.message).not.toContain(revision)
+    }),
   )
+
+  test('a rejected read distinguishes an invalidated snapshot from expiry and an incomplete capture', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const { ticket } = yield* publishFresh(store)
+      yield* store.invalidate
+      const assertRejected = (state: string) =>
+        Effect.gen(function* () {
+          const failure = yield* Effect.flip(store.readState)
+          expect(failure.kind).toBe(BrokerReadErrorKind.Timeout)
+          expect(failure.observationFailure).toBe('NO_ADMISSIBLE_CUT')
+          expect(failure.message).toBe(`Broker observation rejected (latest projection: ${state})`)
+        })
+      yield* assertRejected('invalidated')
+      yield* advanceToTicket(ticket, 60_000)
+      yield* assertRejected('expired')
+      yield* sql`UPDATE broker_observations SET completed_at = poll_started_at - interval '1 millisecond'
+        WHERE account_id = ${accountId}`
+      yield* assertRejected('invalid-clock')
+      yield* sql`UPDATE broker_observations SET completed_at = NULL WHERE account_id = ${accountId}`
+      yield* assertRejected('incomplete')
+    }))
 
   test('activation cannot classify a predecessor revision cut as a successful current-revision wait', async () =>
     run(function* (sql, store) {

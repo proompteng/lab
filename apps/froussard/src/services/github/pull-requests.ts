@@ -30,6 +30,7 @@ const GitHubPullRequestSchema = Schema.Struct({
   }),
   base: Schema.Struct({
     ref: Schema.String,
+    sha: Schema.String,
   }),
   user: Schema.optional(
     Schema.NullOr(
@@ -145,6 +146,7 @@ export const fetchPullRequest = (options: FetchPullRequestOptions): Effect.Effec
               headRef: decoded.head.ref,
               headSha: decoded.head.sha,
               baseRef: decoded.base.ref,
+              baseSha: decoded.base.sha,
               authorLogin: decoded.user?.login ?? null,
               mergeableState: decoded.mergeable_state ?? null,
             }

@@ -19,6 +19,7 @@ import { z } from 'zod'
 import type {
   AgentArchitecture,
   AgentPhase,
+  TengriAction,
   TengriAgent,
   TengriCodexAccount,
   TengriCodexEvent,
@@ -921,12 +922,16 @@ export async function resolveCodexApproval(
 
 export async function issuePreviewSession(
   identity: PlatformIdentity,
-  agentId: string,
-  port: number,
-  path: string,
-  fragment: string,
+  { agentId, port, path, fragment, windowId, renewal }: Extract<TengriAction, { action: 'preview-session' }>,
+  signal: AbortSignal,
 ): Promise<TengriPreviewSession> {
-  const response = await unary<RawRecord>('issuePreviewSession', { agentId, port, path, fragment }, identity)
+  const response = await unary<RawRecord>(
+    'issuePreviewSession',
+    { agentId, port, path, fragment, windowId, renewal },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
   return {
     id: stringValue(response.id),
     launchUrl: stringValue(response.launchUrl),

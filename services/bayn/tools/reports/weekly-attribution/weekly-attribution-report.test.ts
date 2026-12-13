@@ -401,7 +401,7 @@ const nextOpen = (index: number, reviewPlanSha?: string, manifest = manifestFor(
 
 const fixture = (count: number = dates.length, slipBps = 1) => {
   const audit = analyzeProfitability({
-    schemaVersion: 'bayn.live-profitability-evidence.v1',
+    schemaVersion: 'bayn.live-profitability-evidence.v2',
     sessions: dates.slice(0, count).map((date, i) => auditSession(date, 20 * (i + 1), slipBps)),
   })
   const review = nextOpen(0)

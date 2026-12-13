@@ -303,7 +303,7 @@ temporary.replace(root / 'status.json')
     started = await _remote(
         execute,
         f"""
-import subprocess, sys
+import fcntl, subprocess, sys
 from pathlib import Path
 root = Path({str(root)!r})
 pid_file = root / 'worker.pid'
@@ -311,7 +311,8 @@ if not root.exists():
     root.mkdir(mode=0o700)
     script = root / 'worker.py'
     script.write_text({worker!r})
-    with (root / 'worker.log').open('wb') as log:
+    with (root / 'worker.log').open('xb') as log:
+        fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
         worker = subprocess.Popen(
             [sys.executable, '-u', str(script)], cwd=root, start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -330,18 +331,23 @@ print(json.dumps({{'pid': int(pid_file.read_text())}}))
                 status = await _remote(
                     execute,
                     f"""
+import fcntl
 from pathlib import Path
-status = Path({str(root / "status.json")!r})
-try:
-    state = Path('/proc/{started["pid"]}/stat').read_text().rpartition(')')[2].split()[0]
-except FileNotFoundError:
-    state = None
+root = Path({str(root)!r})
+status = root / 'status.json'
+with (root / 'worker.log').open('rb') as log:
+    try:
+        fcntl.flock(log, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        running = True
+    else:
+        running = False
 if status.is_file():
     print(status.read_text())
-elif state is None or state == 'Z':
-    raise RuntimeError('detached CUDA worker exited before recording a result')
-else:
+elif running:
     print(json.dumps({{'running': True}}))
+else:
+    raise RuntimeError('detached CUDA worker exited before recording a result')
 """,
                 )
                 if status == {"running": True}:

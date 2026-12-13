@@ -1331,20 +1331,33 @@ impl MicroVmControlPlane for ControlPlane {
         &self,
         request: Request<IssuePreviewSessionRequest>,
     ) -> Result<Response<PreviewSession>, Status> {
-        let principal = self.authorize(&request, "IssuePreviewSession").await?;
+        let mut principal = self.authorize(&request, "IssuePreviewSession").await?;
         let request = request.into_inner();
+        validate_desktop_window_id(&request.window_id)?;
         let port = validate_preview_port(request.port)?;
         let path = validate_preview_path(&request.path)?;
         let fragment = validate_preview_fragment(&request.fragment)?;
-        let (agent, _, _) = self.guest_access(&principal, &request.agent_id, "").await?;
-        let claim = crate::slot::client::claim_for(&agent)
-            .map_err(|_| Status::unavailable("workspace runtime claim unavailable"))?;
-        self.activity
-            .admit_control(&claim, crate::activity::ControlActivity::Interaction)
-            .await?;
+        if request.renewal {
+            principal.audit_scope = crate::ofz::AuditScope::Observation;
+            self.authorized_agent(&principal, &request.agent_id).await?;
+        } else {
+            let (agent, _, _) = self.guest_access(&principal, &request.agent_id, "").await?;
+            let claim = crate::slot::client::claim_for(&agent)
+                .map_err(|_| Status::unavailable("workspace runtime claim unavailable"))?;
+            self.activity
+                .admit_control(&claim, crate::activity::ControlActivity::Interaction)
+                .await?;
+        }
         let issued = self
             .tickets
-            .issue_preview(&principal, &request.agent_id, port, &path, &fragment)
+            .issue_preview(
+                &principal,
+                &request.agent_id,
+                port,
+                &path,
+                &fragment,
+                &request.window_id,
+            )
             .await?;
         metrics::global().record_preview_session();
         let preview_origin = self.preview_origin.origin(&issued.id);
@@ -2603,7 +2616,7 @@ fn codex_attachment(image: &CodexImage) -> Result<crate::runs::Image, Status> {
     })
 }
 
-fn validate_preview_port(value: u32) -> Result<u16, Status> {
+pub(crate) fn validate_preview_port(value: u32) -> Result<u16, Status> {
     u16::try_from(value)
         .ok()
         .filter(|port| {
@@ -2624,16 +2637,23 @@ fn validate_preview_port(value: u32) -> Result<u16, Status> {
         })
 }
 
-fn validate_preview_path(value: &str) -> Result<String, Status> {
+pub(crate) fn validate_preview_path(value: &str) -> Result<String, Status> {
     let value = if value.is_empty() { "/" } else { value };
-    if !value.starts_with('/') || value.len() > 4_096 || value.contains(['\0', '\r', '\n', '#']) {
+    if !value.starts_with('/')
+        || value.len() > 4_096
+        || value.contains(['\0', '\r', '\n', '#', '\\'])
+    {
         return Err(Status::invalid_argument(
             "preview path must be an absolute path without a fragment and at most 4096 bytes",
         ));
     }
     let parsed = reqwest::Url::parse(&format!("http://guest.invalid{value}"))
         .map_err(|_| Status::invalid_argument("preview path is invalid"))?;
-    if parsed.host_str() != Some("guest.invalid") || parsed.fragment().is_some() {
+    if parsed.host_str() != Some("guest.invalid")
+        || parsed.fragment().is_some()
+        || parsed.path().starts_with("//")
+        || parsed.path().starts_with("/_tengri/")
+    {
         return Err(Status::invalid_argument("preview path is invalid"));
     }
     let mut normalized = parsed.path().to_owned();
@@ -2644,7 +2664,7 @@ fn validate_preview_path(value: &str) -> Result<String, Status> {
     Ok(normalized)
 }
 
-fn validate_preview_fragment(value: &str) -> Result<String, Status> {
+pub(crate) fn validate_preview_fragment(value: &str) -> Result<String, Status> {
     if value.is_empty() {
         return Ok(String::new());
     }
@@ -3195,6 +3215,8 @@ pub(crate) mod tests {
                             port: 3000,
                             path: "/".into(),
                             fragment: String::new(),
+                            window_id: "app-preview-window".into(),
+                            renewal: false,
                         },
                         &principal,
                         &format!("/{CONTROL_PLANE_SERVICE}/IssuePreviewSession"),
@@ -3303,7 +3325,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn preview_renewal_obeys_current_ofz_denial_before_tickets_or_guest_calls() {
-        for editor in [true, false] {
+        use crate::ofz::proto::Action;
+        for (method, action) in [
+            ("IssueEditorSession", Action::EditorOpen),
+            ("IssueBrowserSession", Action::BrowserControl),
+            ("IssuePreviewSession", Action::PreviewAccess),
+        ] {
             let (service, mut handle) =
                 tower_test::mock::pair::<http::Request<KubeBody>, HttpResponse<KubeBody>>();
             let fixture = crate::authz::tests::OfzFixture::new().await;
@@ -3312,28 +3339,39 @@ pub(crate) mod tests {
             let mut control = test_control_plane(Client::new(service, "tengri"));
             control.authorization = fixture.authorization;
             let agent = provisional_terminal_test_agent(Utc::now());
-            let (method, action) = if editor {
-                ("IssueEditorSession", crate::ofz::proto::Action::EditorOpen)
-            } else {
-                (
-                    "IssueBrowserSession",
-                    crate::ofz::proto::Action::BrowserControl,
-                )
-            };
             let principal =
                 Principal::fixture(&owner_hash("github:43"), &agent.uid().unwrap(), action);
-            let request = crate::auth::signed_fixture_request(
-                IssueDesktopSessionRequest {
-                    agent_id: agent.name_any(),
-                    window_id: "desktop-window-01".into(),
-                    renewal: true,
-                },
-                &principal,
-                &format!("/{CONTROL_PLANE_SERVICE}/{method}"),
-                control.request_audience(),
-            );
+            let agent_id = agent.name_any();
+            let target = format!("/{CONTROL_PLANE_SERVICE}/{method}");
             let task = tokio::spawn(async move {
-                if editor {
+                let window_id = "desktop-window-01".to_owned();
+                if action == Action::PreviewAccess {
+                    let request = crate::auth::signed_fixture_request(
+                        IssuePreviewSessionRequest {
+                            agent_id,
+                            window_id,
+                            renewal: true,
+                            port: 5173,
+                            path: "/".into(),
+                            fragment: String::new(),
+                        },
+                        &principal,
+                        &target,
+                        control.request_audience(),
+                    );
+                    return control.issue_preview_session(request).await;
+                }
+                let request = crate::auth::signed_fixture_request(
+                    IssueDesktopSessionRequest {
+                        agent_id,
+                        window_id,
+                        renewal: true,
+                    },
+                    &principal,
+                    &target,
+                    control.request_audience(),
+                );
+                if action == Action::EditorOpen {
                     control.issue_editor_session(request).await
                 } else {
                     control.issue_browser_session(request).await
@@ -4430,6 +4468,9 @@ pub(crate) mod tests {
         assert_eq!(validate_preview_path("").expect("default path"), "/");
         assert!(validate_preview_path("https://private.example").is_err());
         assert!(validate_preview_path("/app#stolen").is_err());
+        assert!(validate_preview_path("//elsewhere.test").is_err());
+        assert!(validate_preview_path("/path/../_tengri/preview/open").is_err());
+        assert!(validate_preview_path(r"/\elsewhere.test").is_err());
         assert!(validate_preview_path("/app\r\nX-Injected: 1").is_err());
     }
 

@@ -152,6 +152,25 @@ const AuditSession = Schema.Struct({
   calendar: Schema.NullOr(Schema.Struct(calendar)),
   verdict: Schema.Enum(AuditVerdict),
   metrics: Schema.Struct(metrics),
+  extraCostSensitivity: Schema.Struct({
+    breakEvenBpsPerSide: bps,
+    netAfterOneBpPerSideMicros: money,
+  }),
+  sipFillSensitivity: Schema.Struct({
+    coveredFills: Count,
+    coveredTradedNotionalMicros: UnsignedMicros,
+    overdrawnQuoteSides: Count,
+    outsideRecordedLimitFills: Count,
+    excessNotionalMicros: Schema.NullOr(UnsignedMicros),
+    touchSlippageMicros: money,
+    repricedNetRealizedMicros: money,
+  }),
+  decisionPriceSensitivity: Schema.Struct({
+    coveredFills: Count,
+    coveredTradedNotionalMicros: UnsignedMicros,
+    referenceSlippageMicros: money,
+    repricedNetRealizedMicros: money,
+  }),
   bySleeve: Schema.Array(Schema.Struct({ sleeve, ...metrics })),
   bySymbol: Schema.Array(Schema.Struct({ symbol: SymbolSchema, ...metrics })),
   slippageGate: Schema.Struct({
@@ -209,7 +228,7 @@ const AuditSession = Schema.Struct({
   protectiveStops: Schema.Array(Stop),
 })
 export const AuditReceipt = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.live-profitability-audit.v1'),
+  schemaVersion: Schema.Literal('bayn.live-profitability-audit.v3'),
   sessions: Schema.Array(AuditSession),
 })
 export type AuditSession = typeof AuditSession.Type

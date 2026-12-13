@@ -41,6 +41,7 @@ const server = () => {
     nextId: 1,
     pullReads: 0,
     failPullRead: 0,
+    retargetOnRead: 0,
     pullFailure: 'network' as 'network' | 'invalid' | number,
   }
   const writes: Array<{ method: string; path: string; body: unknown }> = []
@@ -66,7 +67,7 @@ const server = () => {
         merged: false,
         user: { login: state.author },
         head: { ref: 'feature', sha: state.head },
-        base: { ref: 'main' },
+        base: { ref: 'main', sha: state.pullReads === state.retargetOnRead ? 'new-base' : 'base' },
       })
     }
     if (url.pathname.endsWith('/comments'))
@@ -113,6 +114,7 @@ const server = () => {
   const options = {
     repositoryFullName: 'owner/repo',
     pullNumber: 7,
+    baseSha: 'base',
     headSha: 'head',
     body,
     token: 'test-token',
@@ -165,6 +167,18 @@ describe('approvePullRequest', () => {
     Object.assign(api.state, overrides)
     expect(await api.approve()).toMatchObject({ ok: false, reason })
     expect(api.writes).toHaveLength(0)
+  })
+
+  it.each([1, 2, 3, 4])('stops on a base change at GitHub read %i', async (read) => {
+    const api = server()
+    api.state.retargetOnRead = read
+    expect(await api.approve()).toMatchObject({ ok: false, reason: 'head-changed' })
+    expect(api.state.approvals).toBe(0)
+    if (read === 1) expect(api.writes).toHaveLength(0)
+    if (read === 2) {
+      expect(api.writes.map((w) => w.method)).toEqual(['POST', 'DELETE'])
+      expect(api.state.reviews).toHaveLength(0)
+    }
   })
 
   it.each(['loseCreateResponse', 'loseSubmitResponse'] as const)(
@@ -241,6 +255,7 @@ describe('approvePullRequest', () => {
           previousReview: null,
           repositoryFullName: 'owner/repo',
           pullNumber: 7,
+          baseSha: 'base',
           headSha: 'head',
           body,
           token: 'test-token',

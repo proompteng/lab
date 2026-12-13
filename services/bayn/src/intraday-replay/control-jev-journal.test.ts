@@ -172,7 +172,22 @@ test('native entry commits source and request before inference, reproduces its r
           JevClient,
           entryProviderFixture(client, {
             evaluate: (raw) =>
-              Clock.currentTimeMillis.pipe(Effect.map((at) => nativeChartInference(raw, new Date(at).toISOString()))),
+              Clock.currentTimeMillis.pipe(
+                Effect.map((at) => {
+                  const prepared = Result.getOrThrow(prepareJevRequest(raw))
+                  const { source } = Schema.decodeUnknownSync(
+                    Schema.Struct({ source: Schema.Struct({ symbol: Schema.String }) }),
+                  )(prepared.request.state)
+                  const branch = plan.candidates.find((value) => value.symbol === source.symbol)
+                  if (branch?.status !== JevCandidatePlanStatus.Requested) throw new Error('Missing chart candidate')
+                  const { chartSource, protocol, funding } = branch.request.request
+                  return nativeChartInference(raw, new Date(at).toISOString(), {
+                    chart: Result.getOrThrow(makeNativeChartEvidence(chartSource)),
+                    protocol,
+                    funding,
+                  })
+                }),
+              ),
           }),
         ),
         Effect.provideService(EntryInferenceJournal, journal.handoffs),

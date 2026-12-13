@@ -239,6 +239,8 @@ test('reuses only current immutable normalization and still checks baseline and 
               symbol: 'AAPL',
               quantity_atoms: '1000000000',
               protection: null,
+              command: null,
+              command_hash: null,
             },
           ]
     })) as unknown as PgClient.PgClient

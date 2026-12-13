@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { retainedJevProtocolV46Document } from './protocol'
 import { canonicalHashV1Result } from '../hash'
 import {
   decodeJevBatchPlan,
@@ -74,7 +75,7 @@ const planMaterial = {
 }
 const plan = Result.getOrThrow(makeJevBatchPlan(planMaterial))
 test('120-bar funded batch admission binds bounded CHART and complete selected-start policy', () => {
-  const original = entryEvaluationRequestFixture()
+  const original = entryEvaluationRequestFixture(undefined, undefined, undefined, retainedJevProtocolV46Document)
   const bars = Array.from({ length: 120 }, (_, index) => ({
     minuteBeforeWindowEnd: 120 - index,
     open: 100,
