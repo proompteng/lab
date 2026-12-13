@@ -37,6 +37,26 @@ describe('sent image references', () => {
     }
   })
 
+  test('accepts content-addressed screenshots alongside previously sent images', () => {
+    const folder = '/workspace/.tengri-attachments/'
+    const digest = 'a0f8'.repeat(16)
+    const hashed = folder + digest + '.png'
+    expect(codexMessageAttachments('A screenshot [Local image: ' + hashed + ']\n[Local image: ' + path + ']')).toEqual({
+      text: 'A screenshot',
+      paths: [hashed, path],
+    })
+    for (const name of [
+      digest.slice(1) + '.png',
+      digest + 'a.jpg',
+      digest + '.svg',
+      digest + '.png?token=x',
+      'z'.repeat(64) + '.png',
+      digest + '.jpg/../x.png',
+    ]) {
+      expect(isCodexAttachmentPath(folder + name)).toBe(false)
+    }
+  })
+
   test('bounds the number of restored thumbnails', () => {
     const result = codexMessageAttachments(Array.from({ length: 5 }, () => `[Local image: ${path}]`).join('\n'))
     expect(result.paths).toHaveLength(4)
