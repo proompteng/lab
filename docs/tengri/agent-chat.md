@@ -74,6 +74,35 @@ resources and live updates require the server. A historical link alone never lau
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
   If the server stops, restart it in the workspace and choose **Retry preview**.
 
+### Publish a static app
+
+**Publish** in the preview toolbar puts the prepared build on a public HTTPS subdomain with one click.
+Anyone with the link can open it. Use the arrow beside the button to review the app name, files and
+total size before publishing. Check for private data, credentials and third-party keys in the compiled
+files. When no build is ready, **Ask Codex to prepare** sends a build request and keeps the result private.
+
+The workspace owner controls publishing. **Live** opens the link and copy button. A new build from the
+same entry file offers **Update** and keeps the address. A failed or stale update leaves the current
+site online. To revoke the link, open **Live** or **Published apps** and confirm **Unpublish**. Publishing
+again after removal creates a different address. You can manage existing sites in Settings under
+the workspace details or from the sleeping workspace screen. Sleep preserves published sites. Deleting the
+workspace removes its sites and files.
+
+For a standalone HTML document, call `tengri_preview.show_app` with `snapshot` as described above.
+For a multi-file app, run the production build and supply `buildDir` instead, for example
+`{"port":5173,"buildDir":"/workspace/gallery/dist"}`. Use a generated `dist`, `out` or `build` folder with
+an `index.html` at the root. The entry file path identifies the project even if its port changes.
+The guest saves a private, content-addressed file list. Only an explicit publish action copies that
+revision to the controller's publication store. No inbound connection to the guest is required.
+
+Sites support local JavaScript modules, CSS, fonts, images, audio, video and model assets. Use site-relative
+paths with URL-safe names. Hidden files, links, source maps, package metadata and private routes are
+excluded from the accepted formats. Builds that contain them are rejected. Each workspace can host
+12 sites, each up to 128 files, 4 MiB per file and 12 MiB total. The public host serves static files
+with an isolated browser origin. Backend processes, cookies, persistent browser storage, forms, workers
+and external network dependencies are unavailable. A live workspace preview can use features that the
+public host restricts. Test a self-contained build before sharing its link.
+
 ### Use the right pane
 
 Click **+** to open a new tab alongside the preview. Search for a workspace file or enter a web address.
@@ -88,6 +117,22 @@ browser without entering a URL or checks for running apps again.
 
 Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the button beside
 the tabs. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
+
+### Develop Tengri inside Tengri
+
+In a checkout with dependencies installed, run `bun run --cwd apps/landing dev:preview`. The local UI
+preview binds to `127.0.0.1:4173`. Pass a different port as the last argument if needed. Wait for the first
+page to compile, then open `4173` in the outer chat's **Preview**. Codex can open it with
+`tengri_preview.show_app`. The general-purpose `inspect_app` tool blocks sockets and writes. For the local
+Tengri desktop, use `bun run --cwd apps/landing inspect:preview --width 1121 --height 720 --selector '[aria-label="New conversation"]'`.
+This starts an isolated browser, waits for the desktop, and prints a screenshot path, bounds and computed styles.
+Use `--x` and `--y` in place of the selector to check a point at the same viewport size as the comment.
+
+The inner desktop runs the checkout's actual Next.js UI with sample identity and workspace data. It has
+no production session. Guest commands, real messages and account changes are unavailable there.
+Use **Comment on preview** in the outer window to select an inner control and send feedback to the
+agent editing the checkout. Save a change in `apps/landing/src`, wait for Fast Refresh, and inspect
+the same control again. Stop the development preview with Ctrl+C.
 
 ## Model and reasoning selection
 

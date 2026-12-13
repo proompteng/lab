@@ -23,7 +23,7 @@ exit codes. It never sends stdout, stderr, prompts, hostnames or absolute paths.
 1. The Agents Kargo stage releases the `agents` and `atuin` applications together. Verify the Atuin deployment, database, private ingress and sealed
    secret. Registration stays closed. On the first deployment, use `atuin-server admin user create` inside the
    Atuin deployment for `lab-history`. Feed the shared password over standard input.
-2. On the Mac, install Atuin 18.28.0, fzf and the command client. Run the following from the repository root.
+2. On the Mac, install Atuin 18.28.0 and the command client. Run the following from the repository root.
 
 ```sh
 mkdir -p "$HOME/.local/bin" "$HOME/.config/atuin"
@@ -39,6 +39,21 @@ codex mcp add lab_history -- "$HOME/.local/bin/lab-history" mcp
 4. Enable Atuin's shell and agent command hooks. Source `~/.config/atuin/lab-history.zsh` after
    `atuin init zsh`. If a plugin changes key bindings, call `lab_bind_history` after it loads.
    Open a new shell and start fresh agent sessions.
+
+### Mac search
+
+Ctrl+R requests a sync with the private Atuin server, then opens Atuin's interactive search. If a sync takes
+longer than 1.5 seconds, search uses the last download and the sync can finish in the background. Enter copies
+the selected command to the prompt for editing. A `# [summary]` row shows tool names only. Selecting one
+leaves the prompt untouched. Ctrl+X Ctrl+R opens personal Atuin history with your normal settings.
+
+Atuin 18.28 limits its interactive search to the user category. The client builds a disposable search database in
+`~/.local/share/lab-history/native` from completed local history and the latest shared download. This index
+keeps the original author names and puts the visible entries in the user category. The personal database is
+attached read-only. Manage local deletions in personal Atuin. Changes made in the search index stay local to
+that view and can disappear on refresh.
+
+### Other agent hooks
 
 Antigravity's app and CLI share `~/.gemini/config/hooks.json`. Add the following entry to that object if Atuin
 does not provide native hooks. Only the `run_command` event contributes a command. The hook ignores the prompt,
@@ -71,7 +86,7 @@ listener. The AgentRun memory endpoint stays on 8080.
    `atuin.commands.read` and `atuin.commands.contribute` on `atuin/lab` directly to the person who needs access.
    Enrollment alone grants neither permission. In Tengri, open Settings → Connections → Atuin and choose
    the approved operations. Search and contribution can be revoked separately.
-2. In that person's retained home, install Atuin 18.28.0 under `~/.local/bin`. From the reviewed source with the
+2. In that person's retained home, install Atuin 18.28.0 under `~/.local/bin` and ensure fzf is available. From the reviewed source with the
    Agents dependencies installed, build the client and enable the hooks.
 
 ```sh
@@ -87,7 +102,7 @@ codex mcp add lab_history_local -- "$HOME/.local/bin/lab-history" --tengri mcp
    reads `~/.profile`. When that file skips `~/.bashrc`, initialize Atuin and source the picker in its interactive
    Bash branch too. Open a fresh terminal and Codex session.
 4. Run `git --version`, then `lab-history --tengri sync`. Search for `tengri-shell` from the Mac.
-   Press Ctrl+R in Tengri to search local commands and up to 250 recent distinct shared examples. Ctrl+X Ctrl+R
+   Press Ctrl+R in Tengri to search local commands, up to 250 distinct shared commands and 250 recent summaries. Ctrl+X Ctrl+R
    selects only the local user's commands. The picker requests shared entries on demand and keeps no remote cache.
 
 Bash prompts, the local history MCP server and grant renewals trigger publication. The client retains pending
@@ -100,8 +115,8 @@ commands. The next successful sync catches up within the local search window. Th
 
 Run `git diff --check` and then `lab-history sync`. Check the new entry with
 `lab-history query search_commands 'git diff --check'`. Check the other direction by looking up a recent
-agent command in Ctrl+R. Local and shared entries appear newest first. Enter puts the selection into the editable buffer. Ctrl+X Ctrl+R limits the list to
-your own commands. Only complete shared commands enter the picker.
+agent command in Ctrl+R. On the Mac, search for `^# [summary] agentrun-google` to find summaries
+from Google AgentRuns. The unfiltered command stays on its original client when that client uses local Atuin.
 
 The shell requests a refresh at the prompt. The MCP process listens for local history changes and requests a
 refresh on search. Use `lab-history status` to see counts and `lab-history sync` for an immediate refresh.

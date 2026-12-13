@@ -1516,6 +1516,7 @@ describePostgres('Durable per-account broker observations', () => {
       // Before Wave 1 broker-feed sends a heartbeat for the successor revision, full activity cut is unavailable,
       // but retained active fee witnesses still preserve feeTwo (-0.02) and feeCorrection (-0.05), excluding reversed feeOne.
       expect(Result.isFailure(yield* successor.readAccountActivity.pipe(Effect.result))).toBe(true)
+      expect(yield* successor.activityHandoffPending).toBe(true)
       const rolloverState = yield* successor.readAccountActivityState
       expect(rolloverState._tag).toBe('RetainedFeesOnly')
       if (rolloverState._tag !== 'RetainedFeesOnly') throw new Error('expected RetainedFeesOnly during rollover')
@@ -1536,6 +1537,7 @@ describePostgres('Durable per-account broker observations', () => {
         },
       }
       accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(successorHeartbeat))
+      expect(yield* successor.activityHandoffPending).toBe(false)
       const readyState = yield* successor.readAccountActivityState
       expect(readyState._tag).toBe('Ready')
       if (readyState._tag !== 'Ready') throw new Error('expected Ready after successor heartbeat')
@@ -1546,6 +1548,7 @@ describePostgres('Durable per-account broker observations', () => {
       yield* sql`UPDATE broker_activity_cursors
         SET heartbeat_at = clock_timestamp() - interval '60 seconds'
         WHERE account_id = ${accountId}`
+      expect(yield* successor.activityHandoffPending).toBe(true)
       const staleState = yield* successor.readAccountActivityState
       expect(staleState).toEqual(rolloverState)
     }))

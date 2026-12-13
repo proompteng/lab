@@ -238,6 +238,28 @@ const requestsNvidiaGpu = (resources: { requests?: Record<string, string>; limit
   isPositiveIntegerQuantity(resources.limits?.['nvidia.com/gpu']) ||
   isPositiveIntegerQuantity(resources.requests?.['nvidia.com/gpu'])
 
+const NVIDIA_HOST_LIBRARY_DIR = '/usr/local/lib'
+
+const ensureNvidiaGpuLibraryPath = (entries: EnvVar[]): EnvVar[] => {
+  let index = -1
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]?.name === 'LD_LIBRARY_PATH') {
+      index = i
+      break
+    }
+  }
+  if (index === -1) {
+    return [...entries, { name: 'LD_LIBRARY_PATH', value: NVIDIA_HOST_LIBRARY_DIR }]
+  }
+  const existing = entries[index]!
+  if (typeof existing.value !== 'string') return entries
+  const segments = existing.value.split(':').filter((segment) => segment.length > 0)
+  if (segments.includes(NVIDIA_HOST_LIBRARY_DIR)) return entries
+  const next = [...entries]
+  next[index] = { ...existing, value: [...segments, NVIDIA_HOST_LIBRARY_DIR].join(':') }
+  return next
+}
+
 const ensureNvidiaGpuToleration = (tolerations: unknown[] | null) => {
   const existing = tolerations ? [...tolerations] : []
   const hasGpuToleration = existing.some((entry) => {
@@ -1498,7 +1520,14 @@ export const submitJobRun = async (
     !hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], packageCache)
   ) {
     const name = makeName(runName, 'package-cache')
-    volumes.push({ name, spec: { emptyDir: { sizeLimit: '8Gi' } } })
+    // GPU wheel extraction can stall etcd on a shared system disk. Keep the cache bounded
+    // and charge it to the runner only when the Pod has the large GPU memory budget.
+    const memoryBacked =
+      usesStandardLabRunner &&
+      usesNvidiaGpu &&
+      resourceQuantityBytes(resources.requests?.memory) >= 16 * GIB_BYTES &&
+      memoryLimitBytes >= 64 * GIB_BYTES
+    volumes.push({ name, spec: { emptyDir: memoryBacked ? tmpfs(8) : { sizeLimit: '8Gi' } } })
     volumeMounts.push({ name, mountPath: packageCache })
     cacheEnv.push(
       { name: 'UV_CACHE_DIR', value: `${packageCache}/uv` },
@@ -1573,6 +1602,27 @@ export const submitJobRun = async (
         ).filter((entry) => !providerEnvNames.has(entry.name))
       : []
 
+  const containerEnv: EnvVar[] = [
+    { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
+    { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
+    ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
+    ...runIdentityEnv,
+    ...trajectoryEnv,
+    ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
+    ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
+    ...env.filter(({ name }) => !tracePodEnvNames.has(name)),
+    ...steeringEnv,
+    ...swarmEnv.filter(({ name }) => !tracePodEnvNames.has(name)),
+    ...tracePodEnv,
+    ...(systemPromptRef ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }] : []),
+    ...(options.systemPromptHash
+      ? [
+          { name: 'CODEX_SYSTEM_PROMPT_EXPECTED_HASH', value: options.systemPromptHash },
+          { name: 'CODEX_SYSTEM_PROMPT_REQUIRED', value: 'true' },
+        ]
+      : []),
+  ]
+
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
     ...(automountServiceAccountToken === undefined ? {} : { automountServiceAccountToken }),
@@ -1583,28 +1633,7 @@ export const submitJobRun = async (
         image: workloadImage,
         command: [binary],
         args,
-        env: [
-          { name: 'AGENT_RUN_SPEC', value: '/workspace/run.json' },
-          { name: 'AGENT_RUNNER_SPEC_PATH', value: '/workspace/agent-runner.json' },
-          ...(usesControllerAuthSecret ? [{ name: 'CODEX_HOME', value: codexHomePath }] : []),
-          ...runIdentityEnv,
-          ...trajectoryEnv,
-          ...(authSecret ? [{ name: 'CODEX_AUTH', value: buildAuthSecretPath(authSecret) }] : []),
-          ...cacheEnv.filter((entry) => !providerEnvNames.has(entry.name)),
-          ...env.filter(({ name }) => !tracePodEnvNames.has(name)),
-          ...steeringEnv,
-          ...swarmEnv.filter(({ name }) => !tracePodEnvNames.has(name)),
-          ...tracePodEnv,
-          ...(systemPromptRef
-            ? [{ name: 'CODEX_SYSTEM_PROMPT_PATH', value: '/workspace/.codex/system-prompt.txt' }]
-            : []),
-          ...(options.systemPromptHash
-            ? [
-                { name: 'CODEX_SYSTEM_PROMPT_EXPECTED_HASH', value: options.systemPromptHash },
-                { name: 'CODEX_SYSTEM_PROMPT_REQUIRED', value: 'true' },
-              ]
-            : []),
-        ],
+        env: usesNvidiaGpu ? ensureNvidiaGpuLibraryPath(containerEnv) : containerEnv,
         envFrom: envFrom.length > 0 ? envFrom : undefined,
         resources,
         volumeMounts: [...volumeMounts, ...configVolumeMounts],

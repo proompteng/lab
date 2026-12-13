@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
+    "dev:preview": "node scripts/dev-preview.mjs",
+    "inspect:preview": "node scripts/inspect-preview.mjs",
     "build": "next build --webpack",
     "start": "next start",
     "test": "bun test --path-ignore-patterns='**/*.e2e.test.ts' src/lib/tengri src/lib/platform src/components/tengri src/lib/observability",

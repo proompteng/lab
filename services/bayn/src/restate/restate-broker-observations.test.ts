@@ -77,6 +77,7 @@ const harness = (
   let invalidations = 0
   let now = initialNow
   let request = 0
+  const handoffs: boolean[] = []
   const sleeps: number[] = []
   const commands: string[] = []
   const runOptions = new Map<string, RunOptions<unknown> | undefined>()
@@ -99,7 +100,8 @@ const harness = (
       quotaDeadline = Math.max(quotaDeadline, deadline)
       activations += 1
     },
-    poll: async () => {
+    poll: async (_, reservation) => {
+      handoffs.push(reservation.handoff === true)
       const startedAtMs = now
       if (quotaDeadline > now)
         return { poll: { _tag: 'QuotaWait', nextPollNotBeforeMs: quotaDeadline }, startedAtMs, completedAtMs: now }
@@ -176,6 +178,7 @@ const harness = (
     projectorHandlers,
     context,
     deliveries,
+    handoffs,
     sleeps,
     commands,
     runOptions,
@@ -769,6 +772,9 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.sleeps).toEqual([180_000])
     expect(state.lastSnapshotHash).toBe('c'.repeat(64))
     expect(h.calls().polls).toBe(1)
+    expect(h.handoffs).toEqual([true, false])
+    await h.handlers.activate(h.context, { sourceRevision })
+    expect(h.handoffs).toEqual([true, false, false])
   })
   test('one-way handover carries the previous epoch and quota debt then deletes obsolete owner state', async () => {
     const h = harness({

@@ -156,7 +156,7 @@
   }
 }
 
-@container preview (width < 35rem) {
+@container preview (width < 41rem) {
   .sizes {
     display: none;
   }
@@ -166,7 +166,7 @@
   }
 }
 
-@container preview (width < 28rem) {
+@container preview (width < 32rem) {
   .toolbar {
     flex-wrap: wrap;
     gap: 4px;

@@ -26,7 +26,12 @@ from bayn_research.experiments.alpha54_formal import pearson, read_object
 from bayn_research.experiments.alpha58_protocol import LABELS as ALPHA58_LABELS
 from bayn_research.experiments.alpha58_protocol import read_returns as read_alpha58_returns
 from bayn_research.experiments.layout import ontology_delta_path, receipt_path, report_path
-from bayn_research.experiments.ledger import DEFAULT_LEDGER_PATH, ExperimentRecord, record_experiment
+from bayn_research.experiments.ledger import (
+    DEFAULT_LEDGER_PATH,
+    ExperimentRecord,
+    development_cost_notes,
+    record_experiment,
+)
 from bayn_research.experiments.ontology_bridge import build_knowledge_delta
 from bayn_research.experiments.study_harness import verify_colab_transport, write_study_artifacts
 from bayn_research.playground.dev_pack import ROOT, sha256_file
@@ -513,14 +518,13 @@ def deliver(cuda, formal, published, git_source_commit):
             "corr_vs_b0": canonical["rho_B0"],
             "corr_vs_macro_v3": canonical["rho_MacroV3"],
             "verdict": "NO_PROMOTION",
-            "holdout_cost_surface": {
-                "sealed_holdout": {"status": "untouched"},
-                **{f"{bp}bp_dev": row for bp, row in canonical["cost_surface"].items()},
-            },
+            "holdout_cost_surface": {},
             "artifact_sha256": summary["canonical_sha256"],
-            "notes": (
-                f"{count}/14 canonical gates; {selected}. OBSERVE, zero sealed looks. "
-                f"Verified private index: {evidence.removeprefix('s3://')}"
+            "notes": development_cost_notes(
+                canonical["cost_surface"],
+                summary["canonical_gates"],
+                f"{count}/14 canonical gates passed for {selected}. Zero sealed looks. "
+                f"Verified private index at {evidence.removeprefix('s3://')}",
             ),
         }
     )

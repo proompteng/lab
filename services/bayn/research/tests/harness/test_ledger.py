@@ -56,6 +56,16 @@ def test_historical_seed_ids_pins_and_unknowns(tmp_path):
     assert "Item 2.02" in sec.hypothesis
     assert sec.holdout_metrics == {"5bp": {"sharpe": 0.119}, "10bp": {"sharpe": -0.088}}
     assert sec.status == "NO_PROMOTION"
+    for exp_id in (
+        "BAYN-W14-3R-LPS-FLOW-CUDA-20261213",
+        "BAYN-W16-1R-ETF-INTRADAY-CUDA-20261213",
+        "BAYN-W17-5-BLACKWELL-SEMIVAR-EOD-GK-20261213",
+        "BAYN-W17-3-PASSIVE-EXECUTION-20261213",
+    ):
+        assert entries[exp_id].status == "NO_PROMOTION"
+    assert not entries["BAYN-W16-1R-ETF-INTRADAY-CUDA-20261213"].holdout_metrics
+    assert not entries["BAYN-W17-5-BLACKWELL-SEMIVAR-EOD-GK-20261213"].holdout_metrics
+    assert not entries["BAYN-W17-3-PASSIVE-EXECUTION-20261213"].holdout_metrics
 
 
 @pytest.mark.parametrize(
@@ -140,3 +150,20 @@ def test_ontology_bridge_obeys_existing_verdict_and_pin_contract():
     assert payload["holdout_cost_surface"] == terminal.holdout_metrics
     with pytest.raises(ValueError):
         terminal.ontology_record(**{**kwargs, "artifact_uri": uri + ".other"})
+
+
+def test_development_rejection_exports_the_measurements_without_a_holdout():
+    rejection = record(status="NO_PROMOTION", dev_metrics={"net_5bp_usd": -10.25, "attempts": 5, "dsr": None})
+    payload = rejection.ontology_record(
+        date="2026-12-12",
+        git_commit="c" * 40,
+        compute_target="test-cpu",
+        universe=["SPY"],
+        artifact_uri=next(iter(rejection.s3_artifacts)),
+    )
+    assert payload["holdout_cost_surface"] == {}
+    evidence = json.loads(payload["notes"])
+    assert evidence["evidence_scope"] == "development"
+    assert evidence["dev_metrics"] == rejection.dev_metrics
+    assert evidence["failure_modes"] == ["spread"]
+    assert evidence["family"] == rejection.family
