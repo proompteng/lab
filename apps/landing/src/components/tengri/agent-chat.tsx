@@ -317,6 +317,7 @@ function AgentChatView({
   const restoredItemSequencesRef = useRef<ReadonlyMap<string, number>>(new Map())
   const restoredHistorySequenceRef = useRef(0)
   const replayRecoveryRef = useRef(false)
+  const omissionDuringResume = useRef(0)
   const threadResumeGeneration = useRef(0)
   const threadStartupController = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
@@ -864,12 +865,19 @@ function AgentChatView({
       if (!current()) return
       setRecoveryFailed(false)
       const resumeSequence = lastEventSequence.current
+      omissionDuringResume.current = 0
       try {
         const thread = await runTengriAction<TengriCodexThread>(
           { action: 'resume-thread', agentId, threadId },
           controller.signal,
         )
         if (!current()) return
+        // A gap can arrive after the server captured this snapshot. Coalesce
+        // those events and keep the composer paused until history catches up.
+        if (omissionDuringResume.current > thread.eventSequence) {
+          setThreadResumeRevision((revision) => revision + 1)
+          return
+        }
         commitThreadState(thread, lastTurnLifecycleSequence.current <= resumeSequence)
         setThreadReady(true)
         replayRecoveryRef.current = false
@@ -951,7 +959,11 @@ function AgentChatView({
       lastEventSequence.current = Math.max(lastEventSequence.current, event.sequence)
       if (codexEventIsReplayOmission(event)) {
         if (codexEventMatchesThread(event, currentThread) && event.sequence > restoredHistorySequenceRef.current) {
-          recoverThreadState()
+          if (replayRecoveryRef.current) {
+            omissionDuringResume.current = Math.max(omissionDuringResume.current, event.sequence)
+          } else {
+            recoverThreadState()
+          }
         }
         return
       }
