@@ -169,7 +169,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
       annotations:
-        checksum/config-version: v1.3.2-1
+        checksum/config-version: v1.3.2-2
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
@@ -224,7 +224,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: worker}
       annotations:
-        checksum/config-version: v1.3.2-1
+        checksum/config-version: v1.3.2-2
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
