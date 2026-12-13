@@ -28,6 +28,7 @@ const MIGRATIONS: &[(i32, &[u8])] = &[
     ),
     (7, include_bytes!("../migrations/0007_ephemeral_oauth.sql")),
     (8, include_bytes!("../migrations/0008_platform_sign_in.sql")),
+    (9, include_bytes!("../migrations/0009_published_apps.sql")),
 ];
 
 #[derive(Clone)]

@@ -912,6 +912,7 @@ export function ReadyDesktop({
                 />
               ) : desktopWindow.app === 'tengri' ? (
                 <MemoizedAgentChat
+                  desktopId={desktopId}
                   active={desktopWindow.id === windowState.activeWindowId}
                   agentId={agent.id}
                   previewGatewayOrigin={previewGatewayOrigin}
@@ -994,7 +995,7 @@ export function ReadyDesktop({
 
       <ConfirmationDialog
         busy={busyAction === 'delete'}
-        description="This permanently removes the microVM and its persistent workspace, including files and Codex state. This cannot be undone."
+        description="This permanently deletes the workspace, including its files, chats and published apps. This cannot be undone."
         error={error}
         onCancel={() => setConfirmOpen(false)}
         onConfirm={() => void mutate('delete-agent')}

@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page } from '@playwright/test'
-import { readFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { agentMessage, codexHistory, codexParams, completedTurn } from './codex.fixture'
 import {
@@ -11,6 +12,7 @@ import {
   exactButton,
   mockTengri,
   previewTicket,
+  readyAgent,
   replyWithError,
   replyWithResult,
   routeTengriAction,
@@ -47,8 +49,16 @@ async function announce(page: Page, event = previewItem, sequence = 2) {
 const appHtml =
   '<!doctype html><html><head><meta charset="utf-8"><title>Café</title></head><body><main><h1>Café</h1><button onclick="this.textContent=\'Added\'">Add to cart</button><a href="/cart">Cart</a></main></body></html>'
 
-async function setup(page: Page) {
+async function setup(
+  page: Page,
+  discovery?: (includeDevServers: boolean) => { ports: number[]; snapshot?: string; path?: string },
+  html = appHtml,
+) {
   await mockTengri(page, chat)
+  if (discovery)
+    await routeTengriAction(page, 'find-preview-apps', async (action, route) => {
+      await replyWithResult(route, { snapshot: '', ...discovery(action.includeDevServers) })
+    })
   const id = 'a'.repeat(24)
   const origin = `https://tengri-${id}.proompteng.ai`
   const requests: Array<{ port: number; path: string; fragment: string; windowId: string; renewal: boolean }> = []
@@ -95,7 +105,7 @@ async function setup(page: Page) {
     }
     return route.fulfill({
       contentType: 'text/html',
-      body: appHtml.replace('</head>', `<script>${bridge}</script></head>`),
+      body: html.replace('</head>', `<script>${bridge}</script></head>`),
     })
   })
   await page.goto('/')
@@ -104,6 +114,166 @@ async function setup(page: Page) {
   await expect(window.getByText(/menu is ready/)).toBeVisible()
   return { window, requests, revoked, frame: window.getByTitle('Live app preview').contentFrame() }
 }
+
+const publicationBuild = {
+  appKey: 'a'.repeat(64),
+  revision: 'b'.repeat(64),
+  name: 'Beacon Bay',
+  files: ['index.html', 'assets/bay.js'],
+  sizeBytes: 2080,
+}
+const publication = {
+  appKey: publicationBuild.appKey,
+  revision: publicationBuild.revision,
+  name: publicationBuild.name,
+  fileCount: 2,
+  sizeBytes: publicationBuild.sizeBytes,
+  version: 'f173046e-d6dd-4427-8ee6-b32d6d5bf2b1',
+  publishedAt: '2026-12-13T03:00:00Z',
+  url: 'https://app-123456789012345678901234.proompteng.ai',
+}
+
+test('one owner click publishes only the selected revision and opens a copyable link', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const { window, frame } = await setup(page)
+  await routeTengriAction(page, 'get-app-publications', async (action, route) => {
+    expect(action.preview).toEqual({ port: 5173, registrationId: 'thread-1' })
+    await replyWithResult(route, { prepared: publicationBuild, published: [] })
+  })
+  let submitted = 0
+  await routeTengriAction(page, 'publish-app', async (action, route) => {
+    submitted++
+    expect(action).toMatchObject({
+      port: 5173,
+      registrationId: 'thread-1',
+      revision: publicationBuild.revision,
+      expectedVersion: '',
+    })
+    await replyWithResult(route, publication)
+  })
+  await announce(page)
+  await frame.getByRole('button').click()
+  await exactButton(window, 'Publishing options').click()
+  const dialog = page.getByRole('dialog', { name: 'Publish app' })
+  await dialog.getByText(/2 files/).click()
+  await expect(dialog.getByText('assets/bay.js')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  expect(submitted).toBe(0)
+  await exactButton(window, 'Publish app').click()
+  await expect(dialog.getByText('Your app is live.')).toBeVisible()
+  expect(submitted).toBe(1)
+  await expect(dialog.getByRole('link')).toHaveAttribute('href', publication.url)
+  await dialog.getByRole('button', { name: 'Copy public link' }).click()
+  await expect(dialog.getByRole('button', { name: 'Link copied' })).toBeVisible()
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toEqual(publication.url)
+  await dialog.getByRole('button', { name: 'Close publishing' }).click()
+  await expect(exactButton(window, 'View published app')).toBeVisible()
+  await expect(frame.getByRole('button', { name: 'Added' })).toBeVisible()
+})
+
+test('a stale update requires refresh without posting a second time on a narrow screen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const { window } = await setup(page)
+  let checks = 0
+  await routeTengriAction(page, 'get-app-publications', async (_, route) => {
+    checks++
+    await replyWithResult(route, {
+      prepared: publicationBuild,
+      published: [{ ...publication, revision: checks === 1 ? 'e'.repeat(64) : publication.revision }],
+    })
+  })
+  let updates = 0
+  await routeTengriAction(page, 'publish-app', async (action, route) => {
+    updates++
+    expect(action.expectedVersion).toBe(publication.version)
+    await replyWithError(route, 409, 'The live version changed.')
+  })
+  await announce(page)
+  await exactButton(window, 'Update published app').click()
+  const dialog = page.getByRole('dialog', { name: 'Publish app' })
+  await expect(dialog.getByRole('alert')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Refresh' }).click()
+  await expect(dialog.getByRole('link')).toHaveAttribute('href', publication.url)
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBeTruthy()
+  expect(updates).toBe(1)
+  expect(checks).toBe(2)
+})
+
+test('an unprepared app stays private until an explicit build request', async ({ page }) => {
+  const { window } = await setup(page)
+  let publishes = 0
+  await routeTengriAction(page, 'publish-app', async (_, route) => {
+    publishes++
+    await replyWithResult(route, publication)
+  })
+  await announce(page)
+  await exactButton(window, 'Publish app').click()
+  const dialog = page.getByRole('dialog', { name: 'Publish app' })
+  await expect(dialog.getByRole('heading', { name: 'Prepare a static build' })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Ask Codex to prepare' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(
+    window.getByRole('log', { name: 'Conversation' }).getByText(/Prepare the app on localhost:5173/),
+  ).toBeVisible()
+  expect(publishes).toBe(0)
+})
+
+test('manages an app while sleeping without resuming the workspace', async ({ page }) => {
+  await mockTengri(page, { agent: { ...readyAgent, phase: 'sleeping' } })
+  let removed = false
+  await routeTengriAction(page, 'get-app-publications', async (action, route) => {
+    expect(action.preview).toBeUndefined()
+    await replyWithResult(route, { prepared: null, published: removed ? [] : [publication] })
+  })
+  await routeTengriAction(page, 'unpublish-app', async (action, route) => {
+    expect(action).toMatchObject({ appKey: publication.appKey, expectedVersion: publication.version })
+    removed = true
+    await replyWithResult(route, null)
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Published apps' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Published apps' })
+  await dialog.getByRole('button', { name: 'Unpublish' }).click()
+  await dialog.getByRole('button', { name: 'Keep live' }).click()
+  expect(removed).toBeFalsy()
+  await dialog.getByRole('button', { name: 'Unpublish' }).click()
+  await dialog.getByRole('button', { name: 'Confirm unpublish' }).click()
+  await expect(dialog.getByText('Beacon Bay is no longer public.')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('button', { name: 'Resume Agent' })).toBeEnabled()
+  expect(removed).toBeTruthy()
+})
+
+test('navigates within the preview without moving the desktop or remounting the session', async ({ page }) => {
+  const { window, frame, requests } = await setup(page)
+  await announce(page)
+  const previous = exactButton(window, 'Go back')
+  const next = exactButton(window, 'Go forward')
+  const address = window.getByRole('textbox', { name: 'App address' })
+  await expect(address).toHaveValue('localhost:5173/demo')
+  await expect(previous).toHaveCount(0)
+  const desktop = page.url()
+  await frame.getByRole('link', { name: 'Cart' }).click()
+  await expect(address).toHaveValue('localhost:5173/cart')
+  await expect(next).toBeDisabled()
+  await previous.click()
+  await expect(address).toHaveValue('localhost:5173/demo')
+  await expect(previous).toBeDisabled()
+  await next.click()
+  await expect(address).toHaveValue('localhost:5173/cart')
+  expect(page.url()).toBe(desktop)
+  expect(requests.filter((r) => !r.renewal)).toHaveLength(1)
+  await address.fill('https://secret:user@example.org')
+  await address.press('Enter')
+  await expect(address).toHaveAttribute('aria-invalid', 'true')
+  await address.fill('https://example.org/demo')
+  await address.press('Enter')
+  await expect(window.getByRole('region', { name: 'Browser panel' })).toBeVisible()
+  await exactButton(window, 'Preview').click()
+  await expect(address).toHaveValue('localhost:5173/cart')
+  expect(requests.filter((r) => !r.renewal)).toHaveLength(1)
+})
 
 test('opens only a successful app tool result and keeps the app live while changing layouts', async ({ page }) => {
   const messagingErrors: string[] = []
@@ -279,7 +449,7 @@ test('moves keyboard focus into a manually opened preview and leaves typing alon
   const toggle = exactButton(window, 'Show app preview')
   await toggle.press('Enter')
   const address = window.getByRole('textbox', { name: 'App address' })
-  await expect(address).toBeFocused()
+  await expect(window.getByRole('textbox', { name: 'Search files or enter a URL' })).toBeFocused()
   await page.keyboard.type('3000')
   await page.keyboard.press('Enter')
   await expect(frame.getByRole('button')).toBeVisible()
@@ -300,14 +470,15 @@ test('accepts local addresses and keeps a phone preview alive while returning to
   const { window, requests, frame } = await setup(page)
   await exactButton(window, 'Show app preview').click()
   const input = window.getByRole('textbox', { name: 'App address' })
-  for (const value of ['https://example.com', '8080', 'localhost:8443', '13337']) {
-    await input.fill(value)
-    await input.press('Enter')
-    await expect(input).toHaveAttribute('aria-invalid', 'true')
+  const search = window.getByRole('textbox', { name: 'Search files or enter a URL' })
+  for (const value of ['https://user:secret@example.com', '8080', 'localhost:8443', '13337']) {
+    await search.fill(value)
+    await search.press('Enter')
+    await expect(search).toHaveAttribute('aria-invalid', 'true')
   }
   expect(requests).toHaveLength(0)
-  await input.fill('http://127.0.0.1:3000/checkout?from=home#pay')
-  await input.press('Enter')
+  await search.fill('http://127.0.0.1:3000/checkout?from=home#pay')
+  await search.press('Enter')
   await frame.getByRole('button').click()
   expect(requests[0]).toMatchObject({ port: 3000, path: '/checkout?from=home', fragment: '#pay', renewal: false })
   await expect(input).toHaveValue('localhost:3000/checkout?from=home#pay')
@@ -397,11 +568,23 @@ test('restores an app link from saved chat without opening a stale port', async 
   await expect(window.getByTitle('Live app preview')).toHaveCount(0)
 })
 
-test('a real guest app keeps state through preview cookie rotation @vscode', async ({ page, request }) => {
+test('a real guest app keeps state through preview cookie rotation and publishes an isolated site @vscode', async ({
+  page,
+  request,
+  browser,
+}) => {
   test.skip(process.env.TENGRI_EDITOR_BROWSER_FIXTURE !== '1', 'Requires the real preview gateway and guest')
   test.setTimeout(100_000)
-  const server = createServer((_req, res) => {
-    res.writeHead(200, { 'content-type': 'text/html' })
+  const server = createServer((req, res) => {
+    if (req.url !== '/demo' && req.url !== '/cart') {
+      res.writeHead(404).end()
+      return
+    }
+    // Like Tengri itself, the nested app relies on an inline bootstrap.
+    res.writeHead(200, {
+      'content-type': 'text/html',
+      'content-security-policy': "script-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+    })
     res.end(appHtml)
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -410,6 +593,50 @@ test('a real guest app keeps state through preview cookie rotation @vscode', asy
     if (!address || typeof address === 'string') throw new Error('Missing port')
     const gateway = 'http://127.0.0.1:18082/_test'
     await mockTengri(page, { ...chat, previewGatewayOrigin: 'https://gateway.tengri.localhost:3443' })
+    // The guest test home is disposable and shared with the fixture runner.
+    const home = process.env.TENGRI_EDITOR_TEST_HOME
+    if (!home) throw new Error('Missing guest fixture home')
+    const registry = home + '/workspace/.tengri-previews'
+    mkdirSync(registry, { recursive: true })
+    const registration = randomUUID()
+    const save = (text: string, extension: string) => {
+      const revision = createHash('sha256').update(text).digest('hex')
+      writeFileSync(registry + '/' + revision + extension, text)
+      return revision
+    }
+    const html =
+      '<!doctype html><meta charset="utf-8"><h1>Loading</h1><script type="module" src="/assets/site.js"></script>'
+    const module = 'document.querySelector("h1").textContent = "Published café"'
+    const build = save(
+      JSON.stringify({
+        key: createHash('sha256').update(registration).digest('hex'),
+        name: 'Café',
+        files: [
+          { path: 'index.html', size: Buffer.byteLength(html), revision: save(html, '.html') },
+          { path: 'assets/site.js', size: Buffer.byteLength(module), revision: save(module, '.asset') },
+        ],
+      }),
+      '.build.json',
+    )
+    writeFileSync(registry + '/' + registration + '.json', JSON.stringify({ port: address.port, path: '/demo', build }))
+    for (const name of ['get-app-publications', 'publish-app', 'unpublish-app'] as const) {
+      await routeTengriAction(page, name, async (action, route) => {
+        const response = await request.post(gateway + '/publication', {
+          data: { ...action, registrationId: registration, port: address.port },
+        })
+        expect(response.ok()).toBeTruthy()
+        await replyWithResult(route, await response.json())
+      })
+    }
+    let checkedDiscovery = false
+    await routeTengriAction(page, 'find-preview-apps', async (_action, route) => {
+      const response = await request.get(gateway + '/discover', { params: { registration } })
+      expect(response.ok()).toBeTruthy()
+      const result = await response.json()
+      if (!checkedDiscovery) expect(result).toEqual({ ports: [address.port], path: '/demo', snapshot: '' })
+      checkedDiscovery = true
+      await replyWithResult(route, result)
+    })
     let renewals = 0
     const origins = new Set<string>()
     let revoked = false
@@ -431,10 +658,9 @@ test('a real guest app keeps state through preview cookie rotation @vscode', asy
     await page.goto('/')
     const window = desktopWindow(page, 'Tengri')
     await expect(window.getByText(/menu is ready/)).toBeVisible()
-    await announce(page, {
-      ...previewItem,
-      result: { ...previewItem.result, structuredContent: { ...app, port: address.port } },
-    })
+    await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(
+      'localhost:' + address.port + '/demo',
+    )
     const frame = window.getByTitle('Live app preview').contentFrame()
     await frame.getByRole('button').click()
     await expect.poll(() => renewals, { timeout: 45_000 }).toBeGreaterThan(0)
@@ -453,9 +679,201 @@ test('a real guest app keeps state through preview cookie rotation @vscode', asy
     await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(
       'localhost:' + address.port + '/cart',
     )
+    await exactButton(window, 'Publish app').click()
+    const publishing = page.getByRole('dialog', { name: 'Publish app' })
+    const link = publishing.getByRole('link')
+    await expect(link).toHaveAttribute('href', /^https:\/\/app-[a-f0-9]{24}\.tengri\.localhost:3443$/)
+    const url = await link.getAttribute('href')
+    if (!url) throw new Error('Missing public URL')
+    const visitor = await browser.newPage()
+    const pageErrors: string[] = []
+    visitor.on('pageerror', (error) => pageErrors.push(error.message))
+    try {
+      const response = await visitor.goto(url)
+      expect(response?.status()).toBe(200)
+      await expect(visitor.getByRole('heading', { name: 'Published café' })).toBeVisible()
+      expect(await visitor.evaluate(() => globalThis.origin)).toBe('null')
+      expect((await visitor.context().cookies()).length).toBe(0)
+      expect(pageErrors).toEqual([])
+      expect((await visitor.goto(url + '/_tengri/bridge.js'))?.status()).toBe(404)
+      await publishing.getByRole('button', { name: 'Unpublish' }).click()
+      await publishing.getByRole('button', { name: 'Confirm unpublish' }).click()
+      await expect(publishing.getByText(/no longer public/)).toBeVisible()
+      expect((await visitor.goto(url))?.status()).toBe(404)
+    } finally {
+      await visitor.close()
+    }
+    await publishing.getByRole('button', { name: 'Close publishing' }).click()
     await exactButton(window, 'Close preview').click()
     await expect.poll(() => revoked).toBe(true)
   } finally {
     server.close()
   }
+})
+
+test('restores a private registered app and reconnects its saved build to the live server', async ({ page }) => {
+  const digest = 'b'.repeat(64)
+  let live = false
+  const checks: boolean[] = []
+  const { window, frame, requests } = await setup(page, (include) => {
+    checks.push(include)
+    return { ports: [5173], snapshot: live ? '' : digest, path: '/menu' }
+  })
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect(window.getByText('Saved preview', { exact: true })).toBeVisible()
+  expect(requests[0]).toMatchObject({ port: 5173, path: '/.tengri-previews/' + digest + '.html' })
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173')
+  live = true
+  await exactButton(window, 'Check live app').click()
+  await expect(window.getByText('Saved preview', { exact: true })).toHaveCount(0)
+  await expect(frame.getByRole('button')).toBeVisible()
+  expect(requests[1]).toMatchObject({ port: 5173, path: '/menu' })
+  expect(checks.every((include) => !include)).toBe(true)
+})
+
+test('checks dev ports on launch and never derives an address from command arguments', async ({ page }) => {
+  const { window, requests, frame } = await setup(page, (include) => ({ ports: include ? [3000, 13337] : [] }))
+  const composer = composerInput(window)
+  await composer.fill('Keep typing')
+  const item = {
+    id: 'launch',
+    type: 'commandExecution',
+    command: "/bin/bash -lc 'bun run dev --port 4567'",
+    status: 'inProgress',
+  }
+  await emitCodexEvent(page, {
+    kind: 'tool-call',
+    method: 'item/started',
+    sequence: 2,
+    itemId: item.id,
+    rawJson: codexParams({ threadId: 'thread-1', turnId: 'turn-1', item }),
+  })
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(requests[0]).toMatchObject({ port: 3000, path: '/' })
+  await expect(composer).toBeFocused()
+  await expect(composer).toHaveValue('Keep typing')
+  await exactButton(window, 'Close preview').click()
+  await emitCodexEvent(page, {
+    kind: 'tool-output',
+    method: 'item/completed',
+    sequence: 3,
+    itemId: item.id,
+    rawJson: codexParams({ threadId: 'thread-1', turnId: 'turn-1', item: { ...item, status: 'completed' } }),
+  })
+  await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+})
+
+test('keeps choices visible after a launch automatically opens the pane', async ({ page }) => {
+  const probes: boolean[] = []
+  const { window, requests, frame } = await setup(page, (include) => {
+    probes.push(include)
+    return { ports: include ? [3000, 5173] : [] }
+  })
+  const item = { id: 'launch-two', type: 'commandExecution', command: 'bun run dev', status: 'inProgress' }
+  await emitCodexEvent(page, {
+    kind: 'tool-call',
+    method: 'item/started',
+    sequence: 2,
+    itemId: item.id,
+    rawJson: codexParams({ threadId: 'thread-1', turnId: 'turn-1', item }),
+  })
+  await expect(exactButton(window, 'Preview localhost:5173')).toBeVisible()
+  await window.getByRole('region', { name: 'App preview', exact: true }).focus()
+  await exactButton(window, 'Preview localhost:3000').click()
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(requests[0].port).toBe(3000)
+  expect(probes.at(-1)).toBe(true)
+})
+
+test('offers a choice for multiple confirmed servers and opens just the one chosen', async ({ page }) => {
+  const { window, requests, frame } = await setup(page, (include) => ({ ports: include ? [5173, 3000] : [] }))
+  await exactButton(window, 'Show app preview').click()
+  await expect(exactButton(window, 'Preview localhost:5173')).toBeVisible()
+  expect(requests).toHaveLength(0)
+  await exactButton(window, 'Preview localhost:3000').click()
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(requests[0].port).toBe(3000)
+})
+
+test('comments on a scaled element, preserves the draft and retries the original selection', async ({ page }) => {
+  const { window, frame } = await setup(page)
+  const sent: string[] = []
+  await routeTengriAction(page, 'send-turn', async (action, route) => {
+    sent.push(action.text)
+    if (sent.length === 1) return replyWithError(route, 403, 'Try that again.')
+    await route.fallback()
+  })
+  await announce(page)
+  const button = frame.getByRole('button')
+  await expect(button).toBeVisible()
+  await exactButton(window, 'Phone').click()
+  await button.evaluate(() => history.pushState(null, '', '/menu?key=private#secret'))
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(
+    'localhost:5173/menu?key=private#secret',
+  )
+  await composerInput(window).fill('My separate draft.')
+  await exactButton(window, 'Comment on preview').click()
+  const bounds = await button.boundingBox()
+  if (!bounds) throw new Error('Missing button')
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+  const comment = window.getByRole('form', { name: 'Preview comment' })
+  await expect(comment.getByText('Add to cart')).toBeVisible()
+  const input = comment.getByRole('textbox')
+  await expect(input).toBeFocused()
+  await expect(button).toHaveText('Add to cart')
+  await input.fill('Center this icon.')
+  await exactButton(window, 'Selection details').click()
+  await expect(comment.getByText(/button:nth-of-type/)).toContainText('/menu · 390 × 844')
+  expect(sent).toHaveLength(0)
+  await input.press('Enter')
+  await expect(comment.getByRole('alert')).toHaveText('Try that again.')
+  await expect(input).toHaveValue('Center this icon.')
+  await exactButton(window, 'Send comment').click()
+  await expect(comment).toHaveCount(0)
+  expect(sent).toHaveLength(2)
+  expect(sent[0]).toEqual(sent[1])
+  expect(sent[1]).toContain('Add to cart')
+  expect(sent[1]).not.toMatch(/private|secret/)
+  await expect(composerInput(window)).toHaveValue('My separate draft.')
+})
+
+test('labels a picked canvas object, allows area feedback including corners and cancels without input', async ({
+  page,
+}) => {
+  const { window, frame } = await setup(
+    page,
+    undefined,
+    appHtml.replace(
+      '<main>',
+      `<canvas width="270" height="108"></canvas>
+    <script>document.querySelector('canvas').addEventListener('tengri:pick',e=>e.detail.label='Cottage roof (day)')</script><main>`,
+    ),
+  )
+  await announce(page)
+  await expect(frame.locator('canvas')).toBeVisible()
+  const start = exactButton(window, 'Comment on preview')
+  await start.click()
+  const surface = exactButton(window, 'Choose a point or drag to mark an area')
+  await surface.click({ position: { x: 75, y: 46 } })
+  await expect(window.getByText('Cottage roof (day)')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(start).toHaveAttribute('aria-pressed', 'false')
+  await start.click()
+  const box = await surface.boundingBox()
+  if (!box) throw new Error('Missing comment overlay')
+  const x = box.x + box.width - 4,
+    y = box.y + box.height - 4
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x - 108, y - 61, { steps: 4 })
+  await page.mouse.up()
+  const comment = window.getByRole('form', { name: 'Preview comment' })
+  await expect(comment.getByText('Area · 108 × 61')).toBeVisible()
+  const editor = await comment.boundingBox()
+  if (!editor) throw new Error('Missing comment editor')
+  expect(editor.x + editor.width).toBeLessThan(x)
+  expect(editor.y + editor.height).toBeLessThan(y)
+  await exactButton(window, 'Cancel comment').click()
+  await expect(comment).toHaveCount(0)
+  await expect(composerInput(window)).toHaveValue('')
 })

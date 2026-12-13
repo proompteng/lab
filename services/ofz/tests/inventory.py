@@ -310,6 +310,11 @@ def main():
     gateway = (ROOT / "services/tengri/src/gateway.rs").read_text()
     actual["gateway"] = rust_routes(gateway, "preview_host_proxy")
     actual["gateway"].add("* {*preview_host_proxy}")
+    assert "published_app" in without_comments(gateway), "missing public host dispatcher"
+    public = (ROOT / "services/tengri/src/publications/public.rs").read_text()
+    methods = re.findall(r"Method::([A-Z]+)", without_comments(public))
+    assert set(methods) == {"GET", "HEAD"}, "public sites must be read-only"
+    actual["gateway"].update(method + " {*published_app}" for method in methods)
     codex = (ROOT / "services/nanoagent/codex.go").read_text()
     codex = codex[codex.index("func allowedCodexMethod") :]
     codex = codex[: codex.index("\n}")]
@@ -353,7 +358,12 @@ def main():
         "browser MCP dispatch requires inventory review"
     )
     mcp = without_comments((ROOT / "services/nanoagent/mcp.go").read_text())
-    dispatch = mcp.index("func (server singleToolMCP) response(")
+    binding = browser_source[browser_source.index("var browserMCP = mcpServer{") :]
+    binding = binding[: binding.index("\n}")]
+    assert re.search(
+        r"tools:\s*\[\]map\[string\]any\{computerTool\(\)\},", without_comments(binding)
+    ), "browser HTTP must expose only the computer tool"
+    dispatch = mcp.index("func (server mcpServer) response(")
     body = mcp[mcp.index("{", dispatch) : mcp.index("\n}", dispatch) + 2]
     actual["browser_mcp"] = operation_cases(
         body, "request.Method", r'failure\s*=\s*errors\.New\("[^"\\]*"\)'

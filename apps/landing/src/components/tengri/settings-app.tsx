@@ -1,5 +1,7 @@
 'use client'
 
+import { AppPublishing } from './app-publishing'
+
 import {
   Bot,
   ChevronLeft,
@@ -383,6 +385,10 @@ export function SettingsApp({
                   <SettingRow label="Storage" value={`${agent.workspaceGib} GiB`} />
                   <SettingRow label="Virtualization" value="Firecracker" />
                 </SettingsSection>
+                <div className={groupClass + ' flex flex-wrap items-center justify-between gap-3 px-3 py-3'}>
+                  <span>App publishing</span>
+                  <AppPublishing key={agent.uid} agentId={agent.id} principalId={user.id} disabled={lifecycleBlocked} />
+                </div>
                 <SettingsSection title="Activity">
                   <SettingRow label="Created" value={formatAgentDate(agent.createdAt, hydrated)} />
                   <SettingRow label="Uptime" value={formatAgentUptime(agent, now)} />

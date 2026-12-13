@@ -252,6 +252,8 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session) =>
   )
   mark(AuditAlert.Gap, gap > 0)
   mark(AuditAlert.Stranded, stranded > 0)
+  const window = audit.controller.window
+  mark(AuditAlert.NoSessionPasses, window !== null && compareAt(audit.asOf, window.endAt) >= 0 && window.passes === 0)
   mark(AuditAlert.NoCut, audit.controller.noAdmissibleCut > 0)
   mark(AuditAlert.CloseData, audit.controller.closeMarketDataUnavailable > 0)
   mark(AuditAlert.CloseExpired, audit.controller.closeWindowExpired > 0)
@@ -297,7 +299,16 @@ export const inspectIntradayAudit = (audit: AuditSession, calendar?: Session) =>
     audit.bySymbol.some((row) => row.fills > 0 && !isIntraday(row.symbol))
   )
     critical.push('Intraday evidence includes fills or entries outside Pure-ETF v3')
-  if (audit.controller.passes === 0) missing.push('No observed controller passes')
+  if (window === null || window.passes === 0) missing.push('No observed in-session controller passes')
+  if (
+    window !== null &&
+    (window.passes > audit.controller.passes ||
+      (audit.calendar !== null &&
+        (window.source !== 'REGULAR_SESSION' ||
+          compareAt(window.startAt, audit.calendar.openAt) !== 0 ||
+          compareAt(window.endAt, audit.calendar.closeAt) !== 0)))
+  )
+    critical.push('Controller coverage conflicts with the session evidence')
   if (evidence.openingEquityMicros === null || evidence.openingEquityMicros === '0')
     missing.push('Positive opening equity is unverified')
   for (const [label, count] of [

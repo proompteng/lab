@@ -405,6 +405,18 @@ describe('Kubernetes fleet operations', () => {
     })
   })
 
+  it('writes the complete running list to a pipe', async () => {
+    const items = Array.from({ length: 32 }, (_, i) => {
+      const run = fixtureRun('large-' + String(i).padStart(2, '0'), 'Running', running.metadata.creationTimestamp)
+      return { ...run, metadata: { ...run.metadata, annotations: { label: 'x'.repeat(32_768) } } }
+    })
+    const client = await fixture('large-list', { [`get ${agentRuns}`]: { items: [queued, ...items] } })
+    const result = await client.run(['list', 'run', '--phase', 'Running', '-o', 'json'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stdout.length).toBeGreaterThan(1_048_576)
+    expect(JSON.parse(result.stdout)).toEqual({ items })
+  })
+
   it('shares workload joins, sorting, filters, and raw JSON across run lists', async () => {
     const client = await fixture('listing', baseFixture)
     const table = await client.run(['run', 'list', '-o', 'wide'])

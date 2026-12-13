@@ -3,11 +3,27 @@ import { Schema } from 'effect'
 import { approvalBody } from './contracts'
 
 type Review = { id: number; state: string; commit_id: string; body: string; user: { login: string }; html_url: string }
-const DraftSchema = Schema.Struct({ commit_id: Schema.String, body: Schema.String })
+const ReviewSchema = Schema.Struct({
+  commit_id: Schema.String,
+  body: Schema.String,
+  event: Schema.optional(Schema.Literal('COMMENT')),
+})
 
 export const startGithubFixture = async () => {
   const state = {
     head: 'a'.repeat(40),
+    base: 'c'.repeat(40),
+    path: 'services/bayn/src/execution/coordinator.ts',
+    patch: '@@ -0,0 +1 @@\n+export const count = 1',
+    assets: [] as string[],
+    assessments: [] as string[],
+    confirmations: 0,
+    compareCount: 0,
+    model: async (_role: string): Promise<unknown> => ({ risk: 'medium', findings: [] }),
+    feedback: [] as string[],
+    feedbackEdits: 0,
+    advisoryFailures: 0,
+    changedFiles: 1,
     ci: 'success',
     draft: false,
     merged: false,
@@ -22,6 +38,7 @@ export const startGithubFixture = async () => {
     reviews: new Map<number, Review>(),
     afterDraft: async () => {},
     afterSubmit: async () => {},
+    afterFeedback: async () => {},
   }
   const errors: string[] = []
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
@@ -31,6 +48,43 @@ export const startGithubFixture = async () => {
     const send = (value: unknown, status = 200) => {
       response.writeHead(status, { 'content-type': 'application/json' })
       response.end(JSON.stringify(value))
+    }
+    if (path === '/v1/chat/completions') {
+      if (request.headers.authorization) throw new Error('Credentials reached the reviewer')
+      const parts: Buffer[] = []
+      for await (const chunk of request) parts.push(Buffer.from(chunk))
+      const payload = JSON.parse(Buffer.concat(parts).toString())
+      const role = payload.response_format.json_schema.name
+      let verdict: unknown
+      if (role === 'verify') {
+        state.confirmations++
+        verdict = { confirmed: [1] }
+      } else {
+        state.assessments.push(role)
+        verdict = await state.model(role)
+      }
+      if (verdict === null) return send({}, 503)
+      return send({
+        model: payload.model,
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(verdict) } }],
+      })
+    }
+    if (path.includes('/compare/')) {
+      state.compareCount++
+      if (!path.endsWith(`/compare/${state.base}...${state.head}`)) throw new Error('Wrong comparison')
+      return send({
+        base_commit: { sha: state.base },
+        files: [
+          {
+            filename: state.path,
+            status: 'added',
+            additions: 1,
+            deletions: 0,
+            patch: state.patch,
+          },
+          ...state.assets.map((filename) => ({ filename, status: 'modified', additions: 0, deletions: 0 })),
+        ],
+      })
     }
     if (path === '/user') return send({ login: state.actor })
     if (path === '/graphql')
@@ -68,11 +122,11 @@ export const startGithubFixture = async () => {
         state: state.merged ? 'closed' : 'open',
         user: { login: 'gregkonush' },
         head: { ref: 'feature', sha: state.head },
-        base: { ref: 'main' },
+        base: { ref: 'main', sha: state.base },
         mergeable_state: 'clean',
         additions: 1,
         deletions: 0,
-        changed_files: 1,
+        changed_files: state.changedFiles,
       })
     if (path.endsWith('/reactions'))
       return send(state.thumbsUp ? [{ id: 1, content: '+1', user: { login: 'chatgpt-codex-connector[bot]' } }] : [])
@@ -90,7 +144,7 @@ export const startGithubFixture = async () => {
     if (path.endsWith('/reviews') && request.method === 'GET')
       return send(
         state.hideSubmittedLists && [...state.reviews.values()].some((review) => review.state === 'APPROVED')
-          ? []
+          ? [...state.reviews.values()].filter((review) => review.state !== 'APPROVED')
           : [...state.reviews.values()],
       )
     const exact = /\/reviews\/(\d+)(\/events)?$/.exec(path)
@@ -98,6 +152,18 @@ export const startGithubFixture = async () => {
       const review = state.reviews.get(Number(exact[1]))
       if (!review) return send({ message: 'Not found' }, 404)
       if (request.method === 'GET') return send(review)
+      if (request.method === 'PUT') {
+        if (review.state !== 'COMMENTED') throw new Error('Attempted to edit an approval')
+        const parts: Buffer[] = []
+        for await (const part of request) parts.push(Buffer.from(part))
+        const edit = Schema.decodeUnknownSync(Schema.Struct({ body: Schema.String }), { onExcessProperty: 'error' })(
+          JSON.parse(Buffer.concat(parts).toString()),
+        )
+        review.body = edit.body
+        state.feedback[review.id - 1001] = edit.body
+        state.feedbackEdits++
+        return send(review)
+      }
       if (request.method === 'DELETE' && review.state === 'PENDING') {
         state.reviews.delete(review.id)
         return send({})
@@ -115,7 +181,29 @@ export const startGithubFixture = async () => {
         return send({ message: 'Pending review exists' }, 422)
       const parts: Buffer[] = []
       for await (const part of request) parts.push(Buffer.isBuffer(part) ? part : Buffer.from(String(part)))
-      const data = Schema.decodeUnknownSync(DraftSchema)(JSON.parse(Buffer.concat(parts).toString()))
+      const data = Schema.decodeUnknownSync(ReviewSchema, { onExcessProperty: 'error' })(
+        JSON.parse(Buffer.concat(parts).toString()),
+      )
+      if (data.event === 'COMMENT') {
+        if (state.advisoryFailures > 0) {
+          state.advisoryFailures--
+          return send({ message: 'not available' }, 503)
+        }
+        if (data.commit_id !== state.head) throw new Error('Stale review')
+        state.feedback.push(data.body)
+        const id = 1000 + state.feedback.length
+        const review = {
+          id,
+          body: data.body,
+          state: 'COMMENTED',
+          commit_id: data.commit_id,
+          user: { login: state.actor },
+          html_url: `http://github.test/reviews/${id}`,
+        }
+        state.reviews.set(id, review)
+        await state.afterFeedback()
+        return send(review, 201)
+      }
       if (data.body !== approvalBody(data.commit_id)) return send({ message: 'Invalid automation body' }, 422)
       state.draftPosts++
       const review = {

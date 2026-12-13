@@ -348,6 +348,14 @@ describeRestate('Real always-replay Restate broker ingress', () => {
               inputSerde: brokerObservationJsonSerde,
               outputSerde: brokerObservationJsonSerde,
             }),
+          reject: (ctx: restate.Context, rejectedSnapshotHash: string) =>
+            ctx.genericCall({
+              service: 'BaynBrokerObservations',
+              method: 'freshness',
+              key: config.controllerKey,
+              parameter: { sourceRevision: config.sourceRevision, rejectedSnapshotHash },
+              inputSerde: brokerObservationJsonSerde,
+            }),
           refresh: (ctx: restate.Context) =>
             ctx.genericCall({
               service: 'BaynBrokerObservations',
@@ -494,6 +502,16 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           )
           expect(captures).toBe(3)
           yield* waitFor(() => Effect.sync(() => wakes === 3))
+          const rejectedHash = '3'.padStart(64, '0')
+          yield* invoke('reject', rejectedHash)
+          yield* invoke('reject', rejectedHash)
+          yield* waitFor(() => Effect.sync(() => wakes === 4))
+          yield* invoke('reject', rejectedHash)
+          expect(yield* invoke('status')).toMatchObject({
+            captureScheduled: false,
+            lastSnapshotHash: '4'.padStart(64, '0'),
+          })
+          expect(captures).toBe(4)
         }),
       ),
     )

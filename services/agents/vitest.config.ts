@@ -11,6 +11,9 @@ const temporalSdkSource = fileURLToPath(new URL('../../packages/temporal-bun-sdk
 const alias = {
   '~': root,
   '@': root,
+  '@proompteng/agent-contracts/src/command-history': fileURLToPath(
+    new URL('../../packages/agent-contracts/src/command-history.ts', import.meta.url),
+  ),
   '@proompteng/agent-contracts': agentContractsSource,
   '@proompteng/codex': codexSource,
   '@proompteng/otel': otelSource,

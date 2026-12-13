@@ -436,9 +436,21 @@ test.each(['invalid-response', 'defect', 'interruption'])(
   },
 )
 
-test.each(['predecessor-revision', 'ready', 'db-failure'] as const)(
-  'sandbox observation polling enforces retained fee witnesses on %s activity state',
-  async (mode) => {
+const activityStates = [
+  ['predecessor-revision', 2, 0],
+  ['ready', 0, 0],
+  ['db-failure', 0, 0],
+  ['handoff-arrives', 0, 12_000],
+  ['handoff-ready', 0, 0],
+  ['handoff-stale', 2, 15_000],
+  ['handoff-absent', 2, 0],
+  ['handoff-incomplete', 2, 0],
+  ['handoff-missing-fees', 2, 0],
+] satisfies Array<[mode: string, restFillCalls: number, claimAtMs: number]>
+
+test.each(activityStates)(
+  'sandbox polling admits the correct activity source and preserves retained fees for %s',
+  async (mode, restFillCalls, claimAtMs) => {
     const child = Bun.spawn(['bun', `${import.meta.dir}/broker-observation-activity-fallback.test-support.ts`, mode], {
       stdout: 'pipe',
       stderr: 'pipe',
@@ -452,30 +464,14 @@ test.each(['predecessor-revision', 'ready', 'db-failure'] as const)(
     const line = stdout.split('\n').find((value) => value.startsWith('ACTIVITY_FALLBACK_RESULT='))
     if (line === undefined) throw new Error(`Activity fallback worker returned no result: ${stdout}`)
     const result = JSON.parse(line.slice('ACTIVITY_FALLBACK_RESULT='.length))
-    if (mode === 'db-failure') {
-      expect(result).toEqual({
-        pollTag: 'Unavailable',
-        restFillCalls: 0,
-        publications: 0,
-        publishedPendingCashFeeCount: null,
-        settlements: 1,
-      })
-    } else if (mode === 'predecessor-revision') {
-      expect(result).toEqual({
-        pollTag: 'Published',
-        restFillCalls: 2,
-        publications: 1,
-        publishedPendingCashFeeCount: 2,
-        settlements: 0,
-      })
-    } else {
-      expect(result).toEqual({
-        pollTag: 'Published',
-        restFillCalls: 0,
-        publications: 1,
-        publishedPendingCashFeeCount: 2,
-        settlements: 0,
-      })
-    }
+    const failed = mode === 'db-failure'
+    expect(result).toEqual({
+      claimAtMs,
+      restFillCalls,
+      pollTag: failed ? 'Unavailable' : 'Published',
+      publications: failed ? 0 : 1,
+      publishedPendingCashFeeCount: failed ? null : 2,
+      settlements: failed ? 1 : 0,
+    })
   },
 )
