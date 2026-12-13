@@ -38,10 +38,20 @@ const PreviousOwnerSchema = Schema.Struct({
   ...TickSchema.fields,
   lastSnapshotHash: Schema.optionalKey(Sha256Schema),
 })
-const ReceiptSchema = Schema.Struct({
+const SourceEventReceiptSchema = Schema.Struct({
   eventId: Sha256Schema,
-  activityEvidence: Schema.optionalKey(Sha256Schema),
 })
+const ReceiptSchema = Schema.Union([
+  SourceEventReceiptSchema,
+  Schema.Struct({
+    eventId: Sha256Schema,
+    activityEvidence: Sha256Schema,
+  }),
+  Schema.Struct({
+    eventId: Sha256Schema,
+    activityEvent: Schema.Literal(true),
+  }),
+])
 const ActivityEvidenceStateSchema = Schema.Struct({
   snapshotHash: Sha256Schema,
   activityEvidence: Sha256Schema,
@@ -72,6 +82,11 @@ export type BrokerObservationPoll = (
     }
 ) & { readonly nextPollNotBeforeMs: number }
 
+export interface ProtectionReleaseProbeResult {
+  readonly proof?: ProtectionReleaseReference
+  readonly nextPollNotBeforeMs?: number
+}
+
 export interface BrokerObservationRuntime {
   readonly verifyNotification: (
     candidate: unknown,
@@ -84,6 +99,12 @@ export interface BrokerObservationRuntime {
   ) => Promise<{ readonly covered: boolean }>
   readonly isNotificationCovered: (signal: AbortSignal, eventId: string) => Promise<boolean>
   readonly isSourceNotificationCovered: (signal: AbortSignal, snapshotHash: string, eventId: string) => Promise<boolean>
+  readonly isActivityEventCovered?: (
+    signal: AbortSignal,
+    snapshotHash: string,
+    eventId: string,
+    activityEvidence: string,
+  ) => Promise<boolean>
   readonly isActivityHeartbeatCovered: (
     signal: AbortSignal,
     snapshotHash: string,
@@ -99,7 +120,7 @@ export interface BrokerObservationRuntime {
     signal: AbortSignal,
     cycleId: string,
     claimId: string,
-  ) => Promise<ProtectionReleaseReference | undefined>
+  ) => Promise<ProtectionReleaseProbeResult | undefined>
   readonly poll: (
     signal: AbortSignal,
     reservation: { readonly captureId: string; readonly handoff?: boolean },
@@ -293,7 +314,7 @@ export const makeBaynBrokerObservations = (
           const signal = ctx.request().attemptCompletedSignal
           if (!current.captureScheduled && current.lastSnapshotHash !== undefined) {
             const snapshotHash = current.lastSnapshotHash
-            if (receipt.activityEvidence !== undefined) {
+            if ('activityEvidence' in receipt) {
               const coveredEvidence = await readActivityEvidence(ctx)
               if (
                 coveredEvidence !== null &&
@@ -304,6 +325,22 @@ export const makeBaynBrokerObservations = (
                 const covered = await ctx.run(
                   'verify broker observation covers activity heartbeat',
                   () => runtime.isActivityHeartbeatCovered(signal, snapshotHash, activityEvidence),
+                  persistenceRunOptions,
+                )
+                if (covered) return
+              }
+            } else if ('activityEvent' in receipt) {
+              const coveredEvidence = await readActivityEvidence(ctx)
+              const checkActivityEventCovered = runtime.isActivityEventCovered
+              if (
+                checkActivityEventCovered !== undefined &&
+                coveredEvidence !== null &&
+                coveredEvidence.snapshotHash === snapshotHash
+              ) {
+                const activityEvidence = coveredEvidence.activityEvidence
+                const covered = await ctx.run(
+                  'verify broker observation covers activity event',
+                  () => checkActivityEventCovered(signal, snapshotHash, receipt.eventId, activityEvidence),
                   persistenceRunOptions,
                 )
                 if (covered) return
@@ -356,7 +393,7 @@ export const makeBaynBrokerObservations = (
             () => runtime.invalidate(request.attemptCompletedSignal),
             persistenceRunOptions,
           )
-          const state: State = {
+          let state: State = {
             sourceRevision: current.sourceRevision,
             epoch: current.epoch,
             sequence: current.sequence + 1,
@@ -370,9 +407,9 @@ export const makeBaynBrokerObservations = (
           ctx.clear(activityEvidenceKey)
           const cycleId = binding.cycleId
           if (cycleId !== undefined) {
-            let proof: ProtectionReleaseReference | null = null
+            let probe: ProtectionReleaseProbeResult | null = null
             try {
-              proof = await ctx.run(
+              probe = await ctx.run(
                 'read and record exact protective release',
                 async () =>
                   (await runtime.probeProtection(request.attemptCompletedSignal, cycleId, request.id)) ?? null,
@@ -381,7 +418,17 @@ export const makeBaynBrokerObservations = (
             } catch {
               ctx.console.warn('Protective release read failed before the next complete broker capture')
             }
-            if (proof !== null)
+            const nextPollNotBeforeMs = probe?.nextPollNotBeforeMs
+            if (
+              nextPollNotBeforeMs !== undefined &&
+              Number.isSafeInteger(nextPollNotBeforeMs) &&
+              nextPollNotBeforeMs > state.nextCaptureNotBeforeMs
+            ) {
+              state = { ...state, nextCaptureNotBeforeMs: nextPollNotBeforeMs }
+              ctx.set(key, state)
+            }
+            const proof = probe?.proof
+            if (proof !== undefined)
               ctx.genericSend({
                 service: executionServiceName('controller', config.servicePrefix),
                 method: 'wake',
@@ -503,7 +550,7 @@ export const makeBaynBrokerSourceProjector = (
         { ingressPrivate: true, idempotencyRetention: { days: 7 } },
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
-          const receipt = decode(ReceiptSchema, candidate)
+          const receipt = decode(SourceEventReceiptSchema, candidate)
           const signal = ctx.request().attemptCompletedSignal
           let projection = await ctx.run(
             'project durable broker source event',

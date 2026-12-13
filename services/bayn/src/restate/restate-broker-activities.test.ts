@@ -128,10 +128,50 @@ describe('durable broker activity owner', () => {
         service: 'BaynBrokerObservations',
         method: 'reconcile',
         idempotencyKey: `broker-activity-reconcile:${event.eventId}`,
-        parameter: { eventId: event.eventId },
+        parameter: { eventId: event.eventId, activityEvent: true },
       }),
     ])
   })
+
+  test.each([
+    { name: 'Fill', overrides: { projection: 'Fill' as const }, coveredMarker: true },
+    { name: 'Fee', overrides: { projection: 'Fee' as const }, coveredMarker: true },
+    { name: 'Bust', overrides: { projection: 'Bust' as const }, coveredMarker: true },
+    { name: 'Duplicate', overrides: { projection: 'Duplicate' as const }, coveredMarker: true },
+    { name: 'CanonicalOnly', overrides: { projection: 'CanonicalOnly' as const }, coveredMarker: false },
+    { name: 'ReconcileRequired', overrides: { projection: 'ReconcileRequired' as const }, coveredMarker: false },
+    { name: 'incomplete fill-fee', overrides: { fillFeeComplete: false }, coveredMarker: false },
+    { name: 'missing completionHash', overrides: { completionHash: null }, coveredMarker: false },
+  ])(
+    'attaches activityEvent coverage marker only for complete fill/fee projections ($name)',
+    async ({ overrides, coveredMarker }) => {
+      const baseReceipt: BrokerActivityReceipt = {
+        accepted: true,
+        eventId: event.eventId,
+        cursor: event.sourceEventId,
+        caughtUp: true,
+        replayFromId: '00000000000000000000000000',
+        replayUntilId: event.sourceEventId,
+        completionHash: 'f'.repeat(64),
+        fillFeeComplete: true,
+        sourceRevision,
+        replayed: false,
+        projection: 'Fill',
+        projectionContract: brokerActivityProjectionContract,
+        ...overrides,
+      }
+      const h = harness(true, event, { _tag: 'Accepted', receipt: baseReceipt })
+      await h.ingest(h.context, event)
+      expect(h.deliveries).toEqual([
+        expect.objectContaining({
+          service: 'BaynBrokerObservations',
+          method: 'reconcile',
+          idempotencyKey: `broker-activity-reconcile:${event.eventId}`,
+          parameter: coveredMarker ? { eventId: event.eventId, activityEvent: true } : { eventId: event.eventId },
+        }),
+      ])
+    },
+  )
 
   test('rejects a journaled predecessor revision before persistence', async () => {
     const predecessor = {
