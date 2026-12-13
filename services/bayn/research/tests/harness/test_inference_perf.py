@@ -16,6 +16,7 @@ from bayn_research.harness._inference import (
     BLOCK,
     DRAWS,
     _chunk_size,
+    _counts_dtype,
     _cscv_plan,
     _dsr_tier,
     _dsr_z_factor,
@@ -324,6 +325,7 @@ def test_zero_risk_metrics_and_sliding_drawdown_match_reference(t):
 def test_device_backend_dispatch_preserves_cuda_tensor_path(monkeypatch):
     matmul_devices: list[str] = []
     synced: list[str] = []
+    h2d_transfers: list[tuple[str, np.dtype, int]] = []
 
     class FakeDevice:
         def __init__(self, spec: str):
@@ -346,6 +348,9 @@ def test_device_backend_dispatch_preserves_cuda_tensor_path(monkeypatch):
         def reshape(self, *shape: int) -> FakeTensor:
             return FakeTensor(self._data.reshape(*shape), str(self.device))
 
+        def to(self, dtype) -> FakeTensor:
+            return FakeTensor(self._data.astype(dtype, copy=False), str(self.device))
+
         def detach(self) -> FakeTensor:
             return self
 
@@ -360,6 +365,7 @@ def test_device_backend_dispatch_preserves_cuda_tensor_path(monkeypatch):
 
         def __matmul__(self, other: FakeTensor) -> FakeTensor:
             assert isinstance(other, FakeTensor) and str(other.device) == str(self.device)
+            assert self._data.dtype == np.float64 and other._data.dtype == np.float64
             matmul_devices.append(str(self.device))
             return FakeTensor(self._data @ other._data, str(self.device))
 
@@ -370,6 +376,13 @@ def test_device_backend_dispatch_preserves_cuda_tensor_path(monkeypatch):
         def __getitem__(self, idx):
             raw_idx = idx._data if isinstance(idx, FakeTensor) else idx
             return FakeTensor(self._data[raw_idx], str(self.device))
+
+    def fake_as_tensor(x, device=None):
+        arr = np.asarray(x)
+        dev = str(device)
+        if dev.startswith("cuda"):
+            h2d_transfers.append((dev, arr.dtype, arr.nbytes))
+        return FakeTensor(arr, dev)
 
     fake_torch = types.ModuleType("torch")
     fake_torch.__version__ = "2.6.0+fake"
@@ -382,7 +395,7 @@ def test_device_backend_dispatch_preserves_cuda_tensor_path(monkeypatch):
         get_device_name=lambda _dev: "FakeGPU",
     )
     fake_torch.arange = lambda n, dtype=np.float64, device="cpu": FakeTensor(np.arange(n, dtype=dtype), str(device))
-    fake_torch.as_tensor = lambda x, device=None: FakeTensor(np.asarray(x), str(device))
+    fake_torch.as_tensor = fake_as_tensor
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
     # Use T=127 (tail=2) to exercise both main bootstrap matmuls and tail indexing on the device backend.
@@ -410,12 +423,37 @@ def test_device_backend_dispatch_preserves_cuda_tensor_path(monkeypatch):
 
     matmul_devices.clear()
     synced.clear()
+    h2d_transfers.clear()
     gpu_res = evaluate(cuda_cands, controls, reference="W10-01", device="cuda:0", **kw)
     assert gpu_res.device.startswith("cuda:0 FakeGPU")
     assert synced == ["cuda:0", "cuda:0"]
     assert matmul_devices and all(dev == "cuda:0" for dev in matmul_devices)
+    # Compact uint8 counts and flips must cut CUDA H2D transfer volume well below dense float64 transfer.
+    assert any(dtype == np.uint8 for _, dtype, _ in h2d_transfers)
+    dense_f64_bytes = DRAWS * (127 + (127 + BLOCK - 1) // BLOCK) * 8
+    total_h2d_bytes = sum(nbytes for _, _, nbytes in h2d_transfers)
+    assert total_h2d_bytes < dense_f64_bytes // 4
     for bp in COST_BPS:
         _assert_inference_parity(gpu_res.tiers[bp].inference, cpu_res.tiers[bp].inference)
+
+    # Also verify int16 counts transfer on T=1510 (full=302 > 255).
+    assert _counts_dtype(150, None) == np.dtype(np.float64)
+    assert _counts_dtype(150, "cuda:0") == np.dtype(np.uint8)
+    assert _counts_dtype(255, "cuda:0") == np.dtype(np.uint8)
+    assert _counts_dtype(256, "cuda:0") == np.dtype(np.int16)
+    assert _counts_dtype(302, "cuda:0") == np.dtype(np.int16)
+    assert _counts_dtype(32_767, "cuda:0") == np.dtype(np.int16)
+    assert _counts_dtype(32_768, "cuda:0") == np.dtype(np.int32)
+
+    h2d_transfers.clear()
+    rng_wide = np.random.default_rng(1510)
+    r_1510 = [rng_wide.normal(0.0005, 0.01, (1510, 2))]
+    gpu_1510 = selection_statistics_many(r_1510, r_1510, n_eff=2, seed=17, device="cuda:0")
+    cpu_1510 = selection_statistics_many(r_1510, r_1510, n_eff=2, seed=17, device=None)
+    _assert_inference_parity(gpu_1510[0], cpu_1510[0])
+    assert any(dtype == np.int16 for _, dtype, _ in h2d_transfers)
+    assert any(dtype == np.uint8 for _, dtype, _ in h2d_transfers)
+    assert sum(nbytes for _, _, nbytes in h2d_transfers) < (DRAWS * (1510 + 302) * 8) // 3
 
 
 def test_five_tier_1510x64_bounded_memory_and_tier_parity():
@@ -474,3 +512,194 @@ def test_five_tier_1510x10_bounded_memory_and_shared_speedup():
     for left, right in zip(bat, seq, strict=True):
         _assert_inference_parity(left, right)
     assert min(seq_times) / min(bat_times) > 1.3
+
+
+def _literal_resample_oracle(
+    returns: np.ndarray,
+    excess: np.ndarray,
+    *,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]:
+    """Independent literal-tape reference oracle for bootstrap CI, prob_pos, White, family-max and Romano-Wolf."""
+    r = np.asarray(returns, dtype=np.float64)
+    e = np.asarray(excess, dtype=np.float64)
+    t, _k = r.shape
+    full, tail = divmod(t, BLOCK)
+    boot_rng, sign_rng = (np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(2))
+
+    starts = boot_rng.integers(t, size=(DRAWS, full + bool(tail)))
+    tapes = ((starts[:, :, None] + np.arange(BLOCK)) % t).reshape(DRAWS, -1)[:, :t]
+    r_draws = r[tapes]
+    boot_sr = _inference._sharpe(r_draws.sum(axis=1), (r_draws**2).sum(axis=1), t)
+    boot_ci = np.quantile(boot_sr, [0.025, 0.5, 0.975], axis=0)
+    prob_pos = (boot_sr > 0.0).mean(axis=0)
+
+    orig_sum = e.sum(axis=0)
+    obs_white = float(orig_sum.max())
+    tol_white = 1e-12 + 1e-12 * abs(obs_white)
+    centered_max = (e[tapes].sum(axis=1) - orig_sum).max(axis=1)
+    white_p = float((1 + np.count_nonzero((obs_white - centered_max) <= tol_white)) / (1 + DRAWS))
+
+    n_blk = (t + BLOCK - 1) // BLOCK
+    flips = np.repeat(sign_rng.integers(2, size=(DRAWS, n_blk)) * 2 - 1, BLOCK, axis=1)[:, :t]
+    e_sq = (e**2).sum(axis=0)
+    null_sr = _inference._sharpe((flips[:, :, None] * e[None, :, :]).sum(axis=1), e_sq, t)
+    observed = _inference._sharpe(orig_sum, e_sq, t)
+    order = np.argsort(-observed, kind="stable")
+    tol = 1e-12 + 1e-12 * np.abs(observed)
+    running = np.full(DRAWS, -np.inf)
+    step_p = np.empty(len(observed), dtype=np.float64)
+    for pos in range(len(order) - 1, -1, -1):
+        idx = order[pos]
+        running = np.maximum(running, null_sr[:, idx])
+        step_p[pos] = (1 + np.count_nonzero((observed[idx] - running) <= tol[idx])) / (1 + DRAWS)
+    family_max_p = (1 + np.count_nonzero((observed[:, None] - running[None, :]) <= tol[:, None], axis=1)) / (1 + DRAWS)
+    romano_wolf_p = np.empty_like(observed)
+    romano_wolf_p[order] = np.maximum.accumulate(step_p)
+    return boot_ci, prob_pos, white_p, family_max_p, romano_wolf_p
+
+
+@pytest.mark.parametrize("t", [5, 6, 7, 8, 9, 15, 23])
+def test_degenerate_zero_variance_ties_and_short_remainders_match_literal_oracle(t):
+    rng = np.random.default_rng(700 + t)
+    r = np.zeros((t, 7), dtype=np.float64)
+    # col 0: all zero; col 1: constant positive; col 2: constant negative
+    r[:, 1] = 0.004
+    r[:, 2] = -0.003
+    # col 3: block-aligned alternating +-c (hits max_abs_u == 1.0 degenerate sign-flip branch)
+    block_signs = np.where((np.arange(t) // BLOCK) % 2 == 0, 1.0, -1.0)
+    r[:, 3] = 0.005 * block_signs
+    # col 4 & 5: exact tied stochastic columns; col 6: tiny nonzero mean (1e-160) with unit variance
+    r[:, 4] = rng.normal(0.001, 0.012, t)
+    r[:, 5] = r[:, 4]
+    alt = np.where(np.arange(t) % 2 == 0, 1.0, -1.0)
+    r[:, 6] = alt + 1e-160
+
+    e = r.copy()
+    e[:, 4] -= 0.0007
+    e[:, 5] = e[:, 4]
+
+    got = selection_statistics(r, e, n_eff=7, groups=2, purge=0, embargo=0, seed=31)
+    ci, prob_pos, white_p, fmax_p, rw_p = _literal_resample_oracle(r, e, seed=31)
+    np.testing.assert_allclose(got.bootstrap_sharpe_ci, ci, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(got.bootstrap_prob_positive, prob_pos)
+    assert got.white_p == white_p
+    np.testing.assert_array_equal(got.family_max_p, fmax_p)
+    np.testing.assert_array_equal(got.romano_wolf_p, rw_p)
+    # Zero and constant columns must have zero bootstrap CI and prob_pos == 0.
+    np.testing.assert_array_equal(got.bootstrap_sharpe_ci[:, :3], 0.0)
+    np.testing.assert_array_equal(got.bootstrap_prob_positive[:3], 0.0)
+    # Tied columns keep identical p-values.
+    assert got.family_max_p[4] == got.family_max_p[5]
+    assert got.romano_wolf_p[4] == got.romano_wolf_p[5]
+
+
+def test_family_permutations_and_mixed_multiple_references_match_oracle():
+    t, k = 33, 6
+    rng = np.random.default_rng(909)
+    rs = [rng.normal(0.0005, 0.01, (t, k)) for _ in range(4)]
+    for r in rs:
+        r[:, 2] = r[:, 1]  # tied columns
+        r[:, 5] = 0.0  # zero column
+    ref_a = rng.normal(0.0002, 0.01, t)
+    ref_b = rng.normal(-0.0001, 0.012, t)
+    scales = [rng.uniform(0.4, 1.4, k) for _ in range(4)]
+    ref_specs = [
+        (None, np.zeros(k)),
+        (ref_a, scales[1]),
+        (ref_b, scales[2]),
+        (ref_a, scales[3]),
+    ]
+    exs = [
+        rs[0],
+        rs[1] - ref_a[:, None] * scales[1],
+        rs[2] - ref_b[:, None] * scales[2],
+        rs[3] - ref_a[:, None] * scales[3],
+    ]
+
+    # Mixed None + multiple distinct references via ref_specs must match non-factored excess_list and oracle.
+    res_specs = selection_statistics_many(rs, exs, n_eff=10, groups=4, purge=1, embargo=1, seed=29, ref_specs=ref_specs)
+    res_direct = selection_statistics_many(rs, exs, n_eff=10, groups=4, purge=1, embargo=1, seed=29, ref_specs=None)
+    for m in range(4):
+        _assert_inference_parity(res_specs[m], res_direct[m])
+        ci, prob_pos, white_p, fmax_p, rw_p = _literal_resample_oracle(rs[m], exs[m], seed=29)
+        np.testing.assert_allclose(res_specs[m].bootstrap_sharpe_ci, ci, rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(res_specs[m].bootstrap_prob_positive, prob_pos)
+        assert res_specs[m].white_p == white_p
+        np.testing.assert_array_equal(res_specs[m].family_max_p, fmax_p)
+        np.testing.assert_array_equal(res_specs[m].romano_wolf_p, rw_p)
+
+    # Permuting columns in the family must permute every column-indexed statistic identically.
+    perm = np.array([3, 5, 0, 2, 4, 1])
+    rs_perm = [r[:, perm] for r in rs]
+    exs_perm = [e[:, perm] for e in exs]
+    specs_perm = [(ref, sc[perm]) for ref, sc in ref_specs]
+    res_perm = selection_statistics_many(
+        rs_perm, exs_perm, n_eff=10, groups=4, purge=1, embargo=1, seed=29, ref_specs=specs_perm
+    )
+    for m in range(4):
+        orig, moved = res_specs[m], res_perm[m]
+        assert moved.pbo == orig.pbo
+        assert moved.white_p == orig.white_p
+        assert moved.trial_daily_sharpe_std == pytest.approx(orig.trial_daily_sharpe_std, rel=1e-14, abs=1e-14)
+        for new_idx, old_idx in enumerate(perm):
+            if orig.dsr[old_idx] is None:
+                assert moved.dsr[new_idx] is None
+            else:
+                assert moved.dsr[new_idx] == pytest.approx(orig.dsr[old_idx], rel=1e-14, abs=1e-14)
+        np.testing.assert_allclose(moved.bootstrap_sharpe_ci, orig.bootstrap_sharpe_ci[:, perm], rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(moved.bootstrap_prob_positive, orig.bootstrap_prob_positive[perm])
+        np.testing.assert_array_equal(moved.family_max_p, orig.family_max_p[perm])
+        np.testing.assert_array_equal(moved.romano_wolf_p, orig.romano_wolf_p[perm])
+
+
+def test_selection_statistics_many_validation_errors():
+    rng = np.random.default_rng(13)
+    good = rng.normal(0.0, 0.01, (20, 3))
+    with pytest.raises(ValueError, match="aligned finite returns"):
+        selection_statistics_many([], [], n_eff=3)
+    with pytest.raises(ValueError, match="aligned finite returns"):
+        selection_statistics_many([good], [good, good], n_eff=3)
+    with pytest.raises(ValueError, match="aligned finite returns"):
+        selection_statistics_many([good[: BLOCK - 1]], [good[: BLOCK - 1]], n_eff=3)
+    with pytest.raises(ValueError, match="aligned finite returns"):
+        selection_statistics_many([good[:, :0]], [good[:, :0]], n_eff=1)
+    with pytest.raises(ValueError, match="aligned finite returns"):
+        selection_statistics_many([good], [good], n_eff=2)
+    with pytest.raises(ValueError, match="aligned finite returns"):
+        selection_statistics_many([good], [good[:, :2]], n_eff=3)
+    bad_nan = good.copy()
+    bad_nan[0, 0] = np.nan
+    with pytest.raises(ValueError, match="aligned finite returns"):
+        selection_statistics_many([bad_nan], [good], n_eff=3)
+    with pytest.raises(ValueError, match="dispersion"):
+        selection_statistics_many([good], [good], n_eff=3, trial_daily_sharpe_stds=(0.1, 0.2))
+    with pytest.raises(ValueError, match="dispersion"):
+        selection_statistics_many([good], [good], n_eff=3, trial_daily_sharpe_stds=(-0.1,))
+    with pytest.raises(ValueError, match="dispersion"):
+        selection_statistics_many([good[:, :1]], [good[:, :1]], n_eff=5)
+
+
+@pytest.mark.parametrize(
+    ("t", "k", "max_mib"),
+    [
+        (753, 4, 24),
+        (1510, 10, 28),
+        (1510, 64, 56),
+    ],
+)
+def test_resample_many_tight_peak_memory_bounds(t, k, max_mib):
+    rng = np.random.default_rng(2000 + t + k)
+    gross = rng.normal(0.0005, 0.008, (t, k))
+    turnover = np.abs(rng.normal(0.4, 0.2, (t, k)))
+    rs = [gross - turnover * (bp / 20_000) for bp in COST_BPS]
+    ref = rng.normal(0.0002, 0.01, t)
+    scales = [r.std(axis=0, ddof=1) / float(ref.std(ddof=1)) for r in rs]
+    exs = [r - ref[:, None] * s for r, s in zip(rs, scales, strict=True)]
+    ref_specs = [(ref, s) for s in scales]
+
+    tracemalloc.start()
+    _inference._resample_many(rs, exs, 73, None, ref_specs=ref_specs)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_bytes < max_mib * 1024 * 1024

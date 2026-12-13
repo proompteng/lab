@@ -964,14 +964,19 @@ export async function findPreviewApps(
   { agentId, registrationId, includeDevServers }: Extract<TengriAction, { action: 'find-preview-apps' }>,
   signal: AbortSignal,
 ) {
-  const result = await unary<{ ports: number[]; snapshot: string; path: string }>(
+  const result = await unary<{ ports: number[]; snapshot: string; path: string; registrationId: string }>(
     'findPreviewApps',
     { agentId, registrationId, includeDevServers },
     identity,
     TENGRI_UNARY_TIMEOUT_MS,
     signal,
   )
-  return { ports: result.ports ?? [], snapshot: result.snapshot ?? '', path: result.path || '/' }
+  return {
+    ports: result.ports ?? [],
+    snapshot: result.snapshot ?? '',
+    path: result.path || '/',
+    registrationId: result.registrationId || '',
+  }
 }
 
 export async function issuePreviewSession(

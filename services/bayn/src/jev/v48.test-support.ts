@@ -1,6 +1,8 @@
 import { Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
+import type { IsoDate } from '../schemas'
+
 import { bar, followers, history, leaders, panel } from '../strategy/deterministic-intraday-core/core-test-support'
 import { checkpoint, clean, response } from '../strategy/deterministic-intraday-core/jev/decision-test-support'
 import type { IntradayBar, IntradayTape } from '../strategy/deterministic-intraday-core'
@@ -8,6 +10,7 @@ import { JevClient } from './client'
 import { prepareJevRequest } from './contract'
 import { v48EquityMarketProfile as market } from './markets'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
+import type { V48CorporateActionEvent, V48CorporateActions } from './v48-corporate-actions'
 import { decodeV48Cut, prepareV48Cut, type V48Cut } from './v48-cut'
 import type { V48Open } from './v48-decision'
 import { v48InventoryHash } from './v48-management'
@@ -19,6 +22,7 @@ import {
   type V48NativeSource,
   type V48ShadowDay,
 } from './v48-source'
+import { v48ActiveAcknowledgment } from './v48-streams'
 
 export const stamp = (start: string, minutes: number, ms = 0) =>
   new Date(Date.parse(start) + minutes * 60_000 + ms).toISOString()
@@ -31,6 +35,32 @@ export const full: V48NativeSource['calendar'] = {
   regularCloseAt: '2026-11-30T21:00:00.000Z',
   sessionCloseAt: '2026-11-30T22:00:00.000Z',
 }
+export const priorDates = Array.from({ length: 40 }, (_, i) =>
+  Schema.decodeUnknownSync(V48NativeSourceSchema.fields.calendar.fields.date)(
+    new Date(Date.UTC(2026, 8, 1 + i + 2 * Math.floor((i + 1) / 5))).toISOString().slice(0, 10),
+  ),
+)
+
+export const corporateActionsFor = (
+  date: IsoDate,
+  asOf: string,
+  events: readonly V48CorporateActionEvent[] = [],
+  extraDates: readonly IsoDate[] = [],
+): V48CorporateActions => {
+  const sessions: IsoDate[] = [
+    ...new Set([...priorDates.filter((d) => d <= date), ...extraDates.filter((d) => d <= date), date]),
+  ].sort()
+  const from = sessions[0]!
+  const through = sessions[sessions.length - 1]!
+  return {
+    schemaVersion: 'bayn.v48-corporate-actions.v1',
+    asOf,
+    calendar: sessions,
+    coverage: Object.fromEntries(market.universe.map((symbol) => [symbol, { from, through }])),
+    events: [...events],
+  }
+}
+
 const native = (
   tape: IntradayTape,
   calendar: V48NativeSource['calendar'],
@@ -73,10 +103,12 @@ const native = (
       Array.from({ length: Math.floor(count / 5) }, (_, i) => timed(tape.core[symbol]?.[i] ?? null, 5 * i, 5)),
     ]),
   )
+  const observedAt = stamp(calendar.regularOpenAt, count, 2)
   return {
     calendar,
     feed: 'iex',
-    observedAt: stamp(calendar.regularOpenAt, count, 2),
+    observedAt,
+    corporateActions: corporateActionsFor(calendar.date, observedAt),
     previousClose: Object.fromEntries(Object.entries(tape.previousClose).map(([k, v]) => [k, v ?? null])),
     preOpen: Object.fromEntries(
       [...names].map((symbol) => [
@@ -90,9 +122,7 @@ const native = (
 }
 export const priorSource = (i: number) => {
   // Synthetic weekdays before the daylight saving transition.
-  const date = Schema.decodeUnknownSync(V48NativeSourceSchema.fields.calendar.fields.date)(
-    new Date(Date.UTC(2026, 8, 1 + i + 2 * Math.floor((i + 1) / 5))).toISOString().slice(0, 10),
-  )
+  const date = priorDates[i]!
   return native(
     history[i]!,
     {
@@ -111,8 +141,19 @@ export const shadowHistory = () => {
   while (prior.length < 40) prior.push(Result.getOrThrow(settleV48ShadowDay(priorSource(prior.length), prior)))
   return [...prior]
 }
-export const acknowledgment = (symbols: readonly string[], acknowledgedAt: string) => ({
+export const acknowledgment = (
+  symbols: readonly string[],
+  acknowledgedAt: string,
+  options?: {
+    readonly connectionId?: string
+    readonly sequence?: number
+    readonly requestedAt?: string
+  },
+) => ({
   feed: 'iex' as const,
+  connectionId: options?.connectionId ?? 'iex-conn-1',
+  sequence: options?.sequence ?? 1,
+  requestedAt: options?.requestedAt ?? acknowledgedAt,
   acknowledgedAt,
   bars: symbols,
   quotes: symbols,
@@ -143,7 +184,7 @@ export const v48Cut = (minute = 14, names = 1, sign = 1): V48Cut => {
     source,
     decisionMinute: minute,
     fallback: 'neutral',
-    subscriptions: Array.from({ length: minute + 1 }, () => acknowledgment(initialNames, half.regularOpenAt)),
+    subscriptions: Array.from({ length: minute + 1 }, () => [acknowledgment(initialNames, half.regularOpenAt)]),
     quotes: [...evidence.quotes.values()].map((q) => ({
       ...q,
       universe_id: market.universeId,
@@ -187,12 +228,14 @@ export const holdingCut = (minute = 16, peak = 100.3): V48Cut => {
     weightBps: 500,
     hedgeWeightBps: 0,
   }
+  const releaseAt15 = acknowledgment(leaders, stamp(half.regularOpenAt, 15), { sequence: 2 })
+  const addAt15 = acknowledgment(names, stamp(half.regularOpenAt, 15), { sequence: 3 })
   return {
     ...cut,
     source: { ...source, one: { ...source.one, [symbol]: stock } },
     book: { ...cut.book, held: [held], expectedInventoryHash: v48InventoryHash({ held: [held], working: [] }) },
-    subscriptions: cut.subscriptions.map((ack, i) =>
-      i < 15 ? ack : acknowledgment(names, stamp(half.regularOpenAt, 15)),
+    subscriptions: cut.subscriptions.map((entry, i) =>
+      i < 15 ? entry : i === 15 ? [releaseAt15, addAt15] : [addAt15],
     ),
     quotes: [{ ...quote, symbol, bid_price: 100.1, ask_price: 100.12 }],
   }
@@ -214,10 +257,18 @@ export const openFor = (cut: V48Cut): V48Open => ({
     priceMicros: String(Math.round((Number(q.bid_price) + Number(q.ask_price)) * 500000)),
   })),
 })
-export const feedFor = (cut: V48Cut, open: V48Open | null = openFor(cut)): V48ShadowFeed => ({
-  change: ({ expected }) => Effect.succeed(acknowledgment(expected, cut.source.observedAt)),
-  readOpen: () => Effect.succeed(open),
-})
+export const feedFor = (cut: V48Cut, open: V48Open | null = openFor(cut)): V48ShadowFeed => {
+  const active = v48ActiveAcknowledgment(cut.subscriptions[cut.decisionMinute])
+  const connectionId = active?.connectionId ?? 'iex-conn-1'
+  let sequence = active?.sequence ?? 1
+  return {
+    change: ({ expected }) => {
+      sequence++
+      return Effect.succeed(acknowledgment(expected, cut.source.observedAt, { connectionId, sequence }))
+    },
+    readOpen: () => Effect.succeed(open),
+  }
+}
 export const clientFor = (cut: V48Cut, assess: Parameters<typeof response>[1] = () => clean) => ({
   evaluate: (input: unknown) => {
     const { requestHash, request } = Result.getOrThrow(prepareJevRequest(input))

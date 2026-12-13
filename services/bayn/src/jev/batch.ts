@@ -9,7 +9,7 @@ import { shortEntryJudgmentPolicy, symmetricShortEntryJudgmentPolicy } from './s
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { freezeEvidence } from '../immutable-evidence'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import {
   decodeJevEvaluationReceipt,
@@ -135,9 +135,23 @@ export interface PreparedJevBatchPlan {
 }
 
 const preparedJevBatchPlans = new WeakSet<object>()
+const preparedPlansByPlan = new WeakMap<JevBatchPlan, PreparedJevBatchPlan>()
+const verifiedBatchResults = new WeakMap<
+  JevBatchResult,
+  { readonly planBatchId: string; readonly result: JevBatchResult }
+>()
 
 export const isPreparedJevBatchPlan = (value: unknown): value is PreparedJevBatchPlan =>
   typeof value === 'object' && value !== null && preparedJevBatchPlans.has(value)
+
+export const isVerifiedJevBatchPlan = (value: unknown): value is JevBatchPlan =>
+  typeof value === 'object' && value !== null && preparedPlansByPlan.has(value as JevBatchPlan)
+
+export const isVerifiedJevBatchResult = (plan: JevBatchPlan, value: unknown): value is JevBatchResult => {
+  if (!preparedPlansByPlan.has(plan) || typeof value !== 'object' || value === null) return false
+  const verified = verifiedBatchResults.get(value as JevBatchResult)
+  return verified !== undefined && verified.result === value && verified.planBatchId === plan.batchId
+}
 
 const PreparedRequestedCandidateSchema = Schema.Struct({
   status: Schema.Literal(JevCandidatePlanStatus.Requested),
@@ -196,6 +210,7 @@ const sealJevBatchPlan = (
       requests: Object.freeze(requests),
     } satisfies PreparedJevBatchPlan)
     preparedJevBatchPlans.add(sealed)
+    if (isFrozenEvidence(plan)) preparedPlansByPlan.set(plan, sealed)
     return sealed
   })
 
@@ -252,6 +267,9 @@ export const makeJevBatchPlan = (input: unknown) =>
 
 const decodePreparedJevBatchPlan = (input: unknown) =>
   Result.gen(function* () {
+    const existing =
+      typeof input === 'object' && input !== null ? preparedPlansByPlan.get(input as JevBatchPlan) : undefined
+    if (existing !== undefined && existing.plan === input) return existing
     const { batchId, ...material } = yield* Schema.decodeUnknownResult(
       JevBatchPlanSchema,
       strictParseOptions,
@@ -305,7 +323,13 @@ const sealJevBatchResult = (
       )
         return yield* invalid('Jev batch completion precedes a candidate result or abandonment')
     }
-    return { ...material, resultHash: yield* hash(material) }
+    const result = { ...material, resultHash: yield* hash(material) }
+    if (preparedPlansByPlan.has(plan)) {
+      const frozen = freezeEvidence(result)
+      if (isFrozenEvidence(frozen)) verifiedBatchResults.set(frozen, { planBatchId: plan.batchId, result: frozen })
+      return frozen
+    }
+    return result
   })
 
 export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) =>
@@ -319,6 +343,7 @@ export const makeJevBatchResult = (plan: JevBatchPlan, input: unknown) =>
 
 const decodeBatchResult = (plan: JevBatchPlan, input: unknown, requests?: PreparedJevBatchPlan['requests']) =>
   Result.gen(function* () {
+    if (isVerifiedJevBatchResult(plan, input)) return input
     const { resultHash, ...material } = yield* Schema.decodeUnknownResult(
       JevBatchResultSchema,
       strictParseOptions,

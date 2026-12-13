@@ -101,6 +101,7 @@ test('broker capture recovery emits diagnostics while native deployment activati
           probeProtection: async () => undefined,
           recordNotification: async () => ({ covered: false }),
           isNotificationCovered: async () => false,
+          isSourceNotificationCovered: async () => false,
           isActivityHeartbeatCovered: async () => false,
           project: async () => {
             throw new Error('diagnostic activation does not project broker source events')

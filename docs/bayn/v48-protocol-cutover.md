@@ -13,10 +13,16 @@ overnight positions; `COIN` and `MSTR` denote US-listed equities.
 ## Compiled v48 challenger identity
 
 - `schemaVersion`: `bayn.jev.protocol.v48`
-- `behaviorHash`: `476f42f01e9b6f5d989ab130de593e367816a704862b1c876354ffb2ad4ff75a`
-- `parameterHash`: `2db4b004d0c107b89f45f5c13f3a0aae6e3b6733eaa10b4479a8aca4d14de8b8`
-- `protocolHash`: `1cf5103858b662b847f86495b0e6ae22e46910763f8bce91476642c6eb86c008`
+- `behaviorHash`: `1c898c323777165d636f8bab48e1e7f992052a4fe63daf6f501d55cf178d602e`
+- `parameterHash`: `03d2a8ea04cb311c73cc23089d4c9e2cc19b0f69a30cf6564f77b555976777ab`
+- `protocolHash`: `ae63fab8fe201e1d46558505faed97cd00e13bcc380ed7c28e414fd8fbf0bf7a`
 - `inputDefinition`: `bayn.jev-intraday-cut.v1`
+- `coverage`: `evidenced-iex-connection-sequence-continuity.v1`
+- `corporateActions`: `bayn.v48-corporate-actions.v1` (`explicit-as-of-split-only`, `inferFromJump: false`,
+  `unknownMeansClear: false`, `preserveRawExecution: true`; prior `v48_shadow_*` records keyed by earlier
+  `protocolHash` values `1cf5103858b662b847f86495b0e6ae22e46910763f8bce91476642c6eb86c008` and
+  `6b3a1ea876fab8eac9d4cc44a9b639bac633ed70321d82aa075fec505b20ab92` remain isolated and are never silently
+  reinterpreted)
 - `entryQuestionPolicyHash`: `5e7c9c2ae4285e20be797a1e02149d675e6edaac879ce335e8afca1c9ae9aca9`
 - `marketProfile`: `bayn-deterministic-intraday-iex-v1` (33 US equities: 28 candidate symbols plus `QQQ`, `SMH`,
   `TLT`, `XBI`, `SPY`; `universeSymbolHash`:
@@ -41,9 +47,12 @@ without database access or provider credentials. From the repository root,
 - **Cut causality and management precedence.** [`prepareV48Cut`](../../services/bayn/src/jev/v48-cut.ts) validates
   completed native 1m/5m IEX bar prefixes, quote causality (`event_at <= ingested_at <= source.observedAt`),
   in-session pre-open obstruction coverage within the 60-bar lookback, causal `priorHashes` lineage across prior
-  shadow days, and post-gap IEX acknowledgment freshness via [`v48Coverage`](../../services/bayn/src/jev/v48-streams.ts).
-  Closing flattens (`hard_flat`/`missed_flat` at 15:55 ET regular, 12:55 ET early close) and held-position
-  management ([`manageV48Positions`](../../services/bayn/src/jev/v48-management.ts): cancellations, stops, exits,
+  shadow days, and evidenced per-symbol IEX stream continuity plus post-gap freshness via
+  [`v48Coverage`](../../services/bayn/src/jev/v48-streams.ts) (requiring same `connectionId`, strictly consecutive
+  `sequence` paths across all three channels, and confirmed `requestedAt <= acknowledgedAt` ordering, while keeping
+  the acknowledged active execution roster distinct from continuous full-minute leader lookback coverage). Closing
+  flattens (`hard_flat`/`missed_flat` at 15:55 ET regular, 12:55 ET early close) and held-position management
+  ([`manageV48Positions`](../../services/bayn/src/jev/v48-management.ts): cancellations, stops, exits,
   `reduce_half`, and once-only BE30 stop replacement) execute synchronously ahead of entry inference; closing
   flattens never block on stale quotes or missing subscriptions.
 - **Single-batch Jev entry and open preflight.** When a cut is `ready` and reconciled, at most six fundable
@@ -54,6 +63,17 @@ without database access or provider credentials. From the repository root,
   [`completeV48Decision`](../../services/bayn/src/jev/v48-decision.ts) open preflight (matching reconciled book,
   first-print window, fresh non-withdrawn uncrossed IEX quotes, passive quote-side stop/target brackets, borrowable
   short check, and separate bid/ask depth accounting per symbol and side).
+- **Explicit as-of corporate-action continuity.**
+  [`v48-corporate-actions.ts`](../../services/bayn/src/jev/v48-corporate-actions.ts) binds
+  `bayn.v48-corporate-actions.v1` evidence (`asOf <= source.observedAt`, strictly increasing weekday regular-session
+  `calendar`, per-symbol verified coverage windows across the full 33-symbol universe and active lookback interval, and
+  explicit `split` / `unsupported` events with `knownAt <= asOf`) directly to `V48NativeSource`. Verified forward,
+  reverse, and composed stock splits adjust only the ephemeral historical OHLC/VWAP/share-volume/previous-close views
+  fed into the 14-session opening and 40-session catch-up calculations; raw bars, prior settled rows, realized returns,
+  and current execution prices remain untouched. Splits are never inferred from price jumps, unknown evidence is never
+  treated as clear, contradictory/future-known evidence fails closed, and unavailable/incomplete/unsupported evidence
+  blocks settlement and new entries (`reconcile`, `batch: null`) while preserving held-risk control
+  ([`manageV48HeldRiskWithoutContinuity`](../../services/bayn/src/jev/v48-management.ts)) and closing flattens.
 - **Additive detached persistence (`0247`).**
   [`0247_v48_deterministic_core_shadow.ts`](../../services/bayn/migrations/0247_v48_deterministic_core_shadow.ts)
   creates five append-only tables (`v48_shadow_history`, `v48_shadow_cuts`, `v48_shadow_inferences`,
@@ -117,7 +137,8 @@ What the verification suite establishes:
 - **Cross-runtime Bun/Node replay parity.**
   [`retained-jev-node.test.ts`](../../services/bayn/scripts/retained-jev-node.test.ts) verifies that compiled Node
   24.11.1 reproduces Bun 1.4.2 v48 cut and decision hashes bit-for-bit across native `PNG_UP_RLE_V1` charts,
-  paired QQQ hedges, `log1p` catch-up ratios, and BE30 protection management.
+  paired QQQ hedges, `log1p` catch-up ratios, per-symbol stream continuity rotations, composed splits, and BE30
+  protection management.
 - **Persistence, concurrency, and schema invariants.**
   [`v48-shadow-postgres.integration.test.ts`](../../services/bayn/src/db/v48-shadow-postgres.integration.test.ts)
   exercises migration `0247` on PostgreSQL 18 (including exclusive-lock preservation of v47 PAPER authority rows,
@@ -136,29 +157,33 @@ What these checks do **not** establish:
 
 ## Known limitations
 
-1. **Corporate actions and stock splits across immutable shadow history.** `v48_shadow_history` stores immutable raw
-   `V48ShadowDay` bars and `previousClose` values. An unadjusted forward or reverse split within the 14-session
-   opening-hour window or 40-session catch-up window distorts ATR, opening gaps, share volume / RVOL ratios, and
-   catch-up regressions. Operational shadow evaluation across split dates requires explicit
-   [corporate-action hygiene](corporate-action-hygiene.md) controls before interpreting signals or settling across
-   split boundaries.
-2. **Unfillable reference hard-flat prints on IEX.** `replayIntradayCore` intentionally fails closed (`RangeError`)
-   if a reference opening-hour (`10:30` ET / `11:25`–`11:29` ET) or catch-up symbol lacks an executable print by its
-   reference hard-flat minute. In an intraday shadow session where an IEX symbol has no print at that exact minute,
-   subsequent intraday cuts fail closed until the closing `hard_flat` deadline (which bypasses `replayIntradayCore`
-   so safety flattening of held positions is never blocked).
+1. **Non-split corporate actions fail closed.** `bayn.v48-corporate-actions.v1` adjusts verified forward, reverse, and
+   composed stock splits across immutable raw shadow history without reinterpreting legacy `protocolHash` records.
+   Unsupported events (such as cash dividends, spinoffs, mergers, reorganizations, or symbol changes) and missing or
+   unavailable archive coverage intentionally block new entries and daily settlement (while never suppressing held-risk
+   management or closing flattens) rather than guessing adjustments or treating unknown evidence as clear.
+2. **Unfillable reference hard-flat prints on IEX during historical settlement.** Strict historical replay and daily
+   reference settlement (`settleV48ShadowDay` → `settleIntradaySession` → `replayIntradayCore` with default
+   `requireReferenceLiquidation: true`) intentionally fail closed (`RangeError`) if a reference opening-hour
+   (`10:30` ET / `11:25`–`11:29` ET) or catch-up symbol lacks an executable print by its reference hard-flat minute.
+   Live intraday cut preparation ([`prepareV48Cut`](../../services/bayn/src/jev/v48-cut.ts)) passes
+   `{ requireReferenceLiquidation: false }` so held-position management (`manageV48Positions`) and intraday cuts are
+   decoupled from missing reference liquidation prints on unheld symbols, while closing `hard_flat` bypasses
+   `replayIntradayCore` altogether.
 3. **Isolated shadow harness only.** `v48` is not connected to Bayn's Restate execution controller, TigerBeetle
    account ledger, broker submission receipts, or activation hooks. `V48ShadowFeed` is a single-process stdio bridge
    for shadow observation only.
 4. **Modeled 2 bp shadow returns vs realized execution.** Next-day sleeve covariance reads immutable 2 bp reference
    shadow returns from completed native bars rather than live Jev-selected fills, queue-position slippage, short
    locate/borrow costs, or partial fills.
-5. **Conservative mid-minute subscription acknowledgments.** Because `V48Acknowledgment` does not distinguish an
-   incremental watch/entry rotation from a mid-minute stream reconnect, `v48Coverage` conservatively treats any
-   acknowledgment arriving after a minute's open (`acknowledgedAt > minuteStart`) as `null` full-minute leader
-   coverage for that minute. In live-clock operation, rotating subscriptions at `cutAt + epsilon` can therefore
-   pause leader-window eligibility until uninterrupted full minutes re-accumulate unless a future schema records
-   continuous per-symbol coverage across rotations.
+5. **Upstream stream continuity evidence requirement.** `V48Acknowledgment` requires the external stdio IEX producer
+   to supply upstream `connectionId`, strictly consecutive per-connection `sequence` numbers, and
+   `requestedAt <= acknowledgedAt` timestamps for every single-action (`unsubscribe` or `subscribe`, never a combined
+   add+remove swap in one `sequence + 1` delta) subscription transition in each minute's path (and on every
+   release/subscribe rotation acknowledgment via `v48Acknowledged`). Unchanged symbols on an uninterrupted connection
+   retain full-minute leader lookback coverage across mid-minute watch/entry rotations, while newly added or
+   removed-and-readded symbols never receive retroactive full-minute credit, and reconnects, gaps, sequence skips,
+   combined single-step swaps, connection-ID reuse, clock inversions, or partial channel sets fail closed.
 
 ## Future operator-approved promotion criteria
 
@@ -171,9 +196,9 @@ following in separate, operator-reviewed changes:
    and deterministic-only) against incumbent `v47` under identical cost accounting. Clear preregistered net Sharpe,
    drawdown, and turnover gates (reversing Wave 10's `NO_PROMOTION`) under the
    [paper-to-live graduation discipline](paper-to-live-graduation-gate.md).
-2. **Operational defect closure for live execution.** Add explicit corporate-action split continuity handling for
-   the 14/40-session history window and decouple live held-position management from missing prints on unheld
-   reference symbols.
+2. **Operational defect closure for live execution.** Resolve any remaining non-split corporate-action policy (if
+   needed beyond split-only fail-closed handling) and define missing-print handling for daily shadow settlement when a
+   reference symbol lacks an executable print at its reference hard-flat minute.
 3. **Reviewed controller, ledger, and formal integration.** Build and verify the Restate execution controller,
    TigerBeetle ledger, broker protection-group/BE30 execution wiring, and Lean/TLA+ formal coverage for multi-slot
    intraday execution and paired QQQ hedges.
