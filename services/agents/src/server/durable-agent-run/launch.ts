@@ -1,5 +1,11 @@
 import { posix as posixPath } from 'node:path'
 
+import {
+  assertDistinctOperationIdAndInputDigest,
+  computeCanonicalInputDigest,
+  kubeUidSchema,
+  operationIdSchema,
+} from '../../durable-execution/contract'
 import type { KubernetesClient } from '../kube-types'
 import { asString, readNested } from '../primitives'
 import {
@@ -99,6 +105,30 @@ export const defaultDurableOperationId = (agentRunUid: string): string => {
     throw new Error('Durable execution requires a valid AgentRun UID for logical operation identity')
   }
   return `run:${agentRunUid}:execute`
+}
+
+export type OperationReplayIdentity = {
+  agentRunUid: string
+  logicalOperationId: string
+  canonicalInputDigest: string
+  replayKey: string
+}
+
+export const buildOperationReplayIdentity = (input: {
+  agentRunUid: string
+  logicalOperationId: string
+  payload: unknown
+}): OperationReplayIdentity => {
+  const agentRunUid = kubeUidSchema.parse(input.agentRunUid)
+  const logicalOperationId = operationIdSchema.parse(input.logicalOperationId)
+  const canonicalInputDigest = computeCanonicalInputDigest(input.payload)
+  assertDistinctOperationIdAndInputDigest(logicalOperationId, canonicalInputDigest)
+  return {
+    agentRunUid,
+    logicalOperationId,
+    canonicalInputDigest,
+    replayKey: `${agentRunUid}:${logicalOperationId}`,
+  }
 }
 
 export type DurableResumeCheckpointBinding = {

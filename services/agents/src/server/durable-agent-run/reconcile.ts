@@ -33,6 +33,14 @@ import {
   type executionIdentity,
 } from './launch'
 import {
+  type DurableCheckpointStore as PostgresDurableCheckpointStore,
+  type ReconcileOperationInput,
+  type ReconcileOperationResult,
+  type ReserveOperationInput,
+  type ReserveOperationResult,
+} from './checkpoints'
+import { createCheckpointRecoveryBridge, createS3ResultBodyVerifier } from './checkpoint-recovery-bridge'
+import {
   classifyDurableAttemptFailure,
   DURABLE_NEEDS_RECONCILIATION_PHASE,
   extractNeedsReconciliationReason,
@@ -55,6 +63,25 @@ import {
 } from './workspace'
 
 export * from './reconcile-recovery'
+export { createCheckpointRecoveryBridge, createS3ResultBodyVerifier }
+
+export const reserveWriteOperation = async (
+  store: Pick<PostgresDurableCheckpointStore, 'reserveOperation'>,
+  input: Omit<ReserveOperationInput, 'effectClass'> & {
+    effectClass?: Exclude<ReserveOperationInput['effectClass'], 'read_only'>
+  },
+): Promise<ReserveOperationResult> =>
+  store.reserveOperation({
+    ...input,
+    effectClass: input.effectClass ?? 'non_idempotent_write',
+  })
+
+export const reconcileIndeterminateWrite = async (
+  store: Pick<PostgresDurableCheckpointStore, 'reconcileOperation'>,
+  input: ReconcileOperationInput,
+): Promise<ReconcileOperationResult> => store.reconcileOperation(input)
+
+export const reconcileOperation = reconcileIndeterminateWrite
 
 const RUN_API_VERSION = 'agents.proompteng.ai/v1alpha1'
 

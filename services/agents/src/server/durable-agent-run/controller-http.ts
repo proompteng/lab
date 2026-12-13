@@ -1,9 +1,12 @@
 import { z } from 'zod'
 
 import { steeringNamespaceSchema, steeringRunNameSchema } from '../../steering/schema'
+import { getDb } from '../db'
 import { createKubernetesClient } from '../kube-types'
 import { parseNamespaceScopeEnv } from '../namespace-scope'
 import { createRestateJwtVerifier, parseRestateIdentityKeys } from './auth'
+import { createCheckpointRecoveryBridge } from './checkpoint-recovery-bridge'
+import { createDurableCheckpointStore } from './checkpoints'
 import { reconcileExecution, type DurableCheckpointStore, type DurableExecutionKubeClient } from './reconcile'
 import type { AgentRunExecutionDecision } from './workflow'
 
@@ -148,11 +151,22 @@ export const startExecutionControllerServer = (options: ExecutionControllerServe
   if (!namespaces.length || namespaces.includes('*')) {
     throw new Error('Restate execution controller requires an explicit controller namespace list')
   }
+  const kube = options.kube ?? createKubernetesClient()
+  const db = options.checkpointStore ? null : getDb()
+  const checkpointStore =
+    options.checkpointStore ??
+    (db
+      ? createCheckpointRecoveryBridge({
+          store: createDurableCheckpointStore(db),
+          kube,
+          env: process.env,
+        })
+      : undefined)
   const handler = createExecutionControllerHandler({
-    kube: options.kube ?? createKubernetesClient(),
+    kube,
     namespaces,
     verifyAuth: createRestateJwtVerifier(identityKeys),
-    checkpointStore: options.checkpointStore,
+    checkpointStore,
     nowIso: options.nowIso,
   })
   const server = Bun.serve({
