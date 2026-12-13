@@ -5,7 +5,11 @@ import { z } from 'zod'
 import type { MemoryMcpRunIdentity } from '../server/mcp-run-identity'
 import type { MemoriesStore, MemoryRecord, PersistMemoryInput } from '../server/memory-notes-store'
 import { isSensitiveMemoryText } from './disclosure'
-import { researchExperimentSchema, type ResearchExperimentUpsert } from './research-experiments'
+import {
+  researchExperimentSchema,
+  type ResearchExperimentUpsert,
+  structuredResearchNotes,
+} from './research-experiments'
 
 type MemoryStore = Pick<MemoriesStore, 'persist' | 'retrieve' | 'list' | 'get' | 'retire'>
 type Context = { store: MemoryStore; identity: MemoryMcpRunIdentity; signal: AbortSignal }
@@ -272,7 +276,7 @@ const researchExperimentTool = (upsert: ResearchExperimentUpsert) =>
     researchExperimentSchema,
     false,
     async (record, { store, identity, signal }) => {
-      if (!safe(record)) throw sensitiveInput()
+      if (!safe(record, structuredResearchNotes(record.notes))) throw sensitiveInput()
       const { experiment_id, verdict } = record
       const note = memoryNoteInput(
         {
@@ -281,6 +285,7 @@ const researchExperimentTool = (upsert: ResearchExperimentUpsert) =>
           content: JSON.stringify({
             experiment_id,
             verdict,
+            ...(Object.keys(record.holdout_cost_surface).length === 0 ? { evidence_scope: 'development' } : {}),
             date: record.date,
             hypothesis: clampUtf8(record.hypothesis, 512).value,
             compute_target: clampUtf8(record.compute_target, 128).value,

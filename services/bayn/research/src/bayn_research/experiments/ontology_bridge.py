@@ -142,6 +142,10 @@ def build_research_context_digest(
             for f in fields(record)
             if f.name not in {"holdout_cost_surface", "universe"}
         }
+        if not record.holdout_cost_surface:
+            # Leave the full measurements in the ledger. Only the primary reason enters bounded prompt context.
+            row["evidence_scope"] = "development"
+            row["notes"] = json.loads(record.notes)["failure_modes"][0]
         for key, value in row.items():
             if isinstance(value, str):
                 _validate(value, notes_schema, f"ledger {key}")
