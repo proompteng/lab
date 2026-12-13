@@ -89,24 +89,26 @@ describe('Bayn Lean formal orchestrator', () => {
 
     const specs = buildKernelSpecs('/opt/lean', '/tmp/proofs.ndjson', '/tmp/nanoda.json')
     expect(specs.map((s) => s.name)).toEqual([
-      'Lean default + axiom check',
       'lean4lean',
+      'Lean default + axiom check',
+      'leanchecker-paranoid',
       'con-leche',
       'con-ron',
-      'leanchecker-paranoid',
       'nanoda_bin',
     ])
-    expect(specs[0]?.cmd).toEqual(['/opt/lean/bin/lake', 'check', '--from-export', '/tmp/proofs.ndjson'])
-    for (const spec of specs.slice(1)) {
+    expect(specs[1]?.cmd).toEqual(['/opt/lean/bin/lake', 'check', '--from-export', '/tmp/proofs.ndjson'])
+    for (const spec of specs) {
+      if (spec.name === 'Lean default + axiom check') continue
       expect(spec.cmd[0]).toBe('bwrap')
       expect(spec.cmd).toContain('--clearenv')
       expect(spec.cmd).toContain('--unshare-all')
     }
 
-    // Mirrors hosted CI wave profile (Wave 1 straggler ~108s, Wave 2 ~44s -> 152s barrier vs ~108s pool).
+    // Mirrors hosted CI kernel durations (114s, 112s, 90s, 41s, 19s, 16s at 2ms=1s scale):
+    // 3+3 wave barrier = max(112,90,114) + max(16,41,19) = 155s vs LPT max-3 pool = 131s.
     let active = 0
     let peak = 0
-    const durations = [160, 120, 65, 50, 30, 25]
+    const durations = [228, 224, 180, 82, 38, 32]
     const poolStart = performance.now()
     await runBoundedPool(durations, 3, async (ms) => {
       active += 1
@@ -116,12 +118,12 @@ describe('Bayn Lean formal orchestrator', () => {
     })
     const poolMs = performance.now() - poolStart
     const barrierStart = performance.now()
-    await Promise.all([Bun.sleep(160), Bun.sleep(30), Bun.sleep(120)])
-    await Promise.all([Bun.sleep(25), Bun.sleep(65), Bun.sleep(50)])
+    await Promise.all([Bun.sleep(224), Bun.sleep(180), Bun.sleep(228)])
+    await Promise.all([Bun.sleep(32), Bun.sleep(82), Bun.sleep(38)])
     const barrierMs = performance.now() - barrierStart
 
     expect(peak).toBe(3)
-    expect(poolMs).toBeLessThan(barrierMs - 40)
+    expect(poolMs).toBeLessThan(barrierMs - 30)
   })
 
   test('verify:formal overlaps model conformance with export, isolates sandboxes, and fails closed on every rejection', async () => {

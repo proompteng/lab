@@ -129,20 +129,19 @@ const kernelSandbox = (
 ]
 
 // Exact six independent Lean 4.35.0 checkers from services/bayn/formal/check-kernels.sh, ordered
-// longest-processing-time-first from hosted CI measurements (lake check ~107s, lean4lean, con-leche ~44s,
-// con-ron ~32s, leanchecker-paranoid, multi-threaded nanoda_bin last) to remove the 3+3 wave barrier.
+// longest-processing-time-first from hosted CI measurements (lean4lean ~114s, lake check ~112s,
+// leanchecker-paranoid ~90s, con-leche ~41s, con-ron ~19s, multi-threaded nanoda_bin ~16s) to
+// eliminate the 3+3 wave barrier while keeping peak memory bounded to <=3 concurrent checkers.
 export const buildKernelSpecs = (
   leanPrefix: string,
   exportFile: string,
   nanodaConfig: string,
 ): readonly KernelSpec[] => [
-  { name: 'Lean default + axiom check', cmd: [join(leanPrefix, 'bin', 'lake'), 'check', '--from-export', exportFile] },
   {
     name: 'lean4lean',
     cmd: kernelSandbox(leanPrefix, exportFile, nanodaConfig, 'lean4lean', ['--import', '/tmp/bayn.ndjson']),
   },
-  { name: 'con-leche', cmd: kernelSandbox(leanPrefix, exportFile, nanodaConfig, 'con-leche', ['/tmp/bayn.ndjson']) },
-  { name: 'con-ron', cmd: kernelSandbox(leanPrefix, exportFile, nanodaConfig, 'con-ron', ['/tmp/bayn.ndjson']) },
+  { name: 'Lean default + axiom check', cmd: [join(leanPrefix, 'bin', 'lake'), 'check', '--from-export', exportFile] },
   {
     name: 'leanchecker-paranoid',
     cmd: kernelSandbox(leanPrefix, exportFile, nanodaConfig, 'leanchecker-paranoid', [
@@ -151,6 +150,8 @@ export const buildKernelSpecs = (
       '/tmp/bayn.ndjson',
     ]),
   },
+  { name: 'con-leche', cmd: kernelSandbox(leanPrefix, exportFile, nanodaConfig, 'con-leche', ['/tmp/bayn.ndjson']) },
+  { name: 'con-ron', cmd: kernelSandbox(leanPrefix, exportFile, nanodaConfig, 'con-ron', ['/tmp/bayn.ndjson']) },
   { name: 'nanoda_bin', cmd: kernelSandbox(leanPrefix, exportFile, nanodaConfig, 'nanoda_bin', ['/tmp/nanoda.json']) },
 ]
 
