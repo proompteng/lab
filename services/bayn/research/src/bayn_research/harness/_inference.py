@@ -14,7 +14,7 @@ from bayn_research.validation import ANNUAL_SESSIONS, EULER_GAMMA, normal_cdf, n
 
 DRAWS = 10_000
 BLOCK = 5
-_CHUNK_BYTES = 40 * 1024 * 1024
+_CHUNK_BYTES = 16 * 1024 * 1024
 _QUANTILES = (0.025, 0.5, 0.975)
 
 
@@ -45,12 +45,13 @@ def _sharpe(total: np.ndarray, squares: np.ndarray, n: int | np.ndarray) -> np.n
     )
 
 
-def _array(x: np.ndarray, device: str | None) -> Any:
+def _array(x: np.ndarray, device: str | None, *, float64: bool = False) -> Any:
     if device is None:
         return x
     import torch
 
-    return torch.as_tensor(x, device=device)
+    tensor = torch.as_tensor(x, device=device)
+    return tensor.to(torch.float64) if float64 else tensor
 
 
 def _host(x: Any) -> np.ndarray:
@@ -148,21 +149,36 @@ def cscv_pbo(
 def _window_sums(table: np.ndarray, length: int) -> np.ndarray:
     if length == 1:
         return table
-    circular = np.concatenate((table, table[: length - 1]))
-    return np.lib.stride_tricks.sliding_window_view(circular, length, axis=0).sum(-1)
+    out = table.copy()
+    for shift in range(1, length):
+        out[:-shift] += table[shift:]
+        out[-shift:] += table[:shift]
+    return out
 
 
-def _quantiles_inplace(rows: np.ndarray) -> np.ndarray:
-    """Exact linear-interpolated [0.025, 0.5, 0.975] quantiles along axis 1 of contiguous (K, DRAWS)."""
+def _quantiles_from_v_inplace(rows: np.ndarray, t: int) -> np.ndarray:
+    """Exact linear-interpolated [0.025, 0.5, 0.975] Sharpe quantiles from monotone v = copysign(S1^2/S2, S1)."""
     n = rows.shape[1]
     positions = [q * (n - 1) for q in _QUANTILES]
     lows = [math.floor(p) for p in positions]
     highs = [math.ceil(p) for p in positions]
     rows.partition(tuple(sorted(set(lows + highs))), axis=1)
+    c_sr = math.sqrt(ANNUAL_SESSIONS * (t - 1) / t)
+
+    def to_sharpe(v: np.ndarray) -> np.ndarray:
+        av = np.abs(v)
+        sr = c_sr * np.sqrt(av / (t - av))
+        return np.where(av > 0.0, np.copysign(sr, v), 0.0)
+
     out = np.empty((len(_QUANTILES), rows.shape[0]), dtype=np.float64)
     for idx, (lo, hi, pos) in enumerate(zip(lows, highs, positions, strict=True)):
         frac = pos - lo
-        out[idx] = rows[:, lo] + frac * (rows[:, hi] - rows[:, lo]) if frac else rows[:, lo]
+        s_lo = to_sharpe(rows[:, lo])
+        if frac:
+            s_hi = to_sharpe(rows[:, hi])
+            out[idx] = s_lo + frac * (s_hi - s_lo)
+        else:
+            out[idx] = s_lo
     return out
 
 
@@ -208,20 +224,263 @@ def _dsr_tier(
     return tuple(out)
 
 
-def _stepdown_rows(null_rows: np.ndarray, observed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Compute per-trial family-max and Romano-Wolf stepdown p-values from contiguous (K, DRAWS)."""
-    order = np.argsort(-observed, kind="stable")
-    tol = 1e-12 + 1e-12 * np.abs(observed)
-    n_draws = null_rows.shape[1]
-    running = np.full(n_draws, -np.inf)
-    step_p = np.empty(len(observed), dtype=np.float64)
-    for pos in range(len(order) - 1, -1, -1):
-        idx = order[pos]
-        np.maximum(running, null_rows[idx], out=running)
-        step_p[pos] = (1 + np.count_nonzero((observed[idx] - running) <= tol[idx])) / (1 + n_draws)
-    family_max_p = (1 + np.count_nonzero((observed[:, None] - running) <= tol[:, None], axis=1)) / (1 + n_draws)
-    romano_wolf_p = np.empty_like(observed)
-    romano_wolf_p[order] = np.maximum.accumulate(step_p)
+def _counts_dtype(full: int, device: str | None) -> np.dtype[Any]:
+    if device is None:
+        return np.dtype(np.float64)
+    if full <= 255:
+        return np.dtype(np.uint8)
+    if full <= 32_767:
+        return np.dtype(np.int16)
+    return np.dtype(np.int32)
+
+
+def _bootstrap_phase(
+    returns_list: Sequence[np.ndarray],
+    excess_list: Sequence[np.ndarray],
+    originals: list[np.ndarray],
+    bootstrap: np.random.Generator,
+    device: str | None,
+    ref_specs: Sequence[tuple[np.ndarray | None, np.ndarray]] | None,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[float]]:
+    """Circular block bootstrap + White reality check with reused chunk buffers and monotone Sharpe quantiles."""
+    m_tiers = len(returns_list)
+    t, k = returns_list[0].shape
+    mk = m_tiers * k
+    full, tail = divmod(t, BLOCK)
+
+    same_excess = False
+    ref_indices: list[int | None] = []
+    unique_refs: list[np.ndarray] = []
+    if ref_specs is not None:
+        for ref_col, _scale in ref_specs:
+            if ref_col is None:
+                ref_indices.append(None)
+                continue
+            found = next((i for i, prev in enumerate(unique_refs) if np.array_equal(prev, ref_col)), None)
+            if found is None:
+                found = len(unique_refs)
+                unique_refs.append(ref_col)
+            ref_indices.append(found)
+        n_extra = len(unique_refs)
+    else:
+        same_excess = all(e is r or np.array_equal(e, r) for r, e in zip(returns_list, excess_list, strict=True))
+        n_extra = 0 if same_excess else mk
+
+    n_cols = 2 * mk + n_extra
+    table = np.empty((t, n_cols), dtype=np.float64)
+    for m, r in enumerate(returns_list):
+        s0, s1 = m * k, (m + 1) * k
+        table[:, s0:s1] = r
+        np.square(r, out=table[:, mk + s0 : mk + s1])
+    if ref_specs is not None:
+        for ri, u in enumerate(unique_refs):
+            table[:, 2 * mk + ri] = u
+    elif not same_excess:
+        for m, e in enumerate(excess_list):
+            table[:, 2 * mk + m * k : 2 * mk + (m + 1) * k] = e
+
+    windows = _array(_window_sums(table, BLOCK), device)
+    partial = _array(_window_sums(table, tail), device) if tail else None
+    del table
+
+    obs_white = [float(orig.max()) for orig in originals]
+    tol_white = [1e-12 + 1e-12 * abs(val) for val in obs_white]
+    white_exceed = [0] * m_tiers
+    boot = np.empty((mk, DRAWS), dtype=np.float64)
+    pos_counts = np.zeros(mk, dtype=np.int64)
+
+    all_same_ref = ref_specs is not None and len(unique_refs) == 1 and all(ri == 0 for ri in ref_indices)
+    no_ref_sub = (ref_specs is not None and not unique_refs) or (ref_specs is None and same_excess)
+    all_scales = np.concatenate([s for _, s in ref_specs]) if (all_same_ref and ref_specs is not None) else None
+    all_orig = np.concatenate(originals)
+
+    c_dtype = _counts_dtype(full, device)
+    c_one = c_dtype.type(1)
+    # Budget for both host counts buffer and widened float64 device counts so host and GPU VRAM stay bounded.
+    counts_row_bytes = (8 + c_dtype.itemsize) * t if device is not None else 8 * t
+    bytes_per_row = counts_row_bytes + 8 * (full + (full if tail else 0) + n_cols + mk)
+    chunk = _chunk_size(DRAWS, bytes_per_row)
+
+    offsets = np.arange(chunk, dtype=np.intp)[:, None] * t
+    counts_buf = np.empty(chunk * t, dtype=c_dtype)
+    bins_buf = np.empty((chunk, full), dtype=np.intp) if tail else None
+    totals_buf = np.empty((chunk, n_cols), dtype=np.float64) if device is None else None
+    v_buf = np.empty((chunk, mk), dtype=np.float64)
+    v_lim = t * (1.0 - 1e-14)
+
+    # Reduce repeated starts to counts in bounded chunks. Never allocate a draws x sessions x trials cube.
+    for i in range(0, DRAWS, chunk):
+        n = min(chunk, DRAWS - i)
+        rows = slice(i, i + n)
+        starts = bootstrap.integers(t, size=(n, full + bool(tail)))
+        counts_1d = counts_buf[: n * t]
+        counts_1d.fill(0)
+        tail_idx: np.ndarray | None = None
+        if bins_buf is not None:
+            tail_idx = np.ascontiguousarray(starts[:, -1])
+            bins = bins_buf[:n]
+            np.add(starts[:, :full], offsets[:n], out=bins)
+            del starts
+            np.add.at(counts_1d, bins.ravel(), c_one)
+        else:
+            starts += offsets[:n]
+            np.add.at(counts_1d, starts.ravel(), c_one)
+            del starts
+        counts = counts_1d.reshape(n, t)
+
+        if totals_buf is not None:
+            draws = totals_buf[:n]
+            np.matmul(counts, windows, out=draws)
+            if partial is not None and tail_idx is not None:
+                draws += partial[tail_idx]
+        else:
+            totals = _array(counts, device, float64=True) @ windows
+            if partial is not None and tail_idx is not None:
+                totals = totals + partial[_array(tail_idx, device)]
+            draws = _host(totals)
+            del totals
+
+        r_tot = draws[:, :mk]
+        r2_tot = draws[:, mk : 2 * mk]
+        v = v_buf[:n]
+        np.multiply(r_tot, r_tot, out=v)
+        pos_r2 = r2_tot > 0.0
+        np.divide(v, r2_tot, out=v, where=pos_r2)
+        bad = (~pos_r2) | (v >= v_lim)
+        if bad.any():
+            v[bad] = 0.0
+            pos_counts += np.count_nonzero((r_tot > 0.0) & (~bad), axis=0)
+        else:
+            pos_counts += np.count_nonzero(r_tot > 0.0, axis=0)
+        np.copysign(v, r_tot, out=v)
+        boot[:, rows] = v.T
+
+        if all_scales is not None:
+            np.multiply(draws[:, 2 * mk : 2 * mk + 1], all_scales, out=v)
+            v += all_orig
+            np.subtract(r_tot, v, out=v)
+            cmax_all = v.reshape(n, m_tiers, k).max(axis=2)
+            for m in range(m_tiers):
+                white_exceed[m] += int(np.count_nonzero((obs_white[m] - cmax_all[:, m]) <= tol_white[m]))
+        elif no_ref_sub:
+            np.subtract(r_tot, all_orig, out=v)
+            cmax_all = v.reshape(n, m_tiers, k).max(axis=2)
+            for m in range(m_tiers):
+                white_exceed[m] += int(np.count_nonzero((obs_white[m] - cmax_all[:, m]) <= tol_white[m]))
+        elif ref_specs is None:
+            np.subtract(draws[:, 2 * mk :], all_orig, out=v)
+            cmax_all = v.reshape(n, m_tiers, k).max(axis=2)
+            for m in range(m_tiers):
+                white_exceed[m] += int(np.count_nonzero((obs_white[m] - cmax_all[:, m]) <= tol_white[m]))
+        else:
+            for m in range(m_tiers):
+                s0, s1 = m * k, (m + 1) * k
+                ex_m = r_tot[:, s0:s1]
+                ri = ref_indices[m]
+                if ri is not None:
+                    ex_m -= draws[:, 2 * mk + ri : 2 * mk + ri + 1] * ref_specs[m][1]
+                ex_m -= originals[m]
+                centered_max = ex_m.max(axis=1)
+                white_exceed[m] += int(np.count_nonzero((obs_white[m] - centered_max) <= tol_white[m]))
+
+    prob_pos = [pos_counts[m * k : (m + 1) * k] / DRAWS for m in range(m_tiers)]
+    boot_ci = [_quantiles_from_v_inplace(boot[m * k : (m + 1) * k], t) for m in range(m_tiers)]
+    white_p = [(1 + white_exceed[m]) / (1 + DRAWS) for m in range(m_tiers)]
+    return boot_ci, prob_pos, white_p
+
+
+def _signflip_phase(
+    excess_list: Sequence[np.ndarray],
+    originals: list[np.ndarray],
+    signs: np.random.Generator,
+    device: str | None,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Disjoint sign-block null with streaming u-space stepdown (no full M x K x DRAWS null cube)."""
+    m_tiers = len(excess_list)
+    t, k = excess_list[0].shape
+    mk = m_tiers * k
+
+    excess_all = excess_list[0] if m_tiers == 1 else np.hstack(excess_list)
+    signed_np = np.add.reduceat(excess_all, np.arange(0, t, BLOCK), axis=0)
+    del excess_all
+    n_blk = len(signed_np)
+    squares_list = [(e**2).sum(0) for e in excess_list]
+    squares_all = np.concatenate(squares_list)
+
+    # For fixed column squares S2, Sharpe = c_sr * u / sqrt(1 - u^2) is strictly monotone in u = S1 / sqrt(t * S2).
+    c_sr = math.sqrt(ANNUAL_SESSIONS * (t - 1) / t)
+    inv_norm = np.zeros(mk, dtype=np.float64)
+    nz = squares_all > 0.0
+    inv_norm[nz] = 1.0 / np.sqrt(t * squares_all[nz])
+    signed_u = signed_np * inv_norm
+    del signed_np
+
+    orders: list[np.ndarray] = []
+    u_thresh_asc = np.empty((m_tiers, k), dtype=np.float64)
+    perm = np.empty(mk, dtype=np.intp)
+    for m in range(m_tiers):
+        obs_m = _sharpe(originals[m], squares_list[m], t)
+        order_m = np.argsort(-obs_m, kind="stable")
+        orders.append(order_m)
+        order_asc = order_m[::-1]
+        obs_asc = obs_m[order_asc]
+        tol_asc = 1e-12 + 1e-12 * np.abs(obs_asc)
+        y = (obs_asc - tol_asc) / c_sr
+        u_thresh_asc[m] = y / np.hypot(1.0, y)
+        perm[m * k : (m + 1) * k] = m * k + order_asc
+
+    signed_u = np.ascontiguousarray(signed_u[:, perm])
+    # Columns whose L1 block-sum norm < 1 - 1e-12 can never reach 1 - u^2 <= 1e-14 under any +-1 flip.
+    degen_cols = np.flatnonzero(np.abs(signed_u).sum(axis=0) >= 1.0 - 1e-12)
+    signed_sum = signed_u.sum(axis=0)
+    signed_mat = _array(signed_u * 2.0, device)
+    del signed_u
+
+    flips_dtype = np.dtype(np.float64 if device is None else np.uint8)
+    # Budget for host bits/flips and widened float64 device flips.
+    flips_row_bytes = (16 + flips_dtype.itemsize) * n_blk if device is not None else 16 * n_blk
+    bytes_per_row = flips_row_bytes + 8 * mk
+    null_chunk = _chunk_size(DRAWS, bytes_per_row)
+
+    flips_buf = np.empty((null_chunk, n_blk), dtype=flips_dtype)
+    null_buf = np.empty((null_chunk, mk), dtype=np.float64) if device is None else None
+    step_exceed = np.zeros((m_tiers, k), dtype=np.int64)
+    fmax_u = np.empty((DRAWS, m_tiers), dtype=np.float64)
+
+    for i in range(0, DRAWS, null_chunk):
+        n = min(null_chunk, DRAWS - i)
+        bits = signs.integers(2, size=(n, n_blk))
+        flips = flips_buf[:n]
+        np.copyto(flips, bits, casting="unsafe")
+        del bits
+        if null_buf is not None:
+            null_u = null_buf[:n]
+            np.matmul(flips, signed_mat, out=null_u)
+        else:
+            null_u = _host(_array(flips, device, float64=True) @ signed_mat)
+        null_u -= signed_sum
+        if len(degen_cols):
+            for col_idx in degen_cols:
+                col = null_u[:, col_idx]
+                col[(1.0 - col * col) <= 1e-14] = 0.0
+        nu3 = null_u.reshape(n, m_tiers, k)
+        np.maximum.accumulate(nu3, axis=2, out=nu3)
+        step_exceed += np.count_nonzero(nu3 >= u_thresh_asc, axis=0)
+        fmax_u[i : i + n] = nu3[:, :, -1]
+
+    family_max_p: list[np.ndarray] = []
+    romano_wolf_p: list[np.ndarray] = []
+    for m in range(m_tiers):
+        fmax_sorted = np.sort(fmax_u[:, m])
+        idx = np.searchsorted(fmax_sorted, u_thresh_asc[m][::-1], side="left")
+        fmax = np.empty(k, dtype=np.float64)
+        fmax[orders[m]] = (1 + (DRAWS - idx)) / (1 + DRAWS)
+        family_max_p.append(fmax)
+
+        step_p = (1 + step_exceed[m][::-1]) / (1 + DRAWS)
+        rw = np.empty(k, dtype=np.float64)
+        rw[orders[m]] = np.maximum.accumulate(step_p)
+        romano_wolf_p.append(rw)
     return family_max_p, romano_wolf_p
 
 
@@ -233,119 +492,10 @@ def _resample_many(
     ref_specs: Sequence[tuple[np.ndarray | None, np.ndarray]] | None = None,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[float], list[np.ndarray], list[np.ndarray]]:
     """Shared circular block bootstrap and disjoint sign blocks across tiers with bounded chunk memory."""
-    m_tiers = len(returns_list)
-    t, k = returns_list[0].shape
-    full, tail = divmod(t, BLOCK)
     bootstrap, signs = (np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(2))
-
-    # Phase 1: Circular block bootstrap + White reality check.
-    same_excess = False
-    ref_indices: list[int | None] = []
-    if ref_specs is not None:
-        unique_refs: list[np.ndarray] = []
-        for ref_col, _scale in ref_specs:
-            if ref_col is None:
-                ref_indices.append(None)
-                continue
-            found = next((i for i, prev in enumerate(unique_refs) if np.array_equal(prev, ref_col)), None)
-            if found is None:
-                found = len(unique_refs)
-                unique_refs.append(ref_col)
-            ref_indices.append(found)
-        parts = [x for r in returns_list for x in (r, r**2)]
-        parts.extend(u[:, None] for u in unique_refs)
-        table = np.hstack(parts)
-        stride = 2 * k
-    else:
-        same_excess = all(e is r or np.array_equal(e, r) for r, e in zip(returns_list, excess_list, strict=True))
-        if same_excess:
-            table = np.hstack([x for r in returns_list for x in (r, r**2)])
-            stride = 2 * k
-        else:
-            table = np.hstack([x for r, e in zip(returns_list, excess_list, strict=True) for x in (r, r**2, e)])
-            stride = 3 * k
-
-    windows = _array(_window_sums(table, BLOCK), device)
-    partial = _array(_window_sums(table, tail), device) if tail else None
     originals = [e.sum(0) for e in excess_list]
-    obs_white = [float(orig.max()) for orig in originals]
-    tol_white = [1e-12 + 1e-12 * abs(val) for val in obs_white]
-    white_exceed = [0] * m_tiers
-    boot = np.empty((m_tiers, k, DRAWS), dtype=np.float64)
-
-    chunk = _chunk_size(DRAWS, 8 * (t + 2 * full + table.shape[1] + 5 * k))
-    w_one = np.broadcast_to(1.0, (chunk * full,))
-    ref_offset = m_tiers * stride
-    # Reduce repeated starts to counts in bounded chunks. Never allocate a draws x sessions x trials cube.
-    for i in range(0, DRAWS, chunk):
-        n = min(chunk, DRAWS - i)
-        rows = slice(i, i + n)
-        starts = bootstrap.integers(t, size=(n, full + bool(tail)))
-        bins = starts[:, :full] + np.arange(n)[:, None] * t
-        counts = np.bincount(bins.ravel(), weights=w_one[: n * full], minlength=n * t).reshape(n, t)
-        del bins
-        totals = _array(counts, device) @ windows
-        del counts
-        if tail:
-            totals = totals + partial[_array(np.ascontiguousarray(starts[:, -1]), device)]
-        del starts
-        draws = _host(totals)
-        del totals
-        for m in range(m_tiers):
-            base = m * stride
-            r_tot = draws[:, base : base + k]
-            r2_tot = draws[:, base + k : base + 2 * k]
-            boot[m, :, rows] = _sharpe(r_tot, r2_tot, t).T
-            if ref_specs is not None:
-                ri = ref_indices[m]
-                if ri is None:
-                    ex_tot = r_tot
-                else:
-                    ex_tot = r_tot - draws[:, ref_offset + ri : ref_offset + ri + 1] * ref_specs[m][1]
-            elif same_excess:
-                ex_tot = r_tot
-            else:
-                ex_tot = draws[:, base + 2 * k : base + 3 * k]
-            centered_max = (ex_tot - originals[m]).max(1)
-            white_exceed[m] += int(np.count_nonzero((obs_white[m] - centered_max) <= tol_white[m]))
-        del draws
-
-    prob_pos = [(boot[m] > 0).mean(1) for m in range(m_tiers)]
-    boot_ci = [_quantiles_inplace(boot[m]) for m in range(m_tiers)]
-    white_p = [(1 + white_exceed[m]) / (1 + DRAWS) for m in range(m_tiers)]
-    del boot, windows, partial, table
-
-    # Phase 2: Disjoint sign-block null + family-max & Romano-Wolf stepdown.
-    excess_all = excess_list[0] if m_tiers == 1 else np.hstack(excess_list)
-    signed_np = np.add.reduceat(excess_all, np.arange(0, t, BLOCK), axis=0)
-    del excess_all
-    n_blk = len(signed_np)
-    signed = _array(signed_np, device)
-    del signed_np
-    squares_list = [(e**2).sum(0) for e in excess_list]
-    null = np.empty((m_tiers, k, DRAWS), dtype=np.float64)
-
-    null_chunk = _chunk_size(DRAWS, 8 * (2 * n_blk + m_tiers * k + 5 * k))
-    for i in range(0, DRAWS, null_chunk):
-        n = min(null_chunk, DRAWS - i)
-        rows = slice(i, i + n)
-        flips = signs.integers(2, size=(n, n_blk)).astype(np.float64)
-        flips *= 2.0
-        flips -= 1.0
-        null_tot = _host(_array(flips, device) @ signed)
-        del flips
-        for m in range(m_tiers):
-            null[m, :, rows] = _sharpe(null_tot[:, m * k : (m + 1) * k], squares_list[m], t).T
-        del null_tot
-    del signed
-
-    family_max_p: list[np.ndarray] = []
-    romano_wolf_p: list[np.ndarray] = []
-    for m in range(m_tiers):
-        observed = _sharpe(originals[m], squares_list[m], t)
-        fmax, rw = _stepdown_rows(null[m], observed)
-        family_max_p.append(fmax)
-        romano_wolf_p.append(rw)
+    boot_ci, prob_pos, white_p = _bootstrap_phase(returns_list, excess_list, originals, bootstrap, device, ref_specs)
+    family_max_p, romano_wolf_p = _signflip_phase(excess_list, originals, signs, device)
     return boot_ci, prob_pos, white_p, family_max_p, romano_wolf_p
 
 
