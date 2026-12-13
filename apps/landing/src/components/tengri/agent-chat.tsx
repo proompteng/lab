@@ -81,12 +81,8 @@ import {
 import { CodexEventCard } from './codex-event-card'
 import { groupCodexActivity } from './codex-activity'
 import { automaticApprovalDecision, readApprovalMode, writeApprovalMode, type ApprovalMode } from './approval-mode'
-import {
-  WorkspaceFileLinkProvider,
-  WorkspaceFileTabs,
-  WorkspacePinnedResources,
-  useWorkspaceResources,
-} from './workspace-file-link'
+import { useWorkspaceResources } from './workspace-file-context'
+import { WorkspaceFileLinkProvider, WorkspaceFileTabs, WorkspacePinnedResources } from './workspace-file-link'
 import { CodexCopyButton } from './codex-copy-button'
 import {
   appendCodexEvent,
@@ -1987,12 +1983,12 @@ function AgentChatView({
             : undefined
         }
         className={cn(
-          'z-30 min-h-0 w-[240px] max-w-full flex-col border-r border-white/[0.065] bg-[#19191c] @[720px]/agent:w-[260px]',
+          '@container/sidebar z-30 min-h-0 w-[240px] max-w-full flex-col border-r border-white/[0.065] bg-[#19191c] @[720px]/agent:w-[260px]',
           sidebarOpen ? 'flex' : 'hidden',
           sidebarWide ? 'relative shrink-0' : 'absolute inset-y-0 left-0 shadow-xl shadow-black/25',
         )}
       >
-        <div className="flex min-h-11 shrink-0 items-center gap-1 px-2 py-1">
+        <div className="flex shrink-0 items-center gap-1 px-2.5 py-1.5">
           {compactDrawerOpen ? (
             <button
               type="button"
@@ -2007,7 +2003,7 @@ function AgentChatView({
             type="button"
             disabled={!canChangeConversation}
             onClick={newConversation}
-            className="inline-flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-xl bg-white/[0.065] px-3 text-label-14 text-zinc-100 ring-1 ring-inset ring-white/[0.045] outline-none transition-[background-color,scale] duration-150 hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-blue-400 active:bg-white/[0.14] disabled:opacity-35 motion-safe:active:scale-[0.985] motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11"
+            className="inline-flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-lg px-2 text-label-14 text-zinc-100 outline-none transition-colors duration-100 hover:bg-white/5 focus-visible:ring-2 focus-visible:ring-blue-400 active:bg-white/[0.12] disabled:opacity-35 motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11"
             aria-label="New conversation"
           >
             <Plus className="size-4 text-blue-300" aria-hidden="true" />
