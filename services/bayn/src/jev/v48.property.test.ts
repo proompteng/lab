@@ -38,6 +38,7 @@ test('property: v48 release-before-add keeps every observed reservation under on
         const changes = v48StreamChanges(initialNames, [...leaders, ...targets], 15, [], [])
         expect(changes.length).toBeLessThanOrEqual(2)
         if (changes.length === 2) expect(changes.map((c) => c.action)).toEqual(['unsubscribe', 'subscribe'])
+        let previous = acknowledgment(initialNames, '2026-11-27T14:30:00.000Z')
         for (const change of changes) {
           expect(change.bars).toEqual(change.quotes)
           expect(change.bars).toEqual(change.trades)
@@ -48,9 +49,36 @@ test('property: v48 release-before-add keeps every observed reservation under on
           expect(new Set(change.expected)).toEqual(active)
           expect(active.size).toBeLessThanOrEqual(10)
           expect(leaders.every((s) => active.has(s))).toBe(true)
-          const ack = acknowledgment(change.expected, new Date(since + delay).toISOString())
-          expect(v48Acknowledged(change, ack, since, since + 60000)).toBe(delay >= 0 && delay < 60000)
-          expect(v48Acknowledged(change, { ...ack, trades: [] }, since, since + 60000)).toBe(false)
+          const ackAt = new Date(since + delay).toISOString()
+          const ack = acknowledgment(change.expected, ackAt, {
+            connectionId: previous.connectionId,
+            sequence: previous.sequence + 1,
+            requestedAt: ackAt,
+          })
+          expect(v48Acknowledged(change, ack, since, since + 60000, previous)).toBe(delay >= 0 && delay < 60000)
+          expect(v48Acknowledged(change, { ...ack, trades: [] }, since, since + 60000, previous)).toBe(false)
+          expect(
+            v48Acknowledged(
+              change,
+              { ...ack, connectionId: 'iex-conn-2', sequence: 1 },
+              since,
+              since + 60000,
+              previous,
+            ),
+          ).toBe(false)
+          expect(
+            v48Acknowledged(change, { ...ack, sequence: previous.sequence + 2 }, since, since + 60000, previous),
+          ).toBe(false)
+          expect(
+            v48Acknowledged(
+              change,
+              { ...ack, requestedAt: new Date(since - 1).toISOString() },
+              since,
+              since + 60000,
+              previous,
+            ),
+          ).toBe(false)
+          previous = ack
         }
         expect(targets.every((name) => active.has(name))).toBe(true)
       },
@@ -74,7 +102,9 @@ test('property: v48 never backdates a print or admits an expired or incompletely
       fc.integer({ min: 0, max: 2 }),
       (elapsed, offset, count) => {
         const finishedAt = stamp(dispatchAt, 0, elapsed)
-        const acknowledgments = changes.slice(0, count).map((change) => acknowledgment(change.expected, dispatchAt))
+        const acknowledgments = changes
+          .slice(0, count)
+          .map((change, i) => acknowledgment(change.expected, dispatchAt, { sequence: i + 2 }))
         const printAt = stamp(dispatchAt, 0, offset)
         const firstPrints = readback.firstPrints.map((p) => ({ ...p, occurredAt: printAt, receivedAt: printAt }))
         const open = count === 2 ? { ...readback, firstPrints } : null
@@ -256,12 +286,16 @@ test('v48 cut invalidates stale pre-gap acknowledgments and rejects duplicate re
   expect(stale.document.status).toBe('unacknowledged')
   expect(stale.document.batch).toBeNull()
 
-  // Re-acknowledging at or after minute 4 restores coverage for minutes 5..19.
+  // Re-acknowledging at or after minute 4 restores coverage for minutes 4..19.
   const reackedAt = stamp(base19.source.calendar.regularOpenAt, 4)
   const recovered = prepare({
     ...base19,
-    subscriptions: base19.subscriptions.map((ack, i) =>
-      i === 3 ? null : i >= 4 ? acknowledgment(ack!.bars, reackedAt) : ack,
+    subscriptions: base19.subscriptions.map((entry, i) =>
+      i === 3
+        ? null
+        : i >= 4
+          ? [acknowledgment(entry![0]!.bars, reackedAt, { connectionId: 'iex-conn-2', sequence: 1 })]
+          : entry,
     ),
   })
   expect(recovered.document.status).toBe('ready')
@@ -291,21 +325,25 @@ test('v48 cut invalidates stale pre-gap acknowledgments and rejects duplicate re
   )
   expect(directStale.active).toBeNull()
   expect(directStale.streams.slice(3)).toEqual(Array(17).fill(null))
-  expect(() => v48Coverage([acknowledgment(initialNames, 'not-a-timestamp')], sessionOpen, regularOpen, 0)).toThrow()
+  expect(() => v48Coverage([[acknowledgment(initialNames, 'not-a-timestamp')]], sessionOpen, regularOpen, 0)).toThrow()
   const changes = v48StreamChanges(initialNames, [...leaders, 'AMD'], 15, [], [])
   const firstChange = changes[0]!
-  const validAck = acknowledgment(firstChange.expected, base19.source.observedAt)
+  const prevAck = acknowledgment(initialNames, base19.source.calendar.regularOpenAt)
+  const validAck = acknowledgment(firstChange.expected, base19.source.observedAt, { sequence: 2 })
   const since = Date.parse(base19.source.observedAt)
-  expect(v48Acknowledged(firstChange, validAck, since, since + 60_000)).toBe(true)
+  expect(v48Acknowledged(firstChange, validAck, since, since + 60_000, prevAck)).toBe(true)
   expect(
     v48Acknowledged(
       firstChange,
       { ...validAck, bars: [firstChange.expected[0]!, firstChange.expected[0]!, ...firstChange.expected.slice(2)] },
       since,
       since + 60_000,
+      prevAck,
     ),
   ).toBe(false)
-  expect(v48Acknowledged(firstChange, { ...validAck, feed: 'sip' as 'iex' }, since, since + 60_000)).toBe(false)
+  expect(v48Acknowledged(firstChange, { ...validAck, feed: 'sip' as 'iex' }, since, since + 60_000, prevAck)).toBe(
+    false,
+  )
   expect(() => v48StreamChanges([...initialNames.slice(0, 9), initialNames[0]!], leaders, 15, [], [])).toThrow()
 })
 
@@ -337,7 +375,7 @@ test('property: sparse null masks fail closed and short vs full calendars enforc
       preOpen: {},
     },
     quotes: [],
-    subscriptions: Array.from({ length: minute + 1 }, () => acknowledgment(initialNames, calendar.regularOpenAt)),
+    subscriptions: Array.from({ length: minute + 1 }, () => [acknowledgment(initialNames, calendar.regularOpenAt)]),
     book: { ...cut.book, asOf: stamp(calendar.regularOpenAt, minute + 1, 2) },
   })
   expect(prepare(emptyAt(cut.source.calendar, 204)).document.status).toBe('hard_flat')

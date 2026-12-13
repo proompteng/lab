@@ -54,7 +54,7 @@ async function setup(
   discovery?: (includeDevServers: boolean) => { ports: number[]; snapshot?: string; path?: string },
   html = appHtml,
 ) {
-  await mockTengri(page, chat)
+  const mock = await mockTengri(page, chat)
   if (discovery)
     await routeTengriAction(page, 'find-preview-apps', async (action, route) => {
       await replyWithResult(route, { snapshot: '', ...discovery(action.includeDevServers) })
@@ -112,7 +112,7 @@ async function setup(
   const window = desktopWindow(page, 'Tengri')
   await expect(composerInput(window)).toBeEnabled()
   await expect(window.getByText(/menu is ready/)).toBeVisible()
-  return { window, requests, revoked, frame: window.getByTitle('Live app preview').contentFrame() }
+  return { window, requests, revoked, mock, frame: window.getByTitle('Live app preview').contentFrame() }
 }
 
 const publicationBuild = {
@@ -161,13 +161,24 @@ test('one owner click publishes only the selected revision and opens a copyable 
   await expect(dialog).toBeHidden()
   expect(submitted).toBe(0)
   await exactButton(window, 'Publish app').click()
-  await expect(dialog.getByText('Your app is live.')).toBeVisible()
+  const live = page.getByRole('dialog', { name: 'Beacon Bay', exact: true })
+  await expect(live.getByText('Live', { exact: true })).toBeVisible()
+  await expect(live.getByText('Public build · 2 files · 3 KB')).toBeVisible()
+  const host = live.getByRole('link')
+  await expect(host).toHaveAccessibleName(new URL(publication.url).host)
+  expect(
+    await host.evaluate((el) => {
+      const label = el.querySelector('span')
+      return label && Array.from(label.children).every((node) => node.scrollWidth <= node.clientWidth)
+    }),
+  ).toBeTruthy()
+  await expect(live.getByRole('status')).toHaveText('Your app is live.')
   expect(submitted).toBe(1)
-  await expect(dialog.getByRole('link')).toHaveAttribute('href', publication.url)
-  await dialog.getByRole('button', { name: 'Copy public link' }).click()
-  await expect(dialog.getByRole('button', { name: 'Link copied' })).toBeVisible()
+  await expect(live.getByRole('link')).toHaveAttribute('href', publication.url)
+  await live.getByRole('button', { name: 'Copy public link' }).click()
+  await expect(live.getByRole('button', { name: 'Link copied' })).toBeVisible()
   expect(await page.evaluate(() => navigator.clipboard.readText())).toEqual(publication.url)
-  await dialog.getByRole('button', { name: 'Close publishing' }).click()
+  await live.getByRole('button', { name: 'Close publishing' }).click()
   await expect(exactButton(window, 'View published app')).toBeVisible()
   await expect(frame.getByRole('button', { name: 'Added' })).toBeVisible()
 })
@@ -194,10 +205,38 @@ test('a stale update requires refresh without posting a second time on a narrow 
   const dialog = page.getByRole('dialog', { name: 'Publish app' })
   await expect(dialog.getByRole('alert')).toBeVisible()
   await dialog.getByRole('button', { name: 'Refresh' }).click()
-  await expect(dialog.getByRole('link')).toHaveAttribute('href', publication.url)
-  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBeTruthy()
+  const refreshed = page.getByRole('dialog', { name: publication.name })
+  await expect(refreshed.getByRole('link')).toHaveAttribute('href', publication.url)
+  expect(await refreshed.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBeTruthy()
   expect(updates).toBe(1)
   expect(checks).toBe(2)
+})
+
+test('a narrow public link preserves its domain and offers the complete URL when copying fails', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 658 })
+  await page.addInitScript(() =>
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText() {
+          throw new Error('unavailable')
+        },
+      },
+    }),
+  )
+  await mockTengri(page, { agent: { ...readyAgent, phase: 'sleeping' } })
+  await routeTengriAction(page, 'get-app-publications', async (_, route) =>
+    replyWithResult(route, { prepared: null, published: [publication] }),
+  )
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Published apps' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Published apps' })
+  const link = dialog.getByRole('link')
+  await expect(link).toHaveAttribute('href', publication.url)
+  await expect(link.getByText('.proompteng.ai', { exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Copy public link' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('Clipboard unavailable')
+  await expect(dialog.getByRole('textbox', { name: 'Public URL' })).toHaveValue(publication.url)
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBeTruthy()
 })
 
 test('an unprepared app stays private until an explicit build request', async ({ page }) => {
@@ -235,7 +274,9 @@ test('manages an app while sleeping without resuming the workspace', async ({ pa
   await page.getByRole('button', { name: 'Published apps' }).click()
   const dialog = page.getByRole('dialog', { name: 'Published apps' })
   await dialog.getByRole('button', { name: 'Unpublish' }).click()
+  await expect(dialog.getByRole('button', { name: 'Keep live' })).toBeFocused()
   await dialog.getByRole('button', { name: 'Keep live' }).click()
+  await expect(dialog.getByRole('button', { name: 'Unpublish' })).toBeFocused()
   expect(removed).toBeFalsy()
   await dialog.getByRole('button', { name: 'Unpublish' }).click()
   await dialog.getByRole('button', { name: 'Confirm unpublish' }).click()
@@ -680,7 +721,7 @@ test('a real guest app keeps state through preview cookie rotation and publishes
       'localhost:' + address.port + '/cart',
     )
     await exactButton(window, 'Publish app').click()
-    const publishing = page.getByRole('dialog', { name: 'Publish app' })
+    const publishing = page.getByRole('dialog', { name: 'Café', exact: true })
     const link = publishing.getByRole('link')
     await expect(link).toHaveAttribute('href', /^https:\/\/app-[a-f0-9]{24}\.tengri\.localhost:3443$/)
     const url = await link.getAttribute('href')
@@ -698,17 +739,37 @@ test('a real guest app keeps state through preview cookie rotation and publishes
       expect((await visitor.goto(url + '/_tengri/bridge.js'))?.status()).toBe(404)
       await publishing.getByRole('button', { name: 'Unpublish' }).click()
       await publishing.getByRole('button', { name: 'Confirm unpublish' }).click()
-      await expect(publishing.getByText(/no longer public/)).toBeVisible()
+      await expect(
+        page.getByRole('dialog', { name: 'Publish app' }).getByText('Café is no longer public.'),
+      ).toBeVisible()
       expect((await visitor.goto(url))?.status()).toBe(404)
     } finally {
       await visitor.close()
     }
-    await publishing.getByRole('button', { name: 'Close publishing' }).click()
+    await page.getByRole('dialog', { name: 'Publish app' }).getByRole('button', { name: 'Close publishing' }).click()
     await exactButton(window, 'Close preview').click()
     await expect.poll(() => revoked).toBe(true)
   } finally {
     server.close()
   }
+})
+
+test('preserves a restored live preview while repairing a gap in chat history', async ({ page }) => {
+  const { window, frame, requests, mock } = await setup(page, () => ({ ports: [5173] }))
+  await frame.getByRole('button', { name: 'Add to cart' }).click()
+  const reads = mock.getResumeThreadResponseCount()
+  await emitCodexEvent(page, {
+    sequence: 12,
+    kind: 'warning',
+    method: 'tengri/eventOmitted',
+    threadId: '',
+    turnId: '',
+    rawJson: codexParams({ originalMethod: 'item/completed', bytes: 3_000_000 }),
+  })
+  await expect.poll(() => mock.getResumeThreadResponseCount()).toBe(reads + 1)
+  await expect(composerInput(window)).toBeEnabled()
+  await expect(frame.getByRole('button', { name: 'Added' })).toBeVisible()
+  expect(requests.filter((request) => !request.renewal)).toHaveLength(1)
 })
 
 test('restores a private registered app and reconnects its saved build to the live server', async ({ page }) => {

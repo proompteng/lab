@@ -46,9 +46,9 @@ test('v48 is registered for shadow and replay only, never a funded chart observa
   const { schemaVersion, behaviorHash, parameterHash, protocolHash } = v48DeterministicCoreIdentity
   expect(v48DeterministicCoreIdentity).toEqual({
     schemaVersion: 'bayn.jev.protocol.v48',
-    behaviorHash: '476f42f01e9b6f5d989ab130de593e367816a704862b1c876354ffb2ad4ff75a',
-    parameterHash: '2db4b004d0c107b89f45f5c13f3a0aae6e3b6733eaa10b4479a8aca4d14de8b8',
-    protocolHash: '1cf5103858b662b847f86495b0e6ae22e46910763f8bce91476642c6eb86c008',
+    behaviorHash: '11c513bf2694cab8a668bd8b73332a52eb99136a6bfdc4ac4bbcf035733936b9',
+    parameterHash: '33c66eb58eb036287972502e1b8c59968852d4a19d2eab8c2341fcf9c2dcb605',
+    protocolHash: '6b3a1ea876fab8eac9d4cc44a9b639bac633ed70321d82aa075fec505b20ab92',
   })
   expect(behaviorHash).not.toBe(jevBehaviorHash)
   expect(parameterHash).toBe(Result.getOrThrow(canonicalHashV1Result(protocol)))
@@ -71,6 +71,7 @@ test('a v48 label does not admit modified market, risk, question, execution or c
     { risk: { ...document.risk, lookback: 14 } },
     { jev: { ...document.jev, questions: {}, minMultiplierBps: 0 } },
     { protection: { ...document.protection, limitSlippageBps: 10 } },
+    { coverage: 'unverified-endpoint-intersection' },
     { extra: true },
     { grossCapBps: 20_001 },
     { hardFlatBeforeCloseMinutes: 0 },

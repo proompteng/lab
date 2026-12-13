@@ -4,6 +4,7 @@ import { Clock, Result } from 'effect'
 
 import {
   brokerActivityProjectionContract,
+  brokerActivitySessionEvidence,
   type BrokerActivityCursorState,
   type BrokerActivityCatchupComplete,
   type BrokerActivityError,
@@ -57,12 +58,12 @@ export const makeBaynBrokerActivities = (
       throw new restate.TerminalError('broker activity source revision mismatch', { errorCode: 409 })
     return result.activity
   }
-  const reconcile = (ctx: restate.ObjectContext, eventId: string) =>
+  const reconcile = (ctx: restate.ObjectContext, eventId: string, activityEvidence?: string) =>
     ctx.genericSend({
       service: executionServiceName('observations', config.servicePrefix),
       method: 'reconcile',
       key: ctx.key,
-      parameter: { eventId },
+      parameter: activityEvidence === undefined ? { eventId } : { eventId, activityEvidence },
       inputSerde: brokerObservationJsonSerde,
       idempotencyKey: `broker-activity-reconcile:${eventId}`,
     })
@@ -161,7 +162,19 @@ export const makeBaynBrokerActivities = (
           if (result._tag === 'RetiredRevision')
             throw new restate.TerminalError('broker activity owner revision is retired', { errorCode: 409 })
           const cursor = result.receipt
-          if (cursor.activated) reconcile(ctx, activity.eventId)
+          if (cursor.activated) {
+            const activityEvidence =
+              cursor.caughtUp && cursor.fillFeeComplete && cursor.completionHash !== null
+                ? brokerActivitySessionEvidence({
+                    sourceRevision: cursor.sourceRevision,
+                    cursor: cursor.cursor,
+                    completionHash: cursor.completionHash,
+                    sessionId: activity.session.sessionId,
+                    requestId: activity.session.requestId,
+                  })
+                : undefined
+            reconcile(ctx, activity.eventId, activityEvidence)
+          }
           return {
             accepted: true,
             eventId: activity.eventId,

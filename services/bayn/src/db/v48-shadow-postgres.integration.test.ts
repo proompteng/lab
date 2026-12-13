@@ -51,7 +51,7 @@ const cutAtMinute = (minute: number) => {
     ...base,
     decisionMinute: minute,
     source: { ...base.source, observedAt, one, five },
-    subscriptions: Array.from({ length: count }, () => acknowledgment(initialNames, calendar.regularOpenAt)),
+    subscriptions: Array.from({ length: count }, () => [acknowledgment(initialNames, calendar.regularOpenAt)]),
     quotes: base.quotes.map((quote) => ({ ...quote, event_at: observedAt, ingested_at: observedAt })),
     book: { ...base.book, asOf: observedAt },
   }
@@ -78,9 +78,15 @@ const shiftCutToCalendar = (cut: ReturnType<typeof v48Cut>, calendar: typeof ful
       one: shiftPanel(cut.source.one),
       five: shiftPanel(cut.source.five),
     },
-    subscriptions: cut.subscriptions.map((ack) =>
-      ack === null ? null : { ...ack, acknowledgedAt: shift(ack.acknowledgedAt) },
-    ),
+    subscriptions: cut.subscriptions.map((entry) => {
+      if (entry === null) return null
+      const shifted = entry.map((ack) => ({
+        ...ack,
+        requestedAt: shift(ack.requestedAt),
+        acknowledgedAt: shift(ack.acknowledgedAt),
+      }))
+      return [shifted[0]!, ...shifted.slice(1)] as const
+    }),
     quotes: cut.quotes.map((quote) => ({
       ...quote,
       event_at: shift(quote.event_at),

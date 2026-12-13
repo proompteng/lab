@@ -88,6 +88,7 @@ const handoff = (
       probeProtection: async () => undefined,
       recordNotification: async () => ({ covered: false }),
       isNotificationCovered: async () => false,
+      isActivityHeartbeatCovered: async () => false,
       project: async () => {
         throw new Error('deployment handoff does not project broker source events')
       },

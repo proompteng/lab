@@ -9,10 +9,12 @@ existing approvals are reconciled per commit. See the
 [GitOps credential configuration](../../argocd/applications/froussard/README.md#github-identity).
 
 Completion webhooks enqueue a signed command in Restate before returning success.
-`FroussardApprovals` serializes commands by lowercase repository and PR number. Its
-dedicated worker persists the pending GitHub review ID before submission. Retries
-read that exact ID and reuse an accepted approval even if GitHub's review list is
-stale. It rechecks readiness before submission and retries transient GitHub read
+`FroussardApprovals` serializes commands by lowercase repository and PR number, durably
+coalescing bursts per PR into a bounded delayed self-reconciliation (`FROUSSARD_APPROVAL_COALESCE_MS`,
+default `5000` ms) that always retains the latest signed event and schedules a fresh window
+for events racing an in-flight read. Its dedicated worker persists the pending GitHub review ID
+before submission. Retries read that exact ID and reuse an accepted approval even if GitHub's
+review list is stale. It rechecks readiness before submission and retries transient GitHub read
 and write failures. The webhook server has no direct approval writer.
 
 The worker runs `bun dist/approval-server.mjs` on port 9080 and requires
