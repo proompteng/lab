@@ -10,7 +10,7 @@ type GitHub = AppConfig['github']
 const request = async (
   github: GitHub,
   path: string,
-  write?: { method: 'POST' | 'PUT'; data: unknown },
+  write?: { method: 'POST' | 'PATCH'; data: unknown },
 ): Promise<unknown> => {
   if (!github.token?.trim()) throw new Error('Missing risk review credential')
   const response = await fetch(`${trimTrailingSlash(github.apiBaseUrl)}${path}`, {
@@ -21,6 +21,7 @@ const request = async (
     headers: {
       Accept: 'application/vnd.github+json',
       'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28',
       'User-Agent': github.userAgent,
       Authorization: `Bearer ${github.token}`,
     },
@@ -48,6 +49,9 @@ const Pull = Schema.Struct({
 })
 
 const pullPath = (command: ApprovalCommand) => `/repos/${command.repositoryFullName}/pulls/${command.pullNumber}`
+const issuePath = (command: ApprovalCommand) => `/repos/${command.repositoryFullName}/issues/${command.pullNumber}`
+const commentPath = (command: ApprovalCommand, id: number) =>
+  `/repos/${command.repositoryFullName}/issues/comments/${id}`
 
 export const readTarget = async (github: GitHub, command: ApprovalCommand): Promise<ReviewTarget | null> => {
   const result = Schema.decodeUnknownResult(Pull)(await request(github, pullPath(command)))
@@ -78,13 +82,19 @@ export const readPlan = async (github: GitHub, command: ApprovalCommand, target:
   return reviewPlan(target, comparison)
 }
 
-const Review = Schema.Struct({
+const Comment = Schema.Struct({
   id: Schema.Int.check(Schema.isGreaterThan(0)),
   user: Schema.NullOr(Identity),
-  state: Schema.String,
-  commit_id: Schema.NullOr(Schema.String),
-  body: Schema.NullOr(Schema.String),
+  body: Schema.optional(Schema.NullOr(Schema.String)),
+  issue_url: Schema.optional(Schema.NullOr(Schema.String)),
 })
+
+const normalizeBody = (body: string) => body.replaceAll('\r\n', '\n')
+const hasReviewMarker = (body: string | null | undefined) => {
+  if (typeof body !== 'string') return false
+  const normalized = normalizeBody(body)
+  return normalized === reviewMarker || normalized.startsWith(`${reviewMarker}\n`)
+}
 
 export const publishReview = async (
   github: GitHub,
@@ -95,37 +105,43 @@ export const publishReview = async (
   const identity = Schema.decodeUnknownResult(Identity)(await request(github, '/user'))
   if (identity._tag === 'Failure' || identity.success.login.toLowerCase() !== 'tuslagch')
     throw new Error('Unexpected risk reviewer identity')
-  const path = pullPath(command) + '/reviews'
-  const marker = reviewMarker(target)
-  const matches = (row: typeof Review.Type) =>
-    row.user?.login.toLowerCase() === 'tuslagch' &&
-    row.state === 'COMMENTED' &&
-    row.commit_id === target.headSha &&
-    row.body?.startsWith(marker)
-  let previous: typeof Review.Type | undefined
+  const commentsPath = `${issuePath(command)}/comments`
+  const expectedIssuePathname =
+    `${trimTrailingSlash(new URL(github.apiBaseUrl).pathname)}${issuePath(command)}`.toLowerCase()
+  const matchesIssue = (row: typeof Comment.Type) => {
+    if (row.issue_url === undefined || row.issue_url === null) return true
+    try {
+      return new URL(row.issue_url).pathname.toLowerCase() === expectedIssuePathname
+    } catch {
+      return false
+    }
+  }
+  const matches = (row: typeof Comment.Type) =>
+    row.user?.login.toLowerCase() === 'tuslagch' && hasReviewMarker(row.body) && matchesIssue(row)
+  let previous: typeof Comment.Type | undefined
   for (let page = 1; ; page++) {
-    const rows = Schema.decodeUnknownResult(Schema.Array(Review))(
-      await request(github, `${path}?per_page=100&page=${page}`),
+    const rows = Schema.decodeUnknownResult(Schema.Array(Comment))(
+      await request(github, `${commentsPath}?per_page=100&page=${page}`),
     )
-    if (rows._tag === 'Failure') throw new Error('Invalid GitHub review list')
+    if (rows._tag === 'Failure') throw new Error('Invalid GitHub comment list')
     previous = rows.success.find(matches)
     if (previous || rows.success.length < 100) break
   }
   const body = reviewBody(target, report)
   const current = await readTarget(github, command)
   if (!current || !sameTarget(current, target)) return null
-  const sameBody = (row: typeof Review.Type) => row.body?.replaceAll('\r\n', '\n') === body
+  const sameBody = (row: typeof Comment.Type) => typeof row.body === 'string' && normalizeBody(row.body) === body
   if (previous && sameBody(previous)) return previous.id
   const response = previous
-    ? await request(github, `${path}/${previous.id}`, { method: 'PUT', data: { body } })
-    : await request(github, path, { method: 'POST', data: { event: 'COMMENT', commit_id: target.headSha, body } })
-  const written = Schema.decodeUnknownResult(Review)(response)
+    ? await request(github, commentPath(command, previous.id), { method: 'PATCH', data: { body } })
+    : await request(github, commentsPath, { method: 'POST', data: { body } })
+  const written = Schema.decodeUnknownResult(Comment)(response)
   if (
     written._tag === 'Failure' ||
     !matches(written.success) ||
     !sameBody(written.success) ||
     (previous && previous.id !== written.success.id)
   )
-    throw new Error('GitHub did not confirm the advisory review')
+    throw new Error('GitHub did not confirm the advisory comment')
   return written.success.id
 }

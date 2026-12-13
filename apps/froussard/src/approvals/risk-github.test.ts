@@ -1,10 +1,24 @@
+import * as restate from '@restatedev/restate-sdk'
+import { Webhooks } from '@octokit/webhooks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { approvalObjectKey, riskSignaturePayload } from './contracts'
+import { flamingoModel } from './flamingo'
+import { startGithubFixture } from './github.integration.test-support'
 import { publishReview, readTarget } from './risk-github'
-import { reviewBody, reviewMarker, type RiskReport } from './risk-report'
+import type { ReviewTarget } from './risk-policy'
+import { reviewBody, reviewMarker, reviewRevision, type RiskReport } from './risk-report'
+import { makeRiskReviewer } from './risk-review'
 
 const github = { apiBaseUrl: 'https://github.test', userAgent: 'test', ackReaction: '+1', token: 'fixture' }
 const command = { repositoryFullName: 'proompteng/lab', pullNumber: 17, deliveryId: 'test' }
-const target = { baseSha: 'c'.repeat(40), headSha: 'a'.repeat(40), changedFiles: 1, additions: 1, deletions: 0 }
+const issueUrl = 'https://github.test/repos/proompteng/lab/issues/17'
+const target: ReviewTarget = {
+  baseSha: 'c'.repeat(40),
+  headSha: 'a'.repeat(40),
+  changedFiles: 1,
+  additions: 1,
+  deletions: 0,
+}
 const pull = {
   number: 17,
   head: { sha: target.headSha },
@@ -26,90 +40,364 @@ const report: RiskReport = {
   findings: [],
 }
 const body = reviewBody(target, report)
-const posted = { id: 22, user: actor, body, state: 'COMMENTED', commit_id: target.headSha }
+const posted = { id: 22, user: actor, body, issue_url: issueUrl }
 const mockResponses = (...responses: unknown[]) => {
   const send = vi.fn()
   for (const response of responses) send.mockResolvedValueOnce(Response.json(response))
   vi.stubGlobal('fetch', send)
   return send
 }
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
 
-describe('advisory PR review', () => {
-  it('never accepts a different actor, pending draft or approval as an existing advisory', async () => {
+const visibleBody = (text: string) => text.split('\n').slice(2).join('\n')
+const parseBody = (init?: RequestInit) => {
+  if (typeof init?.body !== 'string') throw new Error('Expected JSON string body')
+  return JSON.parse(init.body) as { body: string }
+}
+
+describe('advisory PR comment', () => {
+  it('renders clean results as one factual line without risk alarms, first person, or checked-category prose', () => {
+    const fourteen = { ...target, changedFiles: 14 }
+    const text = reviewBody(fourteen, {
+      status: 'reviewed',
+      risk: 'critical',
+      reviewers: ['correctness', 'reliability', 'adversarial'],
+      noTextDiff: [],
+      findings: [],
+    })
+    expect(text).toBe(`${reviewMarker}\n${reviewRevision(fourteen)}\nNo issues found in 14 files.`)
+    expect(visibleBody(text)).not.toMatch(
+      /Critical|High|Medium|Low|risk|I found|I checked|correctness|reliability|security/i,
+    )
+    expect(reviewBody(target, report)).toBe(`${reviewMarker}\n${reviewRevision(target)}\nNo issues found in 1 file.`)
+  })
+
+  it('gives terse factual text without false all-clears when a review is incomplete', () => {
+    const comparison = reviewBody(target, { status: 'unavailable', reason: 'comparison' })
+    const inference = reviewBody(target, { status: 'unavailable', reason: 'inference' })
+    expect(comparison).toBe(`${reviewMarker}\n${reviewRevision(target)}\nReview incomplete: full diff unavailable.`)
+    expect(inference).toBe(
+      `${reviewMarker}\n${reviewRevision(target)}\nReview incomplete: Flamingo did not complete the review.`,
+    )
+    expect(visibleBody(comparison)).not.toMatch(/No issues found|I couldn't|risk/i)
+    expect(visibleBody(inference)).not.toMatch(/No issues found|I couldn't|risk/i)
+  })
+
+  it('lists findings with count and deduplicated path:line bullets without risk alarms', () => {
+    const issue = { kind: 'duplicate-effect', path: 'src/jobs.ts', line: 11 } as const
+    const text = reviewBody(
+      { ...target, changedFiles: 14 },
+      {
+        ...report,
+        risk: 'high',
+        reviewers: ['correctness', 'reliability'],
+        findings: [
+          { ...issue, reviewer: 'correctness' },
+          { ...issue, reviewer: 'reliability' },
+          { reviewer: 'adversarial', kind: 'access-control', path: 'src/auth.ts', line: 42 },
+        ],
+      },
+    )
+    expect(text).toBe(
+      [
+        reviewMarker,
+        reviewRevision({ ...target, changedFiles: 14 }),
+        '2 issues found in 14 files.',
+        '',
+        '- `src/jobs.ts:11` A retry may run this twice.',
+        "- `src/auth.ts:42` Check the caller's permissions.",
+      ].join('\n'),
+    )
+    expect(text).not.toMatch(/High risk|Critical risk|I found/i)
+  })
+
+  it('reports paths-only and missing diffs accurately without false all-clears', () => {
+    const docsOnly = reviewBody(target, { ...report, risk: 'low', reviewers: [], noTextDiff: [] })
+    expect(docsOnly).toBe(
+      `${reviewMarker}\n${reviewRevision(target)}\nFile paths checked only (1 file); diff not reviewed.`,
+    )
+    expect(docsOnly).not.toMatch(/No issues found|Low risk|I checked/i)
+
+    const binaryOnly = reviewBody(
+      { ...target, changedFiles: 3, additions: 0 },
+      {
+        ...report,
+        noTextDiff: ['img/@team/poster.png', 'b/wall.png', 'other/hidden.png'],
+        reviewers: [],
+      },
+    )
+    expect(binaryOnly).toBe(
+      [
+        reviewMarker,
+        reviewRevision({ ...target, changedFiles: 3, additions: 0 }),
+        'File paths checked only (3 files); diff not reviewed.',
+        '',
+        'No text diff for `poster.png`, `wall.png`, and 1 more.',
+      ].join('\n'),
+    )
+    expect(binaryOnly).not.toMatch(/@team|No issues found|Low risk|Medium risk|I checked|Reviewed with internal/)
+
+    const partial = reviewBody(
+      { ...target, changedFiles: 3 },
+      { ...report, noTextDiff: ['a/one.png', 'b/two.png'], findings: [] },
+    )
+    expect(partial).toBe(
+      [
+        reviewMarker,
+        reviewRevision({ ...target, changedFiles: 3 }),
+        'No issues found in 1 of 3 files.',
+        '',
+        'No text diff for `one.png` and `two.png`.',
+      ].join('\n'),
+    )
+  })
+
+  it('renders only controlled text and sanitized locations from the review', () => {
+    const path = 'src/@team/`unsafe`\n[click](https://example.test)'
+    const text = reviewBody(target, {
+      ...report,
+      findings: [{ reviewer: 'correctness', kind: 'data-loss', path, line: 42 }],
+    })
+    expect(text.startsWith(`${reviewMarker}\n${reviewRevision(target)}\n1 issue found in 1 file.`)).toBe(true)
+    expect(text).toContain(':42')
+    expect(text).toContain('discard data')
+    expect(text).not.toMatch(/@team|https:|\[click\]|`unsafe`|No issues found/)
+  })
+
+  it('creates one comment on head 1 and edits it in place across successive heads, base changes, and statuses', async () => {
+    const comments: Array<{ id: number; user: { login: string }; body: string; issue_url: string }> = [
+      { id: 1, user: { login: 'chatgpt-codex-connector[bot]' }, body: `${reviewMarker}\nspoofed`, issue_url: issueUrl },
+      { id: 2, user: { login: 'gregkonush' }, body: 'Looks good', issue_url: issueUrl },
+      { id: 3, user: actor, body: 'Unrelated bot comment', issue_url: issueUrl },
+    ]
+    const reviews = [
+      { id: 90, user: actor, state: 'APPROVED', commit_id: target.headSha, body: '<!-- codex:ready -->' },
+    ]
+    let currentPull = { ...pull, changed_files: 14 }
+    let nextId = 100
+    const requests: Array<{ method: string; path: string }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = new URL(input)
+        const method = init?.method ?? 'GET'
+        requests.push({ method, path: url.pathname + url.search })
+        if (url.pathname === '/user') return Response.json(actor)
+        if (url.pathname === '/repos/proompteng/lab/pulls/17' && method === 'GET') return Response.json(currentPull)
+        if (url.pathname === '/repos/proompteng/lab/issues/17/comments' && method === 'GET')
+          return Response.json(comments)
+        if (url.pathname === '/repos/proompteng/lab/issues/17/comments' && method === 'POST') {
+          const parsed = parseBody(init)
+          const created = { id: ++nextId, user: actor, body: parsed.body, issue_url: issueUrl }
+          comments.push(created)
+          return Response.json(created, { status: 201 })
+        }
+        const patchMatch = /^\/repos\/proompteng\/lab\/issues\/comments\/(\d+)$/.exec(url.pathname)
+        if (patchMatch && method === 'PATCH') {
+          const comment = comments.find((item) => item.id === Number(patchMatch[1]))
+          if (!comment) return Response.json({ message: 'Not found' }, { status: 404 })
+          comment.body = parseBody(init).body
+          return Response.json(comment)
+        }
+        throw new Error(`Unexpected request: ${method} ${url.pathname}`)
+      }),
+    )
+
+    const head1: ReviewTarget = { ...target, headSha: '1'.repeat(40), changedFiles: 14 }
+    currentPull = { ...pull, head: { sha: head1.headSha }, changed_files: 14 }
+    const id1 = await publishReview(github, command, head1, {
+      status: 'reviewed',
+      risk: 'critical',
+      reviewers: ['correctness', 'reliability', 'adversarial'],
+      noTextDiff: [],
+      findings: [],
+    })
+
+    const head2: ReviewTarget = { ...target, headSha: '2'.repeat(40), changedFiles: 15 }
+    currentPull = { ...pull, head: { sha: head2.headSha }, changed_files: 15 }
+    const id2 = await publishReview(github, command, head2, {
+      status: 'reviewed',
+      risk: 'critical',
+      reviewers: ['correctness', 'reliability', 'adversarial'],
+      noTextDiff: [],
+      findings: [{ reviewer: 'reliability', kind: 'lost-update', path: 'src/state.ts', line: 19 }],
+    })
+
+    const head3: ReviewTarget = { ...target, headSha: '3'.repeat(40), changedFiles: 30 }
+    currentPull = { ...pull, head: { sha: head3.headSha }, changed_files: 30 }
+    const id3 = await publishReview(github, command, head3, {
+      status: 'reviewed',
+      risk: 'critical',
+      reviewers: ['correctness', 'reliability', 'adversarial'],
+      noTextDiff: [],
+      findings: [],
+    })
+
+    expect(id1).toBe(101)
+    expect(id2).toBe(101)
+    expect(id3).toBe(101)
+    expect(requests.filter((r) => r.method === 'POST')).toEqual([
+      { method: 'POST', path: '/repos/proompteng/lab/issues/17/comments' },
+    ])
+    expect(requests.filter((r) => r.method === 'PATCH')).toEqual([
+      { method: 'PATCH', path: '/repos/proompteng/lab/issues/comments/101' },
+      { method: 'PATCH', path: '/repos/proompteng/lab/issues/comments/101' },
+    ])
+    expect(requests.filter((r) => r.method === 'GET')).toHaveLength(9)
+    expect(comments.filter((c) => c.user.login === 'tuslagch' && c.body.startsWith(`${reviewMarker}\n`))).toHaveLength(
+      1,
+    )
+    expect(comments[0]?.body).toBe(`${reviewMarker}\nspoofed`)
+    expect(comments[1]?.body).toBe('Looks good')
+    expect(comments[2]?.body).toBe('Unrelated bot comment')
+    expect(reviews).toEqual([
+      { id: 90, user: actor, state: 'APPROVED', commit_id: target.headSha, body: '<!-- codex:ready -->' },
+    ])
+
+    // Duplicate rerun on identical head 3 result performs zero writes.
+    const beforeDuplicate = requests.length
+    expect(
+      await publishReview(github, command, head3, {
+        status: 'reviewed',
+        risk: 'critical',
+        reviewers: ['correctness', 'reliability', 'adversarial'],
+        noTextDiff: [],
+        findings: [],
+      }),
+    ).toBe(101)
+    expect(requests.slice(beforeDuplicate).every((r) => r.method === 'GET')).toBe(true)
+
+    // Base change and status transitions (unavailable -> reviewed) edit the same comment in place.
+    const rebased: ReviewTarget = { ...head3, baseSha: 'd'.repeat(40) }
+    currentPull = { ...currentPull, base: { sha: rebased.baseSha } }
+    expect(await publishReview(github, command, rebased, { status: 'unavailable', reason: 'inference' })).toBe(101)
+    expect(comments.find((c) => c.id === 101)?.body).toBe(
+      `${reviewMarker}\n${reviewRevision(rebased)}\nReview incomplete: Flamingo did not complete the review.`,
+    )
+    expect(
+      await publishReview(github, command, rebased, {
+        status: 'reviewed',
+        risk: 'low',
+        reviewers: [],
+        noTextDiff: [],
+        findings: [],
+      }),
+    ).toBe(101)
+    expect(comments.find((c) => c.id === 101)?.body).toBe(
+      `${reviewMarker}\n${reviewRevision(rebased)}\nFile paths checked only (30 files); diff not reviewed.`,
+    )
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
+    expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(4)
+  })
+
+  it('never accepts comments owned by another actor, missing the line-1 marker, historical v2, or another PR', async () => {
     const send = mockResponses(
       actor,
       [
-        { ...posted, user: { login: 'other' } },
-        { ...posted, state: 'PENDING' },
-        { ...posted, state: 'APPROVED' },
+        { ...posted, id: 10, user: { login: 'other' } },
+        { ...posted, id: 11, user: { login: 'chatgpt-codex-connector[bot]' } },
+        { ...posted, id: 12, user: null },
+        { ...posted, id: 13, body: `Prefix\n${body}` },
+        { ...posted, id: 14, body: `${reviewMarker} trailing\nNo issues found in 1 file.` },
+        { ...posted, id: 15, body: `<!-- froussard:risk:v2 ${target.baseSha}...${target.headSha} -->\nOld` },
+        { ...posted, id: 16, body: null },
+        { ...posted, id: 17, issue_url: 'https://github.test/repos/proompteng/lab/issues/99' },
       ],
       pull,
       posted,
     )
     expect(await publishReview(github, command, target, report)).toBe(22)
     const [url, init] = send.mock.calls.at(-1) ?? []
-    expect(url).toBe('https://github.test/repos/proompteng/lab/pulls/17/reviews')
+    expect(url).toBe('https://github.test/repos/proompteng/lab/issues/17/comments')
     expect(init.method).toBe('POST')
-    expect(JSON.parse(init.body)).toEqual({ event: 'COMMENT', commit_id: target.headSha, body })
-    expect(body).toBe(`${reviewMarker(target)}\n**Medium risk.** I found no correctness issues in 1 file.`)
+    expect(JSON.parse(init.body)).toEqual({ body })
   })
 
-  it('keeps a clean review to one visible line', () => {
-    const change = { ...target, changedFiles: 5 }
-    expect(reviewBody(change, report)).toBe(
-      `${reviewMarker(change)}\n**Medium risk.** I found no correctness issues in 5 files.`,
+  it('recovers from a lost POST response without creating a second comment or issuing a redundant PATCH', async () => {
+    const comments: Array<{ id: number; user: { login: string }; body: string; issue_url: string }> = []
+    let posts = 0
+    let patches = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = new URL(input)
+        const method = init?.method ?? 'GET'
+        if (url.pathname === '/user') return Response.json(actor)
+        if (url.pathname === '/repos/proompteng/lab/pulls/17') return Response.json(pull)
+        if (url.pathname === '/repos/proompteng/lab/issues/17/comments' && method === 'GET')
+          return Response.json(comments)
+        if (url.pathname === '/repos/proompteng/lab/issues/17/comments' && method === 'POST') {
+          posts++
+          const parsed = parseBody(init)
+          comments.push({ id: 501, user: actor, body: parsed.body, issue_url: issueUrl })
+          throw new Error('socket closed after GitHub committed POST')
+        }
+        if (method === 'PATCH') patches++
+        throw new Error(`Unexpected ${method} ${url.pathname}`)
+      }),
     )
+
+    await expect(publishReview(github, command, target, report)).rejects.toThrow('socket closed')
+    expect(await publishReview(github, command, target, report)).toBe(501)
+    expect(posts).toBe(1)
+    expect(patches).toBe(0)
+    expect(comments).toHaveLength(1)
   })
 
-  it('gives a short reason when the review could not run', () => {
-    expect(reviewBody(target, { status: 'unavailable', reason: 'comparison' })).toBe(
-      `${reviewMarker(target)}\n**Review incomplete.** I couldn't read the full diff.`,
-    )
-    expect(reviewBody(target, { status: 'unavailable', reason: 'inference' })).toBe(
-      `${reviewMarker(target)}\n**Review incomplete.** Flamingo couldn't finish the review.`,
-    )
-  })
-
-  it('lists the same issue once when two checks find it', () => {
-    const issue = { kind: 'duplicate-effect', path: 'src/jobs.ts', line: 11 } as const
-    const text = reviewBody(target, {
-      ...report,
-      risk: 'high',
-      reviewers: ['correctness', 'reliability'],
-      findings: [
-        { ...issue, reviewer: 'correctness' },
-        { ...issue, reviewer: 'reliability' },
-      ],
-    })
-    expect(text).toBe(
-      `${reviewMarker(target)}\n**High risk.** I found 1 issue in 1 file.\n\n- \`src/jobs.ts:11\` A retry may run this twice.`,
-    )
-  })
-
-  it('finds its previous comment on later pages without a second write', async () => {
-    const send = mockResponses(
-      actor,
-      Array.from({ length: 100 }, () => ({ ...posted, body: 'Unrelated' })),
-      [posted],
-      pull,
-    )
+  it('finds its previous comment on later pages for both no-op and in-place PATCH updates', async () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      user: { login: 'human' },
+      body: 'Unrelated',
+      issue_url: issueUrl,
+    }))
+    const noopSend = mockResponses(actor, page1, [posted], pull)
     expect(await publishReview(github, command, target, report)).toBe(22)
-    expect(send.mock.calls[2]?.[0]).toContain('page=2')
-    expect(send.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+    expect(noopSend.mock.calls[2]?.[0]).toContain('page=2')
+    expect(noopSend.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+
+    const nextTarget = { ...target, headSha: 'b'.repeat(40) }
+    const nextBody = reviewBody(nextTarget, report)
+    const updateSend = mockResponses(
+      actor,
+      page1,
+      [posted],
+      { ...pull, head: { sha: nextTarget.headSha } },
+      { ...posted, body: nextBody },
+    )
+    expect(await publishReview(github, command, nextTarget, report)).toBe(22)
+    expect(updateSend.mock.calls[2]?.[0]).toContain('page=2')
+    const [patchUrl, patchInit] = updateSend.mock.calls.at(-1) ?? []
+    expect(patchUrl).toBe('https://github.test/repos/proompteng/lab/issues/comments/22')
+    expect(patchInit.method).toBe('PATCH')
   })
 
-  it('rejects a stale review body returned after updating an incomplete advisory', async () => {
-    const stale = { ...posted, body: reviewBody(target, { status: 'unavailable', reason: 'inference' }) }
-    const send = mockResponses(actor, [stale], pull, stale)
-    await expect(publishReview(github, command, target, report)).rejects.toThrow('did not confirm')
-    expect(send.mock.calls.at(-1)?.[1].method).toBe('PUT')
-  })
-
-  it('recognizes the same review with GitHub line endings', async () => {
+  it('recognizes the same comment with GitHub line endings without writing', async () => {
     const send = mockResponses(actor, [{ ...posted, body: body.replaceAll('\n', '\r\n') }], pull)
     expect(await publishReview(github, command, target, report)).toBe(22)
     expect(send.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+  })
+
+  it('rejects unconfirmed writes on stale body, wrong id, wrong actor, or wrong issue_url', async () => {
+    const stale = { ...posted, body: reviewBody(target, { status: 'unavailable', reason: 'inference' }) }
+    const sendStale = mockResponses(actor, [stale], pull, stale)
+    await expect(publishReview(github, command, target, report)).rejects.toThrow('did not confirm')
+    expect(sendStale.mock.calls.at(-1)?.[1].method).toBe('PATCH')
+
+    mockResponses(actor, [stale], pull, { ...posted, id: 999 })
+    await expect(publishReview(github, command, target, report)).rejects.toThrow('did not confirm')
+
+    mockResponses(actor, [], pull, { ...posted, user: { login: 'other' } })
+    await expect(publishReview(github, command, target, report)).rejects.toThrow('did not confirm')
+
+    mockResponses(actor, [], pull, {
+      ...posted,
+      issue_url: 'https://github.test/repos/proompteng/lab/issues/99',
+    })
+    await expect(publishReview(github, command, target, report)).rejects.toThrow('did not confirm')
   })
 
   it('requires the intended GitHub account', async () => {
@@ -126,40 +414,92 @@ describe('advisory PR review', () => {
     },
   )
 
-  it('skips a comparison that became stale before the GitHub write', async () => {
-    const send = mockResponses(actor, [], { ...pull, base: { sha: 'd'.repeat(40) } })
+  it('skips a stale comparison before writing even when an existing bot comment is present', async () => {
+    const existing = { ...posted, body: reviewBody({ ...target, headSha: 'b'.repeat(40) }, report) }
+    const send = mockResponses(actor, [existing], { ...pull, base: { sha: 'd'.repeat(40) } })
     expect(await publishReview(github, command, target, report)).toBeNull()
     expect(send.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
   })
 
-  it.each(['APPROVED', 'PENDING', 'CHANGES_REQUESTED'])('rejects a %s receipt', async (state) => {
-    mockResponses(actor, [], pull, { ...posted, state })
-    await expect(publishReview(github, command, target, report)).rejects.toThrow('did not confirm')
-  })
-
-  it('never claims a model ran when only metadata was available', () => {
-    const text = reviewBody(
-      { ...target, changedFiles: 3, additions: 0 },
-      {
-        ...report,
-        noTextDiff: ['img/@team/poster.png', 'b/wall.png', 'other/hidden.png'],
-        reviewers: [],
-      },
+  it('preserves pre-cutover open PR receipts without posting a second notice and migrates cleanly on the next push', async () => {
+    vi.spyOn(restate.RestatePromise, 'all').mockImplementation(
+      (items) => Promise.all(items) as unknown as restate.RestatePromise<never>,
     )
-    expect(text).toContain('I checked file paths only')
-    expect(text).toContain('GitHub provided no text diff for `poster.png`, `wall.png` and 1 more.')
-    expect(text).not.toMatch(/@team|I found no|Low risk|Reviewed with internal/)
-  })
+    const fixture = await startGithubFixture()
+    try {
+      const secret = 'test-webhook-secret'
+      const signer = new Webhooks({ secret })
+      const reviewer = makeRiskReviewer(
+        {
+          github: { token: 'test-token', ackReaction: '+1', apiBaseUrl: fixture.origin, userAgent: 'froussard-test' },
+          webhookSecret: secret,
+        },
+        `${fixture.origin}/v1/chat/completions`,
+      )
+      const assess = (reviewer as unknown as { object: { assess: (ctx: unknown, input: unknown) => Promise<unknown> } })
+        .object.assess
+      const store = new Map<string, unknown>()
+      // Seed a pre-cutover v2 receipt (with historical PR reviewId) for an already-reviewed open PR.
+      store.set('receipt', {
+        target: {
+          headSha: fixture.state.head,
+          baseSha: fixture.state.base,
+          changedFiles: 1,
+          additions: 1,
+          deletions: 0,
+        },
+        policy: `v3:${flamingoModel}`,
+        risk: 'high',
+        filesWithoutText: 0,
+        findings: 0,
+        reviewId: 6318283576,
+      })
+      const ctx = {
+        key: approvalObjectKey(command),
+        get: async (name: string) => store.get(name) ?? null,
+        set: (name: string, value: unknown) => {
+          store.set(name, value)
+        },
+        run: async <T>(_name: string, fn: () => Promise<T>) => fn(),
+      }
+      const signed = async (deliveryId: string) => ({
+        ...command,
+        deliveryId,
+        signature: await signer.sign(riskSignaturePayload({ ...command, deliveryId })),
+      })
 
-  it('renders only controlled text and sanitized locations from the review', () => {
-    const path = 'src/@team/`unsafe`\n[click](https://example.test)'
-    const text = reviewBody(target, {
-      ...report,
-      findings: [{ reviewer: 'correctness', kind: 'data-loss', path, line: 42 }],
-    })
-    expect(text.startsWith(reviewMarker(target))).toBe(true)
-    expect(text).toContain(':42')
-    expect(text).toContain('discard data')
-    expect(text).not.toMatch(/@team|https:|\[click\]|`unsafe`|I found no/)
+      // Unchanged open PR hits the existing Restate receipt: no Flamingo call, no second notice.
+      expect(await assess(ctx, await signed('d-1'))).toMatchObject({
+        status: 'reviewed',
+        risk: 'high',
+        reviewId: 6318283576,
+      })
+      expect(fixture.state.feedbackPosts).toBe(0)
+      expect(fixture.state.feedbackEdits).toBe(0)
+      expect(fixture.state.assessments).toEqual([])
+
+      // Next push creates ONE v3 issue comment (never touching old reviewId) and persists commentId.
+      fixture.state.head = 'b'.repeat(40)
+      const second = await assess(ctx, await signed('d-2'))
+      expect(second).toMatchObject({ status: 'reviewed', risk: 'high', findings: 0, commentId: 1001 })
+      expect(fixture.state.feedbackPosts).toBe(1)
+      expect(fixture.state.feedbackEdits).toBe(0)
+      expect(fixture.state.feedback).toEqual([
+        `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${'b'.repeat(40)} -->\nNo issues found in 1 file.`,
+      ])
+
+      // Following push edits that exact same issue comment in place.
+      fixture.state.head = 'e'.repeat(40)
+      const third = await assess(ctx, await signed('d-3'))
+      expect(third).toMatchObject({ status: 'reviewed', risk: 'high', findings: 0, commentId: 1001 })
+      expect(fixture.state.feedbackPosts).toBe(1)
+      expect(fixture.state.feedbackEdits).toBe(1)
+      expect(fixture.state.feedback).toEqual([
+        `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${'e'.repeat(40)} -->\nNo issues found in 1 file.`,
+      ])
+      expect(fixture.errors).toEqual([])
+    } finally {
+      await fixture.stop()
+    }
   })
 })
