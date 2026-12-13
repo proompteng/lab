@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, watch } from 'node:fs'
 import { mkdir, readFile, rename, rmdir, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
@@ -144,23 +144,45 @@ async function exchange() {
   return { added, shared: shared.length, suggestions: suggestions.size }
 }
 
-const age = async (name: string) => {
-  const file = await stat(name).catch(() => null)
-  return file ? Date.now() - file.mtimeMs : Number.POSITIVE_INFINITY
+const modified = async (name: string) => {
+  try {
+    return (await stat(name)).mtimeMs
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
+    throw error
+  }
 }
+
+let database: string | undefined
+async function historyPath() {
+  if (!database) {
+    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], { timeout: 2500 })
+    if (!stdout.startsWith('/')) throw new Error('Could not locate the Atuin history database')
+    database = stdout.trim()
+  }
+  return database
+}
+
+async function current() {
+  const cachedAt = await modified(join(home, 'shared.json'))
+  if (Date.now() - cachedAt >= 8_000) return false
+  const db = await historyPath()
+  return cachedAt >= Math.max(await modified(db), await modified(db + '-wal'))
+}
+
 async function sync(force = false) {
-  if (!force && (!existsSync(join(client, 'authenticated')) || (await age(join(home, 'shared.json'))) < 8_000)) return
+  if (!force && !existsSync(join(client, 'authenticated'))) return
   const lock = join(home, 'sync.lock')
   try {
     await mkdir(lock, { mode: 0o700 })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    if ((await age(lock)) < 300_000) return
+    if (Date.now() - (await modified(lock)) < 300_000) return
     await rmdir(lock)
     await mkdir(lock, { mode: 0o700 })
   }
   try {
-    if (!force && (await age(join(home, 'shared.json'))) < 8_000) return
+    if (!force && (await current())) return
     return await exchange()
   } finally {
     await rmdir(lock)
@@ -182,10 +204,11 @@ async function serve() {
       }, 1500)
     timer.unref()
   }
-  const dir = join(homedir(), '.local/share/atuin')
-  if (existsSync(dir)) {
-    const changes = watch(dir, { persistent: false }, (_, file) => {
-      if (file === 'history.db' || file === 'history.db-wal') refresh()
+  const databaseFile = await historyPath()
+  const name = basename(databaseFile)
+  if (existsSync(dirname(databaseFile))) {
+    const changes = watch(dirname(databaseFile), { persistent: false }, (_, file) => {
+      if (file === name || file === name + '-wal') refresh()
     })
     changes.on('error', () => changes.close())
     process.stdin.once('end', () => changes.close())
