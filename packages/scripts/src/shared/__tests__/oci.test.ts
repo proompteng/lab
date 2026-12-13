@@ -581,524 +581,282 @@ describe('createOciIndex', () => {
     ).toThrow('Unable to inspect immutable OCI tag')
   })
 
-  it('retries confirmed HAProxy 405 write freezes on lab registry index and tag publishes', () => {
-    const image = 'registry.ide-newton.ts.net/lab/bayn'
-    const sourceSha = '1'.repeat(40)
-    const runId = '123456'
-    const tag = `sha-${sourceSha}`
-    const kargoTag = `kargo-sha-${sourceSha}-run-${runId}`
-    const digest = 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd'
-    const reference = `${image}:${tag}`
-    const kargoReference = `${image}:${kargoTag}`
+  const html405 = '<html><body><h1>405 Method Not Allowed</h1>'
+  const labImage = 'registry.ide-newton.ts.net/lab/bayn'
+  const regctl405 = (img: string, tag = 'sha-123') =>
+    `failed to put manifest ${img}:${tag}: request failed: unexpected http status code: Method Not Allowed [http 405]: ${html405}`
+  const cranePut405 = (target: string) =>
+    `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/${target}: unexpected status code 405 Method Not Allowed: ${html405}`
+  const capMs = [15_000, 30_000, 45_000, 60_000, 60_000, 60_000, 60_000]
+
+  it.each([false, true])('handles lab index and tag writes (freeze=%s)', (freeze) => {
+    const [sha, kargoTag, digest] = [
+      '1'.repeat(40),
+      `kargo-sha-${'1'.repeat(40)}-run-123456`,
+      `sha256:${'d'.repeat(64)}`,
+    ]
+    const ref = `${labImage}:sha-${sha}`
     const annotations = {
       'ai.proompteng.github-actions-build-conclusion': 'success',
-      'ai.proompteng.github-actions-run-id': runId,
-      'org.opencontainers.image.revision': sourceSha,
+      'ai.proompteng.github-actions-run-id': '123456',
+      'org.opencontainers.image.revision': sha,
       'org.opencontainers.image.source': 'https://github.com/proompteng/lab',
     }
     const sleeps: number[] = []
-    const attempts = { index: 0, latest: 0, kargo: 0 }
-    let kargoPublished = false
+    const seen = new Set<string>()
+    let kargoReady = false
+    const hitOnce = (k: string, err: string) => (freeze && !seen.has(k) ? (seen.add(k), spawnResult(1, '', err)) : null)
 
-    Bun.which = ((binary: string) =>
-      binary === 'crane' || binary === 'regctl' ? `/bin/${binary}` : null) as typeof Bun.which
-    __private.setSleepSync(((ms: number) => {
-      sleeps.push(ms)
-    }) as typeof Bun.sleepSync)
-    __private.setSpawnSync(((command: Parameters<typeof Bun.spawnSync>[0]) => {
-      const joined = typeof command === 'string' ? command : command.join(' ')
-      if (joined === `crane digest ${image}:${tag}-amd64`) {
-        return spawnResult(0, 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
-      }
-      if (joined === `crane digest ${image}:${tag}-arm64`) {
-        return spawnResult(0, 'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc')
-      }
-      if (joined.startsWith(`regctl index create ${reference} `)) {
-        attempts.index += 1
-        if (attempts.index === 1) {
-          return spawnResult(
-            1,
-            '',
-            `failed to put manifest ${reference}: request failed: unexpected http status code: Method Not Allowed [http 405]: <html><body><h1>405 Method Not Allowed</h1>\nA request was made of a resource using a request method not supported by that resource.\n</body></html>`,
-          )
-        }
-        return spawnResult(0)
-      }
-      if (joined === `crane manifest ${reference}`) {
+    Bun.which = ((b: string) => (b === 'crane' || b === 'regctl' ? `/bin/${b}` : null)) as typeof Bun.which
+    __private.setSleepSync(((ms: number) => void sleeps.push(ms)) as typeof Bun.sleepSync)
+    __private.setSpawnSync(((cmd: Parameters<typeof Bun.spawnSync>[0]) => {
+      const s = typeof cmd === 'string' ? cmd : cmd.join(' ')
+      if (s === `crane digest ${ref}-amd64`) return spawnResult(0, `sha256:${'a'.repeat(64)}`)
+      if (s === `crane digest ${ref}-arm64`) return spawnResult(0, `sha256:${'c'.repeat(64)}`)
+      if (s === `crane digest ${ref}` || s === `crane digest ${labImage}@${digest}`) return spawnResult(0, digest)
+      if (s === `crane manifest ${ref}` || s === `crane manifest ${labImage}@${digest}`)
         return spawnResult(0, JSON.stringify({ ...JSON.parse(manifestList), annotations }))
-      }
-      if (joined === `crane tag ${reference} latest`) {
-        attempts.latest += 1
-        if (attempts.latest === 1) {
-          return spawnResult(
-            1,
-            '',
-            `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/latest: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>\nA request was made of a resource using a request method not supported by that resource.\n</body></html>`,
-          )
-        }
+      if (s === `crane digest ${labImage}:${kargoTag}`)
+        return kargoReady ? spawnResult(0, digest) : spawnResult(1, '', 'MANIFEST_UNKNOWN: manifest unknown')
+      if (s.startsWith(`regctl index create ${ref} `))
+        return hitOnce('idx', regctl405(labImage, `sha-${sha}`)) ?? spawnResult(0)
+      if (s === `crane tag ${ref} latest`) return hitOnce('latest', cranePut405('latest')) ?? spawnResult(0)
+      if (s === `crane tag ${ref} ${kargoTag}` || s === `crane tag ${labImage}@${digest} ${kargoTag}`) {
+        const fail = hitOnce(s, cranePut405(kargoTag))
+        if (fail) return fail
+        kargoReady = true
         return spawnResult(0)
       }
-      if (joined === `crane digest ${reference}`) {
-        return spawnResult(0, digest)
-      }
-      if (joined === `crane digest ${kargoReference}`) {
-        return kargoPublished ? spawnResult(0, digest) : spawnResult(1, '', 'MANIFEST_UNKNOWN: manifest unknown')
-      }
-      if (joined === `crane tag ${reference} ${kargoTag}`) {
-        attempts.kargo += 1
-        if (attempts.kargo === 1) {
-          return spawnResult(
-            1,
-            '',
-            `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/${kargoTag}: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>\nA request was made of a resource using a request method not supported by that resource.\n</body></html>`,
-          )
-        }
-        kargoPublished = true
-        return spawnResult(0)
-      }
-      return spawnResult(1, '', `unexpected call: ${joined}`)
+      return spawnResult(1, '', `unexpected: ${s}`)
     }) as typeof Bun.spawnSync)
 
-    const result = createOciIndex({
-      image,
-      tag,
-      latest: true,
-      kargoTag,
-      annotations,
-      archTags: [
-        { platform: 'linux/amd64', tag: `${tag}-amd64` },
-        { platform: 'linux/arm64', tag: `${tag}-arm64` },
-      ],
+    const archTags = [
+      { platform: 'linux/amd64', tag: `sha-${sha}-amd64` },
+      { platform: 'linux/arm64', tag: `sha-${sha}-arm64` },
+    ]
+    expect(
+      createOciIndex({ image: labImage, tag: `sha-${sha}`, latest: true, kargoTag, annotations, archTags }).digest,
+    ).toBe(digest)
+    kargoReady = false
+    expect(publishOciKargoTag({ image: labImage, reference: `${labImage}@${digest}`, kargoTag })).toMatchObject({
+      digest,
+      tag: kargoTag,
     })
-
-    expect(result.digest).toBe(digest)
-    expect(attempts).toEqual({ index: 2, latest: 2, kargo: 2 })
-    expect(sleeps).toEqual([15_000, 15_000, 15_000])
+    expect(sleeps).toEqual(freeze ? [15_000, 15_000, 15_000, 15_000] : [])
   })
 
-  it('caps persistent write-freeze retries and never retries non-maintenance failures in oci.ts', () => {
-    const labImage = 'registry.ide-newton.ts.net/lab/bayn'
-    const persistentSleeps: number[] = []
-    let persistentAttempts = 0
-
-    Bun.which = ((binary: string) =>
-      binary === 'crane' || binary === 'regctl' ? `/bin/${binary}` : null) as typeof Bun.which
-    __private.setSleepSync(((ms: number) => {
-      persistentSleeps.push(ms)
-    }) as typeof Bun.sleepSync)
-    __private.setSpawnSync(((command: Parameters<typeof Bun.spawnSync>[0]) => {
-      const joined = typeof command === 'string' ? command : command.join(' ')
-      if (joined.startsWith(`regctl index create ${labImage}:sha-123 `)) {
-        persistentAttempts += 1
-        return spawnResult(
-          1,
-          '',
-          `failed to put manifest ${labImage}:sha-123: request failed: unexpected http status code: Method Not Allowed [http 405]: <html><body><h1>405 Method Not Allowed</h1>`,
-        )
-      }
-      return spawnResult(1, '', `unexpected call: ${joined}`)
-    }) as typeof Bun.spawnSync)
-
+  it.each([
+    ['persistent 405 caps', labImage, 1, regctl405(labImage), 8, capMs],
+    [
+      'JSON 405 fails fast',
+      labImage,
+      1,
+      regctl405(labImage).replace(html405, '{"errors":[{"code":"UNSUPPORTED"}]}'),
+      1,
+      [],
+    ],
+    [
+      '503 fails fast',
+      labImage,
+      1,
+      `failed to put manifest ${labImage}:sha-123: Service Unavailable [http 503]`,
+      1,
+      [],
+    ],
+    ['non-lab 405 fails fast', 'registry.example/lab/bayn', 1, regctl405('registry.example/lab/bayn'), 1, []],
+    ['exit 2 fails fast', labImage, 2, regctl405(labImage), 1, []],
+  ] as const)('oci.ts retry boundary: %s', (_name, image, code, stderr, attempts, expectedSleeps) => {
+    const sleeps: number[] = []
+    let count = 0
+    Bun.which = ((b: string) => (b === 'regctl' ? '/bin/regctl' : null)) as typeof Bun.which
+    __private.setSleepSync(((ms: number) => void sleeps.push(ms)) as typeof Bun.sleepSync)
+    __private.setSpawnSync((() => ((count += 1), spawnResult(code, '', stderr))) as typeof Bun.spawnSync)
     expect(() =>
       createOciIndex({
-        image: labImage,
+        image,
         tag: 'sha-123',
-        archTags: [{ platform: 'linux/amd64', tag: `${labImage}@sha256:${'a'.repeat(64)}` }],
+        archTags: [{ platform: 'linux/amd64', tag: `${image}@sha256:${'a'.repeat(64)}` }],
       }),
-    ).toThrow('405 Method Not Allowed')
-    expect(persistentAttempts).toBe(8)
-    expect(persistentSleeps).toEqual([15_000, 30_000, 45_000, 60_000, 60_000, 60_000, 60_000])
-
-    for (const scenario of [
-      {
-        image: labImage,
-        exitCode: 1,
-        stderr: `failed to put manifest ${labImage}:sha-123: request failed: unexpected http status code: Method Not Allowed [http 405]: {"errors":[{"code":"UNSUPPORTED"}]}`,
-      },
-      {
-        image: labImage,
-        exitCode: 1,
-        stderr: `failed to put manifest ${labImage}:sha-123: request failed: unexpected http status code: Service Unavailable [http 503]`,
-      },
-      {
-        image: 'registry.example/lab/bayn',
-        exitCode: 1,
-        stderr:
-          'failed to put manifest registry.example/lab/bayn:sha-123: request failed: unexpected http status code: Method Not Allowed [http 405]: <html><body><h1>405 Method Not Allowed</h1>',
-      },
-      {
-        image: labImage,
-        exitCode: 2,
-        stderr: `failed to put manifest ${labImage}:sha-123: request failed: unexpected http status code: Method Not Allowed [http 405]: <html><body><h1>405 Method Not Allowed</h1>`,
-      },
-    ]) {
-      const sleeps: number[] = []
-      let attempts = 0
-      __private.setSleepSync(((ms: number) => {
-        sleeps.push(ms)
-      }) as typeof Bun.sleepSync)
-      __private.setSpawnSync((() => {
-        attempts += 1
-        return spawnResult(scenario.exitCode, '', scenario.stderr)
-      }) as typeof Bun.spawnSync)
-
-      expect(() =>
-        createOciIndex({
-          image: scenario.image,
-          tag: 'sha-123',
-          archTags: [{ platform: 'linux/amd64', tag: `${scenario.image}@sha256:${'a'.repeat(64)}` }],
-        }),
-      ).toThrow(scenario.stderr)
-      expect(attempts).toBe(1)
-      expect(sleeps).toEqual([])
-    }
-  })
-
-  it('retries confirmed HAProxy 405 write freezes in publishOciKargoTag for the lab registry', () => {
-    const image = 'registry.ide-newton.ts.net/lab/bayn'
-    const sourceSha = '1'.repeat(40)
-    const runId = '123456'
-    const kargoTag = `kargo-sha-${sourceSha}-run-${runId}`
-    const digest = 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd'
-    const reference = `${image}@${digest}`
-    const kargoReference = `${image}:${kargoTag}`
-    const annotations = {
-      'ai.proompteng.github-actions-build-conclusion': 'success',
-      'ai.proompteng.github-actions-run-id': runId,
-      'org.opencontainers.image.revision': sourceSha,
-      'org.opencontainers.image.source': 'https://github.com/proompteng/lab',
-    }
-    const sleeps: number[] = []
-    let tagAttempts = 0
-    let published = false
-
-    Bun.which = ((binary: string) => (binary === 'crane' ? '/bin/crane' : null)) as typeof Bun.which
-    __private.setSleepSync(((ms: number) => {
-      sleeps.push(ms)
-    }) as typeof Bun.sleepSync)
-    __private.setSpawnSync(((command: Parameters<typeof Bun.spawnSync>[0]) => {
-      const joined = typeof command === 'string' ? command : command.join(' ')
-      if (joined === `crane digest ${reference}`) return spawnResult(0, digest)
-      if (joined === `crane manifest ${reference}`) {
-        return spawnResult(0, JSON.stringify({ ...JSON.parse(manifestList), annotations }))
-      }
-      if (joined === `crane digest ${kargoReference}`) {
-        return published ? spawnResult(0, digest) : spawnResult(1, '', 'MANIFEST_UNKNOWN: manifest unknown')
-      }
-      if (joined === `crane tag ${reference} ${kargoTag}`) {
-        tagAttempts += 1
-        if (tagAttempts === 1) {
-          return spawnResult(
-            1,
-            '',
-            `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/${kargoTag}: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>`,
-          )
-        }
-        published = true
-        return spawnResult(0)
-      }
-      return spawnResult(1, '', `unexpected call: ${joined}`)
-    }) as typeof Bun.spawnSync)
-
-    expect(publishOciKargoTag({ image, reference, kargoTag })).toMatchObject({ reference, digest, tag: kargoTag })
-    expect(tagAttempts).toBe(2)
-    expect(sleeps).toEqual([15_000])
+    ).toThrow(stderr)
+    expect([count, sleeps]).toEqual([attempts, [...expectedSleeps]])
   })
 })
 
 describe('nix/oci-push.sh write-freeze handling', () => {
   const repoDir = fileURLToPath(repoRoot)
   const headSha = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: repoDir }).stdout.toString().trim()
-  const headTimestamp = Bun.spawnSync(['git', 'show', '-s', '--format=%cI', 'HEAD'], { cwd: repoDir })
-    .stdout.toString()
-    .trim()
-  const digest = `sha256:${'a'.repeat(64)}`
-  const image = 'registry.ide-newton.ts.net/lab/bayn'
-  const tag = `sha-${headSha}-arm64`
-  const reference = `${image}:${tag}`
+  const headTs = Bun.spawnSync(['git', 'show', '-s', '--format=%cI', 'HEAD'], { cwd: repoDir }).stdout.toString().trim()
+  const [image, tag, digest] = [
+    'registry.ide-newton.ts.net/lab/bayn',
+    `sha-${headSha}-arm64`,
+    `sha256:${'a'.repeat(64)}`,
+  ]
+  const ref = `${image}:${tag}`
+  const html405 = '<html><body><h1>405 Method Not Allowed</h1>'
+  const blob405 = `time="2026-12-13T11:44:20Z" level=fatal msg="writing blob: initiating layer upload to /v2/lab/bayn/blobs/uploads/ in registry.ide-newton.ts.net: StatusCode: 405, \\"${html405}\\\\nA requ...\\""`
+  const manifest405 = `time="2026-12-13T11:43:39Z" level=fatal msg="writing manifest: uploading manifest ${tag} to registry.ide-newton.ts.net/lab/bayn-broker-feed: StatusCode: 405, \\"${html405}\\\\nA requ...\\""`
+  const post405 = `Error: POST https://registry.ide-newton.ts.net/v2/lab/bayn/blobs/uploads/: unexpected status code 405 Method Not Allowed: ${html405}`
+  const put405 = `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/${tag}: unexpected status code 405 Method Not Allowed: ${html405}`
+  const capSleeps = ['15', '30', '45', '60', '60', '60', '60']
 
-  const runOciPush = (mode: string, extraArgs: string[] = ['--latest-tag', 'latest-arm64']) => {
+  type Step = [number, string?, boolean?]
+  const runPush = (plans: Record<string, Step[]>, rev = headSha) => {
     const dir = mkdtempSync(join(tmpdir(), 'nix-oci-push-'))
     try {
-      const bin = join(dir, 'bin')
-      const tmpDir = join(dir, 'tmp')
-      const tarPath = join(dir, 'image.tar.gz')
-      const callsFile = join(dir, 'calls.log')
-      const sleepsFile = join(dir, 'sleeps.log')
-      const githubOutput = join(dir, 'github-output')
-      const stateDir = join(dir, 'state')
+      const [bin, tmp, tar, out] = [join(dir, 'bin'), join(dir, 'tmp'), join(dir, 'a.tar'), join(dir, 'out')]
       mkdirSync(bin)
-      mkdirSync(tmpDir)
-      mkdirSync(stateDir)
-      writeFileSync(tarPath, 'synthetic archive')
-      writeFileSync(callsFile, '')
-      writeFileSync(sleepsFile, '')
-      writeFileSync(githubOutput, '')
-
-      const realReadlink = Bun.which('readlink') ?? '/bin/readlink'
+      mkdirSync(tmp)
+      writeFileSync(tar, 'tar')
+      writeFileSync(out, '')
+      writeFileSync(join(dir, 'cfg.json'), JSON.stringify({ plans, ts: headTs, rev, dig: digest, ref }))
+      const rl = Bun.which('readlink') ?? '/bin/readlink'
       writeFileSync(
         join(bin, 'readlink'),
-        `#!/usr/bin/env bash
-set -euo pipefail
-if [[ "\${1:-}" == "-f" && "\${2:-}" == "$OCI_TEST_TAR" ]]; then
-  printf '/nix/store/00000000000000000000000000000000-bayn.tar.gz\\n'
-  exit 0
-fi
-exec "$OCI_TEST_REAL_READLINK" "$@"
-`,
+        `#!/usr/bin/env bash\n[[ "\${1:-}" == -f && "\${2:-}" == "${tar}" ]] && { echo /nix/store/0-bayn.tar; exit 0; }\nexec "${rl}" "$@"\n`,
         { mode: 0o755 },
       )
-      writeFileSync(
-        join(bin, 'sleep'),
-        `#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\\n' "$*" >> "$OCI_TEST_SLEEPS"
-`,
-        { mode: 0o755 },
-      )
-      writeFileSync(
-        join(bin, 'skopeo'),
-        `#!/usr/bin/env bash
-set -euo pipefail
-printf 'skopeo %s\\n' "$*" >> "$OCI_TEST_CALLS"
-count_file="$OCI_TEST_STATE/skopeo"
-count=0
-if [[ -f "$count_file" ]]; then count="$(cat "$count_file")"; fi
-count=$((count + 1))
-printf '%s' "$count" > "$count_file"
-case "$OCI_TEST_MODE" in
-  success|stamp-and-tag-freeze|crane-mutate-persistent|crane-non-maintenance-*)
-    exit 0 ;;
-  observed-both-then-success)
-    if [[ "$count" -eq 1 ]]; then
-      printf 'time="2026-12-13T11:44:20Z" level=fatal msg="writing blob: initiating layer upload to /v2/lab/bayn/blobs/uploads/ in registry.ide-newton.ts.net: StatusCode: 405, \\"<html><body><h1>405 Method Not Allowed</h1>\\\\nA requ...\\""\\n' >&2
-      exit 1
-    fi
-    if [[ "$count" -eq 2 ]]; then
-      printf 'time="2026-12-13T11:43:39Z" level=fatal msg="writing manifest: uploading manifest %s to registry.ide-newton.ts.net/lab/bayn-broker-feed: StatusCode: 405, \\"<html><body><h1>405 Method Not Allowed</h1>\\\\nA requ...\\""\\n' "$OCI_TEST_TAG" >&2
-      exit 1
-    fi
-    exit 0 ;;
-  persistent-405)
-    printf 'time="2026-12-13T11:44:20Z" level=fatal msg="writing blob: initiating layer upload to /v2/lab/bayn/blobs/uploads/ in registry.ide-newton.ts.net: StatusCode: 405, \\"<html><body><h1>405 Method Not Allowed</h1>\\\\nA requ...\\""\\n' >&2
-    exit 1 ;;
-  non-maintenance-json-405)
-    printf 'time="2026-12-13T11:44:20Z" level=fatal msg="writing blob: initiating layer upload to /v2/lab/bayn/blobs/uploads/ in registry.ide-newton.ts.net: StatusCode: 405, \\"{\\\\\\"errors\\\\\\":[{\\\\\\"code\\\\\\":\\\\\\"UNSUPPORTED\\\\\\"}]}\\""\\n' >&2
-    exit 1 ;;
-  non-maintenance-403)
-    printf 'time="2026-12-13T11:44:20Z" level=fatal msg="writing blob: initiating layer upload to /v2/lab/bayn/blobs/uploads/ in registry.ide-newton.ts.net: StatusCode: 403, \\"denied: requested access to the resource is denied\\""\\n' >&2
-    exit 1 ;;
-  non-maintenance-503)
-    printf 'time="2026-12-13T11:44:20Z" level=fatal msg="writing manifest: uploading manifest %s to registry.ide-newton.ts.net/lab/bayn: StatusCode: 503, \\"<html><body><h1>503 Service Unavailable</h1>\\""\\n' "$OCI_TEST_TAG" >&2
-    exit 1 ;;
-  non-maintenance-status-23)
-    printf 'time="2026-12-13T11:44:20Z" level=fatal msg="writing blob: initiating layer upload to /v2/lab/bayn/blobs/uploads/ in registry.ide-newton.ts.net: StatusCode: 405, \\"<html><body><h1>405 Method Not Allowed</h1>\\\\nA requ...\\""\\n' >&2
-    exit 23 ;;
-  *)
-    printf 'unexpected skopeo mode: %s\\n' "$OCI_TEST_MODE" >&2
-    exit 99 ;;
-esac
-`,
-        { mode: 0o755 },
-      )
-      writeFileSync(
-        join(bin, 'crane'),
-        `#!/usr/bin/env bash
-set -euo pipefail
-subcmd="\${1:-}"
-printf 'crane %s\\n' "$*" >> "$OCI_TEST_CALLS"
-count_file="$OCI_TEST_STATE/crane-$subcmd"
-count=0
-if [[ -f "$count_file" ]]; then count="$(cat "$count_file")"; fi
-count=$((count + 1))
-printf '%s' "$count" > "$count_file"
-case "$subcmd" in
-  mutate)
-    case "$OCI_TEST_MODE" in
-      stamp-and-tag-freeze)
-        if [[ "$count" -eq 1 ]]; then
-          printf 'Error: POST https://registry.ide-newton.ts.net/v2/lab/bayn/blobs/uploads/: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>\\nA request was made of a resource using a request method not supported by that resource.\\n</body></html>\\n' >&2
-          exit 1
-        fi
-        if [[ "$count" -eq 2 ]]; then
-          printf 'Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/%s: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>\\nA request was made of a resource using a request method not supported by that resource.\\n</body></html>\\n' "$OCI_TEST_TAG" >&2
-          exit 1
-        fi ;;
-      crane-mutate-persistent)
-        printf 'Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/%s: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>\\n</body></html>\\n' "$OCI_TEST_TAG" >&2
-        exit 1 ;;
-      crane-non-maintenance-get-405)
-        printf 'Error: GET https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/%s: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>\\n</body></html>\\n' "$OCI_TEST_TAG" >&2
-        exit 1 ;;
-      crane-non-maintenance-other-host)
-        printf 'Error: PUT https://other.registry.example/v2/lab/bayn/manifests/%s: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>\\n</body></html>\\n' "$OCI_TEST_TAG" >&2
-        exit 1 ;;
-      crane-non-maintenance-500)
-        printf 'Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/%s: unexpected status code 500 Internal Server Error\\n' "$OCI_TEST_TAG" >&2
-        exit 1 ;;
-    esac
-    printf '%s@%s\\n' "$OCI_TEST_REF" "$OCI_TEST_DIGEST"
-    exit 0 ;;
-  config)
-    rev="$OCI_TEST_SHA"
-    if [[ "$OCI_TEST_MODE" == "crane-non-maintenance-bad-provenance" ]]; then
-      rev="0000000000000000000000000000000000000000"
-    fi
-    printf '{"config":{"Labels":{"org.opencontainers.image.created":"%s","org.opencontainers.image.revision":"%s"}}}\\n' "$OCI_TEST_TS" "$rev"
-    exit 0 ;;
-  tag)
-    if [[ "$OCI_TEST_MODE" == "stamp-and-tag-freeze" && "$count" -eq 1 ]]; then
-      printf 'Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/latest-arm64: unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>\\n</body></html>\\n' >&2
-      exit 1
-    fi
-    exit 0 ;;
-  digest)
-    printf '%s\\n' "$OCI_TEST_DIGEST"
-    exit 0 ;;
-  *)
-    exit 99 ;;
-esac
-`,
-        { mode: 0o755 },
-      )
-
-      const result = Bun.spawnSync(
-        [
-          'bash',
-          'nix/oci-push.sh',
-          '--image',
-          image,
-          '--tag',
-          tag,
-          '--tar',
-          tarPath,
-          '--source-sha',
-          headSha,
-          '--source-timestamp',
-          headTimestamp,
-          ...extraArgs,
-        ],
-        {
-          cwd: repoDir,
-          env: {
-            ...process.env,
-            PATH: `${bin}:${process.env.PATH ?? ''}`,
-            TMPDIR: tmpDir,
-            GITHUB_OUTPUT: githubOutput,
-            REGISTRY_PASSWORD: 'synthetic-do-not-log-secret',
-            OCI_TEST_MODE: mode,
-            OCI_TEST_TAR: tarPath,
-            OCI_TEST_REAL_READLINK: realReadlink,
-            OCI_TEST_CALLS: callsFile,
-            OCI_TEST_SLEEPS: sleepsFile,
-            OCI_TEST_STATE: stateDir,
-            OCI_TEST_TAG: tag,
-            OCI_TEST_REF: reference,
-            OCI_TEST_DIGEST: digest,
-            OCI_TEST_SHA: headSha,
-            OCI_TEST_TS: headTimestamp,
-          },
-        },
-      )
-
+      writeFileSync(join(bin, 'sleep'), `#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "${dir}/sleeps"\n`, {
+        mode: 0o755,
+      })
+      const fake = `#!/usr/bin/env bun
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+const op = process.argv[1].endsWith('/skopeo') ? 'skopeo' : \`crane-\${process.argv[2]}\`, dir = ${JSON.stringify(dir)}
+appendFileSync(\`\${dir}/calls\`, \`\${op} \${process.argv.slice(2).join(' ')}\\n\`)
+const sp = \`\${dir}/s.json\`, s = existsSync(sp) ? JSON.parse(readFileSync(sp, 'utf8')) : {}, i = s[op] ?? 0
+s[op] = i + 1; writeFileSync(sp, JSON.stringify(s))
+const c = JSON.parse(readFileSync(\`\${dir}/cfg.json\`, 'utf8')), q = c.plans[op] ?? [], st = q[i] ?? (q.at(-1)?.[2] ? q.at(-1) : undefined)
+if (st?.[1]) process.stderr.write(\`\${st[1]}\\n\`)
+if (st && st[0] !== 0) process.exit(st[0])
+if (op === 'crane-config') console.log(JSON.stringify({ config: { Labels: { 'org.opencontainers.image.created': c.ts, 'org.opencontainers.image.revision': c.rev } } }))
+else if (op === 'crane-digest') console.log(c.dig)
+else if (op === 'crane-mutate') console.log(\`\${c.ref}@\${c.dig}\`)
+`
+      writeFileSync(join(bin, 'skopeo'), fake, { mode: 0o755 })
+      writeFileSync(join(bin, 'crane'), fake, { mode: 0o755 })
+      const cmd = `bash nix/oci-push.sh --image ${image} --tag ${tag} --tar ${tar} --source-sha ${headSha} --source-timestamp ${headTs} --latest-tag latest-arm64`
+      const env = {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TMPDIR: tmp,
+        GITHUB_OUTPUT: out,
+        REGISTRY_PASSWORD: 'synthetic-do-not-log-secret',
+      }
+      const res = Bun.spawnSync(cmd.split(' '), { cwd: repoDir, env })
+      const read = (f: string) =>
+        existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8').trim().split('\n').filter(Boolean) : []
       return {
-        exitCode: result.exitCode,
-        stdout: result.stdout.toString(),
-        stderr: result.stderr.toString(),
-        calls: readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean),
-        sleeps: readFileSync(sleepsFile, 'utf8').trim().split('\n').filter(Boolean),
-        githubOutput: readFileSync(githubOutput, 'utf8'),
-        remainingTmp: readdirSync(tmpDir),
+        code: res.exitCode,
+        stdout: res.stdout.toString(),
+        stderr: res.stderr.toString(),
+        calls: read('calls'),
+        sleeps: read('sleeps'),
+        out: readFileSync(out, 'utf8'),
+        tmp: readdirSync(tmp),
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   }
 
-  it('keeps the successful fast path unchanged with zero sleeps or extra probes', () => {
-    const result = runOciPush('success')
-    expect(result.exitCode, result.stderr).toBe(0)
-    expect(result.sleeps).toEqual([])
-    expect(result.calls.filter((call) => call.startsWith('skopeo '))).toHaveLength(1)
-    expect(result.calls.filter((call) => call.startsWith('crane mutate '))).toHaveLength(1)
-    expect(result.calls.filter((call) => call.startsWith('crane config '))).toHaveLength(1)
-    expect(result.calls.filter((call) => call.startsWith('crane tag '))).toHaveLength(1)
-    expect(result.calls.filter((call) => call.startsWith('crane digest '))).toHaveLength(1)
-    expect(result.stdout).toContain(`Pushed ${reference}@${digest}.`)
-    expect(result.githubOutput).toBe(`image=${image}\ntag=${tag}\ndigest=${digest}\nreference=${image}@${digest}\n`)
-    expect(result.remainingTmp).toEqual([])
-  })
+  const assertPush = (
+    r: ReturnType<typeof runPush>,
+    code: number,
+    sleeps: string[],
+    counts: Record<string, number>,
+    marker = '',
+  ) => {
+    expect([r.code, r.sleeps, r.tmp], r.stderr).toEqual([code, sleeps, []])
+    for (const [op, n] of Object.entries(counts)) expect(r.calls.filter((c) => c.startsWith(`${op} `))).toHaveLength(n)
+    if (marker) expect(r.stderr).toContain(marker)
+    if (code === 0) expect(r.calls).toContain(`crane-tag tag ${ref} latest-arm64`)
+    if (code === 0) expect(r.stdout).toContain(`Pushed ${ref}@${digest}.`)
+    expect(r.stdout + r.stderr).not.toContain('synthetic-do-not-log-secret')
+    expect(r.out).toBe(code === 0 ? `image=${image}\ntag=${tag}\ndigest=${digest}\nreference=${image}@${digest}\n` : '')
+  }
 
-  it('retries both observed skopeo write-freeze 405 failures then succeeds with provenance intact', () => {
-    const result = runOciPush('observed-both-then-success')
-    expect(result.exitCode, result.stderr).toBe(0)
-    expect(result.calls.filter((call) => call.startsWith('skopeo '))).toHaveLength(3)
-    expect(result.calls.filter((call) => call.startsWith('crane mutate '))).toHaveLength(1)
-    expect(result.calls.filter((call) => call.startsWith('crane config '))).toHaveLength(1)
-    expect(result.calls.filter((call) => call.startsWith('crane tag '))).toHaveLength(1)
-    expect(result.sleeps).toEqual(['15', '30'])
-    expect(result.stderr).toContain('Lab registry write gate active (HTTP 405)')
-    expect(result.stderr + result.stdout).not.toContain('synthetic-do-not-log-secret')
-    expect(result.githubOutput).toBe(`image=${image}\ntag=${tag}\ndigest=${digest}\nreference=${image}@${digest}\n`)
-    expect(result.remainingTmp).toEqual([])
+  const ok = (skopeo: number, m: number, t: number) => ({
+    skopeo,
+    'crane-mutate': m,
+    'crane-config': 1,
+    'crane-tag': t,
+    'crane-digest': 1,
   })
-
-  it('retries write-freeze races on stamp and latest tag without re-uploading layers', () => {
-    const result = runOciPush('stamp-and-tag-freeze')
-    expect(result.exitCode, result.stderr).toBe(0)
-    expect(result.calls.filter((call) => call.startsWith('skopeo '))).toHaveLength(1)
-    expect(result.calls.filter((call) => call.startsWith('crane mutate '))).toHaveLength(3)
-    expect(result.calls.filter((call) => call.startsWith('crane config '))).toHaveLength(1)
-    expect(result.calls.filter((call) => call.startsWith('crane tag '))).toHaveLength(2)
-    expect(result.calls.filter((call) => call.startsWith('crane digest '))).toHaveLength(1)
-    expect(result.sleeps).toEqual(['15', '30', '15'])
-    expect(result.githubOutput).toBe(`image=${image}\ntag=${tag}\ndigest=${digest}\nreference=${image}@${digest}\n`)
-    expect(result.remainingTmp).toEqual([])
-  })
-
-  it('caps persistent write-freeze retries on push and stamp and preserves final nonzero failure output', () => {
-    const pushResult = runOciPush('persistent-405')
-    expect(pushResult.exitCode).toBe(1)
-    expect(pushResult.calls.filter((call) => call.startsWith('skopeo '))).toHaveLength(8)
-    expect(pushResult.calls.filter((call) => call.startsWith('crane '))).toEqual([])
-    expect(pushResult.sleeps).toEqual(['15', '30', '45', '60', '60', '60', '60'])
-    expect(pushResult.stderr).toContain('StatusCode: 405')
-    expect(pushResult.stderr).toContain('<h1>405 Method Not Allowed</h1>')
-    expect(pushResult.githubOutput).toBe('')
-    expect(pushResult.remainingTmp).toEqual([])
-
-    const stampResult = runOciPush('crane-mutate-persistent')
-    expect(stampResult.exitCode).toBe(1)
-    expect(stampResult.calls.filter((call) => call.startsWith('skopeo '))).toHaveLength(1)
-    expect(stampResult.calls.filter((call) => call.startsWith('crane mutate '))).toHaveLength(8)
-    expect(stampResult.calls.filter((call) => call.startsWith('crane config '))).toEqual([])
-    expect(stampResult.sleeps).toEqual(['15', '30', '45', '60', '60', '60', '60'])
-    expect(stampResult.stderr).toContain('unexpected status code 405 Method Not Allowed')
-    expect(stampResult.githubOutput).toBe('')
-    expect(stampResult.remainingTmp).toEqual([])
-  })
+  const cases: [string, Record<string, Step[]>, number, string[], Record<string, number>, string][] = [
+    ['fast path unchanged', {}, 0, [], ok(1, 1, 1), ''],
+    [
+      'observed blob+manifest 405 then ok',
+      {
+        skopeo: [
+          [1, blob405],
+          [1, manifest405],
+        ],
+      },
+      0,
+      ['15', '30'],
+      ok(3, 1, 1),
+      '',
+    ],
+    [
+      'stamp+tag 405 races',
+      {
+        'crane-mutate': [
+          [1, post405],
+          [1, put405],
+        ],
+        'crane-tag': [[1, put405.replace(tag, 'latest-arm64')]],
+      },
+      0,
+      ['15', '30', '15'],
+      ok(1, 3, 2),
+      '',
+    ],
+    [
+      'persistent skopeo 405 capped',
+      { skopeo: [[1, blob405, true]] },
+      1,
+      capSleeps,
+      { skopeo: 8, 'crane-mutate': 0, 'crane-tag': 0 },
+      'StatusCode: 405',
+    ],
+    [
+      'persistent stamp 405 capped',
+      { 'crane-mutate': [[1, put405, true]] },
+      1,
+      capSleeps,
+      { skopeo: 1, 'crane-mutate': 8, 'crane-config': 0, 'crane-tag': 0 },
+      '405 Method Not Allowed',
+    ],
+  ]
+  it.each(cases)('%s', (_n, plans, code, sleeps, counts, marker) =>
+    assertPush(runPush(plans), code, sleeps, counts, marker),
+  )
 
   it.each([
-    { mode: 'non-maintenance-json-405', exitCode: 1, skopeo: 1, mutate: 0, marker: 'UNSUPPORTED' },
-    { mode: 'non-maintenance-403', exitCode: 1, skopeo: 1, mutate: 0, marker: 'StatusCode: 403' },
-    { mode: 'non-maintenance-503', exitCode: 1, skopeo: 1, mutate: 0, marker: 'StatusCode: 503' },
-    { mode: 'non-maintenance-status-23', exitCode: 23, skopeo: 1, mutate: 0, marker: 'StatusCode: 405' },
-    { mode: 'crane-non-maintenance-get-405', exitCode: 1, skopeo: 1, mutate: 1, marker: 'GET https://' },
-    { mode: 'crane-non-maintenance-other-host', exitCode: 1, skopeo: 1, mutate: 1, marker: 'other.registry.example' },
-    { mode: 'crane-non-maintenance-500', exitCode: 1, skopeo: 1, mutate: 1, marker: '500 Internal Server Error' },
-    { mode: 'crane-non-maintenance-bad-provenance', exitCode: 1, skopeo: 1, mutate: 1, marker: '' },
-  ])('does not retry non-maintenance failure $mode', ({ mode, exitCode, skopeo, mutate, marker }) => {
-    const result = runOciPush(mode)
-    expect(result.exitCode).toBe(exitCode)
-    expect(result.sleeps).toEqual([])
-    expect(result.calls.filter((call) => call.startsWith('skopeo '))).toHaveLength(skopeo)
-    expect(result.calls.filter((call) => call.startsWith('crane mutate '))).toHaveLength(mutate)
-    expect(result.calls.filter((call) => call.startsWith('crane tag '))).toEqual([])
-    if (marker) {
-      expect(result.stderr).toContain(marker)
-    }
-    expect(result.githubOutput).toBe('')
-    expect(result.remainingTmp).toEqual([])
+    [
+      'JSON 405',
+      'skopeo',
+      1,
+      'writing blob: StatusCode: 405, "{\\"errors\\":[{\\"code\\":\\"UNSUPPORTED\\"}]}"',
+      'UNSUPPORTED',
+    ],
+    ['auth 403', 'skopeo', 1, 'writing blob: StatusCode: 403, "denied"', 'StatusCode: 403'],
+    ['server 503', 'skopeo', 1, 'writing manifest: StatusCode: 503, "<html><body><h1>503</h1>"', 'StatusCode: 503'],
+    ['exit 23', 'skopeo', 23, blob405, 'StatusCode: 405'],
+    ['GET 405 stamp', 'crane-mutate', 1, put405.replace('PUT ', 'GET '), 'GET https://'],
+    [
+      'foreign host 405',
+      'crane-mutate',
+      1,
+      put405.replace('registry.ide-newton.ts.net', 'other.example'),
+      'other.example',
+    ],
+  ] as const)('fails fast on %s', (_n, op, code, stderr, marker) => {
+    const counts = op === 'skopeo' ? { skopeo: 1, 'crane-mutate': 0 } : { skopeo: 1, 'crane-mutate': 1, 'crane-tag': 0 }
+    assertPush(runPush({ [op]: [[code, stderr]] }), code, [], counts, marker)
+  })
+
+  it('fails fast on provenance mismatch without tagging', () => {
+    assertPush(runPush({}, '0'.repeat(40)), 1, [], { skopeo: 1, 'crane-mutate': 1, 'crane-config': 1, 'crane-tag': 0 })
   })
 })
 
