@@ -1,10 +1,16 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, Layer, ManagedRuntime, Redacted, Result, Schema } from 'effect'
+import { Cause, Effect, Exit, Layer, ManagedRuntime, Redacted, Result, Schema } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { orderRequestBody } from '../../broker/alpaca-mutations/decisions'
-import { MutationOperation, MutationRoutingSchema, type MutationEvidence } from '../../broker/alpaca-mutations/model'
+import {
+  BrokerMutation,
+  MutationOperation,
+  MutationRoutingSchema,
+  type MutationEvidence,
+} from '../../broker/alpaca-mutations/model'
 import { OrderResponseSchema, type Order as BrokerOrder } from '../../broker/alpaca/model'
 import { normalizeOrderResult } from '../../broker/alpaca/normalizers'
 import type { ExecutionBuild } from '../../build'
@@ -21,9 +27,11 @@ import {
 } from '../../testing/postgres-template.test-support'
 import { config as fixtureConfig } from '../../testing/runtime-fixtures'
 import { OrderSide, OrderType, TimeInForce } from '../contracts'
+import { submit } from '../coordinator'
+import { IntentStoreLive } from '../intents/postgres'
 import { legacyAuthorityStateSchemaVersion, legacyMutationEventSchemaVersion } from '../legacy-wire'
 import { SubmissionDenialReasonSchema } from '../submission-denial'
-import { WriterFenceLive } from '../writer-fence'
+import { WriterFence, WriterFenceLive } from '../writer-fence'
 import {
   makeEventResult,
   makeMutationExecutionBuildAttributionResult,
@@ -353,6 +361,69 @@ describePostgres('PostgreSQL mutation_events physical execution build witness', 
   })
 
   afterAll(async () => template?.dispose())
+
+  for (const rollback of [false, true]) {
+    test(`keeps the submit writer through receipt ${rollback ? 'rollback' : 'commit'}`, async () => {
+      const seeded = await runtimeA.runPromise(seedApprovedIntent('submit-lease', 'submit-lease'))
+      const order = {
+        ...acceptedOrder('11111111-1111-4111-8111-111111111111', seeded.clientOrderId),
+        extendedHours: seeded.requestBody.extended_hours,
+      }
+      const readCommitted = () =>
+        runtimeB.runPromise(
+          Effect.flatMap(MutationStore, (store) => store.latest(seeded.intentId, MutationOperation.Submit)),
+        )
+      let transmissions = 0
+      let rivalContended = false
+      const results = await runtimeA.runPromise(
+        Effect.gen(function* () {
+          const fence = yield* WriterFence
+          const store = yield* MutationStore
+          const send = submit(seeded.intentId, 1_000).pipe(
+            Effect.provideService(BrokerMutation, {
+              submit: () =>
+                fence
+                  .transaction(
+                    Effect.gen(function* () {
+                      expect((yield* Effect.promise(readCommitted))?.eventType).toBe(MutationEventType.SubmitStarted)
+                      transmissions++
+                      return { requestHash: seeded.requestHash, order, evidence: acceptEvidence('submit-lease') }
+                    }),
+                  )
+                  .pipe(Effect.orDie),
+              cancel: () => Effect.die('unexpected cancel'),
+            }),
+            Effect.provideService(MutationStore, {
+              ...store,
+              submitAccepted: (...args) =>
+                Effect.gen(function* () {
+                  const rival = yield* Effect.promise(() =>
+                    runtimeB.runPromise(Effect.flatMap(WriterFence, (other) => Effect.result(other.check))),
+                  )
+                  rivalContended = Result.isFailure(rival) && rival.failure.failure === 'busy'
+                  const receipt = yield* store.submitAccepted(...args)
+                  if (rollback) return yield* Effect.interrupt
+                  return receipt
+                }),
+            }),
+          )
+          yield* TestClock.setTime(Date.parse(startedAt))
+          const first = yield* Effect.exit(send)
+          const committed = yield* Effect.promise(readCommitted)
+          const replay = yield* send
+          return { first, committed, replay }
+        }).pipe(Effect.provide(IntentStoreLive), Effect.provide(TestClock.layer())),
+      )
+      const eventType = rollback ? MutationEventType.SubmitStarted : MutationEventType.SubmitAccepted
+      if (rollback) expect(Exit.isFailure(results.first) && Cause.hasInterruptsOnly(results.first.cause)).toBe(true)
+      else expect(results.first).toMatchObject({ _tag: 'Success', value: { eventType } })
+      expect(results.committed?.eventType).toBe(eventType)
+      expect(results.committed).toEqual(results.replay)
+      expect(transmissions).toBe(1)
+      expect(rivalContended).toBe(true)
+      await runtimeB.runPromise(Effect.flatMap(WriterFence, (other) => other.check))
+    })
+  }
 
   test('commits native start/accept attribution digest atomically and rolls back cleanly on write failure', async () => {
     const seeded = await runtimeA.runPromise(seedApprovedIntent('native-pair', 'native-pair'))

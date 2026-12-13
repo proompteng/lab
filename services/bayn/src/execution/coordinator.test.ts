@@ -77,7 +77,7 @@ import {
   type MutationStartInput,
   type MutationStoreShape,
 } from './mutations/model'
-import { WriterFenceError } from './writer-fence'
+import { WriterFence, WriterFenceError } from './writer-fence'
 import { strategyProtocolCutoverRestrictionReason } from './mandate'
 
 const intentId = 'a'.repeat(64)
@@ -1603,6 +1603,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
       Effect.provideService(IntentStore, intentStore),
       Effect.provideService(MutationStore, mutationStore),
       Effect.provideService(BrokerMutation, mutation),
+      Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
       Effect.provideService(BrokerRead, read),
       (self) => provideTestLayer(self, TestClock.layer()),
     )
@@ -2279,6 +2280,31 @@ describe('execution coordinator', () => {
     expect(failure).toBeInstanceOf(WriterFenceError)
     expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
     expect(harness.state()).toBe(IntentState.Approved)
+  })
+
+  test('leaves a committed start for lookup when the final writer is busy before transport', async () => {
+    const harness = makeHarness()
+    const busy = new WriterFenceError({
+      failure: 'busy',
+      operation: 'transaction',
+      message: 'a competing writer took the lock after admission',
+    })
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const failure = yield* submit(intentId, 1_000).pipe(
+            Effect.provideService(WriterFence, { check: Effect.void, transaction: () => Effect.fail(busy) }),
+            Effect.flip,
+          )
+          const replay = yield* submit(intentId, 1_000)
+          return { failure, replay }
+        }),
+      ),
+    )
+    expect(result.failure).toBe(busy)
+    expect(result.replay.eventType).toBe(MutationEventType.SubmitStarted)
+    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
+    expect(harness.state()).toBe(IntentState.IoStarted)
   })
 
   test('recovers an ambiguous POST through verified read lookup after the committed delay', async () => {

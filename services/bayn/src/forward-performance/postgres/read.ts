@@ -1,3 +1,4 @@
+import { attachBe30Receipts } from '../../db/be30-receipts'
 import { PgClient } from '@effect/sql-pg'
 import { strictParseOptions } from '../../schemas'
 import { Effect, Schema } from 'effect'
@@ -147,7 +148,10 @@ export const readForwardPerformanceNativeProtectionOrders = (
       AND event.observed_at <= latest_reconciliation.reconciled_at
       AND intent.protection IS NOT NULL
     ORDER BY observed_order.broker_order_id, event.source_sequence DESC, event.event_id COLLATE "C" DESC
-  `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(NativeProtectionOrderRow), strictParseOptions)))
+  `.pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(NativeProtectionOrderRow), strictParseOptions)),
+    Effect.flatMap((rows) => attachBe30Receipts(sql, rows, (row) => row.order)),
+  )
 
 export const readForwardPerformanceUnclosedCycleCount = (
   sql: PgClient.PgClient,

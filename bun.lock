@@ -646,6 +646,7 @@
       "dependencies": {
         "@earendil-works/pi-coding-agent": "1.7.0",
         "@modelcontextprotocol/sdk": "^1.29.0",
+        "@proompteng/agent-contracts": "workspace:*",
       },
       "devDependencies": {
         "@types/bun": "1.4.2",

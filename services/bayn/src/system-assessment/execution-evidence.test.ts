@@ -424,6 +424,55 @@ describe('durable execution realism bindings', () => {
     }
   }
 
+  test('mandate closes spend only the unique matching cycle entry while retaining their execution identity', () => {
+    const { at, target } = fixture()
+    const plan = document.targetPlan
+    if (plan.status !== TargetPlanStatus.Planned || document.executionSession === undefined)
+      throw new Error('Expected an admitted order in an execution session')
+    const closeId = testHash('mandate')
+    const close: ExecutionDecisionDocument = {
+      ...document,
+      contentHash: testHash('mandate decision'),
+      orderedIntentIds: [closeId],
+      createdAt: at(10),
+      targetPlan: { ...plan, intentTargets: [{ ...target, side: OrderSide.Sell }] },
+      strategyDecision: {
+        schemaVersion: 'bayn.execution-flat-target.v1',
+        reason: 'mandate-close',
+        strategyName: document.bindings.strategyName,
+        sessionDate: document.executionSession.executionSession.date,
+        symbols: [target.symbol],
+        targetWeights: { [target.symbol]: 0 },
+      },
+    }
+    const other = { ...document, contentHash: testHash('other entry'), orderedIntentIds: [testHash('other intent')] }
+    const plans = (...entries: ExecutionDecisionDocument[]) =>
+      executionOrderPlans(
+        [close, ...entries].map((document) => ({ document })),
+        [],
+      )
+    const unrelated = { ...other, targetPlan: { ...plan, intentTargets: [{ ...target, symbol: 'MSFT' }] } }
+    expect(Result.getOrThrow(plans(unrelated, document)).get(closeId)).toMatchObject({
+      decisionId: close.contentHash,
+      positionOwnerDecisionId: document.contentHash,
+    })
+    expect(
+      Result.getOrThrow(plans({ ...document, bindings: { ...document.bindings, cycleId: testHash('prior') } })).get(
+        closeId,
+      )?.positionOwnerDecisionId,
+    ).toBe(close.contentHash)
+    expect(Result.isFailure(plans(document, other))).toBe(true)
+    for (const invalid of [
+      unrelated,
+      { ...document, createdAt: at(11) },
+      { ...document, bindings: { ...document.bindings, accountId: 'other' } },
+      { ...document, bindings: { ...document.bindings, authorityGenerationHash: testHash('other generation') } },
+      { ...document, bindings: { ...document.bindings, strategyProtocolHash: testHash('other protocol') } },
+      { ...document, targetPlan: close.targetPlan },
+    ])
+      expect(Result.isFailure(plans(invalid))).toBe(true)
+  })
+
   test('capture binds complete order evidence to the exact account, intent, document and retained order hash', () => {
     const f = fixture()
     const receipt = f.cut.orders[0]!

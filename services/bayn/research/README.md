@@ -132,7 +132,12 @@ timestamps, capacity reserved for working orders and watches, price availability
    `gates.verify_signal_causality(signal_fn, panel)` on a small panel or pass explicit `cuts=[(day, bar), ...]`.
 2. Pass every ordered Dev specification and corresponding evaluation to
    `freeze.write_freeze(path, specs, evaluations, selected)`. It computes purged CSCV and the joint block-sign
-   null over the full family, plus the selected arm's circular bootstrap. Pin the returned SHA-256 independently.
+   null over the full family, plus the selected arm's circular bootstrap. The calendar must align across arms.
+   At each cost, `family_max_pvalues` compares each arm's observed Sharpe with the maximum across the family
+   in each shared sign draw. The v2 freeze records the chosen arm's adjusted `perm_p`, even when another arm
+   has the highest Sharpe at that cost. Pin the returned SHA-256 independently. Keep earlier freezes immutable.
+   New studies require a v2 freeze and produce v2 receipts. Prior v1 results used the best Sharpe in the family
+   and cannot establish the selected arm's significance on their own.
 3. Only in an authorized OOS step, call `u = freeze.unlock_oos_after_freeze(path, freeze_sha, oos_path, oos_sha)`.
    Evaluate `u.candidate` once on `u.panel`. Call `freeze.write_receipt(directory, u, u.candidate, result)` for
    `intraday_receipt.json` and `oos_returns.json`. The latter pairs `dates` with decimal net `returns["2"]`, etc.

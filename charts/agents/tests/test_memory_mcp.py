@@ -168,6 +168,12 @@ class MemoryMcpRenderTest(unittest.TestCase):
         self.assertEqual(
             container.get("volumeMounts"),
             [
+                {"name": "atuin", "mountPath": "/var/lib/atuin"},
+                {
+                    "name": "atuin-account",
+                    "mountPath": "/var/run/secrets/atuin-account",
+                    "readOnly": True,
+                },
                 {
                     "name": "bayn-research-writer-ca",
                     "mountPath": RESEARCH_WRITER_CA_MOUNT,
@@ -178,6 +184,11 @@ class MemoryMcpRenderTest(unittest.TestCase):
         self.assertEqual(
             deploy.get("volumes"),
             [
+                {"name": "atuin", "emptyDir": {"sizeLimit": "1Gi"}},
+                {
+                    "name": "atuin-account",
+                    "secret": {"secretName": "atuin-shared", "defaultMode": 288},
+                },
                 {
                     "name": "bayn-research-writer-ca",
                     "secret": {
@@ -203,18 +214,19 @@ class MemoryMcpRenderTest(unittest.TestCase):
             )
         ]
         self.assertEqual(writer_url_consumers, [(GATEWAY, "gateway")])
-        writer_secret_volume_consumers = [
-            doc["metadata"]["name"]
-            for doc in docs.values()
-            if doc["kind"] in ("Deployment", "StatefulSet", "Job", "CronJob")
-            for volume in (
-                doc["spec"]["jobTemplate"]["spec"]["template"]["spec"].get("volumes", [])
-                if doc["kind"] == "CronJob"
-                else doc["spec"]["template"]["spec"].get("volumes", [])
-            )
-            if volume.get("secret", {}).get("secretName") == RESEARCH_WRITER_SECRET
-        ]
-        self.assertEqual(writer_secret_volume_consumers, [GATEWAY])
+        secret_consumers = {RESEARCH_WRITER_SECRET: [], "atuin-shared": []}
+        for doc in docs.values():
+            if doc["kind"] not in ("Deployment", "StatefulSet", "Job", "CronJob", "DaemonSet"):
+                continue
+            workload = doc["spec"]["jobTemplate"] if doc["kind"] == "CronJob" else doc
+            pod = workload["spec"]["template"]["spec"]
+            for volume in pod.get("volumes", []):
+                name = volume.get("secret", {}).get("secretName")
+                if name in secret_consumers:
+                    secret_consumers[name].append(doc["metadata"]["name"])
+        self.assertEqual(secret_consumers[RESEARCH_WRITER_SECRET], [GATEWAY])
+        self.assertEqual(secret_consumers["atuin-shared"], [GATEWAY])
+        self.assertEqual(env["AGENTS_ATUIN_URL"]["value"], "http://atuin.atuin.svc.cluster.local:8888")
         self.assertEqual(
             env["DATABASE_URL"]["valueFrom"]["secretKeyRef"],
             {"name": "agents-db-app", "key": "uri"},
@@ -233,6 +245,8 @@ class MemoryMcpRenderTest(unittest.TestCase):
             RESEARCH_WRITER_SECRET,
             json.loads(controller_env["AGENTS_CONTROLLER_BLOCKED_SECRETS"]["value"]),
         )
+        self.assertIn("atuin-shared", json.loads(controller_env["AGENTS_CONTROLLER_BLOCKED_SECRETS"]["value"]))
+        self.assertEqual(controller_env["AGENTS_ATUIN_ENABLED"]["value"], "true")
         gateway_policy = docs["NetworkPolicy", "agents", GATEWAY]["spec"]
         self.assertIn(
             {

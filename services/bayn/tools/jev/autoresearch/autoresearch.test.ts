@@ -8,7 +8,9 @@ import { Result } from 'effect'
 import { sha256 } from '@/src/hash'
 import { frozenControlFixture } from '@/src/intraday-replay/control-study.test-support'
 import { jevModel } from '@/src/jev/contract'
-import { retainedJevProtocolV44Document } from '@/src/jev/protocol'
+import { makeNativeChartEvidence } from '@/src/jev/chart-evidence'
+import { buildChartJevRequest } from '@/src/jev/chart-questions'
+import { retainedJevProtocolV44Document, retainedJevProtocolV46Document } from '@/src/jev/protocol'
 import { shortNativeEntryFixture } from '@/src/jev/short-entry.test-support'
 import { auditTarget, compareGates, labelProjection, summarize } from './ablation'
 import { nativeEditor, run } from './cli'
@@ -141,11 +143,46 @@ test('binds projected candles and prices to the canonical native proposal ID', (
   throw new Error('Missing native proposal fixture')
 })
 
-test('the active chart and entry builders also receive a separate lint verdict', () => {
-  const { decision } = Result.getOrThrow(shortNativeEntryFixture())
-  const { stages } = auditTarget(decision, sha256('active-protocol-fixture'))
+test('the retained v46 chart and entry builders preserve their lint verdict', () => {
+  const { decision } = Result.getOrThrow(shortNativeEntryFixture('legacy', retainedJevProtocolV46Document))
+  const { stages } = auditTarget(decision, sha256('retained-protocol-fixture'))
   expect(stages.some((s) => s.kind === 'chart' && s.issues.includes('hash'))).toBeTrue()
   expect(stages.some((s) => s.kind === 'entry' && s.issues.includes('numeric_state'))).toBeTrue()
+})
+
+test('v47 wire lint flags are confined to the content-addressed PNG reference substituted by Jev', () => {
+  const { batchPlan, batchResult } = Result.getOrThrow(shortNativeEntryFixture())
+  let judgments = 0
+  for (const candidate of batchPlan.candidates) {
+    if (candidate.status !== 'REQUESTED') continue
+    const result = batchResult.candidates.find((other) => other.symbol === candidate.symbol)
+    if (result?.status !== 'RESOLVED' || result.receipt?.outcome.status !== 'COMPLETED') continue
+    const disposition = result.receipt.outcome.completion.handoff.disposition
+    if (disposition.status !== 'READY') continue
+    const { chartSource, protocol, funding } = candidate.request.request
+    const chart = Result.getOrThrow(makeNativeChartEvidence(chartSource))
+    const visual = Result.getOrThrow(buildChartJevRequest({ chart, protocol, funding }))
+    expect(visual.requestHash).toBe(disposition.visual.requestHash)
+    for (const request of [visual.request, disposition.jevRequest]) {
+      const alias = 'bayn_chart_image_' + chart.pngHash
+      expect(lintRequest(request)).toEqual(lintRequest({ ...request, state: { chart: alias } }))
+      const image = request.assets?.[alias]
+      if (image === undefined) throw new Error('Missing PNG')
+      expect(sha256(Buffer.from(image.data_base64, 'base64'))).toBe(chart.pngHash)
+      const state = request.state
+      if (state === null || typeof state !== 'object' || !('chart' in state)) throw new Error('Missing chart reference')
+      expect(state['chart']).toBe(alias)
+      expect(
+        lintRequest({
+          ...request,
+          state: Object.assign({}, state, { chart: 'chart_image' }),
+          assets: { chart_image: image },
+        }),
+      ).toEqual([])
+    }
+    judgments++
+  }
+  expect(judgments).toBeGreaterThan(0)
 })
 
 test('GEPA preflight validates native replay inputs as well as the study envelope', () => {

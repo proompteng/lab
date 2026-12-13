@@ -14,8 +14,8 @@ import torch
 from .dataset import Panel, load_dataset, session_date
 from .gates import BLOCK, COST_BPS, DRAWS, Evaluation, dev_statistics, wave7_gates
 
-FREEZE_SCHEMA = "bayn.intraday.freeze.v1"
-RECEIPT_SCHEMA = "bayn.intraday.receipt.v1"
+FREEZE_SCHEMA = "bayn.intraday.freeze.v2"
+RECEIPT_SCHEMA = "bayn.intraday.receipt.v2"
 
 
 def _canonical(value: object) -> bytes:

@@ -29,6 +29,7 @@ import type {
 import {
   IntradayBenchmarkEvidencePolicy,
   usesCompletedBarBenchmark,
+  usesOptionalSpyBars,
   IntradayCandidateEvidencePolicy,
   IntradayIngestionDelayDirection,
   IntradaySnapshotFailure,
@@ -268,9 +269,11 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   const maximumWindowMinutes =
     request.feed === 'us'
       ? marketHistoryMinutes[MarketKind.Crypto]
-      : request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars
-        ? equitySessionHistoryMinutes
-        : marketHistoryMinutes[MarketKind.Equity]
+      : request.purpose === IntradaySnapshotPurpose.ProtectionExcursion
+        ? 45
+        : request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.CompletedBars
+          ? equitySessionHistoryMinutes
+          : marketHistoryMinutes[MarketKind.Equity]
   const duration = end - start
   if (
     duration <= 0 ||
@@ -338,6 +341,11 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
     return Result.fail(failure('request', 'pricing snapshots require an explicit canonical symbol subset'))
   }
   if (
+    request.purpose === IntradaySnapshotPurpose.ProtectionExcursion &&
+    (request.feed !== 'iex' || requestedSymbols.length !== 1 || observed - end >= minuteMs)
+  )
+    return Result.fail(failure('request', 'protection excursion requires one current IEX symbol'))
+  if (
     request.purpose === IntradaySnapshotPurpose.PositionCheckpoint &&
     (request.feed !== 'iex' ||
       requestedSymbols.length !== 1 ||
@@ -354,7 +362,13 @@ const validateQuery = <T extends IntradaySnapshotQuery>(request: T): Result.Resu
   }
   if (
     request.benchmarkEvidencePolicy !== undefined &&
-    (request.benchmarkEvidencePolicy !== IntradayBenchmarkEvidencePolicy.CompletedBars ||
+    ((request.benchmarkEvidencePolicy !== IntradayBenchmarkEvidencePolicy.CompletedBars &&
+      !(
+        request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars &&
+        request.feed === 'iex' &&
+        request.benchmarkSymbols?.join() === 'SPY' &&
+        request.candidateSymbols?.includes('SPY') === false
+      )) ||
       (request.feed !== 'us' && request.feed !== 'iex') ||
       request.candidateEvidencePolicy === undefined ||
       request.purpose !== undefined)
@@ -817,7 +831,7 @@ export const validateBarCoverage = (
   if (request.purpose === undefined) {
     completionEventAt ??= intradayInstantNanos(request.rangeEndAt) - 60_000_000_000n
     for (const symbol of intradaySnapshotSymbols(request)) {
-      if (!completedSymbols.has(symbol)) {
+      if (!usesOptionalSpyBars(request, symbol) && !completedSymbols.has(symbol)) {
         return Result.fail(
           failure('not-ready', 'intraday snapshot lacks a per-symbol range-completion bar', {
             symbol,
@@ -911,7 +925,7 @@ export const latestQuotes = (
   const minimumDelay = millisecondsAsNanos(expectedDelayMs) - BigInt(clockSkewMs) * 1_000_000n
   const maximumDelay = millisecondsAsNanos(expectedDelayMs + request.maximumQuoteAgeMs + clockSkewMs)
   for (const symbol of intradaySnapshotSymbols(request)) {
-    if (usesCompletedBarBenchmark(request, symbol)) continue
+    if (usesCompletedBarBenchmark(request, symbol) || usesOptionalSpyBars(request, symbol)) continue
     const quote = latest[symbol]
     const trade = latestTrades[symbol]
     const quoteAge = quote === undefined ? undefined : intradayAgeNanos(request.observedAt, quote.eventAt)
@@ -1080,6 +1094,7 @@ export const candidateAvailability = (
     const latest: Record<string, IntradayQuote> = {}
     for (const quote of quotes) latest[quote.symbol] = quote
     for (const symbol of intradaySnapshotSymbols(request)) {
+      if (usesOptionalSpyBars(request, symbol)) continue
       const symbolRequest = { ...request, symbols: [symbol] }
       const symbolQuotes = quotesBySymbol.get(symbol) ?? []
       const symbolTrades = tradesBySymbol.get(symbol) ?? []

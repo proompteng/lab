@@ -117,6 +117,12 @@ Mutation acknowledgement includes syncing affected directory metadata. A storage
 can leave the mutation visible despite an error response. Re-read the affected path before retrying; an error does
 not imply rollback. Retaining the PVC across sleep and releases does not replace an independent backup policy.
 
+Codex also starts `nanoagent preview-mcp` over local stdio, independently of Chrome. Its `show_app` tool checks
+for an HTML response on a non-reserved workspace HTTP port and optional path. It never follows redirects or returns
+the page body. The structured result contains only the port and path. The desktop exchanges these for its own
+authenticated [app preview](../../docs/tengri/agent-chat.md#preview-an-app-while-codex-builds-it) session.
+The browser's HTTP MCP endpoint exposes only `computer`.
+
 Preview requests can reach only `127.0.0.1`, reject privileged and reserved ports, strip credentials and hop-by-hop or
 forwarding headers, and support WebSocket upgrades for development-server HMR. Nanoagent never proxies arbitrary
 hosts, Kubernetes APIs, cluster addresses, LAN services, metadata endpoints, or Tailscale peers.

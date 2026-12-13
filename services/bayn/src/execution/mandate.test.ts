@@ -541,3 +541,38 @@ describe('execution mandate decisions', () => {
     }
   })
 })
+
+test('the approved fee hold can only request one mandate-bound OBSERVE successor', () => {
+  const held = {
+    maximum: 'OBSERVE',
+    effective: 'OBSERVE',
+    kill: 'ACTIVE',
+    version: 2006,
+    generationHash: 'e5c4f69f351df391be18f300567f1eaa1dede32b28a01894231adb1213edb7d7',
+    sourceGenerationHash: 'e5c4f69f351df391be18f300567f1eaa1dede32b28a01894231adb1213edb7d7',
+    reason: 'reconciliation discrepancy cf9a4fb90ac94c80dadf4d702be8e6fd9e557e19c799fd4595b97337a9097f80',
+    requestHash: 'e9cdb9e2063adc8804b3d7bebfa90a86d960168426c035cc22fbabcef542b8dc',
+    currentGenerationMatchesRequest: false,
+  } as const
+  expect(executionAuthorityDisposition(held)).toBe('ObserveFeeRecovery')
+  expect(decideExecutionMandateAuthority(held)).toEqual(
+    Result.succeed({
+      _tag: 'Rearm',
+      feeRecoveryGenerationHash: '6160f6a01eddd81c26b2da9c582469e485c247ee169e303eaeb57dec2bdfee8b',
+    }),
+  )
+  for (const change of [
+    { version: 2007 },
+    { generationHash: 'a'.repeat(64) },
+    { reason: 'operator hold' },
+    { reason: 'reconciliation discrepancy ' + 'b'.repeat(64) },
+    { requestHash: 'c'.repeat(64) },
+    { sourceGenerationHash: 'd'.repeat(64) },
+    { effective: 'PAPER' },
+  ] as const) {
+    expect(Result.isFailure(decideExecutionMandateAuthority({ ...held, ...change }))).toBe(true)
+  }
+  const { requestHash: _request, ...unconfigured } = held
+  expect(executionAuthorityDisposition(unconfigured)).toBe('ObserveHeld')
+  expect(Result.isFailure(decideExecutionMandateAuthority(unconfigured))).toBe(true)
+})

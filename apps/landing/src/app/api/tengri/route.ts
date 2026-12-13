@@ -267,7 +267,7 @@ async function runAction(request: Request) {
         result = null
         break
       case 'preview-session':
-        result = await issuePreviewSession(identity, action.agentId, action.port, action.path, action.fragment)
+        result = await issuePreviewSession(identity, action, request.signal)
         break
       case 'editor-session':
         result = await issueEditorSession(identity, action.agentId, action.windowId, action.renewal, request.signal)

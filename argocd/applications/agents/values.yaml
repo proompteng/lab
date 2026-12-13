@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-c0c3bc36a3f44dc72aa06e450f76064c5d946f9f-run-49026533235
-  digest: sha256:85aa454d9e5187a0712435b7b6ca130d1556d4f6132add135e2e367a390ea91f
+  tag: kargo-sha-835952ccf1bb20f882f13ee0ad58f5dd4bd2341b-run-49056323872
+  digest: sha256:dd5db3583004ed3eb755a8f0b42eaf553fdf91cda058050cd3eb2dd8f772de91
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-c0c3bc36a3f44dc72aa06e450f76064c5d946f9f-run-49026533235
-    digest: sha256:c48219cbb63b0a9dcf5b1832e8036c7d5405b4308825bff814ee5647227d0009
+    tag: kargo-sha-835952ccf1bb20f882f13ee0ad58f5dd4bd2341b-run-49056323872
+    digest: sha256:0496810cb70ee971c99c310be193be9a09c16a77130a53c3519b1c3bb65efe90
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,18 +24,18 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: c0c3bc36a3f44dc72aa06e450f76064c5d946f9f
-      AGENTS_GITOPS_REVISION: c0c3bc36a3f44dc72aa06e450f76064c5d946f9f
-      AGENTS_SOURCE_CI_RUN_ID: "49026533235"
+      AGENTS_SOURCE_HEAD_SHA: 835952ccf1bb20f882f13ee0ad58f5dd4bd2341b
+      AGENTS_GITOPS_REVISION: 835952ccf1bb20f882f13ee0ad58f5dd4bd2341b
+      AGENTS_SOURCE_CI_RUN_ID: "49056323872"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:c48219cbb63b0a9dcf5b1832e8036c7d5405b4308825bff814ee5647227d0009
-      AGENTS_SERVING_BUILD_COMMIT: c0c3bc36a3f44dc72aa06e450f76064c5d946f9f
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:c48219cbb63b0a9dcf5b1832e8036c7d5405b4308825bff814ee5647227d0009
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:0496810cb70ee971c99c310be193be9a09c16a77130a53c3519b1c3bb65efe90
+      AGENTS_SERVING_BUILD_COMMIT: 835952ccf1bb20f882f13ee0ad58f5dd4bd2341b
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:0496810cb70ee971c99c310be193be9a09c16a77130a53c3519b1c3bb65efe90
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-c0c3bc36a3f44dc72aa06e450f76064c5d946f9f-run-49026533235
-    digest: sha256:6d4954bca780bb324fa23cc7341bbbfc4a6b4b6603cb40598a45c02c9b23db8a
+    tag: kargo-sha-835952ccf1bb20f882f13ee0ad58f5dd4bd2341b-run-49056323872
+    digest: sha256:3dd73625579be41a04a20081ff40248c6df3d8080ce53282548d0d0a99a59d45
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
@@ -48,6 +48,16 @@ memoryMcpGateway:
     name: bayn-research-writer-db
     key: fqdn-uri
   egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: atuin
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: atuin
+      ports:
+        - port: 8888
+          protocol: TCP
     - to:
         - podSelector:
             matchLabels:
@@ -187,8 +197,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-c0c3bc36a3f44dc72aa06e450f76064c5d946f9f-run-49026533235
-    digest: sha256:9b4c92c7a8f3787bd7d5ecaa4f721a8cbe5214f1360b85a0cce328d4b31dc272
+    tag: kargo-sha-835952ccf1bb20f882f13ee0ad58f5dd4bd2341b-run-49056323872
+    digest: sha256:4e96e4340888dc72e2f41d99c088f852686b4d18d5b9260b31391508503f5c7c
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -339,8 +349,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-c0c3bc36a3f44dc72aa06e450f76064c5d946f9f-run-49026533235
-    digest: sha256:85aa454d9e5187a0712435b7b6ca130d1556d4f6132add135e2e367a390ea91f
+    tag: kargo-sha-835952ccf1bb20f882f13ee0ad58f5dd4bd2341b-run-49056323872
+    digest: sha256:dd5db3583004ed3eb755a8f0b42eaf553fdf91cda058050cd3eb2dd8f772de91
   autoscaling:
     enabled: false
   resources:
@@ -374,7 +384,7 @@ readinessProbe:
 controller:
   admissionPolicy:
     secrets:
-      blocked: [agents-db-app, auto-ontology-mcp-token, bayn-research-writer-db]
+      blocked: [agents-db-app, atuin-shared, auto-ontology-mcp-token, bayn-research-writer-db]
   defaultWorkload:
     nodeSelector: {}
     tolerations:
@@ -507,6 +517,7 @@ grpc:
 env:
   vars:
     AGENTS_GRPC_ENABLED: "true"
+    AGENTS_ATUIN_ENABLED: "true"
     AGENTS_GRPC_HOST: 0.0.0.0
     AGENTS_GRPC_PORT: "50051"
     AGENTS_GITHUB_REPOS_ALLOWED: proompteng/lab

@@ -134,9 +134,13 @@ test('wires encrypted-only bayn-research-writer-db and ca.crt projection only to
   })
   expect(env.PGSSLROOTCERT).toBeUndefined()
   expect(container?.volumeMounts).toEqual([
+    { name: 'atuin', mountPath: '/var/lib/atuin' },
+    { name: 'atuin-account', mountPath: '/var/run/secrets/atuin-account', readOnly: true },
     { name: 'bayn-research-writer-ca', mountPath: researchWriterCaMount, readOnly: true },
   ])
   expect(pod?.volumes).toEqual([
+    { name: 'atuin', emptyDir: { sizeLimit: '1Gi' } },
+    { name: 'atuin-account', secret: { secretName: 'atuin-shared', defaultMode: 288 } },
     {
       name: 'bayn-research-writer-ca',
       secret: {
@@ -192,6 +196,7 @@ test('wires encrypted-only bayn-research-writer-db and ca.crt projection only to
     (entry) => entry.name === 'AGENTS_CONTROLLER_BLOCKED_SECRETS',
   )?.value
   expect(JSON.parse(blockedEnv ?? '[]')).toContain(researchWriterSecret)
+  expect(JSON.parse(blockedEnv ?? '[]')).toContain('atuin-shared')
 })
 
 test('enforces primary-only TCP 5432 access to bayn-db exclusively for exact agents-memory-mcp-gateway labels', () => {

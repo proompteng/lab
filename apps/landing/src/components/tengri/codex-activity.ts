@@ -1,15 +1,23 @@
+import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import type { TengriCodexEventKind } from '@/lib/tengri/types'
 import { codexOutputImagePaths, type CodexImageGeneration } from '@/lib/tengri/codex-images'
 import { parseAgentRunView } from '@/lib/tengri/agent-runs'
 
 export function groupCodexActivity<
-  T extends { id: string; kind: TengriCodexEventKind; text?: string; imageGeneration?: CodexImageGeneration },
+  T extends {
+    id: string
+    kind: TengriCodexEventKind
+    text?: string
+    imageGeneration?: CodexImageGeneration
+    appPreview?: AppPreviewTarget | null
+  },
 >(items: readonly T[]) {
   const groups: { id: string; activity: boolean; items: T[] }[] = []
   for (const item of items) {
     const isTool = item.kind === 'tool-call' || item.kind === 'tool-output'
     const activity =
       !item.imageGeneration &&
+      !item.appPreview &&
       (item.kind === 'file-diff' ||
         (isTool &&
           !codexOutputImagePaths(item.text ?? '').length &&

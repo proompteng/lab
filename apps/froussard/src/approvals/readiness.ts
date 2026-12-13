@@ -52,7 +52,7 @@ export const readReadyApproval = async (options: ApprovalReadinessOptions): Prom
     return null
   }
 
-  if (!pull.headRef || !pull.headSha || !pull.baseRef) {
+  if (pull.number !== pullNumber || !pull.headRef || !pull.headSha || !pull.baseRef || !pull.baseSha) {
     logger.warn(
       { repository: repoFullName, pullNumber, deliveryId },
       'ready approval blocked by missing pull request refs',
@@ -122,6 +122,7 @@ export const readReadyApproval = async (options: ApprovalReadinessOptions): Prom
           repositoryFullName: repoFullName,
           pullNumber,
           headSha: pull.headSha,
+          baseSha: pull.baseSha,
           body: approvalBody(pull.headSha),
         }
       : undefined

@@ -49,7 +49,7 @@ import { matchedCommittedDecisionFixture } from './matched-entry.test-support'
 import { SignalStudyFailure } from './signal-study'
 import { CycleState } from '../cycle/model'
 import { JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument, jevBehaviorHash } from '../jev/protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV46Document, jevBehaviorHash } from '../jev/protocol'
 import { IsoDateSchema } from '../schemas'
 import { makeInferenceExpenseSessionReport } from '../inference-cost-command'
 import { makeInferenceExpenseQuote } from '../inference-expense'
@@ -141,7 +141,9 @@ const fixture = (
   maximumHoldingMinutes: number = defaultJevProtocolDocument.maximumHoldingMinutes,
 ) => {
   const base = nativeJevFixture(JevPurpose.Entry, undefined, 'jev-native-test', {
-    ...defaultJevProtocolDocument,
+    ...(maximumHoldingMinutes === defaultJevProtocolDocument.maximumHoldingMinutes
+      ? defaultJevProtocolDocument
+      : retainedJevProtocolV46Document),
     maximumHoldingMinutes,
     horizonMinutes: maximumHoldingMinutes,
   })
