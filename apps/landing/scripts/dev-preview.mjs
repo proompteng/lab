@@ -91,6 +91,10 @@ async function fixture(req, res, path) {
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' })
       return res.end(history)
     }
+    if (examples && path === '/api/tengri') {
+      const result = examples.sampleFiles(data)
+      if (result) return json(res, { result })
+    }
     const catalog = {
       'codex-account': { authenticated: true, email: sampleUser.email, plan: 'local' },
       'codex-login-status': { active: false },

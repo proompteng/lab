@@ -69,6 +69,7 @@ import { cn } from '@/lib/utils'
 import { AppPreview, AppPreviewLink, describeElement, PreviewAttachment, type PreviewElement } from './app-preview'
 import { useAppDiscovery, useAppPreview } from './use-app-preview'
 import { PreviewPane } from './preview-pane'
+import { latestChanges } from './workspace-change-model'
 import { WorkspaceTools } from './workspace-tools'
 import { AgentSessionList } from './agent-session-list'
 import { CodexQuestionCard } from './codex-question-card'
@@ -97,6 +98,7 @@ import {
   codexEventDisplayText,
   codexEventActivityTitle,
   codexEventAppPreview,
+  codexEventFileChanges,
   codexEventStartsApp,
   codexEventOpensApp,
   codexEventImageGeneration,
@@ -196,6 +198,7 @@ async function waitForRunCompletion(agentId: string, runId: string, threadId: st
 type AgentChatProps = {
   desktopId: string
   side?: boolean
+  onOpenCode?: (path: string) => void
   onPreview?: ReturnType<typeof useAppPreview>['open']
   active: boolean
   agentId: string
@@ -217,6 +220,7 @@ function AgentChatView({
   agentId,
   desktopId,
   side = false,
+  onOpenCode,
   onPreview,
   previewGatewayOrigin,
   windowId,
@@ -1118,6 +1122,7 @@ function AgentChatView({
           activityTitle: codexEventActivityTitle(event),
           imageGeneration: codexEventImageGeneration(event),
           appPreview: codexEventAppPreview(event),
+          fileChanges: codexEventFileChanges(event),
           questionRequest: codexEventAsyncQuestionRequest(event),
         }))
         .filter(
@@ -1181,6 +1186,7 @@ function AgentChatView({
     [historyById, renderedEvents, restoredHistorySequence],
   )
 
+  const fileChanges = useMemo(() => latestChanges([...historyItems, ...renderedEvents]), [historyItems, renderedEvents])
   const questionItems = useMemo(
     () => [
       ...historyItems.map((item) => {
@@ -2526,6 +2532,8 @@ function AgentChatView({
       {!side && preview.mode !== 'closed' && (
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
           <WorkspaceTools
+            changes={fileChanges}
+            onOpenCode={onOpenCode}
             active={active}
             agentId={agentId}
             desktopId={desktopId}
