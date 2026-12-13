@@ -578,7 +578,7 @@ beforeAll(async () => {
     },
     findPreviewApps(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
-      callback(null, { ports: [5173], snapshot: 'a'.repeat(64) })
+      callback(null, { ports: [5173], snapshot: 'a'.repeat(64), path: '/menu' })
     },
     issuePreviewSession(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
@@ -1473,7 +1473,7 @@ describe('Tengri gRPC BFF transport', () => {
       new AbortController().signal,
     )
     expect(receivedRequest).toEqual(request)
-    expect(apps).toEqual({ ports: [5173], snapshot: 'a'.repeat(64) })
+    expect(apps).toEqual({ ports: [5173], snapshot: 'a'.repeat(64), path: '/menu' })
   })
   test('keeps the preview fragment separate from the guest proxy path', async () => {
     const request = {

@@ -150,14 +150,18 @@ func TestSnapshotOnlyUsesBoundedWorkspaceHTML(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "build.html"), content, 0600); err != nil {
 		t.Fatal(err)
 	}
-	key, err := persistPreview(root, 5173, "/workspace/build.html")
-	if err != nil || key != hash+"-5173" {
+	key, err := persistPreview(root, 5173, "/menu", "/workspace/build.html")
+	if err != nil {
 		t.Fatalf("persist: %s %v", key, err)
 	}
 	registry := filepath.Join(root, ".tengri-previews")
 	manifest, err := os.ReadFile(filepath.Join(registry, key+".json"))
-	if err != nil || string(manifest) != fmt.Sprintf(`{"port":5173,"snapshot":"%s"}`, hash) {
+	if err != nil || key != revisionForContent(manifest)+"-5173" || string(manifest) != fmt.Sprintf(`{"path":"/menu","port":5173,"snapshot":"%s"}`, hash) {
 		t.Fatalf("registration: %q %v", manifest, err)
+	}
+	other, err := persistPreview(root, 5173, "/cart", "/workspace/build.html")
+	if err != nil || key == other {
+		t.Fatal("distinct app routes cannot share a registration")
 	}
 	file, err := os.ReadFile(filepath.Join(registry, hash+".html"))
 	if err != nil || !bytes.Equal(content, file) {
@@ -167,14 +171,14 @@ func TestSnapshotOnlyUsesBoundedWorkspaceHTML(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/etc/secret.html", "/workspace/../outside.html", "/workspace/escape.html", "/workspace/.tengri/config.html", "/workspace/.env"} {
-		if _, err := persistPreview(root, 5173, path); err == nil {
+		if _, err := persistPreview(root, 5173, "/menu", path); err == nil {
 			t.Fatal("accepted invalid build: " + path)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(root, "build.html"), []byte("SECRET_KEY=hidden"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := persistPreview(root, 5173, "/workspace/build.html"); err == nil {
+	if _, err := persistPreview(root, 5173, "/menu", "/workspace/build.html"); err == nil {
 		t.Fatal("accepted non-HTML build")
 	}
 }

@@ -76,6 +76,7 @@ message FindPreviewAppsRequest {
 message PreviewApps {
   repeated uint32 ports = 1;
   string snapshot = 2;
+  string path = 3;
 }
 
 message IssueDesktopSessionRequest { string agent_id = 1; string window_id = 2; bool renewal = 3; }

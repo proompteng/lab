@@ -79,7 +79,7 @@ func showApp(arguments json.RawMessage) (map[string]any, error) {
 	if err := app.verify(); err != nil {
 		return nil, err
 	}
-	registration, err := savePreview(app.Port, app.Snapshot)
+	registration, err := savePreview(app.Port, app.Path, app.Snapshot)
 	if err != nil {
 		return nil, err
 	}

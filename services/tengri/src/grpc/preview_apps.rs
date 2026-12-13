@@ -3,7 +3,10 @@ use std::time::Duration;
 use http::{Method, StatusCode, header};
 use tonic::Status;
 
-use super::{GuestClient, GuestError, map_guest_error, validate_preview_port};
+use super::{
+    GuestClient, GuestError, map_guest_error, proto::PreviewApps, validate_preview_path,
+    validate_preview_port,
+};
 
 // Registration is scoped to a single conversation, including on an already
 // running guest without the preview MCP server. A registration may also point
@@ -14,10 +17,13 @@ use super::{GuestClient, GuestError, map_guest_error, validate_preview_port};
 struct Registration {
     port: u32,
     snapshot: Option<String>,
+    #[serde(default)]
+    path: String,
 }
 
-fn registration(bytes: &[u8]) -> Option<(u16, Option<String>)> {
-    if bytes.len() > 256 {
+fn registration(bytes: &[u8]) -> Option<(u16, String, Option<String>)> {
+    // The manifest can contain a JSON-escaped 4096-byte path.
+    if bytes.len() > 4096 * 6 + 256 {
         return None;
     }
     let registration: Registration = serde_json::from_slice(bytes).ok()?;
@@ -25,14 +31,21 @@ fn registration(bytes: &[u8]) -> Option<(u16, Option<String>)> {
     let snapshot = registration
         .snapshot
         .filter(|hash| crate::guest::is_file_revision(hash));
-    Some((port, snapshot))
+    let path = validate_preview_path(&registration.path).ok()?;
+    if path.contains('?')
+        || path.starts_with("/.tengri-previews/")
+        || (!registration.path.is_empty() && registration.path != path)
+    {
+        return None;
+    }
+    Some((port, path, snapshot))
 }
 
-pub(super) async fn find(
+pub(crate) async fn find(
     guest: &GuestClient,
     registration_id: &str,
     include_dev_servers: bool,
-) -> Result<(Vec<u32>, String), Status> {
+) -> Result<PreviewApps, Status> {
     if !registration_id.is_empty() {
         let file = format!("/workspace/.tengri-previews/{registration_id}.json");
         let registration = match guest.read_file(&file).await {
@@ -43,13 +56,23 @@ pub(super) async fn find(
             }) => None,
             Err(error) => return Err(map_guest_error(error)),
         };
-        if let Some((port, snapshot)) = registration {
-            if serves_html(guest, port).await? {
-                return Ok((vec![port.into()], String::new()));
+        if let Some((port, path, snapshot)) = registration {
+            if serves_html(guest, port, &path).await? {
+                return Ok(PreviewApps {
+                    ports: vec![port.into()],
+                    path,
+                    snapshot: String::new(),
+                });
             }
             if let Some(hash) = snapshot {
                 match guest.stat_file(&snapshot_file(&hash)).await {
-                    Ok(_) => return Ok((vec![port.into()], hash)),
+                    Ok(_) => {
+                        return Ok(PreviewApps {
+                            ports: vec![port.into()],
+                            path,
+                            snapshot: hash,
+                        });
+                    }
                     Err(GuestError::Api {
                         status: StatusCode::NOT_FOUND,
                         ..
@@ -62,21 +85,29 @@ pub(super) async fn find(
     // Only consult common launchers on an explicit Preview request, or after
     // a development server has started. A chat restore never probes them.
     if !include_dev_servers {
-        return Ok((vec![], String::new()));
+        return Ok(PreviewApps::default());
     }
     let results = futures::future::try_join_all([5173, 3000, 4173].map(|port| async move {
-        Ok::<_, Status>(serves_html(guest, port).await?.then_some(u32::from(port)))
+        Ok::<_, Status>(
+            serves_html(guest, port, "/")
+                .await?
+                .then_some(u32::from(port)),
+        )
     }))
     .await?;
-    Ok((results.into_iter().flatten().collect(), String::new()))
+    Ok(PreviewApps {
+        ports: results.into_iter().flatten().collect(),
+        path: "/".to_string(),
+        snapshot: String::new(),
+    })
 }
 
 pub(crate) fn snapshot_file(hash: &str) -> String {
     format!("/workspace/.tengri-previews/{hash}.html")
 }
 
-async fn serves_html(guest: &GuestClient, port: u16) -> Result<bool, Status> {
-    let uri = format!("/v1/preview/{port}/");
+async fn serves_html(guest: &GuestClient, port: u16, path: &str) -> Result<bool, Status> {
+    let uri = format!("/v1/preview/{port}{path}");
     let proof = guest.rpc.preview_headers(&Method::GET, &uri, &[]).await?;
     // The same signed guest transport as the gateway. No user cookies,
     // redirects, response bodies, or desktop credentials enter the app.
@@ -120,17 +151,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registration_is_only_a_non_reserved_port() {
-        assert_eq!(registration(br#"{"port":5173}"#), Some((5173, None)));
+    fn registration_requires_a_non_reserved_port_and_local_path() {
+        assert_eq!(
+            registration(br#"{"port":5173}"#),
+            Some((5173, "/".to_owned(), None))
+        );
         let hash = "e".repeat(64);
         let registered = format!(r#"{{"port":5173,"snapshot":"{hash}"}}"#);
         assert_eq!(
             registration(registered.as_bytes()),
-            Some((5173, Some(hash)))
+            Some((5173, "/".to_owned(), Some(hash)))
         );
         assert_eq!(
             registration(br#"{"port":5173,"snapshot":"../secret"}"#),
-            Some((5173, None))
+            Some((5173, "/".to_owned(), None))
         );
         for port in [0, 80, 8080, 8443, 13337, 13338, 13339, 65536] {
             assert_eq!(
@@ -138,15 +172,25 @@ mod tests {
                 None
             );
         }
+        assert_eq!(
+            registration(br#"{"port":5173,"path":"/menu/hot"}"#),
+            Some((5173, "/menu/hot".to_owned(), None))
+        );
         for input in [
-            r#"{"port":5173,"path":"/api"}"#,
+            r#"{"port":5173,"path":"/api?secret"}"#,
+            r#"{"port":5173,"path":"/_tengri/status"}"#,
+            r#"{"port":5173,"path":"http://outside"}"#,
+            r#"{"port":5173,"path":"//elsewhere/"}"#,
+            r#"{"port":5173,"path":"/a/../b"}"#,
+            r#"{"port":5173,"path":"/#foo"}"#,
+            r#"{"port":5173,"unknown":"/api"}"#,
             r#"{"port":"3000"}"#,
             "null",
         ] {
             assert_eq!(registration(input.as_bytes()), None);
         }
         assert_eq!(
-            registration(format!(r#"{{"port":5173}}{}"#, " ".repeat(300)).as_bytes()),
+            registration(format!(r#"{{"port":5173}}{}"#, " ".repeat(25_000)).as_bytes()),
             None
         );
     }

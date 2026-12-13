@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
-import { appPreviewPort, type AppPreviewTarget } from '@/lib/tengri/app-preview'
+import { appPreviewPath, appPreviewPort, type AppPreviewTarget } from '@/lib/tengri/app-preview'
 import { runTengriAction } from './client'
 
 type PreviewMode = 'closed' | 'chat' | 'split' | 'expanded'
@@ -103,7 +103,7 @@ export function useAppDiscovery({ active, agentId, registrationId, launch, previ
   const enabled = active && !preview.target && preview.mode !== 'chat'
   useEffect(() => {
     if (!enabled) return
-    const manual = request > seen.current.request && preview.visible
+    const manual = request > seen.current.request
     const starting = Boolean(launch && seen.current.launch !== launch)
     if (starting) dismissed.current = false
     if (dismissed.current || (!manual && !registrationId)) return
@@ -134,7 +134,7 @@ export function useAppDiscovery({ active, agentId, registrationId, launch, previ
       window.clearTimeout(timer)
       setPending(false)
     }
-  }, [agentId, registrationId, launch, enabled, request, preview.visible])
+  }, [agentId, registrationId, launch, enabled, request])
   return {
     apps,
     error,
@@ -155,7 +155,7 @@ export function useAppDiscovery({ active, agentId, registrationId, launch, previ
 }
 
 async function discover(agentId: string, registrationId: string, includeDevServers: boolean, signal: AbortSignal) {
-  const result = await runTengriAction<{ ports: number[]; snapshot: string }>(
+  const result = await runTengriAction<{ ports: number[]; snapshot: string; path?: string }>(
     {
       action: 'find-preview-apps',
       agentId,
@@ -164,9 +164,17 @@ async function discover(agentId: string, registrationId: string, includeDevServe
     },
     signal,
   )
+  const livePath = result.path || '/'
+  if (
+    livePath.length > 4096 ||
+    livePath.includes('?') ||
+    !appPreviewPath(livePath) ||
+    livePath.startsWith('/.tengri-previews/')
+  )
+    return []
   const path =
     result.ports.length === 1 && /^[0-9a-f]{64}$/.test(result.snapshot)
       ? '/.tengri-previews/' + result.snapshot + '.html'
-      : '/'
+      : livePath
   return result.ports.filter(appPreviewPort).map((port) => ({ port, path, fragment: '' }))
 }

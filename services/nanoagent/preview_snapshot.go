@@ -13,14 +13,14 @@ import (
 
 // Only an explicit HTML build is copied. The registry contains data, never
 // a shell command to be executed when a conversation is reopened.
-func savePreview(port int, path string) (string, error) {
+func savePreview(port int, appPath, path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
-	return persistPreview(workspacePath, port, path)
+	return persistPreview(workspacePath, port, appPath, path)
 }
 
-func persistPreview(root string, port int, path string) (string, error) {
+func persistPreview(root string, port int, appPath, path string) (string, error) {
 	if !strings.EqualFold(filepath.Ext(path), ".html") {
 		return "", errors.New("a saved preview requires a standalone .html build under /workspace")
 	}
@@ -47,11 +47,12 @@ func persistPreview(root string, port int, path string) (string, error) {
 	}
 	// The MCP server can outlive an individual turn. Resolve the registration
 	// through its structured tool result, never a process-wide thread ID.
-	key := snapshot.revision + "-" + strconv.Itoa(port)
-	manifest, err := json.Marshal(map[string]any{"port": port, "snapshot": snapshot.revision})
+	manifest, err := json.Marshal(map[string]any{"port": port, "path": appPath, "snapshot": snapshot.revision})
 	if err != nil {
 		return "", err
 	}
+	// Two routes may use the same single-page build on the same port.
+	key := revisionForContent(manifest) + "-" + strconv.Itoa(port)
 	if err := writePreviewFile(w, folder, key+".json", manifest); err != nil {
 		return "", err
 	}

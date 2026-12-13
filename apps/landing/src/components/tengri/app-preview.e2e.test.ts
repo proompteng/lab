@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page } from '@playwright/test'
-import { readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { agentMessage, codexHistory, codexParams, completedTurn } from './codex.fixture'
 import {
@@ -49,7 +50,7 @@ const appHtml =
 
 async function setup(
   page: Page,
-  discovery?: (includeDevServers: boolean) => { ports: number[]; snapshot?: string },
+  discovery?: (includeDevServers: boolean) => { ports: number[]; snapshot?: string; path?: string },
   html = appHtml,
 ) {
   await mockTengri(page, chat)
@@ -408,7 +409,11 @@ test('restores an app link from saved chat without opening a stale port', async 
 test('a real guest app keeps state through preview cookie rotation @vscode', async ({ page, request }) => {
   test.skip(process.env.TENGRI_EDITOR_BROWSER_FIXTURE !== '1', 'Requires the real preview gateway and guest')
   test.setTimeout(100_000)
-  const server = createServer((_req, res) => {
+  const server = createServer((req, res) => {
+    if (req.url !== '/demo' && req.url !== '/cart') {
+      res.writeHead(404).end()
+      return
+    }
     // Like Tengri itself, the nested app relies on an inline bootstrap.
     res.writeHead(200, {
       'content-type': 'text/html',
@@ -422,6 +427,22 @@ test('a real guest app keeps state through preview cookie rotation @vscode', asy
     if (!address || typeof address === 'string') throw new Error('Missing port')
     const gateway = 'http://127.0.0.1:18082/_test'
     await mockTengri(page, { ...chat, previewGatewayOrigin: 'https://gateway.tengri.localhost:3443' })
+    // The guest test home is disposable and shared with the fixture runner.
+    const home = process.env.TENGRI_EDITOR_TEST_HOME
+    if (!home) throw new Error('Missing guest fixture home')
+    const registry = home + '/workspace/.tengri-previews'
+    mkdirSync(registry, { recursive: true })
+    const registration = randomUUID()
+    writeFileSync(registry + '/' + registration + '.json', JSON.stringify({ port: address.port, path: '/demo' }))
+    let checkedDiscovery = false
+    await routeTengriAction(page, 'find-preview-apps', async (_action, route) => {
+      const response = await request.get(gateway + '/discover', { params: { registration } })
+      expect(response.ok()).toBeTruthy()
+      const result = await response.json()
+      if (!checkedDiscovery) expect(result).toEqual({ ports: [address.port], path: '/demo', snapshot: '' })
+      checkedDiscovery = true
+      await replyWithResult(route, result)
+    })
     let renewals = 0
     const origins = new Set<string>()
     let revoked = false
@@ -443,10 +464,9 @@ test('a real guest app keeps state through preview cookie rotation @vscode', asy
     await page.goto('/')
     const window = desktopWindow(page, 'Tengri')
     await expect(window.getByText(/menu is ready/)).toBeVisible()
-    await announce(page, {
-      ...previewItem,
-      result: { ...previewItem.result, structuredContent: { ...app, port: address.port } },
-    })
+    await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(
+      'localhost:' + address.port + '/demo',
+    )
     const frame = window.getByTitle('Live app preview').contentFrame()
     await frame.getByRole('button').click()
     await expect.poll(() => renewals, { timeout: 45_000 }).toBeGreaterThan(0)
@@ -478,7 +498,7 @@ test('restores a private registered app and reconnects its saved build to the li
   const checks: boolean[] = []
   const { window, frame, requests } = await setup(page, (include) => {
     checks.push(include)
-    return { ports: [5173], snapshot: live ? '' : digest }
+    return { ports: [5173], snapshot: live ? '' : digest, path: '/menu' }
   })
   await expect(frame.getByRole('heading')).toBeVisible()
   await expect(window.getByText('Saved preview', { exact: true })).toBeVisible()
@@ -488,7 +508,7 @@ test('restores a private registered app and reconnects its saved build to the li
   await exactButton(window, 'Check live app').click()
   await expect(window.getByText('Saved preview', { exact: true })).toHaveCount(0)
   await expect(frame.getByRole('button')).toBeVisible()
-  expect(requests[1]).toMatchObject({ port: 5173, path: '/' })
+  expect(requests[1]).toMatchObject({ port: 5173, path: '/menu' })
   expect(checks.every((include) => !include)).toBe(true)
 })
 
@@ -522,6 +542,28 @@ test('checks dev ports on launch and never derives an address from command argum
     rawJson: codexParams({ threadId: 'thread-1', turnId: 'turn-1', item: { ...item, status: 'completed' } }),
   })
   await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+})
+
+test('keeps choices visible after a launch automatically opens the pane', async ({ page }) => {
+  const probes: boolean[] = []
+  const { window, requests, frame } = await setup(page, (include) => {
+    probes.push(include)
+    return { ports: include ? [3000, 5173] : [] }
+  })
+  const item = { id: 'launch-two', type: 'commandExecution', command: 'bun run dev', status: 'inProgress' }
+  await emitCodexEvent(page, {
+    kind: 'tool-call',
+    method: 'item/started',
+    sequence: 2,
+    itemId: item.id,
+    rawJson: codexParams({ threadId: 'thread-1', turnId: 'turn-1', item }),
+  })
+  await expect(exactButton(window, 'Preview localhost:5173')).toBeVisible()
+  await window.getByRole('region', { name: 'App preview', exact: true }).focus()
+  await exactButton(window, 'Preview localhost:3000').click()
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(requests[0].port).toBe(3000)
+  expect(probes.at(-1)).toBe(true)
 })
 
 test('offers a choice for multiple confirmed servers and opens just the one chosen', async ({ page }) => {

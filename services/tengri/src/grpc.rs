@@ -1340,14 +1340,14 @@ impl MicroVmControlPlane for ControlPlane {
             validate_codex_id(&request.registration_id)?;
         }
         let (_, guest, access) = self.guest_access(&principal, &request.agent_id, "").await?;
-        let (ports, snapshot) = preview_apps::find(
+        let apps = preview_apps::find(
             &guest,
             &request.registration_id,
             request.include_dev_servers,
         )
         .await?;
         access.require().await?;
-        Ok(Response::new(proto::PreviewApps { ports, snapshot }))
+        Ok(Response::new(apps))
     }
 
     async fn issue_preview_session(

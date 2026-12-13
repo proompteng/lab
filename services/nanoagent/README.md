@@ -125,8 +125,8 @@ the page body. The desktop uses the port and path to obtain its own authenticate
 Supply `snapshot` with an absolute path to a self-contained HTML build under `/workspace` (up to 4 MiB) to save
 a private, content-addressed copy. The structured result includes its registration key. The desktop can restore
 it after a cold start. For guests predating the tool, write `{"port":5173}` to
-`/workspace/.tengri-previews/$CODEX_THREAD_ID.json` after starting a server. A registration may include a
-`snapshot` field containing the lowercase SHA-256 of `/workspace/.tengri-previews/<sha256>.html`. The controller
+`/workspace/.tengri-previews/$CODEX_THREAD_ID.json` after starting a server. A registration can include the verified app `path`
+(such as `/menu`, without query or fragment, default `/`) and a `snapshot` field containing the lowercase SHA-256 of `/workspace/.tengri-previews/<sha256>.html`. The controller
 checks file access separately and verifies the digest before serving a saved build on a leased origin.
 
 Use `inspect_app` with the port, optional path, viewport width and height, and a selector or x/y coordinates.
