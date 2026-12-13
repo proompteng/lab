@@ -13,6 +13,9 @@ import {
   UtcInstantSchema,
 } from '../schemas'
 import {
+  intradaySlotExitDeadline,
+  openingGapSlotStart,
+  openingRunnerSlotStart,
   planIntradayBreakeven,
   planIntradayExit,
   type DeterministicIntradayCandidate,
@@ -245,6 +248,7 @@ export const manageV48Positions = (
 export const manageV48HeldRiskWithoutContinuity = (
   book: V48Book,
   tape: IntradayTape,
+  prior: readonly IntradayTape[],
   quotes: ReadonlyMap<string, IntradayQuoteRow>,
   openMs: number,
   throughMinute: number,
@@ -263,15 +267,24 @@ export const manageV48HeldRiskWithoutContinuity = (
     if (fill > Date.parse(book.asOf) || fill < openMs) return reconcile
     const entryMinute = Math.floor((fill - openMs) / 60_000)
     if (entryMinute > throughMinute) return reconcile
-    const exitByMinute =
-      slot >= 22
-        ? 60
-        : slot >= 10
-          ? 119
-          : slot >= 4
-            ? Math.min(tape.minutes - 5, entryMinute + 45)
-            : Math.min(tape.minutes - 5, entryMinute + 60)
-    if (throughMinute + 1 >= Math.min(exitByMinute, tape.minutes - 5)) return close
+    const exitByMinute = intradaySlotExitDeadline({
+      slot,
+      symbol,
+      entryMinute,
+      sessionMinutes: tape.minutes,
+      prior,
+    })
+    if (exitByMinute === null || throughMinute + 1 >= Math.min(exitByMinute, tape.minutes - 5)) return close
+    if (slot >= openingRunnerSlotStart) {
+      const bars = tape.one[symbol] ?? []
+      if (entryMinute === 0 || bars[entryMinute - 1] == null) return close
+      if (slot < openingGapSlotStart) {
+        const firstPostFillMinute = Math.ceil((fill - openMs) / 60_000)
+        for (let m = firstPostFillMinute; m <= throughMinute; m++) {
+          if (bars[m] == null) return close
+        }
+      }
+    }
     if (!position.fullyFilled || !reconciled) return reconcile
     const quote = quotes.get(symbol)
     if (freshManagementQuote(quote, observedAt)) {

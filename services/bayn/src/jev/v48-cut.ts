@@ -242,6 +242,7 @@ export const prepareV48Cut = (
         const management = manageV48HeldRiskWithoutContinuity(
           book,
           tape,
+          prior.tapes,
           quotes,
           open,
           decisionMinute,

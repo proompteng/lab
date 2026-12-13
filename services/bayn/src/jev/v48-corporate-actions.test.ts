@@ -10,9 +10,9 @@ import { v48EquityMarketProfile as market } from './markets'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
 import type { V48CorporateActionEvent, V48CorporateActions } from './v48-corporate-actions'
 import { decodeV48Cut, prepareV48Cut, type V48Cut } from './v48-cut'
-import { v48InventoryHash } from './v48-management'
+import { v48InventoryHash, manageV48HeldRiskWithoutContinuity } from './v48-management'
 import { runPreparedV48Cut } from './v48-runtime'
-import { settleV48ShadowDay, v48Hash, type V48NativeSource, type V48ShadowDay } from './v48-source'
+import { settleV48ShadowDay, v48Hash, v48Tape, type V48NativeSource, type V48ShadowDay } from './v48-source'
 import {
   atCut,
   clientFor,
@@ -935,4 +935,318 @@ test('missing, incomplete, or unsupported corporate-action evidence never suppre
   }
   expect(market.universe.length).toBe(protocol.universe.length)
   expect(v48Hash(baseCa)).toMatch(/^[a-f0-9]{64}$/)
+})
+
+test('CA outages preserve authoritative slot deadlines across W8-2 (115 vs 119), W9-1, W81-01, W92-06, and working orders', () => {
+  const baseDays = shadowHistory()
+
+  const settleWithOpeningGaps = (gapByDayIndex: Readonly<Record<number, number>>) => {
+    const days: V48ShadowDay[] = []
+    for (let i = 0; i < 40; i++) {
+      const raw = priorSource(i)
+      const missingCount = gapByDayIndex[i] ?? 0
+      const patched =
+        missingCount === 0
+          ? raw
+          : {
+              ...raw,
+              one: {
+                ...raw.one,
+                AMD: raw.one['AMD']!.map((item, minute) => (minute >= 120 - missingCount ? null : item)),
+              },
+            }
+      days.push(Result.getOrThrow(settleV48ShadowDay(patched, days)))
+    }
+    return days
+  }
+
+  const heldCutAt = (
+    minute: number,
+    holding: {
+      readonly slot: number
+      readonly symbol: string
+      readonly entryMinute: number
+      readonly entryPriceMicros?: string
+      readonly stopPriceMicros?: string
+      readonly hedgeWeightBps?: number
+      readonly quotePrice?: number
+    },
+    caMode: 'verified' | 'null' | 'missing_coverage' | 'unsupported',
+  ): V48Cut => {
+    const cut = v48Cut(minute)
+    const baseCa = cut.source.corporateActions!
+    const { [holding.symbol]: _drop, ...missingCoverage } = baseCa.coverage
+    const corporateActions: V48CorporateActions | null =
+      caMode === 'verified'
+        ? baseCa
+        : caMode === 'null'
+          ? null
+          : caMode === 'missing_coverage'
+            ? { ...baseCa, coverage: missingCoverage }
+            : {
+                ...baseCa,
+                events: [
+                  {
+                    symbol: holding.symbol,
+                    session: cut.source.calendar.date,
+                    knownAt: `${cut.source.calendar.date}T12:00:00.000Z`,
+                    kind: 'unsupported',
+                    eventType: 'spinoff',
+                  },
+                ],
+              }
+    const quoteTemplate = cut.quotes[0]!
+    const quotePrice = holding.quotePrice ?? 101.5
+    const held = {
+      session: cut.source.calendar.date,
+      slot: holding.slot,
+      symbol: holding.symbol,
+      side: 'LONG' as const,
+      entryPriceMicros: holding.entryPriceMicros ?? '101300000',
+      filledAt: stamp(cut.source.calendar.regularOpenAt, holding.entryMinute, 2),
+      fullyFilled: true,
+      exitPending: false,
+      protection: {
+        brokerOrderId: 'stop-1',
+        clientOrderId: 'client-1',
+        stopPriceMicros: holding.stopPriceMicros ?? '100488000',
+        replaces: null,
+      },
+      weightBps: 500,
+      hedgeWeightBps: holding.hedgeWeightBps ?? 0,
+    }
+    return {
+      ...cut,
+      source: { ...cut.source, corporateActions },
+      quotes: [{ ...quoteTemplate, symbol: holding.symbol, bid_price: quotePrice, ask_price: quotePrice + 0.02 }],
+      book: {
+        ...cut.book,
+        held: [held],
+        expectedInventoryHash: v48InventoryHash({ held: [held], working: [] }),
+      },
+    }
+  }
+
+  const amdRunner = { slot: 12, symbol: 'AMD', entryMinute: 6 } as const
+  const degradedModes = ['null', 'missing_coverage', 'unsupported'] as const
+
+  // 1) W8-2 (slots 10..21) with 114..119 non-null opening bars in the last 14 prior sessions uses deadline 115.
+  // Check both ends of the 114..119 band and both ends of the 14-session lookback window (day 39 and day 26).
+  const oneMissingRecent = settleWithOpeningGaps({ 39: 1 }) // 119 non-null bars on newest prior session
+  const sixMissingOldestIn14 = settleWithOpeningGaps({ 26: 6 }) // 114 non-null bars on oldest session inside 14-day window
+  for (const shortCoverageDays of [oneMissingRecent, sixMissingOldestIn14]) {
+    const openingCandidate = replayIntradayCore(
+      v48Tape(v48Cut(5).source, 5),
+      shortCoverageDays.map((d) => d.tape),
+      5,
+      { requireReferenceLiquidation: false },
+    ).candidates.find((c) => c.slot === 12 && c.sleeve === 'W8-2')
+    expect(openingCandidate?.exitByMinute).toBe(115)
+
+    // Verified baseline: holds at minute 113, flattens at minute 114.
+    const verified113 = prepare(
+      heldCutAt(113, { ...amdRunner, stopPriceMicros: openingCandidate!.stopPriceMicros.toString() }, 'verified'),
+      undefined,
+      shortCoverageDays,
+    )
+    expect(verified113.document.management).toEqual([])
+    const verified114 = prepare(
+      heldCutAt(114, { ...amdRunner, stopPriceMicros: openingCandidate!.stopPriceMicros.toString() }, 'verified'),
+      undefined,
+      shortCoverageDays,
+    )
+    expect(verified114.document.status).toBe('manage')
+    expect(verified114.document.management).toEqual([{ slot: 12, symbol: 'AMD', action: 'flatten', closeHedge: false }])
+
+    // Degraded CA (null, incomplete coverage, unsupported): must NOT delay flatten from minute 114 to 118.
+    for (const mode of degradedModes) {
+      const at113 = prepare(heldCutAt(113, amdRunner, mode), undefined, shortCoverageDays)
+      expect(at113.document.status).toBe('manage')
+      expect(at113.document.batch).toBeNull()
+      expect(at113.document.management).toEqual([{ slot: 12, symbol: 'AMD', action: 'reconcile' }])
+
+      const at114 = prepare(heldCutAt(114, amdRunner, mode), undefined, shortCoverageDays)
+      expect(at114.document.status).toBe('manage')
+      expect(at114.document.batch).toBeNull()
+      expect(at114.document.management).toEqual([{ slot: 12, symbol: 'AMD', action: 'flatten', closeHedge: false }])
+    }
+  }
+
+  // 2) W8-2 with full 120/120 non-null opening bars across all 14 prior sessions preserves deadline 119
+  // (even when an older session outside the 14-session lookback, day 25, had missing opening bars).
+  const gapOutside14 = settleWithOpeningGaps({ 25: 6 })
+  for (const fullCoverageDays of [baseDays, gapOutside14]) {
+    const openingCandidate = replayIntradayCore(
+      v48Tape(v48Cut(5).source, 5),
+      fullCoverageDays.map((d) => d.tape),
+      5,
+      { requireReferenceLiquidation: false },
+    ).candidates.find((c) => c.slot === 12 && c.sleeve === 'W8-2')
+    expect(openingCandidate?.exitByMinute).toBe(119)
+
+    for (const mode of degradedModes) {
+      expect(prepare(heldCutAt(114, amdRunner, mode), undefined, fullCoverageDays).document.management).toEqual([
+        { slot: 12, symbol: 'AMD', action: 'reconcile' },
+      ])
+      expect(prepare(heldCutAt(117, amdRunner, mode), undefined, fullCoverageDays).document.management).toEqual([
+        { slot: 12, symbol: 'AMD', action: 'reconcile' },
+      ])
+      expect(prepare(heldCutAt(118, amdRunner, mode), undefined, fullCoverageDays).document.management).toEqual([
+        { slot: 12, symbol: 'AMD', action: 'flatten', closeHedge: false },
+      ])
+    }
+  }
+
+  // 3) W8-2 with fewer than 14 prior sessions fails safe to the earlier 115 deadline (flattens at minute 114).
+  const shortHistory = baseDays.slice(0, 13)
+  expect(prepare(heldCutAt(113, amdRunner, 'null'), undefined, shortHistory).document.management).toEqual([
+    { slot: 12, symbol: 'AMD', action: 'reconcile' },
+  ])
+  expect(prepare(heldCutAt(114, amdRunner, 'null'), undefined, shortHistory).document.management).toEqual([
+    { slot: 12, symbol: 'AMD', action: 'flatten', closeHedge: false },
+  ])
+
+  // 4) W8-2 missing post-fill 1m bar during CA outage still flattens immediately (matching planIntradayExit).
+  const healthyMid = heldCutAt(50, amdRunner, 'null')
+  expect(prepare(healthyMid, undefined, baseDays).document.management).toEqual([
+    { slot: 12, symbol: 'AMD', action: 'reconcile' },
+  ])
+  const missingPostFillBar: V48Cut = {
+    ...healthyMid,
+    source: {
+      ...healthyMid.source,
+      one: {
+        ...healthyMid.source.one,
+        AMD: healthyMid.source.one['AMD']!.map((item, minute) => (minute === 40 ? null : item)),
+      },
+    },
+  }
+  expect(prepare(missingPostFillBar, undefined, baseDays).document.management).toEqual([
+    { slot: 12, symbol: 'AMD', action: 'flatten', closeHedge: false },
+  ])
+
+  // 5) W9-1 (slots 22..33) deadline 60 with hedge preserved: minute 58 -> reconcile, minute 59 -> flatten + closeHedge.
+  const amdGap = { slot: 24, symbol: 'AMD', entryMinute: 2, hedgeWeightBps: 400 } as const
+  expect(prepare(heldCutAt(58, amdGap, 'null'), undefined, baseDays).document.management).toEqual([
+    { slot: 24, symbol: 'AMD', action: 'reconcile' },
+  ])
+  expect(prepare(heldCutAt(59, amdGap, 'null'), undefined, baseDays).document.management).toEqual([
+    { slot: 24, symbol: 'AMD', action: 'flatten', closeHedge: true },
+  ])
+  // Missing W9-1 decision bar (entryMinute - 1 = 1) also flattens immediately with hedge.
+  const gapCut30 = heldCutAt(30, amdGap, 'null')
+  const missingGapDecisionBar: V48Cut = {
+    ...gapCut30,
+    source: {
+      ...gapCut30.source,
+      one: {
+        ...gapCut30.source.one,
+        AMD: gapCut30.source.one['AMD']!.map((item, minute) => (minute === 1 ? null : item)),
+      },
+    },
+  }
+  expect(prepare(missingGapDecisionBar, undefined, baseDays).document.management).toEqual([
+    { slot: 24, symbol: 'AMD', action: 'flatten', closeHedge: true },
+  ])
+
+  // 6) Catch-up W81-01 (slots 0..3, +60m) and W92-06 (slots 4..9, +45m) boundaries + 5m bar alignment + early-close cap.
+  const tslaCore = {
+    slot: 2,
+    symbol: 'TSLA',
+    entryMinute: 15,
+    entryPriceMicros: '100000000',
+    stopPriceMicros: '99710000',
+    quotePrice: 100.1,
+  } as const
+  expect(prepare(heldCutAt(73, tslaCore, 'null'), undefined, baseDays).document.management).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'reconcile' },
+  ])
+  expect(prepare(heldCutAt(74, tslaCore, 'null'), undefined, baseDays).document.management).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  // Slightly late broker fill timestamp inside the minute-15 5m bar (entryMinute = 16) aligns to 15 (deadline 75, not 76).
+  expect(
+    prepare(heldCutAt(74, { ...tslaCore, entryMinute: 16 }, 'null'), undefined, baseDays).document.management,
+  ).toEqual([{ slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false }])
+
+  const shopSector = {
+    slot: 6,
+    symbol: 'SHOP',
+    entryMinute: 15,
+    entryPriceMicros: '100000000',
+    stopPriceMicros: '99710000',
+    quotePrice: 100.1,
+  } as const
+  expect(prepare(heldCutAt(58, shopSector, 'null'), undefined, baseDays).document.management).toEqual([
+    { slot: 6, symbol: 'SHOP', action: 'reconcile' },
+  ])
+  expect(prepare(heldCutAt(59, shopSector, 'null'), undefined, baseDays).document.management).toEqual([
+    { slot: 6, symbol: 'SHOP', action: 'flatten', closeHedge: false },
+  ])
+
+  // Early-close session flat cap (210 - 5 = 205): W92-06 filled at minute 170 (170 + 45 = 215 -> capped at 205).
+  const baseCut16 = v48Cut(16)
+  const baseTape = v48Tape(baseCut16.source, 16)
+  const openMs = Date.parse(baseCut16.source.calendar.regularOpenAt)
+  const lateSectorHeld = {
+    session: baseCut16.source.calendar.date,
+    slot: 6,
+    symbol: 'SHOP',
+    side: 'LONG' as const,
+    entryPriceMicros: '100000000',
+    filledAt: stamp(baseCut16.source.calendar.regularOpenAt, 170, 2),
+    fullyFilled: true,
+    exitPending: false,
+    protection: { brokerOrderId: 'stop-2', clientOrderId: 'client-2', stopPriceMicros: '99710000', replaces: null },
+    weightBps: 500,
+    hedgeWeightBps: 0,
+  }
+  const lateBook = {
+    ...baseCut16.book,
+    asOf: stamp(baseCut16.source.calendar.regularOpenAt, 205),
+    held: [lateSectorHeld],
+    working: [
+      { slot: 12, symbol: 'AMD', entryMinute: 204, weightBps: 500, hedgeWeightBps: 0 },
+      { slot: 24, symbol: 'AMD', entryMinute: 205, weightBps: 500, hedgeWeightBps: 500 },
+    ],
+    expectedInventoryHash: v48InventoryHash({
+      held: [lateSectorHeld],
+      working: [
+        { slot: 12, symbol: 'AMD', entryMinute: 204, weightBps: 500, hedgeWeightBps: 0 },
+        { slot: 24, symbol: 'AMD', entryMinute: 205, weightBps: 500, hedgeWeightBps: 500 },
+      ],
+    }),
+  }
+  expect(
+    manageV48HeldRiskWithoutContinuity(
+      lateBook,
+      baseTape,
+      baseDays.map((d) => d.tape),
+      new Map(),
+      openMs,
+      203,
+      stamp(baseCut16.source.calendar.regularOpenAt, 204),
+      true,
+    ),
+  ).toEqual([
+    { slot: 12, symbol: 'AMD', action: 'reconcile' },
+    { slot: 24, symbol: 'AMD', action: 'reconcile' },
+    { slot: 6, symbol: 'SHOP', action: 'reconcile' },
+  ])
+  expect(
+    manageV48HeldRiskWithoutContinuity(
+      lateBook,
+      baseTape,
+      baseDays.map((d) => d.tape),
+      new Map(),
+      openMs,
+      204,
+      stamp(baseCut16.source.calendar.regularOpenAt, 205),
+      true,
+    ),
+  ).toEqual([
+    { action: 'cancel', slot: 12, symbol: 'AMD', cancelHedge: false },
+    { slot: 24, symbol: 'AMD', action: 'reconcile' },
+    { slot: 6, symbol: 'SHOP', action: 'flatten', closeHedge: false },
+  ])
 })

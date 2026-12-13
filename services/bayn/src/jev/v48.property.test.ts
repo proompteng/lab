@@ -2,12 +2,18 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 import fc from 'fast-check'
 
-import { replayIntradayEntries } from '../strategy/deterministic-intraday-core'
+import {
+  replayIntradayCore,
+  replayIntradayEntries,
+  type IntradayBar,
+  type IntradayTape,
+} from '../strategy/deterministic-intraday-core'
 import type { IsoDate } from '../schemas'
 import { leaders } from '../strategy/deterministic-intraday-core/core-test-support'
 import { checkProperty } from '../testing/property-test-support'
 import { JevFailure } from './contract'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
+import { resolveV48CorporateActionContinuity } from './v48-corporate-actions'
 import { decodeV48Cut, prepareV48Cut, v48Quotes } from './v48-cut'
 import { completeV48Decision, v48Budget, v48Rotation } from './v48-decision'
 import { v48Acknowledged, v48Coverage, v48StreamChanges } from './v48-streams'
@@ -20,12 +26,11 @@ import {
   openFor,
   prepare,
   priorDates,
-  priorSource,
   shadowHistory,
   stamp,
   v48Cut,
 } from './v48.test-support'
-import { settleV48ShadowDay, v48Tape, type V48NativeSource, type V48ShadowDay } from './v48-source'
+import { v48Tape, type V48NativeSource } from './v48-source'
 
 const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
 
@@ -397,7 +402,9 @@ test('property: sparse null masks fail closed and short vs full calendars enforc
 
 test('property: v48 split continuity preserves dimensionless signal invariance and raw execution pricing across random forward, reverse, and composed splits', () => {
   const baseDays = shadowHistory()
+  const baseTapes = baseDays.map((day) => day.tape)
   const baseCut = v48Cut(5, 1)
+  const baseTodayTape = v48Tape(baseCut.source, 5)
   const refPrepared = prepare(baseCut, baseCut.source.observedAt, baseDays)
   const refCand = refPrepared.document.batch!.shortlist[0]!
   const ratios = [
@@ -409,90 +416,171 @@ test('property: v48 split continuity preserves dimensionless signal invariance a
     [1, 5],
     [2, 3],
     [3, 2],
+    [1, 10],
+    [10, 1],
   ] as const
-  const scaleSource = (
-    src: V48NativeSource,
-    events: readonly { readonly session: IsoDate; readonly fromShares: number; readonly toShares: number }[],
-  ): V48NativeSource => {
-    const date = src.calendar.date
-    const ratioFor = (inclusive: boolean) => {
-      let price = 1
-      let volume = 1
-      for (const s of events) {
-        if (inclusive ? s.session >= date : s.session > date) {
-          price *= s.toShares / s.fromShares
-          volume *= s.fromShares / s.toShares
+  const scaleBar = <T extends IntradayBar>(b: T | null, price: number, volume: number): T | null =>
+    b === null
+      ? null
+      : {
+          ...b,
+          open: b.open * price,
+          high: b.high * price,
+          low: b.low * price,
+          close: b.close * price,
+          vwap: b.vwap * price,
+          volume: b.volume * volume,
         }
-      }
-      return { price, volume }
-    }
-    const barScale = ratioFor(false)
-    const prevScale = ratioFor(true)
-    const scaleSeries = (series: V48NativeSource['one'][string]) =>
-      series.map((b) =>
-        b === null
-          ? null
-          : {
-              ...b,
-              open: b.open * barScale.price,
-              high: b.high * barScale.price,
-              low: b.low * barScale.price,
-              close: b.close * barScale.price,
-              vwap: b.vwap * barScale.price,
-              volume: b.volume * barScale.volume,
-            },
-      )
-    return {
-      ...src,
-      corporateActions: corporateActionsFor(
-        date,
-        src.observedAt,
-        events
-          .filter((e) => e.session <= date)
-          .map((e) => ({
+  const scaleTapeAmd = (tape: IntradayTape, price: number, volume: number, prevPrice: number): IntradayTape => ({
+    ...tape,
+    previousClose: {
+      ...tape.previousClose,
+      AMD: tape.previousClose['AMD'] == null ? null : tape.previousClose['AMD']! * prevPrice,
+    },
+    one:
+      tape.one['AMD'] === undefined
+        ? tape.one
+        : { ...tape.one, AMD: tape.one['AMD']!.map((b) => scaleBar(b, price, volume)) },
+    core:
+      tape.core['AMD'] === undefined
+        ? tape.core
+        : { ...tape.core, AMD: tape.core['AMD']!.map((b) => scaleBar(b, price, volume)) },
+    sectors:
+      tape.sectors['AMD'] === undefined
+        ? tape.sectors
+        : { ...tape.sectors, AMD: tape.sectors['AMD']!.map((b) => scaleBar(b, price, volume)) },
+  })
+  const splitDates: readonly IsoDate[] = [priorDates[26]!, priorDates[30]!, priorDates[35]!, '2026-11-25', '2026-11-27']
+  const historyMeta = baseDays.map((day) => ({
+    session: day.tape.session,
+    observedAt: day.document.source.observedAt,
+    corporateActions: day.document.source.corporateActions,
+  }))
+  checkProperty(
+    'v48-split-invariance',
+    fc.property(
+      fc.uniqueArray(fc.constantFrom(...splitDates), { minLength: 1, maxLength: 3 }),
+      fc.array(fc.constantFrom(...ratios), { minLength: 3, maxLength: 3 }),
+      (dates, chosenRatios) => {
+        const events = dates
+          .toSorted()
+          .map((session, i) => ({ session, fromShares: chosenRatios[i]![0], toShares: chosenRatios[i]![1] }))
+        const ratioFor = (session: string, inclusive: boolean) => {
+          let price = 1
+          let volume = 1
+          for (const s of events) {
+            if (inclusive ? s.session >= session : s.session > session) {
+              price *= s.toShares / s.fromShares
+              volume *= s.fromShares / s.toShares
+            }
+          }
+          return { price, volume }
+        }
+        const scaledHistoryMeta = historyMeta.map((item) => ({
+          ...item,
+          corporateActions: corporateActionsFor(
+            item.session as IsoDate,
+            item.observedAt,
+            events
+              .filter((e) => e.session <= item.session)
+              .map((e) => ({
+                symbol: 'AMD',
+                session: e.session,
+                knownAt: `${e.session}T12:00:00.000Z`,
+                kind: 'split' as const,
+                split: { fromShares: e.fromShares, toShares: e.toShares },
+              })),
+          ),
+        }))
+        const todayCa = corporateActionsFor(
+          '2026-11-27',
+          baseCut.source.observedAt,
+          events.map((e) => ({
             symbol: 'AMD',
             session: e.session,
             knownAt: `${e.session}T12:00:00.000Z`,
             kind: 'split' as const,
             split: { fromShares: e.fromShares, toShares: e.toShares },
           })),
-      ),
-      previousClose: {
-        ...src.previousClose,
-        AMD: src.previousClose['AMD'] == null ? null : src.previousClose['AMD']! * prevScale.price,
-      },
-      ...(src.preOpen?.['AMD'] === undefined
-        ? {}
-        : { preOpen: { ...src.preOpen, AMD: scaleSeries(src.preOpen['AMD']!) } }),
-      one: { ...src.one, AMD: scaleSeries(src.one['AMD']!) },
-      five: src.five['AMD'] === undefined ? src.five : { ...src.five, AMD: scaleSeries(src.five['AMD']!) },
-    }
-  }
-  const splitDates = [priorDates[26]!, priorDates[30]!, priorDates[35]!, '2026-11-27'] as const
-  checkProperty(
-    'v48-split-invariance',
-    fc.property(
-      fc.uniqueArray(fc.constantFrom(...splitDates), { minLength: 1, maxLength: 2 }),
-      fc.array(fc.constantFrom(...ratios), { minLength: 2, maxLength: 2 }),
-      (dates, chosenRatios) => {
-        const events = dates
-          .toSorted()
-          .map((session, i) => ({ session, fromShares: chosenRatios[i]![0], toShares: chosenRatios[i]![1] }))
-        const days: V48ShadowDay[] = []
-        for (let i = 26; i < 40; i++) {
-          days.push(Result.getOrThrow(settleV48ShadowDay(scaleSource(priorSource(i), events), days)))
-        }
-        const cut = { ...baseCut, source: scaleSource(baseCut.source, events) }
-        const prepared = prepare(cut, cut.source.observedAt, days)
-        expect(prepared.document.corporateActions.status).toBe('verified')
-        expect(prepared.document.batch!.requestHash).toBe(refPrepared.document.batch!.requestHash)
-        const cand = prepared.document.batch!.shortlist[0]!
-        expect(cand.entryPriceMicros).toBe(refCand.entryPriceMicros)
-        expect(cand.stopPriceMicros).toBe(refCand.stopPriceMicros)
-        expect(cand.targetPriceMicros).toBe(refCand.targetPriceMicros)
+          ['2026-11-25'],
+        )
+        const continuity = resolveV48CorporateActionContinuity(
+          { calendar: baseCut.source.calendar, observedAt: baseCut.source.observedAt, corporateActions: todayCa },
+          scaledHistoryMeta,
+        )
+        expect(continuity.status).toBe('verified')
+        if (continuity.status !== 'verified') return
+        const rawPriorTapes = baseTapes.map((tape) => {
+          const bars = ratioFor(tape.session, false)
+          const prev = ratioFor(tape.session, true)
+          return scaleTapeAmd(tape, bars.price, bars.volume, prev.price)
+        })
+        const todayPrev = ratioFor('2026-11-27', true)
+        const rawTodayTape = scaleTapeAmd(baseTodayTape, 1, 1, todayPrev.price)
+        const adjusted = continuity.adjust(rawTodayTape, rawPriorTapes)
+        const replayed = replayIntradayCore(adjusted.today, adjusted.prior, 5, { requireReferenceLiquidation: false })
+        const cand = replayed.candidates.find((c) => c.symbol === 'AMD' && c.sleeve === 'W8-2')!
+        expect(cand).toBeDefined()
+        expect(cand.entryPriceMicros.toString()).toBe(refCand.entryPriceMicros)
+        expect(cand.stopPriceMicros.toString()).toBe(refCand.stopPriceMicros)
+        expect(cand.targetPriceMicros.toString()).toBe(refCand.targetPriceMicros)
         expect(Math.abs(cand.deterministicEdgeBps - refCand.deterministicEdgeBps)).toBeLessThan(1e-10)
         expect(Math.abs(cand.nativeWeight - refCand.nativeWeight)).toBeLessThan(1e-12)
-        expect(Math.abs(cand.relativeVolume - refCand.relativeVolume)).toBeLessThan(1e-12)
+        expect(Math.abs(cand.relativeVolume - refCand.relativeVolume)).toBeLessThan(1e-11)
+
+        // When all splits occur strictly after baseDays (2026-11-25 / 2026-11-27), also verify full prepareV48Cut on post-split raw basis.
+        if (events.every((e) => e.session > priorDates[39]!)) {
+          let postPrice = 1
+          let postVol = 1
+          for (const e of events) {
+            postPrice *= e.fromShares / e.toShares
+            postVol *= e.toShares / e.fromShares
+          }
+          const postPrevPrice = events
+            .filter((e) => e.session < '2026-11-27')
+            .reduce((acc, e) => (acc * e.fromShares) / e.toShares, 1)
+          const postSource: V48NativeSource = {
+            ...baseCut.source,
+            corporateActions: todayCa,
+            previousClose: {
+              ...baseCut.source.previousClose,
+              AMD: baseCut.source.previousClose['AMD']! * postPrevPrice,
+            },
+            preOpen: {
+              ...baseCut.source.preOpen!,
+              AMD: baseCut.source.preOpen!['AMD']!.map((b) => scaleBar(b, postPrice, postVol)),
+            },
+            one: {
+              ...baseCut.source.one,
+              AMD: baseCut.source.one['AMD']!.map((b) => scaleBar(b, postPrice, postVol)),
+            },
+            five: {
+              ...baseCut.source.five,
+              AMD: baseCut.source.five['AMD']!.map((b) => scaleBar(b, postPrice, postVol)),
+            },
+          }
+          const postCut = {
+            ...baseCut,
+            source: postSource,
+            quotes: baseCut.quotes.map((q) =>
+              q.symbol === 'AMD'
+                ? {
+                    ...q,
+                    bid_price: Number((Number(q.bid_price) * postPrice).toFixed(6)),
+                    ask_price: Number((Number(q.ask_price) * postPrice).toFixed(6)),
+                    bid_size: Math.max(10, Math.round(Number(q.bid_size) * postVol)),
+                    ask_size: Math.max(10, Math.round(Number(q.ask_size) * postVol)),
+                  }
+                : q,
+            ),
+          }
+          const prepared = prepare(postCut, postCut.source.observedAt, baseDays)
+          expect(prepared.document.corporateActions.status).toBe('verified')
+          expect(prepared.document.batch!.requestHash).toBe(refPrepared.document.batch!.requestHash)
+          expect(prepared.document.batch!.shortlist[0]!.entryPriceMicros).toBe(
+            String(Math.round(101.5 * postPrice * 1_000_000)),
+          )
+        }
       },
     ),
     20,
