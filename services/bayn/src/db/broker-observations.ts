@@ -1538,16 +1538,19 @@ export const makeBrokerObservationStore = (
         return { ...row, pending: false }
       }).pipe(withObservedStage('bayn.broker.observation.fence', { dependency: 'postgresql' })),
     )
+  const freshAvailableProjection = (snapshotHash: string, now: string) => sql`
+    ${availableProjection(null)}
+    AND snapshot_hash = ${snapshotHash}
+    AND observed_at <= ${now}::timestamptz
+    AND observed_at > ${now}::timestamptz - ${maximumAgeMs}::bigint * interval '1 millisecond'`
   const isReconciliationCurrent = (cut: BrokerObservationCut, version: BrokerStateVersion) =>
     run(
       Effect.gen(function* () {
         const now = yield* currentUtcInstant
         const [row] = yield* sql`
           SELECT EXISTS (SELECT 1 FROM broker_observations
-            WHERE ${availableProjection(null)}
-              AND generation = ${cut.generation} AND snapshot_hash = ${cut.snapshotHash}
-              AND observed_at <= ${now}::timestamptz
-              AND observed_at > ${now}::timestamptz - ${maximumAgeMs}::bigint * interval '1 millisecond'
+            WHERE ${freshAvailableProjection(cut.snapshotHash, now)}
+              AND generation = ${cut.generation}
               AND notification_fence_at IS NOT NULL
               AND financial_reconciliation_fence_at = notification_fence_at
               AND ${brokerReconciliationVersionMatches(sql, accountId, version, null)}
@@ -1568,10 +1571,7 @@ export const makeBrokerObservationStore = (
           SELECT
             EXISTS (
               SELECT 1 FROM broker_observations
-              WHERE ${availableProjection(null)}
-                AND snapshot_hash = ${snapshotHash}
-                AND observed_at <= ${now}::timestamptz
-                AND observed_at > ${now}::timestamptz - ${maximumAgeMs}::bigint * interval '1 millisecond'
+              WHERE ${freshAvailableProjection(snapshotHash, now)}
             ) AS available,
             ${activityCursorColumns()}
           FROM broker_activity_cursors
@@ -1583,6 +1583,30 @@ export const makeBrokerObservationStore = (
           brokerActivityCursorIsReady(row, sourceRevision) &&
           brokerActivitySessionEvidence(row) === activityEvidence
         )
+      }),
+    )
+  const isSourceNotificationCovered = (snapshotHash: string, eventId: string) =>
+    run(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT EXISTS (
+            SELECT 1 FROM broker_observations
+            WHERE ${freshAvailableProjection(snapshotHash, now)}
+              AND notification_fence_at IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM broker_source_events AS event
+                WHERE event.account_id = ${accountId}
+                  AND event.event_id = ${eventId}
+                  AND broker_observations.notification_fence_at >= event.recorded_at
+              )
+          ) AS covered
+        `.pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ covered: Schema.Boolean })]), strictParseOptions),
+          ),
+        )
+        return row.covered
       }),
     )
   const requireSettled = (pending: boolean) =>
@@ -1672,6 +1696,7 @@ export const makeBrokerObservationStore = (
     activityHandoffPending,
     isActivityHeartbeatCovered,
     isNotificationCovered,
+    isSourceNotificationCovered,
     isSessionBoundaryCovered,
     readNotification,
     readProtectionOrder,
