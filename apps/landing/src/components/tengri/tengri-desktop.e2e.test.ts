@@ -2822,16 +2822,25 @@ test('uses the current session to recover the accepted run without another send'
   })
   await page.goto('/')
   const chat = desktopWindow(page, 'Tengri')
-  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Status unavailable')
+  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Reconnect to continue')
   await expect(chat.getByRole('status', { name: 'Agent activity' })).toHaveCount(0)
   const row = exactButton(chat, 'Conversation awaiting reconnect')
   await expect(row).toHaveAttribute('aria-description', 'Needs you')
   await expect(row.locator('..').locator('.animate-spin')).toHaveCount(0)
+  const composer = composerInput(chat)
+  await composer.fill('Keep this follow-up')
+  await expect(exactButton(chat, 'Steer turn')).toBeDisabled()
+  await composer.press('Enter')
+  await expect(composer).toHaveValue('Keep this follow-up')
+  await expect(exactButton(chat, 'Stop response')).toBeEnabled()
   await exactButton(chat, 'Reconnect').click()
   await expect.poll(() => mock.calls('recover-run').length).toBe(1)
   const recovery = mock.calls('recover-run')[0]
   expect(recovery).toMatchObject({ runId: run.runId, agentId: run.agentId })
   expect(recovery?.operationId).toMatch(/^[a-f0-9-]{36}$/)
+  await expect(exactButton(chat, 'Steer turn')).toBeEnabled()
+  await expect(composer).toHaveValue('Keep this follow-up')
+  expect(mock.calls('steer-turn')).toHaveLength(0)
   expect(mock.calls('send-turn')).toHaveLength(0)
 })
 
@@ -3309,6 +3318,63 @@ test('reconciles paginated item snapshots while keeping the transcript compact a
   await page.mouse.move(0, 0)
   await expect.soft(tengri).toHaveScreenshot('tengri-compact-chat-narrow.png')
 })
+
+for (const covered of [true, false]) {
+  test(`repairs oversized desktop events when the next gap is ${covered ? 'covered' : 'still missing'}`, async ({
+    page,
+  }) => {
+    const options = {
+      savedThread: 'thread-large',
+      holdReplayResume: true,
+      resumeThreadRawJson: codexHistory([runningTurn('turn-large')]),
+      resumeThreadEventSequence: 20,
+    }
+    const mock = await visitDesktop(page, options)
+    const chat = desktopWindow(page, 'Tengri')
+    const composer = composerInput(chat)
+    await composer.fill('Keep my draft')
+    const initial = mock.getResumeThreadResponseCount()
+    const omitted = codexEvent({
+      sequence: 15,
+      kind: 'warning',
+      method: 'tengri/eventOmitted',
+      threadId: '',
+      turnId: '',
+      text: 'Codex event exceeded the bounded desktop replay limit and was omitted',
+      rawJson: codexParams({ originalMethod: 'item/completed', bytes: 3_000_000 }),
+    })
+    await emitCodexEvent(page, omitted)
+    await afterPaint(page)
+    await expect(chat.getByText(omitted.text)).toHaveCount(0)
+    expect(mock.getResumeThreadResponseCount()).toBe(initial)
+    await emitCodexEvent(page, { ...omitted, sequence: 21 })
+    await mock.waitForHeldResume()
+    options.resumeThreadEventSequence = 21
+    await emitCodexEvents(page, [
+      { ...omitted, sequence: 22 },
+      { ...omitted, sequence: 23 },
+    ])
+    const restore = () => {
+      options.resumeThreadEventSequence = 23
+      options.resumeThreadRawJson = codexHistory([
+        runningTurn('turn-large', [agentMessage('msg', 'Recovered response')]),
+      ])
+    }
+    if (covered) restore()
+    else
+      await routeTengriAction(page, 'resume-thread', async (_, route) => {
+        restore()
+        await route.fallback()
+      })
+    mock.releaseHeldResume()
+    await expect(chat.getByText('Recovered response', { exact: true })).toHaveCount(1)
+    await expect(chat.getByText(omitted.text)).toHaveCount(0)
+    await expect(composer).toHaveValue('Keep my draft')
+    expect(mock.getResumeThreadResponseCount()).toBe(initial + (covered ? 1 : 2))
+    expect(mock.calls('send-turn')).toHaveLength(0)
+    expect(mock.calls('steer-turn')).toHaveLength(0)
+  })
+}
 
 test('does not resurrect a turn completed while replay recovery is in flight', async ({ page }) => {
   const mock = await visitDesktop(page, {

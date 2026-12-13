@@ -54,7 +54,7 @@ async function setup(
   discovery?: (includeDevServers: boolean) => { ports: number[]; snapshot?: string; path?: string },
   html = appHtml,
 ) {
-  await mockTengri(page, chat)
+  const mock = await mockTengri(page, chat)
   if (discovery)
     await routeTengriAction(page, 'find-preview-apps', async (action, route) => {
       await replyWithResult(route, { snapshot: '', ...discovery(action.includeDevServers) })
@@ -112,7 +112,7 @@ async function setup(
   const window = desktopWindow(page, 'Tengri')
   await expect(composerInput(window)).toBeEnabled()
   await expect(window.getByText(/menu is ready/)).toBeVisible()
-  return { window, requests, revoked, frame: window.getByTitle('Live app preview').contentFrame() }
+  return { window, requests, revoked, mock, frame: window.getByTitle('Live app preview').contentFrame() }
 }
 
 const publicationBuild = {
@@ -752,6 +752,24 @@ test('a real guest app keeps state through preview cookie rotation and publishes
   } finally {
     server.close()
   }
+})
+
+test('preserves a restored live preview while repairing a gap in chat history', async ({ page }) => {
+  const { window, frame, requests, mock } = await setup(page, () => ({ ports: [5173] }))
+  await frame.getByRole('button', { name: 'Add to cart' }).click()
+  const reads = mock.getResumeThreadResponseCount()
+  await emitCodexEvent(page, {
+    sequence: 12,
+    kind: 'warning',
+    method: 'tengri/eventOmitted',
+    threadId: '',
+    turnId: '',
+    rawJson: codexParams({ originalMethod: 'item/completed', bytes: 3_000_000 }),
+  })
+  await expect.poll(() => mock.getResumeThreadResponseCount()).toBe(reads + 1)
+  await expect(composerInput(window)).toBeEnabled()
+  await expect(frame.getByRole('button', { name: 'Added' })).toBeVisible()
+  expect(requests.filter((request) => !request.renewal)).toHaveLength(1)
 })
 
 test('restores a private registered app and reconnects its saved build to the live server', async ({ page }) => {
