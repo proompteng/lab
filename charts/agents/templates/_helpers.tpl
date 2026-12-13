@@ -268,3 +268,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "agents.memoryMcpName" -}}
 {{- printf "%s-memory-mcp-gateway" (include "agents.fullname" . | trunc 30 | trimSuffix "-") -}}
 {{- end -}}
+
+{{- define "agents.providerAdmissionName" -}}
+{{- printf "%s-provider-admission" (include "agents.fullname" . | trunc 45 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "agents.providerAdmissionSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "agents.providerAdmissionName" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{- define "agents.providerAdmissionNamespaces" -}}
+{{- $namespaces := .Values.providerAuthorization.webhook.namespaces | default (list) -}}
+{{- if or (not $namespaces) (eq (len $namespaces) 0) -}}
+{{- include "agents.controllerNamespaces" . -}}
+{{- else -}}
+{{- join "," $namespaces -}}
+{{- end -}}
+{{- end -}}

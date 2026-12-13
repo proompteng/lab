@@ -22,8 +22,18 @@ apiVersion: agents.proompteng.ai/v1alpha1
 kind: AgentProvider
 metadata:
   name: agy-ultra
+  annotations:
+    argocd.argoproj.io/sync-wave: '-4'
 spec:
   binary: /bin/bash
+  authorization:
+    mode: ofz
+    resourceId: agents/agy-ultra
+    account: personal-google-ai
+    allowSwarmDelegation: true
+    requireJobRuntime: true
+    protectedVolumes:
+      - agy-ultra-shared-session
   argsTemplate:
     - -ec
     - |
