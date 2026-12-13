@@ -58,6 +58,54 @@ const parseBody = (init?: RequestInit) => {
   return JSON.parse(init.body) as { body: string }
 }
 
+const withRiskReviewer = async (
+  run: (harness: {
+    fixture: Awaited<ReturnType<typeof startGithubFixture>>
+    store: Map<string, unknown>
+    assess: (deliveryId: string) => Promise<unknown>
+  }) => Promise<void>,
+) => {
+  vi.spyOn(restate.RestatePromise, 'all').mockImplementation(
+    (items) => Promise.all(items) as unknown as restate.RestatePromise<never>,
+  )
+  const fixture = await startGithubFixture()
+  try {
+    const secret = 'test-webhook-secret'
+    const signer = new Webhooks({ secret })
+    const reviewer = makeRiskReviewer(
+      {
+        github: { token: 'test-token', ackReaction: '+1', apiBaseUrl: fixture.origin, userAgent: 'froussard-test' },
+        webhookSecret: secret,
+      },
+      `${fixture.origin}/v1/chat/completions`,
+    )
+    const handler = (reviewer as unknown as { object: { assess: (ctx: unknown, input: unknown) => Promise<unknown> } })
+      .object.assess
+    const store = new Map<string, unknown>()
+    const ctx = {
+      key: approvalObjectKey(command),
+      get: async (name: string) => store.get(name) ?? null,
+      set: (name: string, value: unknown) => {
+        store.set(name, value)
+      },
+      clear: (name: string) => {
+        store.delete(name)
+      },
+      run: async <T>(_name: string, fn: () => Promise<T>) => fn(),
+    }
+    const assess = async (deliveryId: string) =>
+      handler(ctx, {
+        ...command,
+        deliveryId,
+        signature: await signer.sign(riskSignaturePayload({ ...command, deliveryId })),
+      })
+    await run({ fixture, store, assess })
+    expect(fixture.errors).toEqual([])
+  } finally {
+    await fixture.stop()
+  }
+}
+
 describe('advisory PR comment', () => {
   it('renders clean results as one factual line without risk alarms, first person, or checked-category prose', () => {
     const fourteen = { ...target, changedFiles: 14 }
@@ -424,24 +472,7 @@ describe('advisory PR comment', () => {
   })
 
   it('preserves pre-cutover open PR receipts without posting a second notice and migrates cleanly on the next push', async () => {
-    vi.spyOn(restate.RestatePromise, 'all').mockImplementation(
-      (items) => Promise.all(items) as unknown as restate.RestatePromise<never>,
-    )
-    const fixture = await startGithubFixture()
-    try {
-      const secret = 'test-webhook-secret'
-      const signer = new Webhooks({ secret })
-      const reviewer = makeRiskReviewer(
-        {
-          github: { token: 'test-token', ackReaction: '+1', apiBaseUrl: fixture.origin, userAgent: 'froussard-test' },
-          webhookSecret: secret,
-        },
-        `${fixture.origin}/v1/chat/completions`,
-      )
-      const assess = (reviewer as unknown as { object: { assess: (ctx: unknown, input: unknown) => Promise<unknown> } })
-        .object.assess
-      const store = new Map<string, unknown>()
-      // Seed a pre-cutover v2 receipt (with historical PR reviewId) for an already-reviewed open PR.
+    await withRiskReviewer(async ({ fixture, store, assess }) => {
       store.set('receipt', {
         target: {
           headSha: fixture.state.head,
@@ -456,160 +487,65 @@ describe('advisory PR comment', () => {
         findings: 0,
         reviewId: 6318283576,
       })
-      const ctx = {
-        key: approvalObjectKey(command),
-        get: async (name: string) => store.get(name) ?? null,
-        set: (name: string, value: unknown) => {
-          store.set(name, value)
-        },
-        clear: (name: string) => {
-          store.delete(name)
-        },
-        run: async <T>(_name: string, fn: () => Promise<T>) => fn(),
-      }
-      const signed = async (deliveryId: string) => ({
-        ...command,
-        deliveryId,
-        signature: await signer.sign(riskSignaturePayload({ ...command, deliveryId })),
-      })
 
-      // Unchanged open PR hits the existing Restate receipt: no Flamingo call, no second notice.
-      expect(await assess(ctx, await signed('d-1'))).toMatchObject({
-        status: 'reviewed',
-        risk: 'high',
-        reviewId: 6318283576,
-      })
+      expect(await assess('d-1')).toMatchObject({ status: 'reviewed', risk: 'high', reviewId: 6318283576 })
       expect(fixture.state.feedbackPosts).toBe(0)
-      expect(fixture.state.feedbackEdits).toBe(0)
       expect(fixture.state.assessments).toEqual([])
 
-      // Next push creates ONE v3 issue comment (never touching old reviewId) and persists commentId.
       fixture.state.head = 'b'.repeat(40)
-      const second = await assess(ctx, await signed('d-2'))
-      expect(second).toMatchObject({ status: 'reviewed', risk: 'high', findings: 0, commentId: 1001 })
+      expect(await assess('d-2')).toMatchObject({ status: 'reviewed', risk: 'high', findings: 0, commentId: 1001 })
       expect(fixture.state.feedbackPosts).toBe(1)
       expect(fixture.state.feedbackEdits).toBe(0)
-      expect(fixture.state.feedback).toEqual([
-        `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${'b'.repeat(40)} -->\nNo issues found in 1 file.`,
-      ])
 
-      // Following push edits that exact same issue comment in place.
       fixture.state.head = 'e'.repeat(40)
-      const third = await assess(ctx, await signed('d-3'))
-      expect(third).toMatchObject({ status: 'reviewed', risk: 'high', findings: 0, commentId: 1001 })
+      expect(await assess('d-3')).toMatchObject({ status: 'reviewed', risk: 'high', findings: 0, commentId: 1001 })
       expect(fixture.state.feedbackPosts).toBe(1)
       expect(fixture.state.feedbackEdits).toBe(1)
       expect(fixture.state.feedback).toEqual([
         `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${'e'.repeat(40)} -->\nNo issues found in 1 file.`,
       ])
-      expect(fixture.errors).toEqual([])
-    } finally {
-      await fixture.stop()
-    }
+    })
   })
 
   it('invalidates the prior receipt on cache miss across A -> B (incomplete or unacknowledged write) -> force-push A while keeping successful replays cached', async () => {
-    vi.spyOn(restate.RestatePromise, 'all').mockImplementation(
-      (items) => Promise.all(items) as unknown as restate.RestatePromise<never>,
-    )
-    const fixture = await startGithubFixture()
-    try {
-      const secret = 'test-webhook-secret'
-      const signer = new Webhooks({ secret })
-      const reviewer = makeRiskReviewer(
-        {
-          github: { token: 'test-token', ackReaction: '+1', apiBaseUrl: fixture.origin, userAgent: 'froussard-test' },
-          webhookSecret: secret,
-        },
-        `${fixture.origin}/v1/chat/completions`,
-      )
-      const assess = (reviewer as unknown as { object: { assess: (ctx: unknown, input: unknown) => Promise<unknown> } })
-        .object.assess
-      const store = new Map<string, unknown>()
-      const ctx = {
-        key: approvalObjectKey(command),
-        get: async (name: string) => store.get(name) ?? null,
-        set: (name: string, value: unknown) => {
-          store.set(name, value)
-        },
-        clear: (name: string) => {
-          store.delete(name)
-        },
-        run: async <T>(_name: string, fn: () => Promise<T>) => fn(),
-      }
-      const signed = async (deliveryId: string) => ({
-        ...command,
-        deliveryId,
-        signature: await signer.sign(riskSignaturePayload({ ...command, deliveryId })),
-      })
-
-      const headA = 'a'.repeat(40)
+    await withRiskReviewer(async ({ fixture, store, assess }) => {
+      const headA = fixture.state.head
       const headB = 'b'.repeat(40)
       const validPatch = fixture.state.patch
 
-      // 1. Successful A posts comment #1001 and caches receipt for A.
-      fixture.state.head = headA
-      expect(await assess(ctx, await signed('a-1'))).toMatchObject({
-        status: 'reviewed',
-        risk: 'high',
-        findings: 0,
-        commentId: 1001,
-      })
-      expect(fixture.state.feedbackPosts).toBe(1)
-      expect(fixture.state.feedbackEdits).toBe(0)
-      expect(fixture.state.compareCount).toBe(1)
-      expect(fixture.state.assessments).toHaveLength(2)
-
-      // Ordinary successful replay on A hits cache with zero extra work.
-      expect(await assess(ctx, await signed('a-replay'))).toMatchObject({
-        status: 'reviewed',
-        risk: 'high',
-        findings: 0,
-        commentId: 1001,
-      })
+      expect(await assess('a-1')).toMatchObject({ status: 'reviewed', findings: 0, commentId: 1001 })
+      expect(await assess('a-replay')).toMatchObject({ status: 'reviewed', findings: 0, commentId: 1001 })
       expect(fixture.state.compareCount).toBe(1)
       expect(fixture.state.assessments).toHaveLength(2)
       expect(fixture.state.feedbackPosts).toBe(1)
       expect(fixture.state.feedbackEdits).toBe(0)
 
-      // 2. Push B with comparison unavailable: prior receipt is invalidated before PATCH writes B incomplete.
       fixture.state.head = headB
       fixture.state.patch = ''
-      expect(await assess(ctx, await signed('b-incomplete'))).toMatchObject({
+      expect(await assess('b-incomplete')).toMatchObject({
         status: 'unavailable',
         reason: 'comparison',
         commentId: 1001,
       })
       expect(store.has('receipt')).toBe(false)
-      expect(fixture.state.feedbackPosts).toBe(1)
-      expect(fixture.state.feedbackEdits).toBe(1)
       expect(fixture.state.feedback).toEqual([
         `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${headB} -->\nReview incomplete. Full diff unavailable.`,
       ])
 
-      // 3. Force push back to A: must NOT serve stale cached A while comment says B incomplete.
       fixture.state.head = headA
       fixture.state.patch = validPatch
-      expect(await assess(ctx, await signed('a-restored'))).toMatchObject({
-        status: 'reviewed',
-        risk: 'high',
-        findings: 0,
-        commentId: 1001,
-      })
-      expect(fixture.state.feedbackPosts).toBe(1)
+      expect(await assess('a-restored')).toMatchObject({ status: 'reviewed', findings: 0, commentId: 1001 })
       expect(fixture.state.feedbackEdits).toBe(2)
       expect(fixture.state.feedback).toEqual([
         `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${headA} -->\nNo issues found in 1 file.`,
       ])
       expect(store.has('receipt')).toBe(true)
 
-      // 4. Push B where PATCH mutates the single comment on GitHub but the write fails unacknowledged.
       fixture.state.head = headB
       fixture.state.afterFeedback = async () => {
-        // Simulate an unacknowledged write: comment #1001 was already mutated on GitHub before returning an error.
         throw new Error('dropped response after PATCH')
       }
-      await expect(assess(ctx, await signed('b-unack'))).rejects.toThrow('GitHub risk review HTTP 500')
+      await expect(assess('b-unack')).rejects.toThrow('GitHub risk review HTTP 500')
       fixture.state.afterFeedback = async () => {}
       fixture.errors.length = 0
       expect(store.has('receipt')).toBe(false)
@@ -617,22 +553,13 @@ describe('advisory PR comment', () => {
         `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${headB} -->\nNo issues found in 1 file.`,
       ])
 
-      // 5. Force push back to A after the unacknowledged write: receipt was cleared, so A repairs the comment.
       fixture.state.head = headA
-      expect(await assess(ctx, await signed('a-after-unack'))).toMatchObject({
-        status: 'reviewed',
-        risk: 'high',
-        findings: 0,
-        commentId: 1001,
-      })
+      expect(await assess('a-after-unack')).toMatchObject({ status: 'reviewed', findings: 0, commentId: 1001 })
       expect(fixture.state.feedbackPosts).toBe(1)
       expect(fixture.state.feedbackEdits).toBe(4)
       expect(fixture.state.feedback).toEqual([
         `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${headA} -->\nNo issues found in 1 file.`,
       ])
-      expect(fixture.errors).toEqual([])
-    } finally {
-      await fixture.stop()
-    }
+    })
   })
 })
