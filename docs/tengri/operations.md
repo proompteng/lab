@@ -29,11 +29,17 @@ by [the service README](../../services/tengri/README.md) and [slot code](../../s
 The [KVM/TAP design](kvm-tap-design.md) records the acceptance contract. A source merge is not a live cutover.
 
 Each 8 GiB guest uses a 12 GiB host runner reservation, including charged disk/snapshot cache and VMM overhead.
-The former 9 GiB limit killed an awake runner with 2.1 GiB of file cache. Artifact-copy initialization has a separate
-3 GiB limit and a 2 GiB volume. The namespace admits 75 GiB of memory requests and 81 GiB of limits for six runners,
-supervisors, controllers and retained workers. Repeated unchanged lifecycle failures retain their condition transition
-time and wait for the
-controller's retry interval instead of creating another Kubernetes status event.
+The former 9 GiB limit killed an awake runner with 2.1 GiB of file cache. Under sustained buffered home-disk I/O,
+unbounded block-device page cache can still exhaust the 12 GiB cgroup limit during `GFP_NOIO` allocations. On Linux,
+the runner monitors `/sys/fs/cgroup/memory.current` once per second in a non-overlapping background task outside the
+async lifecycle and readiness paths; when usage reaches 10 GiB (leaving 2 GiB for writeback bursts and VMM/kernel
+overhead), it advises `POSIX_FADV_DONTNEED` on only its own private home device (`/dev/tengri-private-home`). This
+sheds clean home-device pages without dropping global caches, changing privileges, or discarding dirty writes.
+Limitations: `POSIX_FADV_DONTNEED` does not evict dirty or writeback pages, anonymous RAM, or non-home file cache, so
+bursts whose non-clean usage still exceeds 12 GiB can still trigger a cgroup OOM. Artifact-copy initialization has a
+separate 3 GiB limit and a 2 GiB volume. The namespace admits 75 GiB of memory requests and 81 GiB of limits for six
+runners, supervisors, controllers and retained workers. Repeated unchanged lifecycle failures retain their condition
+transition time and wait for the controller's retry interval instead of creating another Kubernetes status event.
 
 Never drain, cordon, reboot, relabel, change scheduling on, or reconfigure shared nodes for this migration. Only the
 specifically approved Tengri Pods may be stopped. Leave global Kata RuntimeClasses/extensions and unrelated workloads
@@ -542,9 +548,12 @@ home, root disk, and accepted run records in place and discards unusable memory 
 processes, so it does not count as snapshot resume or prove that an interrupted Codex turn completed.
 
 A controller restart leaves existing slot Pods and owned homes intact. A sleeping runner can reopen its committed
-journal only with matching pins and identity. An active runner restart, missing Pod, partition, or incompatible snapshot
-fails closed and retains the claim/home. Fence only that affected old VMM and establish exclusive storage access before
-an explicitly authorized cold replacement. No node drain/reboot or age-based Lease stealing is allowed.
+journal only with matching pins and identity. An active runner restart (including after a runner cgroup OOM kills
+Firecracker and `tengri` while `Awake`), missing Pod, partition, or incompatible snapshot fails closed on every restart
+and retains the claim/home. Never trust an awake journal on restart, skip explicit fencing, or re-submit an accepted
+turn; fence only that affected old VMM, establish exclusive storage access, preserve the original MicroVM and home PVC
+UIDs, and recover only through an explicitly authorized retained-home cold replacement. No node drain/reboot or
+age-based Lease stealing is allowed.
 
 For stuck deletion, inspect the current slot binding, stop receipt, exact Pod UID, home UID, and remaining assets.
 Do not remove the finalizer or claim while VMM termination or writer exclusivity is unproven. Repair the owning source
