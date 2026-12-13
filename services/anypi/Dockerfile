@@ -103,6 +103,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY --from=deps /app/package.json ./package.json
 COPY --from=deps /app/tsconfig.base.json ./tsconfig.base.json
 COPY full/services/anypi ./services/anypi
+COPY full/packages/agent-contracts ./packages/agent-contracts
 COPY --from=deps /app/services/anypi/node_modules ./services/anypi/node_modules
 
 RUN mkdir -p /workspace /app/services/anypi \

@@ -139,6 +139,26 @@ async fn editor_browser_acceptance_fixture() {
             )
         }
     });
+    let discovery_state = state.clone();
+    let discover = get(move |Query(query): Query<HashMap<String, String>>| {
+        let state = discovery_state.clone();
+        async move {
+            let guest = state
+                .guests
+                .for_agent(
+                    "editor-fixture",
+                    None,
+                    crate::guest::authorization::GuestAuthority::fixture_authorization(),
+                )
+                .await
+                .unwrap();
+            let id = uuid::Uuid::parse_str(&query["registration"]).unwrap();
+            let apps = crate::grpc::preview_apps::find(&guest, &id.to_string(), false)
+                .await
+                .unwrap();
+            axum::Json(json!({"ports":apps.ports,"snapshot":apps.snapshot,"path":apps.path}))
+        }
+    });
     let files_state = state.clone();
     let files = get(move |Query(query): Query<HashMap<String, String>>| {
         let state = files_state.clone();
@@ -189,12 +209,76 @@ async fn editor_browser_acceptance_fixture() {
             StatusCode::NO_CONTENT
         }
     });
+    let publication_state = state.clone();
+    let publication = post(move |axum::Json(input): axum::Json<Value>| {
+        let state = publication_state.clone();
+        async move {
+            let principal = fixture_principal(crate::ofz::proto::Action::AppPublish);
+            let uid = &principal.context.workspace_uid;
+            let access = crate::authz::WorkspaceAuthorization::Fixture
+                .access(&principal, uid, &principal.context.runtime_epoch, "")
+                .unwrap();
+            let db = state.tickets.database();
+            let version = input["expectedVersion"].as_str().unwrap_or_default();
+            if input["action"] == "unpublish-app" {
+                crate::publications::unpublish(
+                    db,
+                    uid,
+                    &access,
+                    input["appKey"].as_str().unwrap(),
+                    version,
+                )
+                .await
+                .unwrap();
+                return axum::Json(Value::Null);
+            }
+            let guest = state
+                .guests
+                .for_agent(
+                    "editor-fixture",
+                    None,
+                    crate::guest::authorization::GuestAuthority::fixture_authorization(),
+                )
+                .await
+                .unwrap();
+            let registration = input["registrationId"].as_str().unwrap();
+            let port = input["port"].as_u64().unwrap().try_into().unwrap();
+            let build = crate::grpc::app_publications::prepared(&guest, registration, port)
+                .await
+                .unwrap()
+                .unwrap();
+            if input["action"] == "get-app-publications" {
+                let b = build.summary;
+                return axum::Json(
+                    json!({"prepared":{"name":b.name,"appKey":b.app_key,"files":b.files,"revision":b.revision,"sizeBytes":b.size_bytes},"published":[]}),
+                );
+            }
+            assert_eq!(input["action"], "publish-app");
+            assert_eq!(input["revision"], build.summary.revision);
+            let site = build.load(&guest).await.unwrap();
+            let published = crate::publications::publish(
+                db,
+                &state.preview_origin,
+                uid,
+                &access,
+                site,
+                version,
+            )
+            .await
+            .unwrap();
+            axum::Json(
+                json!({"appKey":published.app_key,"name":published.name,"revision":published.revision,"url":published.url,"version":published.version,"fileCount":published.file_count,"sizeBytes":published.size_bytes,"publishedAt":published.published_at}),
+            )
+        }
+    });
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let control = control_router(state.clone())
         .route("/_test/editor", issue)
         .route("/_test/app", app.merge(revoke(app_principal)))
         .route("/_test/browser", browser)
         .route("/_test/files", files)
+        .route("/_test/discover", discover)
+        .route("/_test/publication", publication)
         .route(
             "/_test/revoke",
             revoke(|| fixture_principal(crate::ofz::proto::Action::PreviewAccess)),

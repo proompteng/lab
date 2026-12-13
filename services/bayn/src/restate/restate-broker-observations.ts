@@ -29,6 +29,10 @@ const TickSchema = Schema.Struct({
   epoch: Schema.Int.check(Schema.isGreaterThan(0)),
   sequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
 })
+const FreshnessSchema = Schema.Union([
+  TickSchema,
+  Schema.Struct({ ...BindingSchema.fields, rejectedSnapshotHash: Sha256Schema }),
+])
 const PreviousOwnerSchema = Schema.Struct({
   ...TickSchema.fields,
   lastSnapshotHash: Schema.optionalKey(Sha256Schema),
@@ -79,7 +83,7 @@ export interface BrokerObservationRuntime {
   ) => Promise<ProtectionReleaseReference | undefined>
   readonly poll: (
     signal: AbortSignal,
-    reservation: { readonly captureId: string },
+    reservation: { readonly captureId: string; readonly handoff?: boolean },
   ) => Promise<{
     readonly poll: BrokerObservationPoll
     readonly startedAtMs: number
@@ -113,12 +117,13 @@ export const makeBaynBrokerObservations = (
     const stored = await ctx.get<unknown>(key)
     return stored === null ? null : decode(BrokerObservationOwnerStateSchema, stored)
   }
-  const matches = (state: State | null, tick: Tick): state is State =>
+  const matches = (state: State | null, request: typeof FreshnessSchema.Type): state is State =>
     state !== null &&
-    tick.sourceRevision === config.sourceRevision &&
+    request.sourceRevision === config.sourceRevision &&
     state.sourceRevision === config.sourceRevision &&
-    tick.epoch === state.epoch &&
-    tick.sequence === state.sequence
+    ('rejectedSnapshotHash' in request
+      ? request.rejectedSnapshotHash === state.lastSnapshotHash
+      : request.epoch === state.epoch && request.sequence === state.sequence)
   // Delay only controls delivery. Quota and snapshot deadlines remain journaled values.
   // SDK 1.16.5 encodes delay as invoke_time; core 7.0.2 excludes it from send replay equality.
   const schedule = (ctx: restate.ObjectContext, method: 'capture' | 'freshness', state: State, dueAt: number) =>
@@ -131,21 +136,26 @@ export const makeBaynBrokerObservations = (
       delay: { milliseconds: Math.max(0, dueAt - transportClock.currentTimeMillisUnsafe()) },
       idempotencyKey: `broker-observations:${method}:${state.sourceRevision}:${state.epoch}:${state.sequence}`,
     })
-  const sample = async (ctx: restate.ObjectContext, waitForQuota: boolean): Promise<BrokerObservationPoll> => {
+  const sample = async (
+    ctx: restate.ObjectContext,
+    reason: 'handoff' | 'activate' | 'refresh',
+  ): Promise<BrokerObservationPoll> => {
     const request = ctx.request()
+    let handoff = reason === 'handoff'
     while (true) {
       let sampled: Awaited<ReturnType<BrokerObservationRuntime['poll']>>
       try {
         sampled = await ctx.run(
           'capture and publish broker observation',
-          () => runtime.poll(request.attemptCompletedSignal, { captureId: request.id }),
+          () => runtime.poll(request.attemptCompletedSignal, { captureId: request.id, handoff }),
           { maxRetryAttempts: 0 },
         )
       } catch {
         ctx.console.warn('Broker observation capture failed before publication; the durable claim retains quota')
         return { _tag: 'Unavailable', nextPollNotBeforeMs: 0 }
       }
-      if (!waitForQuota || sampled.poll._tag !== 'QuotaWait') return sampled.poll
+      if (reason === 'refresh' || sampled.poll._tag !== 'QuotaWait') return sampled.poll
+      handoff = false
       await ctx.sleep({ milliseconds: Math.max(0, sampled.poll.nextPollNotBeforeMs - sampled.completedAtMs) })
     }
   }
@@ -337,7 +347,8 @@ export const makeBaynBrokerObservations = (
           // One-way handover of the previous owner; no old handler or polling implementation is retained.
           const storedPrevious = current === null ? await ctx.get<unknown>(previousKey) : null
           const previous = storedPrevious === null ? null : decode(PreviousOwnerSchema, storedPrevious)
-          if (current?.sourceRevision !== config.sourceRevision) {
+          const handoff = current?.sourceRevision !== config.sourceRevision
+          if (handoff) {
             const storedBudget = await ctx.get<unknown>(budgetKey)
             const nextPollNotBeforeMs = Math.max(
               current?.nextCaptureNotBeforeMs ?? 0,
@@ -359,7 +370,7 @@ export const makeBaynBrokerObservations = (
                 : (current?.epoch ?? previous?.epoch ?? 0) + 1,
             sequence: (current?.sequence ?? previous?.sequence ?? 0) + 1,
           }
-          const state = await publish(ctx, binding, await sample(ctx, true))
+          const state = await publish(ctx, binding, await sample(ctx, handoff ? 'handoff' : 'activate'))
           ctx.clear(previousKey)
           return state
         },
@@ -371,16 +382,17 @@ export const makeBaynBrokerObservations = (
           const tick = decode(TickSchema, candidate)
           const current = await read(ctx)
           if (!matches(current, tick) || !current.captureScheduled) return
-          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, await sample(ctx, false))
+          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, await sample(ctx, 'refresh'))
         },
       ),
       freshness: restate.handlers.object.exclusive(
         { ingressPrivate: true },
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
-          const tick = decode(TickSchema, candidate)
+          const request = decode(FreshnessSchema, candidate)
           const current = await read(ctx)
-          if (!matches(current, tick) || current.captureScheduled) return
+          // A rejected publication can bring forward only its own timer. Keep the quota and any in-flight capture.
+          if (!matches(current, request) || current.captureScheduled) return
           const state: State = { ...current, sequence: current.sequence + 1, captureScheduled: true }
           ctx.set(key, state)
           schedule(ctx, 'capture', state, Math.max(await ctx.date.now(), state.nextCaptureNotBeforeMs))

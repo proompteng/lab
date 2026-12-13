@@ -157,8 +157,10 @@ the feed's `DORVUD_SOURCE_REVISION` from the selected image. Use the
 Rollout order and acceptance:
 
 1. Verify successful immutable publication of all three images, matching source/run annotations, the selected Freight,
-   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. After the
-   controller registers, Argo starts the feed and activation hook in the same sync wave. If the hook stalls after
+   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. Bayn uses full
+   syncs so retries still wait for the wave -1 controller to register with Restate after its manifest matches Git.
+   With `ApplyOutOfSyncOnly`, a retry can skip that health check and pin the Job's activation to the old controller.
+   After registration, Argo starts the feed and activation hook in the same sync wave. If the hook stalls after
    binding broker ownership, the feed can still deliver to the new revision. Feed readiness does not prove activation.
 2. After the streaming endpoint registers, retire any obsolete broker polling invocations using the procedure below.
    A removed handler can hold the account object lock and block activation even though the replacement pod is healthy.
@@ -210,6 +212,12 @@ The single broker-feed process owns both trade updates and Activity SSE. Bayn mi
 source, projection and cursor records. Verify the promoted Bayn worker and broker-feed images name the same source
 revision, then verify the new worker owns broker observations before accepting its Activity receipts. The finite
 publication range and live heartbeat must both be accepted before the feed reports Activity readiness.
+
+During a PAPER revision change, a complete activity cursor gets up to 15 seconds (at most half the operation
+timeout) for the new feed to confirm its heartbeat before the first broker read. The wait holds no database
+transaction or broker claim. An absent or incomplete cursor uses the full history read immediately. Check
+`broker.activity_handoff_wait_ms` on the poll span, the fill-history request count and the time to exact
+reconciliation. An expired wait does not authorize use of the previous revision's feed.
 
 Verify one durable cursor across a feed restart, inclusive redelivery with unchanged source and projection identities,
 and canonical PostgreSQL and TigerBeetle reconciliation for the same PAPER account. Use the

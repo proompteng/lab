@@ -199,6 +199,22 @@ spec:
                     pod-security.kubernetes.io/warn: baseline
                 automation: manual
                 enabled: "true"
+              - name: atuin
+                path: argocd/applications/agents/atuin
+                namespace: atuin
+                targetRevision: kargo/agents
+                annotations:
+                  argocd.argoproj.io/sync-wave: "6"
+                  kargo.akuity.io/authorized-stage: agents-release:agents
+                managedNamespaceMetadata:
+                  labels:
+                    pod-security.kubernetes.io/enforce: restricted
+                    pod-security.kubernetes.io/audit: restricted
+                    pod-security.kubernetes.io/warn: restricted
+                  annotations:
+                    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+                automation: manual
+                enabled: "true"
               - name: agents-ci
                 path: argocd/applications/agents-ci
                 namespace: agents-ci
@@ -358,6 +374,14 @@ spec:
                   kargo.akuity.io/authorized-stage: bayn-release:bayn
                   argocd.argoproj.io/sync-wave: "7"
                   argocd.argoproj.io/compare-options: ServerSideDiff=true,IncludeMutationWebhook=true
+                # A retry must wait for Restate registration in wave -1 even when the controller
+                # already matches Git. ApplyOutOfSyncOnly skips that check but still runs the activation hook.
+                syncOptions:
+                  - CreateNamespace=true
+                  - ServerSideApply=true
+                  - RespectIgnoreDifferences=true
+                  - PruneLast=true
+                  - ClientSideApplyMigration=false
                 managedNamespaceMetadata:
                   labels:
                     external-secrets.proompteng.ai/enabled: "true"

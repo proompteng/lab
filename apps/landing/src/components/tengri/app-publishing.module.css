@@ -1,0 +1,297 @@
+.split,
+.manage,
+.panel button,
+.link,
+.header,
+.notice,
+.actions,
+.block h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.split {
+  gap: 0;
+  flex: none;
+  margin-inline: 3px;
+  background: rgb(255 255 255 / 8%);
+  color: var(--color-zinc-100);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 7%);
+  border-radius: 9px;
+}
+.split[data-ready] {
+  background: #f3f4f6;
+  color: #111215;
+}
+.split button,
+.manage,
+.panel button {
+  min-height: 32px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  justify-content: center;
+}
+.split button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 560;
+}
+.primary {
+  padding-inline: 10px 8px;
+}
+.more {
+  width: 27px;
+  position: relative;
+}
+.more::before {
+  position: absolute;
+  left: 0;
+  height: 15px;
+  width: 1px;
+  background: currentColor;
+  opacity: 0.16;
+  content: '';
+}
+.split svg,
+.manage svg,
+.panel svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+.split svg {
+  width: 14px;
+  height: 14px;
+}
+.split .more svg {
+  width: 12px;
+  height: 12px;
+}
+.dot {
+  flex: none;
+  border-radius: 50%;
+  height: 7px;
+  width: 7px;
+  background: #57d591;
+  box-shadow: 0 0 0 3px rgb(87 213 145 / 10%);
+}
+.manage {
+  background: rgb(255 255 255 / 8%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 8%);
+  padding: 8px 13px;
+  font-size: 13px;
+  color: var(--color-zinc-100);
+}
+.overlay,
+.panel {
+  position: fixed;
+}
+.overlay {
+  z-index: 4000;
+  inset: 0;
+  background: rgb(0 0 0 / 40%);
+  backdrop-filter: blur(4px);
+}
+.panel {
+  z-index: 4001;
+  width: min(408px, calc(100vw - 32px));
+  max-height: calc(100dvh - 60px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: rgb(31 32 36 / 97%);
+  box-shadow:
+    0 18px 70px rgb(0 0 0 / 48%),
+    inset 0 0 0 1px rgb(255 255 255 / 12%);
+  color: var(--color-zinc-100);
+  line-height: 1.45;
+  font-size: 13px;
+  padding: 18px;
+  border-radius: 21px;
+  outline: none;
+  overflow-wrap: anywhere;
+}
+.header {
+  justify-content: space-between;
+  margin: -4px -4px 6px 0;
+}
+.header h2 {
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  font-size: 17px;
+}
+.panel p,
+.block summary {
+  color: var(--color-zinc-300);
+}
+.panel .icon {
+  flex: none;
+  color: var(--color-zinc-300);
+  width: 32px;
+  height: 32px;
+}
+.block,
+.warning {
+  background: rgb(0 0 0 / 18%);
+  border-radius: 14px;
+  padding: 14px;
+  margin-top: 14px;
+  display: grid;
+  gap: 10px;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 7%);
+}
+.block h3 {
+  font-size: 14px;
+  font-weight: 550;
+}
+.block summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.block ul {
+  margin-top: 6px;
+  max-height: 130px;
+  overflow: auto;
+  font:
+    12px/1.6 var(--font-mono),
+    monospace;
+}
+.panel .commit {
+  background: var(--color-zinc-100);
+  color: #121316;
+  min-height: 36px;
+  margin-top: 3px;
+}
+.link {
+  gap: 4px;
+  justify-content: space-between;
+  border-radius: 9px;
+  background: rgb(255 255 255 / 6%);
+  padding: 3px 3px 3px 10px;
+}
+.link a {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+  color: #9bc8ff;
+  font-size: 12px;
+  user-select: text;
+}
+.link a span {
+  min-width: 0;
+  text-wrap: balance;
+  word-break: break-all;
+  line-height: 1.45;
+}
+.notice,
+.subheading {
+  margin-top: 16px;
+}
+.panel .notice {
+  color: #b2e9ce;
+}
+.subheading {
+  color: var(--color-zinc-300);
+  font-weight: 500;
+}
+.panel .danger,
+.warning {
+  color: #ffaca8;
+}
+.actions {
+  justify-content: flex-end;
+}
+.actions button,
+.block .danger,
+.warning button {
+  padding-inline: 10px;
+}
+.block > .danger {
+  justify-self: start;
+  margin-inline-start: -10px;
+}
+.split button:disabled,
+.manage:disabled,
+.panel button:disabled {
+  opacity: 0.6;
+}
+.split button:focus-visible,
+.manage:focus-visible,
+.panel :is(button, a, summary):focus-visible {
+  outline: 2px solid #8abfff;
+  outline-offset: 2px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .split button:hover:not(:disabled),
+  .panel button:hover:not(:disabled),
+  .manage:hover:not(:disabled) {
+    background-color: rgb(255 255 255 / 9%);
+  }
+  .split[data-ready] button:hover:not(:disabled) {
+    background-color: rgb(0 0 0 / 8%);
+  }
+  .panel .commit:hover:not(:disabled) {
+    background-color: #dddfe2;
+  }
+  .link a:hover {
+    text-decoration: underline;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .split button,
+  .manage,
+  .panel button {
+    transition:
+      background-color 140ms ease,
+      scale 120ms ease-out;
+  }
+  .split button:active:not(:disabled),
+  .manage:active:not(:disabled),
+  .panel button:active:not(:disabled) {
+    scale: 0.97;
+  }
+  .panel[data-state='open'] {
+    animation: appear 170ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-50% + 4px)) scale(0.98);
+  }
+}
+@media (pointer: coarse) {
+  .panel .icon,
+  .panel button,
+  .manage,
+  .split button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .split .more {
+    width: 44px;
+  }
+  .panel .icon {
+    height: 44px;
+  }
+}
+@container preview (width < 38rem) {
+  .primary svg {
+    display: none;
+  }
+}
+@container preview (width < 24rem) {
+  .split {
+    margin-inline: 0;
+  }
+  .primary {
+    padding-inline: 7px;
+  }
+}

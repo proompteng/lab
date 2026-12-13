@@ -338,6 +338,19 @@ export function codexEventActivityTitle(event: TengriCodexEvent) {
   return codexItemActivityTitle(record(record(parseRawEvent(event.rawJson).params).item))
 }
 
+// A recognized launch is only a signal to check the fixed development
+// ports. Neither arguments nor command output are ever used as an address.
+export function codexEventStartsApp(event: TengriCodexEvent) {
+  if (event.kind !== 'tool-call' || event.method !== 'item/started' || !event.threadId || !event.itemId) return false
+  const params = record(parseRawEvent(event.rawJson).params)
+  const item = record(params.item)
+  if (params.threadId !== event.threadId || item.id !== event.itemId || item.type !== 'commandExecution') return false
+  const command = commandText(item.command).slice(0, 4096)
+  return /(?:^|&&\s*|;\s*| -[lc]*c ['"])(?:[a-zA-Z_][\w]*=[\w./:-]+\s+)*(?:(?:npm|bun|yarn|pnpm)\s+(?:run\s+)?(?:--cwd\s+[\w./-]+\s+)?(?:dev(?::preview)?|preview|start)|(?:(?:npx|bunx)\s+)?(?:vite|next dev|astro dev))(?:\s|$|['"])/.test(
+    command,
+  )
+}
+
 export function codexEventAppPreview(event: TengriCodexEvent) {
   if (event.kind !== 'tool-output' || event.method !== 'item/completed' || !event.threadId) return null
   const params = record(parseRawEvent(event.rawJson).params)

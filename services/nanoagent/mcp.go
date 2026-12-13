@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 )
 
 type mcpEnvelope struct {
@@ -14,16 +15,16 @@ type mcpEnvelope struct {
 	Params  json.RawMessage `json:"params"`
 }
 
-// Each transport exposes exactly one tool. The local preview tool is never
-// advertised by the browser's HTTP endpoint.
-type singleToolMCP struct {
+// Dispatch only the tools explicitly registered for this transport. The
+// browser HTTP endpoint must never expose local preview tools.
+type mcpServer struct {
 	name, instructions string
-	tool               map[string]any
+	tools              []map[string]any
 }
 
-type mcpCall func(json.RawMessage) (map[string]any, error)
+type mcpCall func(string, json.RawMessage) (map[string]any, error)
 
-func (server singleToolMCP) run(input io.Reader, output io.Writer, maxBytes int, call mcpCall) error {
+func (server mcpServer) run(input io.Reader, output io.Writer, maxBytes int, call mcpCall) error {
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 4096), maxBytes)
 	encoder := json.NewEncoder(output)
@@ -42,7 +43,7 @@ func (server singleToolMCP) run(input io.Reader, output io.Writer, maxBytes int,
 	return scanner.Err()
 }
 
-func (server singleToolMCP) response(request mcpEnvelope, call mcpCall) map[string]any {
+func (server mcpServer) response(request mcpEnvelope, call mcpCall) map[string]any {
 	var result any
 	var failure error
 	switch request.Method {
@@ -56,17 +57,17 @@ func (server singleToolMCP) response(request mcpEnvelope, call mcpCall) map[stri
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": []any{server.tool}}
+		result = map[string]any{"tools": server.tools}
 	case "tools/call":
 		var parameters struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
-		if err := json.Unmarshal(request.Params, &parameters); err != nil || parameters.Name != server.tool["name"] {
+		if err := json.Unmarshal(request.Params, &parameters); err != nil || !slices.ContainsFunc(server.tools, func(tool map[string]any) bool { return parameters.Name == tool["name"] }) {
 			failure = errors.New("unknown MCP tool")
 			break
 		}
-		result, failure = call(parameters.Arguments)
+		result, failure = call(parameters.Name, parameters.Arguments)
 	default:
 		failure = errors.New("unsupported MCP method")
 	}

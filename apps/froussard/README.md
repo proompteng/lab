@@ -22,10 +22,74 @@ the shared cluster ingress. Both processes use the existing Froussard credential
 commands contain no GitHub credential. Restate request identity and a command HMAC
 restrict the worker to authenticated deliveries.
 
+## Risk reviews for proompteng/lab
+
+Froussard sends two independently signed commands to Restate for lab PRs
+when opened, reopened, marked ready, edited, pushed or sent for review. It
+waits for durable delivery acknowledgements. The same GitHub delivery ID
+deduplicates each command within its own PR object. Completion events,
+including submissions of GitHub reviews, only recheck approval.
+
+```mermaid
+flowchart TD
+  PR[GitHub PR change] --> F[Froussard webhook]
+  F -->|approve/send| A[FroussardApprovals]
+  Ready[Check, status or review event] --> A
+  A -->|Original requirements met| Approve[Tuslagch APPROVE]
+  F -->|assess/send| R[FroussardRiskReviews]
+  R --> Paths{Highest path risk}
+  Paths -->|Low| Report
+  Paths -->|Medium to critical| Model[Internal Flamingo]
+  Model -->|Verify findings and escalate if needed| Report[Tuslagch COMMENT]
+  R -->|Incomplete comparison or inference| Report
+```
+
+The two objects share a worker and run independently. The approval handler
+never waits for the model or consumes the review. The risk handler posts a
+GitHub review with `event: COMMENT` on the reviewed commit. It creates no
+inline threads, approval or change request. A clean review fits on one line.
+
+> **Medium risk.** I found no correctness issues in 5 files.
+
+Findings include a file, line number and short description. The review says
+when only paths were checked or the review failed. Retries update the same
+comment for that base and head.
+
+| Minimum risk | Examples                                           | Flamingo reviewers                       |
+| ------------ | -------------------------------------------------- | ---------------------------------------- |
+| Low          | Ordinary documentation and tests                   | None                                     |
+| Medium       | Application code and other unclassified files      | Correctness                              |
+| High         | Trading, migrations, infrastructure                | Correctness and reliability              |
+| Critical     | Permissions, credentials, capital, approval policy | Correctness, reliability and adversarial |
+
+The highest risk among old and new paths sets the minimum. The worker verifies
+file and line counts against the PR and sends numbered patches to the internal
+`qwen38-flash-next-flamingo` model. The model gets no GitHub credentials.
+If GitHub reports zero added and deleted lines and provides no text patch,
+the path still affects risk. The review names up to two such files and counts
+the rest. A missing patch for a file with changed lines makes the review incomplete.
+Reviewers may raise the level. A separate request checks proposed defects against
+the diff. GitHub receives sanitized locations and a fixed description of each
+confirmed defect type. The worker never publishes model-generated prose.
+
+Restate journals the comparison for replay. The cache records the latest
+completed review ID and its base, head, counts, model and policy. Bump the
+policy in `src/approvals/risk-review.ts` when changing the review rules.
+The worker runs up to three model requests concurrently, with a 60-second
+timeout per request and two attempts per review step. It packs whole files
+in batches of at most 192 KiB, with a 1 MiB total limit. Oversized or incomplete
+comparisons and unavailable inference produce an incomplete advisory. A later
+PR event can retry it. Look for `Advisory review published` or
+`Advisory review incomplete` in the worker logs.
+
+## Approval tests
+
 Run `bun run test:restate` with Docker available to test concurrent deliveries
 through two SDK processes, lost GitHub responses, SDK process crashes, an abrupt
 Restate restart, and readiness changes after draft creation. These tests use a
-real isolated Restate 1.8.1 server and a local GitHub fixture.
+real isolated Restate 1.8.1 server and local GitHub and Flamingo fixtures.
+
+## Runtime and telemetry
 
 Froussard uses Effect 4.1.4 for services, schemas, concurrency, and resource lifetimes. Its
 Agents client uses the same version. There is no Effect 3 adapter in the runtime.

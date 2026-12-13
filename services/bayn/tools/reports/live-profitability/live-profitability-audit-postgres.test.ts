@@ -358,7 +358,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
         if (statement.startsWith('WITH history')) return Effect.succeed(orders)
         if (statement.includes('SELECT observation_id::text AS id')) return Effect.succeed(controllerRefs)
         if (statement.startsWith('WITH projected')) {
-          const ids = values[0]
+          const ids = values.find((value) => Array.isArray(value))
           if (!Array.isArray(ids)) return Effect.die('Expected a bounded controller batch')
           expect(ids.length).toBe(ids[0] === '1' ? 512 : 1)
           return Effect.succeed(
@@ -367,6 +367,7 @@ test('measures timed and regular-close fills against separate benchmarks when a 
               .map((observation) => ({
                 ...receipt,
                 observation,
+                expectedSession: null,
                 inWindow: observation.id !== '513',
                 id: observation.id === '512' ? 'live-fixture:other' : receipt.id,
               })),
@@ -412,12 +413,11 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   })
 })
 
-test('readDecisionRefs excludes NO_TRADE shadow cycles unless falling back to one row for calendar discovery', async () => {
+const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
   const date = '2026-12-10'
-  const queries: string[] = []
   const sql = postgresQueryFixture(
     Object.assign(
-      (parts: TemplateStringsArray) => {
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const statement = parts.join('?').trimStart()
         queries.push(statement)
         if (statement.startsWith('SET ')) return Effect.succeed([])
@@ -431,12 +431,51 @@ test('readDecisionRefs excludes NO_TRADE shadow cycles unless falling back to on
           ])
         if (statement.startsWith('WITH cycles')) return Effect.succeed([])
         if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (statement.startsWith('WITH retained')) {
+          expect(values[3]).toEqual(['paper-fixture'])
+          return Effect.succeed(schedules.map((_, i) => ({ id: String(i), version: '1' })))
+        }
+        if (statement.startsWith('WITH projected')) {
+          expect(values[0]).toBe(date)
+          return Effect.succeed(
+            schedules.map((expectedSession, i) => ({
+              observation: { id: String(i), version: '1' },
+              id: null,
+              at: null,
+              expectedSession,
+              inWindow: false,
+              noAdmissibleCut: false,
+              closeMarketDataUnavailable: false,
+              closeWindowExpired: false,
+            })),
+          )
+        }
         return Effect.succeed([])
       },
       { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
     ),
   )
-  await Effect.runPromise(readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox))
+  return readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)
+}
+
+test('a prior schedule alone can expose a silent session and conflicting schedules fail the audit', async () => {
+  const expectedSession = {
+    date: '2026-12-10',
+    submissionOpenAt: '2026-12-10T14:30:00.000Z',
+    firstObservationAt: '2026-12-10T14:31:02.000Z',
+    submissionCutoffAt: '2026-12-10T20:55:00.000Z',
+  }
+  const evidence = Result.getOrThrow(decodeAuditInput(await Effect.runPromise(readQuietSession([], [expectedSession]))))
+  expect(evidence.sessions[0]).toMatchObject({ calendar: null, expectedSession, controller: [] })
+  expect(analyzeProfitability(evidence).sessions[0]?.alerts).toContain('NO_SESSION_CONTROLLER_PASSES')
+  const conflict = { ...expectedSession, submissionCutoffAt: '2026-12-10T17:55:00.000Z' }
+  const error = await Effect.runPromise(Effect.flip(readQuietSession([], [expectedSession, conflict])))
+  expect(error).toMatchObject({ _tag: 'AuditScopeError', message: 'Conflicting controller schedules for 2026-12-10' })
+})
+
+test('readDecisionRefs excludes NO_TRADE shadow cycles unless falling back to one row for calendar discovery', async () => {
+  const queries: string[] = []
+  await Effect.runPromise(readQuietSession(queries, []))
   const decisionRefQuery = queries.find((statement) => statement.startsWith('WITH cycles'))
   expect(decisionRefQuery).toBeDefined()
   expect(decisionRefQuery).toContain("WHERE c.state<>'NO_TRADE'")
