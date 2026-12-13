@@ -559,6 +559,428 @@ def test_failed_result_readback_never_publishes_partial_file(tmp_path, damage):
     assert not output.exists()
 
 
+def _compact_colab_fixture(tmp_path, monkeypatch, *, npz_bytes=120_000, script_body=None):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: "NVIDIA L4" if i == 0 else "")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    script = tmp_path / "compact_study.py"
+    script.write_text(
+        script_body
+        or """
+import json, sys
+from pathlib import Path
+import numpy as np
+with np.load(sys.argv[1], allow_pickle=False) as data:
+    total = int(data["x"][:16].sum())
+Path("freeze.json").write_text(json.dumps({"total": total}), encoding="utf-8")
+Path("intraday_receipt.json").write_text(json.dumps({"ok": True, "n": 3}), encoding="utf-8")
+Path("oos_returns.json").write_text(json.dumps({"returns": [0.001, -0.0005]}), encoding="utf-8")
+Path("empty.txt").write_bytes(b"")
+print('{"done": true}', end="")
+print("warn-line", file=sys.stderr, end="")
+""",
+        encoding="utf-8",
+    )
+    panel = tmp_path / "compact.npz"
+    np.savez_compressed(panel, x=np.random.default_rng(19).integers(0, 256, size=npz_bytes, dtype=np.uint8))
+    return _Colab(), script, [(panel, _sha(panel))]
+
+
+def test_colab_compact_job_and_multiple_small_outputs_use_two_exec_calls(tmp_path, monkeypatch):
+    from bayn_research.intraday.colab_intraday import _pack as pack_bundle
+
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch)
+    # Fixed ZIP timestamps make the bundle digest deterministic across pack invocations.
+    with tempfile.TemporaryFile() as b1, tempfile.TemporaryFile() as b2:
+        pack_bundle(b1, script, inputs)
+        pack_bundle(b2, script, inputs)
+        b1.seek(0)
+        b2.seek(0)
+        assert hashlib.file_digest(b1, "sha256").hexdigest() == hashlib.file_digest(b2, "sha256").hexdigest()
+
+    exec_cells = []
+
+    async def transport(name, args):
+        if name == "execute_code":
+            exec_cells.append(args["code"])
+        return await fake.call(name, args)
+
+    fetch = [
+        ("freeze.json", tmp_path / "out_freeze.json"),
+        ("intraday_receipt.json", tmp_path / "out_receipt.json"),
+        ("oos_returns.json", tmp_path / "out_returns.json"),
+        ("empty.txt", tmp_path / "out_empty.txt"),
+    ]
+    result = asyncio.run(run_colab(script, inputs, call=transport, fetch=fetch, sleep=fake.sleep))
+    assert len(exec_cells) == 2
+    assert "b64decode" in exec_cells[0] and "subprocess.run" not in exec_cells[0]
+    assert "subprocess.run" in exec_cells[1]
+    assert result["device"] == "NVIDIA L4"
+    assert result["stdout"] == '{"done": true}'
+    assert result["stderr"] == "warn-line"
+    assert result["files"] == {script.name: _sha(script), inputs[0][0].name: _sha(inputs[0][0])}
+    for remote_name, local_path in fetch:
+        assert local_path.is_file()
+        assert result["outputs"][remote_name] == _sha(local_path)
+    assert (tmp_path / "out_empty.txt").read_bytes() == b""
+    fake.assert_clean()
+
+
+def test_colab_mixed_outputs_inline_small_and_batch_remaining_pages(tmp_path, monkeypatch):
+    from bayn_research.intraday.colab_intraday import INLINE_STDOUT_BYTES
+
+    body = """
+import numpy as np
+from pathlib import Path
+rng = np.random.default_rng(23)
+Path("big.bin").write_bytes(rng.bytes(1_100_000))
+Path("a.json").write_bytes(b'{"a":1}' * 500)
+Path("b.json").write_bytes(b'{"b":2}' * 700)
+Path("c.json").write_bytes(b'{"c":3}' * 900)
+print("mixed-ok")
+"""
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, script_body=body)
+    compute_wire = []
+
+    async def transport(name, args):
+        reply = await fake.call(name, args)
+        if name == "execute_code" and "subprocess.run" in args["code"]:
+            compute_wire.append(len(reply["stdout"].encode("utf-8")) + len(reply["stderr"].encode("utf-8")))
+        return reply
+
+    fetch = [
+        ("big.bin", tmp_path / "got_big.bin"),
+        ("a.json", tmp_path / "got_a.json"),
+        ("b.json", tmp_path / "got_b.json"),
+        ("c.json", tmp_path / "got_c.json"),
+    ]
+    result = asyncio.run(run_colab(script, inputs, call=transport, fetch=fetch, sleep=fake.sleep))
+    exec_count = sum(1 for c in fake.calls if c == "execute_code")
+    assert exec_count == 4  # 1 upload+probe+verify, 1 compute+inline, 2 tail pages for big.bin
+    assert len(compute_wire) == 1 and compute_wire[0] <= INLINE_STDOUT_BYTES
+    assert result["stdout"] == "mixed-ok\n"
+    assert (tmp_path / "got_big.bin").stat().st_size == 1_100_000
+    assert (tmp_path / "got_a.json").read_bytes() == b'{"a":1}' * 500
+    for remote_name, local_path in fetch:
+        assert result["outputs"][remote_name] == _sha(local_path)
+    fake.assert_clean()
+
+
+def test_colab_chatty_stdout_respects_inline_budget_and_batches_remaining_outputs(tmp_path, monkeypatch):
+    from bayn_research.intraday.colab_intraday import INLINE_STDOUT_BYTES
+
+    body = """
+from pathlib import Path
+for i in range(3):
+    Path(f"o{i}.bin").write_bytes(bytes([65 + i]) * 25_000)
+print("L" * (650 * 1024), end="")
+"""
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, script_body=body)
+    compute_wire = []
+
+    async def transport(name, args):
+        reply = await fake.call(name, args)
+        if name == "execute_code" and "subprocess.run" in args["code"]:
+            compute_wire.append(len(reply["stdout"].encode("utf-8")) + len(reply["stderr"].encode("utf-8")))
+        return reply
+
+    fetch = [(f"o{i}.bin", tmp_path / f"got_o{i}.bin") for i in range(3)]
+    result = asyncio.run(run_colab(script, inputs, call=transport, fetch=fetch, sleep=fake.sleep))
+    exec_count = sum(1 for c in fake.calls if c == "execute_code")
+    assert exec_count == 3  # 1 upload+probe+verify, 1 compute+partial inline, 1 batched remainder
+    assert compute_wire[0] <= INLINE_STDOUT_BYTES
+    assert result["stdout"] == "L" * (650 * 1024)
+    for i, (remote_name, local_path) in enumerate(fetch):
+        assert local_path.read_bytes() == bytes([65 + i]) * 25_000
+        assert result["outputs"][remote_name] == _sha(local_path)
+    fake.assert_clean()
+
+
+@pytest.mark.parametrize("mode", ["corrupt_chunk", "tampered_remote_hash", "missing_device"])
+def test_colab_rejects_single_chunk_corrupt_or_mismatched_remote_hash_before_compute(tmp_path, monkeypatch, mode):
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch)
+    if mode == "missing_device":
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda _i: "   ")
+
+    async def transport(name, args):
+        if name == "execute_code" and "b64decode" in args["code"]:
+            if mode == "corrupt_chunk":
+                # Flip a character inside the Base64 literal while keeping valid Base64 length.
+                marker = "base64.b64decode('"
+                start = args["code"].index(marker) + len(marker)
+                flipped = "A" if args["code"][start] != "A" else "B"
+                args = {**args, "code": args["code"][:start] + flipped + args["code"][start + 1 :]}
+                return await fake.call(name, args)
+            reply = await fake.call(name, args)
+            if mode == "tampered_remote_hash":
+                data = json.loads(reply["stdout"])
+                data["files"][inputs[0][0].name] = "0" * 64
+                return {**reply, "stdout": json.dumps(data)}
+            return reply
+        return await fake.call(name, args)
+
+    expected = {
+        "corrupt_chunk": "ValueError",
+        "tampered_remote_hash": "colab_remote_digest_mismatch",
+        "missing_device": "colab_missing_device_proof",
+    }
+    dest = tmp_path / "never_written.json"
+    with pytest.raises(ColabFailure, match=expected[mode]):
+        asyncio.run(run_colab(script, inputs, call=transport, fetch=[("freeze.json", dest)], sleep=fake.sleep))
+    assert "process" not in fake.kernel
+    assert not dest.exists()
+    fake.assert_clean()
+
+
+def test_colab_single_chunk_payload_too_large_halves_and_splits_probe_and_verify(tmp_path, monkeypatch):
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=200_000)
+
+    async def transport(name, args):
+        if name == "execute_code" and len(args["code"]) > 250_000:
+            raise ColabFailure("colab_upstream_error", "HTTP 413 Payload Too Large")
+        return await fake.call(name, args)
+
+    dest = tmp_path / "split_freeze.json"
+    result = asyncio.run(run_colab(script, inputs, call=transport, fetch=[("freeze.json", dest)], sleep=fake.sleep))
+    assert result["chunk_bytes"] == 128 * 1024
+    assert result["device"] == "NVIDIA L4"
+    assert dest.is_file() and result["outputs"]["freeze.json"] == _sha(dest)
+    fake.assert_clean()
+
+
+def test_colab_exactly_once_compute_blocks_replay_and_interrupted_compute_publishes_nothing(tmp_path, monkeypatch):
+    # Subtest A: a broken transport that re-executes the compute cell after running must never run script twice.
+    counter_path = tmp_path / "run_counter.txt"
+    body = f"""
+from pathlib import Path
+p = Path({str(counter_path)!r})
+count = int(p.read_text()) if p.exists() else 0
+p.write_text(str(count + 1))
+Path("freeze.json").write_text('{{"ok": true}}', encoding="utf-8")
+print("once")
+"""
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, script_body=body)
+    compute_calls = 0
+
+    async def replaying_transport(name, args):
+        nonlocal compute_calls
+        if name == "execute_code" and "subprocess.run" in args["code"]:
+            compute_calls += 1
+            reply = await fake.call(name, args)
+            if compute_calls == 1:
+                raise ColabFailure("colab_upstream_error")
+            return reply
+        return await fake.call(name, args)
+
+    dest = tmp_path / "replay_freeze.json"
+    with pytest.raises(ColabFailure, match="RuntimeError"):
+        asyncio.run(
+            run_colab(script, inputs, call=replaying_transport, fetch=[("freeze.json", dest)], sleep=fake.sleep)
+        )
+    assert compute_calls == 2
+    assert counter_path.read_text() == "1"
+    assert not dest.exists()
+    fake.assert_clean()
+
+    # Subtest B: interrupted compute (CancelledError) publishes no local outputs and still completes cleanup.
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    fake2, script2, inputs2 = _compact_colab_fixture(sub_dir, monkeypatch)
+
+    async def cancelling_transport(name, args):
+        if name == "execute_code" and "subprocess.run" in args["code"]:
+            raise asyncio.CancelledError("interrupted mid-compute")
+        return await fake2.call(name, args)
+
+    dest2 = sub_dir / "cancelled_freeze.json"
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            run_colab(script2, inputs2, call=cancelling_transport, fetch=[("freeze.json", dest2)], sleep=fake2.sleep)
+        )
+    assert not dest2.exists()
+    fake2.assert_clean()
+
+
+@pytest.mark.parametrize("mode", ["missing", "symlink", "corrupt_inline_digest", "corrupt_batched_tail"])
+def test_colab_missing_symlink_or_corrupt_outputs_publish_no_local_files(tmp_path, monkeypatch, mode):
+    if mode == "missing":
+        body = 'from pathlib import Path\nPath("a.json").write_text("{}", encoding="utf-8")\n'
+        fetch_names = ("a.json", "missing.json")
+        match = "FileNotFoundError"
+    elif mode == "symlink":
+        body = (
+            'from pathlib import Path\nPath("a.json").write_text("{}", encoding="utf-8")\n'
+            'Path("link.json").symlink_to(Path("a.json"))\n'
+        )
+        fetch_names = ("a.json", "link.json")
+        match = "ValueError"
+    elif mode == "corrupt_inline_digest":
+        body = (
+            'from pathlib import Path\nPath("a.json").write_text("{}", encoding="utf-8")\n'
+            'Path("b.json").write_text("[1]", encoding="utf-8")\n'
+        )
+        fetch_names = ("a.json", "b.json")
+        match = "colab_download_digest"
+    else:
+        body = (
+            'from pathlib import Path\nPath("a.json").write_text("{}", encoding="utf-8")\n'
+            'Path("big.bin").write_bytes(b"z" * 800_000)\n'
+        )
+        fetch_names = ("a.json", "big.bin")
+        match = "colab_download_digest"
+
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, script_body=body)
+
+    async def transport(name, args):
+        if mode == "corrupt_batched_tail" and name == "execute_code" and "_chunks = []" in args["code"]:
+            (fake.kernel["root"] / "big.bin").write_bytes(b"q" * 800_000)
+        reply = await fake.call(name, args)
+        if mode == "corrupt_inline_digest" and name == "execute_code" and "subprocess.run" in args["code"]:
+            data = json.loads(reply["stdout"])
+            data["outputs"]["b.json"][1] = "f" * 64
+            return {**reply, "stdout": json.dumps(data)}
+        return reply
+
+    fetch = [(fname, tmp_path / f"pub_{fname}") for fname in fetch_names]
+    with pytest.raises(ColabFailure, match=match):
+        asyncio.run(run_colab(script, inputs, call=transport, fetch=fetch, sleep=fake.sleep))
+    for _, local_path in fetch:
+        assert not local_path.exists()
+    fake.assert_clean()
+
+
+def test_colab_download_halves_page_on_output_truncated_and_batches_multiple_files(tmp_path, monkeypatch):
+    from bayn_research.intraday.colab_intraday import _download_outputs
+
+    # 1. Direct _download_outputs batches multiple small files into 1 cell.
+    (tmp_path / "f1.json").write_bytes(b"1" * 10_000)
+    (tmp_path / "f2.json").write_bytes(b"2" * 20_000)
+    (tmp_path / "f3.json").write_bytes(b"3" * 30_000)
+    kernel = dict(root=tmp_path, base64=base64, json=json)
+    cells = []
+
+    async def direct_exec(code):
+        cells.append(code)
+        with redirect_stdout(stdout := io.StringIO()):
+            exec(code, kernel)
+        return {"stdout": stdout.getvalue()}
+
+    dests = [(f"f{i}.json", tmp_path / f"batched_f{i}.json") for i in (1, 2, 3)]
+    got = asyncio.run(_download_outputs(direct_exec, dests))
+    assert len(cells) == 1
+    for fname, dest in dests:
+        assert got[fname] == _sha(tmp_path / fname) == _sha(dest)
+
+    # 2. End-to-end run_colab recovers from outputTruncated during follow-up download by halving page_bytes.
+    sub = tmp_path / "trunc"
+    sub.mkdir()
+    body = 'from pathlib import Path\nPath("big.bin").write_bytes(bytes(range(256)) * 3200)\nprint("ok")\n'
+    fake, script, inputs = _compact_colab_fixture(sub, monkeypatch, script_body=body)
+    truncations = 0
+
+    async def truncating_transport(name, args):
+        nonlocal truncations
+        reply = await fake.call(name, args)
+        if name == "execute_code" and "_chunks = []" in args["code"] and len(reply.get("stdout", "")) > 200_000:
+            truncations += 1
+            return {"stdout": reply["stdout"][:1024], "stderr": "", "outputTruncated": True}
+        return reply
+
+    dest_big = sub / "got_big.bin"
+    result = asyncio.run(
+        run_colab(script, inputs, call=truncating_transport, fetch=[("big.bin", dest_big)], sleep=fake.sleep)
+    )
+    assert truncations >= 1
+    assert dest_big.read_bytes() == bytes(range(256)) * 3200
+    assert result["outputs"]["big.bin"] == _sha(dest_big)
+    fake.assert_clean()
+
+    # 3. Persistent outputTruncated at MIN_DOWNLOAD_BYTES fails closed with cleanup and no partial output.
+    sub2 = tmp_path / "trunc_floor"
+    sub2.mkdir()
+    fake2, script2, inputs2 = _compact_colab_fixture(sub2, monkeypatch, script_body=body)
+
+    async def always_trunc_transport(name, args):
+        reply = await fake2.call(name, args)
+        if name == "execute_code" and "_chunks = []" in args["code"]:
+            return {"stdout": "", "stderr": "", "outputTruncated": True}
+        return reply
+
+    dest_fail = sub2 / "never_big.bin"
+    with pytest.raises(ColabFailure, match="colab_output_truncated"):
+        asyncio.run(
+            run_colab(script2, inputs2, call=always_trunc_transport, fetch=[("big.bin", dest_fail)], sleep=fake2.sleep)
+        )
+    assert not dest_fail.exists()
+    fake2.assert_clean()
+
+
+def test_colab_compute_truncation_never_replays_and_publish_rolls_back_on_race(tmp_path, monkeypatch):
+    # 1. outputTruncated on compute raises colab_output_truncated without replaying compute or publishing files.
+    sub1 = tmp_path / "c_trunc"
+    sub1.mkdir()
+    counter = sub1 / "count.txt"
+    body = f"""
+from pathlib import Path
+p = Path({str(counter)!r})
+p.write_text(str((int(p.read_text()) if p.exists() else 0) + 1))
+Path("a.json").write_text("{{}}", encoding="utf-8")
+print("ok")
+"""
+    fake, script, inputs = _compact_colab_fixture(sub1, monkeypatch, script_body=body)
+
+    async def trunc_compute(name, args):
+        reply = await fake.call(name, args)
+        if name == "execute_code" and "subprocess.run" in args["code"]:
+            return {"stdout": "", "stderr": "", "outputTruncated": True}
+        return reply
+
+    dest = sub1 / "never_a.json"
+    with pytest.raises(ColabFailure, match="colab_output_truncated"):
+        asyncio.run(run_colab(script, inputs, call=trunc_compute, fetch=[("a.json", dest)], sleep=fake.sleep))
+    assert counter.read_text() == "1"
+    assert not dest.exists()
+    fake.assert_clean()
+
+    # 2. If a second destination appears mid-run, exclusive "xb" fails and rolls back the first created file.
+    sub2 = tmp_path / "race"
+    sub2.mkdir()
+    fake2, script2, inputs2 = _compact_colab_fixture(sub2, monkeypatch)
+    dest_a = sub2 / "race_freeze.json"
+    dest_b = sub2 / "race_receipt.json"
+
+    async def racing_transport(name, args):
+        reply = await fake2.call(name, args)
+        if name == "execute_code" and "subprocess.run" in args["code"]:
+            dest_b.write_text("preexisting", encoding="utf-8")
+        return reply
+
+    with pytest.raises(FileExistsError):
+        asyncio.run(
+            run_colab(
+                script2,
+                inputs2,
+                call=racing_transport,
+                fetch=[("freeze.json", dest_a), ("intraday_receipt.json", dest_b)],
+                sleep=fake2.sleep,
+            )
+        )
+    assert not dest_a.exists()
+    assert dest_b.read_text(encoding="utf-8") == "preexisting"
+    fake2.assert_clean()
+
+    # 3. Zero fetch outputs on a compact 1-upload job uses 2 execute_code calls and preserves raw stdout/stderr.
+    sub3 = tmp_path / "no_fetch"
+    sub3.mkdir()
+    fake3, script3, inputs3 = _compact_colab_fixture(sub3, monkeypatch)
+    result = asyncio.run(run_colab(script3, inputs3, call=fake3.call, fetch=(), sleep=fake3.sleep))
+    assert sum(1 for c in fake3.calls if c == "execute_code") == 2
+    assert result["stdout"] == '{"done": true}'
+    assert result["stderr"] == "warn-line"
+    assert result["outputs"] == {}
+    fake3.assert_clean()
+
+
 def test_freeze_does_not_credit_selected_loser_with_another_arms_sharpe(tmp_path):
     _, family = _study(tmp_path / "dev.npz", "2024-01-02")
     specs = [{"direction": 1}, {"direction": -1}]
