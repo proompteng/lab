@@ -59,7 +59,7 @@ import {
 } from '@/lib/tengri/codex-images'
 import { cn } from '@/lib/utils'
 import { AppPreview, AppPreviewLink, describeElement, PreviewAttachment, type PreviewElement } from './app-preview'
-import { useAppPreview } from './use-app-preview'
+import { useAppDiscovery, useAppPreview } from './use-app-preview'
 import { PreviewPane } from './preview-pane'
 import { AgentSessionList } from './agent-session-list'
 import { CodexQuestionCard } from './codex-question-card'
@@ -92,6 +92,7 @@ import {
   codexEventDisplayText,
   codexEventActivityTitle,
   codexEventAppPreview,
+  codexEventStartsApp,
   codexEventImageGeneration,
   codexEventWithThread,
   codexEventIsRuntimeError,
@@ -1122,12 +1123,29 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
         ),
     [events, historyIds, restoredHistorySequence, threadId],
   )
+  const launch = useMemo(
+    () => renderedEvents.findLast(({ event }) => codexEventStartsApp(event))?.event.itemId,
+    [renderedEvents],
+  )
   const announcement = renderedEvents.findLast((entry) => entry.appPreview)
   useEffect(() => {
     if (threadReady && announcement?.appPreview && announcement.event.threadId === threadId) {
       preview.announce(announcement.appPreview, announcement.event.sequence, announcement.event.itemId)
     }
   }, [threadId, threadReady, announcement, preview.announce])
+
+  const discovery = useAppDiscovery({
+    active: active && Boolean(account?.authenticated) && (!threadId || threadReady),
+    agentId,
+    registrationId:
+      preview.target?.registration ??
+      announcement?.appPreview?.registration ??
+      historyItems.findLast((item) => item.appPreview)?.appPreview?.registration ??
+      threadId,
+    launch,
+    preview,
+    address: previewAddress,
+  })
 
   const restoredItemUpdates = useMemo(
     () =>
@@ -2100,6 +2118,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
               if (!preview.visible) {
                 const target = preview.target ?? historyItems.findLast((item) => item.appPreview)?.appPreview
                 if (!preview.target && target) preview.change(target)
+                if (!target) discovery.search()
                 // Keep typing uninterrupted when the agent opens a preview.
                 // Touch users can read the empty state before summoning a keyboard.
                 if (event.detail === 0 || (!target && matchMedia('(pointer: fine)').matches)) {
@@ -2433,6 +2452,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
             key={preview.revision}
             agentId={agentId}
             addressRef={previewAddress}
+            discovery={discovery}
             previewGatewayOrigin={previewGatewayOrigin}
             target={preview.target}
             compact={preview.compact}
@@ -2450,8 +2470,13 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
               requestAnimationFrame(() => previewToggle.current?.focus())
             }}
             onClose={() => {
+              discovery.dismiss()
               preview.setMode('closed')
               requestAnimationFrame(() => previewToggle.current?.focus())
+            }}
+            onComment={async (text) => {
+              if (asyncInputPending || approvalPending) throw new Error('Respond to the pending request in chat first.')
+              await send({ text })
             }}
             onSelect={(element) => {
               showChat()

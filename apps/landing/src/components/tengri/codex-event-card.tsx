@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FileDiff,
   ListChecks,
+  MousePointer2,
   LoaderCircle,
   Search,
   TerminalSquare,
@@ -22,6 +23,7 @@ import remarkGfm from 'remark-gfm'
 import { remarkWorkspaceImageBudget } from './markdown-image-budget'
 
 import { cn } from '@/lib/utils'
+import { splitPreviewComment } from './preview-feedback'
 import type { TengriCodexEventKind } from '@/lib/tengri/types'
 import type { CodexApprovalDecision } from './codex-events'
 import { AgentRunCard } from './agent-run-card'
@@ -87,6 +89,7 @@ export const CodexEventCard = memo(function CodexEventCard({
   if (kind === 'user-message') {
     const attachments = agentId ? codexMessageAttachments(text) : { text, paths: [] }
     const body = images?.length ? attachments.text.replace(/\[Image\]/g, '').trim() : attachments.text
+    const selection = splitPreviewComment(body)
     const sources = images?.length
       ? images.map(codexImageUrl)
       : attachments.paths.map((path) => `/api/tengri/attachments?${new URLSearchParams({ agentId: agentId!, path })}`)
@@ -102,7 +105,21 @@ export const CodexEventCard = memo(function CodexEventCard({
             ))}
           </div>
         ) : null}
-        {body ? <Markdown text={codexAsyncQuestionReplyDisplayText(body)} /> : null}
+        {body ? <Markdown text={codexAsyncQuestionReplyDisplayText(selection?.message ?? body)} /> : null}
+        {selection && (
+          <details className="group mt-2 max-w-full rounded-lg text-copy-12 text-zinc-300">
+            <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg bg-blue-400/10 px-2 text-blue-200 hover:bg-blue-400/15 focus-visible:outline-2 focus-visible:outline-blue-400 [@media(pointer:coarse)]:min-h-10">
+              <MousePointer2 className="size-3.5 shrink-0" aria-hidden />
+              <span className="truncate">{selection.name}</span>
+              <span className="shrink-0 text-blue-200/80">· {selection.width}px</span>
+              <ChevronRight
+                aria-hidden
+                className="ml-auto size-3.5 shrink-0 group-open:rotate-90 motion-safe:transition-transform"
+              />
+            </summary>
+            <p className="mt-1.5 wrap-anywhere">{selection.details}</p>
+          </details>
+        )}
       </article>
     )
   }

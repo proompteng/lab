@@ -44,6 +44,7 @@ service MicroVMControlPlane {
   rpc ResolveCodexApproval(ResolveCodexApprovalRequest) returns (Empty);
   rpc WatchCodexEvents(WatchCodexEventsRequest) returns (stream CodexEvent);
 
+  rpc FindPreviewApps(FindPreviewAppsRequest) returns (PreviewApps);
   rpc IssuePreviewSession(IssuePreviewSessionRequest) returns (PreviewSession);
   rpc IssueEditorSession(IssueDesktopSessionRequest) returns (PreviewSession);
   rpc IssueBrowserSession(IssueDesktopSessionRequest) returns (PreviewSession);
@@ -67,6 +68,17 @@ message CodexHistoryPage {
   string raw_json = 2;
   uint64 event_sequence = 3;
 }
+message FindPreviewAppsRequest {
+  string agent_id = 1;
+  string registration_id = 2;
+  bool include_dev_servers = 3;
+}
+message PreviewApps {
+  repeated uint32 ports = 1;
+  string snapshot = 2;
+  string path = 3;
+}
+
 message IssueDesktopSessionRequest { string agent_id = 1; string window_id = 2; bool renewal = 3; }
 
 enum Architecture {
