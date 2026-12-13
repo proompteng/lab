@@ -2,7 +2,8 @@ import copy
 import hashlib
 import json
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from itertools import pairwise
 
 import httpx
@@ -10,6 +11,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from bayn_research.harness._storage import canonical
 from bayn_research.harness.acquire import MissingCoverageError, acquire, alpaca_rest, plan_batches
 
 
@@ -411,3 +413,35 @@ def test_multibatch_empty_batch_fails_without_poisoning_checkpoint(s3):
     refs = acquire("partial-run", plans, recovered, workers=1)
     assert len(refs) == 2
     assert fetched == [["S12"]]
+
+
+def test_resumed_empty_checkpoint_raises_missing_coverage_without_refetch_or_rewrite(s3, monkeypatch):
+    (sip_plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02", feed="sip")
+    plan_doc = {"request": sip_plan.request(), "sessions": [asdict(s) for s in sip_plan.sessions]}
+    key = f"bayn-research/acquisition/legacy-run/{hashlib.sha256(canonical(plan_doc)).hexdigest()}.json"
+    empty_raw = canonical({"plan": plan_doc, "bars": {"SPY": []}})
+    empty_sha = hashlib.sha256(empty_raw).hexdigest()
+    s3.objects[key] = {"Body": empty_raw, "LastModified": datetime.now(UTC), "Metadata": {"sha256": empty_sha}}
+
+    monkeypatch.setattr(s3, "put_object", lambda **_kwargs: pytest.fail("must not rewrite existing checkpoint"))
+
+    with pytest.raises(MissingCoverageError, match="missing sip coverage: no scheduled bars"):
+        acquire("legacy-run", [sip_plan], lambda _: pytest.fail("must not refetch on resumed empty checkpoint"))
+
+    assert s3.reads == [key]
+    assert list(s3.objects) == [key]
+    assert s3.objects[key]["Body"] == empty_raw
+    assert s3.objects[key]["Metadata"]["sha256"] == empty_sha
+
+    # Digest validation still precedes coverage validation.
+    s3.objects[key] = {**s3.objects[key], "Body": b"corrupted"}
+    with pytest.raises(ValueError, match="SHA-256"):
+        acquire("legacy-run", [sip_plan], lambda _: pytest.fail("must not refetch on digest mismatch"))
+
+    # Request/plan validation still precedes coverage validation.
+    wrong_plan = {**plan_doc, "request": {**plan_doc["request"], "feed": "iex"}}
+    wrong_raw = canonical({"plan": wrong_plan, "bars": {"SPY": []}})
+    wrong_sha = hashlib.sha256(wrong_raw).hexdigest()
+    s3.objects[key] = {"Body": wrong_raw, "LastModified": datetime.now(UTC), "Metadata": {"sha256": wrong_sha}}
+    with pytest.raises(ValueError, match="checkpoint request mismatch"):
+        acquire("legacy-run", [sip_plan], lambda _: pytest.fail("must not refetch on request mismatch"))

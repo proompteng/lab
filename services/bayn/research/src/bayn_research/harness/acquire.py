@@ -29,7 +29,18 @@ FetchPage = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 class MissingCoverageError(ValueError):
-    """Raised when a newly fetched batch returns zero scheduled bars."""
+    """Raised when a batch has zero scheduled bars."""
+
+
+def _require_coverage(batch: Batch, rows: Any, *, raw_bars_seen: int = 0) -> None:
+    if not isinstance(rows, dict) or any(not isinstance(bars, list) for bars in rows.values()):
+        raise ValueError("malformed checkpoint bars")
+    if not any(rows.values()):
+        detail = f" (filtered {raw_bars_seen} out-of-session bars)" if raw_bars_seen else ""
+        raise MissingCoverageError(
+            f"missing {batch.feed} coverage: no scheduled bars for "
+            f"{batch.sessions[0].date}..{batch.sessions[-1].date} ({len(batch.symbols)} symbols){detail}"
+        )
 
 
 def _validate_feed(feed: Any) -> Feed:
@@ -225,12 +236,7 @@ def _bars(batch: Batch, fetch: FetchPage) -> dict[str, list[dict]]:
                 rows[symbol].append({**bar, "t": stamp.isoformat()})
         token = page.get("next_page_token")
         if token is None:
-            if not any(rows.values()):
-                detail = f" (filtered {raw_bars_seen} out-of-session bars)" if raw_bars_seen else ""
-                raise MissingCoverageError(
-                    f"missing {batch.feed} coverage: no scheduled bars returned for "
-                    f"{batch.sessions[0].date}..{batch.sessions[-1].date} ({len(batch.symbols)} symbols){detail}"
-                )
+            _require_coverage(batch, rows, raw_bars_seen=raw_bars_seen)
             return rows
         if not isinstance(token, str) or not token or token in seen:
             raise ValueError("invalid or repeated page token")
@@ -287,8 +293,10 @@ def acquire(
         else:
             ref = Artifact(PREFIX + key, head["Metadata"]["sha256"])
             raw, _ = _storage.read(s3, ref, limit=_MAX_BYTES)
-            if json.loads(raw)["plan"] != plan:
+            payload = json.loads(raw)
+            if payload["plan"] != plan:
                 raise ValueError("checkpoint request mismatch")
+            _require_coverage(batch, payload["bars"])
             return ref
         raw = canonical({"plan": plan, "bars": _bars(batch, fetch_page)})
         if len(raw) > _MAX_BYTES:
