@@ -521,3 +521,197 @@ def test_mid_session_zero_net_cancellation_preserves_remaining_book():
     ev = evaluate_fills("a" * 64, **kw)
     _assert_exact_match(ev, _dense_reference(**kw))
     assert ev.total_round_trips == 1 and ev.max_active_symbols == 1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_single_fill_and_non_flat_boundaries_across_positions_and_buckets(device):
+    dates, syms, sess = _make_dates(4), ("A", "B", "C", "D"), [390, 210, 390, 390]
+    # Single-fill unflat book at start [1, 2], middle [2, 1, 2], end [2, 1], and cross-day non-flat boundary.
+    bad_cases = [
+        [(0, 0, 10, 100.0, 1e-4), (0, 1, 10, 100.0, 1e-4), (0, 1, 20, 101.0, -1e-4)],
+        [
+            (0, 0, 10, 100.0, 1e-4),
+            (0, 0, 20, 101.0, -1e-4),
+            (0, 1, 15, 100.0, 1e-4),
+            (0, 2, 10, 100.0, -1e-4),
+            (0, 2, 20, 99.0, 1e-4),
+        ],
+        [(0, 0, 10, 100.0, 1e-4), (0, 0, 20, 101.0, -1e-4), (0, 1, 15, 100.0, -1e-4)],
+        [(0, 0, 385, 100.0, 1e-4), (1, 0, 0, 100.0, -1e-4)],
+    ]
+    for rows in bad_cases:
+        with pytest.raises(ValueError, match="flat"):
+            evaluate_fills("a" * 64, device=device, **_from_rows(dates, syms, sess, rows))
+
+    # Bucketed path with empty len-2 bucket (only len-3 and len-300 books) matches dense ref and rejects unflat.
+    days_b, syms_b = 50, tuple(f"B{i:02d}" for i in range(4))
+    sess_b = [390] * days_b
+    rows_b = []
+    for d in range(1, days_b):
+        for s in range(4):
+            rows_b.extend([(d, s, 10, 100.0, 1e-4), (d, s, 20, 101.0, -2e-4), (d, s, 30, 100.5, 1e-4)])
+    for m in range(300):
+        q = -1e-4 if m == 299 else (1e-4 if m == 0 else (-2e-4 if m % 2 else 2e-4))
+        rows_b.append((0, 0, m, 90.0 + 0.01 * (m % 10), q))
+    kw_b = _from_rows(_make_dates(days_b), syms_b, sess_b, rows_b)
+    _assert_exact_match(evaluate_fills("a" * 64, device=device, **kw_b), _dense_reference(device=device, **kw_b))
+    for bad_idx in (0, -1):
+        bad_shares = kw_b["shares"].copy()
+        bad_shares[bad_idx] *= 1.5
+        with pytest.raises(ValueError, match="flat"):
+            evaluate_fills("a" * 64, device=device, **{**kw_b, "shares": bad_shares})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"session_minutes": [390, 200], "day": [], "symbol": [], "minute": [], "price": [], "shares": []}, "session"),
+        ({"session_minutes": [390, 200], "shares": [1.0]}, "session"),
+        ({"price": [np.inf, 10.0], "day": [0, 0], "symbol": [0, 0], "minute": [1, 2], "shares": [1, -1]}, "price"),
+        ({"price": [-np.inf, 10.0], "day": [0, 0], "symbol": [0, 0], "minute": [1, 2], "shares": [1, -1]}, "price"),
+        ({"price": [-0.0, 10.0], "day": [0, 0], "symbol": [0, 0], "minute": [1, 2], "shares": [1, -1]}, "price"),
+        ({"shares": [-0.0, 1.0], "day": [0, 0], "symbol": [0, 0], "minute": [1, 2], "price": [10, 10]}, "shares"),
+        ({"shares": [-np.inf, 1.0], "day": [0, 0], "symbol": [0, 0], "minute": [1, 2], "price": [10, 10]}, "shares"),
+        ({"shares": [np.nan, 1.0], "day": [0, 0], "symbol": [0, 0], "minute": [1, 2], "price": [10, 10]}, "shares"),
+        (
+            {"day": [-(10**12), 10**12], "symbol": [0, 0], "minute": [1, 2], "price": [10, 10], "shares": [1, -1]},
+            "tape",
+        ),
+        (
+            {
+                "day": [0, 0, 0],
+                "symbol": [0, 0, 0],
+                "minute": [20, 10, 20],
+                "price": [100.0, 99.0, 100.25],
+                "shares": [1.0, 1.0, -2.0],
+            },
+            "price",
+        ),
+    ],
+)
+def test_batched_validation_preserves_all_invalid_input_rejections(overrides, error):
+    with pytest.raises(ValueError, match=error):
+        _eval(**overrides)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_opposing_fractional_and_shuffled_invariance_matches_dense(device):
+    dates, syms, sess = _make_dates(3), ("A", "B", "C", "D"), [390, 210, 390]
+    rows = [
+        # Day 0: opposing long/short fractional positions, simultaneous matched-price legs, mid-session flip & offset.
+        (0, 0, 10, 100.0, 0.1),
+        (0, 0, 10, 100.0, 0.2),
+        (0, 0, 25, 101.5, -0.5),
+        (0, 0, 40, 99.5, 0.2),
+        (0, 1, 10, 50.0, -0.3),
+        (0, 1, 25, 49.0, 0.3),
+        (0, 2, 15, 75.0, 0.1),
+        (0, 2, 15, 75.0, 0.2),
+        (0, 2, 15, 75.0, -0.3),
+        # Day 1 (short 210m session, cutoff 205): opposing entries and simultaneous handoff at minute 100.
+        (1, 0, 0, 80.0, 0.0003),
+        (1, 0, 100, 80.5, -0.0003),
+        (1, 1, 100, 120.0, -0.0007),
+        (1, 1, 205, 119.0, 0.0007),
+        # Day 2: reversal through flat and reopen on fractional shares.
+        (2, 3, 5, 200.0, -0.00125),
+        (2, 3, 50, 198.0, 0.00125),
+        (2, 3, 120, 199.0, 0.0025),
+        (2, 3, 385, 202.0, -0.0025),
+    ]
+    kw_sorted = _from_rows(dates, syms, sess, sorted(rows, key=lambda r: (r[0], r[1], r[2])))
+    ref = _dense_reference(device=device, **kw_sorted)
+    _assert_exact_match(evaluate_fills("a" * 64, device=device, **kw_sorted), ref)
+
+    rng = np.random.default_rng(1213)
+    for perm in (np.arange(len(rows) - 1, -1, -1), rng.permutation(len(rows)), rng.permutation(len(rows))):
+        kw_perm = _from_rows(dates, syms, sess, [rows[int(i)] for i in perm])
+        _assert_exact_match(evaluate_fills("a" * 64, device=device, **kw_perm), ref)
+
+
+def test_bounded_host_syncs_in_fills_across_compact_skewed_shuffled_and_duplicate_paths():
+    import traceback
+
+    from torch.overrides import TorchFunctionMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    sync_aten = {
+        "aten._local_scalar_dense.default",
+        "aten.nonzero.default",
+        "aten._unique2.default",
+        "aten.unique_consecutive.default",
+        "aten.masked_select.default",
+    }
+
+    def in_fills() -> bool:
+        for frame in reversed(traceback.extract_stack()):
+            if frame.filename.endswith("/gates.py"):
+                return False
+            if frame.filename.endswith("/fills.py"):
+                return True
+        return False
+
+    def count_fills_syncs(kw: dict) -> tuple[Evaluation, list[str]]:
+        syncs: list[str] = []
+
+        class DispatchSpy(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                name = str(func)
+                if in_fills():
+                    if name in sync_aten:
+                        syncs.append(name)
+                    if "index" in name:
+                        for arg in args:
+                            if isinstance(arg, (list, tuple)) and any(
+                                isinstance(x, torch.Tensor) and x.dtype == torch.bool for x in arg
+                            ):
+                                syncs.append(f"{name}[bool_mask]")
+                return func(*args, **(kwargs or {}))
+
+        class FuncSpy(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if getattr(func, "__name__", "") == "tolist" and in_fills():
+                    syncs.append("tensor.tolist")
+                return func(*args, **(kwargs or {}))
+
+        with FuncSpy(), DispatchSpy():
+            ev = evaluate_fills("a" * 64, **kw)
+        return ev, syncs
+
+    # Compact sorted: exactly 3 host syncs, zero nonzero / bool-mask syncs.
+    rows_compact = [(d, 0, 10, 100.0, 1e-4) for d in range(20)] + [(d, 0, 20, 100.5, -1e-4) for d in range(20)]
+    rows_compact.sort(key=lambda r: (r[0], r[1], r[2]))
+    kw_compact = _from_rows(_make_dates(20), ("A",), [390] * 20, rows_compact)
+    ev, syncs = count_fills_syncs(kw_compact)
+    _assert_exact_match(ev, _dense_reference(**kw_compact))
+    assert syncs == ["tensor.tolist"] * 3
+
+    # Compact shuffled: 4 host syncs (adds post-sort duplicate check only).
+    kw_shuf = _from_rows(_make_dates(20), ("A",), [390] * 20, list(reversed(rows_compact)))
+    ev, syncs = count_fills_syncs(kw_shuf)
+    _assert_exact_match(ev, _dense_reference(**kw_shuf))
+    assert len(syncs) == 4
+
+    # Skewed multi-bucket workload (all 9 width buckets): O(1) = 4 host syncs, zero bool-mask scans.
+    rows_skew = [(d, 0, 10, 100.0, 1e-4) for d in range(10, 90)] + [(d, 0, 20, 100.5, -1e-4) for d in range(10, 90)]
+    for d, length in enumerate((3, 5, 9, 17, 33, 65, 129, 257)):
+        pos = 0.0
+        for m in range(length):
+            q = -pos if m == length - 1 else (1e-4 if m == 0 else (-2e-4 if m % 2 else 2e-4))
+            pos += q
+            rows_skew.append((d, 0, m, 95.0, q))
+    rows_skew.sort(key=lambda r: (r[0], r[1], r[2]))
+    kw_skew = _from_rows(_make_dates(90), ("A",), [390] * 90, rows_skew)
+    ev, syncs = count_fills_syncs(kw_skew)
+    _assert_exact_match(ev, _dense_reference(**kw_skew))
+    assert syncs == ["tensor.tolist"] * 4
+
+    # Simultaneous duplicate fills with zero-net cancellation: 6 host syncs, zero bool-mask scans.
+    rows_dup = sorted(
+        [*rows_compact, (0, 0, 10, 100.0, 2e-4), (0, 0, 10, 100.0, -2e-4)],
+        key=lambda r: (r[0], r[1], r[2]),
+    )
+    kw_dup = _from_rows(_make_dates(20), ("A",), [390] * 20, rows_dup)
+    ev, syncs = count_fills_syncs(kw_dup)
+    _assert_exact_match(ev, _dense_reference(**kw_dup))
+    assert len(syncs) == 6 and not any("bool_mask" in s for s in syncs)
