@@ -11,7 +11,7 @@ _lab_history_candidates() {
     --format '{time}\t{author}\t{exit}\t{command}' "${filters[@]}" -- ''
   if [[ $1 == all && -d "$HOME/.tengri/relay" ]]; then
     # Ask through the current grant every time. A disconnected guest keeps its own history.
-    timeout 8 "$HOME/.local/bin/lab-history" --tengri picker </dev/null 2>/dev/null
+    timeout 12 "$HOME/.local/bin/lab-history" --tengri picker </dev/null 2>/dev/null
   fi
 }
 _lab_history_select() {

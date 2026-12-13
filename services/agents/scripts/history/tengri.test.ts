@@ -1,8 +1,54 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { digest } from '@proompteng/agent-contracts/src/command-history'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import type { Example } from '../../src/command-history/model'
 import { formatPicker } from './picker'
-import { picker, publish } from './tengri'
+import { picker, publish, withRelay } from './tengri'
+
+vi.mock('node:fs/promises', async (original) => ({
+  ...(await original<typeof import('node:fs/promises')>()),
+  readdir: async () => [
+    'identity.pem',
+    '00000000-0000-4000-8000-000000000001.json',
+    '00000000-0000-4000-8000-000000000002.json',
+  ],
+  lstat: async (path: string) => ({ isFile: () => true, mtimeMs: path.endsWith('2.json') ? 2 : 1 }),
+}))
+
+afterEach(() => vi.restoreAllMocks())
+
+const writer = {
+  name: 'record_commands',
+  annotations: { readOnlyHint: false },
+  inputSchema: { type: 'object' as const },
+}
+
+it('can discover history after another connection fails, without resending a failed operation', async () => {
+  const connect = vi
+    .spyOn(Client.prototype, 'connect')
+    .mockResolvedValue(undefined)
+    .mockRejectedValueOnce(new Error('timed out'))
+  vi.spyOn(Client.prototype, 'listTools').mockResolvedValue({ tools: [writer] })
+  const close = vi.spyOn(Client.prototype, 'close').mockResolvedValue(undefined)
+  const action = vi.fn(async () => 17)
+  expect(await withRelay('record_commands', action)).toBe(17)
+  expect(action).toHaveBeenCalledTimes(1)
+  expect(close).toHaveBeenCalledTimes(2)
+  const uncertain = vi.fn(async () => {
+    throw new Error('unconfirmed')
+  })
+  await expect(withRelay('record_commands', uncertain)).rejects.toThrow('unconfirmed')
+  expect(uncertain).toHaveBeenCalledTimes(1)
+  expect(connect).toHaveBeenCalledTimes(3)
+})
+
+it('reports unavailable connections without using an unconfirmed grant', async () => {
+  vi.spyOn(Client.prototype, 'connect').mockRejectedValue(new Error('unavailable'))
+  vi.spyOn(Client.prototype, 'close').mockResolvedValue(undefined)
+  const action = vi.fn()
+  await expect(withRelay('record_commands', action)).rejects.toThrow('Could not inspect')
+  expect(action).not.toHaveBeenCalled()
+})
 
 const row: Example = {
   id: digest('test'),

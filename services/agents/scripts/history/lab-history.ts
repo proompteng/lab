@@ -64,7 +64,8 @@ async function agentHook() {
 
 const local = async () => {
   const { stdout } = await exec(atuin, searchArgs, {
-    timeout: 10000,
+    // A cold retained volume can take more than ten seconds even with a small history.
+    timeout: tengri ? 30_000 : 10_000,
     maxBuffer: 64 * 1024 * 1024,
     env: { ...process.env, ATUIN_SESSION: process.env.ATUIN_SESSION || '00000000000000000000000000000000' },
   }).catch((error) => {
@@ -175,7 +176,9 @@ const modified = async (name: string) => {
 let database: string | undefined
 async function historyPath() {
   if (!database) {
-    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], { timeout: 2500 })
+    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], {
+      timeout: tengri ? 10_000 : 2500,
+    })
     if (!stdout.startsWith('/')) throw new Error('Could not locate the Atuin history database')
     database = stdout.trim()
   }

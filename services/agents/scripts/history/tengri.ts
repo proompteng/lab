@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises'
+import { lstat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -13,26 +13,49 @@ const reply = z.object({ structuredContent: z.record(z.string(), z.unknown()), i
 type Operation = 'record_commands' | 'recent_commands'
 export type CallRelay = (args: Record<string, unknown>) => Promise<Record<string, unknown>>
 
-// Only the installed Tengri client opens the proof key and expiring connection file.
-// It rechecks that file for each call, even if the connection changed after discovery.
-export async function withRelay<T>(name: Operation, action: (call: CallRelay) => Promise<T>) {
+async function grantPaths() {
   const files = await readdir(grantDirectory).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
     return []
   })
-  for (const file of files.filter((path) => grantFile.test(path))) {
+  // Probe recently installed grants first. Only the Relay client reads their contents.
+  const grants = []
+  for (const file of files) {
+    if (!grantFile.test(file)) continue
+    const path = join(grantDirectory, file)
+    const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (info?.isFile()) grants.push({ path, at: info.mtimeMs })
+  }
+  return grants.sort((a, b) => b.at - a.at)
+}
+
+// Only the installed Tengri client opens the proof key and expiring connection file.
+// It rechecks that file for each call, even if the connection changed after discovery.
+export async function withRelay<T>(name: Operation, action: (call: CallRelay) => Promise<T>) {
+  let unavailable = false
+  for (const { path } of await grantPaths()) {
     const client = new Client({ name: 'tengri-history', version: '1' })
     const transport = new StdioClientTransport({
       command: '/usr/local/bin/tengri-relay',
-      args: [join(grantDirectory, file)],
+      args: [path],
       stderr: 'ignore',
     })
     try {
-      const timeout = { timeout: 3000 }
-      await client.connect(transport, timeout)
-      const { tools } = await client.listTools(undefined, timeout)
-      if (!tools.some((tool) => tool.name === name && tool.annotations?.readOnlyHint === (name === 'recent_commands')))
+      try {
+        const timeout = { timeout: 6000 }
+        await client.connect(transport, timeout)
+        const { tools } = await client.listTools(undefined, timeout)
+        if (
+          !tools.some((tool) => tool.name === name && tool.annotations?.readOnlyHint === (name === 'recent_commands'))
+        )
+          continue
+      } catch {
+        unavailable = true
         continue
+      }
+      // Never try a second grant after an operation has started.
       return await action(async (args) => {
         const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 85_000 })
         const block = Array.isArray(result.content) ? result.content[0] : null
@@ -44,6 +67,7 @@ export async function withRelay<T>(name: Operation, action: (call: CallRelay) =>
       await client.close()
     }
   }
+  if (unavailable) throw new Error('Could not inspect all Tengri connections. Check Relay and retry.')
   throw new Error('Connect Atuin in Tengri Settings to use shared command history')
 }
 
