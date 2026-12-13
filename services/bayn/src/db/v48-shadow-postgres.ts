@@ -9,6 +9,7 @@ import {
   v48DeterministicCoreIdentity as identity,
   v48DeterministicCoreProtocolDocument as protocol,
 } from '../jev/protocol'
+import { V48CorporateActionsSchema, extendsV48CorporateActions } from '../jev/v48-corporate-actions'
 import { V48CutSchema, type PreparedV48Cut } from '../jev/v48-cut'
 import type { V48Result } from '../jev/v48-decision'
 import { V48ReplacementSchema } from '../jev/v48-management'
@@ -48,7 +49,14 @@ const extendsCutPrefix = (source: V48NativeSource, before: V48NativeSource, befo
     !canonicalJsonEqualV1(before.calendar, source.calendar) ||
     !canonicalJsonEqualV1(before.previousClose, source.previousClose) ||
     !canonicalJsonEqualV1(before.preOpen ?? {}, source.preOpen ?? {}) ||
-    before.observedAt > source.observedAt
+    before.observedAt > source.observedAt ||
+    !extendsV48CorporateActions(
+      source.corporateActions,
+      before.corporateActions,
+      source.calendar.date,
+      source.observedAt,
+      before.observedAt,
+    )
   )
     return false
   const expectedLengths = [
@@ -73,7 +81,15 @@ const extendsFlatPrefix = (
   if (
     !canonicalJsonEqualV1(before.calendar, source.calendar) ||
     !canonicalJsonEqualV1(before.previousClose, source.previousClose) ||
-    before.observedAt > source.observedAt
+    before.observedAt > source.observedAt ||
+    !extendsV48CorporateActions(
+      source.corporateActions,
+      before.corporateActions,
+      source.calendar.date,
+      source.observedAt,
+      before.observedAt,
+      { allowStaleAsOf: true },
+    )
   )
     return false
   const beforePreOpen = before.preOpen ?? {}
@@ -100,7 +116,14 @@ const extendsSettlementPrefix = (source: V48NativeSource, before: V48NativeSourc
   if (
     !canonicalJsonEqualV1(before.calendar, source.calendar) ||
     !canonicalJsonEqualV1(before.previousClose, source.previousClose) ||
-    before.observedAt > source.observedAt
+    before.observedAt > source.observedAt ||
+    !extendsV48CorporateActions(
+      source.corporateActions,
+      before.corporateActions,
+      source.calendar.date,
+      source.observedAt,
+      before.observedAt,
+    )
   )
     return false
   for (const [name, series] of Object.entries(before.preOpen ?? {}))
@@ -194,6 +217,35 @@ export const makeV48ShadowStore = Effect.gen(function* () {
     WHERE protocol_hash = ${protocolHash} AND session_date = ${date}::date
       AND decision_minute >= COALESCE((SELECT decision_minute FROM last_normal), 0)
     ORDER BY decision_minute ASC`
+  const verifyDayCorporateActions = (source: V48NativeSource, allowStaleAsOf = false) =>
+    Effect.gen(function* () {
+      if (source.corporateActions === null) return
+      const rows = yield* sql<{ observed_at: string; corporate_actions: unknown }>`
+        SELECT document #>> '{cut,source,observedAt}' AS observed_at,
+          document #> '{cut,source,corporateActions}' AS corporate_actions
+        FROM v48_shadow_cuts
+        WHERE protocol_hash = ${protocolHash} AND session_date = ${source.calendar.date}::date
+          AND document #> '{cut,source,corporateActions}' IS NOT NULL
+          AND document #> '{cut,source,corporateActions}' <> 'null'::jsonb
+        ORDER BY decision_minute ASC`
+      for (const row of rows) {
+        const previous = yield* Schema.decodeUnknownEffect(
+          V48CorporateActionsSchema,
+          strictParseOptions,
+        )(row.corporate_actions)
+        if (
+          !extendsV48CorporateActions(
+            source.corporateActions,
+            previous,
+            source.calendar.date,
+            source.observedAt,
+            row.observed_at,
+            { allowStaleAsOf },
+          )
+        )
+          return yield* v48Failure('Revised or contradictory corporate-action evidence')
+      }
+    })
   // Serialize this challenger's append only. No provider, price fetch or strategy calculation under a lock.
   const lock = sql`SELECT pg_advisory_xact_lock(hashtextextended(${'v48-shadow:' + protocolHash}, 0))`
   const verifyWindow = (source: V48NativeSource, keys: readonly string[]) =>
@@ -257,6 +309,7 @@ export const makeV48ShadowStore = Effect.gen(function* () {
             if (!extendsSettlementPrefix(day.document.source, previous.source))
               return yield* v48Failure('Revised settlement prefix')
           }
+          yield* verifyDayCorporateActions(day.document.source)
           yield* sql`INSERT INTO v48_shadow_history (protocol_hash, session_date, history_hash, document)
             VALUES (${protocolHash}, ${calendar.date}::date, ${day.hash}, ${sql.json(day.document)})`
         }),
@@ -314,6 +367,7 @@ export const makeV48ShadowStore = Effect.gen(function* () {
                 return yield* v48Failure('Revised native prefix or stale broker state')
             }
           }
+          yield* verifyDayCorporateActions(cut.source, isFlatStatus(status))
           const blocked = yield* sql<{ kind: 'history' | 'cut' }>`
             SELECT 'history' AS kind FROM v48_shadow_history
             WHERE protocol_hash = ${protocolHash} AND session_date >= ${date}::date

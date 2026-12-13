@@ -25,7 +25,9 @@ import { utcInstantFromEpochMillis } from '../time'
 import { makeIntradayChartEvidence } from './chart-evidence'
 import { v48EquityMarketProfile as market } from './markets'
 import { v48DeterministicCoreIdentity as identity, v48DeterministicCoreProtocolDocument as protocol } from './protocol'
+import { resolveV48CorporateActionContinuity } from './v48-corporate-actions'
 import {
+  manageV48HeldRiskWithoutContinuity,
   manageV48Positions,
   v48Exposure,
   v48FlatActions,
@@ -186,6 +188,14 @@ export const prepareV48Cut = (
       if (new Set(replacements.map((item) => item.slot)).size !== replacements.length)
         throw new RangeError('Duplicate v48 stop replacement slot')
       const prior = v48Priors(history, source)
+      const continuity = resolveV48CorporateActionContinuity(
+        source,
+        history.map((day) => ({
+          session: day.tape.session,
+          observedAt: day.document.source.observedAt,
+          corporateActions: day.document.source.corporateActions,
+        })),
+      )
       const risk = intradaySleeveRisk(prior.returns, tape.session, protocol.risk.lookback)
       const cutAt = utcInstantFromEpochMillis(cutMs)
       const seal = (
@@ -202,6 +212,7 @@ export const prepareV48Cut = (
           preparedAt,
           deadline: utcInstantFromEpochMillis(deadline),
           status,
+          corporateActions: continuity.receipt,
           management,
           replacements,
           risk,
@@ -219,16 +230,34 @@ export const prepareV48Cut = (
         })
         return { document, cutHash: v48Hash(document), entries }
       }
-      // A late/missing liquidation print must never prevent a flatten request.
+      // A late/missing liquidation print or unavailable corporate-action archive must never prevent a flatten request.
       if (now >= flatMs) {
         const actions = v48FlatActions(book)
         const unresolved = actions.length > 0 || !v48Reconciled(book) || Date.parse(book.asOf) < flatMs
         return seal(now > flatMs && unresolved ? 'missed_flat' : 'hard_flat', actions)
       }
-      // Live book management tracks broker inventory, not simulated reference liquidations.
-      const replay = replayIntradayCore(tape, prior.tapes, decisionMinute, { requireReferenceLiquidation: false })
       const quotes = v48Quotes(cut.quotes, source.observedAt)
       const reconciled = bookAsOf >= cutMs && now - bookAsOf < protocol.maximumDecisionLagMs && v48Reconciled(book)
+      if (continuity.status !== 'verified') {
+        const management = manageV48HeldRiskWithoutContinuity(
+          book,
+          tape,
+          prior.tapes,
+          quotes,
+          open,
+          decisionMinute,
+          preparedAt,
+          reconciled,
+        )
+        if (management.length > 0) return seal('manage', management)
+        if (now >= deadline) return seal('expired', [])
+        return seal('reconcile', [])
+      }
+      // Live book management tracks broker inventory, not simulated reference liquidations.
+      const adjusted = continuity.adjust(tape, prior.tapes)
+      const replay = replayIntradayCore(adjusted.today, adjusted.prior, decisionMinute, {
+        requireReferenceLiquidation: false,
+      })
       const management = manageV48Positions(
         book,
         tape,
