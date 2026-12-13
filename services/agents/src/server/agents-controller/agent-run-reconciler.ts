@@ -1,4 +1,9 @@
 import { asRecord, asString, readNested } from '../primitives'
+import {
+  durableJobReference,
+  isRetryableRestateDispatchError,
+  validateExecutionConfig,
+} from '../durable-agent-run/launch'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
 import { type createKubernetesClient, isKubeConflict, RESOURCE_MAP } from '../kube-types'
 
@@ -460,7 +465,10 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const job = await kube.get('job', jobName, namespace)
       if (job && isJobOwnedByAgentRun(job, agentRun)) {
         recoveredJob = job
-        runtimeRef = buildRuntimeRef('job', jobName, namespace, { uid: asString(readNested(job, ['metadata', 'uid'])) })
+        runtimeRef = buildRuntimeRef('job', jobName, namespace, {
+          uid: asString(readNested(job, ['metadata', 'uid'])),
+          ...durableJobReference(job),
+        })
       }
     }
 
@@ -678,6 +686,31 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         })
         logInvalidSpec('MissingRuntime', message)
         await setStatus(kube, agentRun, { observedGeneration, conditions: updated, phase: 'Failed' })
+        return
+      }
+
+      const rawWorkflowSteps = readNested(spec, ['workflow', 'steps'])
+      try {
+        validateExecutionConfig({
+          runtimeType,
+          runtimeConfig,
+          hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const updated = upsertCondition(conditions, {
+          type: 'InvalidSpec',
+          status: 'True',
+          reason: 'InvalidExecutionConfig',
+          message,
+        })
+        logInvalidSpec('InvalidExecutionConfig', message)
+        await setStatus(kube, agentRun, {
+          observedGeneration,
+          phase: 'Failed',
+          finishedAt: nowIso(),
+          conditions: updated,
+        })
         return
       }
 
@@ -1246,6 +1279,23 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       } catch (error) {
         reservation.release()
         const message = error instanceof Error ? error.message : String(error)
+        if (isRetryableRestateDispatchError(error)) {
+          const updated = upsertCondition(baseConditions, {
+            type: 'Blocked',
+            status: 'True',
+            reason: 'RestateDispatchUnavailable',
+            message,
+          })
+          logBlocked('RestateDispatchUnavailable', message)
+          await setStatus(kube, agentRun, {
+            observedGeneration,
+            phase: 'Pending',
+            conditions: updated,
+            vcs: vcsStatus ?? undefined,
+            contract: contractStatus,
+          })
+          return Date.now() + 5_000
+        }
         const updated = upsertCondition(baseConditions, {
           type: 'Failed',
           status: 'True',
