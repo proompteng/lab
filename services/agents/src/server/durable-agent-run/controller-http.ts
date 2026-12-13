@@ -1,10 +1,10 @@
 import { z } from 'zod'
 
 import { steeringNamespaceSchema, steeringRunNameSchema } from '../../steering/schema'
-import { createKubernetesClient, type KubernetesClient } from '../kube-types'
+import { createKubernetesClient } from '../kube-types'
 import { parseNamespaceScopeEnv } from '../namespace-scope'
 import { createRestateJwtVerifier, parseRestateIdentityKeys } from './auth'
-import { reconcileExecution } from './reconcile'
+import { reconcileExecution, type DurableCheckpointStore, type DurableExecutionKubeClient } from './reconcile'
 import type { AgentRunExecutionDecision } from './workflow'
 
 export const DURABLE_EXECUTION_RECONCILE_PATH = '/internal/durable-agent-run/reconcile'
@@ -58,6 +58,9 @@ export const toExecutionDecision = (
   decision: Awaited<ReturnType<typeof reconcileExecution>>,
 ): AgentRunExecutionDecision => {
   if (typeof decision === 'number') return { outcome: 'wait', delayMs: decision }
+  if (typeof decision === 'object') {
+    return { outcome: 'needs_reconciliation', reason: decision.reason }
+  }
   if (decision === 'Superseded') return { outcome: 'stopped', reason: 'superseded' }
   return { outcome: 'completed', phase: decision }
 }
@@ -66,10 +69,14 @@ export const createExecutionControllerHandler = ({
   kube,
   namespaces,
   verifyAuth,
+  checkpointStore,
+  nowIso,
 }: {
-  kube: Pick<KubernetesClient, 'get' | 'patch'>
+  kube: DurableExecutionKubeClient
   namespaces: readonly string[]
   verifyAuth: (headers: Headers) => Promise<boolean>
+  checkpointStore?: DurableCheckpointStore
+  nowIso?: () => string
 }) => {
   return async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url)
@@ -111,6 +118,7 @@ export const createExecutionControllerHandler = ({
           uid: parsed.data.uid,
         },
         parsed.data.invocationId,
+        { checkpointStore, nowIso },
       )
       return jsonResponse(200, toExecutionDecision(decision))
     } catch (error) {
@@ -120,7 +128,13 @@ export const createExecutionControllerHandler = ({
   }
 }
 
-export const startExecutionControllerServer = () => {
+export type ExecutionControllerServerOptions = {
+  kube?: DurableExecutionKubeClient
+  checkpointStore?: DurableCheckpointStore
+  nowIso?: () => string
+}
+
+export const startExecutionControllerServer = (options: ExecutionControllerServerOptions = {}) => {
   const rawPort = process.env.AGENTS_EXECUTION_CONTROLLER_PORT?.trim()
   const port = rawPort ? Number(rawPort) : Number.NaN
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -135,9 +149,11 @@ export const startExecutionControllerServer = () => {
     throw new Error('Restate execution controller requires an explicit controller namespace list')
   }
   const handler = createExecutionControllerHandler({
-    kube: createKubernetesClient(),
+    kube: options.kube ?? createKubernetesClient(),
     namespaces,
     verifyAuth: createRestateJwtVerifier(identityKeys),
+    checkpointStore: options.checkpointStore,
+    nowIso: options.nowIso,
   })
   const server = Bun.serve({
     port,

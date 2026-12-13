@@ -2,9 +2,13 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import {
+  assertDurableWorkspaceFenceMatch,
+  buildDurableWorkspaceFence,
   DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH,
   ensureRunWorkspace,
+  isStaleDurableWorkspaceFence,
   isWorkspaceClaimBindingPendingError,
+  parseAttemptGeneration,
   runWorkspaceClaimName,
   validateRunWorkspaceClaim,
   WorkspaceClaimBindingPendingError,
@@ -799,6 +803,45 @@ describe('durable AgentRun workspace claim helper', () => {
       }
 
       await expect(ensureRunWorkspace(kube, makeAgentRun())).rejects.toThrow('failed validation')
+    })
+  })
+
+  describe('live-writer workspace and attempt generation fencing', () => {
+    it('parses canonical positive integer attempt generations strictly', () => {
+      expect(parseAttemptGeneration(1)).toBe(1)
+      expect(parseAttemptGeneration(3)).toBe(3)
+      expect(parseAttemptGeneration('2')).toBe(2)
+
+      for (const invalid of [0, -1, 1.5, Number.NaN, '0', '01', '-2', '1 ', ' 1', '1abc', '', null, undefined, true]) {
+        expect(parseAttemptGeneration(invalid)).toBeNull()
+      }
+    })
+
+    it('builds and enforces exact workspace UID + attempt generation fences', () => {
+      const pinnedRun = makeAgentRun({
+        status: { runtimeRef: { type: 'job', workspaceUid: 'pvc-uid-0001' } },
+      })
+      const gen2 = buildDurableWorkspaceFence(pinnedRun, 'pvc-uid-0001', 2)
+      expect(gen2).toEqual({
+        agentRunUid: '11111111-2222-4333-8444-555555555555',
+        workspaceUid: 'pvc-uid-0001',
+        attemptGeneration: 2,
+      })
+
+      expect(() => buildDurableWorkspaceFence(pinnedRun, 'pvc-uid-other', 2)).toThrow('does not match pinned')
+      expect(() => buildDurableWorkspaceFence(pinnedRun, 'pvc-uid-0001', 0)).toThrow('positive integer')
+
+      expect(() => assertDurableWorkspaceFenceMatch(gen2, { ...gen2 })).not.toThrow()
+      expect(() => assertDurableWorkspaceFenceMatch(gen2, { ...gen2, attemptGeneration: 1 })).toThrow('fence mismatch')
+      expect(() => assertDurableWorkspaceFenceMatch(gen2, { ...gen2, workspaceUid: 'pvc-uid-other' })).toThrow(
+        'fence mismatch',
+      )
+
+      expect(isStaleDurableWorkspaceFence(gen2, { ...gen2, attemptGeneration: 1 })).toBe(true)
+      expect(isStaleDurableWorkspaceFence(gen2, { ...gen2, workspaceUid: 'pvc-uid-other' })).toBe(true)
+      expect(isStaleDurableWorkspaceFence(gen2, { ...gen2, agentRunUid: 'other-run-uid' })).toBe(true)
+      expect(isStaleDurableWorkspaceFence(gen2, { ...gen2 })).toBe(false)
+      expect(isStaleDurableWorkspaceFence(gen2, { ...gen2, attemptGeneration: 3 })).toBe(false)
     })
   })
 })
