@@ -73,6 +73,9 @@ def test_boundaries_signs_depth_limits_and_empty_book():
         MatchStatus.MATCHED,
         MatchStatus.STALE,
     ]
+    assert book.match(np.array([EPOCH_NS], dtype=">u8"), np.array([200], dtype=">i8"), max_age_ns=0).price.tolist() == [
+        10_002
+    ]
     empty = TopOfBook.from_quotes([], [], [], [], [], shares_per_unit=1)
     assert empty.match([0], [1], max_age_ns=5).status.tolist() == [MatchStatus.MISSING]
 
@@ -155,17 +158,26 @@ def test_ambiguity_permutations_and_pre_post_invariance():
         ("book", {"timestamp_ns": np.array([np.datetime64("NaT")]).astype(np.int64)}),
         ("book", {"timestamp_ns": [-1]}),
         ("book", {"timestamp_ns": np.array([2**63], dtype=np.uint64)}),
+        ("book", {"timestamp_ns": np.array([2**64 - 1], dtype=">u8")}),
+        ("book", {"timestamp_ns": np.array([np.timedelta64(1, "ns")])}),
         ("book", {"bid_price": [100, 101]}),
         ("book", {"shares_per_unit": 0}),
         ("book", {"shares_per_unit": True}),
+        ("book", {"shares_per_unit": np.timedelta64(1, "ns")}),
+        ("book", {"shares_per_unit": np.uint64(2**63)}),
         ("book", {"bid_size": [INT64_MAX // 2 + 1], "shares_per_unit": 2}),
         ("book", {"ask_size": [INT64_MIN // 2 - 1], "shares_per_unit": 2}),
         ("match", {"target_ns": [10.0]}),
         ("match", {"target_ns": [-1]}),
         ("match", {"signed_shares": [0]}),
         ("match", {"signed_shares": [INT64_MIN]}),
+        ("match", {"signed_shares": np.array([2**64 - 1], dtype=">u8")}),
+        ("match", {"signed_shares": np.array([np.timedelta64(1, "ns")])}),
+        ("match", {"signed_shares": [np.timedelta64(1, "ns")]}),
         ("match", {"max_age_ns": -1}),
         ("match", {"max_age_ns": False}),
+        ("match", {"max_age_ns": np.timedelta64(1, "ns")}),
+        ("match", {"max_age_ns": np.array([2**64 - 1], dtype=">u8")}),
         ("match", {"limit_price": [0]}),
         ("match", {"limit_price": [100, 101]}),
     ],

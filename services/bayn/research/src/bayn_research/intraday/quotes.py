@@ -48,31 +48,41 @@ class QuoteMatches:
         return self.status == MatchStatus.MATCHED
 
 
+def _is_exact_int(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, np.generic) and value.dtype.kind in ("i", "u")
+
+
 def _int64_vector(values: object, name: str) -> np.ndarray:
     if isinstance(values, (str, bytes, bytearray, memoryview, np.ma.MaskedArray)):
         raise ValueError(f"{name} must be a 1D integer vector")
     if isinstance(values, Sequence) and not isinstance(values, np.ndarray):
         if not values:
             return np.empty(0, dtype=np.int64)
-        if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in values):
-            raise ValueError(f"{name} must contain exact integers")
-        try:
-            return np.asarray(values, dtype=np.int64)
-        except OverflowError as exc:
-            raise ValueError(f"{name} values must fit in int64") from exc
+        if any(not _is_exact_int(v) or not int(_INT64_MIN) <= int(v) <= int(_INT64_MAX) for v in values):
+            raise ValueError(f"{name} must contain exact int64 integers")
+        return np.asarray(values, dtype=np.int64)
     arr = values if isinstance(values, np.ndarray) else np.asarray(values)
-    if arr.ndim != 1 or not np.issubdtype(arr.dtype, np.integer):
+    if arr.ndim != 1 or arr.dtype.kind not in ("i", "u"):
         raise ValueError(f"{name} must be a 1D integer vector")
-    if arr.dtype == np.uint64 and arr.size and int(arr.max()) > int(_INT64_MAX):
+    if arr.size and (
+        (arr.dtype.kind == "u" and arr.dtype.itemsize >= 8 and int(arr.max()) > int(_INT64_MAX))
+        or (
+            arr.dtype.kind == "i"
+            and arr.dtype.itemsize > 8
+            and (int(arr.min()) < int(_INT64_MIN) or int(arr.max()) > int(_INT64_MAX))
+        )
+    ):
         raise ValueError(f"{name} values must fit in int64")
     return np.ascontiguousarray(arr, dtype=np.int64)
 
 
 def _int64_bound(value: object, name: str, *, length: int, minimum: int) -> int | np.ndarray:
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{name} must be an exact integer or 1D integer vector")
-    if isinstance(value, (int, np.integer)):
-        scalar = int(value)
+    if _is_exact_int(value):
+        scalar = int(value)  # type: ignore[arg-type]
         if not minimum <= scalar <= int(_INT64_MAX):
             raise ValueError(f"{name} out of range")
         return scalar
