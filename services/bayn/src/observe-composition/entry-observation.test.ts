@@ -22,9 +22,10 @@ import { ExecutionControllerOutcome } from '../execution/controller-status'
 import { checkWakeEligibility, inspectWakeHint } from '../execution/controller-wake'
 import { canonicalHashV1Result } from '../hash'
 import { makeIntradayAlphaRuntime } from '../intraday-replay/strategy'
-import { JevBatchPlanVersion, type JevBatchPlan } from '../jev/batch'
+import { JevBatchPlanVersion, decodeJevBatchPlan, decodeJevBatchResult, type JevBatchPlan } from '../jev/batch'
 import { JevBatchStore, retainJevBatchPreparation } from '../jev/batch-evaluation'
 import { JevClient } from '../jev/client'
+import { decideJevEntry, prepareRestoredJevDecisionEvidence } from '../jev/decision'
 import { entryInferenceFixtureLayer } from '../jev/entry-inference.test-support'
 import { JevEvaluationStore } from '../jev/evaluation'
 import { JevInferenceWorkStore } from '../jev/inference-work'
@@ -959,4 +960,50 @@ test('out-of-range x-ratelimit-reset on 429 falls back to a canonical UTC contro
       })
     }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer()), Effect.provide(Logger.layer([]))),
   )
+})
+
+test('restored cold-preparation decision evidence preserves exact replay equality and fails closed on stale or mismatched inputs', () => {
+  const decodedPlan = Result.getOrThrow(decodeJevBatchPlan(JSON.parse(JSON.stringify(saved.plan))))
+  const decodedResult = Result.getOrThrow(decodeJevBatchResult(decodedPlan, JSON.parse(JSON.stringify(saved.result))))
+  const restoredEvidence = Result.getOrThrow(
+    prepareRestoredJevDecisionEvidence({
+      observation: restored.observation,
+      batchPlan: decodedPlan,
+      batchResult: decodedResult,
+      decidedAt: evidence.decidedAt,
+    }),
+  )
+  const fromRestored = Result.getOrThrow(decideJevEntry(restoredEvidence))
+  const fromRaw = Result.getOrThrow(decideJevEntry(JSON.parse(JSON.stringify(evidence))))
+  expect(fromRestored).toEqual(fromRaw)
+  expect(Result.getOrThrow(canonicalHashV1Result(fromRestored))).toBe(Result.getOrThrow(canonicalHashV1Result(fromRaw)))
+
+  // Stale / expired decidedAt still fails closed even with verified restored objects.
+  const expiredEvidence = Result.getOrThrow(
+    prepareRestoredJevDecisionEvidence({
+      observation: restored.observation,
+      batchPlan: decodedPlan,
+      batchResult: decodedResult,
+      decidedAt: decodedPlan.expiresAt,
+    }),
+  )
+  expect(Result.isFailure(decideJevEntry(expiredEvidence))).toBe(true)
+
+  // A valid frozen batchPlan/batchResult from a different observation still fails closed because
+  // reproduceJevTradingSignalBatchEvidence rebuilds the plan from the observation.
+  const otherFixture = nativeJevFixture(JevPurpose.Entry, '2026-09-04T14:31:32.000Z')
+  const otherEvidence = nativeJevDecisionEvidence(otherFixture)
+  const otherPlan = Result.getOrThrow(decodeJevBatchPlan(JSON.parse(JSON.stringify(otherEvidence.batchPlan))))
+  const otherResult = Result.getOrThrow(
+    decodeJevBatchResult(otherPlan, JSON.parse(JSON.stringify(otherEvidence.batchResult))),
+  )
+  const mismatched = Result.getOrThrow(
+    prepareRestoredJevDecisionEvidence({
+      observation: restored.observation,
+      batchPlan: otherPlan,
+      batchResult: otherResult,
+      decidedAt: otherEvidence.decidedAt,
+    }),
+  )
+  expect(Result.isFailure(decideJevEntry(mismatched))).toBe(true)
 })

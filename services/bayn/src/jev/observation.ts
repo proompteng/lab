@@ -5,7 +5,7 @@ import { isContinuousMarket } from '../market-hours'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
-import { freezeEvidence } from '../immutable-evidence'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import { maximumBrokerObservationAgeMs } from '../broker/alpaca/observed-snapshot'
 import { intradayAgeNanos } from '../market-data/intraday/time'
 import { strictParseOptions } from '../schemas'
@@ -194,14 +194,29 @@ const reproduceObservation = <
     Result.flatMap((snapshot) => verifyObservation(observation, snapshot)),
   )
 
-export const reproduceJevCandidateObservation = (input: unknown) =>
-  Schema.decodeUnknownResult(
+type VerifiedJevObservation = typeof JevObservationSchema.Type & {
+  readonly snapshot: StrategyMarketSnapshot
+  readonly contentHash: string
+}
+
+const verifiedRestoredObservations = new WeakMap<object, VerifiedJevObservation>()
+
+export const isVerifiedRestoredJevObservation = (value: unknown): value is typeof JevObservationSchema.Type =>
+  typeof value === 'object' && value !== null && verifiedRestoredObservations.has(value)
+
+export const reproduceJevCandidateObservation = (
+  input: unknown,
+): Result.Result<VerifiedJevObservation, JevContractError> => {
+  const restored = typeof input === 'object' && input !== null ? verifiedRestoredObservations.get(input) : undefined
+  if (restored !== undefined) return Result.succeed(restored)
+  return Schema.decodeUnknownResult(
     JevObservationSchema,
     strictParseOptions,
   )(input).pipe(
     Result.mapError((cause) => invalidObservation(JevObservationCheck.Schema, cause)),
     Result.flatMap(reproduceObservation),
   )
+}
 
 // Financial evidence reader only; current observation and execution admission remain strict.
 export const reproduceRetainedJevCandidateObservation = (input: unknown) =>
@@ -233,6 +248,7 @@ const sealObservation = (payload: JevObservation, verified: OwnedJevObservation[
       verified,
     })
     ownedObservations.add(source)
+    if (isFrozenEvidence(source.payload)) verifiedRestoredObservations.set(source.payload, source.verified)
     return source
   })
 
@@ -316,19 +332,17 @@ export const makeOwnedJevObservation = (input: Parameters<typeof jevObservationP
   })
 
 /** Restore the current typed graph while retaining the exact admitted source identity. */
-export const restoreVerifiedJevObservation = ({
-  snapshot,
-  contentHash,
-  ...source
-}: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>) =>
+export const restoreVerifiedJevObservation = (verified: VerifiedJevObservation) =>
   Result.gen(function* () {
-    const observation: JevObservation = {
+    const { snapshot, contentHash, ...source } = verified
+    const observation: JevObservation = freezeEvidence({
       ...source,
       manifest: snapshot.manifest,
       rows: yield* persistIntradayRecordRows(snapshot),
-    }
+    })
     if ((yield* canonicalHashV1Result(observation)) !== contentHash)
       return yield* Result.fail(invalidObservation(JevObservationCheck.Identity))
+    if (isFrozenEvidence(observation)) verifiedRestoredObservations.set(observation, freezeEvidence(verified))
     return { observation, snapshot, contentHash }
   })
 
