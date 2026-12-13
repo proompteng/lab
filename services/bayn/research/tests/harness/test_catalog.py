@@ -134,3 +134,44 @@ def test_freeze_create_only(s3):
     with pytest.raises(ValueError, match="SHA-256"):
         publish_freeze("once", **{**args, "candidate": {"selected": 1}})
     assert len(s3.objects) == 1
+
+
+def test_storage_client_honors_dedicated_artifact_credentials(monkeypatch):
+    import sys
+    import types
+
+    from bayn_research.harness import _storage
+
+    calls: list[tuple[str, dict[str, object]]] = []
+    fake_boto3 = types.ModuleType("boto3")
+
+    def fake_client(service: str, **kwargs: object) -> dict[str, object]:
+        calls.append((service, kwargs))
+        return kwargs
+
+    fake_boto3.client = fake_client  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+    monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", "https://artifacts.internal")
+    monkeypatch.delenv("AGENTS_ARTIFACTS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AGENTS_ARTIFACTS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("AGENTS_ARTIFACTS_SESSION_TOKEN", raising=False)
+    monkeypatch.delenv("AGENTS_ARTIFACTS_REGION", raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+
+    assert _storage.client() == {"region_name": "us-east-1", "endpoint_url": "https://artifacts.internal"}
+
+    monkeypatch.setenv("AGENTS_ARTIFACTS_ACCESS_KEY_ID", "ak-test")
+    with pytest.raises(ValueError, match="AGENTS_ARTIFACTS_SECRET_ACCESS_KEY"):
+        _storage.client()
+
+    monkeypatch.setenv("AGENTS_ARTIFACTS_SECRET_ACCESS_KEY", "sk-test")
+    monkeypatch.setenv("AGENTS_ARTIFACTS_SESSION_TOKEN", "st-test")
+    monkeypatch.setenv("AGENTS_ARTIFACTS_REGION", "us-west-2")
+    assert _storage.client() == {
+        "region_name": "us-west-2",
+        "endpoint_url": "https://artifacts.internal",
+        "aws_access_key_id": "ak-test",
+        "aws_secret_access_key": "sk-test",
+        "aws_session_token": "st-test",
+    }
+    assert [service for service, _ in calls] == ["s3", "s3"]

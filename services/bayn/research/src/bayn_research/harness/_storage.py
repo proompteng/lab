@@ -40,7 +40,21 @@ class Artifact:
 def client() -> Any:
     import boto3
 
-    return boto3.client("s3", region_name="us-east-1", endpoint_url=os.environ["AGENTS_ARTIFACTS_ENDPOINT"])
+    kwargs: dict[str, Any] = {
+        "region_name": os.getenv("AGENTS_ARTIFACTS_REGION") or os.getenv("AWS_REGION") or "us-east-1",
+        "endpoint_url": os.environ["AGENTS_ARTIFACTS_ENDPOINT"],
+    }
+    access_key = os.getenv("AGENTS_ARTIFACTS_ACCESS_KEY_ID")
+    secret_key = os.getenv("AGENTS_ARTIFACTS_SECRET_ACCESS_KEY")
+    if access_key or secret_key:
+        if not (access_key and secret_key):
+            raise ValueError("configure both AGENTS_ARTIFACTS_ACCESS_KEY_ID and AGENTS_ARTIFACTS_SECRET_ACCESS_KEY")
+        kwargs["aws_access_key_id"] = access_key
+        kwargs["aws_secret_access_key"] = secret_key
+        session_token = os.getenv("AGENTS_ARTIFACTS_SESSION_TOKEN")
+        if session_token:
+            kwargs["aws_session_token"] = session_token
+    return boto3.client("s3", **kwargs)
 
 
 def read(s3: Any, ref: Artifact, *, limit: int) -> tuple[bytes, datetime]:
