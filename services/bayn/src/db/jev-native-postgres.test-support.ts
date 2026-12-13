@@ -373,7 +373,7 @@ export type NativeJevPostgres = {
   readonly makeAdditionalRuntime: () => ReturnType<typeof makeRuntime>
 }
 
-export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostgres) => void) => {
+export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostgres) => void, paper = false) => {
   describePostgres('PostgreSQL native Jev execution decisions', () => {
     let template: PostgresTestTemplate
     let database: PostgresTestDatabase
@@ -388,11 +388,40 @@ export const describeNativeJevPostgres = (defineTests: (postgres: NativeJevPostg
               yield* postgresMigrations
               yield* sql`INSERT INTO simulated_execution_clocks (account_id, source_manifest_hash, observed_at)
               VALUES (${replayAccountId}, ${'e'.repeat(64)}, ${fixture.draft.window.executionOpenAt})`
+              const initial = new Date(
+                Date.parse(fixture.observation.payload.observedAt) - (paper ? 1 : 0),
+              ).toISOString()
+              const previous = paper ? '7'.repeat(64) : nativeInput.authorityGenerationHash
               yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
-            VALUES (${nativeInput.authorityGenerationHash}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${fixture.observation.payload.observedAt})`
+            VALUES (${previous}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${initial})`
               const r = fixture.portfolio.brokerState.reconciliation
               yield* sql`INSERT INTO reconciliations (reconciliation_id, schema_version, account_id, expected_hash, observed_hash, content_hash, status, discrepancies, reconciled_at)
             VALUES (${r.reconciliationId}, ${r.schemaVersion}, ${r.accountId}, ${r.expectedHash}, ${r.observedHash}, ${r.contentHash}, ${r.status}, '[]'::jsonb, ${r.reconciledAt})`
+              if (paper) {
+                const generation = nativeInput.authorityGenerationHash
+                const at = fixture.observation.payload.observedAt
+                const strategy = retainedRuntime.provenance.strategy
+                yield* sql`INSERT INTO authority_generations (
+                  generation_hash, schema_version, activation_schema_version, previous_generation_hash,
+                  maximum, authority_version, activation_source_revision, activation_image_repository,
+                  activation_image_digest, strategy_name, strategy_behavior_hash, strategy_parameter_hash,
+                  strategy_parameter_schema_version, strategy_protocol_hash, account_id,
+                  broker_identity_schema_version, broker_identity_hash, broker_provider, broker_environment,
+                  risk_policy_hash, proof_plan_hash, reconciliation_id, reconciliation_content_hash,
+                  research_plan_hash, activated_at
+                ) VALUES (
+                  ${generation}, 'bayn.authority-generation-history.v1', 'bayn.paper-authority-generation.v3',
+                  ${previous}, 'PAPER', 2, ${'3'.repeat(40)}, 'registry.example.test/lab/bayn',
+                  ${'sha256:' + '4'.repeat(64)}, 'jev', ${strategy.behaviorHash}, ${strategy.parameterHash},
+                  ${strategy.parameterSchemaVersion}, ${fixture.draft.identity.strategyProtocolHash}, ${replayAccountId},
+                  'bayn.broker-identity.v2', ${'8'.repeat(64)}, 'alpaca', 'sandbox', ${'9'.repeat(64)},
+                  ${'9'.repeat(64)}, ${r.reconciliationId}, ${r.contentHash}, ${'a'.repeat(64)}, ${at}
+                )`
+                yield* sql`INSERT INTO authority_state(schema_version,generation_hash,maximum,effective,kill_state,reason,version,updated_at)
+                  VALUES ('bayn.paper-authority.v1',${previous},'OBSERVE','OBSERVE','CLEAR',NULL,1,${initial})`
+                yield* sql`UPDATE authority_state SET generation_hash=${generation},maximum='PAPER',effective='PAPER',
+                  version=2,updated_at=${at} WHERE singleton`
+              }
             }),
           )
         } finally {

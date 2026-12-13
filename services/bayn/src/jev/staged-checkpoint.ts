@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect'
 
+import { hasBoxChartProtocol, hasEquityShortProtocol } from './protocol-features'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, UtcInstantSchema, strictParseOptions } from '../schemas'
 import { makeNativeChartEvidence } from './chart-evidence'
@@ -162,13 +163,7 @@ export const decodeStagedCheckpointForRequest = (
       if (new Set(rows.map((row) => row.stage)).size !== rows.length)
         return yield* invalid('Duplicate staged journal row')
     if (
-      (request.request.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-        request.request.protocol.schemaVersion === 'bayn.jev.protocol.v40') &&
+      hasBoxChartProtocol(request.request.protocol) &&
       (checkpoint.claims.some((claim) => claim.stage !== 'CHART') ||
         checkpoint.terminals.some((terminal) => terminal.stage !== 'CHART') ||
         checkpoint.skips.length !== 0)
@@ -238,12 +233,7 @@ export const decodeStagedCheckpointForRequest = (
       if (terminal.outcome.status === 'NOT_DISPATCHED') {
         const proof = terminal.outcome
         if (
-          (request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v41' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v42' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v43' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v44' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v45' &&
-            request.request.protocol.schemaVersion !== 'bayn.jev.protocol.v46') ||
+          !hasEquityShortProtocol(request.request.protocol) ||
           terminal.stage !== 'CHART' ||
           proof.checkedAt < claim.claimedAt ||
           proof.checkedAt > terminal.recordedAt ||

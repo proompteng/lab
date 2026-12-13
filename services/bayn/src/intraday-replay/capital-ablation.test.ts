@@ -1,4 +1,4 @@
-import { retainedJevProtocolV39Document } from '../jev/protocol'
+import { retainedJevProtocolV39Document, retainedJevProtocolV46Document } from '../jev/protocol'
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
@@ -55,7 +55,7 @@ const terms: CapitalTerms = Schema.decodeUnknownSync(CapitalTermsSchema)({
     schemaVersion: executionRiskPolicySchemaVersion,
     accountId: 'jev-native-test',
     brokerMode: BrokerMode.Execution,
-    allowedSymbols: defaultJevProtocolDocument.candidateSymbols,
+    allowedSymbols: retainedJevProtocolV46Document.candidateSymbols,
     allowedOrderTypes: [OrderType.Limit],
     allowedTimeInForce: [TimeInForce.ImmediateOrCancel],
     maxOrderNotionalMicros: '40000000000',
@@ -368,7 +368,7 @@ test('retired or changed protocols, duplicate ids and foreign accounts cannot co
 test('uncertain proposal judgments stay outside both funded populations', () => {
   const opp = opportunity(0, true, 0.6)
   const [baseline, candidate] = evaluate([opp])
-  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v46')
+  expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v47')
   expect(defaultJevProtocolDocument.entrySelectionPolicy).toBe('source-anchored-proposal-judgments')
   expect(baseline?.metrics.filledEntries).toBe(0)
   expect(candidate?.metrics.filledEntries).toBe(0)
@@ -474,7 +474,9 @@ test('verified equity and crypto archive cursors carry one cash ledger across ma
     ),
     query,
   ).snapshot
-  const observation = Result.getOrThrow(jevObservationForSnapshot(equitySnapshot)).payload
+  const observation = Result.getOrThrow(
+    jevObservationForSnapshot(equitySnapshot, retainedJevProtocolV46Document),
+  ).payload
   const batchPlan = Result.getOrThrow(
     makeJevTradingSignalBatch({
       observation,

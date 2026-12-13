@@ -3500,6 +3500,28 @@ test('tracks the pointer during dragging without repeated desktop layout reads o
   await expect.poll(async () => (await frame.boundingBox())?.y).toBeCloseTo(before.y - 15, 0)
 })
 
+test('a late minimize completion cannot hide a window restored from the Dock', async ({ page }) => {
+  await visitDesktop(page)
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const frame = desktopWindow(page, 'Tengri')
+  const wrapper = frame.locator('..')
+  const bounds = await frame.boundingBox()
+  for (const progress of [0.2, 0.8, 1]) {
+    await exactButton(frame, 'Minimize Tengri').click()
+    await page.locator('[data-window-mode="minimized"]').evaluate((element, fraction) => {
+      for (const animation of element.getAnimations()) {
+        const duration = animation.effect?.getComputedTiming().endTime
+        if (typeof duration === 'number') animation.currentTime = duration * fraction
+      }
+      document.getElementById('tengri-dock-tengri')?.click()
+    }, progress)
+    await expect(wrapper).toHaveCSS('visibility', 'visible')
+    await expect(wrapper).toHaveCSS('opacity', '1')
+    await expect.poll(() => frame.boundingBox()).toEqual(bounds)
+    await expect(composerInput(frame)).toBeFocused()
+  }
+})
+
 test('keeps window dimensions within the desktop when the browser shrinks during a resize', async ({ page }) => {
   await visitDesktop(page)
   const frame = desktopWindow(page, 'Tengri')
@@ -6648,7 +6670,7 @@ test('pastes a real clipboard image, previews it, and sends an image-only messag
   const message = page.getByRole('article', { name: 'Your message' })
   await expect(message.getByRole('img', { name: 'Attached image 1' })).toBeVisible()
   await expect(message.getByRole('img')).toHaveAttribute('src', `data:image/png;base64,${expected}`)
-  const attachmentPath = '/workspace/.tengri-attachments/11111111-1111-4111-8111-111111111111.png'
+  const attachmentPath = '/workspace/.tengri-attachments/' + 'a9'.repeat(32) + '.png'
   await page.route('**/api/tengri/attachments?*', (route) =>
     route.fulfill({ contentType: 'image/png', body: Buffer.from(expected, 'base64') }),
   )
@@ -6660,6 +6682,17 @@ test('pastes a real clipboard image, previews it, and sends an image-only messag
   await expect(message).toHaveCount(1)
   await expect(message.getByRole('img')).toHaveAttribute('src', /api\/tengri\/attachments\?/)
   await expect(message.getByRole('img')).toBeVisible()
+  await expect(message).not.toContainText('Local image:')
+  const open = exactButton(message, 'View attached image 1')
+  await open.click()
+  const viewer = page.getByRole('dialog', { name: 'Attached image 1' })
+  await expect(viewer.getByRole('img')).toBeVisible()
+  await page.keyboard.press('Meta+Space')
+  await expect(page.getByRole('dialog', { name: 'Spotlight' })).toHaveCount(0)
+  await exactButton(viewer, 'View actual size').click()
+  await expect(exactButton(viewer, 'Fit image')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(open).toBeFocused()
 })
 
 test('keeps one attachment prompt per submission through live echoes and restored history', async ({ page }) => {
@@ -6691,7 +6724,10 @@ test('keeps one attachment prompt per submission through live echoes and restore
         { type: 'text', text },
         ...[0, 1].map((image) => ({
           type: 'localImage',
-          path: `/workspace/.tengri-attachments/11111111-1111-4111-8111-${String(index * 2 + image).padStart(12, '0')}.png`,
+          path:
+            image === 0
+              ? '/workspace/.tengri-attachments/' + String(index).repeat(64) + '.png'
+              : `/workspace/.tengri-attachments/11111111-1111-4111-8111-${String(index * 2 + image).padStart(12, '0')}.png`,
         })),
       ],
     }

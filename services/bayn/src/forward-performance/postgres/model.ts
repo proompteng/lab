@@ -1,3 +1,4 @@
+import { Be30CommandSchema } from '../../execution/be30'
 import { CashReportingQuantumSchema } from '../../broker/alpaca/cash-reporting'
 import { Data, Schema } from 'effect'
 import type { AccountingTransaction } from '../../accounting/schema'
@@ -170,6 +171,7 @@ export const NativeProtectionOrderRow = Schema.Struct({
   event_id: Sha256,
   occurred_at: Schema.Date,
   order: OrderSchema,
+  be30: Schema.optionalKey(Be30CommandSchema),
 })
 
 export const decodeCycles = Schema.decodeUnknownEffect(Schema.Array(TerminalCycleRow), strictParseOptions)

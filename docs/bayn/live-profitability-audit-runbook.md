@@ -114,28 +114,78 @@ execution failures or evidence gaps that block those checks. `FAIL` identifies a
 benchmarks remain unmeasured. The report covers retained Bayn evidence only: a zero count is not proof that a feed,
 broker trigger, cash settlement event, or code path without retained receipts was healthy.
 
+## Check how much the result depends on execution prices
+
+Regenerate audits with the current tool before using the scorecard, weekly report or graduation gate. The session field
+`decisionPriceSensitivity` holds quantities, fill times, fees and uncovered fills fixed. It replaces only
+matched entry and exit prices with their verified target-plan quotes. A signal close, limit, protective
+trigger or child order never supplies a missing quote. Compare `coveredFills` and `coveredTradedNotionalMicros`
+with the session's fill count and traded notional.
+
+Positive `referenceSlippageMicros` means the observed executions cost more than the quotes. Add that signed
+amount once to session net realized P&L to get `repricedNetRealizedMicros`. For buys the difference is fill
+minus quote. For sells it is quote minus fill. The calculation weights each difference by its filled quantity,
+sums before converting to micros and keeps account fees at the session level.
+
+A missing quote on every fill leaves both dollar measures unavailable. Repriced net also requires complete
+fill accounting, verified decisions, settled fees, no working orders, a flat start and an exact, flat end-of-day
+reconciliation. This sensitivity cannot predict fills, capacity or live profit. It does not change the verdict.
+
+## Test how much extra cost each session can absorb
+
+`extraCostSensitivity` divides settled net realized profit by two-sided filled notional and expresses the result
+in basis points per side. A negative value measures how much cost would have to fall to reach zero. The one-basis-point
+stress deducts one part in 10,000 of the full traded notional, rounding the total charge up to a microdollar once.
+These figures include posted broker fees and exclude inference and infrastructure. Missing settlement or zero volume
+leaves both fields unavailable.
+
+## Compare fills with the consolidated quote
+
+`sipFillSensitivity` replaces each covered buy with the ask and each covered sell with the bid. It uses the latest
+supplied SIP quote for that symbol strictly before the fill, up to two seconds old. Both events must be inside the
+regular session. A locked, withdrawn or conflicting last quote leaves the fill uncovered. Identical duplicates
+share one displayed quantity. When another fill uses the same side of the same quote, only the remaining shares
+count toward its size. A new timestamp starts a new quote. This cannot establish actual replenishment.
+
+A positive `touchSlippageMicros` measures how much more the fills cost than those quoted prices.
+`repricedNetRealizedMicros` changes only the covered prices, keeps the other fills at their recorded prices, and
+requires the same settlement evidence as the decision-price calculation. Each sensitivity starts from the original
+session net. Never add the two price effects together.
+
+Always report coverage. Check `outsideRecordedLimitFills` for quoted prices beyond the initial recorded order limit
+and `overdrawnQuoteSides` for displayed size exhausted across fills. `excessNotionalMicros` values the excess shares
+at the quoted price. The price calculation includes these cases to show sensitivity. Neither the quoted prices nor the
+displayed sizes establish that a replacement order would execute. A resting limit can fill without an immediately
+marketable quote. Supplying additional quotes can independently reveal stop-limit gaps in the existing audit.
+
 ## Offline replay and optional market data
 
 ```sh
 nix develop --command node services/bayn/dist/research/audit-bayn-live-profitability.js --session 2026-11-27 --format json --fixture /secure/session-evidence.json
 ```
 
-Verified v44 long and short entry legs are reported as `JEV_V44`. Their execution costs and
+The audit groups long and short entries by their verified protocol as `JEV_V44`, `JEV_V45`, `JEV_V46` or `JEV_V47`.
+Rerun older database audits before comparing versions. Earlier reports grouped v44 through v46 under `JEV_V44`.
+Session totals deduct posted fees. The per-sleeve rows deduct only fees attached to individual fills. Execution costs and
 timed exits use the same signed accounting as the equity alpha entries. The B0 slippage gate applies to
 its registered QQQ and SMH cohort.
 
-The input schema is `bayn.live-profitability-evidence.v1` in
-[`live-profitability-audit-core.ts`](../../services/bayn/tools/reports/live-profitability/live-profitability-audit-core.ts). Supply normalized
+The input schema is `bayn.live-profitability-evidence.v2` in
+[`evidence.ts`](../../services/bayn/tools/reports/live-profitability/evidence.ts). Supply normalized
 per-date session rows with fixed `asOf` cut times, canonical UTC timestamps, decimal integer strings for price,
 quantity, and dollars, and explicit nulls for unknowns. Quantity/price atoms have nine decimals; money and
 reference-price micros have six. The auditor never connects to Postgres in fixture mode. The report schema is
-`bayn.live-profitability-audit.v1`, not an input fixture.
+`bayn.live-profitability-audit.v3`. Use the evidence schema for input fixtures.
 
 Postgres reads retained candidate quotes, final bars, and broker position marks. Candidate data is often sparse and
 IEX-only. To enrich either mode,
 add `--market-evidence /secure/market.json` with normalized rows exported from an authorized read-only archive
 (e.g. ClickHouse). Supply real-time IEX/SIP records, not delayed bars or out-of-session last trades. Bar timestamps
-are minute **starts**; quotes must have a non-withdrawn side with positive displayed size. Example shape:
+are minute **starts**. Supply `bidShares` and `askShares` in whole shares. Use zero shares with a null price
+on a withdrawn side and a positive size with a positive price otherwise. Preserve withdrawals so an older quote
+cannot appear current. Include nanosecond UTC timestamps when available.
+[Alpaca quotes](https://docs.alpaca.markets/us/reference/stockquotesingle-1) used round lots before November 3, 2025. Normalize those with verified lot sizes before import. Regenerate older input fixtures and market files.
+The following example uses normalized prices in microdollars.
 
 ```json
 {
@@ -143,7 +193,17 @@ are minute **starts**; quotes must have a non-withdrawn side with positive displ
     { "symbol": "QQQ", "at": "2026-11-27T15:00:00.000Z", "feed": "iex", "closeMicros": "600012000" },
     { "symbol": "QQQ", "at": "2026-11-27T15:00:00.000Z", "feed": "sip", "closeMicros": "600000000" }
   ],
-  "quotes": []
+  "quotes": [
+    {
+      "symbol": "QQQ",
+      "at": "2026-11-27T15:00:59.812345678Z",
+      "feed": "sip",
+      "bidMicros": "600000000",
+      "askMicros": "600010000",
+      "bidShares": 200,
+      "askShares": 100
+    }
+  ]
 }
 ```
 

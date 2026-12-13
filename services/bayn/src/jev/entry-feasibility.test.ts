@@ -114,7 +114,7 @@ describe('pre-chart source feasibility', () => {
 
   test('retains possible input when an unselected source price cannot be represented', () => {
     const request = entryEvaluationRequestFixture()
-    const bars = request.request.chartSource.bars.map((bar, index) => (index === 3 ? { ...bar, high: 1e12 } : bar))
+    const bars = request.request.chartSource.bars.map((bar, index) => (index === 4 ? { ...bar, high: 1e12 } : bar))
     const chart = Result.getOrThrow(makeNativeChartEvidence({ ...request.request.chartSource, bars }))
     const economics = Result.getOrThrow(
       jevEntryEconomics({
@@ -128,8 +128,8 @@ describe('pre-chart source feasibility', () => {
       }),
     )
     if (economics === null) throw new Error('Expected funded quantity')
-    const support = chart.bars[0]
-    const resistance = chart.bars[2]
+    const support = chart.bars[1]
+    const resistance = chart.bars[3]
     if (support === undefined || resistance === undefined) throw new Error('Expected selectable source bars')
     const assessed = { status: 'ASSESSED', probability: 1 } as const
     const refused = { status: 'REFUSED' } as const

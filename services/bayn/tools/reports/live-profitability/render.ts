@@ -10,7 +10,8 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
   [
     '# Bayn live profitability audit',
     ...sessions.flatMap((session) => {
-      const { slippageGate: gate, evidence } = session
+      const { slippageGate: gate, evidence, decisionPriceSensitivity: sensitivity } = session
+      const { sipFillSensitivity: sip, extraCostSensitivity: cost } = session
       const rows = [
         { name: 'Session', ...session.metrics },
         ...session.bySleeve.map((row) => ({ name: row.sleeve, ...row })),
@@ -29,6 +30,9 @@ export const renderAuditMarkdown = ({ sessions }: Report) =>
         ),
         '',
         `- **${gate.cohort}** RT mean / median: ${bps(gate.meanBps)} / ${bps(gate.medianBps)} bp (${gate.samples} measured, ${gate.unmeasuredRoundTrips} unmeasured, ${gate.unmatchedFilledEntries} unmatched filled entries); < ${gate.promotionBps} bp: **${gate.promotion}**; ${gate.fullPeriodBreakevenBps} bp full-period breakeven: **${gate.fullPeriodBreakeven}**; ${gate.recentBreakevenBps} bp recent: **${gate.recentBreakeven}**.`,
+        `- Decision quotes cover ${sensitivity.coveredFills}/${session.metrics.fills} fills ($${money(sensitivity.coveredTradedNotionalMicros)} traded). Signed slippage in USD ${money(sensitivity.referenceSlippageMicros)}. Net in USD at those quotes ${money(sensitivity.repricedNetRealizedMicros)}. Other fills, sizes and fees stay fixed.`,
+        `- Break-even cost on recorded fills is ${bps(cost.breakEvenBpsPerSide)} bp per side. Net after another 1 bp per side is USD ${money(cost.netAfterOneBpPerSideMicros)}. Both exclude operating costs.`,
+        `- Prior SIP quotes cover ${sip.coveredFills}/${session.metrics.fills} fills (USD ${money(sip.coveredTradedNotionalMicros)} traded). Signed slippage is USD ${money(sip.touchSlippageMicros)}. Holding other prices, sizes and fees fixed gives USD ${money(sip.repricedNetRealizedMicros)} net. Fills exceeded displayed size on ${sip.overdrawnQuoteSides} quote sides by USD ${money(sip.excessNotionalMicros)}. Prices for ${sip.outsideRecordedLimitFills} fills were outside their recorded order limits.`,
         `- Controller: ${session.controller.passes} passes; NO_ADMISSIBLE_CUT: ${session.controller.noAdmissibleCut}; CLOSE_MARKET_DATA_UNAVAILABLE: ${session.controller.closeMarketDataUnavailable}; CLOSE_WINDOW_EXPIRED: ${session.controller.closeWindowExpired}.`,
         `- Alerts: ${session.alerts.join(', ') || 'none observed'}.`,
         `- Reconciliation: ${evidence.reconciliationExact === null ? 'unavailable' : evidence.reconciliationExact ? 'exact' : 'discrepancy'} at ${evidence.reconciliationAt ?? 'unknown'}; broker positions: ${evidence.brokerPositionCount ?? 'unknown'} at ${evidence.positionsAt ?? 'unknown'}; fresh EOD position evidence: ${evidence.eodEvidence ? 'yes' : 'no'}; pending fees: ${evidence.pendingFees}; working orders: ${evidence.unresolvedOrders}; unverified decisions / missing fill events / unresolved fills: ${evidence.unverifiedDecisions} / ${evidence.missingFillEvents} / ${evidence.unresolvedFills}.`,
