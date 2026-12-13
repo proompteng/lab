@@ -350,6 +350,9 @@ def test_paired_blend_capacity_spy_beta_and_daily_npz_no_pickle(tmp_path) -> Non
     assert cap["$10,000,000"]["fractional"]["max_bardv20_pct"] <= 1.0 + 1e-9
     # At $93k NAV, 10% = $9,300 <= 1% of bar DV ($10,000) -> unclipped; whole-share rounds cleanly
     assert cap["$93,000"]["whole_share"]["trades_clipped_by_adv_or_bardv"] == 0
+    assert "Y=0.5" in cap["$93,000"]["whole_share"]["all_in"]["2bp"]
+    assert "Y=1.0" in cap["$93,000"]["whole_share"]["all_in"]["2bp"]
+    assert "Y=1.0_realized_dv_sharpe" in cap["$93,000"]["whole_share"]["all_in"]["2bp"]
     # Reg fees exact check for SHORT trade (sell notional = entry weight 0.10)
     summary = summarize_arm_returns(rep, panel)
     assert summary["regulatory_fees"]["total_reg_fees_sum"] == pytest.approx(

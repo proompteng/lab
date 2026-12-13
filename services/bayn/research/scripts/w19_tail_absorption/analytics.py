@@ -518,8 +518,8 @@ def evaluate_capacity(
                 "p95_bardv20_pct": float(np.quantile(bardv_util_list, 0.95) * 100.0) if bardv_util_list else 0.0,
                 "max_bardv20_pct": float(max(bardv_util_list) * 100.0) if bardv_util_list else 0.0,
                 "reg_fees_sum": float(reg_d.sum()),
-                "impact_cost_sum": {f"Y={y:g}": float(imp_d[y].sum()) for y in y_values},
-                "impact_cost_realized_dv_sum": {f"Y={y:g}": float(imp_realized_d[y].sum()) for y in y_values},
+                "impact_cost_sum": {f"Y={y:.1f}": float(imp_d[y].sum()) for y in y_values},
+                "impact_cost_realized_dv_sum": {f"Y={y:.1f}": float(imp_realized_d[y].sum()) for y in y_values},
                 "all_in": {},
             }
 
@@ -529,7 +529,7 @@ def evaluate_capacity(
                 for y in y_values:
                     net_all = gross_d - to_d * (bp / 20_000.0) - imp_d[y] - reg_d
                     st = compute_series_stats(net_all, gross_d, to_d, replay.dates)
-                    mode_summary["all_in"][bp_key][f"Y={y:g}"] = {
+                    mode_summary["all_in"][bp_key][f"Y={y:.1f}"] = {
                         "sharpe": st["sharpe"],
                         "cum_net": st["cum_net"],
                         "max_drawdown": st["max_drawdown"],
@@ -540,7 +540,7 @@ def evaluate_capacity(
                     }
                     # Also check realized-DV impact at Y=0.5 / 1.0
                     net_real = gross_d - to_d * (bp / 20_000.0) - imp_realized_d[y] - reg_d
-                    mode_summary["all_in"][bp_key][f"Y={y:g}_realized_dv_sharpe"] = _sharpe(net_real)
+                    mode_summary["all_in"][bp_key][f"Y={y:.1f}_realized_dv_sharpe"] = _sharpe(net_real)
 
             out.setdefault(nav_key, {})[mode] = mode_summary
 
