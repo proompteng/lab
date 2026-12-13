@@ -308,6 +308,14 @@ for protocol 10; draining old runs and pending-operation fences precedes the ret
   the existing conversation-history contract, verifies PNG/JPEG/WebP content within 4 MiB, and retains history's
   retrieval bounds. It does not read arbitrary files from the Codex home. Markdown image previews share the four-image
   budget with workspace images.
+- For a private download, save a regular file in `/workspace/Downloads` and link it in an assistant reply,
+  for example `[Review](sandbox:/workspace/Downloads/motion.mp4)`. Encode spaces in filenames as `%20`.
+  A paragraph containing only file links becomes a file list. Supported audio and video open on request.
+  Downloading and seeking require a running workspace and the signed-in owner's access. The file is read from
+  the current workspace, so moving it or deleting it breaks the link. The link does not publish a copy.
+- The desktop reads download ranges in 2 MiB chunks. It checks the content digest and pins one guest file
+  version per transfer. If the file changes, restart the download. Hidden paths and symlinks are excluded.
+  HTML and SVG files download as attachments. The editor, saved preview and publication limits stay separate.
 - Unscoped native SQLite diagnostic-log loss notices are recorded as operational warnings, once per event-stream
   connection. Their native events and cursors are retained; conversation rendering omits the CLI-only guidance.
   Scoped warnings, provider warnings and turn failures remain visible.
