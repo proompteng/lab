@@ -377,7 +377,7 @@ func TestRPCScopedContentCannotEnterUnboundedHandlers(t *testing.T) {
 func TestRPCScopedCanonicalReadRetainsAuthorizationBoundary(t *testing.T) {
 	api := testAPIServer(t)
 	client := unsignedRPCTestClient(t, api)
-	request := &pb.Path{Path: "/workspace/lab/README.md"}
+	request := &pb.FileRead{Path: "/workspace/lab/README.md"}
 	ctx, err := signedFixtureRPCContext(rpcTestContext(t), pb.NanoagentService_ReadFile_FullMethodName, request, func(c *guestauth.Context) {
 		c.Actor = guestauth.Actor{Kind: "agent", Subject: "77777777-7777-4777-8777-777777777777", GrantID: "88888888-8888-4888-8888-888888888888"}
 		c.Observation = &guestauth.ObservationBudget{MaxBytes: 1024, MaxItems: 2}
