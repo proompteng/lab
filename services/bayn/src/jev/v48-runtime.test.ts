@@ -14,7 +14,7 @@ import { completeV48Decision, v48InferenceInWindow, v48Rotation } from './v48-de
 import { manageV48Positions, V48BookSchema, v48InventoryHash, v48Reconciled } from './v48-management'
 import { runPreparedV48Cut } from './v48-runtime'
 import { readV48ShadowDay, settleV48ShadowDay, v48Hash, v48Priors, v48Tape } from './v48-source'
-import { v48Coverage } from './v48-streams'
+import { v48Acknowledged, v48Coverage, v48StreamChanges } from './v48-streams'
 import {
   acknowledgment,
   atCut,
@@ -1654,6 +1654,26 @@ test('reconnects, intermediate leader drops, sequence gaps, partial channels, an
     requestedAt: stamp(openAt, 1, 79),
   })
   const partialChannelStep1 = { ...dropNvda, bars: initialNames }
+  const singleStepSwapBase = acknowledgment(['QQQ', 'SMH', 'TLT', 'META'], openAt, {
+    connectionId: 'iex-conn-1',
+    sequence: 1,
+    requestedAt: openAt,
+  })
+  const singleStepSwap = acknowledgment(['QQQ', 'SMH', 'TLT', 'AMD'], stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 1),
+  })
+  const singleStepSwapAtStart = acknowledgment(['QQQ', 'SMH', 'TLT', 'AMD'], stamp(openAt, 1), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 1),
+  })
+  const postGapSingleStepSwap = acknowledgment(['QQQ', 'SMH', 'TLT', 'AMD'], stamp(openAt, 2, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 2),
+  })
   for (const badPath of [
     [[baseAck], [seqGap]],
     [[baseAck], [replayedSeq]],
@@ -1662,10 +1682,87 @@ test('reconnects, intermediate leader drops, sequence gaps, partial channels, an
     [[baseAck], [invertedClock]],
     [[baseAck], [dropNvda, pipelinedStep2]],
     [[baseAck], [partialChannelStep1, readdNvda]],
+    [[singleStepSwapBase], [singleStepSwap]],
+    [[singleStepSwapBase], [singleStepSwapAtStart]],
+    [[singleStepSwapBase], null, [postGapSingleStepSwap]],
     [[baseAck], []],
   ]) {
     expect(() => v48Coverage(badPath, sessionOpen, regularOpen, badPath.length - 1)).toThrow('Unconfirmed IEX coverage')
   }
+
+  // Valid two-step release-then-add, identical-roster heartbeat, and fresh reconnect on a new connection remain valid.
+  const releaseMeta = acknowledgment(['QQQ', 'SMH', 'TLT'], stamp(openAt, 1, 50), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 1),
+  })
+  const addAmd = acknowledgment(['QQQ', 'SMH', 'TLT', 'AMD'], stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 3,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  const validSwapCov = v48Coverage([[singleStepSwapBase], [releaseMeta, addAmd]], sessionOpen, regularOpen, 1)
+  expect(validSwapCov.streams[1]?.symbols).toEqual(['QQQ', 'SMH', 'TLT'])
+  expect(validSwapCov.active?.bars).toEqual(['QQQ', 'SMH', 'TLT', 'AMD'])
+  const identicalHeartbeat = acknowledgment(initialNames, stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-1',
+    sequence: 2,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  expect(v48Coverage([[baseAck], [identicalHeartbeat]], sessionOpen, regularOpen, 1).streams[1]?.symbols).toEqual(
+    initialNames,
+  )
+  const freshReconnectSwap = acknowledgment(['QQQ', 'SMH', 'TLT', 'AMD'], stamp(openAt, 1, 100), {
+    connectionId: 'iex-conn-2',
+    sequence: 1,
+    requestedAt: stamp(openAt, 1, 50),
+  })
+  const freshReconnectCov = v48Coverage([[singleStepSwapBase], [freshReconnectSwap]], sessionOpen, regularOpen, 1)
+  expect(freshReconnectCov.streams[1]).toBeNull()
+  expect(freshReconnectCov.active).toEqual(freshReconnectSwap)
+
+  // Direct v48Acknowledged rejects simultaneous add+remove or mismatched action deltas.
+  const syntheticSwapChange = {
+    action: 'subscribe' as const,
+    bars: ['AMD'],
+    quotes: ['AMD'],
+    trades: ['AMD'],
+    expected: ['QQQ', 'SMH', 'TLT', 'AMD'],
+  }
+  expect(
+    v48Acknowledged(
+      syntheticSwapChange,
+      singleStepSwap,
+      Date.parse(stamp(openAt, 1)),
+      Date.parse(stamp(openAt, 2)),
+      singleStepSwapBase,
+    ),
+  ).toBe(false)
+  const [releaseChange, addChange] = v48StreamChanges(
+    ['QQQ', 'SMH', 'TLT', 'META'],
+    ['QQQ', 'SMH', 'TLT', 'AMD'],
+    1,
+    [],
+    [],
+  )
+  expect(
+    v48Acknowledged(
+      releaseChange!,
+      addAmd,
+      Date.parse(stamp(openAt, 1)),
+      Date.parse(stamp(openAt, 2)),
+      singleStepSwapBase,
+    ),
+  ).toBe(false)
+  expect(
+    v48Acknowledged(
+      addChange!,
+      releaseMeta,
+      Date.parse(stamp(openAt, 1)),
+      Date.parse(stamp(openAt, 2)),
+      singleStepSwapBase,
+    ),
+  ).toBe(false)
 
   // 7) Request/acknowledgement boundary in runPreparedV48Cut: reconnect, sequence gap, pipelining, future request, or missing proof fail closed.
   const prepared = prepare(cut)

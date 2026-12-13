@@ -148,11 +148,14 @@ What these checks do **not** establish:
    catch-up regressions. Operational shadow evaluation across split dates requires explicit
    [corporate-action hygiene](corporate-action-hygiene.md) controls before interpreting signals or settling across
    split boundaries.
-2. **Unfillable reference hard-flat prints on IEX.** `replayIntradayCore` intentionally fails closed (`RangeError`)
-   if a reference opening-hour (`10:30` ET / `11:25`–`11:29` ET) or catch-up symbol lacks an executable print by its
-   reference hard-flat minute. In an intraday shadow session where an IEX symbol has no print at that exact minute,
-   subsequent intraday cuts fail closed until the closing `hard_flat` deadline (which bypasses `replayIntradayCore`
-   so safety flattening of held positions is never blocked).
+2. **Unfillable reference hard-flat prints on IEX during historical settlement.** Strict historical replay and daily
+   reference settlement (`settleV48ShadowDay` → `settleIntradaySession` → `replayIntradayCore` with default
+   `requireReferenceLiquidation: true`) intentionally fail closed (`RangeError`) if a reference opening-hour
+   (`10:30` ET / `11:25`–`11:29` ET) or catch-up symbol lacks an executable print by its reference hard-flat minute.
+   Live intraday cut preparation ([`prepareV48Cut`](../../services/bayn/src/jev/v48-cut.ts)) passes
+   `{ requireReferenceLiquidation: false }` so held-position management (`manageV48Positions`) and intraday cuts are
+   decoupled from missing reference liquidation prints on unheld symbols, while closing `hard_flat` bypasses
+   `replayIntradayCore` altogether.
 3. **Isolated shadow harness only.** `v48` is not connected to Bayn's Restate execution controller, TigerBeetle
    account ledger, broker submission receipts, or activation hooks. `V48ShadowFeed` is a single-process stdio bridge
    for shadow observation only.
@@ -161,11 +164,12 @@ What these checks do **not** establish:
    locate/borrow costs, or partial fills.
 5. **Upstream stream continuity evidence requirement.** `V48Acknowledgment` requires the external stdio IEX producer
    to supply upstream `connectionId`, strictly consecutive per-connection `sequence` numbers, and
-   `requestedAt <= acknowledgedAt` timestamps for every subscription transition in each minute's path (and on every
+   `requestedAt <= acknowledgedAt` timestamps for every single-action (`unsubscribe` or `subscribe`, never a combined
+   add+remove swap in one `sequence + 1` delta) subscription transition in each minute's path (and on every
    release/subscribe rotation acknowledgment via `v48Acknowledged`). Unchanged symbols on an uninterrupted connection
    retain full-minute leader lookback coverage across mid-minute watch/entry rotations, while newly added or
    removed-and-readded symbols never receive retroactive full-minute credit, and reconnects, gaps, sequence skips,
-   connection-ID reuse, clock inversions, or partial channel sets fail closed.
+   combined single-step swaps, connection-ID reuse, clock inversions, or partial channel sets fail closed.
 
 ## Future operator-approved promotion criteria
 
@@ -179,8 +183,8 @@ following in separate, operator-reviewed changes:
    drawdown, and turnover gates (reversing Wave 10's `NO_PROMOTION`) under the
    [paper-to-live graduation discipline](paper-to-live-graduation-gate.md).
 2. **Operational defect closure for live execution.** Add explicit corporate-action split continuity handling for
-   the 14/40-session history window and decouple live held-position management from missing prints on unheld
-   reference symbols.
+   the 14/40-session history window and define missing-print handling for daily shadow settlement when a reference
+   symbol lacks an executable print at its reference hard-flat minute.
 3. **Reviewed controller, ledger, and formal integration.** Build and verify the Restate execution controller,
    TigerBeetle ledger, broker protection-group/BE30 execution wiring, and Lean/TLA+ formal coverage for multi-slot
    intraday execution and paired QQQ hedges.

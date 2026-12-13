@@ -199,12 +199,14 @@ export const holdingCut = (minute = 16, peak = 100.3): V48Cut => {
     weightBps: 500,
     hedgeWeightBps: 0,
   }
+  const releaseAt15 = acknowledgment(leaders, stamp(half.regularOpenAt, 15), { sequence: 2 })
+  const addAt15 = acknowledgment(names, stamp(half.regularOpenAt, 15), { sequence: 3 })
   return {
     ...cut,
     source: { ...source, one: { ...source.one, [symbol]: stock } },
     book: { ...cut.book, held: [held], expectedInventoryHash: v48InventoryHash({ held: [held], working: [] }) },
     subscriptions: cut.subscriptions.map((entry, i) =>
-      i < 15 ? entry : [acknowledgment(names, stamp(half.regularOpenAt, 15), { sequence: 2 })],
+      i < 15 ? entry : i === 15 ? [releaseAt15, addAt15] : [addAt15],
     ),
     quotes: [{ ...quote, symbol, bid_price: 100.1, ask_price: 100.12 }],
   }

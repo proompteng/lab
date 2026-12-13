@@ -32,6 +32,12 @@ export type V48SubscriptionPath = typeof V48SubscriptionPathSchema.Type
 const sameSet = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && new Set(a).size === a.length && new Set(b).size === b.length && a.every((s) => b.includes(s))
 
+const isSingleActionDelta = (before: readonly string[], after: readonly string[]) => {
+  const removed = before.some((symbol) => !after.includes(symbol))
+  const added = after.some((symbol) => !before.includes(symbol))
+  return !(removed && added)
+}
+
 const sameAck = (a: V48Acknowledgment, b: V48Acknowledgment) =>
   a.feed === b.feed &&
   a.connectionId === b.connectionId &&
@@ -136,6 +142,8 @@ export const v48Coverage = (
         if (ack.connectionId === cursor.connectionId) {
           const validSeq = i === 0 && gapBroken ? ack.sequence > cursor.sequence : ack.sequence === cursor.sequence + 1
           if (!validSeq) throw new RangeError('Unconfirmed IEX coverage')
+          if (ack.sequence === cursor.sequence + 1 && !isSingleActionDelta(cursor.bars, ack.bars))
+            throw new RangeError('Unconfirmed IEX coverage')
         } else {
           retiredConnections.add(cursor.connectionId)
         }
@@ -222,9 +230,23 @@ export const v48Acknowledged = (
     !validAck(previous) ||
     !validIexStreams(toStreams(ack.bars)) ||
     ack.connectionId !== previous.connectionId ||
-    ack.sequence !== previous.sequence + 1
+    ack.sequence !== previous.sequence + 1 ||
+    !isSingleActionDelta(previous.bars, ack.bars)
   )
     return false
+  const expectedFromAction =
+    change.bars.length > 0 &&
+    sameSet(change.bars, change.quotes) &&
+    sameSet(change.bars, change.trades) &&
+    (change.action === 'unsubscribe'
+      ? change.bars.every((symbol) => previous.bars.includes(symbol)) &&
+        sameSet(
+          previous.bars.filter((symbol) => !change.bars.includes(symbol)),
+          ack.bars,
+        )
+      : change.bars.every((symbol) => !previous.bars.includes(symbol)) &&
+        sameSet([...previous.bars, ...change.bars], ack.bars))
+  if (!expectedFromAction) return false
   const requested = Date.parse(ack.requestedAt)
   const at = Date.parse(ack.acknowledgedAt)
   const prevAt = Date.parse(previous.acknowledgedAt)
