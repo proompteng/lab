@@ -410,6 +410,28 @@ export const fixtureShortAnswers = (request: JevRequest, selected = true) =>
       : 0.1,
   )
 
+export const shortEntryInferenceFixture = (raw: unknown) =>
+  Effect.gen(function* () {
+    const prepared = yield* Effect.fromResult(prepareJevRequest(raw))
+    const state = prepared.request.state
+    const selected = typeof state === 'object' && state !== null && 'symbol' in state && state['symbol'] === 'AAPL'
+    const response = yield* Effect.fromResult(
+      decodeJevResponse(prepared.request, {
+        model: prepared.request.model,
+        answers: fixtureShortAnswers(prepared.request, selected),
+        usage: { input_tokens: 200, output_tokens: 0 },
+      }),
+    )
+    const completedAt = utcInstantFromEpochMillis(yield* Clock.currentTimeMillis)
+    return {
+      requestHash: prepared.requestHash,
+      responseHash: yield* Effect.fromResult(canonicalHashV1Result(response)),
+      startedAt: completedAt,
+      completedAt,
+      response,
+    }
+  }).pipe(Effect.orDie)
+
 export const entryCompletionFixture = (
   request: Pick<JevEvaluationRequest, 'requestId' | 'requestHash' | 'observedAt' | 'expiresAt'> & {
     readonly request: EntryInferenceMaterial
