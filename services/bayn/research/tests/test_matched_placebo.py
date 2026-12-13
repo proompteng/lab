@@ -273,7 +273,7 @@ def test_padding_and_column_order_invariance():
 def test_no_silent_precision_loss_and_overflow_guards():
     torch = pytest.importorskip("torch")
 
-    # Large-offset cancellation guard (E[X^2] - E[X]^2 collapses here).
+    # Large-offset cancellation guard including adjacent float64s where mean rounds to offset.
     off = 1e12
     rows = [[off, off + 1.0, off + 2.0], [off - 1.0, off + 1.0]]
     obs = torch.tensor([off + 1.0, off], dtype=torch.float64)
@@ -282,6 +282,11 @@ def test_no_silent_precision_loss_and_overflow_guards():
     r_off = matched_placebo_contrast(obs, alts, counts, draws=1_000, seed=5)
     assert r_off.null_mean == pytest.approx(mean_ex, abs=1e-4, rel=1e-15)
     assert r_off.null_std == pytest.approx(std_ex, abs=1e-12, rel=1e-12)
+
+    adj_obs = torch.tensor([1e16], dtype=torch.float64)
+    adj_alts = torch.tensor([[1e16, 1e16 + 2.0, float("nan")]], dtype=torch.float64)
+    r_adj = matched_placebo_contrast(adj_obs, adj_alts, torch.tensor([2]), draws=1_000, seed=5)
+    assert r_adj.identifiable is True and r_adj.null_std == pytest.approx(1.0, abs=1e-15, rel=1e-15)
 
     # Sub-underflow (1e-200) and extreme +/-1e308 single-row moments.
     r_sub = matched_placebo_contrast(

@@ -135,10 +135,17 @@ def _exact_moments(
 
     shifted = torch.where(valid_mask, clean_alts - first, 0.0)
     shifted_ok = torch.isfinite(shifted).all(dim=1)
-    row_mean_shifted = first.squeeze(1) + torch.where(shifted_ok.unsqueeze(1), shifted, 0.0).sum(dim=1) / counts_f64
+    shifted_safe = torch.where(shifted_ok.unsqueeze(1), shifted, 0.0)
+    shifted_mean = shifted_safe.sum(dim=1) / counts_f64
+    use_shifted = shifted_ok & torch.isfinite(shifted_mean)
+    safe_shifted_mean = torch.where(use_shifted, shifted_mean, 0.0)
+    row_mean_shifted = first.squeeze(1) + safe_shifted_mean
     row_mean_div = (clean_alts / counts_f64.unsqueeze(1)).sum(dim=1)
-    use_shifted = shifted_ok & torch.isfinite(row_mean_shifted)
-    row_mean = torch.where(row_const, first.squeeze(1), torch.where(use_shifted, row_mean_shifted, row_mean_div))
+    row_mean = torch.where(
+        row_const,
+        first.squeeze(1),
+        torch.where(use_shifted & torch.isfinite(row_mean_shifted), row_mean_shifted, row_mean_div),
+    )
 
     # Match draw reduction axis (dim=1) so a draw equal to observations reduces identically.
     observed_total_t = obs_f64.unsqueeze(0).sum(dim=1)[0]
@@ -150,12 +157,21 @@ def _exact_moments(
             raise ValueError("contrast moments overflowed float64")
         return observed_total_t, observed_total, null_mean, 0.0, True
 
-    centered = torch.where(valid_mask, clean_alts - row_mean.unsqueeze(1), 0.0)
+    # Center in shifted coordinates before adding back the large offset (avoids adjacent-float rounding loss).
+    shifted_centered = torch.where(valid_mask, shifted_safe - safe_shifted_mean.unsqueeze(1), 0.0)
+    use_shifted_std = use_shifted & torch.isfinite(shifted_centered).all(dim=1)
+    abs_centered = torch.where(valid_mask, clean_alts - row_mean.unsqueeze(1), 0.0)
+    centered = torch.where(use_shifted_std.unsqueeze(1), shifted_centered, abs_centered)
     if bool(torch.isfinite(centered).all().item()):
         row_std = _scaled_row_std(centered, counts_f64, row_const)
     else:
         half_centered = torch.where(valid_mask, clean_alts * 0.5 - (row_mean * 0.5).unsqueeze(1), 0.0)
-        row_std = _scaled_row_std(half_centered, counts_f64, row_const, factor=2.0)
+        row_std = _scaled_row_std(
+            torch.where(use_shifted_std.unsqueeze(1), shifted_centered * 0.5, half_centered),
+            counts_f64,
+            row_const,
+            factor=2.0,
+        )
 
     max_std = row_std.amax()
     safe_max = torch.where(max_std > 0.0, max_std, 1.0)
