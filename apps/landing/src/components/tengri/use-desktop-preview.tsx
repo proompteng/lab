@@ -50,6 +50,7 @@ export function useDesktopPreview({
     let leaseId: string | null = null
     let issuedAt = 0
     let lastActivity = 0
+    let queuedInteraction = false
     let expiresAtMs = 0
     let renewAtMs = 0
     let reconnect = false
@@ -100,8 +101,11 @@ export function useDesktopPreview({
       inFlight = true
       try {
         issuedAt = performance.now()
-        const params = { agentId, windowId, renewal: acknowledged && !interaction }
-        if (!params.renewal) lastActivity = issuedAt
+        const params = { agentId, windowId, renewal: acknowledged && !interaction && !queuedInteraction }
+        if (!params.renewal) {
+          queuedInteraction = false
+          lastActivity = issuedAt
+        }
         const value = await runTengriAction<TengriPreviewSession>(
           action === 'preview-session'
             ? { action, ...params, port: target.port, path: target.path, fragment: target.fragment }
@@ -185,7 +189,8 @@ export function useDesktopPreview({
       failures = 0
       setError('')
       setRenewal(null)
-      schedule(renewalDelay)
+      if (queuedInteraction) void start({ interaction: true })
+      else schedule(renewalDelay)
     }
     const catchUp = () => {
       if (disposed || !acknowledged || inFlight || pendingNonce || expiresAtMs === 0) return
@@ -205,6 +210,12 @@ export function useDesktopPreview({
     recordActivity.current = () => {
       if (action !== 'preview-session' || !acknowledged || performance.now() - lastActivity < ACTIVITY_INTERVAL_MS)
         return
+      // Never race a passive rotation. Coalesce input while it is in flight
+      // and send it once the gateway acknowledges the new lease.
+      if (inFlight || pendingNonce) {
+        queuedInteraction = true
+        return
+      }
       // Reauthorize as an interaction using the hidden frame. Preserve the live app.
       void start({ interaction: true })
     }

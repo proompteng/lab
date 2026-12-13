@@ -8,15 +8,9 @@ import { tengriPowerSettingsSchema, type TengriPowerSettings } from '@/lib/tengr
 import type { TengriAgent } from '@/lib/tengri/types'
 import { runTengriAction } from './client'
 import { SettingsSelect } from '@/components/platform/settings-select'
+import { idleInterval } from './settings-model'
 
 const sleepIntervals = [1, 2, 5, 10, 15, 30, 60, 120, 240, 480, 1440, 0]
-
-function intervalLabel(minutes: number) {
-  if (minutes === 0) return 'Never'
-  if (minutes < 60) return `After ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`
-  if (minutes % 60 === 0) return `After ${minutes / 60} ${minutes === 60 ? 'hour' : 'hours'}`
-  return `After ${minutes} minutes`
-}
 
 export function PowerSettingsForm({
   agent,
@@ -97,7 +91,10 @@ export function PowerSettingsForm({
               aria-invalid={Boolean(errors.idleTimeoutMinutes)}
               disabled={disabled || isSubmitting}
               className="w-auto max-w-[55%]"
-              options={intervals.map((value) => ({ value: String(value), label: intervalLabel(value) }))}
+              options={intervals.map((value) => ({
+                value: String(value),
+                label: value === 0 ? 'Never' : `After ${idleInterval(value)}`,
+              }))}
               onValueChange={(value) => {
                 field.onChange(Number(value))
                 void save().finally(() =>
@@ -119,8 +116,8 @@ export function PowerSettingsForm({
         />
       </div>
       <p id={`${instanceId}-idle-timeout-help`} className="px-3 text-[12px] leading-[1.45] text-zinc-400">
-        Your workspace sleeps after you and your agent stop working. Open windows and connection checks won’t keep it
-        awake. Files are kept; background processes stop.
+        The timer starts when you and Codex stop working. Open windows and connection checks won’t keep the workspace
+        awake. Your files stay saved. Choose Never to turn off automatic sleep.
       </p>
       {isSubmitting ? (
         <p role="status" className="px-3 text-xs text-zinc-400">

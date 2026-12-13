@@ -97,6 +97,7 @@ import {
   codexEventActivityTitle,
   codexEventAppPreview,
   codexEventStartsApp,
+  codexEventOpensApp,
   codexEventImageGeneration,
   codexEventWithThread,
   codexEventIsReplayOmission,
@@ -1120,28 +1121,42 @@ function AgentChatView({
         ),
     [events, historyIds, restoredHistorySequence, threadId],
   )
-  const launch = useMemo(
-    () => renderedEvents.findLast(({ event }) => codexEventStartsApp(event))?.event.itemId,
-    [renderedEvents],
-  )
   const announcement = renderedEvents.findLast((entry) => entry.appPreview)
+  const latest = announcement?.event.sequence ?? 0
+  const trigger = useMemo(
+    () =>
+      events.findLast(
+        (event) =>
+          event.threadId === threadId &&
+          event.sequence > Math.max(latest, restoredHistorySequence) &&
+          (codexEventStartsApp(event) || codexEventOpensApp(event)),
+      ),
+    [events, threadId, latest, restoredHistorySequence],
+  )
+  const explicit = trigger && codexEventOpensApp(trigger)
+  const suggested = useMemo(
+    () => [...historyItems, ...renderedEvents].flatMap((entry) => (entry.appPreview ? [entry.appPreview] : [])),
+    [historyItems, renderedEvents],
+  )
+  const restored = historyItems.findLast((item) => item.appPreview || item.previewCommand)?.appPreview
   useEffect(() => {
     if (!side && threadReady && announcement?.appPreview && announcement.event.threadId === threadId) {
       preview.announce(announcement.appPreview, announcement.event.sequence, announcement.event.itemId)
     }
   }, [side, threadId, threadReady, announcement, preview.announce])
 
+  const selected = preview.target ?? announcement?.appPreview ?? restored
   const discovery = useAppDiscovery({
     active: !side && active && Boolean(account?.authenticated) && (!threadId || threadReady),
     agentId,
-    registrationId:
-      preview.target?.registration ??
-      announcement?.appPreview?.registration ??
-      historyItems.findLast((item) => item.appPreview)?.appPreview?.registration ??
-      threadId,
-    launch,
+    threadId,
+    registrationId: selected?.registration ?? (selected?.navigate ? '' : threadId),
+    launch: explicit ? undefined : trigger?.itemId,
+    command: explicit ? trigger.itemId : undefined,
+    suggested,
     preview,
     address: launcherRef,
+    appAddress: previewAddress,
   })
 
   const restoredItemUpdates = useMemo(
