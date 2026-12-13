@@ -8603,6 +8603,68 @@ for (const anotherDraft of [false, true]) {
   })
 }
 
+test('shows every Atuin tool covered by the saved read and contribute permissions', async ({ page }) => {
+  await mockTengri(page)
+  const resource = { kind: 'atuin.history', id: 'atuin/lab' }
+  const read = ['search_commands', 'successful_commands', 'find_command_fix', 'recent_commands']
+  const descriptions = [
+    'Search shared commands by project or keyword',
+    'Rank commands by past success',
+    'See what succeeded after a failed command',
+    'Show recent shared commands in Ctrl+R',
+  ]
+  await mockConnectorCatalog(page, () =>
+    [...read, 'record_commands'].map((name) => ({
+      connectorId: 'atuin',
+      name,
+      description: name === 'record_commands' ? 'Contribute completed commands' : 'Use ' + name,
+      action: name === 'record_commands' ? 'atuin.commands.contribute' : 'atuin.commands.read',
+      readOnly: name !== 'record_commands',
+      targets: [{ name: 'Shared command history', resource }],
+    })),
+  )
+  const saves: SaveConnection[] = []
+  await page.route('**/api/tengri/connections**', async (route) => {
+    if (route.request().method() === 'POST') {
+      const request = connectionRequestSchema.parse(route.request().postDataJSON())
+      if (request.kind === 'save') saves.push(request)
+    }
+    await route.fulfill({
+      json: {
+        recoveryGeneration: '1',
+        connections: [
+          {
+            id: '33333333-3333-4333-8333-333333333333',
+            clientService: 'tengri-web',
+            clientReference: readyAgent.uid + '/atuin',
+            actions: saves.length ? ['atuin.commands.read'] : ['atuin.commands.read', 'atuin.commands.contribute'],
+            resources: [resource],
+            binding: { service: 'tengri', id: readyAgent.uid },
+            version: String(saves.length + 1),
+            enabled: true,
+          },
+        ],
+      },
+    })
+  })
+  await page.goto('/')
+  const settings = await openSettings(page, 'Connections')
+  await exactButton(settings, 'Manage').click()
+  await expect(settings.getByText('This agent can make changes.', { exact: false })).toBeVisible()
+  for (const description of descriptions) await expect(settings.getByText(description, { exact: true })).toBeVisible()
+  await exactButton(settings, 'Customize access').click()
+  const reader = settings.getByRole('checkbox', { name: 'Read shared command history' })
+  await expect(reader).toBeChecked()
+  await reader.uncheck()
+  for (const description of descriptions) await expect(settings.getByText(description, { exact: true })).toHaveCount(0)
+  await reader.check()
+  await settings.getByRole('checkbox', { name: 'Automatically share filtered shell and Codex commands' }).uncheck()
+  await expect(settings.getByText('This agent can only read data.', { exact: false })).toBeVisible()
+  await exactButton(settings, 'Save changes').click()
+  await expect.poll(() => saves.length).toBe(1)
+  expect(saves[0]).toMatchObject({ connectorId: 'atuin', operations: read, targets: [resource] })
+})
+
 async function verifyConnectionRecovery(page: Page, refreshDisconnect: boolean) {
   await mockTengri(page)
   const connectionId = '33333333-3333-4333-8333-333333333333'

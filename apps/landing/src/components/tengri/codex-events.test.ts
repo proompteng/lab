@@ -4,6 +4,7 @@ import { agentMessage, codexEvent, codexHistory, codexParams, completedTurn, run
 import {
   appendCodexEvent,
   codexEventAppPreview,
+  codexEventStartsApp,
   appendCodexEventAfterRestore,
   codexAccountRefreshIsCurrent,
   codexThreadTurnState,
@@ -42,6 +43,20 @@ function commandDelta(sequence: number, text: string) {
 function commandApproval(sequence: number, approvalId: string, text = event.text) {
   return makeEvent({ sequence, kind: 'approval', method: 'item/commandExecution/requestApproval', approvalId, text })
 }
+
+test('detects the local desktop launcher without matching build commands or output text', () => {
+  const launch = (command: string) =>
+    makeEvent({
+      kind: 'tool-call',
+      method: 'item/started',
+      rawJson: codexParams({ threadId: 'thread-1', item: { id: 'item-1', type: 'commandExecution', command } }),
+    })
+  expect(codexEventStartsApp(launch('bun run --cwd apps/landing dev:preview'))).toBe(true)
+  expect(codexEventStartsApp(launch('cd apps/landing && bun run dev:preview 4173'))).toBe(true)
+  for (const command of ['bun run --cwd apps/landing build', 'echo bun run dev:preview', 'bun run dev:preview-other']) {
+    expect(codexEventStartsApp(launch(command))).toBe(false)
+  }
+})
 
 test('replaces native image progress with completion or failure without regressing on replay', () => {
   const started: TengriCodexEvent = makeEvent({

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import psycopg
 
-from bayn_research.experiments.ledger import ExperimentRecord
+from bayn_research.experiments.ledger import ExperimentRecord, development_cost_notes
 from bayn_research.experiments.store import upsert_experiment
 
 EVALUATION_SCHEMA = "bayn.playground.evaluation.v1"
@@ -101,6 +101,7 @@ def store_receipt(path: Path, artifact_uri: str, url: str) -> dict:
         or not EXPERIMENT_ID.fullmatch(receipt["experiment_id"])
         or not isinstance(receipt.get("memory_note"), str)
         or not receipt["memory_note"].strip()
+        or not isinstance(receipt.get("dev_gates"), dict)
         or not isinstance(receipt.get("cost_surface"), dict)
     ):
         raise ValueError("only evaluated, non-synthetic dev research may be stored")
@@ -125,12 +126,9 @@ def store_receipt(path: Path, artifact_uri: str, url: str) -> dict:
                     "verdict",
                 )
             },
-            "holdout_cost_surface": {
-                "sealed_holdout": {"status": "untouched"},
-                **{f"{bp}bp_dev": metrics for bp, metrics in receipt["cost_surface"].items()},
-            },
+            "holdout_cost_surface": {},
             "artifact_sha256": digest,
-            "notes": receipt["memory_note"],
+            "notes": development_cost_notes(receipt["cost_surface"], receipt["dev_gates"], receipt["memory_note"]),
         }
     )
     with psycopg.connect(url, **CONNECT_OPTIONS) as conn:

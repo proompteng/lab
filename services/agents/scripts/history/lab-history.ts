@@ -10,10 +10,11 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { capture, digest, isSummary } from '@proompteng/agent-contracts/src/command-history'
 import { z } from 'zod'
 
-import { example, recent, type Example } from '../../src/command-history/model'
+import { example, pickerHistory, recent, type Example } from '../../src/command-history/model'
 import { commandStore, noSearchMatches, searchArgs } from '../../src/command-history/store'
 import { commandTools } from '../../src/command-history/tools'
 import { shellEvent } from './agent-hook'
+import { formatPicker } from './picker'
 import { grantDirectory, picker, publish, withRelay } from './tengri'
 
 const home = join(homedir(), '.local/share/lab-history')
@@ -63,7 +64,8 @@ async function agentHook() {
 
 const local = async () => {
   const { stdout } = await exec(atuin, searchArgs, {
-    timeout: 10000,
+    // A cold retained volume can take more than ten seconds even with a small history.
+    timeout: tengri ? 30_000 : 10_000,
     maxBuffer: 64 * 1024 * 1024,
     env: { ...process.env, ATUIN_SESSION: process.env.ATUIN_SESSION || '00000000000000000000000000000000' },
   }).catch((error) => {
@@ -151,22 +153,15 @@ async function exchange() {
   await upload(128, store.add)
   const shared = await store.read()
   const ids = new Set(rows.map((row) => row.id))
-  const suggestions = new Map<string, string>()
-  for (const row of shared) {
-    if (!isSummary(row.command) && !ids.has(row.id) && !suggestions.has(row.command))
-      suggestions.set(
-        row.command,
-        [
-          row.at.slice(0, 19).replace('T', ' '),
-          row.source,
-          row.toolStatus ? (row.exit ? 'failed' : 'done') : row.exit,
-          row.command,
-        ].join('\t') + '\0',
-      )
-  }
+  const remote = pickerHistory(
+    shared.filter((row) => !ids.has(row.id)),
+    5000,
+  )
+  const { commands, activity } = formatPicker(remote)
   await atomic('shared.json', JSON.stringify(shared))
-  await atomic('shared.fzf', [...suggestions.values()].join(''))
-  return { added, shared: shared.length, suggestions: suggestions.size }
+  await atomic('shared.fzf', commands)
+  await atomic('activity.fzf', activity)
+  return { added, shared: shared.length, suggestions: remote.results.length, summaries: remote.activity.length }
 }
 
 const modified = async (name: string) => {
@@ -181,7 +176,9 @@ const modified = async (name: string) => {
 let database: string | undefined
 async function historyPath() {
   if (!database) {
-    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], { timeout: 2500 })
+    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], {
+      timeout: tengri ? 10_000 : 2500,
+    })
     if (!stdout.startsWith('/')) throw new Error('Could not locate the Atuin history database')
     database = stdout.trim()
   }

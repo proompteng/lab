@@ -346,7 +346,7 @@ export function codexEventStartsApp(event: TengriCodexEvent) {
   const item = record(params.item)
   if (params.threadId !== event.threadId || item.id !== event.itemId || item.type !== 'commandExecution') return false
   const command = commandText(item.command).slice(0, 4096)
-  return /(?:^|&&\s*|;\s*| -[lc]*c ['"])(?:[a-zA-Z_][\w]*=[\w./:-]+\s+)*(?:(?:npm|bun|yarn|pnpm)\s+(?:run\s+)?(?:dev|preview|start)|(?:(?:npx|bunx)\s+)?(?:vite|next dev|astro dev))(?:\s|$|['"])/.test(
+  return /(?:^|&&\s*|;\s*| -[lc]*c ['"])(?:[a-zA-Z_][\w]*=[\w./:-]+\s+)*(?:(?:npm|bun|yarn|pnpm)\s+(?:run\s+)?(?:--cwd\s+[\w./-]+\s+)?(?:dev(?::preview)?|preview|start)|(?:(?:npx|bunx)\s+)?(?:vite|next dev|astro dev))(?:\s|$|['"])/.test(
     command,
   )
 }

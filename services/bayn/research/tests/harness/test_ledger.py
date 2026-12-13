@@ -140,3 +140,20 @@ def test_ontology_bridge_obeys_existing_verdict_and_pin_contract():
     assert payload["holdout_cost_surface"] == terminal.holdout_metrics
     with pytest.raises(ValueError):
         terminal.ontology_record(**{**kwargs, "artifact_uri": uri + ".other"})
+
+
+def test_development_rejection_exports_the_measurements_without_a_holdout():
+    rejection = record(status="NO_PROMOTION", dev_metrics={"net_5bp_usd": -10.25, "attempts": 5, "dsr": None})
+    payload = rejection.ontology_record(
+        date="2026-12-12",
+        git_commit="c" * 40,
+        compute_target="test-cpu",
+        universe=["SPY"],
+        artifact_uri=next(iter(rejection.s3_artifacts)),
+    )
+    assert payload["holdout_cost_surface"] == {}
+    evidence = json.loads(payload["notes"])
+    assert evidence["evidence_scope"] == "development"
+    assert evidence["dev_metrics"] == rejection.dev_metrics
+    assert evidence["failure_modes"] == ["spread"]
+    assert evidence["family"] == rejection.family

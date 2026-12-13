@@ -74,6 +74,11 @@ class ExperimentRecord(BaseModel):
 
         if self.status not in ("NO_PROMOTION", "PROMOTED") or artifact_uri not in self.s3_artifacts:
             raise ValueError("require a terminal store verdict and an artifact pinned by this experiment")
+        notes = self.model_dump(
+            mode="json", include={"wave", "family", "tags", "parent_ids", "failure_modes", "next_bets"}
+        )
+        if not self.holdout_metrics:
+            notes.update(evidence_scope="development", dev_metrics=self.dev_metrics)
         record = StoredExperiment.from_dict(
             {
                 "experiment_id": self.experiment_id,
@@ -89,13 +94,7 @@ class ExperimentRecord(BaseModel):
                 "corr_vs_macro_v3": corr_vs_macro_v3,
                 "verdict": self.status,
                 "artifact_sha256": self.s3_artifacts[artifact_uri],
-                "notes": canonical(
-                    self.model_dump(
-                        mode="json", include={"wave", "family", "tags", "parent_ids", "failure_modes", "next_bets"}
-                    )
-                )
-                .decode()
-                .strip(),
+                "notes": canonical(notes).decode().strip(),
             }
         )
         return {**record.to_dict(), "artifact_s3_uri": artifact_uri}

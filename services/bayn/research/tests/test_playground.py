@@ -389,6 +389,7 @@ def test_store_verifies_content_id_and_does_not_overwrite_evidence(tmp_path, mon
         "verdict": "NO_PROMOTION",
         "experiment_id": "TEST",
         "memory_note": "facts",
+        "dev_gates": {"costs": False, "causality": True},
         "date": "2026-11-29",
         "git_commit": "a" * 40,
         "compute_target": "local-cpu",
@@ -419,7 +420,13 @@ def test_store_verifies_content_id_and_does_not_overwrite_evidence(tmp_path, mon
         assert connection.isolation_level.name == "REPEATABLE_READ"
         assert artifact_s3_uri == uri
         assert record.artifact_sha256 == key
-        assert record.holdout_cost_surface == {"sealed_holdout": {"status": "untouched"}, "5bp_dev": {"sharpe": 0.25}}
+        assert record.holdout_cost_surface == {}
+        assert json.loads(record.notes) == {
+            "evidence_scope": "development",
+            "dev_metrics": {"5bp.sharpe": 0.25},
+            "failure_modes": ["costs"],
+            "summary": "facts",
+        }
         writes.append(record)
 
     monkeypatch.setattr("bayn_research.playground.store.psycopg.connect", lambda *_a, **_kw: Connection())
