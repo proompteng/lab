@@ -33,10 +33,16 @@ export const iexStreams = (reserved: Iterable<string>, watches: readonly string[
   return { feed: 'iex', symbols: roster, channels: intradayLimits.channels.length * symbols.size }
 }
 
-export const matchesNativeSlot = (c: DeterministicIntradayCandidate) =>
-  c.intentUnits === 'signed_notional'
-    ? matchesCatchupSlot(c)
-    : openingStocks[c.slot - (c.sleeve === 'W8-2' ? 10 : 22)] === c.symbol
+export const matchesNativeSlot = (c: DeterministicIntradayCandidate) => {
+  if (c.intentUnits === 'signed_notional') return matchesCatchupSlot(c)
+  if (c.side !== 'LONG' || (c.sleeve !== 'W8-2' && c.sleeve !== 'W9-1')) return false
+  const offset = c.sleeve === 'W8-2' ? 10 : 22
+  if (openingStocks[c.slot - offset] !== c.symbol) return false
+  if (c.sleeve === 'W8-2' ? c.qqqIntentShares !== 0 : !(Number.isFinite(c.qqqIntentShares) && c.qqqIntentShares <= 0))
+    return false
+  const expectedLeaders: readonly string[] = c.sleeve === 'W8-2' ? benchmarks : ['QQQ']
+  return c.leaders.length === expectedLeaders.length && expectedLeaders.every((name, i) => name === c.leaders[i])
+}
 
 // A watch may be displaced. A pending or held name, including a paired hedge, may not.
 export const canReserve = (

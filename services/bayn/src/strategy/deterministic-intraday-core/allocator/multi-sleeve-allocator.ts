@@ -84,6 +84,8 @@ const scaleDown = (bps: number, multiplier: number) => Number((BigInt(bps) * Big
 const fundingBook = (risk: ReturnType<typeof intradaySleeveRisk>, account: IntradayAccount) => {
   if (
     risk.session !== account.session ||
+    risk.weights.length !== sleeves.length ||
+    !risk.weights.every((w) => Number.isFinite(w) && w >= 0) ||
     !Number.isInteger(account.decisionMinute) ||
     account.decisionMinute < 0 ||
     account.decisionMinute >= 390 ||
@@ -119,7 +121,11 @@ const fundingBook = (risk: ReturnType<typeof intradaySleeveRisk>, account: Intra
       c.spyMultiplierBps > 10_000
     )
       throw new RangeError('Invalid entry multiplier')
+    const lane = sleeves.indexOf(c.sleeve)
     if (
+      lane < 0 ||
+      !Number.isFinite(c.nativeWeight) ||
+      c.nativeWeight <= 0 ||
       c.session !== account.session ||
       c.decisionMinute !== account.decisionMinute ||
       c.entryMinute >= c.exitByMinute ||
@@ -134,7 +140,7 @@ const fundingBook = (risk: ReturnType<typeof intradaySleeveRisk>, account: Intra
       Math.floor((account.grossCapBps - grossBps) / (hedge ? 2 : 1)),
     )
     if (headroom <= 0) return 0
-    const baseline = Math.min(headroom, Math.floor(c.nativeWeight * risk.weights[sleeves.indexOf(c.sleeve)]! * 10_000))
+    const baseline = Math.min(headroom, Math.floor(c.nativeWeight * risk.weights[lane]! * 10_000))
     const tilted = Math.min(headroom, scaleDown(baseline, jevMultiplierBps))
     return scaleDown(tilted, c.spyMultiplierBps)
   }
@@ -157,7 +163,17 @@ export const allocateIntradayPortfolio = (
   account: IntradayAccount,
 ) => {
   const book = fundingBook(risk, account)
+  if (
+    new Set(decisions.map((decision) => decision.candidate.slot)).size !== decisions.length ||
+    !decisions.every(
+      (decision) =>
+        Number.isFinite(decision.compositePriority) &&
+        (decision.verdict !== 'neutral' || decision.jevMultiplierBps === 10_000),
+    )
+  )
+    throw new RangeError('Invalid or duplicate intraday decisions')
   const entries: IntradayAllocation[] = []
+  const sides = new Map<string, 'LONG' | 'SHORT'>()
   const priority = decisions.toSorted(
     (a, b) => b.compositePriority - a.compositePriority || a.candidate.slot - b.candidate.slot,
   )
@@ -165,11 +181,21 @@ export const allocateIntradayPortfolio = (
     if (entries.length === account.availableSlots) break
     const { candidate: c, verdict, jevMultiplierBps } = decision
     if (verdict === 'veto' || verdict === 'abstain') continue
+    if (verdict !== 'admit' && verdict !== 'neutral') throw new RangeError('Invalid intraday decision verdict')
+    const hedge = c.qqqIntentShares !== 0
+    if (
+      (sides.get(c.symbol) !== undefined && sides.get(c.symbol) !== c.side) ||
+      (hedge && sides.get('QQQ') !== undefined && sides.get('QQQ') !== 'SHORT')
+    )
+      continue
     const weightBps = book.weight(c, jevMultiplierBps)
     if (weightBps <= 0) continue
-    const hedge = c.qqqIntentShares !== 0
     book.add(c.symbol, weightBps)
-    if (hedge) book.add('QQQ', weightBps)
+    sides.set(c.symbol, c.side)
+    if (hedge) {
+      book.add('QQQ', weightBps)
+      sides.set('QQQ', 'SHORT')
+    }
     entries.push({ decision, weightBps, qqqWeightBps: hedge ? -weightBps : 0 })
   }
   return { entries, ...book.snapshot() }

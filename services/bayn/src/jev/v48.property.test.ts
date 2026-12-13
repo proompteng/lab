@@ -9,7 +9,7 @@ import { JevFailure } from './contract'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
 import { decodeV48Cut, prepareV48Cut, v48Quotes } from './v48-cut'
 import { completeV48Decision, v48Budget, v48Rotation } from './v48-decision'
-import { v48Acknowledged, v48StreamChanges } from './v48-streams'
+import { v48Acknowledged, v48Coverage, v48StreamChanges } from './v48-streams'
 import {
   acknowledgment,
   full,
@@ -182,6 +182,11 @@ test('property: v48 cut quotes enforce event_at <= ingested_at <= source.observe
   }
   const leaked = prepareV48Cut(Result.getOrThrow(decodeV48Cut({ ...cut, quotes: [futureQuote] })), days, [], preparedAt)
   expect(Result.isFailure(leaked)).toBe(true)
+
+  // Quotes that are fresh at source.observedAt but stale (> 1s) by preparedAt must not enter a paid Jev batch.
+  const entryCut = v48Cut(14)
+  expect(prepare(entryCut, entryCut.source.observedAt).document.batch).not.toBeNull()
+  expect(prepare(entryCut, stamp(entryCut.source.observedAt, 0, 5000)).document.batch).toBeNull()
 })
 
 test('v48 obstruction check requires in-session pre-open coverage within the 60-bar lookback', () => {
@@ -274,6 +279,34 @@ test('v48 cut invalidates stale pre-gap acknowledgments and rejects duplicate re
     hold.source.observedAt,
   )
   expect(Result.isFailure(dup)).toBe(true)
+
+  // Direct v48Coverage / v48Acknowledged / v48StreamChanges enforce post-gap freshness, uniqueness, and canonical clocks.
+  const sessionOpen = Date.parse(base19.source.calendar.sessionOpenAt)
+  const regularOpen = Date.parse(base19.source.calendar.regularOpenAt)
+  const directStale = v48Coverage(
+    base19.subscriptions.map((ack, i) => (i === 3 ? null : ack)),
+    sessionOpen,
+    regularOpen,
+    19,
+  )
+  expect(directStale.active).toBeNull()
+  expect(directStale.streams.slice(3)).toEqual(Array(17).fill(null))
+  expect(() => v48Coverage([acknowledgment(initialNames, 'not-a-timestamp')], sessionOpen, regularOpen, 0)).toThrow()
+  const changes = v48StreamChanges(initialNames, [...leaders, 'AMD'], 15, [], [])
+  const firstChange = changes[0]!
+  const validAck = acknowledgment(firstChange.expected, base19.source.observedAt)
+  const since = Date.parse(base19.source.observedAt)
+  expect(v48Acknowledged(firstChange, validAck, since, since + 60_000)).toBe(true)
+  expect(
+    v48Acknowledged(
+      firstChange,
+      { ...validAck, bars: [firstChange.expected[0]!, firstChange.expected[0]!, ...firstChange.expected.slice(2)] },
+      since,
+      since + 60_000,
+    ),
+  ).toBe(false)
+  expect(v48Acknowledged(firstChange, { ...validAck, feed: 'sip' as 'iex' }, since, since + 60_000)).toBe(false)
+  expect(() => v48StreamChanges([...initialNames.slice(0, 9), initialNames[0]!], leaders, 15, [], [])).toThrow()
 })
 
 test('property: sparse null masks fail closed and short vs full calendars enforce exact cut bounds', () => {

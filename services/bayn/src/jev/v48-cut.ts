@@ -6,7 +6,6 @@ import { compareIntradayInstants } from '../market-data/intraday/time'
 import {
   NonNegativeIntegerSchema,
   SignalRowSymbolSchema,
-  UtcInstantSchema,
   isUtcInstant,
   isUtcOrderTimestamp,
   strictParseOptions,
@@ -181,7 +180,8 @@ export const prepareV48Cut = (
       const deadline = Math.min(cutMs + protocol.maximumDecisionLagMs, flatMs)
       const now = Date.parse(preparedAt)
       const observed = Date.parse(source.observedAt)
-      if (!Schema.is(UtcInstantSchema)(preparedAt) || !(now >= observed && observed >= Date.parse(book.asOf)))
+      const bookAsOf = Date.parse(book.asOf)
+      if (!isUtcInstant(preparedAt) || !isUtcInstant(book.asOf) || !(now >= observed && observed >= bookAsOf))
         throw new RangeError('Future snapshot or broker cut')
       if (new Set(replacements.map((item) => item.slot)).size !== replacements.length)
         throw new RangeError('Duplicate v48 stop replacement slot')
@@ -227,8 +227,7 @@ export const prepareV48Cut = (
       }
       const replay = replayIntradayCore(tape, prior.tapes, decisionMinute)
       const quotes = v48Quotes(cut.quotes, source.observedAt)
-      const reconciled =
-        book.asOf >= cutAt && now - Date.parse(book.asOf) < protocol.maximumDecisionLagMs && v48Reconciled(book)
+      const reconciled = bookAsOf >= cutMs && now - bookAsOf < protocol.maximumDecisionLagMs && v48Reconciled(book)
       const management = manageV48Positions(
         book,
         tape,
@@ -244,29 +243,18 @@ export const prepareV48Cut = (
       if (now >= deadline) return seal('expired', [])
       if (!reconciled) return seal('reconcile', [])
       const { streams, active } = v48Coverage(cut.subscriptions, sessionOpen, open, decisionMinute)
-      // A null observation breaks coverage until a fresh acknowledgment arrives at or after that minute closes.
-      let unconfirmedUntil = Number.NEGATIVE_INFINITY
-      const causalStreams = streams.map((stream, minute) => {
-        const ack = cut.subscriptions[minute]
-        if (ack == null) {
-          unconfirmedUntil = open + (minute + 1) * 60_000
-          return null
-        }
-        if (Date.parse(ack.acknowledgedAt) < unconfirmedUntil) return null
-        unconfirmedUntil = Number.NEGATIVE_INFINITY
-        return stream
-      })
-      const causalActive = active == null || Date.parse(active.acknowledgedAt) < unconfirmedUntil ? null : active
       const exposure = v48Exposure(book)
       if (
-        causalActive == null ||
+        active == null ||
         ![...book.reservedSymbols, ...exposure.map((item) => item.symbol)].every((symbol) =>
-          causalActive.bars.includes(symbol),
+          active.bars.includes(symbol),
         )
       )
         return seal('unacknowledged', [])
       const candidates = replay.candidates.filter(
-        (c) => !book.held.some((h) => h.slot === c.slot) && !book.working.some((order) => order.slot === c.slot),
+        (c) =>
+          !book.held.some((h) => h.slot === c.slot || (h.symbol === c.symbol && h.side !== c.side)) &&
+          !book.working.some((order) => order.slot === c.slot),
       )
       const entries = Result.getOrThrow(
         prepareIntradayEntries({
@@ -274,7 +262,7 @@ export const prepareV48Cut = (
           account: {
             session: tape.session,
             decisionMinute,
-            streams: causalStreams,
+            streams,
             exposure,
             grossCapBps: Math.min(
               book.grossCapBps,
@@ -288,7 +276,7 @@ export const prepareV48Cut = (
           budgetMs: protocol.jev.maxBudgetMs,
           evidence: {
             calendar: source.calendar,
-            observedAt: source.observedAt,
+            observedAt: preparedAt,
             policy: protocol.spread,
             quotes,
             spy: benchmark(source, open, decisionMinute),

@@ -97,15 +97,33 @@ test('production Nix Node replays original v38 and v39 entry and exit bytes thro
   }
 }, 75_000)
 
-test('Node reproduces Bun v48 decisions, including native charts, paired targets and protection', async () => {
+test('Node reproduces Bun v48 decisions, including native charts, paired targets, log1p catch-up and protection', async () => {
   const { v48Cut, holdingCut, runCut, prepare } = await import('../src/jev/v48.test-support')
+  const logRatioCut = (() => {
+    const cut = v48Cut(14, 1, -1)
+    const first = cut.source.five['SMH']![0]!
+    return {
+      ...cut,
+      source: {
+        ...cut.source,
+        five: {
+          ...cut.source.five,
+          SMH: [
+            { ...first, open: 103.164, high: 103.2, low: 100.5, close: 100.548, vwap: 101.5 },
+            cut.source.five['SMH']![1]!,
+            { ...cut.source.five['SMH']![2]!, open: 100.6, high: 100.65, low: 100.5, close: 100.548, vwap: 100.55 },
+          ],
+        },
+      },
+    }
+  })()
   const records = []
-  for (const cut of [{ ...v48Cut(), chartSymbol: 'AMD' }, v48Cut(1, 9), holdingCut()]) {
+  for (const cut of [{ ...v48Cut(), chartSymbol: 'AMD' }, logRatioCut, v48Cut(1, 9), holdingCut()]) {
     const { document, cutHash } = prepare(cut)
     const result = await runCut(cut)
     records.push({ document, cutHash, ...result })
   }
-  expect(records.map((r) => r.decision.status)).toEqual(['admitted', 'admitted', 'manage'])
+  expect(records.map((r) => r.decision.status)).toEqual(['admitted', 'admitted', 'admitted', 'manage'])
   const directory = await mkdtemp(join(tmpdir(), 'bayn-v48-node-'))
   try {
     await symlink(join(import.meta.dir, '../node_modules'), join(directory, 'node_modules'), 'dir')

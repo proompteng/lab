@@ -44,13 +44,18 @@ export const matchesCatchupSlot = (c: DeterministicIntradayCandidate) =>
       group.leaders.every((name, i) => name === c.leaders[i]),
   )
 
+const logReturn = (close: number, open: number) => {
+  const ratio = close / open
+  return ratio < 0.5 ? -Math.log1p(open / close - 1) : Math.log1p(ratio - 1)
+}
+
 const impulse = (series: Series, b: number) => {
   const a = series[b - 2],
     middle = series[b - 1],
     last = series[b]
   if (a == null || middle == null || last == null) return null
   return {
-    move: Math.log(last.close / a.open),
+    move: logReturn(last.close, a.open),
     volume: a.volume + middle.volume + last.volume,
     dollars: a.volume * a.vwap + middle.volume * middle.vwap + last.volume * last.vwap,
   }
@@ -270,7 +275,10 @@ const observeFiveMinuteOrder = (
         break
       }
     }
-    if (exitFillMinute === null && through >= sessionFlatMinute)
+    if (
+      exitFillMinute === null &&
+      (through >= sessionFlatMinute + 4 || (through >= sessionFlatMinute && bars.length > sessionFlatMinute / 5))
+    )
       throw new RangeError('Unfilled catch-up liquidation at hard flat')
   }
   return {

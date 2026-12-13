@@ -4,6 +4,7 @@ import { Result, Schema } from 'effect'
 import { makeStrategyProtocolHashResult } from '../contracts'
 import { canonicalHashV1Result } from '../hash'
 import { loadActiveStrategyProtocol } from '../strategy'
+import { replayIntradayCore } from '../strategy/deterministic-intraday-core'
 import {
   decodeJevProtocol,
   defaultJevProtocolDocument,
@@ -23,7 +24,7 @@ import {
   usesTimedAlphaFilter,
 } from './protocol-features'
 import { readV48ShadowDay, settleV48ShadowDay, v48Hash, v48Priors, v48Tape } from './v48-source'
-import { priorSource, shadowHistory, stamp, v48Cut } from './v48.test-support'
+import { completedHalf, priorSource, shadowHistory, stamp, v48Cut } from './v48.test-support'
 
 test('v48 is registered for shadow and replay only, never a funded chart observation', () => {
   expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v47')
@@ -138,4 +139,45 @@ test('v48 shadow history seals enforce daily panels, warmup returns, and causal 
   const noncausal1Doc = { ...clean1.document, priorHashes: [late0.hash] }
   const noncausal1 = readV48ShadowDay(noncausal1Doc, v48Hash(noncausal1Doc))
   expect(() => v48Priors([late0, noncausal1], today)).toThrow('lineage')
+})
+
+test('causal v48Tape prefixes at hard-flat mid-bar minutes do not falsely throw while missing closed hard-flat bars still fail', () => {
+  const days = shadowHistory()
+  const priorTapes = days.map((day) => day.tape)
+  const halfDay = completedHalf()
+  const lateShock = (series: (typeof halfDay.five)['SMH']) =>
+    series!.slice(0, 41).map((b, i) => ({
+      ...b!,
+      open: 100,
+      close: i === 37 ? 100.32 : 100,
+      high: i === 37 ? 100.37 : 100.05,
+      low: 99.95,
+      vwap: i === 37 ? 100.16 : 100,
+    }))
+  const five = Object.fromEntries(Object.entries(halfDay.five).map(([symbol, series]) => [symbol, series.slice(0, 41)]))
+  five['SMH'] = lateShock(halfDay.five['SMH'])
+  five['NVDA'] = lateShock(halfDay.five['NVDA'])
+  const source205 = {
+    ...halfDay,
+    observedAt: stamp(halfDay.calendar.regularOpenAt, 206, 2),
+    one: Object.fromEntries(
+      Object.entries(halfDay.one).map(([symbol, series]) => [
+        symbol,
+        Array.from({ length: 206 }, (_, i) => series[i] ?? null),
+      ]),
+    ),
+    five,
+  }
+  const causalTape = v48Tape(source205, 205)
+  const replayed = replayIntradayCore(causalTape, priorTapes, 205)
+  expect(replayed.attempts.some((order) => order.candidate.sleeve === 'W81-01' && order.entryFillMinute === 190)).toBe(
+    true,
+  )
+  // Once the final 5-minute bucket closes (minute 209), a missing hard-flat liquidation print must still fail closed.
+  const closedMissing = {
+    ...causalTape,
+    core: Object.fromEntries(Object.entries(causalTape.core).map(([k, v]) => [k, [...v!, null]])),
+    sectors: Object.fromEntries(Object.entries(causalTape.sectors).map(([k, v]) => [k, [...v!, null]])),
+  }
+  expect(() => replayIntradayCore(closedMissing, priorTapes, 209)).toThrow('hard flat')
 })
