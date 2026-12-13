@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, rm, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { chmod, lstat, mkdir, rm, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { runCommand, runShell } from './command'
@@ -160,6 +160,12 @@ export const resolveGitContext = async (
   }
 }
 
+const isDurableWorktree = (config: AnypiConfig, worktree: string): boolean => {
+  if (!config.durableWorkspace || config.swarmBridge) return false
+  if (!isAbsolute(config.durableWorkspace) || !isAbsolute(worktree)) return false
+  return resolve(config.durableWorkspace) === resolve(worktree)
+}
+
 export const prepareRepository = async (
   config: AnypiConfig,
   git: GitContext | null,
@@ -169,13 +175,29 @@ export const prepareRepository = async (
     await mkdir(config.worktree, { recursive: true })
     return
   }
-  if (config.swarmBridge && existsSync(resolve(git.worktree, '.git'))) {
+  const durable = isDurableWorktree(config, git.worktree)
+  const gitDirPath = resolve(git.worktree, '.git')
+  if (durable) {
+    const worktreeStat = await lstat(git.worktree).catch(() => null)
+    if (worktreeStat?.isSymbolicLink()) {
+      throw new Error(`Durable workspace ${git.worktree} is a symlink`)
+    }
+    const gitDirStat = await lstat(gitDirPath).catch(() => null)
+    if (gitDirStat) {
+      if (gitDirStat.isSymbolicLink() || !gitDirStat.isDirectory()) {
+        throw new Error(`Durable workspace ${gitDirPath} must be a regular git directory`)
+      }
+      await log(`reusing durable worktree checkout at ${git.worktree}`)
+      return
+    }
+  }
+  if (config.swarmBridge && existsSync(gitDirPath)) {
     await runCommand('git', ['remote', 'set-url', 'origin', git.cloneUrl], { cwd: git.worktree, env: git.env })
     if (git.writeEnabled) await runCommand('git', ['checkout', git.headBranch], { cwd: git.worktree, env: git.env })
   } else {
     await log(`cloning ${git.repository} ${git.baseBranch} into ${git.worktree}`)
-    // A swarm checkout is a volume mount, not a disposable directory.
-    if (!config.swarmBridge) await safeRemoveWorktree(config.workspace, git.worktree)
+    // A swarm or durable checkout is a volume mount, not a disposable directory.
+    if (!config.swarmBridge && !durable) await safeRemoveWorktree(config.workspace, git.worktree)
     await mkdir(dirname(git.worktree), { recursive: true })
     await runCommand('git', ['clone', '--branch', git.baseBranch, '--single-branch', git.cloneUrl, git.worktree], {
       cwd: config.workspace,

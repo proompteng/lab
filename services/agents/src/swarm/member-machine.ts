@@ -1,11 +1,12 @@
 import { assign, setup, transition } from 'xstate'
 
+import { deriveSwarmOperationId, type SwarmMemberCheckpoint, type SwarmWriteOutcome } from './durable'
 import type { BoardPost } from './schema'
 import { addressedTo, after, type Member } from './state'
 
 type Context = Omit<Member, 'state' | 'replace'>
 type Run = NonNullable<Member['run']>
-type Reservation = { at: string; nonce: string }
+type Reservation = { at: string; nonce: string; operationId?: string; parentOperationId?: string }
 type RunObservation = { uid: string; phase: string; terminal: boolean; deleting: boolean }
 type Plan =
   | { type: 'createRun'; run: Run }
@@ -15,6 +16,7 @@ type Plan =
 
 export type MemberEvent =
   | ({ type: 'assign'; seq: string } & Reservation)
+  | ({ type: 'retry'; seq?: string } & Reservation)
   | { type: 'post'; post: BoardPost; urgent: boolean; nonce: string }
   | {
       type: 'wait'
@@ -31,19 +33,48 @@ export type MemberEvent =
       profile: Pick<Member, 'provider' | 'model' | 'agentRef'>
     } & Reservation)
   | { type: 'kill'; cleanupWorkspace: boolean; at: string }
-  | { type: 'reconcile'; runNonce?: string; run: RunObservation | null }
-  | ({ type: 'drained'; runNonce: string; observed: RunObservation | null; session?: string } & Reservation)
+  | {
+      type: 'reconcile'
+      runNonce?: string
+      run: RunObservation | null
+      inputDigest?: string
+      restateInvocationId?: string
+    }
+  | {
+      type: 'markWriteOutcome'
+      runNonce: string
+      writeOutcome: SwarmWriteOutcome
+      inputDigest?: string
+      restateInvocationId?: string
+    }
+  | ({
+      type: 'drained'
+      runNonce: string
+      observed: RunObservation | null
+      session?: string
+      checkpoint?: SwarmMemberCheckpoint
+    } & Reservation)
   | { type: 'savedSession'; runNonce: string; session?: string }
   | { type: 'steered'; runNonce: string; seq: string }
   | { type: 'workspaceDeleted' }
 
-const reserve = (context: Context, seq: string, { at, nonce }: Reservation): Partial<Context> => ({
+const resolveOperationId = (context: Context, seq: string, explicit?: string) =>
+  explicit ?? deriveSwarmOperationId(context.workspaceClaim, context.name, seq)
+
+const reserve = (
+  context: Context,
+  seq: string,
+  { at, nonce, operationId, parentOperationId }: Reservation,
+): Partial<Context> => ({
   attempt: context.attempt + 1,
   run: {
     name: `${context.workspaceClaim}-${context.attempt + 1}`,
     nonce,
     provider: context.provider,
     activatedThrough: seq,
+    operationId: resolveOperationId(context, seq, operationId),
+    ...(parentOperationId ? { parentOperationId } : {}),
+    writeOutcome: 'reserved',
   },
   stateSince: at,
   wait: undefined,
@@ -101,6 +132,7 @@ const runtime = {
     { guard: 'runObserved', actions: 'bindRun' },
     { guard: 'runNotCreated', actions: plan('createRun') },
   ],
+  markWriteOutcome: { guard: 'sameRun', actions: 'markWriteOutcome' },
   drained: [
     { guard: 'wakeAfterDrain', target: 'working', actions: 'wakeAfterDrain' },
     { guard: 'lostRunDrained', target: 'stopped', actions: ['drain', 'stateSince'] },
@@ -124,6 +156,7 @@ export const memberMachine = setup({
     wakeOnPost: ({ context, event }) =>
       event.type === 'post' && !context.run && newAddress(context, event.post) && after(event.post.seq, context.seen),
     unassigned: ({ context }) => !context.run,
+    canRetry: ({ context }) => !context.run && Boolean(context.lastOperationId),
     newReplacement: ({ context, event }) => newReplacement(context, event),
     ownReplacement: ({ context, event }) => newReplacement(context, event) && event.by === context.name,
     replaceUnassigned: ({ context, event }) => !context.run && newReplacement(context, event),
@@ -158,12 +191,25 @@ export const memberMachine = setup({
   },
   actions: {
     reserve: assign(({ context, event }) => (event.type === 'assign' ? reserve(context, event.seq, event) : {})),
+    retryAssignment: assign(({ context, event }) => {
+      if (event.type !== 'retry' || !context.lastOperationId) return {}
+      const seq = event.seq ?? context.checkpoint?.boardSeq ?? context.addressed
+      return reserve(context, seq, {
+        ...event,
+        // A retry MUST preserve the logical operation ID while bumping attempt generation.
+        operationId: context.lastOperationId,
+      })
+    }),
     post: assign(({ context, event }) => (event.type === 'post' ? recordPost(context, event.post) : {})),
     postAndWake: assign(({ context, event }) =>
       event.type === 'post'
         ? {
             ...recordPost(context, event.post),
-            ...reserve(context, event.post.seq, { at: event.post.createdAt, nonce: event.nonce }),
+            ...reserve(context, event.post.seq, {
+              at: event.post.createdAt,
+              nonce: event.nonce,
+              parentOperationId: context.lastOperationId,
+            }),
           }
         : {},
     ),
@@ -197,7 +243,14 @@ export const memberMachine = setup({
     ),
     replaceAndReserve: assign(({ context, event }) =>
       event.type === 'replace'
-        ? { ...event.profile, addressed: event.seq, ...reserve({ ...context, ...event.profile }, event.seq, event) }
+        ? {
+            ...event.profile,
+            addressed: event.seq,
+            ...reserve({ ...context, ...event.profile }, event.seq, {
+              ...event,
+              parentOperationId: context.lastOperationId,
+            }),
+          }
         : {},
     ),
     replaceAndDrain: assign(({ event }) =>
@@ -223,18 +276,51 @@ export const memberMachine = setup({
     stateSince: assign(({ event }) => ('at' in event ? { stateSince: event.at } : {})),
     bindRun: assign(({ context, event }) =>
       event.type === 'reconcile' && event.run && context.run
-        ? { run: { ...context.run, uid: event.run.uid, phase: event.run.phase } }
+        ? {
+            run: {
+              ...context.run,
+              uid: event.run.uid,
+              phase: event.run.phase,
+              writeOutcome: 'bound' as const,
+              ...(event.inputDigest ? { inputDigest: event.inputDigest } : {}),
+              ...(event.restateInvocationId ? { restateInvocationId: event.restateInvocationId } : {}),
+            },
+          }
+        : {},
+    ),
+    markWriteOutcome: assign(({ context, event }) =>
+      event.type === 'markWriteOutcome' && context.run && sameRun(context, event.runNonce)
+        ? {
+            run: {
+              ...context.run,
+              writeOutcome: event.writeOutcome,
+              ...(event.inputDigest ? { inputDigest: event.inputDigest } : {}),
+              ...(event.restateInvocationId ? { restateInvocationId: event.restateInvocationId } : {}),
+            },
+          }
         : {},
     ),
     drain: assign(({ context, event }) => (event.type === 'drained' ? drained(context, event, 'Stopped') : {})),
     wakeAfterDrain: assign(({ context, event }) =>
       event.type === 'drained'
-        ? { ...drained(context, event, 'Stopped'), ...reserve(context, context.addressed, event) }
+        ? {
+            ...drained(context, event, 'Stopped'),
+            ...reserve(context, context.addressed, {
+              ...event,
+              parentOperationId: context.run?.operationId ?? context.lastOperationId,
+            }),
+          }
         : {},
     ),
     finishReplacement: assign(({ context, event }) =>
       event.type === 'drained'
-        ? { ...drained(context, event, 'Replaced'), ...reserve(context, context.addressed, event) }
+        ? {
+            ...drained(context, event, 'Replaced'),
+            ...reserve(context, context.addressed, {
+              ...event,
+              parentOperationId: context.run?.operationId ?? context.lastOperationId,
+            }),
+          }
         : {},
     ),
     saveSession: assign(({ context, event }) =>
@@ -260,6 +346,7 @@ export const memberMachine = setup({
       tags: ['replaceable'],
       on: {
         assign: { guard: 'unassigned', target: 'working', actions: 'reserve' },
+        retry: { guard: 'canRetry', target: 'working', actions: 'retryAssignment' },
         post: [{ guard: 'wakeOnPost', target: 'working', actions: 'postAndWake' }, { actions: 'post' }],
         replace: { guard: 'replaceUnassigned', target: 'working', actions: 'replaceAndReserve' },
       },
@@ -322,6 +409,9 @@ const drained = (
   wait: undefined,
   pendingSteer: undefined,
   lastRunPhase: event.observed?.phase ?? fallback,
+  lastOperationId: context.run?.operationId ?? context.lastOperationId,
+  lastInputDigest: context.run?.inputDigest ?? context.lastInputDigest,
+  checkpoint: event.checkpoint ?? context.checkpoint,
   session: sessionFor(context.run, event.session) ?? context.session,
 })
 

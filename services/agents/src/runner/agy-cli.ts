@@ -13,6 +13,13 @@ import { SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../workspace-cache'
 
 import { uploadOutputArtifacts } from './artifact-upload'
 import {
+  exportAgyNativeSessionState,
+  inspectAgyNativeSession,
+  resolveAgyRecoveryCapabilities,
+  restoreAgyNativeSessionState,
+  type AgySessionRecoveryOptions,
+} from './agy-session-recovery'
+import {
   ensureGitAskpass,
   prepareRunnerWorkspace,
   readRunnerSystemPrompt,
@@ -23,6 +30,26 @@ import {
 } from './codex-app-server'
 import { detachRunnerProcess, RUNNER_PROCESS_TERM_GRACE_MS, signalRunnerProcess } from './process-command'
 import { redactCredentials, runnerErrorMessage, stringifyRunnerOutput } from '../runner-redact'
+import {
+  assertJournalSafeCheckpoint,
+  computeCanonicalInputDigest,
+  DurableSessionRecoveryError,
+  EMPTY_STEERING_RECOVERY_STATE,
+  evaluateSessionRecovery,
+  isDurableSessionRecoveryError,
+  resolveDurableWriterFenceFromEnv,
+  SESSION_CHECKPOINT_SCHEMA_VERSION,
+  verifyArtifactBodyIntegrity,
+  type LogicalOperationIdentity,
+  type NativeSessionInspection,
+  type OpaqueArtifactReference,
+  type PendingApprovalRecord,
+  type SessionCheckpoint,
+  type SessionCheckpointStatus,
+  type SessionRecoveryRefusalCode,
+  type ToolCallIdentity,
+  type TurnIdentity,
+} from './session-recovery'
 import { createRemoteFlushDeadline, waitWithSignal } from './shutdown'
 import {
   asNumber,
@@ -186,6 +213,7 @@ export type RunAgyCliAdapterOptions = {
   quotaResetBufferMs?: number
   maxQuotaResetMs?: number
   waitForQuotaReset?: (waitMs: number, signal?: AbortSignal) => Promise<void>
+  recovery?: AgySessionRecoveryOptions
 }
 
 export type AgySubscriptionQuotaReset = {
@@ -790,11 +818,303 @@ export const runAgyCliAdapter = async (
     let ownedConversationIdInvalid = initialThreadId !== undefined && !isValidAgyConversationId(initialThreadId)
     let ownedConversationIdConflict = false
 
+    const recovery = options.recovery
+    const recoveryFence = recovery ? resolveDurableWriterFenceFromEnv(baseEnv, recovery.fence) : null
+    const recoveryCapabilities = recovery ? resolveAgyRecoveryCapabilities(recovery) : null
+    const inspectNative = recovery?.inspectNativeSession ?? inspectAgyNativeSession
+    let checkpointRevision: string | null = null
+    let checkpointState: SessionCheckpoint | null = null
+    let checkpointTurns: TurnIdentity[] = []
+    let pendingApprovals: PendingApprovalRecord[] = []
+    let currentStateRef: OpaqueArtifactReference | undefined
+    let currentResultRef: OpaqueArtifactReference | undefined
+    let currentOperation: LogicalOperationIdentity | undefined
+    let writerFenceRejected = false
+    let checkpointChain: Promise<void> = Promise.resolve()
+    let checkpointAsyncError: unknown
+
+    const isFenceRejectionCode = (code: SessionRecoveryRefusalCode) =>
+      code === 'stale_writer_fence' ||
+      code === 'fence_agent_run_mismatch' ||
+      code === 'fence_workspace_mismatch' ||
+      code === 'provider_mismatch'
+
+    const saveRecoveryCheckpoint = async (
+      status: SessionCheckpointStatus,
+      patch?: {
+        readonly refusalReason?: SessionRecoveryRefusalCode
+        readonly signal?: AbortSignal
+      },
+    ): Promise<void> => {
+      if (!recovery || !recoveryFence || !recoveryCapabilities || writerFenceRejected) return
+      const checkpoint: SessionCheckpoint = {
+        schemaVersion: SESSION_CHECKPOINT_SCHEMA_VERSION,
+        provider: 'agy-cli',
+        fence: recoveryFence,
+        ...(conversationId ? { conversationId } : {}),
+        status,
+        ...(currentStateRef ? { stateRef: currentStateRef } : {}),
+        ...(currentResultRef ? { resultRef: currentResultRef } : {}),
+        ...(currentOperation ? { currentOperation } : {}),
+        turns: checkpointTurns,
+        steering: steering?.exportRecoveryState() ?? checkpointState?.steering ?? EMPTY_STEERING_RECOVERY_STATE,
+        pendingApprovals,
+        capabilities: recoveryCapabilities,
+        updatedAt: now().toISOString(),
+        ...(patch?.refusalReason ? { refusalReason: patch.refusalReason } : {}),
+      }
+      try {
+        const saved = await recovery.checkpointStore.save(checkpoint, {
+          expectedRevision: checkpointRevision,
+          signal: patch?.signal ?? options.abortSignal,
+        })
+        checkpointRevision = saved.revision
+        checkpointState = saved.checkpoint
+      } catch (error) {
+        if (isDurableSessionRecoveryError(error) && isFenceRejectionCode(error.code)) {
+          writerFenceRejected = true
+        }
+        throw error
+      }
+    }
+
+    const enqueueCheckpointSave = (status: SessionCheckpointStatus) => {
+      if (!recovery) return
+      checkpointChain = checkpointChain.then(
+        () => saveRecoveryCheckpoint(status),
+        (error) => {
+          checkpointAsyncError ??= error
+        },
+      )
+      checkpointChain = checkpointChain.catch((error) => {
+        checkpointAsyncError ??= error
+      })
+    }
+
+    if (recovery && recoveryFence) {
+      const loaded = await recovery.checkpointStore.load(recoveryFence, options.abortSignal)
+      if (loaded) {
+        assertJournalSafeCheckpoint(loaded.checkpoint)
+        checkpointRevision = loaded.revision
+        checkpointState = loaded.checkpoint
+        checkpointTurns = [...loaded.checkpoint.turns]
+        pendingApprovals = [...loaded.checkpoint.pendingApprovals]
+        currentStateRef = loaded.checkpoint.stateRef
+        currentResultRef = loaded.checkpoint.resultRef
+        currentOperation = loaded.checkpoint.currentOperation
+        if (loaded.checkpoint.conversationId && isValidAgyConversationId(loaded.checkpoint.conversationId)) {
+          conversationId = loaded.checkpoint.conversationId
+          ownedConversationId = loaded.checkpoint.conversationId
+        }
+        steering?.hydrateRecoveryState(loaded.checkpoint.steering)
+      }
+    }
+
+    const inspectAgyBeforeTurn = async (
+      targetConversationId: string,
+      stateRef: OpaqueArtifactReference | undefined,
+    ): Promise<NativeSessionInspection> => {
+      let inspection = await inspectNative({
+        homeDir,
+        conversationId: targetConversationId,
+        signal: options.abortSignal,
+      })
+      if (recovery && recoveryFence && !inspection.sessionExists && stateRef) {
+        await restoreAgyNativeSessionState({
+          homeDir,
+          conversationId: targetConversationId,
+          fence: recoveryFence,
+          stateRef,
+          checkpointStore: recovery.checkpointStore,
+          signal: options.abortSignal,
+        })
+        inspection = await inspectNative({
+          homeDir,
+          conversationId: targetConversationId,
+          signal: options.abortSignal,
+        })
+      }
+      return inspection
+    }
+
+    const prepareAgyLogicalTurn = async ({
+      operationId,
+      promptText,
+      explicitResumeId,
+    }: {
+      readonly operationId: string
+      readonly promptText: string
+      readonly explicitResumeId?: string
+    }): Promise<{
+      readonly action: 'start_fresh' | 'resume_turn' | 'reuse_completed_result'
+      readonly resumeConversationId?: string
+      readonly operation?: LogicalOperationIdentity
+      readonly reusedResult?: { threadId?: string; responseText: string; responseTruncated: boolean }
+    }> => {
+      if (!recovery || !recoveryFence || !recoveryCapabilities) {
+        return {
+          action: explicitResumeId ? 'resume_turn' : 'start_fresh',
+          resumeConversationId: explicitResumeId,
+        }
+      }
+
+      if (checkpointState?.steering.paused && !steering) {
+        throw new DurableSessionRecoveryError(
+          'needs_reconciliation',
+          'Recovered AGY session is paused without an active steering transport to lift the pause gate',
+        )
+      }
+
+      if (
+        checkpointState &&
+        adapter.dangerouslySkipPermissions === false &&
+        !recoveryCapabilities.approvalStateInspection
+      ) {
+        const refusal = new DurableSessionRecoveryError(
+          'capability_unavailable',
+          'AGY CLI recovery with interactive permissions cannot inspect pending approvals natively',
+        )
+        await saveRecoveryCheckpoint('needs_reconciliation', { refusalReason: refusal.code })
+        throw refusal
+      }
+
+      const inputDigest = computeCanonicalInputDigest({
+        provider: spec.provider,
+        adapter: 'agy-cli',
+        model: adapter.model ?? null,
+        effort: adapter.effort ?? null,
+        cwd: adapter.cwd ?? null,
+        operationId,
+        prompt: promptText,
+      })
+      const operation: LogicalOperationIdentity = {
+        agentRunUid: recoveryFence.agentRunUid,
+        operationId,
+        inputDigest,
+      }
+
+      let resultBodyVerified = false
+      let reusedResult: { threadId?: string; responseText: string; responseTruncated: boolean } | undefined
+      const matchedCompletedTurn = checkpointState?.turns.findLast(
+        (turn) => turn.operationId === operationId && turn.status === 'completed',
+      )
+      const matchedCurrentOp =
+        checkpointState?.currentOperation?.operationId === operationId ? checkpointState.currentOperation : undefined
+      const matchingResultRef = matchedCurrentOp
+        ? (matchedCompletedTurn?.resultRef ?? checkpointState?.resultRef)
+        : matchedCompletedTurn?.resultRef
+      const inputDigestMatches =
+        (!matchedCurrentOp || matchedCurrentOp.inputDigest === inputDigest) &&
+        (!matchedCompletedTurn || matchedCompletedTurn.inputDigest === inputDigest)
+      const isCompletedOperation =
+        Boolean(matchedCompletedTurn || (matchedCurrentOp && checkpointState?.status === 'completed')) &&
+        checkpointState?.status !== 'needs_reconciliation'
+
+      if (isCompletedOperation && inputDigestMatches && matchingResultRef) {
+        if (!recovery.checkpointStore.getResultBlob) {
+          throw new DurableSessionRecoveryError(
+            'missing_result_body',
+            `Completed operation ${operationId} cannot verify its result body without getResultBlob`,
+          )
+        }
+        const rawBody = await recovery.checkpointStore.getResultBlob(
+          { fence: recoveryFence, ref: matchingResultRef },
+          options.abortSignal,
+        )
+        const verifiedBytes = verifyArtifactBodyIntegrity(rawBody, matchingResultRef, 'result')
+        let parsedBody: unknown
+        try {
+          parsedBody = JSON.parse(new TextDecoder().decode(verifiedBytes))
+        } catch (error) {
+          throw new DurableSessionRecoveryError(
+            'result_digest_mismatch',
+            `Verified result body for operation ${operationId} is not valid JSON`,
+            { cause: error },
+          )
+        }
+        if (!isRecord(parsedBody) || typeof parsedBody.responseText !== 'string') {
+          throw new DurableSessionRecoveryError(
+            'result_digest_mismatch',
+            `Verified result body for operation ${operationId} is missing responseText`,
+          )
+        }
+        reusedResult = {
+          threadId: nonEmptyString(parsedBody.threadId) ?? checkpointState?.conversationId,
+          responseText: parsedBody.responseText,
+          responseTruncated: parsedBody.responseTruncated === true,
+        }
+        resultBodyVerified = true
+      }
+
+      const candidateConversationId = checkpointState?.conversationId ?? explicitResumeId
+      let nativeState: NativeSessionInspection | null = null
+      if (candidateConversationId && !resultBodyVerified) {
+        if (recoveryCapabilities.nativeStateInspection) {
+          nativeState = await inspectAgyBeforeTurn(candidateConversationId, checkpointState?.stateRef)
+        } else {
+          nativeState = {
+            provider: 'agy-cli',
+            available: false,
+            unavailableReason: 'native_state_inspection_disabled',
+            conversationId: candidateConversationId,
+            sessionExists: false,
+            waitingOnApproval: false,
+            waitingOnUserInput: false,
+            unresolvedToolCallIds: [],
+            observedOperationCorrelationIds: [],
+          }
+        }
+      }
+
+      const decision = evaluateSessionRecovery({
+        capabilities: recoveryCapabilities,
+        fence: recoveryFence,
+        operation,
+        checkpoint: checkpointState,
+        explicitResumeConversationId: explicitResumeId,
+        nativeState,
+        resultBodyVerified,
+        canReadAuthoritativeTurnResult: false,
+      })
+
+      if (decision.action === 'refuse') {
+        if (isFenceRejectionCode(decision.code)) {
+          writerFenceRejected = true
+        } else if (decision.canPersistNeedsReconciliation && checkpointState) {
+          await saveRecoveryCheckpoint('needs_reconciliation', { refusalReason: decision.code })
+        }
+        throw new DurableSessionRecoveryError(decision.code, decision.message)
+      }
+
+      if (decision.action === 'reuse_completed_result') {
+        return {
+          action: 'reuse_completed_result',
+          resumeConversationId: decision.conversationId,
+          operation,
+          reusedResult,
+        }
+      }
+
+      if (decision.action === 'resume_turn') {
+        return {
+          action: 'resume_turn',
+          resumeConversationId: decision.conversationId,
+          operation,
+        }
+      }
+
+      return {
+        action: 'start_fresh',
+        operation,
+      }
+    }
+
     const runTurn = async (
       turnNumber: number,
       nextPrompt: string,
       resume: string | undefined,
       directives: Parameters<typeof steeringPrompt>[0],
+      activeTurnIndex?: number,
     ) => {
       const args = resume ? [...baseArgs, '--resume', resume] : baseArgs
       responseText = ''
@@ -812,6 +1132,8 @@ export const runAgyCliAdapter = async (
       let stderrBuffer = ''
       const startedSteps = new Set<string>()
       const finishedSteps = new Set<string>()
+      const turnToolCalls = new Map<string, ToolCallIdentity>()
+      let initCheckpointQueued = false
       const sigkillGraceMs = options.sigkillGraceMs ?? RUNNER_PROCESS_TERM_GRACE_MS
 
       const establishPrimaryConversationId = (candidate: string | null) => {
@@ -882,6 +1204,17 @@ export const runAgyCliAdapter = async (
             establishPrimaryConversationId(initConversationId)
           }
           startReported()
+          if (recovery && !initCheckpointQueued) {
+            initCheckpointQueued = true
+            if (activeTurnIndex !== undefined && checkpointTurns[activeTurnIndex]) {
+              checkpointTurns[activeTurnIndex] = {
+                ...checkpointTurns[activeTurnIndex]!,
+                turnId,
+                status: 'in_progress',
+              }
+            }
+            enqueueCheckpointSave('running')
+          }
           return
         }
 
@@ -938,6 +1271,12 @@ export const runAgyCliAdapter = async (
                 : undefined
             if (state === 'ACTIVE' && !startedSteps.has(stepId)) {
               startedSteps.add(stepId)
+              turnToolCalls.set(stepId, {
+                toolCallId: stepId,
+                toolName,
+                kind,
+                status: 'in_progress',
+              })
               telemetry?.observe({
                 method: 'item/started',
                 params: {
@@ -948,6 +1287,13 @@ export const runAgyCliAdapter = async (
               })
             } else if ((state === 'DONE' || failed) && !finishedSteps.has(stepId)) {
               finishedSteps.add(stepId)
+              turnToolCalls.set(stepId, {
+                toolCallId: stepId,
+                toolName,
+                kind,
+                status: failed ? 'failed' : 'completed',
+                exitCode: resolvedExitCode ?? (failed ? 1 : 0),
+              })
               if (!startedSteps.has(stepId)) {
                 startedSteps.add(stepId)
                 telemetry?.observe({
@@ -1158,6 +1504,12 @@ export const runAgyCliAdapter = async (
       }
 
       if (!started) steering?.settle(directives, 'rejected', 'Follow-up session did not start')
+      await checkpointChain
+      if (checkpointAsyncError) {
+        const asyncError = checkpointAsyncError
+        checkpointAsyncError = undefined
+        throw asyncError
+      }
       return {
         ...childResult,
         interrupted,
@@ -1169,6 +1521,7 @@ export const runAgyCliAdapter = async (
         conversationIdInvalid,
         conversationIdConflict,
         unfinishedToolStepCount,
+        toolCalls: [...turnToolCalls.values()],
         stderrTail,
       }
     }
@@ -1222,12 +1575,65 @@ ${steeringPrompt(directives)}`
       : effectivePrompt
     let resume = initialThreadId
     let quotaRecoveriesUsed = 0
+    let nextOperationId = recovery?.operationId ?? 'turn-1'
+    let skipTurnExecution = false
+
+    const exportAgyStateIfAvailable = async (operationId: string) => {
+      if (!recovery || !recoveryFence || !conversationId || !isValidAgyConversationId(conversationId)) return
+      const exported = await exportAgyNativeSessionState({
+        homeDir,
+        conversationId,
+        fence: recoveryFence,
+        operationId,
+        checkpointStore: recovery.checkpointStore,
+        signal: options.abortSignal,
+      })
+      if (exported) currentStateRef = exported
+    }
+
     for (let turnNumber = 1; ; turnNumber++) {
       options.abortSignal?.throwIfAborted()
-      const result = await runTurn(turnNumber, nextPrompt, resume, directives).catch((error: unknown) => {
-        steering?.settle(directives, 'rejected', 'Follow-up session did not start')
-        throw error
+      const prepared = await prepareAgyLogicalTurn({
+        operationId: nextOperationId,
+        promptText: nextPrompt,
+        explicitResumeId: resume,
       })
+      if (prepared.action === 'reuse_completed_result' && prepared.reusedResult) {
+        conversationId = prepared.reusedResult.threadId ?? prepared.resumeConversationId ?? conversationId
+        responseText = prepared.reusedResult.responseText
+        responseTruncated = prepared.reusedResult.responseTruncated
+        skipTurnExecution = true
+        steering?.seal()
+        break
+      }
+      if (prepared.action === 'resume_turn' && prepared.resumeConversationId) {
+        resume = prepared.resumeConversationId
+        conversationId = prepared.resumeConversationId
+        ownedConversationId = prepared.resumeConversationId
+      }
+
+      let activeTurnIndex: number | undefined
+      if (recovery && prepared.operation) {
+        currentOperation = prepared.operation
+        activeTurnIndex = checkpointTurns.length
+        checkpointTurns.push({
+          operationId: prepared.operation.operationId,
+          inputDigest: prepared.operation.inputDigest,
+          turnId: `turn-${turnNumber}`,
+          turnSequence: activeTurnIndex + 1,
+          status: 'starting',
+          startedAt: now().toISOString(),
+          toolCalls: [],
+        })
+        await saveRecoveryCheckpoint('starting')
+      }
+
+      const result = await runTurn(turnNumber, nextPrompt, resume, directives, activeTurnIndex).catch(
+        (error: unknown) => {
+          steering?.settle(directives, 'rejected', 'Follow-up session did not start')
+          throw error
+        },
+      )
       exitCode = result.code
       exitSignal = result.signal
       if (result.conversationIdInvalid) ownedConversationIdInvalid = true
@@ -1246,6 +1652,27 @@ ${steeringPrompt(directives)}`
         })
       }
       const terminalResult = result.terminalResult
+      const turnFinalStatus: TurnIdentity['status'] =
+        result.unfinishedToolStepCount > 0
+          ? 'unknown'
+          : options.abortSignal?.aborted ||
+              result.interrupted ||
+              terminalResult?.status === 'CANCELED' ||
+              terminalResult?.status === 'INTERRUPTED'
+            ? 'interrupted'
+            : exitCode === 0 && terminalResult?.status === 'SUCCESS'
+              ? 'completed'
+              : 'failed'
+      if (recovery && activeTurnIndex !== undefined && checkpointTurns[activeTurnIndex]) {
+        checkpointTurns[activeTurnIndex] = {
+          ...checkpointTurns[activeTurnIndex]!,
+          turnId: `turn-${turnNumber}`,
+          status: turnFinalStatus,
+          finishedAt: now().toISOString(),
+          toolCalls: result.toolCalls,
+        }
+        await exportAgyStateIfAvailable(nextOperationId)
+      }
       if (terminalResult?.status === 'ERROR' && isAgySubscriptionQuotaError(terminalResult.error)) {
         if (options.abortSignal?.aborted) {
           steering?.seal()
@@ -1261,9 +1688,18 @@ ${steeringPrompt(directives)}`
             turnId: `turn-${turnNumber}`,
             reason: decision.reason,
           })
+          if (recovery) {
+            await saveRecoveryCheckpoint(
+              result.unfinishedToolStepCount > 0 ? 'needs_reconciliation' : 'failed',
+              result.unfinishedToolStepCount > 0 ? { refusalReason: 'unresolved_tool_calls' } : undefined,
+            )
+          }
           steering?.seal()
           exitCode = exitCode || 1
           throw new Error(terminalResult.error)
+        }
+        if (recovery) {
+          await saveRecoveryCheckpoint('idle')
         }
         const waitStartedAtMs = now().getTime()
         const waitMs = Math.min(decision.reset.resetMs + quotaResetBufferMs, maxQuotaResetMs)
@@ -1339,8 +1775,12 @@ ${steeringPrompt(directives)}`
           steeringDirectives: directives.length,
         })
         resume = decision.conversationId
+        nextOperationId = `quota-continuation-${attempt}`
         nextPrompt = buildQuotaResetContinuationPrompt(directives)
         continue
+      }
+      if (recovery && turnFinalStatus === 'completed') {
+        await saveRecoveryCheckpoint('idle')
       }
       directives = options.abortSignal?.aborted ? [] : ((await steering?.boundary()) ?? [])
       if (directives.length && !options.abortSignal?.aborted) {
@@ -1361,6 +1801,7 @@ ${summary}`,
             : []),
         ].join('\n\n')
         resume = conversationId
+        nextOperationId = `steering-turn-${turnNumber + 1}`
         nextPrompt = resume
           ? continuation
           : `${effectivePrompt}
@@ -1374,10 +1815,22 @@ ${continuation}`
         terminalResult?.status === 'CANCELED' ||
         terminalResult?.status === 'INTERRUPTED'
       ) {
+        if (recovery) {
+          await saveRecoveryCheckpoint(result.unfinishedToolStepCount > 0 ? 'needs_reconciliation' : 'cancelled', {
+            ...(result.unfinishedToolStepCount > 0 ? { refusalReason: 'unresolved_tool_calls' } : {}),
+            signal: remoteFlush.signal,
+          })
+        }
         exitCode = 130
         throw new Error(terminalResult?.error ?? `agy-cli cancelled${exitSignal ? ` (${exitSignal})` : ''}`)
       }
       if (exitCode !== 0 || terminalResult?.status !== 'SUCCESS') {
+        if (recovery) {
+          await saveRecoveryCheckpoint(result.unfinishedToolStepCount > 0 ? 'needs_reconciliation' : 'failed', {
+            ...(result.unfinishedToolStepCount > 0 ? { refusalReason: 'unresolved_tool_calls' } : {}),
+            signal: remoteFlush.signal,
+          })
+        }
         const detail =
           terminalResult?.error ??
           (terminalResult?.status ? `agy-cli finished with status ${terminalResult.status}` : null) ??
@@ -1394,22 +1847,39 @@ ${continuation}`
     }
     await telemetry.refreshDiff(options.abortSignal)
 
+    const resultPayload = {
+      schemaVersion: 'agents.proompteng.ai/result/v1',
+      threadId: conversationId,
+      responseText,
+      responseTruncated,
+      trajectory: telemetry.trajectorySummary(),
+    }
+
+    if (recovery && recoveryFence && !skipTurnExecution) {
+      if (recovery.checkpointStore.putResultBlob && currentOperation) {
+        currentResultRef = await recovery.checkpointStore.putResultBlob(
+          {
+            fence: recoveryFence,
+            operationId: currentOperation.operationId,
+            body: new TextEncoder().encode(`${stringifyRunnerOutput(resultPayload, 2)}\n`),
+            contentType: 'application/json',
+          },
+          options.abortSignal,
+        )
+        const latestIdx = checkpointTurns.findLastIndex((turn) => turn.operationId === currentOperation?.operationId)
+        if (latestIdx >= 0 && checkpointTurns[latestIdx]) {
+          checkpointTurns[latestIdx] = {
+            ...checkpointTurns[latestIdx]!,
+            resultRef: currentResultRef,
+          }
+        }
+      }
+      await saveRecoveryCheckpoint('completed')
+    }
+
     if (spec.artifacts?.resultPath) {
       await ensureFileDirectory(spec.artifacts.resultPath)
-      await writeFile(
-        spec.artifacts.resultPath,
-        `${stringifyRunnerOutput(
-          {
-            schemaVersion: 'agents.proompteng.ai/result/v1',
-            threadId: conversationId,
-            responseText,
-            responseTruncated,
-            trajectory: telemetry.trajectorySummary(),
-          },
-          2,
-        )}\n`,
-        { mode: 0o600 },
-      )
+      await writeFile(spec.artifacts.resultPath, `${stringifyRunnerOutput(resultPayload, 2)}\n`, { mode: 0o600 })
     }
 
     exitCode = 0
@@ -1506,6 +1976,7 @@ ${continuation}`
   }
 
   if (caughtError) {
+    if (isDurableSessionRecoveryError(caughtError)) throw caughtError
     throw new Error(errorMessage ?? runnerErrorMessage(caughtError))
   }
 

@@ -43,7 +43,11 @@ const PLATFORM_MIGRATIONS: &[(i32, &str)] = &[
     ),
     (
         9,
-        include_str!("../migrations/0010_agent_provider_authz.sql"),
+        include_str!("../migrations/0010_execution_result_recovery.sql"),
+    ),
+    (
+        10,
+        include_str!("../migrations/0011_agent_provider_authz.sql"),
     ),
 ];
 

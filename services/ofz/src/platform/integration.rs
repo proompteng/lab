@@ -73,6 +73,8 @@ fn workload_lookup(
             execution_body: String::from_utf8(body.to_vec()).unwrap(),
             binding: None,
             delegation_id: None,
+            reconcile: None,
+            writer_fence: None,
         })
         .unwrap(),
     });
@@ -120,6 +122,8 @@ fn delegated_lookup_binding(
         execution_body: serde_json::to_string(payload).unwrap(),
         binding,
         delegation_id: Some(authority.delegation_id.clone()),
+        reconcile: None,
+        writer_fence: None,
     })
     .unwrap();
     let mut request = platform_client::request(wire::GetExecutionRequest {
@@ -1380,6 +1384,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
             native.clone(),
             crate::sessions::Issuer::new("https://identity.invalid/realms/tengri".into()).unwrap(),
             super::providers::Providers::disabled(),
+            super::result_store::ResultStore::disabled(),
         );
         let query = p::ReadPolicyRelationshipsRequest {
             workspace_id: crate::registry::configured().unwrap().workspaces[0]
@@ -1485,7 +1490,8 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         outcome: "started".into(),
         ..Default::default()
     };
-    executions::record(&database, RELAY, start.clone())
+    let no_results = super::result_store::ResultStore::disabled();
+    executions::record(&database, &no_results, RELAY, start.clone())
         .await
         .unwrap();
     let mut observation = execution.clone();
@@ -1497,6 +1503,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         p::GetPlatformExecutionRequest {
             authorization: Some(observation),
             execution_request_hash: execution.request_hash.clone(),
+            ..Default::default()
         },
     )
     .await
@@ -1510,7 +1517,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         start.authorization_receipt_id
     );
     assert_eq!(
-        executions::record(&database, RELAY, start.clone())
+        executions::record(&database, &no_results, RELAY, start.clone())
             .await
             .unwrap_err()
             .code(),
@@ -1523,11 +1530,11 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         result_hash: Sha256::digest(b"isolated result").to_vec(),
         ..start
     };
-    let first = executions::record(&database, RELAY, completed.clone())
+    let first = executions::record(&database, &no_results, RELAY, completed.clone())
         .await
         .unwrap();
     assert_eq!(
-        executions::record(&database, RELAY, completed)
+        executions::record(&database, &no_results, RELAY, completed)
             .await
             .unwrap()
             .audit_receipt_id,
@@ -1553,8 +1560,8 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         ..start.clone()
     };
     let (first, second) = tokio::join!(
-        executions::record(&database, RELAY, start),
-        executions::record(&database, RELAY, other)
+        executions::record(&database, &no_results, RELAY, start),
+        executions::record(&database, &no_results, RELAY, other)
     );
     connection.batch_execute("DROP TRIGGER fixture_pause_execution_start ON ofz.platform_executions; DROP FUNCTION ofz.fixture_pause_execution_start();").await.unwrap();
     assert!(
@@ -2230,11 +2237,26 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         native.clone(),
         crate::sessions::Issuer::new("https://identity.invalid/realms/tengri".into()).unwrap(),
         super::providers::Providers::disabled(),
+        super::result_store::ResultStore::disabled(),
     );
     let grpc = tokio::spawn(async move {
         let incoming =
             async_stream::stream! {loop{yield listener.accept().await.map(|(stream,_)|stream);}};
-        tonic::transport::Server::builder().add_service(p::platform_authorization_service_server::PlatformAuthorizationServiceServer::with_interceptor(ofz,|mut r:Request<()>|{r.extensions_mut().insert(crate::transport::Peer(RELAY.into()));Ok(r)})).serve_with_incoming(incoming).await.unwrap();
+        tonic::transport::Server::builder()
+            .add_service(tonic::service::interceptor::InterceptedService::new(
+                p::platform_authorization_service_server::PlatformAuthorizationServiceServer::new(
+                    ofz,
+                )
+                .max_decoding_message_size(512 * 1024),
+                |mut r: Request<()>| {
+                    r.extensions_mut()
+                        .insert(crate::transport::Peer(RELAY.into()));
+                    Ok(r)
+                },
+            ))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
     });
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{authority}"))
         .unwrap()
@@ -2287,6 +2309,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         },
         read_only: true,
         input_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+        result_recovery: None,
     };
     let python = std::process::Command::new("python3")
         .args(["-c", "import sys; print(sys.executable)"])
@@ -2368,6 +2391,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
             relay_context: false,
             operation,
             tool: "fixture_read".into(),
+            reconcile: None,
         }],
     )
     .unwrap();
@@ -2449,6 +2473,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         arguments: serde_json::json!({"namespace":"fixture"}),
         binding: None,
         delegation_id: None,
+        result_recovery: None,
     };
     let workload_body = serde_json::to_vec(&payload).unwrap();
     let mut invocation = platform_client::request(wire::ExecuteRequest {
@@ -2507,6 +2532,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
             arguments: serde_json::json!({}),
             binding: None,
             delegation_id: None,
+            result_recovery: None,
         };
         let fixture_body = serde_json::to_vec(&fixture_payload).unwrap();
         let mut fixture_request = platform_client::request(wire::ExecuteRequest {
@@ -2575,6 +2601,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         arguments: serde_json::json!({}),
         binding: None,
         delegation_id: None,
+        result_recovery: None,
     })
     .unwrap();
     for _ in 0..2 {
@@ -2620,6 +2647,7 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
             generation: epoch.to_string(),
         }),
         delegation_id: Some(created.delegation_id.clone()),
+        result_recovery: None,
     };
     let body = serde_json::to_vec(&payload).unwrap();
     let proof = super::proof::tests::signed_proof(&created.credential, &Sha256::digest(&body)).1;
@@ -2668,6 +2696,15 @@ async fn platform_policy_and_both_clients_execute_through_relay() {
         .await
         .unwrap();
     }
+    super::recovery_integration::spawn(
+        admin.clone(),
+        database.clone(),
+        native.clone(),
+        humans.clone(),
+        administrators.clone(),
+    )
+    .await
+    .unwrap();
     let completed_payload = payload.clone();
     let lookup = delegated_lookup(&completed_payload, &created);
     let reused = lookup.get_ref().clone();

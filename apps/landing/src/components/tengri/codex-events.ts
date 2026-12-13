@@ -1,3 +1,4 @@
+import { structuredChanges, unifiedChanges, type FileChange } from './workspace-change-model'
 import { appPreviewResult, type AppPreviewTarget } from '@/lib/tengri/app-preview'
 import { parseAgentRunView } from '@/lib/tengri/agent-runs'
 import { isCodexDiagnosticLogWarning } from '@/lib/tengri/codex-diagnostics'
@@ -52,6 +53,7 @@ export type CodexTranscriptItem = {
   questionRequest?: QuestionRequest
   imageGeneration?: CodexImageGeneration
   appPreview?: AppPreviewTarget
+  fileChanges?: FileChange[]
   previewCommand?: true
 }
 
@@ -386,6 +388,17 @@ export function codexEventAppPreview(event: TengriCodexEvent) {
   return appPreviewResult(item)
 }
 
+export function codexEventFileChanges(event: TengriCodexEvent) {
+  if (event.kind !== 'file-diff') return
+  const params = record(parseRawEvent(event.rawJson).params)
+  const item = record(params.item)
+  if (item.type === 'fileChange' && item.id === event.itemId && params.threadId === event.threadId) {
+    const changes = structuredChanges(item.changes)
+    if (changes.length) return changes
+  }
+  return unifiedChanges(event.text)
+}
+
 export function codexEventImageGeneration(event: TengriCodexEvent) {
   return codexGeneratedImageState(record(record(parseRawEvent(event.rawJson).params).item))
 }
@@ -424,6 +437,7 @@ export function codexEventDisplayText(event: TengriCodexEvent) {
       ? `${text}\nArguments were omitted because the request is too large to display.`
       : text
   }
+  if (event.kind === 'file-diff' && !event.text && item.type === 'fileChange') return fileChangesText(item.changes)
   if (event.kind === 'usage') return usageDisplayText(params) || event.text
 
   if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
@@ -720,6 +734,7 @@ export function codexTranscriptFromThread(
           if (activityTitle) transcriptItem.activityTitle = activityTitle
           const appPreview = appPreviewResult(item)
           if (appPreview) transcriptItem.appPreview = appPreview
+          if (item.type === 'fileChange') transcriptItem.fileChanges = structuredChanges(item.changes)
           if (previewCommand(item)) transcriptItem.previewCommand = true
           const imageGeneration = codexGeneratedImageState(item)
           if (imageGeneration) transcriptItem.imageGeneration = imageGeneration

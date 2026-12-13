@@ -29,6 +29,7 @@ import {
 } from '../run-artifact-storage'
 import {
   createSteeringAuthenticator,
+  extractRunnerFenceHeaders,
   parseBoundedContentLength,
   steeringBearer,
   steeringTarget,
@@ -44,7 +45,7 @@ const EMPTY_BYTES = new Uint8Array(0)
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 
 type RunnerArtifactsDependencies = {
-  kube: Pick<KubernetesClient, 'get'>
+  kube: Pick<KubernetesClient, 'get'> & Partial<Pick<KubernetesClient, 'list'>>
   review: ReturnType<typeof createKubernetesTokenReviewer>
   env?: NodeJS.ProcessEnv
   fetch?: typeof fetch
@@ -239,7 +240,13 @@ export const createRunnerArtifactHandlers = (dependencies: RunnerArtifactsDepend
           let run: Awaited<ReturnType<typeof loadSteeringRun>>
           try {
             run = await loadSteeringRun(target, (name, namespace) => kube.get(STEERING_RUN_RESOURCE, name, namespace))
-            await verifySteeringRunner(caller, kube, run, request.headers.get('x-agent-run-uid'))
+            await verifySteeringRunner(
+              caller,
+              kube,
+              run,
+              request.headers.get('x-agent-run-uid'),
+              extractRunnerFenceHeaders(request.headers),
+            )
           } catch (error) {
             if (error instanceof SteeringError) return finalize(errorResponse(error.message, error.status))
             return finalize(errorResponse('Artifact upload could not verify AgentRun ownership', 503))

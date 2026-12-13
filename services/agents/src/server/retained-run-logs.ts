@@ -1,8 +1,10 @@
 import { ArtifactStorageError, getS3ObjectTail } from '../artifact-storage'
 import {
   isRunScopedArtifactKey,
+  MAX_RUNNER_ARTIFACT_BYTES,
   parseDeclaredOutputArtifactsParameter,
   RUNNER_ARTIFACT_PARAM_KEY,
+  RUNNER_ARTIFACT_SHA256_RE,
   type RunArtifactScope,
   verifiedRunnerArtifactReceiptSchema,
   type VerifiedArtifactReceipt,
@@ -172,6 +174,7 @@ export const readRetainedRunLogs = async (input: {
 
   let artifact: Record<string, unknown> | null
   let controllerScope: RunArtifactScope | null = null
+  let verifiedReceipt: VerifiedArtifactReceipt | null = null
   if (directStorageAuthorized) {
     const resultKey = asString(
       artifacts.find((item) => item.name === 'runner-result' && typeof item.key === 'string')?.key,
@@ -192,7 +195,8 @@ export const readRetainedRunLogs = async (input: {
           })
         : null
     if (receipt) {
-      artifact = observed ?? receipt
+      verifiedReceipt = receipt
+      artifact = observed ? { ...receipt, ...observed, sha256: receipt.sha256, bytes: receipt.bytes } : receipt
       controllerScope = scope
     } else if (observed) {
       artifact = observed
@@ -228,6 +232,15 @@ export const readRetainedRunLogs = async (input: {
   }
   if (!key || key.split('/').some((part) => part === '.' || part === '..'))
     throw new Error('invalid retained log object key')
+  const rawArtifactSha256 = asString(artifact.sha256)?.trim().toLowerCase() ?? null
+  const expectedSha256 =
+    verifiedReceipt?.sha256 ??
+    (rawArtifactSha256 && RUNNER_ARTIFACT_SHA256_RE.test(rawArtifactSha256) ? rawArtifactSha256 : undefined)
+  const expectedBytes =
+    verifiedReceipt?.bytes ??
+    (typeof artifact.bytes === 'number' && Number.isSafeInteger(artifact.bytes) && artifact.bytes >= 0
+      ? artifact.bytes
+      : undefined)
   const config = directStorageAuthorized
     ? await readRunArtifactStorage(input.kube, input.namespace, secrets, env)
     : await readControllerRetainedArtifactStorage(input.kube, input.namespace, key, controllerScope, env)
@@ -238,6 +251,9 @@ export const readRetainedRunLogs = async (input: {
     now: new Date(),
     // Leave room for the trailing newline returned below.
     maxBytes: input.maxBytes === undefined ? undefined : input.maxBytes - 1,
+    expectedSha256,
+    expectedBytes,
+    maxVerifiedBytes: MAX_RUNNER_ARTIFACT_BYTES,
   }).catch((error: unknown) => {
     if (error instanceof ArtifactStorageError && error.status === 404)
       throw new RetainedRunLogsNotFound('retained log artifact is unavailable')

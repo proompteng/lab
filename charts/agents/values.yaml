@@ -347,7 +347,7 @@ swarm:
       steer: false
 
 providerAuthorization:
-  # Enable only after Ofz platform migration 0010, SPIRE workload identities, and
+  # Enable only after Ofz platform migration 0011, SPIRE workload identities, and
   # the provider-admission TLS certificate are in place.
   enabled: false
   ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443

@@ -53,7 +53,7 @@ reconciliation, and Swarm operations.
   - `spiffe://proompteng.ai/ns/agents/sa/agents-provider-admission` -> role `agents.admission`
   - `spiffe://proompteng.ai/ns/agents/sa/agents-sa` (`agents-controllers` container only) -> role `agents.controller`
   - `spiffe://proompteng.ai/ns/agents/sa/agents-swarm` (`coordination` container only) -> role `agents.swarm`
-- **Database schema (`services/ofz/migrations/0010_agent_provider_authz.sql`):** Adds `ofz.principal_bindings`,
+- **Database schema (`services/ofz/migrations/0011_agent_provider_authz.sql`):** Adds `ofz.principal_bindings`,
   `ofz.agent_provider_grants`, and `ofz.agent_provider_leases` with zero seeded production bindings or grants.
 - **RPC surface (`proto/proompteng/authz/v1/platform.proto`):**
   - `AuthorizeAgentProvider` (7 fail-closed stages below)
@@ -88,7 +88,7 @@ No production bindings, grants, cluster modifications, or live policy changes ar
    (`argocd/applications/ofz/control-plane/network-policy.yaml`), Agents webhook/controller/swarm changes, and admission
    manifest updates.
 2. **Ofz Release & Database Migration:** Promote the new `ofz` image through normal release automation (`main` -> CI ->
-   Kargo -> Argo CD) so migration `0010_agent_provider_authz.sql`, the updated `schema.zed`/`policies.json`/`services.json`,
+   Kargo -> Argo CD) so migration `0011_agent_provider_authz.sql`, the updated `schema.zed`/`policies.json`/`services.json`,
    and `ofz-api` NetworkPolicy ingress from namespace `agents` (`agents-provider-admission`, `agents-controllers`,
    `agents-swarm`) are active.
 3. **SPIRE Workload Identity Provisioning:** Reconcile `spire-server` so X.509 SVIDs are issued to:
@@ -111,10 +111,10 @@ No production bindings, grants, cluster modifications, or live policy changes ar
 ## Staged Fail-Closed Rollout
 
 Roll out in stages so naming-based authorization and blanket Swarm exclusion are replaced **only after** Ofz migration
-`0010`, SPIRE identities, live human bindings/grants, and the fail-closed webhook pods are all verified ready:
+`0011`, SPIRE identities, live human bindings/grants, and the fail-closed webhook pods are all verified ready:
 
 1. **Stage 0 — Foundation, SPIRE, and Live Webhook Readiness (Deployed by this PR):**
-   - Release Ofz (migration `0010_agent_provider_authz.sql`, updated `schema.zed`/`policies.json`/`services.json`,
+   - Release Ofz (migration `0011_agent_provider_authz.sql`, updated `schema.zed`/`policies.json`/`services.json`,
      `ofz-api` NetworkPolicy ingress from namespace `agents`) and `spire-server` `ClusterSPIFFEID` entries.
    - Release Agents with `AgentProvider.spec.authorization` CRD, `provider-admission-certificate.yaml`,
      `providerAuthorization.enabled: true`, `providerAuthorization.webhook.enabled: true`, and
@@ -132,7 +132,7 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
    - Audit-verify `ofz.audit` receipts, confirm zero bindings exist for `agents-sa`, `agents-swarm`, or
      `agents-provider-admission`, and run non-mutating `AuthorizeAgentProvider(dry_run: true)` / webhook checks.
 3. **Stage 2 — Zero-Window Admission Cutover (Follow-Up GitOps PR after Stage 1):**
-   - Confirm Ofz migration `0010`, SPIRE SVIDs, Stage 1 grants, and `Deployment/agents-provider-admission` `/readyz` are
+   - Confirm Ofz migration `0011`, SPIRE SVIDs, Stage 1 grants, and `Deployment/agents-provider-admission` `/readyz` are
      all Ready.
    - Open a reviewed 3-file GitOps cutover PR:
      1. `argocd/applications/agents/values.yaml`: set `providerAuthorization.webhook.registerValidatingWebhook: true`.
@@ -174,7 +174,7 @@ Execute rollback in reverse fail-closed order:
    `providerAuthorization.webhook.registerValidatingWebhook: false` (or `webhook.enabled: false` / `enabled: false`) in
    `argocd/applications/agents/values.yaml` and remove `spec.authorization` from
    `argocd/applications/agents/agy-ultra-agent.yaml`.
-4. **Leave additive Ofz schema in place:** Migration `0010_agent_provider_authz.sql` and the `agents_provider` SpiceDB
+4. **Leave additive Ofz schema in place:** Migration `0011_agent_provider_authz.sql` and the `agents_provider` SpiceDB
    definition are strictly additive and safe to leave deployed without destructive database rollback.
 
 ## Independence from Durable Execution (`ar-durable-1213`) and Execution Receipts

@@ -4,7 +4,7 @@ DO $$ BEGIN
     END IF;
 END $$;
 ALTER TABLE ofz.platform_schema_version DROP CONSTRAINT platform_schema_version_version_check;
-ALTER TABLE ofz.platform_schema_version ADD CHECK (version IN (1, 2, 3, 4, 5, 6, 7, 8, 9));
+ALTER TABLE ofz.platform_schema_version ADD CHECK (version IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
 
 CREATE TABLE ofz.principal_bindings (
     issuer_namespace text NOT NULL CHECK (issuer_namespace IN ('kubernetes', 'oidc')),
