@@ -409,7 +409,11 @@ test('a real guest app keeps state through preview cookie rotation @vscode', asy
   test.skip(process.env.TENGRI_EDITOR_BROWSER_FIXTURE !== '1', 'Requires the real preview gateway and guest')
   test.setTimeout(100_000)
   const server = createServer((_req, res) => {
-    res.writeHead(200, { 'content-type': 'text/html' })
+    // Like Tengri itself, the nested app relies on an inline bootstrap.
+    res.writeHead(200, {
+      'content-type': 'text/html',
+      'content-security-policy': "script-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+    })
     res.end(appHtml)
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))

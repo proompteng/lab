@@ -980,6 +980,11 @@ async fn proxy_http(
             })
         }
     }));
+    let bridge_path = if is_editor {
+        "/_tengri/vscode.js"
+    } else {
+        "/_tengri/bridge.js"
+    };
     let (body, bridge_nonce) = if inject_bridge {
         let bytes = match to_bytes(Body::from_stream(upstream_body), MAX_PROXY_BODY).await {
             Ok(bytes) => bytes,
@@ -991,14 +996,7 @@ async fn proxy_http(
                     .into_response();
             }
         };
-        match inject_preview_script(
-            &bytes,
-            if is_editor {
-                "/_tengri/vscode.js"
-            } else {
-                "/_tengri/bridge.js"
-            },
-        ) {
+        match inject_preview_script(&bytes, bridge_path) {
             Some((bytes, nonce)) => (Body::from(bytes), Some(nonce)),
             None => (Body::from(bytes), None),
         }
@@ -1037,7 +1035,12 @@ async fn proxy_http(
                     let rewritten = bridge_nonce.as_deref().map_or_else(
                         || rewrite_frame_ancestors(value, &frame_ancestors),
                         |nonce| {
-                            rewrite_preview_content_security_policy(value, &frame_ancestors, nonce)
+                            rewrite_preview_content_security_policy(
+                                value,
+                                &frame_ancestors,
+                                nonce,
+                                &format!("{preview_origin}{bridge_path}"),
+                            )
                         },
                     );
                     if let Ok(value) = HeaderValue::from_str(&rewritten) {
@@ -1421,8 +1424,34 @@ fn rewrite_preview_content_security_policy(
     policy: &str,
     desktop_origin: &str,
     nonce: &str,
+    bridge_url: &str,
 ) -> String {
-    let nonce_source = format!("'nonce-{nonce}'");
+    let allow_bridge = |sources: &mut Vec<String>| {
+        // CSP ignores 'unsafe-inline' once a nonce is present. Introducing
+        // one into an inline-enabled policy breaks framework hydration and
+        // event handlers. Preserve the policy and allow just our script URL
+        // if the current origin is not already allowed.
+        let has = |keyword: &str| sources.iter().any(|s| s.eq_ignore_ascii_case(keyword));
+        let inline = has("'unsafe-inline'")
+            && !has("'strict-dynamic'")
+            && !sources.iter().any(|s| {
+                let lower = s.to_ascii_lowercase();
+                ["'nonce-", "'sha256-", "'sha384-", "'sha512-"]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+            });
+        if inline && has("'self'") {
+            return;
+        }
+        let allowed = if inline {
+            bridge_url.to_owned()
+        } else {
+            format!("'nonce-{nonce}'")
+        };
+        if !sources.contains(&allowed) {
+            sources.push(allowed);
+        }
+    };
     let mut directives = policy
         .split(';')
         .map(str::trim)
@@ -1454,9 +1483,7 @@ fn rewrite_preview_content_security_policy(
             .filter(|source| !source.eq_ignore_ascii_case("'none'"))
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        if !sources.iter().any(|source| source == &nonce_source) {
-            sources.push(nonce_source.clone());
-        }
+        allow_bridge(&mut sources);
         *directive = format!("{name} {}", sources.join(" "));
     }
     if !has_script_policy && let Some(default_sources) = default_sources {
@@ -1464,7 +1491,7 @@ fn rewrite_preview_content_security_policy(
             .into_iter()
             .filter(|source| !source.eq_ignore_ascii_case("'none'"))
             .collect::<Vec<_>>();
-        sources.push(nonce_source);
+        allow_bridge(&mut sources);
         directives.push(format!("script-src {}", sources.join(" ")));
     }
     directives.push(format!("frame-ancestors {desktop_origin}"));
@@ -2452,12 +2479,42 @@ mod tests {
     }
 
     #[test]
+    fn preview_bridge_preserves_inline_bootstrap_without_loosening_restricted_policies() {
+        let bridge = "https://preview.example/_tengri/bridge.js";
+        let rewrite = |policy: &str| {
+            rewrite_preview_content_security_policy(
+                policy,
+                "https://desktop.example",
+                "abc",
+                bridge,
+            )
+        };
+        assert_eq!(
+            rewrite("script-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
+            "script-src 'self' 'unsafe-inline'; frame-ancestors https://desktop.example"
+        );
+        assert_eq!(
+            rewrite("default-src 'unsafe-inline'"),
+            "default-src 'unsafe-inline'; script-src 'unsafe-inline' https://preview.example/_tengri/bridge.js; frame-ancestors https://desktop.example"
+        );
+        for source in ["'nonce-existing'", "'sha256-Zm9v'", "'strict-dynamic'"] {
+            assert_eq!(
+                rewrite(&format!("script-src-elem 'unsafe-inline' {source}")),
+                format!(
+                    "script-src-elem 'unsafe-inline' {source} 'nonce-abc'; frame-ancestors https://desktop.example"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn preview_bridge_nonce_preserves_script_policy_and_frame_isolation() {
         assert_eq!(
             rewrite_preview_content_security_policy(
                 "default-src 'none'; script-src 'none'; script-src-elem https://cdn.example; frame-ancestors 'none'",
                 "https://proompteng.ai",
                 "nonce123",
+                "https://preview.example/_tengri/bridge.js",
             ),
             "default-src 'none'; script-src 'nonce-nonce123'; script-src-elem https://cdn.example 'nonce-nonce123'; frame-ancestors https://proompteng.ai",
         );
@@ -2466,6 +2523,7 @@ mod tests {
                 "default-src 'self'",
                 "https://proompteng.ai",
                 "nonce456",
+                "https://preview.example/_tengri/bridge.js",
             ),
             "default-src 'self'; script-src 'self' 'nonce-nonce456'; frame-ancestors https://proompteng.ai",
         );
