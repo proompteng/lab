@@ -66,7 +66,12 @@ jobs:
         run: bun install --frozen-lockfile --ignore-scripts --filter @proompteng/source --filter @proompteng/bayn
       - name: Check isolated formal TypeScript
         working-directory: services/bayn
-        run: bun tools/formal/orchestrate-lean.ts check-ts
+        run: |
+          formal_tsc="$(bun node_modules/@effect/tsgo/dist/effect-tsgo.js get-exe-path)"
+          chmod +x "$formal_tsc"
+          "$formal_tsc" --noEmit --project formal/tsconfig.json
+          bun ../../node_modules/oxfmt/bin/oxfmt --check formal/conformance formal/verify-tla.ts formal/tsconfig.json
+          bun ../../node_modules/oxlint/bin/oxlint --config ../../.oxlintrc.json formal/conformance formal/verify-tla.ts
       - name: Build, independently recheck proofs, and verify production conformance
         working-directory: services/bayn/formal
         env:
@@ -92,14 +97,21 @@ jobs:
       - name: Verify decision admission commitment against Lean and PostgreSQL
         env:
           BAYN_FORMAL_EXECUTABLE: ${{ github.workspace }}/services/bayn/formal/.lake/build/bin/bayn-model
-          BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
-          bun services/bayn/tools/formal/orchestrate-lean.ts postgres-admission \
-            --system-file services/bayn/src/system-assessment/postgres.integration.test.ts \
-            --system-pattern "operational registration preserves capital|submission evidence certifies|mutation admission rejects ambient transactions" \
-            --db-file services/bayn/src/db/risk-clock-rejection.integration.test.ts \
-            --db-file services/bayn/src/db/candidate-observation-window.integration.test.ts
+          docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
+            -c 'CREATE DATABASE bayn_formal_admission_2_test TEMPLATE template0'
+          BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test \
+            bun test --timeout=15000 services/bayn/src/system-assessment/postgres.integration.test.ts --test-name-pattern "operational registration preserves capital|submission evidence certifies|mutation admission rejects ambient transactions" &
+          pid_system=$!
+          BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_admission_2_test \
+            bun test --timeout=15000 services/bayn/src/db/risk-clock-rejection.integration.test.ts services/bayn/src/db/candidate-observation-window.integration.test.ts &
+          pid_db=$!
+          status=0
+          wait "$pid_system" || status=1
+          wait "$pid_db" || status=1
+          exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

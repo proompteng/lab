@@ -1,0 +1,301 @@
+import { describe, expect, test } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, join, resolve } from 'node:path'
+
+import {
+  buildCompleteShardPatterns,
+  buildKernelSpecs,
+  discoverStaticTestNames,
+  EXPECTED_KERNEL_TOOLCHAIN,
+  EXPECTED_LEAN_CONFORMANCE_FILES,
+  localPostgresTestUrl,
+  NANODA_CONFIG,
+  parseKernelConcurrency,
+  partitionConformanceFiles,
+  runBoundedPool,
+  runLeanFormalValidation,
+  verifyJunitReport,
+} from './orchestrate-lean'
+
+const serviceRoot = resolve(import.meta.dir, '../..')
+
+const writeExec = (dir: string, name: string, body: string) =>
+  writeFileSync(join(dir, name), `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`, { mode: 0o755 })
+
+const makeMockFormalDir = (base: string, modelBody?: string) => {
+  const formalDir = join(base, 'formal')
+  mkdirSync(join(formalDir, 'conformance'), { recursive: true })
+  writeFileSync(join(formalDir, 'lean-toolchain'), `${EXPECTED_KERNEL_TOOLCHAIN}\n`)
+  writeFileSync(join(formalDir, 'Bayn.lean'), 'def ok : Nat := 1\n')
+  writeFileSync(join(formalDir, 'Export.lean'), 'def main : IO Unit := pure ()\n')
+  for (const file of EXPECTED_LEAN_CONFORMANCE_FILES) {
+    writeFileSync(
+      join(formalDir, 'conformance', file),
+      file === 'export.test.ts'
+        ? `import { expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+test('scope exists before export suite', () => {
+  expect(JSON.parse(readFileSync(join(import.meta.dir, '../.lake/bayn-proof-scope.json'), 'utf8')).modules).toEqual(['Bayn'])
+})\n`
+        : (modelBody ??
+            `import { expect, test } from 'bun:test'
+test('${file}', () => { expect(process.env['BAYN_FORMAL_EXECUTABLE']).toEndWith('/build/bin/bayn-model') })\n`),
+    )
+  }
+  return formalDir
+}
+
+describe('Bayn Lean formal orchestrator', () => {
+  test('partitions conformance files safely and routes new or export-dependent suites to post-export', () => {
+    const real = partitionConformanceFiles(join(serviceRoot, 'formal'))
+    expect(real.modelOnly.map((p) => p.split('/').at(-1))).toEqual([
+      'compounding.test.ts',
+      'economics.test.ts',
+      'lean.test.ts',
+      'reconciliation.test.ts',
+      'reliability.test.ts',
+      'safety.test.ts',
+      'sequential-confidence.test.ts',
+    ])
+    expect(real.postExport.map((p) => p.split('/').at(-1))).toEqual(['export.test.ts'])
+
+    const dir = mkdtempSync(join(tmpdir(), 'bayn-part-'))
+    try {
+      const formalDir = makeMockFormalDir(dir)
+      writeFileSync(
+        join(formalDir, 'conformance/future.test.ts'),
+        "import { test } from 'bun:test'\ntest('x', () => {})\n",
+      )
+      writeFileSync(
+        join(formalDir, 'conformance/safety.test.ts'),
+        "// uses bayn-proof-scope\nimport { test } from 'bun:test'\ntest('s', () => {})\n",
+      )
+      expect(partitionConformanceFiles(formalDir).postExport.map((p) => p.split('/').at(-1))).toEqual([
+        'export.test.ts',
+        'future.test.ts',
+        'safety.test.ts',
+      ])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('orders the six sandboxed Lean 4.35.0 checkers LPT-first and removes the 3+3 wave barrier under max-3 cap', async () => {
+    expect(parseKernelConcurrency(undefined)).toBe(3)
+    expect(() => parseKernelConcurrency('0')).toThrow()
+    expect(() => parseKernelConcurrency('7')).toThrow()
+
+    const specs = buildKernelSpecs('/opt/lean', '/tmp/proofs.ndjson', '/tmp/nanoda.json')
+    expect(specs.map((s) => s.name)).toEqual([
+      'Lean default + axiom check',
+      'lean4lean',
+      'con-leche',
+      'con-ron',
+      'leanchecker-paranoid',
+      'nanoda_bin',
+    ])
+    expect(specs[0]?.cmd).toEqual(['/opt/lean/bin/lake', 'check', '--from-export', '/tmp/proofs.ndjson'])
+    for (const spec of specs.slice(1)) {
+      expect(spec.cmd[0]).toBe('bwrap')
+      expect(spec.cmd).toContain('--clearenv')
+      expect(spec.cmd).toContain('--unshare-all')
+    }
+
+    // Mirrors hosted CI wave profile (Wave 1 straggler ~108s, Wave 2 ~44s -> 152s barrier vs ~108s pool).
+    let active = 0
+    let peak = 0
+    const durations = [160, 120, 65, 50, 30, 25]
+    const poolStart = performance.now()
+    await runBoundedPool(durations, 3, async (ms) => {
+      active += 1
+      peak = Math.max(peak, active)
+      await Bun.sleep(ms)
+      active -= 1
+    })
+    const poolMs = performance.now() - poolStart
+    const barrierStart = performance.now()
+    await Promise.all([Bun.sleep(160), Bun.sleep(30), Bun.sleep(120)])
+    await Promise.all([Bun.sleep(25), Bun.sleep(65), Bun.sleep(50)])
+    const barrierMs = performance.now() - barrierStart
+
+    expect(peak).toBe(3)
+    expect(poolMs).toBeLessThan(barrierMs - 40)
+  })
+
+  test('verify:formal overlaps model conformance with export, isolates sandboxes, and fails closed on every rejection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bayn-orch-'))
+    try {
+      const binDir = join(dir, 'bin')
+      const stateDir = join(dir, 'state')
+      mkdirSync(binDir, { recursive: true })
+      mkdirSync(stateDir, { recursive: true })
+      const formalDir = makeMockFormalDir(
+        dir,
+        `import { expect, test } from 'bun:test'
+import { existsSync, writeFileSync } from 'node:fs'
+test('runs during export', () => {
+  expect(process.env['BAYN_FORMAL_EXECUTABLE']).toEndWith('/build/bin/bayn-model')
+  if (existsSync(process.env['EXPORT_RUNNING'] ?? '')) writeFileSync(process.env['OVERLAP_MARK'] ?? '', '1')
+})\n`,
+      )
+      writeExec(
+        binDir,
+        'lean',
+        `[[ "\${1:-}" == --version ]] && { echo 'Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit deadbeef)'; exit 0; }
+[[ "\${1:-}" == --print-prefix ]] && { echo "${dir}"; exit 0; }
+exit 2`,
+      )
+      writeExec(binDir, 'findmnt', 'echo "${MOCK_MOUNT_OPTS:-ro,relatime}"')
+      writeExec(binDir, 'git', '[[ "$1" == ls-files ]] && { printf "Bayn.lean\\0"; exit 0; }; exit 2')
+      writeExec(
+        binDir,
+        'lake',
+        `if [[ "\${1:-}" == -q && "\${2:-}" == build ]]; then
+  mkdir -p .lake/build/bin
+  printf '#!/usr/bin/env bash\\nexit 0\\n' > .lake/build/bin/bayn-model
+  cat > .lake/build/bin/bayn-export <<'EXP'
+#!/usr/bin/env bash
+set -euo pipefail
+touch "$EXPORT_RUNNING"; sleep 0.2
+printf '{"modules":["Bayn"],"declarations":[],"runtimeImplementations":[]}' > "$1"
+rm -f "$EXPORT_RUNNING"; echo '{"decl":"ok"}'
+EXP
+  chmod +x .lake/build/bin/bayn-model .lake/build/bin/bayn-export; exit 0
+fi
+[[ "\${1:-}" == env ]] && { shift; exec "$@"; }
+if [[ "\${1:-}" == check && "\${2:-}" == --from-export ]]; then
+  echo "lake $*" > "$RUN_DIR/lake"; [[ "$REJECT" != lake ]]; exit
+fi
+exit 2`,
+      )
+      writeExec(
+        binDir,
+        'bwrap',
+        `export_bound=0; cfg=''
+args=("$@")
+for ((i = 0; i < \${#args[@]}; i++)); do
+  [[ "\${args[i]}" == --ro-bind && "\${args[i+2]:-}" == /tmp/bayn.ndjson ]] && export_bound=1
+  [[ "\${args[i]}" == --ro-bind && "\${args[i+2]:-}" == /tmp/nanoda.json ]] && cfg="\${args[i+1]}"
+done
+while [[ "$1" != -- ]]; do shift; done; shift
+[[ "$1" == bash ]] && { shift; exec bash "$@"; }
+[[ "$1" == */lake ]] && exec "$@"
+[[ "$export_bound" -eq 1 ]] || exit 9
+k="\${1##*/}"
+[[ "$k" == nanoda_bin ]] && cp "$cfg" "$RUN_DIR/nanoda.json"
+echo "$k \${*:2}" > "$RUN_DIR/$k"
+[[ "$REJECT" != "$k" ]]`,
+      )
+
+      const baseEnv = {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env['PATH'] ?? ''}`,
+        EXPORT_RUNNING: join(stateDir, 'export-running'),
+        OVERLAP_MARK: join(stateDir, 'overlap'),
+      }
+      const expected: Record<string, string> = {
+        lake: 'lake check --from-export ',
+        'leanchecker-paranoid': 'leanchecker-paranoid --silent --from-export /tmp/bayn.ndjson',
+        lean4lean: 'lean4lean --import /tmp/bayn.ndjson',
+        nanoda_bin: 'nanoda_bin /tmp/nanoda.json',
+        'con-leche': 'con-leche /tmp/bayn.ndjson',
+        'con-ron': 'con-ron /tmp/bayn.ndjson',
+      }
+      for (const reject of ['none', ...Object.keys(expected)]) {
+        const runDir = join(stateDir, `r-${reject}`)
+        mkdirSync(runDir, { recursive: true })
+        rmSync(baseEnv.OVERLAP_MARK, { force: true })
+        expect(
+          await runLeanFormalValidation({ formalDir, env: { ...baseEnv, RUN_DIR: runDir, REJECT: reject } }),
+          reject,
+        ).toBe(reject === 'none' ? 0 : 1)
+        for (const [k, cmd] of Object.entries(expected)) {
+          const got = readFileSync(join(runDir, k), 'utf8').trim()
+          if (k === 'lake') expect(got.startsWith(cmd)).toBe(true)
+          else expect(got).toBe(cmd)
+        }
+        expect(JSON.parse(readFileSync(join(runDir, 'nanoda.json'), 'utf8'))).toEqual(NANODA_CONFIG)
+        expect(readdirSync(join(formalDir, '.lake')).some((e) => e.startsWith('bayn-export'))).toBe(false)
+        if (reject === 'none') expect(existsSync(baseEnv.OVERLAP_MARK)).toBe(true)
+      }
+
+      // Writable sandbox, upgraded toolchain, failed test, and skipped test must all fail closed.
+      const failDir = join(stateDir, 'fail')
+      mkdirSync(failDir, { recursive: true })
+      expect(
+        await runLeanFormalValidation({
+          formalDir,
+          env: { ...baseEnv, RUN_DIR: failDir, REJECT: 'none', MOCK_MOUNT_OPTS: 'rw' },
+        }),
+      ).not.toBe(0)
+      writeFileSync(join(formalDir, 'lean-toolchain'), 'leanprover/lean4:v4.36.0\n')
+      expect(await runLeanFormalValidation({ formalDir, env: { ...baseEnv, RUN_DIR: failDir, REJECT: 'none' } })).toBe(
+        1,
+      )
+      writeFileSync(join(formalDir, 'lean-toolchain'), `${EXPECTED_KERNEL_TOOLCHAIN}\n`)
+      writeFileSync(
+        join(formalDir, 'conformance/safety.test.ts'),
+        "import { test } from 'bun:test'\ntest.skip('skipped', () => {})\n",
+      )
+      expect(await runLeanFormalValidation({ formalDir, env: { ...baseEnv, RUN_DIR: failDir, REJECT: 'none' } })).toBe(
+        1,
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('complement-regex sharding, local Postgres URL validation, and JUnit verification fail closed', () => {
+    const entrySource = readFileSync(join(serviceRoot, 'src/db/entry-inference-postgres.integration.test.ts'), 'utf8')
+    const matched = discoverStaticTestNames(entrySource, 'conform to Lean')
+    expect(matched).toHaveLength(2)
+    const shards = buildCompleteShardPatterns('conform to Lean', matched)
+    expect(shards).toHaveLength(2)
+    for (const candidate of [
+      `suite > ${matched[0]}`,
+      `suite > ${matched[1]}`,
+      'suite > future dynamic test must conform to Lean',
+      'suite > unrelated test',
+    ]) {
+      expect(
+        shards.filter((s) => new RegExp(s.pattern).test(candidate)),
+        candidate,
+      ).toHaveLength(/conform to Lean/.test(candidate) ? 1 : 0)
+    }
+    expect(buildCompleteShardPatterns('conform to Lean', ['only one conform to Lean'])).toEqual([
+      { label: 'all', pattern: 'conform to Lean' },
+    ])
+
+    expect(localPostgresTestUrl('postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test').pathname).toBe(
+      '/bayn_formal_test',
+    )
+    expect(() => localPostgresTestUrl('postgresql://bayn:bayn@prod.internal:5432/bayn_formal_test')).toThrow()
+    expect(() => localPostgresTestUrl('postgresql://bayn:bayn@127.0.0.1:5432/bayn_prod')).toThrow()
+
+    const dir = mkdtempSync(join(tmpdir(), 'bayn-xml-'))
+    try {
+      const base = `<?xml version="1.0"?><testsuites tests="2" failures="0" skipped="1"><testsuite file="a.test.ts"><testcase name="a conform to Lean" classname="s" /><testcase name="b other" classname="s"><skipped /></testcase></testsuite></testsuites>`
+      const skippedMatch = base.replace(
+        '<testcase name="a conform to Lean" classname="s" />',
+        '<testcase name="a conform to Lean" classname="s"><skipped /></testcase>',
+      )
+      writeFileSync(join(dir, 'filtered.xml'), base)
+      writeFileSync(join(dir, 'skip-match.xml'), skippedMatch)
+      expect(
+        verifyJunitReport(join(dir, 'filtered.xml'), {
+          expectedFiles: ['a.test.ts'],
+          baseDir: dir,
+          filterPattern: 'conform to Lean',
+        }).executed,
+      ).toBe(1)
+      expect(() => verifyJunitReport(join(dir, 'filtered.xml'), { baseDir: dir })).toThrow()
+      expect(() =>
+        verifyJunitReport(join(dir, 'skip-match.xml'), { baseDir: dir, filterPattern: 'conform to Lean' }),
+      ).toThrow()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
