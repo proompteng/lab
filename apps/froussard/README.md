@@ -22,10 +22,65 @@ the shared cluster ingress. Both processes use the existing Froussard credential
 commands contain no GitHub credential. Restate request identity and a command HMAC
 restrict the worker to authenticated deliveries.
 
+## Risk reviews for proompteng/lab
+
+`FroussardRiskReviews` runs inside the same worker. A signed PR delivery starts
+review while CI and Codex can still be running. The worker compares the base
+and head commits and checks every file and line count against GitHub's PR
+totals. The highest risk among all old and new paths sets the minimum review.
+
+| Minimum risk | Examples                                           | Flamingo reviewers                       |
+| ------------ | -------------------------------------------------- | ---------------------------------------- |
+| Low          | Ordinary documentation and tests                   | None                                     |
+| Medium       | Application code and other unclassified files      | Correctness                              |
+| High         | Trading, migrations, infrastructure                | Correctness and reliability              |
+| Critical     | Permissions, credentials, capital, approval policy | Correctness, reliability and adversarial |
+
+```mermaid
+flowchart TD
+  Delivery[Signed PR delivery] --> Diff[Check GitHub comparison]
+  Diff --> Risk{Highest path risk}
+  Risk -->|Low| Gate
+  Risk -->|Medium to critical| Review[Flamingo reviewers in parallel]
+  Review -->|Risk increased| More[Run missing reviewers]
+  More --> Review
+  Review -->|Candidate defect| Verify[Verify against the same diff]
+  Verify -->|Confirmed| Block[Withhold approval and report once]
+  Verify -->|Dismissed| Gate
+  Review -->|All clear| Gate[Recheck CI, Codex, thumbs-up and threads]
+  Gate -->|Same base and head, all gates pass| Approval[Tuslagch approval]
+```
+
+Only the internal `qwen38-flash-next-flamingo` model receives numbered patches.
+The worker uses the in-cluster Flamingo service without GitHub credentials,
+redirects or provider fallback. Up to three requests run per worker at once.
+A reviewer can raise the minimum for the entire PR. A separate model call
+checks each reviewer's proposed defects against the diff. Only confirmed
+findings on changed lines block as defects. The GitHub comment contains the
+commit, sanitized paths, line numbers, reviewer names and defect categories.
+The model cannot submit an approval or publish free text.
+
+Restate journals the comparison for replay. The per-PR cache keeps only the
+latest complete decision for a base, head, file and line totals, model and
+policy version. Bump the policy version in `src/approvals/risk-review.ts` when
+changing reviewer rules or prompts. An incomplete comparison, missing patch
+(except an unchanged rename), malformed response or unavailable reviewer leaves
+approval pending. Each model request has a 60-second timeout. Each review step
+gets two attempts and the next delivery retries an incomplete review.
+The worker sends whole files in batches of at most 192 KiB, with a 1 MiB
+total limit on the numbered change set. Split a larger change or a file that
+does not fit a batch. Check the approval worker logs for
+`Internal risk review completed`, `Risk comparison incomplete` or
+`Internal review unavailable`. Other repositories keep their existing checks.
+
+## Approval tests
+
 Run `bun run test:restate` with Docker available to test concurrent deliveries
 through two SDK processes, lost GitHub responses, SDK process crashes, an abrupt
 Restate restart, and readiness changes after draft creation. These tests use a
-real isolated Restate 1.8.1 server and a local GitHub fixture.
+real isolated Restate 1.8.1 server and local GitHub and Flamingo fixtures.
+
+## Runtime and telemetry
 
 Froussard uses Effect 4.1.4 for services, schemas, concurrency, and resource lifetimes. Its
 Agents client uses the same version. There is no Effect 3 adapter in the runtime.
