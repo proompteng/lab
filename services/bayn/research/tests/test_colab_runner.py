@@ -9,6 +9,7 @@ import signal
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -26,6 +27,7 @@ from bayn_research.playground.colab_runner import (
     _detached_spec_sha256,
     _mcp_failure,
     payload_for,
+    run_detached,
     run_job,
     run_payload,
 )
@@ -765,9 +767,9 @@ class LocalRuntimeFakeColab:
                 self._helper_seq += 1
                 helper_name = f"{self.runtime}/sessions/helper-{self._helper_seq}"
                 self.sessions[helper_name] = {}
-                self.opened_helpers.append(helper_name)
                 reply = self._run_in_namespace(self.sessions[helper_name], code)
                 if self.return_helper_session_name:
+                    self.opened_helpers.append(helper_name)
                     reply["session"] = helper_name
                 if self.on_after_execute is not None:
                     self.on_after_execute(args, reply)
@@ -1415,3 +1417,245 @@ def test_detached_validation_rejects_bad_inputs_before_touching_colab(tmp_path):
     with pytest.raises(ValueError, match="max_run_seconds"):
         asyncio.run(run_job("print(1)", fake.call, input_sha256=valid_sha, max_run_seconds=0))
     assert fake.calls == []
+
+
+def test_detached_w17_2_599s_virtual_clock_recovery_via_single_reused_helper_session(tmp_path):
+    """Simulate W17-2: T4 compute finishes at 599s (>300s 502 proxy cutoff) with repeated primary-session 502s."""
+    state_root = tmp_path / "remote-w17"
+    run_id = "w17_2_t4_599s"
+    run_dir = state_root / f"bayn-run-{run_id}"
+    work_dir = run_dir / "work"
+    input_sha = hashlib.sha256(b"w17-2-frozen-panel").hexdigest()
+    expected_out = json.dumps({"study": "W17-2", "gpu": "Tesla T4", "elapsed_s": 599.0}).encode("utf-8")
+    local_out = tmp_path / "w17-2-receipt.json"
+    task_code = "print('placeholder')\n"
+    code_sha = hashlib.sha256(task_code.encode("utf-8")).hexdigest()
+    spec_sha = _detached_spec_sha256(run_id, input_sha, code_sha, ("receipt.json",), str(work_dir))
+
+    now = [0.0]
+    compute_launches = 0
+    fake = LocalRuntimeFakeColab(fail_primary_after_launch=True)
+
+    async def virtual_sleep(seconds: float) -> None:
+        now[0] += seconds
+        # Materialize atomic done.json and output only once simulated GPU time reaches 599s.
+        if now[0] >= 599.0 and not (run_dir / "done.json").exists():
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (work_dir / "receipt.json").write_bytes(expected_out)
+            done = {
+                "schema": "bayn.colab.run-result.v1",
+                "run_id": run_id,
+                "input_sha256": input_sha,
+                "spec_sha256": spec_sha,
+                "exit_code": 0,
+                "timed_out": False,
+                "error": None,
+                "started_at": 0.0,
+                "finished_at": 599.0,
+                "elapsed_seconds": 599.0,
+                "files": {
+                    "receipt.json": {"size": len(expected_out), "sha256": hashlib.sha256(expected_out).hexdigest()}
+                },
+                "stdout": {"size": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+                "stdout_tail": "",
+                "stderr_tail": "",
+            }
+            tmp_done = run_dir / "done.json.tmp"
+            tmp_done.write_text(json.dumps(done, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_done, run_dir / "done.json")
+
+    async def transport(name: str, args: dict) -> dict:
+        nonlocal compute_launches
+        if name == "execute_code" and "O_EXCL" in args["code"]:
+            # Simulate launch creating claim + started.json for this PID, then upstream 300s HTTP 502.
+            compute_launches += 1
+            fake.execute_calls.append(dict(args))
+            fake._launched = True
+            work_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "launch.claim").write_text(
+                json.dumps(
+                    {
+                        "schema": "bayn.colab.run-claim.v1",
+                        "run_id": run_id,
+                        "input_sha256": input_sha,
+                        "spec_sha256": spec_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pid = os.getpid()
+            pstat = Path(f"/proc/{pid}/stat")
+            st = pstat.read_text(encoding="ascii").rsplit(")", 1)[1].split()[19] if pstat.exists() else None
+            (run_dir / "started.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "bayn.colab.run-started.v1",
+                        "run_id": run_id,
+                        "input_sha256": input_sha,
+                        "spec_sha256": spec_sha,
+                        "pid": pid,
+                        "pid_starttime": st,
+                        "started_at": 0.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            now[0] += 300.0
+            raise _http_502_failure()
+        return await fake.call(name, args)
+
+    result = asyncio.run(
+        run_job(
+            task_code,
+            transport,
+            input_sha256=input_sha,
+            run_id=run_id,
+            outputs=("receipt.json",),
+            fetch={"receipt.json": local_out},
+            state_root=str(state_root),
+            accelerator="T4",
+            max_run_seconds=900.0,
+            poll_interval_seconds=30.0,
+            sleep=virtual_sleep,
+            clock=lambda: now[0],
+        )
+    )
+    assert compute_launches == 1
+    assert now[0] == 600.0
+    assert result["polls"] == 10  # 300s -> 600s in 30s short checks.
+    assert result["recovered_via_helper_session"] is True
+    assert result["helper_sessions_used"] == 1
+    assert len(fake.opened_helpers) == 1
+    assert local_out.read_bytes() == expected_out
+    fake.assert_cleaned_up()
+
+
+def test_detached_rate_limit_zero_byte_symlink_truncation_and_standalone_cleanup(tmp_path):
+    input_sha = hashlib.sha256(b"edge-cases").hexdigest()
+
+    # 1. Launch RATE_LIMITED retries the exact same executionId, handles 0-byte file, and halves truncated readback.
+    local_empty = tmp_path / "empty.bin"
+    local_big = tmp_path / "big.bin"
+    big_bytes = bytes((i * 13) % 256 for i in range(MIN_READBACK_CHUNK_BYTES * 2 + 55))
+    rate_limit_hits = 0
+    truncated_once = False
+    launch_exec_ids: list[str] = []
+    delays: list[float] = []
+
+    async def sleep_record(seconds: float) -> None:
+        delays.append(seconds)
+        if seconds < 1.0:
+            await asyncio.sleep(seconds)
+
+    fake_rl = LocalRuntimeFakeColab()
+
+    async def rl_transport(name: str, args: dict) -> dict:
+        nonlocal rate_limit_hits, truncated_once
+        if name == "execute_code" and "O_EXCL" in args["code"]:
+            launch_exec_ids.append(args["executionId"])
+            if rate_limit_hits < 2:
+                rate_limit_hits += 1
+                raise ColabFailure("RATE_LIMITED")
+        if name == "execute_code" and "BAYN_CHUNK_B64:" in args["code"] and not truncated_once:
+            truncated_once = True
+            return {"stdout": "partial", "outputTruncated": True}
+        return await fake_rl.call(name, args)
+
+    rl_code = (
+        f"from pathlib import Path\nPath('empty.bin').write_bytes(b'')\nPath('big.bin').write_bytes({big_bytes!r})\n"
+    )
+    result = asyncio.run(
+        run_job(
+            rl_code,
+            rl_transport,
+            input_sha256=input_sha,
+            run_id="rl_trunc_01",
+            outputs=("empty.bin", "big.bin"),
+            fetch={"empty.bin": local_empty, "big.bin": local_big},
+            state_root=str(tmp_path / "state-rl"),
+            accelerator="T4",
+            max_run_seconds=15.0,
+            poll_interval_seconds=0.03,
+            readback_chunk_bytes=MIN_READBACK_CHUNK_BYTES * 2,
+            sleep=sleep_record,
+        )
+    )
+    assert launch_exec_ids == [launch_exec_ids[0]] * 3  # Same executionId retried on HTTP 429.
+    assert delays[:2] == [15.0, 30.0]
+    assert truncated_once is True
+    assert local_empty.read_bytes() == b""
+    assert local_big.read_bytes() == big_bytes
+    assert result["files"]["empty.bin"] == {"size": 0, "sha256": hashlib.sha256(b"").hexdigest()}
+    fake_rl.assert_cleaned_up()
+
+    # 2. Symlink output pointing outside work_dir is rejected (never hashed or downloaded).
+    secret_outside = tmp_path / "outside-secret.txt"
+    secret_outside.write_text("do-not-read", encoding="utf-8")
+    local_sym = tmp_path / "sym-out.txt"
+    fake_sym = LocalRuntimeFakeColab()
+    with pytest.raises(ColabFailure, match="colab_output_missing"):
+        asyncio.run(
+            run_job(
+                f"import os\nos.symlink({str(secret_outside)!r}, 'escape.txt')\n",
+                fake_sym.call,
+                input_sha256=input_sha,
+                run_id="symlink_esc_01",
+                outputs=("escape.txt",),
+                fetch={"escape.txt": local_sym},
+                state_root=str(tmp_path / "state-sym"),
+                accelerator="T4",
+                max_run_seconds=10.0,
+                poll_interval_seconds=0.02,
+                sleep=asyncio.sleep,
+            )
+        )
+    assert not local_sym.exists()
+    fake_sym.assert_cleaned_up()
+
+    # 3. Standalone run_detached (without run_job) closes its own opened helper session on exit,
+    #    and runtime-only replies without a returned session name can poll > max_helper_sessions times.
+    fake_standalone = LocalRuntimeFakeColab(fail_launch_after_exec=True, fail_primary_after_launch=True)
+    runtime = asyncio.run(
+        fake_standalone.call("create_runtime", {"runtimeId": "bayn-exp-1795923600-abcdef0123456789"})
+    )["name"]
+    primary = asyncio.run(fake_standalone.call("create_session", {"parent": runtime, "sessionId": "bayn"}))["name"]
+    standalone_res = asyncio.run(
+        run_detached(
+            fake_standalone.call,
+            runtime=runtime,
+            session=primary,
+            code="import time\ntime.sleep(0.06)\nprint('standalone ok')\n",
+            input_sha256=input_sha,
+            run_id="standalone_01",
+            state_root=str(tmp_path / "state-standalone"),
+            max_run_seconds=10.0,
+            poll_interval_seconds=0.02,
+            sleep=asyncio.sleep,
+        )
+    )
+    assert standalone_res["recovered_via_helper_session"] is True
+    assert len(fake_standalone.opened_helpers) == 1
+    assert fake_standalone.opened_helpers[0] in fake_standalone.deleted_sessions
+
+    fake_anon_helper = LocalRuntimeFakeColab(
+        fail_launch_after_exec=True,
+        fail_primary_after_launch=True,
+        return_helper_session_name=False,
+    )
+    anon_res = asyncio.run(
+        run_job(
+            "import time\ntime.sleep(0.12)\nprint('anon helper ok')\n",
+            fake_anon_helper.call,
+            input_sha256=input_sha,
+            run_id="anon_helper_01",
+            state_root=str(tmp_path / "state-anon"),
+            accelerator="T4",
+            max_run_seconds=10.0,
+            poll_interval_seconds=0.02,
+            max_helper_sessions=2,
+            sleep=asyncio.sleep,
+        )
+    )
+    assert anon_res["polls"] >= 3  # Exceeded max_helper_sessions=2 cleanly because runtime-only calls succeeded.
+    assert anon_res["recovered_via_helper_session"] is True
+    fake_anon_helper.assert_cleaned_up()

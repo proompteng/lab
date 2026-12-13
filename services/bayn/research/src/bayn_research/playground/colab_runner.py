@@ -1342,6 +1342,8 @@ async def run_detached(
         launch_rate_delays = iter((15.0, 30.0, 60.0))
         status: dict | None = None
         while True:
+            started_mono = clock()
+            waited = 0.0
             try:
                 launch_reply = _check_execute_reply(await call("execute_code", launch_args))
             except ColabFailure as exc:
@@ -1350,7 +1352,6 @@ async def run_detached(
                     if delay is None:
                         raise
                     await sleep(delay)
-                    waited += delay
                     continue
                 if exc.code not in RECOVERABLE_EXECUTE_ERRORS:
                     raise
