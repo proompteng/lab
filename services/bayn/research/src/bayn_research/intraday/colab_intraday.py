@@ -42,11 +42,12 @@ DOWNLOAD_BYTES = 512 * 1024
 MIN_CHUNK_BYTES = 128 * 1024
 MIN_DOWNLOAD_BYTES = 24 * 1024
 INLINE_STDOUT_BYTES = 4 * ((DOWNLOAD_BYTES + 2) // 3)
-# Match live gateway rolling execute_code quota (7 starts per 62s) with a 0.5s boundary guard for clock/RPC jitter.
+# Local client pacing policy from measured 7-call bursts and the 62s gateway window (+0.5s guard),
+# not a published or provider-guaranteed Colab quota.
 EXECUTE_WINDOW_LIMIT = 7
 EXECUTE_WINDOW_SECONDS = 62.5
-MIN_ADAPTIVE_EXECUTE_LIMIT = 4
-ADAPTIVE_RECOVERY_WINDOWS = 3
+_MIN_ADAPTIVE_LIMIT = 4
+_RECOVERY_WINDOWS = 3
 _WINDOW_EPSILON = 1e-9
 RETRY_AFTER = re.compile(r"""retry[-_]?after(?:[-_]?seconds)?['"]?\s*[:=]\s*['"]?(\d+(?:\.\d+)?)""", re.I)
 PAYLOAD_REJECTED = re.compile(r"\b413\b|(?:payload|request|message|code)[ _-](?:too[ _-]large|rejected)", re.I)
@@ -120,87 +121,66 @@ async def _bridge():
 
 
 class _ExecutePacer:
-    """Rolling-window execute_code pacer scoped to one run_colab lease."""
+    """Lease-scoped rolling-window pacer for execute_code calls."""
 
-    def __init__(
-        self,
-        sleep: Callable[[float], Awaitable[None]],
-        clock: Callable[[], float],
-        *,
-        limit: int = EXECUTE_WINDOW_LIMIT,
-        window_seconds: float = EXECUTE_WINDOW_SECONDS,
-        min_adaptive_limit: int = MIN_ADAPTIVE_EXECUTE_LIMIT,
-        recovery_windows: int = ADAPTIVE_RECOVERY_WINDOWS,
-    ) -> None:
-        self._raw_sleep = sleep
+    def __init__(self, sleep: Callable[[float], Awaitable[None]], clock: Callable[[], float]) -> None:
+        self._sleep = sleep
         self._clock = clock
-        self._virtual_shift = 0.0
-        self._advance_unclocked_sleep = sleep is not asyncio.sleep and clock is time.monotonic
-        self.max_limit = limit
-        self.limit = limit
-        self.window_seconds = window_seconds
-        self.min_adaptive_limit = min_adaptive_limit
-        self.recovery_windows = recovery_windows
+        self._limit = EXECUTE_WINDOW_LIMIT
         self._timestamps: deque[float] = deque()
         self._clean_calls = 0
 
-    def now(self) -> float:
-        return self._clock() + self._virtual_shift
-
-    async def sleep(self, seconds: float) -> None:
-        if seconds <= 0:
-            return
-        before = self._clock()
-        await self._raw_sleep(seconds)
-        if self._advance_unclocked_sleep:
-            elapsed = max(0.0, self._clock() - before)
-            if elapsed < seconds:
-                self._virtual_shift += seconds - elapsed
-
     def _prune(self, current: float) -> None:
-        while self._timestamps and current - self._timestamps[0] + _WINDOW_EPSILON >= self.window_seconds:
+        while self._timestamps and current - self._timestamps[0] + _WINDOW_EPSILON >= EXECUTE_WINDOW_SECONDS:
             self._timestamps.popleft()
 
     async def wait_for_slot(self) -> None:
         while True:
-            current = self.now()
+            current = self._clock()
             self._prune(current)
-            if len(self._timestamps) < self.limit:
+            if len(self._timestamps) < self._limit:
                 return
-            wait = self._timestamps[0] + self.window_seconds - current
+            wait = self._timestamps[0] + EXECUTE_WINDOW_SECONDS - current
             if wait <= _WINDOW_EPSILON:
                 self._timestamps.popleft()
                 continue
-            await self.sleep(wait)
+            await self._sleep(wait)
 
     def backoff_delay(self, fallback: float) -> float:
-        current = self.now()
+        current = self._clock()
         self._prune(current)
-        if len(self._timestamps) >= self.min_adaptive_limit:
-            remaining = self._timestamps[0] + self.window_seconds - current
+        if len(self._timestamps) >= _MIN_ADAPTIVE_LIMIT:
+            remaining = self._timestamps[0] + EXECUTE_WINDOW_SECONDS - current
             if remaining > 0:
-                return max(1.0, remaining)
+                return max(fallback, remaining)
         return fallback
 
     def note_throttle(self) -> None:
-        current = self.now()
+        current = self._clock()
         self._prune(current)
         self._clean_calls = 0
         in_window = len(self._timestamps)
-        if self.min_adaptive_limit <= in_window < self.limit:
-            self.limit = in_window
+        if _MIN_ADAPTIVE_LIMIT <= in_window < self._limit:
+            self._limit = in_window
 
     def record(self, started_at: float) -> None:
         self._timestamps.append(started_at)
-        self._prune(self.now())
-        if self.limit < self.max_limit:
+        self._prune(self._clock())
+        if self._limit < EXECUTE_WINDOW_LIMIT:
             self._clean_calls += 1
-            if self._clean_calls >= self.limit * self.recovery_windows:
-                self.limit += 1
+            if self._clean_calls >= self._limit * _RECOVERY_WINDOWS:
+                self._limit += 1
                 self._clean_calls = 0
 
 
-def _admitted(call: ToolCall, accelerator: str, pacer: _ExecutePacer) -> ToolCall:
+def _admitted(
+    call: ToolCall,
+    accelerator: str,
+    sleep: Callable[[float], Awaitable[None]],
+    clock: Callable[[], float] = time.monotonic,
+) -> ToolCall:
+    pacer = _ExecutePacer(sleep, clock)
+
     async def request(name: str, args: dict) -> dict:
         is_exec = name == "execute_code"
         if is_exec:
@@ -208,7 +188,7 @@ def _admitted(call: ToolCall, accelerator: str, pacer: _ExecutePacer) -> ToolCal
         delays = iter((15, 30, 60))
         first_throttle = True
         while True:
-            started_at = pacer.now() if is_exec else 0.0
+            started_at = clock() if is_exec else 0.0
             try:
                 data = await call(name, args)
             except McpError as exc:
@@ -258,7 +238,7 @@ def _admitted(call: ToolCall, accelerator: str, pacer: _ExecutePacer) -> ToolCal
             if is_exec and first_throttle:
                 pacer.note_throttle()
             first_throttle = False
-            await pacer.sleep(wait)
+            await sleep(wait)
 
     return request
 
@@ -645,15 +625,14 @@ async def run_colab(
             }
 
         async def run(transport: ToolCall) -> dict:
-            pacer = _ExecutePacer(sleep, clock)
             # run_workload owns the try/finally: shield deletion of the session and runtime and verify an empty list.
             return await run_workload(
                 work,
-                _admitted(transport, accelerator, pacer),
+                _admitted(transport, accelerator, sleep, clock),
                 accelerator="T4" if accelerator == "T4" else "auto",
                 lease_minutes=lease_minutes,
                 pace_opaque_execute_errors=True,
-                sleep=pacer.sleep,
+                sleep=sleep,
             )
 
         if call is not None:
