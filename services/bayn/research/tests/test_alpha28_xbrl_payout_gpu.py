@@ -181,7 +181,7 @@ def test_torch_signal_prefix_under_future_shocks():
 
 def test_shrunk_covariance_uses_shared_batched_spd_solver():
     torch = pytest.importorskip("torch")
-    from bayn_research.kernels.batched_spd import solve_batched_spd, solve_batched_spd_elimination
+    from bayn_research.kernels.batched_spd import _solve_batched_spd_elimination, solve_batched_spd
     from bayn_research.models import alpha28_xbrl_payout_gpu as alpha28
 
     assert not hasattr(alpha28, "solve_shrunk_covariance")
@@ -191,12 +191,7 @@ def test_shrunk_covariance_uses_shared_batched_spd_solver():
     covariance = raw @ raw.mT + 0.25 * torch.eye(12, dtype=torch.float64)
     expected = torch.linalg.solve(covariance, cross)
     assert torch.equal(solve_batched_spd(covariance, cross), expected)
-    torch.testing.assert_close(
-        solve_batched_spd_elimination(covariance, cross),
-        expected,
-        atol=1e-12,
-        rtol=1e-12,
-    )
+    torch.testing.assert_close(_solve_batched_spd_elimination(covariance, cross), expected, atol=1e-12, rtol=1e-12)
 
 
 def test_cuda_replay_matches_independent_cpu_at_all_costs():
