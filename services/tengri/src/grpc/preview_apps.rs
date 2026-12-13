@@ -54,6 +54,13 @@ pub(super) async fn read_registration(
     guest: &GuestClient,
     id: &str,
 ) -> Result<Option<Registration>, Status> {
+    Ok(read_manifest(guest, id).await?.map(|(app, _)| app))
+}
+
+async fn read_manifest(
+    guest: &GuestClient,
+    id: &str,
+) -> Result<Option<(Registration, String)>, Status> {
     super::validate_codex_id(id)?;
     let file = format!("/workspace/.tengri-previews/{id}.json");
     match guest.read_file(&file).await {
@@ -68,7 +75,7 @@ pub(super) async fn read_registration(
             {
                 return Ok(None);
             }
-            Ok(app)
+            Ok(app.map(|app| (app, entry.revision)))
         }
         Err(GuestError::Api {
             status: StatusCode::NOT_FOUND,
@@ -84,17 +91,30 @@ pub(crate) async fn find(
     include_dev_servers: bool,
 ) -> Result<PreviewApps, Status> {
     if !registration_id.is_empty()
-        && let Some(Registration {
-            port,
-            path,
-            snapshot,
-            ..
-        }) = read_registration(guest, registration_id).await?
+        && let Some((
+            Registration {
+                port,
+                path,
+                snapshot,
+                ..
+            },
+            revision,
+        )) = read_manifest(guest, registration_id).await?
     {
+        // A CLI command atomically replaces the thread pointer. Prefer the
+        // same manifest's stable registration when the guest has saved it.
+        let key = format!("{revision}-{port}");
+        let registration_id =
+            if registration_id == key || read_registration(guest, &key).await?.is_some() {
+                key
+            } else {
+                registration_id.to_owned()
+            };
         if serves_html(guest, port, &path).await? {
             return Ok(PreviewApps {
                 ports: vec![port.into()],
                 path,
+                registration_id,
                 snapshot: String::new(),
             });
         }
@@ -105,6 +125,7 @@ pub(crate) async fn find(
                         ports: vec![port.into()],
                         path,
                         snapshot: hash,
+                        registration_id,
                     });
                 }
                 Err(GuestError::Api {
@@ -132,6 +153,7 @@ pub(crate) async fn find(
     Ok(PreviewApps {
         ports: results.into_iter().flatten().collect(),
         path: "/".to_string(),
+        registration_id: String::new(),
         snapshot: String::new(),
     })
 }

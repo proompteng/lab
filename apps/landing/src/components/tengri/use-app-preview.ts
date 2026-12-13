@@ -175,12 +175,15 @@ export function useAppDiscovery({
         // Skip the old app's registration on launch. Otherwise the first
         // healthy app would win every subsequent dev-server lookup.
         const key = explicit ? threadId : starting ? '' : registrationId
-        const result = await discover(agentId, key, manual || starting, controller.signal)
+        const result = await discover(agentId, key, !explicit && (manual || starting), controller.signal)
         if (controller.signal.aborted || dismissed.current) return
         if (starting && (port ? !hasNewApp(result) : !result.length) && attempt < 4) {
           timer = window.setTimeout(() => void check(attempt + 1), 650 * 2 ** attempt)
           return
         }
+        // Losing focus cancels a request and any retry timer. Only consume a
+        // launch once discovery finishes, so refocusing can resume the check.
+        seen.current = { launch: launch || seen.current.launch, command: command || seen.current.command, request }
         setPending(false)
         ready(result, explicit, port)
       } catch {
@@ -189,13 +192,7 @@ export function useAppDiscovery({
         setError('Couldn’t check for running apps.')
       }
     }
-    timer = window.setTimeout(
-      () => {
-        seen.current = { launch: launch || seen.current.launch, command: command || seen.current.command, request }
-        void check(0)
-      },
-      starting ? 450 : 0,
-    )
+    timer = window.setTimeout(() => void check(0), starting ? 450 : 0)
     return () => {
       controller.abort()
       window.clearTimeout(timer)
@@ -227,7 +224,7 @@ export function useAppDiscovery({
 }
 
 async function discover(agentId: string, registrationId: string, includeDevServers: boolean, signal: AbortSignal) {
-  const result = await runTengriAction<{ ports: number[]; snapshot: string; path?: string }>(
+  const result = await runTengriAction<{ ports: number[]; snapshot: string; path?: string; registrationId?: string }>(
     {
       action: 'find-preview-apps',
       agentId,
@@ -248,5 +245,14 @@ async function discover(agentId: string, registrationId: string, includeDevServe
     result.ports.length === 1 && /^[0-9a-f]{64}$/.test(result.snapshot)
       ? '/.tengri-previews/' + result.snapshot + '.html'
       : livePath
-  return result.ports.filter(appPreviewPort).map((port) => ({ port, path, fragment: '', registration: registrationId }))
+  return result.ports.filter(appPreviewPort).map((port) => {
+    const saved = result.registrationId
+    const registration =
+      saved && /^[a-f0-9]{64}-[0-9]{4,5}$/.test(saved) && saved.endsWith('-' + port)
+        ? saved
+        : includeDevServers
+          ? ''
+          : registrationId
+    return { port, path, fragment: '', registration }
+  })
 }

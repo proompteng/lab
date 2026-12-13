@@ -70,7 +70,7 @@ func TestNavigateAppAndThreadPreview(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "site.html"), []byte("<!doctype html><title>App</title>"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	key, err := persistPreview(root, second, "/play", "/workspace/site.html", "")
+	key, err := persistPreview(root, second, "/original", "/workspace/site.html", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +82,7 @@ func TestNavigateAppAndThreadPreview(t *testing.T) {
 		t.Fatal("reused a different port's build")
 	}
 	raw, _ := os.ReadFile(file)
+	saved := revisionForContent(raw) + "-" + strconv.Itoa(second)
 	if !bytes.Contains(raw, []byte(`"snapshot":`)) || !bytes.Contains(raw, []byte(`"build":`)) {
 		t.Fatal("lost prepared build")
 	}
@@ -96,6 +97,10 @@ func TestNavigateAppAndThreadPreview(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(first, "/")
+	record, err := readPreparedApp(root, second, saved)
+	if err != nil || saved == key || record["path"] != "/play" || record["build"] == nil || record["snapshot"] == nil {
+		t.Fatalf("returning to the previous app lost its build or route: %v", err)
+	}
 	raw, _ = os.ReadFile(file)
 	if bytes.Contains(raw, []byte("build")) || bytes.Contains(raw, []byte("snapshot")) {
 		t.Fatal("carried a prepared build across ports")

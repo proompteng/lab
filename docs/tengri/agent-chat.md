@@ -52,7 +52,9 @@ output never launch apps.
 A recognized development server launch or an explicit **Preview** request can check ports 5173, 5174, 5175, 3000 and
 4173 in the signed-in workspace. A single confirmed app opens automatically. If you already have an app open,
 a new launch can switch to one newly discovered server. When there are several, use **Switch app** beside the
-address to choose a port. A conversation can contain more than one project.
+address to choose a port. A conversation can contain more than one project. Keep a separate build folder
+for each app. When you switch back to an app opened with a prepared build, its publication controls stay
+with that build. If you switch desktop windows during discovery, the check resumes when you return.
 
 When a thread has a registered app, restoring the conversation checks just that app. If the server is offline and
 Codex saved a self-contained HTML build, the pane opens it as **Saved preview**. Use **Check live app** to reconnect.

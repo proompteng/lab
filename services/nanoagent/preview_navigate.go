@@ -117,6 +117,12 @@ func openThreadPreview(root, thread string, args []string) error {
 	if err := preparePreviewFolder(w); err != nil {
 		return err
 	}
+	// The thread pointer changes with every command. Also keep this exact
+	// route and its build under a stable key for the desktop's app switcher.
+	id := revisionForContent(manifest) + "-" + strconv.Itoa(app.Port)
+	if err := writePreviewFile(w, previewFolder, id+".json", manifest); err != nil {
+		return err
+	}
 	if err := writePreviewFile(w, previewFolder, thread+".json", manifest); err != nil {
 		return err
 	}

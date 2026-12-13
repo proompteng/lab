@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { agentMessage, codexHistory, codexParams, completedTurn } from './codex.fixture'
 import {
   composerInput,
+  desktopDock,
   desktopOrigin,
   desktopWindow,
   emitCodexEvent,
@@ -51,7 +52,12 @@ const appHtml =
 
 async function setup(
   page: Page,
-  discovery?: (includeDevServers: boolean) => { ports: number[]; snapshot?: string; path?: string },
+  discovery?: (includeDevServers: boolean) => {
+    ports: number[]
+    snapshot?: string
+    path?: string
+    registrationId?: string
+  },
   html: string | ((port: number) => string) = appHtml,
 ) {
   const mock = await mockTengri(page, chat)
@@ -678,11 +684,16 @@ test('a real guest app keeps state through preview cookie rotation and publishes
       }),
       '.build.json',
     )
-    writeFileSync(registry + '/' + registration + '.json', JSON.stringify({ port: address.port, path: '/demo', build }))
+    const manifest = JSON.stringify({ port: address.port, path: '/demo', build })
+    writeFileSync(registry + '/' + registration + '.json', manifest)
+    const suffix = '-' + address.port
+    const saved = save(manifest, suffix + '.json') + suffix
     for (const name of ['get-app-publications', 'publish-app', 'unpublish-app'] as const) {
       await routeTengriAction(page, name, async (action, route) => {
+        const input = action.action === 'get-app-publications' ? { ...action, ...action.preview } : action
+        if (input.action !== 'unpublish-app') expect(input).toMatchObject({ port: address.port, registrationId: saved })
         const response = await request.post(gateway + '/publication', {
-          data: { ...action, registrationId: registration, port: address.port },
+          data: input,
         })
         expect(response.ok()).toBeTruthy()
         await replyWithResult(route, await response.json())
@@ -693,7 +704,8 @@ test('a real guest app keeps state through preview cookie rotation and publishes
       const response = await request.get(gateway + '/discover', { params: { registration } })
       expect(response.ok()).toBeTruthy()
       const result = await response.json()
-      if (!checkedDiscovery) expect(result).toEqual({ ports: [address.port], path: '/demo', snapshot: '' })
+      if (!checkedDiscovery)
+        expect(result).toEqual({ ports: [address.port], path: '/demo', snapshot: '', registrationId: saved })
       checkedDiscovery = true
       await replyWithResult(route, result)
     })
@@ -739,6 +751,9 @@ test('a real guest app keeps state through preview cookie rotation and publishes
     await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(
       'localhost:' + address.port + '/cart',
     )
+    // A later CLI launch can move the thread pointer. The selected build must
+    // still publish from the immutable registration returned by discovery.
+    writeFileSync(registry + '/' + registration + '.json', JSON.stringify({ port: address.port, path: '/other' }))
     await exactButton(window, 'Publish app').click()
     const publishing = page.getByRole('dialog', { name: 'Café', exact: true })
     const link = publishing.getByRole('link')
@@ -847,6 +862,102 @@ test('switches ports in the same conversation and explicitly revisits a route af
   await expect(window.getByTitle('Live app preview')).toHaveCount(0)
 })
 
+const launchApp = (page: Page, id: string, sequence: number) =>
+  emitCodexEvent(page, {
+    kind: 'tool-call',
+    method: 'item/started',
+    sequence,
+    itemId: id,
+    rawJson: codexParams({
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      item: { id, type: 'commandExecution', command: 'bun run dev --port 7777', status: 'inProgress' },
+    }),
+  })
+
+const signalPreview = (page: Page, id: string, sequence: number) =>
+  emitCodexEvent(page, {
+    kind: 'tool-output',
+    method: 'item/completed',
+    sequence,
+    itemId: id,
+    rawJson: codexParams({
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      item: {
+        id: id,
+        type: 'commandExecution',
+        command: "/bin/bash -lc 'nanoagent preview 7777'",
+        aggregatedOutput: 'http://localhost:9999',
+        status: 'completed',
+        exitCode: 0,
+      },
+    }),
+  })
+
+test('a new launch resumes discovery after another window took focus during the request', async ({ page }) => {
+  const { window, frame } = await setup(page)
+  await announce(page)
+  await expect(frame.getByRole('heading')).toBeVisible()
+  const waiting = Promise.withResolvers<void>()
+  let probes = 0
+  await routeTengriAction(page, 'find-preview-apps', async (action, route) => {
+    if (!action.includeDevServers) return route.fallback()
+    if (++probes === 1) {
+      await waiting.promise
+      return replyWithResult(route, { ports: [5173], snapshot: '' })
+    }
+    return replyWithResult(route, { ports: [5173, 5174], snapshot: '' })
+  })
+  await launchApp(page, 'paused-launch', 3)
+  await expect.poll(() => probes).toBe(1)
+  try {
+    await exactButton(desktopDock(page), 'Open Finder').click()
+    await expect(desktopWindow(page, 'Finder')).toBeVisible()
+  } finally {
+    waiting.resolve()
+  }
+  await exactButton(desktopWindow(page, 'Finder'), 'Close Finder').click()
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5174')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(probes).toBe(2)
+})
+
+test('switching back after two preview commands uses the exact earlier build', async ({ page }) => {
+  let port = 0
+  const first = 'a'.repeat(64) + '-5174'
+  const second = 'b'.repeat(64) + '-5175'
+  const { window, frame, requests } = await setup(page, () => ({
+    ports: port ? [port] : [],
+    path: '/play',
+    registrationId: port === 5174 ? first : second,
+  }))
+  await announce(page)
+  await expect(frame.getByRole('heading')).toBeVisible()
+  const checks: { port: number; registrationId: string }[] = []
+  await routeTengriAction(page, 'get-app-publications', async (action, route) => {
+    if (!action.preview) throw new Error('Missing the selected preview when checking the prepared build')
+    checks.push(action.preview)
+    await replyWithResult(route, { prepared: publicationBuild, published: [] })
+  })
+  port = 5174
+  await signalPreview(page, 'cli-1', 3)
+  const address = window.getByRole('textbox', { name: 'App address' })
+  await expect(address).toHaveValue('localhost:5174/play')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect.poll(() => checks.at(-1)).toEqual({ port, registrationId: first })
+  port = 5175
+  await signalPreview(page, 'cli-2', 4)
+  await expect(address).toHaveValue('localhost:5175/play')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect.poll(() => checks.at(-1)).toEqual({ port, registrationId: second })
+  await window.getByRole('combobox', { name: 'Switch app' }).selectOption('5174')
+  await expect(address).toHaveValue('localhost:5174/play')
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect.poll(() => checks.at(-1)).toEqual({ port: 5174, registrationId: first })
+  expect(requests.map((request) => request.port)).toEqual([5173, 5174, 5175, 5174])
+})
+
 test('a second server can start while the first is visible and ambiguous launches do not replace the chosen app', async ({
   page,
 }) => {
@@ -862,29 +973,17 @@ test('a second server can start while the first is visible and ambiguous launche
   })
   await announce(page)
   await expect(frame.getByRole('heading')).toBeVisible()
-  const launch = (id: string, sequence: number) =>
-    emitCodexEvent(page, {
-      kind: 'tool-call',
-      method: 'item/started',
-      sequence,
-      itemId: id,
-      rawJson: codexParams({
-        threadId: 'thread-1',
-        turnId: 'turn-1',
-        item: { id, type: 'commandExecution', command: 'bun run dev --port 7777', status: 'inProgress' },
-      }),
-    })
-  await launch('launch-more', 3)
+  await launchApp(page, 'launch-more', 3)
   await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5174')
   await expect(frame.getByRole('heading')).toBeVisible()
   expect(requests.map((request) => request.port)).toEqual([5173, 5174])
   ports = [5173, 5174, 5175]
   delayed = true
-  await launch('slow-third', 4)
+  await launchApp(page, 'slow-third', 4)
   await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5175')
   await expect(frame.getByRole('heading')).toBeVisible()
   ports = [5173, 5174, 5175, 3000, 4173]
-  await launch('ambiguous', 5)
+  await launchApp(page, 'ambiguous', 5)
   await expect(window.getByRole('combobox', { name: 'Switch app' }).locator('option')).toHaveCount(5)
   await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5175')
   expect(requests.map((request) => request.port)).toEqual([5173, 5174, 5175])
@@ -902,31 +1001,12 @@ test('a successful preview command reads the thread pointer once and ignores the
   await announce(page)
   await expect(frame.getByRole('button')).toBeVisible()
   open = true
-  const signal = (sequence: number) =>
-    emitCodexEvent(page, {
-      kind: 'tool-output',
-      method: 'item/completed',
-      sequence,
-      itemId: 'cli',
-      rawJson: codexParams({
-        threadId: 'thread-1',
-        turnId: 'turn-1',
-        item: {
-          id: 'cli',
-          type: 'commandExecution',
-          command: "/bin/bash -lc 'nanoagent preview 7777'",
-          aggregatedOutput: 'http://localhost:9999',
-          status: 'completed',
-          exitCode: 0,
-        },
-      }),
-    })
-  await signal(3)
+  await signalPreview(page, 'cli', 3)
   await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5174/play')
   await expect(frame.getByRole('heading')).toBeVisible()
   expect(requests.map((request) => request.port)).toEqual([5173, 5174])
   await exactButton(window, 'Close preview').click()
-  await signal(4)
+  await signalPreview(page, 'cli', 4)
   await expect(window.getByTitle('Live app preview')).toHaveCount(0)
   expect(reads).toBe(1)
 })

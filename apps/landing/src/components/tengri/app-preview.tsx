@@ -579,7 +579,10 @@ export function AppPreview({
           ready={ready}
           onReload={() => navigate(current)}
           onBrowse={onBrowse}
-          onSubmit={navigate}
+          onSubmit={(next) => {
+            discovery.dismiss()
+            navigate(next)
+          }}
         />
         <Control
           icon={MessageSquarePlus}
