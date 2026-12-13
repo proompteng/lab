@@ -3,7 +3,9 @@
 `bayn.jev.protocol.v47` is the US equity intraday strategy. It trades only the ten configured equity candidates,
 never SPY or crypto. Entries stop and forced flattening starts five minutes before the exchange close. The account
 must be flat by the close. This cutover ships **without a capital mandate**. It does not authorize PAPER execution.
-The [v46](v46-protocol-cutover.md) and earlier contracts remain available for historical replay and audit.
+The [v46](v46-protocol-cutover.md) and earlier contracts remain available for historical replay and audit. The
+isolated [`bayn.jev.protocol.v48`](v48-protocol-cutover.md) shadow challenger is registered separately for offline
+shadow observation and replay only and does not alter v47 authority, hashes, or cutover behavior.
 
 ## Compiled v47 strategy identity
 
