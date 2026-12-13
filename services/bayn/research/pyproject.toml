@@ -17,6 +17,7 @@ dependencies = [
   "numpy>=1.26,<3",
   "psycopg[binary]>=3.2,<4",
   "pyarrow>=17,<25",
+  "pydantic>=2.10,<3",
   "scikit-learn>=1.5,<2",
   "scipy>=1.13,<2",
   "statsmodels>=0.14,<1",
@@ -24,6 +25,7 @@ dependencies = [
 
 [project.scripts]
 bayn-playground = "bayn_research.playground.cli:main"
+bayn-falsifications = "bayn_research.harness.ledger:main"
 
 [project.optional-dependencies]
 gpu = ["torch>=2.3,<3", "triton>=3,<4; platform_system == 'Linux' and platform_machine == 'x86_64'"]
