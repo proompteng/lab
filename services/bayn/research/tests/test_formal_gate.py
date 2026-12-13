@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import numpy as np
 import pytest
 
-from bayn_research.playground.dev_pack import build_pack, load_daily
+from bayn_research.playground.dev_pack import load_daily
 from bayn_research.playground.evaluate import evaluate
 from bayn_research.playground.formal_gate import COHORT_REGISTRY, REPOSITORY, RUNNER, formal_evaluate
 from bayn_research.playground.store import upload_receipt
@@ -273,8 +273,8 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
             thread.join()
 
 
-def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(tmp_path, monkeypatch):
-    pack = build_pack(tmp_path, synthetic=True)
+def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(synthetic_pack, monkeypatch):
+    pack = synthetic_pack
     daily = load_daily(pack)
     missing = 125
     daily["equity_bars"][missing, 0] = np.nan
