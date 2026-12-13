@@ -1,0 +1,118 @@
+{{- with .Values.controllers.restate }}
+{{- if not $.Values.controllers.enabled }}{{ fail "Restate execution requires controllers.enabled" }}{{ end }}
+{{- $fullname := include "agents.fullname" $ }}
+{{- $namespace := $.Values.namespaceOverride | default $.Release.Namespace }}
+{{- $name := printf "%s-execution" $fullname }}
+{{- $controllerService := printf "%s-controllers-execution" $fullname }}
+{{- $image := $.Values.controllers.image | default dict }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $controllerService }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "agents.labels" $ | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agents.controllersSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: execution
+      protocol: TCP
+      port: 8093
+      targetPort: 8093
+---
+apiVersion: restate.dev/v1beta1
+kind: RestateDeployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  replicas: 2
+  revisionHistoryLimit: 2
+  minReadySeconds: 5
+  restate:
+    register:
+      service:
+        name: {{ .serviceName | quote }}
+        namespace: {{ .serviceNamespace | quote }}
+        port: 9070
+    useHttp11: true
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with ($image.pullSecrets | default $.Values.image.pullSecrets) }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with $.Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+      containers:
+        - name: execution
+          image: "{{ $image.repository | default $.Values.image.repository }}:{{ $image.tag | default $.Values.image.tag }}{{- with ($image.digest | default $.Values.image.digest) }}@{{ . }}{{ end }}"
+          imagePullPolicy: {{ $image.pullPolicy | default $.Values.image.pullPolicy }}
+          command: ["bun", "run", "src/server/durable-agent-run/server.ts"]
+          ports:
+            - name: restate
+              containerPort: 9080
+          env:
+            - name: RESTATE_REQUEST_IDENTITY_KEYS
+              value: {{ join "," .requestIdentityKeys | quote }}
+            - name: AGENTS_EXECUTION_CONTROLLER_URL
+              value: {{ printf "http://%s.%s.svc.cluster.local:8093/internal/durable-agent-run/reconcile" $controllerService $namespace | quote }}
+          readinessProbe:
+            httpGet:
+              path: /health/readiness
+              port: restate
+          livenessProbe:
+            httpGet:
+              path: /health/readiness
+              port: restate
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+{{- end }}

@@ -1230,11 +1230,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     for (const entry of completedJobs) {
       const jobName = asString(readNested(entry.job, ['metadata', 'name']))
       if (!jobName) continue
-      const { status: runner } = await observeJobRunner(kube, entry.namespace, jobName, [
-        'succeeded',
-        'failed',
-        'cancelled',
-      ])
+      const { status: runner } = await observeJobRunner(kube, entry.namespace, jobName, 'Complete')
       if (!runner) continue
       completedRunners.push({
         runner,

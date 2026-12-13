@@ -401,6 +401,11 @@ const isMissingBrokerObservation = (error: CycleRunnerError): boolean =>
   error.cause.cause.retryable &&
   error.cause.cause.observationFailure === 'NO_ADMISSIBLE_CUT'
 
+const isBusyReconciliationPreparation = (error: CycleRunnerError): boolean =>
+  error.operation === 'reconcile' &&
+  error.cause instanceof OperationalError &&
+  isReconciliationPreparationContention(error.cause.cause)
+
 const routeDecisionReconciliationFailure = (error: CycleRunnerError): CycleRunnerError => {
   if (error.operation !== 'build-decision' || !(error.cause instanceof CycleDecisionBuildError)) return error
   const cause = error.cause.cause
@@ -429,8 +434,7 @@ const reconcileMutationBeforeExternallyDrivenAdvance = (
       (state.lastFailure !== undefined &&
         (pendingBrokerReconciliation(state.lastFailure) !== undefined ||
           isMissingBrokerObservation(state.lastFailure) ||
-          (state.lastFailure.cause instanceof OperationalError &&
-            isReconciliationPreparationContention(state.lastFailure.cause.cause))))
+          isBusyReconciliationPreparation(state.lastFailure)))
     )
       return yield* attemptMutationIdleReconciliation(cadence, reconcile)
     else if (state.lastFailure !== undefined) return yield* state.lastFailure
@@ -815,10 +819,13 @@ const makeRecoveryFirstCycleDriverEffect = (
         if (missingPostExitCut) yield* Ref.set(cadence, {})
         else yield* Ref.set(postExitCloseAt, undefined)
         const observation = yield* observeMutationPass(startup, { outcome: 'FAILED', observedAt, error })
-        return {
-          observation,
-          ...(missingPostExitCut ? { nextDelayMs: Math.min(mutationConsistencyDelayMs, nextDelayMs, remaining) } : {}),
-        }
+        if (missingPostExitCut)
+          return { observation, nextDelayMs: Math.min(mutationConsistencyDelayMs, nextDelayMs, remaining) }
+        // A busy lease failed before preparation began. Wake off the broker's polling cadence
+        // and run the full preflight again, preserving the failure until that pass succeeds.
+        if (isBusyReconciliationPreparation(error))
+          return { observation, nextDelayMs: Math.min(mutationConsistencyDelayMs, nextDelayMs) }
+        return { observation }
       })
     }
     const observeCycleFailure = (failure: CycleRunnerError) => {

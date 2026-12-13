@@ -1,0 +1,106 @@
+.inline {
+  display: inline-block;
+  margin-inline-start: 4px;
+  vertical-align: -0.08em;
+  width: 0.92em;
+  height: 0.92em;
+}
+.list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 0.5rem;
+  margin-block: 1rem;
+}
+.artifact {
+  min-width: 0;
+  background: rgb(255 255 255 /0.032);
+  border: 1px solid rgb(255 255 255 /0.1);
+  border-radius: 12px;
+}
+.artifact[data-open],
+.list:has(.artifact[data-open]):has(> :nth-child(2):last-child) > .artifact {
+  grid-column: 1/-1;
+}
+.row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  padding: 5px;
+  gap: 2px;
+}
+.list .row a.link {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: 12px;
+  padding: 6px 9px;
+  align-items: center;
+  text-decoration: none;
+  color: #f4f4f5;
+  border-radius: 7px;
+}
+.link > svg {
+  color: #c5c5cc;
+  flex-shrink: 0;
+}
+.link > svg:last-child {
+  color: #a1a1aa;
+}
+.link > span {
+  flex: 1;
+  min-width: 0;
+}
+.link strong,
+.link small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.link strong {
+  font: inherit;
+  font-weight: 530;
+}
+.link small {
+  font-size: 12px;
+  line-height: 18px;
+  color: #b2b2bd;
+}
+.row button {
+  display: grid;
+  place-items: center;
+  color: #c5c5cc;
+  border-radius: 7px;
+  min-height: 34px;
+  min-width: 34px;
+  cursor: pointer;
+}
+.row button svg {
+  width: 16px;
+  height: 16px;
+}
+.row :is(button, a):focus-visible {
+  outline: 2px solid #67adff;
+  outline-offset: 1px;
+}
+@media (hover: hover) {
+  .row :is(button, a):hover {
+    background: rgb(255 255 255 /0.065);
+    color: white;
+  }
+}
+.row :is(button, a):active {
+  background: rgb(255 255 255 /0.1);
+}
+.artifact :is(audio, video) {
+  width: 100%;
+  max-height: min(54vh, 32rem);
+  display: block;
+  border-radius: 0 0 11px 11px;
+  color-scheme: dark;
+}
+.artifact p {
+  padding: 0 14px 10px;
+  color: #c5c5cc;
+  font-size: 13px;
+}

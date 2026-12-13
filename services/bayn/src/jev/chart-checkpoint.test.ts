@@ -14,19 +14,19 @@ import {
 import { makeNativeChartEvidence } from './chart-evidence'
 import { JevResolutionStatus, makeJevResolution } from './resolution'
 import { JevOutcome } from './evidence'
-import { makeConditionalEvaluationReceipt as makeJevEvaluationReceipt } from './conditional-entry.test-support'
-import { makeRetainedConditionalChartDecisionsRequest as makeChartDecisionsRequest } from './retained-conditional-chart-questions'
+import {
+  conditionalChartInferenceFixture as chartInferenceFixture,
+  conditionalEntryCompletionFixture as entryCompletionFixture,
+  conditionalEntryRequestFixture as entryEvaluationRequestFixture,
+  makeSequentialEvaluationReceipt as makeJevEvaluationReceipt,
+} from './retained-sequential-entry.test-support'
+import { makeRetainedConditionalChartDecisionsRequest as makeChartDecisionsRequest } from './retained-chart-questions'
 import {
   decodeChartCheckpoint,
   makeChartDispatchClaim,
   makeChartTerminalReceipt,
   verifyChartCheckpointHandoff,
 } from './chart-checkpoint'
-import {
-  chartInferenceFixture,
-  entryCompletionFixture,
-  entryEvaluationRequestFixture,
-} from './conditional-entry.test-support'
 
 const request = entryEvaluationRequestFixture()
 const prepared = Result.getOrThrow(

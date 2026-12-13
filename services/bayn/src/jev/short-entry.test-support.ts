@@ -4,7 +4,7 @@ import { canonicalHashV1Result } from '../hash'
 import { JevBatchPlanVersion, JevCandidatePlanStatus, makeJevBatchResult } from './batch'
 import { decodeJevResponse, prepareJevRequest } from './contract'
 import { decideJevEntry } from './decision'
-import { entryCompletionFixture } from './entry-inference.test-support'
+import { entryCompletionFixture, fixtureShortAnswers } from './entry-inference.test-support'
 import { makeJevEvaluationReceipt, JevOutcome } from './evidence'
 import { nativeJevBatchResult, nativeJevFixture } from './native.test-support'
 import { makeJevObservation } from './observation'
@@ -63,19 +63,7 @@ export const shortNativeEntryFixture = (
       const prepared = yield* prepareJevRequest(disposition.jevRequest)
       const response = yield* decodeJevResponse(prepared.request, {
         model: prepared.request.model,
-        answers: Object.fromEntries(
-          Object.keys(prepared.request.questions).map((name) => [
-            name,
-            {
-              type: 'noul',
-              noul:
-                (name.includes('resistance_rejection') || name.includes('base_breakdown')) &&
-                !name.endsWith('_target_obstructed')
-                  ? 0.9
-                  : 0.1,
-            },
-          ]),
-        ),
+        answers: fixtureShortAnswers(prepared.request),
         usage: { input_tokens: 200, output_tokens: 0 },
       })
       const receipt = yield* makeJevEvaluationReceipt(request.request, {

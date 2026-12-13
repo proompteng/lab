@@ -9,15 +9,7 @@ import {
   JevProtocolSchema,
   RetainedJevProtocolV37Schema,
   RetainedVisualJevProtocolSchema,
-  defaultJevProtocolDocument,
-  retainedJevProtocolV38Document,
-  retainedJevProtocolV39Document,
-  retainedJevProtocolV40Document,
-  retainedJevProtocolV41Document,
-  retainedJevProtocolV42Document,
-  retainedJevProtocolV43Document,
-  retainedJevProtocolV44Document,
-  retainedJevProtocolV45Document,
+  jevDocumentsByVersion,
   retainedJevProtocolV37ParameterHash,
   jevBehaviorHash,
 } from '../jev/protocol'
@@ -90,25 +82,7 @@ export const verifyStoredOperationalRegistration = (input: unknown) =>
     const expectedParameterHash =
       runtime.protocol.schemaVersion === 'bayn.jev.protocol.v37'
         ? retainedJevProtocolV37ParameterHash
-        : yield* canonicalHashV1Result(
-            runtime.protocol.schemaVersion === 'bayn.jev.protocol.v46'
-              ? defaultJevProtocolDocument
-              : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v45'
-                ? retainedJevProtocolV45Document
-                : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v44'
-                  ? retainedJevProtocolV44Document
-                  : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v43'
-                    ? retainedJevProtocolV43Document
-                    : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v42'
-                      ? retainedJevProtocolV42Document
-                      : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v41'
-                        ? retainedJevProtocolV41Document
-                        : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v40'
-                          ? retainedJevProtocolV40Document
-                          : runtime.protocol.schemaVersion === 'bayn.jev.protocol.v39'
-                            ? retainedJevProtocolV39Document
-                            : retainedJevProtocolV38Document,
-          )
+        : yield* canonicalHashV1Result(jevDocumentsByVersion[runtime.protocol.schemaVersion])
     const protocolHash = yield* makeStrategyProtocolHashResult({
       name: 'jev',
       behaviorHash: jevBehaviorHash,

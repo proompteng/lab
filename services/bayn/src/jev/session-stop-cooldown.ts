@@ -1,5 +1,6 @@
 import { Schema } from 'effect'
 
+import { usesTimedAlphaFilter } from './protocol-features'
 import { type Fill, type Order, OrderSide, OrderType } from '../execution/contracts'
 import { compareIntradayInstants } from '../market-data/intraday/time'
 import { SymbolSchema, UtcSourceTimestampSchema } from '../schemas'
@@ -88,15 +89,9 @@ export const postStopCooldownWindowForProtocol = (
   protocol: { readonly schemaVersion: string },
   evaluatedAt: string,
 ): PostStopCooldownWindow | undefined =>
-  protocol.schemaVersion === 'bayn.jev.protocol.v46'
+  usesTimedAlphaFilter(protocol)
     ? { evaluatedAt, cooldownMs: timedCooldownIntradayAlphaFilterPolicy.postStopCooldownMs }
     : undefined
-
-export const latestStoppedAtForSide = (
-  stoppedSides: readonly SessionStoppedSide[] | undefined,
-  symbol: string,
-  side: CooldownPositionSide,
-): string | undefined => stoppedSides?.find((entry) => entry.symbol === symbol && entry.side === side)?.stoppedAt
 
 export const isSideInPostStopCooldown = (
   stoppedSides: readonly SessionStoppedSide[] | undefined,

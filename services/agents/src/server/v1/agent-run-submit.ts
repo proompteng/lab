@@ -7,6 +7,7 @@ import { extractProviderSecretEnvNames } from '../agents-controller/policy'
 import { isUncappedAgent } from '../agents-controller/queue-state'
 import { resolveAgentRunnerDefaultsConfig } from '../agents-controller/runtime-config'
 import { resolveWorkloadImage } from '../agents-controller/workload-image'
+import { validateExecutionConfig } from '../durable-agent-run/launch'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
 import { asRecord, asString, normalizeNamespace, readNested } from '../primitives'
@@ -218,6 +219,30 @@ const normalizeStringMap = (
     output[key] = raw
   }
   return Object.keys(output).length > 0 ? output : undefined
+}
+
+// The AgentRun CRD allows arbitrary map keys. The resulting Job requires Kubernetes qualified names.
+const validateJobKeys = (value: unknown, path: string) => {
+  for (const key of Object.keys(asRecord(value) ?? {})) {
+    const slash = key.indexOf('/')
+    const name = key.slice(slash + 1)
+    const validPrefix =
+      slash < 0 ||
+      (slash <= 253 &&
+        key
+          .slice(0, slash)
+          .split('.')
+          .every((part) => /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(part)))
+    if (!validPrefix || !/^[a-zA-Z0-9](?:[-a-zA-Z0-9_.]{0,61}[a-zA-Z0-9])?$/.test(name)) {
+      throw new Error(`${path} contains an invalid Kubernetes key ${JSON.stringify(key.slice(0, 317))}`)
+    }
+  }
+}
+
+const validateResourceKeys = (value: unknown, path: string) => {
+  const resources = asRecord(value)
+  validateJobKeys(resources?.requests, `${path}.requests`)
+  validateJobKeys(resources?.limits, `${path}.limits`)
 }
 
 const normalizeMetadataName = (value: unknown): string => {
@@ -572,6 +597,24 @@ const parseAgentRunPayload = (payload: Record<string, unknown>): AgentRunPayload
     throw new Error('workflow.steps is required for workflow runtime')
   }
 
+  const config = asRecord(runtime.config) ?? undefined
+  if (runtime.config != null && !config) {
+    throw new Error('runtime.config must be an object')
+  }
+  validateExecutionConfig({
+    runtimeType,
+    runtimeConfig: config,
+    hasWorkflow: Boolean(workflowSteps && workflowSteps.length > 0),
+  })
+  if (runtimeType === 'job' || runtimeType === 'workflow') {
+    validateJobKeys(config?.nodeSelector, 'runtime.config.nodeSelector')
+    validateResourceKeys(config?.resources, 'runtime.config.resources')
+    validateResourceKeys(workload?.resources, 'workload.resources')
+    workflowSteps?.forEach((step, i) => {
+      validateResourceKeys(step.workload?.resources, `workflow.steps[${i}].workload.resources`)
+    })
+  }
+
   return {
     agentRef: { name },
     namespace,
@@ -580,7 +623,7 @@ const parseAgentRunPayload = (payload: Record<string, unknown>): AgentRunPayload
     implementationSpecRef: implementationSpecName ? { name: implementationSpecName } : undefined,
     implementation: inline ?? undefined,
     goal,
-    runtime: { type: runtimeType, config: asRecord(runtime.config) ?? undefined },
+    runtime: { type: runtimeType, config },
     workflow: workflowSteps ? { steps: workflowSteps } : undefined,
     workload,
     memoryRef: memoryRefName ? { name: memoryRefName } : undefined,

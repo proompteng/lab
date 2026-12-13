@@ -1,7 +1,7 @@
 # Archived Bayn results
 
 Retrieve files from the private `agents-artifacts` bucket using the approved S3 client. The filename is the
-SHA-256 of the original JSON bytes. Verify it after download.
+SHA-256 of the original file bytes. Verify it after download.
 
 ## 2026-11-26-alpha-cost-cohorts
 
@@ -50,3 +50,15 @@ SHA-256 of the original JSON bytes. Verify it after download.
 ## 2026-11-27-v2-l1-spread-baseline
 
 `s3://agents-artifacts/bayn-research-results/archived-outputs/c173966d67bbb92ee25f3e33726df1129b7368f83bac8c5181c8f14bae51209f.json`
+
+## 2026-10-07-hybrid-hf-v5
+
+`s3://agents-artifacts/bayn-research-results/archived-outputs/78a70b3032f286054452225518fb199c3d61d506821e328131da02eadd376f31.csv`
+
+## 2026-11-08-system-inventory
+
+`s3://agents-artifacts/bayn-research-results/archived-outputs/665a3456a6e1bb892537d630cc3faaeec2f7f01f24bb9dbd3cbb7fdd295f2506.json`
+
+## 2026-11-08-runtime-cleanup
+
+`s3://agents-artifacts/bayn-research-results/archived-outputs/75a8a5b8e949d7672350d4f80084aeb1ecd7305da0ad93b5801f9a627b3372e7.json`

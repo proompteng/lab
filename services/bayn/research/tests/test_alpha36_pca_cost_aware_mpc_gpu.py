@@ -191,11 +191,17 @@ def test_readback_probe_uses_largest_exact_response():
     assert lengths == [192_000, 96_000, 48_000, 24_000]
 
 
-def test_checkpoint_read_retries_one_range_instead_of_restarting(tmp_path):
+def test_checkpoint_read_retries_one_range_instead_of_restarting(tmp_path, monkeypatch):
     file = tmp_path / "checkpoint.npz"
     original = hashlib.shake_256(b"checkpoint-fixture").digest(35_811)
     file.write_bytes(original)
     calls = []
+    delays = []
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(run_alpha36.asyncio, "sleep", fake_sleep)
 
     async def execute(code):
         calls.append(code)
@@ -208,6 +214,7 @@ def test_checkpoint_read_retries_one_range_instead_of_restarting(tmp_path):
     params = (execute, file, len(original), hashlib.sha256(original).hexdigest())
     assert asyncio.run(_read(*params, chunk_bytes=18_000)) == original
     assert len(calls) == 3 and calls[0] != calls[1] == calls[2]
+    assert delays == [1]
 
 
 @pytest.mark.parametrize("checkpoint_error", [False, True])
@@ -303,8 +310,8 @@ def test_colab_stages_exact_statistics_first_and_only_publishes_complete_transfe
     assert trace == ["gpu.json", "checkpoint.npz", "cleanup"]
 
 
-@pytest.mark.parametrize("bad_panel", [False, True])
-def test_colab_runs_one_detached_worker_and_polls_short_cells(tmp_path, bad_panel):
+@pytest.mark.parametrize("failure", [None, "bad_panel", "worker_exit"])
+def test_colab_runs_one_detached_worker_and_polls_short_cells(tmp_path, failure):
     packet = tmp_path / "payload.zip"
     panel = b"DEVELOPMENT-TEST-PANEL"
     fake_cuda = """
@@ -341,6 +348,8 @@ class LiveStudy:
         (output / "checkpoint.npz").write_bytes(b"checkpoint")
         (output / "gpu.json").write_bytes(b"{}")
 """
+    if failure == "worker_exit":
+        fake_cuda = "import os; os._exit(27)"
     with ZipFile(packet, "w") as archive:
         archive.writestr("panel.npz", panel)
         archive.writestr("bayn_research/__init__.py", "")
@@ -364,12 +373,16 @@ class LiveStudy:
 
     async def wait(seconds):
         waits.append(seconds)
-        await asyncio.sleep(0.025)
+        await asyncio.sleep(0.005)
 
-    panel_sha = ("0" * 64) if bad_panel else hashlib.sha256(panel).hexdigest()
+    panel_sha = ("0" * 64) if failure == "bad_panel" else hashlib.sha256(panel).hexdigest()
     compute = _compute_study(execute, payload, panel_sha, "registered", sleep=wait)
     try:
-        if bad_panel:
+        if failure == "worker_exit":
+            with pytest.raises(ColabFailure, match="worker exited before recording"):
+                asyncio.run(compute)
+            return
+        if failure == "bad_panel":
             with pytest.raises(ColabFailure, match="equity panel digest mismatch"):
                 asyncio.run(compute)
             return

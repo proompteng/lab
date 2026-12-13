@@ -2,5 +2,5 @@ import type { JevInstructions } from './instructions-contract'
 
 export const jevInstructions: JevInstructions = {
   entry:
-    'Use the named proposal evidence and completedSourceBars in state. calculatedFacts are exact comparisons computed by code from these source bars and proposal terms. They do not prove that the identified structure is meaningful. chartAssessment contains model judgments about these same source bars, not independent observations. Proposed order prices are conditional terms, not observed or promised future prices. Answer only the individual question supplied here.',
+    'Read completed candles left to right above the volume bars. Structure spans name horizontal regions. Price guides name vertical bands of the candle plot. Macro context is relative to the proposed side. Judge each setup independently, not the odds of a fill or profit.',
 }

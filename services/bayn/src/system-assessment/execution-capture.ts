@@ -1,3 +1,4 @@
+import { attachBe30Receipts } from '../db/be30-receipts'
 import { isBracketProtection } from '../execution/contracts'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Schema } from 'effect'
@@ -124,7 +125,7 @@ export const readSystemExecutionFills = (scope: ExecutionCaptureScope, openAt: s
 export const readSystemExecutionOrders = (scope: ExecutionCaptureScope) =>
   Effect.gen(function* () {
     const sql = yield* PgClient.PgClient
-    return yield* Schema.decodeUnknownEffect(Schema.Array(ObservedExecutionOrderSchema))(
+    const rows = yield* Schema.decodeUnknownEffect(Schema.Array(ObservedExecutionOrderSchema))(
       yield* sql`
       SELECT DISTINCT ON (observed.broker_order_id)
         event.event_id AS "eventId",
@@ -150,4 +151,5 @@ export const readSystemExecutionOrders = (scope: ExecutionCaptureScope) =>
         AND event.observed_at <= ${scope.asOf}::timestamptz
       ORDER BY observed.broker_order_id, event.source_sequence DESC, event.event_id COLLATE "C" DESC`,
     )
+    return yield* attachBe30Receipts(sql, rows, (row) => row.order)
   })

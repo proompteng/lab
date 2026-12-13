@@ -9,7 +9,15 @@ from pathlib import Path
 
 import numpy as np
 
-from bayn_research.data.alpha32_sip import FIRST_LISTING, Tape, _calendar, digest, encode_moves, load_tape
+from bayn_research.data.alpha32_sip import (
+    FIRST_LISTING,
+    Tape,
+    _calendar,
+    digest,
+    encode_moves,
+    load_tape,
+    sip_epoch_seconds,
+)
 from bayn_research.studies.alpha62.alpha62_protocol import ARCHIVE_SHA, BARS, LAST, STOCKS
 
 
@@ -37,7 +45,6 @@ def admission(tape):
 
 def full_vwap(pack, tape, starts):
     """The original Tape only stores VWAP for the final seven slots."""
-    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
     ordered = np.argsort(STOCKS)
@@ -51,7 +58,7 @@ def full_vwap(pack, tape, starts):
         stock = np.searchsorted(stock_names, names)
         if (stock >= len(STOCKS)).any() or not np.array_equal(stock_names[stock], names):
             raise ValueError("non-stock print in the ALPHA-32 projection")
-        stamp = pc.strptime(batch["timestamp"], format="%Y-%m-%dT%H:%M:%S%z", unit="s").cast("int64").to_numpy()
+        stamp = sip_epoch_seconds(batch["timestamp"])
         day = np.searchsorted(starts, stamp, side="right") - 1
         delta = stamp - starts[day]
         slot = delta // 300

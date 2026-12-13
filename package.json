@@ -69,7 +69,6 @@
     "build:torghut": "bun run packages/scripts/src/torghut/build-image.ts",
     "build:anypi": "bun run packages/scripts/src/anypi/build-image.ts",
     "build:symphony": "bun run packages/scripts/src/symphony/build-image.ts",
-    "whitepapers:replay": "bun run packages/scripts/src/torghut/generate-whitepaper-replay-workflows.ts",
     "build:bumba": "bun run packages/scripts/src/bumba/build-image.ts",
     "gate:torghut-storage-stability": "bun run packages/scripts/src/torghut/storage-stability-gate.ts",
     "smoke:torghut-market-data": "bun run packages/scripts/src/torghut/market-data-smoke.ts",

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { parseRunnerTelemetry } from '../runner-telemetry'
 import { createRunnerSteering } from './steering'
-import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
+import { createRunnerTelemetry, createTelemetryPublisher, redactBoundedPrefix } from './telemetry'
 
 describe('runner telemetry', () => {
   afterEach(() => {
@@ -695,5 +695,191 @@ describe('runner telemetry', () => {
     const body = fetch.mock.calls[2]?.[1]?.body as ArrayBuffer
     expect(JSON.parse(new TextDecoder().decode(body))).toMatchObject({ state: 'finished', publishErrors: 1 })
     expect(lines.join('')).toContain('"type":"telemetry_error","message":"The operation timed out."')
+  })
+
+  it('bounds large prefix redaction without splitting credentials across the cutoff', () => {
+    const limit = 65_536
+    const pad = 'a'.repeat(limit - 16)
+    const longTail = `\n${'tail line\n'.repeat(20_000)}`
+
+    // All five credential forms straddling the cutoff must be redacted without scanning the full tail.
+    const boundaryCases = [
+      {
+        label: 'url',
+        secret: 'superSecretUrlPass',
+        raw: `${pad} https://user:superSecretUrlPass@github.com/org/repo${longTail}`,
+      },
+      {
+        label: 'bearer',
+        secret: 'superSecretBearerTok',
+        raw: `${pad} Authorization: Bearer superSecretBearerTok${longTail}`,
+      },
+      {
+        label: 'x-access-token',
+        secret: 'superSecretAccessTok',
+        raw: `${pad} x-access-token:superSecretAccessTok${longTail}`,
+      },
+      { label: 'github', secret: 'SecretGithubToken12345', raw: `${pad} ghp_SecretGithubToken12345${longTail}` },
+      {
+        label: 'jwt',
+        secret: 'SecretJwtPayloadPart',
+        raw: `${pad} eyJhbGciOiJIUzI1NiJ9.SecretJwtPayloadPart.signature123456${longTail}`,
+      },
+    ]
+    for (const entry of boundaryCases) {
+      const bounded = redactBoundedPrefix(entry.raw, limit)
+      expect(bounded.truncated, entry.label).toBe(true)
+      expect(bounded.text.length, entry.label).toBeLessThanOrEqual(limit)
+      expect(bounded.text, entry.label).not.toContain(entry.secret)
+    }
+
+    // Single quotes and non-whitespace control characters (e.g. ANSI escapes) can appear inside URL userinfo
+    // and must never act as cut delimiters before the trailing '@'.
+    const quotedLongUrl = `git clone https://user:quotedSecret'${'x'.repeat(5_000)}@github.com/org/repo`
+    const boundedQuoted = redactBoundedPrefix(quotedLongUrl, 256)
+    expect(boundedQuoted.truncated).toBe(true)
+    expect(boundedQuoted.text).toBe('git clone ')
+    expect(boundedQuoted.text).not.toContain('quotedSecret')
+
+    const ansiLongUrl = `git clone https://user:ansiSecret\x1b[0m${'x'.repeat(5_000)}@github.com/org/repo`
+    const boundedAnsi = redactBoundedPrefix(ansiLongUrl, 256)
+    expect(boundedAnsi.truncated).toBe(true)
+    expect(boundedAnsi.text).toBe('git clone ')
+    expect(boundedAnsi.text).not.toContain('ansiSecret')
+
+    // A giant uninterrupted credential with no safe delimiters discards safely instead of leaking.
+    const giantSecret = `https://giant-user:${'x'.repeat(80_000)}@github.com/org/repo`
+    expect(redactBoundedPrefix(giantSecret, limit)).toEqual({ text: '', truncated: true })
+
+    // A giant uninterrupted token on line 2 after a newline must be dropped cleanly while keeping line 1.
+    expect(redactBoundedPrefix(`  check\tghp_reasoningSecret\n${'r'.repeat(70_000)}\n`, limit)).toEqual({
+      text: '  check\t[REDACTED]\n',
+      truncated: true,
+    })
+
+    // A secret within limit + lookahead that shrinks below limit preserves truncated: false parity.
+    const shrinkable = `prefix https://user:${'x'.repeat(2_000)}@github.com/org/repo suffix`
+    expect(redactBoundedPrefix(shrinkable, 256)).toEqual({
+      text: 'prefix https://[REDACTED]@github.com/org/repo suffix',
+      truncated: false,
+    })
+  })
+
+  it('skips discarded aggregatedOutput, buffers chunked deltas in O(N), and preserves redaction on hot paths', async () => {
+    const lines: string[] = []
+    const telemetry = createRunnerTelemetry({
+      write: (line) => lines.push(line),
+      run: { name: 'run-ghp_runNameSecret123', provider: 'codex' },
+    })
+    telemetry.observe({ method: 'turn/started', params: { threadId: 't-1', turnId: 'turn-1' } })
+
+    const pad = 'a'.repeat(65_520)
+    const straddlingOutput = `${pad} https://user:straddlingPass@github.com/org/repo\n${'tail\n'.repeat(20_000)}`
+    telemetry.observe({
+      method: 'item/completed',
+      params: {
+        threadId: 't-1',
+        turnId: 'turn-1',
+        item: {
+          type: 'commandExecution',
+          id: 'cmd-1',
+          command: 'dump',
+          exitCode: 0,
+          aggregatedOutput: straddlingOutput,
+        },
+      },
+    })
+
+    // Streamed item must redact split credentials across chunks, handle over-limit lines, and discard aggregatedOutput.
+    const chunks = [
+      'Authorization: Be',
+      'arer ',
+      'splitChunkSecret',
+      '\n',
+      'b'.repeat(40_000),
+      'c'.repeat(30_000),
+      'still-over\nafter-over\n',
+    ]
+    for (const delta of chunks) {
+      telemetry.observe({
+        method: 'item/commandExecution/outputDelta',
+        params: { threadId: 't-1', turnId: 'turn-1', itemId: 'cmd-2', delta },
+      })
+    }
+    // Pending carry joined with a multi-line chunk exceeding MAX_DELTA_CHARS + lookahead.
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: { threadId: 't-1', turnId: 'turn-1', itemId: 'cmd-2', delta: 'carry https://u:carrySec' },
+    })
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: {
+        threadId: 't-1',
+        turnId: 'turn-1',
+        itemId: 'cmd-2',
+        delta: `ret@github.com/r\n${'z'.repeat(80_000)}\n`,
+      },
+    })
+    telemetry.observe({
+      method: 'item/completed',
+      params: {
+        threadId: 't-1',
+        turnId: 'turn-1',
+        item: {
+          type: 'commandExecution',
+          id: 'cmd-2',
+          command: 'streamed',
+          exitCode: 0,
+          aggregatedOutput: `ghp_ignoredStreamedSecret\n${'z'.repeat(100_000)}`,
+        },
+      },
+    })
+
+    // Large reasoning delta keeps redacted 400-char recentEvents preview with control chars scrubbed.
+    telemetry.observe({
+      method: 'item/reasoning/summaryTextDelta',
+      params: {
+        threadId: 't-1',
+        turnId: 'turn-1',
+        itemId: 'reason-1',
+        delta: `  check\tghp_reasoningSecret\n${'reason '.repeat(10_000)}\n`,
+      },
+    })
+    // Secret itemId must never leak or bypass redaction on subsequent deltas.
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: { threadId: 't-1', turnId: 'turn-1', itemId: 'ghp_itemIdSecret', delta: 'ok\n' },
+    })
+    telemetry.observe({
+      method: 'item/commandExecution/outputDelta',
+      params: { threadId: 't-1', turnId: 'turn-1', itemId: 'ghp_itemIdSecret', delta: 'ok2\n' },
+    })
+
+    const terminal = await telemetry.finish()
+    const rawLog = lines.join('')
+    const parsed = lines.map((line) => JSON.parse(line))
+    const events = parsed.map((entry) => entry.event)
+
+    expect(events.find((e) => e.type === 'tool' && e.id === 'cmd-1')).toMatchObject({ outputTruncated: true })
+    expect(events.find((e) => e.type === 'tool' && e.id === 'cmd-2')).not.toHaveProperty('output')
+    expect(events.filter((e) => e.type === 'output' && e.id === 'cmd-2')).toEqual([
+      { type: 'output', id: 'cmd-2', delta: 'Authorization: Bearer [REDACTED]\n', truncated: false },
+      { type: 'output', id: 'cmd-2', delta: '', truncated: true },
+      { type: 'output', id: 'cmd-2', delta: 'after-over\n', truncated: false },
+      expect.objectContaining({
+        type: 'output',
+        id: 'cmd-2',
+        truncated: true,
+        delta: expect.stringMatching(/^carry https:\/\/\[REDACTED\]@github\.com\/r\n/),
+      }),
+    ])
+    expect(parsed.every((entry) => entry.agent_run === 'run-[REDACTED]')).toBe(true)
+    expect(terminal.recentEvents?.find((entry) => entry.type === 'reasoning')?.text).toMatch(
+      /^check \[REDACTED\] reason /,
+    )
+    expect(terminal.recentEvents?.find((entry) => entry.type === 'reasoning')?.text.length).toBe(400)
+    expect(rawLog).not.toMatch(
+      /straddlingPass|splitChunkSecret|carrySecret|ignoredStreamedSecret|reasoningSecret|runNameSecret|itemIdSecret/,
+    )
   })
 })

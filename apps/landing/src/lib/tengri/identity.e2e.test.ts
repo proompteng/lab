@@ -174,6 +174,7 @@ identityTest(
       '0006_preview_lease_identity',
       '0007_ephemeral_oauth',
       '0008_platform_sign_in',
+      '0009_published_apps',
     ].map((name, index) => {
       const sql = readFileSync(path.join(root, 'services/tengri/migrations', name + '.sql'))
       return { version: index + 1, sql: sql.toString(), checksum: createHash('sha256').update(sql).digest() }

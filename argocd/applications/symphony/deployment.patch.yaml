@@ -3,6 +3,7 @@ kind: Deployment
 metadata:
   name: symphony
 spec:
+  replicas: 0
   template:
     metadata:
       annotations:

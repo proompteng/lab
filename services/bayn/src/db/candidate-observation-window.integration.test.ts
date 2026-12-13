@@ -5,6 +5,7 @@ import { Effect, Layer, ManagedRuntime, Option, Redacted, Result } from 'effect'
 
 import observationWindowIndex from '../../migrations/0163_jev_observation_window_index'
 import entryWindowIndex from '../../migrations/0180_jev_entry_window_index'
+import { retainedJevProtocolV46Document } from '../jev/protocol'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { loadNativeEntryObservation } from '../jev/runtime'
 import { CandidateObservationStore } from '../observe-composition/candidate-observation'
@@ -91,7 +92,12 @@ describePostgres('PostgreSQL consumed Jev window lookup', () => {
                     ? 'f'.repeat(64)
                     : `foreign-${key}`,
             }))
-            const rollingNative = nativeJevFixture()
+            const rollingNative = nativeJevFixture(
+              JevPurpose.Entry,
+              undefined,
+              undefined,
+              retainedJevProtocolV46Document,
+            )
             const rollingPolicy = Result.getOrThrow(
               makeCycleExecutionPolicyFromModel(rollingNative.protocol.executionModel),
             )

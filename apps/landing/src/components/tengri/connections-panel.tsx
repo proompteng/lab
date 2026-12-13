@@ -34,8 +34,9 @@ import { ChevronDown, ChevronLeft, Plug, Server } from 'lucide-react'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Controller, useForm } from 'react-hook-form'
 import { z } from 'zod'
+import { accessActionName } from '@/lib/platform/access-requests'
 import { connectorCatalogSchema, type ConnectorCatalog } from '@/lib/platform/catalog'
-import { connectionResourceDisplay } from '@/lib/platform/resource-display'
+import { connectionResourceDisplay, connectionToolDescription } from '@/lib/platform/resource-display'
 import { startSignIn } from '@/lib/platform/auth-client'
 import { MemberAccessRequests } from '@/components/platform/member-access-requests'
 import { ProviderAccount } from '@/components/platform/provider-accounts'
@@ -315,9 +316,10 @@ export function ConnectionsPanel({
           pending?.connectorId === id
             ? pending.operations
             : connection
-              ? connection.actions.map(
-                  (action) => operations.find((operation) => operation.action === action)?.name ?? action,
-                )
+              ? connection.actions.flatMap((action) => {
+                  const tools = operations.filter((operation) => operation.action === action)
+                  return tools.length ? tools.map((tool) => tool.name) : [action]
+                })
               : operations.map((operation) => operation.name),
         targets:
           pending?.connectorId === id
@@ -485,11 +487,24 @@ export function ConnectionsPanel({
     selectedTargets.every((key) => operation.targets.some((target) => resourceKey(target.resource) === key)),
   )
   const operationOptions = [
-    ...permittedOperations.map((operation) => ({ name: operation.name, label: operation.description })),
+    ...permittedOperations.map((operation) => ({
+      name: operation.name,
+      action: operation.action,
+      label: connectionToolDescription(operation),
+    })),
     ...selectedOperations
       .filter((name) => !permittedOperations.some((operation) => operation.name === name))
-      .map((name) => ({ name, label: 'Unavailable tool. Remove it to continue.' })),
+      .map((name) => ({ name, action: '', label: 'Unavailable tool. Remove it to continue.' })),
   ]
+  // Relay persists actions. Tools backed by the same permission are granted and revoked together.
+  const permissions = Array.from(
+    Map.groupBy(operationOptions, (tool) => tool.action || tool),
+    ([, tools]) => ({
+      names: tools.map((tool) => tool.name),
+      label: tools.length > 1 ? accessActionName(tools[0].action) : tools[0].label,
+    }),
+  )
+  const canWrite = operations.some((tool) => !tool.readOnly && selectedOperations.includes(tool.name))
   const targetOptions = [
     ...targets.map((target) => ({
       key: resourceKey(target.resource),
@@ -537,7 +552,10 @@ export function ConnectionsPanel({
               {selected?.enabled ? 'Manage ' : 'Connect '}
               {serviceName(editor)}
             </h2>
-            <FieldDescription>Read access for this agent. You can disconnect at any time.</FieldDescription>
+            <FieldDescription>
+              {canWrite ? 'This agent can make changes.' : 'This agent can only read data.'} You can disconnect at any
+              time.
+            </FieldDescription>
           </div>
           {selectedProvider ? (
             selectedProvider.workspaceManaged ? (
@@ -565,7 +583,7 @@ export function ConnectionsPanel({
                       ? 'Namespaces'
                       : 'Resources'}
                   </FieldLegend>
-                  <FieldDescription>Choose what your agent can read.</FieldDescription>
+                  <FieldDescription>Choose which resources your agent can access.</FieldDescription>
                   <Controller
                     name="targets"
                     control={form.control}
@@ -641,9 +659,9 @@ export function ConnectionsPanel({
                           control={form.control}
                           render={({ field }) => (
                             <FieldGroup className="gap-3">
-                              {operationOptions.map((operation, index) => (
+                              {permissions.map(({ names, label }, index) => (
                                 <Field
-                                  key={operation.name}
+                                  key={names[0]}
                                   orientation="horizontal"
                                   data-invalid={Boolean(errors.operations)}
                                 >
@@ -651,20 +669,20 @@ export function ConnectionsPanel({
                                     id={formId + '-operation-' + index}
                                     name={field.name}
                                     ref={index === 0 ? field.ref : undefined}
-                                    checked={field.value.includes(operation.name)}
+                                    checked={names.every((name) => field.value.includes(name))}
                                     disabled={blocked}
                                     onBlur={field.onBlur}
                                     onCheckedChange={(checked) =>
                                       field.onChange(
                                         checked
-                                          ? [...field.value, operation.name]
-                                          : field.value.filter((name) => name !== operation.name),
+                                          ? [...new Set([...field.value, ...names])]
+                                          : field.value.filter((name) => !names.includes(name)),
                                       )
                                     }
                                     aria-invalid={Boolean(errors.operations)}
                                     aria-describedby={formId + '-operations-error'}
                                   />
-                                  <FieldLabel htmlFor={formId + '-operation-' + index}>{operation.label}</FieldLabel>
+                                  <FieldLabel htmlFor={formId + '-operation-' + index}>{label}</FieldLabel>
                                 </Field>
                               ))}
                             </FieldGroup>
@@ -776,8 +794,8 @@ export function ConnectionsPanel({
                       <ItemDescription>
                         {available
                           .filter((operation) => operation.connectorId === id)
-                          .map((operation) => operation.description)
-                          .join(', ')}
+                          .map(connectionToolDescription)
+                          .join(' · ')}
                       </ItemDescription>
                     ) : null}
                     {connection?.enabled ? (

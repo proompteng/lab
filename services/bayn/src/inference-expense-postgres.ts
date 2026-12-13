@@ -1,5 +1,5 @@
 import { PgClient } from '@effect/sql-pg'
-import { Clock, Context, Effect, Schema } from 'effect'
+import { Clock, Context, Effect, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from './hash'
 import { InferenceCostError } from './inference-costs'
@@ -12,6 +12,7 @@ import {
   decodeInferenceExpenseQuote,
   inferenceExpenseBatchSize,
   inferenceExpenseCoverageFrom,
+  makeInferenceExpenseQuoteDecoder,
   InferenceExpenseSourceSchema,
   verifyPendingInferenceExpenses,
   type InferenceExpenseQuote,
@@ -34,14 +35,15 @@ const ReportRowSchema = Schema.Struct({
 export const decodeInferenceExpenseSessionRows = (input: unknown, sessionDate: string) =>
   Effect.gen(function* () {
     const rows = yield* Schema.decodeUnknownEffect(Schema.Array(ReportRowSchema), strictParseOptions)(input)
-    return yield* Effect.forEach(rows, (row) =>
-      Effect.gen(function* () {
-        const quote = yield* Effect.fromResult(decodeInferenceExpenseQuote(row.payload))
-        if (quote.quoteHash !== row.quoteHash || quote.sessionDate !== sessionDate)
-          return yield* new InferenceCostError({ message: 'Inference expense session quote identity differs' })
-        return { quote, verifiedAt: row.verifiedAt }
-      }),
-    )
+    const decodeQuote = makeInferenceExpenseQuoteDecoder()
+    return yield* Effect.forEach(rows, (row) => {
+      const decoded = decodeQuote(row.payload)
+      if (Result.isFailure(decoded)) return Effect.fail(decoded.failure)
+      const quote = decoded.success
+      if (quote.quoteHash !== row.quoteHash || quote.sessionDate !== sessionDate)
+        return Effect.fail(new InferenceCostError({ message: 'Inference expense session quote identity differs' }))
+      return Effect.succeed({ quote, verifiedAt: row.verifiedAt })
+    })
   })
 
 export const makeInferenceExpenseStore = (

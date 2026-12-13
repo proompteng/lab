@@ -1,4 +1,4 @@
-import { deflateSync } from 'node:zlib'
+import { constants, deflateSync } from 'node:zlib'
 import { Result, Schema } from 'effect'
 
 import { sha256 } from '../hash'
@@ -82,7 +82,14 @@ const digits = [
   '111101111001111',
 ]
 
-const renderCandlesPng = (bars: readonly VisualBar[], minimumVolume: number): Buffer => {
+enum ChartFormat {
+  Relative = 'RELATIVE',
+  RetainedWholeUnit = 'RETAINED_WHOLE_UNIT',
+  Intraday = 'PNG_UP_RLE_V1',
+}
+
+const renderCandlesPng = (bars: readonly VisualBar[], format: ChartFormat): Buffer => {
+  const minimumVolume = format === ChartFormat.RetainedWholeUnit ? 1 : 0
   const first = bars[0]
   const last = bars.at(-1)
   if (first === undefined || last === undefined) throw new RangeError('Cannot render empty OHLCV')
@@ -146,33 +153,42 @@ const renderCandlesPng = (bars: readonly VisualBar[], minimumVolume: number): Bu
   header.writeUInt32BE(height, 4)
   header[8] = 8
   header[9] = 6
+  // Only the intraday protocol uses PNG Up. Walk backwards so the preceding
+  // row is unfiltered when we subtract it. Keep legacy receipt bytes intact.
+  if (format === ChartFormat.Intraday) {
+    for (let row = height - 1; row >= 0; row--) {
+      const start = row * stride
+      raw[start] = 2
+      if (row > 0) for (let i = start + 1; i < start + stride; i++) raw[i] = (raw[i] ?? 0) - (raw[i - stride] ?? 0)
+    }
+  }
+  const compressed =
+    format === ChartFormat.Intraday
+      ? deflateSync(raw, { level: 6, strategy: constants.Z_RLE })
+      : deflateSync(raw, { level: 6 })
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     pngChunk('IHDR', header),
-    pngChunk('IDAT', deflateSync(raw, { level: 6 })),
+    pngChunk('IDAT', compressed),
     pngChunk('IEND', Buffer.alloc(0)),
   ])
 }
 
-export const renderNativeCandlesPng = (bars: readonly VisualBar[]): Buffer => renderCandlesPng(bars, 0)
-
-enum VolumeScale {
-  Relative = 'RELATIVE',
-  RetainedWholeUnit = 'RETAINED_WHOLE_UNIT',
-}
+export const renderNativeCandlesPng = (bars: readonly VisualBar[]): Buffer =>
+  renderCandlesPng(bars, ChartFormat.Relative)
 
 const chartImages = new ChartImageCache(1024, 16 * 1024 * 1024)
-const chartImage = (barsHash: string, bars: readonly VisualBar[], volumeScale: VolumeScale) => {
-  const key = `${volumeScale}:${barsHash}`
+const chartImage = (barsHash: string, bars: readonly VisualBar[], format: ChartFormat) => {
+  const key = `${format}:${barsHash}`
   const existing = chartImages.get(key)
   if (existing !== undefined) return existing
-  const png = renderCandlesPng(bars, volumeScale === VolumeScale.RetainedWholeUnit ? 1 : 0)
+  const png = renderCandlesPng(bars, format)
   const rendered = { pngHash: sha256(png), image: `data:image/png;base64,${png.toString('base64')}` }
   chartImages.set(key, rendered)
   return rendered
 }
 
-const makeChartEvidence = (input: unknown, volumeScale: VolumeScale) =>
+const makeChartEvidence = (input: unknown, format: ChartFormat) =>
   decodeChartSource(input).pipe(
     Result.flatMap((source) =>
       Result.gen(function* () {
@@ -194,16 +210,17 @@ const makeChartEvidence = (input: unknown, volumeScale: VolumeScale) =>
           bars: identifiedBars,
           barCount: bars.length,
           barsHash,
-          ...chartImage(barsHash, bars, volumeScale),
+          ...chartImage(barsHash, bars, format),
           provenance: 'DERIVED_FROM_SAME_NATIVE_OHLCV' as const,
         }
       }),
     ),
   )
 
-export const makeNativeChartEvidence = (input: unknown) => makeChartEvidence(input, VolumeScale.Relative)
+export const makeIntradayChartEvidence = (input: unknown) => makeChartEvidence(input, ChartFormat.Intraday)
+export const makeNativeChartEvidence = (input: unknown) => makeChartEvidence(input, ChartFormat.Relative)
 
 // Financial readers must reproduce the exact image used by retained v1 input receipts.
-export const makeRetainedChartEvidenceV1 = (input: unknown) => makeChartEvidence(input, VolumeScale.RetainedWholeUnit)
+export const makeRetainedChartEvidenceV1 = (input: unknown) => makeChartEvidence(input, ChartFormat.RetainedWholeUnit)
 
 export type NativeChartEvidence = Result.Result.Success<ReturnType<typeof makeNativeChartEvidence>>

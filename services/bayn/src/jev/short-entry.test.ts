@@ -8,6 +8,9 @@ import { shortNativeEntryFixture } from './short-entry.test-support'
 import { compileJevEntry } from './runtime'
 
 import { makeNativeChartEvidence } from './chart-evidence'
+import { shortEligibilityFixture } from '../execution/equity-short.test-support'
+import { evaluateEntrySourceFeasibility } from './entry-inference'
+import { equityMacroContext } from './v47-equity-policy'
 import {
   defaultJevProtocolDocument,
   retainedJevProtocolV40Document,
@@ -15,6 +18,7 @@ import {
   retainedJevProtocolV42Document,
   retainedJevProtocolV43Document,
   retainedJevProtocolV44Document,
+  retainedJevProtocolV46Document,
   decodeJevProtocol,
   type JevProtocolMaterial,
 } from './protocol'
@@ -486,6 +490,103 @@ describe('native JeV equity shorts', () => {
       },
     })
     expect(state.proposals.BASE_BREAKDOWN.calculatedFacts.completedClosesAfterStructure).toHaveLength(2)
+  })
+
+  const shortSupportFixture = (lows: readonly number[]) => {
+    const chart = Result.getOrThrow(
+      makeNativeChartEvidence({
+        symbol: 'AAPL',
+        windowEndAt: '2026-11-13T15:00:00.000Z',
+        bars: lows.map((low, i) => ({
+          minuteBeforeWindowEnd: lows.length - i,
+          volume: 1200,
+          open: 100,
+          close: 100,
+          high: 101,
+          low,
+        })),
+      }),
+    )
+    const input = {
+      chart,
+      protocol: defaultJevProtocolDocument,
+      bidMicros: 100_000_000n,
+      askMicros: 100_010_000n,
+      capitalMicros: '100000000000',
+      displayedBidQuantityAtoms: 250_000_000_000n,
+    }
+    const presence = { status: 'ASSESSED', probability: 0.9 } as const
+    const structure = (index: number) => ({ presence, anchor: { ...presence, barId: chart.bars[index]!.id } })
+    const absent = { status: 'NOT_IDENTIFIED' } as const
+    const proposals = (index: number) =>
+      Result.getOrThrow(
+        makeShortEntryProposals({
+          ...input,
+          assessments: {
+            schemaVersion: 'bayn.chart-assessments.v4',
+            symbol: chart.symbol,
+            windowEndAt: chart.windowEndAt,
+            barsHash: chart.barsHash,
+            pngHash: chart.pngHash,
+            support: structure(index),
+            resistance: structure(lows.length - 1),
+            base: { presence: { ...presence, probability: 0.1 }, first: absent, last: absent },
+          },
+        }),
+      )
+    return { input, proposals }
+  }
+
+  test('v47 keeps a nearer profitable short when the deepest support is in the reward/risk dead zone', () => {
+    const { input, proposals } = shortSupportFixture([99.52, 99.8, 99.99, 100, 99.8])
+    expect(proposals(0)).toEqual([])
+    expect(proposals(1).map((p) => p.profitLimitPriceMicros)).toEqual(['99810000'])
+    expect(proposals(2)).toEqual([])
+    expect(Result.getOrThrow(mayHaveFundableShortSource({ ...input, protocol: retainedJevProtocolV46Document }))).toBe(
+      false,
+    )
+    expect(Result.getOrThrow(mayHaveFundableShortSource(input))).toBe(true)
+    expect(Result.getOrThrow(mayHaveFundableShortSource({ ...input, displayedBidQuantityAtoms: 0n }))).toBe(false)
+    expect(
+      Result.getOrThrow(mayHaveFundableShortSource({ ...input, lastSameSideStopAt: input.chart.windowEndAt })),
+    ).toBe(false)
+    const { chart, protocol, capitalMicros } = input
+    const feasibility = Result.getOrThrow(
+      evaluateEntrySourceFeasibility(
+        {
+          protocol,
+          numericalState: { macro: Result.getOrThrow(equityMacroContext([], chart.windowEndAt)) },
+          funding: {
+            capitalMicros,
+            bidMicros: input.bidMicros.toString(),
+            askMicros: input.askMicros.toString(),
+            displayedBidQuantityAtoms: input.displayedBidQuantityAtoms.toString(),
+            cryptoFeeTier: null,
+            accountId: 'paper',
+            equityShortEligibility: shortEligibilityFixture('paper', chart.symbol, chart.windowEndAt),
+            postStopCooldownSides: ['LONG'],
+          },
+        },
+        chart,
+      ),
+    )
+    expect(feasibility).toMatchObject({ feasible: true, supportBarCount: 0, resistanceBarCount: 0, baseWindowCount: 0 })
+  })
+
+  test('v47 rejects a chart with only dead-zone and unprofitable covers', () => {
+    const lows = [99.52, 99.58, 99.6, 99.99, 100]
+    const { input, proposals } = shortSupportFixture(lows)
+    expect(lows.flatMap((_, i) => proposals(i))).toEqual([])
+    expect(Result.getOrThrow(mayHaveFundableShortSource(input))).toBe(false)
+  })
+
+  test('v47 rounds fractional micros up before quantizing the support target', () => {
+    const { input, proposals } = shortSupportFixture([99.8999995, 99.99, 100, 100])
+    expect(proposals(0)).toEqual([])
+    expect(Result.getOrThrow(mayHaveFundableShortSource(input))).toBe(false)
+    expect(Result.getOrThrow(mayHaveFundableShortSource({ ...input, protocol: retainedJevProtocolV46Document }))).toBe(
+      true,
+    )
   })
 
   test('mayHaveFundableShortSource checks selectable resistance stops when a higher bar fails G/L >= 1.0', () => {

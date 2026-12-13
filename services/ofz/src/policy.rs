@@ -47,6 +47,9 @@ impl Action {
             EditorOpen => (Workspace, "open_editor", false),
             PreviewObserve => (Workspace, "observe_preview", true),
             PreviewAccess => (Workspace, "access_preview", false),
+            // read_access is precisely owner & platform->admit. Editors and
+            // preview collaborators cannot expose a build to the public.
+            AppPublish => (Workspace, "read_access", false),
 
             SessionEstablish => (Platform, "establish_session", false),
             WorkspaceEnroll => (Platform, "enroll_workspace", false),
@@ -121,6 +124,7 @@ pub fn requires_mfa(action: Action) -> bool {
                 | Action::BrowserControl
                 | Action::EditorOpen
                 | Action::PreviewAccess
+                | Action::AppPublish
                 | Action::WorkspaceResume
                 | Action::WorkspaceSleep
                 | Action::WorkspacePowerConfigure
@@ -145,6 +149,7 @@ pub fn renews_session(action: Action) -> bool {
             | Action::BrowserControl
             | Action::EditorOpen
             | Action::PreviewAccess
+            | Action::AppPublish
             | Action::WorkspaceResume
             | Action::WorkspaceSleep
             | Action::WorkspacePowerConfigure
@@ -226,6 +231,18 @@ mod tests {
     }
 
     #[test]
+    fn app_publication_is_an_owner_only_interactive_action() {
+        let publication = Action::AppPublish.permission().unwrap();
+        assert_eq!(
+            publication,
+            Action::WorkspacePolicyRead.permission().unwrap()
+        );
+        assert!(requires_mfa(Action::AppPublish));
+        assert!(renews_session(Action::AppPublish));
+        assert_ne!(publication, Action::PreviewAccess.permission().unwrap());
+    }
+
+    #[test]
     fn diagnostic_actions_cannot_control_or_administrate() {
         for action in [
             Action::FilesWrite,
@@ -234,6 +251,7 @@ mod tests {
             Action::BrowserControl,
             Action::EditorOpen,
             Action::PreviewAccess,
+            Action::AppPublish,
             Action::WorkspaceResume,
             Action::WorkspaceSleep,
             Action::MembersManage,
