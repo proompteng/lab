@@ -1,0 +1,336 @@
+import * as restate from '@restatedev/restate-sdk'
+import { sha256 } from '@/src/hash'
+import { isIsoDate } from '@/src/schemas'
+import { utcDateFromEpochMillis } from '@/src/time'
+import { intradayRisk, type IntradayTape } from '@/src/strategy/deterministic-intraday-core/model'
+import type { ShadowBars } from './market'
+import { auditPrices, decide, quoteSymbols, score, settleCut, shadowSleeves, type Cut, type Journal } from './book'
+import {
+  asTape,
+  closeTime,
+  coverage,
+  cutAt,
+  dueAfter,
+  extend,
+  historyHash,
+  minuteMs,
+  nextWindow,
+  pack,
+  packDay,
+  preOpenMs,
+  quoteWindowMs,
+  restoreDay,
+  skippedCuts,
+  unpack,
+  type Closes,
+  type Market,
+  type Window,
+} from './data'
+
+export const shadowService = 'BaynIntradayShadow'
+export const shadowKey = 'iex'
+type Context = restate.ObjectContext
+type Warm = { hash: string; previousClose: IntradayTape['previousClose'] }
+type Fault = { at: number; stage: string }
+type Loading = { closes: Closes; ready: number }
+const noRetry = { maxRetryAttempts: 1 }
+const resultKey = (date: string) => 'result:' + date
+const auditKey = (date: string) => 'audit:' + date
+const priorKey = (i: number) => 'prior:' + i
+const alarm = restate.serde.json.schema<number>({ type: 'integer' })
+
+const arm = async (ctx: Context, due: number) => {
+  const now = await ctx.date.now()
+  const at = Math.max(now, due)
+  ctx.set('next', at)
+  ctx.genericSend({
+    service: shadowService,
+    method: 'tick',
+    key: shadowKey,
+    parameter: at,
+    inputSerde: alarm,
+    delay: at - now,
+    idempotencyKey: 'shadow-' + at,
+  })
+  return at
+}
+
+const prepare = async (ctx: Context, market: Market, window: Window, signal: AbortSignal) => {
+  const prior = window.previous
+  // On a failed read resume at that day, without reloading every good day on every retry.
+  const loading = await ctx.get<Loading>('loading')
+  const closes =
+    loading?.closes ??
+    (await ctx.run(
+      'daily-closes',
+      () => market.closes(prior[0]!.session, prior[intradayRisk.lookback]!.session, signal),
+      noRetry,
+    ))
+  const previousClose = closes[prior[intradayRisk.lookback]!.session] ?? {}
+  if (Object.keys(previousClose).length === 0) throw new RangeError('No prior daily closes')
+  const days: string[] = []
+  for (let i = 1; i <= intradayRisk.lookback; i++) {
+    if (i <= (loading?.ready ?? 0)) {
+      const saved = await ctx.get<string>(priorKey(i))
+      if (saved === null) throw new RangeError('Missing warmup day')
+      days.push(saved)
+      continue
+    }
+    const day = prior[i]!
+    const packed = await ctx.run(
+      'warm-' + day.session,
+      async () => {
+        const bars = await market.bars(day, -1, day.minutes - 1, signal)
+        return packDay(day, bars, closes[prior[i - 1]!.session] ?? {})
+      },
+      noRetry,
+    )
+    ctx.set(priorKey(i), packed)
+    ctx.set('loading', { closes, ready: i } satisfies Loading)
+    days.push(packed)
+  }
+  ctx.clear('loading')
+  const warm = { hash: historyHash(days, previousClose), previousClose }
+  ctx.set('warm', warm)
+  ctx.set(resultKey(window.day.session), {
+    session: window.day.session,
+    minutes: window.day.minutes,
+    historyHash: warm.hash,
+    cuts: [],
+    tickets: [],
+  } satisfies Journal)
+  return warm
+}
+
+const hydrate = async (ctx: Context, warm: Warm) => {
+  const days: string[] = []
+  for (let i = 1; i <= intradayRisk.lookback; i++) {
+    const value = await ctx.get<string>(priorKey(i))
+    if (value === null) throw new RangeError('Missing saved day')
+    days.push(value)
+  }
+  if (historyHash(days, warm.previousClose) !== warm.hash) throw new RangeError('Changed prior history')
+  return days
+}
+
+const settle = async (ctx: Context, market: Market, signal: AbortSignal, journal: Journal, cut: Cut, close: number) => {
+  const names = quoteSymbols(journal, cut)
+  if (names.length === 0) return settleCut(journal, cut, {})
+  // Journal the intent before the measurement interval. A replay uses the original timestamps.
+  ctx.set('pending', cut)
+  const end = Math.min(cut.at + quoteWindowMs, close - 1)
+  const wait = end + 2000 - (await ctx.date.now())
+  if (wait > 0) await ctx.sleep(wait)
+  const quotes =
+    end > cut.at
+      ? await ctx.run(
+          'forward-quotes',
+          async () => {
+            try {
+              return await market.quotes(names, cut.at, end, signal)
+            } catch {
+              return null
+            }
+          },
+          noRetry,
+        )
+      : null
+  ctx.clear('pending')
+  return settleCut(journal, cut, quotes)
+}
+
+const requireOwner = (ctx: Context | restate.ObjectSharedContext) => {
+  if (ctx.key !== shadowKey) throw new restate.TerminalError('Unknown shadow feed')
+}
+
+export const shadowHandlers = (market: Market) => {
+  // Cache only decoded immutable priors. Losing the process never changes the inputs or requires a re-fetch.
+  let cache: { hash: string; history: IntradayTape[] } | undefined
+  return {
+    ensureScheduled: async (ctx: Context) => {
+      requireOwner(ctx)
+      const next = await ctx.get<number>('next')
+      const now = await ctx.date.now()
+      return next === null || next < now - 2 * minuteMs ? arm(ctx, now) : next
+    },
+    tick: async (ctx: Context, scheduled: number) => {
+      requireOwner(ctx)
+      const now = await ctx.date.now()
+      if (!Number.isSafeInteger(scheduled) || scheduled > now || scheduled !== (await ctx.get<number>('next'))) return
+      const signal = ctx.request().attemptCompletedSignal
+      let stage = 'calendar'
+      try {
+        let window = await ctx.get<Window>('window')
+        if (window !== null && now >= closeTime(window.day)) {
+          const { day } = window
+          const due = closeTime(day) + 20 * minuteMs
+          if (now < due) {
+            await arm(ctx, due)
+            return
+          }
+          const result = await ctx.get<Journal>(resultKey(day.session))
+          if (result !== null && (await ctx.get(auditKey(day.session))) === null) {
+            const audit = await auditPrices(result, (at, names) =>
+              ctx.run(
+                'consolidated-' + at,
+                async () => {
+                  try {
+                    return await market.audit(names, at, Math.min(at + quoteWindowMs, closeTime(day) - 1), signal)
+                  } catch {
+                    return null
+                  }
+                },
+                noRetry,
+              ),
+            )
+            ctx.set(auditKey(day.session), { ...audit, at: now })
+          }
+        }
+        if (window === null || now >= closeTime(window.day)) {
+          const calendar = await ctx.run(
+            'calendar',
+            () =>
+              market.calendar(
+                utcDateFromEpochMillis(now - 85 * 86400000),
+                utcDateFromEpochMillis(now + 14 * 86400000),
+                signal,
+              ),
+            noRetry,
+          )
+          window = nextWindow(calendar, now)
+          ctx.set('window', window)
+          ctx.clear('loading')
+          ctx.clear('warm')
+          ctx.clear('prefix')
+          ctx.clear('fault')
+        }
+        const { day } = window
+        if (now < day.openMs - preOpenMs) {
+          await arm(ctx, day.openMs - preOpenMs)
+          return
+        }
+        stage = 'warmup'
+        const warm = (await ctx.get<Warm>('warm')) ?? (await prepare(ctx, market, window, signal))
+        const journal = await ctx.get<Journal>(resultKey(day.session))
+        if (journal === null || journal.historyHash !== warm.hash) throw new RangeError('Inconsistent daily result')
+        const after = journal.cuts.at(-1)?.through ?? -1
+        const through = cutAt(day, await ctx.date.now())
+        if (through <= after) {
+          ctx.clear('fault')
+          await arm(ctx, dueAfter(day, after))
+          return
+        }
+        stage = 'bars'
+        const saved = await ctx.get<string>('prefix')
+        const { encoded, bars } = await ctx.run(
+          'bars',
+          async () => {
+            const chunk = await market.bars(day, after, through, signal)
+            return {
+              encoded: pack(
+                extend(saved !== null ? unpack<ShadowBars>(saved) : { one: {}, five: {} }, chunk, after, through),
+              ),
+              bars: coverage(chunk),
+            }
+          },
+          noRetry,
+        )
+        const prefix = unpack<ShadowBars>(encoded)
+        const tape = asTape(day, prefix, warm.previousClose)
+        stage = 'decisions'
+        const compute = (days?: string[]) =>
+          ctx.run(
+            'decide',
+            () => {
+              if (days !== undefined) cache = { hash: warm.hash, history: days.map(restoreDay) }
+              if (cache?.hash !== warm.hash) return null
+              return decide(tape, cache.history, through, journal)
+            },
+            noRetry,
+          )
+        const decisions = (await compute()) ?? (await compute(await hydrate(ctx, warm)))
+        if (decisions === null) throw new RangeError('Missing frozen priors')
+        // The clock is millisecond-granular. Start at the next whole millisecond to exclude the decision bucket.
+        const at = (await ctx.date.now()) + 1
+        const cut = {
+          ...decisions,
+          through,
+          at,
+          bars,
+          skipped: skippedCuts(day, after, through),
+          revision: market.revision,
+          inputHash: sha256(JSON.stringify(prefix)),
+          late: at > day.openMs + (through + 1) * minuteMs + 30_000,
+        }
+        stage = 'settlement'
+        const result = await settle(ctx, market, signal, journal, cut, closeTime(day))
+        ctx.set('prefix', encoded)
+        ctx.set(resultKey(day.session), result)
+        ctx.set('latest', day.session)
+        ctx.clear('fault')
+        await arm(ctx, dueAfter(day, through))
+      } catch (error) {
+        if (!(error instanceof restate.TerminalError || error instanceof RangeError)) throw error
+        const at = await ctx.date.now()
+        ctx.set('fault', { at, stage } satisfies Fault)
+        ctx.console.error('Shadow step failed', stage)
+        await arm(ctx, at + (stage === 'warmup' ? 2 * minuteMs : 15_000))
+      }
+    },
+    status: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext) => {
+      requireOwner(ctx)
+      const window = await ctx.get<Window>('window')
+      const warm = await ctx.get<Warm>('warm')
+      return {
+        mode: 'shadow',
+        feed: shadowKey,
+        sleeves: shadowSleeves,
+        day: window?.day ?? null,
+        historyHash: warm?.hash ?? null,
+        next: await ctx.get<number>('next'),
+        latest: await ctx.get<string>('latest'),
+        fault: await ctx.get<Fault>('fault'),
+        pending: await ctx.get<Cut>('pending'),
+      }
+    }),
+    results: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext, input: { session: string }) => {
+      requireOwner(ctx)
+      if (typeof input?.session !== 'string' || !isIsoDate(input.session))
+        throw new restate.TerminalError('Invalid session')
+      const journal = await ctx.get<Journal>(resultKey(input.session))
+      if (journal === null) return null
+      const missedCuts = journal.cuts.reduce((sum, c) => sum + c.skipped, 0)
+      const lateCuts = journal.cuts.filter((c) => c.late).length
+      const missingBars = journal.cuts.reduce((sum, c) => sum + c.bars.missing, 0)
+      const expectedBars = journal.cuts.reduce((sum, c) => sum + c.bars.expected, 0)
+      const emptyCuts = journal.cuts.filter((c) => c.bars.empty).length
+      const scores = score(journal)
+      return {
+        mode: 'shadow',
+        feed: shadowKey,
+        ...journal,
+        scores,
+        missedCuts,
+        lateCuts,
+        missingBars,
+        expectedBars,
+        emptyCuts,
+        complete:
+          journal.cuts.at(-1)?.through === journal.minutes - 2 &&
+          missedCuts === 0 &&
+          lateCuts === 0 &&
+          emptyCuts === 0 &&
+          scores.every((s) => s.open === 0) &&
+          journal.tickets.every((t) => !t.admitted || t.entry !== null),
+        comparison: await ctx.get<Awaited<ReturnType<typeof auditPrices>> & { at: number }>(auditKey(input.session)),
+      }
+    }),
+  }
+}
+
+export const makeIntradayShadow = (market: Market, hooks: readonly restate.HooksProvider[] = []) =>
+  restate.object({
+    name: shadowService,
+    options: { inactivityTimeout: 90_000, abortTimeout: 15_000, enableLazyState: true, hooks: [...hooks] },
+    handlers: shadowHandlers(market),
+  })

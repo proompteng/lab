@@ -1,0 +1,152 @@
+import { expect, test } from 'bun:test'
+import { history, panel } from '@/src/strategy/deterministic-intraday-core/core-test-support'
+import { auditPrices, decide, quoteSymbols, score, settleCut, type Journal } from './book'
+import { coverage, cutAt, dueAfter, extend, packDay, restoreDay } from './data'
+
+const day = panel(210)
+const session = { session: day.session, openMs: Date.parse('2026-11-27T14:30:00Z'), minutes: 210 as const }
+const blank: Journal = {
+  session: day.session,
+  minutes: day.minutes,
+  historyHash: 'a'.repeat(64),
+  cuts: [],
+  tickets: [],
+}
+const decision = (through: number, journal = blank, tape = day) => ({
+  ...decide(tape, history, through, journal),
+  through,
+  at: session.openMs + (through + 1) * 60_000 + 5000,
+  revision: 'b'.repeat(40),
+  inputHash: 'c'.repeat(64),
+  bars: coverage({ one: tape.one, five: tape.core }),
+  late: false,
+  skipped: 0,
+})
+const q = (at: number, bid: number, ask: number) => ({
+  at: new Date(at + 130).toISOString(),
+  bid,
+  ask,
+  bidSize: 12,
+  askSize: 16,
+})
+
+test('a hedged gap requires both quotes and settles at opposite sides with both legs charged', () => {
+  const start = decision(1)
+  expect(quoteSymbols(blank, start)).toEqual(['AMD', 'QQQ'])
+  const amd = q(start.at, 100.98, 101)
+  expect(settleCut(blank, start, { AMD: amd }).tickets[0]?.miss).toBe('missing_quote')
+  const live = settleCut(blank, start, { AMD: amd, QQQ: q(start.at, 100, 100.03) })
+  expect(live.tickets[0]?.entry?.map((x) => x.price)).toEqual([101, 100])
+  expect(score(live)[2]?.netBps).toBeNull()
+  const end = decision(59, live)
+  expect(end.exits).toEqual([24])
+  const lost = settleCut(live, end, { QQQ: q(end.at, 99.97, 100) })
+  expect(lost.tickets[0]?.exit).toBeNull()
+  const retry = decision(60, lost)
+  const closed = settleCut(lost, retry, { AMD: q(retry.at, 103, 103.03), QQQ: q(retry.at, 98.96, 99) })
+  const gap = start.entries[0]!
+  const gross = (2 * gap.intent - gap.qqqShares) * 10000
+  const volume = 204 * gap.intent - 199 * gap.qqqShares
+  expect(score(closed)[2]?.netBps).toBeCloseTo(gross - volume, 9)
+  expect(score(closed)[2]?.stress5Bps).toBeCloseTo(gross - 2.5 * volume, 9)
+  const result = score(closed)[2]!
+  expect(result.midMoveBps - result.spreadBps - result.feeBps).toBeCloseTo(result.netBps!, 10)
+  expect(result.spreadBps).toBeGreaterThan(0)
+  expect(closed.tickets[0]?.exitAttempts).toHaveLength(2)
+  expect(settleCut(closed, retry, null)).toBe(closed)
+})
+
+test.each([1, -1])('two catch-up strategies have separate positions, direction %i', (sign) => {
+  const tape = panel(210, sign)
+  const start = decision(14, blank, tape)
+  const fill = Object.fromEntries(quoteSymbols(blank, start).map((s) => [s, q(start.at, 99, 100)]))
+  const book = settleCut(blank, start, fill)
+  expect(score(book).map((x) => [x.sleeve, x.open])).toEqual([
+    ['W92-06', 3],
+    ['W81-01', 2],
+    ['W9-1', 0],
+  ])
+  expect(
+    book.tickets.every(
+      (t) => Math.sign(t.entry![0]!.shares) === sign && t.entry![0]!.price === (sign === 1 ? 100 : 99),
+    ),
+  ).toBe(true)
+  expect(decision(58, book, tape).exits).toHaveLength(0)
+  const close = decision(59, book, tape)
+  const marked = settleCut(
+    book,
+    close,
+    Object.fromEntries(quoteSymbols(book, close).map((s) => [s, q(close.at, 101, 102)])),
+  )
+  expect(score(marked).map((x) => x.open)).toEqual([0, 2, 0])
+  expect(score(marked)[0]?.realizedBps).toBeCloseTo(sign === 1 ? 100 : (-3 / 99) * 10000, 7)
+  expect(decision(74, marked, tape).exits).toEqual([0, 2])
+})
+
+test('signals cannot be filled retrospectively after a late cut or missing market access', () => {
+  const cut = decision(1)
+  expect(quoteSymbols(blank, { ...cut, late: true })).toEqual([])
+  expect(settleCut(blank, { ...cut, late: true }, {}).tickets[0]?.miss).toBe('late')
+  expect(settleCut(blank, cut, null).tickets[0]?.miss).toBe('quote_failure')
+  expect(decision(2).entries).toHaveLength(0)
+  expect(() => decide(day, history.slice(1), 1, blank)).toThrow('previous 40')
+  expect(() => decide(day, [...history.slice(1), day], 1, blank)).toThrow('previous 40')
+})
+
+test('half-day timing, immutable missing minutes and native five-minute boundaries', () => {
+  const { openMs } = session
+  expect(cutAt(session, openMs + 64_999)).toBe(-1)
+  for (let m = -1; m < 208; ) {
+    const next = dueAfter(session, m)
+    expect(cutAt(session, next - 1)).toBe(m)
+    const nextCut = cutAt(session, next)
+    expect(nextCut).toBeGreaterThan(m)
+    m = nextCut
+  }
+  expect(dueAfter(session, 208)).toBe(openMs + 210 * 60000)
+  const first = { one: { AMD: [null, null, null, null] }, five: {} }
+  const update = { one: { AMD: [null] }, five: { QQQ: [null] } }
+  expect(coverage(update)).toEqual({ expected: 2, missing: 2, empty: true })
+  expect(coverage({ one: {}, five: { QQQ: [] } })).toEqual({ expected: 0, missing: 0, empty: false })
+  const data = extend(first, update, 3, 4)
+  expect(data.one['AMD']).toHaveLength(5)
+  expect(first.one.AMD).toHaveLength(4)
+  expect(() => extend(data, update, 4, 5)).toThrow('Broken shadow series')
+  const before = history[0]!
+  const packed = packDay(
+    { ...session, minutes: 390 },
+    { one: { ...before.one, QQQ: before.one['AMD']! }, five: before.core },
+    before.previousClose,
+  )
+  const built = restoreDay(packed)
+  expect(built.core).toEqual(before.core)
+  expect(built.sectors).toBe(built.core)
+})
+
+test('consolidated pricing compares the same shares and excludes both sides of an incomplete trade', async () => {
+  const start = decision(14)
+  const entered = settleCut(
+    blank,
+    start,
+    Object.fromEntries(quoteSymbols(blank, start).map((s) => [s, q(start.at, 98, 100)])),
+  )
+  const end = decision(59, entered)
+  const marked = settleCut(
+    entered,
+    end,
+    Object.fromEntries(quoteSymbols(entered, end).map((s) => [s, q(end.at, 103, 105)])),
+  )
+  const audit = await auditPrices(marked, async (at, names) =>
+    Object.fromEntries(
+      names.map((s) => [
+        s,
+        s === 'VRTX' && at === end.at ? null : at === start.at ? q(at, 98.9, 99) : q(at, 104, 104.1),
+      ]),
+    ),
+  )
+  expect(audit.eligible).toBe(3)
+  expect(audit.matched).toBe(2)
+  expect(audit.iex[0]?.closed).toBe(2)
+  expect(audit.sip[0]?.realizedBps).toBeCloseTo((audit.iex[0]!.realizedBps * 5) / 3, 9)
+  expect(score(marked)[0]?.closed).toBe(3)
+})
