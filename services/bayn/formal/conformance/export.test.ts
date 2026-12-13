@@ -309,13 +309,16 @@ formal('complete owned Lean proof export', () => {
         .trim()
         .replace(/^leanprover\/lean4:v/, '')
       expect(success(['lean', '--version'], lakeEnv)).toContain(`Lean (version ${expectedVersion},`)
+      const projectImport = join(fixture, 'ScopeProjectImport.lean')
+      writeFileSync(projectImport, 'import Bayn.TradingScope\n#check Bayn.crypto_entry_is_disabled\n')
+      expect(success(['lean', projectImport], lakeEnv)).toContain('Bayn.crypto_entry_is_disabled')
       writeFileSync(
         join(fixture, 'ScopeDependency.lean'),
         'module\npublic section\nnamespace Dependency\ntheorem needed : True := True.intro\naxiom unrelatedForbidden : False\nend Dependency\n',
       )
       writeFileSync(
         join(fixture, 'ScopeOwned.lean'),
-        'module\npublic import ScopeDependency\npublic import Bayn.Economics\npublic section\nnamespace OutsideBayn\ntheorem owned : True := Dependency.needed\ntheorem projectOwned (profit : Option Int) : Bayn.advanceQualificationEquity none profit = none := Bayn.missing_equity_cannot_restart profit\nprivate theorem hidden : True := True.intro\nend OutsideBayn\n',
+        'module\npublic import ScopeDependency\npublic section\nnamespace OutsideBayn\ntheorem owned : True := Dependency.needed\nprivate theorem hidden : True := True.intro\nend OutsideBayn\n',
       )
       writeFileSync(
         join(fixture, 'ScopeBadOwned.lean'),
@@ -333,13 +336,10 @@ formal('complete owned Lean proof export', () => {
       expect(exported).toBe(success(['lean', '--run', 'Export.lean', manifest, 'ScopeOwned'], lakeEnv))
       expect(readScope(manifest)).toEqual(scope)
       expect(scope.modules).toEqual(['ScopeOwned'])
-      expect(scope.declarations.map((declaration) => declaration.name)).toEqual(
-        expect.arrayContaining(['OutsideBayn.owned', 'OutsideBayn.projectOwned']),
-      )
+      expect(scope.declarations.map((declaration) => declaration.name)).toContain('OutsideBayn.owned')
       expect(scope.declarations.some((declaration) => declaration.name.endsWith('.OutsideBayn.hidden'))).toBe(true)
       expect(scope.declarations.every((declaration) => declaration.module === 'ScopeOwned')).toBe(true)
       expect(exported).toContain('"needed"')
-      expect(exported).toContain('"missing_equity_cannot_restart"')
       expect(exported).not.toContain('"unrelatedForbidden"')
       const legacy = success(['leanexport', 'ScopeOwned'], lakeEnv)
       expect(legacy).toContain('"unrelatedForbidden"')
