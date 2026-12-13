@@ -27,8 +27,7 @@ import { makeExecutionRiskPolicy } from '../execution/risk-policy'
 import { WriterFenceLive } from '../execution/writer-fence'
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { JevClient } from '../jev/client'
-import { decodeJevResponse, prepareJevRequest } from '../jev/contract'
-import { fixtureShortAnswers, entryProviderFixture } from '../jev/entry-inference.test-support'
+import { shortEntryInferenceFixture, entryProviderFixture } from '../jev/entry-inference.test-support'
 import { nativeJevFixture } from '../jev/native.test-support'
 import { buildMutationShadowCycleDecision } from '../observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '../shadow-decision'
@@ -522,28 +521,7 @@ integration('native equity short PostgreSQL execution', () => {
           Effect.provideService(
             JevClient,
             entryProviderFixture({
-              evaluate: (raw) =>
-                Effect.gen(function* () {
-                  const prepared = yield* Effect.fromResult(prepareJevRequest(raw))
-                  const state = prepared.request.state
-                  const selected =
-                    typeof state === 'object' && state !== null && 'symbol' in state && state['symbol'] === 'AAPL'
-                  const response = yield* Effect.fromResult(
-                    decodeJevResponse(prepared.request, {
-                      model: prepared.request.model,
-                      answers: fixtureShortAnswers(prepared.request, selected),
-                      usage: { input_tokens: 200, output_tokens: 0 },
-                    }),
-                  )
-                  const completedAt = new Date(yield* Clock.currentTimeMillis).toISOString()
-                  return {
-                    requestHash: prepared.requestHash,
-                    responseHash: yield* Effect.fromResult(canonicalHashV1Result(response)),
-                    startedAt: completedAt,
-                    completedAt,
-                    response,
-                  }
-                }).pipe(Effect.orDie),
+              evaluate: shortEntryInferenceFixture,
             }),
           ),
           Effect.provide(TestClock.layer()),

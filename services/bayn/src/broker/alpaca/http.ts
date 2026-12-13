@@ -1,3 +1,5 @@
+import { promisify } from 'node:util'
+import { gunzip } from 'node:zlib'
 import { NodeHttpClient } from '@effect/platform-node'
 import * as Undici from '@effect/platform-node/Undici'
 import { Cause, Clock, Context, Effect, Layer, Redacted, Ref, Result, Schedule, Schema, Scope } from 'effect'
@@ -92,6 +94,23 @@ import {
   withBrokerTransportCoverage,
   withBrokerTransportDiagnostics,
 } from './transport-diagnostics'
+
+const decompress = promisify(gunzip)
+const maximumOrderPageBytes = 4 * 1024 * 1024
+
+// The Node dispatcher returns the compressed bytes. Hash and validate only the decoded broker document.
+const gzipOrderPage = (response: HttpClientResponse.HttpClientResponse) =>
+  response.arrayBuffer.pipe(
+    Effect.flatMap((body) =>
+      Effect.tryPromise({
+        try: async () => {
+          const bytes = await decompress(new Uint8Array(body), { maxOutputLength: maximumOrderPageBytes })
+          return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown
+        },
+        catch: () => ({ _tag: 'InvalidCompressedOrderHistory' as const }),
+      }),
+    ),
+  )
 
 const decodeResponseHeaders = HttpClientResponse.schemaHeaders(ResponseHeadersSchema, responseParseOptions)
 // Calendar discovery must leave time for the rest of the bounded recovery pass.
@@ -212,9 +231,11 @@ export const make = (connection: BrokerConnection) =>
               retryNotBefore: utcInstantFromEpochMillis(notBefore),
             })
         }
+        const nestedOrders = operation === 'orders' && url.searchParams.get('nested') === 'true'
         const request = HttpClientRequest.get(url, {
           acceptJson: true,
           headers: {
+            ...(nestedOrders ? { 'accept-encoding': 'gzip' } : {}),
             'APCA-API-KEY-ID': key,
             'APCA-API-SECRET-KEY': secret,
           },
@@ -245,7 +266,8 @@ export const make = (connection: BrokerConnection) =>
             }),
           ),
         )
-        const raw = yield* response.json.pipe(
+        const compressed = nestedOrders && response.headers['content-encoding']?.toLowerCase() === 'gzip'
+        const raw = yield* (compressed ? gzipOrderPage(response) : response.json).pipe(
           withObservedStage('bayn.alpaca.read.body', { dependency: 'alpaca', operation, diagnosticOnly: true }),
           Effect.mapError((cause) =>
             invalidResponse({
@@ -335,6 +357,7 @@ export const make = (connection: BrokerConnection) =>
         )
         yield* Effect.annotateCurrentSpan({
           'broker.operation': operation,
+          ...(nestedOrders ? { 'broker.order_page.gzip': compressed } : {}),
           'broker.request_id': evidence.requestId,
           'broker.status': evidence.status,
           'broker.content_hash': evidence.contentHash,

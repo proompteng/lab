@@ -74,6 +74,21 @@ resources and live updates require the server. A historical link alone never lau
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
   If the server stops, restart it in the workspace and choose **Retry preview**.
 
+### Use the right pane
+
+Click **+** to open a new tab alongside the preview. Search for a workspace file or enter a web address.
+Choose a result with the arrow keys and Enter. A local address opens in the private preview. A web address
+opens in the workspace's Chrome browser. Use its address bar and tabs as usual. The **…** menu opens the
+browser without entering a URL or checks for running apps again.
+
+- **Terminal** starts a shell in this workspace. Switching tabs keeps the session running.
+- **Side chat** starts a separate conversation with the same agent. Returning to the original tab preserves its draft.
+- **Page** edits a Markdown file. Preview it before saving to the workspace. Saving checks for changes on disk.
+- **Files** opens Finder in the pane with its own file tabs.
+
+Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the button beside
+the tabs. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
+
 ## Model and reasoning selection
 
 The chat defaults to `gpt-6.3-astra` with High reasoning. Its **Model** selector reads the signed-in guest's paginated
