@@ -449,6 +449,11 @@ export const acquireBrokerObservationRuntime = (
             Effect.flatMap(store, (value) => value.isSourceNotificationCovered(snapshotHash, eventId)),
             { signal },
           ),
+        isActivityEventCovered: (signal, snapshotHash, eventId, activityEvidence) =>
+          managed.runPromise(
+            Effect.flatMap(store, (value) => value.isActivityEventCovered(snapshotHash, eventId, activityEvidence)),
+            { signal },
+          ),
         isActivityHeartbeatCovered: (signal, snapshotHash, activityEvidence) =>
           managed.runPromise(
             Effect.flatMap(store, (value) => value.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
@@ -567,7 +572,7 @@ export const acquireBrokerObservationRuntime = (
               if (plan.config.alpaca.environment !== BrokerEnvironment.Sandbox) return undefined
               const accountId = plan.config.alpaca.expectedAccountId
               const retained = yield* readProtectionReleaseReference(accountId, cycleId, claimId)
-              if (retained !== undefined) return retained
+              if (retained !== undefined) return { proof: retained }
               const basis = yield* readProtectionReleaseBasis(accountId, cycleId)
               if (basis === undefined) return undefined
               const elapsed = (yield* Clock.currentTimeMillis) - Date.parse(basis.acceptedAt)
@@ -599,18 +604,22 @@ export const acquireBrokerObservationRuntime = (
                 protectionHttp.runPromiseExit(readback, { signal: readSignal }),
               ).pipe(Effect.timeoutOption(maximumReadMs))
               // Even a lost response is paid for by the durable reservation of all four requests.
-              yield* persistence.settleProtectionRead(claimId, Math.max(paidAtMs, yield* Ref.get(brokerBackoff)))
+              const nextPollNotBeforeMs = Math.ceil(Math.max(paidAtMs, yield* Ref.get(brokerBackoff)))
+              yield* persistence.settleProtectionRead(claimId, nextPollNotBeforeMs)
               if (
                 Option.isNone(observed) ||
                 Exit.isFailure(observed.value) ||
                 observed.value.value._tag !== 'VerifiedProtectionRelease'
               )
-                return undefined
+                return { nextPollNotBeforeMs }
               const proof = observed.value.value
               const proofId = yield* recordProtectionReleaseProof(basis, proof, config.maxAgeMs, claimId)
               return proofId === undefined
-                ? undefined
-                : { proofId, cycleId: basis.trigger.cycleId, checkedAt: proof.checkedAt }
+                ? { nextPollNotBeforeMs }
+                : {
+                    proof: { proofId, cycleId: basis.trigger.cycleId, checkedAt: proof.checkedAt },
+                    nextPollNotBeforeMs,
+                  }
             }).pipe(withObservedStage('bayn.broker.observation.protection-probe', { dependency: 'broker' })),
             { signal },
           ),
