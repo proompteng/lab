@@ -31,6 +31,8 @@ export const example = sample.extend({
     'copilot',
     'grok',
     'antigravity',
+    'cursor',
+    'gemini',
     'kiro',
     'opencode',
     'pi',

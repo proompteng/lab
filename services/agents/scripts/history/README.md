@@ -49,11 +49,15 @@ transcript, output and other tools. It marks outcomes without a reported exit co
   "lab-history": {
     "PostToolUse": [{
       "matcher": "^run_command$",
-      "hooks": [{"type": "command", "command": "\"$HOME/.local/bin/lab-history\" antigravity-hook", "timeout": 8}]
+      "hooks": [{"type": "command", "command": "\"$HOME/.local/bin/lab-history\" agent-hook", "timeout": 8}]
     }]
   }
 }
 ```
+
+The same `lab-history agent-hook` command accepts Cursor's `postToolUse` and `postToolUseFailure` events for
+`Shell` and Gemini CLI's `AfterTool` events for `run_shell_command`. Configure it once per event in
+`~/.cursor/hooks.json` and `~/.gemini/settings.json`. For search, register `lab-history mcp` as a stdio server.
 
 ## Verify
 
