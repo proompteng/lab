@@ -239,6 +239,9 @@ async function sha256Hex(value: string) {
 
 function guestActionAgentId(action: TengriAction) {
   switch (action.action) {
+    case 'get-app-publications':
+      return action.preview ? action.agentId : null
+    case 'unpublish-app':
     case 'create-agent':
     case 'delete-agent':
     case 'resume-agent':

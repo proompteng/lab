@@ -394,7 +394,7 @@ describe('codex app-server runner adapter', () => {
       })),
       logs: vi.fn(async () => `${logs}later diagnostic\n`),
     }
-    const { status: retained } = await observeJobRunner(kube, 'agents', 'job')
+    const { status: retained } = await observeJobRunner(kube, 'agents', 'job', 'Complete')
     expect(retained).toMatchObject({
       status: 'succeeded',
       telemetry: { state: 'finished', trajectory: { commandTotal: 0, commandFailed: 0, inferredTurns: 0 } },

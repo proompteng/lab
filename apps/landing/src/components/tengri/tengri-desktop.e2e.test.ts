@@ -1913,7 +1913,9 @@ test('sends a real agent turn and executes sleep, resume, and confirmed deletion
   await openSettingsPane(settings, 'About')
   await settings.getByRole('button', { name: 'Delete Agent' }).click()
   const deleteDialog = page.getByRole('alertdialog', { name: /Delete “Tengri”/ })
-  await expect(deleteDialog).toContainText('persistent workspace')
+  await expect(deleteDialog).toContainText(
+    'permanently deletes the workspace, including its files, chats and published apps',
+  )
   await page.keyboard.press('Meta+Space')
   await expect(page.getByRole('dialog', { name: 'Spotlight' })).toHaveCount(0)
   await expect(deleteDialog).toBeVisible()

@@ -12,22 +12,23 @@ use super::{
 // running guest without the preview MCP server. A registration may also point
 // to a content-addressed, self-contained HTML build. It cannot supply a URL,
 // a command to execute or an arbitrary workspace path.
-#[derive(serde::Deserialize)]
+#[derive(Debug, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Registration {
-    port: u32,
-    snapshot: Option<String>,
+pub(super) struct Registration {
+    pub(super) port: u16,
+    pub(super) snapshot: Option<String>,
+    pub(super) build: Option<String>,
     #[serde(default)]
     path: String,
 }
 
-fn registration(bytes: &[u8]) -> Option<(u16, String, Option<String>)> {
+fn registration(bytes: &[u8]) -> Option<Registration> {
     // The manifest can contain a JSON-escaped 4096-byte path.
     if bytes.len() > 4096 * 6 + 256 {
         return None;
     }
     let registration: Registration = serde_json::from_slice(bytes).ok()?;
-    let port = validate_preview_port(registration.port).ok()?;
+    let port = validate_preview_port(registration.port.into()).ok()?;
     let snapshot = registration
         .snapshot
         .filter(|hash| crate::guest::is_file_revision(hash));
@@ -38,7 +39,43 @@ fn registration(bytes: &[u8]) -> Option<(u16, String, Option<String>)> {
     {
         return None;
     }
-    Some((port, path, snapshot))
+    let build = registration
+        .build
+        .filter(|hash| crate::guest::is_file_revision(hash));
+    Some(Registration {
+        port,
+        path,
+        snapshot,
+        build,
+    })
+}
+
+pub(super) async fn read_registration(
+    guest: &GuestClient,
+    id: &str,
+) -> Result<Option<Registration>, Status> {
+    super::validate_codex_id(id)?;
+    let file = format!("/workspace/.tengri-previews/{id}.json");
+    match guest.read_file(&file).await {
+        Ok(entry) => {
+            let app = registration(&entry.content);
+            if let Some((revision, _)) = id.split_once('-')
+                && crate::guest::is_file_revision(revision)
+                && (revision != entry.revision
+                    || app
+                        .as_ref()
+                        .is_none_or(|app| id != format!("{revision}-{}", app.port)))
+            {
+                return Ok(None);
+            }
+            Ok(app)
+        }
+        Err(GuestError::Api {
+            status: StatusCode::NOT_FOUND,
+            ..
+        }) => Ok(None),
+        Err(error) => Err(map_guest_error(error)),
+    }
 }
 
 pub(crate) async fn find(
@@ -46,39 +83,35 @@ pub(crate) async fn find(
     registration_id: &str,
     include_dev_servers: bool,
 ) -> Result<PreviewApps, Status> {
-    if !registration_id.is_empty() {
-        let file = format!("/workspace/.tengri-previews/{registration_id}.json");
-        let registration = match guest.read_file(&file).await {
-            Ok(entry) => registration(&entry.content),
-            Err(GuestError::Api {
-                status: StatusCode::NOT_FOUND,
-                ..
-            }) => None,
-            Err(error) => return Err(map_guest_error(error)),
-        };
-        if let Some((port, path, snapshot)) = registration {
-            if serves_html(guest, port, &path).await? {
-                return Ok(PreviewApps {
-                    ports: vec![port.into()],
-                    path,
-                    snapshot: String::new(),
-                });
-            }
-            if let Some(hash) = snapshot {
-                match guest.stat_file(&snapshot_file(&hash)).await {
-                    Ok(_) => {
-                        return Ok(PreviewApps {
-                            ports: vec![port.into()],
-                            path,
-                            snapshot: hash,
-                        });
-                    }
-                    Err(GuestError::Api {
-                        status: StatusCode::NOT_FOUND,
-                        ..
-                    }) => {}
-                    Err(error) => return Err(map_guest_error(error)),
+    if !registration_id.is_empty()
+        && let Some(Registration {
+            port,
+            path,
+            snapshot,
+            ..
+        }) = read_registration(guest, registration_id).await?
+    {
+        if serves_html(guest, port, &path).await? {
+            return Ok(PreviewApps {
+                ports: vec![port.into()],
+                path,
+                snapshot: String::new(),
+            });
+        }
+        if let Some(hash) = snapshot {
+            match guest.stat_file(&snapshot_file(&hash)).await {
+                Ok(_) => {
+                    return Ok(PreviewApps {
+                        ports: vec![port.into()],
+                        path,
+                        snapshot: hash,
+                    });
                 }
+                Err(GuestError::Api {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => {}
+                Err(error) => return Err(map_guest_error(error)),
             }
         }
     }
@@ -154,17 +187,43 @@ mod tests {
     fn registration_requires_a_non_reserved_port_and_local_path() {
         assert_eq!(
             registration(br#"{"port":5173}"#),
-            Some((5173, "/".to_owned(), None))
+            Some(Registration {
+                port: 5173,
+                path: "/".into(),
+                snapshot: None,
+                build: None
+            })
         );
         let hash = "e".repeat(64);
+        let prepared = format!(r#"{{"port":5173,"build":"{hash}"}}"#);
+        assert_eq!(
+            registration(prepared.as_bytes()).unwrap().build,
+            Some(hash.clone())
+        );
+        assert!(
+            registration(br#"{"port":5173,"build":"../private"}"#)
+                .unwrap()
+                .build
+                .is_none()
+        );
         let registered = format!(r#"{{"port":5173,"snapshot":"{hash}"}}"#);
         assert_eq!(
             registration(registered.as_bytes()),
-            Some((5173, "/".to_owned(), Some(hash)))
+            Some(Registration {
+                port: 5173,
+                path: "/".into(),
+                snapshot: Some(hash),
+                build: None
+            })
         );
         assert_eq!(
             registration(br#"{"port":5173,"snapshot":"../secret"}"#),
-            Some((5173, "/".to_owned(), None))
+            Some(Registration {
+                port: 5173,
+                path: "/".into(),
+                snapshot: None,
+                build: None
+            })
         );
         for port in [0, 80, 8080, 8443, 13337, 13338, 13339, 65536] {
             assert_eq!(
@@ -174,7 +233,12 @@ mod tests {
         }
         assert_eq!(
             registration(br#"{"port":5173,"path":"/menu/hot"}"#),
-            Some((5173, "/menu/hot".to_owned(), None))
+            Some(Registration {
+                port: 5173,
+                path: "/menu/hot".into(),
+                snapshot: None,
+                build: None
+            })
         );
         for input in [
             r#"{"port":5173,"path":"/api?secret"}"#,

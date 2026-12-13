@@ -540,6 +540,24 @@ export const acquireBrokerObservationRuntime = (
           const poll = Effect.gen(function* () {
             // The durable claim must precede HTTP and remain outside completed-work error recovery.
             const persistence = yield* store
+            // A new PAPER feed can confirm an already complete cursor after ownership changes. Give it
+            // one heartbeat before spending quota on full fill history. Never hold a claim while waiting.
+            if (reservation.handoff === true && sandboxActivity !== undefined) {
+              const started = yield* Clock.currentTimeMillis
+              const deadline = started + Math.min(15_000, Math.floor(plan.config.operationTimeoutMs / 2))
+              while (yield* persistence.activityHandoffPending) {
+                const now = yield* Clock.currentTimeMillis
+                if (now < started)
+                  return yield* observationUnavailable('Broker clock regressed during activity handoff')
+                const remaining = deadline - now
+                if (remaining <= 0) break
+                yield* Effect.sleep(Math.min(1_000, remaining))
+              }
+              yield* Effect.annotateCurrentSpan(
+                'broker.activity_handoff_wait_ms',
+                (yield* Clock.currentTimeMillis) - started,
+              )
+            }
             const requestedAtMs = yield* Clock.currentTimeMillis
             const captureStartDeadlineMs = requestedAtMs + plan.config.operationTimeoutMs
             const interruptedNotBeforeMs =
