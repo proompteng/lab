@@ -81,7 +81,7 @@ jobs:
           if [[ "${LAKE_CACHE_HIT}" != 'true' ]]; then
             lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
           fi
-          bun run --filter @proompteng/bayn verify:formal
+          bun ../tools/formal/orchestrate-lean.ts verify:formal
       - name: Verify committed visual stage claims and inference handoffs against Lean
         env:
           BAYN_FORMAL_EXECUTABLE: ${{ github.workspace }}/services/bayn/formal/.lake/build/bin/bayn-model
@@ -91,7 +91,9 @@ jobs:
           set -euo pipefail
           docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
             -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
-          bun test --timeout=15000 services/bayn/src/db/entry-inference-postgres.integration.test.ts --test-name-pattern "conform to Lean"
+          bun services/bayn/tools/formal/orchestrate-lean.ts postgres-shards \
+            --file services/bayn/src/db/entry-inference-postgres.integration.test.ts \
+            --test-name-pattern "conform to Lean"
       - name: Verify decision admission commitment against Lean and PostgreSQL
         env:
           BAYN_FORMAL_EXECUTABLE: ${{ github.workspace }}/services/bayn/formal/.lake/build/bin/bayn-model

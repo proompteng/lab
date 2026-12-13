@@ -48,13 +48,13 @@ import {
 
 import { quantityFromNumber } from './quantity'
 import { makeStrategyProtocolHashResult } from './contracts'
-import { defaultFreePlanAlphaGatePolicy } from './jev/alpha-gates'
+import { defaultMinimumShortBidDepthCoverageBps } from './jev/alpha-gates'
 import { JevEntryExclusion } from './jev/batch'
 import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './jev/decision'
 import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './jev/entry-sizing'
 import { jevEntryPriceAllowances, jevMaximumEntryAskMicros } from './jev/entry-economics'
 import {
-  decodeJevProtocol,
+  decodeChartJevProtocol,
   defaultJevProtocolDocument,
   jevDocumentsByVersion,
   retainedJevProtocolV38Document,
@@ -1583,7 +1583,7 @@ const jevEntryEvidenceIssues = (
             precision: observation.protocol.executionModel.precision,
             ...(isIntradayAlphaTarget(target) ? { ignoreDisplayedBidSize: true } : {}),
             ...(hasShortBidDepthGateProtocol(observation.protocol) && !isIntradayAlphaTarget(target)
-              ? { minimumBidDepthCoverageBps: defaultFreePlanAlphaGatePolicy.minimumShortBidDepthCoverageBps }
+              ? { minimumBidDepthCoverageBps: defaultMinimumShortBidDepthCoverageBps }
               : {}),
             ...(useRiskParity ? { sizingMode: equityRiskParityMode(observation.protocol) } : {}),
           }),
@@ -2761,7 +2761,7 @@ export const decodeRegisteredJevExecutionDecisionDocument = (
   expectedProtocol: JevProtocol,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> =>
   Result.gen(function* () {
-    const protocol = yield* Result.mapError(decodeJevProtocol(expectedProtocol), (cause) =>
+    const protocol = yield* Result.mapError(decodeChartJevProtocol(expectedProtocol), (cause) =>
       decodeDocumentFailure('contract', 'registered Jev protocol is invalid', cause),
     )
     const schema = ExecutionDecisionDocumentBaseSchema.check(

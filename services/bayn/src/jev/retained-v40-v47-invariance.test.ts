@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
 import { makeStrategyProtocolHashResult } from '../contracts'
-import { canonicalHashV1Result } from '../hash'
+import { canonicalHashV1Result, sha256 } from '../hash'
 import { decideJevEntry, JevEntryTargetSchema } from './decision'
 import { nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { decodeJevProtocol, jevBehaviorHash, jevDocumentsByVersion } from './protocol'
@@ -60,36 +60,45 @@ const baselines = [
     long: '2d1b0bf25a5988d4fcb2fe630dc571d6c31185928f3e9a996f5a74e04efeb547',
     short: '8e3e44f1aab42161fed15d5c64874610d620a5d3b324f38b53f8fd3c9c90bfbc',
   },
+  // v47 and the full serialized bundle were captured on 9ddd3e6338 before registering v48.
+  {
+    version: 'bayn.jev.protocol.v47',
+    parameterHash: 'd5b2f4be0b8fe985395b3921412d8550fc0ded9f799dae58a58e03909a69ce3c',
+    protocolHash: '97a75374f8c33e8f88b69c4cec89a3e1d2dbb046d4cb6f653c7b09da66e9a8b6',
+    long: 'ae005543ae3d78703754230bd75bf9430d102b6f6b4743b1bbd91c4bd82c15b1',
+    short: 'f61b469c484820608e3d9678fb18ebb43500b848f0127c1ec51807af6c26d859',
+  },
 ] as const
 
 const hash = (value: unknown) => Result.getOrThrow(canonicalHashV1Result(value))
 const replayHash = (value: unknown) =>
   hash(Schema.decodeUnknownSync(JevEntryTargetSchema)(JSON.parse(JSON.stringify(value))))
 
-for (const expected of baselines)
-  test(
-    expected.version + ' preserves its compiled identity and complete replay targets',
-    () => {
-      const protocol = Result.getOrThrow(decodeJevProtocol(jevDocumentsByVersion[expected.version]))
-      const parameterHash = hash(protocol)
-      expect(parameterHash).toBe(expected.parameterHash)
-      expect(jevBehaviorHash).toBe('76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67')
-      expect(
-        Result.getOrThrow(
-          makeStrategyProtocolHashResult({
-            name: 'jev',
-            behaviorHash: jevBehaviorHash,
-            parameterHash,
-            parameterSchemaVersion: protocol.schemaVersion,
-          }),
-        ),
-      ).toBe(expected.protocolHash)
-      const long = nativeJevFixture(undefined, undefined, undefined, protocol)
-      expect(replayHash(Result.getOrThrow(decideJevEntry(nativeJevDecisionEvidence(long))))).toBe(expected.long)
-      if (expected.short !== null)
-        expect(replayHash(Result.getOrThrow(shortNativeEntryFixture(undefined, protocol)).decision)).toBe(
-          expected.short,
-        )
-    },
-    30_000,
-  )
+test('v40 through v47 retain their compiled identities and all fifteen complete target documents byte for byte', () => {
+  const receipts = baselines.map((expected) => {
+    const protocol = Result.getOrThrow(decodeJevProtocol(jevDocumentsByVersion[expected.version]))
+    const parameterHash = hash(protocol)
+    expect(parameterHash).toBe(expected.parameterHash)
+    expect(jevBehaviorHash).toBe('76f0e134e622ada19cb1b087d83da60b54a36d33c86c6c0eee2642ee3fbd3e67')
+    expect(
+      Result.getOrThrow(
+        makeStrategyProtocolHashResult({
+          name: 'jev',
+          behaviorHash: jevBehaviorHash,
+          parameterHash,
+          parameterSchemaVersion: protocol.schemaVersion,
+        }),
+      ),
+    ).toBe(expected.protocolHash)
+    const fixture = nativeJevFixture(undefined, undefined, undefined, protocol)
+    const long = Result.getOrThrow(decideJevEntry(nativeJevDecisionEvidence(fixture)))
+    expect(replayHash(long)).toBe(expected.long)
+    const short =
+      expected.short === null ? null : Result.getOrThrow(shortNativeEntryFixture(undefined, protocol)).decision
+    expect(short === null ? null : replayHash(short)).toBe(expected.short)
+    return { protocol, long, short }
+  })
+  const serialized = JSON.stringify(receipts)
+  expect(Buffer.byteLength(serialized)).toBe(10_089_568)
+  expect(sha256(serialized)).toBe('ff4839b9d7699c34630ffd5ef75a5b9fd7a0370a9a26ff626e97ce839ae77a5a')
+}, 30_000)

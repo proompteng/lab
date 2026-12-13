@@ -33,6 +33,15 @@ import {
 } from '../../swarm/schema'
 
 import { asRecord, asString, readNested } from '../primitives'
+import {
+  WORKSPACE_UID,
+  RESTATE_INVOCATION,
+  durableJobPolicy,
+  prepareDurableJob,
+  sendExecution,
+  durableJobReference,
+  validateExecutionConfig,
+} from '../durable-agent-run/launch'
 import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
 import type { createKubernetesClient } from '../kube-types'
 import { isGitHubCloneBaseUrl, LAB_REPOSITORY, SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../../workspace-cache'
@@ -699,6 +708,21 @@ const buildAgyCliAdapterForRunner = (
       ? renderOptionalString(agy.settings, context)
       : (asRecord(agy.settings) ?? undefined)
   const prompt = resolveCodexPrompt(agy, runSpec, context)
+  if (agy.adcAuth !== undefined && typeof agy.adcAuth !== 'boolean') {
+    throw new Error('agy-cli adapter adcAuth must be a boolean')
+  }
+  const adcAuth = agy.adcAuth === true
+  const quotaProject = renderOptionalString(agy.quotaProject, context)
+  const credentialsEnvVar = renderOptionalString(agy.credentialsEnvVar, context)
+  if (agy.quotaProject !== undefined && !quotaProject?.trim()) {
+    throw new Error('agy-cli adapter quotaProject must be a non-empty string when provided')
+  }
+  if (agy.credentialsEnvVar !== undefined && !credentialsEnvVar?.trim()) {
+    throw new Error('agy-cli adapter credentialsEnvVar must be a non-empty string when provided')
+  }
+  if (!adcAuth && (quotaProject !== undefined || credentialsEnvVar !== undefined)) {
+    throw new Error('agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true')
+  }
 
   return {
     type: 'agy-cli',
@@ -717,10 +741,12 @@ const buildAgyCliAdapterForRunner = (
       prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
-      adcAuth: copyBoolean(agy.adcAuth) ?? true,
-      quotaProject: renderOptionalString(agy.quotaProject, context),
-      location: renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION,
-      credentialsEnvVar: renderOptionalString(agy.credentialsEnvVar, context),
+      adcAuth,
+      quotaProject,
+      location: adcAuth
+        ? (renderOptionalString(agy.location, context) ?? DEFAULT_AGY_CLI_LOCATION)
+        : renderOptionalString(agy.location, context),
+      credentialsEnvVar,
       threadId: renderOptionalString(agy.threadId, context),
     }),
   }
@@ -852,6 +878,7 @@ const getExistingAgentRunJobRef = async (
   namespace: string,
   agentRun: Record<string, unknown>,
   runtimeType: 'job' | 'workflow',
+  durable = false,
 ) => {
   const existing = await kube.get('job', jobName, namespace)
   if (!existing) return null
@@ -860,7 +887,15 @@ const getExistingAgentRunJobRef = async (
     throw new Error(`job ${namespace}/${jobName} already exists but is not owned by this AgentRun`)
   }
 
-  return buildRuntimeRef(runtimeType, jobName, namespace, { uid: asString(readNested(existing, ['metadata', 'uid'])) })
+  const durableRef = durableJobReference(existing)
+  if (durable && (!durableRef.restateInvocationId || !durableRef.workspaceUid)) {
+    throw new Error(`job ${namespace}/${jobName} is missing Restate durable execution metadata`)
+  }
+
+  return buildRuntimeRef(runtimeType, jobName, namespace, {
+    uid: asString(readNested(existing, ['metadata', 'uid'])),
+    ...durableRef,
+  })
 }
 
 const isKubeNotFoundMessage = (error: unknown) => {
@@ -1171,8 +1206,19 @@ export const submitJobRun = async (
   const metadata = asRecord(agentRun.metadata) ?? {}
   const runName = asString(metadata.name) ?? 'agentrun'
   const runUid = asString(metadata.uid)
+  const rawWorkflowSteps = readNested(agentRun, ['spec', 'workflow', 'steps'])
+  const durable = validateExecutionConfig({
+    runtimeType,
+    runtimeConfig,
+    hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
+    isSwarm: Boolean(swarm),
+    nameSuffix: options.nameSuffix,
+  })
+  if (durable && (!process.env.AGENTS_RESTATE_INGRESS_URL?.trim() || !runUid)) {
+    throw new Error('Restate execution requires a configured ingress and an assigned AgentRun UID')
+  }
   const jobName = makeName(runName, options.nameSuffix ?? 'job')
-  const existingJobRef = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType)
+  const existingJobRef = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType, durable)
 
   const agentName = asString(readNested(agent, ['metadata', 'name']))
   const implName = asString(readNested(agentRun, ['spec', 'implementationSpecRef', 'name']))
@@ -1623,6 +1669,9 @@ export const submitJobRun = async (
       : []),
   ]
 
+  const mounts = [...volumeMounts, ...configVolumeMounts]
+  const workspace = durable ? await prepareDurableJob(kube, agentRun, { mounts, volumes, env: containerEnv }) : null
+
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
     ...(automountServiceAccountToken === undefined ? {} : { automountServiceAccountToken }),
@@ -1636,7 +1685,7 @@ export const submitJobRun = async (
         env: usesNvidiaGpu ? ensureNvidiaGpuLibraryPath(containerEnv) : containerEnv,
         envFrom: envFrom.length > 0 ? envFrom : undefined,
         resources,
-        volumeMounts: [...volumeMounts, ...configVolumeMounts],
+        volumeMounts: mounts,
         terminationMessagePath: '/workspace/.agent/status.json',
         terminationMessagePolicy: 'File',
       },
@@ -1673,6 +1722,7 @@ export const submitJobRun = async (
   }
 
   const acceptanceSpecHash = asString(options.specHash) ?? hashAgentRunImmutableSpec(agentRun)
+  const invocation = workspace ? await sendExecution(agentRun) : null
   const jobResource = {
     apiVersion: 'batch/v1',
     kind: 'Job',
@@ -1682,6 +1732,7 @@ export const submitJobRun = async (
       labels: mergedLabels,
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
+        ...(workspace && invocation ? { [WORKSPACE_UID]: workspace.uid, [RESTATE_INVOCATION]: invocation } : {}),
         ...(memoryReadOnly ? { [MEMORY_ACCESS_ANNOTATION]: 'read-only' } : {}),
       },
       ...(runUid
@@ -1698,7 +1749,7 @@ export const submitJobRun = async (
         : {}),
     },
     spec: {
-      backoffLimit,
+      ...(durable ? durableJobPolicy : { backoffLimit }),
       ...(activeDeadlineSeconds === undefined ? {} : { activeDeadlineSeconds }),
       template: {
         metadata: {
@@ -1711,12 +1762,18 @@ export const submitJobRun = async (
 
   let applied: Record<string, unknown>
   try {
-    applied = await kube.apply(jobResource)
+    // Never re-apply suspend=true to a Job already released by Restate.
+    applied = durable
+      ? await kube.createManifest(JSON.stringify(jobResource), namespace)
+      : await kube.apply(jobResource)
   } catch (error) {
     // The API server may have created the Job even if the request failed locally.
-    const recovered = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType)
+    const recovered = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType, durable)
     if (recovered) return recovered
     throw error
   }
-  return buildRuntimeRef(runtimeType, jobName, namespace, { uid: asString(readNested(applied, ['metadata', 'uid'])) })
+  return buildRuntimeRef(runtimeType, jobName, namespace, {
+    uid: asString(readNested(applied, ['metadata', 'uid'])),
+    ...durableJobReference(applied),
+  })
 }

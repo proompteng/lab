@@ -7,6 +7,7 @@ import {
 } from '../../../execution/breakeven-ratchet'
 import { v45CandidateHold45Breakeven30Policy } from '../../../jev/profitability-policy'
 import type { ScreenedCandidate } from './entry-evidence'
+import { intradayJevPolicy } from '../jev/questions'
 import type { IntradayDecision } from '../jev/jev-decision-improver'
 import { canReserve, iexStreams, validIexStreams, type IexStreams } from './streams'
 import {
@@ -15,22 +16,30 @@ import {
   volatilityMultiplier,
   type SleeveReturn,
 } from '../../intraday-alpha/portfolio-allocator'
-import { priorSessions, sleeves } from '../model'
+import { intradayLimits, intradayRisk, priorSessions, sleeves } from '../model'
 
 const equal = sleeves.map(() => 1 / sleeves.length)
 
 const covariance40 = (window: readonly SleeveReturn[]) => {
   const centered = sleeves.map((_, i) => {
     const lane = window.map((row) => row.returns[i] ?? NaN)
-    const mean = lane.reduce((s, x) => s + x, 0) / 40
+    const mean = lane.reduce((s, x) => s + x, 0) / intradayRisk.lookback
     return lane.map((x) => x - mean)
   })
   return centered.map((a, i) =>
-    centered.map((b, j) => (a.reduce((s, x, k) => s + x * b[k]!, 0) / 39) * (i === j ? 1 : 0.5)),
+    centered.map(
+      (b, j) =>
+        (a.reduce((s, x, k) => s + x * b[k]!, 0) / (intradayRisk.lookback - 1)) *
+        (i === j ? 1 : intradayRisk.offDiagonalMultiplier),
+    ),
   )
 }
 
-export const intradaySleeveRisk = (history: readonly SleeveReturn[], session: string, lookback: 14 | 40 = 40) => {
+export const intradaySleeveRisk = (
+  history: readonly SleeveReturn[],
+  session: string,
+  lookback: 14 | 40 = intradayRisk.lookback,
+) => {
   const prior = priorSessions(history, session, lookback)
   const complete =
     prior.length === lookback &&
@@ -41,14 +50,14 @@ export const intradaySleeveRisk = (history: readonly SleeveReturn[], session: st
       ? trailingSleeveRisk(prior, session, sleeves.length).covariance.map((row) => row.map((value) => value ?? 0))
       : covariance40(prior)
   const neutral = !complete || covariance.some((row, i) => !(row[i]! > 0))
-  const multipliers = sleeveRiskMultipliers(equal, covariance, 'inverse-vol')
+  const multipliers = sleeveRiskMultipliers(equal, covariance, intradayRisk.allocation)
   const weights = equal.map((weight, i) => weight * multipliers[i]!)
   const variance = covariance.reduce(
     (sum, row, i) => sum + weights[i]! * row.reduce((s, x, j) => s + x * weights[j]!, 0),
     0,
   )
-  const annualForecast = Math.sqrt(Math.max(0, variance * 252))
-  const scale = volatilityMultiplier(0.1, complete ? annualForecast : null)
+  const annualForecast = Math.sqrt(Math.max(0, variance * intradayRisk.annualSessions))
+  const scale = volatilityMultiplier(intradayRisk.annualVolatilityTarget, complete ? annualForecast : null)
   return { session, lookback, covariance, neutral, annualForecast, scale, weights: weights.map((w) => w * scale) }
 }
 
@@ -58,7 +67,7 @@ export interface IntradayAccount {
   /** Every held and working leg at absolute marked/worst funded weight, rounded up. */
   readonly exposure: readonly { readonly symbol: string; readonly weightBps: number }[]
   readonly reservedSymbols: readonly string[]
-  readonly streams: readonly IexStreams[]
+  readonly streams: readonly (IexStreams | null)[]
   readonly grossCapBps: number
   readonly availableSlots: number
 }
@@ -69,19 +78,23 @@ export interface IntradayAllocation {
   readonly qqqWeightBps: number
 }
 
-const perNameBps = 2_000
+const { perNameBps } = intradayLimits
 const scaleDown = (bps: number, multiplier: number) => Number((BigInt(bps) * BigInt(multiplier)) / 10_000n)
 
 const fundingBook = (risk: ReturnType<typeof intradaySleeveRisk>, account: IntradayAccount) => {
   if (
     risk.session !== account.session ||
+    risk.weights.length !== sleeves.length ||
+    !risk.weights.every((w) => Number.isFinite(w) && w >= 0) ||
     !Number.isInteger(account.decisionMinute) ||
     account.decisionMinute < 0 ||
     account.decisionMinute >= 390 ||
-    !account.streams.slice(0, account.decisionMinute + 1).every(validIexStreams) ||
+    !account.streams
+      .slice(0, account.decisionMinute + 1)
+      .every((stream) => stream === null || validIexStreams(stream)) ||
     !Number.isInteger(account.grossCapBps) ||
     account.grossCapBps < 0 ||
-    account.grossCapBps > 20_000 ||
+    account.grossCapBps > intradayLimits.grossCapBps ||
     !Number.isSafeInteger(account.availableSlots) ||
     account.availableSlots < 0
   )
@@ -101,14 +114,18 @@ const fundingBook = (risk: ReturnType<typeof intradaySleeveRisk>, account: Intra
   const weight = (c: ScreenedCandidate, jevMultiplierBps: number) => {
     if (
       !Number.isInteger(jevMultiplierBps) ||
-      jevMultiplierBps < 5_000 ||
-      jevMultiplierBps > 12_500 ||
+      jevMultiplierBps < intradayJevPolicy.minMultiplierBps ||
+      jevMultiplierBps > intradayJevPolicy.maxMultiplierBps ||
       !Number.isInteger(c.spyMultiplierBps) ||
       c.spyMultiplierBps < 5_000 ||
       c.spyMultiplierBps > 10_000
     )
       throw new RangeError('Invalid entry multiplier')
+    const lane = sleeves.indexOf(c.sleeve)
     if (
+      lane < 0 ||
+      !Number.isFinite(c.nativeWeight) ||
+      c.nativeWeight <= 0 ||
       c.session !== account.session ||
       c.decisionMinute !== account.decisionMinute ||
       c.entryMinute >= c.exitByMinute ||
@@ -123,7 +140,7 @@ const fundingBook = (risk: ReturnType<typeof intradaySleeveRisk>, account: Intra
       Math.floor((account.grossCapBps - grossBps) / (hedge ? 2 : 1)),
     )
     if (headroom <= 0) return 0
-    const baseline = Math.min(headroom, Math.floor(c.nativeWeight * risk.weights[sleeves.indexOf(c.sleeve)]! * 10_000))
+    const baseline = Math.min(headroom, Math.floor(c.nativeWeight * risk.weights[lane]! * 10_000))
     const tilted = Math.min(headroom, scaleDown(baseline, jevMultiplierBps))
     return scaleDown(tilted, c.spyMultiplierBps)
   }
@@ -146,7 +163,17 @@ export const allocateIntradayPortfolio = (
   account: IntradayAccount,
 ) => {
   const book = fundingBook(risk, account)
+  if (
+    new Set(decisions.map((decision) => decision.candidate.slot)).size !== decisions.length ||
+    !decisions.every(
+      (decision) =>
+        Number.isFinite(decision.compositePriority) &&
+        (decision.verdict !== 'neutral' || decision.jevMultiplierBps === 10_000),
+    )
+  )
+    throw new RangeError('Invalid or duplicate intraday decisions')
   const entries: IntradayAllocation[] = []
+  const sides = new Map<string, 'LONG' | 'SHORT'>()
   const priority = decisions.toSorted(
     (a, b) => b.compositePriority - a.compositePriority || a.candidate.slot - b.candidate.slot,
   )
@@ -154,11 +181,21 @@ export const allocateIntradayPortfolio = (
     if (entries.length === account.availableSlots) break
     const { candidate: c, verdict, jevMultiplierBps } = decision
     if (verdict === 'veto' || verdict === 'abstain') continue
+    if (verdict !== 'admit' && verdict !== 'neutral') throw new RangeError('Invalid intraday decision verdict')
+    const hedge = c.qqqIntentShares !== 0
+    if (
+      (sides.get(c.symbol) !== undefined && sides.get(c.symbol) !== c.side) ||
+      (hedge && sides.get('QQQ') !== undefined && sides.get('QQQ') !== 'SHORT')
+    )
+      continue
     const weightBps = book.weight(c, jevMultiplierBps)
     if (weightBps <= 0) continue
-    const hedge = c.qqqIntentShares !== 0
     book.add(c.symbol, weightBps)
-    if (hedge) book.add('QQQ', weightBps)
+    sides.set(c.symbol, c.side)
+    if (hedge) {
+      book.add('QQQ', weightBps)
+      sides.set('QQQ', 'SHORT')
+    }
     entries.push({ decision, weightBps, qqqWeightBps: hedge ? -weightBps : 0 })
   }
   return { entries, ...book.snapshot() }

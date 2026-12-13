@@ -13,10 +13,10 @@ import { JevFailure } from '@/src/jev/contract'
 import { prepareEntryInferenceInput } from '@/src/jev/entry-inference-input'
 import { JevResolutionStatus, makeJevResolution } from '@/src/jev/resolution'
 import {
-  entryCompletionFixture as retainedCompletionFixture,
-  entryEvaluationRequestFixture as retainedRequestFixture,
-  makeFundedEvaluationReceipt,
-} from '@/src/jev/funded-entry.test-support'
+  fundedEntryCompletionFixture as retainedCompletionFixture,
+  fundedEntryRequestFixture as retainedRequestFixture,
+  makeSequentialEvaluationReceipt as makeFundedEvaluationReceipt,
+} from '@/src/jev/retained-sequential-entry.test-support'
 import { verifyEntryFeasibility } from '@/tools/research/execution/verify-entry-feasibility'
 
 const stagedRow = (symbol: string) => {
