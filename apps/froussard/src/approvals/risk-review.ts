@@ -25,7 +25,8 @@ interface Receipt {
   risk: Risk
   filesWithoutText: number
   findings: number
-  reviewId: number
+  commentId?: number
+  reviewId?: number
 }
 
 type ReviewContext = restate.ObjectContext<{ receipt: Receipt }>
@@ -97,31 +98,32 @@ export const makeRiskReviewer = (
         if (!target) return { status: 'skipped' }
         const cached = await ctx.get('receipt')
         if (cached?.policy === policy && sameTarget(target, cached.target)) return { status: 'reviewed', ...cached }
+        if (cached !== null) ctx.clear('receipt')
         const report = await assess(ctx, github, endpoint, command, target)
-        const reviewId = await ctx.run(
-          'Publish advisory GitHub review',
+        const commentId = await ctx.run(
+          'Publish advisory GitHub comment',
           () => publishReview(github, command, target, report),
           { maxRetryAttempts: 5, initialRetryInterval: 1500 },
         )
-        if (reviewId === null) return { status: 'skipped' }
+        if (commentId === null) return { status: 'skipped' }
         const meta = {
           repository: command.repositoryFullName,
           pullNumber: command.pullNumber,
           ...target,
           policy,
-          reviewId,
+          commentId,
         }
         if (report.status === 'unavailable') {
           logger.warn({ ...meta, reason: report.reason }, 'Advisory review incomplete')
-          return { ...report, reviewId }
+          return { ...report, commentId }
         }
-        const receipt = {
+        const receipt: Receipt = {
           target,
           policy,
           risk: report.risk,
           findings: report.findings.length,
           filesWithoutText: report.noTextDiff.length,
-          reviewId,
+          commentId,
         }
         ctx.set('receipt', receipt)
         logger.info(
