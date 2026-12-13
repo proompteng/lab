@@ -237,7 +237,7 @@ export const jevEntryQuoteExclusion = (
   })
 
 /**
- * Opt-in free-plan IEX trade-anchored quote screening used when `pricingMode.mode === 'trade-anchored'`.
+ * Free-plan IEX trade-anchored quote screening used on v46/v47 equity protocols.
  * Recovers wide IEX spreads up to `policy.maximumDisplayedIexSpreadBps` (50 bps) when a fresh executed
  * trade sits inside `[bid, ask]` and agrees with the completed 1m bar close within `maximumTradeToBarCloseDriftBps`.
  */

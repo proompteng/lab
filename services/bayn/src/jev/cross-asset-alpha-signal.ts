@@ -115,7 +115,7 @@ export type CrossAssetLeadLagPolicy = typeof CrossAssetLeadLagPolicySchema.Type
  *     MaxDD $265.78 -> $224.31, PBO_Sh = 0.214 (0.111 REALIZED); v46-H (15mCD+BE30): Net +$1,469.52 ->
  *     +$1,581.24, Sharpe +22.55 -> +26.81, PBO_Sh = 0.119.
  */
-export const neutralFallbackCrossAssetLeadLagPolicy: CrossAssetLeadLagPolicy = Object.freeze({
+export const defaultCrossAssetLeadLagPolicy: CrossAssetLeadLagPolicy = Object.freeze({
   schemaVersion: 'bayn.jev-cross-asset-lead-lag-policy.v1',
   benchmarkSymbol: 'SPY',
   barDurationMs: 60_000,
@@ -125,6 +125,16 @@ export const neutralFallbackCrossAssetLeadLagPolicy: CrossAssetLeadLagPolicy = O
   headwindDeadbandBps: 5,
   headwindFullDampenBps: 15,
   minPositionMultiplierBps: 5_000,
+  missingBenchmarkBehavior: CrossAssetMissingBenchmarkBehavior.FailClosed,
+})
+
+/**
+ * Explicit opt-in live-resilience preset: identical SPY 5-minute headwind dampener parameters, but
+ * degrades to neutral 1.00x sizing (`NEUTRAL_BENCHMARK_UNAVAILABLE`) instead of rejecting candidate
+ * execution if the benchmark bar stream temporarily gaps or lags beyond `maxBenchmarkBarAgeMs`.
+ */
+export const neutralFallbackCrossAssetLeadLagPolicy: CrossAssetLeadLagPolicy = Object.freeze({
+  ...defaultCrossAssetLeadLagPolicy,
   missingBenchmarkBehavior: CrossAssetMissingBenchmarkBehavior.NeutralPassthrough,
 })
 
@@ -164,9 +174,9 @@ export const evaluateCrossAssetHeadwindMultiplier = (input: {
   readonly headwindFullDampenBps?: number
   readonly minPositionMultiplierBps?: number
 }): CrossAssetHeadwindMultiplierEvaluation => {
-  const deadbandBps = input.headwindDeadbandBps ?? neutralFallbackCrossAssetLeadLagPolicy.headwindDeadbandBps
-  const fullDampenBps = input.headwindFullDampenBps ?? neutralFallbackCrossAssetLeadLagPolicy.headwindFullDampenBps
-  const minMultBps = input.minPositionMultiplierBps ?? neutralFallbackCrossAssetLeadLagPolicy.minPositionMultiplierBps
+  const deadbandBps = input.headwindDeadbandBps ?? defaultCrossAssetLeadLagPolicy.headwindDeadbandBps
+  const fullDampenBps = input.headwindFullDampenBps ?? defaultCrossAssetLeadLagPolicy.headwindFullDampenBps
+  const minMultBps = input.minPositionMultiplierBps ?? defaultCrossAssetLeadLagPolicy.minPositionMultiplierBps
 
   if (
     !isValidSafeIntInRange(deadbandBps, 0, MAX_HEADWIND_BPS) ||
@@ -181,9 +191,9 @@ export const evaluateCrossAssetHeadwindMultiplier = (input: {
       multiplierBps: MAX_MULTIPLIER_BPS,
       signedBenchmarkReturnBpsTrunc: null,
       adverseHeadwindBpsFloor: null,
-      headwindDeadbandBps: neutralFallbackCrossAssetLeadLagPolicy.headwindDeadbandBps,
-      headwindFullDampenBps: neutralFallbackCrossAssetLeadLagPolicy.headwindFullDampenBps,
-      minPositionMultiplierBps: neutralFallbackCrossAssetLeadLagPolicy.minPositionMultiplierBps,
+      headwindDeadbandBps: defaultCrossAssetLeadLagPolicy.headwindDeadbandBps,
+      headwindFullDampenBps: defaultCrossAssetLeadLagPolicy.headwindFullDampenBps,
+      minPositionMultiplierBps: defaultCrossAssetLeadLagPolicy.minPositionMultiplierBps,
     }
   }
 

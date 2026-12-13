@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { Result, Schema } from 'effect'
 import fc from 'fast-check'
 
+import { canonicalHashV1Result } from '../hash'
 import { quantityScale } from '../quantity'
 import { strictParseOptions } from '../schemas'
 import {
@@ -13,6 +14,7 @@ import {
   CrossAssetLeadLagStatus,
   CrossAssetMissingBenchmarkBehavior,
   applyCrossAssetPositionMultiplier,
+  defaultCrossAssetLeadLagPolicy,
   evaluateCrossAssetHeadwindMultiplier,
   isMissingBenchmarkAvailabilityReason,
   neutralFallbackCrossAssetLeadLagPolicy,
@@ -22,18 +24,24 @@ import {
 const decodePolicy = Schema.decodeUnknownResult(CrossAssetLeadLagPolicySchema, strictParseOptions)
 
 describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)', () => {
-  it('validates the neutral-fallback policy and rejects malformed policies', () => {
-    const decoded = Result.getOrThrow(decodePolicy(neutralFallbackCrossAssetLeadLagPolicy))
-    expect(decoded).toEqual(neutralFallbackCrossAssetLeadLagPolicy)
-    expect(decoded.missingBenchmarkBehavior).toBe(CrossAssetMissingBenchmarkBehavior.NeutralPassthrough)
+  it('validates default fail-closed and neutral-fallback presets and rejects malformed policies', () => {
+    const decodedDefault = Result.getOrThrow(decodePolicy(defaultCrossAssetLeadLagPolicy))
+    const decodedFallback = Result.getOrThrow(decodePolicy(neutralFallbackCrossAssetLeadLagPolicy))
+    expect(decodedDefault).toEqual(defaultCrossAssetLeadLagPolicy)
+    expect(decodedFallback).toEqual(neutralFallbackCrossAssetLeadLagPolicy)
+    expect(decodedDefault.missingBenchmarkBehavior).toBe(CrossAssetMissingBenchmarkBehavior.FailClosed)
+    expect(decodedFallback.missingBenchmarkBehavior).toBe(CrossAssetMissingBenchmarkBehavior.NeutralPassthrough)
+    expect(Result.getOrThrow(canonicalHashV1Result(decodedDefault))).not.toBe(
+      Result.getOrThrow(canonicalHashV1Result(decodedFallback)),
+    )
 
     for (const badPolicy of [
-      { ...neutralFallbackCrossAssetLeadLagPolicy, headwindDeadbandBps: 15, headwindFullDampenBps: 15 },
-      { ...neutralFallbackCrossAssetLeadLagPolicy, headwindDeadbandBps: 20, headwindFullDampenBps: 15 },
-      { ...neutralFallbackCrossAssetLeadLagPolicy, minPositionMultiplierBps: 10_000 },
-      { ...neutralFallbackCrossAssetLeadLagPolicy, minPositionMultiplierBps: 999 },
-      { ...neutralFallbackCrossAssetLeadLagPolicy, lookbackBars: 0 },
-      { ...neutralFallbackCrossAssetLeadLagPolicy, extraField: true },
+      { ...defaultCrossAssetLeadLagPolicy, headwindDeadbandBps: 15, headwindFullDampenBps: 15 },
+      { ...defaultCrossAssetLeadLagPolicy, headwindDeadbandBps: 20, headwindFullDampenBps: 15 },
+      { ...defaultCrossAssetLeadLagPolicy, minPositionMultiplierBps: 10_000 },
+      { ...defaultCrossAssetLeadLagPolicy, minPositionMultiplierBps: 999 },
+      { ...defaultCrossAssetLeadLagPolicy, lookbackBars: 0 },
+      { ...defaultCrossAssetLeadLagPolicy, extraField: true },
     ]) {
       expect(Result.isFailure(decodePolicy(badPolicy))).toBe(true)
     }
