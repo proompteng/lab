@@ -468,6 +468,14 @@ export function codexEventMatchesThread(event: TengriCodexEvent, threadId: strin
   return !event.threadId || event.threadId === threadId
 }
 
+// Nanoagent parsed the notification before capping its desktop copy. A protocol
+// input overflow has no original method and still needs a visible warning.
+export function codexEventIsReplayOmission(event: TengriCodexEvent) {
+  if (event.kind !== 'warning' || event.method !== 'tengri/eventOmitted' || event.approvalId) return false
+  const params = record(parseRawEvent(event.rawJson).params)
+  return Boolean(string(params.originalMethod)) && typeof params.bytes === 'number' && params.bytes > 0
+}
+
 export function codexEventIsIndependentOfThreadSnapshot(event: TengriCodexEvent) {
   return event.kind === 'approval' || event.kind === 'warning' || event.kind === 'error' || event.kind === 'usage'
 }

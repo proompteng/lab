@@ -41,7 +41,15 @@ def record(**changes):
 def test_historical_seed_ids_pins_and_unknowns(tmp_path):
     entries = load_ledger(tmp_path / "ledger.jsonl")
     assert len(entries) == len(SEED.read_bytes().splitlines())
-    assert all(r.source_memory_id and set(r.parent_ids) <= set(entries) for r in entries.values())
+    unknown_memory_ids = {
+        "BAYN-W20-COT-CROWD-IMPACT-20261213",
+        "BAYN-W21-FORM144-FLOW-20261213",
+    }
+    assert all(set(r.parent_ids) <= set(entries) for r in entries.values())
+    assert all(
+        (r.source_memory_id is None) if exp_id in unknown_memory_ids else (r.source_memory_id is not None)
+        for exp_id, r in entries.items()
+    )
     for wave in range(4, 15):
         assert any(r.wave.split("-")[0].rstrip("A") == f"W{wave}" for r in entries.values())
     last = entries["BAYN-W14-2-VOL-SCALING-REGIME-CUDA-20261212"]
@@ -68,7 +76,7 @@ def test_historical_seed_ids_pins_and_unknowns(tmp_path):
     assert not entries["BAYN-W17-3-PASSIVE-EXECUTION-20261213"].holdout_metrics
 
 
-def test_w17_w18_w19_negative_research_pins_scope_and_verdicts(tmp_path):
+def test_w17_to_w21_negative_research_pins_scope_and_verdicts(tmp_path):
     entries = load_ledger(tmp_path / "ledger.jsonl")
     expected = {
         "BAYN-W17-1-NONTECH-PODS-COMPLETION-20261213": (
@@ -126,6 +134,20 @@ def test_w17_w18_w19_negative_research_pins_scope_and_verdicts(tmp_path):
             "a8c200745490f747ac2f72d9a26ed7910c5c17a2ff0c25b93db8f71bdb9e14e3",
             7,
         ),
+        "BAYN-W20-COT-CROWD-IMPACT-20261213": (
+            None,
+            "s3://agents-artifacts/bayn-research-results/BAYN-INTRADAY-EXECUTION-20261212/"
+            "f60e61f3491527ed55dff4041c39558855d7542849c562a78d7e95769b0e7581.zip",
+            "f60e61f3491527ed55dff4041c39558855d7542849c562a78d7e95769b0e7581",
+            1,
+        ),
+        "BAYN-W21-FORM144-FLOW-20261213": (
+            None,
+            "s3://agents-artifacts/bayn-research-results/BAYN-INTRADAY-EXECUTION-20261212/"
+            "df8df5e8f897f569aec484111c0d6b4284d12dfd0b0318f8cd77670ba52540f9.zip",
+            "df8df5e8f897f569aec484111c0d6b4284d12dfd0b0318f8cd77670ba52540f9",
+            1,
+        ),
     }
 
     pinned_uris: set[str] = set()
@@ -134,13 +156,16 @@ def test_w17_w18_w19_negative_research_pins_scope_and_verdicts(tmp_path):
         assert entry.status == "NO_PROMOTION"
         assert entry.holdout_metrics == {}
         assert entry.all_in_cost_usd is None
-        assert str(entry.source_memory_id) == mem_id
+        if mem_id is None:
+            assert entry.source_memory_id is None
+        else:
+            assert str(entry.source_memory_id) == mem_id
         assert entry.s3_artifacts[receipt_uri] == receipt_sha
         assert len(entry.s3_artifacts) == pin_count
         assert entry.failure_modes
         assert any(isinstance(v, (int, float)) for v in entry.dev_metrics.values())
         pinned_uris.update(entry.s3_artifacts)
-    assert len(pinned_uris) == 39
+    assert len(pinned_uris) == 41
 
     w17_1 = entries["BAYN-W17-1-NONTECH-PODS-COMPLETION-20261213"]
     assert str(w17_1.source_memory_id) != "cfde1532-653e-41a1-9421-a5cd977e6775"
@@ -194,6 +219,39 @@ def test_w17_w18_w19_negative_research_pins_scope_and_verdicts(tmp_path):
     assert payload["verdict"] == "NO_PROMOTION"
     assert payload["holdout_cost_surface"] == {}
     assert json.loads(payload["notes"])["evidence_scope"] == "development"
+
+    w20 = entries["BAYN-W20-COT-CROWD-IMPACT-20261213"]
+    w21 = entries["BAYN-W21-FORM144-FLOW-20261213"]
+    assert not w20.capacity_at_nav and not w21.capacity_at_nav
+    assert w20.parent_ids == ("BAYN-W10-1-4SLEEVE-ORTHOGONAL-INTRADAY-20261212",)
+    assert w21.parent_ids == ()
+    assert w20.dev_metrics["cost_convention"] == "2bp_round_trip"
+    assert w21.dev_metrics["cost_convention"] == "3bp_per_side_all_legs"
+    assert w20.dev_metrics["gates_failed"] == 13 and w20.dev_metrics["gates_evaluated"] == 21
+    assert w20.dev_metrics["delta_a_minus_w10_sharpe_2bp_rt"] < 0
+    assert w20.dev_metrics["delta_a_minus_p_sharpe_2bp_rt"] < 0
+    assert w20.dev_metrics["delta_a_minus_idle_sharpe_2bp_rt"] < 0
+    assert w20.dev_metrics["adjusted_lower_a_minus_w10_sharpe_2bp_rt"] < 0
+    assert w21.dev_metrics["gates_failed"] == 15 and w21.dev_metrics["gates_evaluated"] == 24
+    assert w21.dev_metrics["gross_pnl_usd"] > 0 and w21.dev_metrics["event_net_pnl_usd_3bp_per_side"] < 0
+    assert (
+        w21.dev_metrics["sharpe_3bp_per_side"] < 0 and w21.dev_metrics["adjusted_lower_event_pnl_usd_3bp_per_side"] < 0
+    )
+    assert any(
+        "proposed sales" in msg and "do not prove sale, borrow, or dissemination" in msg for msg in w21.failure_modes
+    )
+    ledger_path = tmp_path / "l.jsonl"
+    w20_hits = {
+        r.experiment_id
+        for r in query_prior_falsifications("cot-crowding", ("cftc", "2bp-round-trip"), path=ledger_path)
+    }
+    w21_hits = {
+        r.experiment_id
+        for r in query_prior_falsifications("form144-flow", ("sec", "form-144", "3bp-per-side"), path=ledger_path)
+    }
+    assert "BAYN-W20-COT-CROWD-IMPACT-20261213" in w20_hits
+    assert "BAYN-W21-FORM144-FLOW-20261213" in w21_hits
+    assert w20_hits.isdisjoint(w21_hits)
 
 
 @pytest.mark.parametrize(
