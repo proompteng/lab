@@ -61,6 +61,7 @@ class ExecutionAudit:
 @dataclass(frozen=True)
 class Comparison:
     multiplier: np.ndarray
+    metrics: dict[str, np.ndarray]
     incremental_sharpe: np.ndarray
     information_ratio: np.ndarray
     mean_daily_lift: np.ndarray
@@ -105,10 +106,14 @@ def verify_cuda_device(device: str = "cuda") -> str:
     return f"{result.device} {torch.cuda.get_device_name(target)} CUDA {torch.version.cuda} torch {torch.__version__}"
 
 
-def _numeric(values: Any) -> np.ndarray:
+def _numeric(values: Any, *, where: np.ndarray | None = None) -> np.ndarray:
     if hasattr(values, "detach"):
         values = values.detach().cpu().numpy()
     array = np.asarray(values)
+    if where is not None:
+        if array.shape != where.shape:
+            raise ValueError("expected aligned session/name matrices")
+        array = array[where]
     if array.dtype.kind not in "fiu" or not np.isfinite(array).all():
         raise ValueError("expected finite numeric observations; keep missed sessions at zero")
     return array.astype(np.float64, copy=False)
@@ -208,7 +213,11 @@ def _compare(r: np.ndarray, control: np.ndarray) -> tuple[Comparison, np.ndarray
     diff = r - matched
     annual = math.sqrt(ANNUAL_SESSIONS)
     return Comparison(
-        scale, annual * _ratio(diff.mean(0), sd), annual * _ratio(diff.mean(0), _std(diff)), diff.mean(0)
+        scale,
+        risk_metrics(matched),
+        annual * _ratio(diff.mean(0), sd),
+        annual * _ratio(diff.mean(0), _std(diff)),
+        diff.mean(0),
     ), diff
 
 
@@ -368,66 +377,74 @@ def capacity_curve(
 ) -> dict[int, Capacity]:
     """Stress one signed round trip per session/name cell at constant starting NAV.
 
-    Cap entry shares against prior ADV and optionally remaining SIP depth. Scale both
-    legs, charge one sale and use the actual traded dollars on each side. Prices are
-    unimpacted mids, not prices that already include spread or market impact.
+    Cap entry shares against prior ADV and optionally remaining SIP depth. A zero
+    depth means a missed order: include the request but require no execution mark.
+    Use unimpacted mids, scale both legs and charge one sale per filled cell.
     """
-    w, px, close, adv, vol, spread = map(
-        _numeric, (weights, entry, exit_price, adv_usd, daily_volatility, full_spread_bps)
-    )
-    if (
-        w.ndim != 2
-        or not w.size
-        or any(v.shape != w.shape for v in (px, close, adv, vol, spread))
-        or any((v <= 0).any() for v in (px, close, adv))
-        or (vol < 0).any()
-        or (spread < 0).any()
-    ):
-        raise ValueError("expected aligned session/name matrices with valid prices, ADV, volatility and spread")
+    w = _numeric(weights)
+    if w.ndim != 2 or not w.size:
+        raise ValueError("expected nonempty session/name weights")
     if not 0 < costs.participation_limit <= 1 or any(
         not math.isfinite(c) or c < 0
         for c in (costs.colab_usd, costs.jev_api_usd, costs.sqrt_impact, costs.kyle_usd_per_share)
     ):
         raise ValueError("invalid participation or cost assumption")
 
-    def rate(value: float | np.ndarray) -> np.ndarray:
-        r = _numeric(value)
-        if r.shape not in ((), (len(w),)) or (r < 0).any():
-            raise ValueError("expected nonnegative scalar or per-session fee rates")
-        return r.reshape(-1, 1)
-
-    sec, taf, cap = map(rate, (costs.sec_per_million, costs.taf_per_share, costs.taf_max_per_sale))
-    available = costs.participation_limit * adv / px
+    eligible = w != 0
     if depth_shares is not None:
         depth = _numeric(depth_shares)
         if depth.shape != w.shape or (depth < 0).any():
             raise ValueError("invalid remaining displayed shares")
-        available = np.minimum(available, depth)
+        eligible &= depth > 0
+    day = np.nonzero(eligible)[0]
+    orders = w[eligible]
+    missed = np.abs(w[~eligible]).sum()
+    px, close, adv, vol, spread = (
+        _numeric(v, where=eligible) for v in (entry, exit_price, adv_usd, daily_volatility, full_spread_bps)
+    )
+    if any((v <= 0).any() for v in (px, close, adv)) or (vol < 0).any() or (spread < 0).any():
+        raise ValueError("invalid prices, ADV, volatility or spread")
+
+    def daily_total(values: np.ndarray) -> np.ndarray:
+        return np.bincount(day, weights=values, minlength=len(w))
+
+    def rate(value: float | np.ndarray) -> np.ndarray:
+        r = _numeric(value)
+        if r.shape not in ((), (len(w),)) or (r < 0).any():
+            raise ValueError("expected nonnegative scalar or per-session fee rates")
+        return np.broadcast_to(r, (len(w),))[day]
+
+    sec, taf, cap = map(rate, (costs.sec_per_million, costs.taf_per_share, costs.taf_max_per_sale))
+    available = costs.participation_limit * adv
+    if depth_shares is not None:
+        available = np.minimum(available, depth[eligible] * px)
 
     curve = {}
     for nav in NAV_USD:
-        requested = nav * np.abs(w)
-        qty = np.minimum(requested / px, available)
-        buy_or_cover = qty * np.where(w > 0, px, close)
-        sell = qty * np.where(w > 0, close, px)
+        requested = nav * np.abs(orders)
+        requested_usd = requested.sum() + nav * missed
+        filled = np.minimum(requested, available)
+        qty = filled / px
+        buy_or_cover = np.where(orders > 0, filled, qty * close)
+        sell = np.where(orders > 0, qty * close, filled)
         turnover = buy_or_cover + sell
         # Per-side impact: Y sigma sqrt(dollars/ADV) plus lambda dollars per additional share.
         impact = costs.sqrt_impact * vol * (buy_or_cover * np.sqrt(buy_or_cover / adv) + sell * np.sqrt(sell / adv))
         impact += 2 * costs.kyle_usd_per_share * qty**2
         daily = {
-            "spread": (turnover * spread / 20_000).sum(1),
-            "impact": impact.sum(1),
-            "sec": (sell * sec / 1_000_000).sum(1),
-            "taf": np.minimum(qty * taf, cap).sum(1),
+            "spread": daily_total(turnover * spread / 20_000),
+            "impact": daily_total(impact),
+            "sec": daily_total(sell * sec / 1_000_000),
+            "taf": daily_total(np.minimum(qty * taf, cap)),
             "colab": np.full(len(w), costs.colab_usd / len(w)),
             "jev_api": np.full(len(w), costs.jev_api_usd / len(w)),
         }
-        gross = (sell - buy_or_cover).sum(1)
+        gross = daily_total(sell - buy_or_cover)
         base_cost = np.sum(list(daily.values()), axis=0)
-        traded = turnover.sum(1)
+        traded = daily_total(turnover)
         net = cost_grid(((gross - base_cost) / nav)[:, None], (traded / nav)[:, None])
         curve[nav] = Capacity(
-            float((qty * px).sum() / requested.sum()) if requested.any() else 0.0,
+            float(filled.sum() / requested_usd) if requested_usd else 0.0,
             float(gross.sum()),
             {name: float(arr.sum()) for name, arr in daily.items()},
             {bp: float(base_cost.sum() + bp * traded.sum() / 20_000) for bp in COST_BPS},

@@ -58,6 +58,32 @@ def test_no_quote_is_not_a_fill_and_costs_are_charged_once():
         curve(fees=replace(FEES, participation_limit=1.01))
 
 
+def test_missing_quotes_on_idle_days_and_unfilled_requests_preserve_calendar():
+    prices = np.array([[np.nan], [np.nan], [100.0]])
+    depth = np.array([[20], [0], [100]])
+
+    def with_depth():
+        return capacity_curve(
+            np.array([[0], [0.1], [0.1]]),
+            prices,
+            prices,
+            adv_usd=prices * 10_000,
+            daily_volatility=prices * 0.0002,
+            full_spread_bps=prices * 0.02,
+            costs=FEES,
+            depth_shares=depth,
+        )
+
+    result = with_depth()[100_000]
+    assert result.fill_ratio == 0.5
+    assert result.daily_net[2].shape == (3,)
+    np.testing.assert_allclose(result.daily_net[2][:2], -10 / 3 / 100_000)
+    assert result.daily_net[2].sum() == pytest.approx(-result.all_in_cost_usd[2] / 100_000)
+    depth[1] = 1
+    with pytest.raises(ValueError, match="finite"):
+        with_depth()
+
+
 def test_date_specific_rates_and_fee_cap():
     one = np.ones((3, 1))
     result = capacity_curve(

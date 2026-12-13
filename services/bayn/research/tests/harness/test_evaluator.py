@@ -62,9 +62,14 @@ def test_identical_calendar_vol_match_overlap_and_throughput():
             comparison = tier.matched[key]
             matched = y[:, j, None] * comparison.multiplier
             np.testing.assert_allclose(matched.std(0), r.std(0))
+            nav = np.vstack((np.ones(r.shape[1]), np.cumprod(1 + matched, 0)))
+            dd = 1 - nav / np.maximum.accumulate(nav, 0)
+            np.testing.assert_allclose(comparison.metrics["maxdd"], dd.max(0))
+            np.testing.assert_allclose(comparison.metrics["volatility"], tier.metrics["volatility"][:3])
             np.testing.assert_allclose(comparison.incremental_sharpe, sharpe(r) - sharpe(matched))
             np.testing.assert_allclose(comparison.information_ratio, sharpe(r - matched))
         np.testing.assert_allclose(tier.matched["cash"].information_ratio, sharpe(r))
+        np.testing.assert_array_equal(tier.matched["cash"].metrics["net"], 0)
         paired = selection_statistics(r, r - y[:, 1, None] * tier.matched["W10-01"].multiplier, n_eff=200)
         np.testing.assert_array_equal(tier.inference.family_max_p, paired.family_max_p)
     for name, expected in {
@@ -225,6 +230,33 @@ def test_torch_matrix_kernel_parity_on_cpu():
         np.testing.assert_allclose(left.bootstrap_sharpe_ci, right.bootstrap_sharpe_ci, atol=1e-12)
         np.testing.assert_array_equal(left.family_max_p, right.family_max_p)
         assert left.pbo == right.pbo and left.white_p == right.white_p
+
+
+def test_cost_grid_matches_existing_intraday_turnover_and_pbo():
+    torch = pytest.importorskip("torch")
+    from bayn_research.intraday import gates
+    from bayn_research.intraday.dataset import Panel
+
+    # Reversals, a resize, a final liquidation and an entirely inactive day.
+    marks = torch.tensor([[[10, 11, 12, 9]], [[9, 10, 11, 12]]], dtype=torch.float64)
+    data = Panel(
+        ("2024-01-02", "2024-01-03"),
+        ("SPY",),
+        torch.tensor([4, 4]),
+        marks[..., 0],
+        marks[..., None].expand(-1, -1, -1, 5),
+        torch.ones_like(marks),
+        "a" * 64,
+    )
+    replay = gates.evaluate(data, torch.tensor([[[0.5, -0.25, -0.5, 0]], [[0, 0, 0, 0]]]))
+    gross = (1 + 0.5 * (12 / 11 - 1)) * (1 - 0.25 * (9 / 12 - 1)) - 1
+    grid = cost_grid([[gross], [0.0]], replay.daily_turnover[:, None])
+    for bp in gates.COST_BPS:
+        np.testing.assert_allclose(grid[bp][:, 0], replay.net_returns[bp])
+    np.testing.assert_allclose(grid[0.5][:, 0], [gross - 0.5 * 2 / 20_000, 0])
+    family_returns = np.random.default_rng(731).normal(size=(157, 6))
+    pbo = cscv_pbo(family_returns, groups=10, purge=5, embargo=5)
+    assert pbo == gates.cscv_pbo(torch.from_numpy(family_returns.T))
 
 
 def test_all_cash_family_is_not_selection_evidence():
