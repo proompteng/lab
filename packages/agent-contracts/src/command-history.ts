@@ -34,7 +34,7 @@ const commands = [
 ]
 
 export const commandDirectory =
-  /^(?:\.|(?:services|packages)\/(?:agents|codex|otel|agentctl|agent-contracts|temporal-bun-sdk|scripts|ui|jangar)|charts\/agents|argocd\/applications\/agents)$/
+  /^(?:\.|services\/(?:nanoagent|tengri|relay|ofz)|apps\/landing|(?:services|packages)\/(?:agents|codex|otel|agentctl|agent-contracts|temporal-bun-sdk|scripts|ui|jangar)|charts\/agents|argocd\/applications\/agents)$/
 const tools = new Set(
   (
     'git gh kubectl k helm kustomize argocd docker podman terraform tofu nix mise bun bunx pnpm npm npx yarn ' +
