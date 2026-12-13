@@ -13,7 +13,7 @@ import numpy as np
 
 from bayn_research.validation import ANNUAL_SESSIONS
 
-from ._inference import Inference, selection_statistics
+from ._inference import Inference, selection_statistics_many
 
 COST_BPS = (0.5, 1, 2, 3, 5)
 
@@ -135,6 +135,44 @@ def _std(r: np.ndarray) -> np.ndarray:
     return np.where(np.ptp(r, axis=0) == 0, 0.0, r.std(axis=0, ddof=1))
 
 
+def _advance_sliding_max(
+    current: np.ndarray, scratch: np.ndarray, step: int, window: int
+) -> tuple[np.ndarray, np.ndarray, int]:
+    n = len(current)
+    while step < window and step < n:
+        shift = min(step, window - step)
+        scratch[:shift] = current[:shift]
+        np.maximum(current[shift:], current[:-shift], out=scratch[shift:])
+        current, scratch = scratch, current
+        step += shift
+    return current, scratch, step
+
+
+def _zero_risk_metrics(t: int, k: int) -> dict[str, np.ndarray]:
+    if t < 2:
+        raise ValueError("expected solvent daily returns for at least two sessions")
+    return {
+        "net": np.zeros(k, dtype=np.float64),
+        "cagr": np.zeros(k, dtype=np.float64),
+        "volatility": np.zeros(k, dtype=np.float64),
+        "sharpe": np.zeros(k, dtype=np.float64),
+        "sortino": np.full(k, np.nan, dtype=np.float64),
+        "calmar": np.full(k, np.nan, dtype=np.float64),
+        "maxdd": np.zeros(k, dtype=np.float64),
+        "ulcer_index": np.zeros(k, dtype=np.float64),
+        "max_drawdown_duration": np.zeros(k, dtype=np.int64),
+        "active_sessions": np.zeros(k, dtype=np.int64),
+        "cvar_95": np.zeros(k, dtype=np.float64),
+        "cvar_99": np.zeros(k, dtype=np.float64),
+        "worst_1d_drawdown": np.zeros(k, dtype=np.float64),
+        "worst_1d_return": np.zeros(k, dtype=np.float64),
+        "worst_5d_drawdown": np.zeros(k, dtype=np.float64),
+        "worst_5d_return": np.zeros(k, dtype=np.float64) if t >= 5 else np.full(k, np.nan, dtype=np.float64),
+        "worst_20d_drawdown": np.zeros(k, dtype=np.float64),
+        "worst_20d_return": np.zeros(k, dtype=np.float64) if t >= 20 else np.full(k, np.nan, dtype=np.float64),
+    }
+
+
 def risk_metrics(returns: Any) -> dict[str, np.ndarray]:
     """Use every day and a starting wealth of one. Loss and drawdown statistics are positive for losses."""
     r = _numeric(returns)
@@ -144,13 +182,16 @@ def risk_metrics(returns: Any) -> dict[str, np.ndarray]:
     mean = r.mean(0)
     sd = _std(r)
     annual = math.sqrt(ANNUAL_SESSIONS)
-    nav = np.vstack((np.ones(k), np.cumprod(1 + r, axis=0)))
+    nav = np.empty((t + 1, k), dtype=np.float64)
+    nav[0] = 1.0
+    np.cumprod(1 + r, axis=0, out=nav[1:])
     cagr = nav[-1] ** (ANNUAL_SESSIONS / t) - 1
     if not np.isfinite(cagr).all() or not np.isfinite(nav).all() or (nav <= 0).any():
         raise ValueError("NAV or CAGR outside representable range")
     drawdown = 1 - nav / np.maximum.accumulate(nav, axis=0)
     maximum = drawdown.max(0)
-    days = np.arange(t + 1)[:, None]
+    day_dtype = np.int32 if t < 2**31 - 1 else np.int64
+    days = np.arange(t + 1, dtype=day_dtype)[:, None]
     last_peak = np.maximum.accumulate(np.where(drawdown == 0, days, 0), axis=0)
     result = {
         "net": nav[-1] - 1,
@@ -161,7 +202,7 @@ def risk_metrics(returns: Any) -> dict[str, np.ndarray]:
         "calmar": _ratio(cagr, maximum),
         "maxdd": maximum,
         "ulcer_index": np.sqrt((drawdown[1:] ** 2).mean(0)),
-        "max_drawdown_duration": (days - last_peak).max(0),
+        "max_drawdown_duration": (days - last_peak).max(0).astype(np.int64),
         "active_sessions": np.count_nonzero(r, axis=0),
     }
     losses = -np.sort(r, axis=0)
@@ -171,14 +212,16 @@ def risk_metrics(returns: Any) -> dict[str, np.ndarray]:
         result[f"cvar_{confidence}"] = (losses[:whole].sum(0) + losses[whole] * (rem / 100)) / (
             (whole * 100 + rem) / 100
         )
-    worst = np.zeros(k)
-    for lag in range(1, 21):
-        if lag <= t:
-            change = nav[lag:] / nav[:-lag] - 1
-            worst = np.maximum(worst, -change.min(0))
-        if lag in (1, 5, 20):
-            result[f"worst_{lag}d_drawdown"] = worst
-            result[f"worst_{lag}d_return"] = change.min(0) if t >= lag else np.full(k, np.nan)
+    prev = nav[:-1]
+    min_1d = (nav[1:] / prev - 1).min(0)
+    result["worst_1d_drawdown"] = np.maximum(0.0, -min_1d)
+    result["worst_1d_return"] = min_1d
+    peak, scratch, step = _advance_sliding_max(prev.copy(), np.empty_like(prev), 1, 5)
+    result["worst_5d_drawdown"] = np.maximum(0.0, -(nav[1:] / peak - 1).min(0))
+    result["worst_5d_return"] = (nav[5:] / nav[:-5] - 1).min(0) if t >= 5 else np.full(k, np.nan)
+    peak, _, _ = _advance_sliding_max(peak, scratch, step, 20)
+    result["worst_20d_drawdown"] = np.maximum(0.0, -(nav[1:] / peak - 1).min(0))
+    result["worst_20d_return"] = (nav[20:] / nav[:-20] - 1).min(0) if t >= 20 else np.full(k, np.nan)
     return result
 
 
@@ -204,48 +247,69 @@ def concentration(exposures: Any, sectors: Sequence[str]) -> dict[str, np.ndarra
     }
 
 
-def _compare(r: np.ndarray, control: np.ndarray) -> tuple[Comparison, np.ndarray]:
+def _compare(r: np.ndarray, control: np.ndarray, *, sd: np.ndarray | None = None) -> tuple[Comparison, np.ndarray]:
     # Cash cannot be levered to nonzero volatility. Keep it at zero.
-    sd = _std(r)
+    if sd is None:
+        sd = _std(r)
     base_vol = _std(control)
-    scale = sd / base_vol if base_vol > 0 else np.zeros_like(sd)
-    matched = control[:, None] * scale
-    diff = r - matched
     annual = math.sqrt(ANNUAL_SESSIONS)
+    if base_vol > 0:
+        scale = sd / base_vol
+        matched = control[:, None] * scale
+        diff = r - matched
+        diff_mean = diff.mean(0)
+        return Comparison(
+            scale,
+            risk_metrics(matched),
+            annual * _ratio(diff_mean, sd),
+            annual * _ratio(diff_mean, _std(diff)),
+            diff_mean,
+        ), diff
+    scale = np.zeros_like(sd)
+    diff_mean = r.mean(0)
     return Comparison(
         scale,
-        risk_metrics(matched),
-        annual * _ratio(diff.mean(0), sd),
-        annual * _ratio(diff.mean(0), _std(diff)),
-        diff.mean(0),
-    ), diff
+        _zero_risk_metrics(len(r), r.shape[1]),
+        annual * _ratio(diff_mean, sd),
+        annual * _ratio(diff_mean, sd),
+        diff_mean,
+    ), r
 
 
-def _tier(
+def _tier_metrics(
     r: np.ndarray,
     controls: np.ndarray,
     names: tuple[str, ...],
     reference: str,
-    **inference: Any,
-) -> Tier:
+) -> tuple[
+    dict[str, np.ndarray],
+    dict[str, Comparison],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[np.ndarray | None, np.ndarray],
+]:
     if controls[:, names.index("cash")].any():
         raise ValueError("cash must be the zero-return control")
+    sd = _std(r)
     matched = {}
+    ref_col: np.ndarray | None = None
+    ref_scale = np.zeros_like(sd)
     for j, name in enumerate(names):
         col = controls[:, j]
         if col.any() and _std(col) == 0:
             raise ValueError(f"cannot volatility match a constant {name} series")
-        matched[name], diff = _compare(r, col)
+        matched[name], diff = _compare(r, col, sd=sd)
         if name == reference:
             excess = diff
+            ref_scale = matched[name].multiplier
+            ref_col = col if col.any() else None
     joint = np.column_stack((r, controls))
     active = (joint != 0).astype(np.float64)
     centered = joint - joint.mean(0)
     norms = np.where(np.ptp(joint, axis=0) == 0, 0.0, np.linalg.norm(centered, axis=0))
     corr = _ratio(centered.T @ centered, np.outer(norms, norms))
-    return Tier(
-        risk_metrics(joint), matched, corr, active.T @ active / len(r), selection_statistics(r, excess, **inference)
-    )
+    return risk_metrics(joint), matched, corr, active.T @ active / len(r), excess, (ref_col, ref_scale)
 
 
 def evaluate(
@@ -299,7 +363,20 @@ def evaluate(
     if weights.shape[:2] != (t, k):
         raise ValueError("exposures do not match candidates")
     shares = concentration(weights, sectors)
-    tiers = {}
+    prepared: list[
+        tuple[
+            float,
+            np.ndarray,
+            np.ndarray,
+            tuple[np.ndarray | None, np.ndarray],
+            float | None,
+            str | None,
+            dict[str, np.ndarray],
+            dict[str, Comparison],
+            np.ndarray,
+            np.ndarray,
+        ]
+    ] = []
     for bp in COST_BPS:
         r, b = _numeric(candidates.net[bp]), _numeric(controls.net[bp])
         if r.shape != (t, k) or b.shape != (t, len(controls.names)):
@@ -307,19 +384,33 @@ def evaluate(
         if (not len(audit.filled_at) or audit.peak_active_iex_symbols == 0) and (r.any() or weights.any()):
             raise ValueError("nonempty strategy requires execution timestamps")
         backend = device if device != "cpu" or hasattr(candidates.net[bp], "detach") else None
-        tiers[bp] = _tier(
-            r,
-            b,
-            controls.names,
-            reference,
+        metrics, matched, corr, overlap, excess, ref_spec = _tier_metrics(r, b, controls.names, reference)
+        std_val = trial_daily_sharpe_std[bp] if trial_daily_sharpe_std is not None else None
+        prepared.append((bp, r, excess, ref_spec, std_val, backend, metrics, matched, corr, overlap))
+
+    inferences: dict[float, Inference] = {}
+    backends = list(dict.fromkeys(item[5] for item in prepared))
+    for backend in backends:
+        group = [item for item in prepared if item[5] == backend]
+        results = selection_statistics_many(
+            [item[1] for item in group],
+            [item[2] for item in group],
             n_eff=n_eff,
-            trial_daily_sharpe_std=trial_daily_sharpe_std[bp] if trial_daily_sharpe_std is not None else None,
+            trial_daily_sharpe_stds=[item[4] for item in group],
             groups=groups,
             purge=purge,
             embargo=embargo,
             seed=seed,
             device=backend,
+            ref_specs=[item[3] for item in group],
         )
+        for item, inf in zip(group, results, strict=True):
+            inferences[item[0]] = inf
+
+    tiers = {
+        bp: Tier(metrics, matched, corr, overlap, inferences[bp])
+        for bp, _, _, _, _, _, metrics, matched, corr, overlap in prepared
+    }
     if device != "cpu":
         import torch
 

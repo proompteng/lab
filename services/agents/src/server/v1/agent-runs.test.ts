@@ -191,6 +191,66 @@ describe('AgentRun v1 API', () => {
     expect(kube.createManifest).toHaveBeenCalled()
   })
 
+  it.each([
+    ['runtime.config.nodeSelector', { nodeSelector: { "'kubernetes.io/hostname'": 'turin' } }, {}, true],
+    ['runtime.config.resources.requests', { resources: { requests: { 'bad/key/gpu': '1' } } }, {}, false],
+    ['workload.resources.requests', {}, { resources: { requests: { '"nvidia.com/gpu"': '1' } } }, true],
+    ['workload.resources.limits', {}, { resources: { limits: { "'nvidia.com/gpu'": '1' } } }, false],
+    ['runtime.config.nodeSelector', { nodeSelector: { ['a'.repeat(64)]: 'value' } }, {}, false],
+  ] as const)(
+    'rejects invalid Kubernetes keys in %s before reserving a run',
+    async (path, config, workload, dryRun) => {
+      const store = createStoreMock()
+      const kube = createKubeMock()
+      const response = await postAgentRunsHandler(
+        buildRequest(
+          { implementation: { text: 'Run tests.' }, runtime: { type: 'job', config }, workload },
+          `http://agents.local/v1/agent-runs?dryRun=${dryRun}`,
+        ),
+        { storeFactory: () => store, kubeClient: kube, validatePolicies: vi.fn(async () => {}) },
+      )
+
+      expect(response.status).toBe(400)
+      expect(((await response.json()) as { error: string }).error).toContain(path)
+      expect(kube.createManifest).not.toHaveBeenCalled()
+      expect(store.reserveAgentRunIdempotencyKey).not.toHaveBeenCalled()
+      expect(store.createAgentRun).not.toHaveBeenCalled()
+    },
+  )
+
+  it('rejects invalid resource keys on the affected workflow step', async () => {
+    const kube = createKubeMock()
+    const response = await postAgentRunsHandler(
+      buildRequest({
+        implementationSpecRef: { name: 'demo-impl' },
+        runtime: { type: 'workflow' },
+        workflow: {
+          steps: [{ name: 'plan' }, { name: 'train', workload: { resources: { limits: { 'Bad.Prefix/gpu': '1' } } } }],
+        },
+      }),
+      { storeFactory: createStoreMock, kubeClient: kube, validatePolicies: vi.fn(async () => {}) },
+    )
+    expect(response.status).toBe(400)
+    expect(((await response.json()) as { error: string }).error).toContain(
+      'workflow.steps[1].workload.resources.limits',
+    )
+    expect(kube.createManifest).not.toHaveBeenCalled()
+  })
+
+  it('preserves qualified hardware names and unqualified resource names in the submitted job', async () => {
+    const config = { nodeSelector: { 'kubernetes.io/hostname': 'turin', 'Pool.Name_1': 'one' } }
+    const workload = { resources: { requests: { 'nvidia.com/gpu': '1', memory: '16Gi', 'hugepages-2Mi': '4Mi' } } }
+    const kube = createKubeMock()
+    const response = await postAgentRunsHandler(
+      buildRequest({ implementation: { text: 'Run tests.' }, runtime: { type: 'job', config }, workload }),
+      { storeFactory: createStoreMock, kubeClient: kube, validatePolicies: vi.fn(async () => {}) },
+    )
+    expect(response.status).toBe(201)
+    expect(JSON.parse(vi.mocked(kube.createManifest).mock.calls[0]![0])).toMatchObject({
+      spec: { runtime: { config }, workload },
+    })
+  })
+
   it('previews AgentRun dry-runs without creating resources or projection records', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
