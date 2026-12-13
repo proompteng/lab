@@ -1,8 +1,16 @@
 import { flamingoModel, type RiskFinding } from './flamingo'
-import { requiredReviewers, type Reviewer, type ReviewTarget, type Risk } from './risk-policy'
+import type { Reviewer, ReviewTarget, Risk } from './risk-policy'
 
 export type RiskReport =
-  | { status: 'reviewed'; risk: Risk; pathRisk: Risk; examples: readonly string[]; findings: readonly RiskFinding[] }
+  | {
+      status: 'reviewed'
+      risk: Risk
+      pathRisk: Risk
+      examples: readonly string[]
+      reviewers: readonly Reviewer[]
+      noTextDiff: readonly string[]
+      findings: readonly RiskFinding[]
+    }
   | { status: 'unavailable'; reason: 'comparison' | 'inference' }
 
 const checks: Record<Reviewer, string> = {
@@ -40,10 +48,24 @@ export const reviewBody = (target: ReviewTarget, report: RiskReport) => {
         : '**Review incomplete.** Flamingo did not return a complete, valid assessment.',
     )
   } else {
-    const reviewers = requiredReviewers(report.risk)
+    const { reviewers, noTextDiff } = report
     lines.push(`**Risk level** · ${report.risk}`, '')
+    if (noTextDiff.length) {
+      const names = noTextDiff
+        .slice(0, 5)
+        .map((path) => '`' + displayPath(path) + '`')
+        .join(', ')
+      const rest = noTextDiff.length > 5 ? ` and ${noTextDiff.length - 5} more` : ''
+      if (reviewers.length)
+        lines.push(`**Reviewed ${target.changedFiles - noTextDiff.length} of ${target.changedFiles} files.**`)
+      lines.push(`GitHub supplied no text diff for ${names}${rest}.`, '')
+    }
     if (!reviewers.length) {
-      lines.push('The changed paths qualify for the low-risk policy. No model review ran.')
+      lines.push(
+        report.risk === 'low'
+          ? 'The changed paths qualify for the low-risk policy. No model review ran.'
+          : 'Only path risk was assessed. No model review ran.',
+      )
     } else {
       if (report.examples.length)
         lines.push(
@@ -53,7 +75,10 @@ export const reviewBody = (target: ReviewTarget, report: RiskReport) => {
       if (report.risk !== report.pathRisk)
         lines.push(`Flamingo raised the review level from ${report.pathRisk} to ${report.risk}.`, '')
       lines.push(...reviewers.map((reviewer) => `- ${checks[reviewer]}`), '')
-      if (!report.findings.length) lines.push('**No confirmed findings.**')
+      if (!report.findings.length)
+        lines.push(
+          noTextDiff.length ? '**No confirmed findings in the reviewed files.**' : '**No confirmed findings.**',
+        )
       else {
         lines.push('**Findings**', '')
         const items = report.findings.map((f) => {

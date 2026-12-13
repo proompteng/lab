@@ -62,6 +62,11 @@ existing comment for that base and head and updates it on recovery.
 The highest risk among old and new paths sets the minimum. The worker verifies
 file and line counts against the PR and sends numbered patches to the internal
 `qwen38-flash-next-flamingo` model. The model gets no GitHub credentials.
+If GitHub reports zero added and deleted lines and provides no text patch,
+the file still contributes to path risk. The review lists these files separately
+and covers the remaining patches. When no text is available, only path risk is
+assessed. A missing patch for a file with changed lines still makes the review
+incomplete.
 Reviewers may raise the level. A separate request checks proposed defects against
 the diff. GitHub receives sanitized locations and a fixed description of each
 confirmed defect type. The worker never publishes model-generated prose.

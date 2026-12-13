@@ -13,16 +13,25 @@ import {
 } from './contracts'
 import { flamingoEndpoint, flamingoModel, reviewWithFlamingo, type RiskFinding } from './flamingo'
 import { publishReview, readPlan, readTarget } from './risk-github'
-import { higherRisk, requiredReviewers, pathRisk, sameTarget, type ReviewTarget, type Risk } from './risk-policy'
+import {
+  higherRisk,
+  requiredReviewers,
+  pathRisk,
+  sameTarget,
+  type Reviewer,
+  type ReviewTarget,
+  type Risk,
+} from './risk-policy'
 import type { RiskReport } from './risk-report'
 
-const policy = `v2:${flamingoModel}`
+const policy = `v3:${flamingoModel}`
 const reviewRetry = { maxRetryAttempts: 2, initialRetryInterval: 1000 }
 
 interface Receipt {
   target: ReviewTarget
   policy: string
   risk: Risk
+  filesWithoutText: number
   findings: number
   reviewId: number
 }
@@ -44,11 +53,11 @@ const assess = async (
     })
   if (!plan) return { status: 'unavailable', reason: 'comparison' }
   let risk = plan.risk
-  let reviewed = 0
+  const reviewers: Reviewer[] = []
   const findings: RiskFinding[] = []
   try {
-    while (reviewed < requiredReviewers(risk).length) {
-      const wave = requiredReviewers(risk).slice(reviewed)
+    while (plan.batches.length && reviewers.length < requiredReviewers(risk).length) {
+      const wave = requiredReviewers(risk).slice(reviewers.length)
       for (const [index, files] of plan.batches.entries()) {
         const results = await restate.RestatePromise.all(
           wave.map((reviewer) =>
@@ -64,7 +73,7 @@ const assess = async (
           findings.push(...result.findings)
         }
       }
-      reviewed += wave.length
+      reviewers.push(...wave)
     }
   } catch (error) {
     if (!(error instanceof restate.TerminalError)) throw error
@@ -75,7 +84,7 @@ const assess = async (
     .flatMap((file) => (file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]))
     .filter((path) => pathRisk(path) === plan.risk)
     .slice(0, 2)
-  return { status: 'reviewed', risk, pathRisk: plan.risk, examples, findings }
+  return { status: 'reviewed', risk, pathRisk: plan.risk, examples, findings, reviewers, noTextDiff: plan.noTextDiff }
 }
 
 export const makeRiskReviewer = (
@@ -119,10 +128,23 @@ export const makeRiskReviewer = (
           logger.warn({ ...meta, reason: report.reason }, 'Advisory review incomplete')
           return { ...report, reviewId }
         }
-        const receipt = { target, policy, risk: report.risk, findings: report.findings.length, reviewId }
+        const receipt = {
+          target,
+          policy,
+          risk: report.risk,
+          findings: report.findings.length,
+          filesWithoutText: report.noTextDiff.length,
+          reviewId,
+        }
         ctx.set('receipt', receipt)
         logger.info(
-          { ...meta, risk: receipt.risk, reviewers: requiredReviewers(receipt.risk), findings: receipt.findings },
+          {
+            ...meta,
+            risk: receipt.risk,
+            reviewers: report.reviewers,
+            filesWithoutText: receipt.filesWithoutText,
+            findings: receipt.findings,
+          },
           'Advisory review published',
         )
         return { status: 'reviewed', ...receipt }

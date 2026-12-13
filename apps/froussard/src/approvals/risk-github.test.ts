@@ -23,6 +23,8 @@ const report: RiskReport = {
   risk: 'medium',
   pathRisk: 'medium',
   examples: ['src/a.ts'],
+  reviewers: ['correctness'],
+  noTextDiff: [],
   findings: [],
 }
 const body = reviewBody(target, report)
@@ -104,6 +106,21 @@ describe('advisory PR review', () => {
   it.each(['APPROVED', 'PENDING', 'CHANGES_REQUESTED'])('rejects a %s receipt', async (state) => {
     mockResponses(actor, [], pull, { ...posted, state })
     await expect(publishReview(github, command, target, report)).rejects.toThrow('did not confirm')
+  })
+
+  it('never claims a model ran when only metadata was available', () => {
+    const text = reviewBody(
+      { ...target, additions: 0 },
+      {
+        ...report,
+        examples: [],
+        noTextDiff: ['img/@team/poster.png'],
+        reviewers: [],
+      },
+    )
+    expect(text).toContain('No model review ran')
+    expect(text).toContain('poster.png')
+    expect(text).not.toMatch(/@team|No confirmed findings|low-risk|Reviewed with internal/)
   })
 
   it('renders only controlled text and sanitized locations from the review', () => {

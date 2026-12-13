@@ -61,7 +61,7 @@ const maxBatchBytes = 192 * 1024
 const maxReviewBytes = 1024 * 1024
 
 const numberPatch = (file: ReviewFile) => {
-  if (file.additions + file.deletions === 0) return file.status === 'renamed' && !file.patch ? '' : null
+  if (file.additions + file.deletions === 0) return file.patch ? null : ''
   if (!file.patch?.startsWith('@@ ')) return null
   let before = 0
   let after = 0
@@ -104,6 +104,7 @@ export const reviewPlan = (target: ReviewTarget, input: unknown) => {
   let deleted = 0
   let totalBytes = 0
   let batchBytes = 0
+  const noTextDiff: string[] = []
   const batches: ReviewFile[][] = []
   let batch: ReviewFile[] = []
   for (const file of files) {
@@ -112,6 +113,10 @@ export const reviewPlan = (target: ReviewTarget, input: unknown) => {
     if ((file.status === 'renamed' || file.status === 'copied') && !file.previous_filename) return null
     const patch = numberPatch(file)
     if (patch === null) return null
+    if (patch === '') {
+      noTextDiff.push(file.filename)
+      continue
+    }
     const numbered = { ...file, patch }
     const bytes = Buffer.byteLength(JSON.stringify(numbered)) + 2
     totalBytes += bytes
@@ -127,5 +132,5 @@ export const reviewPlan = (target: ReviewTarget, input: unknown) => {
     deleted += file.deletions
   }
   if (added !== target.additions || deleted !== target.deletions) return null
-  return { risk, batches: risk === 'low' ? [] : [...batches, batch] }
+  return { risk, noTextDiff, batches: risk === 'low' || batch.length === 0 ? [] : [...batches, batch] }
 }

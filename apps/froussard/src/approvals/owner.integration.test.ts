@@ -397,6 +397,20 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     expect(github.state.compareCount).toBe(1)
   }, 120_000)
 
+  it('reviews code next to a screenshot and discloses the missing text diff on the PR', async () => {
+    github.state.path = 'apps/catalog/src/items.ts'
+    github.state.assets = ['screenshots/items.png']
+    github.state.changedFiles = 2
+    expect((await review()).body).toMatchObject({ status: 'reviewed', risk: 'medium', filesWithoutText: 1 })
+    expect(github.state.assessments).toEqual(['correctness'])
+    expect(github.state.feedback[0]).toContain('Reviewed 1 of 2 files')
+    expect(github.state.feedback[0]).toContain('screenshots/items.png')
+    expect(github.state.feedback[0]).toContain('No confirmed findings in the reviewed files')
+    expect(github.state.feedback[0]).not.toContain('Review incomplete')
+    expect(github.state.approvalPosts).toBe(0)
+    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
+  }, 120_000)
+
   it('keeps the existing gates for docs and never contacts Flamingo for them', async () => {
     github.state.path = 'docs/project.md'
     github.state.thumbsUp = false
