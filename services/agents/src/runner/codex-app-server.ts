@@ -1999,9 +1999,10 @@ const runCodexAppServerAdapterEffect = ({
                 : nextStatus === 'interrupted'
                   ? 'cancelled'
                   : 'failed'
-            await saveRecoveryCheckpoint(nextCheckpointStatus, {
-              ...(hasUnfinishedTool ? { refusalReason: 'unresolved_tool_calls' } : {}),
-            })
+            await saveRecoveryCheckpoint(
+              nextCheckpointStatus,
+              hasUnfinishedTool ? { refusalReason: 'unresolved_tool_calls' } : undefined,
+            )
           }
         })
       }

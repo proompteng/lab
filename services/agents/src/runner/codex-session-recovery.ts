@@ -316,6 +316,6 @@ export const reconcileCodexCompletedTurnResult = async ({
 
 export const resolveCodexRecoveryCapabilities = (options?: CodexSessionRecoveryOptions) => ({
   ...CODEX_APP_SERVER_RECOVERY_CAPABILITIES,
-  ...(options?.capabilitiesOverride ?? {}),
+  ...options?.capabilitiesOverride,
   provider: 'codex-app-server' as const,
 })

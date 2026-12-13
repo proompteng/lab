@@ -1221,7 +1221,7 @@ export const restorePiSessionState = async ({
 
 export const resolveAnypiRecoveryCapabilities = (options?: AnypiSessionRecoveryOptions) => ({
   ...ANYPI_RECOVERY_CAPABILITIES,
-  ...(options?.capabilitiesOverride ?? {}),
+  ...options?.capabilitiesOverride,
   provider: 'anypi' as const,
 })
 

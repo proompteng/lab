@@ -1073,9 +1073,19 @@ describe('Codex durable session recovery boundary', () => {
           turnId: 'turn-live-appr',
           itemId: 'perm-1',
         })
-        const failingStream = (async function* (): AsyncGenerator<StreamDelta, Turn | null, void> {
-          throw new Error('app-server connection lost while waiting on approval')
-        })()
+        const failingStream: AsyncGenerator<StreamDelta, Turn | null, void> = {
+          next: async () => {
+            throw new Error('app-server connection lost while waiting on approval')
+          },
+          return: async (value) => ({ done: true, value: await value }),
+          throw: async (error) => {
+            throw error
+          },
+          [Symbol.asyncIterator]() {
+            return this
+          },
+          [Symbol.asyncDispose]: async () => {},
+        }
         return { stream: failingStream, threadId: 'thread-live-appr', turnId: 'turn-live-appr' }
       },
     }

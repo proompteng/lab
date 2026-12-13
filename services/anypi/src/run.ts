@@ -837,7 +837,7 @@ export const runAnypi = async (
         if (!isDurableSessionRecoveryError(error) || !isFenceRejectionCode(error.code)) {
           await saveRecoveryCheckpoint(
             hasUnfinishedTools ? 'needs_reconciliation' : abortController.signal.aborted ? 'cancelled' : 'failed',
-            { ...(hasUnfinishedTools ? { refusalReason: 'unresolved_tool_calls' } : {}) },
+            hasUnfinishedTools ? { refusalReason: 'unresolved_tool_calls' } : undefined,
           ).catch(() => undefined)
         }
         throw error
@@ -866,9 +866,10 @@ export const runAnypi = async (
         })
         if (exported) currentStateRef = exported
       }
-      await saveRecoveryCheckpoint(hasUnfinishedTools ? 'needs_reconciliation' : 'idle', {
-        ...(hasUnfinishedTools ? { refusalReason: 'unresolved_tool_calls' } : {}),
-      })
+      await saveRecoveryCheckpoint(
+        hasUnfinishedTools ? 'needs_reconciliation' : 'idle',
+        hasUnfinishedTools ? { refusalReason: 'unresolved_tool_calls' } : undefined,
+      )
       return result
     }
 

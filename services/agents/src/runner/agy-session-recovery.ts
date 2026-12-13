@@ -553,6 +553,6 @@ export const restoreAgyNativeSessionState = async ({
 
 export const resolveAgyRecoveryCapabilities = (options?: AgySessionRecoveryOptions) => ({
   ...AGY_CLI_RECOVERY_CAPABILITIES,
-  ...(options?.capabilitiesOverride ?? {}),
+  ...options?.capabilitiesOverride,
   provider: 'agy-cli' as const,
 })

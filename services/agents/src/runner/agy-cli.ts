@@ -1689,9 +1689,10 @@ ${steeringPrompt(directives)}`
             reason: decision.reason,
           })
           if (recovery) {
-            await saveRecoveryCheckpoint(result.unfinishedToolStepCount > 0 ? 'needs_reconciliation' : 'failed', {
-              ...(result.unfinishedToolStepCount > 0 ? { refusalReason: 'unresolved_tool_calls' } : {}),
-            })
+            await saveRecoveryCheckpoint(
+              result.unfinishedToolStepCount > 0 ? 'needs_reconciliation' : 'failed',
+              result.unfinishedToolStepCount > 0 ? { refusalReason: 'unresolved_tool_calls' } : undefined,
+            )
           }
           steering?.seal()
           exitCode = exitCode || 1
