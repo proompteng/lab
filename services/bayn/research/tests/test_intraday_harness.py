@@ -7,6 +7,7 @@ import json
 import math
 import sys
 import tempfile
+from collections import deque
 from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 
@@ -16,7 +17,13 @@ from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData
 
 from bayn_research.intraday.cli import main
-from bayn_research.intraday.colab_intraday import ColabFailure, run_colab
+from bayn_research.intraday.colab_intraday import (
+    EXECUTE_WINDOW_LIMIT,
+    EXECUTE_WINDOW_SECONDS,
+    MIN_CHUNK_BYTES,
+    ColabFailure,
+    run_colab,
+)
 from bayn_research.validation.cpcv import generate_cpcv_splits
 
 torch = pytest.importorskip("torch")
@@ -348,8 +355,13 @@ class _Colab:
         self.delays = []
         self.runtime = None
         self.kernel = {}
+        self.now = 0.0
+
+    def clock(self):
+        return self.now
 
     async def sleep(self, seconds):
+        self.now += max(0.0, seconds)
         self.delays.append(seconds)
 
     async def call(self, name, args):
@@ -876,6 +888,7 @@ def test_colab_download_halves_page_on_output_truncated_and_batches_multiple_fil
             call=truncating_transport,
             fetch=[("big.bin", dest_big), ("extra.bin", dest_extra)],
             sleep=fake.sleep,
+            clock=fake.clock,
         )
     )
     assert truncations >= 1
@@ -906,6 +919,7 @@ def test_colab_download_halves_page_on_output_truncated_and_batches_multiple_fil
                 call=always_trunc_transport,
                 fetch=[("big.bin", dest_fail), ("extra.bin", dest_fail2)],
                 sleep=fake2.sleep,
+                clock=fake2.clock,
             )
         )
     assert not dest_fail.exists() and not dest_fail2.exists()
@@ -1145,3 +1159,227 @@ def test_freeze_refuses_displaced_family_calendar(tmp_path):
     with pytest.raises(ValueError, match="calendar"):
         write_freeze(path, [{"side": 1}, {"side": -1}], family, selected=0)
     assert not path.exists()
+
+
+class _ClockedColab(_Colab):
+    """Fake-clock Colab simulator with real call costs and a rolling execute_code window."""
+
+    def __init__(
+        self,
+        *,
+        limit: int = 7,
+        window: float = 60.0,
+        mode: str = "reject_no_hint",
+        chunk0_s: float = 5.94,
+        compute_s: float = 2.0,
+        jitter_s: float = 0.0,
+        peer_bursts: tuple[tuple[float, int], ...] = (),
+    ):
+        super().__init__()
+        self.limit, self.window, self.mode = limit, window, mode
+        self.chunk0_s, self.compute_s, self.jitter_s = chunk0_s, compute_s, jitter_s
+        self.peer_bursts, self._peer_idx, self.window_ts = peer_bursts, 0, deque()
+        self.throttled_calls = self.exec_attempts = self.upload_calls = 0
+        self.gateway_wait_s = 0.0
+
+    def _prune(self) -> None:
+        while self._peer_idx < len(self.peer_bursts) and self.peer_bursts[self._peer_idx][0] <= self.now:
+            t_peer, count = self.peer_bursts[self._peer_idx]
+            self.window_ts.extend([t_peer] * count)
+            self._peer_idx += 1
+        while self.window_ts and self.now - self.window_ts[0] >= self.window:
+            self.window_ts.popleft()
+
+    async def call(self, name, args):
+        if name in ("create_session", "delete_runtime"):
+            self.now += 42.96 if name == "create_session" else 1.5
+            return await super().call(name, args)
+        if name != "execute_code":
+            return await super().call(name, args)
+        self.exec_attempts += 1
+        jitter = self.jitter_s if self.exec_attempts % 7 == 1 else self.jitter_s * 0.2
+        self.now += jitter
+        self._prune()
+        if len(self.window_ts) >= self.limit:
+            rem = self.window_ts[0] + self.window - self.now
+            if self.mode == "queue":
+                self.gateway_wait_s += rem
+                self.now += rem
+                self._prune()
+            else:
+                self.throttled_calls += 1
+                self.now += max(0.0, 0.66 - jitter)
+                if self.mode == "reject_fixed62":
+                    raise McpError(
+                        ErrorData(
+                            code=-32000,
+                            message="HTTP 429",
+                            data={"code": "colab_upstream_error", "errorCode": "RATE_LIMITED", "retryAfterSeconds": 62},
+                        )
+                    )
+                raise ColabFailure("RATE_LIMITED")
+        self.window_ts.append(self.now)
+        code = args["code"]
+        if "b64decode" in code:
+            dur = self.chunk0_s if self.upload_calls == 0 else 1.18
+            self.upload_calls += 1
+        else:
+            dur = self.compute_s if "subprocess.run" in code else 1.18
+        self.now += max(0.0, dur - jitter)
+        return await super().call(name, args)
+
+
+def _run_clocked(script, inputs, sim, *, call=None, sleep=None, fetch=()):
+    return asyncio.run(
+        run_colab(
+            script,
+            inputs,
+            call=sim.call if call is None else call,
+            accelerator="auto",
+            chunk_bytes=MIN_CHUNK_BYTES,
+            fetch=fetch,
+            sleep=sim.sleep if sleep is None else sleep,
+            clock=sim.clock,
+        )
+    )
+
+
+@pytest.mark.parametrize("chunks", [1, 7, 8, 23, 60])
+def test_colab_pacer_avoids_throttles_without_slowing_small_scripts(tmp_path, monkeypatch, chunks):
+    _, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=(chunks - 1) * MIN_CHUNK_BYTES + 40_000)
+    for tag, window, mode, jitter in (
+        ("up7_60", 60.0, "reject_no_hint", 0.0),
+        ("gw7_62", 62.0, "reject_fixed62", 0.2),
+        ("gw7_q", 62.0, "queue", 0.2),
+    ):
+        sim = _ClockedColab(limit=7, window=window, mode=mode, jitter_s=jitter)
+        dest = tmp_path / f"{tag}.json"
+        res = _run_clocked(script, inputs, sim, fetch=[("freeze.json", dest)])
+        assert (sim.upload_calls, sim.throttled_calls, sim.gateway_wait_s) == (chunks, 0, 0.0)
+        assert res["outputs"] == {"freeze.json": _sha(dest)} and res["bundle_sha256"] == _sha(sim.kernel["bundle"])
+        sim.assert_clean()
+        if chunks == 1:
+            assert sim.delays == [] and sim.now == pytest.approx(42.96 + 5.94 + 2.0 + 1.5, abs=1e-6)
+        elif chunks == 23:
+            assert sim.now < 245.0
+        elif chunks == 60:
+            assert sim.now < 560.0
+
+
+def test_colab_pacer_retry_after_no_early_retry_and_bounded_contention(tmp_path, monkeypatch):
+    # 1. Explicit Retry-After mid-burst honors exact server hint (no double-sleep) with identical executionId.
+    _, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=6 * MIN_CHUNK_BYTES + 40_000)
+    sim1 = _ClockedColab(limit=100, window=62.0)
+    seen_ids: list[str] = []
+
+    async def hint_transport(name, args):
+        if name == "execute_code" and sim1.upload_calls == 5:
+            seen_ids.append(args["executionId"])
+            if len(seen_ids) == 1:
+                sim1.now += 0.66
+                raise ColabFailure("RATE_LIMITED", "Retry-After: 19")
+        return await sim1.call(name, args)
+
+    dest1 = tmp_path / "hint.json"
+    res1 = _run_clocked(script, inputs, sim1, call=hint_transport, fetch=[("freeze.json", dest1)])
+    assert seen_ids == [seen_ids[0]] * 2 and sim1.delays[0] == 19.0 and res1["outputs"] == {"freeze.json": _sha(dest1)}
+    sim1.assert_clean()
+
+    # 2. Bare RATE_LIMITED never retries earlier than 15s even when oldest slot is <15s from expiry,
+    #    and persistent contention stops after 3 retries without running compute or throttling cleanup.
+    sim2 = _ClockedColab(limit=100, window=62.0, chunk0_s=50.0)
+    blocked = 0
+
+    async def late_throttle(name, args):
+        nonlocal blocked
+        if name == "execute_code" and sim2.upload_calls >= 6:
+            blocked += 1
+            sim2.now += 0.66
+            raise ColabFailure("RATE_LIMITED")
+        return await sim2.call(name, args)
+
+    dest2 = tmp_path / "never.json"
+    with pytest.raises(ColabFailure, match="colab_rate_limit_exhausted"):
+        _run_clocked(script, inputs, sim2, call=late_throttle, fetch=[("freeze.json", dest2)])
+    assert blocked == 4 and sim2.delays == [15, 30, 60] and "process" not in sim2.kernel and not dest2.exists()
+    sim2.assert_clean()
+
+    # 3. Stricter 6/62s server adapts 7->6 and recovers cleanly; transient peer contention (<4 in window) does not
+    #    collapse cap; create_runtime RATE_LIMITED stays isolated from execute_code pacing.
+    _, script24, inputs24 = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=23 * MIN_CHUNK_BYTES + 40_000)
+    for mode in ("reject_no_hint", "reject_fixed62"):
+        sim3 = _ClockedColab(limit=6, window=62.0, mode=mode, jitter_s=0.2)
+        dest3 = tmp_path / f"strict_{mode}.json"
+        res3 = _run_clocked(script24, inputs24, sim3, fetch=[("freeze.json", dest3)])
+        assert sim3.throttled_calls == 2 and res3["outputs"] == {"freeze.json": _sha(dest3)}
+        assert sim3.delays[0] == (62.0 if mode == "reject_fixed62" else pytest.approx(50.0, abs=2.0))
+        sim3.assert_clean()
+
+    _, script14, inputs14 = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=13 * MIN_CHUNK_BYTES + 40_000)
+    sim4 = _ClockedColab(limit=7, window=62.0, peer_bursts=((30.0, 5),))
+    create_rl = True
+
+    async def peer_and_create_rl(name, args):
+        nonlocal create_rl
+        if name == "create_runtime" and create_rl:
+            create_rl = False
+            raise ColabFailure("RATE_LIMITED", "Retry-After: 17")
+        return await sim4.call(name, args)
+
+    res4 = _run_clocked(script14, inputs14, sim4, call=peer_and_create_rl)
+    assert sim4.delays[:3] == [17.0, 15, 30] and sim4.throttled_calls == 2 and sim4.now < 205.0
+    assert res4["stdout"] == '{"done": true}'
+    sim4.assert_clean()
+
+
+def test_colab_pacer_elapsed_long_rpc_cancellation_and_readback(tmp_path, monkeypatch):
+    # 1. Cancellation mid-pacing sleep runs cleanup immediately with 0 pacing wait and publishes nothing.
+    _, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch, npz_bytes=7 * MIN_CHUNK_BYTES + 40_000)
+    sim1 = _ClockedColab(limit=7, window=62.0)
+    cancel_at = None
+
+    async def cancel_on_pace(seconds: float) -> None:
+        nonlocal cancel_at
+        if sim1.upload_calls == EXECUTE_WINDOW_LIMIT:
+            cancel_at = sim1.now
+            raise asyncio.CancelledError("cancelled while pacing")
+        await sim1.sleep(seconds)
+
+    dest1 = tmp_path / "cancelled.json"
+    with pytest.raises(asyncio.CancelledError):
+        _run_clocked(script, inputs, sim1, sleep=cancel_on_pace, fetch=[("freeze.json", dest1)])
+    assert cancel_at is not None and sim1.exec_attempts == EXECUTE_WINDOW_LIMIT
+    assert sim1.now == pytest.approx(cancel_at + 1.5, abs=1e-6) and "process" not in sim1.kernel and not dest1.exists()
+    sim1.assert_clean()
+
+    # 2. Elapsed long RPCs credit the rolling window: 50s chunk 0 trims wait before call 8, and 70s compute expires
+    #    prior slots so paged download (with outputTruncated halving) runs with 0 throttles and verified SHA readback.
+    counter = tmp_path / "count.txt"
+    body = f"""
+from pathlib import Path
+p = Path({str(counter)!r})
+p.write_text(str((int(p.read_text()) if p.exists() else 0) + 1))
+Path("big.bin").write_bytes(bytes(range(256)) * 3200)
+print("ok", end="")
+"""
+    _, script2, inputs2 = _compact_colab_fixture(
+        tmp_path, monkeypatch, npz_bytes=6 * MIN_CHUNK_BYTES + 40_000, script_body=body
+    )
+    sim2 = _ClockedColab(limit=7, window=62.0, chunk0_s=50.0, compute_s=70.0, jitter_s=0.2)
+    truncated_once = False
+
+    async def trunc_once(name, args):
+        nonlocal truncated_once
+        reply = await sim2.call(name, args)
+        if name == "execute_code" and "_chunks = []" in args["code"] and not truncated_once:
+            truncated_once = True
+            return {"stdout": "", "stderr": "", "outputTruncated": True}
+        return reply
+
+    dest2 = tmp_path / "big.bin"
+    res2 = _run_clocked(script2, inputs2, sim2, call=trunc_once, fetch=[("big.bin", dest2)])
+    expected_wait = EXECUTE_WINDOW_SECONDS - (50.0 + 6 * 1.18)
+    assert counter.read_text() == "1" and truncated_once and sim2.throttled_calls == 0
+    assert len(sim2.delays) == 1 and sim2.delays[0] == pytest.approx(expected_wait, abs=0.5)
+    assert dest2.read_bytes() == bytes(range(256)) * 3200 and res2["outputs"] == {"big.bin": _sha(dest2)}
+    sim2.assert_clean()
