@@ -45,7 +45,7 @@ const calendar = days.map((date) => ({
 const report = ({ date, openAt, closeAt }: (typeof calendar)[number], pnl = '2000000') => {
   const input = Result.getOrThrow(
     decodeAuditInput({
-      schemaVersion: 'bayn.live-profitability-evidence.v1',
+      schemaVersion: 'bayn.live-profitability-evidence.v2',
       sessions: [
         {
           date,

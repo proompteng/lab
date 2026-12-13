@@ -78,7 +78,7 @@ const audit = (session: Session, slipBps: number, stranded: boolean, net = 925_0
   const fill = { symbol: 'QQQ', quantityAtoms: order.quantityAtoms, feeMicros: '20000' }
   const input = Result.getOrThrow(
     decodeAuditInput({
-      schemaVersion: 'bayn.live-profitability-evidence.v1',
+      schemaVersion: 'bayn.live-profitability-evidence.v2',
       sessions: [
         {
           date,
@@ -447,7 +447,7 @@ type Fixture = Omit<typeof original, 'policy'> & {
 }
 const files = ({ auditRows, plans, settlement, policy, sip }: Fixture) => ({
   audits: auditRows.map((session) =>
-    encode({ schemaVersion: 'bayn.live-profitability-audit.v2', sessions: [session] }),
+    encode({ schemaVersion: 'bayn.live-profitability-audit.v3', sessions: [session] }),
   ),
   sleeveReceipts: [
     ...plans.map(encode),
