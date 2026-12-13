@@ -1,20 +1,26 @@
-import { Effect, Schema } from 'effect'
+import { Schema } from 'effect'
 import type { AppConfig } from '@/config'
 import { trimTrailingSlash } from '@/services/github/common'
-import { createIssueComment } from '@/services/github/issues'
-import { fetchPullRequest } from '@/services/github/pull-requests'
 import type { ApprovalCommand } from './contracts'
-import type { RiskFinding } from './flamingo'
 import { reviewPlan, sameTarget, type ReviewTarget } from './risk-policy'
+import { reviewBody, reviewMarker, type RiskReport } from './risk-report'
 
 type GitHub = AppConfig['github']
 
-const get = async (github: GitHub, path: string): Promise<unknown> => {
+const request = async (
+  github: GitHub,
+  path: string,
+  write?: { method: 'POST' | 'PUT'; data: unknown },
+): Promise<unknown> => {
+  if (!github.token?.trim()) throw new Error('Missing risk review credential')
   const response = await fetch(`${trimTrailingSlash(github.apiBaseUrl)}${path}`, {
+    method: write?.method ?? 'GET',
+    body: write ? JSON.stringify(write.data) : undefined,
     redirect: 'error',
     signal: AbortSignal.timeout(15_000),
     headers: {
       Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
       'User-Agent': github.userAgent,
       Authorization: `Bearer ${github.token}`,
     },
@@ -25,77 +31,101 @@ const get = async (github: GitHub, path: string): Promise<unknown> => {
   })
 }
 
+const Identity = Schema.Struct({ login: Schema.String })
+const ref = Schema.Struct({ sha: Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/)) })
+const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+const Pull = Schema.Struct({
+  number: Schema.Int,
+  user: Identity,
+  draft: Schema.Boolean,
+  merged: Schema.Boolean,
+  state: Schema.String,
+  head: ref,
+  base: ref,
+  changed_files: count,
+  additions: count,
+  deletions: count,
+})
+
+const pullPath = (command: ApprovalCommand) => `/repos/${command.repositoryFullName}/pulls/${command.pullNumber}`
+
 export const readTarget = async (github: GitHub, command: ApprovalCommand): Promise<ReviewTarget | null> => {
-  const result = await Effect.runPromise(fetchPullRequest({ ...command, ...github }))
-  if (!result.ok) throw new Error(`Risk review PR read failed: ${result.reason}`)
-  const pull = result.pullRequest
+  const result = Schema.decodeUnknownResult(Pull)(await request(github, pullPath(command)))
+  if (result._tag === 'Failure') throw new Error('Invalid risk review target')
+  const pull = result.success
   if (
     pull.number !== command.pullNumber ||
     pull.draft ||
     pull.merged ||
     pull.state !== 'open' ||
-    pull.authorLogin?.toLowerCase() === 'tuslagch'
+    pull.user.login.toLowerCase() === 'tuslagch'
   )
     return null
-  const { headSha, baseSha, changedFiles, additions, deletions } = pull
-  if (![headSha, baseSha].every((sha) => /^[0-9a-f]{40}$/.test(sha))) return null
-  return { headSha, baseSha, changedFiles, additions, deletions }
+  return {
+    headSha: pull.head.sha,
+    baseSha: pull.base.sha,
+    changedFiles: pull.changed_files,
+    additions: pull.additions,
+    deletions: pull.deletions,
+  }
 }
 
 export const readPlan = async (github: GitHub, command: ApprovalCommand, target: ReviewTarget) => {
-  const comparison = await get(
+  const comparison = await request(
     github,
     `/repos/${command.repositoryFullName}/compare/${target.baseSha}...${target.headSha}?per_page=1`,
   )
   return reviewPlan(target, comparison)
 }
 
-const Identity = Schema.Struct({ login: Schema.String })
-const Comments = Schema.Array(Schema.Struct({ user: Schema.NullOr(Identity), body: Schema.String }))
-export const reportFindings = async (
+const Review = Schema.Struct({
+  id: Schema.Int.check(Schema.isGreaterThan(0)),
+  user: Schema.NullOr(Identity),
+  state: Schema.String,
+  commit_id: Schema.NullOr(Schema.String),
+  body: Schema.NullOr(Schema.String),
+})
+
+export const publishReview = async (
   github: GitHub,
   command: ApprovalCommand,
   target: ReviewTarget,
-  findings: readonly RiskFinding[],
+  report: RiskReport,
 ) => {
-  const marker = `<!-- froussard:risk:v1 ${target.baseSha}...${target.headSha} -->`
-  const identity = Schema.decodeUnknownResult(Identity)(await get(github, '/user'))
+  const identity = Schema.decodeUnknownResult(Identity)(await request(github, '/user'))
   if (identity._tag === 'Failure' || identity.success.login.toLowerCase() !== 'tuslagch')
-    throw new Error('Unexpected risk reporter identity')
+    throw new Error('Unexpected risk reviewer identity')
+  const path = pullPath(command) + '/reviews'
+  const marker = reviewMarker(target)
+  const matches = (row: typeof Review.Type) =>
+    row.user?.login.toLowerCase() === 'tuslagch' &&
+    row.state === 'COMMENTED' &&
+    row.commit_id === target.headSha &&
+    row.body?.startsWith(marker)
+  let previous: typeof Review.Type | undefined
   for (let page = 1; ; page++) {
-    const comments = Schema.decodeUnknownResult(Comments)(
-      await get(
-        github,
-        `/repos/${command.repositoryFullName}/issues/${command.pullNumber}/comments?per_page=100&page=${page}`,
-      ),
+    const rows = Schema.decodeUnknownResult(Schema.Array(Review))(
+      await request(github, `${path}?per_page=100&page=${page}`),
     )
-    if (comments._tag === 'Failure') throw new Error('Invalid risk report history')
-    if (comments.success.some((c) => c.user?.login.toLowerCase() === 'tuslagch' && c.body.startsWith(marker)))
-      return true
-    if (comments.success.length < 100) break
+    if (rows._tag === 'Failure') throw new Error('Invalid GitHub review list')
+    previous = rows.success.find(matches)
+    if (previous || rows.success.length < 100) break
   }
-  const latest = await readTarget(github, command)
-  if (!latest || !sameTarget(latest, target)) return false
-  const bullets = findings.map((f) => {
-    const path = f.path.replace(/[^a-zA-Z0-9_./-]/g, '_')
-    return `- \`${path}:${f.line}\` — ${f.reviewer} flagged ${f.kind.replaceAll('-', ' ')}`
-  })
-  const body = [
-    marker,
-    `Internal risk review blocked approval for \`${target.headSha}\`.`,
-    '',
-    ...new Set(bullets),
-    '',
-    'Push a fix to run the checks again.',
-  ].join('\n')
-  const result = await Effect.runPromise(
-    createIssueComment({
-      ...github,
-      repositoryFullName: command.repositoryFullName,
-      issueNumber: command.pullNumber,
-      body,
-    }),
+  const body = reviewBody(target, report)
+  const current = await readTarget(github, command)
+  if (!current || !sameTarget(current, target)) return null
+  const sameBody = (row: typeof Review.Type) => row.body?.replaceAll('\r\n', '\n') === body
+  if (previous && sameBody(previous)) return previous.id
+  const response = previous
+    ? await request(github, `${path}/${previous.id}`, { method: 'PUT', data: { body } })
+    : await request(github, path, { method: 'POST', data: { event: 'COMMENT', commit_id: target.headSha, body } })
+  const written = Schema.decodeUnknownResult(Review)(response)
+  if (
+    written._tag === 'Failure' ||
+    !matches(written.success) ||
+    !sameBody(written.success) ||
+    (previous && previous.id !== written.success.id)
   )
-  if (!result.ok) throw new Error(`Risk report failed: ${result.reason}`)
-  return true
+    throw new Error('GitHub did not confirm the advisory review')
+  return written.success.id
 }

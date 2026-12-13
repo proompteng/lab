@@ -1,5 +1,5 @@
 import { createEndpointHandler } from '@restatedev/restate-sdk/fetch'
-import { makeApprovalServices } from './owner'
+import { makeApprovalServices } from '../approval-server'
 
 const apiBaseUrl = process.env.FROUSSARD_TEST_GITHUB_URL ?? ''
 if (new URL(apiBaseUrl).hostname !== '127.0.0.1') throw new Error('Integration GitHub must be local')

@@ -586,7 +586,7 @@ const approvalContext = (options: ApprovalReviewOptions) =>
         type: 'not-ready',
         detail: 'Pull request is closed, a draft, or owned by tuslagch',
       })
-    if (pull.pullRequest.headSha !== options.headSha || pull.pullRequest.baseSha !== options.baseSha)
+    if (pull.pullRequest.headSha !== options.headSha)
       return yield* Effect.fail<ApprovalError>({
         type: 'head-changed',
         detail: 'Pull request head changed after readiness checks',
@@ -712,7 +712,6 @@ export const preparePullRequestApproval = (options: PrepareApprovalOptions): Eff
     if (!latestPull.ok) return latestPull
     if (
       latestPull.pullRequest.headSha !== options.headSha ||
-      latestPull.pullRequest.baseSha !== options.baseSha ||
       latestPull.pullRequest.state !== 'open' ||
       latestPull.pullRequest.draft
     ) {
@@ -755,7 +754,6 @@ export const submitPullRequestApproval = (options: SubmitApprovalOptions): Effec
     if (!latestPull.ok) return latestPull
     if (
       latestPull.pullRequest.headSha !== options.headSha ||
-      latestPull.pullRequest.baseSha !== options.baseSha ||
       latestPull.pullRequest.state !== 'open' ||
       latestPull.pullRequest.draft
     )

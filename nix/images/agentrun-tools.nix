@@ -79,7 +79,7 @@ in
 {
   inherit browser fontConfig postgres spicedb playwrightVersion;
   baynResearchPackages = ps: with ps; [
-    jsonschema pytest psycopg scipy scikit-learn statsmodels
+    boto3 hypothesis jsonschema pytest psycopg scipy scikit-learn statsmodels
   ];
 
   # Nix pins the image closure. Ordinary uv still uses its lock on another
@@ -93,7 +93,7 @@ in
     from importlib.metadata import version
     from packaging.requirements import Requirement
 
-    import jsonschema, mcp, numpy, psycopg, pyarrow, pytest, scipy, sklearn, statsmodels
+    import boto3, hypothesis, jsonschema, mcp, numpy, psycopg, pyarrow, pytest, scipy, sklearn, statsmodels
 
     with open(sys.argv[1], "rb") as handle:
         project = tomllib.load(handle)["project"]

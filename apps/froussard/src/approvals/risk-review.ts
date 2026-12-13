@@ -1,88 +1,132 @@
 import * as restate from '@restatedev/restate-sdk'
+import { Webhooks } from '@octokit/webhooks'
+import { Schema } from 'effect'
 import type { AppConfig } from '@/config'
 import { logger } from '@/logger'
-import type { SignedApprovalCommand } from './contracts'
-import { flamingoModel, reviewWithFlamingo, type RiskFinding } from './flamingo'
-import { readPlan, readTarget } from './risk-github'
-import { higherRisk, requiredReviewers, sameTarget, type ReviewTarget, type Risk } from './risk-policy'
+import {
+  SignedApprovalCommandSchema,
+  approvalObjectKey,
+  riskRepository,
+  riskServiceName,
+  riskSignaturePayload,
+  type ApprovalCommand,
+} from './contracts'
+import { flamingoEndpoint, flamingoModel, reviewWithFlamingo, type RiskFinding } from './flamingo'
+import { publishReview, readPlan, readTarget } from './risk-github'
+import { higherRisk, requiredReviewers, pathRisk, sameTarget, type ReviewTarget, type Risk } from './risk-policy'
+import type { RiskReport } from './risk-report'
 
-const policy = `v1:${flamingoModel}`
-export const riskRepository = 'proompteng/lab'
-export const reviewRetry = { maxRetryAttempts: 2, initialRetryInterval: 1000 }
+const policy = `v2:${flamingoModel}`
+const reviewRetry = { maxRetryAttempts: 2, initialRetryInterval: 1000 }
 
-interface RiskReceipt {
+interface Receipt {
   target: ReviewTarget
   policy: string
   risk: Risk
-  findings: RiskFinding[]
+  findings: number
+  reviewId: number
+}
+
+type ReviewContext = restate.ObjectContext<{ receipt: Receipt }>
+
+const assess = async (
+  ctx: ReviewContext,
+  github: AppConfig['github'],
+  endpoint: string,
+  command: ApprovalCommand,
+  target: ReviewTarget,
+): Promise<RiskReport> => {
+  const plan = await ctx
+    .run('Verify immutable GitHub comparison', () => readPlan(github, command, target), reviewRetry)
+    .catch((error: unknown) => {
+      if (!(error instanceof restate.TerminalError)) throw error
+      return null
+    })
+  if (!plan) return { status: 'unavailable', reason: 'comparison' }
+  let risk = plan.risk
+  let reviewed = 0
+  const findings: RiskFinding[] = []
+  try {
+    while (reviewed < requiredReviewers(risk).length) {
+      const wave = requiredReviewers(risk).slice(reviewed)
+      for (const [index, files] of plan.batches.entries()) {
+        const results = await restate.RestatePromise.all(
+          wave.map((reviewer) =>
+            ctx.run(
+              `Flamingo ${reviewer} batch ${index + 1}`,
+              () => reviewWithFlamingo(endpoint, reviewer, files),
+              reviewRetry,
+            ),
+          ),
+        )
+        for (const result of results) {
+          risk = higherRisk(risk, result.risk)
+          findings.push(...result.findings)
+        }
+      }
+      reviewed += wave.length
+    }
+  } catch (error) {
+    if (!(error instanceof restate.TerminalError)) throw error
+    return { status: 'unavailable', reason: 'inference' }
+  }
+  const examples = plan.batches
+    .flat()
+    .flatMap((file) => (file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]))
+    .filter((path) => pathRisk(path) === plan.risk)
+    .slice(0, 2)
+  return { status: 'reviewed', risk, pathRisk: plan.risk, examples, findings }
 }
 
 export const makeRiskReviewer = (
-  github: AppConfig['github'],
-  endpoint: string,
-  authenticate: (key: string, input: unknown) => Promise<SignedApprovalCommand>,
-) =>
-  restate.object({
-    name: 'FroussardRiskReviews',
+  { github, webhookSecret }: Pick<AppConfig, 'github'> & { webhookSecret: string },
+  endpoint = flamingoEndpoint,
+) => {
+  const webhooks = new Webhooks({ secret: webhookSecret })
+  return restate.object({
+    name: riskServiceName,
     handlers: {
-      assess: async (ctx: restate.ObjectContext<{ receipt: RiskReceipt }>, input: unknown) => {
-        const command = await authenticate(ctx.key, input)
-        if (command.repositoryFullName.toLowerCase() !== riskRepository)
-          throw new restate.TerminalError('Repository is outside the review policy', { errorCode: 403 })
-        const target = await ctx.run('Read risk review target', () => readTarget(github, command), reviewRetry)
-        if (!target) return null
-        const cached = await ctx.get('receipt')
-        if (cached?.policy === policy && sameTarget(target, cached.target)) return cached
-        const plan = await ctx.run(
-          'Verify immutable GitHub comparison',
-          () => readPlan(github, command, target),
-          reviewRetry,
+      assess: async (ctx: ReviewContext, input: unknown) => {
+        const decoded = Schema.decodeUnknownResult(SignedApprovalCommandSchema, { onExcessProperty: 'error' })(input)
+        if (decoded._tag === 'Failure')
+          throw new restate.TerminalError('Invalid risk review command', { errorCode: 400 })
+        const command = decoded.success
+        if (
+          command.repositoryFullName.toLowerCase() !== riskRepository ||
+          ctx.key !== approvalObjectKey(command) ||
+          !(await webhooks.verify(riskSignaturePayload(command), command.signature))
         )
-        if (!plan) {
-          logger.warn(
-            { repository: command.repositoryFullName, pullNumber: command.pullNumber, ...target },
-            'Risk comparison incomplete',
-          )
-          return null
+          throw new restate.TerminalError('Risk review command authentication failed', { errorCode: 403 })
+        const target = await ctx.run('Read review target', () => readTarget(github, command), reviewRetry)
+        if (!target) return { status: 'skipped' }
+        const cached = await ctx.get('receipt')
+        if (cached?.policy === policy && sameTarget(target, cached.target)) return { status: 'reviewed', ...cached }
+        const report = await assess(ctx, github, endpoint, command, target)
+        const reviewId = await ctx.run(
+          'Publish advisory GitHub review',
+          () => publishReview(github, command, target, report),
+          { maxRetryAttempts: 5, initialRetryInterval: 1500 },
+        )
+        if (reviewId === null) return { status: 'skipped' }
+        const meta = {
+          repository: command.repositoryFullName,
+          pullNumber: command.pullNumber,
+          ...target,
+          policy,
+          reviewId,
         }
-        let risk = plan.risk
-        let reviewed = 0
-        const findings: RiskFinding[] = []
-        while (reviewed < requiredReviewers(risk).length) {
-          const wave = requiredReviewers(risk).slice(reviewed)
-          for (const [index, files] of plan.batches.entries()) {
-            const results = await restate.RestatePromise.all(
-              wave.map((reviewer) =>
-                ctx.run(
-                  `Flamingo ${reviewer} batch ${index + 1}`,
-                  () => reviewWithFlamingo(endpoint, reviewer, files),
-                  reviewRetry,
-                ),
-              ),
-            )
-            for (const result of results) {
-              risk = higherRisk(risk, result.risk)
-              findings.push(...result.findings)
-            }
-          }
-          reviewed += wave.length
+        if (report.status === 'unavailable') {
+          logger.warn({ ...meta, reason: report.reason }, 'Advisory review incomplete')
+          return { ...report, reviewId }
         }
-        const receipt = { target, policy, risk, findings }
+        const receipt = { target, policy, risk: report.risk, findings: report.findings.length, reviewId }
         ctx.set('receipt', receipt)
         logger.info(
-          {
-            repository: command.repositoryFullName,
-            pullNumber: command.pullNumber,
-            ...target,
-            policy,
-            risk,
-            reviewers: requiredReviewers(risk),
-            batches: plan.batches.length,
-            findings: findings.length,
-          },
-          'Internal risk review completed',
+          { ...meta, risk: receipt.risk, reviewers: requiredReviewers(receipt.risk), findings: receipt.findings },
+          'Advisory review published',
         )
-        return receipt
+        return { status: 'reviewed', ...receipt }
       },
     },
   })
+}

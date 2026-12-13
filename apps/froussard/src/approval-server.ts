@@ -1,6 +1,7 @@
 import { createEndpointHandler } from '@restatedev/restate-sdk/fetch'
 import { Schema } from 'effect'
-import { makeApprovalServices } from '@/approvals/owner'
+import { makeApprovalOwner } from '@/approvals/owner'
+import { makeRiskReviewer } from '@/approvals/risk-review'
 import { logger } from '@/logger'
 
 export const ApprovalServerConfigSchema = Schema.Struct({
@@ -10,6 +11,11 @@ export const ApprovalServerConfigSchema = Schema.Struct({
     Schema.String.check(Schema.isPattern(/^publickeyv1_[1-9A-HJ-NP-Za-km-z]{43,44}$/)),
   ).check(Schema.isMinLength(1)),
 })
+
+export const makeApprovalServices = (config: Parameters<typeof makeApprovalOwner>[0], endpoint?: string) => [
+  makeApprovalOwner(config),
+  makeRiskReviewer(config, endpoint),
+]
 
 export const startApprovalServer = () => {
   const config = Schema.decodeUnknownSync(ApprovalServerConfigSchema)({
