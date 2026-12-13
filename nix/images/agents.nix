@@ -574,6 +574,7 @@ let
     pkgs.git
     pkgs.jq
     pkgs.openssh
+    pkgs.tini
     runnerUv
     runnerPython
   ];
@@ -662,10 +663,11 @@ let
     printf '{}\n' > "$out/root/.codex/auth.json"
     printf '%s\n' unspecified > "$out/root/.codex/auth.checksum"
 
-    cat > "$out/usr/local/bin/agent-runner" <<'EOF'
-    #!${pkgs.bash}/bin/bash
-    exec ${bun}/bin/bun /app/services/agents/scripts/codex/agent-runner.js "$@"
-    EOF
+    substitute "$TMPDIR/work/services/agents/scripts/codex/agent-runner.sh" "$out/usr/local/bin/agent-runner" \
+      --replace-fail '#!/usr/bin/env bash' "#!${pkgs.bash}/bin/bash" \
+      --replace-fail '@tini@' "${pkgs.tini}/bin/tini" \
+      --replace-fail '@bun@' "${bun}/bin/bun" \
+      --replace-fail '@entrypoint@' '/app/services/agents/scripts/codex/agent-runner.js'
     cat > "$out/usr/local/bin/agents-fake-codex-app-server" <<'EOF'
     #!${pkgs.bash}/bin/bash
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/fake-app-server.js "$@"
@@ -705,6 +707,23 @@ let
       "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/fake-app-server.js"
 
+    ${pkgs.bash}/bin/bash -n "$out/usr/local/bin/agent-runner"
+    ${pkgs.tini}/bin/tini --version >/dev/null
+
+    tini_subreaper="$TMPDIR/tini-subreaper"
+    cat > "$tini_subreaper" <<EOF
+    #!${pkgs.bash}/bin/bash
+    printf 'called\n' > "$TMPDIR/tini-called"
+    exec ${pkgs.tini}/bin/tini -s "\$@"
+    EOF
+    chmod +x "$tini_subreaper"
+    substitute "$TMPDIR/work/services/agents/scripts/codex/agent-runner.sh" "$TMPDIR/agent-runner-check" \
+      --replace-fail '#!/usr/bin/env bash' "#!${pkgs.bash}/bin/bash" \
+      --replace-fail '@tini@' "$tini_subreaper" \
+      --replace-fail '@bun@' "${bun}/bin/bun" \
+      --replace-fail '@entrypoint@' "$out/app/services/agents/scripts/codex/agent-runner.js"
+    chmod +x "$TMPDIR/agent-runner-check"
+
     fake_server="$TMPDIR/agents-fake-codex-app-server"
     cat > "$fake_server" <<EOF
     #!${pkgs.bash}/bin/bash
@@ -717,9 +736,130 @@ let
     printf '%s\n' \
       '{"schemaVersion":"agents.proompteng.ai/runner/v1","provider":"image-smoke","payloads":{"eventFilePath":"'"$TMPDIR"'/agent-runner-run.json"},"artifacts":{"statusPath":"'"$TMPDIR"'/agent-runner-status.json","logPath":"'"$TMPDIR"'/agent-runner.log"},"providerSpec":{"outputArtifacts":[{"name":"smoke-result","path":"/tmp/agents-runner-smoke/result.md"}]},"adapter":{"type":"codex-app-server","codex":{"binaryPath":"'"$fake_server"'","model":"agents-fake-codex-app-server","effort":"low","sandbox":"danger-full-access","approval":"never","prompt":"Write `/tmp/agents-runner-smoke/result.md` and respond OK.","goal":{"objective":"image smoke"}}}}' \
       > "$TMPDIR/agent-runner-smoke.json"
-    ${bun}/bin/bun "$out/app/services/agents/scripts/codex/agent-runner.js" "$TMPDIR/agent-runner-smoke.json"
+    ${pkgs.bash}/bin/bash -c 'source "$1" && agent_runner_exec 1 "$2"' _ "$TMPDIR/agent-runner-check" "$TMPDIR/agent-runner-smoke.json"
     test -s /tmp/agents-runner-smoke/result.md
     rm -f /tmp/agents-runner-smoke/result.md
+
+    cat > "$TMPDIR/verify-runner-init.mjs" <<'JS'
+    import { spawn, spawnSync } from 'node:child_process'
+    import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+    import { join } from 'node:path'
+
+    const [launcher, bashBin, bunBin, dir] = process.argv.slice(2)
+    const tiniMarker = join(dir, 'tini-called')
+    const waitUntil = async (pred, timeoutMs, message) => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (pred()) return
+        await Bun.sleep(15)
+      }
+      throw new Error(message)
+    }
+
+    rmSync(tiniMarker, { force: true })
+    const directSpec = join(dir, 'direct-spec.json')
+    writeFileSync(directSpec, JSON.stringify({
+      schemaVersion: 'agents.proompteng.ai/runner/v1',
+      provider: 'direct-check',
+      adapter: { type: 'exec', exec: { binary: bunBin, argsTemplate: ['-e', 'process.exit(7)'] } },
+    }))
+    const direct = spawnSync(launcher, [directSpec], { encoding: 'utf8' })
+    if (direct.status !== 7 || direct.stderr.trim() !== '' || existsSync(tiniMarker)) {
+      throw new Error('direct launcher check failed: status=' + direct.status + ' marker=' + existsSync(tiniMarker) + ' stderr=' + direct.stderr)
+    }
+
+    const orphanInfo = join(dir, 'orphan.json')
+    const grandchildScript = join(dir, 'orphan-grandchild.mjs')
+    const midScript = join(dir, 'orphan-mid.mjs')
+    const childScript = join(dir, 'orphan-child.mjs')
+    writeFileSync(grandchildScript, [
+      "import { renameSync, writeFileSync } from 'node:fs'",
+      'const midPid = Number(process.argv[2])',
+      'const infoPath = process.argv[3]',
+      'const deadline = Date.now() + 2000',
+      'while (process.ppid === midPid && Date.now() < deadline) Bun.sleepSync(10)',
+      "writeFileSync(infoPath + '.tmp', JSON.stringify({ pid: process.pid, ppid: process.ppid }))",
+      "renameSync(infoPath + '.tmp', infoPath)",
+    ].join('\n'))
+    writeFileSync(midScript, [
+      "import { spawn } from 'node:child_process'",
+      "const child = spawn(process.argv[2], [process.argv[3], String(process.pid), process.argv[4]], { stdio: 'ignore' })",
+      'if (!child.pid) process.exit(2)',
+      'child.unref()',
+      'process.exit(0)',
+    ].join('\n'))
+    writeFileSync(childScript, [
+      "import { spawnSync } from 'node:child_process'",
+      "import { existsSync, readFileSync } from 'node:fs'",
+      'const [bunPath, midPath, grandPath, infoPath] = process.argv.slice(2)',
+      'const expected = Number(process.env.EXPECTED_REAPER_PID)',
+      "const mid = spawnSync(bunPath, [midPath, bunPath, grandPath, infoPath], { stdio: 'ignore' })",
+      "if (mid.status !== 0) throw new Error('mid failed: ' + mid.status)",
+      'const wait = (pred, ms, msg) => { const end = Date.now() + ms; while (Date.now() < end) { if (pred()) return; Bun.sleepSync(15) } throw new Error(msg) }',
+      "wait(() => existsSync(infoPath), 3000, 'orphan info not written')",
+      "const data = JSON.parse(readFileSync(infoPath, 'utf8'))",
+      "if (data.ppid !== expected) throw new Error('expected orphan ppid ' + expected + ', got ' + JSON.stringify(data))",
+      "wait(() => !existsSync('/proc/' + data.pid), 3000, 'orphan zombie not reaped: ' + data.pid)",
+      'process.exit(7)',
+    ].join('\n'))
+    const reapSpec = join(dir, 'reap-spec.json')
+    writeFileSync(reapSpec, JSON.stringify({
+      schemaVersion: 'agents.proompteng.ai/runner/v1',
+      provider: 'reap-check',
+      adapter: { type: 'exec', exec: { binary: bunBin, argsTemplate: [childScript, bunBin, midScript, grandchildScript, orphanInfo] } },
+    }))
+    const reap = spawnSync(
+      bashBin,
+      ['-c', 'export EXPECTED_REAPER_PID=$$; source "$1" && agent_runner_exec 1 "$2"', '_', launcher, reapSpec],
+      { encoding: 'utf8' },
+    )
+    if (reap.status !== 7 || !existsSync(tiniMarker)) {
+      throw new Error('reap check failed: status=' + reap.status + ' marker=' + existsSync(tiniMarker) + ' stderr=' + reap.stderr)
+    }
+
+    const termReady = join(dir, 'term.pid')
+    const termStatus = join(dir, 'term-status.json')
+    const termChild = join(dir, 'term-child.mjs')
+    writeFileSync(termChild, [
+      "import { renameSync, writeFileSync } from 'node:fs'",
+      "writeFileSync(process.argv[2] + '.tmp', String(process.pid))",
+      "renameSync(process.argv[2] + '.tmp', process.argv[2])",
+      'setInterval(() => {}, 1000)',
+    ].join('\n'))
+    const termSpec = join(dir, 'term-spec.json')
+    writeFileSync(termSpec, JSON.stringify({
+      schemaVersion: 'agents.proompteng.ai/runner/v1',
+      provider: 'term-check',
+      artifacts: { statusPath: termStatus },
+      adapter: { type: 'exec', exec: { binary: bunBin, argsTemplate: [termChild, termReady] } },
+    }))
+    const proc = spawn(
+      bashBin,
+      ['-c', 'source "$1" && agent_runner_exec 1 "$2"', '_', launcher, termSpec],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    let termStderr = ''
+    proc.stderr.on('data', (chunk) => { termStderr += chunk.toString() })
+    await waitUntil(() => existsSync(termReady) || proc.exitCode !== null, 5000, 'term child did not start: ' + termStderr)
+    if (proc.exitCode !== null) {
+      throw new Error('term runner exited before ready: code=' + proc.exitCode + ' stderr=' + termStderr)
+    }
+    const termChildPid = Number(readFileSync(termReady, 'utf8').trim())
+    proc.kill('SIGTERM')
+    const exitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('tini SIGTERM timed out: ' + termStderr)), 8000)
+      proc.once('exit', (code, signal) => { clearTimeout(timer); resolve(signal ? -1 : code) })
+    })
+    if (exitCode !== 143) {
+      throw new Error('expected SIGTERM exit 143, got ' + exitCode + ' stderr=' + termStderr)
+    }
+    const status = JSON.parse(readFileSync(termStatus, 'utf8'))
+    if (status.status !== 'cancelled' || status.signal !== 'SIGTERM' || status.exitCode !== 143) {
+      throw new Error('unexpected cancelled status: ' + JSON.stringify(status))
+    }
+    await waitUntil(() => !existsSync('/proc/' + termChildPid), 3000, 'term child still exists: ' + termChildPid)
+    JS
+    ${bun}/bin/bun "$TMPDIR/verify-runner-init.mjs" "$TMPDIR/agent-runner-check" "${pkgs.bash}/bin/bash" "${bun}/bin/bun" "$TMPDIR"
   '';
 
   mkRunnerImage =
