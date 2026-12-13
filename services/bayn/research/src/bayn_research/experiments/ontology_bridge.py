@@ -117,6 +117,7 @@ def build_research_context_digest(
         raise ValueError("limit must be between 1 and 25")
     schema = _read_json(schema_path)["properties"]
     notes_schema = schema["verificationNote"]
+    notes_validator = Draft202012Validator(notes_schema)
     changes = schema["changes"]["items"]
     knowledge = _read_json(knowledge_path)
     if not isinstance(knowledge, dict) or knowledge.get("schemaVersion") != "bayn.ontology.knowledge.v1":
@@ -146,8 +147,13 @@ def build_research_context_digest(
             # Leave the full measurements in the ledger. Only the primary reason enters bounded prompt context.
             row["evidence_scope"] = "development"
             row["notes"] = json.loads(record.notes)["failure_modes"][0]
+        # Full ledger notes can include artifact links or lengthy diagnostics. Never truncate
+        # unsafe text into the prompt. Keep the record and explicitly flag the omission.
+        if row["notes"] is not None and not notes_validator.is_valid(row["notes"]):
+            row["notes"] = None
+            row["notes_withheld"] = True
         for key, value in row.items():
-            if isinstance(value, str):
+            if key != "notes" and isinstance(value, str):
                 _validate(value, notes_schema, f"ledger {key}")
         context["experiments"].append(row)
     return context

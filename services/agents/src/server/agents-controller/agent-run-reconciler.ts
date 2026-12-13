@@ -1466,9 +1466,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       const jobStatus = asRecord(job.status) ?? {}
       const succeeded = Number(jobStatus.succeeded ?? 0)
       if (succeeded > 0 || isJobComplete(job)) {
-        const runnerStatus = jobName
-          ? (await observeJobRunner(kube, jobNamespace, jobName, ['succeeded', 'failed', 'cancelled'])).status
-          : null
+        const runnerStatus = jobName ? (await observeJobRunner(kube, jobNamespace, jobName, 'Complete')).status : null
         const runnerOutcome = runnerStatus ? runnerStatusToTerminalOutcome(runnerStatus) : null
         const terminalPhase = runnerOutcome?.phase ?? 'Succeeded'
         const terminalReason = runnerOutcome?.reason ?? 'Completed'
@@ -1504,7 +1502,7 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         await applyJobTtlAfterStatus(kube, job, jobNamespace, runtimeConfig)
       } else if (isJobFailed(job)) {
         const { status: runnerStatus, podFailure } = jobName
-          ? await observeJobRunner(kube, jobNamespace, jobName, ['failed', 'cancelled'])
+          ? await observeJobRunner(kube, jobNamespace, jobName, 'Failed')
           : { status: null, podFailure: null }
         const runnerOutcome =
           runnerStatus && runnerStatus.status !== 'succeeded' ? runnerStatusToTerminalOutcome(runnerStatus) : null

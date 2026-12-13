@@ -187,7 +187,9 @@ for the server's message item; the canonical item replaces the local prompt with
 updates once per animation frame, unchanged message cards are memoized, and a stable content observer follows changes
 without rebuilding on every chunk. Following stops when the reader scrolls upward, so a delayed scroll event after
 content growth does not leave the viewport behind the response.
-Paste PNG, JPEG, or WebP images into the composer to attach them. Previews have individual remove controls.
+Choose **Attach images**, drop files onto the composer, or paste PNG, JPEG or WebP images.
+Each preview has a remove control. Starter prompts append to an unsent draft. **Build a web app**
+leaves the cursor at the end so you can describe the app before sending.
 Image-only messages and active-turn steering work too. Limits are four images, 4 MiB per image, and 8 MiB total.
 Messages appear immediately while the request runs. Failed sends restore the text and attachments for retry.
 Open chat windows keep their event streams and model selection when another desktop window takes focus.
@@ -253,8 +255,8 @@ download them before closing the tab if storage cannot be restored.
 ### Desktop design and interaction
 
 The Tengri desktop uses macOS-style unified toolbars, full-height sidebars, restrained window shadows, and a
-proximity-magnifying Dock. Apple’s original Big Sur wallpaper and application artwork are bundled locally; provenance
-is in [`public/tengri/README.md`](public/tengri/README.md). Finder, Chrome, Tengri, Code, Terminal, and Settings operate on the real guest workspace.
+proximity-magnifying Dock. The local assets include the dark Golden Gate wallpaper and the application artwork.
+See the sources in [`public/tengri/README.md`](public/tengri/README.md). Finder, Chrome, Tengri, Code, Terminal, and Settings operate on the real guest workspace.
 Chrome opens the guest's full Chromium browser. Tengri owns Codex chat and has its own generated Dock icon.
 The agent's computer tool operates the same browser, with a human takeover control.
 Browser approvals use a compact "Allow browser control?" card with request details available on demand. One-use,
@@ -276,7 +278,7 @@ geometry is measured at gesture boundaries; app content is memoized independentl
 updates its own leaf component. Minimized windows retain their application sessions and finish their animation at the
 corresponding Dock icon. Reduced-motion preferences update while the desktop is open.
 
-Dock magnification reserves space between icons and expands its flat surface with transforms, using cached
+Dock magnification reserves space between icons and expands its translucent surface with transforms, using cached
 geometry and limiting expansion at narrow viewport edges. Activating a window returns keyboard focus to its last
 control; Terminal is ready for typing when opened. Minimize preserves the window's zoom state and normal bounds.
 Maximized windows fill the desktop below the menu bar with square corners and no margins. The Dock hides until the
@@ -288,6 +290,10 @@ on macOS 26.5.2. The toolbar shows the current folder; Go to Folder opens a vali
 Name, Date Modified, Size, and Kind columns share their ordering with range selection. Breadcrumbs navigate the real
 workspace, and the status bar reports selection counts. File mutations remain in the action menu with confirmation
 before permanent deletion. The sidebar only advertises the available workspace.
+Compact Finder windows keep the folder name between the window controls and the edge of the title bar.
+At narrow widths the list keeps Name and Size on screen, moves the file type and modification time below
+the name, and keeps every sort key in the action menu. Spotlight is available from the menu bar even
+on phones. Spotlight and the desktop share the same visible viewport as the keyboard moves.
 
 Dock hit areas use transforms with fixed layout dimensions. Minimize and restore animate an explicit transform
 through the browser's native animation API; drag translation stays independent. Browser coverage measures Dock
