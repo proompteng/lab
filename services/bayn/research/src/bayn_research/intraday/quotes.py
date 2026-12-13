@@ -145,6 +145,8 @@ class TopOfBook:
         scale = _int64_bound(shares_per_unit, "shares_per_unit", length=n, minimum=1)
         if n == 0:
             z, b = np.empty(0, dtype=np.int64), np.empty(0, dtype=np.bool_)
+            z.setflags(write=False)
+            b.setflags(write=False)
             return cls(z, z, z, z, z, b, b)
 
         bid_sh, ask_sh = _scale_shares(bid_sz, scale, "bid_size"), _scale_shares(ask_sz, scale, "ask_size")
@@ -157,6 +159,10 @@ class TopOfBook:
         first[1:] = ts[1:] != ts[:-1]
         if first.all():
             ambiguous = np.zeros(n, dtype=np.bool_)
+            if ordered:
+                ts, bid_px, ask_px = ts.copy(), bid_px.copy(), ask_px.copy()
+                bid_sh = bid_sh.copy() if bid_sh is bid_sz else bid_sh
+                ask_sh = ask_sh.copy() if ask_sh is ask_sz else ask_sh
         else:
             starts = np.flatnonzero(first)
             diff = (
@@ -174,7 +180,10 @@ class TopOfBook:
                 bid_px[ambiguous] = ask_px[ambiguous] = bid_sh[ambiguous] = ask_sh[ambiguous] = 0
 
         valid = (~ambiguous) & (bid_px > 0) & (ask_px > bid_px) & (bid_sh > 0) & (ask_sh > 0)
-        return cls(ts, bid_px, ask_px, bid_sh, ask_sh, ambiguous, valid)
+        arrays = (ts, bid_px, ask_px, bid_sh, ask_sh, ambiguous, valid)
+        for arr in arrays:
+            arr.setflags(write=False)
+        return cls(*arrays)
 
     def match(
         self,

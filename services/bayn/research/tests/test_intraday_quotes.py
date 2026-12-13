@@ -79,6 +79,24 @@ def test_boundaries_signs_depth_limits_and_empty_book():
     empty = TopOfBook.from_quotes([], [], [], [], [], shares_per_unit=1)
     assert empty.match([0], [1], max_age_ns=5).status.tolist() == [MatchStatus.MISSING]
 
+    # Sorted unique contiguous int64 inputs are snapshotted and stored read-only (no caller aliasing).
+    for scale in (1, 100):
+        ts = np.array([10, 20], dtype=np.int64)
+        bp = np.array([100, 101], dtype=np.int64)
+        ap = np.array([102, 103], dtype=np.int64)
+        bs = np.array([5, 6], dtype=np.int64)
+        a_s = np.array([7, 8], dtype=np.int64)
+        snap = TopOfBook.from_quotes(ts, bp, ap, bs, a_s, shares_per_unit=scale)
+        ts[:] = [30, 5]
+        bp[:] = 200
+        ap[:] = [99, 98]  # crossing caller buffer must not affect cached book
+        bs[:] = 0
+        a_s[:] = 0
+        got = snap.match([10, 20], [7 * scale, -6 * scale], max_age_ns=0)
+        assert (got.status.tolist(), got.price.tolist()) == ([MatchStatus.MATCHED, MatchStatus.MATCHED], [102, 101])
+        with pytest.raises(ValueError, match="read-only"):
+            snap.ask_price[0] = 99
+
 
 @pytest.mark.parametrize(
     "bad", [(0, 102, 5, 5), (100, 0, 5, 5), (100, 100, 5, 5), (103, 102, 5, 5), (100, 102, 0, 5), (100, 102, 5, -1)]
