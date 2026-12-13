@@ -20,45 +20,10 @@ from ._storage import Artifact, canonical
 SEED = Path(__file__).with_name("seed.jsonl")
 DEFAULT_LEDGER = Path.home() / ".cache/bayn-research/harness/ledger.jsonl"
 Status = Literal["FALSIFIED", "NO_PROMOTION", "CANDIDATE", "REPLICATED", "PROMOTED"]
-NegativeOutcome = Literal["FALSIFIED", "NO_PROMOTION"]
-Source = Literal["harness_seed", "harness_overlay", "public.research_experiments"]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Metrics = dict[Text, int | float | Text | None]
 
-_SOURCE_ORDER: dict[Source, int] = {
-    "harness_seed": 0,
-    "harness_overlay": 1,
-    "public.research_experiments": 2,
-}
-_REGISTRY_CONNECT_OPTIONS = {
-    "connect_timeout": 4,
-    "options": "-c default_transaction_read_only=on -c statement_timeout=4000",
-    "client_encoding": "UTF8",
-}
-
-
-class PriorOutcome(BaseModel):
-    """Compact, source-faithful negative outcome without schema conversion or fabricated metadata."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    source: Source
-    experiment_id: Text
-    outcome: NegativeOutcome
-    hypothesis: Text
-    evidence_digests: tuple[Sha256, ...] = Field(min_length=1)
-    other_source_outcomes: dict[Source, Status] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def validate_outcome(self) -> Self:
-        if len(set(self.evidence_digests)) != len(self.evidence_digests):
-            raise ValueError("evidence_digests must be unique")
-        if self.source in self.other_source_outcomes:
-            raise ValueError("other_source_outcomes cannot include the record's own source")
-        if any(other == self.outcome for other in self.other_source_outcomes.values()):
-            raise ValueError("other_source_outcomes must record only differing outcomes")
-        return self
+_SOURCE_ORDER = {"harness_seed": 0, "harness_overlay": 1, "public.research_experiments": 2}
 
 
 class ExperimentRecord(BaseModel):
@@ -189,115 +154,49 @@ def append_record(record: ExperimentRecord, path: Path = DEFAULT_LEDGER) -> bool
     return True
 
 
-def _load_local_sources(
-    path: Path = DEFAULT_LEDGER,
-) -> dict[str, tuple[Literal["harness_seed", "harness_overlay"], ExperimentRecord]]:
-    seed_records = _index(SEED.read_bytes())
-    overlay_records = _index(_overlay(path.expanduser()))
-    combined: dict[str, tuple[Literal["harness_seed", "harness_overlay"], ExperimentRecord]] = {
-        exp_id: ("harness_seed", entry) for exp_id, entry in seed_records.items()
-    }
-    for exp_id, entry in overlay_records.items():
-        if exp_id in combined:
-            if combined[exp_id][1] != entry:
-                raise ValueError(f"conflicting experiment ID: {exp_id}")
-            continue
-        combined[exp_id] = ("harness_overlay", entry)
-    return combined
-
-
 def _normalize_text(text: str | None) -> str | None:
     if text is None:
         return None
-    if not isinstance(text, str):
-        raise ValueError("text filter must be a string")
     cleaned = text.strip()
     if not cleaned:
         raise ValueError("text filter must be non-empty")
     return cleaned.casefold()
 
 
-def _matches_harness_text(record: ExperimentRecord, needle: str) -> bool:
-    fields = (
-        record.experiment_id,
-        record.wave,
-        record.family,
-        record.status,
-        record.hypothesis,
-        record.economic_rationale or "",
-        *record.failure_modes,
-        *record.next_bets,
-        *record.tags,
-        *record.s3_artifacts.keys(),
-        *record.s3_artifacts.values(),
-        str(record.source_memory_id) if record.source_memory_id is not None else "",
-    )
-    return any(needle in value.casefold() for value in fields)
+def _text_matches(needle: str | None, values: Sequence[str | None]) -> bool:
+    return needle is None or any(needle in value.casefold() for value in values if value)
 
 
-def _matches_registry_text(record: Any, needle: str) -> bool:
-    fields = (
-        record.experiment_id,
-        record.date,
-        record.git_commit,
-        record.compute_target,
-        record.verdict,
-        record.hypothesis,
-        *record.universe,
-        record.artifact_sha256,
-        record.notes or "",
-    )
-    return any(needle in value.casefold() for value in fields)
-
-
-def _incompatible_registry_filter_message(family: str | None, tags: Sequence[str]) -> str | None:
-    incompatible = [flag for flag, active in (("--family", family is not None), ("--tag", bool(tags))) if active]
-    if not incompatible:
-        return None
+def _harness_text_fields(r: ExperimentRecord) -> tuple[str | None, ...]:
     return (
-        f"{' and '.join(incompatible)} cannot be used with --include-registry because "
-        "public.research_experiments does not define family or tags; use --text instead"
+        r.experiment_id,
+        r.wave,
+        r.family,
+        r.status,
+        r.hypothesis,
+        r.economic_rationale,
+        *r.failure_modes,
+        *r.next_bets,
+        *r.tags,
+        *r.s3_artifacts.values(),
     )
 
 
-def _resolve_registry_database_url() -> tuple[str, str]:
-    """Resolve the read-only registry destination from existing environment configuration."""
-    from bayn_research.experiments.store import resolve_database_url
-
-    audit_url = os.environ.get("BAYN_AUDIT_DATABASE_URL")
-    if audit_url is not None and audit_url.strip():
-        return "BAYN_AUDIT_DATABASE_URL", audit_url.strip()
-    research_url = resolve_database_url()
-    if research_url is not None:
-        return "BAYN_RESEARCH_DATABASE_URL", research_url
-    raise ValueError("configure BAYN_AUDIT_DATABASE_URL or BAYN_RESEARCH_DATABASE_URL for --include-registry")
+def _matches_local(r: ExperimentRecord, family: str | None, required: set[str], needle: str | None) -> bool:
+    return (
+        r.status in ("NO_PROMOTION", "FALSIFIED")
+        and (family is None or family.casefold() == r.family.casefold())
+        and required.issubset(t.casefold() for t in r.tags)
+        and _text_matches(needle, _harness_text_fields(r))
+    )
 
 
-def _load_registry_experiments(*, connection: Any | None = None) -> dict[str, Any]:
-    import psycopg
-
+def _load_registry_experiments(connection: Any | None = None) -> dict[str, Any]:
     from bayn_research.experiments.store import load_experiments
 
-    source_label = "registry_connection"
-    try:
-        if connection is not None:
-            rows = load_experiments(connection=connection)
-        else:
-            source_label, url = _resolve_registry_database_url()
-            with psycopg.connect(url, **_REGISTRY_CONNECT_OPTIONS) as conn:
-                conn.read_only = True
-                rows = load_experiments(connection=conn)
-    except psycopg.Error as exc:
-        detail = exc.sqlstate or "connection"
-        raise RuntimeError(
-            f"read-only registry query failed ({detail}); verify {source_label}, read-only access, "
-            "and public.research_experiments"
-        ) from None
-
     records: dict[str, Any] = {}
-    for row in rows:
-        previous = records.setdefault(row.experiment_id, row)
-        if previous != row:
+    for row in load_experiments(connection=connection):
+        if records.setdefault(row.experiment_id, row) != row:
             raise ValueError(f"conflicting experiment ID in public.research_experiments: {row.experiment_id}")
     return records
 
@@ -312,18 +211,9 @@ def query_prior_falsifications(
     """Match family, all requested tags, and optional text, case-insensitively, across seed and private overlay."""
     if isinstance(tags, str):
         raise ValueError("supply tags as a sequence, not a single string")
-    needle = _normalize_text(text)
-    required = {tag.casefold() for tag in tags}
-    records = load_ledger(path)
+    needle, required = _normalize_text(text), {tag.casefold() for tag in tags}
     return sorted(
-        (
-            r
-            for r in records.values()
-            if r.status in ("NO_PROMOTION", "FALSIFIED")
-            and (family is None or family.casefold() == r.family.casefold())
-            and required.issubset(t.casefold() for t in r.tags)
-            and (needle is None or _matches_harness_text(r, needle))
-        ),
+        (r for r in load_ledger(path).values() if _matches_local(r, family, required, needle)),
         key=lambda r: r.experiment_id,
     )
 
@@ -336,69 +226,71 @@ def query_prior_outcomes(
     path: Path = DEFAULT_LEDGER,
     include_registry: bool = False,
     registry_connection: Any | None = None,
-) -> list[PriorOutcome]:
-    """Return compact provenance-tagged negative outcomes across harness seed/overlay and opt-in PG registry."""
+) -> list[dict[str, Any]]:
+    """Return compact provenance-tagged negative outcomes across seed, overlay, and opt-in PG registry."""
     if isinstance(tags, str):
         raise ValueError("supply tags as a sequence, not a single string")
     if registry_connection is not None and not include_registry:
         raise ValueError("registry_connection requires include_registry=True")
-    if include_registry:
-        mismatch = _incompatible_registry_filter_message(family, tags)
-        if mismatch is not None:
-            raise ValueError(mismatch)
-    needle = _normalize_text(text)
-    required = {tag.casefold() for tag in tags}
-
-    local_sources = _load_local_sources(path)
-    registry_records = _load_registry_experiments(connection=registry_connection) if include_registry else {}
-
-    outcomes: list[PriorOutcome] = []
-    for exp_id, (source, record) in local_sources.items():
-        if record.status not in ("NO_PROMOTION", "FALSIFIED"):
-            continue
-        if family is not None and family.casefold() != record.family.casefold():
-            continue
-        if not required.issubset(t.casefold() for t in record.tags):
-            continue
-        if needle is not None and not _matches_harness_text(record, needle):
-            continue
-        other: dict[Source, Status] = {}
-        if exp_id in registry_records and registry_records[exp_id].verdict != record.status:
-            other["public.research_experiments"] = registry_records[exp_id].verdict
-        outcomes.append(
-            PriorOutcome(
-                source=source,
-                experiment_id=record.experiment_id,
-                outcome=record.status,
-                hypothesis=record.hypothesis,
-                evidence_digests=tuple(sorted(set(record.s3_artifacts.values()))),
-                other_source_outcomes=other,
-            )
+    if include_registry and (family is not None or tags):
+        raise ValueError(
+            "--family and --tag are unavailable for public.research_experiments; use --text with --include-registry"
         )
+    needle, required = _normalize_text(text), {tag.casefold() for tag in tags}
 
-    for exp_id, record in registry_records.items():
-        if record.verdict != "NO_PROMOTION":
-            continue
-        if needle is not None and not _matches_registry_text(record, needle):
-            continue
-        other = {}
-        if exp_id in local_sources:
-            local_source, local_record = local_sources[exp_id]
-            if local_record.status != record.verdict:
-                other[local_source] = local_record.status
-        outcomes.append(
-            PriorOutcome(
-                source="public.research_experiments",
-                experiment_id=record.experiment_id,
-                outcome=record.verdict,
-                hypothesis=record.hypothesis,
-                evidence_digests=(record.artifact_sha256,),
-                other_source_outcomes=other,
-            )
-        )
+    seed = _index(SEED.read_bytes())
+    local = dict(seed)
+    for exp_id, entry in _index(_overlay(path.expanduser())).items():
+        if local.setdefault(exp_id, entry) != entry:
+            raise ValueError(f"conflicting experiment ID: {exp_id}")
+    registry = _load_registry_experiments(registry_connection) if include_registry else {}
 
-    outcomes.sort(key=lambda item: (item.experiment_id, _SOURCE_ORDER[item.source]))
-    return outcomes
+    rows: list[dict[str, Any]] = []
+    for exp_id, r in local.items():
+        if not _matches_local(r, family, required, needle):
+            continue
+        row: dict[str, Any] = {
+            "source": "harness_seed" if exp_id in seed else "harness_overlay",
+            "experiment_id": r.experiment_id,
+            "outcome": r.status,
+            "hypothesis": r.hypothesis,
+            "evidence_digests": sorted(set(r.s3_artifacts.values())),
+        }
+        if exp_id in registry and registry[exp_id].verdict != r.status:
+            row["other_source_outcomes"] = {"public.research_experiments": registry[exp_id].verdict}
+        rows.append(row)
+
+    for exp_id, r in registry.items():
+        if r.verdict != "NO_PROMOTION" or not _text_matches(
+            needle,
+            (
+                r.experiment_id,
+                r.date,
+                r.git_commit,
+                r.compute_target,
+                r.verdict,
+                r.hypothesis,
+                *r.universe,
+                r.artifact_sha256,
+                r.notes,
+            ),
+        ):
+            continue
+        row = {
+            "source": "public.research_experiments",
+            "experiment_id": r.experiment_id,
+            "outcome": r.verdict,
+            "hypothesis": r.hypothesis,
+            "evidence_digests": [r.artifact_sha256],
+        }
+        if exp_id in local and local[exp_id].status != r.verdict:
+            row["other_source_outcomes"] = {
+                "harness_seed" if exp_id in seed else "harness_overlay": local[exp_id].status
+            }
+        rows.append(row)
+
+    rows.sort(key=lambda item: (item["experiment_id"], _SOURCE_ORDER[item["source"]]))
+    return rows
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -410,24 +302,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--include-registry",
         action="store_true",
-        help=(
-            "opt into a read-only query of public.research_experiments via "
-            "BAYN_AUDIT_DATABASE_URL or BAYN_RESEARCH_DATABASE_URL and emit compact provenance records"
-        ),
+        help="also query public.research_experiments read-only via load_experiments (BAYN_RESEARCH_DATABASE_URL)",
     )
     args = parser.parse_args(argv)
-    if args.include_registry:
-        mismatch = _incompatible_registry_filter_message(args.family, args.tag)
-        if mismatch is not None:
-            parser.error(mismatch)
+    if args.include_registry and (args.family is not None or args.tag):
+        parser.error(
+            "--family and --tag are unavailable for public.research_experiments; use --text with --include-registry"
+        )
     try:
         if args.include_registry:
             for outcome in query_prior_outcomes(text=args.text, path=args.ledger, include_registry=True):
-                print(outcome.model_dump_json(exclude_defaults=True))
+                print(canonical(outcome).decode().strip())
         else:
             for entry in query_prior_falsifications(args.family, args.tag, text=args.text, path=args.ledger):
                 print(entry.model_dump_json())
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError) as exc:
         parser.exit(1, f"bayn-falsifications: {exc}\n")
 
 
