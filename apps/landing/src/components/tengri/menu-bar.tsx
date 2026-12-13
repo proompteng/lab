@@ -157,7 +157,8 @@ export const MenuBar = memo(function MenuBar({
   }
 
   return (
-    <header className="@container/menu absolute inset-x-0 top-0 z-[2000] flex h-[30px] items-center justify-between bg-black/10 px-3 text-[13px] text-white text-shadow-[0_1px_3px_rgba(0,0,0,0.32)] backdrop-blur-xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-900">
+    // Use the 30px bar as the scale for controls, including at larger text sizes.
+    <header className="@container/menu [--spacing:4px] absolute inset-x-0 top-0 z-[2000] flex h-[30px] items-center justify-between bg-black/10 px-3 text-[13px] text-white text-shadow-[0_1px_3px_rgba(0,0,0,0.32)] backdrop-blur-xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-900">
       <nav aria-label="Application menu" className="flex h-full min-w-0 items-center gap-0.5" role="menubar">
         {menuNames.map((menu, index) => {
           const key = menu === APP_TITLES[activeApp] ? 'active' : menu

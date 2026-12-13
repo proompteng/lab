@@ -209,7 +209,7 @@ export function DesktopWindowFrame({
           window.mode === 'maximized'
             ? 'rounded-none'
             : cn(
-                'rounded-[18px] ring-1 ring-black/60 after:pointer-events-none after:absolute after:inset-0 after:z-40 after:rounded-[inherit] after:ring-1 after:ring-inset after:ring-white/[0.09]',
+                'rounded-[18px] ring-1 ring-black/60 ring-offset-1 ring-offset-white/10',
                 active
                   ? 'shadow-[0_26px_64px_-12px_rgba(0,0,0,0.55),0_4px_16px_rgba(0,0,0,0.28)]'
                   : 'shadow-[0_7px_22px_-6px_rgba(0,0,0,0.3)]',
