@@ -169,7 +169,7 @@
   }
 }
 
-@container preview (width < 31rem) {
+@container preview (width < 35rem) {
   .sizes {
     display: none;
   }
@@ -179,7 +179,7 @@
   }
 }
 
-@container preview (width < 24rem) {
+@container preview (width < 28rem) {
   .toolbar {
     flex-wrap: wrap;
     gap: 4px;
@@ -192,7 +192,7 @@
     margin: 0;
   }
 
-  .inspect {
+  .comment {
     margin-inline-start: auto;
   }
 }

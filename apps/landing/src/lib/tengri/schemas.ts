@@ -226,6 +226,12 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
     ]),
   }),
   z.strictObject({
+    action: z.literal('find-preview-apps'),
+    agentId,
+    registrationId: codexId.optional(),
+    includeDevServers: z.boolean(),
+  }),
+  z.strictObject({
     action: z.literal('preview-session'),
     windowId: previewWindowId,
     renewal: z.boolean(),
