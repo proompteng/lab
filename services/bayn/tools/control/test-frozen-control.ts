@@ -111,25 +111,42 @@ try {
   const scenarioCommand = join(service, 'scenario.mjs')
   writeFileSync(scenarioCommand, new Uint8Array(await scenario.outputs[0].arrayBuffer()))
   const directory = join(temporary, 'scenario')
-  run(['node', scenarioCommand, directory, '20'])
-  const prepared = await Bun.build({
-    entrypoints: [join(repository, 'services/bayn/tools/control/frozen-control-scenario.test-support.ts')],
-    target: 'node',
-    external: ['@platformatic/kafka', 'tigerbeetle-node'],
+  const preparationCommand = join(service, 'preparation.mjs')
+  const command = join(service, 'frozen-control-command.mjs')
+  const scenarioProcess = Bun.spawn(['node', scenarioCommand, directory, '20'], {
+    cwd: repository,
+    stdin: 'ignore',
+    stdout: 'inherit',
+    stderr: 'inherit',
   })
+  let scenarioExitCode: number
+  let prepared: Awaited<ReturnType<typeof Bun.build>>
+  try {
+    ;[scenarioExitCode, prepared] = await Promise.all([
+      scenarioProcess.exited,
+      Bun.build({
+        entrypoints: [join(repository, 'services/bayn/tools/control/frozen-control-scenario.test-support.ts')],
+        target: 'node',
+        external: ['@platformatic/kafka', 'tigerbeetle-node'],
+      }),
+      compileFrozenControl({
+        source: original,
+        dependenciesDirectory: service,
+        sourceRevision: 'a'.repeat(40),
+        imageRepository: 'registry.ide-newton.ts.net/lab/bayn',
+        output: command,
+      }),
+    ])
+  } catch (cause) {
+    scenarioProcess.kill()
+    await scenarioProcess.exited
+    throw cause
+  }
+  if (scenarioExitCode !== 0) throw Error('Frozen control acceptance command failed: node ' + scenarioCommand)
   if (!prepared.success || prepared.outputs.length !== 1 || prepared.outputs[0] === undefined)
     throw Error(JSON.stringify(prepared.logs))
-  const preparationCommand = join(service, 'preparation.mjs')
   writeFileSync(preparationCommand, new Uint8Array(await prepared.outputs[0].arrayBuffer()))
   run(['node', preparationCommand, 'prepare', directory])
-  const command = join(service, 'frozen-control-command.mjs')
-  await compileFrozenControl({
-    source: original,
-    dependenciesDirectory: service,
-    sourceRevision: 'a'.repeat(40),
-    imageRepository: 'registry.ide-newton.ts.net/lab/bayn',
-    output: command,
-  })
   // This suite exclusively owns the explicitly supplied test schema, as do the preceding ledger fixtures.
   run(
     [

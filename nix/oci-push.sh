@@ -92,7 +92,10 @@ if [[ "${image}" != registry.ide-newton.ts.net/lab/* ]]; then
 fi
 
 policy_json="$(mktemp)"
-trap 'rm -f "${policy_json}"' EXIT
+attempt_stderr="$(mktemp)"
+trap 'rm -f "${policy_json}" "${attempt_stderr}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cat > "${policy_json}" <<'EOF'
 {
   "default": [
@@ -103,21 +106,61 @@ cat > "${policy_json}" <<'EOF'
 }
 EOF
 
+# registry-cleanup freezes HAProxy writes (HTTP 405 HTML) for <=4m; bound retries to 330s total sleep.
+readonly -a write_freeze_delays=(15 30 45 60 60 60 60)
+
+run_lab_registry_write() {
+  local op="$1" max_attempts=$(( ${#write_freeze_delays[@]} + 1 )) attempt=1 status delay matched line
+  local skopeo_re='(writing blob:|writing manifest:).*StatusCode: 405, \\?"<html><body><h1>405 Method Not Allowed</h1>'
+  local crane_re='(POST|PUT|PATCH) https?://registry\.ide-newton\.ts\.net/v2/lab/.*unexpected status code 405 Method Not Allowed: <html><body><h1>405 Method Not Allowed</h1>'
+  shift
+  while true; do
+    : > "${attempt_stderr}"
+    set +e
+    "$@" 2>"${attempt_stderr}"
+    status=$?
+    set -e
+    if [[ "${status}" -eq 0 ]]; then
+      cat "${attempt_stderr}" >&2
+      return 0
+    fi
+    matched=0
+    if [[ "${attempt}" -lt "${max_attempts}" && "${status}" -eq 1 ]]; then
+      while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line}" =~ ${skopeo_re} || "${line}" =~ ${crane_re} ]]; then
+          matched=1
+          break
+        fi
+      done < "${attempt_stderr}"
+    fi
+    if [[ "${matched}" -eq 0 ]]; then
+      cat "${attempt_stderr}" >&2
+      return "${status}"
+    fi
+    delay="${write_freeze_delays[$((attempt - 1))]}"
+    echo "Lab registry write gate active (HTTP 405) during ${op} (attempt ${attempt}/${max_attempts}); retrying in ${delay}s." >&2
+    sleep "${delay}"
+    attempt=$((attempt + 1))
+  done
+}
+
 reference="${image}:${tag}"
 echo "Pushing Nix-built OCI image tar to ${reference}."
 # The lab registry deliberately admits one shaped bulk writer. Keep each publisher
 # to one layer so concurrent releases queue images fairly instead of six layers each.
 # dockerTools archives contain uncompressed layers; precompute their destination
 # digests so Skopeo can skip blobs already present instead of uploading them again.
-skopeo --policy "${policy_json}" copy --dest-precompute-digests \
-  --image-parallel-copies 1 --format oci \
-  "docker-archive:${resolved_tar_path}" "docker://${reference}"
+run_lab_registry_write "push ${reference}" \
+  skopeo --policy "${policy_json}" copy --dest-precompute-digests \
+    --image-parallel-copies 1 --format oci \
+    "docker-archive:${resolved_tar_path}" "docker://${reference}"
 
 echo "Stamping ${reference} with source commit provenance."
-crane mutate "${reference}" \
-  --label "org.opencontainers.image.created=${source_timestamp}" \
-  --label "org.opencontainers.image.revision=${source_sha}" \
-  --tag "${reference}" >/dev/null
+run_lab_registry_write "stamp ${reference}" \
+  crane mutate "${reference}" \
+    --label "org.opencontainers.image.created=${source_timestamp}" \
+    --label "org.opencontainers.image.revision=${source_sha}" \
+    --tag "${reference}" >/dev/null
 
 config="$(crane config "${reference}")"
 jq -e \
@@ -130,7 +173,8 @@ jq -e \
 if [[ -n "${latest_tag}" ]]; then
   latest_reference="${image}:${latest_tag}"
   echo "Tagging ${reference} as ${latest_reference}."
-  crane tag "${reference}" "${latest_tag}"
+  run_lab_registry_write "tag ${latest_reference}" \
+    crane tag "${reference}" "${latest_tag}"
 fi
 
 digest="$(crane digest "${reference}")"

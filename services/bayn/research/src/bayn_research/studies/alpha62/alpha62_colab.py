@@ -64,6 +64,7 @@ STUDY = Study(
         *SOURCES,
         "data/alpha32_sip.py",
         "experiments/alpha32_protocol.py",
+        "kernels/batched_spd.py",
         *(
             f"{MODULE}/{name}.py"
             for name in (

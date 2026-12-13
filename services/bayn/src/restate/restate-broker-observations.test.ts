@@ -87,6 +87,8 @@ const harness = (
     probeProtection: async () => undefined,
     recordNotification: async () => ({ covered: false }),
     isNotificationCovered: async () => false,
+    isSourceNotificationCovered: async () => false,
+    isActivityEventCovered: async () => false,
     isActivityHeartbeatCovered: async () => false,
     project: async (_signal, eventId) => ({
       _tag: 'ReconcileRequired',
@@ -224,7 +226,7 @@ describe('event-driven Restate broker observation owner', () => {
       runtime: {
         probeProtection: async (_signal, cycleId) => {
           probes.push(cycleId)
-          return proof
+          return { proof }
         },
       },
     })
@@ -262,6 +264,86 @@ describe('event-driven Restate broker observation owner', () => {
       ])
     },
   )
+
+  test('refresh propagates settled protection-probe quota deadline on changed-frontier fallback and proof wake', async () => {
+    const cycleId = '2'.repeat(64)
+    const runResults = new Map<string, unknown>()
+    const settledDeadline = initialNow + 2_400
+    const slowProbe = harness({
+      state: active({ nextCaptureNotBeforeMs: 0 }),
+      quotaDeadline: settledDeadline,
+      runResults,
+      runtime: {
+        probeProtection: async () => {
+          slowProbe.advance(1_700)
+          return { nextPollNotBeforeMs: settledDeadline }
+        },
+      },
+    })
+    await slowProbe.handlers.refresh(slowProbe.context, { sourceRevision, cycleId })
+    expect(slowProbe.state()?.nextCaptureNotBeforeMs).toBe(settledDeadline)
+    expect(slowProbe.deliveries).toEqual([
+      expect.objectContaining({
+        service: 'BaynBrokerObservations',
+        method: 'capture',
+        delay: { milliseconds: 700 },
+      }),
+    ])
+    const scheduled = slowProbe.timers()[0]!
+    slowProbe.advance(700)
+    await slowProbe.handlers.capture(slowProbe.context, scheduled.parameter)
+    expect(slowProbe.calls().polls).toBe(1)
+    expect(slowProbe.state()?.lastSnapshotHash).toBe('c'.repeat(64))
+
+    // Replay reuses the journaled probe result without invoking probeProtection again.
+    const replay = harness({
+      state: active({ nextCaptureNotBeforeMs: 0 }),
+      runResults,
+      runtime: {
+        probeProtection: async () => {
+          throw new Error('must reuse journaled protection probe result')
+        },
+      },
+    })
+    replay.advance(1_700)
+    await replay.handlers.refresh(replay.context, { sourceRevision, cycleId })
+    expect(replay.state()?.nextCaptureNotBeforeMs).toBe(settledDeadline)
+    expect(replay.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 700 } })
+
+    // A higher existing deadline is preserved, and non-integer probe deadlines are ignored fail-closed.
+    const preserved = harness({
+      state: active({ nextCaptureNotBeforeMs: initialNow + 10_000 }),
+      runtime: { probeProtection: async () => ({ nextPollNotBeforeMs: initialNow + 2_400 }) },
+    })
+    await preserved.handlers.refresh(preserved.context, { sourceRevision, cycleId })
+    expect(preserved.state()?.nextCaptureNotBeforeMs).toBe(initialNow + 10_000)
+    expect(preserved.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 10_000 } })
+
+    const nonInteger = harness({
+      state: active({ nextCaptureNotBeforeMs: 0 }),
+      runtime: { probeProtection: async () => ({ nextPollNotBeforeMs: initialNow + 2_400.5 }) },
+    })
+    await nonInteger.handlers.refresh(nonInteger.context, { sourceRevision, cycleId })
+    expect(nonInteger.state()?.nextCaptureNotBeforeMs).toBe(0)
+    expect(nonInteger.timers()[0]).toMatchObject({ method: 'capture', delay: { milliseconds: 100 } })
+
+    // Verified proof wake also carries forward its settled quota deadline for the follow-up capture.
+    const proof = { proofId: '1'.repeat(64), cycleId, checkedAt: new Date(initialNow).toISOString() }
+    const withProof = harness({
+      state: active({ nextCaptureNotBeforeMs: 0 }),
+      runtime: { probeProtection: async () => ({ proof, nextPollNotBeforeMs: settledDeadline }) },
+    })
+    await withProof.handlers.refresh(withProof.context, { sourceRevision, cycleId })
+    expect(withProof.state()?.nextCaptureNotBeforeMs).toBe(settledDeadline)
+    expect(withProof.deliveries).toMatchObject([
+      {
+        service: 'BaynExecutionController',
+        method: 'wake',
+        parameter: { _tag: 'ProtectionRelease', sourceRevision, eventId: proof.proofId, ...proof },
+      },
+      { service: 'BaynBrokerObservations', method: 'capture', delay: { milliseconds: 2_400 } },
+    ])
+  })
 
   test('activation publishes one canonical cut, wakes the account and arms only its completeness deadline', async () => {
     const h = harness()
@@ -1046,5 +1128,351 @@ describe('event-driven Restate broker observation owner', () => {
       expect(String(failure)).toContain('command failed validation')
     }
     expect(replay.invalidations()).toBe(0)
+  })
+
+  test('skips redundant invalidation for a covered queued source notification, preserves heartbeat evidence, and coalesces later uncovered events', async () => {
+    const evidence = '1'.repeat(64)
+    const coveredEventId = '2'.repeat(64)
+    const uncoveredEventId = '3'.repeat(64)
+    const sourceChecks: Array<{ snapshotHash: string; eventId: string }> = []
+    const heartbeatChecks: Array<{ snapshotHash: string; activityEvidence: string }> = []
+    const h = harness({
+      runtime: {
+        poll: async () => pollResult(publishedPoll('c'.repeat(64), evidence)),
+        isSourceNotificationCovered: async (_signal, snapshotHash, eventId) => {
+          sourceChecks.push({ snapshotHash, eventId })
+          return eventId === coveredEventId
+        },
+        isActivityHeartbeatCovered: async (_signal, snapshotHash, activityEvidence) => {
+          heartbeatChecks.push({ snapshotHash, activityEvidence })
+          return true
+        },
+      },
+    })
+    const state = await h.handlers.activate(h.context, { sourceRevision })
+    await h.handlers.reconcile(h.context, { eventId: coveredEventId })
+    expect(sourceChecks).toEqual([{ snapshotHash: 'c'.repeat(64), eventId: coveredEventId }])
+    expect(heartbeatChecks).toEqual([])
+    expect(h.runOptions.get('verify broker observation covers source notification')).toEqual({
+      initialRetryInterval: 50,
+      maxRetryInterval: 1_000,
+    })
+    expect(h.invalidations()).toBe(0)
+    expect(h.state()).toEqual(state)
+    expect(h.durable.get('activity-evidence')).toEqual({ snapshotHash: 'c'.repeat(64), activityEvidence: evidence })
+    expect(h.timers().map((delivery) => delivery.method)).toEqual(['freshness'])
+
+    // Queued heartbeat after covered source notification still sees intact activity evidence.
+    await h.handlers.reconcile(h.context, { eventId: '4'.repeat(64), activityEvidence: evidence })
+    expect(heartbeatChecks).toEqual([{ snapshotHash: 'c'.repeat(64), activityEvidence: evidence }])
+    expect(h.invalidations()).toBe(0)
+
+    // Subsequent uncovered notification invalidates once and coalesces duplicates within quota.
+    await h.handlers.reconcile(h.context, { eventId: uncoveredEventId })
+    await h.handlers.reconcile(h.context, { eventId: '5'.repeat(64) })
+    expect(sourceChecks).toEqual([
+      { snapshotHash: 'c'.repeat(64), eventId: coveredEventId },
+      { snapshotHash: 'c'.repeat(64), eventId: uncoveredEventId },
+    ])
+    expect(h.invalidations()).toBe(1)
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: uncoveredEventId })
+    expect(h.state()?.lastSnapshotHash).toBeUndefined()
+    expect(h.durable.has('activity-evidence')).toBe(false)
+    expect(h.timers().at(-1)).toMatchObject({ method: 'capture', delay: { milliseconds: 14_000 } })
+  })
+
+  test('heartbeat reconcile never falls back to source coverage and pending capture skips coverage check', async () => {
+    const evidence = '1'.repeat(64)
+    let sourceChecks = 0
+    const countCheck = async () => {
+      sourceChecks += 1
+      return true
+    }
+    const h = harness({
+      runtime: {
+        poll: async () => pollResult(publishedPoll('c'.repeat(64), evidence)),
+        isSourceNotificationCovered: countCheck,
+        isActivityHeartbeatCovered: async () => false,
+      },
+    })
+    await h.handlers.activate(h.context, { sourceRevision })
+    await h.handlers.reconcile(h.context, { eventId: receipt.eventId, activityEvidence: evidence })
+    const scheduled = harness({
+      state: active({ captureScheduled: true }),
+      runtime: { isSourceNotificationCovered: countCheck },
+    })
+    await scheduled.handlers.reconcile(scheduled.context, receipt)
+    expect({
+      sourceChecks,
+      hbInvalidations: h.invalidations(),
+      scheduledInvalidations: scheduled.invalidations(),
+    }).toEqual({ sourceChecks: 0, hbInvalidations: 1, scheduledInvalidations: 1 })
+    expect(scheduled.timers()).toEqual([])
+  })
+
+  test.each([true, false] as const)(
+    'replayed source coverage check reuses its journaled result (%s) and retries DB outages without invalidating',
+    async (covered) => {
+      const runResults = new Map<string, unknown>()
+      let checks = 0
+      const initial = harness({
+        runResults,
+        runtime: {
+          poll: async () => pollResult(publishedPoll('c'.repeat(64), undefined, 0)),
+          isSourceNotificationCovered: async () => {
+            checks += 1
+            return covered
+          },
+        },
+      })
+      const state = await initial.handlers.activate(initial.context, { sourceRevision })
+      await initial.handlers.reconcile(initial.context, receipt)
+      expect({ checks, invalidations: initial.invalidations() }).toEqual({ checks: 1, invalidations: covered ? 0 : 1 })
+
+      const replay = harness({
+        state,
+        runResults,
+        runtime: {
+          isSourceNotificationCovered: async () => {
+            throw new Error('must reuse journaled source notification coverage decision')
+          },
+          invalidate: async () => {
+            throw new Error('must reuse journaled invalidation completion')
+          },
+        },
+      })
+      await replay.handlers.reconcile(replay.context, receipt)
+      expect(replay.invalidations()).toBe(0)
+      expect(replay.state()?.captureScheduled).toBe(!covered)
+      expect(replay.timers().map((delivery) => delivery.method)).toEqual(covered ? [] : ['capture'])
+
+      const outage = harness({
+        state,
+        runtime: {
+          isSourceNotificationCovered: async () => {
+            throw new Error('database unavailable')
+          },
+        },
+      })
+      const failure = await outage.handlers.reconcile(outage.context, receipt).catch((cause: unknown) => cause)
+      expect(String(failure)).toContain('database unavailable')
+      expect(outage.invalidations()).toBe(0)
+      expect(outage.runOptions.get('verify broker observation covers source notification')).toEqual({
+        initialRetryInterval: 50,
+        maxRetryInterval: 1_000,
+      })
+    },
+  )
+
+  test('AwaitingProtection reconcile preserves an intervening covering activation cut and resolves cleanly', async () => {
+    let covered = false
+    let projectCalls = 0
+    const h = harness({
+      runtime: {
+        poll: async () => {
+          covered = true
+          return pollResult(publishedPoll('c'.repeat(64), undefined, 0))
+        },
+        isSourceNotificationCovered: async (_signal, snapshotHash, eventId) =>
+          covered && snapshotHash === 'c'.repeat(64) && eventId === receipt.eventId,
+        project: async (_signal, eventId) =>
+          ++projectCalls === 1
+            ? {
+                _tag: 'AwaitingProtection',
+                eventId,
+                observedAt: new Date(initialNow).toISOString(),
+                deadlineAt: new Date(initialNow + config.operationTimeoutMs).toISOString(),
+              }
+            : { _tag: 'CanonicallyCovered', eventId, observedAt: new Date(initialNow).toISOString() },
+      },
+    })
+    const origSleep = h.context.sleep
+    let activatedDuringSleep = false
+    h.context.sleep = (async (duration: { milliseconds: number }) => {
+      if (!activatedDuringSleep) {
+        activatedDuringSleep = true
+        await h.handlers.activate(h.context, { sourceRevision })
+        await h.handlers.reconcile(h.context, h.timers().find((delivery) => delivery.method === 'reconcile')!.parameter)
+      }
+      return origSleep(duration)
+    }) as typeof h.context.sleep
+    expect(await h.projectorHandlers.project(h.context, receipt)).toEqual({
+      _tag: 'CanonicallyCovered',
+      eventId: receipt.eventId,
+      observedAt: new Date(initialNow).toISOString(),
+    })
+    expect(h.invalidations()).toBe(0)
+    expect(h.state()).toMatchObject({ lastSnapshotHash: 'c'.repeat(64), captureScheduled: false })
+  })
+
+  test('skips redundant invalidation for covered queued activity events, preserves heartbeat evidence, and fails closed on uncovered or REST-fallback cuts', async () => {
+    const evidence = '1'.repeat(64)
+    const coveredA = '2'.repeat(64)
+    const coveredB = '3'.repeat(64)
+    const uncoveredC = '4'.repeat(64)
+    const activityChecks: Array<{ snapshotHash: string; eventId: string; activityEvidence: string }> = []
+    let sourceChecks = 0
+    let heartbeatChecks = 0
+    const h = harness({
+      runtime: {
+        poll: async () => pollResult(publishedPoll('c'.repeat(64), evidence)),
+        isActivityEventCovered: async (_signal, snapshotHash, eventId, activityEvidence) => {
+          activityChecks.push({ snapshotHash, eventId, activityEvidence })
+          return eventId === coveredA || eventId === coveredB
+        },
+        isSourceNotificationCovered: async () => {
+          sourceChecks += 1
+          return true
+        },
+        isActivityHeartbeatCovered: async () => {
+          heartbeatChecks += 1
+          return true
+        },
+      },
+    })
+    const state = await h.handlers.activate(h.context, { sourceRevision })
+    await h.handlers.reconcile(h.context, { eventId: coveredA, activityEvent: true })
+    await h.handlers.reconcile(h.context, { eventId: coveredB, activityEvent: true })
+    expect(activityChecks).toEqual([
+      { snapshotHash: 'c'.repeat(64), eventId: coveredA, activityEvidence: evidence },
+      { snapshotHash: 'c'.repeat(64), eventId: coveredB, activityEvidence: evidence },
+    ])
+    expect(sourceChecks).toBe(0)
+    expect(heartbeatChecks).toBe(0)
+    expect(h.runOptions.get('verify broker observation covers activity event')).toEqual({
+      initialRetryInterval: 50,
+      maxRetryInterval: 1_000,
+    })
+    expect(h.invalidations()).toBe(0)
+    expect(h.state()).toEqual(state)
+    expect(h.durable.get('activity-evidence')).toEqual({ snapshotHash: 'c'.repeat(64), activityEvidence: evidence })
+
+    // Queued activation heartbeat still succeeds after covered activity events.
+    await h.handlers.reconcile(h.context, { eventId: '5'.repeat(64), activityEvidence: evidence })
+    expect(heartbeatChecks).toBe(1)
+    expect(h.invalidations()).toBe(0)
+
+    // Uncovered activity event invalidates once without falling back to source coverage.
+    await h.handlers.reconcile(h.context, { eventId: uncoveredC, activityEvent: true })
+    expect(sourceChecks).toBe(0)
+    expect(h.invalidations()).toBe(1)
+    expect(h.state()).toMatchObject({ captureScheduled: true, pendingNotificationId: uncoveredC })
+    expect(h.durable.has('activity-evidence')).toBe(false)
+    expect(h.timers().at(-1)).toMatchObject({ method: 'capture', delay: { milliseconds: 14_000 } })
+
+    // REST-fallback cut (no activity-evidence) and missing runtime callback both fail closed without querying DB.
+    let fallbackChecks = 0
+    const restFallback = harness({
+      runtime: {
+        poll: async () => pollResult(publishedPoll('c'.repeat(64), undefined)),
+        isActivityEventCovered: async () => {
+          fallbackChecks += 1
+          return true
+        },
+      },
+    })
+    await restFallback.handlers.activate(restFallback.context, { sourceRevision })
+    await restFallback.handlers.reconcile(restFallback.context, { eventId: coveredA, activityEvent: true })
+    expect(fallbackChecks).toBe(0)
+    expect(restFallback.invalidations()).toBe(1)
+
+    const runtimeWithoutChecker: BrokerObservationRuntime = {
+      verifyNotification: (candidate, nowMs) => verifyBrokerNotification(candidate, connection, nowMs),
+      probeProtection: async () => undefined,
+      recordNotification: async () => ({ covered: false }),
+      isNotificationCovered: async () => false,
+      isSourceNotificationCovered: async () => false,
+      isActivityHeartbeatCovered: async () => false,
+      project: async () => {
+        throw new Error('unexpected project')
+      },
+      invalidate: async () => {
+        withoutCheckerInvalidations += 1
+      },
+      activate: async () => undefined,
+      poll: async () => pollResult(publishedPoll('c'.repeat(64), evidence)),
+    }
+    let withoutCheckerInvalidations = 0
+    const withoutCheckerDurable = new Map<string, unknown>()
+    const withoutCheckerObj = (
+      makeBaynBrokerObservations(config, runtimeWithoutChecker, [], {
+        currentTimeMillisUnsafe: () => initialNow,
+      }) as unknown as {
+        object: {
+          activate: (ctx: ObjectContext, input: unknown) => Promise<State>
+          reconcile: (ctx: ObjectContext, input: unknown) => Promise<void>
+        }
+      }
+    ).object
+    const withoutCheckerCtx = {
+      key: controllerKey,
+      date: { now: async () => initialNow },
+      console: { warn: () => undefined },
+      request: () => ({ id: 'test-capture-no-checker', attemptCompletedSignal: new AbortController().signal }),
+      get: async (k: string) => withoutCheckerDurable.get(k) ?? null,
+      clear: (k: string) => withoutCheckerDurable.delete(k),
+      set: (k: string, v: unknown) => withoutCheckerDurable.set(k, v),
+      run: async (_name: string, action: () => Promise<unknown>) => action(),
+      sleep: async () => undefined,
+      genericSend: () => undefined,
+    } as unknown as ObjectContext
+    await withoutCheckerObj.activate(withoutCheckerCtx, { sourceRevision })
+    await withoutCheckerObj.reconcile(withoutCheckerCtx, { eventId: coveredA, activityEvent: true })
+    expect(withoutCheckerInvalidations).toBe(1)
+  })
+
+  test('activity event coverage rejects combined receipt fields, replays journaled results, and retries DB outages without invalidating', async () => {
+    const evidence = '1'.repeat(64)
+    const runResults = new Map<string, unknown>()
+    let checks = 0
+    const initial = harness({
+      runResults,
+      runtime: {
+        poll: async () => pollResult(publishedPoll('c'.repeat(64), evidence, 0)),
+        isActivityEventCovered: async () => {
+          checks += 1
+          return true
+        },
+      },
+    })
+    const state = await initial.handlers.activate(initial.context, { sourceRevision })
+    await initial.handlers.reconcile(initial.context, { eventId: receipt.eventId, activityEvent: true })
+    expect({ checks, invalidations: initial.invalidations() }).toEqual({ checks: 1, invalidations: 0 })
+
+    const replay = harness({
+      state,
+      runResults,
+      runtime: {
+        isActivityEventCovered: async () => {
+          throw new Error('must reuse journaled activity event coverage decision')
+        },
+      },
+    })
+    replay.durable.set('activity-evidence', { snapshotHash: 'c'.repeat(64), activityEvidence: evidence })
+    await replay.handlers.reconcile(replay.context, { eventId: receipt.eventId, activityEvent: true })
+    expect(replay.invalidations()).toBe(0)
+
+    for (const malformed of [
+      { eventId: receipt.eventId, activityEvent: false },
+      { eventId: receipt.eventId, activityEvent: true, activityEvidence: evidence },
+    ]) {
+      const failure = await replay.handlers.reconcile(replay.context, malformed).catch((cause: unknown) => cause)
+      expect(String(failure)).toContain('command failed validation')
+    }
+
+    const outage = harness({
+      state,
+      runtime: {
+        isActivityEventCovered: async () => {
+          throw new Error('database unavailable')
+        },
+      },
+    })
+    outage.durable.set('activity-evidence', { snapshotHash: 'c'.repeat(64), activityEvidence: evidence })
+    const failure = await outage.handlers
+      .reconcile(outage.context, { eventId: receipt.eventId, activityEvent: true })
+      .catch((cause: unknown) => cause)
+    expect(String(failure)).toContain('database unavailable')
+    expect(outage.invalidations()).toBe(0)
   })
 })

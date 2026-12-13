@@ -11,11 +11,16 @@ From `services/bayn/research`:
 ```sh
 uv run bayn-falsifications --family volatility-scaling --tag w10-01
 uv run bayn-falsifications --tag sec --tag costs
+uv run bayn-falsifications --include-registry --text "vol"
 uv run --extra dev pytest tests/harness -q
 ```
 
 `ledger.query_prior_falsifications(family, tags)` returns `FALSIFIED` and `NO_PROMOTION` rows matching every tag,
-case-insensitively. The [seed](../../services/bayn/research/src/bayn_research/harness/seed.jsonl) records Wave 4–14
+case-insensitively (with optional `--text` filtering, offline only). Pass `--include-registry` (or
+`ledger.query_prior_outcomes(include_registry=True)`) to opt into a read-only `public.research_experiments` query via
+`bayn_research.experiments.store.load_experiments` (`BAYN_RESEARCH_DATABASE_URL`, no CLI credential flag), emitting
+compact provenance-tagged JSONL without converting schemas, conflating `NO_PROMOTION` with `FALSIFIED`, or accepting
+unavailable `--family`/`--tag` filters. The [seed](../../services/bayn/research/src/bayn_research/harness/seed.jsonl) records Wave 4–14
 evidence and the older SEC Item 2.02 cost failure (ALPHA-15). W14-2 (`a5b4477a`) was **NO_PROMOTION**. W6A and
 W13-1 replicated specific computations, not investment performance. Empty fields mean unknown, not zero.
 Historical Dev and holdout metrics retain each study's original windows and fee conventions.
@@ -38,20 +43,22 @@ core, 16-name first two hours at one minute, and 25-name five-minute Fresh Secto
 match `s3://agents-artifacts/bayn-research/2026-12-12/wave14/w14-2-vol-scaling-regime-cuda/prereg.json`
 (SHA-256 `4555da8d8c0f81708d6268012c06bbb08efece37edbd8c7da03336b2df9d98a4`).
 
-| Split       | Sessions                | Access                                                                                 |
-| ----------- | ----------------------- | -------------------------------------------------------------------------------------- |
-| `HOLDOUT_A` | 2017–18                 | Sealed                                                                                 |
-| `DEV`       | 2019–24                 | Only whole Dev objects: `core-5m-2019-2022`, `open-1m-2019-2022`, `fresh-5m-2019-2024` |
-| `HOLDOUT_B` | 2025 through 2026-12-11 | Sealed                                                                                 |
+| Split       | Sessions                      | Access                                                           |
+| ----------- | ----------------------------- | ---------------------------------------------------------------- |
+| `HOLDOUT_A` | 2017–18                       | Sealed                                                           |
+| `DEV`       | 2019–2024-01-01               | Only whole Dev objects: `core-5m-2019-2022`, `open-1m-2019-2022` |
+| `HOLDOUT_B` | 2024-01-02 through 2026-12-11 | Sealed                                                           |
 
-The W7/W8 files named `dev_2023_2025` contain 2025. Both **whole files** are sealed, as are the W13 parity
-export and W10-1/W14-2 proofs. Do not download mixed objects and filter them locally. Reuse of previously
+The W7/W8 files named `dev_2023_2025` and the W9 `fresh-5m-2019-2024` file cross the protected
+2024-01-02 boundary. All three **whole files** are sealed, as are the W13 parity export and W10-1/W14-2
+proofs. Existing historical results retain their original windows; they cannot establish fresh discovery
+evidence under the stricter boundary. Fresh Sectors development requires a separately verified pre-cutoff object. Do not download mixed objects and filter them locally. Reuse of previously
 consumed holdouts is replication, not fresh discovery evidence.
 
 ```python
 from bayn_research.harness.catalog import CATALOG, load_dataset
 
-dev = load_dataset(CATALOG["fresh-5m-2019-2024"])  # verified NumPy members
+dev = load_dataset(CATALOG["core-5m-2019-2022"])  # verified NumPy members
 ```
 
 Use the authorized host's S3 identity and `AGENTS_ARTIFACTS_ENDPOINT`. Pass `device="cpu"` for a Torch

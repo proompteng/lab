@@ -82,12 +82,8 @@ func persistPreview(root string, port int, appPath, snapshot, buildDir string) (
 			return "", errors.New("build paths cannot include links or hidden folders")
 		}
 	}
-	if err := w.safeRoot.Mkdir(previewFolder, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := preparePreviewFolder(w); err != nil {
 		return "", err
-	}
-	info, err := w.safeRoot.Lstat(previewFolder)
-	if err != nil || !info.IsDir() {
-		return "", errors.New("invalid preview directory")
 	}
 
 	// A rebuild or a port change should update the same site. A different
@@ -198,6 +194,17 @@ func persistPreview(root string, port int, appPath, snapshot, buildDir string) (
 		return "", err
 	}
 	return key, nil
+}
+
+func preparePreviewFolder(w workspace) error {
+	if err := w.safeRoot.Mkdir(previewFolder, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	info, err := w.safeRoot.Lstat(previewFolder)
+	if err != nil || !info.IsDir() {
+		return errors.New("invalid preview directory")
+	}
+	return nil
 }
 
 func writePreviewFile(w workspace, folder, name string, content []byte) error {
