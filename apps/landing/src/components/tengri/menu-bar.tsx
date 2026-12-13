@@ -157,7 +157,7 @@ export const MenuBar = memo(function MenuBar({
   }
 
   return (
-    <header className="@container/menu absolute inset-x-0 top-0 z-[2000] flex h-[30px] items-center justify-between bg-black/20 px-3 text-[13px] text-white shadow-[0_1px_0_rgba(0,0,0,0.12)] backdrop-blur-2xl backdrop-saturate-150">
+    <header className="@container/menu absolute inset-x-0 top-0 z-[2000] flex h-[30px] items-center justify-between bg-black/10 px-3 text-[13px] text-white text-shadow-[0_1px_3px_rgba(0,0,0,0.32)] backdrop-blur-xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-900">
       <nav aria-label="Application menu" className="flex h-full min-w-0 items-center gap-0.5" role="menubar">
         {menuNames.map((menu, index) => {
           const key = menu === APP_TITLES[activeApp] ? 'active' : menu
@@ -178,7 +178,7 @@ export const MenuBar = memo(function MenuBar({
                 aria-expanded={menuOpen === menu}
                 aria-haspopup="menu"
                 aria-label={menu === 'tengri' ? 'Tengri menu' : undefined}
-                className={`flex h-full items-center rounded px-2.5 text-white/95 outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-white/50 ${key === 'active' ? 'font-semibold' : ''}`}
+                className={`flex h-full items-center rounded-[7px] px-2.5 text-white/95 outline-none hover:bg-white/15 aria-expanded:bg-white/20 focus-visible:ring-2 focus-visible:ring-white/50 ${key === 'active' ? 'font-semibold' : ''}`}
                 id={`${menuId}-trigger`}
                 onClick={(event) => {
                   event.stopPropagation()
@@ -230,7 +230,10 @@ export const MenuBar = memo(function MenuBar({
           )
         })}
       </nav>
-      <div aria-label="Desktop status" className="flex min-w-0 shrink-0 items-center gap-2 text-white/90 sm:gap-3.5">
+      <div
+        aria-label="Desktop status"
+        className="flex h-full min-w-0 shrink-0 items-center gap-2 text-white/90 sm:gap-3.5"
+      >
         <span className="hidden items-center gap-1.5 lg:flex">
           <span
             aria-hidden="true"
@@ -246,7 +249,7 @@ export const MenuBar = memo(function MenuBar({
         <button
           type="button"
           aria-label="Open Spotlight"
-          className="hidden size-6 items-center justify-center rounded hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-white sm:flex"
+          className="flex h-full w-8 items-center justify-center rounded-[7px] hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-white sm:size-6"
           onClick={onOpenSpotlight}
         >
           <Search aria-hidden="true" className="size-3.5" />
@@ -283,8 +286,8 @@ function DesktopClock() {
   })
   return (
     <time className="whitespace-nowrap tabular-nums" dateTime={clock?.toISOString()} title={timestamp}>
-      <span className="hidden @[21rem]/menu:inline">{timestamp ?? '\u00a0'}</span>
-      <span className="@[21rem]/menu:hidden">{clock?.toLocaleTimeString(undefined, timeOptions) ?? '\u00a0'}</span>
+      <span className="hidden @[23rem]/menu:inline">{timestamp ?? '\u00a0'}</span>
+      <span className="@[23rem]/menu:hidden">{clock?.toLocaleTimeString(undefined, timeOptions) ?? '\u00a0'}</span>
     </time>
   )
 }
@@ -314,7 +317,7 @@ function MenuPopover({
     <div
       ref={menuRef}
       aria-labelledby={labelledBy}
-      className="absolute top-[28px] left-0 min-w-56 rounded-lg border border-white/20 bg-zinc-800/90 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.4)] backdrop-blur-3xl"
+      className="absolute top-[28px] left-0 max-h-[calc(100dvh-36px)] min-w-56 overflow-y-auto rounded-2xl border border-white/15 bg-zinc-800/85 p-1.5 text-shadow-none shadow-[0_14px_36px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.09)] backdrop-blur-3xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-800"
       id={id}
       onKeyDown={(event) => {
         const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])]
@@ -348,7 +351,7 @@ function MenuPopover({
       {entries.map((entry) => (
         <div className={entry.separator ? 'mt-1 border-t border-white/9 pt-1' : ''} key={entry.label}>
           <button
-            className="flex w-full items-center justify-between rounded px-2.5 py-1 text-left text-[13px] text-white/85 outline-none enabled:hover:bg-[#2574e8] focus-visible:bg-[#2574e8] disabled:text-white/30"
+            className="flex w-full items-center justify-between rounded-[10px] px-2.5 py-1 text-left text-[13px] text-white/85 outline-none enabled:hover:bg-[#2574e8] focus-visible:bg-[#2574e8] disabled:text-white/30"
             disabled={entry.disabled}
             aria-checked={entry.checked}
             onClick={() => {

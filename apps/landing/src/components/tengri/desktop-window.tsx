@@ -209,9 +209,9 @@ export function DesktopWindowFrame({
           window.mode === 'maximized'
             ? 'rounded-none'
             : cn(
-                'rounded-xl ring-1 ring-black/55',
+                'rounded-[18px] ring-1 ring-black/60 after:pointer-events-none after:absolute after:inset-0 after:z-40 after:rounded-[inherit] after:ring-1 after:ring-inset after:ring-white/[0.09]',
                 active
-                  ? 'shadow-[0_20px_48px_-12px_rgba(0,0,0,0.52),0_4px_14px_rgba(0,0,0,0.24)]'
+                  ? 'shadow-[0_26px_64px_-12px_rgba(0,0,0,0.55),0_4px_16px_rgba(0,0,0,0.28)]'
                   : 'shadow-[0_7px_22px_-6px_rgba(0,0,0,0.3)]',
               ),
         )}
@@ -239,7 +239,7 @@ export function DesktopWindowFrame({
             'flex shrink-0 touch-none select-none items-center px-2.5',
             unifiedToolbar
               ? 'pointer-events-none absolute inset-x-0 top-0 z-10 h-[52px]'
-              : 'relative h-9 border-b border-black/25 bg-gradient-to-b from-[#38383b] to-[#303033]',
+              : 'relative h-9 border-b border-black/20 bg-linear-to-b from-[#303033] to-[#2a2a2d] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]',
           )}
         >
           <WindowControls

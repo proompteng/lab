@@ -614,7 +614,7 @@ function LifecycleWindow({
       data-tengri-modal={interactive ? 'true' : undefined}
       aria-label={title}
       tabIndex={interactive ? -1 : undefined}
-      className="w-full max-w-lg overflow-hidden rounded-2xl border border-white/18 bg-zinc-800/90 text-white shadow-[0_48px_140px_rgba(0,0,0,0.58),inset_0_1px_0_rgba(255,255,255,0.17)] backdrop-blur-3xl"
+      className="w-full max-w-lg overflow-hidden rounded-[22px] border border-white/18 bg-zinc-800/85 text-white shadow-[0_48px_140px_rgba(0,0,0,0.58),inset_0_1px_0_rgba(255,255,255,0.17)] backdrop-blur-3xl backdrop-saturate-150 [@media(prefers-reduced-transparency:reduce)]:bg-zinc-800"
       initial={reducedMotion ? false : { opacity: 0, scale: 0.97, y: 14 }}
       animate={{ opacity: 1, scale: 1, y: 0 }}
       exit={reducedMotion ? undefined : { opacity: 0, scale: 0.985, y: -6 }}
@@ -627,7 +627,7 @@ function LifecycleWindow({
           {title}
         </span>
       </div>
-      <div className="p-7">{children}</div>
+      <div className="p-5 sm:p-7">{children}</div>
       <CodeDraftRecoveryNotice ownerId={recoveryOwnerId} placement="inline" />
     </motion.section>
   )
