@@ -103,9 +103,9 @@ const roundHalfUp = (quantity: bigint, price: bigint, denominator = 1_000_000_00
   return inSignedRange(value) ? value : undefined
 }
 
-const validInstant = isUtcInstant
+const validInstant = (value: unknown): boolean => typeof value === 'string' && isUtcInstant(value)
 
-const validIsoDate = isIsoDate
+const validIsoDate = (value: unknown): boolean => typeof value === 'string' && isIsoDate(value)
 
 const compareStrings = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
 
@@ -967,11 +967,10 @@ const measureObservedCapacity = (
       maximumNumerator = filled
       maximumDenominator = marketVolume
     }
-    const firstContribution = group[0]
-    if (firstContribution === undefined) continue
+    const [cycleId, symbol] = JSON.parse(key) as [string, string]
     observations.push({
-      cycleId: firstContribution.cycleId,
-      symbol: firstContribution.symbol,
+      cycleId,
+      symbol,
       windowOpenedAt: volume.windowOpenedAt,
       windowClosedAt: volume.windowClosedAt,
       filledQuantityAtoms: filled.toString(),
@@ -1046,7 +1045,11 @@ export const makeForwardPerformanceExecutionMeasurements = (
         ({ observedCapacity, orderedVolumeEntries }) => {
           const intradaySources: IntradayVolumeEvidence[] = []
           if (orderedVolumeEntries === undefined) {
-            for (const volume of input.marketVolumeEvidence ?? []) {
+            const volumes =
+              volumeEntries === undefined
+                ? (input.marketVolumeEvidence ?? [])
+                : volumeEntries.map((entry) => entry.volume)
+            for (const volume of volumes) {
               if (isIntradayVolumeEvidence(volume) && validIntradayPerformanceVolumeEvidence(volume)) {
                 intradaySources.push(volume)
               }

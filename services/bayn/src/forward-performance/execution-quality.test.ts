@@ -421,3 +421,63 @@ test('daily volume canonical hash failures, JSON sort-key ordering, and calendar
   })
   assert.equal(leapMeasured.executionQuality.status, 'MEASURED')
 })
+
+test('malformed non-string timestamps and ISO dates fail closed instead of throwing', () => {
+  for (const makeBase of [() => executionQualityFixture(2), () => partialExecutionQualityFixture(2)]) {
+    for (const mutate of [
+      (input: ReturnType<typeof makeBase>, value: unknown) => {
+        Reflect.set(input.executionEvidence[0]!, 'decisionCreatedAt', value)
+      },
+      (input: ReturnType<typeof makeBase>, value: unknown) => {
+        Reflect.set(input.executionEvidence[0]!.fills[0]!, 'occurredAt', value)
+      },
+      (input: ReturnType<typeof makeBase>, value: unknown) => {
+        Reflect.set(input.executionEvidence[0]!.fills[0]!, 'observedAt', value)
+      },
+    ]) {
+      for (const invalidValue of [null, 123] as const) {
+        const cloned = structuredClone(makeBase())
+        mutate(cloned, invalidValue)
+        const measured = measure(cloned)
+        assert.equal(measured.executionQuality.status, 'UNDETERMINED')
+        assert(measured.executionQuality.reasonCodes.includes('FILL_TIMESTAMP_GAP'))
+      }
+
+      // Undefined fields in hashed execution evidence fail closed with CanonicalHashFailure rather than throwing.
+      const withUndefined = structuredClone(makeBase())
+      mutate(withUndefined, undefined)
+      const failed = makeForwardPerformanceExecutionMeasurements(withUndefined)
+      assert(Result.isFailure(failed))
+    }
+  }
+
+  // Non-string daily market-volume ISO dates, timestamps, and broker fee dates fail closed rather than throwing.
+  for (const field of ['executionSessionDate', 'windowOpenedAt'] as const) {
+    for (const invalidValue of [null, 20260720] as const) {
+      const cloned = structuredClone(partialExecutionQualityFixture(2))
+      Reflect.set(cloned.marketVolumeEvidence[0]!, field, invalidValue)
+      const measured = measure(cloned)
+      assert.equal(measured.executionQuality.status, 'UNDETERMINED')
+      assert(measured.executionQuality.reasonCodes.includes('TERMINAL_PRICE_EVIDENCE_GAP'))
+    }
+
+    const withUndefined = structuredClone(partialExecutionQualityFixture(2))
+    Reflect.set(withUndefined.marketVolumeEvidence[0]!, field, undefined)
+    const failed = makeForwardPerformanceExecutionMeasurements(withUndefined)
+    assert(Result.isFailure(failed))
+  }
+
+  for (const invalidValue of [null, 20260720] as const) {
+    const withBadFeeDate = structuredClone(executionQualityFixture(2))
+    const badFee = {
+      activityId: 'fee-malformed-date',
+      accountId: withBadFeeDate.account.accountId,
+      date: '2026-07-20',
+      netAmountMicros: '-100',
+    }
+    Reflect.set(badFee, 'date', invalidValue)
+    const measured = measure({ ...withBadFeeDate, brokerFees: [badFee] })
+    assert.equal(measured.executionQuality.status, 'UNDETERMINED')
+    assert(measured.executionQuality.reasonCodes.includes('EXPLICIT_COST_EVIDENCE_GAP'))
+  }
+})
