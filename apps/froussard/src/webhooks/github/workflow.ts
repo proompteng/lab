@@ -1,4 +1,4 @@
-import type { ApprovalCommand } from '@/approvals/contracts'
+import type { PullRequestTarget } from '@/approvals/contracts'
 import type { Effect as EffectType } from 'effect/Effect'
 import type { WorkflowCommand } from '@/codex/workflow-machine'
 import type { AppConfigService } from '@/effect/config'
@@ -25,7 +25,8 @@ export interface WorkflowExecutionContext {
     }
   }
   deliveryId: string
-  enqueueApproval: (command: Pick<ApprovalCommand, 'repositoryFullName' | 'pullNumber'>) => Promise<void>
+  enqueueApproval: (command: PullRequestTarget) => Promise<void>
+  enqueueRiskReview: (command: PullRequestTarget) => Promise<void>
   agentRunIdentifier?: string | null
   submitAgentRun: AgentRunSubmitter
 }
