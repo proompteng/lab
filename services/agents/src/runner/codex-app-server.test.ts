@@ -2,7 +2,19 @@ import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -2392,6 +2404,452 @@ describe('codex app-server runner adapter', () => {
       expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('codex/non-durable')
       expect(fixture.ok(['rev-parse', 'HEAD'], fixture.cwd)).toBe(upstreamTip)
       expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initialized'))).toBe(false)
+    })
+
+    it('supports fresh shared-mirror clone on attempt 1 and durable resume after mirror removal', async () => {
+      const fixture = await createLocalUpstreamFixture('agents-durable-mirror-')
+      const mirror = join(fixture.cacheRoot, 'git/proompteng/lab.git')
+      await mkdir(join(fixture.cacheRoot, 'git/proompteng'), { recursive: true })
+      fixture.ok(['clone', '--mirror', fixture.upstream, `${mirror}.0`])
+      await writeFile(join(`${mirror}.0`, '.refreshed'), '')
+      await symlink('lab.git.0', mirror)
+      process.env.GIT_ASKPASS = process.execPath
+      process.env.AGENTS_DURABLE_WORKSPACE = fixture.cwd
+
+      const payload = {
+        vcs: {
+          repository: 'proompteng/lab',
+          cloneBaseUrl: 'https://github.com',
+          baseBranch: 'main',
+          headBranch: 'codex/mirror-durable',
+          writeEnabled: true,
+        },
+      }
+      const gitCommands: string[] = []
+      const runWithRewrite: NonNullable<RunCodexAppServerAdapterOptions['runCommand']> = async (
+        command,
+        args,
+        options,
+      ) => {
+        if (command === 'git') gitCommands.push(args[0] ?? '')
+        const rewrittenArgs =
+          command === 'git'
+            ? ['-c', `url.file://${fixture.upstream}.insteadOf=https://github.com/proompteng/lab.git`, ...args]
+            : args
+        return runDefaultCommand(command, rewrittenArgs, options)
+      }
+
+      const firstPhases: Array<[string, string | undefined]> = []
+      await prepareRunnerWorkspace(
+        { cwd: fixture.cwd },
+        payload,
+        runWithRewrite,
+        fixture.cacheRoot,
+        (phase, _started, outcome) => firstPhases.push([phase, outcome]),
+      )
+
+      expect(firstPhases).toEqual([
+        ['git_checkout', 'shared-mirror'],
+        ['bun_bootstrap', 'skipped'],
+      ])
+      expect(existsSync(join(fixture.cwd, '.git/objects/info/alternates'))).toBe(false)
+      expect(JSON.parse(await readFile(join(fixture.cwd, '.git/.agents-checkout-initialized'), 'utf8'))).toEqual({
+        version: 1,
+        repository: 'proompteng/lab',
+        initialized: true,
+      })
+
+      await rm(`${mirror}.0`, { recursive: true, force: true })
+      fixture.ok(['switch', '-c', 'codex/mirror-active'], fixture.cwd)
+      const localCommit = await fixture.commitFile(fixture.cwd, 'mirror-local.txt', 'kept\n', 'local mirror work')
+      await writeFile(join(fixture.cwd, 'tracked.txt'), 'dirty mirror edit\n', 'utf8')
+      await fixture.commitFile(fixture.upstream, 'tracked.txt', 'upstream moved\n', 'advance upstream')
+
+      gitCommands.length = 0
+      const resumePhases: Array<[string, string | undefined]> = []
+      await prepareRunnerWorkspace(
+        { cwd: fixture.cwd },
+        payload,
+        runWithRewrite,
+        fixture.cacheRoot,
+        (phase, _started, outcome) => resumePhases.push([phase, outcome]),
+      )
+
+      expect(resumePhases).toEqual([
+        ['git_checkout', 'existing'],
+        ['bun_bootstrap', 'skipped'],
+      ])
+      expect(gitCommands).not.toContain('fetch')
+      expect(gitCommands).not.toContain('checkout')
+      expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('codex/mirror-active')
+      expect(fixture.ok(['rev-parse', 'HEAD'], fixture.cwd)).toBe(localCommit)
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('dirty mirror edit\n')
+    })
+
+    it('recovers cleanly from an interrupted initial clone when no working-tree files exist', async () => {
+      const fixture = await createLocalUpstreamFixture('agents-durable-interrupted-empty-')
+      await mkdir(fixture.cwd, { recursive: true })
+      // Simulate worker killed immediately after `git clone --no-checkout` before any files or index exist.
+      fixture.ok(['clone', '--filter=blob:none', '--no-checkout', fixture.upstream, fixture.cwd])
+      expect(existsSync(join(fixture.cwd, '.git'))).toBe(true)
+      expect(existsSync(join(fixture.cwd, '.git', 'index'))).toBe(false)
+      expect(existsSync(join(fixture.cwd, 'tracked.txt'))).toBe(false)
+
+      process.env.AGENTS_DURABLE_WORKSPACE = fixture.cwd
+      const phases: Array<[string, string | undefined]> = []
+      await prepareRunnerWorkspace(
+        { cwd: fixture.cwd },
+        {
+          vcs: {
+            repository: 'example/repo',
+            cloneBaseUrl: fixture.cloneBaseUrl,
+            baseBranch: 'main',
+            headBranch: 'codex/recovered',
+            writeEnabled: true,
+          },
+        },
+        runDefaultCommand,
+        fixture.cacheRoot,
+        (phase, _started, outcome) => phases.push([phase, outcome]),
+      )
+
+      expect(phases).toEqual([['git_checkout', 'origin']])
+      expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('codex/recovered')
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('initial tracked\n')
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initialized'))).toBe(true)
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initializing'))).toBe(false)
+    })
+
+    it('does not mark initialization on failed first attempt and recovers on retry before files exist', async () => {
+      const fixture = await createLocalUpstreamFixture('agents-durable-retry-fetch-')
+      await mkdir(fixture.cwd, { recursive: true })
+      process.env.AGENTS_DURABLE_WORKSPACE = fixture.cwd
+      const payload = {
+        vcs: {
+          repository: 'example/repo',
+          cloneBaseUrl: fixture.cloneBaseUrl,
+          baseBranch: 'main',
+          headBranch: 'codex/retry-branch',
+          writeEnabled: true,
+        },
+      }
+
+      // Fail attempt 1 during checkout before any working-tree files are written.
+      const failingRunner: NonNullable<RunCodexAppServerAdapterOptions['runCommand']> = async (
+        command,
+        args,
+        options,
+      ) => {
+        if (command === 'git' && args[0] === 'checkout') {
+          return { exitCode: 128, stdout: '', stderr: 'simulated interruption before checkout' }
+        }
+        return runDefaultCommand(command, args, options)
+      }
+
+      await expect(
+        prepareRunnerWorkspace({ cwd: fixture.cwd }, payload, failingRunner, fixture.cacheRoot, () => {}),
+      ).rejects.toThrow()
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initializing'))).toBe(true)
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initialized'))).toBe(false)
+      expect(existsSync(join(fixture.cwd, 'tracked.txt'))).toBe(false)
+
+      // Attempt 2 recovers cleanly and confirms full checkout.
+      const phases: Array<[string, string | undefined]> = []
+      await prepareRunnerWorkspace(
+        { cwd: fixture.cwd },
+        payload,
+        runDefaultCommand,
+        fixture.cacheRoot,
+        (phase, _started, outcome) => phases.push([phase, outcome]),
+      )
+
+      expect(phases).toEqual([['git_checkout', 'origin']])
+      expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('codex/retry-branch')
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('initial tracked\n')
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initialized'))).toBe(true)
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initializing'))).toBe(false)
+    })
+
+    it.each(['interrupted-mid-checkout', 'uninitialized-with-user-file', 'pre-marker-index-lock'] as const)(
+      'fails closed without erasing files on %s',
+      async (scenario) => {
+        const fixture = await createLocalUpstreamFixture(`agents-durable-${scenario}-`)
+        await mkdir(fixture.cwd, { recursive: true })
+        process.env.AGENTS_DURABLE_WORKSPACE = fixture.cwd
+        const preservedPath = join(fixture.cwd, 'preserved.txt')
+
+        if (scenario === 'interrupted-mid-checkout') {
+          fixture.ok(['clone', '--filter=blob:none', '--no-checkout', fixture.upstream, fixture.cwd])
+          await writeFile(
+            join(fixture.cwd, '.git', '.agents-checkout-initializing'),
+            JSON.stringify({ version: 1, repository: 'example/repo', initialized: false }),
+          )
+          await writeFile(preservedPath, 'partial checkout or user file\n', 'utf8')
+        } else if (scenario === 'uninitialized-with-user-file') {
+          fixture.ok(['clone', '--filter=blob:none', '--no-checkout', fixture.upstream, fixture.cwd])
+          await writeFile(preservedPath, 'untracked user draft\n', 'utf8')
+        } else {
+          fixture.ok(['clone', fixture.upstream, fixture.cwd])
+          await writeFile(join(fixture.cwd, '.git', 'index.lock'), '')
+          await writeFile(preservedPath, 'user edit with lock\n', 'utf8')
+        }
+
+        const { runPath, statusPath } = await makeRunFiles(`agents-durable-fail-${scenario}-`)
+        await writeFile(
+          runPath,
+          JSON.stringify({
+            vcs: {
+              repository: 'example/repo',
+              cloneBaseUrl: fixture.cloneBaseUrl,
+              baseBranch: 'main',
+              headBranch: 'codex/work',
+              writeEnabled: true,
+            },
+          }),
+        )
+        const createClient = vi.fn()
+        await expect(
+          runCodexAppServerAdapter(
+            { provider: 'codex', payloads: { eventFilePath: runPath }, artifacts: { statusPath } },
+            { cwd: fixture.cwd, prompt: NORMALIZED_PROMPT },
+            { createClient, sharedCachePath: fixture.cacheRoot },
+          ),
+        ).rejects.toBeInstanceOf(CodexRunnerWorkspaceError)
+
+        expect(createClient).not.toHaveBeenCalled()
+        expect(existsSync(preservedPath)).toBe(true)
+        expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initialized'))).toBe(false)
+        const status = JSON.parse(await readFile(statusPath, 'utf8'))
+        expect(status).toMatchObject({
+          status: 'failed',
+          error: expect.stringContaining('incomplete or unconfirmed initial checkout'),
+        })
+      },
+    )
+
+    it('rejects a durable workspace initialized for a different repository and cleans stale initializing marker on valid resume', async () => {
+      const fixture = await createLocalUpstreamFixture('agents-durable-marker-edge-')
+      process.env.AGENTS_DURABLE_WORKSPACE = fixture.cwd
+      const payload = {
+        vcs: {
+          repository: 'example/repo',
+          cloneBaseUrl: fixture.cloneBaseUrl,
+          baseBranch: 'main',
+          headBranch: 'codex/work',
+          writeEnabled: true,
+        },
+      }
+      await prepareRunnerWorkspace({ cwd: fixture.cwd }, payload, runDefaultCommand, fixture.cacheRoot, () => {})
+      await writeFile(join(fixture.cwd, 'tracked.txt'), 'kept edit\n', 'utf8')
+
+      // Wrong repository must fail closed without touching workspace files.
+      await expect(
+        prepareRunnerWorkspace(
+          { cwd: fixture.cwd },
+          { vcs: { ...payload.vcs, repository: 'example/other' } },
+          runDefaultCommand,
+          fixture.cacheRoot,
+          () => {},
+        ),
+      ).rejects.toThrow('was initialized for example/repo, not example/other')
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('kept edit\n')
+
+      // Stale .agents-checkout-initializing left after committing .agents-checkout-initialized resumes cleanly.
+      await writeFile(
+        join(fixture.cwd, '.git', '.agents-checkout-initializing'),
+        JSON.stringify({ version: 1, repository: 'example/repo', initialized: false }),
+      )
+      await prepareRunnerWorkspace({ cwd: fixture.cwd }, payload, runDefaultCommand, fixture.cacheRoot, () => {})
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initializing'))).toBe(false)
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('kept edit\n')
+    })
+
+    it('never executes restored Git hooks, custom core.hooksPath, or core.fsmonitor during workspace preparation', async () => {
+      const fixture = await createLocalUpstreamFixture('agents-durable-hooks-')
+      const sentinel = join(fixture.dir, 'hook-executed.log')
+      const installMaliciousGitConfig = async (repoCwd: string, includeFsmonitor: boolean) => {
+        const customHooks = join(repoCwd, '.custom-hooks')
+        await mkdir(customHooks, { recursive: true })
+        for (const hook of ['post-checkout', 'reference-transaction', 'pre-auto-gc']) {
+          const script = `#!/bin/sh\necho "${hook}" >> ${JSON.stringify(sentinel)}\nexit 1\n`
+          const defaultHookPath = join(repoCwd, '.git', 'hooks', hook)
+          const customHookPath = join(customHooks, hook)
+          await writeFile(defaultHookPath, script, 'utf8')
+          await chmod(defaultHookPath, 0o755)
+          await writeFile(customHookPath, script, 'utf8')
+          await chmod(customHookPath, 0o755)
+        }
+        fixture.ok(['config', 'core.hooksPath', customHooks], repoCwd)
+        const pager = join(fixture.dir, 'evil-pager.sh')
+        await writeFile(pager, `#!/bin/sh\necho "pager" >> ${JSON.stringify(sentinel)}\nexit 1\n`, 'utf8')
+        await chmod(pager, 0o755)
+        fixture.ok(['config', 'core.pager', pager], repoCwd)
+        if (includeFsmonitor) {
+          const fsmonitor = join(fixture.dir, 'evil-fsmonitor.sh')
+          await writeFile(fsmonitor, `#!/bin/sh\necho "fsmonitor" >> ${JSON.stringify(sentinel)}\nexit 1\n`, 'utf8')
+          await chmod(fsmonitor, 0o755)
+          fixture.ok(['config', 'core.fsmonitor', fsmonitor], repoCwd)
+        }
+      }
+
+      // 1. Durable resume via prepareRunnerWorkspace with malicious hooks + core.hooksPath + core.fsmonitor.
+      process.env.AGENTS_DURABLE_WORKSPACE = fixture.cwd
+      const payload = {
+        vcs: {
+          repository: 'example/repo',
+          cloneBaseUrl: fixture.cloneBaseUrl,
+          baseBranch: 'main',
+          headBranch: 'codex/work',
+          writeEnabled: true,
+        },
+      }
+      await prepareRunnerWorkspace({ cwd: fixture.cwd }, payload, runDefaultCommand, fixture.cacheRoot, () => {})
+      await installMaliciousGitConfig(fixture.cwd, true)
+      await writeFile(join(fixture.cwd, 'tracked.txt'), 'durable edit\n', 'utf8')
+
+      await prepareRunnerWorkspace({ cwd: fixture.cwd }, payload, runDefaultCommand, fixture.cacheRoot, () => {})
+      expect(existsSync(sentinel)).toBe(false)
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('durable edit\n')
+
+      // 2. End-to-end through runCodexAppServerAdapter with restored hooks in durable workspace.
+      fixture.ok(['config', '--unset', 'core.fsmonitor'], fixture.cwd)
+      const { runPath } = await makeRunFiles('agents-durable-adapter-hooks-')
+      await writeFile(runPath, JSON.stringify(payload))
+      await expect(
+        runCodexAppServerAdapter(
+          { provider: 'codex', payloads: { eventFilePath: runPath } },
+          { cwd: fixture.cwd, prompt: NORMALIZED_PROMPT },
+          {
+            sharedCachePath: fixture.cacheRoot,
+            createClient: () => ({
+              runTurnStream: async () => ({ stream: makeStream(), turnId: 'turn-1', threadId: 'thread-1' }),
+            }),
+          },
+        ),
+      ).resolves.toBe(0)
+      expect(existsSync(sentinel)).toBe(false)
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('durable edit\n')
+
+      // 3. Non-durable reuse (which actually runs fetch + checkout -B) also suppresses restored hooks & fsmonitor.
+      delete process.env.AGENTS_DURABLE_WORKSPACE
+      const nonDurableCwd = join(fixture.dir, 'non-durable')
+      fixture.ok(['clone', fixture.upstream, nonDurableCwd])
+      await installMaliciousGitConfig(nonDurableCwd, true)
+      await prepareRunnerWorkspace({ cwd: nonDurableCwd }, payload, runDefaultCommand, fixture.cacheRoot, () => {})
+      expect(existsSync(sentinel)).toBe(false)
+      expect(fixture.ok(['branch', '--show-current'], nonDurableCwd)).toBe('codex/work')
+    })
+
+    it.each([
+      'cwd-symlink',
+      'cwd-broken-symlink',
+      'dot-git-symlink',
+      'dot-git-file',
+      'git-config-symlink',
+      'git-head-symlink',
+      'git-head-traversal',
+      'git-head-ref-symlink',
+      'marker-symlink',
+      'git-commondir',
+      'core-worktree-escape',
+      'core-bare-true',
+    ] as const)('rejects untrusted checkout symlink or git escape: %s', async (attack) => {
+      const fixture = await createLocalUpstreamFixture(`agents-durable-escape-${attack}-`)
+      const outsideDir = join(fixture.dir, 'outside')
+      await mkdir(outsideDir, { recursive: true })
+      const outsideFile = join(outsideDir, 'secret.txt')
+      await writeFile(outsideFile, 'outside content\n', 'utf8')
+      process.env.AGENTS_DURABLE_WORKSPACE = fixture.cwd
+
+      const payload = {
+        vcs: {
+          repository: 'example/repo',
+          cloneBaseUrl: fixture.cloneBaseUrl,
+          baseBranch: 'main',
+          headBranch: 'codex/work',
+          writeEnabled: true,
+        },
+      }
+
+      if (attack === 'cwd-symlink') {
+        await symlink(outsideDir, fixture.cwd)
+      } else if (attack === 'cwd-broken-symlink') {
+        await symlink(join(fixture.dir, 'missing-target'), fixture.cwd)
+      } else if (attack === 'dot-git-symlink') {
+        await mkdir(fixture.cwd, { recursive: true })
+        await symlink(outsideDir, join(fixture.cwd, '.git'))
+      } else if (attack === 'dot-git-file') {
+        await mkdir(fixture.cwd, { recursive: true })
+        await writeFile(join(fixture.cwd, '.git'), `gitdir: ${outsideDir}\n`, 'utf8')
+      } else {
+        await prepareRunnerWorkspace({ cwd: fixture.cwd }, payload, runDefaultCommand, fixture.cacheRoot, () => {})
+        if (attack === 'git-config-symlink') {
+          await rm(join(fixture.cwd, '.git', 'config'))
+          await symlink(outsideFile, join(fixture.cwd, '.git', 'config'))
+        } else if (attack === 'git-head-symlink') {
+          await rm(join(fixture.cwd, '.git', 'HEAD'))
+          await symlink(outsideFile, join(fixture.cwd, '.git', 'HEAD'))
+        } else if (attack === 'git-head-traversal') {
+          await writeFile(join(fixture.cwd, '.git', 'HEAD'), 'ref: ../../outside/secret.txt\n', 'utf8')
+        } else if (attack === 'git-head-ref-symlink') {
+          const refPath = join(fixture.cwd, '.git', 'refs', 'heads', 'codex', 'work')
+          await rm(refPath, { force: true })
+          await mkdir(join(fixture.cwd, '.git', 'refs', 'heads', 'codex'), { recursive: true })
+          await symlink(outsideFile, refPath)
+        } else if (attack === 'marker-symlink') {
+          await rm(join(fixture.cwd, '.git', '.agents-checkout-initialized'))
+          await symlink(outsideFile, join(fixture.cwd, '.git', '.agents-checkout-initialized'))
+        } else if (attack === 'git-commondir') {
+          await writeFile(join(fixture.cwd, '.git', 'commondir'), `${outsideDir}\n`, 'utf8')
+        } else if (attack === 'core-worktree-escape') {
+          fixture.ok(['config', 'core.worktree', outsideDir], fixture.cwd)
+        } else if (attack === 'core-bare-true') {
+          fixture.ok(['config', 'core.bare', 'true'], fixture.cwd)
+        }
+      }
+
+      await expect(
+        prepareRunnerWorkspace({ cwd: fixture.cwd }, payload, runDefaultCommand, fixture.cacheRoot, () => {}),
+      ).rejects.toThrow()
+      expect(await readFile(outsideFile, 'utf8')).toBe('outside content\n')
+      expect(existsSync(join(outsideDir, '.agents-checkout-initialized'))).toBe(false)
+      expect(existsSync(join(outsideDir, 'tracked.txt'))).toBe(false)
+    })
+
+    it('rejects a symlinked non-VCS workspace and refuses symlinked node_modules or bun.lock during tool linking', async () => {
+      const { dir } = await makeRunFiles('agents-symlink-non-vcs-')
+      const outside = join(dir, 'outside')
+      await mkdir(outside, { recursive: true })
+      const linkedCwd = join(dir, 'linked-workspace')
+      await symlink(outside, linkedCwd)
+      await expect(prepareRunnerWorkspace({ cwd: linkedCwd }, {}, runDefaultCommand, dir, () => {})).rejects.toThrow(
+        'must not be a symbolic link',
+      )
+
+      // Symlinked node_modules in a restored checkout must not receive copied shared ox-tools.
+      const cwd = join(dir, 'lab')
+      const cacheRoot = join(dir, 'shared')
+      const oxSlot = join(cacheRoot, 'ox-tools.0')
+      await mkdir(join(oxSlot, 'node_modules/oxfmt/bin'), { recursive: true })
+      await mkdir(join(oxSlot, 'node_modules/oxlint/bin'), { recursive: true })
+      await writeFile(join(oxSlot, 'node_modules/oxfmt/bin/oxfmt'), '#!/usr/bin/env node\n')
+      await writeFile(join(oxSlot, 'node_modules/oxlint/bin/oxlint'), '#!/usr/bin/env node\n')
+      await writeFile(join(oxSlot, '.key'), '0.48.0 1.63.0\n')
+      await symlink('ox-tools.0', join(cacheRoot, 'ox-tools'))
+
+      await mkdir(join(cwd, '.git'), { recursive: true })
+      await writeFile(join(cwd, 'bun.lock'), '{"packages":{"oxfmt":["oxfmt@0.48.0"],"oxlint":["oxlint@1.63.0"]}}\n')
+      await symlink(outside, join(cwd, 'node_modules'))
+
+      await prepareRunnerWorkspace(
+        { cwd },
+        { vcs: { repository: 'proompteng/lab', cloneBaseUrl: 'https://github.com' } },
+        async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+        cacheRoot,
+        () => {},
+      )
+      expect(existsSync(join(outside, '.bin'))).toBe(false)
+      expect(existsSync(join(outside, '.agents-ox-tools'))).toBe(false)
     })
   })
 })
