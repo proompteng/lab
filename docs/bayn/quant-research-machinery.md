@@ -11,11 +11,16 @@ From `services/bayn/research`:
 ```sh
 uv run bayn-falsifications --family volatility-scaling --tag w10-01
 uv run bayn-falsifications --tag sec --tag costs
+uv run bayn-falsifications --include-registry --text "vol"
 uv run --extra dev pytest tests/harness -q
 ```
 
 `ledger.query_prior_falsifications(family, tags)` returns `FALSIFIED` and `NO_PROMOTION` rows matching every tag,
-case-insensitively. The [seed](../../services/bayn/research/src/bayn_research/harness/seed.jsonl) records Wave 4–14
+case-insensitively (with optional `--text` filtering, offline only). Pass `--include-registry` (or
+`ledger.query_prior_outcomes(include_registry=True)`) to opt into a read-only `public.research_experiments` query via
+`bayn_research.experiments.store.load_experiments` (`BAYN_RESEARCH_DATABASE_URL`, no CLI credential flag), emitting
+compact provenance-tagged JSONL without converting schemas, conflating `NO_PROMOTION` with `FALSIFIED`, or accepting
+unavailable `--family`/`--tag` filters. The [seed](../../services/bayn/research/src/bayn_research/harness/seed.jsonl) records Wave 4–14
 evidence and the older SEC Item 2.02 cost failure (ALPHA-15). W14-2 (`a5b4477a`) was **NO_PROMOTION**. W6A and
 W13-1 replicated specific computations, not investment performance. Empty fields mean unknown, not zero.
 Historical Dev and holdout metrics retain each study's original windows and fee conventions.
