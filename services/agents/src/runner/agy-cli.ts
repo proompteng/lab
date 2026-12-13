@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { createWriteStream, existsSync } from 'node:fs'
+import { createWriteStream, existsSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -40,6 +40,84 @@ import { createWorkspaceDiffReader } from './workspace-diff'
 
 export const DEFAULT_AGY_BINARY_PATH = '/usr/local/bin/agy'
 export const DEFAULT_AGY_CREDENTIALS_ENV_VAR = 'GOOGLE_APPLICATION_CREDENTIALS_JSON'
+
+const AGY_NON_ADC_PAID_MODEL_ENV_VARS = new Set([
+  'AGY_ACP_ENABLE_GATEWAY_AUTH',
+  'AGY_BUSINESS_PAYGO_TIER',
+  'AGY_CDE_ENTERPRISE_AUTH',
+  'AGY_CDE_SEAMLESS_AUTH',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GEMINI_BASE_URL',
+])
+
+const AGY_ADC_AND_CLOUD_ENV_VARS = new Set([
+  'AGY_ADC_AUTH',
+  'CLOUD_ML_REGION',
+  'GCE_METADATA_HOST',
+  'GCLOUD_PROJECT',
+  'GCP_PROJECT',
+  'GEMINI_DEFAULT_PROJECT',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_APPLICATION_CREDENTIALS_JSON',
+  'GOOGLE_CLOUD_LOCATION',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_QUOTA_PROJECT',
+  'GOOGLE_CLOUD_REGION',
+  'GOOGLE_CREDENTIALS',
+  'GOOGLE_GENAI_API_VERSION',
+  'GOOGLE_GENAI_USE_ENTERPRISE',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+  'GOOGLE_VERTEX_BASE_URL',
+  'VERTEX_AI_MODEL',
+  'VERTEX_BASE_URL',
+])
+
+const AGY_NON_ADC_PAID_MODEL_ENV_PREFIXES = ['AGY_LLM_GATEWAY_'] as const
+const AGY_SUBSCRIPTION_BLOCKED_ENV_PREFIXES = ['AGY_LLM_GATEWAY_', 'CLOUDSDK_'] as const
+
+const AGY_PAID_SETTINGS_KEYS = new Set([
+  'adcauth',
+  'adcauthmode',
+  'apikey',
+  'auth',
+  'authmethod',
+  'authtype',
+  'gateway',
+  'gcpprojectid',
+  'modelprovider',
+  'previousauthmethod',
+  'projectid',
+  'quotaproject',
+  'quotaprojectid',
+  'vertex',
+])
+
+const isNonAdcPaidGoogleModelEnvVar = (key: string): boolean =>
+  AGY_NON_ADC_PAID_MODEL_ENV_VARS.has(key) ||
+  AGY_NON_ADC_PAID_MODEL_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
+
+const isPaidGoogleModelEnvVar = (key: string): boolean =>
+  AGY_NON_ADC_PAID_MODEL_ENV_VARS.has(key) ||
+  AGY_ADC_AND_CLOUD_ENV_VARS.has(key) ||
+  AGY_SUBSCRIPTION_BLOCKED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
+
+const containsPaidSettingsKey = (value: unknown, seen = new Set<unknown>()): boolean => {
+  if (typeof value !== 'object' || value === null || seen.has(value)) return false
+  seen.add(value)
+  if (Array.isArray(value)) {
+    return value.some((item) => containsPaidSettingsKey(item, seen))
+  }
+  for (const [key, nested] of Object.entries(value)) {
+    if (AGY_PAID_SETTINGS_KEYS.has(key.toLowerCase().replaceAll('_', ''))) {
+      return true
+    }
+    if (containsPaidSettingsKey(nested, seen)) {
+      return true
+    }
+  }
+  return false
+}
 
 const MAX_RESULT_RESPONSE_CHARS = 64_000
 const MAX_STDERR_CHARS = 8_192
@@ -153,7 +231,77 @@ export const composeAgyPrompt = (prompt: string, systemPrompt: string | null): s
   return `<system_instructions>\n${systemPrompt.trim()}\n</system_instructions>\n\n<task>\n${prompt}\n</task>`
 }
 
+const validateAgyAdapterAuthConfig = (adapter: AgyCliAdapterConfig): boolean => {
+  if (adapter.adcAuth !== undefined && typeof adapter.adcAuth !== 'boolean') {
+    throw new Error('agy-cli adapter.adcAuth must be a boolean when provided')
+  }
+  const adcAuth = adapter.adcAuth === true
+  if (adapter.quotaProject !== undefined && !nonEmptyString(adapter.quotaProject)) {
+    throw new Error('agy-cli adapter.quotaProject must be a non-empty string when provided')
+  }
+  if (adapter.credentialsEnvVar !== undefined && !nonEmptyString(adapter.credentialsEnvVar)) {
+    throw new Error('agy-cli adapter.credentialsEnvVar must be a non-empty string when provided')
+  }
+  if (adapter.location !== undefined && !nonEmptyString(adapter.location)) {
+    throw new Error('agy-cli adapter.location must be a non-empty string when provided')
+  }
+  if (!adcAuth) {
+    if (adapter.quotaProject !== undefined) {
+      throw new Error('agy-cli adapter.quotaProject requires explicit adcAuth: true')
+    }
+    if (adapter.credentialsEnvVar !== undefined) {
+      throw new Error('agy-cli adapter.credentialsEnvVar requires explicit adcAuth: true')
+    }
+  }
+  return adcAuth
+}
+
+const serializeAgySettings = (settings: AgyCliAdapterConfig['settings'], adcAuth: boolean): string | null => {
+  if (settings === undefined) return null
+  if (typeof settings !== 'string' && !isRecord(settings)) {
+    throw new Error('agy-cli adapter.settings must be a JSON object or string')
+  }
+  if (typeof settings === 'string') {
+    const trimmed = settings.trim()
+    if (!trimmed) return null
+    if (adcAuth) return settings
+    let parsed: unknown
+    let fromFile = false
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      if (!existsSync(trimmed)) {
+        throw new Error('agy-cli adapter.settings must be valid JSON or an existing settings file in subscription mode')
+      }
+      fromFile = true
+      let fileText: string
+      try {
+        fileText = readFileSync(trimmed, 'utf8')
+      } catch {
+        throw new Error('agy-cli adapter.settings file could not be read')
+      }
+      try {
+        parsed = JSON.parse(fileText)
+      } catch {
+        throw new Error('agy-cli adapter.settings file does not contain valid JSON')
+      }
+    }
+    if (!isRecord(parsed)) {
+      throw new Error('agy-cli adapter.settings must contain a JSON object')
+    }
+    if (containsPaidSettingsKey(parsed)) {
+      throw new Error('agy-cli adapter.settings cannot configure paid model authentication in subscription mode')
+    }
+    return fromFile ? JSON.stringify(parsed) : settings
+  }
+  if (!adcAuth && containsPaidSettingsKey(settings)) {
+    throw new Error('agy-cli adapter.settings cannot configure paid model authentication in subscription mode')
+  }
+  return JSON.stringify(settings)
+}
+
 export const buildAgyArgs = (adapter: AgyCliAdapterConfig): string[] => {
+  const adcAuth = validateAgyAdapterAuthConfig(adapter)
   const args = ['--input-format', 'stream-json', '--output-format', 'stream-json']
   const model = nonEmptyString(adapter.model)
   if (model) args.push('--model', model)
@@ -171,11 +319,9 @@ export const buildAgyArgs = (adapter: AgyCliAdapterConfig): string[] => {
   if (adapter.disableSlashCommands === true) {
     args.push('--disable-slash-commands')
   }
-  if (adapter.settings !== undefined) {
-    const serialized = typeof adapter.settings === 'string' ? adapter.settings : JSON.stringify(adapter.settings)
-    if (serialized.trim()) {
-      args.push('--settings', serialized)
-    }
+  const serializedSettings = serializeAgySettings(adapter.settings, adcAuth)
+  if (serializedSettings) {
+    args.push('--settings', serializedSettings)
   }
   return args
 }
@@ -184,15 +330,44 @@ export const stageAgyCredentials = async (
   adapter: AgyCliAdapterConfig,
   env: Record<string, string | undefined>,
 ): Promise<StagedCredentials | null> => {
-  const existingPath = nonEmptyString(env.GOOGLE_APPLICATION_CREDENTIALS)
-  if (existingPath && existsSync(existingPath)) {
+  const adcAuth = validateAgyAdapterAuthConfig(adapter)
+  if (!adcAuth) {
     return null
   }
 
   const credentialsEnvVar = nonEmptyString(adapter.credentialsEnvVar) ?? DEFAULT_AGY_CREDENTIALS_ENV_VAR
+  const rawExistingPath = env.GOOGLE_APPLICATION_CREDENTIALS
+  const existingPath = nonEmptyString(rawExistingPath)
+  if (rawExistingPath !== undefined && !existingPath) {
+    throw new Error('GOOGLE_APPLICATION_CREDENTIALS must be a non-empty file path when set')
+  }
+  if (existingPath) {
+    if (!existsSync(existingPath)) {
+      throw new Error('GOOGLE_APPLICATION_CREDENTIALS does not point to an existing file')
+    }
+    let rawFile: string
+    try {
+      rawFile = await readFile(existingPath, 'utf8')
+    } catch {
+      throw new Error('GOOGLE_APPLICATION_CREDENTIALS could not be read')
+    }
+    let parsedFile: unknown
+    try {
+      parsedFile = JSON.parse(rawFile)
+    } catch {
+      throw new Error('GOOGLE_APPLICATION_CREDENTIALS does not contain valid JSON')
+    }
+    if (!isRecord(parsedFile)) {
+      throw new Error('GOOGLE_APPLICATION_CREDENTIALS must contain a JSON object')
+    }
+    return null
+  }
+
   const rawJson = nonEmptyString(env[credentialsEnvVar])
   if (!rawJson) {
-    return null
+    throw new Error(
+      `agy-cli adapter with adcAuth: true requires GOOGLE_APPLICATION_CREDENTIALS or ${credentialsEnvVar}`,
+    )
   }
 
   let parsed: unknown
@@ -361,6 +536,9 @@ export const runAgyCliAdapter = async (
       throw new Error('agent runner cancelled before start')
     }
 
+    const adcAuth = validateAgyAdapterAuthConfig(adapter)
+    const baseArgs = buildAgyArgs(adapter)
+
     const runPayload = await loadRunPayload(spec)
     outputArtifacts = renderOutputArtifacts(spec.providerSpec?.outputArtifacts, {
       ...runPayload,
@@ -383,35 +561,43 @@ export const runAgyCliAdapter = async (
 
     readDiff = await createWorkspaceDiffReader(nonEmptyString(adapter.cwd), options.abortSignal)
     const effectiveEnv: Record<string, string | undefined> = options.env ? { ...options.env } : { ...process.env }
-    stagedCreds = await stageAgyCredentials(adapter, effectiveEnv)
-    const childEnv: Record<string, string> = {}
     const credentialsEnvVar = nonEmptyString(adapter.credentialsEnvVar) ?? DEFAULT_AGY_CREDENTIALS_ENV_VAR
+    stagedCreds = adcAuth ? await stageAgyCredentials(adapter, effectiveEnv) : null
+    const childEnv: Record<string, string> = {}
     for (const [key, value] of Object.entries(effectiveEnv)) {
       if (
-        value !== undefined &&
-        key !== credentialsEnvVar &&
-        key !== 'AGENTS_STEERING_TOKEN_PATH' &&
-        key !== 'AGENTS_STEERING_RUNNER_URL'
+        value === undefined ||
+        key === credentialsEnvVar ||
+        key === DEFAULT_AGY_CREDENTIALS_ENV_VAR ||
+        key === 'AGENTS_STEERING_TOKEN_PATH' ||
+        key === 'AGENTS_STEERING_RUNNER_URL'
       ) {
-        childEnv[key] = value
+        continue
       }
+      if (!adcAuth && isPaidGoogleModelEnvVar(key)) {
+        continue
+      }
+      if (adcAuth && isNonAdcPaidGoogleModelEnvVar(key)) {
+        continue
+      }
+      childEnv[key] = value
     }
     await ensureGitAskpass(childEnv)
-    if (stagedCreds) {
-      childEnv.GOOGLE_APPLICATION_CREDENTIALS = stagedCreds.path
-    }
-    if (adapter.adcAuth !== false) {
+    if (adcAuth) {
+      if (stagedCreds) {
+        childEnv.GOOGLE_APPLICATION_CREDENTIALS = stagedCreds.path
+      }
       childEnv.AGY_ADC_AUTH = 'true'
+      const quotaProject =
+        nonEmptyString(adapter.quotaProject) ??
+        nonEmptyString(childEnv.GOOGLE_CLOUD_QUOTA_PROJECT) ??
+        stagedCreds?.projectId
+      if (quotaProject) {
+        childEnv.GOOGLE_CLOUD_QUOTA_PROJECT = quotaProject
+      }
+      const location = nonEmptyString(adapter.location) ?? nonEmptyString(childEnv.GOOGLE_CLOUD_LOCATION) ?? 'global'
+      childEnv.GOOGLE_CLOUD_LOCATION = location
     }
-    const quotaProject =
-      nonEmptyString(adapter.quotaProject) ??
-      nonEmptyString(childEnv.GOOGLE_CLOUD_QUOTA_PROJECT) ??
-      stagedCreds?.projectId
-    if (quotaProject) {
-      childEnv.GOOGLE_CLOUD_QUOTA_PROJECT = quotaProject
-    }
-    const location = nonEmptyString(adapter.location) ?? nonEmptyString(childEnv.GOOGLE_CLOUD_LOCATION) ?? 'global'
-    childEnv.GOOGLE_CLOUD_LOCATION = location
     childEnv.AGY_CLI_DISABLE_AUTO_UPDATE ??= 'true'
 
     const homeDir = nonEmptyString(childEnv.HOME) ?? '/root'
@@ -421,8 +607,6 @@ export const runAgyCliAdapter = async (
       exitCode = 130
       throw new Error('agent runner cancelled before launching agy')
     }
-
-    const baseArgs = buildAgyArgs(adapter)
     const runTurn = async (
       turnNumber: number,
       nextPrompt: string,

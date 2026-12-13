@@ -1817,4 +1817,76 @@ describe('agents controller job-runtime module', () => {
       expect(resolved.provider.outputArtifacts).toEqual(expected)
     }
   })
+
+  it('defaults agy-cli adcAuth to false and rejects malformed or implicit paid ADC config', async () => {
+    const { kube, applied } = captureJobManifests()
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'agy-missing-bool', uid: 'uid-missing-bool', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'agy-ultra' }, spec: {} },
+      {
+        metadata: { name: 'agy-ultra' },
+        spec: {
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', effort: 'xhigh', cwd: '/workspace/lab' } },
+          workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+        },
+      },
+      { text: 'Reply OK' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+
+    const specMap = applied.find(
+      (resource) =>
+        resource.kind === 'ConfigMap' &&
+        typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+    )
+    const runnerSpec = JSON.parse(
+      ((specMap?.data as Record<string, string> | undefined)?.['agent-runner.json'] as string) ?? '{}',
+    ) as { adapter?: { type?: string; agy?: Record<string, unknown> } }
+    expect(runnerSpec.adapter?.type).toBe('agy-cli')
+    expect(runnerSpec.adapter?.agy?.adcAuth).toBe(false)
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('location')
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('quotaProject')
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('credentialsEnvVar')
+
+    const rejectCases: Array<{ agy: Record<string, unknown>; error: string }> = [
+      { agy: { adcAuth: 'false' }, error: 'agy-cli adapter adcAuth must be a boolean' },
+      { agy: { adcAuth: 'true' }, error: 'agy-cli adapter adcAuth must be a boolean' },
+      {
+        agy: { quotaProject: 'proompteng' },
+        error: 'agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true',
+      },
+      {
+        agy: { adcAuth: false, credentialsEnvVar: 'CUSTOM_ADC_JSON' },
+        error: 'agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true',
+      },
+    ]
+
+    for (const { agy, error } of rejectCases) {
+      const rejectKube = { get: vi.fn(async () => null), apply: vi.fn() }
+      await expect(
+        submitJobRun(
+          rejectKube as never,
+          { metadata: { name: 'agy-invalid', uid: 'uid-invalid', namespace: 'agents' }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          {
+            metadata: { name: 'agy-ultra' },
+            spec: {
+              adapter: { type: 'agy-cli', agy },
+              workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+            },
+          },
+          { text: 'Reply OK' },
+          null,
+          'agents',
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(error)
+      expect(rejectKube.apply).not.toHaveBeenCalled()
+    }
+  })
 })
