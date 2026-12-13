@@ -1,3 +1,5 @@
+import { Be30CommandSchema } from '../execution/be30'
+import { recordedBe30Orders } from '../execution/be30-order-evidence'
 import { JevPositionExitPolicySchema } from './exit-policy'
 import { Context, Effect, Result, Schema } from 'effect'
 
@@ -66,6 +68,7 @@ const Base = Schema.Union([
     brokerState: ReconciledStateSchema,
     entryDecisionHash: Sha256Schema,
     exitPolicy: JevPositionExitPolicySchema,
+    be30Command: Schema.optionalKey(Be30CommandSchema),
     protectionIntentIds: Schema.Array(Sha256Schema).check(Schema.isUnique()),
     exitRequestedAt: Schema.NullOr(UtcInstantSchema),
     profitExitRequested: Schema.Boolean,
@@ -89,6 +92,38 @@ const isKnownProtectionOrderForHeldPosition = (
   )
 }
 
+const verifiedStopSuccessor = (context: Extract<typeof Base.Type, { purpose: JevPurpose.Manage }>) => {
+  const command = context.be30Command
+  if (command === undefined) return undefined
+  const { brokerState: state } = context
+  const result = recordedBe30Orders(command, state.orders)
+  if (
+    result === undefined ||
+    command.entryDecisionHash !== context.entryDecisionHash ||
+    command.accountId !== state.account.accountId ||
+    !context.protectionIntentIds.includes(command.intentId)
+  )
+    return undefined
+  const { snapshot, successor } = result
+  const original = context.exitPolicy.plans[snapshot.symbol]
+  const short = snapshot.side === 'SHORT'
+  if (
+    original === undefined ||
+    isIntradayAlphaExitPlan(original) ||
+    isShortExitPlan(original) !== short ||
+    Object.keys(context.exitPolicy.plans).length !== 1 ||
+    snapshot.asOf > state.ordersObservedAt ||
+    snapshot.entry.filledAt !== context.entryFills.at(-1)?.occurredAt ||
+    snapshot.entry.priceMicros.toString() !==
+      state.positions.find((position) => position.symbol === snapshot.symbol)?.averageEntryPriceMicros ||
+    original.levels.stopPriceMicros !== snapshot.protection.stopPriceMicros.toString() ||
+    original.levels.stopLimitPriceMicros !== snapshot.protection.stopLimitPriceMicros.toString() ||
+    original.levels.profitLimitPriceMicros !== snapshot.protection.takeProfit?.priceMicros.toString()
+  )
+    return undefined
+  return successor
+}
+
 export const JevPortfolioSchema = Base.check(
   Schema.makeFilter((context) => {
     const issues: Schema.FilterIssue[] = []
@@ -103,6 +138,12 @@ export const JevPortfolioSchema = Base.check(
       issues.push({ path: ['brokerState'], issue: 'requires an exact reconciliation of these broker-state bytes' })
     const held = state.positions.filter((position) => BigInt(position.quantityAtoms) !== 0n)
     const heldBySymbol = new Map(held.map((position) => [position.symbol, BigInt(position.quantityAtoms)] as const))
+    const successor = context.purpose === JevPurpose.Manage ? verifiedStopSuccessor(context) : undefined
+    if (context.purpose === JevPurpose.Manage && context.be30Command !== undefined && successor === undefined)
+      issues.push({
+        path: ['be30Command'],
+        issue: 'requires an exact stop successor and its original broker protection',
+      })
     const planEntries = context.purpose === JevPurpose.Manage ? Object.entries(context.exitPolicy.plans) : []
     const isMultiLegManage =
       context.purpose === JevPurpose.Manage &&
@@ -110,7 +151,13 @@ export const JevPortfolioSchema = Base.check(
     if (
       state.orders.some((order) => {
         if (
-          [OrderStatus.Filled, OrderStatus.Canceled, OrderStatus.Expired, OrderStatus.Rejected].includes(order.status)
+          [
+            OrderStatus.Filled,
+            OrderStatus.Canceled,
+            OrderStatus.Expired,
+            OrderStatus.Rejected,
+            OrderStatus.Replaced,
+          ].includes(order.status)
         )
           return false
         if (order.intentId === undefined) return true
@@ -138,7 +185,7 @@ export const JevPortfolioSchema = Base.check(
           (order.orderType === OrderType.StopLimit &&
             order.stopPriceMicros === prices.stopPriceMicros &&
             order.limitPriceMicros === prices.stopLimitPriceMicros)
-        if (matches(protectionPlan.levels)) return false
+        if (order === successor || matches(protectionPlan.levels)) return false
         if (!isIntradayAlphaExitPlan(protectionPlan) || protectionPlan.levels.fillAnchored === undefined) return true
         const anchored = actualAlphaProtectionPrices(protectionPlan, context.entryFills)
         return Result.isFailure(anchored) || !matches(anchored.success)

@@ -1,3 +1,4 @@
+import { hasBoxChartProtocol } from './protocol-features'
 import {
   ChartStageInferenceSchema,
   ChartStageUsageSchema,
@@ -218,15 +219,7 @@ export const decodeStagedEntryHandoff = (
   stages: ChartCheckpointCodecs & Pick<ChartStageCodecs, 'stagedChartAssessments'>,
 ) =>
   Result.gen(function* () {
-    if (
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v44' ||
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v43' ||
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v42' ||
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v41' ||
-      source.input.protocol.schemaVersion === 'bayn.jev.protocol.v40'
-    )
+    if (hasBoxChartProtocol(source.input.protocol))
       return yield* decodeBoxEntryHandoff(source, input, inputHash, prepareJudgments)
     if (stages.makeSelectedBaseStartStageRequest === undefined)
       return yield* invalid('Retained staged handoff requires its original chart codec')

@@ -135,6 +135,7 @@ export const EnsureAuthorityGenerationInputSchema = Schema.Struct({
   generationHash: Sha256,
   maximum: Schema.Enum(Authority),
   preserveCyclePlanHash: Schema.optionalKey(Sha256),
+  feeRecoveryRequestHash: Schema.optionalKey(Sha256),
 })
 export const AuthorityStateRow = Schema.Struct({
   schema_version: Schema.Literal('bayn.paper-authority.v1'),
@@ -238,6 +239,7 @@ export const AuthorityGenerationRow = Schema.Struct({
       'bayn.jev.protocol.v44',
       'bayn.jev.protocol.v45',
       'bayn.jev.protocol.v46',
+      'bayn.jev.protocol.v47',
       'bayn.entry-ablation-policy.v1',
       'bayn.repeated-momentum-policy.v1',
       'bayn.intraday-alpha-policy.v1',

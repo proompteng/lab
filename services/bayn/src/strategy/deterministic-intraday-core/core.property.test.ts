@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import assert from 'node:assert/strict'
 import fc from 'fast-check'
 import { checkProperty } from '../../testing/property-test-support'
 import { trailingSleeveRisk } from '../intraday-alpha/portfolio-allocator'
@@ -35,6 +36,35 @@ test('broker calendar pins 09:30 ET and honors DST, early closes and invalid ses
   expect(() => intradaySession({ ...regular, sessionCloseAt: '2026-06-15T19:00:00.000Z' })).toThrow()
   expect(() => intradaySleeveRisk([], '2026-02-30')).toThrow()
   expect(() => replayIntradayCore(panel(390), [history[0], history[0]], 0)).toThrow()
+})
+
+test('replay skips missing prints and rejects invalid fields only when the bar closes', () => {
+  const today = panel(210)
+  const valid = bar(100)
+  const prefix = replayIntradayCore(today, [], 8)
+  for (const change of [
+    ...Object.keys(valid).map((field) => ({ [field]: NaN })),
+    { high: Infinity },
+    { low: -1 },
+    { volume: 0 },
+    { low: valid.high, high: valid.low },
+    { vwap: valid.low - 1 },
+    { vwap: valid.high + 1 },
+  ]) {
+    const input = { ...today, core: { ...today.core, AMD: [null, { ...valid, ...change }] } }
+    expect(replayIntradayCore(input, [], 8)).toEqual(prefix)
+    assert.throws(() => replayIntradayCore(input, [], 9), new RangeError('Invalid intraday bar'))
+  }
+})
+
+test('replaying the first minute revalidates even the last bar in history', () => {
+  const today = panel(390)
+  const last = history.at(-1)!
+  const bars = [...last.sectors['AMD']!]
+  const prior = [...history.slice(0, -1), { ...last, sectors: { ...last.sectors, AMD: bars } }]
+  assert.doesNotThrow(() => replayIntradayCore(today, prior, 0))
+  bars[bars.length - 1] = { ...bar(100), volume: Infinity }
+  assert.throws(() => replayIntradayCore(today, prior, 0), new RangeError('Invalid intraday bar'))
 })
 
 test('all four native sleeves, next-open quantities, risk tilt and paired short hedge', () => {

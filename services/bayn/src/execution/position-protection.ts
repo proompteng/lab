@@ -2,6 +2,7 @@ import { Result } from 'effect'
 import { getNextSnapshot, setup } from 'xstate'
 
 import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
+import { JevPurpose } from '../jev/portfolio'
 import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
 import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
 import { compareIntradayInstants } from '../market-data/intraday/time'
@@ -103,7 +104,15 @@ export const armedNativeProtectionRequiresStopCancellation = (
   if (!Number.isFinite(oppositeSize) || oppositeSize <= 0) return false
   const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
   const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
-  return Result.isSuccess(oppositeMicros) && jevProtectiveStopCrossed(oppositeMicros.success, plan.levels)
+  const { portfolio } = target.evidence
+  return (
+    Result.isSuccess(oppositeMicros) &&
+    jevProtectiveStopCrossed(
+      oppositeMicros.success,
+      plan.levels,
+      portfolio.purpose === JevPurpose.Manage ? portfolio : undefined,
+    )
+  )
 }
 
 type ProtectionEvent =

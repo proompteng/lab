@@ -194,7 +194,8 @@ Open chat windows keep their event streams and model selection when another desk
 Recovered runtime restart notices disappear after a successful turn start or thread recovery; failed turns remain visible.
 Images are stored in the retained workspace under
 `/workspace/.tengri-attachments` and passed to Codex as local image inputs. Keep that folder to retain images referenced
-by saved conversations.
+by saved conversations. Both SHA-256 and earlier UUID filenames render as thumbnails in the conversation.
+Click a thumbnail to view it at full size, then press Escape to return to the message.
 
 Consecutive tools appear in compact, collapsible groups. Each row keeps its command or connector action and target;
 expanding it shows arguments and results. Terminal output removes ANSI controls and decodes JSON string wrappers while

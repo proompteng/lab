@@ -87,7 +87,7 @@ const main = Effect.gen(function* () {
       ? calibrateNativeLatencyFixture(
           nativeJevFixture(
             JevPurpose.Entry,
-            new Date(Date.parse(first.regularOpenAt) + 152000).toISOString(),
+            new Date(Date.parse(first.regularOpenAt) + 332000).toISOString(),
             undefined,
             undefined,
             undefined,
