@@ -20,12 +20,18 @@ import {
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
+  Blocks,
+  Bug,
+  FolderSearch,
+  GitPullRequest,
   ChevronDown,
   Command,
   ExternalLink,
   LoaderCircle,
   PanelLeft,
   PanelLeftClose,
+  PanelRight,
   PanelsTopLeft,
   Plus,
   Square,
@@ -51,6 +57,7 @@ import type {
   TengriCodexTurn,
 } from '@/lib/tengri/types'
 import {
+  CODEX_IMAGE_MEDIA_TYPES,
   MAX_CODEX_IMAGES,
   MAX_CODEX_TOTAL_IMAGE_BYTES,
   codexImageUrl,
@@ -295,6 +302,8 @@ function AgentChatView({
   const lastScrollTop = useRef(0)
   const conversationContentRef = useRef<HTMLDivElement | null>(null)
   const promptRef = useRef<HTMLTextAreaElement | null>(null)
+  const imagePicker = useRef<HTMLInputElement | null>(null)
+  const [draggingFiles, setDraggingFiles] = useState(false)
   const focusComposerRequested = useRef(false)
   const compactDrawerOpen = Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
   const drawerFocus = useModalFocus<HTMLElement>(compactDrawerOpen)
@@ -1350,8 +1359,8 @@ function AgentChatView({
     setImages(next)
   }
 
-  async function pasteImages(files: File[]) {
-    if (replayRecovering || (threadId && !threadReady)) return
+  async function attachImages(files: File[]) {
+    if (!files.length || replayRecovering || (threadId && !threadReady)) return
     const pending = files.map((file) => ({
       id: crypto.randomUUID(),
       name: file.name || 'Pasted image',
@@ -1978,7 +1987,7 @@ function AgentChatView({
             : undefined
         }
         className={cn(
-          'z-30 min-h-0 w-[240px] max-w-full flex-col border-r border-white/[0.08] bg-zinc-900 @[720px]/agent:w-[260px]',
+          'z-30 min-h-0 w-[240px] max-w-full flex-col border-r border-white/[0.065] bg-[#19191c] @[720px]/agent:w-[260px]',
           sidebarOpen ? 'flex' : 'hidden',
           sidebarWide ? 'relative shrink-0' : 'absolute inset-y-0 left-0 shadow-xl shadow-black/25',
         )}
@@ -2031,7 +2040,7 @@ function AgentChatView({
         )}
         inert={compactDrawerOpen || undefined}
       >
-        <div className="flex h-11 shrink-0 items-center gap-2 px-3">
+        <div className="flex h-11 shrink-0 items-center gap-2 px-3 @max-[23rem]/agent:gap-1 @max-[23rem]/agent:px-2">
           <button
             ref={sidebarToggleRef}
             type="button"
@@ -2043,7 +2052,7 @@ function AgentChatView({
           >
             <PanelLeft className="size-3.5" aria-hidden="true" />
           </button>
-          <span className="text-heading-14 text-zinc-200">Codex</span>
+          <span className="text-heading-14 text-zinc-100">Codex</span>
           <span className="min-w-0 truncate text-label-12 text-zinc-400" aria-label="Agent status" role="status">
             {agentStatus}
           </span>
@@ -2078,7 +2087,7 @@ function AgentChatView({
               disabled={!canChangeConversation}
               onClick={newConversation}
               aria-label="New conversation"
-              className="ml-auto inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md px-2 text-label-12 text-zinc-500 outline-none transition-colors hover:bg-white/[0.04] hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400 disabled:opacity-35 motion-reduce:transition-none"
+              className="ml-auto inline-flex min-h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-label-12 text-zinc-400 outline-none transition-colors hover:bg-white/[0.04] hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400 disabled:opacity-35 motion-reduce:transition-none"
             >
               <Plus className="size-3.5" aria-hidden="true" />
               <span className="hidden @[420px]/agent:inline" aria-hidden="true">
@@ -2113,8 +2122,8 @@ function AgentChatView({
                 preview.setMode(preview.visible ? 'chat' : 'split')
               }}
             >
-              <PanelsTopLeft className="size-3.5" aria-hidden />
-              <span className="hidden @[22rem]/agent:inline">Preview</span>
+              <PanelRight className="size-4" aria-hidden />
+              {!preview.visible && <span className="hidden @[22rem]/agent:inline">Preview</span>}
             </button>
           )}
         </div>
@@ -2156,7 +2165,8 @@ function AgentChatView({
               ) : null}
               {(!threadId || threadReady) && transcriptCards.length === 0 && !responsePending ? (
                 <EmptyConversation
-                  onSelectPrompt={(text) => {
+                  onSelectPrompt={(suggestion) => {
+                    const text = prompt.trim() ? `${prompt.trimEnd()}\n${suggestion}` : suggestion
                     setPrompt(text)
                     requestAnimationFrame(() => {
                       const textarea = promptRef.current
@@ -2268,14 +2278,30 @@ function AgentChatView({
               <form
                 aria-label="Message composer"
                 aria-busy={submittingHere || replayRecovering}
-                className="w-full rounded-2xl bg-zinc-900/60 transition-colors focus-within:bg-zinc-900/80 motion-reduce:transition-none"
+                className="@container/composer w-full rounded-[22px] bg-[#1b1b1e] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.085),0_4px_16px_rgba(0,0,0,0.12)] transition-colors focus-within:bg-[#202023] data-[dragging=true]:ring-2 data-[dragging=true]:ring-blue-400 motion-reduce:transition-none"
+                data-dragging={draggingFiles}
+                onDragOver={(event) => {
+                  if (!event.dataTransfer.types.includes('Files')) return
+                  event.preventDefault()
+                  setDraggingFiles(true)
+                }}
+                onDragLeave={(event) => {
+                  if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)))
+                    setDraggingFiles(false)
+                }}
+                onDrop={(event) => {
+                  setDraggingFiles(false)
+                  if (!event.dataTransfer.files.length) return
+                  event.preventDefault()
+                  void attachImages(Array.from(event.dataTransfer.files))
+                }}
                 onSubmit={(event) => {
                   event.preventDefault()
                   promptRef.current?.focus({ preventScroll: true })
                   void send()
                 }}
               >
-                <div className="px-3 pt-3 pb-1">
+                <div className="px-4 pt-2.5 pb-1">
                   {selectedElement && (
                     <PreviewAttachment
                       key={selectedElement.selector}
@@ -2308,7 +2334,7 @@ function AgentChatView({
                         const end = event.currentTarget.selectionEnd
                         setPrompt((current) => current.slice(0, start) + text + current.slice(end))
                       }
-                      void pasteImages(files)
+                      void attachImages(files)
                     }}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -2362,7 +2388,32 @@ function AgentChatView({
                     </ul>
                   ) : null}
                 </div>
-                <div className="flex items-end gap-2 px-2 pt-1 pb-2">
+                <div className="flex items-end gap-1 px-2 pt-1 pb-2 @max-[22rem]/composer:gap-0.5">
+                  <input
+                    ref={imagePicker}
+                    hidden
+                    multiple
+                    type="file"
+                    aria-label="Choose images"
+                    accept={CODEX_IMAGE_MEDIA_TYPES.join(',')}
+                    onChange={(event) => {
+                      const files = Array.from(event.currentTarget.files ?? [])
+                      event.currentTarget.value = ''
+                      void attachImages(files)
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="Attach images"
+                    title="Attach images"
+                    disabled={
+                      replayRecovering || Boolean(threadId && !threadReady) || images.length >= MAX_CODEX_IMAGES
+                    }
+                    onClick={() => imagePicker.current?.click()}
+                    className="mb-0.5 grid size-8 shrink-0 place-items-center rounded-full text-zinc-300 outline-none transition-[background-color,scale] duration-150 hover:bg-white/8 focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-40 motion-safe:enabled:active:scale-95 motion-reduce:transition-none"
+                  >
+                    <Plus className="size-[18px]" aria-hidden />
+                  </button>
                   <Select
                     value={approvalMode}
                     onValueChange={(value) => {
@@ -2422,12 +2473,12 @@ function AgentChatView({
                           Boolean(threadId && !threadReady)
                     }
                     onClick={showStopAction ? () => void interruptTurn() : undefined}
-                    className="mb-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-zinc-100 text-zinc-900 outline-none transition-colors hover:bg-white focus-visible:ring-1 focus-visible:ring-blue-400 disabled:bg-zinc-800 disabled:text-zinc-500 motion-reduce:transition-none"
+                    className="mb-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-zinc-100 text-zinc-900 outline-none transition-[background-color,scale] duration-150 hover:bg-white motion-safe:enabled:active:scale-95 focus-visible:ring-1 focus-visible:ring-blue-400 disabled:bg-zinc-800 disabled:text-zinc-500 motion-reduce:transition-none"
                   >
                     {showStopAction ? (
                       <Square className="h-3 w-3 fill-current" aria-hidden="true" />
                     ) : (
-                      <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      <ArrowUp className="size-4" aria-hidden="true" />
                     )}
                   </button>
                 </div>
@@ -2631,29 +2682,47 @@ function ConversationSkeleton() {
 
 function EmptyConversation({ onSelectPrompt }: { onSelectPrompt: (text: string) => void }) {
   const suggestions = [
-    { label: 'Explore the project', text: 'Explore this workspace and explain how the project is organized.' },
+    { label: 'Build a web app', icon: PanelsTopLeft, text: 'Build a web app with a live preview for ' },
+    {
+      label: 'Explore the project',
+      icon: FolderSearch,
+      text: 'Explore this workspace and explain how the project is organized.',
+    },
     {
       label: 'Build a feature',
+      icon: Blocks,
       text: 'Help me build a feature in this workspace. Start by understanding the project.',
     },
-    { label: 'Review recent changes', text: 'Review the recent changes in this workspace for bugs and regressions.' },
+    {
+      label: 'Review recent changes',
+      icon: GitPullRequest,
+      text: 'Review the recent changes in this workspace for bugs and regressions.',
+    },
     {
       label: 'Fix a failing test',
+      icon: Bug,
       text: 'Find a failing test in this workspace, explain the failure, and propose a focused fix.',
     },
   ]
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-xl flex-col justify-center py-10">
-      <p className="text-label-14 text-zinc-400">Ask Codex to explore, change, or run something in this workspace.</p>
-      <ul className="mt-4 space-y-1.5">
-        {suggestions.map((suggestion) => (
-          <li key={suggestion.label}>
+    <div className="mx-auto flex min-h-full w-full max-w-[18rem] flex-col justify-center py-4">
+      <h3 className="px-3 text-[22px] font-semibold tracking-[-0.035em] text-zinc-100 @max-[22rem]/agent:text-xl">
+        What should we build?
+      </h3>
+      <ul className="mt-4 space-y-0.5">
+        {suggestions.map(({ label, icon: Icon, text }) => (
+          <li key={label}>
             <button
               type="button"
-              onClick={() => onSelectPrompt(suggestion.text)}
-              className="rounded text-left text-label-14 text-zinc-400 outline-none transition-colors hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 motion-reduce:transition-none"
+              onClick={() => onSelectPrompt(text)}
+              className="group flex min-h-10 w-full items-center gap-3 rounded-xl px-3 text-left text-copy-14 text-zinc-300 outline-none transition-[background-color,scale] duration-150 hover:bg-white/[0.06] hover:text-zinc-100 focus-visible:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-blue-400 motion-safe:active:scale-[0.985] motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11"
             >
-              {suggestion.label}
+              <Icon aria-hidden className="size-4 shrink-0 text-zinc-400 group-hover:text-zinc-200" strokeWidth={1.7} />
+              {label}
+              <ArrowUpRight
+                aria-hidden
+                className="ml-auto size-3.5 shrink-0 text-zinc-400 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100 motion-reduce:transition-none [@media(pointer:coarse)]:opacity-100"
+              />
             </button>
           </li>
         ))}
@@ -2663,7 +2732,7 @@ function EmptyConversation({ onSelectPrompt }: { onSelectPrompt: (text: string) 
 }
 
 const composerSelectTriggerClass =
-  'min-w-0 max-w-full gap-2 rounded-lg border-transparent bg-transparent px-2.5 text-button-12 text-zinc-400 data-[size=default]:h-8 hover:bg-white/5 hover:text-zinc-200 dark:bg-transparent dark:hover:bg-white/5 focus-visible:border-transparent focus-visible:ring-white/15 data-popup-open:bg-white/5 data-popup-open:text-zinc-200 disabled:opacity-100 disabled:hover:bg-transparent disabled:hover:text-zinc-400 [&_svg]:text-current motion-reduce:transition-none'
+  'min-w-0 max-w-full gap-1 rounded-lg border-transparent bg-transparent px-2 text-button-12 text-zinc-300 @max-[24rem]/composer:px-1.5 @max-[21rem]/composer:px-1 @max-[21rem]/composer:[&_svg]:hidden data-[size=default]:h-8 hover:bg-white/5 hover:text-zinc-200 dark:bg-transparent dark:hover:bg-white/5 focus-visible:border-transparent focus-visible:ring-white/15 data-popup-open:bg-white/5 data-popup-open:text-zinc-200 disabled:opacity-100 disabled:hover:bg-transparent disabled:hover:text-zinc-400 [&_svg]:text-current motion-reduce:transition-none'
 const composerSelectMenuClass =
   'font-geist w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-white/[0.08] bg-zinc-950 p-1 text-zinc-200 shadow-none motion-reduce:animate-none'
 const composerSelectItemClass =
@@ -2706,7 +2775,10 @@ function CodexModelPicker({
         >
           <SelectTrigger
             aria-label="Model"
-            className={cn(composerSelectTriggerClass, 'min-w-[min(100%,7.75rem)]')}
+            className={cn(
+              composerSelectTriggerClass,
+              'min-w-[min(100%,7.75rem)] @max-[21rem]/composer:min-w-[min(100%,5.75rem)]',
+            )}
             title={
               disabled
                 ? 'Model settings are available when the response and conversation recovery finish.'
