@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import subprocess
@@ -31,8 +32,8 @@ def _returns(seed: int, mean: float, amplitude: float) -> list[float]:
     return rows
 
 
-@pytest.fixture
-def evidence():
+@pytest.fixture(scope="module")
+def _evidence_template():
     registry = json.loads(COHORT_REGISTRY.read_bytes())
     registered = registry["records"][0]
     cohort = registered["cohort"]
@@ -74,6 +75,11 @@ def evidence():
         "incumbentPortfolioReturns": [(a + b) / 2 for a, b in zip(b0, macro, strict=True)],
         "totalTrialsEvaluated": 6,
     }, cohort
+
+
+@pytest.fixture
+def evidence(_evidence_template):
+    return copy.deepcopy(_evidence_template)
 
 
 def _write(path, payload):
@@ -243,7 +249,7 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
             pass
 
     with HTTPServer(("127.0.0.1", 0), S3) as server:
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
             monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", f"http://127.0.0.1:{server.server_port}")
