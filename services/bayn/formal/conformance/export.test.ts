@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { Result, Schema } from 'effect'
@@ -7,7 +8,25 @@ import { Result, Schema } from 'effect'
 const formal = process.env['BAYN_FORMAL_EXECUTABLE'] === undefined ? describe.skip : describe
 const directory = resolve(import.meta.dir, '..')
 const exporter = join(directory, '.lake/build/bin/bayn-export')
-const EnvSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String))
+const LAKE_ENV_KEYS = [
+  'PATH',
+  'LEAN',
+  'LEAN_SYSROOT',
+  'LEAN_PATH',
+  'LEAN_SRC_PATH',
+  'LEAN_GITHASH',
+  'LEAN_AR',
+  'LEAN_CC',
+  'LAKE',
+  'LAKE_HOME',
+  'ELAN',
+  'ELAN_HOME',
+  'ELAN_TOOLCHAIN',
+  'LD_LIBRARY_PATH',
+  'DYLD_LIBRARY_PATH',
+] as const
+const MAX_LAKE_ENV_BYTES = 65_536
+const LakeEnvSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.NullOr(Schema.String)))
 const ScopeSchema = Schema.fromJsonString(
   Schema.Struct({
     modules: Schema.Array(Schema.String),
@@ -51,30 +70,42 @@ const resolveLakeEnv = (
   baseEnv: Record<string, string | undefined> = process.env,
   cwd: string = directory,
 ) => {
-  const envFile = join(fixture, 'lake-env.json')
+  const marker = `BAYN_LAKE_ENV_${randomUUID()}`
   const leanPath = [fixture, baseEnv['LEAN_PATH']]
     .filter((path): path is string => path !== undefined && path !== '')
     .join(delimiter)
-  try {
-    success(
-      [
-        'lake',
-        'env',
-        process.execPath,
-        '-e',
-        'require("node:fs").writeFileSync(process.argv[1], JSON.stringify(process.env))',
-        envFile,
-      ],
-      { ...baseEnv, LEAN_PATH: leanPath },
-      cwd,
-    )
-    return Result.getOrThrow(Schema.decodeUnknownResult(EnvSchema)(readFileSync(envFile, 'utf8')))
-  } finally {
-    rmSync(envFile, { force: true })
+  const result = run(
+    [
+      'lake',
+      'env',
+      process.execPath,
+      '-e',
+      'const [m,k]=process.argv.slice(1),o={};for(const n of JSON.parse(k))o[n]=process.env[n]??null;process.stdout.write(`\\n${m}${JSON.stringify(o)}${m}\\n`)',
+      marker,
+      JSON.stringify(LAKE_ENV_KEYS),
+    ],
+    { ...baseEnv, LEAN_PATH: leanPath },
+    cwd,
+  )
+  if (result.code !== 0) throw new Error(`lake env failed (exit ${result.code}): ${result.errors.trim()}`)
+  const start = result.output.indexOf(marker)
+  const payloadStart = start === -1 ? -1 : start + marker.length
+  const end = payloadStart === -1 ? -1 : result.output.indexOf(marker, payloadStart)
+  if (payloadStart === -1 || end === -1 || end - payloadStart > MAX_LAKE_ENV_BYTES)
+    throw new Error('lake env produced missing or oversized toolchain environment output')
+  const decoded = Schema.decodeUnknownResult(LakeEnvSchema)(result.output.slice(payloadStart, end))
+  if (Result.isFailure(decoded)) throw new Error('lake env produced malformed toolchain environment output')
+  const captured = decoded.success
+  const resolved: Record<string, string | undefined> = { ...baseEnv }
+  for (const key of LAKE_ENV_KEYS) {
+    const value = captured[key]
+    if (typeof value === 'string') resolved[key] = value
+    else delete resolved[key]
   }
+  return resolved
 }
 
-test('resolveLakeEnv captures toolchain selection, project paths with spaces, and unset vars in one lake env call', () => {
+test('resolveLakeEnv captures toolchain and project paths in memory without leaking ambient env', () => {
   const root = mkdtempSync(join(tmpdir(), 'bayn lake env-'))
   try {
     const ambientBin = join(root, 'ambient bin')
@@ -92,6 +123,7 @@ test('resolveLakeEnv captures toolchain selection, project paths with spaces, an
       'lake',
       `echo call >> "${callsFile}"
 if [[ "\${FAIL_LAKE:-0}" == 1 ]]; then
+  echo "RAW_STDOUT_TOKEN=do-not-leak"
   echo "lake env failed" >&2
   exit 1
 fi
@@ -100,26 +132,31 @@ shift
 echo "info: loading lake workspace"
 export PATH="${toolchainBin}${delimiter}$PATH"
 export LEAN_PATH="${projectLib}${delimiter}$LEAN_PATH"
-unset STALE_ENV
+unset ELAN_TOOLCHAIN
 exec "$@"`,
     )
     const baseEnv = {
       ...process.env,
       PATH: `${ambientBin}${delimiter}${process.env['PATH'] ?? ''}`,
       LEAN_PATH: '',
-      STALE_ENV: 'should-be-unset',
+      ELAN_TOOLCHAIN: 'stale-toolchain',
     }
     const lakeEnv = resolveLakeEnv(fixture, baseEnv, root)
-    expect(lakeEnv['STALE_ENV']).toBeUndefined()
+    expect(readdirSync(fixture)).toEqual([])
+    expect(lakeEnv['ELAN_TOOLCHAIN']).toBeUndefined()
     expect(lakeEnv['LEAN_PATH']?.split(delimiter)).toEqual([projectLib, fixture])
     expect(success(['lean', 'arg with space'], lakeEnv, root).trim()).toBe(
       `selected-lean:${projectLib}${delimiter}${fixture}:arg with space`,
     )
-    expect(success(['lean', 'second'], lakeEnv, root).trim()).toBe(
-      `selected-lean:${projectLib}${delimiter}${fixture}:second`,
-    )
     expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toHaveLength(1)
-    expect(() => resolveLakeEnv(fixture, { ...baseEnv, FAIL_LAKE: '1' }, root)).toThrow('lake env failed')
+    let failureMessage = ''
+    try {
+      resolveLakeEnv(fixture, { ...baseEnv, FAIL_LAKE: '1' }, root)
+    } catch (error) {
+      failureMessage = error instanceof Error ? error.message : String(error)
+    }
+    expect(failureMessage).toContain('lake env failed')
+    expect(failureMessage).not.toContain('RAW_STDOUT_TOKEN')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
