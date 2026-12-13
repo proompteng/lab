@@ -92,7 +92,7 @@ import {
   makeExecutionIntentFromDecodedPlan,
 } from './execution/intents/domain'
 import { ExecutionSessionBindingSchema } from './execution-session'
-import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonV1Result, sha256 } from './hash'
+import { canonicalHashV1Result, canonicalJsonEqualV1, canonicalJsonWithHashV1Result, sha256 } from './hash'
 import { intradayAgeNanos, millisecondsAsNanos } from './market-data/intraday/time'
 import { IntradaySnapshotPurpose, sameIntradaySource } from './market-data/intraday/model'
 import {
@@ -1017,6 +1017,7 @@ const quoteBoundLiquidationSnapshotIssues = (
 
 const streamingPricingEvidenceIssues = (
   document: ExecutionDecisionValidationMaterial,
+  reconstructedSnapshot?: StrategyMarketSnapshot,
 ): readonly Schema.FilterIssue[] => {
   const binding = document.bindings.executionMarketData
   if (
@@ -1026,7 +1027,8 @@ const streamingPricingEvidenceIssues = (
   )
     return []
   const rows = document.executionMarketDataRows
-  const snapshot = rows === undefined ? undefined : reconstructBoundIntradaySnapshot(binding, rows)
+  const snapshot =
+    reconstructedSnapshot ?? (rows === undefined ? undefined : reconstructBoundIntradaySnapshot(binding, rows))
   if (snapshot === undefined)
     return [
       { path: ['executionMarketDataRows'], issue: 'streaming execution prices require their reproducible input cut' },
@@ -1538,6 +1540,7 @@ const jevEntryEvidenceIssues = (
     ]
   const issues: Schema.FilterIssue[] = []
   const { observation } = target.evidence
+  let pricingSnapshot: StrategyMarketSnapshot | undefined
   if (
     plannerInput.schemaVersion === quoteBoundTargetPlannerInputSchemaVersion &&
     plannerInput.referencePrices.schemaVersion === 'bayn.intraday-snapshot-reference-prices.v1'
@@ -1564,7 +1567,7 @@ const jevEntryEvidenceIssues = (
       })
     if (Object.values(target.exitPolicy.plans).some(isShortExitPlan)) {
       const pricingBinding = document.bindings.executionMarketData
-      const pricingSnapshot =
+      pricingSnapshot =
         pricingBinding !== undefined &&
         document.executionMarketDataRows !== undefined &&
         isSnapshotExecutionMarketDataBinding(pricingBinding)
@@ -1742,7 +1745,7 @@ const jevEntryEvidenceIssues = (
       path: ['bindings'],
       issue: 'Jev execution requires fresh quote pricing from the same verified market source and session',
     })
-  issues.push(...streamingPricingEvidenceIssues(document))
+  issues.push(...streamingPricingEvidenceIssues(document, pricingSnapshot))
   return issues
 }
 
@@ -2731,19 +2734,19 @@ export const makeExecutionDecisionDocument = (
     return Result.fail(makeDocumentFailure('contract', 'execution decision material must be an object'))
   }
   return Result.flatMap(
-    Result.mapError(canonicalJsonV1Result(material), (cause) =>
+    Result.mapError(canonicalJsonWithHashV1Result(material), (cause) =>
       makeDocumentFailure('canonicalization', 'execution decision material is not canonicalizable', cause),
     ),
-    (json) =>
+    ({ body, hash }) =>
       Result.map(
         Result.mapError(
           Schema.decodeUnknownResult(
             ExecutionDecisionMaterialSchema.check(Schema.makeFilter((document) => executionMaterialIssues(document))),
             strictParseOptions,
-          )(JSON.parse(json)),
+          )(JSON.parse(body)),
           (cause) => makeDocumentFailure('contract', 'execution decision material failed its durable contract', cause),
         ),
-        (decoded) => retainVerifiedCycleDocument({ ...decoded, contentHash: sha256(json) }),
+        (decoded) => retainVerifiedCycleDocument({ ...decoded, contentHash: hash }),
       ),
   )
 }

@@ -146,7 +146,8 @@ timestamps, capacity reserved for working orders and watches, price availability
 `run-colab` transfers only the script, digest-verified NPZ files and intraday scoring modules. Repeat
 `--npz PATH SHA256` for multiple inputs. The script receives their basenames as arguments in order unless you
 override them with repeated `--arg`. Do not include a sealed input in a Dev run. The default GPU order is L4,
-T4 HighMem, T4. Use `--accelerator auto` for all eligible GPUs. The runner returns stdout, stderr and device
+T4 HighMem, T4. Use `--accelerator T4` for eligible T4 GPUs only (T4 HighMem then T4, skipping L4 and premium GPUs),
+or `--accelerator auto` for all eligible GPUs. The runner returns stdout, stderr and device
 evidence. Request each output with `--fetch NAME LOCAL_PATH` before the runner deletes the runtime.
 Each result uses one execution per 512 KiB page. The first page includes the remote size and SHA-256.
 The runner checks every page length and the full digest before writing the requested file.
