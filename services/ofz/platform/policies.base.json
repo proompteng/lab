@@ -25,6 +25,37 @@
           "subjects": ["workload"]
         }
       ]
+    },
+    {
+      "kind": "agents.provider",
+      "nativeType": "agents_provider",
+      "workspaceScoped": false,
+      "relations": [
+        {
+          "name": "user",
+          "subjects": ["human", "workload"]
+        },
+        {
+          "name": "delegator",
+          "subjects": ["human"]
+        },
+        {
+          "name": "interactive_user",
+          "subjects": ["human"]
+        },
+        {
+          "name": "administrator",
+          "subjects": ["human"]
+        },
+        {
+          "name": "user_workspace",
+          "subjects": ["workspace"]
+        },
+        {
+          "name": "delegator_workspace",
+          "subjects": ["workspace"]
+        }
+      ]
     }
   ],
   "actions": [
@@ -32,6 +63,32 @@
       "id": "tengri.delegations.manage",
       "resourceKind": "tengri.workspace",
       "permission": "manage_grants"
+    },
+    {
+      "id": "agents.provider.use",
+      "resourceKind": "agents.provider",
+      "permission": "use",
+      "grantRelation": "user",
+      "workspaceGrantRelation": "user_workspace"
+    },
+    {
+      "id": "agents.provider.delegate",
+      "resourceKind": "agents.provider",
+      "permission": "delegate",
+      "grantRelation": "delegator",
+      "workspaceGrantRelation": "delegator_workspace"
+    },
+    {
+      "id": "agents.provider.interactive",
+      "resourceKind": "agents.provider",
+      "permission": "interactive",
+      "grantRelation": "interactive_user"
+    },
+    {
+      "id": "agents.provider.administer",
+      "resourceKind": "agents.provider",
+      "permission": "administer",
+      "grantRelation": "administrator"
     }
   ]
 }

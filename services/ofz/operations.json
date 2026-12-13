@@ -1509,5 +1509,23 @@
     "operation": "GET /api/platform/provider-connections/callback/[profileId]",
     "action": "ACTION_POLICY_COMMAND",
     "dispatch": "Current human and host-only browser binding; Ofz verifies original state, gateway, profile and authority before one code exchange; fixed local return path"
+  },
+  {
+    "surface": "ofz_platform",
+    "operation": "AuthorizeAgentProvider",
+    "action": "ACTION_POLICY_CHECK",
+    "dispatch": "Attested Agents admission, swarm or controller workload; exact provider/account, immutable run or Swarm UID, member assignment, action and current SpiceDB authority with durable audit"
+  },
+  {
+    "surface": "ofz_platform",
+    "operation": "RevokeAgentProviderGrant",
+    "action": "ACTION_POLICY_COMMAND",
+    "dispatch": "Attested administrator gateway, Agents admission cleanup or verified originating owner; cascades durable revocation to active grants and leases with audit"
+  },
+  {
+    "surface": "ofz_platform",
+    "operation": "PutPrincipalBinding",
+    "action": "ACTION_POLICY_COMMAND",
+    "dispatch": "Independent administration gateway and active platform administrator with fresh MFA; explicit verified external principal to admitted human binding with durable audit"
   }
 ]
