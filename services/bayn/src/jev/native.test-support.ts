@@ -29,7 +29,7 @@ import { makeIntradayMomentumTestSnapshot } from '../strategy/intraday-momentum/
 import { makeJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import {
-  decodeJevProtocol,
+  decodeChartJevProtocol,
   defaultJevProtocolDocument,
   retainedJevProtocolV46Document,
   retainedJevProtocolV40Document,
@@ -110,7 +110,7 @@ export const nativeJevMarketInputs = (
   momentum = true,
 ) => {
   const base = streamingFixtureRequest()
-  const protocol = Result.getOrThrow(decodeJevProtocol(protocolDocument))
+  const protocol = Result.getOrThrow(decodeChartJevProtocol(protocolDocument))
   const equity = protocol.marketProfiles.find((profile) => profile.feed === 'iex')
   if (equity === undefined) throw new Error('Expected the exact equity source profile')
   const selectedCalendar = calendar ?? base.calendar
@@ -504,7 +504,7 @@ export const jevObservationForSnapshot = (
           ? retainedJevProtocolV46Document
           : equityProtocol
     const { candidateEvidencePolicy: _policy, ...parameters } = sourceProtocol
-    const protocol = yield* decodeJevProtocol({
+    const protocol = yield* decodeChartJevProtocol({
       ...parameters,
       maximumQuoteAgeMs: snapshot.manifest.maximumQuoteAgeMs,
       ...(snapshot.manifest.candidateEvidencePolicy === undefined

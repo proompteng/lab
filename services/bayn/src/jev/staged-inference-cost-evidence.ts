@@ -32,23 +32,25 @@ import {
   RetainedJevProtocolV38Schema,
   RetainedJevProtocolV39Schema,
 } from './protocol'
-import * as retainedChartStages from './retained-filtered-staged-chart-questions'
 import * as currentChartStages from './staged-chart-questions'
 import * as retainedJevChartStages from './retained-jev-staged-chart-questions'
-import * as observedChartStages from './retained-observed-staged-chart-questions'
-import * as retainedCandidateChartStages from './retained-candidate-staged-chart-questions'
+import {
+  retainedCandidateChartStages,
+  retainedFilteredChartStages as retainedChartStages,
+  retainedObservedChartStages as observedChartStages,
+} from './retained-chart-questions'
 import { makeEntryJudgmentRequest } from './entry-questions'
 import {
-  retainedFundedEntryJudgmentPolicy,
-  makeRetainedFundedEntryJudgmentRequest,
-} from './retained-funded-entry-questions'
+  makeRetainedEntryJudgmentRequest,
+  makeRetainedMarketEntryJudgmentRequest,
+  retainedEntryJudgmentPolicy,
+} from './retained-entry-questions'
 import { strictParseOptions } from '../schemas'
-import { makeRetainedMarketEntryJudgmentRequest } from './retained-market-entry-questions'
 
 export const retainedStagedQuestionPolicyHash = Result.getOrThrow(
   canonicalHashV1Result({
     chart: retainedChartStages.stagedChartQuestionPolicy,
-    jev: retainedFundedEntryJudgmentPolicy,
+    jev: retainedEntryJudgmentPolicy,
   }),
 )
 export const retainedMarketQuestionPolicyHash = 'abf1e97da2d6a9bdef380aa224cde4245aa332c2686976bb9d755ad9a1a60910'
@@ -234,7 +236,7 @@ export const readStagedInferenceCostEvidence = (row: {
       identity.request.protocol.schemaVersion === 'bayn.jev.protocol.v39'
         ? makeEntryJudgmentRequest
         : identity.request.protocol.entryQuestionPolicyHash === retainedStagedQuestionPolicyHash
-          ? makeRetainedFundedEntryJudgmentRequest
+          ? makeRetainedEntryJudgmentRequest
           : makeRetainedMarketEntryJudgmentRequest
     const decoded = retained
       ? { _tag: 'Retained' as const, request: yield* decodeRetainedStagedEvaluationRequest(row.request) }

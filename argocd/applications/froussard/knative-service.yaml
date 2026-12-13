@@ -25,7 +25,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: app
-          image: registry.ide-newton.ts.net/lab/froussard@sha256:8329be8298acfcc1277e40abd9945b1f996a111d08faaed87d86f4328fd5949c
+          image: registry.ide-newton.ts.net/lab/froussard@sha256:04c80f7398d256a72db9a3148d5d4175e96ba6909aa14c0ae853ad9041ee1f03
           imagePullPolicy: Always
           ports:
             - containerPort: 8080
@@ -74,9 +74,9 @@ spec:
             - name: OTEL_SERVICE_NAMESPACE
               value: froussard
             - name: FROUSSARD_VERSION
-              value: kargo-sha-5c272e3de1b3f95745c485b53a3cde6f9ac5e113
+              value: kargo-sha-5c84549239217090e08dcb11fc38733bd91ce504
             - name: FROUSSARD_COMMIT
-              value: 5c272e3de1b3f95745c485b53a3cde6f9ac5e113
+              value: 5c84549239217090e08dcb11fc38733bd91ce504
             - name: OTEL_TRACES_EXPORTER
               value: otlp
             - name: OTEL_METRICS_EXPORTER

@@ -11,22 +11,24 @@ import { canonicalHashV1Result } from '../hash'
 import { makeNativeChartEvidence } from './chart-evidence'
 import { decodeJevEvaluationRequest, JevOutcome } from './evidence'
 import { entryEvaluationRequestFixture, stagedCheckpointFixture } from './entry-inference.test-support'
-import { makeRetainedFundedEntryJudgmentRequest } from './retained-funded-entry-questions'
+import {
+  makeRetainedEntryJudgmentRequest as makeRetainedFundedEntryJudgmentRequest,
+  makeRetainedMarketEntryJudgmentRequest,
+} from './retained-entry-questions'
 import { decodeStagedCheckpoint, stageResponseIdentity } from './staged-checkpoint'
 import {
   readStagedInferenceCostEvidence,
   retainedStagedQuestionPolicyHash,
   retainedMarketQuestionPolicyHash,
 } from './staged-inference-cost-evidence'
-import { makeRetainedMarketEntryJudgmentRequest } from './retained-market-entry-questions'
 import { deriveEntryDispositionForChart } from './entry-inference'
 import {
-  stagedChartAssessments,
-  makeInitialChartStageRequest,
-  makeSelectedBaseStartStageRequest,
-} from './retained-filtered-staged-chart-questions'
-import * as retainedCandidateChartStages from './retained-candidate-staged-chart-questions'
-import * as currentChartStages from './retained-observed-staged-chart-questions'
+  retainedCandidateChartStages,
+  retainedFilteredChartStages,
+  retainedObservedChartStages as currentChartStages,
+} from './retained-chart-questions'
+const { stagedChartAssessments, makeInitialChartStageRequest, makeSelectedBaseStartStageRequest } =
+  retainedFilteredChartStages
 import { makeEntryJudgmentRequest } from './entry-questions'
 import {
   jevProtocolSchemaForQuestionPolicy,

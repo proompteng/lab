@@ -3,7 +3,9 @@
 `bayn.jev.protocol.v47` is the US equity intraday strategy. It trades only the ten configured equity candidates,
 never SPY or crypto. Entries stop and forced flattening starts five minutes before the exchange close. The account
 must be flat by the close. This cutover ships **without a capital mandate**. It does not authorize PAPER execution.
-The [v46](v46-protocol-cutover.md) and earlier contracts remain available for historical replay and audit.
+The [v46](v46-protocol-cutover.md) and earlier contracts remain available for historical replay and audit. The
+isolated [`bayn.jev.protocol.v48`](v48-protocol-cutover.md) shadow challenger is registered separately for offline
+shadow observation and replay only and does not alter v47 authority, hashes, or cutover behavior.
 
 ## Compiled v47 strategy identity
 
@@ -68,7 +70,7 @@ reversal. Three eligible setups give at most 16 Stage 2 questions. Each request 
 
 ## What the checks establish
 
-The [replay fixtures](../../services/bayn/src/jev/retained-v40-v46-invariance.test.ts) compare each retained
+The [replay fixtures](../../services/bayn/src/jev/retained-v40-v47-invariance.test.ts) compare each retained
 parameter and protocol hash and complete entry targets with pre-cutover digests. The v47 checks use fixture
 responses, local PostgreSQL and a simulated broker. They cover the full request and funding path, recorded raw
 answers, and a checkpoint restart between stop replacement and execution. They make no paid Jev calls.

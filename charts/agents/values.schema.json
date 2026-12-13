@@ -171,6 +171,21 @@
     "controllers": {
       "type": "object",
       "properties": {
+        "restate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["serviceName", "serviceNamespace", "requestIdentityKeys"],
+          "properties": {
+            "serviceName": { "type": "string", "maxLength": 63, "pattern": "^[a-z]([a-z0-9-]*[a-z0-9])?$" },
+            "serviceNamespace": { "type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" },
+            "requestIdentityKeys": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^publickeyv1_[1-9A-HJ-NP-Za-km-z]{43,44}$" }
+            }
+          }
+        },
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1 },
         "autoscaling": {

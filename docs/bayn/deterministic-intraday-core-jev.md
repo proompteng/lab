@@ -1,9 +1,11 @@
 # Bayn deterministic intraday core and Jev 1.14
 
-**Status: implemented, not activated.** The [strategy API](../../services/bayn/src/strategy/deterministic-intraday-core/index.ts)
-reproduces W10-01 and exposes a separate entry policy for a future `bayn.jev.protocol.v48`. It does not register a
-strategy, change a protocol, submit orders, or grant capital. There are no crypto instruments or overnight positions.
-COIN and MSTR denote US-listed shares.
+**Status: implemented and registered for isolated shadow and replay only — not active.** The
+[strategy API](../../services/bayn/src/strategy/deterministic-intraday-core/index.ts) reproduces W10-01 and powers
+the isolated [`bayn.jev.protocol.v48`](v48-protocol-cutover.md) shadow challenger and replay contract. Active
+production and PAPER defaults remain on [`bayn.jev.protocol.v47`](v47-protocol-cutover.md). Nothing here authorizes
+order submission, mutates v47 authority tables, or grants capital. There are no crypto instruments or overnight
+positions. COIN and MSTR denote US-listed shares.
 
 Wave 10 recorded **NO_PROMOTION**. The frozen portfolio missed its development Sharpe thresholds at 2 and 3 bp,
 its 2017–2018 net return gate at 2 bp and its 2026 Sharpe thresholds at 2 and 3 bp. The 2025–2026 Sharpe of
@@ -218,22 +220,33 @@ the stricter 12:55 cutoff **only in replay**. No missing afternoon prices were i
 Every numeric comparison requires absolute error strictly below `1e-12`. No post-reference entry overlay
 is part of this comparison.
 
-## Integration after v47
+## Integration status and path after v47
 
-1. In a separate reviewed change, introduce `bayn.jev.protocol.v48` after v47 lands. Pin the universe,
-   lookback, prompts, tilt, fallback, cut and deadlines in the versioned strategy identity. Preserve retained
-   readers. Do not change [the current runtime](../../services/bayn/src/strategy.ts) by importing this module.
-2. Bind provider session, prior shadow history, immutable native bars and observed IEX subscriptions to
-   each cut. Supply actual held, pending and externally reserved names. Release displaced watches before
-   adding new names. Require subscription acknowledgment before execution. If a cut or next open is missed,
-   expire the entry instead of backdating it.
-3. Use the v48 branch of [decision construction](../../services/bayn/src/jev/decision.ts) to prepare and
-   persist the exact shortlist, slot mapping, evidence and request identity. Dispatch once through Bayn's
-   budgeted client. Use the same pure decode and allocation functions for retained replay. Do not run
-   legacy entry questions alongside this batch. Recheck calendar, quote, borrow, depth, buying power,
-   authority, caps and idempotency against the latest broker cut before placing anything.
-4. Keep exits ahead of entries. Apply SPY once and [BE30](../../services/bayn/src/execution/breakeven-ratchet.ts)
-   once. Only completed post-fill extrema can move a protective stop to breakeven after 30 favorable bp.
-   Preserve the existing stop until a replacement is confirmed. Reconcile fills before releasing capacity.
-5. Require separate IEX arrival, execution, cost and matched Jev-versus-deterministic evidence before
-   activation. Parity alone cannot clear the failed promotion gates.
+Isolated shadow and replay support for `bayn.jev.protocol.v48` is now implemented alongside active `v47`; see
+[v48-protocol-cutover.md](v48-protocol-cutover.md) for compiled hashes, CLI usage, limitations, and promotion gates.
+
+1. **Implemented (shadow and replay only).** `bayn.jev.protocol.v48` is registered under
+   `RegisteredJevProtocolSchema` in [protocol.ts](../../services/bayn/src/jev/protocol.ts) (excluded from funded
+   chart `JevProtocolSchema`), pinning the universe, 40-day lookback, prompts, tilt, fallback, `log1p` catch-up return
+   codec, `PNG_UP_RLE_V1` chart encoding, cut rules, and deadlines without changing
+   [the active v47 runtime](../../services/bayn/src/strategy.ts) or retained v40–v47 readers.
+2. **Implemented (causal cut, stream rotation, and storage).**
+   [`prepareV48Cut`](../../services/bayn/src/jev/v48-cut.ts),
+   [`v48Coverage`](../../services/bayn/src/jev/v48-streams.ts), and
+   [`makeV48ShadowStore`](../../services/bayn/src/db/v48-shadow-postgres.ts) bind broker calendar, prior 2 bp shadow
+   history, immutable native IEX prefixes, and acknowledged subscriptions to each cut in additive migration
+   [`0247_v48_deterministic_core_shadow.ts`](../../services/bayn/migrations/0247_v48_deterministic_core_shadow.ts).
+   Release-before-add rotation keeps all reservations inside one 10-symbol / 30-channel IEX union, and missed cuts or
+   opens expire instead of backdating.
+3. **Implemented (single-batch Jev and management precedence).** The v48 branch of
+   [decision.ts](../../services/bayn/src/jev/decision.ts) and
+   [`makeV48ShadowRuntime`](../../services/bayn/src/jev/v48-runtime.ts) reserve each shortlist and persist provider
+   inference receipts before IEX readback, replay through the same pure decode and allocation functions via
+   `bayn-control-study --v48-shadow --replay`, keep exits and once-only
+   [BE30](../../services/bayn/src/execution/breakeven-ratchet.ts) stop replacement ahead of entry inference, and
+   preserve existing stops until replacement lineage is confirmed.
+4. **Still gated (no live or PAPER authority).** Execution controller, TigerBeetle ledger, and broker submission
+   wiring are intentionally absent. Any future activation requires fresh out-of-sample IEX arrival, execution, borrow,
+   cost, and matched Jev-versus-deterministic evidence that reverses Wave 10's `NO_PROMOTION`, corporate-action split
+   handling, formal verification, and a separate operator-approved cutover and GitOps mandate rotation as detailed in
+   [v48-protocol-cutover.md](v48-protocol-cutover.md#future-operator-approved-promotion-criteria).
