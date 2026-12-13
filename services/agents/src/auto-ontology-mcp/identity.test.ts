@@ -4,6 +4,8 @@ import type { TokenReviewIdentity } from '../linear-mcp/identity'
 import { RESOURCE_MAP } from '../server/kube-types'
 
 import { createMcpRunIdentityVerifier } from '../server/mcp-run-identity'
+import { resolveAutoOntologyGatewayConfig } from './config'
+import { resolveAutoOntologyRunnerPolicy } from './index'
 
 const config = {
   namespace: 'agents',
@@ -209,5 +211,126 @@ describe('Auto Ontology MCP projected identity', () => {
     await verify('projected-token')
     run.status.phase = 'Succeeded'
     await expect(verify('projected-token')).rejects.toMatchObject({ status: 403, code: 'agent_run_inactive' })
+  })
+
+  it('denies retired google-triage-runner while preserving codex, anypi, and configured agents.agy-ultra bindings', async () => {
+    const gateway = resolveAutoOntologyGatewayConfig({
+      AUTO_ONTOLOGY_API_TOKEN: 'auto_ontology_test',
+      AGENTS_MCP_ADDITIONAL_RUNNER_BINDINGS:
+        '{"agents":{"agy-ultra":"agy-ultra"},"private":{"external":"private-runner"}}',
+    })
+    const { runnerBindings, canReadObservability } = resolveAutoOntologyRunnerPolicy(gateway)
+
+    expect(runnerBindings).toEqual({
+      agents: {
+        codex: 'codex-auto-ontology-runner',
+        anypi: 'anypi-auto-ontology-runner',
+        'agy-ultra': 'agy-ultra',
+      },
+      private: {
+        external: 'private-runner',
+      },
+    })
+    expect(runnerBindings.agents).not.toHaveProperty('google')
+    expect(
+      resolveAutoOntologyRunnerPolicy(
+        resolveAutoOntologyGatewayConfig({ AUTO_ONTOLOGY_API_TOKEN: 'auto_ontology_test' }),
+      ).runnerBindings,
+    ).toEqual({
+      agents: {
+        codex: 'codex-auto-ontology-runner',
+        anypi: 'anypi-auto-ontology-runner',
+      },
+    })
+    expect(canReadObservability({ namespace: 'agents', serviceAccount: 'codex-auto-ontology-runner' })).toBe(true)
+    expect(canReadObservability({ namespace: 'agents', serviceAccount: 'google-triage-runner' })).toBe(false)
+    expect(canReadObservability({ namespace: 'agents', serviceAccount: 'anypi-auto-ontology-runner' })).toBe(false)
+    expect(canReadObservability({ namespace: 'agents', serviceAccount: 'agy-ultra' })).toBe(false)
+    expect(canReadObservability({ namespace: 'other', serviceAccount: 'codex-auto-ontology-runner' })).toBe(false)
+
+    const verifyProvider = (providerName: string, serviceAccount: string, namespace = 'agents') => {
+      const resources = new Map<string, Record<string, unknown>>([
+        [
+          'pod/run-pod',
+          {
+            metadata: {
+              uid: 'run-pod-uid',
+              ownerReferences: [{ apiVersion: 'batch/v1', kind: 'Job', name: 'run-job', uid: 'run-job-uid' }],
+            },
+            spec: { serviceAccountName: serviceAccount },
+          },
+        ],
+        [
+          'job/run-job',
+          {
+            metadata: {
+              uid: 'run-job-uid',
+              ownerReferences: [
+                { apiVersion: 'agents.proompteng.ai/v1alpha1', kind: 'AgentRun', name: 'run', uid: 'run-uid' },
+              ],
+              labels: { 'agents.proompteng.ai/agent-run': 'run', 'agents.proompteng.ai/provider': providerName },
+            },
+          },
+        ],
+        [
+          `${RESOURCE_MAP.AgentRun}/run`,
+          {
+            metadata: { uid: 'run-uid' },
+            spec: { agentRef: { name: `${providerName}-agent` } },
+            status: { phase: 'Running' },
+          },
+        ],
+        [`${RESOURCE_MAP.Agent}/${providerName}-agent`, { spec: { providerRef: { name: providerName } } }],
+        [
+          `${RESOURCE_MAP.AgentProvider}/${providerName}`,
+          {
+            spec: {
+              workload: {
+                serviceAccountName: serviceAccount,
+                serviceAccountToken: { audience: gateway.audience },
+              },
+            },
+          },
+        ],
+      ])
+      const get = vi.fn(async (kind: string, name: string, requestNamespace: string) => {
+        expect(requestNamespace).toBe(namespace)
+        return resources.get(`${kind}/${name}`) ?? null
+      })
+      const reviewToken = vi.fn(
+        async (): Promise<TokenReviewIdentity> => ({
+          authenticated: true,
+          audiences: [gateway.audience],
+          username: `system:serviceaccount:${namespace}:${serviceAccount}`,
+          groups: [`system:serviceaccounts:${namespace}`],
+          extra: {
+            'authentication.kubernetes.io/pod-name': ['run-pod'],
+            'authentication.kubernetes.io/pod-uid': ['run-pod-uid'],
+          },
+          error: null,
+        }),
+      )
+      const verify = createMcpRunIdentityVerifier({ audience: gateway.audience, runnerBindings }, { get }, reviewToken)
+      return { verify, get }
+    }
+
+    const retired = verifyProvider('google', 'google-triage-runner')
+    await expect(retired.verify('projected-token')).rejects.toMatchObject({ status: 403, code: 'identity_denied' })
+    expect(retired.get).not.toHaveBeenCalled()
+
+    for (const [providerName, serviceAccount, namespace] of [
+      ['codex', 'codex-auto-ontology-runner', 'agents'],
+      ['anypi', 'anypi-auto-ontology-runner', 'agents'],
+      ['agy-ultra', 'agy-ultra', 'agents'],
+      ['external', 'private-runner', 'private'],
+    ] as const) {
+      const active = verifyProvider(providerName, serviceAccount, namespace)
+      await expect(active.verify('projected-token')).resolves.toEqual({
+        agentRun: 'run',
+        agentRunUid: 'run-uid',
+        namespace,
+        serviceAccount,
+      })
+    }
   })
 })

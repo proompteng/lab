@@ -15,6 +15,11 @@
 {{- $_ := unset $controllersSharedEnvVars $reservedKey -}}
 {{- end }}
 {{- $envVars := merge $controllersSharedEnvVars (deepCopy $controllersEnvVars) -}}
+{{- with .Values.controllers.restate -}}
+{{- $_ := set $envVars "AGENTS_RESTATE_INGRESS_URL" (printf "http://%s.%s.svc.cluster.local:8080" .serviceName .serviceNamespace) -}}
+{{- $_ := set $envVars "AGENTS_EXECUTION_CONTROLLER_PORT" "8093" -}}
+{{- $_ := set $envVars "RESTATE_REQUEST_IDENTITY_KEYS" (join "," .requestIdentityKeys) -}}
+{{- end -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_ENABLED" (toString .Values.metrics.enabled) -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_PATH" (.Values.metrics.path | default "/metrics") -}}
 {{- with .Values.telemetry.otlpEndpoint -}}
@@ -423,6 +428,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if .Values.controllers.restate }}
+            - name: execution
+              containerPort: 8093
+              protocol: TCP
+            {{- end }}
           {{- if $controllersLifecycle }}
           lifecycle:
 {{ toYaml $controllersLifecycle | nindent 12 }}

@@ -69,6 +69,7 @@ export const postgresIntegrationFiles: readonly string[] = [
   'src/db/jev-native-exit-deadline-postgres.integration.test.ts',
   'src/db/jev-native-exit-recovery-postgres.integration.test.ts',
   'src/db/jev-native-position-postgres.integration.test.ts',
+  'src/db/v48-shadow-postgres.integration.test.ts',
   'src/db/jev-position-protection-evidence.integration.test.ts',
   'src/intraday-replay/clock.integration.test.ts',
   'src/intraday-replay/fresh-anchor-witness.integration.test.ts',

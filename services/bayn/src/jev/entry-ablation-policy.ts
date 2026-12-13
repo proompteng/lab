@@ -10,9 +10,15 @@ import { stagedChartQuestionPolicy as retainedJevChartPolicy } from './retained-
 import { JevContractError } from './contract'
 import { EntryAblationSelection } from './entry-inference-input'
 import { JevProtocolSchema, usesJevOnlyInference, type JevProtocolMaterial } from './protocol'
-import { stagedChartQuestionPolicy as observedChartPolicy } from './retained-observed-staged-chart-questions'
-import { stagedChartQuestionPolicy as filteredChartPolicy } from './retained-filtered-staged-chart-questions'
-import { stagedChartQuestionPolicy as candidateChartPolicy } from './retained-candidate-staged-chart-questions'
+import {
+  retainedCandidateChartStages,
+  retainedFilteredChartStages,
+  retainedObservedChartStages,
+} from './retained-chart-questions'
+
+const observedChartPolicy = retainedObservedChartStages.stagedChartQuestionPolicy
+const filteredChartPolicy = retainedFilteredChartStages.stagedChartQuestionPolicy
+const candidateChartPolicy = retainedCandidateChartStages.stagedChartQuestionPolicy
 
 const boxAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(stagedChartQuestionPolicy))
 const compositeAblationQuestionPolicyHash = Result.getOrThrow(canonicalHashV1Result(compositeChartQuestionPolicy))
