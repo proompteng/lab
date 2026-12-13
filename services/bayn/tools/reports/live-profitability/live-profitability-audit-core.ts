@@ -203,6 +203,36 @@ const marketDrift = (session: Session) => {
     })
 }
 
+const controllerWindow = ({ calendar, expectedSession, asOf, controller }: Session) => {
+  // A retained schedule can establish a missed window. It cannot establish the exchange close.
+  const window =
+    calendar !== null
+      ? { source: 'REGULAR_SESSION' as const, startAt: calendar.openAt, endAt: calendar.closeAt }
+      : expectedSession !== null
+        ? {
+            source: 'CONTROLLER_SCHEDULE' as const,
+            startAt: expectedSession.firstObservationAt,
+            endAt: expectedSession.submissionCutoffAt,
+          }
+        : null
+  if (window === null) return null
+  const { startAt, endAt } = window
+  if (asOf < startAt) return { ...window, passes: 0, longestGapMs: null }
+  const completions = controller
+    .map(({ at }) => at)
+    .filter((at) => at >= startAt && at < endAt)
+    .sort()
+  let previous = Date.parse(startAt)
+  let longestGapMs = 0
+  for (const at of completions) {
+    const current = Date.parse(at)
+    longestGapMs = Math.max(longestGapMs, current - previous)
+    previous = current
+  }
+  const tail = Date.parse(asOf < endAt ? asOf : endAt) - previous
+  return { ...window, passes: completions.length, longestGapMs: Math.max(longestGapMs, tail) }
+}
+
 const auditSession = (session: Session) => {
   const orderById = new Map(session.orders.map((order) => [order.id, order]))
   const entryById = new Map(session.entries.map((entry) => [entry.id, entry]))
@@ -592,7 +622,9 @@ const auditSession = (session: Session) => {
     recentBreakevenBps,
     recentBreakeven: compareBudget(recentBreakevenBps),
   }
+  const window = controllerWindow(session)
   const alerts = [
+    ...(window !== null && session.asOf >= window.endAt && window.passes === 0 ? ['NO_SESSION_CONTROLLER_PASSES'] : []),
     ...(noAdmissibleCut > 0 ? ['NO_ADMISSIBLE_CUT'] : []),
     ...(closeMarketDataUnavailable > 0 ? ['CLOSE_MARKET_DATA_UNAVAILABLE'] : []),
     ...(closeWindowExpired > 0 ? ['CLOSE_WINDOW_EXPIRED'] : []),
@@ -608,7 +640,8 @@ const auditSession = (session: Session) => {
   const incomplete =
     !eodEvidence ||
     !reconciliation.exact ||
-    session.controller.length === 0 ||
+    window === null ||
+    window.passes === 0 ||
     session.openingEquityMicros === null ||
     entryReports.some((row) => row.filledQuantityAtoms !== '0' && row.holdMinutes === null) ||
     unresolvedFills > 0 ||
@@ -674,7 +707,13 @@ const auditSession = (session: Session) => {
     slippageGate,
     marketDrift: marketDrift(session),
     alerts,
-    controller: { passes: session.controller.length, noAdmissibleCut, closeMarketDataUnavailable, closeWindowExpired },
+    controller: {
+      passes: session.controller.length,
+      window,
+      noAdmissibleCut,
+      closeMarketDataUnavailable,
+      closeWindowExpired,
+    },
     timedExitBreaches,
     regularCloseBreaches,
     eodNonFlat,
@@ -701,6 +740,6 @@ const auditSession = (session: Session) => {
 }
 
 export const analyzeProfitability = ({ sessions }: AuditInput) => ({
-  schemaVersion: 'bayn.live-profitability-audit.v3' as const,
+  schemaVersion: 'bayn.live-profitability-audit.v4' as const,
   sessions: sessions.toSorted((a, b) => byKey(a.date, b.date)).map(auditSession),
 })

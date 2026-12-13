@@ -101,11 +101,11 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     )
   }
   const command = (deliveryId = randomUUID()): ApprovalCommand => ({
-    repositoryFullName: 'owner/repo',
+    repositoryFullName: 'proompteng/lab',
     pullNumber: number,
     deliveryId,
   })
-  const call = async (input: ApprovalCommand, options: { key?: string; signature?: string } = {}) => {
+  const call = async (input: ApprovalCommand, options: { key?: string; signature?: string; assess?: boolean } = {}) => {
     const body = JSON.stringify({
       ...input,
       signature: options.signature ?? (await signer.sign(approvalSignaturePayload(input))),
@@ -114,7 +114,10 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     let lastError = ''
     while (Date.now() < deadline) {
       try {
-        const url = `${ingress}/${approvalServiceName}/${encodeURIComponent(options.key ?? approvalObjectKey(input))}/approve`
+        const key = encodeURIComponent(options.key ?? approvalObjectKey(input))
+        const url = options.assess
+          ? `${ingress}/FroussardRiskReviews/${key}/assess`
+          : `${ingress}/${approvalServiceName}/${key}/approve`
         const response = await fetch(url, {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'idempotency-key': input.deliveryId },
@@ -165,6 +168,8 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
       '/tmp:rw,size=128m,mode=1777',
       '--env',
       'RESTATE_ROCKSDB_TOTAL_MEMORY_SIZE=256 MiB',
+      '--env',
+      'RESTATE_WORKER__INVOKER__INACTIVITY_TIMEOUT=0s',
       '-p',
       '127.0.0.1::9070',
       '-p',
@@ -252,11 +257,141 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     }
   })
 
+  it('blocks a risky change before any approval draft and reuses its finding on redelivery', async () => {
+    github.state.model = async (role) => ({
+      risk: 'medium',
+      findings:
+        role === 'reliability' ? [{ file: 1, line: 1, kind: 'duplicate-effect', reason: 'Retry sends twice' }] : [],
+    })
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY', reason: 'risk-findings' })
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY', reason: 'risk-findings' })
+    expect(github.state.assessments.sort()).toEqual(['correctness', 'reliability'])
+    expect(github.state.draftPosts).toBe(0)
+    expect(github.state.approvalPosts).toBe(0)
+    expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedback[0]).toContain(github.state.head)
+    expect(github.state.feedback[0]).toContain('coordinator.ts')
+    expect(github.state.feedback[0]).not.toContain('Retry sends twice')
+    expect(github.state.confirmations).toBe(1)
+    github.state.head = 'b'.repeat(40)
+    github.state.model = async () => ({ risk: 'medium', findings: [] })
+    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
+    expect(github.state.assessments).toHaveLength(4)
+    expect(github.state.approvalPosts).toBe(1)
+  }, 120_000)
+
+  it('runs critical specialists together, requires all three and ignores attempted downgrades', async () => {
+    github.state.path = 'infra/permissions.yaml'
+    const arrived = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    github.state.model = async () => {
+      if (github.state.assessments.length === 3) arrived.resolve()
+      await release.promise
+      return { risk: 'low', findings: [] }
+    }
+    const pending = call(command())
+    try {
+      await Promise.race([
+        arrived.promise,
+        pause(10_000).then(() => {
+          throw new Error('Specialists were not started together')
+        }),
+      ])
+      expect(github.state.assessments.sort()).toEqual(['adversarial', 'correctness', 'reliability'])
+      expect(github.state.draftPosts).toBe(0)
+    } finally {
+      release.resolve()
+    }
+    expect((await pending).body).toMatchObject({ status: 'APPROVED' })
+  }, 120_000)
+
+  it('discards a stale finding when the head moves during inference', async () => {
+    github.state.path = 'src/worker.ts'
+    github.state.model = async () => {
+      github.state.head = 'b'.repeat(40)
+      return { risk: 'medium', findings: [{ file: 1, line: 1, kind: 'incorrect-result', reason: 'old issue' }] }
+    }
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY' })
+    expect(github.state.feedback).toHaveLength(0)
+    expect(github.state.draftPosts).toBe(0)
+    github.state.model = async () => ({ risk: 'medium', findings: [] })
+    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
+    expect(github.state.compareCount).toBe(2)
+  }, 120_000)
+
+  it('keeps other repositories out of internal inference', async () => {
+    const outside = { ...command(), repositoryFullName: 'owner/other' }
+    expect((await call(outside, { assess: true })).status).toBe(403)
+    expect((await call(outside)).body).toMatchObject({ status: 'APPROVED' })
+    expect(github.state.compareCount).toBe(0)
+    expect(github.state.assessments).toEqual([])
+  }, 120_000)
+
+  it('escalates a medium change and waits for every reviewer while the existing checks are pending', async () => {
+    github.state.path = 'apps/sample/src/worker.ts'
+    github.state.ci = 'queued'
+    github.state.codeReviewReady = false
+    github.state.model = async (role) => ({ risk: role === 'correctness' ? 'critical' : 'low', findings: [] })
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY' })
+    expect(github.state.assessments.sort()).toEqual(['adversarial', 'correctness', 'reliability'])
+    github.state.ci = 'success'
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY' })
+    expect(github.state.draftPosts).toBe(0)
+    github.state.codeReviewReady = true
+    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
+    expect(github.state.assessments).toHaveLength(3)
+    expect(github.state.compareCount).toBe(1)
+  }, 120_000)
+
+  it('keeps the existing gates for docs and never contacts Flamingo for them', async () => {
+    github.state.path = 'docs/project.md'
+    github.state.thumbsUp = false
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY' })
+    github.state.thumbsUp = true
+    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
+    expect(github.state.assessments).toEqual([])
+  }, 120_000)
+
+  it('blocks a missing patch and never caches incomplete evidence', async () => {
+    const patch = github.state.patch
+    github.state.patch = ''
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY', reason: 'risk-unavailable' })
+    expect(github.state.assessments).toEqual([])
+    expect(github.state.draftPosts).toBe(0)
+    github.state.patch = patch
+    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
+  }, 120_000)
+
+  it('fails closed after bounded inference retries and recovers on a new delivery', async () => {
+    github.state.path = 'src/worker.ts'
+    github.state.model = async () => null
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY', reason: 'risk-unavailable' })
+    expect(github.state.assessments).toEqual(['correctness', 'correctness'])
+    expect(github.state.draftPosts).toBe(0)
+    github.state.model = async () => ({ risk: 'medium', findings: [] })
+    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
+    expect(github.state.assessments).toHaveLength(3)
+  }, 120_000)
+
+  it('invalidates a pass on a base change after the draft, even with an unchanged head', async () => {
+    github.state.afterDraft = async () => {
+      github.state.base = 'd'.repeat(40)
+    }
+    expect((await call(command())).body).toMatchObject({ status: 'NOT_READY' })
+    expect(github.state.approvalPosts).toBe(0)
+    github.state.afterDraft = async () => {}
+    expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
+    expect(github.state.assessments).toHaveLength(4)
+    expect(github.state.compareCount).toBe(2)
+  }, 120_000)
+
   it('submits one approval for concurrent completion deliveries across two SDK processes and stale review lists', async () => {
     const results = await Promise.all(Array.from({ length: 8 }, () => call(command())))
     expect(results.every((result) => result.status === 200)).toBe(true)
     expect(github.state.approvalPosts).toBe(1)
     expect(github.state.draftPosts).toBe(1)
+    expect(github.state.compareCount).toBe(1)
+    expect(github.state.assessments.sort()).toEqual(['correctness', 'reliability'])
     expect([...github.state.reviews.values()].map((review) => review.state)).toEqual(['APPROVED'])
   }, 120_000)
 
@@ -272,7 +407,7 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     expect(github.state.approvalPosts).toBe(1)
   }, 120_000)
 
-  it.each(['draft', 'submit'] as const)(
+  it.each(['draft', 'submit', 'feedback'] as const)(
     'recovers after a %s side effect loses its response and both SDK processes restart',
     async (stage) => {
       const reached = Promise.withResolvers<void>()
@@ -281,7 +416,14 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
         reached.resolve()
         await release.promise
       }
-      if (stage === 'draft') github.state.afterDraft = hook
+      if (stage === 'feedback') {
+        github.state.path = 'src/worker.ts'
+        github.state.afterFeedback = hook
+        github.state.model = async () => ({
+          risk: 'medium',
+          findings: [{ file: 1, line: 1, kind: 'lost-update', reason: 'lost write' }],
+        })
+      } else if (stage === 'draft') github.state.afterDraft = hook
       else github.state.afterSubmit = hook
       const pending = call(command())
       await Promise.race([
@@ -293,10 +435,18 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
       await stopWorkers()
       github.state.afterDraft = async () => {}
       github.state.afterSubmit = async () => {}
+      github.state.afterFeedback = async () => {}
       release.resolve()
       await startWorkers()
       const result = await pending
       expect(result.status).toBe(200)
+      if (stage === 'feedback') {
+        expect(result.body).toMatchObject({ status: 'NOT_READY', reason: 'risk-findings' })
+        expect(github.state.feedback).toHaveLength(1)
+        expect(github.state.draftPosts).toBe(0)
+        expect(github.state.approvalPosts).toBe(0)
+        return
+      }
       expect(github.state.approvalPosts).toBe(1)
       expect(github.state.draftPosts).toBe(1)
       expect((await call(command())).status).toBe(200)
@@ -373,6 +523,7 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
   it('rejects forged commands and commands sent to a different PR key', async () => {
     expect((await call(command(), { signature: 'sha256=' + '0'.repeat(64) })).status).toBe(403)
     expect((await call(command(), { key: 'owner/repo#999' })).status).toBe(403)
+    expect((await call(command(), { assess: true, signature: 'sha256=' + '0'.repeat(64) })).status).toBe(403)
     expect(github.state.requestCount).toBe(0)
   }, 120_000)
 })
