@@ -41,6 +41,9 @@ autoOntologyMcpGateway:
 mcpAdditionalRunnerBindings:
   agents:
     agy-ultra: agy-ultra
+memoryKnowledge:
+  enabled: true
+
 memoryMcpGateway:
   enabled: true
   namespaces: [agents, synthesis]
@@ -532,6 +535,8 @@ env:
     AGENTS_ARTIFACTS_ENDPOINT: http://rook-ceph-rgw-objectstore.rook-ceph.svc:80
     AGENTS_ARTIFACTS_BUCKET: agents-artifacts
     OPENAI_API_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
+    AGENTS_HINDSIGHT_URL: http://agents-hindsight.agents.svc.cluster.local:8888
+    AGENTS_HINDSIGHT_BANK: agents
     OPENAI_EMBEDDING_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
     OPENAI_EMBEDDING_MODEL: qwen3-embedding-saigak:8b
     OPENAI_EMBEDDING_DIMENSION: "4096"
@@ -540,6 +545,9 @@ env:
     - name: GITHUB_TOKEN
       secretName: github-token
       key: token
+    - name: AGENTS_HINDSIGHT_API_KEY
+      secretName: agents-hindsight-auth
+      key: api-key
 envFromSecretRefs: []
 
 extraVolumes:
