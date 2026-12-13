@@ -1,6 +1,7 @@
 import itertools
 import math
 from dataclasses import replace
+from functools import cache
 from statistics import NormalDist
 
 import exchange_calendars as xcals
@@ -21,7 +22,8 @@ from bayn_research.harness.evaluator import (
 )
 
 
-def family():
+@cache
+def _family_base():
     sessions = tuple(xcals.get_calendar("XNYS").sessions_in_range("2024-01-02", "2024-06-28").strftime("%Y-%m-%d"))
     t = len(sessions)
     rng = np.random.default_rng(43)
@@ -30,12 +32,25 @@ def family():
     r[1::3, 1] = 0
     b = rng.normal(0, 0.01, (t, 5))
     b[:, -1] = 0
-    candidates = DailyGrid(sessions, ("X", "Y", "Z"), cost_grid(r, 2.0 * (r != 0)))
-    controls = DailyGrid(sessions, ("v47", "W10-01", "SPY", "QQQ", "cash"), cost_grid(b, np.zeros_like(b)))
+    candidate_net = cost_grid(r, 2.0 * (r != 0))
+    control_net = cost_grid(b, np.zeros_like(b))
     times = np.flatnonzero(r)
-    audit = ExecutionAudit(0, 0, 3, times, times + 1, times + 2)
     weights = (r != 0)[:, :, None] * np.array([1, -2, 1])
-    return candidates, controls, dict(audit=audit, exposures=weights, sectors=["semis", "semis", "banks"], n_eff=200)
+    return sessions, candidate_net, control_net, times, weights
+
+
+def family():
+    sessions, candidate_net, control_net, times, weights = _family_base()
+    candidates = DailyGrid(sessions, ("X", "Y", "Z"), {bp: arr.copy() for bp, arr in candidate_net.items()})
+    controls = DailyGrid(
+        sessions, ("v47", "W10-01", "SPY", "QQQ", "cash"), {bp: arr.copy() for bp, arr in control_net.items()}
+    )
+    audit = ExecutionAudit(0, 0, 3, times.copy(), (times + 1).copy(), (times + 2).copy())
+    return (
+        candidates,
+        controls,
+        dict(audit=audit, exposures=weights.copy(), sectors=["semis", "semis", "banks"], n_eff=200),
+    )
 
 
 def sharpe(x, axis=0):
@@ -149,7 +164,7 @@ def test_exact_empirical_tail_mass(returns):
     r = np.array(returns, dtype=np.float64) / 1000
     m = risk_metrics(r[:, None])
     # Replicate each observation 100 times, then take the exact worst 5% or 1%.
-    losses = np.repeat(sorted(-r), 100)
+    losses = np.repeat(np.sort(-r), 100)
     for confidence in (95, 99):
         assert m[f"cvar_{confidence}"][0] == pytest.approx(losses[-len(r) * (100 - confidence) :].mean())
     assert m["cvar_99"][0] >= m["cvar_95"][0] - 1e-14
@@ -175,14 +190,22 @@ def test_deflated_sharpe_uses_cumulative_trials_and_non_normal_moments():
         selection_statistics(r[:, :1], r[:, :1], n_eff=900)
 
 
+@cache
+def _independent_cscv_splits(n: int, group_count: int, purge: int, embargo: int):
+    groups = np.array_split(np.arange(n), group_count)
+    splits = []
+    for halves in itertools.combinations(groups, group_count // 2):
+        test = np.concatenate(halves)
+        train = np.array([i for i in range(n) if not any(j - purge <= i <= j + embargo for j in test)], dtype=int)
+        splits.append((train, test))
+    return tuple(splits)
+
+
 @given(st.integers(0, 1000), st.integers(0, 3), st.integers(0, 3))
 def test_purged_cscv_matches_independent_enumeration(seed, purge, embargo):
     r = np.random.default_rng(seed).normal(0, 0.01, (51, 5))
-    groups = np.array_split(np.arange(len(r)), 6)
     failures = []
-    for halves in itertools.combinations(groups, 3):
-        test = np.concatenate(halves)
-        train = [i for i in range(len(r)) if not any(j - purge <= i <= j + embargo for j in test)]
+    for train, test in _independent_cscv_splits(len(r), 6, purge, embargo):
         winner = sharpe(r[train]).argmax()
         oos = sharpe(r[test])
         failures.append(oos[winner] <= np.median(oos))

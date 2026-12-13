@@ -124,7 +124,7 @@ def test_clientele_uses_adjacent_rth_anchors_and_excludes_todays_prices():
     np.testing.assert_array_equal(conditioned_size(np.array([0.1, -1.5, -0.25, np.nan]), 0.5), [1, 0.5, 0.875, 1])
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def panel() -> DevPanel:
     n = 160
     rng = np.random.default_rng(20)
@@ -143,21 +143,34 @@ def panel() -> DevPanel:
         )
     )
     legs = np.broadcast_to(np.array([[1, 6, 75, 110, 112, 10], [-1, 12, 75, 110, 108, 10.0]]), (n, 2, 6)).copy()
+    slots = np.full(n, 78)
+    b0_returns = np.zeros((len(COSTS), n, 2))
+    macro_returns = rng.normal(0, 0.025, size=n)
+    for arr in (bars, legs, slots, b0_returns, macro_returns):
+        arr.flags.writeable = False
     return DevPanel(
         tuple((dt.date(2020, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(n)),
         roster,
         np.arange(len(roster)) >= len(MARKET),
-        np.full(n, 78),
+        slots,
         bars,
         legs,
-        np.zeros((len(COSTS), n, 2)),
-        rng.normal(0, 0.025, size=n),
+        b0_returns,
+        macro_returns,
     )
 
 
-def test_same_day_future_bars_cannot_change_earliest_entry_scores(panel):
+@pytest.fixture(scope="module")
+def baseline_conditioning_scores(panel):
+    scores = conditioning_scores(panel)
+    for values in scores.values():
+        values.flags.writeable = False
+    return scores
+
+
+def test_same_day_future_bars_cannot_change_earliest_entry_scores(panel, baseline_conditioning_scores):
     split = 140
-    original = conditioning_scores(panel)
+    original = baseline_conditioning_scores
     assert all(np.isfinite(value[split:]).all() for value in original.values())
     mutated = panel.bars.copy()
     mutated[:, split, :, 6:] *= 0.75
@@ -168,10 +181,10 @@ def test_same_day_future_bars_cannot_change_earliest_entry_scores(panel):
     assert not np.array_equal(original["rough"][split + 1 :], updated["rough"][split + 1 :])
 
 
-def test_stock_context_is_not_a_new_trade_or_lookahead(panel):
+def test_stock_context_is_not_a_new_trade_or_lookahead(panel, baseline_conditioning_scores):
     changed = panel.bars.copy()
     changed[BAR_OPEN, 130:140, 3:, 0] *= 1.04
-    original = conditioning_scores(panel)
+    original = baseline_conditioning_scores
     update = conditioning_scores(replace(panel, bars=changed))
     # Changes support for the same two ETF legs only.
     assert update["lps126"].shape == panel.legs.shape[:2]

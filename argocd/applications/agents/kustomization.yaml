@@ -15,7 +15,6 @@ resources:
   - codex-auth-master-externalsecret.yaml
   - codex-auth-externalsecret.yaml
   - codex-auth-refresher.yaml
-  - google-adc-externalsecret.yaml
   - colab-mcp-adc-externalsecret.yaml
   - workspace-cache-daemonset.yaml
   - hf-router-token-sealedsecret.yaml
@@ -35,9 +34,6 @@ resources:
   - anypi-agent.yaml
   - agy-ultra-admission.yaml
   - agy-ultra-agent.yaml
-  - google-secretbinding.yaml
-  - google-agentprovider.yaml
-  - google-agent.yaml
   - codex-agentprovider.yaml
   - runner-steering-service.yaml
   - agentrun-triage-rbac.yaml

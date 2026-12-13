@@ -1298,99 +1298,35 @@ describe('agents controller job-runtime module', () => {
       'agents.proompteng.ai/colab-mcp',
       'agents.proompteng.ai/memory-mcp',
     ])
-    expect(runner?.env.map(({ name }) => name)).not.toContain('GOOGLE_APPLICATION_CREDENTIALS_JSON')
+    const runSpec = applied.find(({ kind, data }) => kind === 'ConfigMap' && 'agent-runner.json' in (data as object))
+    const spec = JSON.parse((runSpec?.data as Record<string, string> | undefined)?.['agent-runner.json'] ?? '{}')
+    expect(spec.adapter).toMatchObject({
+      type: 'agy-cli',
+      agy: {
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        adcAuth: false,
+        cwd: '/workspace/lab',
+        prompt: expect.stringMatching(/Task:\nReply OK$/),
+      },
+    })
+    expect(spec.adapter.agy).not.toHaveProperty('quotaProject')
+    expect(JSON.stringify(pod)).not.toMatch(
+      /google-adc-auth|colab-mcp-adc|codex-auth|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT/,
+    )
+    expect(runner?.env).toContainEqual({ name: 'AGENT_RUN_NAMESPACE', value: namespace })
+    expect(runner?.env).toContainEqual({ name: 'AGENT_RUN_UID', value: 'run-uid' })
+    expect(mounts).toContainEqual(expect.objectContaining({ mountPath: '/root/.gemini/config/mcp_config.json' }))
+    for (const name of ['auto-ontology', 'colab']) {
+      expect(mounts).toContainEqual(
+        expect.objectContaining({ mountPath: '/var/run/secrets/agents-' + name + '-mcp', readOnly: true }),
+      )
+    }
     const inputs = applied.find(
       ({ kind, metadata }) => kind === 'ConfigMap' && (metadata as { name?: string }).name === 'personal-agy-inputs',
     )
     const config = JSON.parse((inputs?.data as Record<string, string> | undefined)?.['input-0'] ?? '{}')
     expect(Object.keys(config.mcpServers).sort()).toEqual(['agents_memory', 'auto_ontology', 'colab'])
-  })
-
-  it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {
-    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
-    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'synthesis')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', 'auth.json')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
-
-    const { kube, applied } = captureJobManifests()
-
-    const google = parse(
-      readFileSync(
-        new URL('../../../../../argocd/applications/agents/google-agentprovider.yaml', import.meta.url),
-        'utf8',
-      ),
-    ) as Record<string, unknown>
-    await submitJobRun(
-      kube as never,
-      { metadata: { name: 'google-run-1', uid: 'google-uid-1', namespace: 'agents' }, spec: {} },
-      { metadata: { name: 'google-agent' }, spec: {} },
-      google,
-      { text: 'Verify Gemini 4 Neon runner' },
-      null,
-      'agents',
-      'registry.example/agents-codex-runner:standard',
-      'job',
-    )
-
-    const specConfigMap = applied.find(
-      (resource) => resource.kind === 'ConfigMap' && 'agent-runner.json' in (resource.data as object),
-    ) as { data?: Record<string, string> } | undefined
-    const runnerSpec = JSON.parse(specConfigMap?.data?.['agent-runner.json'] ?? '{}') as Record<string, unknown>
-    expect(runnerSpec.adapter).toEqual({
-      type: 'agy-cli',
-      agy: {
-        cwd: '/workspace/lab',
-        model: 'gemini-4-neon',
-        effort: 'high',
-        dangerouslySkipPermissions: true,
-        prompt: 'Verify Gemini 4 Neon runner',
-        adcAuth: true,
-        quotaProject: 'proompteng',
-        location: 'global',
-      },
-    })
-
-    const job = applied.find((resource) => resource.kind === 'Job') as {
-      spec: {
-        template: {
-          spec: {
-            automountServiceAccountToken: boolean
-            serviceAccountName: string
-            containers: Array<{
-              env: Array<{ name: string; value?: string; valueFrom?: Record<string, unknown> }>
-              volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }>
-            }>
-            volumes: Array<{ name: string; secret?: { secretName?: string }; projected?: unknown }>
-          }
-        }
-      }
-    }
-    const pod = job.spec.template.spec
-    const container = pod.containers[0]
-    expect(pod.serviceAccountName).toBe('google-triage-runner')
-    expect(pod.automountServiceAccountToken).toBe(true)
-    expect(container.env.find((entry) => entry.name === 'CODEX_HOME')).toBeUndefined()
-    expect(container.env.find((entry) => entry.name === 'CODEX_AUTH')).toBeUndefined()
-    expect(container.env).toContainEqual({ name: 'AGENT_RUN_NAMESPACE', value: 'agents' })
-    expect(container.env).toContainEqual({ name: 'AGENT_RUN_UID', value: 'google-uid-1' })
-    expect(container.env).toContainEqual({
-      name: 'GOOGLE_APPLICATION_CREDENTIALS_JSON',
-      valueFrom: { secretKeyRef: { name: 'google-adc-auth', key: 'credentials.json' } },
-    })
-    expect(container.volumeMounts.find((mount) => mount.mountPath === '/root/.codex/auth.json')).toBeUndefined()
-    expect(container.volumeMounts.find((mount) => mount.mountPath === '/root/.gemini')).toBeDefined()
-    expect(
-      container.volumeMounts.find((mount) => mount.mountPath === '/root/.gemini/config/mcp_config.json'),
-    ).toBeDefined()
-    for (const name of ['auto-ontology', 'colab']) {
-      const mount = container.volumeMounts.find((entry) => entry.mountPath === `/var/run/secrets/agents-${name}-mcp`)
-      expect(mount?.readOnly).toBe(true)
-      expect(pod.volumes.find((volume) => volume.name === mount?.name)?.projected).toMatchObject({
-        sources: [{ serviceAccountToken: { audience: `agents.proompteng.ai/${name}-mcp`, path: 'token' } }],
-      })
-    }
-    expect(JSON.stringify(pod)).not.toMatch(/colab-mcp-adc|codex-auth/)
   })
 
   it('rejects attempts to mount the gateway ADC as a runner workload volume or environment', async () => {

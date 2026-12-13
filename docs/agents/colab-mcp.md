@@ -16,8 +16,8 @@ The runner uses its personal Ultra sign-in for model calls.
 1. Enable the Colab API and hosted MCP access for the quota project (`proompteng`). Use a Google user
    dedicated to this gateway, with a Colab entitlement and permission to use that quota project.
 2. Store that user's authorized-user ADC JSON in the 1Password item `colab-mcp-adc`, field `credentials.json`.
-   The ExternalSecret mounts it only on the gateway. Do not reuse `google-adc-auth`, which remains the
-   Google provider's model sign-in. AgentRuns never receive the gateway's ADC or OAuth access token.
+   Only the gateway mounts this Secret. AgentRuns never receive the gateway's ADC or OAuth access token.
+   The `agy-ultra` runner uses its subscription session for model access with ADC disabled.
 3. Promote the controller and runner images together through the normal Agents release path. The
    controller must recognize the additional token projection, and the runner must contain the bridge.
 
