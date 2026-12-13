@@ -266,17 +266,17 @@ test('shadowCloses supports single-day span, empty sparse span, and rejects misa
   expect(reversed.error.stage).toBe('closes')
   expect(reversed.requests).toHaveLength(0)
 
-  const singleDay = await runWithMock(shadowCloses('2026-11-27', '2026-11-27'), (url) => {
-    expect(url.searchParams.get('start')).toBe('2026-11-27T05:00:00.000Z')
-    expect(url.searchParams.get('end')).toBe('2026-11-27T05:00:00.000Z')
+  const singleDay = await runWithMock(shadowCloses('2026-12-10', '2026-12-10'), (url) => {
+    expect(url.searchParams.get('start')).toBe('2026-12-10T05:00:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-12-10T05:00:00.000Z')
     return Response.json({
-      bars: { META: [wireBar('2026-11-27T05:00:00Z', 500)] },
+      bars: { META: [wireBar('2026-12-10T05:00:00Z', 500)] },
       next_page_token: null,
     })
   })
   expect(Exit.isSuccess(singleDay.exit)).toBe(true)
   if (Exit.isSuccess(singleDay.exit)) {
-    expect(singleDay.exit.value).toEqual({ '2026-11-27': { META: 501 } })
+    expect(singleDay.exit.value).toEqual({ '2026-12-10': { META: 501 } })
   }
 
   const sparse = await runWithMock(shadowCloses('2026-11-27', '2026-11-27'), () =>
@@ -538,6 +538,80 @@ test('shadowBars supports multi-page pagination and rejects cyclic, empty, or un
       toIntradayBar(wireBar('2026-03-09T13:34:00Z', 104)),
     ])
     expect(paged.exit.value.one['TLT']?.[1]).toEqual(toIntradayBar(wireBar('2026-03-09T13:31:00Z', 90)))
+  }
+
+  // Real 30-symbol 5Min responses paginate (>3 pages) even when total bars < 2340; preserve exact native slot alignment.
+  const decDay: ShadowSession = {
+    session: '2026-12-10',
+    openMs: nyTime('2026-12-10', '09:30'),
+    minutes: 390,
+  }
+  const fivePages: readonly (readonly [string | null, string | null, Record<string, ReturnType<typeof wireBar>[]>])[] =
+    [
+      [
+        null,
+        'five-p2',
+        {
+          SMH: [wireBar('2026-12-10T16:30:00Z', 240)],
+          NVDA: [wireBar('2026-12-10T16:30:00Z', 135)],
+        },
+      ],
+      [
+        'five-p2',
+        'five-p3',
+        {
+          NVDA: [wireBar('2026-12-10T16:40:00Z', 137)],
+          QQQ: [wireBar('2026-12-10T16:35:00Z', 510)],
+        },
+      ],
+      [
+        'five-p3',
+        'five-p4',
+        {
+          XBI: [wireBar('2026-12-10T16:30:00Z', 95), wireBar('2026-12-10T16:45:00Z', 96)],
+        },
+      ],
+      [
+        'five-p4',
+        null,
+        {
+          MRNA: [wireBar('2026-12-10T16:45:00Z', 42)],
+        },
+      ],
+    ]
+  const multiPageFive = await runWithMock(shadowBars(decDay, 119, 139), (url) => {
+    expect(url.searchParams.get('timeframe')).toBe('5Min')
+    expect(url.searchParams.get('symbols')).toBe(expectedFiveSymbols.join(','))
+    expect(url.searchParams.get('start')).toBe('2026-12-10T16:30:00.000Z')
+    expect(url.searchParams.get('end')).toBe('2026-12-10T16:45:00.000Z')
+    const token = url.searchParams.get('page_token')
+    const entry = fivePages.find(([expected]) => expected === token)
+    expect(entry).toBeDefined()
+    return Response.json({ bars: entry![2], next_page_token: entry![1], feed: 'iex', adjustment: 'split' })
+  })
+  expect(Exit.isSuccess(multiPageFive.exit)).toBe(true)
+  expect(multiPageFive.requests).toHaveLength(4)
+  if (Exit.isSuccess(multiPageFive.exit)) {
+    expect(multiPageFive.exit.value.one['NVDA']).toEqual([])
+    expect(multiPageFive.exit.value.five['NVDA']).toEqual([
+      toIntradayBar(wireBar('2026-12-10T16:30:00Z', 135)),
+      null,
+      toIntradayBar(wireBar('2026-12-10T16:40:00Z', 137)),
+      null,
+    ])
+    expect(multiPageFive.exit.value.five['XBI']).toEqual([
+      toIntradayBar(wireBar('2026-12-10T16:30:00Z', 95)),
+      null,
+      null,
+      toIntradayBar(wireBar('2026-12-10T16:45:00Z', 96)),
+    ])
+    expect(multiPageFive.exit.value.five['MRNA']).toEqual([
+      null,
+      null,
+      null,
+      toIntradayBar(wireBar('2026-12-10T16:45:00Z', 42)),
+    ])
+    expect(multiPageFive.exit.value.five['DDOG']).toEqual([null, null, null, null])
   }
 
   // Cross-page descending timestamps for the same symbol rejected
