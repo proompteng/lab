@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import {
   buildAgyArgs,
   composeAgyPrompt,
+  createLineFramer,
   DEFAULT_AGY_BINARY_PATH,
   resolveAgyBinaryPath,
   runAgyCliAdapter,
@@ -511,5 +512,131 @@ console.log('{malformed-json-terminal-line')
       exitCode: 1,
       error: 'agy-cli exited without emitting a terminal result event',
     })
+  })
+
+  it('frames split JSON lines cleanly while bounding oversized non-JSON and stderr lines', () => {
+    const jsonLines: string[] = []
+    const jsonFramer = createLineFramer((line) => jsonLines.push(line), {
+      maxLineChars: 64,
+      boundNonJsonOnly: true,
+    })
+    const bigJson = JSON.stringify({ event: 'step_update', payload: 'x'.repeat(256) })
+    jsonFramer.push(bigJson.slice(0, 40))
+    jsonFramer.push(bigJson.slice(40, 120))
+    jsonFramer.push(`${bigJson.slice(120)}\nplain `)
+    jsonFramer.push('y'.repeat(200))
+    jsonFramer.push('\n  ')
+    jsonFramer.push('{"event":"result"}\n')
+    jsonFramer.flush()
+
+    expect(jsonLines).toEqual([bigJson, `plain ${'y'.repeat(58)}`, '  {"event":"result"}'])
+
+    const stderrLines: string[] = []
+    const stderrFramer = createLineFramer((line) => stderrLines.push(line), { maxLineChars: 32 })
+    stderrFramer.push('a'.repeat(50))
+    stderrFramer.push('b'.repeat(50))
+    stderrFramer.push('\nsecond line\n')
+    stderrFramer.flush()
+
+    expect(stderrLines).toEqual(['a'.repeat(32), 'second line'])
+  })
+
+  it('preserves authoritative terminal result.response after >64 KiB of intermediate narration and ignores redundant ACTIVE tool updates', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-large-result-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const fakeAgyPath = join(dir, 'fake-agy-large')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Long trajectory test' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { readFileSync } from 'node:fs'
+readFileSync(0, 'utf8')
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+emit({ event: 'init', conversation_id: 'conv-large-result' })
+for (let i = 0; i < 5; i++) {
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-large-result',
+      step_index: 1,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      tool_info: { name: 'run_command', parameters: { CommandLine: 'long-cmd' }, output: 'chunk '.repeat(i + 1) },
+    },
+  })
+}
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: 'conv-large-result',
+    step_index: 1,
+    state: 'DONE',
+    step_type: 'tool',
+    tool_name: 'run_command',
+    duration_seconds: 0.25,
+    tool_info: { name: 'run_command', parameters: { CommandLine: 'long-cmd' }, output: 'final output\\n' },
+  },
+})
+for (let i = 0; i < 70; i++) {
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-large-result',
+      step_index: i + 2,
+      state: 'DONE',
+      step_type: 'agent_response',
+      text_delta: 'narration ' + i + ' ' + 'n'.repeat(1000) + '\\n',
+    },
+  })
+}
+process.stderr.write('progress-' + 'p'.repeat(40_000) + '\\n')
+emit({
+  event: 'result',
+  result: {
+    conversation_id: 'conv-large-result',
+    status: 'SUCCESS',
+    response: 'AUTHORITATIVE_FINAL_ANSWER token=ghp_shouldBeRedacted123',
+  },
+})
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const exitCode = await runAgyCliAdapter(
+      {
+        provider: 'google',
+        payloads: { eventFilePath: runPath },
+        artifacts: { resultPath, statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, cwd: dir, model: 'gemini-4-neon', adcAuth: false },
+      { uploadArtifacts: async (artifacts) => artifacts, env: { PATH: process.env.PATH, HOME: join(dir, 'home') } },
+    )
+
+    expect(exitCode).toBe(0)
+    const result = JSON.parse(await readFile(resultPath, 'utf8'))
+    expect(result.responseText).toBe('AUTHORITATIVE_FINAL_ANSWER token=[REDACTED]')
+    expect(result.responseTruncated).toBe(false)
+
+    const status = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(status.result).toEqual({
+      text: 'AUTHORITATIVE_FINAL_ANSWER token=[REDACTED]',
+      truncated: false,
+    })
+
+    const logEvents = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line).event)
+    const toolEvents = logEvents.filter((event) => event?.type === 'tool' && event.id === 'step-1')
+    expect(toolEvents.map((event) => event.status)).toEqual(['started', 'completed'])
+    const stderrEvent = logEvents.find((event) => event?.type === 'stderr')
+    expect(stderrEvent?.line?.length).toBeLessThanOrEqual(4096)
   })
 })

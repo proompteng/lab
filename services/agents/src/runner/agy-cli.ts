@@ -3,6 +3,7 @@ import { createWriteStream, existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { finished } from 'node:stream/promises'
 
 import { ensureFileDirectory } from '../../scripts/codex/lib/fs'
 import { AGENT_RUNNER_RESULT_PREVIEW_CHARS, type AgentRunnerResultPreview } from '../runner-result'
@@ -34,7 +35,7 @@ import {
   type AgentRunnerSpec,
   type AgyCliAdapterConfig,
 } from './spec'
-import { createRunnerTelemetry, createTelemetryPublisher } from './telemetry'
+import { createRunnerTelemetry, createTelemetryPublisher, redactBoundedPrefix } from './telemetry'
 import { createRunnerSteering, createSteeringTransport, steeringPrompt, type SteeringTransport } from './steering'
 import { createWorkspaceDiffReader } from './workspace-diff'
 
@@ -43,6 +44,8 @@ export const DEFAULT_AGY_CREDENTIALS_ENV_VAR = 'GOOGLE_APPLICATION_CREDENTIALS_J
 
 const MAX_RESULT_RESPONSE_CHARS = 64_000
 const MAX_STDERR_CHARS = 8_192
+const MAX_NON_JSON_LINE_CHARS = 16_384
+const MAX_LOG_LINE_PREVIEW_CHARS = 4_096
 
 type AgentRunPayload = Record<string, unknown>
 
@@ -110,8 +113,6 @@ const timestampUtc = (now: () => Date): string =>
   now()
     .toISOString()
     .replace(/\.\d+Z$/, 'Z')
-
-const toErrorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 export const resolveAgyBinaryPath = (
   adapter: AgyCliAdapterConfig,
@@ -255,10 +256,101 @@ const mapAgyUsage = (rawUsage: unknown) => {
   }
 }
 
+export const createLineFramer = (
+  onLine: (line: string) => void,
+  options: { maxLineChars?: number; boundNonJsonOnly?: boolean } = {},
+) => {
+  const maxLineChars = options.maxLineChars
+  const boundNonJsonOnly = options.boundNonJsonOnly ?? false
+  const parts: string[] = []
+  let bufferedChars = 0
+  let skipping = false
+  let lineStartsWithBrace: boolean | null = null
+
+  const updateLineKind = (segment: string) => {
+    if (!boundNonJsonOnly || lineStartsWithBrace !== null) return
+    for (let i = 0; i < segment.length; i++) {
+      const code = segment.charCodeAt(i)
+      if (code !== 0x20 && code !== 0x09 && code !== 0x0d) {
+        lineStartsWithBrace = code === 0x7b
+        return
+      }
+    }
+  }
+
+  const appendSegment = (segment: string) => {
+    if (!segment || skipping) return
+    updateLineKind(segment)
+    const enforceCap = maxLineChars !== undefined && (!boundNonJsonOnly || lineStartsWithBrace !== true)
+    if (enforceCap) {
+      const remaining = maxLineChars - bufferedChars
+      if (remaining <= 0) {
+        skipping = true
+        return
+      }
+      if (segment.length > remaining) {
+        parts.push(segment.slice(0, remaining))
+        bufferedChars += remaining
+        skipping = true
+        return
+      }
+    }
+    parts.push(segment)
+    bufferedChars += segment.length
+  }
+
+  const emitBuffered = () => {
+    if (parts.length > 0) {
+      const line = parts.length === 1 ? parts[0]! : parts.join('')
+      parts.length = 0
+      bufferedChars = 0
+      skipping = false
+      lineStartsWithBrace = null
+      onLine(line)
+      return
+    }
+    bufferedChars = 0
+    skipping = false
+    lineStartsWithBrace = null
+  }
+
+  return {
+    push: (chunk: string) => {
+      if (!chunk) return
+      let start = 0
+      let newlineIndex = chunk.indexOf('\n', start)
+      while (newlineIndex !== -1) {
+        if (!skipping && parts.length === 0) {
+          const line = chunk.slice(start, newlineIndex)
+          if (maxLineChars !== undefined && line.length > maxLineChars) {
+            updateLineKind(line)
+            const enforceCap = !boundNonJsonOnly || lineStartsWithBrace !== true
+            lineStartsWithBrace = null
+            onLine(enforceCap ? line.slice(0, maxLineChars) : line)
+          } else {
+            onLine(line)
+          }
+        } else {
+          if (!skipping) appendSegment(chunk.slice(start, newlineIndex))
+          emitBuffered()
+        }
+        start = newlineIndex + 1
+        newlineIndex = chunk.indexOf('\n', start)
+      }
+      if (start < chunk.length) {
+        appendSegment(start === 0 ? chunk : chunk.slice(start))
+      }
+    },
+    flush: () => {
+      emitBuffered()
+    },
+  }
+}
+
 const writeStatus = async (statusPath: string | undefined, status: AgyCliRunnerStatus) => {
   if (!statusPath) return
   await ensureFileDirectory(statusPath)
-  const encoded = encodeRunnerStatus(status)
+  const encoded = encodeRunnerStatus(JSON.parse(stringifyRunnerOutput(status)))
   if (encoded.logLine) {
     await new Promise<void>((resolve, reject) => {
       process.stdout.write(encoded.logLine, (error) => (error ? reject(error) : resolve()))
@@ -287,8 +379,9 @@ export const runAgyCliAdapter = async (
   let conversationId: string | undefined
   let responseText = ''
   let responseTruncated = false
+  let responseRedacted = false
   let outputArtifacts = renderOutputArtifacts(spec.providerSpec?.outputArtifacts, buildTemplateContext(spec))
-  let logStream: ReturnType<typeof createWriteStream> | null = null
+  let logStream: { stream: ReturnType<typeof createWriteStream>; closed: Promise<unknown> } | null = null
   let telemetry: ReturnType<typeof createRunnerTelemetry> | null = null
   let steering: ReturnType<typeof createRunnerSteering> | undefined
   let readDiff: Awaited<ReturnType<typeof createWorkspaceDiffReader>>
@@ -298,11 +391,12 @@ export const runAgyCliAdapter = async (
   try {
     if (logPath) {
       await ensureFileDirectory(logPath)
-      logStream = createWriteStream(logPath, { flags: 'a' })
+      const stream = createWriteStream(logPath, { flags: 'a' })
+      logStream = { stream, closed: finished(stream, { cleanup: true }).catch((error: unknown) => error) }
     }
     const publishTelemetry = options.publishTelemetry ?? createTelemetryPublisher(baseEnv)
     const write = (line: string) => {
-      logStream?.write(line)
+      logStream?.stream.write(line)
       process.stdout.write(line)
     }
     const reportStartupPhase: ReportStartupPhase = (phase, started, outcome = 'ok') => {
@@ -432,12 +526,11 @@ export const runAgyCliAdapter = async (
       const args = resume ? [...baseArgs, '--resume', resume] : baseArgs
       responseText = ''
       responseTruncated = false
+      responseRedacted = false
       const turnStarted = performance.now()
       let started = false
       const streamState: { terminalResult: AgyStreamResult | null } = { terminalResult: null }
       let stderrTail = ''
-      let stdoutBuffer = ''
-      let stderrBuffer = ''
       const startedSteps = new Set<string>()
       const finishedSteps = new Set<string>()
       const sigkillGraceMs = options.sigkillGraceMs ?? RUNNER_PROCESS_TERM_GRACE_MS
@@ -470,7 +563,7 @@ export const runAgyCliAdapter = async (
           parsed = JSON.parse(trimmed)
         } catch {
           write(
-            `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', event: { type: 'stdout', line: redactCredentials(trimmed).slice(0, 4096) } })}\n`,
+            `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', event: { type: 'stdout', line: redactBoundedPrefix(trimmed, MAX_LOG_LINE_PREVIEW_CHARS).text } })}\n`,
           )
           return
         }
@@ -504,72 +597,89 @@ export const runAgyCliAdapter = async (
               })
             }
           } else if (stepType === 'tool') {
-            const toolName = nonEmptyString(step.tool_name) ?? 'tool'
-            const toolInfo = isRecord(step.tool_info) ? step.tool_info : {}
-            const params = isRecord(toolInfo.parameters) ? toolInfo.parameters : {}
-            const commandTitle = nonEmptyString(params.CommandLine) ?? nonEmptyString(params.Path) ?? toolName
-            const output = asString(toolInfo.output) ?? ''
-            const kind = mapAgyToolKind(toolName)
-            const server =
-              kind === 'mcpToolCall'
-                ? (nonEmptyString(toolInfo.server_name ?? toolInfo.server ?? params.ServerName ?? params.server_name) ??
-                  /^mcp__(.+?)__/.exec(toolName)?.[1] ??
-                  /^mcp_(colab|auto_ontology)(?:_|$)/.exec(toolName)?.[1])
-                : undefined
-            const item = { id: stepId, type: kind, tool: toolName, command: commandTitle, server, arguments: params }
-            const failed =
-              ['FAILED', 'ERROR'].includes(state ?? '') ||
-              toolInfo.is_error === true ||
-              Boolean(toolInfo.error ?? step.error) ||
-              (asNumber(toolInfo.exit_code) ?? 0) !== 0
-            const durationMs =
-              asNumber(step.duration_seconds) !== null
-                ? Math.round((asNumber(step.duration_seconds) ?? 0) * 1000)
-                : undefined
-            if (state === 'ACTIVE' && !startedSteps.has(stepId)) {
-              startedSteps.add(stepId)
-              telemetry?.observe({
-                method: 'item/started',
-                params: {
-                  threadId: conversationId ?? 'agy-session',
-                  turnId,
-                  item,
-                },
-              })
-            } else if ((state === 'DONE' || failed) && !finishedSteps.has(stepId)) {
-              finishedSteps.add(stepId)
-              if (!startedSteps.has(stepId)) {
-                startedSteps.add(stepId)
-                telemetry?.observe({
-                  method: 'item/started',
-                  params: {
-                    threadId: conversationId ?? 'agy-session',
-                    turnId,
-                    item,
-                  },
-                })
+            const alreadyFinished = finishedSteps.has(stepId)
+            if (!alreadyFinished) {
+              const alreadyStarted = startedSteps.has(stepId)
+              const toolInfo = isRecord(step.tool_info) ? step.tool_info : {}
+              const exitCodeField = asNumber(toolInfo.exit_code)
+              const failed =
+                ['FAILED', 'ERROR'].includes(state ?? '') ||
+                toolInfo.is_error === true ||
+                Boolean(toolInfo.error ?? step.error) ||
+                (exitCodeField ?? 0) !== 0
+              const shouldStart = state === 'ACTIVE' && !alreadyStarted
+              const shouldFinish = state === 'DONE' || failed
+              if (shouldStart || shouldFinish) {
+                const toolName = nonEmptyString(step.tool_name) ?? 'tool'
+                const params = isRecord(toolInfo.parameters) ? toolInfo.parameters : {}
+                const commandTitle = nonEmptyString(params.CommandLine) ?? nonEmptyString(params.Path) ?? toolName
+                const kind = mapAgyToolKind(toolName)
+                const server =
+                  kind === 'mcpToolCall'
+                    ? (nonEmptyString(
+                        toolInfo.server_name ?? toolInfo.server ?? params.ServerName ?? params.server_name,
+                      ) ??
+                      /^mcp__(.+?)__/.exec(toolName)?.[1] ??
+                      /^mcp_(colab|auto_ontology)(?:_|$)/.exec(toolName)?.[1])
+                    : undefined
+                const item = {
+                  id: stepId,
+                  type: kind,
+                  tool: toolName,
+                  command: commandTitle,
+                  server,
+                  arguments: params,
+                }
+                if (shouldStart) {
+                  startedSteps.add(stepId)
+                  telemetry?.observe({
+                    method: 'item/started',
+                    params: {
+                      threadId: conversationId ?? 'agy-session',
+                      turnId,
+                      item,
+                    },
+                  })
+                } else {
+                  finishedSteps.add(stepId)
+                  if (!alreadyStarted) {
+                    startedSteps.add(stepId)
+                    telemetry?.observe({
+                      method: 'item/started',
+                      params: {
+                        threadId: conversationId ?? 'agy-session',
+                        turnId,
+                        item,
+                      },
+                    })
+                  }
+                  const durationMs =
+                    asNumber(step.duration_seconds) !== null
+                      ? Math.round((asNumber(step.duration_seconds) ?? 0) * 1000)
+                      : undefined
+                  telemetry?.observe({
+                    method: 'item/completed',
+                    params: {
+                      threadId: conversationId ?? 'agy-session',
+                      turnId,
+                      item: {
+                        ...item,
+                        cwd: nonEmptyString(params.Cwd) ?? adapter.cwd,
+                        exitCode: exitCodeField ?? (failed ? 1 : 0),
+                        toolStatus: exitCodeField === null,
+                        ...(failed
+                          ? {
+                              status: 'failed',
+                              error: toolInfo.error ?? step.error,
+                            }
+                          : {}),
+                        aggregatedOutput: asString(toolInfo.output) ?? '',
+                        ...(durationMs !== undefined ? { durationMs } : {}),
+                      },
+                    },
+                  })
+                }
               }
-              telemetry?.observe({
-                method: 'item/completed',
-                params: {
-                  threadId: conversationId ?? 'agy-session',
-                  turnId,
-                  item: {
-                    ...item,
-                    cwd: nonEmptyString(params.Cwd) ?? adapter.cwd,
-                    exitCode: asNumber(toolInfo.exit_code) ?? (failed ? 1 : 0),
-                    toolStatus: asNumber(toolInfo.exit_code) === null,
-                    ...(failed
-                      ? {
-                          status: 'failed',
-                          error: toolInfo.error ?? step.error,
-                        }
-                      : {}),
-                    aggregatedOutput: output,
-                    ...(durationMs !== undefined ? { durationMs } : {}),
-                  },
-                },
-              })
             }
           } else if (stepType === 'thinking' || stepType === 'agent_thought') {
             telemetry?.observe({
@@ -606,8 +716,13 @@ export const runAgyCliAdapter = async (
           }
           streamState.terminalResult = result
           if (result.status === 'SUCCESS') startReported()
-          if (!responseText && result.response) {
-            appendResponse(result.response)
+          // Prefer the authoritative terminal result.response over earlier commentary deltas
+          // so large multi-step trajectories do not lose the final answer to the 64 KiB cap.
+          if (result.response) {
+            const bounded = redactBoundedPrefix(result.response, MAX_RESULT_RESPONSE_CHARS)
+            responseText = bounded.text
+            responseTruncated = bounded.truncated
+            responseRedacted = true
           }
           const usage = mapAgyUsage(res.usage)
           if (usage) {
@@ -631,10 +746,18 @@ export const runAgyCliAdapter = async (
         const trimmed = line.trim()
         if (trimmed) {
           write(
-            `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', event: { type: 'stderr', line: redactCredentials(trimmed).slice(0, 4096) } })}\n`,
+            `${stringifyRunnerOutput({ ts: now().toISOString(), component: 'agy-cli', event: { type: 'stderr', line: redactBoundedPrefix(trimmed, MAX_LOG_LINE_PREVIEW_CHARS).text } })}\n`,
           )
         }
       }
+
+      const stdoutFramer = createLineFramer(observeStreamLine, {
+        maxLineChars: MAX_NON_JSON_LINE_CHARS,
+        boundNonJsonOnly: true,
+      })
+      const stderrFramer = createLineFramer(observeStderrLine, {
+        maxLineChars: MAX_NON_JSON_LINE_CHARS,
+      })
 
       let interrupted = false
       const childResult = await new Promise<{ code: number; signal: NodeJS.Signals | null }>((resolve, reject) => {
@@ -692,26 +815,15 @@ export const runAgyCliAdapter = async (
         child.stdin?.end(`${JSON.stringify({ event: 'user', message: { content: nextPrompt } })}\n`, 'utf8')
 
         child.stdout?.on('data', (chunk: string) => {
-          stdoutBuffer += chunk
-          let newlineIndex = stdoutBuffer.indexOf('\n')
-          while (newlineIndex !== -1) {
-            const line = stdoutBuffer.slice(0, newlineIndex)
-            stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1)
-            observeStreamLine(line)
-            newlineIndex = stdoutBuffer.indexOf('\n')
-          }
+          stdoutFramer.push(chunk)
         })
 
         child.stderr?.on('data', (chunk: string) => {
-          stderrTail = `${stderrTail}${chunk}`.slice(-MAX_STDERR_CHARS)
-          stderrBuffer += chunk
-          let newlineIndex = stderrBuffer.indexOf('\n')
-          while (newlineIndex !== -1) {
-            const line = stderrBuffer.slice(0, newlineIndex)
-            stderrBuffer = stderrBuffer.slice(newlineIndex + 1)
-            observeStderrLine(line)
-            newlineIndex = stderrBuffer.indexOf('\n')
-          }
+          stderrTail =
+            chunk.length >= MAX_STDERR_CHARS
+              ? chunk.slice(-MAX_STDERR_CHARS)
+              : `${stderrTail}${chunk}`.slice(-MAX_STDERR_CHARS)
+          stderrFramer.push(chunk)
         })
 
         child.on('error', (error) => {
@@ -721,14 +833,8 @@ export const runAgyCliAdapter = async (
 
         child.on('close', (code, signal) => {
           closed = true
-          if (stdoutBuffer.trim()) {
-            observeStreamLine(stdoutBuffer)
-            stdoutBuffer = ''
-          }
-          if (stderrBuffer.trim()) {
-            observeStderrLine(stderrBuffer)
-            stderrBuffer = ''
-          }
+          stdoutFramer.flush()
+          stderrFramer.flush()
           exitResult = { code: code ?? (signal ? 130 : 1), signal }
           if (!killTimer || !signalRunnerProcess(child, 0)) complete()
         })
@@ -811,8 +917,10 @@ ${continuation}`
         exitCode = exitCode || 1
         throw new Error(detail)
       }
-      if (responseTruncated) responseText = responseText.slice(0, responseText.lastIndexOf('\n') + 1)
-      responseText = redactCredentials(responseText)
+      if (!responseRedacted) {
+        if (responseTruncated) responseText = responseText.slice(0, responseText.lastIndexOf('\n') + 1)
+        responseText = redactCredentials(responseText)
+      }
       break
     }
     await telemetry.refreshDiff(options.abortSignal)
@@ -853,7 +961,9 @@ ${continuation}`
       const log = logStream
       logStream = null
       if (log) {
-        await waitWithSignal(new Promise<void>((resolve) => log.end(resolve)), signal)
+        log.stream.end()
+        const logError = await waitWithSignal(log.closed, signal)
+        if (logError) throw logError
       }
 
       outputArtifacts = withDerivedRunnerLogKey(outputArtifacts, Boolean(logPath))
@@ -878,7 +988,7 @@ ${continuation}`
       telemetry?.finish(signal),
       finishArtifacts().catch((artifactError: unknown) => {
         caughtError ??= artifactError
-        const detail = toErrorMessage(artifactError)
+        const detail = runnerErrorMessage(artifactError)
         errorMessage = errorMessage ? `${errorMessage}; ${detail}` : detail
         if (exitCode !== 130) exitCode = 1
       }),
@@ -899,7 +1009,7 @@ ${continuation}`
       ...(adapter.model ? { model: adapter.model } : {}),
       ...(adapter.effort ? { effort: adapter.effort } : {}),
       ...(adapter.cwd !== undefined ? { cwd: adapter.cwd } : {}),
-      ...(responseText
+      ...(responseText || responseTruncated
         ? {
             result: {
               text: responseText.slice(0, AGENT_RUNNER_RESULT_PREVIEW_CHARS),
@@ -920,10 +1030,10 @@ ${continuation}`
     } catch (statusError) {
       if (!caughtError) {
         caughtError = statusError
-        errorMessage = toErrorMessage(statusError)
+        errorMessage = runnerErrorMessage(statusError)
         exitCode = 1
       } else {
-        process.stderr.write(`failed to write agy-cli runner status: ${toErrorMessage(statusError)}\n`)
+        process.stderr.write(`failed to write agy-cli runner status: ${runnerErrorMessage(statusError)}\n`)
       }
     }
   }
