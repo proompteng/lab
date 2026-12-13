@@ -436,6 +436,7 @@ type FileContent struct {
 	Content       []byte                 `protobuf:"bytes,1,opt,name=content,proto3" json:"content,omitempty"`
 	ContentType   string                 `protobuf:"bytes,2,opt,name=content_type,json=contentType,proto3" json:"content_type,omitempty"`
 	Revision      string                 `protobuf:"bytes,3,opt,name=revision,proto3" json:"revision,omitempty"`
+	Download      *DownloadInfo          `protobuf:"bytes,4,opt,name=download,proto3" json:"download,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -489,6 +490,13 @@ func (x *FileContent) GetRevision() string {
 		return x.Revision
 	}
 	return ""
+}
+
+func (x *FileContent) GetDownload() *DownloadInfo {
+	if x != nil {
+		return x.Download
+	}
+	return nil
 }
 
 type FileWrite struct {
@@ -2190,6 +2198,180 @@ func (x *OperationFailure) GetCodexOperationRejected() bool {
 	return false
 }
 
+// Bounded reads for files under /workspace/Downloads. The first range
+// returns an opaque version used to pin subsequent reads to the same file.
+type DownloadRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Offset        uint64                 `protobuf:"varint,1,opt,name=offset,proto3" json:"offset,omitempty"`
+	Length        uint32                 `protobuf:"varint,2,opt,name=length,proto3" json:"length,omitempty"`
+	Version       string                 `protobuf:"bytes,3,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DownloadRange) Reset() {
+	*x = DownloadRange{}
+	mi := &file_proompteng_runtime_guest_v1_nanoagent_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DownloadRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DownloadRange) ProtoMessage() {}
+
+func (x *DownloadRange) ProtoReflect() protoreflect.Message {
+	mi := &file_proompteng_runtime_guest_v1_nanoagent_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DownloadRange.ProtoReflect.Descriptor instead.
+func (*DownloadRange) Descriptor() ([]byte, []int) {
+	return file_proompteng_runtime_guest_v1_nanoagent_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *DownloadRange) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *DownloadRange) GetLength() uint32 {
+	if x != nil {
+		return x.Length
+	}
+	return 0
+}
+
+func (x *DownloadRange) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+type DownloadInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Offset        uint64                 `protobuf:"varint,1,opt,name=offset,proto3" json:"offset,omitempty"`
+	Size          uint64                 `protobuf:"varint,2,opt,name=size,proto3" json:"size,omitempty"`
+	Version       string                 `protobuf:"bytes,3,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DownloadInfo) Reset() {
+	*x = DownloadInfo{}
+	mi := &file_proompteng_runtime_guest_v1_nanoagent_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DownloadInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DownloadInfo) ProtoMessage() {}
+
+func (x *DownloadInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_proompteng_runtime_guest_v1_nanoagent_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DownloadInfo.ProtoReflect.Descriptor instead.
+func (*DownloadInfo) Descriptor() ([]byte, []int) {
+	return file_proompteng_runtime_guest_v1_nanoagent_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *DownloadInfo) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *DownloadInfo) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *DownloadInfo) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+type FileRead struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Download      *DownloadRange         `protobuf:"bytes,2,opt,name=download,proto3" json:"download,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FileRead) Reset() {
+	*x = FileRead{}
+	mi := &file_proompteng_runtime_guest_v1_nanoagent_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FileRead) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FileRead) ProtoMessage() {}
+
+func (x *FileRead) ProtoReflect() protoreflect.Message {
+	mi := &file_proompteng_runtime_guest_v1_nanoagent_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FileRead.ProtoReflect.Descriptor instead.
+func (*FileRead) Descriptor() ([]byte, []int) {
+	return file_proompteng_runtime_guest_v1_nanoagent_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *FileRead) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *FileRead) GetDownload() *DownloadRange {
+	if x != nil {
+		return x.Download
+	}
+	return nil
+}
+
 var File_proompteng_runtime_guest_v1_nanoagent_proto protoreflect.FileDescriptor
 
 const file_proompteng_runtime_guest_v1_nanoagent_proto_rawDesc = "" +
@@ -2219,11 +2401,12 @@ const file_proompteng_runtime_guest_v1_nanoagent_proto_rawDesc = "" +
 	"modifiedAt\"`\n" +
 	"\bFileList\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12@\n" +
-	"\aentries\x18\x02 \x03(\v2&.proompteng.runtime.guest.v1.FileEntryR\aentries\"f\n" +
+	"\aentries\x18\x02 \x03(\v2&.proompteng.runtime.guest.v1.FileEntryR\aentries\"\xad\x01\n" +
 	"\vFileContent\x12\x18\n" +
 	"\acontent\x18\x01 \x01(\fR\acontent\x12!\n" +
 	"\fcontent_type\x18\x02 \x01(\tR\vcontentType\x12\x1a\n" +
-	"\brevision\x18\x03 \x01(\tR\brevision\"f\n" +
+	"\brevision\x18\x03 \x01(\tR\brevision\x12E\n" +
+	"\bdownload\x18\x04 \x01(\v2).proompteng.runtime.guest.v1.DownloadInfoR\bdownload\"f\n" +
 	"\tFileWrite\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x18\n" +
 	"\acontent\x18\x02 \x01(\fR\acontent\x12+\n" +
@@ -2348,15 +2531,26 @@ const file_proompteng_runtime_guest_v1_nanoagent_proto_rawDesc = "" +
 	"\x10OperationFailure\x12)\n" +
 	"\x10current_revision\x18\x02 \x01(\tR\x0fcurrentRevision\x12,\n" +
 	"\x12resource_too_large\x18\x03 \x01(\bR\x10resourceTooLarge\x128\n" +
-	"\x18codex_operation_rejected\x18\x04 \x01(\bR\x16codexOperationRejectedJ\x04\b\x01\x10\x02R\vhttp_status2\xa6\x0e\n" +
+	"\x18codex_operation_rejected\x18\x04 \x01(\bR\x16codexOperationRejectedJ\x04\b\x01\x10\x02R\vhttp_status\"Y\n" +
+	"\rDownloadRange\x12\x16\n" +
+	"\x06offset\x18\x01 \x01(\x04R\x06offset\x12\x16\n" +
+	"\x06length\x18\x02 \x01(\rR\x06length\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\tR\aversion\"T\n" +
+	"\fDownloadInfo\x12\x16\n" +
+	"\x06offset\x18\x01 \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04size\x18\x02 \x01(\x04R\x04size\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\tR\aversion\"f\n" +
+	"\bFileRead\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12F\n" +
+	"\bdownload\x18\x02 \x01(\v2*.proompteng.runtime.guest.v1.DownloadRangeR\bdownload2\xaa\x0e\n" +
 	"\x10NanoagentService\x12U\n" +
 	"\aGetInfo\x12\".proompteng.runtime.guest.v1.Empty\x1a&.proompteng.runtime.guest.v1.GuestInfo\x12U\n" +
 	"\n" +
 	"OpenEditor\x12\".proompteng.runtime.guest.v1.Empty\x1a#.proompteng.runtime.guest.v1.Editor\x12W\n" +
 	"\vOpenBrowser\x12\".proompteng.runtime.guest.v1.Empty\x1a$.proompteng.runtime.guest.v1.Browser\x12U\n" +
 	"\bStatFile\x12!.proompteng.runtime.guest.v1.Path\x1a&.proompteng.runtime.guest.v1.FileEntry\x12U\n" +
-	"\tListFiles\x12!.proompteng.runtime.guest.v1.Path\x1a%.proompteng.runtime.guest.v1.FileList\x12W\n" +
-	"\bReadFile\x12!.proompteng.runtime.guest.v1.Path\x1a(.proompteng.runtime.guest.v1.FileContent\x12a\n" +
+	"\tListFiles\x12!.proompteng.runtime.guest.v1.Path\x1a%.proompteng.runtime.guest.v1.FileList\x12[\n" +
+	"\bReadFile\x12%.proompteng.runtime.guest.v1.FileRead\x1a(.proompteng.runtime.guest.v1.FileContent\x12a\n" +
 	"\tWriteFile\x12&.proompteng.runtime.guest.v1.FileWrite\x1a,.proompteng.runtime.guest.v1.FileWriteResult\x12\\\n" +
 	"\x0fCreateDirectory\x12!.proompteng.runtime.guest.v1.Path\x1a&.proompteng.runtime.guest.v1.FileEntry\x12Y\n" +
 	"\bMoveFile\x12%.proompteng.runtime.guest.v1.FileMove\x1a&.proompteng.runtime.guest.v1.FileEntry\x12Y\n" +
@@ -2386,7 +2580,7 @@ func file_proompteng_runtime_guest_v1_nanoagent_proto_rawDescGZIP() []byte {
 	return file_proompteng_runtime_guest_v1_nanoagent_proto_rawDescData
 }
 
-var file_proompteng_runtime_guest_v1_nanoagent_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
+var file_proompteng_runtime_guest_v1_nanoagent_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
 var file_proompteng_runtime_guest_v1_nanoagent_proto_goTypes = []any{
 	(*Empty)(nil),            // 0: proompteng.runtime.guest.v1.Empty
 	(*GuestInfo)(nil),        // 1: proompteng.runtime.guest.v1.GuestInfo
@@ -2423,65 +2617,70 @@ var file_proompteng_runtime_guest_v1_nanoagent_proto_goTypes = []any{
 	(*CodexWatch)(nil),       // 32: proompteng.runtime.guest.v1.CodexWatch
 	(*CodexEvent)(nil),       // 33: proompteng.runtime.guest.v1.CodexEvent
 	(*OperationFailure)(nil), // 34: proompteng.runtime.guest.v1.OperationFailure
+	(*DownloadRange)(nil),    // 35: proompteng.runtime.guest.v1.DownloadRange
+	(*DownloadInfo)(nil),     // 36: proompteng.runtime.guest.v1.DownloadInfo
+	(*FileRead)(nil),         // 37: proompteng.runtime.guest.v1.FileRead
 }
 var file_proompteng_runtime_guest_v1_nanoagent_proto_depIdxs = []int32{
 	2,  // 0: proompteng.runtime.guest.v1.GuestInfo.codex_activity:type_name -> proompteng.runtime.guest.v1.CodexActivity
 	6,  // 1: proompteng.runtime.guest.v1.FileList.entries:type_name -> proompteng.runtime.guest.v1.FileEntry
-	6,  // 2: proompteng.runtime.guest.v1.FileSearchResult.entries:type_name -> proompteng.runtime.guest.v1.FileEntry
-	6,  // 3: proompteng.runtime.guest.v1.FileEvent.entry:type_name -> proompteng.runtime.guest.v1.FileEntry
-	18, // 4: proompteng.runtime.guest.v1.TerminalCreated.session:type_name -> proompteng.runtime.guest.v1.TerminalSession
-	18, // 5: proompteng.runtime.guest.v1.TerminalList.sessions:type_name -> proompteng.runtime.guest.v1.TerminalSession
-	22, // 6: proompteng.runtime.guest.v1.TerminalInput.attach:type_name -> proompteng.runtime.guest.v1.TerminalAttach
-	23, // 7: proompteng.runtime.guest.v1.TerminalInput.resize:type_name -> proompteng.runtime.guest.v1.TerminalResize
-	0,  // 8: proompteng.runtime.guest.v1.TerminalInput.ping:type_name -> proompteng.runtime.guest.v1.Empty
-	0,  // 9: proompteng.runtime.guest.v1.TerminalInput.terminate:type_name -> proompteng.runtime.guest.v1.Empty
-	25, // 10: proompteng.runtime.guest.v1.TerminalOutput.ready:type_name -> proompteng.runtime.guest.v1.TerminalReady
-	26, // 11: proompteng.runtime.guest.v1.TerminalOutput.reset:type_name -> proompteng.runtime.guest.v1.TerminalReset
-	27, // 12: proompteng.runtime.guest.v1.TerminalOutput.output:type_name -> proompteng.runtime.guest.v1.TerminalData
-	0,  // 13: proompteng.runtime.guest.v1.TerminalOutput.pong:type_name -> proompteng.runtime.guest.v1.Empty
-	0,  // 14: proompteng.runtime.guest.v1.NanoagentService.GetInfo:input_type -> proompteng.runtime.guest.v1.Empty
-	0,  // 15: proompteng.runtime.guest.v1.NanoagentService.OpenEditor:input_type -> proompteng.runtime.guest.v1.Empty
-	0,  // 16: proompteng.runtime.guest.v1.NanoagentService.OpenBrowser:input_type -> proompteng.runtime.guest.v1.Empty
-	5,  // 17: proompteng.runtime.guest.v1.NanoagentService.StatFile:input_type -> proompteng.runtime.guest.v1.Path
-	5,  // 18: proompteng.runtime.guest.v1.NanoagentService.ListFiles:input_type -> proompteng.runtime.guest.v1.Path
-	5,  // 19: proompteng.runtime.guest.v1.NanoagentService.ReadFile:input_type -> proompteng.runtime.guest.v1.Path
-	9,  // 20: proompteng.runtime.guest.v1.NanoagentService.WriteFile:input_type -> proompteng.runtime.guest.v1.FileWrite
-	5,  // 21: proompteng.runtime.guest.v1.NanoagentService.CreateDirectory:input_type -> proompteng.runtime.guest.v1.Path
-	11, // 22: proompteng.runtime.guest.v1.NanoagentService.MoveFile:input_type -> proompteng.runtime.guest.v1.FileMove
-	12, // 23: proompteng.runtime.guest.v1.NanoagentService.DeleteFile:input_type -> proompteng.runtime.guest.v1.FileDelete
-	13, // 24: proompteng.runtime.guest.v1.NanoagentService.SearchFiles:input_type -> proompteng.runtime.guest.v1.FileSearch
-	15, // 25: proompteng.runtime.guest.v1.NanoagentService.WatchFiles:input_type -> proompteng.runtime.guest.v1.FileWatch
-	17, // 26: proompteng.runtime.guest.v1.NanoagentService.CreateTerminal:input_type -> proompteng.runtime.guest.v1.TerminalCreate
-	0,  // 27: proompteng.runtime.guest.v1.NanoagentService.ListTerminals:input_type -> proompteng.runtime.guest.v1.Empty
-	21, // 28: proompteng.runtime.guest.v1.NanoagentService.TerminateTerminal:input_type -> proompteng.runtime.guest.v1.TerminalID
-	24, // 29: proompteng.runtime.guest.v1.NanoagentService.AttachTerminal:input_type -> proompteng.runtime.guest.v1.TerminalInput
-	29, // 30: proompteng.runtime.guest.v1.NanoagentService.CodexCall:input_type -> proompteng.runtime.guest.v1.CodexRequest
-	0,  // 31: proompteng.runtime.guest.v1.NanoagentService.CodexLogin:input_type -> proompteng.runtime.guest.v1.Empty
-	32, // 32: proompteng.runtime.guest.v1.NanoagentService.WatchCodexEvents:input_type -> proompteng.runtime.guest.v1.CodexWatch
-	1,  // 33: proompteng.runtime.guest.v1.NanoagentService.GetInfo:output_type -> proompteng.runtime.guest.v1.GuestInfo
-	3,  // 34: proompteng.runtime.guest.v1.NanoagentService.OpenEditor:output_type -> proompteng.runtime.guest.v1.Editor
-	4,  // 35: proompteng.runtime.guest.v1.NanoagentService.OpenBrowser:output_type -> proompteng.runtime.guest.v1.Browser
-	6,  // 36: proompteng.runtime.guest.v1.NanoagentService.StatFile:output_type -> proompteng.runtime.guest.v1.FileEntry
-	7,  // 37: proompteng.runtime.guest.v1.NanoagentService.ListFiles:output_type -> proompteng.runtime.guest.v1.FileList
-	8,  // 38: proompteng.runtime.guest.v1.NanoagentService.ReadFile:output_type -> proompteng.runtime.guest.v1.FileContent
-	10, // 39: proompteng.runtime.guest.v1.NanoagentService.WriteFile:output_type -> proompteng.runtime.guest.v1.FileWriteResult
-	6,  // 40: proompteng.runtime.guest.v1.NanoagentService.CreateDirectory:output_type -> proompteng.runtime.guest.v1.FileEntry
-	6,  // 41: proompteng.runtime.guest.v1.NanoagentService.MoveFile:output_type -> proompteng.runtime.guest.v1.FileEntry
-	0,  // 42: proompteng.runtime.guest.v1.NanoagentService.DeleteFile:output_type -> proompteng.runtime.guest.v1.Empty
-	14, // 43: proompteng.runtime.guest.v1.NanoagentService.SearchFiles:output_type -> proompteng.runtime.guest.v1.FileSearchResult
-	16, // 44: proompteng.runtime.guest.v1.NanoagentService.WatchFiles:output_type -> proompteng.runtime.guest.v1.FileEvent
-	19, // 45: proompteng.runtime.guest.v1.NanoagentService.CreateTerminal:output_type -> proompteng.runtime.guest.v1.TerminalCreated
-	20, // 46: proompteng.runtime.guest.v1.NanoagentService.ListTerminals:output_type -> proompteng.runtime.guest.v1.TerminalList
-	0,  // 47: proompteng.runtime.guest.v1.NanoagentService.TerminateTerminal:output_type -> proompteng.runtime.guest.v1.Empty
-	28, // 48: proompteng.runtime.guest.v1.NanoagentService.AttachTerminal:output_type -> proompteng.runtime.guest.v1.TerminalOutput
-	30, // 49: proompteng.runtime.guest.v1.NanoagentService.CodexCall:output_type -> proompteng.runtime.guest.v1.CodexResult
-	31, // 50: proompteng.runtime.guest.v1.NanoagentService.CodexLogin:output_type -> proompteng.runtime.guest.v1.CodexLoginState
-	33, // 51: proompteng.runtime.guest.v1.NanoagentService.WatchCodexEvents:output_type -> proompteng.runtime.guest.v1.CodexEvent
-	33, // [33:52] is the sub-list for method output_type
-	14, // [14:33] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	36, // 2: proompteng.runtime.guest.v1.FileContent.download:type_name -> proompteng.runtime.guest.v1.DownloadInfo
+	6,  // 3: proompteng.runtime.guest.v1.FileSearchResult.entries:type_name -> proompteng.runtime.guest.v1.FileEntry
+	6,  // 4: proompteng.runtime.guest.v1.FileEvent.entry:type_name -> proompteng.runtime.guest.v1.FileEntry
+	18, // 5: proompteng.runtime.guest.v1.TerminalCreated.session:type_name -> proompteng.runtime.guest.v1.TerminalSession
+	18, // 6: proompteng.runtime.guest.v1.TerminalList.sessions:type_name -> proompteng.runtime.guest.v1.TerminalSession
+	22, // 7: proompteng.runtime.guest.v1.TerminalInput.attach:type_name -> proompteng.runtime.guest.v1.TerminalAttach
+	23, // 8: proompteng.runtime.guest.v1.TerminalInput.resize:type_name -> proompteng.runtime.guest.v1.TerminalResize
+	0,  // 9: proompteng.runtime.guest.v1.TerminalInput.ping:type_name -> proompteng.runtime.guest.v1.Empty
+	0,  // 10: proompteng.runtime.guest.v1.TerminalInput.terminate:type_name -> proompteng.runtime.guest.v1.Empty
+	25, // 11: proompteng.runtime.guest.v1.TerminalOutput.ready:type_name -> proompteng.runtime.guest.v1.TerminalReady
+	26, // 12: proompteng.runtime.guest.v1.TerminalOutput.reset:type_name -> proompteng.runtime.guest.v1.TerminalReset
+	27, // 13: proompteng.runtime.guest.v1.TerminalOutput.output:type_name -> proompteng.runtime.guest.v1.TerminalData
+	0,  // 14: proompteng.runtime.guest.v1.TerminalOutput.pong:type_name -> proompteng.runtime.guest.v1.Empty
+	35, // 15: proompteng.runtime.guest.v1.FileRead.download:type_name -> proompteng.runtime.guest.v1.DownloadRange
+	0,  // 16: proompteng.runtime.guest.v1.NanoagentService.GetInfo:input_type -> proompteng.runtime.guest.v1.Empty
+	0,  // 17: proompteng.runtime.guest.v1.NanoagentService.OpenEditor:input_type -> proompteng.runtime.guest.v1.Empty
+	0,  // 18: proompteng.runtime.guest.v1.NanoagentService.OpenBrowser:input_type -> proompteng.runtime.guest.v1.Empty
+	5,  // 19: proompteng.runtime.guest.v1.NanoagentService.StatFile:input_type -> proompteng.runtime.guest.v1.Path
+	5,  // 20: proompteng.runtime.guest.v1.NanoagentService.ListFiles:input_type -> proompteng.runtime.guest.v1.Path
+	37, // 21: proompteng.runtime.guest.v1.NanoagentService.ReadFile:input_type -> proompteng.runtime.guest.v1.FileRead
+	9,  // 22: proompteng.runtime.guest.v1.NanoagentService.WriteFile:input_type -> proompteng.runtime.guest.v1.FileWrite
+	5,  // 23: proompteng.runtime.guest.v1.NanoagentService.CreateDirectory:input_type -> proompteng.runtime.guest.v1.Path
+	11, // 24: proompteng.runtime.guest.v1.NanoagentService.MoveFile:input_type -> proompteng.runtime.guest.v1.FileMove
+	12, // 25: proompteng.runtime.guest.v1.NanoagentService.DeleteFile:input_type -> proompteng.runtime.guest.v1.FileDelete
+	13, // 26: proompteng.runtime.guest.v1.NanoagentService.SearchFiles:input_type -> proompteng.runtime.guest.v1.FileSearch
+	15, // 27: proompteng.runtime.guest.v1.NanoagentService.WatchFiles:input_type -> proompteng.runtime.guest.v1.FileWatch
+	17, // 28: proompteng.runtime.guest.v1.NanoagentService.CreateTerminal:input_type -> proompteng.runtime.guest.v1.TerminalCreate
+	0,  // 29: proompteng.runtime.guest.v1.NanoagentService.ListTerminals:input_type -> proompteng.runtime.guest.v1.Empty
+	21, // 30: proompteng.runtime.guest.v1.NanoagentService.TerminateTerminal:input_type -> proompteng.runtime.guest.v1.TerminalID
+	24, // 31: proompteng.runtime.guest.v1.NanoagentService.AttachTerminal:input_type -> proompteng.runtime.guest.v1.TerminalInput
+	29, // 32: proompteng.runtime.guest.v1.NanoagentService.CodexCall:input_type -> proompteng.runtime.guest.v1.CodexRequest
+	0,  // 33: proompteng.runtime.guest.v1.NanoagentService.CodexLogin:input_type -> proompteng.runtime.guest.v1.Empty
+	32, // 34: proompteng.runtime.guest.v1.NanoagentService.WatchCodexEvents:input_type -> proompteng.runtime.guest.v1.CodexWatch
+	1,  // 35: proompteng.runtime.guest.v1.NanoagentService.GetInfo:output_type -> proompteng.runtime.guest.v1.GuestInfo
+	3,  // 36: proompteng.runtime.guest.v1.NanoagentService.OpenEditor:output_type -> proompteng.runtime.guest.v1.Editor
+	4,  // 37: proompteng.runtime.guest.v1.NanoagentService.OpenBrowser:output_type -> proompteng.runtime.guest.v1.Browser
+	6,  // 38: proompteng.runtime.guest.v1.NanoagentService.StatFile:output_type -> proompteng.runtime.guest.v1.FileEntry
+	7,  // 39: proompteng.runtime.guest.v1.NanoagentService.ListFiles:output_type -> proompteng.runtime.guest.v1.FileList
+	8,  // 40: proompteng.runtime.guest.v1.NanoagentService.ReadFile:output_type -> proompteng.runtime.guest.v1.FileContent
+	10, // 41: proompteng.runtime.guest.v1.NanoagentService.WriteFile:output_type -> proompteng.runtime.guest.v1.FileWriteResult
+	6,  // 42: proompteng.runtime.guest.v1.NanoagentService.CreateDirectory:output_type -> proompteng.runtime.guest.v1.FileEntry
+	6,  // 43: proompteng.runtime.guest.v1.NanoagentService.MoveFile:output_type -> proompteng.runtime.guest.v1.FileEntry
+	0,  // 44: proompteng.runtime.guest.v1.NanoagentService.DeleteFile:output_type -> proompteng.runtime.guest.v1.Empty
+	14, // 45: proompteng.runtime.guest.v1.NanoagentService.SearchFiles:output_type -> proompteng.runtime.guest.v1.FileSearchResult
+	16, // 46: proompteng.runtime.guest.v1.NanoagentService.WatchFiles:output_type -> proompteng.runtime.guest.v1.FileEvent
+	19, // 47: proompteng.runtime.guest.v1.NanoagentService.CreateTerminal:output_type -> proompteng.runtime.guest.v1.TerminalCreated
+	20, // 48: proompteng.runtime.guest.v1.NanoagentService.ListTerminals:output_type -> proompteng.runtime.guest.v1.TerminalList
+	0,  // 49: proompteng.runtime.guest.v1.NanoagentService.TerminateTerminal:output_type -> proompteng.runtime.guest.v1.Empty
+	28, // 50: proompteng.runtime.guest.v1.NanoagentService.AttachTerminal:output_type -> proompteng.runtime.guest.v1.TerminalOutput
+	30, // 51: proompteng.runtime.guest.v1.NanoagentService.CodexCall:output_type -> proompteng.runtime.guest.v1.CodexResult
+	31, // 52: proompteng.runtime.guest.v1.NanoagentService.CodexLogin:output_type -> proompteng.runtime.guest.v1.CodexLoginState
+	33, // 53: proompteng.runtime.guest.v1.NanoagentService.WatchCodexEvents:output_type -> proompteng.runtime.guest.v1.CodexEvent
+	35, // [35:54] is the sub-list for method output_type
+	16, // [16:35] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_proompteng_runtime_guest_v1_nanoagent_proto_init() }
@@ -2512,7 +2711,7 @@ func file_proompteng_runtime_guest_v1_nanoagent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proompteng_runtime_guest_v1_nanoagent_proto_rawDesc), len(file_proompteng_runtime_guest_v1_nanoagent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   35,
+			NumMessages:   38,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

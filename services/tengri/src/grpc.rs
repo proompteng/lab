@@ -544,13 +544,47 @@ impl MicroVmControlPlane for ControlPlane {
     ) -> Result<Response<ReadFileResponse>, Status> {
         let principal = self.authorize(&request, "ReadFile").await?;
         let request = request.into_inner();
-        let result = self
+        let guest = self
             .guest(&principal, &request.agent_id, &request.path)
-            .await?
+            .await?;
+        if let Some(range) = request.download {
+            if !request.path.starts_with("/workspace/Downloads/")
+                || range.length == 0
+                || range.length > (4 << 20)
+                || (!range.version.is_empty() && !crate::guest::is_file_revision(&range.version))
+            {
+                return Err(Status::invalid_argument("invalid download range"));
+            }
+            let chunk = guest
+                .rpc
+                .download(
+                    &request.path,
+                    crate::guest::rpc::proto::DownloadRange {
+                        offset: range.offset,
+                        length: range.length,
+                        version: range.version,
+                    },
+                )
+                .await
+                .map_err(map_guest_error)?;
+            return Ok(Response::new(ReadFileResponse {
+                path: request.path,
+                content: chunk.content,
+                content_type: chunk.content_type,
+                revision: chunk.revision,
+                download: chunk.download.map(|info| proto::DownloadInfo {
+                    offset: info.offset,
+                    size: info.size,
+                    version: info.version,
+                }),
+            }));
+        }
+        let result = guest
             .read_file(&request.path)
             .await
             .map_err(map_guest_error)?;
         Ok(Response::new(ReadFileResponse {
+            download: None,
             path: result.path,
             content: result.content,
             content_type: result.content_type,

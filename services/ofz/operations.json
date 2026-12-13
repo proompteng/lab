@@ -900,6 +900,11 @@
   },
   {
     "surface": "bff_http",
+    "operation": "GET /api/tengri/artifacts",
+    "action": "ACTION_FILES_OBSERVE"
+  },
+  {
+    "surface": "bff_http",
     "operation": "GET /api/tengri/files/events",
     "action": "ACTION_FILES_OBSERVE"
   },
