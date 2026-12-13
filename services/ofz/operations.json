@@ -1272,6 +1272,12 @@
   },
   {
     "surface": "ofz_platform",
+    "operation": "GetPlatformExecutionResult",
+    "action": "ACTION_POLICY_CHECK",
+    "dispatch": "Registered service, scoped platform policy, current authority, integrity-checked retention store and durable audit"
+  },
+  {
+    "surface": "ofz_platform",
     "operation": "ReadPolicyRelationships",
     "action": "ACTION_POLICY_READ",
     "dispatch": "Registered platform administrator service, active human administrator session, fully consistent resource relationships and durable audit"
@@ -1335,6 +1341,12 @@
     "operation": "GetExecution",
     "action": "ACTION_POLICY_CHECK",
     "dispatch": "Registered client; Execute normalizes adapter resources and obtains fresh Ofz platform authorization"
+  },
+  {
+    "surface": "relay",
+    "operation": "GetExecutionResult",
+    "action": "ACTION_POLICY_CHECK",
+    "dispatch": "Registered client; verifies fresh Ofz platform authorization, opaque result reference scope, retention and digest"
   },
   {
     "surface": "platform_http",

@@ -202,6 +202,21 @@ pub async fn evaluate(
     onboarding::verify(database).await?;
     let workspace = super::workspaces::resource_workspace_id(&request.resources)?;
     let registry = registry::configured()?;
+    let reconciliation_action = if request.reconciliation_action.is_empty() {
+        None
+    } else {
+        if !registry.has_role(peer, "relay.executor") {
+            return Err(Status::permission_denied(
+                "reconciliation authorization requires Relay",
+            ));
+        }
+        if request.reconciliation_action.len() > 128
+            || request.reconciliation_action == request.action
+        {
+            return Err(Status::invalid_argument("invalid reconciliation action"));
+        }
+        Some(request.reconciliation_action.as_str())
+    };
     let subject = request
         .subject
         .as_ref()
@@ -247,6 +262,9 @@ pub async fn evaluate(
             let id = policy::workload_object_id(identity);
             for resource in &request.resources {
                 checks.extend(resource_checks(resource, &request.action, "workload", &id)?);
+                if let Some(extra) = reconciliation_action {
+                    checks.extend(resource_checks(resource, extra, "workload", &id)?);
+                }
             }
         }
         platform_subject::Identity::Human(session) => {
@@ -273,6 +291,14 @@ pub async fn evaluate(
                     "human",
                     &session.human_id,
                 )?);
+                if let Some(extra) = reconciliation_action {
+                    checks.extend(resource_checks(
+                        resource,
+                        extra,
+                        "human",
+                        &session.human_id,
+                    )?);
+                }
             }
         }
         platform_subject::Identity::Delegation(proof) => {
@@ -309,6 +335,7 @@ pub async fn evaluate(
             let resources: Vec<proto::PlatformResource> = store::decode(row.get(6))?;
             let binding: Option<proto::PlatformBinding> = store::decode(row.get(7))?;
             if !actions.contains(&request.action)
+                || reconciliation_action.is_some_and(|extra| !actions.iter().any(|a| a == extra))
                 || binding != request.binding
                 || request.resources.iter().any(|resource| {
                     !resources.iter().any(|scope| {
@@ -370,6 +397,9 @@ pub async fn evaluate(
                     "human",
                     &issuer,
                 )?);
+                if let Some(extra) = reconciliation_action {
+                    checks.extend(resource_checks(resource, extra, "human", &issuer)?);
+                }
             }
         }
     }
@@ -405,16 +435,30 @@ pub async fn check(
         request.audit_receipt_id.is_empty(),
     )
     .await?;
-    let target = serde_json::to_string(&(
-        &request.action,
-        &request.resources,
-        &request.request_hash,
-        &request.binding,
-        request
-            .subject
-            .as_ref()
-            .map(|subject| &subject.client_service),
-    ))
+    let target = if request.reconciliation_action.is_empty() {
+        serde_json::to_string(&(
+            &request.action,
+            &request.resources,
+            &request.request_hash,
+            &request.binding,
+            request
+                .subject
+                .as_ref()
+                .map(|subject| &subject.client_service),
+        ))
+    } else {
+        serde_json::to_string(&(
+            &request.action,
+            &request.reconciliation_action,
+            &request.resources,
+            &request.request_hash,
+            &request.binding,
+            request
+                .subject
+                .as_ref()
+                .map(|subject| &subject.client_service),
+        ))
+    }
     .map_err(|_| Status::invalid_argument("invalid platform audit binding"))?;
     let mut receipt = store::receipt(
         &initial.context,
