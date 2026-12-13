@@ -135,7 +135,7 @@ describe('runner log summary', () => {
 
   it('parses agy-cli runner telemetry logs and status.json without blank fields', () => {
     const commentary = 'Inspecting repository files before editing.'
-    const finalBody = `Implemented Google run dispatch. ${'All agentctl unit checks passed. '.repeat(8)}Opened https://github.com/proompteng/lab/pull/401.`
+    const finalBody = `Implemented agy-ultra run dispatch. ${'All agentctl unit checks passed. '.repeat(8)}Opened https://github.com/proompteng/lab/pull/401.`
     const combined = `${commentary}${finalBody}`
     const usage = {
       inputTokens: 1200,
@@ -189,7 +189,7 @@ describe('runner log summary', () => {
     ].join('\n')
 
     const agyStatus = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       binary: '/usr/local/bin/agy',
       exitCode: 0,
@@ -321,7 +321,7 @@ describe('runner log summary', () => {
 
   it('handles failed agy-cli runs safely without throwing or leaking error payloads', () => {
     const failedStatus = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       exitCode: 1,
       status: 'failed',
@@ -364,7 +364,7 @@ describe('runner log summary', () => {
       },
     })
     const status = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       status: 'succeeded',
       result: {
@@ -400,7 +400,7 @@ describe('runner log summary', () => {
       }),
     ].join('\n')
     const status = {
-      provider: 'google',
+      provider: 'agy-ultra',
       adapter: 'agy-cli',
       status: 'succeeded',
       result: {
