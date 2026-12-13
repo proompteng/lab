@@ -1,0 +1,51 @@
+"""W19-4 pre-registered intraday tail/level price-absorption study (development-only)."""
+
+from .analytics import (
+    evaluate_capacity,
+    evaluate_paired_blend,
+    evaluate_rejection_criteria,
+    evaluate_spy_beta,
+    summarize_arm_returns,
+)
+from .engine import (
+    ArmConfig,
+    CausalFeatures,
+    ReplayResult,
+    TradeRecord,
+    W14Panel,
+    build_arm_configs,
+    compute_causal_rolling_features,
+    generate_absorption_signals,
+    load_w10_baseline,
+    load_w14_panel,
+    load_w16_etf_panel,
+    replay_portfolio,
+    replay_sameslot_controls,
+    verify_authorized_inputs,
+    verify_causality_perturbation,
+    verify_w14_w16_etf_parity,
+)
+
+__all__ = [
+    "ArmConfig",
+    "CausalFeatures",
+    "ReplayResult",
+    "TradeRecord",
+    "W14Panel",
+    "build_arm_configs",
+    "compute_causal_rolling_features",
+    "evaluate_capacity",
+    "evaluate_paired_blend",
+    "evaluate_rejection_criteria",
+    "evaluate_spy_beta",
+    "generate_absorption_signals",
+    "load_w10_baseline",
+    "load_w14_panel",
+    "load_w16_etf_panel",
+    "replay_portfolio",
+    "replay_sameslot_controls",
+    "summarize_arm_returns",
+    "verify_authorized_inputs",
+    "verify_causality_perturbation",
+    "verify_w14_w16_etf_parity",
+]
