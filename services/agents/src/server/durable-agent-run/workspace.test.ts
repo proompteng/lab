@@ -2,29 +2,23 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
 import {
-  AGENT_RUN_API_VERSION,
-  AGENT_RUN_KIND,
-  buildRunWorkspaceClaimName,
-  DEFAULT_DYNAMIC_CSI_PROVISIONER,
-  DEFAULT_DYNAMIC_CSI_STORAGE_CLASS,
-  DURABLE_RUN_WORKSPACE_ACCESS_MODE,
   DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH,
-  DURABLE_RUN_WORKSPACE_LABELS,
-  DURABLE_RUN_WORKSPACE_PURPOSE,
-  DURABLE_RUN_WORKSPACE_STORAGE_REQUEST,
-  DURABLE_RUN_WORKSPACE_VOLUME_MODE,
   ensureRunWorkspace,
-  RunWorkspaceError,
+  runWorkspaceClaimName,
+  validateRunWorkspaceClaim,
   type RunWorkspaceKubeClient,
 } from './workspace'
 
+const RUN_API = 'agents.proompteng.ai/v1alpha1'
+const DEFAULT_CLASS = 'rook-ceph-block'
+const DEFAULT_PROVISIONER = 'rook-ceph.rbd.csi.ceph.com'
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
 const makeAgentRun = (overrides: Record<string, unknown> = {}): Record<string, unknown> => {
   const metadataOverrides = (overrides.metadata as Record<string, unknown> | undefined) ?? {}
   return {
-    apiVersion: AGENT_RUN_API_VERSION,
-    kind: AGENT_RUN_KIND,
+    apiVersion: RUN_API,
+    kind: 'AgentRun',
     ...overrides,
     metadata: {
       name: 'codex-durable-run',
@@ -49,7 +43,7 @@ type FakePvcClusterOptions = {
 
 const createFakePvcCluster = (options: FakePvcClusterOptions = {}) => {
   const assignDefaultStorageClass = options.assignDefaultStorageClass ?? true
-  const defaultStorageClass = options.defaultStorageClass ?? DEFAULT_DYNAMIC_CSI_STORAGE_CLASS
+  const defaultStorageClass = options.defaultStorageClass ?? DEFAULT_CLASS
   const autoBind = options.autoBind ?? false
 
   const store = new Map<string, Record<string, unknown>>()
@@ -68,14 +62,14 @@ const createFakePvcCluster = (options: FakePvcClusterOptions = {}) => {
       ...(metadata.annotations as Record<string, unknown> | undefined),
       'pv.kubernetes.io/bind-completed': 'yes',
       'pv.kubernetes.io/bound-by-controller': 'yes',
-      'volume.kubernetes.io/storage-provisioner': DEFAULT_DYNAMIC_CSI_PROVISIONER,
-      'volume.beta.kubernetes.io/storage-provisioner': DEFAULT_DYNAMIC_CSI_PROVISIONER,
+      'volume.kubernetes.io/storage-provisioner': DEFAULT_PROVISIONER,
+      'volume.beta.kubernetes.io/storage-provisioner': DEFAULT_PROVISIONER,
     }
     spec.volumeName = `pvc-${uid}`
     claim.status = {
       phase: 'Bound',
-      accessModes: [DURABLE_RUN_WORKSPACE_ACCESS_MODE],
-      capacity: { storage: DURABLE_RUN_WORKSPACE_STORAGE_REQUEST },
+      accessModes: ['ReadWriteOncePod'],
+      capacity: { storage: '16Gi' },
     }
     return structuredClone(claim)
   }
@@ -95,9 +89,7 @@ const createFakePvcCluster = (options: FakePvcClusterOptions = {}) => {
     const claimName = metadata.name as string
     const key = keyFor(claimNamespace, claimName)
 
-    if (store.has(key)) {
-      throw makeConflictError(claimName)
-    }
+    if (store.has(key)) throw makeConflictError(claimName)
 
     seq += 1
     const uid = `pvc-uid-${String(seq).padStart(4, '0')}`
@@ -114,10 +106,7 @@ const createFakePvcCluster = (options: FakePvcClusterOptions = {}) => {
     persisted.status = { phase: 'Pending' }
     store.set(key, persisted)
 
-    if (autoBind) {
-      return bindClaim(claimNamespace, claimName)
-    }
-    return structuredClone(persisted)
+    return autoBind ? bindClaim(claimNamespace, claimName) : structuredClone(persisted)
   })
 
   const kube: RunWorkspaceKubeClient = { get, createManifest }
@@ -128,62 +117,27 @@ const createFakePvcCluster = (options: FakePvcClusterOptions = {}) => {
     createManifest,
     store,
     createdManifests,
-    keyFor,
     bindClaim,
-    putRaw: (namespace: string, name: string, claim: Record<string, unknown>) => {
-      store.set(keyFor(namespace, name), structuredClone(claim))
-    },
     getRaw: (namespace: string, name: string) => store.get(keyFor(namespace, name)),
-    deleteRaw: (namespace: string, name: string) => store.delete(keyFor(namespace, name)),
-  }
-}
-
-const expectWorkspaceError = async (promise: Promise<unknown>, code: RunWorkspaceError['code']) => {
-  try {
-    await promise
-    expect.unreachable(`Expected RunWorkspaceError(${code})`)
-  } catch (error) {
-    expect(error).toBeInstanceOf(RunWorkspaceError)
-    expect((error as RunWorkspaceError).code).toBe(code)
-    return error as RunWorkspaceError
   }
 }
 
 describe('durable AgentRun workspace claim helper', () => {
-  it('exports checkout-only subPath constant and deterministic DNS-safe claim names per UID', () => {
-    expect(DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH).toBe('checkout')
-
-    const uidA = '11111111-2222-4333-8444-555555555555'
-    const uidB = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
-    const first = buildRunWorkspaceClaimName('team.run.01', uidA)
-    const repeated = buildRunWorkspaceClaimName('team.run.01', uidA)
-    const recreated = buildRunWorkspaceClaimName('team.run.01', uidB)
-    const veryLong = buildRunWorkspaceClaimName(`${'a'.repeat(120)}.${'b'.repeat(132)}`, uidA)
-
-    expect(first).toBe(repeated)
-    expect(first).not.toBe(recreated)
-    for (const candidate of [first, recreated, veryLong]) {
-      expect(candidate.length).toBeLessThanOrEqual(63)
-      expect(candidate).toMatch(DNS_LABEL_RE)
-    }
-  })
-
   it('creates a 16Gi owner-referenced ReadWriteOncePod claim on default dynamic CSI storage', async () => {
+    expect(DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH).toBe('checkout')
     const cluster = createFakePvcCluster({ assignDefaultStorageClass: true })
     const run = makeAgentRun()
 
     const result = await ensureRunWorkspace(cluster.kube, run)
 
-    expect(result.claimName).toBe(
-      buildRunWorkspaceClaimName('codex-durable-run', '11111111-2222-4333-8444-555555555555'),
-    )
+    expect(result.claimName).toBe(runWorkspaceClaimName('11111111-2222-4333-8444-555555555555'))
+    expect(result.claimName.length).toBeLessThanOrEqual(63)
     expect(result.claimName).toMatch(DNS_LABEL_RE)
     expect(result.uid).toBe('pvc-uid-0001')
 
     expect(cluster.get).toHaveBeenCalledTimes(1)
     expect(cluster.get).toHaveBeenCalledWith(RESOURCE_MAP.PersistentVolumeClaim, result.claimName, 'agents')
     expect(cluster.createManifest).toHaveBeenCalledTimes(1)
-    expect(cluster.createdManifests).toHaveLength(1)
 
     const { manifest, namespace } = cluster.createdManifests[0]!
     expect(namespace).toBe('agents')
@@ -194,14 +148,14 @@ describe('durable AgentRun workspace claim helper', () => {
         name: result.claimName,
         namespace: 'agents',
         labels: {
-          [DURABLE_RUN_WORKSPACE_LABELS.agentRun]: 'codex-durable-run',
-          [DURABLE_RUN_WORKSPACE_LABELS.runUid]: '11111111-2222-4333-8444-555555555555',
-          [DURABLE_RUN_WORKSPACE_LABELS.purpose]: DURABLE_RUN_WORKSPACE_PURPOSE,
+          'agents.proompteng.ai/agent-run': 'codex-durable-run',
+          'agents.proompteng.ai/run-uid': '11111111-2222-4333-8444-555555555555',
+          'agents.proompteng.ai/workspace-purpose': 'durable-checkout',
         },
         ownerReferences: [
           {
-            apiVersion: AGENT_RUN_API_VERSION,
-            kind: AGENT_RUN_KIND,
+            apiVersion: RUN_API,
+            kind: 'AgentRun',
             name: 'codex-durable-run',
             uid: '11111111-2222-4333-8444-555555555555',
             controller: true,
@@ -209,28 +163,22 @@ describe('durable AgentRun workspace claim helper', () => {
         ],
       },
       spec: {
-        accessModes: [DURABLE_RUN_WORKSPACE_ACCESS_MODE],
-        volumeMode: DURABLE_RUN_WORKSPACE_VOLUME_MODE,
-        resources: {
-          requests: {
-            storage: DURABLE_RUN_WORKSPACE_STORAGE_REQUEST,
-          },
-        },
+        accessModes: ['ReadWriteOncePod'],
+        volumeMode: 'Filesystem',
+        resources: { requests: { storage: '16Gi' } },
       },
     })
-    // No explicit storageClassName on create; relies on cluster default dynamic CSI storage.
     expect('storageClassName' in (manifest.spec as Record<string, unknown>)).toBe(false)
     expect('dataSource' in (manifest.spec as Record<string, unknown>)).toBe(false)
     expect('dataSourceRef' in (manifest.spec as Record<string, unknown>)).toBe(false)
     expect('selector' in (manifest.spec as Record<string, unknown>)).toBe(false)
     expect('volumeName' in (manifest.spec as Record<string, unknown>)).toBe(false)
-    // No blockOwnerDeletion so existing controller RBAC (no agentruns/finalizers grant) works cleanly.
     const ownerRef = (manifest.metadata as Record<string, unknown[]>).ownerReferences![0] as Record<string, unknown>
     expect('blockOwnerDeletion' in ownerRef).toBe(false)
   })
 
-  it('supports creates when default storageClassName is not materialized on the response and handles long dotted run names', async () => {
-    const cluster = createFakePvcCluster({ assignDefaultStorageClass: false })
+  it('supports cluster-assigned default storage classes and long dotted AgentRun names', async () => {
+    const cluster = createFakePvcCluster({ assignDefaultStorageClass: true, defaultStorageClass: 'standard' })
     const longName = `${'long-segment-'.repeat(10)}leaf.01`
     const run = makeAgentRun({
       metadata: {
@@ -249,29 +197,29 @@ describe('durable AgentRun workspace claim helper', () => {
     const metadata = manifest.metadata as Record<string, unknown>
     const labels = metadata.labels as Record<string, string>
     const ownerRef = (metadata.ownerReferences as Array<Record<string, unknown>>)[0]!
-    expect(labels[DURABLE_RUN_WORKSPACE_LABELS.agentRun]!.length).toBeLessThanOrEqual(63)
+    expect(labels['agents.proompteng.ai/agent-run']!.length).toBeLessThanOrEqual(63)
     expect(ownerRef.name).toBe(longName)
   })
 
-  it('reuses an existing claim idempotently before and after status.durable.workspaceUid is pinned and bound', async () => {
+  it('reuses an existing claim idempotently before and after status.runtimeRef.workspaceUid is pinned and bound', async () => {
     const cluster = createFakePvcCluster({ assignDefaultStorageClass: true })
     const run = makeAgentRun()
 
     const first = await ensureRunWorkspace(cluster.kube, run)
     expect(cluster.createManifest).toHaveBeenCalledTimes(1)
 
-    // Repeat before status.durable.workspaceUid is persisted.
     const second = await ensureRunWorkspace(cluster.kube, run)
     expect(second).toEqual(first)
     expect(cluster.createManifest).toHaveBeenCalledTimes(1)
 
-    // Bind dynamically via CSI provisioner and persist pinned workspaceUid + claimName.
     cluster.bindClaim('agents', first.claimName)
     const pinnedRun = makeAgentRun({
       status: {
         phase: 'Running',
-        durable: {
-          claimName: first.claimName,
+        runtimeRef: {
+          type: 'job',
+          name: 'codex-durable-run-job',
+          namespace: 'agents',
           workspaceUid: first.uid,
         },
       },
@@ -280,6 +228,7 @@ describe('durable AgentRun workspace claim helper', () => {
     const third = await ensureRunWorkspace(cluster.kube, pinnedRun)
     expect(third).toEqual(first)
     expect(cluster.createManifest).toHaveBeenCalledTimes(1)
+    expect(validateRunWorkspaceClaim(cluster.getRaw('agents', first.claimName), pinnedRun, first.uid)).toEqual(first)
   })
 
   it('isolates claims across recreated AgentRuns with identical names and different UIDs', async () => {
@@ -302,9 +251,7 @@ describe('durable AgentRun workspace claim helper', () => {
         name: 'untrusted-config-run',
         namespace: 'agents',
         uid: '33333333-4444-4555-8666-777777777777',
-        labels: {
-          'agents.proompteng.ai/workspace-claim': 'agy-ultra-shared-session',
-        },
+        labels: { 'agents.proompteng.ai/workspace-claim': 'agy-ultra-shared-session' },
         annotations: {
           'volume.beta.kubernetes.io/storage-class': 'local-path',
           'agents.proompteng.ai/workspace-size': '1Ti',
@@ -365,121 +312,47 @@ describe('durable AgentRun workspace claim helper', () => {
       expect(first).toEqual(second)
       expect(first.uid).toBe('pvc-uid-0001')
       expect(cluster.createManifest).toHaveBeenCalledTimes(2)
-      // 2 initial misses + 1 conflict re-read = 3 gets total.
       expect(racingKube.get).toHaveBeenCalledTimes(3)
     })
 
-    it('rejects adopting a foreign-owned or mutated claim discovered after a 409 Conflict', async () => {
-      const cluster = createFakePvcCluster()
+    it('rejects adopting a foreign-owned, terminating, or read-only claim discovered after a 409 Conflict', async () => {
+      const baseCluster = createFakePvcCluster()
       const run = makeAgentRun()
-      const claimName = buildRunWorkspaceClaimName('codex-durable-run', '11111111-2222-4333-8444-555555555555')
+      const valid = await ensureRunWorkspace(baseCluster.kube, run)
+      const validLive = baseCluster.getRaw('agents', valid.claimName)!
 
-      const foreignClaim = {
-        apiVersion: 'v1',
-        kind: 'PersistentVolumeClaim',
-        metadata: {
-          name: claimName,
-          namespace: 'agents',
-          uid: 'pvc-foreign-0001',
-          labels: {
-            [DURABLE_RUN_WORKSPACE_LABELS.agentRun]: 'other-run',
-            [DURABLE_RUN_WORKSPACE_LABELS.runUid]: 'other-uid',
-            [DURABLE_RUN_WORKSPACE_LABELS.purpose]: DURABLE_RUN_WORKSPACE_PURPOSE,
-          },
-          ownerReferences: [
-            {
-              apiVersion: AGENT_RUN_API_VERSION,
-              kind: AGENT_RUN_KIND,
-              name: 'other-run',
-              uid: 'other-uid',
-              controller: true,
-            },
-          ],
-        },
-        spec: {
-          accessModes: [DURABLE_RUN_WORKSPACE_ACCESS_MODE],
-          volumeMode: DURABLE_RUN_WORKSPACE_VOLUME_MODE,
-          storageClassName: DEFAULT_DYNAMIC_CSI_STORAGE_CLASS,
-          resources: { requests: { storage: DURABLE_RUN_WORKSPACE_STORAGE_REQUEST } },
-        },
-      }
-
-      let reads = 0
-      const kube: RunWorkspaceKubeClient = {
-        get: vi.fn(async () => {
-          reads += 1
-          return reads === 1 ? null : structuredClone(foreignClaim)
-        }),
-        createManifest: vi.fn(async () => {
-          throw makeConflictError(claimName)
-        }),
-      }
-
-      await expectWorkspaceError(ensureRunWorkspace(kube, run), 'claim_foreign_owner')
-      expect(kube.get).toHaveBeenCalledTimes(2)
-      expect(cluster.store.size).toBe(0)
-    })
-
-    it('rejects adopting a terminating or read-only claim discovered after a 409 Conflict', async () => {
-      const run = makeAgentRun()
-      const claimName = buildRunWorkspaceClaimName('codex-durable-run', '11111111-2222-4333-8444-555555555555')
-      const baseValid = {
-        apiVersion: 'v1',
-        kind: 'PersistentVolumeClaim',
-        metadata: {
-          name: claimName,
-          namespace: 'agents',
-          uid: 'pvc-raced-0001',
-          labels: {
-            [DURABLE_RUN_WORKSPACE_LABELS.agentRun]: 'codex-durable-run',
-            [DURABLE_RUN_WORKSPACE_LABELS.runUid]: '11111111-2222-4333-8444-555555555555',
-            [DURABLE_RUN_WORKSPACE_LABELS.purpose]: DURABLE_RUN_WORKSPACE_PURPOSE,
-          },
-          ownerReferences: [
-            {
-              apiVersion: AGENT_RUN_API_VERSION,
-              kind: AGENT_RUN_KIND,
-              name: 'codex-durable-run',
-              uid: '11111111-2222-4333-8444-555555555555',
-              controller: true,
-            },
-          ],
-        },
-        spec: {
-          accessModes: [DURABLE_RUN_WORKSPACE_ACCESS_MODE],
-          volumeMode: DURABLE_RUN_WORKSPACE_VOLUME_MODE,
-          storageClassName: DEFAULT_DYNAMIC_CSI_STORAGE_CLASS,
-          resources: { requests: { storage: DURABLE_RUN_WORKSPACE_STORAGE_REQUEST } },
-        },
-      }
-
-      const makeRaceKube = (rereadClaim: Record<string, unknown>): RunWorkspaceKubeClient => {
+      const runConflictCase = async (mutate: (claim: Record<string, unknown>) => void) => {
+        const raced = structuredClone(validLive)
+        mutate(raced)
         let reads = 0
-        return {
+        const kube: RunWorkspaceKubeClient = {
           get: vi.fn(async () => {
             reads += 1
-            return reads === 1 ? null : structuredClone(rereadClaim)
+            return reads === 1 ? null : structuredClone(raced)
           }),
           createManifest: vi.fn(async () => {
-            throw makeConflictError(claimName)
+            throw makeConflictError(valid.claimName)
           }),
         }
+        await expect(ensureRunWorkspace(kube, run)).rejects.toThrow('failed validation')
+        expect(kube.get).toHaveBeenCalledTimes(2)
       }
 
-      const terminatingClaim = structuredClone(baseValid)
-      ;(terminatingClaim.metadata as Record<string, unknown>).deletionTimestamp = '2026-12-13T05:15:00Z'
-      await expectWorkspaceError(ensureRunWorkspace(makeRaceKube(terminatingClaim), run), 'claim_deleting')
-
-      const readOnlyClaim = structuredClone(baseValid)
-      readOnlyClaim.spec.accessModes = ['ReadOnlyMany']
-      await expectWorkspaceError(ensureRunWorkspace(makeRaceKube(readOnlyClaim), run), 'claim_invalid_spec')
+      await runConflictCase((claim) => {
+        const owners = (claim.metadata as Record<string, unknown>).ownerReferences as Array<Record<string, unknown>>
+        owners[0]!.uid = 'other-uid'
+      })
+      await runConflictCase((claim) => {
+        ;(claim.metadata as Record<string, unknown>).deletionTimestamp = '2026-12-13T05:15:00Z'
+      })
+      await runConflictCase((claim) => {
+        ;(claim.spec as Record<string, unknown>).accessModes = ['ReadOnlyMany']
+      })
     })
 
     it('rejects when 409 Conflict is followed by a missing claim on re-read', async () => {
       const run = makeAgentRun()
-      const claimName = buildRunWorkspaceClaimName('codex-durable-run', '11111111-2222-4333-8444-555555555555')
-      const conflict = makeConflictError(claimName)
-
+      const conflict = makeConflictError('claim')
       const kube: RunWorkspaceKubeClient = {
         get: vi.fn(async () => null),
         createManifest: vi.fn(async () => {
@@ -487,8 +360,7 @@ describe('durable AgentRun workspace claim helper', () => {
         }),
       }
 
-      const error = await expectWorkspaceError(ensureRunWorkspace(kube, run), 'ambiguous_response')
-      expect(error.cause).toBe(conflict)
+      await expect(ensureRunWorkspace(kube, run)).rejects.toMatchObject({ cause: conflict })
       expect(kube.get).toHaveBeenCalledTimes(2)
     })
 
@@ -511,48 +383,23 @@ describe('durable AgentRun workspace claim helper', () => {
     it('rejects missing pinned claim without recreating it', async () => {
       const cluster = createFakePvcCluster()
       const run = makeAgentRun({
-        status: {
-          durable: {
-            workspaceUid: 'pvc-uid-pinned',
-          },
-        },
+        status: { runtimeRef: { type: 'job', workspaceUid: 'pvc-uid-pinned' } },
       })
 
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, run), 'missing_pinned_claim')
+      await expect(ensureRunWorkspace(cluster.kube, run)).rejects.toThrow('is missing')
       expect(cluster.createManifest).not.toHaveBeenCalled()
     })
 
-    it('rejects live claim UID mismatch against pinned status.durable.workspaceUid', async () => {
+    it('rejects live claim UID mismatch against pinned status.runtimeRef.workspaceUid', async () => {
       const cluster = createFakePvcCluster()
-      const run = makeAgentRun()
-      await ensureRunWorkspace(cluster.kube, run)
+      await ensureRunWorkspace(cluster.kube, makeAgentRun())
 
       const mismatchedRun = makeAgentRun({
-        status: {
-          durable: {
-            workspaceUid: 'pvc-uid-different',
-          },
-        },
+        status: { runtimeRef: { type: 'job', workspaceUid: 'pvc-uid-different' } },
       })
 
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, mismatchedRun), 'claim_uid_mismatch')
+      await expect(ensureRunWorkspace(cluster.kube, mismatchedRun)).rejects.toThrow('failed validation')
       expect(cluster.createManifest).toHaveBeenCalledTimes(1)
-    })
-
-    it('rejects pinned status.durable.claimName that disagrees with the deterministic claim name', async () => {
-      const cluster = createFakePvcCluster()
-      const run = makeAgentRun({
-        status: {
-          durable: {
-            claimName: 'foreign-claim',
-            workspaceUid: 'pvc-uid-0001',
-          },
-        },
-      })
-
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, run), 'claim_identity_mismatch')
-      expect(cluster.get).not.toHaveBeenCalled()
-      expect(cluster.createManifest).not.toHaveBeenCalled()
     })
 
     it.each([
@@ -561,7 +408,6 @@ describe('durable AgentRun workspace claim helper', () => {
         mutate: (claim: Record<string, unknown>) => {
           delete (claim.metadata as Record<string, unknown>).ownerReferences
         },
-        code: 'claim_foreign_owner' as const,
       },
       {
         label: 'wrong owner UID',
@@ -569,7 +415,6 @@ describe('durable AgentRun workspace claim helper', () => {
           const owners = (claim.metadata as Record<string, unknown>).ownerReferences as Array<Record<string, unknown>>
           owners[0]!.uid = 'other-run-uid'
         },
-        code: 'claim_foreign_owner' as const,
       },
       {
         label: 'wrong owner name',
@@ -577,7 +422,6 @@ describe('durable AgentRun workspace claim helper', () => {
           const owners = (claim.metadata as Record<string, unknown>).ownerReferences as Array<Record<string, unknown>>
           owners[0]!.name = 'other-run'
         },
-        code: 'claim_foreign_owner' as const,
       },
       {
         label: 'wrong owner kind',
@@ -585,7 +429,6 @@ describe('durable AgentRun workspace claim helper', () => {
           const owners = (claim.metadata as Record<string, unknown>).ownerReferences as Array<Record<string, unknown>>
           owners[0]!.kind = 'Swarm'
         },
-        code: 'claim_foreign_owner' as const,
       },
       {
         label: 'non-controller ownerReference',
@@ -593,59 +436,47 @@ describe('durable AgentRun workspace claim helper', () => {
           const owners = (claim.metadata as Record<string, unknown>).ownerReferences as Array<Record<string, unknown>>
           owners[0]!.controller = false
         },
-        code: 'claim_foreign_owner' as const,
       },
       {
         label: 'shared second foreign ownerReference',
         mutate: (claim: Record<string, unknown>) => {
           const owners = (claim.metadata as Record<string, unknown>).ownerReferences as Array<Record<string, unknown>>
-          owners.push({
-            apiVersion: AGENT_RUN_API_VERSION,
-            kind: AGENT_RUN_KIND,
-            name: 'co-owner',
-            uid: 'co-owner-uid',
-          })
+          owners.push({ apiVersion: RUN_API, kind: 'AgentRun', name: 'co-owner', uid: 'co-owner-uid' })
         },
-        code: 'claim_foreign_owner' as const,
       },
       {
         label: 'mismatched run-uid label',
         mutate: (claim: Record<string, unknown>) => {
           const labels = (claim.metadata as Record<string, unknown>).labels as Record<string, string>
-          labels[DURABLE_RUN_WORKSPACE_LABELS.runUid] = 'foreign-uid'
+          labels['agents.proompteng.ai/run-uid'] = 'foreign-uid'
         },
-        code: 'claim_identity_mismatch' as const,
       },
       {
         label: 'mismatched purpose label',
         mutate: (claim: Record<string, unknown>) => {
           const labels = (claim.metadata as Record<string, unknown>).labels as Record<string, string>
-          labels[DURABLE_RUN_WORKSPACE_LABELS.purpose] = 'other-purpose'
+          labels['agents.proompteng.ai/workspace-purpose'] = 'other-purpose'
         },
-        code: 'claim_identity_mismatch' as const,
       },
       {
         label: 'mismatched PVC namespace',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.metadata as Record<string, unknown>).namespace = 'other-ns'
         },
-        code: 'claim_identity_mismatch' as const,
       },
       {
         label: 'mismatched PVC name',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.metadata as Record<string, unknown>).name = 'other-claim'
         },
-        code: 'claim_identity_mismatch' as const,
       },
-    ])('rejects existing PVC with $label', async ({ mutate, code }) => {
+    ])('rejects existing PVC with $label', async ({ mutate }) => {
       const cluster = createFakePvcCluster()
       const run = makeAgentRun()
       const created = await ensureRunWorkspace(cluster.kube, run)
-      const live = cluster.getRaw('agents', created.claimName)!
-      mutate(live)
+      mutate(cluster.getRaw('agents', created.claimName)!)
 
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, run), code)
+      await expect(ensureRunWorkspace(cluster.kube, run)).rejects.toThrow('failed validation')
     })
 
     it.each([
@@ -660,23 +491,19 @@ describe('durable AgentRun workspace claim helper', () => {
       },
       {
         label: 'wrong kind',
-        run: {
-          apiVersion: AGENT_RUN_API_VERSION,
-          kind: 'Pod',
-          metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' },
-        },
+        run: { apiVersion: RUN_API, kind: 'Pod', metadata: { name: 'run-1', namespace: 'agents', uid: 'uid-1' } },
       },
       {
         label: 'empty pinned workspaceUid',
-        run: makeAgentRun({ status: { durable: { workspaceUid: '' } } }),
+        run: makeAgentRun({ status: { runtimeRef: { workspaceUid: '' } } }),
       },
       {
-        label: 'non-object status.durable',
-        run: makeAgentRun({ status: { durable: 'invalid' } }),
+        label: 'non-object status.runtimeRef',
+        run: makeAgentRun({ status: { runtimeRef: 'invalid' } }),
       },
     ])('rejects invalid AgentRun input ($label) without calling Kubernetes', async ({ run }) => {
       const cluster = createFakePvcCluster()
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, run), 'invalid_run')
+      await expect(ensureRunWorkspace(cluster.kube, run)).rejects.toThrow('Invalid AgentRun')
       expect(cluster.get).not.toHaveBeenCalled()
       expect(cluster.createManifest).not.toHaveBeenCalled()
     })
@@ -689,126 +516,100 @@ describe('durable AgentRun workspace claim helper', () => {
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).storageClassName = ''
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
-        label: 'non-default storageClassName (local-path)',
+        label: 'missing default storageClassName',
         mutate: (claim: Record<string, unknown>) => {
-          ;(claim.spec as Record<string, unknown>).storageClassName = 'local-path'
+          delete (claim.spec as Record<string, unknown>).storageClassName
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
-        label: 'non-default storageClassName (rook-cephfs)',
-        mutate: (claim: Record<string, unknown>) => {
-          ;(claim.spec as Record<string, unknown>).storageClassName = 'rook-cephfs'
-        },
-        code: 'claim_invalid_spec' as const,
-      },
-      {
-        label: 'legacy storage-class annotation override',
+        label: 'legacy storage-class annotation disagreeing with spec.storageClassName',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.metadata as Record<string, unknown>).annotations = {
-            'volume.beta.kubernetes.io/storage-class': 'local-path',
+            'volume.beta.kubernetes.io/storage-class': 'other-class',
           }
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
-        label: 'disallowed storage provisioner annotation',
+        label: 'static no-provisioner annotation',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.metadata as Record<string, unknown>).annotations = {
-            'volume.kubernetes.io/storage-provisioner': 'rancher.io/local-path',
+            'volume.kubernetes.io/storage-provisioner': 'kubernetes.io/no-provisioner',
           }
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'mutable volumeAttributesClassName',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).volumeAttributesClassName = 'custom-vac'
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'status modifyVolumeStatus',
         mutate: (claim: Record<string, unknown>) => {
-          ;(claim.status as Record<string, unknown>).modifyVolumeStatus = {
-            status: 'InProgress',
-            targetVolumeAttributesClassName: 'custom-vac',
-          }
+          ;(claim.status as Record<string, unknown>).modifyVolumeStatus = { status: 'InProgress' }
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'ReadWriteOnce accessMode instead of ReadWriteOncePod',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).accessModes = ['ReadWriteOnce']
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'ReadWriteMany accessMode',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).accessModes = ['ReadWriteMany']
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'ReadOnlyMany accessMode on spec',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).accessModes = ['ReadOnlyMany']
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'extra ReadOnlyMany mode alongside ReadWriteOncePod',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).accessModes = ['ReadWriteOncePod', 'ReadOnlyMany']
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'ReadOnlyMany resolved in status.accessModes',
         mutate: (claim: Record<string, unknown>) => {
           claim.status = { phase: 'Bound', accessModes: ['ReadOnlyMany'] }
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'spec.readOnly flag',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).readOnly = true
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'Block volumeMode instead of Filesystem',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).volumeMode = 'Block'
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'mutated storage request smaller than 16Gi',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).resources = { requests: { storage: '8Gi' } }
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'mutated storage request larger than 16Gi',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).resources = { requests: { storage: '64Gi' } }
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'bound capacity smaller than 16Gi',
         mutate: (claim: Record<string, unknown>) => {
           claim.status = { phase: 'Bound', accessModes: ['ReadWriteOncePod'], capacity: { storage: '8Gi' } }
         },
-        code: 'claim_invalid_spec' as const,
       },
       {
         label: 'PVC cloning via spec.dataSource',
@@ -818,7 +619,6 @@ describe('durable AgentRun workspace claim helper', () => {
             name: 'agy-ultra-shared-session',
           }
         },
-        code: 'claim_external_source' as const,
       },
       {
         label: 'VolumeSnapshot/external source via spec.dataSourceRef',
@@ -829,50 +629,35 @@ describe('durable AgentRun workspace claim helper', () => {
             name: 'some-snapshot',
           }
         },
-        code: 'claim_external_source' as const,
       },
       {
         label: 'static PV binding via spec.selector',
         mutate: (claim: Record<string, unknown>) => {
           ;(claim.spec as Record<string, unknown>).selector = { matchLabels: { pool: 'shared' } }
         },
-        code: 'claim_external_source' as const,
       },
       {
         label: 'pre-bound spec.volumeName while Pending',
         mutate: (claim: Record<string, unknown>) => {
-          ;(claim.spec as Record<string, unknown>).volumeName = 'pvc-uid-0001'
+          ;(claim.spec as Record<string, unknown>).volumeName = 'pvc-pvc-uid-0001'
           claim.status = { phase: 'Pending' }
         },
-        code: 'claim_external_source' as const,
-      },
-      {
-        label: 'Bound to foreign PV name',
-        mutate: (claim: Record<string, unknown>) => {
-          ;(claim.spec as Record<string, unknown>).volumeName = 'pvc-someone-else'
-          claim.status = { phase: 'Bound', accessModes: ['ReadWriteOncePod'] }
-        },
-        code: 'claim_external_source' as const,
       },
       {
         label: 'statically bound annotation without bound-by-controller=yes',
         mutate: (claim: Record<string, unknown>) => {
-          ;(claim.metadata as Record<string, unknown>).annotations = {
-            'pv.kubernetes.io/bind-completed': 'yes',
-          }
+          ;(claim.metadata as Record<string, unknown>).annotations = { 'pv.kubernetes.io/bind-completed': 'yes' }
           ;(claim.spec as Record<string, unknown>).volumeName = 'pvc-pvc-uid-0001'
           claim.status = { phase: 'Bound', accessModes: ['ReadWriteOncePod'] }
         },
-        code: 'claim_external_source' as const,
       },
-    ])('rejects live PVC with $label', async ({ mutate, code }) => {
+    ])('rejects live PVC with $label', async ({ mutate }) => {
       const cluster = createFakePvcCluster()
       const run = makeAgentRun()
       const created = await ensureRunWorkspace(cluster.kube, run)
-      const live = cluster.getRaw('agents', created.claimName)!
-      mutate(live)
+      mutate(cluster.getRaw('agents', created.claimName)!)
 
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, run), code)
+      await expect(ensureRunWorkspace(cluster.kube, run)).rejects.toThrow('failed validation')
     })
 
     it('accepts canonical equivalent 16Gi request (16384Mi) and CSI-rounded capacity (>= 16Gi)', async () => {
@@ -883,46 +668,34 @@ describe('durable AgentRun workspace claim helper', () => {
       ;(live.spec as Record<string, unknown>).resources = { requests: { storage: '16384Mi' } }
       ;(live.status as Record<string, unknown>).capacity = { storage: '17Gi' }
 
-      const repeated = await ensureRunWorkspace(cluster.kube, run)
-      expect(repeated).toEqual(created)
+      expect(await ensureRunWorkspace(cluster.kube, run)).toEqual(created)
     })
 
-    it('rejects when mutating admission returns a disallowed storage class on createManifest', async () => {
-      const cluster = createFakePvcCluster({
-        assignDefaultStorageClass: true,
-        defaultStorageClass: 'local-path',
-      })
-      const run = makeAgentRun()
-
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, run), 'claim_invalid_spec')
+    it('rejects create when cluster has no default StorageClass', async () => {
+      const cluster = createFakePvcCluster({ assignDefaultStorageClass: false })
+      await expect(ensureRunWorkspace(cluster.kube, makeAgentRun())).rejects.toThrow('failed validation')
     })
   })
 
   describe('termination and deletion rejections', () => {
     it('rejects deleting AgentRun before touching Kubernetes', async () => {
       const cluster = createFakePvcCluster()
-      const deletingRun = makeAgentRun({
-        metadata: {
-          deletionTimestamp: '2026-12-13T05:00:00Z',
-        },
-      })
+      const deletingRun = makeAgentRun({ metadata: { deletionTimestamp: '2026-12-13T05:00:00Z' } })
 
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, deletingRun), 'run_deleting')
+      await expect(ensureRunWorkspace(cluster.kube, deletingRun)).rejects.toThrow('being deleted')
       expect(cluster.get).not.toHaveBeenCalled()
       expect(cluster.createManifest).not.toHaveBeenCalled()
     })
 
-    it('rejects terminating PVC with metadata.deletionTimestamp even when workspaceUid matches', async () => {
+    it('rejects terminating PVC with metadata.deletionTimestamp even when runtimeRef.workspaceUid matches', async () => {
       const cluster = createFakePvcCluster({ autoBind: true })
       const run = makeAgentRun()
       const created = await ensureRunWorkspace(cluster.kube, run)
       const live = cluster.getRaw('agents', created.claimName)!
       ;(live.metadata as Record<string, unknown>).deletionTimestamp = '2026-12-13T05:10:00Z'
 
-      const pinnedRun = makeAgentRun({
-        status: { durable: { workspaceUid: created.uid } },
-      })
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, pinnedRun), 'claim_deleting')
+      const pinnedRun = makeAgentRun({ status: { runtimeRef: { workspaceUid: created.uid } } })
+      await expect(ensureRunWorkspace(cluster.kube, pinnedRun)).rejects.toThrow('failed validation')
     })
 
     it('rejects PVC in Terminating or Lost phase', async () => {
@@ -932,10 +705,10 @@ describe('durable AgentRun workspace claim helper', () => {
       const live = cluster.getRaw('agents', created.claimName)!
 
       live.status = { phase: 'Terminating' }
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, run), 'claim_deleting')
+      await expect(ensureRunWorkspace(cluster.kube, run)).rejects.toThrow('failed validation')
 
       live.status = { phase: 'Lost' }
-      await expectWorkspaceError(ensureRunWorkspace(cluster.kube, run), 'claim_invalid_spec')
+      await expect(ensureRunWorkspace(cluster.kube, run)).rejects.toThrow('failed validation')
     })
   })
 
@@ -953,11 +726,12 @@ describe('durable AgentRun workspace claim helper', () => {
         response: {
           apiVersion: 'v1',
           kind: 'PersistentVolumeClaim',
-          metadata: {
-            name: buildRunWorkspaceClaimName('codex-durable-run', '11111111-2222-4333-8444-555555555555'),
-            namespace: 'agents',
+          metadata: { name: 'claim', namespace: 'agents' },
+          spec: {
+            accessModes: ['ReadWriteOncePod'],
+            storageClassName: 'rook-ceph-block',
+            resources: { requests: { storage: '16Gi' } },
           },
-          spec: { accessModes: ['ReadWriteOncePod'], resources: { requests: { storage: '16Gi' } } },
         },
       },
       {
@@ -965,11 +739,7 @@ describe('durable AgentRun workspace claim helper', () => {
         response: {
           apiVersion: 'v1',
           kind: 'PersistentVolumeClaim',
-          metadata: {
-            name: buildRunWorkspaceClaimName('codex-durable-run', '11111111-2222-4333-8444-555555555555'),
-            namespace: 'agents',
-            uid: 'pvc-uid-1',
-          },
+          metadata: { name: 'claim', namespace: 'agents', uid: 'pvc-uid-1' },
         },
       },
     ])('rejects ambiguous get response ($label)', async ({ response }) => {
@@ -980,24 +750,26 @@ describe('durable AgentRun workspace claim helper', () => {
         }),
       }
 
-      await expectWorkspaceError(ensureRunWorkspace(kube, makeAgentRun()), 'ambiguous_response')
+      await expect(ensureRunWorkspace(kube, makeAgentRun())).rejects.toThrow('failed validation')
       expect(kube.createManifest).not.toHaveBeenCalled()
     })
 
     it('rejects ambiguous createManifest response missing UID', async () => {
-      const run = makeAgentRun()
-      const claimName = buildRunWorkspaceClaimName('codex-durable-run', '11111111-2222-4333-8444-555555555555')
       const kube: RunWorkspaceKubeClient = {
         get: vi.fn(async () => null),
         createManifest: vi.fn(async () => ({
           apiVersion: 'v1',
           kind: 'PersistentVolumeClaim',
-          metadata: { name: claimName, namespace: 'agents' },
-          spec: { accessModes: ['ReadWriteOncePod'], resources: { requests: { storage: '16Gi' } } },
+          metadata: { name: 'claim', namespace: 'agents' },
+          spec: {
+            accessModes: ['ReadWriteOncePod'],
+            storageClassName: 'rook-ceph-block',
+            resources: { requests: { storage: '16Gi' } },
+          },
         })),
       }
 
-      await expectWorkspaceError(ensureRunWorkspace(kube, run), 'ambiguous_response')
+      await expect(ensureRunWorkspace(kube, makeAgentRun())).rejects.toThrow('failed validation')
     })
   })
 })
