@@ -47,24 +47,37 @@ const WorkspaceResourcesContext = createContext<{
 const MAX_PREVIEW_CHARACTERS = 200_000
 const MAX_PREVIEW_LINES = 5_000
 
-export function WorkspaceFileLinkProvider({ agentId, children }: { agentId: string; children?: ReactNode }) {
+export function WorkspaceFileLinkProvider({
+  agentId,
+  children,
+  rememberTabs = true,
+}: {
+  agentId: string
+  children?: ReactNode
+  rememberTabs?: boolean
+}) {
   const [resources, setResources] = useState(emptyWorkspaceResources)
   const [pins, setPins] = useState<FileTarget[]>([])
   const [loaded, setLoaded] = useState(false)
   const [storageAvailable, setStorageAvailable] = useState(true)
   useEffect(() => {
-    setResources(readWorkspaceResources(agentId))
+    if (rememberTabs) setResources(readWorkspaceResources(agentId))
     setPins(readWorkspacePins(agentId))
     setLoaded(true)
     const syncPins = (event: StorageEvent) => {
       if (!event.key || event.key === workspacePinsKey(agentId)) setPins(readWorkspacePins(agentId))
     }
+    const updatePins = () => setPins(readWorkspacePins(agentId))
     window.addEventListener('storage', syncPins)
-    return () => window.removeEventListener('storage', syncPins)
-  }, [agentId])
+    window.addEventListener('tengri-pins-changed', updatePins)
+    return () => {
+      window.removeEventListener('storage', syncPins)
+      window.removeEventListener('tengri-pins-changed', updatePins)
+    }
+  }, [agentId, rememberTabs])
   useEffect(() => {
-    if (loaded && !writeWorkspaceResources(agentId, resources)) setStorageAvailable(false)
-  }, [agentId, resources, loaded])
+    if (rememberTabs && loaded && !writeWorkspaceResources(agentId, resources)) setStorageAvailable(false)
+  }, [agentId, resources, loaded, rememberTabs])
   const openFile = useCallback((file: FileTarget) => {
     setResources((current) => ({
       tabs: (current.tabs.some((item) => item.path === file.path)
@@ -88,6 +101,7 @@ export function WorkspaceFileLinkProvider({ agentId, children }: { agentId: stri
     const next = pinned ? pins.filter((item) => item.path !== file.path) : [...pins, file]
     setPins(next)
     if (!writeWorkspacePins(agentId, next)) setStorageAvailable(false)
+    else window.dispatchEvent(new Event('tengri-pins-changed'))
   }
   return (
     <WorkspaceResourcesContext.Provider
@@ -161,7 +175,7 @@ export function WorkspacePinnedResources({ onOpen }: { onOpen: () => void }) {
   )
 }
 
-export function WorkspaceFileTabs({ children }: { children: ReactNode }) {
+export function WorkspaceFileTabs({ children, home = 'Chat' }: { children: ReactNode; home?: string }) {
   const { agentId, files, activePath, closeFile: removeFile, showChat, openFile } = useWorkspaceResources()
   const [hoveredPath, setHoveredPath] = useState<string | null>(null)
   const [focusedPath, setFocusedPath] = useState<string | null>(null)
@@ -200,7 +214,7 @@ export function WorkspaceFileTabs({ children }: { children: ReactNode }) {
       >
         <div
           role="tablist"
-          aria-label="Agent views"
+          aria-label={home === 'Chat' ? 'Agent views' : 'File views'}
           className="col-span-full row-start-1 grid grid-cols-subgrid"
           onKeyDown={(event) => {
             const focusedTab = (event.target as HTMLElement).closest<HTMLButtonElement>('[role="tab"]')
@@ -234,7 +248,7 @@ export function WorkspaceFileTabs({ children }: { children: ReactNode }) {
             onClick={showChat}
             className={`min-w-0 border-b-2 px-3 py-2 pr-8 text-left text-label-12 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 ${chatSelected ? 'border-blue-400 text-zinc-100' : 'border-transparent text-zinc-400'}`}
           >
-            Chat
+            {home}
           </button>
           {files.map((file, index) => (
             <button
@@ -291,7 +305,7 @@ export function WorkspaceFileTabs({ children }: { children: ReactNode }) {
         role={hasFileTabs ? 'tabpanel' : 'region'}
         id={`${id}-chat-panel`}
         aria-labelledby={hasFileTabs ? `${id}-chat` : undefined}
-        aria-label={hasFileTabs ? undefined : 'Chat'}
+        aria-label={hasFileTabs ? undefined : home}
         tabIndex={-1}
         hidden={!chatSelected}
         className={chatSelected ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}

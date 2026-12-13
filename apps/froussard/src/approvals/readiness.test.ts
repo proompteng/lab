@@ -15,7 +15,6 @@ const pull: PullRequestSummary = {
   headRef: 'feature',
   headSha: 'a'.repeat(40),
   baseRef: 'main',
-  baseSha: 'c'.repeat(40),
   authorLogin: 'gregkonush',
   mergeableState: 'clean',
   additions: 1,

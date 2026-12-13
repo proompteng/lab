@@ -72,6 +72,16 @@
       scroll: [Math.round(scrollX), Math.round(scrollY)],
     })
   }
+  // Use only same-origin entries in this frame. Never traverse the outer
+  // desktop's joint history or revisit a gateway bootstrap.
+  function adjacent(step) {
+    const nav = window.navigation
+    if (!nav?.currentEntry) return null
+    const entry = nav.entries()[nav.currentEntry.index + step]
+    if (!entry?.url) return null
+    const url = new URL(entry.url)
+    return url.origin === location.origin && !url.pathname.startsWith('/_tengri/') ? entry : null
+  }
   window.addEventListener('message', (event) => {
     const data = event.data
     if (
@@ -81,6 +91,15 @@
       data.sessionId !== sessionId
     )
       return
+    if (data.type === 'traverse' && (data.step === -1 || data.step === 1)) {
+      const entry = adjacent(data.step)
+      if (entry) {
+        const traversal = window.navigation.traverseTo(entry.key)
+        traversal.committed.catch(() => notify('cancel'))
+        traversal.finished.catch(() => notify('cancel'))
+      }
+      return
+    }
     if (data.type === 'locate' && typeof data.nonce === 'string') {
       locate(data)
       return
@@ -148,7 +167,14 @@
     true,
   )
 
-  const notify = (mode) => send({ type: 'navigation', mode, url: window.location.href })
+  const notify = (mode) =>
+    send({
+      type: 'navigation',
+      mode,
+      url: window.location.href,
+      canGoBack: Boolean(adjacent(-1)),
+      canGoForward: Boolean(adjacent(1)),
+    })
   for (const [method, mode] of [
     ['pushState', 'push'],
     ['replaceState', 'replace'],

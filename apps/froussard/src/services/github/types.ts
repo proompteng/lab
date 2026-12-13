@@ -108,7 +108,6 @@ export interface PullRequestSummary {
   headRef: string
   headSha: string
   baseRef: string
-  baseSha: string
   authorLogin: string | null
   mergeableState?: string | null
   additions: number
@@ -212,7 +211,6 @@ export type ListBlockingChecksResult =
   | { ok: false; reason: ListBlockingChecksFailureReason; status?: number; detail?: string }
 
 export interface ApprovalReviewOptions extends FetchPullRequestOptions {
-  baseSha: string
   headSha: string
   body: string
 }
