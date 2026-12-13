@@ -167,6 +167,7 @@ def test_exact_growth_value_gradient_and_ruin():
     torch = pytest.importorskip("torch")
     from bayn_research.kernels.intraday_loggrowth_ops import cost_aware_log_growth
 
+    torch.set_num_threads(1)
     w, p, r, b = _loss_components(torch, "cpu")
 
     def output(w, p, r, b):
@@ -212,7 +213,7 @@ def test_label_purge_and_training_fit_never_use_unadmitted_returns():
     torch = pytest.importorskip("torch")
     from bayn_research.models.intraday_deep_loggrowth import Design, fit_walk_forward, label_rows
 
-    torch.set_num_threads(2)
+    torch.set_num_threads(1)
     n, assets = 416, 11
     mask = np.ones(n, dtype=bool)
     mask[170:182] = False
@@ -261,7 +262,7 @@ def test_canonical_builder_rebuilds_features_and_fits_on_perturbed_bars_and_mask
     from bayn_research.experiments import alpha25_strategy as strat
     from bayn_research.experiments.alpha25_data import HEDGE, SLOTS, STOCKS
 
-    torch.set_num_threads(2)
+    torch.set_num_threads(1)
     n = 300
     roster = (*STOCKS, HEDGE)
     m = len(roster)

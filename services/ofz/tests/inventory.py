@@ -310,6 +310,11 @@ def main():
     gateway = (ROOT / "services/tengri/src/gateway.rs").read_text()
     actual["gateway"] = rust_routes(gateway, "preview_host_proxy")
     actual["gateway"].add("* {*preview_host_proxy}")
+    assert "published_app" in without_comments(gateway), "missing public host dispatcher"
+    public = (ROOT / "services/tengri/src/publications/public.rs").read_text()
+    methods = re.findall(r"Method::([A-Z]+)", without_comments(public))
+    assert set(methods) == {"GET", "HEAD"}, "public sites must be read-only"
+    actual["gateway"].update(method + " {*published_app}" for method in methods)
     codex = (ROOT / "services/nanoagent/codex.go").read_text()
     codex = codex[codex.index("func allowedCodexMethod") :]
     codex = codex[: codex.index("\n}")]

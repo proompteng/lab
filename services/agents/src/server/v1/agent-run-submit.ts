@@ -220,6 +220,30 @@ const normalizeStringMap = (
   return Object.keys(output).length > 0 ? output : undefined
 }
 
+// The AgentRun CRD allows arbitrary map keys. The resulting Job requires Kubernetes qualified names.
+const validateJobKeys = (value: unknown, path: string) => {
+  for (const key of Object.keys(asRecord(value) ?? {})) {
+    const slash = key.indexOf('/')
+    const name = key.slice(slash + 1)
+    const validPrefix =
+      slash < 0 ||
+      (slash <= 253 &&
+        key
+          .slice(0, slash)
+          .split('.')
+          .every((part) => /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(part)))
+    if (!validPrefix || !/^[a-zA-Z0-9](?:[-a-zA-Z0-9_.]{0,61}[a-zA-Z0-9])?$/.test(name)) {
+      throw new Error(`${path} contains an invalid Kubernetes key ${JSON.stringify(key.slice(0, 317))}`)
+    }
+  }
+}
+
+const validateResourceKeys = (value: unknown, path: string) => {
+  const resources = asRecord(value)
+  validateJobKeys(resources?.requests, `${path}.requests`)
+  validateJobKeys(resources?.limits, `${path}.limits`)
+}
+
 const normalizeMetadataName = (value: unknown): string => {
   if (typeof value !== 'string' || !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(value))
     throw new Error('metadata.name must be a Kubernetes name of at most 63 characters')
@@ -572,6 +596,16 @@ const parseAgentRunPayload = (payload: Record<string, unknown>): AgentRunPayload
     throw new Error('workflow.steps is required for workflow runtime')
   }
 
+  const config = asRecord(runtime.config) ?? undefined
+  if (runtimeType === 'job' || runtimeType === 'workflow') {
+    validateJobKeys(config?.nodeSelector, 'runtime.config.nodeSelector')
+    validateResourceKeys(config?.resources, 'runtime.config.resources')
+    validateResourceKeys(workload?.resources, 'workload.resources')
+    workflowSteps?.forEach((step, i) => {
+      validateResourceKeys(step.workload?.resources, `workflow.steps[${i}].workload.resources`)
+    })
+  }
+
   return {
     agentRef: { name },
     namespace,
@@ -580,7 +614,7 @@ const parseAgentRunPayload = (payload: Record<string, unknown>): AgentRunPayload
     implementationSpecRef: implementationSpecName ? { name: implementationSpecName } : undefined,
     implementation: inline ?? undefined,
     goal,
-    runtime: { type: runtimeType, config: asRecord(runtime.config) ?? undefined },
+    runtime: { type: runtimeType, config },
     workflow: workflowSteps ? { steps: workflowSteps } : undefined,
     workload,
     memoryRef: memoryRefName ? { name: memoryRefName } : undefined,

@@ -96,8 +96,10 @@ do not replace an AgentRun proof.
 
 ### AgentRun triage access
 
-`codex-agent` and `google-agent` in `agents` use dedicated accounts bound only to the `agentrun-triage` ClusterRole.
-The kubelet projects their normal Kubernetes API tokens. Codex keeps its separate Auto Ontology token.
+In `agents`, only `codex-auto-ontology-runner` has the dedicated `agentrun-triage` binding.
+The kubelet projects the normal Kubernetes API token for Codex alongside its separate Auto Ontology token.
+Use `agentctl run submit --agent agy-ultra --runtime job` for Google subscription runs. The runner
+uses a read-only session seed with ADC disabled and no automatic Kubernetes API token mount.
 The observability proxy at `http://agents-observability-query.agents.svc.cluster.local:8080` accepts only GET requests
 to explicit query paths. It sets the Mimir and Alertmanager tenant to `anonymous`. The dashboards, ingestion, and
 administration services are not replaced.

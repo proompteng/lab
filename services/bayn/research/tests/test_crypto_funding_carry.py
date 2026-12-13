@@ -26,14 +26,23 @@ from bayn_research.models.crypto_funding_carry import (
 from bayn_research.validation.cpcv import annualized_sharpe
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def tape():
     dates = np.arange(OVERLAP_START, OVERLAP_START + np.timedelta64(160, "D"))
     t = np.arange(len(dates))
     close = np.exp(t[:, None] * [0.0026, 0.0018, -0.0013] + 0.01 * np.sin(t[:, None] / [3, 4, 5]))
     prices = np.stack((close * 1.002, close), axis=-1)
     funding = np.tile([0.0003, -0.0002, -0.001], (len(t), 1))
+    for arr in (dates, prices, funding):
+        arr.flags.writeable = False
     return Tape(dates, ("BTC", "ETH", "LINK"), prices, funding)
+
+
+@pytest.fixture(scope="module")
+def baseline_replay(tape):
+    trials = registered_grid()
+    result = replay(tape, close_aims(tape, trials), trials)
+    return trials, result
 
 
 def test_registered_grid_is_bounded_and_unique():
@@ -44,10 +53,9 @@ def test_registered_grid_is_bounded_and_unique():
     assert "BCH" in SYMBOLS and "BCH" not in ALPACA_SYMBOLS and "XRP" in ALPACA_SYMBOLS
 
 
-def test_future_price_and_funding_shocks_do_not_change_submitted_units(tape):
+def test_future_price_and_funding_shocks_do_not_change_submitted_units(tape, baseline_replay):
     cut = 121
-    trials = registered_grid()
-    before = replay(tape, close_aims(tape, trials), trials)
+    trials, before = baseline_replay
     prices, funding = tape.prices.copy(), tape.funding.copy()
     prices[cut + 1 :] *= np.array([4, 0.1, 1.8])[:, None]
     funding[cut + 1 :] = -0.02
@@ -58,9 +66,8 @@ def test_future_price_and_funding_shocks_do_not_change_submitted_units(tape):
     assert not np.array_equal(before.returns[..., cut + 1 :], after.returns[..., cut + 1 :])
 
 
-def test_same_bar_close_shock_changes_nav_but_not_pre_close_order_units(tape):
-    trials = registered_grid()
-    before = replay(tape, close_aims(tape, trials), trials)
+def test_same_bar_close_shock_changes_nav_but_not_pre_close_order_units(tape, baseline_replay):
+    trials, before = baseline_replay
     cut = next(t for t in range(115, 150) if (np.abs(before.order_units[:, :, t]) > 1e-12).any())
     prices = tape.prices.copy()
     prices[cut, :, 1] *= [8, 0.07, 2]

@@ -1,5 +1,7 @@
 'use client'
 
+import { AppPublishing } from './app-publishing'
+
 import {
   Bot,
   ChevronLeft,
@@ -188,7 +190,7 @@ export function SettingsApp({
       />
       <aside
         aria-label="Settings sidebar"
-        className="flex w-[218px] shrink-0 flex-col border-r border-black/25 bg-zinc-700/65 px-3 pt-[58px] pb-4 @max-[560px]/settings:hidden"
+        className="flex w-[218px] shrink-0 flex-col border-r border-black/25 bg-white/[0.055] px-3 pt-[58px] pb-4 @max-[560px]/settings:hidden"
       >
         <div className="relative mb-4">
           <Search aria-hidden="true" className="pointer-events-none absolute top-2 left-2 size-3.5 text-zinc-400" />
@@ -383,6 +385,10 @@ export function SettingsApp({
                   <SettingRow label="Storage" value={`${agent.workspaceGib} GiB`} />
                   <SettingRow label="Virtualization" value="Firecracker" />
                 </SettingsSection>
+                <div className={groupClass + ' flex flex-wrap items-center justify-between gap-3 px-3 py-3'}>
+                  <span>App publishing</span>
+                  <AppPublishing key={agent.uid} agentId={agent.id} principalId={user.id} disabled={lifecycleBlocked} />
+                </div>
                 <SettingsSection title="Activity">
                   <SettingRow label="Created" value={formatAgentDate(agent.createdAt, hydrated)} />
                   <SettingRow label="Uptime" value={formatAgentUptime(agent, now)} />
@@ -420,7 +426,7 @@ export function SettingsApp({
   )
 }
 
-const groupClass = 'overflow-hidden rounded-[10px] border border-white/[0.07] bg-white/[0.045]'
+const groupClass = 'overflow-hidden rounded-[16px] border border-white/[0.075] bg-white/[0.05]'
 const secondaryButton =
   'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md border border-white/[0.08] bg-zinc-600/45 px-2.5 py-1 text-[12px] shadow-sm outline-none hover:bg-zinc-600/70 focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-45'
 

@@ -980,6 +980,17 @@ export const makeBrokerObservationStore = (
   const readRetainedFeeWitnesses: Effect.Effect<RetainedFeeWitnesses, BrokerReadError> = run(
     activeActivityFees.pipe(Effect.map(summarizeActivityFees)),
   )
+  const activityHandoffPending = run(
+    cursorRows.pipe(
+      Effect.map(
+        ([cursor]) =>
+          cursor !== undefined &&
+          cursor.caughtUp &&
+          cursor.fillFeeComplete &&
+          !brokerActivityCursorIsReady(cursor, sourceRevision),
+      ),
+    ),
+  )
   const readAccountActivityState: Effect.Effect<AccountActivityReadState, BrokerReadError> = run(
     Effect.gen(function* () {
       const cursor = (yield* cursorRows)[0]
@@ -1612,6 +1623,7 @@ export const makeBrokerObservationStore = (
     readAccountActivity,
     readRetainedFeeWitnesses,
     readAccountActivityState,
+    activityHandoffPending,
     isNotificationCovered,
     isSessionBoundaryCovered,
     readNotification,

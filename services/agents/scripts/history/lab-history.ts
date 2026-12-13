@@ -14,6 +14,7 @@ import { example, recent, type Example } from '../../src/command-history/model'
 import { commandStore, noSearchMatches, searchArgs } from '../../src/command-history/store'
 import { commandTools } from '../../src/command-history/tools'
 import { shellEvent } from './agent-hook'
+import { indexHistory } from './native'
 import { grantDirectory, picker, publish, withRelay } from './tengri'
 
 const home = join(homedir(), '.local/share/lab-history')
@@ -63,7 +64,8 @@ async function agentHook() {
 
 const local = async () => {
   const { stdout } = await exec(atuin, searchArgs, {
-    timeout: 10000,
+    // A cold retained volume can take more than ten seconds even with a small history.
+    timeout: tengri ? 30_000 : 10_000,
     maxBuffer: 64 * 1024 * 1024,
     env: { ...process.env, ATUIN_SESSION: process.env.ATUIN_SESSION || '00000000000000000000000000000000' },
   }).catch((error) => {
@@ -150,23 +152,8 @@ async function exchange() {
   }
   await upload(128, store.add)
   const shared = await store.read()
-  const ids = new Set(rows.map((row) => row.id))
-  const suggestions = new Map<string, string>()
-  for (const row of shared) {
-    if (!isSummary(row.command) && !ids.has(row.id) && !suggestions.has(row.command))
-      suggestions.set(
-        row.command,
-        [
-          row.at.slice(0, 19).replace('T', ' '),
-          row.source,
-          row.toolStatus ? (row.exit ? 'failed' : 'done') : row.exit,
-          row.command,
-        ].join('\t') + '\0',
-      )
-  }
   await atomic('shared.json', JSON.stringify(shared))
-  await atomic('shared.fzf', [...suggestions.values()].join(''))
-  return { added, shared: shared.length, suggestions: suggestions.size }
+  return { added, shared: shared.length }
 }
 
 const modified = async (name: string) => {
@@ -181,7 +168,9 @@ const modified = async (name: string) => {
 let database: string | undefined
 async function historyPath() {
   if (!database) {
-    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], { timeout: 2500 })
+    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], {
+      timeout: tengri ? 10_000 : 2500,
+    })
     if (!stdout.startsWith('/')) throw new Error('Could not locate the Atuin history database')
     database = stdout.trim()
   }
@@ -212,6 +201,46 @@ async function sync(force = false) {
   } finally {
     await rmdir(lock)
   }
+}
+
+async function nativeSearch() {
+  if (tengri) throw new Error('Native search needs a local Atuin sync client')
+  const dir = join(home, 'native')
+  const target = join(dir, 'history.db')
+  const personal = await historyPath()
+  if (personal === target) throw new Error('The search index cannot replace personal history')
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  if (!existsSync(target)) {
+    await exec(atuin, ['history', 'list', '--cmd-only'], {
+      env: {
+        ...process.env,
+        ATUIN_DATA_DIR: dir,
+        ATUIN_DB_PATH: target,
+        ATUIN_AUTO_SYNC: 'false',
+        ATUIN_DAEMON__ENABLED: 'false',
+        ATUIN_UPDATE_CHECK: 'false',
+      },
+      timeout: 5000,
+    })
+  }
+  // Every search requests a server sync. A slow connection can finish in the
+  // background while the native UI uses the last confirmed download.
+  const before = await modified(join(home, 'shared.json'))
+  const sync = Bun.spawn([join(homedir(), '.local/bin/lab-history'), 'sync'], {
+    stdin: 'ignore',
+    stdout: 'ignore',
+    stderr: 'ignore',
+  })
+  sync.unref()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), 1500)
+  })
+  const exit = await Promise.race([sync.exited, limit])
+  clearTimeout(timer)
+  if (exit !== 0 || (await modified(join(home, 'shared.json'))) <= before)
+    console.error('Atuin is using the last downloaded shared history.')
+  indexHistory(target, personal, await cached())
 }
 
 async function examples() {
@@ -281,8 +310,11 @@ async function serve() {
 process.umask(0o077)
 await mkdir(home, { recursive: true, mode: 0o700 })
 switch (operation) {
+  case 'native':
+    await nativeSearch()
+    break
   case 'picker':
-    if (!tengri) throw new Error('Use the local picker on a Mac')
+    if (!tengri) throw new Error('Use native on a Mac')
     process.stdout.write(await withRelay('recent_commands', picker))
     break
   case 'agent-hook':
@@ -318,5 +350,5 @@ switch (operation) {
     break
   }
   default:
-    throw new Error('Use mcp, query, status, sync, refresh or agent-hook')
+    throw new Error('Use native, mcp, query, status, sync, refresh or agent-hook')
 }

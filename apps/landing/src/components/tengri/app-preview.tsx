@@ -1,5 +1,7 @@
 'use client'
 
+import { AppPublishing } from './app-publishing'
+
 import { Tooltip, TooltipContent, TooltipTrigger } from '@proompteng/design/ui'
 import {
   ArrowRight,
@@ -139,6 +141,7 @@ function Toolbar({ children }: { children: ReactNode }) {
 function Control({
   icon: Icon,
   label,
+  caption,
   hint = label,
   pressed,
   disabled,
@@ -147,6 +150,7 @@ function Control({
 }: {
   icon: LucideIcon
   label: string
+  caption?: string
   hint?: string
   pressed?: boolean
   disabled?: boolean
@@ -166,6 +170,7 @@ function Control({
       onClick={onClick}
     >
       <Icon aria-hidden />
+      {caption && <span aria-hidden>{caption}</span>}
     </TooltipTrigger>
   )
 }
@@ -513,6 +518,7 @@ export function AppPreview({
         <Control
           icon={MessageSquarePlus}
           label="Comment on preview"
+          caption="Comment"
           className={styles.comment}
           disabled={!ready}
           pressed={commenting}
@@ -532,6 +538,11 @@ export function AppPreview({
           onClick={() => setInspect(inspect ? '' : crypto.randomUUID())}
         />
         <DevicePicker device={device} onChange={setDevice} />
+        <AppPublishing
+          key={JSON.stringify([agentId, target.port, discovery.registrationId])}
+          agentId={agentId}
+          preview={{ port: target.port, registrationId: discovery.registrationId, visible, onPrepare: onComment }}
+        />
       </Toolbar>
       {saved && (
         <div className="flex min-h-9 items-center justify-between gap-2 border-b border-white/10 px-3 text-label-12 text-zinc-300">

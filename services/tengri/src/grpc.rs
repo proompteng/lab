@@ -39,6 +39,7 @@ use crate::{
     tickets::TicketStore,
 };
 
+pub(crate) mod app_publications;
 pub(crate) mod preview_apps;
 
 pub mod proto {
@@ -1327,6 +1328,79 @@ impl MicroVmControlPlane for ControlPlane {
             expires_at: issued.expires_at,
             preview_origin,
         }))
+    }
+
+    async fn get_app_publications(
+        &self,
+        request: Request<proto::GetAppPublicationsRequest>,
+    ) -> Result<Response<proto::AppPublications>, Status> {
+        let mut principal = self.authorize(&request, "GetAppPublications").await?;
+        principal.audit_scope = crate::ofz::AuditScope::Observation;
+        let request = request.into_inner();
+        let (agent, access) = self.agent_access(&principal, &request.agent_id, "").await?;
+        let prepared = if request.registration_id.is_empty() && request.port == 0 {
+            None
+        } else {
+            let port = validate_preview_port(request.port)?;
+            let guest = self.guest_from_access(&agent, &access).await?;
+            app_publications::prepared(&guest, &request.registration_id, port)
+                .await?
+                .map(|build| build.summary)
+        };
+        let published = crate::publications::list(
+            self.tickets.database(),
+            &self.preview_origin,
+            &principal.context.workspace_uid,
+        )
+        .await?;
+        access.require().await?;
+        Ok(Response::new(proto::AppPublications {
+            prepared,
+            published,
+        }))
+    }
+
+    async fn publish_app(
+        &self,
+        request: Request<proto::PublishAppRequest>,
+    ) -> Result<Response<proto::AppPublication>, Status> {
+        let principal = self.authorize(&request, "PublishApp").await?;
+        let request = request.into_inner();
+        let port = validate_preview_port(request.port)?;
+        let (_, guest, access) = self.guest_access(&principal, &request.agent_id, "").await?;
+        let build = app_publications::prepared(&guest, &request.registration_id, port)
+            .await?
+            .filter(|b| b.summary.revision == request.revision)
+            .ok_or_else(|| Status::aborted("The build changed. Refresh before publishing."))?;
+        let site = build.load(&guest).await?;
+        let publication = crate::publications::publish(
+            self.tickets.database(),
+            &self.preview_origin,
+            &principal.context.workspace_uid,
+            &access,
+            site,
+            &request.expected_version,
+        )
+        .await?;
+        Ok(Response::new(publication))
+    }
+
+    async fn unpublish_app(
+        &self,
+        request: Request<proto::UnpublishAppRequest>,
+    ) -> Result<Response<proto::Empty>, Status> {
+        let principal = self.authorize(&request, "UnpublishApp").await?;
+        let request = request.into_inner();
+        let (_, access) = self.agent_access(&principal, &request.agent_id, "").await?;
+        crate::publications::unpublish(
+            self.tickets.database(),
+            &principal.context.workspace_uid,
+            &access,
+            &request.app_key,
+            &request.expected_version,
+        )
+        .await?;
+        Ok(Response::new(proto::Empty {}))
     }
 
     async fn find_preview_apps(

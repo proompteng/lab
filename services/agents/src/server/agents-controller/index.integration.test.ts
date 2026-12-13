@@ -3769,6 +3769,25 @@ describe('agents controller reconcileAgentRun', () => {
 
   it.each([
     ['Evicted', { reason: 'Evicted', message: 'The node had disk pressure' }],
+    [
+      'Evicted',
+      {
+        reason: 'Evicted',
+        message: 'Pod ephemeral local storage usage exceeds the container limit',
+        containerStatuses: [
+          {
+            name: 'agent-runner',
+            state: {
+              terminated: {
+                exitCode: 143,
+                reason: 'Error',
+                message: JSON.stringify({ runnerStatusDigest: 'a'.repeat(64) }),
+              },
+            },
+          },
+        ],
+      },
+    ],
     ['OOMKilled', { containerStatuses: [{ name: 'agent-runner', state: { terminated: { reason: 'OOMKilled' } } }] }],
   ])('commits and meters %s without requiring a runner termination receipt', async (reason, podStatus) => {
     metricsMocks.recordAgentRunTerminalMetrics.mockClear()
@@ -3780,7 +3799,10 @@ describe('agents controller reconcileAgentRun', () => {
         }
         return null
       }),
-      list: vi.fn(async (resource: string) => ({ items: resource === 'pods' ? [{ status: podStatus }] : [] })),
+      list: vi.fn(async (resource: string) => ({
+        items: resource === 'pods' ? [{ metadata: { name: 'evicted-pod' }, status: podStatus }] : [],
+      })),
+      logs: vi.fn(async () => ''),
     })
     const agentRun = buildAgentRun({
       status: {

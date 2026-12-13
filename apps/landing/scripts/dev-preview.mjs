@@ -3,9 +3,10 @@
 // submit selections from the enclosing, signed-in Tengri window.
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, get } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { text } from 'node:stream/consumers'
 import next from 'next'
 import { codexModelFixtures } from '../src/components/tengri/codex-models.fixture.ts'
 import { readyAgent, user } from '../src/components/tengri/desktop.fixture.ts'
@@ -91,6 +92,7 @@ async function fixture(req, res, path) {
       'search-files': { entries: [], path: data.path },
       'list-threads': { threads: [], nextCursor: null },
       'codex-models': { models: codexModelFixtures, nextCursor: null },
+      'get-app-publications': { prepared: null, published: [] },
       'find-preview-apps': { ports: [], snapshot: '', path: '' },
     }
     if (Object.hasOwn(catalog, data.action)) return json(res, { result: catalog[data.action] })
@@ -124,8 +126,12 @@ const server = createServer(
 server.listen(port, hostname, async () => {
   // Compile the page before reporting a usable address to the app builder.
   try {
-    const first = await fetch(local, { redirect: 'error' })
-    if (!first.ok || !(await first.text()).includes('<title>Tengri')) throw new Error('Desktop failed to render')
+    // The first Turbopack compile on a cold workspace can exceed fetch's five-minute header timeout.
+    const first = await new Promise((resolve, reject) => {
+      get(local, { signal: AbortSignal.timeout(15 * 60_000) }, resolve).on('error', reject)
+    })
+    const html = await text(first)
+    if (first.statusCode !== 200 || !html.includes('<title>Tengri')) throw new Error('Desktop failed to render')
     console.log('Local Tengri design preview ready at ' + local)
   } catch (error) {
     console.error('Could not open the development preview.', error)

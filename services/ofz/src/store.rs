@@ -304,6 +304,10 @@ impl Database {
                 8,
                 include_str!("../../tengri/migrations/0008_platform_sign_in.sql"),
             ),
+            (
+                9,
+                include_str!("../../tengri/migrations/0009_published_apps.sql"),
+            ),
         ];
         let mut client = self
             .pool

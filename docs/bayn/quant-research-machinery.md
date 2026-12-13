@@ -25,7 +25,11 @@ Call `ledger.append_record(record)` with an `ExperimentRecord`. The private over
 no-ops; changed evidence needs a new ID and `parent_ids`. Record failures, next bets and private artifact
 URIs with SHA-256s verified on readback. `record.ontology_record(...)` prepares but
 does not submit the [existing experiment-store payload](../../services/bayn/research/README.md) for
-`NO_PROMOTION` or `PROMOTED` with a real holdout cost surface. Do not manufacture one for Dev-only failures.
+`NO_PROMOTION` or `PROMOTED`. A rejection before opening the holdout keeps `holdout_metrics={}`.
+Supply a measured number in `dev_metrics` and at least one reason in `failure_modes`. The export puts that
+evidence in structured notes, leaving the holdout empty. The context digest includes the first reason
+and the evidence scope. Read the ledger for all measurements and reasons. Promotion still requires a measured
+holdout result.
 
 ## Catalog and freeze
 

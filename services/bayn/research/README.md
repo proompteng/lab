@@ -1,6 +1,6 @@
 # Bayn Offline ML Quant Research (`bayn-research`)
 
-First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent`, `google-agent`, and `anypi-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
+First-class Python/PyTorch/CUDA/Triton quantitative alpha research package for Bayn. All autonomous `codex-agent`, `agy-ultra`, and `anypi-agent` alpha studies build reusable kernels, feature transforms, purged CPCV validators, and versioned experiment ledger entries here rather than scattering loose scripts in `/tmp` or `services/bayn/tools/`.
 
 ## 30-second quickstart
 
@@ -274,6 +274,11 @@ For direct, operator-managed Python use, `bayn_research.experiments.record_exper
 
 - Set `BAYN_RESEARCH_DATABASE_URL` (or pass `database_url=...`, `artifact_s3_uri="s3://..."`) to upsert directly into PostgreSQL. When no database target is configured, `record_experiment(...)` falls back to local JSONL recording for offline tests.
 - Required fields: `experiment_id`, `date`, `git_commit`, `compute_target`, `hypothesis`, `universe`, `dev_cpcv_pbo`, `dev_dsr`, `holdout_cost_surface`, `corr_vs_b0`, `corr_vs_macro_v3`, `verdict` (`"PROMOTED"` or `"NO_PROMOTION"`), and `artifact_sha256`.
+- Record actual holdout metrics by cost tier in `holdout_cost_surface`. For a development-only rejection, use
+  `NO_PROMOTION`, `holdout_cost_surface={}` and JSON text in `notes` containing `evidence_scope="development"`,
+  a flat `dev_metrics` object with at least one finite number, and a nonempty `failure_modes` list of reasons.
+  The [harness](../../../docs/bayn/quant-research-machinery.md) builds these notes from the measured results.
+  Promotion requires at least one numeric holdout result. A status label alone is insufficient.
 - Seeded with verified institutional memory from `ALPHA-5A` through `ALPHA-16`.
 
 ### 4. Single Sealed Holdout Check & Production Compilation

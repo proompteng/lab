@@ -518,11 +518,12 @@ describe('agents controller job-runtime module', () => {
 
   it.each([
     { name: 'lab parameters without vcsRef', repository: 'proompteng/lab', enabled: true },
+    { name: 'GPU without vcsRef', repository: 'proompteng/lab', enabled: true, gpu: true },
     { name: 'explicit vcsPolicy mode none', repository: 'proompteng/lab', vcsPolicyMode: 'none', enabled: false },
     { name: 'other repository without vcsRef', repository: 'org/other', enabled: false },
   ])(
     'applies shared workspace cache and disk scratch for standard runners without vcsRef ($name)',
-    async ({ repository, vcsPolicyMode, enabled }) => {
+    async ({ repository, vcsPolicyMode, enabled, gpu }) => {
       const standardImage = 'registry.example/agents-codex-runner:standard'
       vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
       vi.stubEnv('AGENTS_AGENT_RUNNER_SHARED_CACHE_HOST_PATH', '/var/lib/agents-workspace-cache')
@@ -540,11 +541,22 @@ describe('agents controller job-runtime module', () => {
           metadata: { name: 'param-cache-run', namespace: 'agents', uid: 'param-cache-uid' },
           spec: {
             parameters: { repository },
+            workload: gpu
+              ? {
+                  resources: {
+                    requests: { memory: '16Gi', 'nvidia.com/gpu': '1' },
+                    limits: { memory: '64Gi', 'nvidia.com/gpu': '1' },
+                  },
+                }
+              : undefined,
             ...(vcsPolicyMode ? { vcsPolicy: { mode: vcsPolicyMode } } : {}),
           },
         },
-        { metadata: { name: 'codex-agent' } },
-        { metadata: { name: 'codex' }, spec: { adapter: { type: 'codex-app-server' } } },
+        { metadata: { name: gpu ? 'google-agent' : 'codex-agent' } },
+        {
+          metadata: { name: gpu ? 'google' : 'codex' },
+          spec: { adapter: { type: gpu ? 'agy-cli' : 'codex-app-server' } },
+        },
         { summary: 'Run summary' },
         null,
         'agents',
@@ -571,18 +583,36 @@ describe('agents controller job-runtime module', () => {
       expect(container.env.find((entry) => entry.name === 'BAYN_RESEARCH_SHARED_CACHE_DIR')?.value).toBe(
         enabled ? '/var/cache/agents-shared/bayn' : undefined,
       )
-      expect(scratchAt('/workspace')).toEqual(enabled ? { sizeLimit: '16Gi' } : { medium: 'Memory', sizeLimit: '16Gi' })
+      expect(scratchAt('/workspace')).toEqual(
+        enabled ? { sizeLimit: gpu ? '24Gi' : '16Gi' } : { medium: 'Memory', sizeLimit: '16Gi' },
+      )
+      expect(scratchAt('/var/cache/agents-runner')).toEqual(
+        gpu ? { medium: 'Memory', sizeLimit: '8Gi' } : { sizeLimit: '8Gi' },
+      )
     },
   )
 
   it.each([
-    { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true, packages: true },
-    { name: 'cache disabled', disk: true, packages: true },
+    { name: 'cache enabled', hostPath: '/var/lib/agents-workspace-cache', disk: true, packages: 'disk' },
+    { name: 'cache disabled', disk: true, packages: 'disk' },
+    { name: 'GPU with reserved RAM', disk: true, gpu: true, request: '16Gi', limit: '64Gi', packages: 'memory' },
+    { name: 'GPU with small request', disk: true, gpu: true, request: '15Gi', limit: '64Gi', packages: 'disk' },
+    { name: 'GPU with small limit', disk: true, gpu: true, request: '16Gi', limit: '63Gi', packages: 'disk' },
+    { name: 'CPU with reserved RAM', disk: true, request: '16Gi', limit: '64Gi', packages: 'disk' },
     { name: 'existing storage budget', storageLimit: '16Gi', disk: true },
     { name: 'low disk request', storageRequest: '4Gi', disk: false },
     { name: 'low disk limit', storageLimit: '15.5Gi', disk: false },
     { name: 'no disk budget', noBudget: true, disk: false },
-    { name: 'another repository', repository: 'org/other', disk: false, packages: true },
+    { name: 'another repository', repository: 'org/other', disk: false, packages: 'disk' },
+    {
+      name: 'GPU in another repository',
+      repository: 'org/other',
+      disk: false,
+      gpu: true,
+      request: '16Gi',
+      limit: '64Gi',
+      packages: 'disk',
+    },
   ])('keeps Lab checkout and Bun cache off tmpfs when disk is budgeted ($name)', async (testCase) => {
     const standardImage = 'registry.example/agents-codex-runner:standard'
     vi.stubEnv('AGENTS_AGENT_RUNNER_IMAGE', standardImage)
@@ -606,8 +636,12 @@ describe('agents controller job-runtime module', () => {
         spec: {
           workload: {
             resources: {
-              requests: { 'ephemeral-storage': testCase.storageRequest },
-              limits: { 'ephemeral-storage': testCase.storageLimit },
+              requests: { 'ephemeral-storage': testCase.storageRequest, memory: testCase.request },
+              limits: {
+                'ephemeral-storage': testCase.storageLimit,
+                memory: testCase.limit,
+                ...(testCase.gpu ? { 'nvidia.com/gpu': '1' } : {}),
+              },
             },
           },
         },
@@ -615,7 +649,10 @@ describe('agents controller job-runtime module', () => {
       { metadata: { name: 'codex-agent' } },
       {
         metadata: { name: 'codex' },
-        spec: { adapter: { type: 'codex-app-server' }, env: [{ name: 'AGENTS_POD_UID', value: 'provider-value' }] },
+        spec: {
+          adapter: { type: 'codex-app-server' },
+          env: [{ name: 'AGENTS_POD_UID', value: 'provider-value' }],
+        },
       },
       { summary: 'Run summary' },
       null,
@@ -644,7 +681,7 @@ describe('agents controller job-runtime module', () => {
       return volumes.find((volume) => volume.name === mount?.name)?.emptyDir
     }
     const medium = testCase.disk ? {} : { medium: 'Memory' }
-    expect(scratchAt('/workspace')).toEqual({ ...medium, sizeLimit: '16Gi' })
+    expect(scratchAt('/workspace')).toEqual({ ...medium, sizeLimit: testCase.gpu && testCase.disk ? '24Gi' : '16Gi' })
     expect(scratchAt('/opt/bun/install/cache')).toEqual({ ...medium, sizeLimit: '8Gi' })
     expect(scratchAt('/tmp')).toEqual({ medium: 'Memory', sizeLimit: '6Gi' })
     const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]))
@@ -665,7 +702,10 @@ describe('agents controller job-runtime module', () => {
     if (testCase.disk) {
       expect(env.AGENTS_RUNNER_DISK_LIMIT_BYTES).toBe(String((testCase.storageLimit ? 16 : 48) * 1024 ** 3))
     }
-    expect(scratchAt('/var/cache/agents-runner')).toEqual(testCase.packages ? { sizeLimit: '8Gi' } : undefined)
+    const packageMedium = testCase.packages === 'memory' ? { medium: 'Memory' } : {}
+    expect(scratchAt('/var/cache/agents-runner')).toEqual(
+      testCase.packages ? { ...packageMedium, sizeLimit: '8Gi' } : undefined,
+    )
     for (const [name, dir] of Object.entries({
       UV_CACHE_DIR: 'uv',
       PIP_CACHE_DIR: 'pip',
@@ -1251,99 +1291,35 @@ describe('agents controller job-runtime module', () => {
       'agents.proompteng.ai/colab-mcp',
       'agents.proompteng.ai/memory-mcp',
     ])
-    expect(runner?.env.map(({ name }) => name)).not.toContain('GOOGLE_APPLICATION_CREDENTIALS_JSON')
+    const runSpec = applied.find(({ kind, data }) => kind === 'ConfigMap' && 'agent-runner.json' in (data as object))
+    const spec = JSON.parse((runSpec?.data as Record<string, string> | undefined)?.['agent-runner.json'] ?? '{}')
+    expect(spec.adapter).toMatchObject({
+      type: 'agy-cli',
+      agy: {
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        adcAuth: false,
+        cwd: '/workspace/lab',
+        prompt: expect.stringMatching(/Task:\nReply OK$/),
+      },
+    })
+    expect(spec.adapter.agy).not.toHaveProperty('quotaProject')
+    expect(JSON.stringify(pod)).not.toMatch(
+      /google-adc-auth|colab-mcp-adc|codex-auth|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT/,
+    )
+    expect(runner?.env).toContainEqual({ name: 'AGENT_RUN_NAMESPACE', value: namespace })
+    expect(runner?.env).toContainEqual({ name: 'AGENT_RUN_UID', value: 'run-uid' })
+    expect(mounts).toContainEqual(expect.objectContaining({ mountPath: '/root/.gemini/config/mcp_config.json' }))
+    for (const name of ['auto-ontology', 'colab']) {
+      expect(mounts).toContainEqual(
+        expect.objectContaining({ mountPath: '/var/run/secrets/agents-' + name + '-mcp', readOnly: true }),
+      )
+    }
     const inputs = applied.find(
       ({ kind, metadata }) => kind === 'ConfigMap' && (metadata as { name?: string }).name === 'personal-agy-inputs',
     )
     const config = JSON.parse((inputs?.data as Record<string, string> | undefined)?.['input-0'] ?? '{}')
     expect(Object.keys(config.mcpServers).sort()).toEqual(['agents_memory', 'auto_ontology', 'colab'])
-  })
-
-  it('mounts the real Google provider MCP config and both audience-bound tokens without Colab ADC', async () => {
-    vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
-    vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', 'synthesis')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_NAME', 'codex-auth')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_KEY', 'auth.json')
-    vi.stubEnv('AGENTS_CONTROLLER_AUTH_SECRET_MOUNT_PATH', '/root/.codex')
-
-    const { kube, applied } = captureJobManifests()
-
-    const google = parse(
-      readFileSync(
-        new URL('../../../../../argocd/applications/agents/google-agentprovider.yaml', import.meta.url),
-        'utf8',
-      ),
-    ) as Record<string, unknown>
-    await submitJobRun(
-      kube as never,
-      { metadata: { name: 'google-run-1', uid: 'google-uid-1', namespace: 'agents' }, spec: {} },
-      { metadata: { name: 'google-agent' }, spec: {} },
-      google,
-      { text: 'Verify Gemini 4 Neon runner' },
-      null,
-      'agents',
-      'registry.example/agents-codex-runner:standard',
-      'job',
-    )
-
-    const specConfigMap = applied.find(
-      (resource) => resource.kind === 'ConfigMap' && 'agent-runner.json' in (resource.data as object),
-    ) as { data?: Record<string, string> } | undefined
-    const runnerSpec = JSON.parse(specConfigMap?.data?.['agent-runner.json'] ?? '{}') as Record<string, unknown>
-    expect(runnerSpec.adapter).toEqual({
-      type: 'agy-cli',
-      agy: {
-        cwd: '/workspace/lab',
-        model: 'gemini-4-neon',
-        effort: 'high',
-        dangerouslySkipPermissions: true,
-        prompt: 'Verify Gemini 4 Neon runner',
-        adcAuth: true,
-        quotaProject: 'proompteng',
-        location: 'global',
-      },
-    })
-
-    const job = applied.find((resource) => resource.kind === 'Job') as {
-      spec: {
-        template: {
-          spec: {
-            automountServiceAccountToken: boolean
-            serviceAccountName: string
-            containers: Array<{
-              env: Array<{ name: string; value?: string; valueFrom?: Record<string, unknown> }>
-              volumeMounts: Array<{ name: string; mountPath: string; readOnly?: boolean }>
-            }>
-            volumes: Array<{ name: string; secret?: { secretName?: string }; projected?: unknown }>
-          }
-        }
-      }
-    }
-    const pod = job.spec.template.spec
-    const container = pod.containers[0]
-    expect(pod.serviceAccountName).toBe('google-triage-runner')
-    expect(pod.automountServiceAccountToken).toBe(true)
-    expect(container.env.find((entry) => entry.name === 'CODEX_HOME')).toBeUndefined()
-    expect(container.env.find((entry) => entry.name === 'CODEX_AUTH')).toBeUndefined()
-    expect(container.env).toContainEqual({ name: 'AGENT_RUN_NAMESPACE', value: 'agents' })
-    expect(container.env).toContainEqual({ name: 'AGENT_RUN_UID', value: 'google-uid-1' })
-    expect(container.env).toContainEqual({
-      name: 'GOOGLE_APPLICATION_CREDENTIALS_JSON',
-      valueFrom: { secretKeyRef: { name: 'google-adc-auth', key: 'credentials.json' } },
-    })
-    expect(container.volumeMounts.find((mount) => mount.mountPath === '/root/.codex/auth.json')).toBeUndefined()
-    expect(container.volumeMounts.find((mount) => mount.mountPath === '/root/.gemini')).toBeDefined()
-    expect(
-      container.volumeMounts.find((mount) => mount.mountPath === '/root/.gemini/config/mcp_config.json'),
-    ).toBeDefined()
-    for (const name of ['auto-ontology', 'colab']) {
-      const mount = container.volumeMounts.find((entry) => entry.mountPath === `/var/run/secrets/agents-${name}-mcp`)
-      expect(mount?.readOnly).toBe(true)
-      expect(pod.volumes.find((volume) => volume.name === mount?.name)?.projected).toMatchObject({
-        sources: [{ serviceAccountToken: { audience: `agents.proompteng.ai/${name}-mcp`, path: 'token' } }],
-      })
-    }
-    expect(JSON.stringify(pod)).not.toMatch(/colab-mcp-adc|codex-auth/)
   })
 
   it('rejects attempts to mount the gateway ADC as a runner workload volume or environment', async () => {
@@ -1443,9 +1419,85 @@ describe('agents controller job-runtime module', () => {
     expect(podSpec?.tolerations).toEqual(
       expect.arrayContaining([{ effect: 'NoSchedule', key: 'nvidia.com/gpu', operator: 'Exists' }]),
     )
-    const containers = podSpec?.containers as Array<{ resources?: Record<string, Record<string, string>> }>
+    const containers = podSpec?.containers as Array<{
+      env?: Array<{ name: string; value?: string }>
+      resources?: Record<string, Record<string, string>>
+    }>
     expect(containers[0]?.resources?.limits?.['nvidia.com/gpu']).toBe('1')
     expect(containers[0]?.resources?.requests?.['nvidia.com/gpu']).toBe('1')
+    expect(containers[0]?.env).toEqual(expect.arrayContaining([{ name: 'LD_LIBRARY_PATH', value: '/usr/local/lib' }]))
+  })
+
+  it('preserves existing LD_LIBRARY_PATH entries when appending the NVIDIA host library dir', async () => {
+    const { kube, applied } = captureJobManifests()
+    const agentRun = {
+      metadata: { name: 'gpu-run-custom-ld', uid: 'gpu-uid-2', namespace: 'agents' },
+      spec: {
+        agentRef: { name: 'google-agent' },
+        runtime: { type: 'job' },
+        workload: {
+          resources: {
+            requests: { 'nvidia.com/gpu': '1' },
+            limits: { 'nvidia.com/gpu': '1' },
+          },
+        },
+        implementation: { inline: { text: 'Run Blackwell GPU study' } },
+      },
+    }
+
+    await submitJobRun(
+      kube as never,
+      agentRun,
+      { metadata: { name: 'google-agent' }, spec: {} },
+      { metadata: { name: 'google' }, spec: { envTemplate: { LD_LIBRARY_PATH: '/opt/custom/lib' } } },
+      { text: 'Run Blackwell GPU study' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+
+    const job = applied.find((resource) => resource.kind === 'Job')
+    const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
+    const containers = podSpec?.containers as Array<{ env?: Array<{ name: string; value?: string }> }>
+    const ldEntries = (containers[0]?.env ?? []).filter((entry) => entry.name === 'LD_LIBRARY_PATH')
+    expect(ldEntries).toEqual([{ name: 'LD_LIBRARY_PATH', value: '/opt/custom/lib:/usr/local/lib' }])
+  })
+
+  it('does not duplicate /usr/local/lib when already present in LD_LIBRARY_PATH', async () => {
+    const { kube, applied } = captureJobManifests()
+    const agentRun = {
+      metadata: { name: 'gpu-run-existing-ld', uid: 'gpu-uid-3', namespace: 'agents' },
+      spec: {
+        agentRef: { name: 'google-agent' },
+        runtime: { type: 'job' },
+        workload: {
+          resources: {
+            requests: { 'nvidia.com/gpu': '1' },
+            limits: { 'nvidia.com/gpu': '1' },
+          },
+        },
+        implementation: { inline: { text: 'Run Blackwell GPU study' } },
+      },
+    }
+
+    await submitJobRun(
+      kube as never,
+      agentRun,
+      { metadata: { name: 'google-agent' }, spec: {} },
+      { metadata: { name: 'google' }, spec: { envTemplate: { LD_LIBRARY_PATH: '/usr/local/lib:/opt/cuda' } } },
+      { text: 'Run Blackwell GPU study' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+    )
+
+    const job = applied.find((resource) => resource.kind === 'Job')
+    const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
+    const containers = podSpec?.containers as Array<{ env?: Array<{ name: string; value?: string }> }>
+    const ldEntries = (containers[0]?.env ?? []).filter((entry) => entry.name === 'LD_LIBRARY_PATH')
+    expect(ldEntries).toEqual([{ name: 'LD_LIBRARY_PATH', value: '/usr/local/lib:/opt/cuda' }])
   })
 
   it('does not set nvidia runtimeClassName when nvidia.com/gpu is absent or zero', async () => {
@@ -1476,6 +1528,8 @@ describe('agents controller job-runtime module', () => {
       const job = applied.find((resource) => resource.kind === 'Job')
       const podSpec = (job?.spec as { template?: { spec?: Record<string, unknown> } } | undefined)?.template?.spec
       expect(podSpec?.runtimeClassName).toBeUndefined()
+      const containers = podSpec?.containers as Array<{ env?: Array<{ name: string; value?: string }> }>
+      expect((containers[0]?.env ?? []).some((entry) => entry.name === 'LD_LIBRARY_PATH')).toBe(false)
     }
   })
 
@@ -1697,6 +1751,78 @@ describe('agents controller job-runtime module', () => {
       expect(resolved.type).toBe('exec')
       if (resolved.type !== 'exec') throw new Error('expected exec adapter')
       expect(resolved.provider.outputArtifacts).toEqual(expected)
+    }
+  })
+
+  it('defaults agy-cli adcAuth to false and rejects malformed or implicit paid ADC config', async () => {
+    const { kube, applied } = captureJobManifests()
+    await submitJobRun(
+      kube as never,
+      { metadata: { name: 'agy-missing-bool', uid: 'uid-missing-bool', namespace: 'agents' }, spec: {} },
+      { metadata: { name: 'agy-ultra' }, spec: {} },
+      {
+        metadata: { name: 'agy-ultra' },
+        spec: {
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', effort: 'xhigh', cwd: '/workspace/lab' } },
+          workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+        },
+      },
+      { text: 'Reply OK' },
+      null,
+      'agents',
+      'registry.example/agents-codex-runner:standard',
+      'job',
+    )
+
+    const specMap = applied.find(
+      (resource) =>
+        resource.kind === 'ConfigMap' &&
+        typeof (resource.data as Record<string, unknown> | undefined)?.['agent-runner.json'] === 'string',
+    )
+    const runnerSpec = JSON.parse(
+      ((specMap?.data as Record<string, string> | undefined)?.['agent-runner.json'] as string) ?? '{}',
+    ) as { adapter?: { type?: string; agy?: Record<string, unknown> } }
+    expect(runnerSpec.adapter?.type).toBe('agy-cli')
+    expect(runnerSpec.adapter?.agy?.adcAuth).toBe(false)
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('location')
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('quotaProject')
+    expect(runnerSpec.adapter?.agy).not.toHaveProperty('credentialsEnvVar')
+
+    const rejectCases: Array<{ agy: Record<string, unknown>; error: string }> = [
+      { agy: { adcAuth: 'false' }, error: 'agy-cli adapter adcAuth must be a boolean' },
+      { agy: { adcAuth: 'true' }, error: 'agy-cli adapter adcAuth must be a boolean' },
+      {
+        agy: { quotaProject: 'proompteng' },
+        error: 'agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true',
+      },
+      {
+        agy: { adcAuth: false, credentialsEnvVar: 'CUSTOM_ADC_JSON' },
+        error: 'agy-cli adapter quotaProject and credentialsEnvVar require explicit adcAuth: true',
+      },
+    ]
+
+    for (const { agy, error } of rejectCases) {
+      const rejectKube = { get: vi.fn(async () => null), apply: vi.fn() }
+      await expect(
+        submitJobRun(
+          rejectKube as never,
+          { metadata: { name: 'agy-invalid', uid: 'uid-invalid', namespace: 'agents' }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          {
+            metadata: { name: 'agy-ultra' },
+            spec: {
+              adapter: { type: 'agy-cli', agy },
+              workload: { serviceAccountName: 'agy-ultra', automountServiceAccountToken: false },
+            },
+          },
+          { text: 'Reply OK' },
+          null,
+          'agents',
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(error)
+      expect(rejectKube.apply).not.toHaveBeenCalled()
     }
   })
 })

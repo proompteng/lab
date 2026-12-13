@@ -144,6 +144,7 @@ export function useAppDiscovery({ active, agentId, registrationId, launch, previ
     }
   }, [agentId, registrationId, launch, enabled, request])
   return {
+    registrationId,
     apps,
     error,
     pending,

@@ -1913,7 +1913,9 @@ test('sends a real agent turn and executes sleep, resume, and confirmed deletion
   await openSettingsPane(settings, 'About')
   await settings.getByRole('button', { name: 'Delete Agent' }).click()
   const deleteDialog = page.getByRole('alertdialog', { name: /Delete “Tengri”/ })
-  await expect(deleteDialog).toContainText('persistent workspace')
+  await expect(deleteDialog).toContainText(
+    'permanently deletes the workspace, including its files, chats and published apps',
+  )
   await page.keyboard.press('Meta+Space')
   await expect(page.getByRole('dialog', { name: 'Spotlight' })).toHaveCount(0)
   await expect(deleteDialog).toBeVisible()
@@ -2240,6 +2242,31 @@ test('retries cross-tab deletion refreshes after a transient failure', async ({ 
   await duplicate.close()
 })
 
+for (const width of [320, 390, 1440]) {
+  test('reserves space for the model name at ' + width, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.setViewportSize({ width, height: 844 })
+    const mock = await visitDesktop(page, { holdCodexModels: true })
+    const model = desktopWindow(page, 'Tengri').getByRole('combobox', { name: 'Model', exact: true })
+    await mock.heldCodexModelsStarted
+    const bounds = () =>
+      model.evaluate((node) => {
+        const { x, y, width, height } = node.getBoundingClientRect()
+        return [x, y, width, height]
+      })
+    let before: number[]
+    try {
+      await expect(model.locator('[data-slot="select-value"]')).toHaveText('Loading…')
+      await page.evaluate(() => document.fonts.ready)
+      before = await bounds()
+    } finally {
+      mock.releaseHeldCodexModels()
+    }
+    await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
+    expect(await bounds()).toEqual(before)
+  })
+}
+
 test('can sleep and cancel a hanging model catalog without closing chat', async ({ page }) => {
   const mock = await visitDesktop(page, { holdCodexModels: true })
   await mock.heldCodexModelsStarted
@@ -2526,7 +2553,10 @@ test('keeps sending, steering, and stopping in the composer', async ({ page }) =
   const mock = await visitDesktop(page)
   const composer = page.getByRole('form', { name: 'Message composer' })
   const prompt = composer.getByRole('textbox')
-  const action = composer.getByRole('button')
+  const buttons = composer.getByRole('button')
+  const action = composer.getByRole('button', { name: /^(Send message|Steer turn|Stop response)$/ })
+  await expect(exactButton(composer, 'Attach images')).toBeEnabled()
+  await expect(buttons).toHaveCount(2)
   await expect(action).toHaveCount(1)
   await expect(action).toHaveAccessibleName('Send message')
   await expect(action).toBeDisabled()
@@ -4507,6 +4537,8 @@ test('matches the macOS desktop at required production viewports', async ({ page
   await visitDesktop(page)
   await expect(desktopDock(page)).toBeVisible()
   await expect(page.getByTestId('agent-event-stream')).toHaveAttribute('data-state', 'connected')
+  await expect(page.locator('link[href^="https://fonts.googleapis.com"]')).toHaveCount(0)
+  await expect(page.locator('link[rel="preload"][href="/tengri/wallpaper.webp"]')).toHaveCount(1)
   await expect(page.getByRole('button', { name: 'Open Next.js Dev Tools' })).toHaveCount(0)
   const dockIcons = desktopDock(page).locator('img')
   await expect(dockIcons).toHaveCount(6)
@@ -5199,6 +5231,54 @@ test('keeps Mermaid configuration and markup from enabling active content', asyn
   ).toBe(false)
   expect(dialogs).toEqual([])
 })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? 'Touch conversation sidebar' : 'Desktop conversation sidebar', () => {
+    test.use({ hasTouch: touch, viewport: { width: touch ? 390 : 1440, height: touch ? 844 : 900 } })
+
+    test('aligns New chat and the archive with a scrolling conversation list', async ({ page }) => {
+      const threads = Array.from({ length: 30 }, (_, i) => savedChat('chat-' + i, 'Conversation ' + i, 30 - i))
+      await page.addInitScript(() => {
+        const pins = Array.from({ length: 20 }, (_, i) => ({ path: '/workspace/file-' + i + '.ts' }))
+        localStorage.setItem('tengri-resource-pins:microvm-ada', JSON.stringify(pins))
+      })
+      await visitDesktop(page, { threadStore: { threads }, preserveDraftStorageOnReload: true })
+      const chat = desktopWindow(page, 'Tengri')
+      if (touch) await exactButton(chat, 'Show conversations').click()
+      const sidebar = chat.getByTestId('agent-conversation-sidebar')
+      const create = exactButton(sidebar, 'New conversation')
+      const archive = exactButton(sidebar, 'Archived chats')
+      const first = sidebar.locator('[data-conversation-id="chat-0"]')
+      const list = sidebar.getByRole('navigation', { name: 'Conversations' })
+      const lastPin = exactButton(sidebar, 'Open /workspace/file-19.ts')
+      await lastPin.focus()
+      await expect(lastPin).toBeInViewport({ ratio: 1 })
+      await expect(first).toBeInViewport({ ratio: 1 })
+      expect(await list.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true)
+      const row = (await first.boundingBox())!
+      const { radius, padding } = await first.evaluate((el) => {
+        const style = getComputedStyle(el)
+        return { radius: style.borderRadius, padding: style.paddingLeft }
+      })
+      expect(row.height).toBe(touch ? 44 : 32)
+      for (const control of [create, archive]) {
+        const box = (await control.boundingBox())!
+        expect(box.height).toBe(row.height)
+        expect(box.x + box.width).toBeCloseTo(row.x + row.width)
+        if (!touch || control === archive) expect(box.x).toBeCloseTo(row.x)
+        await expect(control).toHaveCSS('border-radius', radius)
+        await expect(control).toHaveCSS('padding-left', padding)
+      }
+      await expect(create).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+      const last = sidebar.locator('[data-conversation-id="chat-29"]')
+      await last.focus()
+      await expect(last).toBeInViewport({ ratio: 1 })
+      await expect(lastPin).toBeInViewport({ ratio: 1 })
+      await expect(create).toBeInViewport({ ratio: 1 })
+      await expect(archive).toBeInViewport({ ratio: 1 })
+    })
+  })
+}
 
 test('lists native sessions in the sidebar and switches or starts a new one', async ({ page }) => {
   const mock = await visitDesktop(page, {
@@ -6652,6 +6732,89 @@ async function pasteClipboardImage(page: Page, prompt: Locator) {
   await prompt.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V')
   return expected
 }
+
+test('keeps a draft when preparing an app prompt and choosing or dropping screenshots', async ({ page }) => {
+  const mock = await visitDesktop(page)
+  const chat = desktopWindow(page, 'Tengri')
+  const prompt = composerInput(chat)
+  await prompt.fill('Use the existing colors.')
+  await exactButton(chat, 'Build a web app').click()
+  await expect(prompt).toHaveValue('Use the existing colors.\nBuild a web app with a live preview for ')
+  await expect(prompt).toBeFocused()
+  const picker = page.waitForEvent('filechooser')
+  const attach = exactButton(chat, 'Attach images')
+  await attach.click()
+  const chooser = await picker
+  expect(chooser.isMultiple()).toBe(true)
+  const file = { name: 'reference.png', mimeType: 'image/png', buffer: Buffer.from(clipboardPng, 'base64') }
+  await chooser.setFiles(file)
+  const attachments = chat.getByRole('list', { name: 'Image attachments' })
+  await expect(attachments.getByRole('img', { name: file.name })).toBeVisible()
+  await exactButton(attachments, 'Remove image reference.png').click()
+  await expect(attachments).toHaveCount(0)
+  await chat.locator('input[type=file]').setInputFiles(file)
+  await prompt.evaluate((field, png) => {
+    const bytes = Uint8Array.from(atob(png), (c) => c.charCodeAt(0))
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(new File([bytes], 'notes.png', { type: 'image/png' }))
+    field.dispatchEvent(new DragEvent('dragover', { dataTransfer, bubbles: true, cancelable: true }))
+    field.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }))
+  }, clipboardPng)
+  await expect(attachments.getByRole('img')).toHaveCount(2)
+  await expect(attachments.getByRole('img', { name: 'notes.png' })).toBeVisible()
+  await expect(chat.getByRole('form', { name: 'Message composer' })).toHaveAttribute('data-dragging', 'false')
+  expect(mock.calls('send-turn')).toHaveLength(0)
+  await exactButton(chat, 'Send message').click()
+  await expect
+    .poll(() => mock.calls('send-turn')[0])
+    .toMatchObject({
+      images: [
+        { mediaType: 'image/png', data: clipboardPng },
+        { mediaType: 'image/png', data: clipboardPng },
+      ],
+    })
+  await expect(chat.getByRole('article', { name: 'Your message' }).getByRole('img')).toHaveCount(2)
+})
+
+test.describe('compact desktop controls', () => {
+  test.use({ hasTouch: true })
+  for (const width of [320, 390, 430]) {
+    test('keeps Finder rows, search, and Spotlight on screen at ' + width, async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 })
+      const name = 'Tengri regional accessibility review for desktop and mobile.md'
+      await visitDesktop(page, { extraFiles: [fileEntry('/workspace/' + name, 42192, '2026-08-30T12:00:00.000Z')] })
+      const composer = desktopWindow(page, 'Tengri').getByRole('form', { name: 'Message composer' })
+      await expect(exactButton(composer, 'Attach images')).toBeInViewport({ ratio: 1 })
+      await expect(exactButton(composer, 'Send message')).toBeInViewport({ ratio: 1 })
+      expect(await composer.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1)
+      const finder = await openDesktopApp(page, 'Finder')
+      const row = exactButton(finder, name)
+      await expect(row).toBeInViewport({ ratio: 1 })
+      await expect(row).toHaveAttribute('title', '/workspace/' + name)
+      expect((await row.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+      const list = finder.getByRole('group', { name: 'Files', exact: true })
+      expect(await list.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1)
+      await expect(exactButton(finder, 'Sort by Size')).toBeInViewport({ ratio: 1 })
+      const search = exactButton(finder, 'Search files')
+      const back = exactButton(finder, 'Back')
+      await expect(search).toBeInViewport({ ratio: 1 })
+      const searchBox = (await search.boundingBox())!
+      const backBox = (await back.boundingBox())!
+      expect(Math.abs(searchBox.y + searchBox.height / 2 - backBox.y - backBox.height / 2)).toBeLessThan(2)
+      await search.click()
+      await expect(finder.getByRole('textbox', { name: 'Search files' })).toBeInViewport({ ratio: 1 })
+      await exactButton(page, 'Open Spotlight').click()
+      const spotlight = page.getByRole('dialog', { name: 'Spotlight' })
+      await expect(spotlight.getByRole('combobox')).toBeFocused()
+      await expect(spotlight.getByRole('option').first().locator('img')).toBeVisible()
+      await page.setViewportSize({ width, height: 294 })
+      await expect(spotlight).toBeInViewport({ ratio: 1 })
+      await exactButton(spotlight, 'Close Spotlight').tap()
+      await expect(spotlight).toHaveCount(0)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    })
+  }
+})
 
 test('pastes a real clipboard image, previews it, and sends an image-only message', async ({ page }) => {
   const mock = await visitDesktop(page)
@@ -8281,7 +8444,7 @@ test('shows concise response activity and keeps detailed waiting reasons collaps
   const chat = desktopWindow(page, 'Tengri')
   await expect(chat.getByRole('status', { name: 'Agent activity' })).toHaveText('Thinking')
   await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Sending')
-  await expect(chat.getByText('Ask Codex to explore, change, or run something in this workspace.')).toHaveCount(0)
+  await expect(chat.getByRole('heading', { name: 'What should we build?' })).toHaveCount(0)
 
   await expect(chat.getByText('Run accepted. Waiting for the agent.', { exact: true })).toHaveCount(0)
   run.state = { phase: 'waiting_for_guest', reason: 'waiting to protect the active run from automatic sleep' }

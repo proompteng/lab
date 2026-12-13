@@ -1,9 +1,9 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js'
-import { digest, isSummary } from '@proompteng/agent-contracts/src/command-history'
+import { digest } from '@proompteng/agent-contracts/src/command-history'
 import { z } from 'zod'
 import { invocationSchema } from '../server/relay/contract'
 import { relayRequest, verifyRelayToken } from '../server/relay/transport'
-import { context, example, sample, type Example } from './model'
+import { example, pickerHistory, sample, type Example } from './model'
 import type { CommandHistory } from './store'
 import { commandDefinitions, commandTools } from './tools'
 
@@ -77,12 +77,7 @@ export const createHistoryRelay = (
         }
         if (name === picker.name) {
           empty.parse(args)
-          const unique = new Map<string, ReturnType<typeof context>>()
-          for (const row of await history.read()) {
-            if (!isSummary(row.command) && !unique.has(row.command)) unique.set(row.command, context(row))
-            if (unique.size === 250) break
-          }
-          return { results: [...unique.values()] }
+          return pickerHistory(await history.read())
         }
         const tool = searches.find((t) => t.definition.name === name)
         if (!tool) throw new Error('Unknown history operation')

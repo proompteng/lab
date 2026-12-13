@@ -44,6 +44,9 @@ service MicroVMControlPlane {
   rpc ResolveCodexApproval(ResolveCodexApprovalRequest) returns (Empty);
   rpc WatchCodexEvents(WatchCodexEventsRequest) returns (stream CodexEvent);
 
+  rpc GetAppPublications(GetAppPublicationsRequest) returns (AppPublications);
+  rpc PublishApp(PublishAppRequest) returns (AppPublication);
+  rpc UnpublishApp(UnpublishAppRequest) returns (Empty);
   rpc FindPreviewApps(FindPreviewAppsRequest) returns (PreviewApps);
   rpc IssuePreviewSession(IssuePreviewSessionRequest) returns (PreviewSession);
   rpc IssueEditorSession(IssueDesktopSessionRequest) returns (PreviewSession);
@@ -67,6 +70,46 @@ message CodexHistoryPage {
   CodexHistoryPart part = 1;
   string raw_json = 2;
   uint64 event_sequence = 3;
+}
+message GetAppPublicationsRequest {
+  string agent_id = 1;
+  // Omit both fields to manage published apps without opening the guest.
+  string registration_id = 2;
+  uint32 port = 3;
+}
+message PublishAppRequest {
+  string agent_id = 1;
+  string registration_id = 2;
+  uint32 port = 3;
+  string revision = 4;
+  // Empty means this is a new publication.
+  string expected_version = 5;
+}
+message UnpublishAppRequest {
+  string agent_id = 1;
+  string app_key = 2;
+  string expected_version = 3;
+}
+message PreparedApp {
+  string app_key = 1;
+  string name = 2;
+  string revision = 3;
+  repeated string files = 4;
+  uint32 size_bytes = 5;
+}
+message AppPublication {
+  string app_key = 1;
+  string name = 2;
+  string revision = 3;
+  string url = 4;
+  string version = 5;
+  uint32 file_count = 6;
+  uint32 size_bytes = 7;
+  string published_at = 8;
+}
+message AppPublications {
+  PreparedApp prepared = 1;
+  repeated AppPublication published = 2;
 }
 message FindPreviewAppsRequest {
   string agent_id = 1;
