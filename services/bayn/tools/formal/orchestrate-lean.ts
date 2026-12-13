@@ -203,8 +203,10 @@ export const discoverStaticTestNames = (sourceText: string, pattern: string): re
   const names: string[] = []
   const callRe = /\b(?:test|it)(?:\.(?:skipIf|only|concurrent)\s*\([^)]*\))?\s*\(\s*(['"])((?:\\.|(?!\1)[^\\\n])+)\1/g
   for (const match of sourceText.matchAll(callRe)) {
-    const title = match[2]?.replaceAll(/\\(['"\\])/g, '$1')
-    if (title !== undefined && regex.test(title) && !seen.has(title)) {
+    const raw = match[2]
+    if (raw === undefined || /\\[^'"\\]/.test(raw)) continue
+    const title = raw.replaceAll(/\\(['"\\])/g, '$1')
+    if (regex.test(title) && !seen.has(title)) {
       seen.add(title)
       names.push(title)
     }
@@ -212,7 +214,7 @@ export const discoverStaticTestNames = (sourceText: string, pattern: string): re
   return names
 }
 
-// Disjoint shards whose union mathematically covers 100% of static and future dynamic tests matching `pattern`.
+// Disjoint shards whose union mathematically covers 100% of static, dynamic, and multiline tests matching `pattern`.
 export const buildCompleteShardPatterns = (pattern: string, matchedNames: readonly string[]): readonly TestShard[] => {
   const regex = new RegExp(pattern)
   if (
@@ -225,21 +227,41 @@ export const buildCompleteShardPatterns = (pattern: string, matchedNames: readon
   const head = matchedNames.slice(0, -1)
   const tail = matchedNames[matchedNames.length - 1]
   if (tail === undefined) return [{ label: 'all', pattern }]
-  const headMatchers = head.map((name) => `${escapeRegex(name)}$`)
+  const headSpecs = head.map((name) => ({ name, matcher: `${escapeRegex(name)}$` }))
   return [
-    ...head.map((name, index) => ({ label: name, pattern: headMatchers[index] ?? `${escapeRegex(name)}$` })),
-    { label: `${tail} (+ complement)`, pattern: `^(?!.*(?:${headMatchers.join('|')})).*(?:${pattern})` },
+    ...headSpecs.map(({ name, matcher }) => ({
+      label: name,
+      pattern: `^(?=[\\s\\S]*(?:${pattern}))[\\s\\S]*${matcher}`,
+    })),
+    {
+      label: `${tail} (+ complement)`,
+      pattern: `^(?![\\s\\S]*(?:${headSpecs.map(({ matcher }) => matcher).join('|')}))[\\s\\S]*(?:${pattern})`,
+    },
   ]
 }
 
-const readAttr = (tag: string, name: string): string | undefined =>
-  new RegExp(`\\b${name}="([^"]*)"`)
-    .exec(tag)?.[1]
-    ?.replaceAll('&quot;', '"')
-    .replaceAll('&apos;', "'")
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&amp;', '&')
+const decodeXmlEntities = (value: string): string =>
+  value.replaceAll(/&(?:#(\d+)|#x([0-9a-fA-F]+)|quot|apos|lt|gt|amp);/g, (entity, dec?: string, hex?: string) => {
+    if (dec !== undefined) return String.fromCodePoint(Number.parseInt(dec, 10))
+    if (hex !== undefined) return String.fromCodePoint(Number.parseInt(hex, 16))
+    switch (entity) {
+      case '&quot;':
+        return '"'
+      case '&apos;':
+        return "'"
+      case '&lt;':
+        return '<'
+      case '&gt;':
+        return '>'
+      default:
+        return '&'
+    }
+  })
+
+const readAttr = (tag: string, name: string): string | undefined => {
+  const raw = new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1]
+  return raw === undefined ? undefined : decodeXmlEntities(raw)
+}
 
 export const verifyJunitReport = (
   reportPath: string,
@@ -269,7 +291,8 @@ export const verifyJunitReport = (
     if (filterRegex === null) throw new Error(`JUnit report recorded skipped test(s) (${reportPath})`)
     const name = readAttr(match[1] ?? '', 'name') ?? ''
     const classname = readAttr(match[1] ?? '', 'classname') ?? ''
-    const fullName = classname === '' ? name : `${classname} ${name}`
+    const scopePath = classname === '' ? '' : classname.split(' > ').reverse().join(' ')
+    const fullName = scopePath === '' ? name : `${scopePath} ${name}`
     if (filterRegex.test(fullName) || filterRegex.test(name)) {
       throw new Error(`Matched testcase was skipped instead of executed: ${fullName} (${reportPath})`)
     }

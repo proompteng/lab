@@ -249,18 +249,22 @@ echo "$k \${*:2}" > "$RUN_DIR/$k"
     }
   }, 30_000)
 
-  test('complement-regex sharding, local Postgres URL validation, and JUnit verification fail closed', () => {
+  test('complement-regex sharding partitions dynamic suffixed and multiline tests exactly once in bun test', () => {
     const entrySource = readFileSync(join(serviceRoot, 'src/db/entry-inference-postgres.integration.test.ts'), 'utf8')
     const matched = discoverStaticTestNames(entrySource, 'conform to Lean')
     expect(matched).toHaveLength(2)
+    const [headTitle, tailTitle] = matched
+    if (headTitle === undefined || tailTitle === undefined) throw new Error('Expected two Lean conformance test titles')
     const shards = buildCompleteShardPatterns('conform to Lean', matched)
     expect(shards).toHaveLength(2)
     for (const candidate of [
-      `suite > ${matched[0]}`,
-      `suite > ${matched[0]} (replay variant)`,
-      `suite > ${matched[1]}`,
-      'suite > future dynamic test must conform to Lean',
-      'suite > unrelated test',
+      `suite ${headTitle}`,
+      `suite ${headTitle} (replay variant)`,
+      `suite ${tailTitle}`,
+      `outer\nmultiline ${headTitle}`,
+      `outer\nmultiline ${headTitle}\nsuffix`,
+      'outer\nmultiline line1\nsecond conform to Lean',
+      'suite unrelated test',
     ]) {
       expect(
         shards.filter((s) => new RegExp(s.pattern).test(candidate)),
@@ -271,18 +275,84 @@ echo "$k \${*:2}" > "$RUN_DIR/$k"
       { label: 'all', pattern: 'conform to Lean' },
     ])
 
-    expect(localPostgresTestUrl('postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test').pathname).toBe(
-      '/bayn_formal_test',
-    )
-    expect(() => localPostgresTestUrl('postgresql://bayn:bayn@prod.internal:5432/bayn_formal_test')).toThrow()
-    expect(() => localPostgresTestUrl('postgresql://bayn:bayn@127.0.0.1:5432/bayn_prod')).toThrow()
-
-    const dir = mkdtempSync(join(tmpdir(), 'bayn-xml-'))
+    const dir = mkdtempSync(join(tmpdir(), 'bayn-shards-'))
     try {
-      const base = `<?xml version="1.0"?><testsuites tests="2" failures="0" skipped="1"><testsuite file="a.test.ts"><testcase name="a conform to Lean" classname="s" /><testcase name="b other" classname="s"><skipped /></testcase></testsuite></testsuites>`
+      const fixturePath = join(dir, 'dynamic-shards.test.ts')
+      const logPath = join(dir, 'executed.log')
+      const fixtureSource = `import { describe, expect, test } from 'bun:test'
+import { appendFileSync } from 'node:fs'
+const head = ${JSON.stringify(headTitle)}
+const tail = ${JSON.stringify(tailTitle)}
+const record = (label: string) => {
+  appendFileSync(${JSON.stringify(logPath)}, \`\${JSON.stringify(label)}\\n\`)
+  expect(true).toBe(true)
+}
+describe('outer\\nmultiline', () => {
+  test(${JSON.stringify(headTitle)}, () => record('static-head'))
+  test(\`\${head} (replay variant)\`, () => record('dynamic-suffixed'))
+  test(\`prefix \${head}\`, () => record('dynamic-prefixed'))
+  test(${JSON.stringify(tailTitle)}, () => record('static-tail'))
+  test(\`line1\\n\${head}\`, () => record('multiline-prefix'))
+  test(\`\${head}\\nsuffix\`, () => record('multiline-suffix'))
+  test('line1\\nsecond conform to Lean', () => record('multiline-complement'))
+  test('unrelated test', () => record('unrelated'))
+})
+`
+      writeFileSync(fixturePath, fixtureSource)
+      expect(discoverStaticTestNames(fixtureSource, 'conform to Lean')).toEqual([headTitle, tailTitle])
+
+      const runWithPattern = (pattern: string, xmlName: string) => {
+        rmSync(logPath, { force: true })
+        const xmlPath = join(dir, xmlName)
+        const proc = Bun.spawnSync(
+          [
+            'bun',
+            'test',
+            '--reporter=junit',
+            `--reporter-outfile=${xmlPath}`,
+            fixturePath,
+            '--test-name-pattern',
+            pattern,
+          ],
+          { cwd: dir, stdout: 'pipe', stderr: 'pipe' },
+        )
+        expect(proc.exitCode).toBe(0)
+        const executed = readFileSync(logPath, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as string)
+        const verified = verifyJunitReport(xmlPath, {
+          expectedFiles: [fixturePath],
+          minExecuted: 1,
+          baseDir: dir,
+          filterPattern: pattern,
+        })
+        expect(verified.executed).toBe(executed.length)
+        return executed
+      }
+
+      const baseline = runWithPattern('conform to Lean', 'baseline.xml')
+      const perShard = shards.map((shard, index) => runWithPattern(shard.pattern, `shard-${index}.xml`))
+      const combined = perShard.flat()
+      expect(combined.toSorted((a, b) => a.localeCompare(b))).toEqual(baseline.toSorted((a, b) => a.localeCompare(b)))
+      expect(new Set(combined).size).toBe(combined.length)
+      expect(combined.filter((label) => label === 'dynamic-suffixed')).toHaveLength(1)
+      expect(combined.filter((label) => label === 'multiline-prefix')).toHaveLength(1)
+      expect(combined.filter((label) => label === 'multiline-suffix')).toHaveLength(1)
+      expect(combined.filter((label) => label === 'multiline-complement')).toHaveLength(1)
+      expect(combined).not.toContain('unrelated')
+
+      expect(localPostgresTestUrl('postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test').pathname).toBe(
+        '/bayn_formal_test',
+      )
+      expect(() => localPostgresTestUrl('postgresql://bayn:bayn@prod.internal:5432/bayn_formal_test')).toThrow()
+      expect(() => localPostgresTestUrl('postgresql://bayn:bayn@127.0.0.1:5432/bayn_prod')).toThrow()
+
+      const base = `<?xml version="1.0"?><testsuites tests="2" failures="0" skipped="1"><testsuite file="a.test.ts"><testcase name="a&#10;conform to Lean" classname="inner &gt; outer" /><testcase name="b other" classname="s"><skipped /></testcase></testsuite></testsuites>`
       const skippedMatch = base.replace(
-        '<testcase name="a conform to Lean" classname="s" />',
-        '<testcase name="a conform to Lean" classname="s"><skipped /></testcase>',
+        '<testcase name="a&#10;conform to Lean" classname="inner &gt; outer" />',
+        '<testcase name="a&#10;conform to Lean" classname="inner &gt; outer"><skipped /></testcase>',
       )
       writeFileSync(join(dir, 'filtered.xml'), base)
       writeFileSync(join(dir, 'skip-match.xml'), skippedMatch)
@@ -290,12 +360,12 @@ echo "$k \${*:2}" > "$RUN_DIR/$k"
         verifyJunitReport(join(dir, 'filtered.xml'), {
           expectedFiles: ['a.test.ts'],
           baseDir: dir,
-          filterPattern: 'conform to Lean',
+          filterPattern: shards[1]?.pattern,
         }).executed,
       ).toBe(1)
       expect(() => verifyJunitReport(join(dir, 'filtered.xml'), { baseDir: dir })).toThrow()
       expect(() =>
-        verifyJunitReport(join(dir, 'skip-match.xml'), { baseDir: dir, filterPattern: 'conform to Lean' }),
+        verifyJunitReport(join(dir, 'skip-match.xml'), { baseDir: dir, filterPattern: shards[1]?.pattern }),
       ).toThrow()
     } finally {
       rmSync(dir, { recursive: true, force: true })
