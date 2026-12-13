@@ -141,6 +141,7 @@ function Toolbar({ children }: { children: ReactNode }) {
 function Control({
   icon: Icon,
   label,
+  caption,
   hint = label,
   pressed,
   disabled,
@@ -149,6 +150,7 @@ function Control({
 }: {
   icon: LucideIcon
   label: string
+  caption?: string
   hint?: string
   pressed?: boolean
   disabled?: boolean
@@ -168,6 +170,7 @@ function Control({
       onClick={onClick}
     >
       <Icon aria-hidden />
+      {caption && <span aria-hidden>{caption}</span>}
     </TooltipTrigger>
   )
 }
@@ -515,6 +518,7 @@ export function AppPreview({
         <Control
           icon={MessageSquarePlus}
           label="Comment on preview"
+          caption="Comment"
           className={styles.comment}
           disabled={!ready}
           pressed={commenting}
