@@ -255,6 +255,7 @@ echo "$k \${*:2}" > "$RUN_DIR/$k"
     expect(shards).toHaveLength(2)
     for (const candidate of [
       `suite > ${matched[0]}`,
+      `suite > ${matched[0]} (replay variant)`,
       `suite > ${matched[1]}`,
       'suite > future dynamic test must conform to Lean',
       'suite > unrelated test',

@@ -224,10 +224,10 @@ export const buildCompleteShardPatterns = (pattern: string, matchedNames: readon
   const head = matchedNames.slice(0, -1)
   const tail = matchedNames[matchedNames.length - 1]
   if (tail === undefined) return [{ label: 'all', pattern }]
-  const escapedHead = head.map(escapeRegex)
+  const headMatchers = head.map((name) => `${escapeRegex(name)}$`)
   return [
-    ...head.map((name, index) => ({ label: name, pattern: `${escapedHead[index]}$` })),
-    { label: `${tail} (+ complement)`, pattern: `^(?!.*(?:${escapedHead.join('|')})).*(?:${pattern})` },
+    ...head.map((name, index) => ({ label: name, pattern: headMatchers[index] ?? `${escapeRegex(name)}$` })),
+    { label: `${tail} (+ complement)`, pattern: `^(?!.*(?:${headMatchers.join('|')})).*(?:${pattern})` },
   ]
 }
 
