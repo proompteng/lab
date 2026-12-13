@@ -34,6 +34,23 @@ export const catchupGroups = groups.map(({ leaders, coefficients, followers, pan
   slot,
 }))
 
+const catchupHorizonBars = (panel: Group['panel']) => (panel === 'core' ? 12 : 9)
+
+/**
+ * Authoritative exit deadline for catch-up slots (0..9), derived directly from `groups` horizons.
+ * Aligns any mid-bar fill timestamp to its 5-minute entry bar so deadlines never extend past the strategy horizon.
+ */
+export const catchupExitDeadline = (
+  slot: number,
+  entryMinute: number,
+  sessionMinutes: IntradayTape['minutes'],
+): number | null => {
+  const group = groups.find((item) => slot === item.slot || slot === item.slot + 1)
+  if (group === undefined) return null
+  const alignedEntry = Math.floor(entryMinute / 5) * 5
+  return Math.min(sessionMinutes - 5, alignedEntry + catchupHorizonBars(group.panel) * 5)
+}
+
 export const matchesCatchupSlot = (c: DeterministicIntradayCandidate) =>
   groups.some(
     (group) =>
@@ -183,7 +200,7 @@ const prepareGroup = (group: Group, prior: readonly IntradayTape[]) => {
   }))
   const recent = history.slice(-20)
   const fits = new Map<string, ReturnType<typeof fit>>()
-  const horizon = group.panel === 'core' ? 12 : 9
+  const horizon = catchupHorizonBars(group.panel)
   return (today: IntradayTape, b: number, attempts: readonly NativeOrder[]) => {
     const entry = b + 1
     if (group.panel === 'sectors' && entry > 53) return null
@@ -234,7 +251,7 @@ const prepareGroup = (group: Group, prior: readonly IntradayTape[]) => {
           sleeve: group.panel === 'core' ? 'W81-01' : 'W92-06',
           decisionMinute: entry * 5 - 1,
           entryMinute: entry * 5,
-          exitByMinute: Math.min(today.minutes - 5, (entry + horizon) * 5),
+          exitByMinute: catchupExitDeadline(group.slot, entry * 5, today.minutes)!,
           sessionFlatMinute: today.minutes - 5,
           ...anchors(price, price * Math.exp(-sign * sigma), price * Math.exp(gap)),
           expectedCatchupBps,

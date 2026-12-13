@@ -33,6 +33,7 @@ import {
   JevCandidateExclusionSchema,
   JevCandidatePlanStatus,
   JevEntryExclusion,
+  isVerifiedJevBatchPlan,
   prepareJevBatchPlan,
   type JevBatchPlan,
   type PreparedJevBatchCandidate,
@@ -985,13 +986,19 @@ export const prepareJevTradingSignalBatch = (
 
 export const reproduceJevTradingSignalBatchEvidence = (inputObservation: unknown, input: unknown) =>
   Result.gen(function* () {
-    const { batchId, ...material } = yield* decodeBatchPlan(input)
-    if ((yield* canonicalHashV1Result(material)) !== batchId)
-      return yield* unavailable('Stored Jev batch identity differs')
+    const plan = isVerifiedJevBatchPlan(input)
+      ? input
+      : yield* Result.gen(function* () {
+          const decoded = yield* decodeBatchPlan(input)
+          const { batchId, ...material } = decoded
+          if ((yield* canonicalHashV1Result(material)) !== batchId)
+            return yield* unavailable('Stored Jev batch identity differs')
+          return decoded
+        })
     // The matching rebuilt plan verifies the supplied requests through the original observation.
     const observation = yield* reproduceJevCandidateObservation(inputObservation)
-    const preparedPlan = yield* batchFromObservation(observation, material.expiresAt, material.schemaVersion)
-    if (preparedPlan.plan.batchId !== batchId)
+    const preparedPlan = yield* batchFromObservation(observation, plan.expiresAt, plan.schemaVersion)
+    if (preparedPlan.plan.batchId !== plan.batchId)
       return yield* unavailable('Jev batch requests or candidate universe differ from the reproduced source')
     return { observation, plan: preparedPlan.plan, preparedPlan }
   })

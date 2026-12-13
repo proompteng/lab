@@ -156,7 +156,9 @@ async fn editor_browser_acceptance_fixture() {
             let apps = crate::grpc::preview_apps::find(&guest, &id.to_string(), false)
                 .await
                 .unwrap();
-            axum::Json(json!({"ports":apps.ports,"snapshot":apps.snapshot,"path":apps.path}))
+            axum::Json(
+                json!({"ports":apps.ports,"snapshot":apps.snapshot,"path":apps.path,"registrationId":apps.registration_id}),
+            )
         }
     });
     let files_state = state.clone();

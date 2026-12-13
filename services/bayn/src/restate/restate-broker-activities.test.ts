@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { ObjectContext } from '@restatedev/restate-sdk'
+import type { ObjectContext, ObjectSharedContext } from '@restatedev/restate-sdk'
 import { Result } from 'effect'
 
 import {
@@ -69,13 +69,16 @@ const harness = (
   const runtime: BrokerActivityRuntime = {
     verify: () => Result.succeed(verified),
     cursor: async () => ({
-      cursor: null,
-      caughtUp: false,
-      replayFromId: null,
-      replayUntilId: null,
-      completionHash: null,
-      fillFeeComplete: true,
-      sourceRevision,
+      _tag: 'Accepted',
+      receipt: {
+        cursor: null,
+        caughtUp: false,
+        replayFromId: null,
+        replayUntilId: null,
+        completionHash: null,
+        fillFeeComplete: true,
+        sourceRevision,
+      },
     }),
     record: async () => {
       recordCalls += 1
@@ -96,6 +99,7 @@ const harness = (
   const handlers = (
     object as unknown as {
       object: {
+        cursor: (context: ObjectSharedContext, candidate: unknown) => Promise<unknown>
         ingest: (context: ObjectContext, candidate: unknown) => Promise<unknown>
         catchup: (context: ObjectContext, candidate: unknown) => Promise<unknown>
         heartbeat: (context: ObjectContext, candidate: unknown) => Promise<unknown>
@@ -124,10 +128,50 @@ describe('durable broker activity owner', () => {
         service: 'BaynBrokerObservations',
         method: 'reconcile',
         idempotencyKey: `broker-activity-reconcile:${event.eventId}`,
-        parameter: { eventId: event.eventId },
+        parameter: { eventId: event.eventId, activityEvent: true },
       }),
     ])
   })
+
+  test.each([
+    { name: 'Fill', overrides: { projection: 'Fill' as const }, coveredMarker: true },
+    { name: 'Fee', overrides: { projection: 'Fee' as const }, coveredMarker: true },
+    { name: 'Bust', overrides: { projection: 'Bust' as const }, coveredMarker: true },
+    { name: 'Duplicate', overrides: { projection: 'Duplicate' as const }, coveredMarker: true },
+    { name: 'CanonicalOnly', overrides: { projection: 'CanonicalOnly' as const }, coveredMarker: false },
+    { name: 'ReconcileRequired', overrides: { projection: 'ReconcileRequired' as const }, coveredMarker: false },
+    { name: 'incomplete fill-fee', overrides: { fillFeeComplete: false }, coveredMarker: false },
+    { name: 'missing completionHash', overrides: { completionHash: null }, coveredMarker: false },
+  ])(
+    'attaches activityEvent coverage marker only for complete fill/fee projections ($name)',
+    async ({ overrides, coveredMarker }) => {
+      const baseReceipt: BrokerActivityReceipt = {
+        accepted: true,
+        eventId: event.eventId,
+        cursor: event.sourceEventId,
+        caughtUp: true,
+        replayFromId: '00000000000000000000000000',
+        replayUntilId: event.sourceEventId,
+        completionHash: 'f'.repeat(64),
+        fillFeeComplete: true,
+        sourceRevision,
+        replayed: false,
+        projection: 'Fill',
+        projectionContract: brokerActivityProjectionContract,
+        ...overrides,
+      }
+      const h = harness(true, event, { _tag: 'Accepted', receipt: baseReceipt })
+      await h.ingest(h.context, event)
+      expect(h.deliveries).toEqual([
+        expect.objectContaining({
+          service: 'BaynBrokerObservations',
+          method: 'reconcile',
+          idempotencyKey: `broker-activity-reconcile:${event.eventId}`,
+          parameter: coveredMarker ? { eventId: event.eventId, activityEvent: true } : { eventId: event.eventId },
+        }),
+      ])
+    },
+  )
 
   test('rejects a journaled predecessor revision before persistence', async () => {
     const predecessor = {
@@ -154,6 +198,88 @@ describe('durable broker activity owner', () => {
         parameter: { eventId: event.eventId },
       }),
     ])
+  })
+
+  test('rejects cursor read with 409 when broker observation owner revision is not active, then serves accepted cursor', async () => {
+    let ownerActive = false
+    const h = harness(true, event, undefined, {
+      cursor: async () =>
+        ownerActive
+          ? {
+              _tag: 'Accepted',
+              receipt: {
+                cursor: event.sourceEventId,
+                caughtUp: true,
+                replayFromId: '00000000000000000000000000',
+                replayUntilId: event.sourceEventId,
+                completionHash: 'f'.repeat(64),
+                fillFeeComplete: true,
+                sourceRevision,
+              },
+            }
+          : { _tag: 'RetiredRevision', activeSourceRevision: 'a'.repeat(40) },
+    })
+    expect(
+      await h.cursor(h.context as unknown as ObjectSharedContext, {}).catch((error: unknown) => error),
+    ).toMatchObject({
+      code: 409,
+      message: 'broker activity owner revision is retired',
+    })
+    expect(h.deliveries).toEqual([])
+
+    ownerActive = true
+    expect(await h.cursor(h.context as unknown as ObjectSharedContext, {})).toEqual({
+      cursor: event.sourceEventId,
+      caughtUp: true,
+      replayFromId: '00000000000000000000000000',
+      replayUntilId: event.sourceEventId,
+      completionHash: 'f'.repeat(64),
+      fillFeeComplete: true,
+      sourceRevision,
+      projectionContract: brokerActivityProjectionContract,
+    })
+  })
+
+  test('rejects retired revision across ingest, catchup, and heartbeat with 409 without reconciling', async () => {
+    const retired = { _tag: 'RetiredRevision' as const, activeSourceRevision: 'a'.repeat(40) }
+    const catchup: BrokerActivityCatchupComplete = {
+      _tag: 'CatchupComplete',
+      schemaVersion: brokerActivityVersion,
+      eventId: '1'.repeat(64),
+      session: event.session,
+      receivedAt: at,
+      cursor: null,
+      replayFromId: '00000000000000000000000000',
+      replayUntilId: '00000000000000000000000009',
+      eventCount: 0,
+      prefixHash: '2'.repeat(64),
+      rangeRequestHash: '3'.repeat(64),
+      completionHash: 'f'.repeat(64),
+    }
+    const heartbeat: BrokerActivityHeartbeat = {
+      _tag: 'Heartbeat',
+      schemaVersion: brokerActivityVersion,
+      eventId: '4'.repeat(64),
+      session: event.session,
+      receivedAt: at,
+      cursor: null,
+    }
+    const h = harness(true, event, retired, {
+      verify: (candidate) => Result.succeed(candidate as BrokerActivityMessage),
+      completeCatchup: async () => retired,
+      heartbeat: async () => retired,
+    })
+    for (const call of [
+      () => h.ingest(h.context, event),
+      () => h.catchup(h.context, catchup),
+      () => h.heartbeat(h.context, heartbeat),
+    ]) {
+      expect(await call().catch((error: unknown) => error)).toMatchObject({
+        code: 409,
+        message: 'broker activity owner revision is retired',
+      })
+    }
+    expect(h.deliveries).toEqual([])
   })
 
   test('keeps clean range completion separate from liveness and attaches heartbeat activity evidence only when complete', async () => {

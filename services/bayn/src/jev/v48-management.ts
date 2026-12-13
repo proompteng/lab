@@ -13,6 +13,9 @@ import {
   UtcInstantSchema,
 } from '../schemas'
 import {
+  intradaySlotExitDeadline,
+  openingGapSlotStart,
+  openingRunnerSlotStart,
   planIntradayBreakeven,
   planIntradayExit,
   type DeterministicIntradayCandidate,
@@ -239,4 +242,69 @@ export const manageV48Positions = (
       : { slot: order.slot, symbol: order.symbol, action: 'reconcile' as const },
   )
   return [...working, ...held.filter((item) => item.action !== 'hold')]
+}
+
+/** Fail-safe held-risk control when corporate-action continuity is unavailable, incomplete, or unsupported. */
+export const manageV48HeldRiskWithoutContinuity = (
+  book: V48Book,
+  tape: IntradayTape,
+  prior: readonly IntradayTape[],
+  quotes: ReadonlyMap<string, IntradayQuoteRow>,
+  openMs: number,
+  throughMinute: number,
+  observedAt: string,
+  reconciled: boolean,
+) => {
+  const held = book.held.map((position) => {
+    const { slot, symbol, protection } = position
+    const ticket = { slot, symbol }
+    const close = { ...ticket, action: 'flatten' as const, closeHedge: position.hedgeWeightBps > 0 }
+    const reconcile = { ...ticket, action: 'reconcile' as const }
+    if (position.session !== tape.session) return close
+    if (position.exitPending) return reconcile
+    if (protection === null) return close
+    const fill = Date.parse(position.filledAt)
+    if (fill > Date.parse(book.asOf) || fill < openMs) return reconcile
+    const entryMinute = Math.floor((fill - openMs) / 60_000)
+    if (entryMinute > throughMinute) return reconcile
+    const exitByMinute = intradaySlotExitDeadline({
+      slot,
+      symbol,
+      entryMinute,
+      sessionMinutes: tape.minutes,
+      prior,
+    })
+    if (exitByMinute === null || throughMinute + 1 >= Math.min(exitByMinute, tape.minutes - 5)) return close
+    if (slot >= openingRunnerSlotStart) {
+      const bars = tape.one[symbol] ?? []
+      if (entryMinute === 0 || bars[entryMinute - 1] == null) return close
+      if (slot < openingGapSlotStart) {
+        const firstPostFillMinute = Math.ceil((fill - openMs) / 60_000)
+        for (let m = firstPostFillMinute; m <= throughMinute; m++) {
+          if (bars[m] == null) return close
+        }
+      }
+    }
+    if (!position.fullyFilled || !reconciled) return reconcile
+    const quote = quotes.get(symbol)
+    if (freshManagementQuote(quote, observedAt)) {
+      const long = position.side === 'LONG'
+      const market = Math.round(Number(long ? quote.bid_price : quote.ask_price) * 1_000_000)
+      if (Number.isSafeInteger(market) && market > 0) {
+        const currentMarketPriceMicros = BigInt(market)
+        const currentStopPriceMicros = BigInt(protection.stopPriceMicros)
+        if (
+          long ? currentMarketPriceMicros <= currentStopPriceMicros : currentMarketPriceMicros >= currentStopPriceMicros
+        )
+          return close
+      }
+    }
+    return reconcile
+  })
+  const working = book.working.map((order) =>
+    order.entryMinute <= throughMinute
+      ? cancel(order)
+      : { slot: order.slot, symbol: order.symbol, action: 'reconcile' as const },
+  )
+  return [...working, ...held]
 }

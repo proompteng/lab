@@ -664,6 +664,69 @@ const touchAccountingStateCache = (accountId: string, entry: CachedAccountingSta
   accountingStateCache.set(accountId, entry)
 }
 
+const emptyTransactions: readonly AccountingTransaction[] = []
+const emptyFeeAccruals: readonly FeeAccrual[] = []
+
+const projectPositionsWithCostAnchors = (
+  accountId: string,
+  projectedPositions: readonly Omit<ProjectedPosition, 'costBasisAnchor'>[],
+  transactions: readonly AccountingTransaction[],
+  brokerFeeAccruals: readonly FeeAccrual[],
+  positionsObservedAt: string,
+  fillExecutionTimes: ReadonlyMap<string, string>,
+): readonly ProjectedPosition[] => {
+  if (projectedPositions.length === 0) return []
+  if (projectedPositions.length === 1) {
+    const position = projectedPositions[0]
+    if (position === undefined) return []
+    return [
+      {
+        ...position,
+        costBasisAnchor: positionCostAnchor(
+          accountId,
+          position,
+          transactions,
+          position.symbol.includes('/') ? brokerFeeAccruals : emptyFeeAccruals,
+          positionsObservedAt,
+          fillExecutionTimes,
+        ),
+      },
+    ]
+  }
+  const transactionsBySymbol = new Map<string, AccountingTransaction[]>()
+  let coinAccrualsBySymbol: Map<string, FeeAccrual[]> | undefined
+  for (const position of projectedPositions) {
+    transactionsBySymbol.set(position.symbol, [])
+    if (position.symbol.includes('/') && brokerFeeAccruals.length > 0) {
+      coinAccrualsBySymbol ??= new Map()
+      coinAccrualsBySymbol.set(position.symbol, [])
+    }
+  }
+  for (const transaction of transactions) {
+    if (transaction.accountId !== accountId) continue
+    transactionsBySymbol.get(transaction.symbol)?.push(transaction)
+  }
+  if (coinAccrualsBySymbol !== undefined) {
+    for (const accrual of brokerFeeAccruals) {
+      if (accrual.kind !== 'COIN' || accrual.accountId !== accountId) continue
+      coinAccrualsBySymbol.get(accrual.symbol)?.push(accrual)
+    }
+  }
+  return projectedPositions.map((position) => ({
+    ...position,
+    costBasisAnchor: positionCostAnchor(
+      accountId,
+      position,
+      transactionsBySymbol.get(position.symbol) ?? emptyTransactions,
+      position.symbol.includes('/')
+        ? (coinAccrualsBySymbol?.get(position.symbol) ?? emptyFeeAccruals)
+        : emptyFeeAccruals,
+      positionsObservedAt,
+      fillExecutionTimes,
+    ),
+  }))
+}
+
 export const compareOpeningCash = (input: {
   readonly accountId: string
   readonly openingCash: OpeningCashRow
@@ -819,17 +882,14 @@ export const compareOpeningCash = (input: {
         fills: input.snapshot.fills,
         intents: input.intents,
         durableFills: input.durableFills,
-        projectedPositions: input.projectedPositions.map((position) => ({
-          ...position,
-          costBasisAnchor: positionCostAnchor(
-            input.accountId,
-            position,
-            input.transactions,
-            input.brokerFeeAccruals,
-            input.snapshot.positionsObservedAt,
-            input.fillExecutionTimes,
-          ),
-        })),
+        projectedPositions: projectPositionsWithCostAnchors(
+          input.accountId,
+          input.projectedPositions,
+          input.transactions,
+          input.brokerFeeAccruals,
+          input.snapshot.positionsObservedAt,
+          input.fillExecutionTimes,
+        ),
         expectedCashMicros,
         valuation: input.snapshot.valuation,
         accountingHash: accountingHashValue,

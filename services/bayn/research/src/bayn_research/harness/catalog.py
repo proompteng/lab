@@ -40,8 +40,8 @@ class Entry(Artifact):
             split
             for split, start, end in (
                 (Split.HOLDOUT_A, "2017-01-01", "2018-12-31"),
-                (Split.DEV, "2019-01-01", "2024-12-31"),
-                (Split.HOLDOUT_B, "2025-01-01", "2026-12-31"),
+                (Split.DEV, "2019-01-01", "2024-01-01"),
+                (Split.HOLDOUT_B, "2024-01-02", "2026-12-31"),
             )
             if self.start <= end and self.end >= start
         )
@@ -55,8 +55,9 @@ _ROOT = PREFIX + "bayn-research/2026-12-12/"
 _ALL = ("2017-01-03", "2026-12-11")
 _PARITY = "65090865b0270b8761ac6a1e7c458c955b1bef2188a15bf9600c7df2d5c65c1a"
 
-# W14-2 preregistration (4555da8d...) binds the eleven W10 source hashes. The 2025
-# tails in the older "dev" files, the parity export and the proofs are sealed too.
+# W14-2 preregistration (4555da8d...) binds the eleven W10 source hashes.
+# Keep entire objects overlapping the 2024-01-02 holdout boundary sealed,
+# regardless of historical filenames, including the parity export and proofs.
 CATALOG = MappingProxyType(
     {
         "core-5m-2017-2018": Entry(

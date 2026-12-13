@@ -14,6 +14,12 @@ import {
 import { intradaySession, settleIntradaySession, type IntradayTape } from '../strategy/deterministic-intraday-core'
 import { JevContractError } from './contract'
 import { v48DeterministicCoreIdentity as identity, v48DeterministicCoreProtocolDocument as protocol } from './protocol'
+import {
+  V48CorporateActionsSchema,
+  resolveV48CorporateActionContinuity,
+  validateV48SettledCorporateActions,
+  verifyV48CorporateActionsHistoryLineage,
+} from './v48-corporate-actions'
 
 const nativeBar = Schema.Struct({
   barStartAt: UtcInstantSchema,
@@ -36,6 +42,7 @@ export const V48NativeSourceSchema = Schema.Struct({
   }),
   feed: Schema.Literal('iex'),
   observedAt: UtcInstantSchema,
+  corporateActions: Schema.NullOr(V48CorporateActionsSchema),
   previousClose: Schema.Record(SignalRowSymbolSchema, Schema.NullOr(PositiveFiniteSchema)),
   preOpen: Schema.optionalKey(panel),
   one: panel,
@@ -151,6 +158,7 @@ export const readV48ShadowDay = (input: unknown, hash: string): V48ShadowDay => 
   if (v48Hash(document) !== hash) throw new RangeError('Shadow history digest mismatch')
   const tape = v48Tape(document.source)
   checkDailyShadowPanels(tape)
+  validateV48SettledCorporateActions(document.source.corporateActions, tape.session, document.source.observedAt)
   // Opening sleeves require 14 prior sessions and catch-up sleeves require 40; warmup lanes cannot emit returns.
   if (
     (document.priorHashes.length < 14 && document.returns.some((value) => value !== 0)) ||
@@ -164,6 +172,12 @@ export const v48Priors = (history: readonly V48ShadowDay[], source: V48NativeSou
   if (history.length > protocol.risk.lookback) throw new RangeError('Too many shadow sessions')
   const sourceOpen = Date.parse(source.calendar.regularOpenAt)
   if (!Number.isFinite(sourceOpen)) throw new RangeError('Invalid equity session open')
+  const lineageCheck: {
+    readonly session: string
+    readonly observedAt: string
+    readonly corporateActions: V48NativeSource['corporateActions']
+    readonly eligibleFirstSession: string
+  }[] = []
   const returns = history.map((day, i) => {
     const { tape, document } = day
     const dayObserved = Date.parse(document.source.observedAt)
@@ -176,11 +190,14 @@ export const v48Priors = (history: readonly V48ShadowDay[], source: V48NativeSou
       throw new RangeError('Expected distinct prior shadow sessions available before the open')
     const dayOpen = Date.parse(document.source.calendar.regularOpenAt)
     const eligible: string[] = []
+    let eligibleFirstSession = tape.session
     const forbidden = new Set<string>()
     for (let j = 0; j < history.length; j++) {
       const other = history[j]!
-      if (j < i && Date.parse(other.document.source.observedAt) < dayOpen) eligible.push(other.hash)
-      else forbidden.add(other.hash)
+      if (j < i && Date.parse(other.document.source.observedAt) < dayOpen) {
+        if (eligible.length === 0) eligibleFirstSession = other.tape.session
+        eligible.push(other.hash)
+      } else forbidden.add(other.hash)
     }
     const { priorHashes } = document
     if (
@@ -189,8 +206,15 @@ export const v48Priors = (history: readonly V48ShadowDay[], source: V48NativeSou
       eligible.some((hash, offset) => priorHashes[priorHashes.length - eligible.length + offset] !== hash)
     )
       throw new RangeError('Inconsistent or noncausal shadow history lineage')
+    lineageCheck.push({
+      session: tape.session,
+      observedAt: document.source.observedAt,
+      corporateActions: document.source.corporateActions,
+      eligibleFirstSession,
+    })
     return { session: tape.session, returns: document.returns }
   })
+  verifyV48CorporateActionsHistoryLineage(lineageCheck)
   return { returns, tapes: history.map((day) => day.tape), hashes: history.map((day) => day.hash) }
 }
 
@@ -202,7 +226,18 @@ export const settleV48ShadowDay = (input: unknown, history: readonly V48ShadowDa
       const tape = v48Tape(source)
       checkDailyShadowPanels(tape)
       const prior = v48Priors(history, source)
-      const { shadow } = settleIntradaySession(tape, prior.tapes, prior.returns)
+      const continuity = resolveV48CorporateActionContinuity(
+        source,
+        history.map((day) => ({
+          session: day.tape.session,
+          observedAt: day.document.source.observedAt,
+          corporateActions: day.document.source.corporateActions,
+        })),
+      )
+      if (continuity.status !== 'verified')
+        throw new RangeError(`Unverified v48 corporate-action continuity: ${continuity.receipt.reason}`)
+      const adjusted = continuity.adjust(tape, prior.tapes)
+      const { shadow } = settleIntradaySession(adjusted.today, adjusted.prior, prior.returns)
       const document = {
         protocolHash: identity.protocolHash,
         source,

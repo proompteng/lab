@@ -37,6 +37,8 @@ const makeMockFormalDir = (base: string, modelBody?: string) => {
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 test('scope exists before export suite', () => {
+  expect(process.env['BAYN_TEST_POSTGRES_URL']).toBeUndefined()
+  expect(process.env['POSTGRES_CONTAINER']).toBeUndefined()
   expect(JSON.parse(readFileSync(join(import.meta.dir, '../.lake/bayn-proof-scope.json'), 'utf8')).modules).toEqual(['Bayn'])
 })\n`
         : (modelBody ??
@@ -82,8 +84,9 @@ describe('Bayn Lean formal orchestrator', () => {
     }
   })
 
-  test('orders the six sandboxed Lean 4.35.0 checkers LPT-first and removes the 3+3 wave barrier under max-3 cap', async () => {
-    expect(parseKernelConcurrency(undefined)).toBe(3)
+  test('orders the six sandboxed Lean 4.35.0 checkers LPT-first and backfills slot 4 under max-4 cap', async () => {
+    expect(parseKernelConcurrency(undefined)).toBe(4)
+    expect(parseKernelConcurrency('3')).toBe(3)
     expect(() => parseKernelConcurrency('0')).toThrow()
     expect(() => parseKernelConcurrency('7')).toThrow()
 
@@ -104,12 +107,13 @@ describe('Bayn Lean formal orchestrator', () => {
       expect(spec.cmd).toContain('--unshare-all')
     }
 
-    // Deterministic barrier check: item 3 starts immediately when item 2 finishes while items 0 and 1 are still active.
+    // Deterministic slot-4 backfill check: item 4 (con-leche) starts immediately when item 3
+    // (export conformance) finishes while items 0..2 (the 3 heavy checkers) are still active.
     let active = 0
     let peak = 0
     const started: number[] = []
-    const gates = Array.from({ length: 6 }, () => Promise.withResolvers<void>())
-    const poolDone = runBoundedPool([0, 1, 2, 3, 4, 5], 3, async (item) => {
+    const gates = Array.from({ length: 7 }, () => Promise.withResolvers<void>())
+    const poolDone = runBoundedPool([0, 1, 2, 3, 4, 5, 6], 4, async (item) => {
       active += 1
       peak = Math.max(peak, active)
       started.push(item)
@@ -119,25 +123,30 @@ describe('Bayn Lean formal orchestrator', () => {
     })
 
     await Promise.resolve()
-    expect(started).toEqual([0, 1, 2])
-    expect(active).toBe(3)
-
-    gates[2]?.resolve()
-    await new Promise((resolveTick) => setTimeout(resolveTick, 0))
     expect(started).toEqual([0, 1, 2, 3])
-    expect(active).toBe(3)
+    expect(active).toBe(4)
 
     gates[3]?.resolve()
     await new Promise((resolveTick) => setTimeout(resolveTick, 0))
     expect(started).toEqual([0, 1, 2, 3, 4])
-    expect(active).toBe(3)
+    expect(active).toBe(4)
+
+    gates[4]?.resolve()
+    await new Promise((resolveTick) => setTimeout(resolveTick, 0))
+    expect(started).toEqual([0, 1, 2, 3, 4, 5])
+    expect(active).toBe(4)
+
+    gates[2]?.resolve()
+    await new Promise((resolveTick) => setTimeout(resolveTick, 0))
+    expect(started).toEqual([0, 1, 2, 3, 4, 5, 6])
+    expect(active).toBe(4)
 
     gates[0]?.resolve()
     gates[1]?.resolve()
-    gates[4]?.resolve()
     gates[5]?.resolve()
-    expect(await poolDone).toEqual([0, 10, 20, 30, 40, 50])
-    expect(peak).toBe(3)
+    gates[6]?.resolve()
+    expect(await poolDone).toEqual([0, 10, 20, 30, 40, 50, 60])
+    expect(peak).toBe(4)
   })
 
   test('verify:formal overlaps model conformance with export, isolates sandboxes, and fails closed on every rejection', async () => {
@@ -153,6 +162,8 @@ describe('Bayn Lean formal orchestrator', () => {
 import { existsSync, writeFileSync } from 'node:fs'
 test('runs during export', async () => {
   expect(process.env['BAYN_FORMAL_EXECUTABLE']).toEndWith('/build/bin/bayn-model')
+  expect(process.env['BAYN_TEST_POSTGRES_URL']).toBeUndefined()
+  expect(process.env['POSTGRES_CONTAINER']).toBeUndefined()
   if (process.env['WAIT_FOR_OVERLAP'] !== '1') return
   const running = process.env['EXPORT_RUNNING'] ?? ''
   const done = process.env['EXPORT_DONE'] ?? ''
@@ -170,7 +181,8 @@ test('runs during export', async () => {
       writeExec(
         binDir,
         'lean',
-        `[[ "\${1:-}" == --version ]] && { echo 'Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit deadbeef)'; exit 0; }
+        `[[ -z "\${BAYN_TEST_POSTGRES_URL:-}" && -z "\${POSTGRES_CONTAINER:-}" ]] || exit 11
+[[ "\${1:-}" == --version ]] && { echo 'Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit deadbeef)'; exit 0; }
 [[ "\${1:-}" == --print-prefix ]] && { echo "${dir}"; exit 0; }
 exit 2`,
       )
@@ -179,7 +191,8 @@ exit 2`,
       writeExec(
         binDir,
         'lake',
-        `if [[ "\${1:-}" == -q && "\${2:-}" == build ]]; then
+        `[[ -z "\${BAYN_TEST_POSTGRES_URL:-}" && -z "\${POSTGRES_CONTAINER:-}" ]] || exit 12
+if [[ "\${1:-}" == -q && "\${2:-}" == build ]]; then
   mkdir -p .lake/build/bin
   printf '#!/usr/bin/env bash\\nexit 0\\n' > .lake/build/bin/bayn-model
   cat > .lake/build/bin/bayn-export <<'EXP'
@@ -222,6 +235,8 @@ echo "$k \${*:2}" > "$RUN_DIR/$k"
       const baseEnv = {
         ...process.env,
         PATH: `${binDir}${delimiter}${process.env['PATH'] ?? ''}`,
+        BAYN_TEST_POSTGRES_URL: 'postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test',
+        POSTGRES_CONTAINER: 'pg-container-id',
         EXPORT_RUNNING: join(stateDir, 'export-running'),
         EXPORT_DONE: join(stateDir, 'export-done'),
         OVERLAP_MARK: join(stateDir, 'overlap'),

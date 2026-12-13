@@ -45,9 +45,16 @@ Chat, Finder, Code, Terminal, and the app preview share the guest home and `/wor
 
 Ask Codex to build or edit a web app. Once the development server serves HTML, Codex can open the app beside
 the conversation with `tengri_preview.show_app`. The successful tool result also leaves a **Preview** link in the
-transcript. A recognized development server launch or an explicit **Preview** request checks ports 5173, 3000 and
-4173 in the signed-in workspace. A single confirmed HTML app opens automatically. Choose which app to open when
-there are several. URLs in ordinary messages and command output never launch apps.
+transcript. Ask Codex to switch apps or revisit a route with `tengri_preview.navigate_app` (for example,
+`localhost:5174/play`). Only a verified local HTML response can open. URLs in ordinary messages and command
+output never launch apps.
+
+A recognized development server launch or an explicit **Preview** request can check ports 5173, 5174, 5175, 3000 and
+4173 in the signed-in workspace. A single confirmed app opens automatically. If you already have an app open,
+a new launch can switch to one newly discovered server. When there are several, use **Switch app** beside the
+address to choose a port. A conversation can contain more than one project. Keep a separate build folder
+for each app. When you switch back to an app opened with a prepared build, its publication controls stay
+with that build. If you switch desktop windows during discovery, the check resumes when you return.
 
 When a thread has a registered app, restoring the conversation checks just that app. If the server is offline and
 Codex saved a self-contained HTML build, the pane opens it as **Saved preview**. Use **Check live app** to reconnect.
@@ -70,9 +77,13 @@ resources and live updates require the server. A historical link alone never lau
 - Hide the preview or return to chat to keep the page mounted. Closing the preview, switching conversations or
   signing out releases its browser session. Closing the pane leaves the development server running.
 - Clicking, tapping and typing in the app count as workspace activity. Automatic preview refreshes and background
-  connection renewals leave the idle timer unchanged.
+  connection renewals leave the idle timer unchanged. Open **Settings → Power & Sleep** to see the current
+  interval, last reported activity and next scheduled idle check. Work in progress can defer the check.
+  The sleeping screen reports inactivity only when the controller recorded an idle stop for this runtime.
+  A saved interval or a past deadline alone cannot establish why a workspace stopped.
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
-  If the server stops, restart it in the workspace and choose **Retry preview**.
+  If the server stops, the preview briefly retries the current route while you restart it. Choose **Retry preview**
+  to try again immediately. If a local stylesheet or script fails to load, the page stays open with a reload option.
 
 ### Publish a static app
 
