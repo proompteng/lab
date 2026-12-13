@@ -154,8 +154,7 @@ export const readV48ShadowDay = (input: unknown, hash: string): V48ShadowDay => 
   // Opening sleeves require 14 prior sessions and catch-up sleeves require 40; warmup lanes cannot emit returns.
   if (
     (document.priorHashes.length < 14 && document.returns.some((value) => value !== 0)) ||
-    (document.priorHashes.length < protocol.risk.lookback &&
-      (document.returns[0] !== 0 || document.returns[1] !== 0))
+    (document.priorHashes.length < protocol.risk.lookback && (document.returns[0] !== 0 || document.returns[1] !== 0))
   )
     throw new RangeError('Shadow history warmup returns violate prior-only lookback')
   return verified({ hash, document, tape })

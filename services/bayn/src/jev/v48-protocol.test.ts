@@ -120,9 +120,7 @@ test('v48 shadow history seals enforce daily panels, warmup returns, and causal 
 
   // Dropped intermediate day, substituted prior day, and future/self hash contamination fail lineage checks.
   expect(() => v48Priors([days[0]!, days[2]!], today)).toThrow('lineage')
-  const alt0 = Result.getOrThrow(
-    settleV48ShadowDay({ ...base, previousClose: { ...base.previousClose, AMD: 99 } }, []),
-  )
+  const alt0 = Result.getOrThrow(settleV48ShadowDay({ ...base, previousClose: { ...base.previousClose, AMD: 99 } }, []))
   expect(() => v48Priors([alt0, days[1]!], today)).toThrow('lineage')
   const futureRefDoc = { ...days[0]!.document, priorHashes: [days[1]!.hash] }
   const futureRefDay = readV48ShadowDay(futureRefDoc, v48Hash(futureRefDoc))

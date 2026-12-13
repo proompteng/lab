@@ -256,8 +256,7 @@ export const prepareV48Cut = (
         unconfirmedUntil = Number.NEGATIVE_INFINITY
         return stream
       })
-      const causalActive =
-        active == null || Date.parse(active.acknowledgedAt) < unconfirmedUntil ? null : active
+      const causalActive = active == null || Date.parse(active.acknowledgedAt) < unconfirmedUntil ? null : active
       const exposure = v48Exposure(book)
       if (
         causalActive == null ||
