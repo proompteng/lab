@@ -1,13 +1,16 @@
 import { expect, test } from 'bun:test'
 import { Effect, Result } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { replayV48ShadowDecision } from '../intraday-replay/v48'
+import { replayIntradayEntries } from '../strategy/deterministic-intraday-core'
 import { clean } from '../strategy/deterministic-intraday-core/jev/decision-test-support'
 import { JevClient, JevError } from './client'
 import { JevFailure, prepareJevRequest } from './contract'
 import { makeJevDefinition } from './decision'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
 import { decodeV48Cut, prepareV48Cut } from './v48-cut'
+import { completeV48Decision, v48InferenceInWindow, v48Rotation } from './v48-decision'
 import { v48InventoryHash } from './v48-management'
 import { runPreparedV48Cut } from './v48-runtime'
 import { readV48ShadowDay, settleV48ShadowDay, v48Hash } from './v48-source'
@@ -373,4 +376,283 @@ test('rejects future and shifted prints, foreign symbols, unacknowledged channel
   expect(() => readV48ShadowDay({ ...prior.document, returns: [1, 2, 3, 4] }, prior.hash)).toThrow()
   expect(Result.isFailure(settleV48ShadowDay(priorSource(0), [prior]))).toBe(true)
   expect(() => prepare(cut, source.observedAt, [{ ...prior, tape: { ...prior.tape, one: {} } }])).toThrow()
+})
+
+test('open preflight rejects withdrawn or sub-micro quotes without failing the cut', async () => {
+  const cut = v48Cut()
+  const open = openFor(cut)
+  const { document, cutHash } = prepare(cut)
+  const firstShortlist = document.batch!.shortlist[0]!
+  for (const quotes of [
+    open.quotes.map((q) => (q.symbol === firstShortlist.symbol ? { ...q, ask_price: 0, ask_size: 0 } : q)),
+    open.quotes.map((q) => (q.symbol === firstShortlist.symbol ? { ...q, bid_price: 0, bid_size: 0 } : q)),
+    open.quotes.map((q) =>
+      q.symbol === firstShortlist.symbol ? { ...q, bid_price: 0.0000001, ask_price: 0.0000001 } : q,
+    ),
+  ]) {
+    const result = await runCut(cut, feedFor(cut, { ...open, quotes }))
+    expect(result.decision.status).toBe('preflight')
+    expect(result.decision.targetWeights).toEqual({})
+    expect(
+      Result.getOrThrow(replayV48ShadowDecision({ ...result, document, cutHash, history: shadowHistory() })),
+    ).toEqual(result.decision)
+  }
+})
+
+test('open preflight rejects passive quote stop breaches on both long and short entries', async () => {
+  const cut = v48Cut()
+  const open = openFor(cut)
+  const firstShortlist = prepare(cut).document.batch!.shortlist[0]!
+  const stopLong = BigInt(firstShortlist.stopPriceMicros)
+  const longPassiveBreach = {
+    ...open,
+    quotes: open.quotes.map((q) =>
+      q.symbol === firstShortlist.symbol
+        ? { ...q, bid_price: Number(stopLong - 10_000n) / 1_000_000, ask_price: Number(stopLong + 20_000n) / 1_000_000 }
+        : q,
+    ),
+    firstPrints: open.firstPrints.map((p) =>
+      p.symbol === firstShortlist.symbol ? { ...p, priceMicros: (stopLong + 10_000n).toString() } : p,
+    ),
+  }
+  const longResult = await runCut(cut, feedFor(cut, longPassiveBreach))
+  expect(longResult.decision.status).toBe('preflight')
+  expect(longResult.decision.targetWeights).toEqual({})
+
+  const shortCut = v48Cut(14, 1, -1)
+  const shortOpen = openFor(shortCut)
+  const shortFirst = prepare(shortCut).document.batch!.shortlist[0]!
+  const stopShort = BigInt(shortFirst.stopPriceMicros)
+  const shortPassiveBreach = {
+    ...shortOpen,
+    quotes: shortOpen.quotes.map((q) =>
+      q.symbol === shortFirst.symbol
+        ? {
+            ...q,
+            bid_price: Number(stopShort - 20_000n) / 1_000_000,
+            ask_price: Number(stopShort + 10_000n) / 1_000_000,
+          }
+        : q,
+    ),
+    firstPrints: shortOpen.firstPrints.map((p) =>
+      p.symbol === shortFirst.symbol ? { ...p, priceMicros: (stopShort - 10_000n).toString() } : p,
+    ),
+  }
+  const shortResult = await runCut(shortCut, feedFor(shortCut, shortPassiveBreach))
+  expect(shortResult.decision.status).toBe('preflight')
+  expect(shortResult.decision.targetWeights).toEqual({})
+})
+
+test('open preflight tracks bid and ask depth separately for opposing legs on the same symbol', () => {
+  const cut = v48Cut()
+  const navCut = { ...cut, book: { ...cut.book, openingNavMicros: '200000000000' } }
+  const preparedNav = prepare(navCut)
+  const firstShortlist = preparedNav.document.batch!.shortlist[0]!
+  const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
+  const baseProposal = Result.getOrThrow(replayIntradayEntries(preparedNav.entries!, outage))
+  const longEntry = baseProposal.entries.find((e) => e.decision.candidate.symbol === firstShortlist.symbol)!
+  if (longEntry.decision.candidate.intentUnits !== 'signed_notional') throw new Error('Expected catchup candidate')
+  const shortCandidate = {
+    ...longEntry.decision.candidate,
+    side: 'SHORT' as const,
+    stopPriceMicros: longEntry.decision.candidate.targetPriceMicros,
+    targetPriceMicros: longEntry.decision.candidate.stopPriceMicros,
+  }
+  const opposingProposal = {
+    ...baseProposal,
+    entries: [
+      { decision: { ...longEntry.decision, candidate: shortCandidate }, weightBps: 500, qqqWeightBps: 0 },
+      { ...longEntry, weightBps: 500, qqqWeightBps: 0 },
+    ],
+  }
+  const changes = v48Rotation(preparedNav, opposingProposal)
+  const acks = changes.map((c) => acknowledgment(c.expected, navCut.source.observedAt))
+  const baseOpen = openFor(navCut)
+  const exactDepthOpen = {
+    ...baseOpen,
+    quotes: baseOpen.quotes.map((q) =>
+      q.symbol === firstShortlist.symbol
+        ? { ...q, bid_price: 100.0, ask_price: 100.01, bid_size: 100, ask_size: 100 }
+        : q,
+    ),
+    firstPrints: baseOpen.firstPrints.map((p) =>
+      p.symbol === firstShortlist.symbol ? { ...p, priceMicros: '100005000' } : p,
+    ),
+  }
+  const opposingAdmitted = Result.getOrThrow(
+    completeV48Decision(
+      preparedNav,
+      {
+        dispatchAt: navCut.source.observedAt,
+        assessedAt: navCut.source.observedAt,
+        finishedAt: navCut.source.observedAt,
+        jev: outage,
+        acknowledgments: acks,
+        open: exactDepthOpen,
+      },
+      opposingProposal,
+    ),
+  )
+  expect(opposingAdmitted.decision.status).toBe('admitted')
+  const thinBidOpen = {
+    ...exactDepthOpen,
+    quotes: exactDepthOpen.quotes.map((q) => (q.symbol === firstShortlist.symbol ? { ...q, bid_size: 99 } : q)),
+  }
+  const thinBidResult = Result.getOrThrow(
+    completeV48Decision(
+      preparedNav,
+      {
+        dispatchAt: navCut.source.observedAt,
+        assessedAt: navCut.source.observedAt,
+        finishedAt: navCut.source.observedAt,
+        jev: outage,
+        acknowledgments: acks,
+        open: thinBidOpen,
+      },
+      opposingProposal,
+    ),
+  )
+  expect(thinBidResult.decision.status).toBe('preflight')
+})
+
+test('completeV48Decision rejects inverted inference clocks and mismatched jev receipts', () => {
+  const cut = v48Cut()
+  const prepared = prepare(cut)
+  const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
+  const proposal = Result.getOrThrow(replayIntradayEntries(prepared.entries!, outage))
+  const changes = v48Rotation(prepared, proposal)
+  const t0 = cut.source.observedAt
+  const acks = changes.map((c) => acknowledgment(c.expected, t0))
+  const open = openFor(cut)
+
+  const sampleInference = {
+    requestHash: prepared.document.batch!.requestHash,
+    responseHash: '0'.repeat(64),
+    startedAt: stamp(t0, 0, 400),
+    completedAt: stamp(t0, 0, 100),
+    response: { model: protocol.model, answers: {}, usage: { input_tokens: 0, output_tokens: 0 } },
+  }
+  expect(v48InferenceInWindow(prepared, t0, stamp(t0, 0, 500), sampleInference)).toBe(false)
+
+  expect(
+    Result.isFailure(
+      completeV48Decision(
+        prepared,
+        { dispatchAt: t0, assessedAt: t0, finishedAt: t0, jev: null, acknowledgments: acks, open },
+        proposal,
+      ),
+    ),
+  ).toBe(true)
+  expect(
+    Result.isFailure(
+      completeV48Decision(
+        prepare(holdingCut()),
+        {
+          dispatchAt: holdingCut().source.observedAt,
+          assessedAt: holdingCut().source.observedAt,
+          finishedAt: holdingCut().source.observedAt,
+          jev: outage,
+          acknowledgments: [],
+          open: null,
+        },
+        null,
+      ),
+    ),
+  ).toBe(true)
+})
+
+test('completeV48Decision rejects duplicate firstPrints and invalid feed quotes even on expired or reconcile cuts', () => {
+  const cut = v48Cut()
+  const prepared = prepare(cut)
+  const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
+  const proposal = Result.getOrThrow(replayIntradayEntries(prepared.entries!, outage))
+  const changes = v48Rotation(prepared, proposal)
+  const t0 = cut.source.observedAt
+  const acks = changes.map((c) => acknowledgment(c.expected, t0))
+  const open = openFor(cut)
+  const duplicateOpen = { ...open, firstPrints: [...open.firstPrints, open.firstPrints[0]!] }
+  const sipOpen = { ...open, quotes: open.quotes.map((q) => ({ ...q, feed: 'sip' as const })) }
+  for (const badOpen of [duplicateOpen, sipOpen]) {
+    expect(
+      Result.isFailure(
+        completeV48Decision(
+          prepared,
+          {
+            dispatchAt: t0,
+            assessedAt: t0,
+            finishedAt: prepared.document.deadline,
+            jev: outage,
+            acknowledgments: acks,
+            open: badOpen,
+          },
+          proposal,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        completeV48Decision(
+          prepared,
+          {
+            dispatchAt: t0,
+            assessedAt: t0,
+            finishedAt: t0,
+            jev: outage,
+            acknowledgments: acks,
+            open: { ...badOpen, book: { ...badOpen.book, buyingPowerBps: 0 } },
+          },
+          proposal,
+        ),
+      ),
+    ).toBe(true)
+  }
+})
+
+test('runPreparedV48Cut fails closed before dispatch on noncausal clock', async () => {
+  const cut = v48Cut()
+  const preparedLater = prepare(cut, stamp(cut.source.observedAt, 0, 50))
+  const noncausal = await Effect.runPromise(
+    atCut(
+      cut.source.observedAt,
+      runPreparedV48Cut(preparedLater, { change: notCalled, readOpen: notCalled }, () =>
+        Effect.sync(notCalled),
+      ).pipe(Effect.provideService(JevClient, { evaluate: notCalled }), Effect.result),
+    ),
+  )
+  expect(Result.isFailure(noncausal)).toBe(true)
+})
+
+test('runPreparedV48Cut advances acknowledgment window past recordInference latency', async () => {
+  const cut = v48Cut()
+  const prepared = prepare(cut)
+  let changeCalls = 0
+  const staleDuringPersist = await Effect.runPromise(
+    atCut(
+      cut.source.observedAt,
+      runPreparedV48Cut(
+        prepared,
+        {
+          change: (change) => {
+            changeCalls++
+            return Effect.succeed(acknowledgment(change.expected, stamp(cut.source.observedAt, 0, 100)))
+          },
+          readOpen: notCalled,
+        },
+        () => TestClock.adjust(500),
+      ).pipe(Effect.provideService(JevClient, clientFor(cut))),
+    ),
+  )
+  expect(changeCalls).toBe(1)
+  expect(staleDuringPersist.decision.status).toBe('unacknowledged')
+  expect(staleDuringPersist.decision.targetWeights).toEqual({})
+  expect(
+    Result.getOrThrow(
+      replayV48ShadowDecision({
+        ...staleDuringPersist,
+        document: prepared.document,
+        cutHash: prepared.cutHash,
+        history: shadowHistory(),
+      }),
+    ),
+  ).toEqual(staleDuringPersist.decision)
 })
