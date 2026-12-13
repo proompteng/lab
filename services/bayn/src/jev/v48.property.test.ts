@@ -7,9 +7,19 @@ import { leaders } from '../strategy/deterministic-intraday-core/core-test-suppo
 import { checkProperty } from '../testing/property-test-support'
 import { JevFailure } from './contract'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
+import { decodeV48Cut, prepareV48Cut, v48Quotes } from './v48-cut'
 import { completeV48Decision, v48Budget, v48Rotation } from './v48-decision'
 import { v48Acknowledged, v48StreamChanges } from './v48-streams'
-import { acknowledgment, initialNames, openFor, prepare, stamp, v48Cut } from './v48.test-support'
+import {
+  acknowledgment,
+  holdingCut,
+  initialNames,
+  openFor,
+  prepare,
+  shadowHistory,
+  stamp,
+  v48Cut,
+} from './v48.test-support'
 
 const outage = { inference: null, unavailable: JevFailure.Timeout, status: null } as const
 
@@ -127,4 +137,139 @@ test('property: v48 paired reservations never release working exposure or overfu
       },
     ),
   )
+})
+
+test('property: v48 cut quotes enforce event_at <= ingested_at <= source.observedAt at nanosecond precision', () => {
+  const cut = holdingCut(16, 100.3)
+  const baseQuote = cut.quotes[0]!
+  const observedAt = cut.source.observedAt
+  const days = shadowHistory()
+  checkProperty(
+    'v48-quote-causality',
+    fc.property(
+      fc.integer({ min: -500, max: 500 }),
+      fc.integer({ min: -500, max: 500 }),
+      fc.constantFrom('', '000000', '000001'),
+      (eventDeltaMs, ingestDeltaMs, nanos) => {
+        const format = (ms: number) => {
+          const iso = stamp(observedAt, 0, ms)
+          return nanos === '' ? iso : iso.slice(0, -1) + nanos + 'Z'
+        }
+        const quote = { ...baseQuote, event_at: format(eventDeltaMs), ingested_at: format(ingestDeltaMs) }
+        const eventAfterObserved = eventDeltaMs > 0 || (eventDeltaMs === 0 && nanos === '000001')
+        const ingestAfterObserved = ingestDeltaMs > 0 || (ingestDeltaMs === 0 && nanos === '000001')
+        const inverted = ingestDeltaMs < eventDeltaMs
+        const valid = !inverted && !eventAfterObserved && !ingestAfterObserved
+        if (valid) {
+          expect(v48Quotes([quote], observedAt).get(quote.symbol)).toEqual(quote)
+        } else {
+          expect(() => v48Quotes([quote], observedAt)).toThrow()
+        }
+        if (inverted) {
+          expect(() => v48Quotes([quote])).toThrow()
+        }
+      },
+    ),
+  )
+  // A quote timestamped after source.observedAt must never leak into manageV48Positions even when <= preparedAt.
+  const preparedAt = stamp(observedAt, 0, 5000)
+  const futureQuote = {
+    ...baseQuote,
+    event_at: stamp(observedAt, 0, 4500),
+    ingested_at: stamp(observedAt, 0, 4600),
+  }
+  const leaked = prepareV48Cut(Result.getOrThrow(decodeV48Cut({ ...cut, quotes: [futureQuote] })), days, [], preparedAt)
+  expect(Result.isFailure(leaked)).toBe(true)
+})
+
+test('v48 obstruction check requires in-session pre-open coverage within the 60-bar lookback', () => {
+  const cut = v48Cut(14)
+  const { TSLA: _omitted, ...withoutTsla } = cut.source.preOpen!
+  const omittedTsla = prepare({ ...cut, source: { ...cut.source, preOpen: withoutTsla } })
+  expect(omittedTsla.document.batch!.shortlist.map((c) => c.symbol)).not.toContain('TSLA')
+  const omittedAll = prepare({ ...cut, source: { ...cut.source, preOpen: { SPY: cut.source.preOpen!['SPY']! } } })
+  expect(omittedAll.document.batch).toBeNull()
+
+  // With only 2 pre-open minutes inside the broker session, leading out-of-session nulls are outside the mask.
+  const shortPreCalendar = {
+    ...cut.source.calendar,
+    sessionOpenAt: stamp(cut.source.calendar.regularOpenAt, -2),
+  }
+  const maskedPre = Object.fromEntries(
+    Object.entries(cut.source.preOpen!).map(([sym, bars]) => [sym, bars.map((b, i) => (i < 3 ? null : b))]),
+  )
+  const shortPreCut = { ...cut, source: { ...cut.source, calendar: shortPreCalendar, preOpen: maskedPre } }
+  expect(prepare(shortPreCut).document.batch!.shortlist.map((c) => c.symbol)).toContain('TSLA')
+
+  // At decisionMinute = 59 (60 regular bars), preOpen falls completely outside the 60-bar lookback window.
+  const cut59 = v48Cut(59)
+  const leadMove59 = cut59.source.five['SMH']!.map((b, i) => ({
+    ...b!,
+    open: 100,
+    close: i === 11 ? 100.32 : 100,
+    high: i === 11 ? 100.37 : 100.05,
+    low: 99.95,
+    vwap: i === 11 ? 100.16 : 100,
+  }))
+  const five59 = { ...cut59.source.five, ...Object.fromEntries(leaders.map((s) => [s, leadMove59])) }
+  const quotes59 = cut.quotes.map((q) => ({
+    ...q,
+    event_at: stamp(q.event_at as string, 45),
+    ingested_at: stamp(q.ingested_at as string, 45),
+  }))
+  const { preOpen: _unused, ...source59NoPre } = { ...cut59.source, five: five59 }
+  const prepared59 = prepare({ ...cut59, source: source59NoPre, quotes: quotes59 })
+  expect(prepared59.document.batch!.shortlist.map((c) => c.symbol)).toContain('TSLA')
+})
+
+test('v48 cut invalidates stale pre-gap acknowledgments and rejects duplicate replacement slots', () => {
+  const cut14 = v48Cut(14)
+  const cut19 = v48Cut(19)
+  const leadMove19 = cut19.source.five['SMH']!.map((b, i) => ({
+    ...b!,
+    open: 100,
+    close: i === 3 ? 100.32 : 100,
+    high: i === 3 ? 100.37 : 100.05,
+    low: 99.95,
+    vwap: i === 3 ? 100.16 : 100,
+  }))
+  const five19 = { ...cut19.source.five, ...Object.fromEntries(leaders.map((s) => [s, leadMove19])) }
+  const quotes19 = cut14.quotes.map((q) => ({
+    ...q,
+    event_at: stamp(q.event_at as string, 5),
+    ingested_at: stamp(q.ingested_at as string, 5),
+  }))
+  const base19 = { ...cut19, quotes: quotes19, source: { ...cut19.source, five: five19 } }
+
+  // Dropping coverage at minute 3 without a fresh post-gap ack must not admit entries at minute 19.
+  const stale = prepare({
+    ...base19,
+    subscriptions: base19.subscriptions.map((ack, i) => (i === 3 ? null : ack)),
+  })
+  expect(stale.document.status).toBe('unacknowledged')
+  expect(stale.document.batch).toBeNull()
+
+  // Re-acknowledging at or after minute 4 restores coverage for minutes 5..19.
+  const reackedAt = stamp(base19.source.calendar.regularOpenAt, 4)
+  const recovered = prepare({
+    ...base19,
+    subscriptions: base19.subscriptions.map((ack, i) =>
+      i === 3 ? null : i >= 4 ? acknowledgment(ack!.bars, reackedAt) : ack,
+    ),
+  })
+  expect(recovered.document.status).toBe('ready')
+  expect(recovered.document.batch!.shortlist.length).toBeGreaterThan(0)
+
+  // Duplicate replacement slots fail closed independent of database unique constraints.
+  const hold = holdingCut(16, 100.3)
+  const dup = prepareV48Cut(
+    Result.getOrThrow(decodeV48Cut(hold)),
+    shadowHistory(),
+    [
+      { slot: 2, brokerOrderId: 'stop-1', clientOrderId: 'c1', stopPriceMicros: '100000000' },
+      { slot: 2, brokerOrderId: 'stop-2', clientOrderId: 'c2', stopPriceMicros: '100000000' },
+    ],
+    hold.source.observedAt,
+  )
+  expect(Result.isFailure(dup)).toBe(true)
 })
