@@ -96,6 +96,18 @@ calendar dates). A date without retained calendar or execution evidence cannot p
 cut. Exit status zero means a report was produced, **not** that any session passed; automation should inspect
 `sessions[].verdict` and `sessions[].slippageGate.promotion`.
 
+Check `controller.window` before interpreting a quiet day. `controller.passes` counts the full New York date, including
+overnight reconciliation. Within the window the audit counts unique completions from the start up to, and excluding,
+the end. `longestGapMs` includes the opening and closing gaps, stops at the report time and stays null before the
+window starts. A closed window with zero completions triggers `NO_SESSION_CONTROLLER_PASSES`, even if the day
+includes overnight checks. A controller can complete passes without finding an eligible trade.
+
+The audit uses retained regular hours when available. If a decision or preparation never recorded those hours,
+the audit checks the active controller schedule for that date, including the last observation before the day began.
+This covers `firstObservationAt` through `submissionCutoffAt`. The schedule cannot establish closing inventory or
+validate exchange hours. Without either source the window is null. Conflicting schedules prevent a schedule-only
+audit. A gap measures missing completions. Use broker, network and controller evidence to identify its cause.
+
 | Signal                    | Interpretation                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Economics                 | Realized P&L comes from receipt-bound accounting. Direct fees come from fills; posted session-dated regulatory fees are account-only, not guessed by symbol or sleeve.                                                                                                                                                                                                                                                                                                                                              |
@@ -170,12 +182,16 @@ Session totals deduct posted fees. The per-sleeve rows deduct only fees attached
 timed exits use the same signed accounting as the equity alpha entries. The B0 slippage gate applies to
 its registered QQQ and SMH cohort.
 
-The input schema is `bayn.live-profitability-evidence.v2` in
+Regenerate older audit reports. Each input session requires `expectedSession`. Set it to null when the regular
+calendar is known or no active schedule was retained. Otherwise supply the recorded `date`, `submissionOpenAt`,
+`firstObservationAt` and `submissionCutoffAt` for the same date.
+
+The input schema is `bayn.live-profitability-evidence.v3` in
 [`evidence.ts`](../../services/bayn/tools/reports/live-profitability/evidence.ts). Supply normalized
 per-date session rows with fixed `asOf` cut times, canonical UTC timestamps, decimal integer strings for price,
 quantity, and dollars, and explicit nulls for unknowns. Quantity/price atoms have nine decimals; money and
 reference-price micros have six. The auditor never connects to Postgres in fixture mode. The report schema is
-`bayn.live-profitability-audit.v3`. Use the evidence schema for input fixtures.
+`bayn.live-profitability-audit.v4`. Use the evidence schema for input fixtures.
 
 Postgres reads retained candidate quotes, final bars, and broker position marks. Candidate data is often sparse and
 IEX-only. To enrich either mode,

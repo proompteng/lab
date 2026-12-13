@@ -27,11 +27,19 @@ const iex = (symbol: string, at: string, bidMicros: string, askMicros: string | 
 const blackFriday = '2026-11-27'
 const monday = '2026-11-30'
 const at = (time: string, date = blackFriday) => `${date}T${time}:00.000Z`
+const pass = (time: string, id = 'healthy') => ({
+  id,
+  at: time,
+  noAdmissibleCut: false,
+  closeMarketDataUnavailable: false,
+  closeWindowExpired: false,
+})
 const session = {
   date: blackFriday,
   dayStartAt: at('05:00'),
   asOf: at('21:30'),
   calendar: { openAt: at('14:30'), closeAt: at('18:00') },
+  expectedSession: null,
   openingEquityMicros: '100000000000',
   openingPositions: [],
   positionMarks: [],
@@ -46,15 +54,7 @@ const session = {
   entries: [],
   orders: [],
   fills: [],
-  controller: [
-    {
-      id: 'healthy',
-      at: at('18:05'),
-      noAdmissibleCut: false,
-      closeMarketDataUnavailable: false,
-      closeWindowExpired: false,
-    },
-  ],
+  controller: [pass(at('15:00'))],
   market: { bars: [], quotes: [] },
   postedFeeDebitMicros: '0',
   pendingFees: 0,
@@ -63,7 +63,7 @@ const session = {
 } satisfies Session
 
 const wrap = (...sessions: Session[]): AuditInput => ({
-  schemaVersion: 'bayn.live-profitability-evidence.v2',
+  schemaVersion: 'bayn.live-profitability-evidence.v3',
   sessions,
 })
 const audited = (fixture: Session) => {
@@ -285,7 +285,7 @@ test('Black Friday: catches the GOOGL short gap-through, controller storm, timed
   expect(report.slippageGate.promotion).toBe('INSUFFICIENT_EVIDENCE')
   const markdown = renderAuditMarkdown(analyzeProfitability(wrap(googlBracketFailure)))
   expect(markdown).toContain('stop $275.31 / limit $275.58')
-  expect(markdown).toContain('NO_ADMISSIBLE_CUT: 354; CLOSE_MARKET_DATA_UNAVAILABLE: 5548')
+  expect(markdown).toContain('NO_ADMISSIBLE_CUT (354), CLOSE_MARKET_DATA_UNAVAILABLE (5548)')
   expect(markdown).toContain('regular close -103')
   expect(markdown).toContain('non-executable broker position mark $275.88')
 })
@@ -544,7 +544,7 @@ test('JSON is invariant to row ordering and rejects duplicate and malformed boun
     controller: [],
   }
   const full = analyzeProfitability(wrap(later, healthy))
-  expect(full.schemaVersion).toBe('bayn.live-profitability-audit.v3')
+  expect(full.schemaVersion).toBe('bayn.live-profitability-audit.v4')
   expect(renderAuditJson(full)).toBe(renderAuditJson(analyzeProfitability(wrap(reversed, later))))
   expect(Result.isFailure(decodeAuditInput(wrap(healthy, healthy)))).toBe(true)
   expect(Result.isFailure(decodeAuditInput({ ...wrap(healthy), extraField: true }))).toBe(true)
@@ -894,4 +894,80 @@ test('retain price stress while identifying both buy and sell quotes outside the
     market: { bars: [], quotes: quotes.map((q) => ({ ...q, bidMicros: '99990000', askMicros: '100020000' })) },
   })
   expect(exact.sipFillSensitivity.outsideRecordedLimitFills).toBe(1)
+})
+
+test('a preopen pass cannot hide a missed scheduled observation window without a provider calendar', () => {
+  const date = '2026-12-04'
+  const expectedSession: NonNullable<Session['expectedSession']> = {
+    date,
+    submissionOpenAt: at('14:30', date),
+    firstObservationAt: '2026-12-04T14:31:02.000Z',
+    submissionCutoffAt: at('20:55', date),
+  }
+  const quiet: Session = {
+    ...session,
+    date,
+    dayStartAt: at('05:00', date),
+    calendar: null,
+    expectedSession,
+    reconciliation: null,
+    asOf: at('22:00', date),
+    controller: [pass(at('08:09', date))],
+  }
+  const report = audited(quiet)
+  expect(report.controller).toMatchObject({
+    passes: 1,
+    window: {
+      source: 'CONTROLLER_SCHEDULE',
+      startAt: expectedSession.firstObservationAt,
+      endAt: expectedSession.submissionCutoffAt,
+      passes: 0,
+      longestGapMs: 23_038_000,
+    },
+  })
+  expect(report.alerts).toContain('NO_SESSION_CONTROLLER_PASSES')
+  expect(report.verdict).toBe('FAIL')
+  expect(report.calendar).toBeNull()
+  expect(renderAuditMarkdown(analyzeProfitability(wrap(quiet)))).toContain(
+    '0 passes during the scheduled observation window',
+  )
+  const resumed = audited({
+    ...quiet,
+    controller: [pass(expectedSession.firstObservationAt), pass(expectedSession.submissionCutoffAt, 'late')],
+  })
+  expect(resumed.controller.window?.passes).toBe(1)
+  expect(resumed.alerts).toEqual([])
+  expect(report.evidence.eodEvidence).toBe(false)
+  expect(audited({ ...quiet, asOf: at('15:00', date) }).alerts).toEqual([])
+  expect(audited({ ...quiet, asOf: at('13:00', date) }).controller.window?.longestGapMs).toBeNull()
+  expect(audited({ ...quiet, expectedSession: null }).controller.window).toBeNull()
+  expect(audited({ ...quiet, expectedSession: null }).alerts).toEqual([])
+  expect(
+    Result.isFailure(decodeAuditInput(wrap({ ...quiet, expectedSession: { ...expectedSession, date: monday } }))),
+  ).toBe(true)
+})
+
+test('regular-session coverage counts distinct in-window completions and measures both edges on a half day', () => {
+  const passes = (times: string[]) => times.map((time, i) => pass(at(time), String(i)))
+  const closed = audited({ ...session, controller: passes(['14:29', '18:00']) })
+  expect(closed.alerts).toEqual(['NO_SESSION_CONTROLLER_PASSES'])
+  const afterHours = audited({ ...healthy, controller: passes(['18:05']) })
+  expect(afterHours.verdict).toBe('FAIL')
+  expect(afterHours.metrics).toEqual(audited(healthy).metrics)
+  const noFills = audited({ ...session, controller: passes(['16:00', '14:30', '14:29', '18:00']) })
+  expect(noFills.controller.window).toEqual({
+    source: 'REGULAR_SESSION',
+    startAt: at('14:30'),
+    endAt: at('18:00'),
+    passes: 2,
+    longestGapMs: 7_200_000,
+  })
+  expect(noFills.alerts).toEqual([])
+  expect(noFills.verdict).toBe('INSUFFICIENT_EVIDENCE')
+  expect(audited({ ...session, controller: passes(['17:55']) }).controller.window?.longestGapMs).toBe(12_300_000)
+  expect(audited({ ...session, controller: passes(['15:00', '17:50']) }).controller.window?.longestGapMs).toBe(
+    10_200_000,
+  )
+  const partial = audited({ ...session, asOf: at('16:00'), reconciliation: null, controller: passes(['15:00']) })
+  expect(partial.controller.window?.longestGapMs).toBe(3_600_000)
 })
