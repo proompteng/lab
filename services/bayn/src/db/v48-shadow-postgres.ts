@@ -128,13 +128,20 @@ export const makeV48ShadowStore = Effect.gen(function* () {
   const load = (hashes: readonly string[]) =>
     Effect.gen(function* () {
       const loaded = new Map<string, V48ShadowDay>()
-      const missing = [...new Set(hashes.filter((hash) => !cache.has(hash)))]
-      if (missing.length > 0) {
+      const missing: string[] = []
+      for (const hash of hashes) {
+        if (loaded.has(hash)) continue
+        const hit = cache.get(hash)
+        if (hit !== undefined) loaded.set(hash, hit)
+        else missing.push(hash)
+      }
+      const uniqueMissing = [...new Set(missing)]
+      if (uniqueMissing.length > 0) {
         const rows = yield* sql<{ history_hash: string; document: unknown }>`
           SELECT history_hash, document FROM v48_shadow_history
-          WHERE protocol_hash = ${protocolHash} AND history_hash = ANY(${missing}::text[])`
+          WHERE protocol_hash = ${protocolHash} AND history_hash = ANY(${uniqueMissing}::text[])`
         const byHash = new Map(rows.map((row) => [row.history_hash, row.document]))
-        for (const hash of missing) {
+        for (const hash of uniqueMissing) {
           const document = byHash.get(hash)
           if (document === undefined) return yield* v48Failure('Missing v48 shadow history')
           const day = yield* Effect.try({
@@ -146,7 +153,7 @@ export const makeV48ShadowStore = Effect.gen(function* () {
           loaded.set(hash, day)
         }
       }
-      return hashes.map((hash) => loaded.get(hash) ?? cache.get(hash)!)
+      return hashes.map((hash) => loaded.get(hash)!)
     })
 
   const priorKeys = (date: string, openAt: string) =>
@@ -385,6 +392,12 @@ export const makeV48ShadowStore = Effect.gen(function* () {
                 WHERE h.protocol_hash = ${protocolHash} AND h.session_date >= c.session_date
               )
               AND NOT EXISTS (
+                SELECT 1 FROM v48_shadow_cuts f
+                WHERE f.protocol_hash = ${protocolHash} AND f.session_date = c.session_date
+                  AND f.decision_minute > c.decision_minute
+                  AND f.document->>'status' IN ('hard_flat', 'missed_flat')
+              )
+              AND NOT EXISTS (
                 SELECT 1 FROM v48_shadow_decisions d WHERE d.cut_hash = c.cut_hash
               )
               AND NOT EXISTS (
@@ -416,6 +429,7 @@ export const makeV48ShadowStore = Effect.gen(function* () {
             inference: unknown
             has_decision: boolean
             settled: boolean
+            superseded_by_flat: boolean
           }>`
             SELECT c.session_date::text AS session_date,
               c.batch_request_hash,
@@ -425,13 +439,24 @@ export const makeV48ShadowStore = Effect.gen(function* () {
               EXISTS (
                 SELECT 1 FROM v48_shadow_history h
                 WHERE h.protocol_hash = ${protocolHash} AND h.session_date >= c.session_date
-              ) AS settled
+              ) AS settled,
+              (
+                c.document->>'status' NOT IN ('hard_flat', 'missed_flat')
+                AND EXISTS (
+                  SELECT 1 FROM v48_shadow_cuts f
+                  WHERE f.protocol_hash = ${protocolHash} AND f.session_date = c.session_date
+                    AND f.decision_minute > c.decision_minute
+                    AND f.document->>'status' IN ('hard_flat', 'missed_flat')
+                )
+              ) AS superseded_by_flat
             FROM v48_shadow_cuts c
             LEFT JOIN v48_shadow_inferences i USING (cut_hash)
             WHERE c.cut_hash = ${prepared.cutHash} AND c.protocol_hash = ${protocolHash}`
           if (cutRow === undefined || cutRow.session_date !== date)
             return yield* v48Failure('No matching v48 cut reservation')
           if (cutRow.settled) return yield* v48Failure('Cannot complete a decision after session settlement')
+          if (cutRow.superseded_by_flat)
+            return yield* v48Failure('Cannot complete a pre-flatten decision after closing flatten')
           if (cutRow.has_decision) return yield* v48Failure('v48 decision already completed')
           if (!canonicalJsonEqualV1(cutRow.management, decision.management))
             return yield* v48Failure('Mismatched v48 decision management')

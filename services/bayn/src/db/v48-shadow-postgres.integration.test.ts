@@ -638,17 +638,15 @@ describeNativeJevPostgres(
             one: Object.fromEntries(
               Object.entries(fullSettlement.one).map(([symbol, series]) => [
                 symbol,
-                series
-                  .slice(0, 120)
-                  .map((item, i) =>
-                    item === null
-                      ? null
-                      : {
-                          ...item,
-                          barStartAt: stamp(full.regularOpenAt, i),
-                          receivedAt: stamp(full.regularOpenAt, i + 1),
-                        },
-                  ),
+                series.slice(0, 120).map((item, i) =>
+                  item === null
+                    ? null
+                    : {
+                        ...item,
+                        barStartAt: stamp(full.regularOpenAt, i),
+                        receivedAt: stamp(full.regularOpenAt, i + 1),
+                      },
+                ),
               ]),
             ),
             five: Object.fromEntries(
@@ -961,6 +959,7 @@ describeNativeJevPostgres(
           Effect.gen(function* () {
             const sql = yield* PgClient.PgClient
             const runtime = yield* makeV48ShadowRuntime
+            const store = yield* makeV48ShadowStore
             const [{ decision_minute: recordedMinute }] = yield* sql<{ decision_minute: number }>`
               SELECT decision_minute FROM v48_shadow_cuts WHERE session_date = ${day}::date ORDER BY decision_minute LIMIT 1`
             const replayed = yield* sql.withTransaction(
@@ -970,11 +969,85 @@ describeNativeJevPostgres(
               }),
             )
             expect(replayed.management[0]).toMatchObject({ action: 'replace', slot: 2 })
+
+            // Cache eviction regression: fill 40-entry cache with sessions 1..40 (days 1..40), then load older window 0..39.
+            const latestWindow = yield* store.prior('2026-12-01', '2026-12-01T14:30:00.000Z')
+            expect(latestWindow).toHaveLength(40)
+            const olderWindow = yield* store.prior(day, cut16.source.calendar.regularOpenAt)
+            expect(olderWindow).toHaveLength(40)
+            expect(olderWindow.every((entry) => entry !== undefined && entry.tape.session < day)).toBe(true)
+            expect(olderWindow[0]!.tape.session).toBe(priorSource(0).calendar.date)
+            expect(olderWindow[1]!.tape.session).toBe(priorSource(1).calendar.date)
           }),
         )
       } finally {
         await peer.dispose()
       }
+    }, 60000)
+
+    test('unfinished BE30 replacement cut cannot complete after a closing hard_flat cut or break flat replay', async () => {
+      await postgres.runtime.runPromise(
+        Effect.gen(function* () {
+          yield* postgresMigrations
+          const sql = yield* PgClient.PgClient
+          const runtime = yield* makeV48ShadowRuntime
+          const store = yield* makeV48ShadowStore
+          for (let i = 0; i < 40; i++) yield* runtime.settle(priorSource(i))
+          const cut16 = holdingCut(16)
+          const day = cut16.source.calendar.date
+          const history = yield* store.prior(day, cut16.source.calendar.regularOpenAt)
+          const prep16 = Result.getOrThrow(
+            prepareV48Cut(Result.getOrThrow(decodeV48Cut(cut16)), history, [], cut16.source.observedAt),
+          )
+          expect(prep16.document.management[0]).toMatchObject({ action: 'replace', slot: 2 })
+          expect(yield* store.reserve(prep16)).toBe(true)
+
+          // Safety flatten at closing deadline succeeds despite unfinished minute 16 replacement.
+          const calendar = cut16.source.calendar
+          const flatAt = stamp(calendar.regularCloseAt, -5)
+          const flatMinute = (Date.parse(flatAt) - Date.parse(calendar.regularOpenAt)) / 60_000 - 1
+          const flatCut = {
+            ...cut16,
+            source: { ...cut16.source, calendar, observedAt: flatAt, one: {}, five: {}, preOpen: {} },
+            decisionMinute: flatMinute,
+            quotes: [],
+            subscriptions: [],
+            book: { ...cut16.book, asOf: flatAt },
+          }
+          const flattened = yield* atCut(
+            flatAt,
+            runtime.run(flatCut, feedFor(cut16)).pipe(Effect.provideService(JevClient, { evaluate: neverDispatch })),
+          )
+          expect(flattened.decision.status).toBe('hard_flat')
+
+          // Late completion of unfinished minute 16 must fail closed (store.complete and direct SQL), preserving flat replay.
+          const lateDecision16 = Result.getOrThrow(
+            completeV48Decision(
+              prep16,
+              {
+                dispatchAt: cut16.source.observedAt,
+                assessedAt: cut16.source.observedAt,
+                finishedAt: cut16.source.observedAt,
+                jev: null,
+                acknowledgments: [],
+                open: null,
+              },
+              null,
+            ),
+          )
+          expect(Result.isFailure(yield* Effect.result(store.complete(prep16, lateDecision16)))).toBe(true)
+          expect(
+            Result.isFailure(
+              yield* Effect.result(
+                sql`INSERT INTO v48_shadow_decisions (cut_hash, decision_hash, document)
+                  VALUES (${prep16.cutHash}, ${lateDecision16.decisionHash}, ${sql.json(lateDecision16.decision)})`,
+              ),
+            ),
+          ).toBe(true)
+          expect(yield* sql`SELECT 1 FROM v48_shadow_be30`).toHaveLength(0)
+          expect(yield* runtime.replay(day, flatMinute)).toEqual(flattened.decision)
+        }),
+      )
     }, 60000)
   },
   true,

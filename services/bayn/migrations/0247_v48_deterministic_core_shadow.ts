@@ -287,8 +287,9 @@ export default Effect.gen(function* () {
     DECLARE
       cut_protocol text;
       cut_date date;
+      cut_minute smallint;
     BEGIN
-      SELECT protocol_hash, session_date INTO cut_protocol, cut_date
+      SELECT protocol_hash, session_date, decision_minute INTO cut_protocol, cut_date, cut_minute
       FROM v48_shadow_cuts
       WHERE cut_hash = NEW.cut_hash;
       IF cut_protocol IS NULL THEN
@@ -300,6 +301,14 @@ export default Effect.gen(function* () {
         WHERE protocol_hash = cut_protocol AND session_date >= cut_date
       ) THEN
         RAISE EXCEPTION 'Cannot record v48 inference after session settlement' USING ERRCODE = '23514';
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM v48_shadow_cuts
+        WHERE protocol_hash = cut_protocol AND session_date = cut_date
+          AND decision_minute > cut_minute
+          AND document->>'status' IN ('hard_flat', 'missed_flat')
+      ) THEN
+        RAISE EXCEPTION 'Cannot record v48 inference after closing flatten' USING ERRCODE = '23514';
       END IF;
       IF EXISTS (
         SELECT 1 FROM v48_shadow_decisions WHERE cut_hash = NEW.cut_hash
@@ -326,6 +335,14 @@ export default Effect.gen(function* () {
       ) THEN
         RAISE EXCEPTION 'Cannot complete v48 decision after session settlement' USING ERRCODE = '23514';
       END IF;
+      IF cut_row.document->>'status' NOT IN ('hard_flat', 'missed_flat') AND EXISTS (
+        SELECT 1 FROM v48_shadow_cuts
+        WHERE protocol_hash = cut_row.protocol_hash AND session_date = cut_row.session_date
+          AND decision_minute > cut_row.decision_minute
+          AND document->>'status' IN ('hard_flat', 'missed_flat')
+      ) THEN
+        RAISE EXCEPTION 'Cannot complete pre-flatten v48 decision after closing flatten' USING ERRCODE = '23514';
+      END IF;
       IF NEW.document->'management' IS DISTINCT FROM cut_row.document->'management' THEN
         RAISE EXCEPTION 'v48 decision management must match reserved cut management' USING ERRCODE = '23514';
       END IF;
@@ -350,6 +367,16 @@ export default Effect.gen(function* () {
         WHERE protocol_hash = NEW.protocol_hash AND session_date >= NEW.session_date
       ) THEN
         RAISE EXCEPTION 'Cannot record v48 BE30 after session settlement' USING ERRCODE = '23514';
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM v48_shadow_cuts c
+        JOIN v48_shadow_cuts f
+          ON f.protocol_hash = c.protocol_hash AND f.session_date = c.session_date
+        WHERE c.cut_hash = NEW.cut_hash
+          AND f.decision_minute > c.decision_minute
+          AND f.document->>'status' IN ('hard_flat', 'missed_flat')
+      ) THEN
+        RAISE EXCEPTION 'Cannot record v48 BE30 after closing flatten' USING ERRCODE = '23514';
       END IF;
       SELECT count(*)::int INTO replace_count
       FROM v48_shadow_decisions d
