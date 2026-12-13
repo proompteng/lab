@@ -25,9 +25,13 @@ _lab_history_select() {
   local picked
   _lab_history_refresh
   zle -I
-  picked=$(_lab_history_candidates | LC_ALL=C command sort -zrs -k1,2 | FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE=/dev/null \
+  local activity="$HOME/.local/share/lab-history/activity.fzf"
+  picked=$({
+    _lab_history_candidates | LC_ALL=C command sort -zrs -k1,2
+    [[ "$WIDGET" == lab-human-history || ! -r "$activity" ]] || command cat -- "$activity"
+  } | FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE=/dev/null \
     command fzf --read0 --delimiter=$'\t' --with-nth=2.. --scheme=history --no-multi --height=70% --layout=reverse \
-    --prompt='history > ' --header='author  exit  command    Enter to edit · Esc to cancel' --query="$LBUFFER")
+    --prompt='history > ' --header='Enter edits full commands · Summaries are read-only · Esc cancels' --query="$LBUFFER")
   if [[ "$picked" == *$'\t'*$'\t'*$'\t'* ]]; then
     BUFFER=${picked#*$'\t'*$'\t'*$'\t'}
     CURSOR=$#BUFFER
