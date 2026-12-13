@@ -1,5 +1,6 @@
 """Vectorized PyTorch GPU / Triton / CPU fallback quant alpha kernels."""
 
+from bayn_research.kernels.batched_spd import solve_batched_spd, solve_batched_spd_elimination
 from bayn_research.kernels.gpu_ops import (
     ANNUAL_SESSIONS,
     TRITON_KERNEL_REGISTRY,
@@ -58,6 +59,8 @@ __all__ = [
     "resolve_device",
     "rolling_pca_residuals",
     "rough_volatility_scaling",
+    "solve_batched_spd",
+    "solve_batched_spd_elimination",
     "stock_dispersion_regime",
     "vwap_imbalance_features",
 ]
