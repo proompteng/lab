@@ -1,6 +1,7 @@
 import * as restate from '@restatedev/restate-sdk'
 import { describe, expect, it, vi } from 'vitest'
 
+import { RESTATE_JWT_V1_HEADER, RESTATE_SIGNATURE_SCHEME_HEADER } from './auth'
 import { createAgentRunExecution } from './workflow'
 
 const validInput = {
@@ -9,12 +10,24 @@ const validInput = {
   uid: '075d9eab-4230-42d1-80f6-6761f0768d50',
 }
 
-const makeWorkflowCtx = (overrides: { key?: string; invocationId?: string } = {}) => {
+const makeWorkflowCtx = (
+  overrides: {
+    key?: string
+    invocationId?: string
+    attemptHeaders?: ReadonlyMap<string, string | string[] | undefined>
+  } = {},
+) => {
   const slept: number[] = []
   const journaled: unknown[] = []
+  const attemptHeaders =
+    overrides.attemptHeaders ??
+    new Map<string, string>([
+      [RESTATE_SIGNATURE_SCHEME_HEADER, 'v1'],
+      [RESTATE_JWT_V1_HEADER, 'signed-jwt-token'],
+    ])
   const ctx = {
     key: overrides.key ?? validInput.uid,
-    request: () => ({ id: overrides.invocationId ?? 'inv_test_123' }),
+    request: () => ({ id: overrides.invocationId ?? 'inv_test_123', attemptHeaders }),
     run: vi.fn(async (_name: string, fn: () => Promise<unknown>) => {
       const value = await fn()
       journaled.push(value)
@@ -28,7 +41,7 @@ const makeWorkflowCtx = (overrides: { key?: string; invocationId?: string } = {}
 }
 
 describe('AgentRunExecution Restate workflow', () => {
-  it('forwards ctx.request().id, clamps sleep delays, and keeps journal entries free of prompts or credentials', async () => {
+  it('forwards invocationId and per-attempt auth headers without journaling prompts, credentials, or JWTs', async () => {
     const reconcile = vi
       .fn()
       .mockResolvedValueOnce({ outcome: 'wait', delayMs: 250 })
@@ -43,13 +56,17 @@ describe('AgentRunExecution Restate workflow', () => {
 
     expect(outcome).toEqual({ outcome: 'completed', phase: 'Succeeded' })
     expect(reconcile).toHaveBeenCalledTimes(3)
-    expect(reconcile).toHaveBeenNthCalledWith(1, validInput, 'inv_exact_777')
+    expect(reconcile).toHaveBeenNthCalledWith(1, validInput, 'inv_exact_777', {
+      scheme: 'v1',
+      jwt: 'signed-jwt-token',
+    })
     expect(slept).toEqual([1000, 300000])
     expect(journaled).toEqual([
       { outcome: 'wait', delayMs: 250 },
       { outcome: 'wait', delayMs: 999_999 },
       { outcome: 'completed', phase: 'Succeeded' },
     ])
+    expect(JSON.stringify(journaled)).not.toContain('signed-jwt-token')
   })
 
   it('rejects mismatched workflow key, missing invocationId, extra fields, and invalid retry delays with TerminalError', async () => {

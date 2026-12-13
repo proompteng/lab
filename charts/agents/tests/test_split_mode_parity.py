@@ -371,7 +371,11 @@ class SplitModeParityTest(unittest.TestCase):
     def test_restate_execution_is_opt_in_and_renders_signed_restate_deployment(self):
         default_split = render({"controllers": {"enabled": True}})
         self.assertNotIn(("RestateDeployment", "agents-execution"), default_split)
-        self.assertNotIn("AGENTS_RESTATE_INGRESS_URL", self.env(default_split, "agents-controllers"))
+        self.assertNotIn(("Service", "agents-controllers-execution"), default_split)
+        default_ctrl_env = self.env(default_split, "agents-controllers")
+        self.assertNotIn("AGENTS_RESTATE_INGRESS_URL", default_ctrl_env)
+        self.assertNotIn("AGENTS_EXECUTION_CONTROLLER_PORT", default_ctrl_env)
+        self.assertNotIn("RESTATE_REQUEST_IDENTITY_KEYS", default_ctrl_env)
 
         restate = {
             "serviceName": "restate",
@@ -407,11 +411,30 @@ class SplitModeParityTest(unittest.TestCase):
                 }
             }
         )
+        ctrl_env = self.env(manifests, "agents-controllers")
         self.assertEqual(
-            self.env(manifests, "agents-controllers")["AGENTS_RESTATE_INGRESS_URL"]["value"],
+            ctrl_env["AGENTS_RESTATE_INGRESS_URL"]["value"],
             "http://restate.restate.svc.cluster.local:8080",
         )
+        self.assertEqual(ctrl_env["AGENTS_EXECUTION_CONTROLLER_PORT"]["value"], "8093")
+        self.assertEqual(
+            ctrl_env["RESTATE_REQUEST_IDENTITY_KEYS"]["value"],
+            "publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL",
+        )
         self.assertNotIn("AGENTS_RESTATE_INGRESS_URL", self.env(manifests, "agents"))
+        ctrl_ports = manifests["Deployment", "agents-controllers"]["spec"]["template"]["spec"]["containers"][0]["ports"]
+        self.assertIn({"name": "execution", "containerPort": 8093, "protocol": "TCP"}, ctrl_ports)
+
+        exec_svc = manifests["Service", "agents-controllers-execution"]
+        self.assertEqual(exec_svc["spec"]["type"], "ClusterIP")
+        self.assertEqual(
+            exec_svc["spec"]["selector"],
+            manifests["Deployment", "agents-controllers"]["spec"]["selector"]["matchLabels"],
+        )
+        self.assertEqual(
+            exec_svc["spec"]["ports"],
+            [{"name": "execution", "protocol": "TCP", "port": 8093, "targetPort": 8093}],
+        )
 
         execution = manifests["RestateDeployment", "agents-execution"]
         self.assertEqual(execution["apiVersion"], "restate.dev/v1beta1")
@@ -423,7 +446,9 @@ class SplitModeParityTest(unittest.TestCase):
             },
         )
         pod = execution["spec"]["template"]["spec"]
-        self.assertEqual(pod["serviceAccountName"], "agents-sa")
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertEqual(pod["automountServiceAccountToken"], False)
+        self.assertEqual(pod["enableServiceLinks"], False)
         container = pod["containers"][0]
         self.assertEqual(
             container["image"],
@@ -438,7 +463,7 @@ class SplitModeParityTest(unittest.TestCase):
             env,
             {
                 "RESTATE_REQUEST_IDENTITY_KEYS": "publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL",
-                "AGENTS_CONTROLLER_NAMESPACES": "agents",
+                "AGENTS_EXECUTION_CONTROLLER_URL": "http://agents-controllers-execution.agents.svc.cluster.local:8093/internal/durable-agent-run/reconcile",
             },
         )
         self.assertEqual(manifests["Role", "agents"], default_split["Role", "agents"])

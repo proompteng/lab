@@ -1,12 +1,32 @@
 {{- with .Values.controllers.restate }}
 {{- if not $.Values.controllers.enabled }}{{ fail "Restate execution requires controllers.enabled" }}{{ end }}
-{{- $name := printf "%s-execution" (include "agents.fullname" $) }}
+{{- $fullname := include "agents.fullname" $ }}
+{{- $namespace := $.Values.namespaceOverride | default $.Release.Namespace }}
+{{- $name := printf "%s-execution" $fullname }}
+{{- $controllerService := printf "%s-controllers-execution" $fullname }}
 {{- $image := $.Values.controllers.image | default dict }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $controllerService }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "agents.labels" $ | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agents.controllersSelectorLabels" $ | nindent 4 }}
+  ports:
+    - name: execution
+      protocol: TCP
+      port: 8093
+      targetPort: 8093
+---
 apiVersion: restate.dev/v1beta1
 kind: RestateDeployment
 metadata:
   name: {{ $name }}
-  namespace: {{ $.Values.namespaceOverride | default $.Release.Namespace }}
+  namespace: {{ $namespace }}
 spec:
   replicas: 2
   revisionHistoryLimit: 2
@@ -26,7 +46,8 @@ spec:
       labels:
         app.kubernetes.io/name: {{ $name }}
     spec:
-      serviceAccountName: {{ include "agents.serviceAccountName" $ }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       {{- with ($image.pullSecrets | default $.Values.image.pullSecrets) }}
       imagePullSecrets:
         {{- range . }}
@@ -45,6 +66,8 @@ spec:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
+          matchLabelKeys:
+            - pod-template-hash
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: {{ $name }}
@@ -59,8 +82,8 @@ spec:
           env:
             - name: RESTATE_REQUEST_IDENTITY_KEYS
               value: {{ join "," .requestIdentityKeys | quote }}
-            - name: AGENTS_CONTROLLER_NAMESPACES
-              value: {{ include "agents.controllerNamespaces" $ | quote }}
+            - name: AGENTS_EXECUTION_CONTROLLER_URL
+              value: {{ printf "http://%s.%s.svc.cluster.local:8093/internal/durable-agent-run/reconcile" $controllerService $namespace | quote }}
           readinessProbe:
             httpGet:
               path: /health/readiness

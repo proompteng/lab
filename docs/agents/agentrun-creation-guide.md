@@ -495,9 +495,12 @@ Contract and requirements:
   `status.runtimeRef.workspaceUid`, and mounted at `/workspace/lab` using `subPath: checkout` only (never credentials).
 - Activation and recovery: the controller dispatches to Restate (`AgentRunExecution/<uid>/run/send`) before creating the
   suspended Job (`spec.suspend: true`). Transient Restate outages or lost HTTP receipts keep the run `Pending` for safe
-  requeue with the same `AgentRun` UID without stranding a suspended Job. The signed `RestateDeployment` worker releases
-  the Job once via compare-and-swap only after verifying the `AgentRun` UID, spec hash, invocation ID, Job owner/UID
-  label, and live workspace PVC identity.
+  requeue with the same `AgentRun` UID without stranding a suspended Job. The versioned `RestateDeployment` worker runs
+  unprivileged (`automountServiceAccountToken: false`, no Kubernetes API credentials) and forwards Restate's Ed25519
+  request identity JWT (`x-restate-jwt-v1`) to `agents-controllers` (`Service/agents-controllers-execution:8093`). The
+  controller verifies the signed Restate JWT against `RESTATE_REQUEST_IDENTITY_KEYS` and releases the Job once via
+  compare-and-swap only after verifying the `AgentRun` UID, spec hash, invocation ID, Job owner/UID label, and live
+  workspace PVC identity. No prompts, provider responses, or credentials enter the Restate journal.
 - Provider retry and side-effect limitations: the Job uses `backoffLimit: 1`, `podReplacementPolicy: Failed`, and
   `podFailurePolicy` so Kubernetes replaces a Pod once on `DisruptionTarget` eviction while failing immediately on any
   non-zero container exit. Provider invocations are **not** automatically retried after non-zero exits, and **external

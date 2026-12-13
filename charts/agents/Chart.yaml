@@ -209,7 +209,7 @@ annotations:
           verify: {targetRef: {kind: AgentRun, name: codex-run-sample}}
   artifacthub.io/changes: |
     - kind: added
-      description: "Add opt-in provider-neutral Restate durable execution for standalone Job AgentRuns with a 16Gi ReadWriteOncePod checkout PVC and signed RestateDeployment activation worker."
+      description: "Add opt-in provider-neutral Restate durable execution for standalone Job AgentRuns with a 16Gi ReadWriteOncePod checkout PVC, unprivileged signed RestateDeployment workflow worker, and controller-owned Kubernetes activation endpoint."
     - kind: added
       description: "Project only ca.crt from memoryMcpGateway.researchWriterSecretRef onto /var/run/secrets/bayn-research-writer/ca.crt for verified research writer TLS and automatically block the research writer Secret from AgentRun admission."
     - kind: added

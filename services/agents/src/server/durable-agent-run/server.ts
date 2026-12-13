@@ -1,36 +1,81 @@
+import * as restate from '@restatedev/restate-sdk'
 import { createEndpointHandler } from '@restatedev/restate-sdk/fetch'
-import { z } from 'zod'
 
-import { createKubernetesClient, type KubernetesClient } from '../kube-types'
-import { parseNamespaceScopeEnv } from '../namespace-scope'
-import { reconcileExecution } from './reconcile'
-import { createAgentRunExecution } from './workflow'
+import {
+  parseRestateIdentityKeys,
+  RESTATE_JWT_V1_HEADER,
+  RESTATE_SIGNATURE_SCHEME_HEADER,
+  type RestateAttemptAuth,
+} from './auth'
+import {
+  agentRunExecutionDecisionSchema,
+  createAgentRunExecution,
+  type AgentRunExecutionDecision,
+  type AgentRunExecutionIdentity,
+} from './workflow'
 
-export const executionService = (kube: Pick<KubernetesClient, 'get' | 'patch'>, namespaces: readonly string[]) =>
-  createAgentRunExecution({
-    reconcile: async (input, invocationId) => {
-      const decision = await reconcileExecution(kube, namespaces, input, invocationId)
-      if (typeof decision === 'number') return { outcome: 'wait', delayMs: decision }
-      if (decision === 'Superseded') return { outcome: 'stopped', reason: 'superseded' }
-      return { outcome: 'completed', phase: decision }
-    },
-  })
+const RECONCILE_TIMEOUT_MS = 15_000
+
+const parseControllerUrl = (raw: string | undefined): string => {
+  const trimmed = raw?.trim()
+  if (!trimmed) throw new Error('AGENTS_EXECUTION_CONTROLLER_URL is required')
+  const parsed = new URL(trimmed)
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('AGENTS_EXECUTION_CONTROLLER_URL must use http or https')
+  }
+  return parsed.toString()
+}
+
+export const createRemoteExecutionReconciler = (
+  controllerUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): ((
+  run: AgentRunExecutionIdentity,
+  invocationId: string,
+  auth: RestateAttemptAuth | null,
+) => Promise<AgentRunExecutionDecision>) => {
+  const endpoint = parseControllerUrl(controllerUrl)
+  return async (run, invocationId, auth) => {
+    if (!auth || auth.scheme !== 'v1' || !auth.jwt) {
+      throw new Error('Missing signed Restate attempt headers for execution reconcile')
+    }
+    const response = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [RESTATE_SIGNATURE_SCHEME_HEADER]: auth.scheme,
+        [RESTATE_JWT_V1_HEADER]: auth.jwt,
+      },
+      body: JSON.stringify({ ...run, invocationId }),
+      signal: AbortSignal.timeout(RECONCILE_TIMEOUT_MS),
+    })
+    if (response.status === 400) {
+      throw new restate.TerminalError('Execution controller rejected AgentRun identity', { errorCode: 400 })
+    }
+    if (!response.ok) {
+      throw new Error(`Execution controller reconcile returned HTTP ${response.status}`)
+    }
+    const parsed = agentRunExecutionDecisionSchema.safeParse(await response.json())
+    if (!parsed.success) {
+      throw new Error('Execution controller returned invalid reconcile decision')
+    }
+    return parsed.data
+  }
+}
+
+export const executionService = (
+  reconcile: (
+    run: AgentRunExecutionIdentity,
+    invocationId: string,
+    auth: RestateAttemptAuth | null,
+  ) => Promise<AgentRunExecutionDecision>,
+) => createAgentRunExecution({ reconcile })
 
 if (import.meta.main) {
-  const identityKeys = z
-    .array(z.string().regex(/^publickeyv1_[1-9A-HJ-NP-Za-km-z]{43,44}$/))
-    .min(1)
-    .parse(
-      process.env.RESTATE_REQUEST_IDENTITY_KEYS?.split(',')
-        .map((key) => key.trim())
-        .filter(Boolean),
-    )
-  const namespaces = parseNamespaceScopeEnv('AGENTS_CONTROLLER_NAMESPACES', { fallback: [], label: 'Restate AgentRun' })
-  if (!namespaces.length || namespaces.includes('*')) {
-    throw new Error('Restate needs an explicit controller namespace list')
-  }
+  const identityKeys = parseRestateIdentityKeys(process.env.RESTATE_REQUEST_IDENTITY_KEYS)
+  const controllerUrl = parseControllerUrl(process.env.AGENTS_EXECUTION_CONTROLLER_URL)
   const handler = createEndpointHandler({
-    services: [executionService(createKubernetesClient(), namespaces)],
+    services: [executionService(createRemoteExecutionReconciler(controllerUrl))],
     identityKeys,
   })
   const server = Bun.serve({
