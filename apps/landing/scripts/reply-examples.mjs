@@ -202,6 +202,65 @@ const examples = [
     ],
   },
 ]
+// A small, read-only file tree to exercise the real reader with no filesystem access.
+const project = new Map([
+  ['/workspace/beacon-bay', null],
+  ['/workspace/beacon-bay/src', null],
+  [
+    '/workspace/beacon-bay/README.md',
+    '# Beacon Bay\n\nA local design example. The [light](/workspace/beacon-bay/src/light.ts) turns once every six seconds.\n\n## Controls\n\n- Drag to orbit the island.\n- Scroll to zoom.\n',
+  ],
+  [
+    '/workspace/beacon-bay/index.html',
+    '<!doctype html>\n<html lang="en">\n  <head>\n    <title>Beacon Bay</title>\n  </head>\n  <body>\n    <canvas id="sea"></canvas>\n  </body>\n</html>\n',
+  ],
+  [
+    '/workspace/beacon-bay/src/light.ts',
+    [
+      '// A full revolution takes six seconds.',
+      'export const light = {',
+      "  name: 'North point',",
+      "  color: '#ffe0a3',",
+      '  period: 6000,',
+      '} as const',
+      '',
+      'export function heading(time: number) {',
+      '  const phase = (time % light.period) / light.period',
+      '  return phase * Math.PI * 2',
+      '}',
+      '',
+      'export function beam(time: number) {',
+      '  const angle = heading(time)',
+      '  return {',
+      '    x: Math.sin(angle),',
+      '    z: Math.cos(angle),',
+      '  }',
+      '}',
+    ].join('\n'),
+  ],
+  ['/workspace/beacon-bay/src/style.css', 'body {\n  margin: 0;\n  background: #68a2ac;\n}'],
+  ['/workspace/beacon-bay/package.json', '{\n  "name": "beacon-bay",\n  "private": true\n}\n'],
+])
+const entries = [...project].map(([path, content]) => ({
+  path,
+  name: path.split('/').at(-1),
+  directory: content === null,
+  size: content?.length ?? 0,
+  modifiedAt: '2026-12-12T12:00:00Z',
+}))
+export function sampleFiles({ action, path, query }) {
+  if (action === 'list-files')
+    return { path, entries: entries.filter((entry) => entry.path.slice(0, entry.path.lastIndexOf('/')) === path) }
+  if (action === 'search-files')
+    return {
+      entries: entries.filter((entry) => entry.name.toLowerCase().includes(String(query).toLowerCase())),
+      truncated: false,
+    }
+  if (action === 'stat-file') return entries.find((entry) => entry.path === path)
+  if (action === 'read-file' && project.get(path))
+    return { content: project.get(path), path, contentType: 'text/plain' }
+}
+
 export const sampleThreads = examples.map(({ id, title }, i) => ({ id, title, updatedAt: Date.now() - i * 60000 }))
 
 export function sampleHistory(threadId) {
@@ -211,6 +270,15 @@ export function sampleHistory(threadId) {
   const text = example.parts.map((p) => (typeof p === 'string' ? p : block(p))).join('\n\n')
   const items = [
     { id: 'example-question', type: 'userMessage', content: [{ type: 'text', text: example.question }] },
+    ...(example.id === 'preview-basics'
+      ? [
+          {
+            id: 'example-change',
+            type: 'fileChange',
+            changes: [{ path: 'beacon-bay/src/light.ts', diff: '@@ -5 +5 @@\n-  period: 8000,\n+  period: 6000,' }],
+          },
+        ]
+      : []),
     { id: 'example-reply', type: 'agentMessage', text },
   ]
   const record = (part, obj) => JSON.stringify({ type: 'page', part, eventSequence: 0, rawJson: JSON.stringify(obj) })
