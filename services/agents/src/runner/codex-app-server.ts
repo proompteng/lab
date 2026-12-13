@@ -1,15 +1,17 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { createWriteStream } from 'node:fs'
+import { constants as fsConstants, createWriteStream } from 'node:fs'
 import {
   chmod,
   cp,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   statfs,
@@ -17,7 +19,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { finished } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -383,14 +385,88 @@ const loadRunPayloadEffect = (spec: AgentRunnerSpec, signal?: AbortSignal) =>
       cause instanceof CodexRunnerInputError ? cause : new CodexRunnerInputError({ operation: 'load-payload', cause }),
   })
 
-const pathExists = async (path: string): Promise<boolean> => {
+const lstatOrNull = async (path: string) => {
   try {
-    await stat(path)
-    return true
+    return await lstat(path)
   } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
-      return false
+    if (
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+    ) {
+      return null
     }
+    throw error
+  }
+}
+
+const isRealDirectoryNoFollow = async (path: string): Promise<boolean> => {
+  const info = await lstatOrNull(path)
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory())
+}
+
+const isRealFileNoFollow = async (path: string): Promise<boolean> => {
+  const info = await lstatOrNull(path)
+  return Boolean(info && !info.isSymbolicLink() && info.isFile())
+}
+
+const readRegularFileNoFollow = async (path: string, maxBytes?: number): Promise<string | null> => {
+  const initial = await lstatOrNull(path)
+  if (!initial) return null
+  if (initial.isSymbolicLink()) {
+    throw new Error(`Workspace path ${path} must not be a symbolic link`)
+  }
+  if (!initial.isFile()) {
+    throw new Error(`Expected regular file at ${path}`)
+  }
+  let handle: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+    const info = await handle.stat()
+    if (!info.isFile()) {
+      throw new Error(`Expected regular file at ${path}`)
+    }
+    if (maxBytes !== undefined && info.size > maxBytes) {
+      throw new Error(`File ${path} exceeds maximum size of ${maxBytes} bytes`)
+    }
+    return await handle.readFile({ encoding: 'utf8' })
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error) {
+      if (error.code === 'ENOENT') return null
+      if (error.code === 'ELOOP') throw new Error(`Workspace path ${path} must not be a symbolic link`)
+    }
+    throw error
+  } finally {
+    await handle?.close()
+  }
+}
+
+const writeRegularFileAtomicNoFollow = async (dir: string, filename: string, content: string): Promise<void> => {
+  const targetPath = join(dir, filename)
+  const existing = await lstatOrNull(targetPath)
+  if (existing?.isSymbolicLink()) {
+    throw new Error(`Workspace metadata ${targetPath} must not be a symbolic link`)
+  }
+  if (existing && !existing.isFile()) {
+    throw new Error(`Workspace metadata ${targetPath} must be a regular file`)
+  }
+  const tmpPath = join(dir, `${filename}.tmp-${process.pid}-${randomUUID()}`)
+  let handle: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    handle = await open(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+      0o600,
+    )
+    await handle.writeFile(content, 'utf8')
+    await handle.datasync()
+    await handle.close()
+    handle = null
+    await rename(tmpPath, targetPath)
+  } catch (error) {
+    await handle?.close().catch(() => {})
+    await rm(tmpPath, { force: true }).catch(() => {})
     throw error
   }
 }
@@ -693,29 +769,345 @@ const cloneWorkspace = async (
   return 'origin'
 }
 
+const CHECKOUT_INITIALIZING_MARKER = '.agents-checkout-initializing'
+const CHECKOUT_INITIALIZED_MARKER = '.agents-checkout-initialized'
+
+const SAFE_GIT_ENV: Record<string, string> = {
+  GIT_TERMINAL_PROMPT: '0',
+  LC_ALL: 'C',
+  GIT_CONFIG_COUNT: '5',
+  GIT_CONFIG_KEY_0: 'core.hooksPath',
+  GIT_CONFIG_VALUE_0: '/dev/null',
+  GIT_CONFIG_KEY_1: 'core.fsmonitor',
+  GIT_CONFIG_VALUE_1: 'false',
+  GIT_CONFIG_KEY_2: 'core.pager',
+  GIT_CONFIG_VALUE_2: 'cat',
+  GIT_CONFIG_KEY_3: 'protocol.ext.allow',
+  GIT_CONFIG_VALUE_3: 'never',
+  GIT_CONFIG_KEY_4: 'gc.auto',
+  GIT_CONFIG_VALUE_4: '0',
+}
+
+type DurableCheckoutMarker = {
+  version: 1
+  repository: string
+  initialized: boolean
+}
+
+type DurableCheckoutState = 'initialized' | 'recoverable-empty-clone' | 'incomplete-with-files'
+
+const matchesConfiguredWorkspace = (configured: string | undefined, cwd: string): boolean => {
+  const candidate = nonEmptyString(configured)
+  return candidate !== null && isAbsolute(candidate) && isAbsolute(cwd) && resolve(candidate) === resolve(cwd)
+}
+
+const isDurableWorkspace = (cwd: string, env: NodeJS.ProcessEnv = process.env): boolean =>
+  matchesConfiguredWorkspace(env.AGENTS_DURABLE_WORKSPACE, cwd) ||
+  matchesConfiguredWorkspace(env.AGENTS_SWARM_WORKSPACE, cwd)
+
+const gitCeilingDirectories = async (cwd: string): Promise<string> => {
+  const logicalParent = dirname(resolve(cwd))
+  const canonicalCwd = await realpath(cwd).catch(() => null)
+  const canonicalParent = canonicalCwd ? dirname(canonicalCwd) : null
+  return canonicalParent && canonicalParent !== logicalParent
+    ? `${logicalParent}${delimiter}${canonicalParent}`
+    : logicalParent
+}
+
+const createSafeGitRunner =
+  (runner: CommandRunner): CommandRunner =>
+  async (command, args, options) => {
+    if (command !== 'git') return runner(command, args, options)
+    const ceiling = options?.cwd ? await gitCeilingDirectories(options.cwd) : undefined
+    return runner(command, args, {
+      ...options,
+      timeoutMs: options?.timeoutMs ?? GIT_COMMAND_TIMEOUT_MS,
+      env: {
+        ...options?.env,
+        ...SAFE_GIT_ENV,
+        ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}),
+      },
+    })
+  }
+
+const assertNoGitMetadataSymlinks = async (gitDir: string): Promise<void> => {
+  const gitDirInfo = await lstatOrNull(gitDir)
+  if (!gitDirInfo) {
+    throw new Error(`Workspace git directory ${gitDir} does not exist`)
+  }
+  if (gitDirInfo.isSymbolicLink()) {
+    throw new Error(`Workspace git directory ${gitDir} must not be a symbolic link`)
+  }
+  if (!gitDirInfo.isDirectory()) {
+    throw new Error(`Workspace git directory ${gitDir} must be a directory`)
+  }
+
+  for (const entry of await readdir(gitDir)) {
+    const entryPath = join(gitDir, entry)
+    const info = await lstatOrNull(entryPath)
+    if (info?.isSymbolicLink()) {
+      throw new Error(`Workspace git metadata ${entryPath} must not be a symbolic link`)
+    }
+    if (entry === 'commondir' || entry === 'gitdir') {
+      throw new Error(`Workspace git metadata ${entryPath} is not supported`)
+    }
+  }
+
+  for (const rel of [
+    'info',
+    'objects/info',
+    'objects/info/alternates',
+    'refs/heads',
+    'refs/remotes',
+    'refs/remotes/origin',
+  ]) {
+    const candidate = join(gitDir, rel)
+    const info = await lstatOrNull(candidate)
+    if (info?.isSymbolicLink()) {
+      throw new Error(`Workspace git metadata ${candidate} must not be a symbolic link`)
+    }
+  }
+}
+
+const assertSafeGitHeadRef = async (gitDir: string): Promise<void> => {
+  const headContent = await readRegularFileNoFollow(join(gitDir, 'HEAD'), 4096)
+  if (headContent === null) return
+  const trimmed = headContent.trim()
+  if (!trimmed.startsWith('ref:')) return
+  const refTarget = trimmed.slice(4).trim()
+  if (
+    !refTarget.startsWith('refs/') ||
+    refTarget.includes('..') ||
+    refTarget.includes('\\') ||
+    refTarget.includes('\0')
+  ) {
+    throw new Error(`Workspace git HEAD points to an unsafe ref "${refTarget}"`)
+  }
+  let current = gitDir
+  for (const segment of refTarget.split('/')) {
+    if (!segment || segment === '.' || segment === '..') {
+      throw new Error(`Workspace git HEAD points to an unsafe ref "${refTarget}"`)
+    }
+    current = join(current, segment)
+    const info = await lstatOrNull(current)
+    if (!info) break
+    if (info.isSymbolicLink()) {
+      throw new Error(`Workspace git metadata ${current} must not be a symbolic link`)
+    }
+  }
+}
+
+const validateExistingGitCheckout = async (cwd: string, gitDir: string, runGit: CommandRunner): Promise<void> => {
+  const result = await runGit(
+    'git',
+    ['rev-parse', '--git-dir', '--git-common-dir', '--is-inside-work-tree', '--is-bare-repository', '--show-toplevel'],
+    { cwd },
+  )
+  assertCommandSuccess(result, 'git rev-parse (the durable workspace must be a valid git checkout)')
+  const lines = result.stdout
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+  if (lines.length < 5) {
+    throw new Error(`Unexpected git rev-parse output for workspace ${cwd}`)
+  }
+  const [resolvedGitDir, resolvedCommonDir, isInsideWorkTree, isBareRepository, toplevel] = lines
+  const [expectedCwd, expectedGitDir, actualGitDir, actualCommonDir, actualToplevel] = await Promise.all([
+    realpath(cwd),
+    realpath(gitDir),
+    realpath(resolve(cwd, resolvedGitDir!)),
+    realpath(resolve(cwd, resolvedCommonDir!)),
+    realpath(toplevel!),
+  ])
+  if (
+    isInsideWorkTree !== 'true' ||
+    isBareRepository !== 'false' ||
+    actualGitDir !== expectedGitDir ||
+    actualCommonDir !== expectedGitDir ||
+    actualToplevel !== expectedCwd
+  ) {
+    throw new Error(`Workspace ${cwd} git metadata points outside the checkout directory`)
+  }
+}
+
+const readDurableCheckoutMarker = async (gitDir: string, filename: string): Promise<DurableCheckoutMarker | null> => {
+  const path = join(gitDir, filename)
+  const raw = await readRegularFileNoFollow(path, 4096)
+  if (raw === null) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error(`Invalid durable checkout marker JSON at ${path}`)
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.version !== 1 ||
+    typeof parsed.repository !== 'string' ||
+    !isSafeRepositorySlug(parsed.repository) ||
+    typeof parsed.initialized !== 'boolean'
+  ) {
+    throw new Error(`Invalid durable checkout marker schema at ${path}`)
+  }
+  return {
+    version: 1,
+    repository: parsed.repository,
+    initialized: parsed.initialized,
+  }
+}
+
+const writeDurableCheckoutMarker = async (
+  gitDir: string,
+  filename: string,
+  marker: DurableCheckoutMarker,
+): Promise<void> => {
+  await writeRegularFileAtomicNoFollow(gitDir, filename, `${JSON.stringify(marker)}\n`)
+}
+
+const ensureDurableInitializedMarker = async (gitDir: string, vcs: VcsWorkspaceContext): Promise<void> => {
+  const existing = await readDurableCheckoutMarker(gitDir, CHECKOUT_INITIALIZED_MARKER)
+  if (!existing) {
+    await writeDurableCheckoutMarker(gitDir, CHECKOUT_INITIALIZED_MARKER, {
+      version: 1,
+      repository: vcs.repository,
+      initialized: true,
+    })
+  }
+  const initializingPath = join(gitDir, CHECKOUT_INITIALIZING_MARKER)
+  const initializingInfo = await lstatOrNull(initializingPath)
+  if (initializingInfo) {
+    if (initializingInfo.isSymbolicLink() || !initializingInfo.isFile()) {
+      throw new Error(`Workspace metadata ${initializingPath} must be a regular file`)
+    }
+    await rm(initializingPath, { force: true })
+  }
+}
+
+const confirmAndMarkDurableCheckoutInitialized = async (
+  cwd: string,
+  gitDir: string,
+  vcs: VcsWorkspaceContext,
+  runGit: CommandRunner,
+): Promise<void> => {
+  await assertNoGitMetadataSymlinks(gitDir)
+  await assertSafeGitHeadRef(gitDir)
+  await validateExistingGitCheckout(cwd, gitDir, runGit)
+  assertCommandSuccess(await runGit('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd }), 'git rev-parse HEAD')
+  const indexInfo = await lstatOrNull(join(gitDir, 'index'))
+  if (!indexInfo?.isFile()) {
+    throw new Error(`Initial checkout in ${cwd} did not produce a valid git index`)
+  }
+  if (await lstatOrNull(join(gitDir, 'index.lock'))) {
+    throw new Error(`Initial checkout in ${cwd} left an active git index lock`)
+  }
+  await ensureDurableInitializedMarker(gitDir, vcs)
+}
+
+const inspectDurableCheckoutState = async (
+  cwd: string,
+  gitDir: string,
+  vcs: VcsWorkspaceContext,
+  runGit: CommandRunner,
+): Promise<DurableCheckoutState> => {
+  const initializedMarker = await readDurableCheckoutMarker(gitDir, CHECKOUT_INITIALIZED_MARKER)
+  if (initializedMarker) {
+    if (!initializedMarker.initialized) {
+      throw new Error(`Durable workspace ${cwd} has an invalid checkout initialization marker`)
+    }
+    if (initializedMarker.repository !== vcs.repository) {
+      throw new Error(
+        `Durable workspace ${cwd} was initialized for ${initializedMarker.repository}, not ${vcs.repository}`,
+      )
+    }
+    return 'initialized'
+  }
+
+  const initializingMarker = await readDurableCheckoutMarker(gitDir, CHECKOUT_INITIALIZING_MARKER)
+  const entries = await readdir(cwd)
+  const hasWorkingTreeEntries = entries.some((entry) => entry !== '.git')
+  const indexInfo = await lstatOrNull(join(gitDir, 'index'))
+  const hasIndex = Boolean(indexInfo?.isFile())
+  const hasIndexLock = Boolean(await lstatOrNull(join(gitDir, 'index.lock')))
+
+  if (initializingMarker) {
+    if (initializingMarker.repository !== vcs.repository) {
+      throw new Error(
+        `Durable workspace ${cwd} was initializing ${initializingMarker.repository}, not ${vcs.repository}`,
+      )
+    }
+    if (!hasWorkingTreeEntries && !hasIndex) {
+      return 'recoverable-empty-clone'
+    }
+    return 'incomplete-with-files'
+  }
+
+  if (!hasWorkingTreeEntries && !hasIndex) {
+    return 'recoverable-empty-clone'
+  }
+
+  if (hasIndex && !hasIndexLock) {
+    await assertSafeGitHeadRef(gitDir)
+    const headResult = await runGit('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd })
+    if (headResult.exitCode === 0) {
+      return 'initialized'
+    }
+  }
+
+  return 'incomplete-with-files'
+}
+
 const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoot: string, runner: CommandRunner) => {
   const cloneUrl = resolveCloneUrl(vcs)
   await ensureGitAskpass()
+  const durable = isDurableWorkspace(cwd)
   const gitDir = join(cwd, '.git')
+  const runGit = createSafeGitRunner(runner)
   let source: CheckoutSource = 'existing'
 
-  if (await pathExists(gitDir)) {
+  const cwdInfo = await lstatOrNull(cwd)
+  if (cwdInfo?.isSymbolicLink()) {
+    throw new Error(`Workspace ${cwd} must not be a symbolic link`)
+  }
+  let gitDirInfo = cwdInfo?.isDirectory() ? await lstatOrNull(gitDir) : null
+
+  if (gitDirInfo) {
     await checkWorkspaceDirectory(cwd)
-    assertCommandSuccess(
-      await runner('git', ['remote', 'set-url', 'origin', cloneUrl], { cwd }),
-      'git remote set-url origin (the workspace must be a valid checkout with an origin remote)',
-    )
-    if (process.env.AGENTS_SWARM_WORKSPACE === cwd) {
-      // A replacement runner owns the same PVC. Never reset away unlanded commits.
-      if (vcs.writeEnabled) {
-        const head = vcs.headBranch ?? vcs.baseBranch
-        assertCommandSuccess(await runner('git', ['checkout', head], { cwd }), `git checkout ${head}`)
+    await assertNoGitMetadataSymlinks(gitDir)
+
+    if (durable) {
+      const state = await inspectDurableCheckoutState(cwd, gitDir, vcs, runGit)
+      if (state === 'initialized') {
+        await assertSafeGitHeadRef(gitDir)
+        await validateExistingGitCheckout(cwd, gitDir, runGit)
+        assertCommandSuccess(
+          await runGit('git', ['remote', 'set-url', 'origin', cloneUrl], { cwd }),
+          'git remote set-url origin (the workspace must be a valid checkout with an origin remote)',
+        )
+        await ensureDurableInitializedMarker(gitDir, vcs)
+        return source
       }
-      return source
+      if (state === 'recoverable-empty-clone') {
+        // Interrupted initial clone left only .git without an index or working-tree files.
+        // Removing only the verified .git directory recovers without erasing any work.
+        await rm(gitDir, { recursive: true, force: true })
+        gitDirInfo = null
+      } else {
+        throw new Error(
+          `Durable workspace ${cwd} has an incomplete or unconfirmed initial checkout; refusing to overwrite existing files`,
+        )
+      }
+    } else {
+      await assertSafeGitHeadRef(gitDir)
+      assertCommandSuccess(
+        await runGit('git', ['remote', 'set-url', 'origin', cloneUrl], { cwd }),
+        'git remote set-url origin (the workspace must be a valid checkout with an origin remote)',
+      )
     }
-  } else {
+  }
+
+  if (!gitDirInfo) {
     await mkdir(dirname(cwd), { recursive: true })
-    if (await pathExists(cwd)) {
+    if (cwdInfo) {
       await checkWorkspaceDirectory(cwd)
       const entries = await readdir(cwd)
       if (entries.length > 0) {
@@ -728,31 +1120,43 @@ const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoo
     } else {
       await checkWorkspaceDirectory(dirname(cwd))
     }
-    source = await cloneWorkspace(cwd, vcs, cloneUrl, cacheRoot, runner)
+    source = await cloneWorkspace(cwd, vcs, cloneUrl, cacheRoot, runGit)
+    if (durable) {
+      await assertNoGitMetadataSymlinks(gitDir)
+      await writeDurableCheckoutMarker(gitDir, CHECKOUT_INITIALIZING_MARKER, {
+        version: 1,
+        repository: vcs.repository,
+        initialized: false,
+      })
+    }
   }
 
   // Fresh clones already negotiated refs with origin, even when a mirror supplied objects.
-  if (source === 'existing' || !(await hasRemoteBranch(runner, cwd, vcs.baseBranch))) {
-    await fetchBranch(runner, cwd, vcs.baseBranch, { required: true })
+  if (source === 'existing' || !(await hasRemoteBranch(runGit, cwd, vcs.baseBranch))) {
+    await fetchBranch(runGit, cwd, vcs.baseBranch, { required: true })
   }
   const headBranch = vcs.headBranch ?? vcs.baseBranch
   const fetchedHead =
     headBranch === vcs.baseBranch ||
     (source === 'origin'
-      ? await hasRemoteBranch(runner, cwd, headBranch)
-      : await fetchBranch(runner, cwd, headBranch, { required: false }))
+      ? await hasRemoteBranch(runGit, cwd, headBranch)
+      : await fetchBranch(runGit, cwd, headBranch, { required: false }))
   const checkoutRef = fetchedHead ? `refs/remotes/origin/${headBranch}` : `refs/remotes/origin/${vcs.baseBranch}`
 
   if (vcs.writeEnabled) {
     assertCommandSuccess(
-      await runner('git', ['checkout', '-B', headBranch, checkoutRef], { cwd }),
+      await runGit('git', ['checkout', '-B', headBranch, checkoutRef], { cwd }),
       `git checkout ${headBranch}`,
     )
   } else {
     assertCommandSuccess(
-      await runner('git', ['checkout', '--detach', checkoutRef], { cwd }),
+      await runGit('git', ['checkout', '--detach', checkoutRef], { cwd }),
       `git checkout ${checkoutRef}`,
     )
+  }
+
+  if (durable) {
+    await confirmAndMarkDurableCheckoutInitialized(cwd, gitDir, vcs, runGit)
   }
   return source
 }
@@ -760,9 +1164,11 @@ const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoo
 const installWorkspaceContextDependencies = async (cwd: string, cacheRoot: string, runner: CommandRunner) => {
   if (
     !(await isDirectory(cacheRoot).catch(() => false)) ||
-    (await pathExists(join(cwd, 'node_modules'))) ||
-    !(await pathExists(join(cwd, 'bun.lock'))) ||
-    !(await pathExists(join(cwd, 'services/memories/package.json')))
+    (await lstatOrNull(join(cwd, 'node_modules'))) ||
+    !(await isRealFileNoFollow(join(cwd, 'bun.lock'))) ||
+    !(await isRealDirectoryNoFollow(join(cwd, 'services'))) ||
+    !(await isRealDirectoryNoFollow(join(cwd, 'services', 'memories'))) ||
+    !(await isRealFileNoFollow(join(cwd, 'services/memories/package.json')))
   ) {
     return 'skipped'
   }
@@ -827,12 +1233,25 @@ const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> 
     const keyTokens = (await readFile(join(oxRoot, '.key'), 'utf8')).trim().split(/\s+/)
     if (keyTokens.length < 2 || !keyTokens[0] || !keyTokens[1]) return
     cachedVersions = { oxfmt: keyTokens[0], oxlint: keyTokens[1] }
-    lockedVersions = readLockedOxVersions(await readFile(join(cwd, 'bun.lock'), 'utf8'))
+    const lockfile = await readRegularFileNoFollow(join(cwd, 'bun.lock'))
+    if (lockfile === null) return
+    lockedVersions = readLockedOxVersions(lockfile)
   } catch {
     return
   }
 
-  const binDir = join(cwd, 'node_modules', '.bin')
+  const nodeModulesDir = join(cwd, 'node_modules')
+  const nodeModulesInfo = await lstatOrNull(nodeModulesDir)
+  if (nodeModulesInfo && (nodeModulesInfo.isSymbolicLink() || !nodeModulesInfo.isDirectory())) return
+
+  const binDir = join(nodeModulesDir, '.bin')
+  const binDirInfo = await lstatOrNull(binDir)
+  if (binDirInfo && (binDirInfo.isSymbolicLink() || !binDirInfo.isDirectory())) return
+
+  const privateOxModules = join(nodeModulesDir, '.agents-ox-tools')
+  const privateOxInfo = await lstatOrNull(privateOxModules)
+  if (privateOxInfo && (privateOxInfo.isSymbolicLink() || !privateOxInfo.isDirectory())) return
+
   const needed: (typeof SHARED_OX_TOOLS)[number][] = []
   for (const name of SHARED_OX_TOOLS) {
     if (lockedVersions[name] !== cachedVersions[name]) continue
@@ -852,14 +1271,9 @@ const linkSharedOxTools = async (cwd: string, cacheRoot: string): Promise<void> 
 
   // Copy into a job-private directory inside gitignored node_modules so recyclable
   // DaemonSet cache slots (.0/.1) can rotate without breaking running AgentRuns.
-  const privateOxModules = join(cwd, 'node_modules', '.agents-ox-tools')
   try {
     await mkdir(binDir, { recursive: true })
-    const alreadyCopied = await lstat(privateOxModules).then(
-      () => true,
-      () => false,
-    )
-    if (!alreadyCopied) {
+    if (!privateOxInfo) {
       try {
         await cp(join(oxRoot, 'node_modules'), privateOxModules, { recursive: true, verbatimSymlinks: true })
       } catch (error) {
@@ -911,7 +1325,11 @@ export const prepareRunnerWorkspace = async (
     return
   }
 
-  if (!(await pathExists(cwd))) await mkdir(cwd, { recursive: true })
+  const cwdInfo = await lstatOrNull(cwd)
+  if (cwdInfo?.isSymbolicLink()) {
+    throw new Error(`Workspace ${cwd} must not be a symbolic link`)
+  }
+  if (!cwdInfo) await mkdir(cwd, { recursive: true })
   await checkWorkspaceDirectory(cwd)
 }
 

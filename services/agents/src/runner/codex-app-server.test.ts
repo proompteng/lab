@@ -29,9 +29,11 @@ import {
   CodexRunnerWorkspaceError,
   DEFAULT_CODEX_BINARY_PATH,
   describeRunnerError,
+  prepareRunnerWorkspace,
   readRunnerWorkspaceTmpfsBytes,
   resolveCodexBinaryPath,
   runCodexAppServerAdapter,
+  runDefaultCommand,
   type CodexAppServerRunnerClient,
   type RunCodexAppServerAdapterOptions,
 } from './codex-app-server'
@@ -85,8 +87,10 @@ const NORMALIZED_PROMPT = 'run the normalized Codex adapter contract'
 const runnerEnvKeys = [
   'AGENT_RUN_NAME',
   'AGENT_RUN_UID', // Unit tests must not write telemetry to the enclosing AgentRun's object.
+  'AGENTS_DURABLE_WORKSPACE',
   'AGENTS_FAKE_CODEX_APP_SERVER_ARTIFACT',
   'AGENTS_RUNNER_DISK_SCRATCH', // Do not scan the enclosing AgentRun's scratch volumes.
+  'AGENTS_SWARM_WORKSPACE',
   'CODEX_AUTH',
   'CODEX_SYSTEM_PROMPT_PATH',
   'CODEX_SYSTEM_PROMPT_EXPECTED_HASH',
@@ -2156,5 +2160,238 @@ describe('codex app-server runner adapter', () => {
     expect(status).not.toHaveProperty('threadId')
     expect(status).not.toHaveProperty('turnId')
     expect(String(status.error)).toContain('SIGINT')
+  })
+
+  describe('durable resumable workspace checkout', () => {
+    const createLocalUpstreamFixture = async (prefix = 'agents-durable-git-') => {
+      const { dir } = await makeRunFiles(prefix)
+      const remotesDir = join(dir, 'remotes')
+      const upstream = join(remotesDir, 'example', 'repo.git')
+      const cwd = join(dir, 'lab')
+      const cacheRoot = join(dir, 'shared-cache')
+      const gitEnv = {
+        PATH: process.env.PATH,
+        HOME: dir,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+        LC_ALL: 'C',
+      }
+      const git = (args: string[], repoCwd = dir) =>
+        spawnSync('git', args, { cwd: repoCwd, env: gitEnv, encoding: 'utf8' })
+      const ok = (args: string[], repoCwd = dir) => {
+        const result = git(args, repoCwd)
+        expect(result.status, result.stderr).toBe(0)
+        return result.stdout.trim()
+      }
+      await mkdir(join(remotesDir, 'example'), { recursive: true })
+      ok(['init', '-b', 'main', upstream])
+      ok(['config', 'uploadpack.allowFilter', 'true'], upstream)
+      const commitFile = async (repoCwd: string, filename: string, content: string, message: string) => {
+        await writeFile(join(repoCwd, filename), content, 'utf8')
+        ok(['add', filename], repoCwd)
+        ok(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', message], repoCwd)
+        return ok(['rev-parse', 'HEAD'], repoCwd)
+      }
+      await writeFile(join(upstream, 'staged.txt'), 'initial staged\n', 'utf8')
+      ok(['add', 'staged.txt'], upstream)
+      const initialCommit = await commitFile(upstream, 'tracked.txt', 'initial tracked\n', 'initial commit')
+      return {
+        dir,
+        remotesDir,
+        upstream,
+        cwd,
+        cacheRoot,
+        cloneBaseUrl: `file://${remotesDir}`,
+        git,
+        ok,
+        commitFile,
+        initialCommit,
+      }
+    }
+
+    it.each(['AGENTS_DURABLE_WORKSPACE', 'AGENTS_SWARM_WORKSPACE'] as const)(
+      'preserves active branch, local commits, staged/unstaged edits, and untracked files across replacement via %s',
+      async (envKey) => {
+        const fixture = await createLocalUpstreamFixture()
+        // Pre-create empty mount point directory just like a fresh Kubernetes PVC mount.
+        await mkdir(fixture.cwd, { recursive: true })
+        process.env[envKey] = fixture.cwd
+
+        const phases: Array<[string, string | undefined]> = []
+        const payload = {
+          vcs: {
+            repository: 'example/repo',
+            cloneBaseUrl: fixture.cloneBaseUrl,
+            baseBranch: 'main',
+            headBranch: 'codex/durable-work',
+            writeEnabled: true,
+          },
+        }
+        await prepareRunnerWorkspace(
+          { cwd: fixture.cwd },
+          payload,
+          runDefaultCommand,
+          fixture.cacheRoot,
+          (phase, _started, outcome) => phases.push([phase, outcome]),
+        )
+
+        expect(phases).toEqual([['git_checkout', 'origin']])
+        expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('codex/durable-work')
+        expect(fixture.ok(['rev-parse', 'HEAD'], fixture.cwd)).toBe(fixture.initialCommit)
+        expect(fixture.ok(['status', '--porcelain'], fixture.cwd)).toBe('')
+        const marker = JSON.parse(await readFile(join(fixture.cwd, '.git', '.agents-checkout-initialized'), 'utf8'))
+        expect(marker).toEqual({ version: 1, repository: 'example/repo', initialized: true })
+        expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initializing'))).toBe(false)
+
+        // Simulate worker progress on a different active branch with local commits, staged/unstaged edits,
+        // untracked files, and a legitimate working-tree symlink.
+        fixture.ok(['switch', '-c', 'codex/active-branch'], fixture.cwd)
+        const localCommit = await fixture.commitFile(
+          fixture.cwd,
+          'local-commit.txt',
+          'ahead of remote\n',
+          'local unpushed commit',
+        )
+        await writeFile(join(fixture.cwd, 'staged.txt'), 'staged modification\n', 'utf8')
+        fixture.ok(['add', 'staged.txt'], fixture.cwd)
+        await writeFile(join(fixture.cwd, 'tracked.txt'), 'unstaged modification\n', 'utf8')
+        await mkdir(join(fixture.cwd, 'notes'), { recursive: true })
+        await writeFile(join(fixture.cwd, 'notes', 'untracked.txt'), 'untracked work\n', 'utf8')
+        await symlink('tracked.txt', join(fixture.cwd, 'working-link.txt'))
+
+        // Advance upstream main and headBranch so any accidental fetch/reset would clobber local state.
+        await fixture.commitFile(fixture.upstream, 'tracked.txt', 'upstream main advanced\n', 'upstream main advance')
+        fixture.ok(['switch', '-c', 'codex/durable-work'], fixture.upstream)
+        await fixture.commitFile(fixture.upstream, 'tracked.txt', 'upstream head advanced\n', 'upstream head advance')
+
+        // Simulate replacement worker starting with the same volume (including trailing slash normalization).
+        process.env[envKey] = `${fixture.cwd}/`
+        const resumePhases: Array<[string, string | undefined]> = []
+        await prepareRunnerWorkspace(
+          { cwd: fixture.cwd },
+          payload,
+          runDefaultCommand,
+          fixture.cacheRoot,
+          (phase, _started, outcome) => resumePhases.push([phase, outcome]),
+        )
+
+        expect(resumePhases).toEqual([['git_checkout', 'existing']])
+        expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('codex/active-branch')
+        expect(fixture.ok(['rev-parse', 'HEAD'], fixture.cwd)).toBe(localCommit)
+        expect(fixture.ok(['rev-list', '--count', 'origin/main..HEAD'], fixture.cwd)).toBe('1')
+        expect(await readFile(join(fixture.cwd, 'local-commit.txt'), 'utf8')).toBe('ahead of remote\n')
+        expect(await readFile(join(fixture.cwd, 'staged.txt'), 'utf8')).toBe('staged modification\n')
+        expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('unstaged modification\n')
+        expect(await readFile(join(fixture.cwd, 'notes', 'untracked.txt'), 'utf8')).toBe('untracked work\n')
+        expect(await readlink(join(fixture.cwd, 'working-link.txt'))).toBe('tracked.txt')
+        expect(fixture.ok(['diff', '--cached', '--name-only'], fixture.cwd)).toBe('staged.txt')
+        expect(fixture.ok(['diff', '--name-only'], fixture.cwd)).toBe('tracked.txt')
+      },
+    )
+
+    it('preserves detached HEAD and local edits on read-only durable workspaces without resetting', async () => {
+      const fixture = await createLocalUpstreamFixture('agents-durable-ro-')
+      process.env.AGENTS_DURABLE_WORKSPACE = fixture.cwd
+      const payload = {
+        vcs: {
+          repository: 'example/repo',
+          cloneBaseUrl: fixture.cloneBaseUrl,
+          baseBranch: 'main',
+          writeEnabled: false,
+        },
+      }
+      const phases: Array<[string, string | undefined]> = []
+      await prepareRunnerWorkspace(
+        { cwd: fixture.cwd },
+        payload,
+        runDefaultCommand,
+        fixture.cacheRoot,
+        (phase, _started, outcome) => phases.push([phase, outcome]),
+      )
+      expect(phases).toEqual([['git_checkout', 'origin']])
+      expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('')
+      expect(fixture.ok(['rev-parse', 'HEAD'], fixture.cwd)).toBe(fixture.initialCommit)
+
+      await writeFile(join(fixture.cwd, 'tracked.txt'), 'local scratch edit\n', 'utf8')
+      await writeFile(join(fixture.cwd, 'notes.txt'), 'untracked note\n', 'utf8')
+      await fixture.commitFile(fixture.upstream, 'tracked.txt', 'upstream newer\n', 'advance upstream')
+
+      const resumePhases: Array<[string, string | undefined]> = []
+      await prepareRunnerWorkspace(
+        { cwd: fixture.cwd },
+        payload,
+        runDefaultCommand,
+        fixture.cacheRoot,
+        (phase, _started, outcome) => resumePhases.push([phase, outcome]),
+      )
+      expect(resumePhases).toEqual([['git_checkout', 'existing']])
+      expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('')
+      expect(fixture.ok(['rev-parse', 'HEAD'], fixture.cwd)).toBe(fixture.initialCommit)
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('local scratch edit\n')
+      expect(await readFile(join(fixture.cwd, 'notes.txt'), 'utf8')).toBe('untracked note\n')
+    })
+
+    it('adopts a pre-existing valid swarm checkout without a marker while preserving active branch and work', async () => {
+      const fixture = await createLocalUpstreamFixture('agents-durable-legacy-swarm-')
+      fixture.ok(['clone', fixture.upstream, fixture.cwd])
+      fixture.ok(['switch', '-c', 'codex/existing-swarm-work'], fixture.cwd)
+      const localCommit = await fixture.commitFile(fixture.cwd, 'work.txt', 'committed work\n', 'swarm commit')
+      await writeFile(join(fixture.cwd, 'tracked.txt'), 'dirty swarm edit\n', 'utf8')
+      await writeFile(join(fixture.cwd, 'untracked.txt'), 'untracked swarm note\n', 'utf8')
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initialized'))).toBe(false)
+
+      process.env.AGENTS_SWARM_WORKSPACE = fixture.cwd
+      const phases: Array<[string, string | undefined]> = []
+      await prepareRunnerWorkspace(
+        { cwd: fixture.cwd },
+        {
+          vcs: {
+            repository: 'example/repo',
+            cloneBaseUrl: fixture.cloneBaseUrl,
+            baseBranch: 'main',
+            headBranch: 'codex/different-head',
+            writeEnabled: true,
+          },
+        },
+        runDefaultCommand,
+        fixture.cacheRoot,
+        (phase, _started, outcome) => phases.push([phase, outcome]),
+      )
+
+      expect(phases).toEqual([['git_checkout', 'existing']])
+      expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('codex/existing-swarm-work')
+      expect(fixture.ok(['rev-parse', 'HEAD'], fixture.cwd)).toBe(localCommit)
+      expect(await readFile(join(fixture.cwd, 'tracked.txt'), 'utf8')).toBe('dirty swarm edit\n')
+      expect(await readFile(join(fixture.cwd, 'untracked.txt'), 'utf8')).toBe('untracked swarm note\n')
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initialized'))).toBe(true)
+    })
+
+    it('keeps non-durable checkout semantics when AGENTS_DURABLE_WORKSPACE does not match cwd', async () => {
+      const fixture = await createLocalUpstreamFixture('agents-durable-mismatch-')
+      fixture.ok(['clone', fixture.upstream, fixture.cwd])
+      await fixture.commitFile(fixture.cwd, 'local.txt', 'ephemeral commit\n', 'ephemeral')
+      const upstreamTip = await fixture.commitFile(fixture.upstream, 'tracked.txt', 'fresh upstream\n', 'advance')
+
+      process.env.AGENTS_DURABLE_WORKSPACE = `${fixture.cwd}-other`
+      await prepareRunnerWorkspace(
+        { cwd: fixture.cwd },
+        {
+          vcs: {
+            repository: 'example/repo',
+            cloneBaseUrl: fixture.cloneBaseUrl,
+            baseBranch: 'main',
+            headBranch: 'codex/non-durable',
+            writeEnabled: true,
+          },
+        },
+        runDefaultCommand,
+        fixture.cacheRoot,
+        () => {},
+      )
+
+      expect(fixture.ok(['branch', '--show-current'], fixture.cwd)).toBe('codex/non-durable')
+      expect(fixture.ok(['rev-parse', 'HEAD'], fixture.cwd)).toBe(upstreamTip)
+      expect(existsSync(join(fixture.cwd, '.git', '.agents-checkout-initialized'))).toBe(false)
+    })
   })
 })
