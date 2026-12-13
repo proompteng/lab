@@ -55,11 +55,36 @@ The recurring handler arms the following weekday before current-session work. Sa
 dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
 produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
 
-Startup accepts `ensureScheduled` only when its JSON response confirms `bayn.daily-sleeves-bootstrap.v1` and a valid
-schedule. That acknowledgement is returned after legacy observation recovery and both opening-owner recovery sends
-are durably requested. During a rollout, HTTP 200 from an older registered implementation is retried within the
-existing bounded startup budget; HTTP success alone cannot complete bootstrap. The marker proves compatible
-recovery behavior, not an exact source revision or trading authority.
+Startup waits for a valid schedule and the `bayn.daily-sleeves-bootstrap.v2` acknowledgement from `ensureScheduled`.
+The handler requests recovery of both opening schedules and arms the intraday shadows. During a rollout the worker
+retries older responses within the startup budget. Read each object's status to verify its next run.
+
+### Intraday shadow results
+
+The same worker hosts `BaynIntradayShadow/iex` on its own schedule. It measures sector catch-up (`W92-06`),
+core catch-up (`W81-01`) and opening gaps with a conditional QQQ hedge (`W9-1`). The object uses the existing W10
+admission order and a separate unit of starting capital for each strategy. It reads market data only and never
+submits orders. The primary paper strategy runs independently.
+
+Use the two read-only handlers on Restate ingress.
+
+- POST `/BaynIntradayShadow/iex/status` with `{}` for the exchange session, next wake in Unix milliseconds, pending
+  decision, latest recorded day and any scheduler fault. Preparation starts 15 minutes before the regular open.
+- POST `/BaynIntradayShadow/iex/results` with `{"session":"YYYY-MM-DD"}` for that New York trading date.
+  A null result means preparation has not completed. Each day retains the 40-session history hash, decision times,
+  input hashes, source revisions, bar coverage, tickets, quote misses and per-strategy scores. A late or missed
+  check, a wholly missing bar interval, an unpriced admitted entry or an open position leaves the day incomplete.
+
+The first check runs five seconds after the first regular minute closes. The worker records each opening minute
+through minute 120, then five-minute closes and the last four pre-close minutes. Prices use the first eligible
+IEX ask for a buy or bid for a sale strictly after the decision, within ten seconds and before the close.
+A paired hedge requires both quotes. Displayed prices do not guarantee fills or depth. Scores use basis points
+of starting capital. Net subtracts one basis point per side from simulated P&L, with five and ten basis point
+round-trip stress cases. Open positions leave net unset.
+
+Twenty minutes after close, `comparison` reprices closed tickets against historical consolidated quotes at the
+same decision times and share quantities. Compare `iex` and `sip` only on the reported matched subset. Missing
+quotes remain visible. This comparison never changes forward tickets.
 
 Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
 positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified

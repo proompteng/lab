@@ -1,4 +1,4 @@
-import { Config, Data, Effect, Redacted, Result, Schema } from 'effect'
+import { Clock, Config, Data, Effect, Redacted, Result, Schema } from 'effect'
 import { FetchHttpClient, Headers, HttpClient, HttpClientRequest } from 'effect/http'
 
 import { redactedHeaders } from '@/src/broker/alpaca/model'
@@ -35,7 +35,7 @@ export const shadowQuotePageLimit = 10_000 as const
 export const maxShadowQuotePages = 20 as const
 
 const alpacaQuotesEndpoint = 'https://data.alpaca.markets/v2/stocks/quotes' as const
-const alpacaFeed = 'iex' as const
+type Feed = 'iex' | 'sip'
 const alpacaAsof = '-' as const
 const alpacaSort = 'asc' as const
 const alpacaKeyIdConfig = Config.Redacted('BAYN_MACRO_CORE_ALPACA_KEY_ID')
@@ -156,13 +156,14 @@ const hasNonExecutableCondition = (conditions: readonly string[] | null | undefi
   conditions !== undefined && conditions !== null && conditions.some((code) => nonExecutableQuoteConditions.has(code))
 
 const toEligibleShadowQuote = (
+  feed: Feed,
   quote: WireQuote,
   quoteNanos: bigint,
   afterNanos: bigint,
   throughNanos: bigint,
 ): ShadowQuote | null => {
   if (quoteNanos <= afterNanos || quoteNanos > throughNanos) return null
-  if (!isIexExchange(quote.bx) || !isIexExchange(quote.ax)) return null
+  if (feed === 'iex' && (!isIexExchange(quote.bx) || !isIexExchange(quote.ax))) return null
   if (hasNonExecutableCondition(quote.c)) return null
   if (
     quote.bp <= 0 ||
@@ -184,15 +185,15 @@ const toEligibleShadowQuote = (
   })
 }
 
-const buildQuotesUrl = (symbolsCsv: string, start: string, end: string, pageToken: string | null): URL => {
+const buildQuotesUrl = (feed: Feed, symbolsCsv: string, start: string, end: string, pageToken: string | null): URL => {
   const url = new URL(alpacaQuotesEndpoint)
   url.searchParams.set('symbols', symbolsCsv)
   url.searchParams.set('start', start)
   url.searchParams.set('end', end)
-  url.searchParams.set('feed', alpacaFeed)
+  url.searchParams.set('feed', feed)
   url.searchParams.set('asof', alpacaAsof)
   url.searchParams.set('sort', alpacaSort)
-  url.searchParams.set('limit', String(shadowQuotePageLimit))
+  url.searchParams.set('limit', String(feed === 'sip' ? 250 : shadowQuotePageLimit))
   if (pageToken !== null) {
     url.searchParams.set('page_token', pageToken)
   }
@@ -214,11 +215,8 @@ const readCredentials = Effect.gen(function* () {
   return { keyValue, secretValue }
 })
 
-/**
- * Reads the first eligible noncrossed IEX displayed quote per requested symbol strictly
- * after `afterMs` through `throughMs` inclusive via Alpaca's historical quotes endpoint.
- */
-export const shadowQuotes = Effect.fn('intraday-shadow.quotes')(function* (
+const readQuotes = Effect.fn('intraday-shadow.readQuotes')(function* (
+  feed: Feed,
   symbols: readonly string[],
   afterMs: number,
   throughMs: number,
@@ -240,7 +238,7 @@ export const shadowQuotes = Effect.fn('intraday-shadow.quotes')(function* (
 
   let pageToken: string | null = null
   for (let pageIndex = 0; pageIndex < maxShadowQuotePages; pageIndex++) {
-    const url = buildQuotesUrl(symbolsCsv, window.start, window.end, pageToken)
+    const url = buildQuotesUrl(feed, symbolsCsv, window.start, window.end, pageToken)
     const request = HttpClientRequest.get(url).pipe(
       HttpClientRequest.acceptJson,
       HttpClientRequest.setHeader('APCA-API-KEY-ID', keyValue),
@@ -282,7 +280,7 @@ export const shadowQuotes = Effect.fn('intraday-shadow.quotes')(function* (
         }
         lastNanos = quoteNanos
         if (!remaining.has(symbol)) continue
-        const eligible = toEligibleShadowQuote(wireQuote, quoteNanos, window.afterNanos, window.throughNanos)
+        const eligible = toEligibleShadowQuote(feed, wireQuote, quoteNanos, window.afterNanos, window.throughNanos)
         if (eligible !== null) {
           selected.set(symbol, eligible)
           remaining.delete(symbol)
@@ -311,4 +309,24 @@ export const shadowQuotes = Effect.fn('intraday-shadow.quotes')(function* (
   }
 
   return Object.freeze(Object.fromEntries(selected))
+})
+
+// Only IEX can price a forward fill.
+export const shadowQuotes = (symbols: readonly string[], afterMs: number, throughMs: number) =>
+  readQuotes('iex', symbols, afterMs, throughMs)
+
+// Historical comparisons use the same times with a separate feed, after the embargo.
+// A busy symbol can span thousands of SIP updates within ten seconds. Read its first page independently.
+export const shadowAuditQuotes = Effect.fn('intraday-shadow.audit')(function* (
+  symbols: readonly string[],
+  afterMs: number,
+  throughMs: number,
+) {
+  const now = yield* Clock.currentTimeMillis
+  if (throughMs > now - 16 * 60_000) return yield* fail('invalid-input', 'Consolidated quote window is too recent')
+  const names = yield* Effect.fromResult(validateSymbols(symbols))
+  const books = yield* Effect.forEach(names, (symbol) => readQuotes('sip', [symbol], afterMs, throughMs), {
+    concurrency: 2,
+  })
+  return Object.fromEntries(books.flatMap((book) => Object.entries(book)))
 })
