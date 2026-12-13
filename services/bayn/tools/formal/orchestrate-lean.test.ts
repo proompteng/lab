@@ -104,26 +104,40 @@ describe('Bayn Lean formal orchestrator', () => {
       expect(spec.cmd).toContain('--unshare-all')
     }
 
-    // Mirrors hosted CI kernel durations (114s, 112s, 90s, 41s, 19s, 16s at 2ms=1s scale):
-    // 3+3 wave barrier = max(112,90,114) + max(16,41,19) = 155s vs LPT max-3 pool = 131s.
+    // Deterministic barrier check: item 3 starts immediately when item 2 finishes while items 0 and 1 are still active.
     let active = 0
     let peak = 0
-    const durations = [228, 224, 180, 82, 38, 32]
-    const poolStart = performance.now()
-    await runBoundedPool(durations, 3, async (ms) => {
+    const started: number[] = []
+    const gates = Array.from({ length: 6 }, () => Promise.withResolvers<void>())
+    const poolDone = runBoundedPool([0, 1, 2, 3, 4, 5], 3, async (item) => {
       active += 1
       peak = Math.max(peak, active)
-      await Bun.sleep(ms)
+      started.push(item)
+      await gates[item]?.promise
       active -= 1
+      return item * 10
     })
-    const poolMs = performance.now() - poolStart
-    const barrierStart = performance.now()
-    await Promise.all([Bun.sleep(224), Bun.sleep(180), Bun.sleep(228)])
-    await Promise.all([Bun.sleep(32), Bun.sleep(82), Bun.sleep(38)])
-    const barrierMs = performance.now() - barrierStart
 
+    await Promise.resolve()
+    expect(started).toEqual([0, 1, 2])
+    expect(active).toBe(3)
+
+    gates[2]?.resolve()
+    await new Promise((resolveTick) => setTimeout(resolveTick, 0))
+    expect(started).toEqual([0, 1, 2, 3])
+    expect(active).toBe(3)
+
+    gates[3]?.resolve()
+    await new Promise((resolveTick) => setTimeout(resolveTick, 0))
+    expect(started).toEqual([0, 1, 2, 3, 4])
+    expect(active).toBe(3)
+
+    gates[0]?.resolve()
+    gates[1]?.resolve()
+    gates[4]?.resolve()
+    gates[5]?.resolve()
+    expect(await poolDone).toEqual([0, 10, 20, 30, 40, 50])
     expect(peak).toBe(3)
-    expect(poolMs).toBeLessThan(barrierMs - 30)
   })
 
   test('verify:formal overlaps model conformance with export, isolates sandboxes, and fails closed on every rejection', async () => {
@@ -137,9 +151,20 @@ describe('Bayn Lean formal orchestrator', () => {
         dir,
         `import { expect, test } from 'bun:test'
 import { existsSync, writeFileSync } from 'node:fs'
-test('runs during export', () => {
+test('runs during export', async () => {
   expect(process.env['BAYN_FORMAL_EXECUTABLE']).toEndWith('/build/bin/bayn-model')
-  if (existsSync(process.env['EXPORT_RUNNING'] ?? '')) writeFileSync(process.env['OVERLAP_MARK'] ?? '', '1')
+  if (process.env['WAIT_FOR_OVERLAP'] !== '1') return
+  const running = process.env['EXPORT_RUNNING'] ?? ''
+  const done = process.env['EXPORT_DONE'] ?? ''
+  const mark = process.env['OVERLAP_MARK'] ?? ''
+  for (let i = 0; i < 200; i += 1) {
+    if (existsSync(running)) {
+      writeFileSync(mark, '1')
+      return
+    }
+    if (existsSync(done)) return
+    await Bun.sleep(15)
+  }
 })\n`,
       )
       writeExec(
@@ -160,9 +185,12 @@ exit 2`,
   cat > .lake/build/bin/bayn-export <<'EXP'
 #!/usr/bin/env bash
 set -euo pipefail
-touch "$EXPORT_RUNNING"; sleep 0.2
+touch "$EXPORT_RUNNING"
+if [[ "\${WAIT_FOR_OVERLAP:-0}" == 1 ]]; then
+  for _ in $(seq 1 250); do [[ -f "$OVERLAP_MARK" ]] && break; sleep 0.02; done
+fi
 printf '{"modules":["Bayn"],"declarations":[],"runtimeImplementations":[]}' > "$1"
-rm -f "$EXPORT_RUNNING"; echo '{"decl":"ok"}'
+rm -f "$EXPORT_RUNNING"; touch "$EXPORT_DONE"; echo '{"decl":"ok"}'
 EXP
   chmod +x .lake/build/bin/bayn-model .lake/build/bin/bayn-export; exit 0
 fi
@@ -195,6 +223,7 @@ echo "$k \${*:2}" > "$RUN_DIR/$k"
         ...process.env,
         PATH: `${binDir}${delimiter}${process.env['PATH'] ?? ''}`,
         EXPORT_RUNNING: join(stateDir, 'export-running'),
+        EXPORT_DONE: join(stateDir, 'export-done'),
         OVERLAP_MARK: join(stateDir, 'overlap'),
       }
       const expected: Record<string, string> = {
@@ -209,8 +238,12 @@ echo "$k \${*:2}" > "$RUN_DIR/$k"
         const runDir = join(stateDir, `r-${reject}`)
         mkdirSync(runDir, { recursive: true })
         rmSync(baseEnv.OVERLAP_MARK, { force: true })
+        rmSync(baseEnv.EXPORT_DONE, { force: true })
         expect(
-          await runLeanFormalValidation({ formalDir, env: { ...baseEnv, RUN_DIR: runDir, REJECT: reject } }),
+          await runLeanFormalValidation({
+            formalDir,
+            env: { ...baseEnv, RUN_DIR: runDir, REJECT: reject, WAIT_FOR_OVERLAP: reject === 'none' ? '1' : '0' },
+          }),
           reject,
         ).toBe(reject === 'none' ? 0 : 1)
         for (const [k, cmd] of Object.entries(expected)) {
