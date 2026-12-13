@@ -31,6 +31,7 @@ const memberState = z.object({
       phase: z.string().optional(),
       activatedThrough: sequence,
       provider: z.string(),
+      leaseId: z.string().optional(),
     })
     .optional(),
   lastRunPhase: z.string().optional(),
@@ -52,7 +53,7 @@ export const rosterSchema = z.object({
 })
 export type Roster = z.infer<typeof rosterSchema>
 export type Member = z.infer<typeof memberState>
-export type Actor = { name: 'human' } | { name: string; run: { name: string; uid: string } }
+export type Actor = { name: 'human'; principal?: string } | { name: string; run: { name: string; uid: string } }
 export const nowIso = () => new Date().toISOString()
 export const after = (left: string, right: string) => BigInt(left) > BigInt(right)
 

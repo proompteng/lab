@@ -4,6 +4,11 @@ import { getDb } from '../server/db'
 import { ensureMigrations } from '../server/kysely-migrations'
 import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
 import { asRecord, asString, readNested } from '../server/primitives'
+import {
+  parseProviderAuthorization,
+  resolveEffectiveProviderModel,
+  type AgentProviderAuthorizationConfig,
+} from '../server/provider-auth/contract'
 import { isAssigned } from './member-machine'
 import {
   coordinationSchema,
@@ -101,6 +106,10 @@ export const validateSwarmLaunch = async (kube: Pick<KubernetesClient, 'get'>, r
   return {
     key: swarm.metadata,
     workspaceMode: member.workspaceMode,
+    leaseId: member.run?.leaseId,
+    runNonce: member.run?.nonce,
+    attempt: member.attempt,
+    agentRef: member.agentRef,
     config: swarmRunConfig.parse({
       member: member.name,
       provider: member.provider,
@@ -108,6 +117,14 @@ export const validateSwarmLaunch = async (kube: Pick<KubernetesClient, 'get'>, r
       claim: member.workspaceClaim,
       sessionId: member.session?.provider === member.provider ? member.session?.id : undefined,
     }),
+  } as {
+    key: typeof swarm.metadata
+    workspaceMode: typeof member.workspaceMode
+    leaseId?: string
+    runNonce?: string
+    attempt?: number
+    agentRef?: string
+    config: ReturnType<typeof swarmRunConfig.parse>
   }
 }
 
@@ -138,11 +155,30 @@ export const resolveProfile = async (
   ])
   if (!resource || readNested(agent, ['spec', 'providerRef', 'name']) !== provider)
     throw new SwarmError(409, 'Configured swarm Agent or AgentProvider is unavailable or does not match')
+  const authorization = parseProviderAuthorization(resource, key.namespace)
   return {
     provider,
     agentRef: choice.agentRef,
     model: requestedModel ?? choice.models?.[0] ?? configuredModel(resource),
+    effectiveModel: resolveEffectiveProviderModel(resource, requestedModel ?? choice.models?.[0]),
+    authorization,
   }
+}
+
+export const resolveSwarmProtectedProviders = async (
+  kube: Pick<KubernetesClient, 'get'>,
+  swarm: Swarm,
+): Promise<AgentProviderAuthorizationConfig[]> => {
+  const byKey = new Map<string, AgentProviderAuthorizationConfig>()
+  for (const entry of swarm.spec.coordination.providers) {
+    const provider = await kube.get(RESOURCE_MAP.AgentProvider, entry.name, swarm.metadata.namespace)
+    if (!provider) continue
+    const auth = parseProviderAuthorization(provider, swarm.metadata.namespace)
+    if (auth) {
+      byKey.set(`${auth.resourceId}#${auth.account}`, auth)
+    }
+  }
+  return [...byKey.values()]
 }
 
 export const swarmModels = async (

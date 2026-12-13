@@ -3,6 +3,7 @@ import { BodyTooLargeError, readBoundedText } from '../auto-ontology-mcp/body'
 import type { TokenReviewIdentity } from '../linear-mcp/identity'
 import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
 import { readNested } from '../server/primitives'
+import { getProviderAuthorizer, type AgentProviderAuthorizer } from '../server/provider-auth/ofz-client'
 import { rejectRunnerOperator, verifySteeringRunner } from '../server/v1/steering-auth'
 import { loadSteeringRun, SteeringError } from '../steering/store'
 import { STEERING_AUDIENCE } from '../steering/schema'
@@ -33,6 +34,7 @@ type Dependencies = {
   store: () => Promise<SwarmStore>
   signals: Pick<SwarmSignals, 'subscribe'>
   namespaces: readonly string[]
+  authorizer?: AgentProviderAuthorizer
 }
 
 const readJson = async (request: Request) => {
@@ -50,7 +52,7 @@ const readJson = async (request: Request) => {
 }
 
 export const createSwarmHttpHandler =
-  ({ kube, review, checkResource, store, signals, namespaces }: Dependencies) =>
+  ({ kube, review, checkResource, store, signals, namespaces, authorizer }: Dependencies) =>
   async (request: Request): Promise<Response> => {
     const json = (body: unknown, status = 200) =>
       Response.json(body, { status, headers: { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } })
@@ -80,7 +82,7 @@ export const createSwarmHttpHandler =
         throw new SwarmError(401, 'Invalid swarm bearer token')
       const action =
         endpoint === 'members' && method === 'POST' ? parseInput(swarmAction, await readJson(request)) : undefined
-      let actor: Actor = { name: 'human' }
+      let actor: Actor = { name: 'human', principal: caller.username }
       const allowed = (verb: string) =>
         checkResource(caller, { group: 'swarm.proompteng.ai', resource: 'swarms', verb, name, namespace })
       if (runName === null) {
@@ -128,7 +130,7 @@ export const createSwarmHttpHandler =
           throw new SwarmError(403, 'AgentRun does not match the swarm ownership record')
       }
 
-      const ops = createSwarmOperations(board, signals, kube)
+      const ops = createSwarmOperations(board, signals, kube, authorizer ?? getProviderAuthorizer())
       if (endpoint === 'mcp') {
         if (request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json')
           throw new SwarmError(415, 'Swarm MCP requires application/json')

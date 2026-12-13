@@ -11,6 +11,7 @@ import { validateExecutionConfig } from '../durable-agent-run/launch'
 import { parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from '../kube-types'
 import { asRecord, asString, normalizeNamespace, readNested } from '../primitives'
+import { parseProviderAuthorization } from '../provider-auth/contract'
 import {
   extractAllowedImplementationSourceProviders,
   extractAllowedServiceAccounts,
@@ -1111,6 +1112,25 @@ const submitAgentRunWithServicesEffect = (
                 namespace: parsed.namespace,
               }),
             )
+          }
+          if (provider) {
+            let providerAuth = null
+            try {
+              providerAuth = parseProviderAuthorization(provider, parsed.namespace)
+            } catch (error) {
+              return yield* Effect.fail(
+                new AgentRunForbiddenError({
+                  message: error instanceof Error ? error.message : 'invalid provider authorization policy',
+                }),
+              )
+            }
+            if (providerAuth) {
+              return yield* Effect.fail(
+                new AgentRunForbiddenError({
+                  message: `provider ${providerAuth.providerName} requires Ofz authorization via direct Kubernetes identity or an owner-authorized Swarm`,
+                }),
+              )
+            }
           }
           const allowedServiceAccounts = extractAllowedServiceAccounts(agentSpec)
           const effectiveServiceAccount = resolveEffectiveServiceAccount(

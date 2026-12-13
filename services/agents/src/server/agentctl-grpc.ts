@@ -15,6 +15,11 @@ import { type GrpcStatus as ControlPlaneGrpcStatus } from './control-plane-grpc'
 import { startResourceWatch } from './kube-watch'
 import { getLeaderElectionStatus } from './leader-election'
 import { asRecord, asString, readNested } from './primitives'
+import {
+  assertControlPlaneManifestYamlAllowed,
+  assertControlPlaneResourceMutationAllowed,
+} from './provider-auth/control-plane-guard'
+import { ProviderAuthorizationError } from './provider-auth/contract'
 import { createKubernetesClient, type KubernetesClient, RESOURCE_MAP } from './kube-types'
 import { resolveRuntimeServiceName } from './runtime-identity'
 
@@ -171,6 +176,10 @@ const requireAuth = (call: UnaryCall<unknown> | ReadableCall<unknown> | Writable
 }
 
 const handleUnaryError = (callback: UnaryCallback, error: unknown) => {
+  if (error instanceof ProviderAuthorizationError) {
+    callback(buildServiceError(GrpcStatus.PERMISSION_DENIED, error.message), null)
+    return
+  }
   if (error && typeof error === 'object' && 'code' in error && 'message' in error) {
     callback(error as grpc.ServiceError, null)
     return
@@ -226,6 +235,7 @@ const createApplyHandler =
     try {
       const namespace = call.request?.namespace ? normalizeNamespace(call.request.namespace) : null
       const manifest = call.request?.manifest_yaml ?? ''
+      await assertControlPlaneManifestYamlAllowed(kube, manifest, namespace ?? DEFAULT_NAMESPACE)
       const result = await kube.applyManifest(manifest, namespace)
       callback(null, { json: JSON.stringify(result) })
     } catch (error) {
@@ -243,6 +253,16 @@ const createDeleteHandler =
     try {
       const namespace = normalizeNamespace(call.request?.namespace)
       const name = call.request?.name ?? ''
+      if (
+        resource === RESOURCE_MAP.Agent ||
+        resource === RESOURCE_MAP.AgentProvider ||
+        resource === RESOURCE_MAP.AgentRun
+      ) {
+        const existing = await kube.get(resource, name, namespace)
+        if (existing) {
+          await assertControlPlaneResourceMutationAllowed(kube, existing, namespace)
+        }
+      }
       const result = await kube.delete(resource, name, namespace)
       if (!result) {
         return callback({ code: GrpcStatus.NOT_FOUND, message: notFoundMessage }, null)
@@ -544,6 +564,7 @@ export const startAgentctlGrpcServer = (): AgentctlServer | null => {
       try {
         const namespace = call.request?.namespace ? normalizeNamespace(call.request.namespace) : null
         const manifest = call.request?.manifest_yaml ?? ''
+        await assertControlPlaneManifestYamlAllowed(kube, manifest, namespace ?? DEFAULT_NAMESPACE)
         const result = await kube.applyManifest(manifest, namespace)
         callback(null, { json: JSON.stringify(result) })
       } catch (error) {
@@ -558,6 +579,10 @@ export const startAgentctlGrpcServer = (): AgentctlServer | null => {
       try {
         const namespace = normalizeNamespace(call.request?.namespace)
         const name = call.request?.name ?? ''
+        const existing = await kube.get(RESOURCE_MAP.Agent, name, namespace)
+        if (existing) {
+          await assertControlPlaneResourceMutationAllowed(kube, existing, namespace)
+        }
         const result = await kube.delete(RESOURCE_MAP.Agent, name, namespace)
         if (!result) {
           return callback({ code: GrpcStatus.NOT_FOUND, message: 'Agent not found' }, null)
@@ -611,6 +636,7 @@ export const startAgentctlGrpcServer = (): AgentctlServer | null => {
       try {
         const namespace = call.request?.namespace ? normalizeNamespace(call.request.namespace) : null
         const manifest = call.request?.manifest_yaml ?? ''
+        await assertControlPlaneManifestYamlAllowed(kube, manifest, namespace ?? DEFAULT_NAMESPACE)
         const result = await kube.applyManifest(manifest, namespace)
         callback(null, { json: JSON.stringify(result) })
       } catch (error) {
@@ -708,6 +734,7 @@ export const startAgentctlGrpcServer = (): AgentctlServer | null => {
       try {
         const namespace = call.request?.namespace ? normalizeNamespace(call.request.namespace) : null
         const manifest = call.request?.manifest_yaml ?? ''
+        await assertControlPlaneManifestYamlAllowed(kube, manifest, namespace ?? DEFAULT_NAMESPACE)
         const result = await kube.applyManifest(manifest, namespace)
         callback(null, { json: JSON.stringify(result) })
       } catch (error) {
@@ -775,6 +802,7 @@ export const startAgentctlGrpcServer = (): AgentctlServer | null => {
       try {
         const namespace = call.request?.namespace ? normalizeNamespace(call.request.namespace) : null
         const manifest = call.request?.manifest_yaml ?? ''
+        await assertControlPlaneManifestYamlAllowed(kube, manifest, namespace ?? DEFAULT_NAMESPACE)
         const result = await kube.applyManifest(manifest, namespace)
         callback(null, { json: JSON.stringify(result) })
       } catch (error) {
@@ -897,6 +925,7 @@ export const startAgentctlGrpcServer = (): AgentctlServer | null => {
       try {
         const namespace = call.request?.namespace ? normalizeNamespace(call.request.namespace) : null
         const manifest = call.request?.manifest_yaml ?? ''
+        await assertControlPlaneManifestYamlAllowed(kube, manifest, namespace ?? DEFAULT_NAMESPACE)
         const result = await kube.applyManifest(manifest, namespace)
         callback(null, { json: JSON.stringify(result) })
       } catch (error) {
@@ -909,6 +938,10 @@ export const startAgentctlGrpcServer = (): AgentctlServer | null => {
       try {
         const namespace = normalizeNamespace(call.request?.namespace)
         const name = call.request?.name ?? ''
+        const existing = await kube.get(RESOURCE_MAP.AgentRun, name, namespace)
+        if (existing) {
+          await assertControlPlaneResourceMutationAllowed(kube, existing, namespace)
+        }
         const result = await kube.delete(RESOURCE_MAP.AgentRun, name, namespace)
         if (!result) {
           return callback({ code: GrpcStatus.NOT_FOUND, message: 'AgentRun not found' }, null)
