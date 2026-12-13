@@ -99,6 +99,7 @@ import {
   codexEventStartsApp,
   codexEventImageGeneration,
   codexEventWithThread,
+  codexEventIsReplayOmission,
   codexEventIsRuntimeError,
   codexEventIsIndependentOfThreadSnapshot,
   codexEventKey,
@@ -163,7 +164,7 @@ function codexRunStatus(phase: TengriCodexRun['state']['phase']): string | null 
     case 'cancelling':
       return 'Stopping'
     case 'authorization_required':
-      return 'Status unavailable'
+      return 'Reconnect to continue'
     case 'needs_reconciliation':
       return 'Response unconfirmed'
     case 'accepted':
@@ -185,6 +186,7 @@ async function waitForRunCompletion(agentId: string, runId: string, threadId: st
     if (current.agentId !== agentId || current.runId !== runId || current.threadId !== threadId)
       throw new Error('Run completion returned a different conversation')
     if (codexRunIsTerminal(current)) return current
+    if (current.state.phase === 'authorization_required') throw new Error('Reconnect before sending your message.')
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
 }
@@ -354,6 +356,8 @@ function AgentChatView({
   )
   const showStopAction = Boolean(activeTurnId || canStopRun) && !prompt.trim() && images.length === 0
   const runPhase = runPending ? run?.state.phase : undefined
+  const sendBlocked =
+    runPhase === 'authorization_required' || runPhase === 'needs_reconciliation' || runPhase === 'cancelling'
   const runStatus = runPhase ? codexRunStatus(runPhase) : null
   const responsePending = Boolean(activeTurnId || (submittingHere && !submittedTurnCompleted) || runPending)
   const responseStarted = Boolean(activeTurnId || runPhase === 'running')
@@ -945,6 +949,12 @@ function AgentChatView({
       const currentThread = threadIdRef.current
       const event = codexEventWithThread(parsed, currentThread)
       lastEventSequence.current = Math.max(lastEventSequence.current, event.sequence)
+      if (codexEventIsReplayOmission(event)) {
+        if (codexEventMatchesThread(event, currentThread) && event.sequence > restoredHistorySequenceRef.current) {
+          recoverThreadState()
+        }
+        return
+      }
       if (
         ['thread/started', 'thread/name/updated', 'thread/archived', 'thread/unarchived', 'turn/completed'].includes(
           event.method,
@@ -1422,7 +1432,7 @@ function AgentChatView({
     const inputImages = draftImages.flatMap((image) => (image.input ? [image.input] : []))
     if (
       (!original.text.trim() && !inputImages.length) ||
-      run?.state.phase === 'needs_reconciliation' ||
+      sendBlocked ||
       inputImages.length !== draftImages.length ||
       (Boolean(threadId) && !runRecovered) ||
       submitting ||
@@ -2458,7 +2468,8 @@ function AgentChatView({
                     disabled={
                       showStopAction
                         ? !canStopRun || interrupting
-                        : (Boolean(activeTurnId) && !runMatchesThread) ||
+                        : sendBlocked ||
+                          (Boolean(activeTurnId) && !runMatchesThread) ||
                           (!prompt.trim() && !images.length) ||
                           readingImages ||
                           (Boolean(threadId) && !runRecovered) ||

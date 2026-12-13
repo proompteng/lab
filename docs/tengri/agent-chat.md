@@ -242,6 +242,10 @@ for protocol 10; draining old runs and pending-operation fences precedes the ret
 - If the requested sequence is older than the replay window, Nanoagent emits `tengri/replayWarning`. The browser then
   resumes the authoritative thread, restores its transcript, and recovers any still-active turn before accepting more
   input.
+- If a parsed event is too large for desktop replay, the browser refreshes saved history for a gap newer than its
+  snapshot. It skips gaps the snapshot already covers. Protocol input errors and approval requests remain visible.
+- When a run needs fresh authorization, choose **Reconnect**. You can edit your draft or stop the run while waiting.
+  Tengri leaves the draft unsent until you submit it after reconnecting.
 - Completed item notifications replace their streamed deltas. Full plan and aggregate diff notifications replace the
   prior snapshot for the same thread and turn.
 - A resolved approval removes the matching pending approval card. The UI presents only the decisions advertised by the

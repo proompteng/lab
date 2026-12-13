@@ -2822,16 +2822,25 @@ test('uses the current session to recover the accepted run without another send'
   })
   await page.goto('/')
   const chat = desktopWindow(page, 'Tengri')
-  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Status unavailable')
+  await expect(chat.getByLabel('Agent status', { exact: true })).toHaveText('Reconnect to continue')
   await expect(chat.getByRole('status', { name: 'Agent activity' })).toHaveCount(0)
   const row = exactButton(chat, 'Conversation awaiting reconnect')
   await expect(row).toHaveAttribute('aria-description', 'Needs you')
   await expect(row.locator('..').locator('.animate-spin')).toHaveCount(0)
+  const composer = composerInput(chat)
+  await composer.fill('Keep this follow-up')
+  await expect(exactButton(chat, 'Steer turn')).toBeDisabled()
+  await composer.press('Enter')
+  await expect(composer).toHaveValue('Keep this follow-up')
+  await expect(exactButton(chat, 'Stop response')).toBeEnabled()
   await exactButton(chat, 'Reconnect').click()
   await expect.poll(() => mock.calls('recover-run').length).toBe(1)
   const recovery = mock.calls('recover-run')[0]
   expect(recovery).toMatchObject({ runId: run.runId, agentId: run.agentId })
   expect(recovery?.operationId).toMatch(/^[a-f0-9-]{36}$/)
+  await expect(exactButton(chat, 'Steer turn')).toBeEnabled()
+  await expect(composer).toHaveValue('Keep this follow-up')
+  expect(mock.calls('steer-turn')).toHaveLength(0)
   expect(mock.calls('send-turn')).toHaveLength(0)
 })
 
@@ -3308,6 +3317,43 @@ test('reconciles paginated item snapshots while keeping the transcript compact a
   await expect(tengri.getByRole('button', { name: 'Jump to latest' })).toHaveCount(0)
   await page.mouse.move(0, 0)
   await expect.soft(tengri).toHaveScreenshot('tengri-compact-chat-narrow.png')
+})
+
+test('repairs oversized desktop events from history without adding replay diagnostics to chat', async ({ page }) => {
+  const history = { 'thread-large': codexHistory([runningTurn('turn-large')]) }
+  const mock = await visitDesktop(page, {
+    savedThread: 'thread-large',
+    resumeThreadRawJsonById: history,
+    resumeThreadEventSequence: 20,
+  })
+  const chat = desktopWindow(page, 'Tengri')
+  const composer = composerInput(chat)
+  await composer.fill('Keep my draft')
+  const initial = mock.getResumeThreadResponseCount()
+  const omitted = codexEvent({
+    sequence: 15,
+    kind: 'warning',
+    method: 'tengri/eventOmitted',
+    threadId: '',
+    turnId: '',
+    text: 'Codex event exceeded the bounded desktop replay limit and was omitted',
+    rawJson: codexParams({ originalMethod: 'item/completed', bytes: 3_000_000 }),
+  })
+  await emitCodexEvent(page, omitted)
+  await afterPaint(page)
+  await expect(chat.getByText(omitted.text)).toHaveCount(0)
+  expect(mock.getResumeThreadResponseCount()).toBe(initial)
+  history['thread-large'] = codexHistory([runningTurn('turn-large', [agentMessage('msg', 'Recovered response')])])
+  await emitCodexEvents(page, [
+    { ...omitted, sequence: 21 },
+    { ...omitted, sequence: 22 },
+  ])
+  await expect(chat.getByText('Recovered response', { exact: true })).toHaveCount(1)
+  await expect(chat.getByText(omitted.text)).toHaveCount(0)
+  await expect(composer).toHaveValue('Keep my draft')
+  expect(mock.getResumeThreadResponseCount()).toBe(initial + 1)
+  expect(mock.calls('send-turn')).toHaveLength(0)
+  expect(mock.calls('steer-turn')).toHaveLength(0)
 })
 
 test('does not resurrect a turn completed while replay recovery is in flight', async ({ page }) => {
