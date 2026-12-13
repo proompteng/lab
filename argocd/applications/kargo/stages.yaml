@@ -1236,13 +1236,11 @@ spec:
                     desiredRevision: ${{ outputs.commit.commit }}
   verification:
     analysisTemplates:
-    - name: kargo-http-smoke
+    - name: kargo-http-inactive-smoke
       kind: ClusterAnalysisTemplate
     args:
-    - name: url
-      value: http://symphony.jangar.svc.cluster.local:8080/api/v1/state
-    - name: pattern
-      value: '"running"|"counts"|"generatedAt"'
+    - name: urls
+      value: http://symphony.jangar.svc.cluster.local:8080/livez http://symphony-jangar.jangar.svc.cluster.local:8080/livez
 ---
 apiVersion: kargo.akuity.io/v1alpha1
 kind: Stage

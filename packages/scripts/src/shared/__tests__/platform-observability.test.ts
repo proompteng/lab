@@ -236,6 +236,7 @@ test.each([
   ['flannel-cbr0-ipam-alerts.yaml', ['flannel-cbr0-ipam.rules']],
   ['platform-alerts.yaml', ['ofz-relay-platform.rules', 'tengri-production.rules']],
   ['restate-alerts.yaml', ['restate-control-plane.rules']],
+  ['symphony-fleet-alerts.yaml', ['symphony-fleet.rules']],
 ] as const)(
   '%s fires, clears, and detects missing observations',
   (fixture, groupNames) => {
