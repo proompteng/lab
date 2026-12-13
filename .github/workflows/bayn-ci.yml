@@ -252,7 +252,6 @@ jobs:
       - name: Install Bayn formal-discovery dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - uses: actions/setup-python@v5
         with:
@@ -296,7 +295,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Verify isolated unit shard without broker credentials
         working-directory: services/bayn
@@ -332,7 +330,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Verify market-data replay and controller recovery against disposable Kafka and Restate
         run: timeout 8m bash services/bayn/scripts/test-market-data-replay.sh
@@ -353,7 +350,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Verify required integration result checks
         run: python3 -m unittest discover -s services/bayn/scripts -p test_verify_integration_results.py -v
@@ -399,7 +395,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Verify isolated PostgreSQL persistence shard
         env:
@@ -445,7 +440,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Bind ClickHouse endpoint to the disposable job service
         env:
@@ -545,7 +539,6 @@ jobs:
       - name: Install focused dependencies
         run: >-
           bun install --frozen-lockfile --ignore-scripts
-          --filter @proompteng/source
           --filter @proompteng/bayn
       - name: Start isolated stores for durable replay acceptance
         env:
