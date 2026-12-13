@@ -38,12 +38,18 @@ const checkTape = (day: IntradayTape, through: number) => {
 }
 
 /** Standalone sleeve attempts and the W10-01 reference schedule. No account or broker authority. */
-export const replayIntradayCore = (today: IntradayTape, history: readonly IntradayTape[], throughMinute: number) => {
+export const replayIntradayCore = (
+  today: IntradayTape,
+  history: readonly IntradayTape[],
+  throughMinute: number,
+  options?: { readonly requireReferenceLiquidation?: boolean },
+) => {
   checkTape(today, throughMinute)
   const prior = priorSessions(history, today.session, intradayRisk.lookback)
   for (const day of prior) checkTape(day, day.minutes - 1)
-  const { orders, orbWatch, gapWatch } = openingHourMomentum(today, prior, throughMinute)
-  const five = crossAssetCatchup(today, prior, throughMinute)
+  const requireReferenceLiquidation = options?.requireReferenceLiquidation ?? true
+  const { orders, orbWatch, gapWatch } = openingHourMomentum(today, prior, throughMinute, requireReferenceLiquidation)
+  const five = crossAssetCatchup(today, prior, throughMinute, requireReferenceLiquidation)
   const native = [...orders, ...five]
   const { streams, attempts } = scheduleStreams(native, orbWatch, gapWatch, throughMinute)
   // The live policy ranks these before reserving, not after the reference schedule has spent the slots.

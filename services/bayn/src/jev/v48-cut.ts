@@ -225,7 +225,8 @@ export const prepareV48Cut = (
         const unresolved = actions.length > 0 || !v48Reconciled(book) || Date.parse(book.asOf) < flatMs
         return seal(now > flatMs && unresolved ? 'missed_flat' : 'hard_flat', actions)
       }
-      const replay = replayIntradayCore(tape, prior.tapes, decisionMinute)
+      // Live book management tracks broker inventory, not simulated reference liquidations.
+      const replay = replayIntradayCore(tape, prior.tapes, decisionMinute, { requireReferenceLiquidation: false })
       const quotes = v48Quotes(cut.quotes, source.observedAt)
       const reconciled = bookAsOf >= cutMs && now - bookAsOf < protocol.maximumDecisionLagMs && v48Reconciled(book)
       const management = manageV48Positions(

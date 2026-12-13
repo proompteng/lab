@@ -258,6 +258,7 @@ const observeFiveMinuteOrder = (
   candidate: DeterministicIntradayCandidate,
   bars: Series,
   through: number,
+  requireReferenceLiquidation = true,
 ): NativeOrder => {
   const { entryMinute, exitByMinute, sessionFlatMinute } = candidate
   const printed = (m: number) => {
@@ -276,6 +277,7 @@ const observeFiveMinuteOrder = (
       }
     }
     if (
+      requireReferenceLiquidation &&
       exitFillMinute === null &&
       (through >= sessionFlatMinute + 4 || (through >= sessionFlatMinute && bars.length > sessionFlatMinute / 5))
     )
@@ -292,7 +294,12 @@ const observeFiveMinuteOrder = (
   }
 }
 
-export const crossAssetCatchup = (today: IntradayTape, prior: readonly IntradayTape[], through: number) => {
+export const crossAssetCatchup = (
+  today: IntradayTape,
+  prior: readonly IntradayTape[],
+  through: number,
+  requireReferenceLiquidation = true,
+) => {
   const orders: NativeOrder[] = []
   if (prior.length < 40 || through < 14) return orders
   const selectors = groups.map((group) => prepareGroup(group, prior))
@@ -322,6 +329,7 @@ export const crossAssetCatchup = (today: IntradayTape, prior: readonly IntradayT
             { ...proposal, nativeWeight, intent: Math.sign(proposal.intent) * nativeWeight },
             bars,
             through,
+            requireReferenceLiquidation,
           ),
         )
       }

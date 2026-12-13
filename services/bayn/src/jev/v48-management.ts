@@ -39,6 +39,7 @@ const holding = Schema.Struct({
   entryPriceMicros: PositiveMicrosSchema,
   fullyFilled: Schema.Boolean,
   exitPending: Schema.Boolean,
+  scaledOut: Schema.optionalKey(Schema.Boolean),
   protection: Schema.NullOr(
     Schema.Struct({
       brokerOrderId: StrictNonEmptyStringSchema,
@@ -157,6 +158,7 @@ export const manageV48Positions = (
       entryFillPriceMicros: entry,
       oneMinuteBars: bars,
       firstPostFillMinute,
+      scaledOut: position.scaledOut ?? false,
     })
     if (exit === 'flatten') return close
     if (!position.fullyFilled || !reconciled) return reconcile

@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test'
-import { Effect, Result } from 'effect'
+import { Effect, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
 import { replayV48ShadowDecision } from '../intraday-replay/v48'
-import { replayIntradayEntries } from '../strategy/deterministic-intraday-core'
+import { replayIntradayCore, replayIntradayEntries } from '../strategy/deterministic-intraday-core'
 import { clean } from '../strategy/deterministic-intraday-core/jev/decision-test-support'
 import { JevClient, JevError } from './client'
 import { JevFailure, prepareJevRequest } from './contract'
@@ -11,9 +11,9 @@ import { makeJevDefinition } from './decision'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
 import { decodeV48Cut, prepareV48Cut } from './v48-cut'
 import { completeV48Decision, v48InferenceInWindow, v48Rotation } from './v48-decision'
-import { manageV48Positions, v48InventoryHash, v48Reconciled } from './v48-management'
+import { manageV48Positions, V48BookSchema, v48InventoryHash, v48Reconciled } from './v48-management'
 import { runPreparedV48Cut } from './v48-runtime'
-import { readV48ShadowDay, settleV48ShadowDay, v48Hash } from './v48-source'
+import { readV48ShadowDay, settleV48ShadowDay, v48Hash, v48Priors, v48Tape } from './v48-source'
 import {
   acknowledgment,
   atCut,
@@ -1212,4 +1212,232 @@ test('manageV48Positions excludes pre-fill partial entry bars while keeping exac
   expect(runShort(15, 0)).toMatchObject([{ slot: 2, symbol: 'TSLA', action: 'replace', stopPriceMicros: '100000000' }])
   expect(runShort(15, 2, 100.53, 100.55)).toEqual([{ slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false }])
   expect(runShort(16, 2)).toMatchObject([{ slot: 2, symbol: 'TSLA', action: 'replace', stopPriceMicros: '100000000' }])
+})
+
+test('manageV48Positions retains W8-2 reduce_half across stale-quote and reconciliation delays until scaledOut is confirmed', () => {
+  const openCut = v48Cut(7, 9)
+  const openAt = openCut.source.calendar.regularOpenAt
+  const openMs = Date.parse(openAt)
+  const flatBar = { open: 100, high: 100.1, low: 99.9, close: 100, vwap: 100, volume: 1000 }
+  const w82Candidate = {
+    session: openCut.source.calendar.date,
+    slot: 11,
+    symbol: 'TSLA',
+    sleeve: 'W8-2' as const,
+    side: 'LONG' as const,
+    decisionMinute: 5,
+    entryMinute: 6,
+    exitByMinute: 119,
+    sessionFlatMinute: 205,
+    entryPriceMicros: 100_000_000n,
+    stopPriceMicros: 99_500_000n,
+    targetPriceMicros: 102_000_000n,
+    deterministicEdgeBps: 200,
+    nativeWeight: 0.1,
+    intentUnits: 'shares' as const,
+    intent: 0.001,
+    atrFraction: 0.025,
+    qqqIntentShares: 0,
+    expectedCatchupBps: null,
+    openingDriveBps: 50,
+    vwapExtensionBps: 20,
+    relativeVolume: 2,
+    leaders: ['QQQ', 'SMH', 'TLT'],
+  }
+  const bars = [
+    ...Array.from({ length: 6 }, () => flatBar),
+    // Minute 6 hits +2R (101.1 >= 101.0) without arming a stop breach; minute 7 stays quiet above stop.
+    { open: 100, high: 101.1, low: 99.9, close: 100.4, vwap: 100.2, volume: 1000 },
+    { open: 100.4, high: 100.5, low: 100.2, close: 100.4, vwap: 100.3, volume: 1000 },
+  ]
+  const tape = {
+    session: openCut.source.calendar.date,
+    minutes: 210 as const,
+    previousClose: {},
+    one: { TSLA: bars },
+    core: {},
+    sectors: {},
+  }
+  const baseQuote = openCut.quotes.find((q) => q.symbol === 'TSLA') ?? openCut.quotes[0]!
+  const prior = [{ slot: 11, brokerOrderId: 'stop-orig', clientOrderId: 'client-be30', stopPriceMicros: '100000000' }]
+  const runAt = (
+    throughMinute: number,
+    options: {
+      readonly reconciled?: boolean
+      readonly staleQuote?: boolean
+      readonly exitPending?: boolean
+      readonly scaledOut?: boolean
+      readonly withConfirmedBe30?: boolean
+    } = {},
+  ) => {
+    const observedAt = stamp(openAt, throughMinute + 1)
+    const held = {
+      session: openCut.source.calendar.date,
+      slot: 11,
+      symbol: 'TSLA',
+      side: 'LONG' as const,
+      entryPriceMicros: '100000000',
+      filledAt: stamp(openAt, 6),
+      fullyFilled: true,
+      exitPending: options.exitPending ?? false,
+      ...(options.scaledOut === undefined ? {} : { scaledOut: options.scaledOut }),
+      protection: options.withConfirmedBe30
+        ? {
+            brokerOrderId: 'stop-new',
+            clientOrderId: 'client-be30',
+            stopPriceMicros: '100000000',
+            replaces: 'stop-orig',
+          }
+        : {
+            brokerOrderId: 'stop-orig',
+            clientOrderId: 'client-1',
+            stopPriceMicros: '99500000',
+            replaces: null,
+          },
+      weightBps: 500,
+      hedgeWeightBps: 0,
+    }
+    const book = Schema.decodeUnknownSync(V48BookSchema)({
+      ...openCut.book,
+      asOf: observedAt,
+      held: [held],
+      expectedInventoryHash: v48InventoryHash({ held: [held], working: [] }),
+    })
+    const quoteTime = options.staleQuote ? stamp(observedAt, 0, -2_000) : observedAt
+    const quotes = new Map([
+      [
+        'TSLA',
+        {
+          ...baseQuote,
+          symbol: 'TSLA',
+          bid_price: 100.4,
+          ask_price: 100.42,
+          event_at: quoteTime,
+          ingested_at: quoteTime,
+        },
+      ],
+    ])
+    return manageV48Positions(
+      book,
+      tape,
+      [w82Candidate],
+      quotes,
+      openMs,
+      throughMinute,
+      observedAt,
+      options.withConfirmedBe30 ? prior : [],
+      options.reconciled ?? true,
+    )
+  }
+
+  // Trigger minute blocked by stale quote or unreconciled book reconciles without dropping the scale-out intent.
+  expect(runAt(6, { staleQuote: true })).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reconcile' }])
+  expect(runAt(6, { reconciled: false })).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reconcile' }])
+  // On the following cut with fresh quote and reconciled book, unconfirmed scale-out still emits reduce_half.
+  expect(runAt(7)).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reduce_half' }])
+  expect(runAt(7, { scaledOut: false })).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reduce_half' }])
+  // In-flight scale-out reconciles; once broker confirms scaledOut=true, no duplicate reduce_half is emitted.
+  expect(runAt(7, { exitPending: true })).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reconcile' }])
+  expect(runAt(7, { scaledOut: true, withConfirmedBe30: true })).toEqual([])
+})
+
+test('prepareV48Cut decouples held-position management from missing reference liquidation prints', () => {
+  const baseCut = v48Cut(60)
+  const history = shadowHistory()
+  const missingQqq60 = {
+    ...baseCut.source,
+    one: {
+      ...baseCut.source.one,
+      QQQ: baseCut.source.one['QQQ']!.map((b, i) => (i === 60 ? null : b)),
+    },
+  }
+  const tape = v48Tape(missingQqq60, 60)
+  const prior = v48Priors(history, missingQqq60)
+  // Pure historical replay still fails closed on unfillable reference hard-flat liquidation.
+  expect(() => replayIntradayCore(tape, prior.tapes, 60)).toThrow('Unfilled opening liquidation at hard flat')
+
+  const relaxed = replayIntradayCore(tape, prior.tapes, 60, { requireReferenceLiquidation: false })
+  const w91 = relaxed.attempts.find((o) => o.candidate.sleeve === 'W9-1' && o.candidate.qqqIntentShares !== 0)
+  const catchup = relaxed.attempts.find((o) => o.candidate.sleeve === 'W81-01')
+  expect(w91).toBeDefined()
+  expect(catchup).toBeDefined()
+
+  // Held hedged W9-1 at minute 60 still gets flatten (closeHedge: true) despite missing QQQ minute-60 bar.
+  const w91Held = {
+    session: baseCut.source.calendar.date,
+    slot: w91!.candidate.slot,
+    symbol: w91!.candidate.symbol,
+    side: w91!.candidate.side,
+    entryPriceMicros: w91!.candidate.entryPriceMicros.toString(),
+    filledAt: stamp(baseCut.source.calendar.regularOpenAt, w91!.candidate.entryMinute),
+    fullyFilled: true,
+    exitPending: false,
+    protection: {
+      brokerOrderId: 'stop-w91-60',
+      clientOrderId: 'client-w91-60',
+      stopPriceMicros: w91!.candidate.stopPriceMicros.toString(),
+      replaces: null,
+    },
+    weightBps: 500,
+    hedgeWeightBps: 500,
+  }
+  const w91Prepared = prepare({
+    ...baseCut,
+    source: missingQqq60,
+    book: {
+      ...baseCut.book,
+      held: [w91Held],
+      expectedInventoryHash: v48InventoryHash({ held: [w91Held], working: [] }),
+    },
+  })
+  expect(w91Prepared.document.status).toBe('manage')
+  expect(w91Prepared.document.management).toEqual([
+    { slot: w91Held.slot, symbol: w91Held.symbol, action: 'flatten', closeHedge: true },
+  ])
+
+  // An unrelated held catch-up position still receives live-stop management at minute 60.
+  const catchupHeld = {
+    session: baseCut.source.calendar.date,
+    slot: catchup!.candidate.slot,
+    symbol: catchup!.candidate.symbol,
+    side: catchup!.candidate.side,
+    entryPriceMicros: catchup!.candidate.entryPriceMicros.toString(),
+    filledAt: stamp(baseCut.source.calendar.regularOpenAt, catchup!.candidate.entryMinute),
+    fullyFilled: true,
+    exitPending: false,
+    protection: {
+      brokerOrderId: 'stop-c60',
+      clientOrderId: 'client-c60',
+      stopPriceMicros: catchup!.candidate.stopPriceMicros.toString(),
+      replaces: null,
+    },
+    weightBps: 500,
+    hedgeWeightBps: 0,
+  }
+  const baseQuote = baseCut.quotes[0]!
+  const breachedCents = Math.floor(Number(catchup!.candidate.stopPriceMicros) / 10_000) - 10
+  const unrelatedPrepared = prepare({
+    ...baseCut,
+    source: missingQqq60,
+    quotes: [
+      ...baseCut.quotes.filter((q) => q.symbol !== catchupHeld.symbol),
+      {
+        ...baseQuote,
+        symbol: catchupHeld.symbol,
+        bid_price: breachedCents / 100,
+        ask_price: (breachedCents + 2) / 100,
+        event_at: baseCut.source.observedAt,
+        ingested_at: baseCut.source.observedAt,
+      },
+    ],
+    book: {
+      ...baseCut.book,
+      held: [catchupHeld],
+      expectedInventoryHash: v48InventoryHash({ held: [catchupHeld], working: [] }),
+    },
+  })
+  expect(unrelatedPrepared.document.status).toBe('manage')
+  expect(unrelatedPrepared.document.management).toEqual([
+    { slot: catchupHeld.slot, symbol: catchupHeld.symbol, action: 'flatten', closeHedge: false },
+  ])
 })

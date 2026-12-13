@@ -47,7 +47,7 @@ export {
 } from './model'
 export { replayIntradayCore, settleIntradaySession } from './replay'
 
-/** For a held ticket, including its hedge. A flatten intent persists until reconciliation confirms flat. */
+/** For a held ticket, including its hedge. Flatten and unconfirmed scale-out intents persist until reconciliation confirms them. */
 export const planIntradayExit = (input: {
   readonly candidate: DeterministicIntradayCandidate
   readonly session: IntradaySession
@@ -55,6 +55,7 @@ export const planIntradayExit = (input: {
   readonly entryFillPriceMicros: bigint
   readonly oneMinuteBars: Series
   readonly firstPostFillMinute?: number
+  readonly scaledOut?: boolean
 }) => {
   const { candidate, session, throughMinute, entryFillPriceMicros, oneMinuteBars } = input
   const firstPostFillMinute = input.firstPostFillMinute ?? candidate.entryMinute
@@ -81,7 +82,7 @@ export const planIntradayExit = (input: {
     firstPostFillMinute,
   )
   if (exitDecisionMinute !== null) return 'flatten'
-  return scaleOutDecisionMinute === throughMinute ? 'reduce_half' : 'hold'
+  return scaleOutDecisionMinute !== null && input.scaledOut !== true ? 'reduce_half' : 'hold'
 }
 
 export interface IntradayEntryInput {
