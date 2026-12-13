@@ -16,7 +16,6 @@ import {
   strictParseOptions,
 } from '../schemas'
 import { BPS, MICROS } from '../strategy/execution-model/model'
-import { JevContractError } from './contract'
 
 export const DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS = 5
 
@@ -99,24 +98,6 @@ export const defaultTradeAnchoredEntryPolicy: TradeAnchoredEntryPolicy = Object.
   maximumTradeAgeMs: 10_000,
   maximumQuoteAgeMs: 10_000,
 })
-
-export const defaultTradeAnchoredEntryPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result(defaultTradeAnchoredEntryPolicy),
-)
-
-/**
- * Explicit opt-in pricing mode flag for Jev entry quotes, proposals, and entry compilation.
- * Unset / `'quote'` preserves exact v45 quote-based pricing and 5 bps flat spread gate;
- * `'trade-anchored'` enables free-plan IEX trade-anchored pricing & spread recovery.
- */
-export type EntryPricingMode =
-  | { readonly mode: 'quote' }
-  | {
-      readonly mode: 'trade-anchored'
-      readonly policy?: TradeAnchoredEntryPolicy
-    }
-
-export const defaultEntryPricingMode: EntryPricingMode = Object.freeze({ mode: 'quote' })
 
 export const TradeAnchoredProposalContextSchema = Schema.Struct({
   feed: Schema.String,
@@ -226,79 +207,6 @@ export const TradeAnchoredEntryDecisionSchema = Schema.Struct({
 )
 export type TradeAnchoredEntryDecision = typeof TradeAnchoredEntryDecisionSchema.Type
 
-const RejectionCountsSchema = Schema.Struct({
-  [TradeAnchoredEntryRejectionReason.FeedMismatch]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.CrossedOrInvalidQuote]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.InvalidQuoteProvenance]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.FutureQuote]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.StaleQuote]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.InvalidTradePrice]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.InvalidTradeProvenance]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.FutureTrade]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.StaleTrade]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.TradeOutsideQuoteEnvelope]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.InvalidBarClosePrice]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.TradeToBarCloseDriftExceedsCap]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.InvalidBracketPrices]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.EntryLimitNonPositive]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.EntryLimitCrossesTakeProfit]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.EntryLimitCrossesStop]: NonNegativeIntegerSchema,
-  [TradeAnchoredEntryRejectionReason.EffectiveStopDistanceBelowMinimum]: NonNegativeIntegerSchema,
-})
-export type TradeAnchoredEntryRejectionCounts = typeof RejectionCountsSchema.Type
-
-export const SymbolIexSpreadRecoverySchema = Schema.Struct({
-  symbol: SignalRowSymbolSchema,
-  observationCount: NonNegativeIntegerSchema,
-  admittedCount: NonNegativeIntegerSchema,
-  admittedTightSpreadCount: NonNegativeIntegerSchema,
-  baselineStarvedCount: NonNegativeIntegerSchema,
-  recoveredFromWideIexSpreadCount: NonNegativeIntegerSchema,
-  starvedBlockedBySanityCeilingCount: NonNegativeIntegerSchema,
-  starvedBlockedByDriftOrTradeGuardCount: NonNegativeIntegerSchema,
-  starvedBlockedByStopOrBracketGuardCount: NonNegativeIntegerSchema,
-  admissionRateBpsMicros: Schema.NullOr(UnsignedMicrosSchema),
-  starvedRecoveryRateBpsMicros: Schema.NullOr(UnsignedMicrosSchema),
-  rejectionCounts: RejectionCountsSchema,
-})
-export type SymbolIexSpreadRecovery = typeof SymbolIexSpreadRecoverySchema.Type
-
-const IexSpreadRecoveryReportMaterialSchema = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.jev-iex-spread-recovery-report.v1'),
-  policy: TradeAnchoredEntryPolicySchema,
-  policyHash: Sha256Schema,
-  baselineFlatSpreadCapBps: SpreadCeilingBpsSchema,
-  observationCount: NonNegativeIntegerSchema,
-  admittedCount: NonNegativeIntegerSchema,
-  admittedTightSpreadCount: NonNegativeIntegerSchema,
-  baselineStarvedCount: NonNegativeIntegerSchema,
-  recoveredFromWideIexSpreadCount: NonNegativeIntegerSchema,
-  starvedBlockedBySanityCeilingCount: NonNegativeIntegerSchema,
-  starvedBlockedByDriftOrTradeGuardCount: NonNegativeIntegerSchema,
-  starvedBlockedByStopOrBracketGuardCount: NonNegativeIntegerSchema,
-  starvedSymbolCount: NonNegativeIntegerSchema,
-  recoveredSymbolCount: NonNegativeIntegerSchema,
-  admissionRateBpsMicros: Schema.NullOr(UnsignedMicrosSchema),
-  starvedRecoveryRateBpsMicros: Schema.NullOr(UnsignedMicrosSchema),
-  rejectionCounts: RejectionCountsSchema,
-  symbols: Schema.Array(SymbolIexSpreadRecoverySchema),
-})
-
-export const IexSpreadRecoveryReportSchema = Schema.Struct({
-  ...IexSpreadRecoveryReportMaterialSchema.fields,
-  receiptHash: Sha256Schema,
-}).check(
-  Schema.makeFilter((report) => {
-    const { receiptHash, ...material } = report
-    const hash = canonicalHashV1Result(material)
-    return Result.isSuccess(hash) && hash.success === receiptHash
-      ? []
-      : [{ path: ['receiptHash'], issue: 'report receiptHash must match canonicalHashV1Result of report material' }]
-  }),
-)
-export type IexSpreadRecoveryReport = typeof IexSpreadRecoveryReportSchema.Type
-
 const decodePolicySync = Schema.decodeUnknownSync(TradeAnchoredEntryPolicySchema, strictParseOptions)
 const decodeObservationSync = Schema.decodeUnknownSync(TradeAnchoredEntryObservationSchema, strictParseOptions)
 const decodeQuoteAnchorObservationSync = Schema.decodeUnknownSync(
@@ -306,44 +214,9 @@ const decodeQuoteAnchorObservationSync = Schema.decodeUnknownSync(
   strictParseOptions,
 )
 
-export const decodeTradeAnchoredEntryPolicy = (
-  input: unknown,
-): Result.Result<TradeAnchoredEntryPolicy, JevContractError> =>
-  Schema.decodeUnknownResult(
-    TradeAnchoredEntryPolicySchema,
-    strictParseOptions,
-  )(input).pipe(
-    Result.mapError((cause) => new JevContractError({ message: 'Trade-anchored entry policy is invalid', cause })),
-  )
-
-export const decodeTradeAnchoredEntryObservation = (
-  input: unknown,
-): Result.Result<TradeAnchoredEntryObservation, JevContractError> =>
-  Schema.decodeUnknownResult(
-    TradeAnchoredEntryObservationSchema,
-    strictParseOptions,
-  )(input).pipe(
-    Result.mapError((cause) => new JevContractError({ message: 'Trade-anchored entry observation is invalid', cause })),
-  )
-
-export const tradeAnchoredEntryPolicyHash = (
-  policy: TradeAnchoredEntryPolicy,
-): Result.Result<string, JevContractError> =>
-  Result.gen(function* () {
-    const valid = yield* decodeTradeAnchoredEntryPolicy(policy)
-    return yield* canonicalHashV1Result(valid).pipe(
-      Result.mapError(
-        (cause) => new JevContractError({ message: 'Unable to hash trade-anchored entry policy', cause }),
-      ),
-    )
-  })
-
 /** Floored millionths of a basis point via exact BigInt division. Gates never compare rounded telemetry. */
 const asBpsMicrosString = (numerator: bigint, denominator: bigint): string =>
   ((numerator * BPS * MICROS) / denominator).toString()
-
-const rateBpsMicros = (count: number, total: number): string | null =>
-  total === 0 ? null : asBpsMicrosString(BigInt(count), BigInt(total))
 
 interface DecisionMetrics {
   readonly anchorPriceMicros?: string | null
@@ -749,168 +622,4 @@ export const evaluateTradeAnchoredEntryPrice = (input: {
   const observation = decodeObservationSync(input.observation)
   const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
   return evaluateDecoded(observation, policy, policyHash).decision
-}
-
-const createZeroRejectionCounts = (): Record<TradeAnchoredEntryRejectionReason, number> => ({
-  [TradeAnchoredEntryRejectionReason.FeedMismatch]: 0,
-  [TradeAnchoredEntryRejectionReason.CrossedOrInvalidQuote]: 0,
-  [TradeAnchoredEntryRejectionReason.InvalidQuoteProvenance]: 0,
-  [TradeAnchoredEntryRejectionReason.FutureQuote]: 0,
-  [TradeAnchoredEntryRejectionReason.StaleQuote]: 0,
-  [TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling]: 0,
-  [TradeAnchoredEntryRejectionReason.InvalidTradePrice]: 0,
-  [TradeAnchoredEntryRejectionReason.InvalidTradeProvenance]: 0,
-  [TradeAnchoredEntryRejectionReason.FutureTrade]: 0,
-  [TradeAnchoredEntryRejectionReason.StaleTrade]: 0,
-  [TradeAnchoredEntryRejectionReason.TradeOutsideQuoteEnvelope]: 0,
-  [TradeAnchoredEntryRejectionReason.InvalidBarClosePrice]: 0,
-  [TradeAnchoredEntryRejectionReason.TradeToBarCloseDriftExceedsCap]: 0,
-  [TradeAnchoredEntryRejectionReason.InvalidBracketPrices]: 0,
-  [TradeAnchoredEntryRejectionReason.EntryLimitNonPositive]: 0,
-  [TradeAnchoredEntryRejectionReason.EntryLimitCrossesTakeProfit]: 0,
-  [TradeAnchoredEntryRejectionReason.EntryLimitCrossesStop]: 0,
-  [TradeAnchoredEntryRejectionReason.EffectiveStopDistanceBelowMinimum]: 0,
-})
-
-const isDriftOrTradeGuardRejection = (reason: TradeAnchoredEntryRejectionReason): boolean =>
-  reason === TradeAnchoredEntryRejectionReason.InvalidTradePrice ||
-  reason === TradeAnchoredEntryRejectionReason.InvalidTradeProvenance ||
-  reason === TradeAnchoredEntryRejectionReason.FutureTrade ||
-  reason === TradeAnchoredEntryRejectionReason.StaleTrade ||
-  reason === TradeAnchoredEntryRejectionReason.TradeOutsideQuoteEnvelope ||
-  reason === TradeAnchoredEntryRejectionReason.InvalidBarClosePrice ||
-  reason === TradeAnchoredEntryRejectionReason.TradeToBarCloseDriftExceedsCap
-
-const isStopOrBracketGuardRejection = (reason: TradeAnchoredEntryRejectionReason): boolean =>
-  reason === TradeAnchoredEntryRejectionReason.InvalidBracketPrices ||
-  reason === TradeAnchoredEntryRejectionReason.EntryLimitNonPositive ||
-  reason === TradeAnchoredEntryRejectionReason.EntryLimitCrossesTakeProfit ||
-  reason === TradeAnchoredEntryRejectionReason.EntryLimitCrossesStop ||
-  reason === TradeAnchoredEntryRejectionReason.EffectiveStopDistanceBelowMinimum
-
-const createStats = () => ({
-  observationCount: 0,
-  admittedCount: 0,
-  admittedTightSpreadCount: 0,
-  baselineStarvedCount: 0,
-  recoveredFromWideIexSpreadCount: 0,
-  starvedBlockedBySanityCeilingCount: 0,
-  starvedBlockedByDriftOrTradeGuardCount: 0,
-  starvedBlockedByStopOrBracketGuardCount: 0,
-  rejectionCounts: createZeroRejectionCounts(),
-})
-
-type MutableRecoveryStats = ReturnType<typeof createStats>
-
-const recordEvaluation = (stats: MutableRecoveryStats, evaluated: EvaluatedObservation): void => {
-  const { decision, baselineStarved } = evaluated
-  stats.observationCount += 1
-  if (baselineStarved) stats.baselineStarvedCount += 1
-
-  if (decision.admitted) {
-    stats.admittedCount += 1
-    if (decision.recoveredFromWideIexSpread) {
-      stats.recoveredFromWideIexSpreadCount += 1
-    } else {
-      stats.admittedTightSpreadCount += 1
-    }
-    return
-  }
-
-  const reason = decision.rejectionReason
-  if (reason !== null) {
-    stats.rejectionCounts[reason] += 1
-    if (baselineStarved) {
-      if (reason === TradeAnchoredEntryRejectionReason.DisplayedIexSpreadExceedsCeiling) {
-        stats.starvedBlockedBySanityCeilingCount += 1
-      } else if (isDriftOrTradeGuardRejection(reason)) {
-        stats.starvedBlockedByDriftOrTradeGuardCount += 1
-      } else if (isStopOrBracketGuardRejection(reason)) {
-        stats.starvedBlockedByStopOrBracketGuardCount += 1
-      }
-    }
-  }
-}
-
-/**
- * Summarize free-plan IEX spread-recovery performance across observations: measures how many observations
- * starved under the flat 5-bps IEX spread cap safely recover vs fail sanity-ceiling, drift/trade-agreement,
- * or stop-floor/bracket guards, with per-symbol breakdown and a deterministic SHA-256 receipt.
- */
-export const summarizeIexSpreadRecovery = (
-  observations: readonly unknown[],
-  policyInput: unknown = defaultTradeAnchoredEntryPolicy,
-): IexSpreadRecoveryReport => {
-  const policy = decodePolicySync(policyInput)
-  const policyHash = Result.getOrThrow(canonicalHashV1Result(policy))
-  const baselineFlatSpreadCapBps = policy.baselineFlatSpreadCapBps ?? DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS
-
-  const bySymbol = new Map<string, MutableRecoveryStats>()
-  const totals = createStats()
-
-  for (const [index, rawObservation] of observations.entries()) {
-    const decoded = Result.try(() => decodeObservationSync(rawObservation))
-    if (Result.isFailure(decoded)) {
-      throw new Error(`invalid trade-anchored entry observation at row ${index + 1}`, { cause: decoded.failure })
-    }
-    const observation = decoded.success
-    const evaluated = evaluateDecoded(observation, policy, policyHash)
-    let symbolStats = bySymbol.get(observation.symbol)
-    if (symbolStats === undefined) {
-      symbolStats = createStats()
-      bySymbol.set(observation.symbol, symbolStats)
-    }
-    recordEvaluation(symbolStats, evaluated)
-    recordEvaluation(totals, evaluated)
-  }
-
-  const sortedSymbols = [...bySymbol.keys()].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-  let starvedSymbolCount = 0
-  let recoveredSymbolCount = 0
-
-  const symbols: SymbolIexSpreadRecovery[] = sortedSymbols.map((symbol) => {
-    const stats = bySymbol.get(symbol) ?? createStats()
-    if (stats.baselineStarvedCount > 0) starvedSymbolCount += 1
-    if (stats.recoveredFromWideIexSpreadCount > 0) recoveredSymbolCount += 1
-    return {
-      symbol,
-      observationCount: stats.observationCount,
-      admittedCount: stats.admittedCount,
-      admittedTightSpreadCount: stats.admittedTightSpreadCount,
-      baselineStarvedCount: stats.baselineStarvedCount,
-      recoveredFromWideIexSpreadCount: stats.recoveredFromWideIexSpreadCount,
-      starvedBlockedBySanityCeilingCount: stats.starvedBlockedBySanityCeilingCount,
-      starvedBlockedByDriftOrTradeGuardCount: stats.starvedBlockedByDriftOrTradeGuardCount,
-      starvedBlockedByStopOrBracketGuardCount: stats.starvedBlockedByStopOrBracketGuardCount,
-      admissionRateBpsMicros: rateBpsMicros(stats.admittedCount, stats.observationCount),
-      starvedRecoveryRateBpsMicros: rateBpsMicros(stats.recoveredFromWideIexSpreadCount, stats.baselineStarvedCount),
-      rejectionCounts: stats.rejectionCounts,
-    }
-  })
-
-  const material = {
-    schemaVersion: 'bayn.jev-iex-spread-recovery-report.v1' as const,
-    policy,
-    policyHash,
-    baselineFlatSpreadCapBps,
-    observationCount: totals.observationCount,
-    admittedCount: totals.admittedCount,
-    admittedTightSpreadCount: totals.admittedTightSpreadCount,
-    baselineStarvedCount: totals.baselineStarvedCount,
-    recoveredFromWideIexSpreadCount: totals.recoveredFromWideIexSpreadCount,
-    starvedBlockedBySanityCeilingCount: totals.starvedBlockedBySanityCeilingCount,
-    starvedBlockedByDriftOrTradeGuardCount: totals.starvedBlockedByDriftOrTradeGuardCount,
-    starvedBlockedByStopOrBracketGuardCount: totals.starvedBlockedByStopOrBracketGuardCount,
-    starvedSymbolCount,
-    recoveredSymbolCount,
-    admissionRateBpsMicros: rateBpsMicros(totals.admittedCount, totals.observationCount),
-    starvedRecoveryRateBpsMicros: rateBpsMicros(totals.recoveredFromWideIexSpreadCount, totals.baselineStarvedCount),
-    rejectionCounts: totals.rejectionCounts,
-    symbols,
-  }
-
-  return {
-    ...material,
-    receiptHash: Result.getOrThrow(canonicalHashV1Result(material)),
-  }
 }

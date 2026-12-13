@@ -2,7 +2,7 @@ import { BigDecimal, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { instrumentMarket, MarketKind } from '../instruments'
-import { defaultFreePlanAlphaGatePolicy } from './alpha-gates'
+import { defaultMinimumShortBidDepthCoverageBps } from './alpha-gates'
 import type { ChartAssessmentsMaterial } from './chart-assessments'
 import type { NativeChartEvidence } from './chart-evidence'
 import { candleProjection } from './chart-projection'
@@ -101,7 +101,7 @@ export const compositeEntryJudgmentPolicy = {
   regime,
   rank: compositeRankPolicy,
   tightSpreadBps: DEFAULT_BASELINE_FLAT_IEX_SPREAD_CAP_BPS,
-  minimumDepthBps: defaultFreePlanAlphaGatePolicy.minimumShortBidDepthCoverageBps,
+  minimumDepthBps: defaultMinimumShortBidDepthCoverageBps,
 }
 
 type Funding = EntryInferenceInput['funding']

@@ -93,12 +93,6 @@ export const postStopCooldownWindowForProtocol = (
     ? { evaluatedAt, cooldownMs: timedCooldownIntradayAlphaFilterPolicy.postStopCooldownMs }
     : undefined
 
-export const latestStoppedAtForSide = (
-  stoppedSides: readonly SessionStoppedSide[] | undefined,
-  symbol: string,
-  side: CooldownPositionSide,
-): string | undefined => stoppedSides?.find((entry) => entry.symbol === symbol && entry.side === side)?.stoppedAt
-
 export const isSideInPostStopCooldown = (
   stoppedSides: readonly SessionStoppedSide[] | undefined,
   symbol: string,

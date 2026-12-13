@@ -1,4 +1,8 @@
-import { usesTimedAlphaFilter, usesRetainedObstructionNoul } from './protocol-features'
+import { isJevProtocolV48, usesTimedAlphaFilter, usesRetainedObstructionNoul } from './protocol-features'
+import { replayV48ShadowDecision, type V48ReplayInput } from '../intraday-replay/v48'
+import { prepareV48Cut } from './v48-cut'
+import type { V48Result } from './v48-decision'
+import { V48DeterministicCoreProtocolSchema, type V48DeterministicCoreProtocol } from './v48-deterministic-core-policy'
 import { JevBatchPlanVersion } from './batch'
 import { JevPositionExitPolicySchema, jevPositionExitPolicy } from './exit-policy'
 import { isContinuousMarket } from '../market-hours'
@@ -374,7 +378,7 @@ export const jevEntryQuoteMaximumAgeMs = (
   quoteAgeLimitMs: number,
 ): number => quoteAgeLimitMs
 
-export const makeJevDefinition = (
+const makeChartDefinition = (
   protocol: JevProtocol,
 ): StrategyDefinition<JevDecisionEvidence, JevContractError, JevEntryTarget, JevProtocol> => ({
   name: 'jev',
@@ -388,3 +392,27 @@ export const makeJevDefinition = (
       return yield* decideJevEntry(market)
     }).pipe(Result.mapError((cause) => new JevContractError({ message: 'Jev strategy decision failed', cause }))),
 })
+
+type V48ShadowDefinition = StrategyDefinition<
+  V48ReplayInput,
+  JevContractError,
+  V48Result['decision'],
+  V48DeterministicCoreProtocol
+> & { readonly prepare: typeof prepareV48Cut }
+
+export function makeJevDefinition(protocol: JevProtocol): ReturnType<typeof makeChartDefinition>
+export function makeJevDefinition(protocol: V48DeterministicCoreProtocol): V48ShadowDefinition
+export function makeJevDefinition(
+  protocol: JevProtocol | V48DeterministicCoreProtocol,
+): ReturnType<typeof makeChartDefinition> | V48ShadowDefinition {
+  if (!isJevProtocolV48(protocol)) return makeChartDefinition(protocol)
+  const registered = Schema.is(V48DeterministicCoreProtocolSchema)(protocol)
+  return {
+    name: 'jev',
+    holdingPeriod: 'INTRADAY',
+    parameters: registered ? freezeEvidence(protocol) : protocol,
+    prepare: registered ? prepareV48Cut : () => unavailable('Unregistered v48 protocol'),
+    decide: ({ market }: { readonly market: V48ReplayInput }) =>
+      registered ? replayV48ShadowDecision(market) : unavailable('Unregistered v48 protocol'),
+  }
+}
