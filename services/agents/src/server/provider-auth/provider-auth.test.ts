@@ -1,0 +1,1291 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+import { describe, expect, it, vi } from 'vitest'
+import { parseAllDocuments } from 'yaml'
+
+import { SWARM_API_VERSION, SWARM_LABEL, SWARM_MEMBER, SWARM_RUN_CONFIG, swarmMemberLabel } from '../../swarm/schema'
+import { createWorkflowReconciler } from '../agents-controller/workflow-reconciler'
+import { RESOURCE_MAP, type KubernetesClient } from '../kube-types'
+import { readNested } from '../primitives'
+import {
+  createProviderAdmissionHttpHandler,
+  evaluateProviderAdmissionReview,
+  type AdmissionReview,
+  type AdmissionWebhookDeps,
+} from './admission-webhook'
+import {
+  AGENTS_CONTROLLER_SA,
+  ARGOCD_CONTROLLER_SA,
+  KUBE_GC_SA,
+  PROVIDER_AUTH_LEASE_ANNOTATION,
+  PROVIDER_AUTH_MODEL_ANNOTATION,
+  PROVIDER_AUTH_RECEIPT_ANNOTATION,
+  ProviderAuthorizationError,
+  extractPodNameFromSubresource,
+  parseProviderAuthorization,
+  resolveEffectiveProviderModel,
+} from './contract'
+import {
+  assertControlPlaneManifestYamlAllowed,
+  assertControlPlaneResourceMutationAllowed,
+  assertProviderAllowedForControlPlaneSubmission,
+} from './control-plane-guard'
+import {
+  AgentProviderStage,
+  type AgentProviderAuthorizer,
+  type AuthorizeAgentProviderInput,
+  type AuthorizeAgentProviderResult,
+} from './ofz-client'
+
+const agyUltraManifests = parseAllDocuments(
+  readFileSync(new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url), 'utf8'),
+).map((doc) => doc.toJS() as Record<string, unknown>)
+
+const agyUltraProvider = {
+  ...agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!,
+  metadata: {
+    ...(agyUltraManifests.find((doc) => doc.kind === 'AgentProvider')!.metadata as Record<string, unknown>),
+    namespace: 'agents',
+  },
+}
+const agyUltraAgent = {
+  ...agyUltraManifests.find((doc) => doc.kind === 'Agent')!,
+  metadata: {
+    ...(agyUltraManifests.find((doc) => doc.kind === 'Agent')!.metadata as Record<string, unknown>),
+    namespace: 'agents',
+  },
+}
+
+const codexProvider = {
+  apiVersion: 'agents.proompteng.ai/v1alpha1',
+  kind: 'AgentProvider',
+  metadata: { name: 'codex', namespace: 'agents' },
+  spec: {
+    binary: '/usr/local/bin/agent-runner',
+    adapter: { type: 'codex-app-server', codex: { model: 'gpt-6.2-sol' } },
+  },
+}
+const codexAgent = {
+  apiVersion: 'agents.proompteng.ai/v1alpha1',
+  kind: 'Agent',
+  metadata: { name: 'codex-agent', namespace: 'agents' },
+  spec: { providerRef: { name: 'codex' } },
+}
+
+const anypiProvider = {
+  apiVersion: 'agents.proompteng.ai/v1alpha1',
+  kind: 'AgentProvider',
+  metadata: { name: 'anypi', namespace: 'agents' },
+  spec: {
+    binary: '/usr/local/bin/agent-runner',
+    authorization: { mode: 'none' },
+    envTemplate: { ANYPI_MODEL: 'qwen38-flamingo' },
+  },
+}
+const anypiAgent = {
+  apiVersion: 'agents.proompteng.ai/v1alpha1',
+  kind: 'Agent',
+  metadata: { name: 'anypi-agent', namespace: 'agents' },
+  spec: { providerRef: { name: 'anypi' } },
+}
+
+type FakeGrant = {
+  grantId: string
+  subjectKind: 'agent_run' | 'swarm'
+  namespace: string
+  resourceUid: string
+  issuerHumanId: string
+  revoked: boolean
+}
+
+type FakeLease = {
+  leaseId: string
+  leaseKind: 'swarm_member' | 'launch_receipt'
+  grantId: string
+  namespace: string
+  swarmUid: string
+  memberName: string
+  runUid: string
+  runNonce: string
+  agentRef: string
+  providerResourceId: string
+  providerAccount: string
+  model: string
+  revoked: boolean
+}
+
+const createStatefulFakeOfz = () => {
+  const bindings = new Map<string, string>([
+    ['kubernetes:oidc:greg', 'human-greg'],
+    ['kubernetes:admin', 'human-greg'],
+    ['kubernetes:oidc:viewer', 'human-viewer'],
+    ['kubernetes:oidc:user-only', 'human-user'],
+    ['kubernetes:oidc:mallory', 'human-mallory'],
+  ])
+  const permissions = new Map<string, Set<string>>([
+    ['human-greg', new Set(['use', 'delegate', 'interactive', 'administer'])],
+    ['human-viewer', new Set(['interactive'])],
+    ['human-user', new Set(['use'])],
+    ['human-mallory', new Set()],
+  ])
+  const grants = new Map<string, FakeGrant>()
+  const leases = new Map<string, FakeLease>()
+  let seq = 0
+  let unavailable = false
+  const calls: AuthorizeAgentProviderInput[] = []
+
+  const deny = (reason: string): AuthorizeAgentProviderResult => ({
+    allowed: false,
+    auditReceiptId: `audit-deny-${++seq}`,
+    revision: String(seq),
+    recoveryGeneration: 1,
+    grantId: '',
+    leaseId: '',
+    issuerHumanId: '',
+    expiresAtUnixMs: 0,
+    reason,
+  })
+
+  const allow = (issuerHumanId: string, grantId = '', leaseId = ''): AuthorizeAgentProviderResult => ({
+    allowed: true,
+    auditReceiptId: `audit-allow-${++seq}`,
+    revision: String(seq),
+    recoveryGeneration: 1,
+    grantId,
+    leaseId,
+    issuerHumanId,
+    expiresAtUnixMs: Date.now() + 120_000,
+    reason: '',
+  })
+
+  const authorizer: AgentProviderAuthorizer = {
+    async authorize(req) {
+      calls.push(structuredClone(req))
+      if (unavailable) {
+        throw new ProviderAuthorizationError(503, 'Ofz unavailable', 'ProviderAuthUnavailable')
+      }
+      const resolveHuman = () => {
+        if (!req.principal) return null
+        return bindings.get(`${req.principal.issuerNamespace}:${req.principal.principal}`) ?? null
+      }
+      const hasPerm = (humanId: string, perm: string) => permissions.get(humanId)?.has(perm) ?? false
+
+      if (req.stage === AgentProviderStage.RUN_ADMISSION) {
+        if (req.leaseId) {
+          const lease = leases.get(req.leaseId)
+          if (!lease || lease.leaseKind !== 'swarm_member' || lease.revoked) {
+            return deny('invalid or revoked swarm member lease')
+          }
+          const grant = grants.get(lease.grantId)
+          if (!grant || grant.revoked) return deny('swarm grant revoked')
+          if (!hasPerm(grant.issuerHumanId, 'use') || !hasPerm(grant.issuerHumanId, 'delegate')) {
+            return deny('swarm issuer lost provider authority')
+          }
+          if (
+            lease.namespace !== req.namespace ||
+            lease.swarmUid !== (req.swarmUid ?? '') ||
+            lease.memberName !== (req.memberName ?? '') ||
+            lease.runNonce !== (req.runNonce ?? '') ||
+            lease.agentRef !== (req.agentRef ?? '') ||
+            lease.providerResourceId !== (req.providerResourceId ?? '') ||
+            lease.providerAccount !== (req.providerAccount ?? '') ||
+            lease.model !== (req.model ?? '')
+          ) {
+            return deny('swarm member lease scope mismatch')
+          }
+          if (lease.runUid && lease.runUid !== (req.resourceUid ?? '')) {
+            return deny('swarm member lease already bound to another AgentRun')
+          }
+          lease.runUid = req.resourceUid ?? ''
+          return allow(grant.issuerHumanId, grant.grantId, lease.leaseId)
+        }
+
+        const humanId = resolveHuman()
+        if (!humanId) return deny('principal not bound')
+        if (!hasPerm(humanId, 'use')) return deny('principal lacks agents_provider#use')
+        const grantId = `grant-run-${++seq}`
+        grants.set(grantId, {
+          grantId,
+          subjectKind: 'agent_run',
+          namespace: req.namespace,
+          resourceUid: req.resourceUid ?? '',
+          issuerHumanId: humanId,
+          revoked: false,
+        })
+        return allow(humanId, grantId)
+      }
+
+      if (req.stage === AgentProviderStage.SWARM_ADMISSION) {
+        const humanId = resolveHuman()
+        if (!humanId) return deny('principal not bound')
+        if (!hasPerm(humanId, 'use') || !hasPerm(humanId, 'delegate')) {
+          return deny('principal lacks use and delegate permissions')
+        }
+        const grantId = `grant-swarm-${++seq}`
+        grants.set(grantId, {
+          grantId,
+          subjectKind: 'swarm',
+          namespace: req.namespace,
+          resourceUid: req.resourceUid ?? '',
+          issuerHumanId: humanId,
+          revoked: false,
+        })
+        return allow(humanId, grantId)
+      }
+
+      if (req.stage === AgentProviderStage.JOB_ADMISSION) {
+        const receipt = leases.get(req.leaseId ?? '')
+        if (!receipt || receipt.leaseKind !== 'launch_receipt' || receipt.revoked) {
+          return deny('missing or revoked launch receipt')
+        }
+        const grant = grants.get(receipt.grantId)
+        if (!grant || grant.revoked) return deny('grant revoked')
+        if (!hasPerm(grant.issuerHumanId, 'use')) return deny('issuer lost use permission')
+        if (
+          receipt.namespace !== req.namespace ||
+          receipt.runUid !== (req.runUid ?? '') ||
+          receipt.agentRef !== (req.agentRef ?? '') ||
+          receipt.providerResourceId !== (req.providerResourceId ?? '') ||
+          receipt.providerAccount !== (req.providerAccount ?? '') ||
+          receipt.model !== (req.model ?? '')
+        ) {
+          return deny('launch receipt scope mismatch')
+        }
+        return allow(grant.issuerHumanId, grant.grantId, receipt.leaseId)
+      }
+
+      if (req.stage === AgentProviderStage.INTERACTIVE_ACCESS) {
+        const humanId = resolveHuman()
+        if (!humanId || !hasPerm(humanId, 'interactive')) return deny('principal lacks interactive permission')
+        return allow(humanId)
+      }
+
+      if (req.stage === AgentProviderStage.PROVIDER_ADMIN) {
+        const humanId = resolveHuman()
+        if (!humanId || !hasPerm(humanId, 'administer')) return deny('principal lacks administer permission')
+        return allow(humanId)
+      }
+
+      return deny(`unsupported stage ${req.stage}`)
+    },
+
+    async revoke(req) {
+      let revokedGrants = 0
+      let revokedLeases = 0
+      for (const grant of grants.values()) {
+        if (
+          (req.grantId && grant.grantId === req.grantId) ||
+          (req.resourceUid && grant.resourceUid === req.resourceUid)
+        ) {
+          if (!grant.revoked) {
+            grant.revoked = true
+            revokedGrants++
+          }
+          for (const lease of leases.values()) {
+            if (lease.grantId === grant.grantId && !lease.revoked) {
+              lease.revoked = true
+              revokedLeases++
+            }
+          }
+        }
+      }
+      return { allowed: true, auditReceiptId: `audit-revoke-${++seq}`, revokedGrants, revokedLeases }
+    },
+  }
+
+  return {
+    authorizer,
+    calls,
+    setUnavailable: (value: boolean) => {
+      unavailable = value
+    },
+    revokeHumanPermission: (humanId: string, perm: string) => {
+      permissions.get(humanId)?.delete(perm)
+    },
+    seedSwarmGrant: (swarmUid: string, issuerHumanId = 'human-greg') => {
+      const grantId = `grant-swarm-${++seq}`
+      grants.set(grantId, {
+        grantId,
+        subjectKind: 'swarm',
+        namespace: 'agents',
+        resourceUid: swarmUid,
+        issuerHumanId,
+        revoked: false,
+      })
+      return grantId
+    },
+    issueLease: (lease: Omit<FakeLease, 'leaseId' | 'revoked'>) => {
+      const leaseId = `lease-${++seq}`
+      leases.set(leaseId, { ...lease, leaseId, revoked: false })
+      return leaseId
+    },
+    revokeGrant: (grantId: string) => {
+      const grant = grants.get(grantId)
+      if (grant) grant.revoked = true
+      for (const lease of leases.values()) {
+        if (lease.grantId === grantId) lease.revoked = true
+      }
+    },
+  }
+}
+
+const createFixtureKube = () => {
+  const store = new Map<string, Record<string, unknown>>()
+  const put = (kind: string, resource: Record<string, unknown>) => {
+    const name = String(readNested(resource, ['metadata', 'name']) ?? '')
+    const ns = String(readNested(resource, ['metadata', 'namespace']) ?? 'agents')
+    store.set(`${kind}/${ns}/${name}`, structuredClone(resource))
+  }
+  put(RESOURCE_MAP.AgentProvider, agyUltraProvider)
+  put(RESOURCE_MAP.Agent, agyUltraAgent)
+  put(RESOURCE_MAP.AgentProvider, codexProvider)
+  put(RESOURCE_MAP.Agent, codexAgent)
+  put(RESOURCE_MAP.AgentProvider, anypiProvider)
+  put(RESOURCE_MAP.Agent, anypiAgent)
+
+  const kube: Pick<KubernetesClient, 'get' | 'list'> = {
+    async get(kind, name, namespace) {
+      return structuredClone(store.get(`${kind}/${namespace}/${name}`) ?? null)
+    },
+    async list(kind, namespace) {
+      const prefix = `${kind}/${namespace}/`
+      return {
+        items: [...store.entries()]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([, value]) => structuredClone(value)),
+      }
+    },
+  }
+  return { kube, put }
+}
+
+const review = (req: NonNullable<AdmissionReview['request']>): AdmissionReview => ({
+  apiVersion: 'admission.k8s.io/v1',
+  kind: 'AdmissionReview',
+  request: req,
+})
+
+describe('provider-auth contract and bundled proto parity', () => {
+  it('keeps bundled provider-auth proto files byte-for-byte identical to canonical repository protos', () => {
+    const repoRoot = resolve(import.meta.dir, '../../../../..')
+    const bundledRoot = resolve(import.meta.dir, 'proto')
+    const pairs: [string, string][] = [
+      ['proto/proompteng/authz/v1/authz.proto', 'proompteng/authz/v1/authz.proto'],
+      ['proto/proompteng/authz/v1/platform.proto', 'proompteng/authz/v1/platform.proto'],
+      ['services/tengri/proto/spiffe/workloadapi.proto', 'spiffe/workloadapi.proto'],
+    ]
+    for (const [canonicalRel, bundledRel] of pairs) {
+      const canonical = readFileSync(resolve(repoRoot, canonicalRel), 'utf8')
+      const bundled = readFileSync(resolve(bundledRoot, bundledRel), 'utf8')
+      expect(bundled).toBe(canonical)
+    }
+  })
+
+  it('parses provider authorization neutrally and fails closed on invalid configs', () => {
+    expect(parseProviderAuthorization(codexProvider)).toBeNull()
+    expect(parseProviderAuthorization(anypiProvider)).toBeNull()
+    expect(parseProviderAuthorization(agyUltraProvider)).toEqual({
+      mode: 'ofz',
+      providerName: 'agy-ultra',
+      namespace: 'agents',
+      resourceId: 'agents/agy-ultra',
+      account: 'personal-google-ai',
+      allowSwarmDelegation: true,
+      requireJobRuntime: true,
+      protectedVolumes: ['agy-ultra-shared-session'],
+      protectedServiceAccount: 'agy-ultra',
+    })
+    expect(resolveEffectiveProviderModel(agyUltraProvider)).toBe('gemini-4-neon')
+    expect(resolveEffectiveProviderModel(agyUltraProvider, 'gemini-4-pro')).toBe('gemini-4-pro')
+    expect(extractPodNameFromSubresource('proxy', 'https:my-ultra-pod-1:8080')).toBe('my-ultra-pod-1')
+    expect(extractPodNameFromSubresource('exec', 'invalid pod name')).toBeNull()
+
+    expect(() =>
+      parseProviderAuthorization({
+        metadata: { name: 'broken', namespace: 'agents' },
+        spec: { authorization: { mode: 'ofz' } },
+      }),
+    ).toThrow(ProviderAuthorizationError)
+    expect(() =>
+      parseProviderAuthorization({
+        metadata: { name: 'broken', namespace: 'agents' },
+        spec: { authorization: { mode: 'unknown' } },
+      }),
+    ).toThrow(ProviderAuthorizationError)
+  })
+})
+
+describe('fail-closed Kubernetes ValidatingAdmissionWebhook for provider authorization', () => {
+  it('authorizes standalone owner AgentRun, Job, and Pod with arbitrary names and denies unauthorized, spoofed, and controller standalone runs', async () => {
+    const { kube, put } = createFixtureKube()
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    // Authorized standalone owner with arbitrary non-agy-ultra- name
+    const runObj = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: { name: 'research-eval-42', namespace: 'agents', uid: 'run-uid-42' },
+      spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+    }
+    const allowedRun = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-1',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'research-eval-42',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: runObj,
+      }),
+      deps,
+    )
+    expect(allowedRun.response?.allowed).toBe(true)
+    expect(ofz.calls.at(-1)).toMatchObject({
+      stage: AgentProviderStage.RUN_ADMISSION,
+      resourceUid: 'run-uid-42',
+      providerResourceId: 'agents/agy-ultra',
+      providerAccount: 'personal-google-ai',
+      model: 'gemini-4-neon',
+      principal: { issuerNamespace: 'kubernetes', principal: 'oidc:greg' },
+    })
+
+    // Unauthorized human denied
+    const deniedUser = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-2',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'agy-ultra-spoofed-name',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:mallory' },
+        object: {
+          ...runObj,
+          metadata: { name: 'agy-ultra-spoofed-name', namespace: 'agents', uid: 'run-uid-mallory' },
+        },
+      }),
+      deps,
+    )
+    expect(deniedUser.response?.allowed).toBe(false)
+
+    // Direct user spoofing Swarm labels or lease annotation denied
+    const spoofedSwarm = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-3',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'spoofed-swarm',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          ...runObj,
+          metadata: {
+            ...runObj.metadata,
+            annotations: { [PROVIDER_AUTH_LEASE_ANNOTATION]: 'fake-lease' },
+          },
+        },
+      }),
+      deps,
+    )
+    expect(spoofedSwarm.response?.allowed).toBe(false)
+
+    // Shared controller denied standalone Ultra AgentRun
+    const controllerStandalone = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-4',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'controller-standalone',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: AGENTS_CONTROLLER_SA },
+        object: runObj,
+      }),
+      deps,
+    )
+    expect(controllerStandalone.response?.allowed).toBe(false)
+
+    // Job admission requires verified AgentRun + fresh Ofz launch receipt + read-only session mount
+    put(RESOURCE_MAP.AgentRun, runObj)
+    const standaloneGrantId = ofz.seedSwarmGrant('run-uid-42', 'human-greg')
+    const receiptId = ofz.issueLease({
+      leaseKind: 'launch_receipt',
+      grantId: standaloneGrantId,
+      namespace: 'agents',
+      swarmUid: '',
+      memberName: '',
+      runUid: 'run-uid-42',
+      runNonce: '',
+      agentRef: 'agy-ultra',
+      providerResourceId: 'agents/agy-ultra',
+      providerAccount: 'personal-google-ai',
+      model: 'gemini-4-neon',
+    })
+    const jobObj = {
+      apiVersion: 'batch/v1',
+      kind: 'Job',
+      metadata: {
+        name: 'research-eval-42-job',
+        namespace: 'agents',
+        uid: 'job-uid-42',
+        annotations: { [PROVIDER_AUTH_RECEIPT_ANNOTATION]: receiptId },
+        ownerReferences: [
+          {
+            apiVersion: 'agents.proompteng.ai/v1alpha1',
+            kind: 'AgentRun',
+            name: 'research-eval-42',
+            uid: 'run-uid-42',
+            controller: true,
+          },
+        ],
+      },
+      spec: {
+        template: {
+          metadata: {
+            labels: {
+              'agents.proompteng.ai/agent-run': 'research-eval-42',
+              'agents.proompteng.ai/agent': 'agy-ultra',
+              'agents.proompteng.ai/provider': 'agy-ultra',
+            },
+          },
+          spec: {
+            serviceAccountName: 'agy-ultra',
+            volumes: [
+              {
+                name: 'agy-session',
+                persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },
+              },
+            ],
+          },
+        },
+      },
+    }
+    const allowedJob = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-5',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'research-eval-42-job',
+        resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+        userInfo: { username: AGENTS_CONTROLLER_SA },
+        object: jobObj,
+      }),
+      deps,
+    )
+    expect(allowedJob.response?.allowed).toBe(true)
+
+    // Writable session mount denied on Job
+    const writableJob = structuredClone(jobObj)
+    writableJob.spec.template.spec.volumes[0]!.persistentVolumeClaim.readOnly = false
+    const deniedWritableJob = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-6',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'research-eval-42-rw',
+        resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+        userInfo: { username: AGENTS_CONTROLLER_SA },
+        object: writableJob,
+      }),
+      deps,
+    )
+    expect(deniedWritableJob.response?.allowed).toBe(false)
+
+    // Pod admission owned by verified Job allowed for job-controller
+    put('job', jobObj)
+    const podObj = {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: {
+        name: 'research-eval-42-job-abcde',
+        namespace: 'agents',
+        uid: 'pod-uid-42',
+        ownerReferences: [
+          {
+            apiVersion: 'batch/v1',
+            kind: 'Job',
+            name: 'research-eval-42-job',
+            uid: 'job-uid-42',
+            controller: true,
+          },
+        ],
+      },
+      spec: jobObj.spec.template.spec,
+    }
+    const allowedPod = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-7',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'research-eval-42-job-abcde',
+        resource: { group: '', version: 'v1', resource: 'pods' },
+        userInfo: { username: 'system:serviceaccount:kube-system:job-controller' },
+        object: podObj,
+      }),
+      deps,
+    )
+    expect(allowedPod.response?.allowed).toBe(true)
+
+    // Revoked grant immediately denies new Job admission with previously issued receipt
+    ofz.revokeGrant(standaloneGrantId)
+    const deniedRevokedJob = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'rev-8',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'research-eval-42-job-2',
+        resource: { group: 'batch', version: 'v1', resource: 'jobs' },
+        userInfo: { username: AGENTS_CONTROLLER_SA },
+        object: jobObj,
+      }),
+      deps,
+    )
+    expect(deniedRevokedJob.response?.allowed).toBe(false)
+  })
+
+  it('authorizes owner-delegated Swarm admission and single-assignment member leases while denying stale, mismatched, or revoked leases', async () => {
+    const { kube, put } = createFixtureKube()
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    const swarmObj = {
+      apiVersion: SWARM_API_VERSION,
+      kind: 'Swarm',
+      metadata: { name: 'ultra-swarm', namespace: 'agents', uid: 'swarm-uid-1' },
+      spec: {
+        owner: { id: 'greg' },
+        coordination: {
+          brief: 'Coordinate research',
+          coordinator: { provider: 'agy-ultra', model: 'gemini-4-neon' },
+          workers: [{ name: 'worker-1', provider: 'agy-ultra', model: 'gemini-4-neon', brief: 'Analyze' }],
+          providers: [
+            { name: 'agy-ultra', agentRef: 'agy-ultra', models: ['gemini-4-neon'] },
+            { name: 'codex', agentRef: 'codex-agent', models: ['gpt-6.2-sol'] },
+          ],
+        },
+      },
+    }
+
+    // Owner Swarm CREATE authorized
+    const allowedSwarm = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'sw-1',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'ultra-swarm',
+        resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+        userInfo: { username: 'oidc:greg' },
+        object: swarmObj,
+      }),
+      deps,
+    )
+    expect(allowedSwarm.response?.allowed).toBe(true)
+    expect(ofz.calls.at(-1)).toMatchObject({
+      stage: AgentProviderStage.SWARM_ADMISSION,
+      resourceUid: 'swarm-uid-1',
+      swarmScopes: [
+        {
+          providerResourceId: 'agents/agy-ultra',
+          providerAccount: 'personal-google-ai',
+          allowedAgents: ['agy-ultra'],
+          allowedModels: ['gemini-4-neon'],
+        },
+      ],
+    })
+
+    // Non-delegator (#use only) denied Swarm CREATE
+    const deniedNoDelegate = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'sw-2',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'ultra-swarm-denied',
+        resource: { group: 'swarm.proompteng.ai', version: 'v1alpha1', resource: 'swarms' },
+        userInfo: { username: 'oidc:user-only' },
+        object: swarmObj,
+      }),
+      deps,
+    )
+    expect(deniedNoDelegate.response?.allowed).toBe(false)
+
+    put(RESOURCE_MAP.Swarm, swarmObj)
+    const swarmGrantId = ofz.seedSwarmGrant('swarm-uid-1', 'human-greg')
+    const memberLeaseId = ofz.issueLease({
+      leaseKind: 'swarm_member',
+      grantId: swarmGrantId,
+      namespace: 'agents',
+      swarmUid: 'swarm-uid-1',
+      memberName: 'worker-1',
+      runUid: '',
+      runNonce: 'nonce-1',
+      agentRef: 'agy-ultra',
+      providerResourceId: 'agents/agy-ultra',
+      providerAccount: 'personal-google-ai',
+      model: 'gemini-4-neon',
+    })
+
+    const memberRun = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: {
+        name: 'swarm-ultra-worker-1-1',
+        namespace: 'agents',
+        uid: 'member-run-uid-1',
+        labels: {
+          [SWARM_LABEL]: 'swarm-uid-1',
+          [SWARM_MEMBER]: swarmMemberLabel('worker-1'),
+        },
+        annotations: {
+          [SWARM_RUN_CONFIG]: 'nonce-1',
+          [PROVIDER_AUTH_LEASE_ANNOTATION]: memberLeaseId,
+          [PROVIDER_AUTH_MODEL_ANNOTATION]: 'gemini-4-neon',
+        },
+        ownerReferences: [
+          {
+            apiVersion: SWARM_API_VERSION,
+            kind: 'Swarm',
+            name: 'ultra-swarm',
+            uid: 'swarm-uid-1',
+            controller: true,
+          },
+        ],
+      },
+      spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+    }
+
+    // Valid Swarm member AgentRun admitted by agents-sa
+    const admittedMember = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'sw-3',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'swarm-ultra-worker-1-1',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: AGENTS_CONTROLLER_SA },
+        object: memberRun,
+      }),
+      deps,
+    )
+    expect(admittedMember.response?.allowed).toBe(true)
+    expect(ofz.calls.at(-1)).toMatchObject({
+      stage: AgentProviderStage.RUN_ADMISSION,
+      swarmUid: 'swarm-uid-1',
+      memberName: 'worker-1',
+      runNonce: 'nonce-1',
+      leaseId: memberLeaseId,
+      resourceUid: 'member-run-uid-1',
+    })
+
+    // Reusing the same single-assignment lease for a second AgentRun UID is denied
+    const reusedLease = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'sw-4',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'swarm-ultra-worker-1-replay',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: AGENTS_CONTROLLER_SA },
+        object: {
+          ...memberRun,
+          metadata: { ...memberRun.metadata, name: 'swarm-ultra-worker-1-replay', uid: 'member-run-uid-2' },
+        },
+      }),
+      deps,
+    )
+    expect(reusedLease.response?.allowed).toBe(false)
+
+    // Mismatched Swarm UID denied before even trusting annotations
+    const mismatchedSwarm = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'sw-5',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'swarm-ultra-mismatched',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: AGENTS_CONTROLLER_SA },
+        object: {
+          ...memberRun,
+          metadata: {
+            ...memberRun.metadata,
+            ownerReferences: [
+              {
+                apiVersion: SWARM_API_VERSION,
+                kind: 'Swarm',
+                name: 'ultra-swarm',
+                uid: 'forged-swarm-uid',
+                controller: true,
+              },
+            ],
+          },
+        },
+      }),
+      deps,
+    )
+    expect(mismatchedSwarm.response?.allowed).toBe(false)
+  })
+
+  it('protects interactive pod access regardless of Pod name, protects control-plane Pods and credential copies, permits cleanup, fails closed on Ofz outage, and keeps codex/anypi unaffected', async () => {
+    const { kube, put } = createFixtureKube()
+    const ofz = createStatefulFakeOfz()
+    const deps: AdmissionWebhookDeps = { kube, authorizer: ofz.authorizer }
+
+    // Arbitrary-named Ultra Pod (NOT starting with agy-ultra-)
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'swarm-research-worker-1-abcde', namespace: 'agents' },
+      spec: {
+        serviceAccountName: 'agy-ultra',
+        volumes: [
+          { name: 'agy-session', persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true } },
+        ],
+      },
+    })
+    put('pod', {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'agents-controllers-a1b2c3d4-xyz12', namespace: 'agents' },
+      spec: { serviceAccountName: 'agents-sa' },
+    })
+
+    // Interactive exec/proxy on Swarm Ultra Pod: allowed for #interactive, denied for non-interactive & SA
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'int-1',
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: 'https:swarm-research-worker-1-abcde:8080',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'proxy',
+            userInfo: { username: 'oidc:greg' },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'int-2',
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: 'swarm-research-worker-1-abcde',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'exec',
+            userInfo: { username: 'oidc:user-only' },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'int-3',
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: 'swarm-research-worker-1-abcde',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'exec',
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // Control-plane Pod exec requires #administer (denies #interactive-only viewer)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'int-4',
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: 'agents-controllers-a1b2c3d4-xyz12',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'exec',
+            userInfo: { username: 'oidc:viewer' },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'int-5',
+            operation: 'CONNECT',
+            namespace: 'agents',
+            name: 'agents-controllers-a1b2c3d4-xyz12',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            subResource: 'exec',
+            userInfo: { username: 'oidc:greg' },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Direct admin maintenance Pod mounting session PVC RW allowed ONLY for #administer
+    const adminSeedPod = {
+      apiVersion: 'v1',
+      kind: 'Pod',
+      metadata: { name: 'session-refresh', namespace: 'agents' },
+      spec: {
+        serviceAccountName: 'agy-ultra',
+        volumes: [
+          { name: 'agy-session', persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: false } },
+        ],
+      },
+    }
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'seed-1',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'session-refresh',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: 'oidc:greg' },
+            object: adminSeedPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'seed-2',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'session-refresh',
+            resource: { group: '', version: 'v1', resource: 'pods' },
+            userInfo: { username: 'oidc:user-only' },
+            object: adminSeedPod,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // PVC copy & VolumeSnapshot denied for non-admin, allowed for #administer
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'copy-1',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'stolen-pvc',
+            resource: { group: '', version: 'v1', resource: 'persistentvolumeclaims' },
+            userInfo: { username: 'oidc:user-only' },
+            object: { spec: { dataSource: { kind: 'PersistentVolumeClaim', name: 'agy-ultra-shared-session' } } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'copy-2',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'admin-snapshot',
+            resource: { group: 'snapshot.storage.k8s.io', version: 'v1', resource: 'volumesnapshots' },
+            userInfo: { username: 'oidc:greg' },
+            object: { spec: { source: { persistentVolumeClaimName: 'agy-ultra-shared-session' } } },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Normal cleanup: foregroundDeletion GC + terminal AgentRun delete by controller
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'gc-1',
+            operation: 'UPDATE',
+            namespace: 'agents',
+            name: 'old-ultra',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: KUBE_GC_SA },
+            oldObject: {
+              metadata: {
+                name: 'old-ultra',
+                deletionTimestamp: '2026-12-13T00:00:00Z',
+                finalizers: ['foregroundDeletion'],
+              },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+            },
+            object: {
+              metadata: {
+                name: 'old-ultra',
+                deletionTimestamp: '2026-12-13T00:00:00Z',
+                finalizers: [],
+              },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+            },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'del-1',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'old-ultra',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            oldObject: {
+              metadata: { name: 'old-ultra', namespace: 'agents' },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+              status: { phase: 'Succeeded' },
+            },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'del-2',
+            operation: 'DELETE',
+            namespace: 'agents',
+            name: 'active-ultra',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            oldObject: {
+              metadata: { name: 'active-ultra', namespace: 'agents' },
+              spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+              status: { phase: 'Running' },
+            },
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(false)
+
+    // Argo CD GitOps allowed to update AgentProvider/agy-ultra
+    expect(
+      (
+        await evaluateProviderAdmissionReview(
+          review({
+            uid: 'gitops-1',
+            operation: 'UPDATE',
+            namespace: 'agents',
+            name: 'agy-ultra',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentproviders' },
+            userInfo: { username: ARGOCD_CONTROLLER_SA },
+            oldObject: agyUltraProvider,
+            object: agyUltraProvider,
+          }),
+          deps,
+        )
+      ).response?.allowed,
+    ).toBe(true)
+
+    // Ofz outage fails closed (503) on protected providers while codex and anypi stay unaffected
+    ofz.setUnavailable(true)
+    const outageUltra = await evaluateProviderAdmissionReview(
+      review({
+        uid: 'outage-1',
+        operation: 'CREATE',
+        namespace: 'agents',
+        name: 'outage-ultra',
+        resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+        userInfo: { username: 'oidc:greg' },
+        object: {
+          metadata: { name: 'outage-ultra', namespace: 'agents', uid: 'uid-outage' },
+          spec: { agentRef: { name: 'agy-ultra' }, runtime: { type: 'job' } },
+        },
+      }),
+      deps,
+    )
+    expect(outageUltra.response?.allowed).toBe(false)
+    expect(outageUltra.response?.status?.code).toBe(503)
+
+    for (const openAgent of ['codex-agent', 'anypi-agent']) {
+      const openRun = await evaluateProviderAdmissionReview(
+        review({
+          uid: `open-${openAgent}`,
+          operation: 'CREATE',
+          namespace: 'agents',
+          name: `${openAgent}-run`,
+          resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+          userInfo: { username: AGENTS_CONTROLLER_SA },
+          object: {
+            metadata: { name: `${openAgent}-run`, namespace: 'agents', uid: `uid-${openAgent}` },
+            spec: { agentRef: { name: openAgent }, runtime: { type: 'workflow' } },
+          },
+        }),
+        deps,
+      )
+      expect(openRun.response?.allowed).toBe(true)
+    }
+
+    // HTTP handler health checks and AdmissionReview framing
+    const handler = createProviderAdmissionHttpHandler(deps)
+    expect((await handler(new Request('https://webhook.local/healthz'))).status).toBe(200)
+    expect((await handler(new Request('https://webhook.local/readyz'))).status).toBe(200)
+    expect((await handler(new Request('https://webhook.local/validate', { method: 'POST', body: '{}' }))).status).toBe(
+      400,
+    )
+    const httpResp = await handler(
+      new Request('https://webhook.local/validate', {
+        method: 'POST',
+        body: JSON.stringify(
+          review({
+            uid: 'http-1',
+            operation: 'CREATE',
+            namespace: 'agents',
+            name: 'codex-http-run',
+            resource: { group: 'agents.proompteng.ai', version: 'v1alpha1', resource: 'agentruns' },
+            userInfo: { username: AGENTS_CONTROLLER_SA },
+            object: {
+              metadata: { name: 'codex-http-run', namespace: 'agents', uid: 'uid-http' },
+              spec: { agentRef: { name: 'codex-agent' }, runtime: { type: 'job' } },
+            },
+          }),
+        ),
+      }),
+    )
+    expect(httpResp.status).toBe(200)
+    expect(((await httpResp.json()) as AdmissionReview).response?.allowed).toBe(true)
+  })
+})
+
+describe('shared control-plane guards and workflow runtime isolation', () => {
+  it('blocks shared agents-sa control-plane submissions and mutations for Ofz-protected providers while keeping codex and anypi working', async () => {
+    const { kube } = createFixtureKube()
+    await expect(assertProviderAllowedForControlPlaneSubmission(kube, 'agents', 'agy-ultra')).rejects.toThrow(
+      ProviderAuthorizationError,
+    )
+    await expect(assertProviderAllowedForControlPlaneSubmission(kube, 'agents', 'codex-agent')).resolves.toBeUndefined()
+    await expect(assertProviderAllowedForControlPlaneSubmission(kube, 'agents', 'anypi-agent')).resolves.toBeUndefined()
+
+    await expect(
+      assertControlPlaneResourceMutationAllowed(
+        kube,
+        {
+          kind: 'AgentRun',
+          metadata: { name: 'run-1', namespace: 'agents' },
+          spec: { agentRef: { name: 'agy-ultra' } },
+        },
+        'agents',
+      ),
+    ).rejects.toThrow(ProviderAuthorizationError)
+
+    await expect(
+      assertControlPlaneResourceMutationAllowed(
+        kube,
+        {
+          kind: 'Swarm',
+          metadata: { name: 'swarm-1', namespace: 'agents' },
+          spec: { coordination: { providers: [{ name: 'agy-ultra', agentRef: 'agy-ultra' }] } },
+        },
+        'agents',
+      ),
+    ).rejects.toThrow(ProviderAuthorizationError)
+
+    await expect(
+      assertControlPlaneManifestYamlAllowed(
+        kube,
+        `apiVersion: agents.proompteng.ai/v1alpha1
+kind: Agent
+metadata:
+  name: alias-ultra
+spec:
+  providerRef:
+    name: agy-ultra`,
+        'agents',
+      ),
+    ).rejects.toThrow(ProviderAuthorizationError)
+
+    await expect(
+      assertControlPlaneManifestYamlAllowed(
+        kube,
+        `apiVersion: agents.proompteng.ai/v1alpha1
+kind: AgentRun
+metadata:
+  name: codex-ok
+spec:
+  agentRef:
+    name: codex-agent
+  runtime:
+    type: workflow`,
+        'agents',
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  it('rejects workflow runtime execution for requireJobRuntime Ofz-protected providers in workflow-reconciler', async () => {
+    const { kube } = createFixtureKube()
+    const fullKube = {
+      ...kube,
+      apply: vi.fn(),
+      applyManifest: vi.fn(),
+      applyStatus: vi.fn(),
+      createManifest: vi.fn(),
+      delete: vi.fn(),
+      logs: vi.fn(),
+      patch: vi.fn(),
+      listEvents: vi.fn(),
+    } as unknown as KubernetesClient
+    const workflow = createWorkflowReconciler({} as never)
+    const ultraWorkflow = await workflow.loadWorkflowDependencies(
+      fullKube as never,
+      {
+        metadata: { name: 'ultra-wf', namespace: 'agents', uid: 'wf-1' },
+        spec: {
+          agentRef: { name: 'agy-ultra' },
+          runtime: { type: 'workflow' },
+          implementation: { inline: { text: 'test' } },
+          workflow: { steps: [{ name: 'step-1' }] },
+        },
+      },
+      'agents',
+      [],
+      {},
+    )
+    expect(ultraWorkflow.ok).toBe(false)
+    if (!ultraWorkflow.ok) {
+      expect(ultraWorkflow.reason).toBe('ProviderRuntimeNotAllowed')
+    }
+
+    const codexWorkflow = await workflow.loadWorkflowDependencies(
+      fullKube as never,
+      {
+        metadata: { name: 'codex-wf', namespace: 'agents', uid: 'wf-2' },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'workflow' },
+          implementation: { inline: { text: 'test' } },
+          workflow: { steps: [{ name: 'step-1' }] },
+        },
+      },
+      'agents',
+      [],
+      {},
+    )
+    expect(codexWorkflow.ok).toBe(true)
+  })
+})

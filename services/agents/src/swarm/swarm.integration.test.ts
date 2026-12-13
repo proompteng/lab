@@ -4,6 +4,14 @@ import { createKyselyDb } from '../server/db'
 import { RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
 import { up } from '../server/migrations/20261129_agents_swarm_board'
 import { readNested } from '../server/primitives'
+import {
+  AgentProviderStage,
+  PROVIDER_AUTH_LEASE_ANNOTATION,
+  PROVIDER_AUTH_MODEL_ANNOTATION,
+  ProviderAuthorizationError,
+  type AgentProviderAuthorizer,
+  type AuthorizeAgentProviderInput,
+} from '../server/provider-auth'
 import type { TokenReviewIdentity } from '../linear-mcp/identity'
 import { createSwarmHttpHandler } from './http'
 import { createSwarmOperations, initializeSwarm } from './operations'
@@ -437,5 +445,338 @@ describe.skipIf(!url)('Swarm over PostgreSQL and the HTTP/MCP boundary', () => {
         message: expect.stringContaining('#' + diagnostics[0]!.seq),
       }),
     ])
+  })
+
+  it('enforces Ofz provider authorization across protected Swarm create, board, add, model, resume, delegation, revocation, and outage', async () => {
+    const uid = crypto.randomUUID()
+    let id = 0
+    const resource = {
+      apiVersion: SWARM_API_VERSION,
+      kind: 'Swarm',
+      metadata: { name: 'ultra-coord', namespace: 'agents', uid, resourceVersion: '1', generation: 1 },
+      spec: {
+        coordination: {
+          brief: 'Coordinate protected Ultra research',
+          coordinator: { provider: 'agy-ultra', model: 'gemini-4-neon' },
+          steerMentions: true,
+          workers: [{ name: 'codex-helper', provider: 'codex', model: 'sol', workspace: 'branch', brief: 'Verify' }],
+          providers: [
+            { name: 'agy-ultra', agentRef: 'agy-ultra', models: ['gemini-4-neon', 'gemini-4-flash'] },
+            { name: 'codex', agentRef: 'codex-agent', models: ['sol'] },
+          ],
+          vcs: { providerRef: 'github', repository: 'example/swarm', baseBranch: 'main' },
+        },
+      },
+    }
+    const resources = new Map<string, Record<string, unknown>>()
+    const set = (kind: string, obj: Record<string, unknown>) =>
+      resources.set(kind + '/' + readNested(obj, ['metadata', 'name']), obj)
+    set(RESOURCE_MAP.Swarm, resource)
+    set(RESOURCE_MAP.AgentProvider, {
+      metadata: { name: 'agy-ultra', namespace: 'agents' },
+      spec: {
+        authorization: {
+          mode: 'ofz',
+          resourceId: 'agents/agy-ultra',
+          account: 'personal-google-ai',
+          allowSwarmDelegation: true,
+          requireJobRuntime: true,
+        },
+        adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon' } },
+      },
+    })
+    set(RESOURCE_MAP.Agent, {
+      metadata: { name: 'agy-ultra', namespace: 'agents' },
+      spec: { providerRef: { name: 'agy-ultra' } },
+    })
+    set(RESOURCE_MAP.AgentProvider, {
+      metadata: { name: 'codex', namespace: 'agents' },
+      spec: { adapter: { type: 'codex-app-server', codex: { model: 'sol' } } },
+    })
+    set(RESOURCE_MAP.Agent, {
+      metadata: { name: 'codex-agent', namespace: 'agents' },
+      spec: { providerRef: { name: 'codex' } },
+    })
+
+    const kube: KubernetesClient = {
+      get: vi.fn(async (kind: string, name: string) => structuredClone(resources.get(kind + '/' + name) ?? null)),
+      list: vi.fn(async (kind: string, _ns: string, selector?: string) => ({
+        items: [...resources]
+          .filter(
+            ([key, obj]) =>
+              key.startsWith(kind + '/') &&
+              (!selector ||
+                selector.split(',').every((part) => {
+                  const [k, v] = part.split('=')
+                  return readNested(obj, ['metadata', 'labels', k!]) === v
+                })),
+          )
+          .map(([, obj]) => structuredClone(obj)),
+      })),
+      createManifest: vi.fn(async (manifest) => {
+        const obj = JSON.parse(manifest)
+        obj.metadata.uid = 'ultra-fixture-' + ++id
+        obj.metadata.resourceVersion = '1'
+        const kinds = { AgentRun: RESOURCE_MAP.AgentRun, PersistentVolumeClaim: 'pvc', ConfigMap: 'configmap' }
+        set(kinds[obj.kind as keyof typeof kinds], obj)
+        return structuredClone(obj)
+      }),
+      applyStatus: vi.fn(async (obj) => obj),
+      delete: vi.fn(async (kind, name) => {
+        resources.delete(kind + '/' + name)
+        return {}
+      }),
+      logs: vi.fn(async () => ''),
+      apply: vi.fn(),
+      applyManifest: vi.fn(),
+      patch: vi.fn(),
+      listEvents: vi.fn(),
+    }
+
+    const swarm = parseSwarm(resource)
+    let revoked = false
+    let outage = false
+    let leaseSeq = 0
+    const authCalls: AuthorizeAgentProviderInput[] = []
+    const allowedModels = new Set(['gemini-4-neon', 'gemini-4-flash'])
+    const authorizer: AgentProviderAuthorizer = {
+      async authorize(req) {
+        authCalls.push(structuredClone(req))
+        if (outage) throw new ProviderAuthorizationError(503, 'Ofz unavailable', 'ProviderAuthUnavailable')
+        if (revoked) {
+          return {
+            allowed: false,
+            auditReceiptId: 'audit-revoked',
+            revision: '2',
+            recoveryGeneration: 1,
+            grantId: '',
+            leaseId: '',
+            issuerHumanId: '',
+            expiresAtUnixMs: 0,
+            reason: 'swarm provider grant revoked',
+          }
+        }
+        if (req.stage !== AgentProviderStage.SWARM_ACTION) {
+          throw new ProviderAuthorizationError(403, 'unexpected stage')
+        }
+        if (req.principal) {
+          if (req.principal.principal !== 'oidc:greg') {
+            return {
+              allowed: false,
+              auditReceiptId: 'audit-deny-user',
+              revision: '1',
+              recoveryGeneration: 1,
+              grantId: '',
+              leaseId: '',
+              issuerHumanId: '',
+              expiresAtUnixMs: 0,
+              reason: 'principal is not the Swarm provider owner',
+            }
+          }
+        }
+        if (req.model && !allowedModels.has(req.model)) {
+          return {
+            allowed: false,
+            auditReceiptId: 'audit-deny-model',
+            revision: '1',
+            recoveryGeneration: 1,
+            grantId: '',
+            leaseId: '',
+            issuerHumanId: '',
+            expiresAtUnixMs: 0,
+            reason: `model ${req.model} outside Swarm grant scope`,
+          }
+        }
+        const isLeaseAction = req.action === 'create' || req.action === 'restart' || req.action === 'resume'
+        return {
+          allowed: true,
+          auditReceiptId: `audit-${++leaseSeq}`,
+          revision: '1',
+          recoveryGeneration: 1,
+          grantId: 'grant-swarm-ultra',
+          leaseId: isLeaseAction && !req.principal ? `swarm-lease-${leaseSeq}` : '',
+          issuerHumanId: 'human-greg',
+          expiresAtUnixMs: Date.now() + 600_000,
+          reason: '',
+        }
+      },
+      async revoke() {
+        revoked = true
+        return { allowed: true, auditReceiptId: 'audit-revoke', revokedGrants: 1, revokedLeases: leaseSeq }
+      },
+    }
+
+    // Reconciler requests Ofz lease for agy-ultra coordinator and attaches non-secret lease/model annotations.
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal(), authorizer)
+    const snap = await store!.snapshot(swarm.metadata)
+    const coordinator = snap.roster.members.find((m) => m.name === 'coordinator')!
+    const codexWorker = snap.roster.members.find((m) => m.name === 'codex-helper')!
+    const coordRun = (await kube.get(RESOURCE_MAP.AgentRun, coordinator.run!.name, 'agents'))!
+    const codexRun = (await kube.get(RESOURCE_MAP.AgentRun, codexWorker.run!.name, 'agents'))!
+    expect(readNested(coordRun, ['metadata', 'annotations', PROVIDER_AUTH_LEASE_ANNOTATION])).toMatch(/^swarm-lease-/)
+    expect(readNested(coordRun, ['metadata', 'annotations', PROVIDER_AUTH_MODEL_ANNOTATION])).toBe('gemini-4-neon')
+    expect(readNested(codexRun, ['metadata', 'annotations', PROVIDER_AUTH_LEASE_ANNOTATION])).toBeNull()
+    expect(authCalls.some((c) => c.providerResourceId === 'agents/agy-ultra' && c.action === 'create')).toBe(true)
+
+    // HTTP boundary enforces verified caller principal for operator mutations and board operations.
+    const ops = createSwarmOperations(store!, signals!, kube, authorizer)
+    const handler = createSwarmHttpHandler({
+      kube,
+      store: async () => store!,
+      signals: signals!,
+      namespaces: ['agents'],
+      authorizer,
+      review: async (token): Promise<TokenReviewIdentity> => {
+        if (token === 'greg-token')
+          return { authenticated: true, username: 'oidc:greg', groups: [], audiences: [], extra: {}, error: null }
+        if (token === 'mallory-token')
+          return { authenticated: true, username: 'oidc:mallory', groups: [], audiences: [], extra: {}, error: null }
+        return { authenticated: false, username: null, groups: [], audiences: [], extra: {}, error: 'denied' }
+      },
+      checkResource: async () => true,
+    })
+
+    // Unauthorized operator (even with K8s RBAC!) is denied board read and swarm add
+    const malloryRead = await handler(
+      new Request('http://swarm.local/v1/swarms/ultra-coord/board?namespace=agents', {
+        headers: { authorization: 'Bearer mallory-token' },
+      }),
+    )
+    expect(malloryRead.status).toBe(403)
+    const malloryAdd = await handler(
+      new Request('http://swarm.local/v1/swarms/ultra-coord/members?namespace=agents', {
+        method: 'POST',
+        headers: { authorization: 'Bearer mallory-token', 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'add', name: 'rogue', provider: 'agy-ultra', brief: 'steal quota' }),
+      }),
+    )
+    expect(malloryAdd.status).toBe(403)
+
+    // Owner operator is authorized to add an Ultra worker and switch to an allowed model
+    const gregAdd = await handler(
+      new Request('http://swarm.local/v1/swarms/ultra-coord/members?namespace=agents', {
+        method: 'POST',
+        headers: { authorization: 'Bearer greg-token', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          action: 'add',
+          name: 'analyst',
+          provider: 'agy-ultra',
+          model: 'gemini-4-neon',
+          brief: 'Analyze results',
+        }),
+      }),
+    )
+    expect(gregAdd.status).toBe(200)
+
+    // Reconcile the new Ultra analyst member (obtains Ofz create lease), park it in waiting,
+    // then switch model within Swarm grant scope and reconcile its replacement (Ofz restart lease).
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal(), authorizer)
+    await store!.lock(swarm.metadata, async ({ value }) => {
+      const analyst = value.roster.members.find((m) => m.name === 'analyst')!
+      analyst.state = 'waiting'
+    })
+
+    const gregAllowedModel = await handler(
+      new Request('http://swarm.local/v1/swarms/ultra-coord/members?namespace=agents', {
+        method: 'POST',
+        headers: { authorization: 'Bearer greg-token', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          action: 'model',
+          name: 'analyst',
+          provider: 'agy-ultra',
+          model: 'gemini-4-flash',
+          reason: 'Faster pass',
+        }),
+      }),
+    )
+    expect(gregAllowedModel.status).toBe(200)
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal(), authorizer)
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal(), authorizer)
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal(), authorizer)
+    expect(
+      authCalls.some((c) => c.action === 'restart' && c.memberName === 'analyst' && c.model === 'gemini-4-flash'),
+    ).toBe(true)
+
+    // Mark analyst terminal (Succeeded) so it stops, then wake it via @analyst post (Ofz resume check + resume lease).
+    const analystAfterSwitch = (await store!.snapshot(swarm.metadata)).roster.members.find((m) => m.name === 'analyst')!
+    const analystRun = (await kube.get(RESOURCE_MAP.AgentRun, analystAfterSwitch.run!.name, 'agents'))!
+    set(RESOURCE_MAP.AgentRun, { ...analystRun, status: { phase: 'Succeeded' } })
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal(), authorizer)
+    const wakePost = await handler(
+      new Request('http://swarm.local/v1/swarms/ultra-coord/board?namespace=agents', {
+        method: 'POST',
+        headers: { authorization: 'Bearer greg-token', 'content-type': 'application/json' },
+        body: JSON.stringify({ text: '@analyst follow up with final check', kind: 'message', urgent: false }),
+      }),
+    )
+    expect(wakePost.status).toBe(201)
+    expect(
+      authCalls.some(
+        (c) => c.action === 'resume' && c.memberName === 'analyst' && c.principal?.principal === 'oidc:greg',
+      ),
+    ).toBe(true)
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal(), authorizer)
+    expect(authCalls.some((c) => c.action === 'resume' && c.memberName === 'analyst' && !c.principal)).toBe(true)
+
+    // Out-of-scope model reassignment denied even for owner
+    await store!.lock(swarm.metadata, async ({ value }) => {
+      const analyst = value.roster.members.find((m) => m.name === 'analyst')!
+      analyst.state = 'waiting'
+    })
+    await expect(
+      ops.action(
+        swarm,
+        { name: 'human', principal: 'oidc:greg' },
+        {
+          action: 'model',
+          name: 'analyst',
+          provider: 'agy-ultra',
+          model: 'gemini-4-pro-unapproved',
+          reason: 'Escalate model',
+        },
+      ),
+    ).rejects.toMatchObject({ status: 403 })
+
+    // Active coordinator runner can delegate a helper while Swarm grant is valid
+    const coordActor = { name: 'coordinator', run: { name: coordinator.run!.name, uid: coordinator.run!.uid! } }
+    await ops.action(swarm, coordActor, {
+      action: 'add',
+      name: 'helper-1',
+      provider: 'agy-ultra',
+      model: 'gemini-4-neon',
+      brief: 'Sub-task',
+    })
+    expect(
+      authCalls.some(
+        (c) =>
+          c.action === 'delegate' &&
+          c.actorMemberName === 'coordinator' &&
+          c.actorRunUid === coordinator.run!.uid &&
+          c.memberName === 'helper-1',
+      ),
+    ).toBe(true)
+
+    // Post-revocation: runner actions, operator actions, and reconciler lease creation all fail closed
+    revoked = true
+    await expect(
+      ops.post(swarm, coordActor, { text: 'post after revoke', kind: 'message', urgent: false }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(
+      ops.action(swarm, { name: 'human', principal: 'oidc:greg' }, { action: 'title', title: 'New title' }),
+    ).rejects.toMatchObject({ status: 403 })
+    await reconcileCoordinatedSwarm(kube, store!, resource, signal(), authorizer)
+    const helperAfterRevoke = (await store!.snapshot(swarm.metadata)).roster.members.find((m) => m.name === 'helper-1')!
+    expect(helperAfterRevoke.run?.uid).toBeUndefined()
+    expect(await kube.get(RESOURCE_MAP.AgentRun, helperAfterRevoke.run!.name, 'agents')).toBeNull()
+
+    // Ofz outage fails closed with 503
+    revoked = false
+    outage = true
+    const outageResp = await handler(
+      new Request('http://swarm.local/v1/swarms/ultra-coord/board?namespace=agents', {
+        headers: { authorization: 'Bearer greg-token' },
+      }),
+    )
+    expect(outageResp.status).toBe(503)
   })
 })
