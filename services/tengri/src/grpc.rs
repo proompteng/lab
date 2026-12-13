@@ -39,6 +39,8 @@ use crate::{
     tickets::TicketStore,
 };
 
+pub(crate) mod preview_apps;
+
 pub mod proto {
     tonic::include_proto!("proompteng.runtime.v1");
 }
@@ -1325,6 +1327,27 @@ impl MicroVmControlPlane for ControlPlane {
             expires_at: issued.expires_at,
             preview_origin,
         }))
+    }
+
+    async fn find_preview_apps(
+        &self,
+        request: Request<proto::FindPreviewAppsRequest>,
+    ) -> Result<Response<proto::PreviewApps>, Status> {
+        let mut principal = self.authorize(&request, "FindPreviewApps").await?;
+        principal.audit_scope = crate::ofz::AuditScope::Observation;
+        let request = request.into_inner();
+        if !request.registration_id.is_empty() {
+            validate_codex_id(&request.registration_id)?;
+        }
+        let (_, guest, access) = self.guest_access(&principal, &request.agent_id, "").await?;
+        let (ports, snapshot) = preview_apps::find(
+            &guest,
+            &request.registration_id,
+            request.include_dev_servers,
+        )
+        .await?;
+        access.require().await?;
+        Ok(Response::new(proto::PreviewApps { ports, snapshot }))
     }
 
     async fn issue_preview_session(

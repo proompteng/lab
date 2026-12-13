@@ -87,6 +87,17 @@ describe('Tengri BFF action schema', () => {
       renewal: false,
     }
     accepts(editor)
+    const find = {
+      action: 'find-preview-apps',
+      agentId: 'agent-test',
+      registrationId: 'thread-123',
+      includeDevServers: false,
+    }
+    accepts(find)
+    accepts({ ...find, registrationId: 'a'.repeat(64) + '-5173' })
+    rejects({ ...find, registrationId: '../secret' })
+    rejects({ ...find, port: 8000 })
+    rejects({ ...find, includeDevServers: 'true' })
     for (const windowId of ['short', '../arbitrary-window-path', 'a'.repeat(129)]) {
       rejects({ ...editor, windowId })
     }

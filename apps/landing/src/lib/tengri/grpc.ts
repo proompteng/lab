@@ -920,6 +920,21 @@ export async function resolveCodexApproval(
   await unary('resolveCodexApproval', { agentId, approvalId, runId, operationId, decision: wireDecision }, identity)
 }
 
+export async function findPreviewApps(
+  identity: PlatformIdentity,
+  { agentId, registrationId, includeDevServers }: Extract<TengriAction, { action: 'find-preview-apps' }>,
+  signal: AbortSignal,
+) {
+  const result = await unary<{ ports: number[]; snapshot: string }>(
+    'findPreviewApps',
+    { agentId, registrationId, includeDevServers },
+    identity,
+    TENGRI_UNARY_TIMEOUT_MS,
+    signal,
+  )
+  return { ports: result.ports ?? [], snapshot: result.snapshot ?? '' }
+}
+
 export async function issuePreviewSession(
   identity: PlatformIdentity,
   { agentId, port, path, fragment, windowId, renewal }: Extract<TengriAction, { action: 'preview-session' }>,

@@ -353,7 +353,12 @@ def main():
         "browser MCP dispatch requires inventory review"
     )
     mcp = without_comments((ROOT / "services/nanoagent/mcp.go").read_text())
-    dispatch = mcp.index("func (server singleToolMCP) response(")
+    binding = browser_source[browser_source.index("var browserMCP = mcpServer{") :]
+    binding = binding[: binding.index("\n}")]
+    assert re.search(
+        r"tools:\s*\[\]map\[string\]any\{computerTool\(\)\},", without_comments(binding)
+    ), "browser HTTP must expose only the computer tool"
+    dispatch = mcp.index("func (server mcpServer) response(")
     body = mcp[mcp.index("{", dispatch) : mcp.index("\n}", dispatch) + 2]
     actual["browser_mcp"] = operation_cases(
         body, "request.Method", r'failure\s*=\s*errors\.New\("[^"\\]*"\)'

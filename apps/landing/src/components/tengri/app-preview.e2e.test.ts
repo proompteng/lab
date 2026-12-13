@@ -47,8 +47,16 @@ async function announce(page: Page, event = previewItem, sequence = 2) {
 const appHtml =
   '<!doctype html><html><head><meta charset="utf-8"><title>Café</title></head><body><main><h1>Café</h1><button onclick="this.textContent=\'Added\'">Add to cart</button><a href="/cart">Cart</a></main></body></html>'
 
-async function setup(page: Page) {
+async function setup(
+  page: Page,
+  discovery?: (includeDevServers: boolean) => { ports: number[]; snapshot?: string },
+  html = appHtml,
+) {
   await mockTengri(page, chat)
+  if (discovery)
+    await routeTengriAction(page, 'find-preview-apps', async (action, route) => {
+      await replyWithResult(route, { snapshot: '', ...discovery(action.includeDevServers) })
+    })
   const id = 'a'.repeat(24)
   const origin = `https://tengri-${id}.proompteng.ai`
   const requests: Array<{ port: number; path: string; fragment: string; windowId: string; renewal: boolean }> = []
@@ -95,7 +103,7 @@ async function setup(page: Page) {
     }
     return route.fulfill({
       contentType: 'text/html',
-      body: appHtml.replace('</head>', `<script>${bridge}</script></head>`),
+      body: html.replace('</head>', `<script>${bridge}</script></head>`),
     })
   })
   await page.goto('/')
@@ -458,4 +466,149 @@ test('a real guest app keeps state through preview cookie rotation @vscode', asy
   } finally {
     server.close()
   }
+})
+
+test('restores a private registered app and reconnects its saved build to the live server', async ({ page }) => {
+  const digest = 'b'.repeat(64)
+  let live = false
+  const checks: boolean[] = []
+  const { window, frame, requests } = await setup(page, (include) => {
+    checks.push(include)
+    return { ports: [5173], snapshot: live ? '' : digest }
+  })
+  await expect(frame.getByRole('heading')).toBeVisible()
+  await expect(window.getByText('Saved preview', { exact: true })).toBeVisible()
+  expect(requests[0]).toMatchObject({ port: 5173, path: '/.tengri-previews/' + digest + '.html' })
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue('localhost:5173')
+  live = true
+  await exactButton(window, 'Check live app').click()
+  await expect(window.getByText('Saved preview', { exact: true })).toHaveCount(0)
+  await expect(frame.getByRole('button')).toBeVisible()
+  expect(requests[1]).toMatchObject({ port: 5173, path: '/' })
+  expect(checks.every((include) => !include)).toBe(true)
+})
+
+test('checks dev ports on launch and never derives an address from command arguments', async ({ page }) => {
+  const { window, requests, frame } = await setup(page, (include) => ({ ports: include ? [3000, 13337] : [] }))
+  const composer = composerInput(window)
+  await composer.fill('Keep typing')
+  const item = {
+    id: 'launch',
+    type: 'commandExecution',
+    command: "/bin/bash -lc 'bun run dev --port 4567'",
+    status: 'inProgress',
+  }
+  await emitCodexEvent(page, {
+    kind: 'tool-call',
+    method: 'item/started',
+    sequence: 2,
+    itemId: item.id,
+    rawJson: codexParams({ threadId: 'thread-1', turnId: 'turn-1', item }),
+  })
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(requests[0]).toMatchObject({ port: 3000, path: '/' })
+  await expect(composer).toBeFocused()
+  await expect(composer).toHaveValue('Keep typing')
+  await exactButton(window, 'Close preview').click()
+  await emitCodexEvent(page, {
+    kind: 'tool-output',
+    method: 'item/completed',
+    sequence: 3,
+    itemId: item.id,
+    rawJson: codexParams({ threadId: 'thread-1', turnId: 'turn-1', item: { ...item, status: 'completed' } }),
+  })
+  await expect(window.getByTitle('Live app preview')).toHaveCount(0)
+})
+
+test('offers a choice for multiple confirmed servers and opens just the one chosen', async ({ page }) => {
+  const { window, requests, frame } = await setup(page, (include) => ({ ports: include ? [5173, 3000] : [] }))
+  await exactButton(window, 'Show app preview').click()
+  await expect(exactButton(window, 'Preview localhost:5173')).toBeVisible()
+  expect(requests).toHaveLength(0)
+  await exactButton(window, 'Preview localhost:3000').click()
+  await expect(frame.getByRole('heading')).toBeVisible()
+  expect(requests[0].port).toBe(3000)
+})
+
+test('comments on a scaled element, preserves the draft and retries the original selection', async ({ page }) => {
+  const { window, frame } = await setup(page)
+  const sent: string[] = []
+  await routeTengriAction(page, 'send-turn', async (action, route) => {
+    sent.push(action.text)
+    if (sent.length === 1) return replyWithError(route, 403, 'Try that again.')
+    await route.fallback()
+  })
+  await announce(page)
+  const button = frame.getByRole('button')
+  await expect(button).toBeVisible()
+  await exactButton(window, 'Phone').click()
+  await button.evaluate(() => history.pushState(null, '', '/menu?key=private#secret'))
+  await expect(window.getByRole('textbox', { name: 'App address' })).toHaveValue(
+    'localhost:5173/menu?key=private#secret',
+  )
+  await composerInput(window).fill('My separate draft.')
+  await exactButton(window, 'Comment on preview').click()
+  const bounds = await button.boundingBox()
+  if (!bounds) throw new Error('Missing button')
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+  const comment = window.getByRole('form', { name: 'Preview comment' })
+  await expect(comment.getByText('Add to cart')).toBeVisible()
+  const input = comment.getByRole('textbox')
+  await expect(input).toBeFocused()
+  await expect(button).toHaveText('Add to cart')
+  await input.fill('Center this icon.')
+  await exactButton(window, 'Selection details').click()
+  await expect(comment.getByText(/button:nth-of-type/)).toContainText('/menu · 390 × 844')
+  expect(sent).toHaveLength(0)
+  await input.press('Enter')
+  await expect(comment.getByRole('alert')).toHaveText('Try that again.')
+  await expect(input).toHaveValue('Center this icon.')
+  await exactButton(window, 'Send comment').click()
+  await expect(comment).toHaveCount(0)
+  expect(sent).toHaveLength(2)
+  expect(sent[0]).toEqual(sent[1])
+  expect(sent[1]).toContain('Add to cart')
+  expect(sent[1]).not.toMatch(/private|secret/)
+  await expect(composerInput(window)).toHaveValue('My separate draft.')
+})
+
+test('labels a picked canvas object, allows area feedback including corners and cancels without input', async ({
+  page,
+}) => {
+  const { window, frame } = await setup(
+    page,
+    undefined,
+    appHtml.replace(
+      '<main>',
+      `<canvas width="270" height="108"></canvas>
+    <script>document.querySelector('canvas').addEventListener('tengri:pick',e=>e.detail.label='Cottage roof (day)')</script><main>`,
+    ),
+  )
+  await announce(page)
+  await expect(frame.locator('canvas')).toBeVisible()
+  const start = exactButton(window, 'Comment on preview')
+  await start.click()
+  const surface = exactButton(window, 'Choose a point or drag to mark an area')
+  await surface.click({ position: { x: 75, y: 46 } })
+  await expect(window.getByText('Cottage roof (day)')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(start).toHaveAttribute('aria-pressed', 'false')
+  await start.click()
+  const box = await surface.boundingBox()
+  if (!box) throw new Error('Missing comment overlay')
+  const x = box.x + box.width - 4,
+    y = box.y + box.height - 4
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x - 108, y - 61, { steps: 4 })
+  await page.mouse.up()
+  const comment = window.getByRole('form', { name: 'Preview comment' })
+  await expect(comment.getByText('Area · 108 × 61')).toBeVisible()
+  const editor = await comment.boundingBox()
+  if (!editor) throw new Error('Missing comment editor')
+  expect(editor.x + editor.width).toBeLessThan(x)
+  expect(editor.y + editor.height).toBeLessThan(y)
+  await exactButton(window, 'Cancel comment').click()
+  await expect(comment).toHaveCount(0)
+  await expect(composerInput(window)).toHaveValue('')
 })

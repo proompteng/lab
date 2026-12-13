@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -67,7 +69,7 @@ func TestAppPreviewMCP(t *testing.T) {
 				t.Fatal("missing preview instructions")
 			}
 		case 2:
-			if len(result.Tools) != 1 || result.Tools[0].Name != "show_app" {
+			if len(result.Tools) != 2 || result.Tools[0].Name != "show_app" || result.Tools[1].Name != "inspect_app" {
 				t.Fatal("unexpected preview tools")
 			}
 		case 3:
@@ -126,5 +128,53 @@ func TestAppPreviewOnlyAnnouncesLocalHTML(t *testing.T) {
 	app.Close()
 	if _, err := showApp(args); err == nil {
 		t.Error("announced a stopped app")
+	}
+}
+
+func TestInspectRejectsNonLocalAndUnboundedInput(t *testing.T) {
+	for _, input := range []string{
+		`{"port":8080}`, `{"port":13337}`, `{"port":13338}`, `{"port":13339}`, `{"port":8443}`, `{"port":5173,"path":"//a.example/"}`,
+		`{"port":5173,"path":"/?token=abc"}`, `{"port":5173,"x":99}`, `{"port":5173,"x":1280,"y":200}`, `{"port":5173,"width":32768}`, `{"port":5173,"height":1}`,
+		`{"port":5173,"javascript":"doSomething()"}`, `{"port":5173,"scrollY":-1}`,
+	} {
+		if _, err := inspectApp(json.RawMessage(input)); err == nil || strings.Contains(err.Error(), "not responding") || strings.Contains(err.Error(), "browser") {
+			t.Errorf("expected request validation for %s, got %v", input, err)
+		}
+	}
+}
+
+func TestSnapshotOnlyUsesBoundedWorkspaceHTML(t *testing.T) {
+	root := t.TempDir()
+	content := []byte("<!doctype html><title>My app</title>")
+	hash := revisionForContent(content)
+	if err := os.WriteFile(filepath.Join(root, "build.html"), content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	key, err := persistPreview(root, 5173, "/workspace/build.html")
+	if err != nil || key != hash+"-5173" {
+		t.Fatalf("persist: %s %v", key, err)
+	}
+	registry := filepath.Join(root, ".tengri-previews")
+	manifest, err := os.ReadFile(filepath.Join(registry, key+".json"))
+	if err != nil || string(manifest) != fmt.Sprintf(`{"port":5173,"snapshot":"%s"}`, hash) {
+		t.Fatalf("registration: %q %v", manifest, err)
+	}
+	file, err := os.ReadFile(filepath.Join(registry, hash+".html"))
+	if err != nil || !bytes.Equal(content, file) {
+		t.Fatalf("snapshot: %q %v", file, err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "out.html"), filepath.Join(root, "escape.html")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/etc/secret.html", "/workspace/../outside.html", "/workspace/escape.html", "/workspace/.tengri/config.html", "/workspace/.env"} {
+		if _, err := persistPreview(root, 5173, path); err == nil {
+			t.Fatal("accepted invalid build: " + path)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "build.html"), []byte("SECRET_KEY=hidden"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistPreview(root, 5173, "/workspace/build.html"); err == nil {
+		t.Fatal("accepted non-HTML build")
 	}
 }

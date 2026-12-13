@@ -40,7 +40,7 @@ const MAX_WEBSOCKET_WRITE_BUFFER: usize = 16 << 20;
 const PREVIEW_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 const PREVIEW_COOKIE: &str = "__Host-tengri_preview";
-const NANOAGENT_AUTH_FAILURE_HEADER: &str = "x-tengri-nanoagent-auth-failure";
+pub(crate) const NANOAGENT_AUTH_FAILURE_HEADER: &str = "x-tengri-nanoagent-auth-failure";
 const PREVIEW_SESSION_LABEL_LENGTH: usize = 24;
 const PREVIEW_SESSION_MARKER: &str = "{session}";
 const TERMINAL_TICKET_PROTOCOL_PREFIX: &str = "tengri.ticket.";
@@ -686,6 +686,36 @@ async fn preview_host_proxy(
         }
     };
     let path = request.uri().path();
+    if let Some(name) = path.strip_prefix("/.tengri-previews/") {
+        let Some(hash) = name
+            .strip_suffix(".html")
+            .filter(|s| crate::guest::is_file_revision(s))
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if request.method() != Method::GET
+            || websocket.is_some()
+            || request.uri().query().is_some()
+            || crate::grpc::validate_preview_port(session.port.into()).is_err()
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        // ReadFile has its own Ofz decision. Guest RPC validates the revision
+        // against the received bytes before we match it against the URL here.
+        let path = crate::grpc::preview_apps::snapshot_file(hash);
+        let file = match guest.read_file(&path).await {
+            Ok(file) if file.revision == hash => file,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        if let Err(error) = access.require().await {
+            return status_response(error.code(), error.message());
+        }
+        return saved_preview(
+            &file.content,
+            &state.preview_origin.desktop_origin,
+            &state.preview_origin.origin(&session.id),
+        );
+    }
     if session.port == crate::guest::EDITOR_PORT
         && path == "/_tengri/editor-bridge"
         && request.uri().query() != Some(format!("session={}", session.id).as_str())
@@ -776,6 +806,25 @@ fn preview_request_audit_scope(method: &http::Method) -> crate::ofz::AuditScope 
 
 fn preview_bootstrap_document(desktop_origin: &str) -> axum::response::Response {
     preview_script_document(desktop_origin, "/_tengri/bootstrap.js", "Tengri Preview")
+}
+
+// Saved previews never proxy assets to the local development server. Only
+// the gateway bridge is external to the self-contained document.
+fn saved_preview(content: &[u8], desktop: &str, origin: &str) -> axum::response::Response {
+    let Some((body, _)) = inject_preview_script(content, "/_tengri/bridge.js") else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let policy = format!(
+        "default-src 'none'; script-src 'unsafe-inline' {origin}/_tengri/bridge.js; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors {desktop}"
+    );
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_SECURITY_POLICY, policy)
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn preview_script_document(
@@ -2372,6 +2421,34 @@ mod tests {
         assert!(!bridge.contains("postMessage({ channel, sessionId, ...message }, '*')"));
         assert!(!bridge.contains("restore-fragment"));
         assert!(!bridge.contains(PREVIEW_DESKTOP_ORIGIN_MARKER));
+    }
+
+    #[tokio::test]
+    async fn saved_previews_keep_the_bridge_but_require_a_self_contained_document() {
+        let response = saved_preview(
+            b"<!doctype html><html><head></head><body><script>render()</script></body></html>",
+            "https://desktop.example",
+            "https://app.example",
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("frame-ancestors https://desktop.example"));
+        assert!(policy.contains("default-src 'none'"));
+        assert!(policy.contains("https://app.example/_tengri/bridge.js"));
+        assert!(!policy.contains("'self'"));
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("data-tengri-preview-bridge")
+        );
+        assert_eq!(
+            saved_preview(&[255], "https://desktop.example", "https://app.example").status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 
     #[test]

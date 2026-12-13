@@ -1,7 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { appAddress, type AppPreviewTarget } from '@/lib/tengri/app-preview'
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
+import { appPreviewPort, type AppPreviewTarget } from '@/lib/tengri/app-preview'
+import { runTengriAction } from './client'
 
 type PreviewMode = 'closed' | 'chat' | 'split' | 'expanded'
 
@@ -21,7 +22,9 @@ export function useAppPreview() {
   }, [])
   const open = useCallback(
     (next: AppPreviewTarget) => {
-      if (!target || appAddress(next) !== appAddress(target)) change(next)
+      if (!target || target.port !== next.port || target.path !== next.path || target.fragment !== next.fragment)
+        change(next)
+      else if (target.registration !== next.registration) setTarget(next)
       setMode((previous) => (previous === 'expanded' ? previous : 'split'))
     },
     [target, change],
@@ -61,4 +64,109 @@ export function useAppPreview() {
     announce,
     open,
   }
+}
+
+type DiscoveryProps = {
+  active: boolean
+  agentId: string
+  registrationId: string
+  launch?: string
+  preview: ReturnType<typeof useAppPreview>
+  address: RefObject<HTMLInputElement | null>
+}
+
+// Keep app discovery independent from the signed preview lease. Do not start
+// an iframe (or interrupt typing) until the guest confirms a single HTML app.
+export function useAppDiscovery({ active, agentId, registrationId, launch, preview, address }: DiscoveryProps) {
+  const [apps, setApps] = useState<AppPreviewTarget[]>([])
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState(false)
+  const [request, setRequest] = useState(0)
+  const dismissed = useRef(false)
+  const seen = useRef({ launch: '', request: 0 })
+  const ready = useEffectEvent((found: AppPreviewTarget[]) => {
+    if (preview.target || preview.mode === 'chat' || dismissed.current) return
+    setApps(found)
+    if (address.current?.value) return
+    if (found.length === 1) preview.open(found[0])
+    else if (found.length > 1) preview.setMode('split')
+  })
+
+  useEffect(() => {
+    seen.current = { launch: '', request: 0 }
+    dismissed.current = false
+    setApps([])
+    setError('')
+    setRequest(0)
+  }, [registrationId, agentId])
+
+  const enabled = active && !preview.target && preview.mode !== 'chat'
+  useEffect(() => {
+    if (!enabled) return
+    const manual = request > seen.current.request && preview.visible
+    const starting = Boolean(launch && seen.current.launch !== launch)
+    if (starting) dismissed.current = false
+    if (dismissed.current || (!manual && !registrationId)) return
+    const controller = new AbortController()
+    let timer: number
+    const check = async (attempt: number) => {
+      setPending(true)
+      setError('')
+      try {
+        const result = await discover(agentId, registrationId, manual || starting, controller.signal)
+        if (controller.signal.aborted) return
+        if (starting && result.length === 0 && attempt < 3) {
+          timer = window.setTimeout(() => void check(attempt + 1), 800 * 2 ** attempt)
+          return
+        }
+        seen.current = { launch: launch || seen.current.launch, request }
+        setPending(false)
+        ready(result)
+      } catch {
+        if (controller.signal.aborted) return
+        setPending(false)
+        setError('Couldn’t check for running apps.')
+      }
+    }
+    timer = window.setTimeout(() => void check(0), starting ? 450 : 0)
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+      setPending(false)
+    }
+  }, [agentId, registrationId, launch, enabled, request, preview.visible])
+  return {
+    apps,
+    error,
+    pending,
+    search() {
+      dismissed.current = false
+      setRequest((value) => value + 1)
+    },
+    dismiss() {
+      dismissed.current = true
+    },
+    async registered(port: number, signal: AbortSignal) {
+      if (!registrationId) return
+      const targets = await discover(agentId, registrationId, false, signal)
+      return targets.find((target) => target.port === port)
+    },
+  }
+}
+
+async function discover(agentId: string, registrationId: string, includeDevServers: boolean, signal: AbortSignal) {
+  const result = await runTengriAction<{ ports: number[]; snapshot: string }>(
+    {
+      action: 'find-preview-apps',
+      agentId,
+      registrationId: registrationId || undefined,
+      includeDevServers,
+    },
+    signal,
+  )
+  const path =
+    result.ports.length === 1 && /^[0-9a-f]{64}$/.test(result.snapshot)
+      ? '/.tengri-previews/' + result.snapshot + '.html'
+      : '/'
+  return result.ports.filter(appPreviewPort).map((port) => ({ port, path, fragment: '' }))
 }

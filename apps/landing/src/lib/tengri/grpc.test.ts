@@ -576,6 +576,10 @@ beforeAll(async () => {
         truncated: true,
       })
     },
+    findPreviewApps(call: UnaryCall, callback: UnaryCallback) {
+      receivedRequest = call.request
+      callback(null, { ports: [5173], snapshot: 'a'.repeat(64) })
+    },
     issuePreviewSession(call: UnaryCall, callback: UnaryCallback) {
       receivedRequest = call.request
       callback(null, {
@@ -1461,6 +1465,16 @@ describe('Tengri gRPC BFF transport', () => {
     })
   })
 
+  test('looks up registered local previews without issuing a session', async () => {
+    const request = { agentId: 'agent-test', registrationId: 'thread-1', includeDevServers: false }
+    const apps = await client.findPreviewApps(
+      identity,
+      { action: 'find-preview-apps', ...request },
+      new AbortController().signal,
+    )
+    expect(receivedRequest).toEqual(request)
+    expect(apps).toEqual({ ports: [5173], snapshot: 'a'.repeat(64) })
+  })
   test('keeps the preview fragment separate from the guest proxy path', async () => {
     const request = {
       agentId: 'agent-test',
