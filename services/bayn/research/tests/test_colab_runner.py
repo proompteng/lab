@@ -1299,14 +1299,39 @@ def test_job_stale_file_stale_state_and_input_validation_rejection(tmp_path):
             )
         fake_m.assert_clean()
 
-    # 5. Upfront validation rejects bad inputs before touching Colab.
+    # 5. Upfront validation rejects bad inputs and insufficient lease headroom before touching Colab.
     fake_v = LocalRuntimeFakeColab()
     for kwargs, pattern in (
         ({"input_sha256": "bad"}, "input_sha256"),
         ({"input_sha256": input_sha, "run_id": "../bad"}, "run_id"),
         ({"input_sha256": input_sha, "outputs": ("../escape",)}, "outputs"),
         ({"input_sha256": input_sha, "max_run_seconds": 0}, "max_run_seconds"),
+        ({"input_sha256": input_sha, "max_run_seconds": 1800}, "max_run_seconds"),
+        ({"input_sha256": input_sha, "lease_minutes": 10, "max_run_seconds": 500}, "max_run_seconds"),
+        ({"input_sha256": input_sha, "lease_minutes": 1, "poll_interval_seconds": 15}, "insufficient headroom"),
+        ({"input_sha256": input_sha, "lease_minutes": 0}, "Colab lease"),
     ):
         with pytest.raises(ValueError, match=pattern):
             asyncio.run(run_job("print(1)", fake_v.call, **kwargs))
     assert fake_v.calls == []
+
+    # Default max_run_seconds scales below lease_minutes minus poll grace and lifecycle headroom.
+    s_lease = tmp_path / "s-lease-default"
+    fake_lease = LocalRuntimeFakeColab()
+    res_lease = asyncio.run(
+        run_job(
+            "print('ok')\n",
+            fake_lease.call,
+            input_sha256=input_sha,
+            run_id="lease_0001",
+            state_root=str(s_lease),
+            accelerator="T4",
+            lease_minutes=10,
+            poll_interval_seconds=0.02,
+            sleep=asyncio.sleep,
+        )
+    )
+    assert res_lease["exit_code"] == 0
+    launch_spec = json.loads((s_lease / "bayn-run-lease_0001" / "launch.json").read_text())
+    assert launch_spec["max_run_seconds"] == pytest.approx(295.0)
+    fake_lease.assert_clean()

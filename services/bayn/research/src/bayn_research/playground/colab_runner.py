@@ -67,7 +67,8 @@ def _shape_rank(shape: str) -> tuple[int, str]:
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 MAX_EXTRA_BYTES = 64 * 1024 * 1024
 MAX_PROGRAM_BYTES = 128 * 1024
-DEFAULT_JOB_TIMEOUT_SECONDS = 1800.0
+DEFAULT_JOB_TIMEOUT_SECONDS = 1200.0
+JOB_LEASE_HEADROOM_SECONDS = 300.0
 DEFAULT_POLL_INTERVAL_SECONDS = 15.0
 MAX_JOB_OUTPUT_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_HELPER_SESSIONS = 3
@@ -678,7 +679,7 @@ async def run_job(
     state_root: str = "/tmp",
     accelerator: str = "L4",
     lease_minutes: int = DEFAULT_LEASE_MINUTES,
-    max_run_seconds: float = DEFAULT_JOB_TIMEOUT_SECONDS,
+    max_run_seconds: float | None = None,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     max_helper_sessions: int = DEFAULT_MAX_HELPER_SESSIONS,
     wait_for_capacity_seconds: float = 0,
@@ -720,13 +721,8 @@ async def run_job(
     resolved_work = str(PurePosixPath(state_dir) / "work") if work_dir is None else str(PurePosixPath(work_dir))
     if resolved_work == state_dir:
         raise ValueError("work_dir must be distinct from the run state directory")
-    if (
-        isinstance(max_run_seconds, bool)
-        or not isinstance(max_run_seconds, int | float)
-        or not math.isfinite(max_run_seconds)
-        or not 0.1 <= float(max_run_seconds) <= MAX_LEASE_MINUTES * 60
-    ):
-        raise ValueError(f"max_run_seconds must be 0.1..{MAX_LEASE_MINUTES * 60}")
+    if type(lease_minutes) is not int or not 1 <= lease_minutes <= MAX_LEASE_MINUTES:
+        raise ValueError("Colab lease must be 1..60 minutes")
     if (
         isinstance(poll_interval_seconds, bool)
         or not isinstance(poll_interval_seconds, int | float)
@@ -734,10 +730,28 @@ async def run_job(
         or float(poll_interval_seconds) < 0.01
     ):
         raise ValueError("poll_interval_seconds must be >= 0.01")
+    poll_s = float(poll_interval_seconds)
+    poll_grace = min(60.0, max(5.0, poll_s * 2.0))
+    lease_seconds = lease_minutes * 60.0
+    max_allowed_run = lease_seconds - poll_grace - min(JOB_LEASE_HEADROOM_SECONDS, lease_seconds / 2.0)
+    if max_allowed_run < 0.1:
+        raise ValueError(
+            f"lease_minutes={lease_minutes} leaves insufficient headroom for poll_interval_seconds={poll_s}"
+        )
+    if max_run_seconds is None:
+        timeout_s = min(DEFAULT_JOB_TIMEOUT_SECONDS, max_allowed_run)
+    elif (
+        isinstance(max_run_seconds, bool)
+        or not isinstance(max_run_seconds, int | float)
+        or not math.isfinite(max_run_seconds)
+        or not 0.1 <= float(max_run_seconds) <= max_allowed_run
+    ):
+        raise ValueError(f"max_run_seconds must be 0.1..{max_allowed_run:.1f} for lease_minutes={lease_minutes}")
+    else:
+        timeout_s = float(max_run_seconds)
     if type(max_helper_sessions) is not int or not 1 <= max_helper_sessions <= 10:
         raise ValueError("max_helper_sessions must be 1..10")
 
-    timeout_s, poll_s = float(max_run_seconds), float(poll_interval_seconds)
     code_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
     spec_sha = _job_spec_sha256(rid, input_sha256, code_sha, outs, resolved_work)
     spec = {
@@ -859,7 +873,7 @@ async def run_job(
                     status = _parse_job_json(await _run_short(status_code))
                 break
 
-            deadline = timeout_s + min(60.0, max(5.0, poll_s * 2.0))
+            deadline = timeout_s + poll_grace
             polls, starting_polls = 0, 0
             while (state := status.get("state")) != "done":
                 if state == "corrupt":
