@@ -44,15 +44,26 @@ Chat, Finder, Code, Terminal, and the app preview share the guest home and `/wor
 ## Preview an app while Codex builds it
 
 Ask Codex to build or edit a web app. Once the development server serves HTML, Codex can open the app beside
-the conversation with `tengri_preview.show_app`. Its **Preview** link stays in the transcript. Only a successful
-tool result for the current thread opens the pane automatically. Restoring a saved conversation leaves its links
-available for you to open. URLs in ordinary messages and command output do not launch apps.
+the conversation with `tengri_preview.show_app`. The successful tool result also leaves a **Preview** link in the
+transcript. A recognized development server launch or an explicit **Preview** request checks ports 5173, 3000 and
+4173 in the signed-in workspace. A single confirmed HTML app opens automatically. Choose which app to open when
+there are several. URLs in ordinary messages and command output never launch apps.
+
+When a thread has a registered app, restoring the conversation checks just that app. If the server is offline and
+Codex saved a self-contained HTML build, the pane opens it as **Saved preview**. Use **Check live app** to reconnect.
+Saved builds stay private inside the workspace. They contain the UI and its bundled assets. API routes, external
+resources and live updates require the server. A historical link alone never launches a stale port.
 
 - To open a server yourself, choose **Preview** in the chat header, enter a port such as `5173` or a local HTTP
   address such as `localhost:5173/menu`, and press Enter. The port belongs to the workspace. The app stays private.
 - Drag the divider or focus it and use the arrow keys. Double-click it to reset the split. Choose **Desktop**,
   **Tablet**, or **Phone** to check a fixed viewport. Choose the same size again to fit the pane. A narrow window
   shows one pane at a time and uses a size menu.
+- Choose **Comment on preview**. Click an element or drag over any area. Use the arrow keys and Enter to
+  position a pin with the keyboard. Open **Selection details** to review the local route, viewport size, coordinates,
+  structural selector and label. Enter sends the comment, Shift+Enter inserts a line break and Escape cancels.
+  A separate chat draft stays intact. Comments can steer an active turn. Form values, query strings, fragments and
+  raw HTML stay out of this context.
 - Choose **Select element**, then click part of the app to attach it to your draft. Press Escape to cancel.
   Expand the attachment to review the CSS selector, local port and preview width, or remove it with **×**.
   Describe the change and send when ready. The selection includes no page text or form values.
@@ -62,6 +73,21 @@ available for you to open. URLs in ordinary messages and command output do not l
   connection renewals leave the idle timer unchanged.
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
   If the server stops, restart it in the workspace and choose **Retry preview**.
+
+### Use the right pane
+
+Click **+** to open a new tab alongside the preview. Search for a workspace file or enter a web address.
+Choose a result with the arrow keys and Enter. A local address opens in the private preview. A web address
+opens in the workspace's Chrome browser. Use its address bar and tabs as usual. The **…** menu opens the
+browser without entering a URL or checks for running apps again.
+
+- **Terminal** starts a shell in this workspace. Switching tabs keeps the session running.
+- **Side chat** starts a separate conversation with the same agent. Returning to the original tab preserves its draft.
+- **Page** edits a Markdown file. Preview it before saving to the workspace. Saving checks for changes on disk.
+- **Files** opens Finder in the pane with its own file tabs.
+
+Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the button beside
+the tabs. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
 
 ## Model and reasoning selection
 

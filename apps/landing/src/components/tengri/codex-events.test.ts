@@ -1353,6 +1353,20 @@ describe('guest app preview announcements', () => {
     expect(codexEventAppPreview(event)).toEqual(expected)
     expect(codexTranscriptFromThread(codexHistory([completedTurn('turn-1', [item])]))[0]?.appPreview).toEqual(expected)
   })
+  test('restores only bounded registration IDs for the announced port', () => {
+    const withId = (registration: string) =>
+      codexEventAppPreview({
+        ...event,
+        rawJson: codexParams({
+          threadId: 'thread-1',
+          item: { ...item, result: { ...item.result, structuredContent: { ...target, registration } } },
+        }),
+      })
+    const id = 'b'.repeat(64) + '-5173'
+    expect(withId(id)?.registration).toBe(id)
+    expect(withId('../secret')?.registration).toBeUndefined()
+    expect(withId('b'.repeat(64) + '-3000')?.registration).toBeUndefined()
+  })
   test('coalesces a started tool, its result and replay into one preview link', () => {
     const started = { ...event, kind: 'tool-call' as const, method: 'item/started', sequence: 1 }
     const completed = appendCodexEvent([started], { ...event, sequence: 2 })

@@ -103,7 +103,9 @@ export function useDesktopPreview({
         const params = { agentId, windowId, renewal: acknowledged && !interaction }
         if (!params.renewal) lastActivity = issuedAt
         const value = await runTengriAction<TengriPreviewSession>(
-          action === 'preview-session' ? { action, ...params, ...target } : { action, ...params },
+          action === 'preview-session'
+            ? { action, ...params, port: target.port, path: target.path, fragment: target.fragment }
+            : { action, ...params },
           controller.signal,
         )
         issued = value

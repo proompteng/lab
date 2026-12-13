@@ -44,6 +44,12 @@ class InventoryTests(unittest.TestCase):
                 "anotherServer.response(message,",
                 "browser MCP dispatch requires inventory review",
             ),
+            (
+                "browser_mcp.go",
+                "{computerTool()}",
+                "{computerTool(), previewTool()}",
+                "browser HTTP must expose only the computer tool",
+            ),
         ]:
             with self.subTest(filename=filename):
 
