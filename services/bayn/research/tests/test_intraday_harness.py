@@ -7,7 +7,7 @@ import json
 import math
 import sys
 import tempfile
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 
 import numpy as np
@@ -1031,6 +1031,97 @@ print("ok")
     assert result["stderr"] == "warn-line"
     assert result["outputs"] == {}
     fake3.assert_clean()
+
+
+def test_colab_explicit_t4_cli_to_transport_filtering_and_cleanup(tmp_path, monkeypatch, capsys):
+    def _spec(accelerator, shape="STANDARD", *, eligible=True):
+        return {
+            "eligible": eligible,
+            "key": {"variant": "VARIANT_GPU", "shape": f"SHAPE_{shape}", "accelerator": accelerator},
+        }
+
+    fake, script, inputs = _compact_colab_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: "Tesla T4" if i == 0 else "")
+    panel, panel_sha = inputs[0]
+
+    @asynccontextmanager
+    async def fake_bridge():
+        yield fake.call
+
+    monkeypatch.setattr("bayn_research.intraday.colab_intraday._bridge", fake_bridge)
+    monkeypatch.setitem(run_colab.__kwdefaults__, "sleep", fake.sleep)
+
+    # 1. CLI --accelerator T4 routes through run_colab -> run_workload with zero L4/A100 attempts and full cleanup.
+    out_cli = tmp_path / "cli_freeze.json"
+    cli_argv = [
+        "cli",
+        "run-colab",
+        str(script),
+        "--npz",
+        str(panel),
+        panel_sha,
+        "--accelerator",
+        "T4",
+        "--fetch",
+        "freeze.json",
+        str(out_cli),
+    ]
+    monkeypatch.setattr(sys, "argv", cli_argv)
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert fake.attempts == [("T4", "SHAPE_HIGHMEM"), ("T4", "SHAPE_STANDARD")]
+    assert fake.delays == [2.0]
+    assert sum(1 for c in fake.calls if c == "execute_code") == 2
+    assert result["accelerator"] == "T4" and result["device"] == "Tesla T4"
+    assert result["outputs"] == {"freeze.json": _sha(out_cli)}
+    assert result["runtimes_after_cleanup"] == []
+    fake.assert_clean()
+
+    # 2. Empty T4 offer (eligible A100/L4 and ineligible T4) fails closed with zero create_runtime calls.
+    empty = _Colab()
+
+    async def no_t4_transport(name, args):
+        if name == "list_runtime_specs":
+            empty.calls.append(name)
+            return {"runtimeSpecs": [_spec("A100", "HIGHMEM"), _spec("L4"), _spec("T4", eligible=False)]}
+        return await empty.call(name, args)
+
+    with pytest.raises(ColabFailure, match=r"colab_accelerator_unavailable: T4$"):
+        asyncio.run(run_colab(script, inputs, call=no_t4_transport, accelerator="T4", sleep=empty.sleep))
+    assert empty.attempts == []
+    assert empty.calls == ["list_runtimes", "list_runtime_specs"]
+
+    # 3. Rejected T4 create with eligible L4 never falls back to L4 and still reconciles/deletes an orphan runtime.
+    orphan = _Colab()
+
+    async def orphan_t4_transport(name, args):
+        if name == "list_runtime_specs":
+            orphan.calls.append(name)
+            return {"runtimeSpecs": [_spec("L4"), _spec("T4")]}
+        if name == "create_runtime":
+            orphan.calls.append(name)
+            spec = args["runtime"]["runtimeSpec"]
+            orphan.attempts.append((spec["accelerator"], spec["shape"]))
+            orphan.runtime = "runtimes/run-test-" + args["runtimeId"]
+            raise ColabFailure("FAILED_PRECONDITION")
+        return await orphan.call(name, args)
+
+    with pytest.raises(ColabFailure, match="FAILED_PRECONDITION"):
+        asyncio.run(run_colab(script, inputs, call=orphan_t4_transport, accelerator="T4", sleep=orphan.sleep))
+    assert orphan.attempts == [("T4", "SHAPE_STANDARD")]
+    assert orphan.runtime is None
+    assert orphan.calls == [
+        "list_runtimes",
+        "list_runtime_specs",
+        "create_runtime",
+        "list_runtimes",
+        "delete_runtime",
+        "list_runtimes",
+    ]
+
+    # 4. Unsupported accelerators fail locally before touching transport.
+    with pytest.raises(ValueError, match="L4, T4 or auto"):
+        asyncio.run(run_colab(script, inputs, call=empty.call, accelerator="A100", sleep=empty.sleep))
 
 
 def test_freeze_does_not_credit_selected_loser_with_another_arms_sharpe(tmp_path):
