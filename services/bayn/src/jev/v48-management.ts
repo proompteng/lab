@@ -178,7 +178,9 @@ export const manageV48Positions = (
         protection.clientOrderId === prior.clientOrderId &&
         protection.stopPriceMicros === prior.stopPriceMicros
       )
-        return exit === 'reduce_half' ? { ...ticket, action: 'reduce_half' as const } : { ...ticket, action: 'hold' as const }
+        return exit === 'reduce_half'
+          ? { ...ticket, action: 'reduce_half' as const }
+          : { ...ticket, action: 'hold' as const }
       return reconcile
     }
     if (protection.replaces !== null) return reconcile

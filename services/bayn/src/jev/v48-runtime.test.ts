@@ -614,9 +614,10 @@ test('runPreparedV48Cut fails closed before dispatch on noncausal clock', async 
   const noncausal = await Effect.runPromise(
     atCut(
       cut.source.observedAt,
-      runPreparedV48Cut(preparedLater, { change: notCalled, readOpen: notCalled }, () =>
-        Effect.sync(notCalled),
-      ).pipe(Effect.provideService(JevClient, { evaluate: notCalled }), Effect.result),
+      runPreparedV48Cut(preparedLater, { change: notCalled, readOpen: notCalled }, () => Effect.sync(notCalled)).pipe(
+        Effect.provideService(JevClient, { evaluate: notCalled }),
+        Effect.result,
+      ),
     ),
   )
   expect(Result.isFailure(noncausal)).toBe(true)
@@ -790,7 +791,9 @@ test('manageV48Positions prioritizes live stop breach and replacement lineage ov
       cut.source.observedAt,
     ),
   )
-  expect(duplicateReplacements.document.management).toEqual([{ slot: held.slot, symbol: held.symbol, action: 'reconcile' }])
+  expect(duplicateReplacements.document.management).toEqual([
+    { slot: held.slot, symbol: held.symbol, action: 'reconcile' },
+  ])
 
   // W8-2 position touching +2R (reduce_half) while live bid breaches active BE30 stop must flatten, not reduce_half.
   const openCut = v48Cut(6, 9)
@@ -825,7 +828,14 @@ test('manageV48Positions prioritizes live stop breach and replacement lineage ov
       ? { open: 100, high: 101.1, low: 99.9, close: 100.1, vwap: 100.2, volume: 1000 }
       : { open: 100, high: 100.1, low: 99.9, close: 100, vwap: 100, volume: 1000 },
   )
-  const tape = { session: openCut.source.calendar.date, minutes: 210 as const, previousClose: {}, one: { TSLA: oneBars }, core: {}, sectors: {} }
+  const tape = {
+    session: openCut.source.calendar.date,
+    minutes: 210 as const,
+    previousClose: {},
+    one: { TSLA: oneBars },
+    core: {},
+    sectors: {},
+  }
   const w82Held = {
     session: openCut.source.calendar.date,
     slot: 11,
@@ -835,7 +845,12 @@ test('manageV48Positions prioritizes live stop breach and replacement lineage ov
     filledAt: stamp(openCut.source.calendar.regularOpenAt, 6, 2),
     fullyFilled: true,
     exitPending: false,
-    protection: { brokerOrderId: 'stop-new', clientOrderId: 'client-be30', stopPriceMicros: '100000000', replaces: 'stop-orig' },
+    protection: {
+      brokerOrderId: 'stop-new',
+      clientOrderId: 'client-be30',
+      stopPriceMicros: '100000000',
+      replaces: 'stop-orig',
+    },
     weightBps: 500,
     hedgeWeightBps: 0,
   }
@@ -849,13 +864,33 @@ test('manageV48Positions prioritizes live stop breach and replacement lineage ov
   const prior = [{ slot: 11, brokerOrderId: 'stop-orig', clientOrderId: 'client-be30', stopPriceMicros: '100000000' }]
   const breachedQuotes = new Map([['TSLA', { ...baseQuote, symbol: 'TSLA', bid_price: 99.9, ask_price: 99.92 }]])
   expect(
-    manageV48Positions(w82Book, tape, [w82Candidate], breachedQuotes, openMs, 6, openCut.source.observedAt, prior, true),
+    manageV48Positions(
+      w82Book,
+      tape,
+      [w82Candidate],
+      breachedQuotes,
+      openMs,
+      6,
+      openCut.source.observedAt,
+      prior,
+      true,
+    ),
   ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'flatten', closeHedge: false }])
 
   const healthyQuotes = new Map([['TSLA', { ...baseQuote, symbol: 'TSLA', bid_price: 101.0, ask_price: 101.02 }]])
   const unconfirmedBook = {
     ...w82Book,
-    held: [{ ...w82Held, protection: { brokerOrderId: 'stop-orig', clientOrderId: 'client-1', stopPriceMicros: '99500000', replaces: null } }],
+    held: [
+      {
+        ...w82Held,
+        protection: {
+          brokerOrderId: 'stop-orig',
+          clientOrderId: 'client-1',
+          stopPriceMicros: '99500000',
+          replaces: null,
+        },
+      },
+    ],
   }
   expect(
     manageV48Positions(
