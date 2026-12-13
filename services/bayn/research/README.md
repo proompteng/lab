@@ -128,6 +128,14 @@ and more than ten concurrent positions. Use this model only where orders cross i
 Charge separate external fees and operating costs in the strategy study. The study must also verify decision
 timestamps, capacity reserved for working orders and watches, price availability and missed fills.
 
+Use `quotes.TopOfBook.from_quotes(timestamp_ns, bid_price, ask_price, bid_size, ask_size, shares_per_unit=...)`
+for causal as-of full-size top-of-book matching across proposal, control, and latency sweeps. All timestamps are
+nonnegative `int64` exchange nanoseconds, prices are integer units, and `shares_per_unit` / `max_age_ns` are
+caller-supplied with no time or ticker defaults. `book.match(target_ns, signed_shares, max_age_ns=..., limit_price=...)`
+routes `+` buys to the ask and `-` sells to the bid, marks conflicting same-timestamp rows `AMBIGUOUS` regardless
+of row order, never rewinds past stale/ambiguous/invalid books, and sets unsupported `price` entries to `-1` so
+unfiltered arrays fail closed in `fills.evaluate_fills`.
+
 1. Load Dev with `dataset.load_dataset(path, sha256, device="cuda")`. Check each deterministic signal with
    `gates.verify_signal_causality(signal_fn, panel)` on a small panel or pass explicit `cuts=[(day, bar), ...]`.
 2. Pass every ordered Dev specification and corresponding evaluation to
