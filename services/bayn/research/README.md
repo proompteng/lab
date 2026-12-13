@@ -140,11 +140,11 @@ strictly after `after_ns` up to and including `deadline_ns`, skipping ambiguous,
 reporting elapsed `quote_ns - after_ns` in `age_ns`, and returning `MatchStatus.MISSING` with `-1` price/timestamps and
 `0` depth when unfilled.
 
-Use `history.trailing_history_windows(source_dates, decision_dates, window=..., lag=..., source_eras=..., decision_eras=..., eligible=..., calendar_dates=...)`
-to align scored decisions to exact source calendar dates without hard-coded row offsets or cross-era leakage. It
-returns safe `int64` `indices` (`0` on holes, never `-1`), `bool` `valid` masks, and exact `decision_index` positions
-for the trailing scheduled sessions `[t - lag - window + 1 .. t - lag]`, resetting at every contiguous era boundary
-and preserving missing or ineligible sessions as uncompacted holes.
+Use `history.trailing_history_windows(source_dates, decision_dates, window=..., lag=..., eligible=..., era_reset=...)`
+to align scored `YYYY-MM-DD` decision dates onto an ordered unique `source_dates` calendar (`Panel.dates`) without
+hard-coded row offsets or cross-era leakage. It returns safe `int64` `indices` (`0` on holes, never `-1`), `bool`
+`valid` masks, and exact `decision_index` positions for trailing scheduled sessions `[t - lag - window + 1 .. t - lag]`,
+resetting at every `era_reset` boundary and leaving pre-era or ineligible sessions as uncompacted holes.
 
 1. Load Dev with `dataset.load_dataset(path, sha256, device="cuda")`. Check each deterministic signal with
    `gates.verify_signal_causality(signal_fn, panel)` on a small panel or pass explicit `cuts=[(day, bar), ...]`.
