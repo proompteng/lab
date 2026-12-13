@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib'
 import { describe, expect, test } from 'bun:test'
 
 import * as Undici from '@effect/platform-node/Undici'
@@ -1487,6 +1488,82 @@ describe('Alpaca paper reads', () => {
       ])
     })
   }
+
+  test('nested history negotiates gzip without changing order facts, hashes or quota evidence', async () => {
+    const body = [orderResponse]
+    const query = { status: OrderCollection.All, limit: 500 }
+    const accept: Array<string | undefined> = []
+    const client = HttpClient.make((request) => {
+      accept.push(request.headers['accept-encoding'])
+      return Effect.succeed(
+        accept.length === 1
+          ? HttpClientResponse.fromWeb(
+              request,
+              new Response(gzipSync(JSON.stringify(body)), {
+                headers: { ...responseHeaders, 'content-encoding': 'GZip' },
+              }),
+            )
+          : jsonResponse(request, body),
+      )
+    })
+    const [compressed, plain] = await Effect.runPromise(
+      withClient(client, (read) =>
+        Effect.all([read.orders(query), read.orders(query), read.orders({ status: OrderCollection.Open, limit: 1 })]),
+      ).pipe(Effect.provide(TestClock.layer())),
+    )
+    expect(accept).toEqual(['gzip', 'gzip', undefined])
+    expect(compressed).toEqual(plain)
+    expect(compressed.evidence.contentHash).toBe(Result.getOrThrow(canonicalHashV1Result(body)))
+    expect(compressed.evidence.rateLimit?.remaining).toBe('199')
+  })
+
+  test.each([
+    ['truncated', () => gzipSync('[]').subarray(0, -4)],
+    ['oversized', () => gzipSync(' '.repeat(4 * 1024 * 1024) + '[]')],
+    ['invalid JSON', () => gzipSync('private-broker-value')],
+  ] as const)('fails closed on %s gzip order history without retry or payload disclosure', async (_, encode) => {
+    let attempts = 0
+    const client = HttpClient.make((request) => {
+      attempts++
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(encode(), {
+            headers: { ...responseHeaders, 'content-encoding': 'gzip' },
+          }),
+        ),
+      )
+    })
+    const failure = await Effect.runPromise(
+      Effect.flip(withClient(client, (read) => read.orders({ status: OrderCollection.All, limit: 500 }))),
+    )
+    expect(failure).toMatchObject({
+      kind: BrokerReadErrorKind.InvalidResponse,
+      retryable: false,
+      status: 200,
+      requestId: 'req-123',
+    })
+    expect(JSON.stringify(failure)).not.toContain('private-broker-value')
+    expect(attempts).toBe(1)
+  })
+
+  test('a compressed order history error retains its rate-limit classification', async () => {
+    const client = HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(gzipSync(JSON.stringify({ code: 42910000, message: 'rate limit exceeded' })), {
+            status: 429,
+            headers: { ...responseHeaders, 'content-encoding': 'gzip', 'x-ratelimit-remaining': '0' },
+          }),
+        ),
+      ),
+    )
+    const failure = await Effect.runPromise(
+      Effect.flip(withClient(client, (read) => read.orders({ status: OrderCollection.All, limit: 500 }))),
+    )
+    expect(failure).toMatchObject({ kind: BrokerReadErrorKind.RateLimited, status: 429, requestId: 'req-123' })
+  })
 
   test('reads order collections and deterministic order lookups with GET only', async () => {
     const requests: Array<{ method: string; url: URL }> = []
