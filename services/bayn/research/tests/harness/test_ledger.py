@@ -56,6 +56,16 @@ def test_historical_seed_ids_pins_and_unknowns(tmp_path):
     assert "Item 2.02" in sec.hypothesis
     assert sec.holdout_metrics == {"5bp": {"sharpe": 0.119}, "10bp": {"sharpe": -0.088}}
     assert sec.status == "NO_PROMOTION"
+    for exp_id in (
+        "BAYN-W14-3R-LPS-FLOW-CUDA-20261213",
+        "BAYN-W16-1R-ETF-INTRADAY-CUDA-20261213",
+        "BAYN-W17-5-BLACKWELL-SEMIVAR-EOD-GK-20261213",
+        "BAYN-W17-3-PASSIVE-EXECUTION-20261213",
+    ):
+        assert entries[exp_id].status == "NO_PROMOTION"
+    assert not entries["BAYN-W16-1R-ETF-INTRADAY-CUDA-20261213"].holdout_metrics
+    assert not entries["BAYN-W17-5-BLACKWELL-SEMIVAR-EOD-GK-20261213"].holdout_metrics
+    assert not entries["BAYN-W17-3-PASSIVE-EXECUTION-20261213"].holdout_metrics
 
 
 @pytest.mark.parametrize(
