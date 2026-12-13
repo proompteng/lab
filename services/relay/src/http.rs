@@ -140,6 +140,11 @@ impl Connector for Http {
     fn id(&self) -> &str {
         &self.id
     }
+    fn result_recovery(&self, operation: &str) -> Option<crate::registered::ResultRecoveryPolicy> {
+        self.operations
+            .get(operation)
+            .and_then(|(registered, _, _)| registered.result_recovery())
+    }
     fn provider(&self) -> Option<crate::credentials::Provider<'_>> {
         self.authentication.provider(&self.endpoint)
     }
