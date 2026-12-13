@@ -95,6 +95,22 @@ class ReadinessTest(unittest.TestCase):
         self.first = 1
         self.assertTrue(proxy.ready()[0])
 
+    def test_input_specific_precision_failure_blocks_readiness(self):
+        def upstream(method, path, body=None, headers=None):
+            if (method, path) == ("GET", "/api/ps"):
+                return io.BytesIO(json.dumps({"models": [
+                    {"name": proxy.embedding_model, "size_vram": 10}
+                ]}).encode())
+            inputs = json.loads(body)["input"]
+            first = 0 if "import" in inputs else 1
+            return io.BytesIO(json.dumps({"data": [
+                {"embedding": make_vector(proxy.embedding_dimension, first)}
+            ]}).encode())
+
+        with patch.object(proxy, "upstream_request", upstream):
+            self.assertFalse(proxy.ready()[0])
+            self.assertFalse(proxy.is_validated())
+
     def test_concurrent_invalid_response_during_warmup_residency_blocks_stale_ready(
         self,
     ):
