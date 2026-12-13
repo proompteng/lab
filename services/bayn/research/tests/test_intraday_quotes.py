@@ -542,3 +542,275 @@ def test_randomized_parity_explicit_kwargs_fills_and_colab(tmp_path):
     assert ev_after.total_round_trips == 1 and ev_after.net_returns[2].tolist() == pytest.approx(
         ev.net_returns[2].tolist()
     )
+
+
+def _assert_matches_contract(res, expected, m: int) -> None:
+    assert res.status.shape == (m,) and res.status.dtype == np.uint8
+    for arr in (res.price, res.quote_ns, res.age_ns, res.available_shares):
+        assert arr.shape == (m,) and arr.dtype == np.int64
+    assert _as_tuples(res) == expected
+    assert res.matched.tolist() == [row[0] == MatchStatus.MATCHED for row in expected]
+
+
+def test_match_first_after_small_batch_oracle_and_adversarial_scans():
+    rng = np.random.default_rng(2026121302)
+
+    # Randomized slow-oracle parity across small-batch sizes, threshold boundary (63/64/65),
+    # timestamp collisions (identical + conflicting ambiguous), invalid quotes, duplicate after_ns,
+    # mixed directions, repeated/distinct depths, and scalar/vector varied deadlines.
+    for trial in range(60):
+        n = int(rng.integers(1, 140))
+        m = (1, 2, 3, 5, 12, 32, 63, 64, 65)[trial % 9]
+        ts = EPOCH_NS + rng.integers(0, max(1, n // 2 + 8), size=n, dtype=np.int64)
+        bp = rng.choice([-1, 0, 999, 1000, 1001, 1002], size=n).astype(np.int64)
+        ap = rng.choice([-1, 0, 999, 1000, 1001, 1002], size=n).astype(np.int64)
+        bs = rng.choice([-1, 0, 1, 2, 5, 10, 25], size=n).astype(np.int64)
+        a_s = rng.choice([-1, 0, 1, 2, 5, 10, 25], size=n).astype(np.int64)
+        scale = int(rng.choice([1, 10, 100])) if trial % 2 == 0 else rng.choice([1, 10, 100], size=n).astype(np.int64)
+        book = TopOfBook.from_quotes(ts, bp, ap, bs, a_s, shares_per_unit=scale)
+
+        # Include duplicate after_ns, exact quote timestamps, pre-book and post-book times.
+        base_pool = np.concatenate([ts, np.array([EPOCH_NS - 5, int(ts.max()) + 5], dtype=np.int64)])
+        after = rng.choice(base_pool, size=m).astype(np.int64)
+        if m >= 4 and trial % 2 == 0:
+            after[1] = after[0]
+            after[2] = after[0]
+
+        if trial % 3 == 0:
+            qty = rng.choice([-500, -100, 100, 500], size=m).astype(np.int64)
+        elif trial % 3 == 1:
+            qty = np.full(m, 100 if trial % 2 == 0 else -100, dtype=np.int64)
+        else:
+            signs = rng.choice([-1, 1], size=m).astype(np.int64)
+            qty = signs * rng.integers(1, 3000, size=m, dtype=np.int64)
+
+        dead_mode = trial % 4
+        if dead_mode == 0:
+            dead: int | np.int64 | np.uint64 | np.ndarray = int(EPOCH_NS + rng.integers(0, max(5, n // 2 + 12)))
+        elif dead_mode == 1:
+            dead = np.int64(int(ts.max()) + int(rng.integers(-4, 5)))
+        elif dead_mode == 2:
+            dead = np.uint64(int(ts.max()))
+        else:
+            dead = after + rng.integers(-3, max(8, n // 2 + 10), size=m, dtype=np.int64)
+            dead = np.maximum(dead, 0)
+
+        after_in: np.ndarray = after.copy()
+        qty_in: np.ndarray = qty.copy()
+        after_in.setflags(write=False)
+        qty_in.setflags(write=False)
+        if isinstance(dead, np.ndarray):
+            dead.setflags(write=False)
+
+        got = book.match_first_after(after_in, qty_in, deadline_ns=dead)
+        scales = [scale] * n if isinstance(scale, int) else scale.tolist()
+        dead_list = [int(dead)] * m if not isinstance(dead, np.ndarray) else dead.tolist()
+        rows = list(zip(ts.tolist(), bp.tolist(), ap.tolist(), bs.tolist(), a_s.tolist(), scales, strict=True))
+        ref = _reference_match_first_after(rows, list(zip(after.tolist(), qty.tolist(), dead_list, strict=True)))
+        _assert_matches_contract(got, ref, m)
+
+    # Adversarial near-full scans across short prefix (16), contiguous mask budget, and vectorized fallback.
+    n_adv = 9500
+    adv_ts = EPOCH_NS + np.arange(n_adv, dtype=np.int64) * 10
+    adv_bp = np.full(n_adv, 10_000, dtype=np.int64)
+    adv_ap = np.full(n_adv, 10_002, dtype=np.int64)
+    adv_bs = np.full(n_adv, 5, dtype=np.int64)
+    adv_as = np.full(n_adv, 5, dtype=np.int64)
+    # Place sparse invalid/ambiguous spikes and deep liquidity at exact boundary offsets.
+    adv_ap[10:20] = 10_000  # locked stretch across prefix boundary (16)
+    adv_as[5], adv_bs[5] = 50, 50  # hits inside prefix
+    adv_as[15], adv_bs[15] = 100, 100  # locked -> must skip
+    adv_as[25], adv_bs[25] = 100, 100  # overwritten by ambiguous collision below
+    adv_as[1040], adv_bs[1040] = 200, 200  # mid-book hit past prefix
+    adv_as[9499], adv_bs[9499] = 500, 500  # near-full scan hit at final tick
+    # Inject an ambiguous collision at tick 25's timestamp + 5 (between ticks)
+    adv_ts_all = np.concatenate([adv_ts, np.array([EPOCH_NS + 250, EPOCH_NS + 250], dtype=np.int64)])
+    adv_bp_all = np.concatenate([adv_bp, np.array([10_000, 10_000], dtype=np.int64)])
+    adv_ap_all = np.concatenate([adv_ap, np.array([10_002, 10_003], dtype=np.int64)])  # makes tick 25 ambiguous!
+    adv_bs_all = np.concatenate([adv_bs, np.array([100, 100], dtype=np.int64)])
+    adv_as_all = np.concatenate([adv_as, np.array([100, 100], dtype=np.int64)])
+    adv_as_all[30] = 100
+    adv_bs_all[30] = 100  # actual first valid 100-share tick after ambiguous tick 25
+    adv_book = TopOfBook.from_quotes(adv_ts_all, adv_bp_all, adv_ap_all, adv_bs_all, adv_as_all, shares_per_unit=1)
+    adv_rows = list(
+        zip(
+            adv_ts_all.tolist(),
+            adv_bp_all.tolist(),
+            adv_ap_all.tolist(),
+            adv_bs_all.tolist(),
+            adv_as_all.tolist(),
+            [1] * adv_ts_all.size,
+            strict=True,
+        )
+    )
+
+    # 1) Repeated quantities (<=8 unique) with unsorted after_ns and non-monotonic varied deadlines.
+    rep_after = np.array(
+        [
+            EPOCH_NS + 200,
+            EPOCH_NS - 1,
+            EPOCH_NS + 50,
+            EPOCH_NS + 10_390,
+            EPOCH_NS + 100,
+            EPOCH_NS - 1,
+            EPOCH_NS + 240,
+            EPOCH_NS + 94_980,
+            EPOCH_NS + 94_990,
+            EPOCH_NS + 10_000,
+            EPOCH_NS + 10_000,
+            EPOCH_NS + 200,
+        ],
+        dtype=np.int64,
+    )
+    rep_qty = np.array([500, 500, 500, 500, 100, 100, 100, -500, -500, -200, -501, -500], dtype=np.int64)
+    rep_dead = np.array(
+        [
+            EPOCH_NS + 94_990,
+            EPOCH_NS + 50_000,  # tighter deadline than later query!
+            EPOCH_NS + 94_980,  # misses 9499 by 1 tick
+            EPOCH_NS + 94_990,
+            EPOCH_NS + 300,  # exact tie at tick 30
+            EPOCH_NS + 290,  # misses tick 30 (tick 25 is ambiguous!)
+            EPOCH_NS + 300,
+            EPOCH_NS + 94_990,
+            EPOCH_NS + 94_990,  # after == deadline -> empty
+            EPOCH_NS + 10_400,  # exact tie at tick 1040
+            EPOCH_NS + 94_990,  # unfilled depth
+            EPOCH_NS + 94_990,
+        ],
+        dtype=np.int64,
+    )
+    rep_ref = _reference_match_first_after(
+        adv_rows, list(zip(rep_after.tolist(), rep_qty.tolist(), rep_dead.tolist(), strict=True))
+    )
+    _assert_matches_contract(adv_book.match_first_after(rep_after, rep_qty, deadline_ns=rep_dead), rep_ref, 12)
+    # Scalar session-close deadline on same adversarial repeated queries
+    rep_scalar_dead = int(adv_ts[-1])
+    rep_scalar_ref = _reference_match_first_after(
+        adv_rows, list(zip(rep_after.tolist(), rep_qty.tolist(), [rep_scalar_dead] * 12, strict=True))
+    )
+    _assert_matches_contract(
+        adv_book.match_first_after(rep_after, rep_qty, deadline_ns=rep_scalar_dead), rep_scalar_ref, 12
+    )
+
+    # 2) Many distinct signed quantities (>8, total m=48 <= 64) on >65,536-tick total work exercising
+    #    vectorized fallback with mixed early hits, deep hits, unfilled rows, duplicates, and varied deadlines.
+    dist_qty = np.array(
+        [
+            *[50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 501, 600],
+            *[-50, -100, -150, -200, -250, -300, -350, -400, -450, -500, -501, -600],
+            *[50, 100, 200, 500, 500, 200, 100, 50, -50, -100, -200, -500],
+            *[201, 202, 203, 204, 205, 206, -201, -202, -203, -204, -205, -206],
+        ],
+        dtype=np.int64,
+    )
+    dist_after = np.concatenate(
+        [
+            np.full(24, EPOCH_NS - 1, dtype=np.int64),
+            np.array(
+                [
+                    EPOCH_NS + 40,
+                    EPOCH_NS + 240,
+                    EPOCH_NS + 10_300,
+                    EPOCH_NS + 10_500,
+                    EPOCH_NS + 20_000,
+                    EPOCH_NS + 10_400,
+                    EPOCH_NS + 300,
+                    EPOCH_NS + 50,
+                    EPOCH_NS + 40,
+                    EPOCH_NS + 240,
+                    EPOCH_NS + 10_300,
+                    EPOCH_NS + 50_000,
+                ],
+                dtype=np.int64,
+            ),
+            EPOCH_NS + np.arange(12, dtype=np.int64) * 500,
+        ]
+    )
+    dist_dead = np.full(48, EPOCH_NS + 94_990, dtype=np.int64)
+    dist_dead[2::7] = EPOCH_NS + 10_390  # tighter deadlines mixed in
+    dist_dead[5::9] = EPOCH_NS + 290
+    dist_ref = _reference_match_first_after(
+        adv_rows, list(zip(dist_after.tolist(), dist_qty.tolist(), dist_dead.tolist(), strict=True))
+    )
+    _assert_matches_contract(adv_book.match_first_after(dist_after, dist_qty, deadline_ns=dist_dead), dist_ref, 48)
+    perm = rng.permutation(48)
+    _assert_matches_contract(
+        adv_book.match_first_after(dist_after[perm], dist_qty[perm], deadline_ns=dist_dead[perm]),
+        [dist_ref[int(i)] for i in perm],
+        48,
+    )
+
+
+def test_match_first_after_large_validation_strided_and_nonnative_book():
+    book = TopOfBook.from_quotes(
+        [EPOCH_NS, EPOCH_NS + 10, EPOCH_NS + 20, EPOCH_NS + 30],
+        [100, 101, 102, 103],
+        [102, 103, 104, 105],
+        [5, 10, 15, 20],
+        [5, 10, 15, 20],
+        shares_per_unit=1,
+    )
+
+    # Large batch (>64) validation parity: reject negative after_ns, zero/INT64_MIN shares, negative/overflow dead.
+    m_big = 70
+    good_after = np.full(m_big, EPOCH_NS, dtype=np.int64)
+    good_qty = np.full(m_big, 10, dtype=np.int64)
+    good_dead = np.full(m_big, EPOCH_NS + 30, dtype=np.int64)
+
+    bad_after = good_after.copy()
+    bad_after[-1] = -1
+    with pytest.raises(ValueError, match="nonnegative"):
+        book.match_first_after(bad_after, good_qty, deadline_ns=EPOCH_NS + 30)
+
+    bad_zero = good_qty.copy()
+    bad_zero[-1] = 0
+    with pytest.raises(ValueError, match="nonzero"):
+        book.match_first_after(good_after, bad_zero, deadline_ns=EPOCH_NS + 30)
+
+    bad_min = good_qty.copy()
+    bad_min[35] = INT64_MIN
+    with pytest.raises(ValueError, match="int64"):
+        book.match_first_after(good_after, bad_min, deadline_ns=EPOCH_NS + 30)
+
+    bad_dead = good_dead.copy()
+    bad_dead[40] = -1
+    with pytest.raises(ValueError, match="entries >= 0"):
+        book.match_first_after(good_after, good_qty, deadline_ns=bad_dead)
+
+    for bad_scalar_dead in (np.int64(-1), 2**63, np.uint64(2**63), True):
+        with pytest.raises(ValueError):
+            book.match_first_after([EPOCH_NS], [5], deadline_ns=bad_scalar_dead)
+
+    # Valid np.int64/np.uint64 scalar deadlines, non-contiguous strided read-only slices, and -INT64_MAX qty.
+    raw_after = np.array([EPOCH_NS, 999, EPOCH_NS + 10, 999], dtype=np.int64)
+    raw_qty = np.array([10, 999, -15, 999], dtype=np.int64)
+    raw_dead = np.array([EPOCH_NS + 30, 999, EPOCH_NS + 20, 999], dtype=np.int64)
+    strided_after, strided_qty, strided_dead = raw_after[::2], raw_qty[::2], raw_dead[::2]
+    for arr in (raw_after, raw_qty, raw_dead):
+        arr.setflags(write=False)
+    expected = [
+        (MatchStatus.MATCHED, 103, EPOCH_NS + 10, 10, 10),
+        (MatchStatus.MATCHED, 102, EPOCH_NS + 20, 10, 15),
+    ]
+    _assert_matches_contract(book.match_first_after(strided_after, strided_qty, deadline_ns=strided_dead), expected, 2)
+    _assert_matches_contract(
+        book.match_first_after(strided_after, strided_qty, deadline_ns=np.int64(EPOCH_NS + 30)), expected, 2
+    )
+    _assert_matches_contract(
+        book.match_first_after(strided_after, strided_qty, deadline_ns=np.uint64(INT64_MAX)), expected, 2
+    )
+
+    # Manually constructed non-native big-endian book falls back safely to vectorized matcher.
+    be_book = TopOfBook(
+        timestamp_ns=book.timestamp_ns.astype(">i8"),
+        bid_price=book.bid_price.astype(">i8"),
+        ask_price=book.ask_price.astype(">i8"),
+        bid_shares=book.bid_shares.astype(">i8"),
+        ask_shares=book.ask_shares.astype(">i8"),
+        ambiguous=book.ambiguous.copy(),
+        valid=book.valid.copy(),
+    )
+    _assert_matches_contract(
+        be_book.match_first_after(strided_after, strided_qty, deadline_ns=EPOCH_NS + 30), expected, 2
+    )
