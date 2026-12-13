@@ -1,19 +1,24 @@
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from bayn_research.experiments.store import SELECT_RESEARCH_EXPERIMENTS_SQL
 from bayn_research.harness.catalog import CATALOG
 from bayn_research.harness.ledger import (
     SEED,
     ExperimentRecord,
     append_record,
     load_ledger,
+    main,
     query_prior_falsifications,
+    query_prior_outcomes,
 )
 
 
@@ -353,3 +358,302 @@ def test_development_rejection_exports_the_measurements_without_a_holdout():
     assert evidence["dev_metrics"] == rejection.dev_metrics
     assert evidence["failure_modes"] == ["spread"]
     assert evidence["family"] == rejection.family
+
+
+class _RegistryConn:
+    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+        self.rows = rows
+        self.sql: list[str] = []
+
+    def cursor(self) -> "_RegistryConn":
+        return self
+
+    def execute(self, sql: str, params: Any = None) -> None:
+        assert sql == SELECT_RESEARCH_EXPERIMENTS_SQL and params is None
+        self.sql.append(sql)
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self.rows)
+
+    def __enter__(self) -> "_RegistryConn":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def _pg_row(
+    exp_id: str,
+    verdict: str = "NO_PROMOTION",
+    *,
+    hypothesis: str = "Synthetic registry hypothesis.",
+    sha: str = "1" * 64,
+    notes: str | None = "Synthetic holdout note.",
+) -> tuple[Any, ...]:
+    return (
+        exp_id,
+        "2026-12-13",
+        "e" * 40,
+        "synthetic-cpu",
+        hypothesis,
+        ["SPY", "QQQ"],
+        0.4,
+        0.2,
+        {"5bp": {"sharpe": 1.2 if verdict == "PROMOTED" else -0.2}},
+        0.01,
+        -0.01,
+        verdict,
+        sha,
+        notes,
+    )
+
+
+def test_offline_mode_stays_independent_and_supports_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("BAYN_RESEARCH_DATABASE_URL", "postgresql://offline-must-not-connect/bayn")
+    monkeypatch.setattr(
+        "bayn_research.experiments.store.load_experiments",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("offline query touched store")),
+    )
+    path = tmp_path / "ledger.jsonl"
+    append_record(record(experiment_id="OVERLAY-OFFLINE", status="NO_PROMOTION"), path)
+
+    offline = query_prior_falsifications(path=path)
+    assert len(offline) == 47
+    assert [r.experiment_id for r in offline] == sorted(r.experiment_id for r in offline)
+    assert [r.experiment_id for r in query_prior_falsifications(text="Form 144", path=path)] == [
+        "BAYN-W21-FORM144-FLOW-20261213"
+    ]
+
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from bayn_research.harness.ledger import main; "
+                "main(['--ledger', sys.argv[1], '--text', 'Item 2.02']); "
+                "assert 'psycopg' not in sys.modules and 'bayn_research.experiments.store' not in sys.modules"
+            ),
+            str(path),
+        ],
+        env={**os.environ, "BAYN_RESEARCH_DATABASE_URL": "postgresql://offline-must-not-connect/bayn"},
+        text=True,
+    )
+    assert json.loads(output)["experiment_id"] == "ALPHA-15"
+
+
+@pytest.mark.parametrize(
+    ("exp_id", "local_status", "pg_verdict", "expected"),
+    [
+        (
+            "SYNTH-SAME",
+            "NO_PROMOTION",
+            "NO_PROMOTION",
+            [("harness_overlay", "NO_PROMOTION", None), ("public.research_experiments", "NO_PROMOTION", None)],
+        ),
+        (
+            "SYNTH-FALSIFIED",
+            "FALSIFIED",
+            "NO_PROMOTION",
+            [
+                ("harness_overlay", "FALSIFIED", {"public.research_experiments": "NO_PROMOTION"}),
+                ("public.research_experiments", "NO_PROMOTION", {"harness_overlay": "FALSIFIED"}),
+            ],
+        ),
+        (
+            "SYNTH-LOCAL-NEG-PG-PROM",
+            "NO_PROMOTION",
+            "PROMOTED",
+            [("harness_overlay", "NO_PROMOTION", {"public.research_experiments": "PROMOTED"})],
+        ),
+        (
+            "SYNTH-LOCAL-PROM-PG-NEG",
+            "PROMOTED",
+            "NO_PROMOTION",
+            [("public.research_experiments", "NO_PROMOTION", {"harness_overlay": "PROMOTED"})],
+        ),
+        (
+            "SYNTH-LOCAL-CAND-PG-NEG",
+            "CANDIDATE",
+            "NO_PROMOTION",
+            [("public.research_experiments", "NO_PROMOTION", {"harness_overlay": "CANDIDATE"})],
+        ),
+        ("SYNTH-BOTH-PROM", "PROMOTED", "PROMOTED", []),
+        ("SYNTH-PG-NEG", None, "NO_PROMOTION", [("public.research_experiments", "NO_PROMOTION", None)]),
+        ("SYNTH-PG-PROM", None, "PROMOTED", []),
+    ],
+)
+def test_registry_duplicate_and_differing_verdict_behavior(tmp_path, exp_id, local_status, pg_verdict, expected):
+    path = tmp_path / "ledger.jsonl"
+    if local_status is not None:
+        append_record(
+            record(
+                experiment_id=exp_id,
+                status=local_status,
+                s3_artifacts={
+                    "s3://agents-artifacts/bayn-research/test/2.json": "9" * 64,
+                    "s3://agents-artifacts/bayn-research/test/1.json": "2" * 64,
+                },
+            ),
+            path,
+        )
+    pg_rows = [_pg_row(exp_id, pg_verdict, sha="3" * 64)]
+    hits = [
+        r
+        for r in query_prior_outcomes(
+            text=exp_id, path=path, include_registry=True, registry_connection=_RegistryConn(pg_rows)
+        )
+        if r["experiment_id"] == exp_id
+    ]
+    assert [(h["source"], h["outcome"], h.get("other_source_outcomes")) for h in hits] == expected
+    for hit in hits:
+        expected_digests = ["2" * 64, "9" * 64] if hit["source"] == "harness_overlay" else ["3" * 64]
+        assert hit["evidence_digests"] == expected_digests
+
+
+def test_registry_seed_provenance_ordering_text_and_errors(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "ledger.jsonl"
+    pg_rows = [
+        _pg_row("ALPHA-15", "NO_PROMOTION", hypothesis="PG ALPHA-15 receipt.", sha="a0" * 32),
+        _pg_row("BAYN-W6A-COMPOSER-20261212", "NO_PROMOTION", hypothesis="PG W6A note.", sha="b1" * 32),
+        _pg_row("SYNTH-NEW", "NO_PROMOTION", hypothesis="Unique needle alpha.", sha="c2" * 32, notes="Spread miss."),
+    ]
+    fwd = query_prior_outcomes(path=path, include_registry=True, registry_connection=_RegistryConn(pg_rows))
+    rev = query_prior_outcomes(
+        path=path, include_registry=True, registry_connection=_RegistryConn(list(reversed(pg_rows)))
+    )
+    assert fwd == rev and len(fwd) == 46 + 3
+    assert [(r["source"], r["outcome"]) for r in fwd if r["experiment_id"] == "ALPHA-15"] == [
+        ("harness_seed", "NO_PROMOTION"),
+        ("public.research_experiments", "NO_PROMOTION"),
+    ]
+    w6a = [r for r in fwd if r["experiment_id"] == "BAYN-W6A-COMPOSER-20261212"]
+    assert w6a == [
+        {
+            "source": "public.research_experiments",
+            "experiment_id": "BAYN-W6A-COMPOSER-20261212",
+            "outcome": "NO_PROMOTION",
+            "hypothesis": "PG W6A note.",
+            "evidence_digests": ["b1" * 32],
+            "other_source_outcomes": {"harness_seed": "REPLICATED"},
+        }
+    ]
+    w19 = next(r for r in fwd if r["experiment_id"] == "BAYN-W19-PAIRED-DEVELOPMENT-SCREEN-20261213")
+    assert w19["source"] == "harness_seed" and len(w19["evidence_digests"]) == 7
+
+    # Narrow text search across notes still preserves cross-source differing outcomes.
+    assert [
+        (r["experiment_id"], r["source"])
+        for r in query_prior_outcomes(
+            text="Spread miss", path=path, include_registry=True, registry_connection=_RegistryConn(pg_rows)
+        )
+    ] == [("SYNTH-NEW", "public.research_experiments")]
+    assert [
+        (r["experiment_id"], r.get("other_source_outcomes"))
+        for r in query_prior_outcomes(
+            text="PG W6A note", path=path, include_registry=True, registry_connection=_RegistryConn(pg_rows)
+        )
+    ] == [("BAYN-W6A-COMPOSER-20261212", {"harness_seed": "REPLICATED"})]
+    assert len(query_prior_outcomes(path=path, include_registry=True, registry_connection=_RegistryConn([]))) == 46
+
+    # Duplicate registry rows: identical deduplicates, conflicting raises; conflicting overlay fails before registry.
+    dup = _pg_row("SYNTH-DUP", "NO_PROMOTION", sha="d3" * 32)
+    assert (
+        len(
+            query_prior_outcomes(
+                text="SYNTH-DUP", path=path, include_registry=True, registry_connection=_RegistryConn([dup, dup])
+            )
+        )
+        == 1
+    )
+    with pytest.raises(ValueError, match=r"conflicting experiment ID in public\.research_experiments: SYNTH-DUP"):
+        query_prior_outcomes(
+            path=path,
+            include_registry=True,
+            registry_connection=_RegistryConn([dup, _pg_row("SYNTH-DUP", "PROMOTED", sha="d3" * 32)]),
+        )
+
+    bad_overlay = tmp_path / "conflict.jsonl"
+    bad_overlay.write_bytes(record(experiment_id="ALPHA-15", status="FALSIFIED").model_dump_json().encode() + b"\n")
+    untouched = _RegistryConn(pg_rows)
+    with pytest.raises(ValueError, match="conflicting experiment ID: ALPHA-15"):
+        query_prior_outcomes(path=bad_overlay, include_registry=True, registry_connection=untouched)
+    assert untouched.sql == []
+
+    # Missing BAYN_RESEARCH_DATABASE_URL propagates cleanly with zero partial CLI output.
+    monkeypatch.delenv("BAYN_RESEARCH_DATABASE_URL", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        main(["--ledger", str(path), "--include-registry"])
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "BAYN_RESEARCH_DATABASE_URL" in captured.err
+
+    # CLI --include-registry emits compact canonical JSONL and propagates loader errors without omission.
+    from bayn_research.experiments.store import load_experiments
+
+    loaded_pg = load_experiments(connection=_RegistryConn(pg_rows))
+    monkeypatch.setattr("bayn_research.experiments.store.load_experiments", lambda **_kw: loaded_pg)
+    main(["--ledger", str(path), "--include-registry", "--text", "Unique needle"])
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {
+            "evidence_digests": ["c2" * 32],
+            "experiment_id": "SYNTH-NEW",
+            "hypothesis": "Unique needle alpha.",
+            "outcome": "NO_PROMOTION",
+            "source": "public.research_experiments",
+        }
+    ]
+    from psycopg import OperationalError
+
+    monkeypatch.setattr(
+        "bayn_research.experiments.store.load_experiments",
+        lambda **_kw: (_ for _ in ()).throw(OperationalError("synthetic-internal-detail")),
+    )
+    with pytest.raises(RuntimeError, match="registry query failed") as db_err:
+        query_prior_outcomes(path=path, include_registry=True)
+    assert "synthetic-internal-detail" not in str(db_err.value)
+    assert db_err.value.__cause__ is None and db_err.value.__suppress_context__
+
+    with pytest.raises(SystemExit) as cli_err:
+        main(["--ledger", str(path), "--include-registry"])
+    assert cli_err.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "registry query failed" in captured.err
+    assert "synthetic-internal-detail" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("argv", "exit_code"),
+    [
+        (["--include-registry", "--family", "drift"], 2),
+        (["--include-registry", "--tag", "sec"], 2),
+        (["--include-registry", "--family", "drift", "--tag", "sec"], 2),
+        (["--database-url", "postgresql://example/bayn"], 2),
+        (["--include-registry", "--text", "   "], 1),
+        (["--text", ""], 1),
+    ],
+)
+def test_registry_rejects_incompatible_filters_and_invalid_cli_args(tmp_path, monkeypatch, capsys, argv, exit_code):
+    monkeypatch.setattr(
+        "bayn_research.experiments.store.load_experiments",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("invalid args must fail before querying registry")),
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["--ledger", str(tmp_path / "ledger.jsonl"), *argv])
+    assert exc.value.code == exit_code
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"family": "drift", "include_registry": True},
+        {"tags": ("sec",), "include_registry": True},
+        {"text": "   ", "include_registry": True},
+        {"include_registry": False, "registry_connection": _RegistryConn([])},
+        {"tags": "sec"},
+    ],
+)
+def test_query_prior_outcomes_rejects_invalid_arguments(tmp_path, kwargs):
+    with pytest.raises(ValueError):
+        query_prior_outcomes(path=tmp_path / "ledger.jsonl", **kwargs)
