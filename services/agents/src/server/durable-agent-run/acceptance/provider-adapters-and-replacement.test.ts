@@ -121,10 +121,10 @@ describe('durable AgentRun acceptance: two provider adapters and replacement run
       const jobName = `${runName}-job`
       const jobBeforeDispatch = kubeFixture.getObject('job', jobName)
       expect(readNested(jobBeforeDispatch, ['spec', 'suspend'])).toBe(true)
-      expect(readNested(jobBeforeDispatch, ['spec', 'backoffLimit'])).toBe(1)
+      expect(readNested(jobBeforeDispatch, ['spec', 'backoffLimit'])).toBe(0)
       expect(readNested(jobBeforeDispatch, ['spec', 'podReplacementPolicy'])).toBe('Failed')
       expect(readNested(jobBeforeDispatch, ['spec', 'podFailurePolicy', 'rules'])).toEqual([
-        { action: 'Count', onPodConditions: [{ type: 'DisruptionTarget', status: 'True' }] },
+        { action: 'FailJob', onPodConditions: [{ type: 'DisruptionTarget', status: 'True' }] },
         { action: 'FailJob', onExitCodes: { operator: 'NotIn', values: [0] } },
       ])
 

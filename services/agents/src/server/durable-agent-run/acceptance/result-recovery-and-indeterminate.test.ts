@@ -590,10 +590,33 @@ describe('durable AgentRun acceptance: result recovery, indeterminate outcomes, 
     await kubeFixture.kube.delete('job', 'indeterminate-job-loss-job', ACCEPTANCE_NAMESPACE)
     await kubeFixture.reconcileRun(controller, 'indeterminate-job-loss')
 
-    // Controller settles Failed (JobMissing) — never guesses Succeeded and never launches a duplicate Job!
-    const settled = kubeFixture.getObject('agentrun', 'indeterminate-job-loss')!
-    expect(readNested(settled, ['status', 'phase'])).toBe('Failed')
-    expect(readNested(settled, ['status', 'reason'])).toBe('JobMissing')
+    // Controller defers missing durable Job to recovery orchestration (RecoveryPending) without duplicating Jobs,
+    // and Restate reconcileExecution pauses honestly in NeedsReconciliation when no resumable checkpoint exists.
+    const pending = kubeFixture.getObject('agentrun', 'indeterminate-job-loss')!
+    expect(readNested(pending, ['status', 'phase'])).toBe('Running')
+    const pendingConditions = (readNested(pending, ['status', 'conditions']) as Record<string, unknown>[]) ?? []
+    expect(pendingConditions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'RecoveryPending',
+          status: 'True',
+          reason: 'JobMissing',
+        }),
+      ]),
+    )
+    expect(kubeFixture.effects.jobCreates).toBe(1)
+
+    expect(
+      await reconcileExecution(
+        kubeFixture.kube,
+        [ACCEPTANCE_NAMESPACE],
+        { namespace: ACCEPTANCE_NAMESPACE, name: 'indeterminate-job-loss', uid: runUid },
+        invocationId,
+      ),
+    ).toEqual({ kind: 'NeedsReconciliation', reason: 'NoCommittedCheckpoint' })
+    const paused = kubeFixture.getObject('agentrun', 'indeterminate-job-loss')!
+    expect(readNested(paused, ['status', 'phase'])).toBe('NeedsReconciliation')
+    expect(readNested(paused, ['status', 'reason'])).toBe('NoCommittedCheckpoint')
     expect(kubeFixture.effects.jobCreates).toBe(1)
 
     // Conversely, if status.runner WAS preserved before the Job disappeared, controller deterministically recovers it!
