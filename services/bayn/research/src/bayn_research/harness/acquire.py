@@ -189,16 +189,30 @@ def acquire(
 ) -> list[Artifact]:
     """Resume a private acquisition by exact request and schedule. Do not roll missing observations forward."""
     batches = tuple(batches)
-    if not RUN_ID.fullmatch(run_id) or not 1 <= workers <= 8 or not batches:
+    if not RUN_ID.fullmatch(run_id) or type(workers) is not int or not 1 <= workers <= 8 or not batches:
         raise ValueError("expected a run ID, batches and 1..8 workers")
+    # A resumed plan may have been serialized or repartitioned. Check every window
+    # against the exchange, including short closes, before dispatching any workers.
+    for batch in batches:
+        if (
+            not 1 <= len(batch.symbols) <= MAX_SYMBOLS
+            or not batch.sessions
+            or sum(s.max_bars for s in batch.sessions) * len(batch.symbols) > LIMIT
+        ):
+            raise ValueError("empty or oversized SIP batch")
+        expected = plan_batches(
+            batch.symbols,
+            batch.sessions[0].date,
+            batch.sessions[-1].date,
+            minutes=batch.minutes,
+            opening_minutes=max(s.max_bars for s in batch.sessions) * batch.minutes,
+            adjustment=batch.adjustment,
+        )
+        if tuple(expected) != (batch,):
+            raise ValueError("batch does not follow the XNYS schedule")
     s3 = _storage.client()
 
     def run(batch: Batch) -> Artifact:
-        if (
-            not 1 <= len(batch.symbols) <= MAX_SYMBOLS
-            or sum(s.max_bars for s in batch.sessions) * len(batch.symbols) > LIMIT
-        ):
-            raise ValueError("oversized SIP batch")
         plan = {"request": batch.request(), "sessions": [asdict(s) for s in batch.sessions]}
         key = f"bayn-research/acquisition/{run_id}/{hashlib.sha256(canonical(plan)).hexdigest()}.json"
         try:

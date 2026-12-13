@@ -65,6 +65,11 @@ def test_no_relabel_or_use_data_as_freeze(entry, device):
 
 
 def test_bad_receipts_never_open_dataset(s3, reads):
+    missing = Artifact("s3://agents-artifacts/bayn-research-results/absent/freeze.json", "a" * 64)
+    with pytest.raises(PermissionError):
+        load_dataset(A, freeze_receipt=missing, device="cpu")
+    assert reads == [missing.key]
+    reads.clear()
     receipt = freeze(A)
     with pytest.raises(PermissionError):
         load_dataset(B, freeze_receipt=receipt)
@@ -86,9 +91,10 @@ def test_bad_receipts_never_open_dataset(s3, reads):
         with pytest.raises(PermissionError):
             load_dataset(A, freeze_receipt=replace(receipt, sha256=hashlib.sha256(forged).hexdigest()))
     obj["Body"] = raw
-    obj["LastModified"] = datetime.now(UTC) + timedelta(hours=1)
-    with pytest.raises(PermissionError):
-        load_dataset(A, freeze_receipt=receipt)
+    for modified in (datetime.now(UTC) + timedelta(hours=1), datetime.now(UTC) - timedelta(days=1), None):
+        obj["LastModified"] = modified
+        with pytest.raises(PermissionError):
+            load_dataset(A, freeze_receipt=receipt)
     assert set(reads) == {receipt.key}
 
 

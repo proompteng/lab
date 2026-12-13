@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import numpy as np
+from botocore.exceptions import ClientError
 
 from bayn_research.intraday import dataset
 
@@ -176,7 +177,10 @@ def _freeze_bytes(
         or not SHA256.fullmatch(family_sha256)
         or not SHA256.fullmatch(dev_result_sha256)
         or not holdouts
-        or any(not _BY_URI[uri].sealed or digest != _BY_URI[uri].sha256 for uri, digest in holdouts.items())
+        or any(
+            uri not in _BY_URI or not _BY_URI[uri].sealed or digest != _BY_URI[uri].sha256
+            for uri, digest in holdouts.items()
+        )
     ):
         raise ValueError("invalid freeze decision or holdout bindings")
     raw = canonical(
@@ -246,7 +250,7 @@ def _authorize(entry: Entry, receipt: Artifact | None) -> None:
             or frozen.replace(microsecond=0) > modified
         ):
             raise ValueError("unbound or late freeze")
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (ClientError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise PermissionError("invalid S3 freeze readback") from exc
 
 

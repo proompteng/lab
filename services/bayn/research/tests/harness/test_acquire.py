@@ -125,6 +125,15 @@ def test_reject_invalid_batches_and_readbacks(s3):
     (plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02")
     with pytest.raises(ValueError, match="oversized"):
         acquire("r", [replace(plan, symbols=tuple(f"S{i}" for i in range(13)))], lambda _: pytest.fail("over budget"))
+    short, regular = plan.sessions
+    for sessions in [
+        (replace(short, max_bars=78), regular),
+        (short, replace(regular, start=short.start)),
+        (short, replace(regular, date="2024-12-01")),
+    ]:
+        invalid = replace(plan, sessions=sessions)
+        with pytest.raises(ValueError, match="XNYS"):
+            acquire("r", [plan, invalid], lambda _: pytest.fail("must validate all batches before fetching"))
     for page in [
         {"bars": {"SPY": [bar("2024-11-29T14:31:00Z")]}},
         {"bars": {"SPY": [bar("2024-11-29T14:30:00Z")] * 2}},
