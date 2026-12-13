@@ -1520,7 +1520,14 @@ export const submitJobRun = async (
     !hasVolumeMountAtPath([...volumeMounts, ...configVolumeMounts], packageCache)
   ) {
     const name = makeName(runName, 'package-cache')
-    volumes.push({ name, spec: { emptyDir: { sizeLimit: '8Gi' } } })
+    // GPU wheel extraction can stall etcd on a shared system disk. Keep the cache bounded
+    // and charge it to the runner only when the Pod has the large GPU memory budget.
+    const memoryBacked =
+      usesStandardLabRunner &&
+      usesNvidiaGpu &&
+      resourceQuantityBytes(resources.requests?.memory) >= 16 * GIB_BYTES &&
+      memoryLimitBytes >= 64 * GIB_BYTES
+    volumes.push({ name, spec: { emptyDir: memoryBacked ? tmpfs(8) : { sizeLimit: '8Gi' } } })
     volumeMounts.push({ name, mountPath: packageCache })
     cacheEnv.push(
       { name: 'UV_CACHE_DIR', value: `${packageCache}/uv` },
