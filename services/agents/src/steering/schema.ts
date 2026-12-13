@@ -3,6 +3,8 @@ import { z } from 'zod'
 export const STEERING_MESSAGE_MAX_BYTES = 16 * 1024
 export const STEERING_AUDIENCE = 'agents-steering'
 export const STEERING_TOKEN_PATH = '/var/run/secrets/agents-steering/token'
+export const STEERING_WORKSPACE_UID_HEADER = 'x-agent-run-workspace-uid'
+export const STEERING_ATTEMPT_GENERATION_HEADER = 'x-agent-run-attempt-generation'
 
 export const steeringModeSchema = z.enum(['steer', 'interrupt', 'pause', 'resume'])
 export const steeringReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'])
@@ -82,6 +84,8 @@ export const steeringRunSchema = z.object({
           name: z.string().optional(),
           namespace: z.string().optional(),
           uid: z.string().optional(),
+          workspaceUid: z.string().optional(),
+          attemptGeneration: z.number().int().min(1).optional(),
         })
         .optional(),
     })

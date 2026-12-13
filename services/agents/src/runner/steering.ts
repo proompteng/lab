@@ -6,6 +6,8 @@ import { createActor } from 'xstate'
 import {
   type AgentRunSteeringDirective,
   type SteeringAck,
+  STEERING_ATTEMPT_GENERATION_HEADER,
+  STEERING_WORKSPACE_UID_HEADER,
   agentRunSteeringDirectiveSchema,
   steeringDirectivesSchema,
   steeringPath,
@@ -40,6 +42,8 @@ export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTranspo
     AGENT_RUN_NAME: name,
     AGENT_RUN_NAMESPACE: namespace,
     AGENT_RUN_UID: uid,
+    AGENTS_DURABLE_WORKSPACE_UID: workspaceUid,
+    AGENTS_DURABLE_ATTEMPT_GENERATION: attemptGeneration,
   } = env
   if (!base || !tokenPath || !name || !namespace || !uid) return undefined
   const request = async (path: string, signal: AbortSignal, body?: SteeringAck) => {
@@ -48,7 +52,13 @@ export const createSteeringTransport = (env: NodeJS.ProcessEnv): SteeringTranspo
     const token = (await readFile(tokenPath, { encoding: 'utf8', signal: deadline })).trim()
     const response = await fetch(new URL(path, base), {
       method: body ? 'POST' : 'GET',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-agent-run-uid': uid },
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'x-agent-run-uid': uid,
+        ...(workspaceUid?.trim() ? { [STEERING_WORKSPACE_UID_HEADER]: workspaceUid.trim() } : {}),
+        ...(attemptGeneration?.trim() ? { [STEERING_ATTEMPT_GENERATION_HEADER]: attemptGeneration.trim() } : {}),
+      },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: deadline,
       redirect: 'error',
