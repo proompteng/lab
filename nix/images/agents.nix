@@ -299,7 +299,7 @@ let
 
   depsHash = {
     x86_64-linux = "sha256-Jat2pjadiRJouGDqiILhGApJIcs5HLqpRqqu0840+IU=";
-    aarch64-linux = "sha256-7HG4VP/rO4TgaxtDqO64Ip9BSdYvBeYiM6xZzwjL88c=";
+    aarch64-linux = "sha256-SoQ2TEctR4yop5hc9gHBe7j8vp+tNhKNeA4KIfoFfCc=";
   };
 
   installFilters = [
