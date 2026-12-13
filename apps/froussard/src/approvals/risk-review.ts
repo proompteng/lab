@@ -98,6 +98,7 @@ export const makeRiskReviewer = (
         if (!target) return { status: 'skipped' }
         const cached = await ctx.get('receipt')
         if (cached?.policy === policy && sameTarget(target, cached.target)) return { status: 'reviewed', ...cached }
+        if (cached !== null) ctx.clear('receipt')
         const report = await assess(ctx, github, endpoint, command, target)
         const commentId = await ctx.run(
           'Publish advisory GitHub comment',

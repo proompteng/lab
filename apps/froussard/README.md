@@ -81,7 +81,9 @@ confirmed defect type. The worker never publishes model-generated prose.
 
 Restate journals the comparison for replay. The cache records the latest
 completed comment ID (and preserves pre-cutover review receipts) along with its
-base, head, counts, model and policy. Bump the policy in
+base, head, counts, model and policy, and clears any prior receipt on a cache
+miss before publishing so incomplete or unacknowledged updates cannot leave a
+stale comment on a force-push back to an earlier head. Bump the policy in
 `src/approvals/risk-review.ts` when changing the review rules.
 The worker runs up to three model requests concurrently, with a 60-second
 timeout per request and two attempts per review step. It packs whole files

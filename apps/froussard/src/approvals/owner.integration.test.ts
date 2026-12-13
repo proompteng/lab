@@ -435,8 +435,8 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     github.state.path = 'docs/project.md'
     github.state.thumbsUp = false
     expect((await review()).body).toMatchObject({ status: 'reviewed', risk: 'low' })
-    expect(github.state.feedback[0]).toContain('File paths checked only (1 file); diff not reviewed.')
-    expect(github.state.feedback[0]).not.toMatch(/Low risk|No issues found|I checked/)
+    expect(github.state.feedback[0]).toContain('Checked file paths only (1 file).')
+    expect(github.state.feedback[0]).not.toMatch(/Low risk|No issues found|I checked|Flamingo|;/)
     expect((await call(command())).body).toMatchObject({ status: 'NOT_READY' })
     github.state.thumbsUp = true
     expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
@@ -454,8 +454,12 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
       expect(incomplete.body).toMatchObject({ status: 'unavailable', reason })
       const commentId = (incomplete.body as { commentId?: number }).commentId
       expect(github.state.assessments).toEqual(reason === 'comparison' ? [] : ['correctness', 'correctness'])
-      expect(github.state.feedback[0]).toContain('Review incomplete:')
-      expect(github.state.feedback[0]).not.toContain('No issues found')
+      expect(github.state.feedback[0]).toContain(
+        reason === 'comparison'
+          ? 'Review incomplete. Full diff unavailable.'
+          : 'Review incomplete. Automated review unavailable.',
+      )
+      expect(github.state.feedback[0]).not.toMatch(/No issues found|Flamingo|;/)
       expect((await call(command())).body).toMatchObject({ status: 'APPROVED' })
       github.state.patch = patch
       github.state.model = async () => ({ risk: 'medium', findings: [] })
@@ -468,6 +472,43 @@ describe.skipIf(!enabled)('real Restate approval ownership', () => {
     },
     120_000,
   )
+
+  it('invalidates the cached receipt across A -> incomplete B -> force-push A so the single comment is repaired', async () => {
+    const headA = github.state.head
+    const headB = 'b'.repeat(40)
+    const patch = github.state.patch
+
+    const first = await review()
+    expect(first.body).toMatchObject({ status: 'reviewed', findings: 0 })
+    const commentId = (first.body as { commentId?: number }).commentId
+    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0, commentId })
+    expect(github.state.compareCount).toBe(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(0)
+
+    github.state.head = headB
+    github.state.patch = ''
+    expect((await review()).body).toMatchObject({ status: 'unavailable', reason: 'comparison', commentId })
+    expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(1)
+    expect(github.state.feedback[0]).toContain(headB)
+    expect(github.state.feedback[0]).toContain('Review incomplete. Full diff unavailable.')
+
+    github.state.head = headA
+    github.state.patch = patch
+    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0, commentId })
+    expect(github.state.feedback).toHaveLength(1)
+    expect(github.state.feedbackPosts).toBe(1)
+    expect(github.state.feedbackEdits).toBe(2)
+    expect(github.state.feedback[0]).toContain(headA)
+    expect(github.state.feedback[0]).toContain('No issues found in 1 file.')
+    expect(github.state.compareCount).toBe(3)
+
+    expect((await review()).body).toMatchObject({ status: 'reviewed', findings: 0, commentId })
+    expect(github.state.compareCount).toBe(3)
+    expect(github.state.feedbackEdits).toBe(2)
+  }, 120_000)
 
   it('reassesses a changed base without invalidating an approval on the same head', async () => {
     const first = await review()

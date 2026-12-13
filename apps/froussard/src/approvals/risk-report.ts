@@ -38,8 +38,8 @@ export const reviewRevision = (target: ReviewTarget) =>
 export const reviewBody = (target: ReviewTarget, report: RiskReport) => {
   const header = [reviewMarker, reviewRevision(target)]
   if (report.status === 'unavailable') {
-    const reason = report.reason === 'comparison' ? 'full diff unavailable.' : 'Flamingo did not complete the review.'
-    return [...header, `Review incomplete: ${reason}`].join('\n')
+    const reason = report.reason === 'comparison' ? 'Full diff unavailable.' : 'Automated review unavailable.'
+    return [...header, `Review incomplete. ${reason}`].join('\n')
   }
 
   const { reviewers, noTextDiff, findings } = report
@@ -49,7 +49,7 @@ export const reviewBody = (target: ReviewTarget, report: RiskReport) => {
   const issues = new Set(findings.map((f) => `- \`${displayPath(f.path)}:${f.line}\` ${concerns[f.kind]}`))
   const lines = [...header]
   if (!reviewers.length || reviewedFiles <= 0) {
-    lines.push(`File paths checked only (${files}); diff not reviewed.`)
+    lines.push(`Checked file paths only (${files}).`)
   } else if (issues.size) {
     lines.push(`${issues.size} ${issues.size === 1 ? 'issue' : 'issues'} found in ${scope}.`, '', ...issues)
   } else {

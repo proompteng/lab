@@ -75,28 +75,29 @@ describe('advisory PR comment', () => {
     expect(reviewBody(target, report)).toBe(`${reviewMarker}\n${reviewRevision(target)}\nNo issues found in 1 file.`)
   })
 
-  it('gives terse factual text without false all-clears when a review is incomplete', () => {
+  it('gives terse factual text without false all-clears, provider names, or semicolons when a review is incomplete', () => {
     const comparison = reviewBody(target, { status: 'unavailable', reason: 'comparison' })
     const inference = reviewBody(target, { status: 'unavailable', reason: 'inference' })
-    expect(comparison).toBe(`${reviewMarker}\n${reviewRevision(target)}\nReview incomplete: full diff unavailable.`)
+    expect(comparison).toBe(`${reviewMarker}\n${reviewRevision(target)}\nReview incomplete. Full diff unavailable.`)
     expect(inference).toBe(
-      `${reviewMarker}\n${reviewRevision(target)}\nReview incomplete: Flamingo did not complete the review.`,
+      `${reviewMarker}\n${reviewRevision(target)}\nReview incomplete. Automated review unavailable.`,
     )
-    expect(visibleBody(comparison)).not.toMatch(/No issues found|I couldn't|risk/i)
-    expect(visibleBody(inference)).not.toMatch(/No issues found|I couldn't|risk/i)
+    expect(visibleBody(comparison)).not.toMatch(/No issues found|I couldn't|Flamingo|risk|;/i)
+    expect(visibleBody(inference)).not.toMatch(/No issues found|I couldn't|Flamingo|risk|;/i)
   })
 
-  it('lists findings with count and deduplicated path:line bullets without risk alarms', () => {
+  it('lists findings with count and concise bullets, deduplicating exact matches without hiding distinct issues', () => {
     const issue = { kind: 'duplicate-effect', path: 'src/jobs.ts', line: 11 } as const
     const text = reviewBody(
       { ...target, changedFiles: 14 },
       {
         ...report,
         risk: 'high',
-        reviewers: ['correctness', 'reliability'],
+        reviewers: ['correctness', 'reliability', 'adversarial'],
         findings: [
           { ...issue, reviewer: 'correctness' },
           { ...issue, reviewer: 'reliability' },
+          { reviewer: 'reliability', kind: 'lost-update', path: 'src/jobs.ts', line: 11 },
           { reviewer: 'adversarial', kind: 'access-control', path: 'src/auth.ts', line: 42 },
         ],
       },
@@ -105,21 +106,20 @@ describe('advisory PR comment', () => {
       [
         reviewMarker,
         reviewRevision({ ...target, changedFiles: 14 }),
-        '2 issues found in 14 files.',
+        '3 issues found in 14 files.',
         '',
         '- `src/jobs.ts:11` A retry may run this twice.',
+        '- `src/jobs.ts:11` A concurrent write may overwrite this change.',
         "- `src/auth.ts:42` Check the caller's permissions.",
       ].join('\n'),
     )
-    expect(text).not.toMatch(/High risk|Critical risk|I found/i)
+    expect(visibleBody(text)).not.toMatch(/High risk|Critical risk|I found|;/i)
   })
 
-  it('reports paths-only and missing diffs accurately without false all-clears', () => {
+  it('reports paths-only and missing diffs plainly without false all-clears or semicolons', () => {
     const docsOnly = reviewBody(target, { ...report, risk: 'low', reviewers: [], noTextDiff: [] })
-    expect(docsOnly).toBe(
-      `${reviewMarker}\n${reviewRevision(target)}\nFile paths checked only (1 file); diff not reviewed.`,
-    )
-    expect(docsOnly).not.toMatch(/No issues found|Low risk|I checked/i)
+    expect(docsOnly).toBe(`${reviewMarker}\n${reviewRevision(target)}\nChecked file paths only (1 file).`)
+    expect(visibleBody(docsOnly)).not.toMatch(/No issues found|Low risk|I checked|Flamingo|;/i)
 
     const binaryOnly = reviewBody(
       { ...target, changedFiles: 3, additions: 0 },
@@ -133,12 +133,14 @@ describe('advisory PR comment', () => {
       [
         reviewMarker,
         reviewRevision({ ...target, changedFiles: 3, additions: 0 }),
-        'File paths checked only (3 files); diff not reviewed.',
+        'Checked file paths only (3 files).',
         '',
         'No text diff for `poster.png`, `wall.png`, and 1 more.',
       ].join('\n'),
     )
-    expect(binaryOnly).not.toMatch(/@team|No issues found|Low risk|Medium risk|I checked|Reviewed with internal/)
+    expect(visibleBody(binaryOnly)).not.toMatch(
+      /@team|No issues found|Low risk|Medium risk|I checked|Flamingo|Reviewed with internal|;/,
+    )
 
     const partial = reviewBody(
       { ...target, changedFiles: 3 },
@@ -275,7 +277,7 @@ describe('advisory PR comment', () => {
     currentPull = { ...currentPull, base: { sha: rebased.baseSha } }
     expect(await publishReview(github, command, rebased, { status: 'unavailable', reason: 'inference' })).toBe(101)
     expect(comments.find((c) => c.id === 101)?.body).toBe(
-      `${reviewMarker}\n${reviewRevision(rebased)}\nReview incomplete: Flamingo did not complete the review.`,
+      `${reviewMarker}\n${reviewRevision(rebased)}\nReview incomplete. Automated review unavailable.`,
     )
     expect(
       await publishReview(github, command, rebased, {
@@ -287,7 +289,7 @@ describe('advisory PR comment', () => {
       }),
     ).toBe(101)
     expect(comments.find((c) => c.id === 101)?.body).toBe(
-      `${reviewMarker}\n${reviewRevision(rebased)}\nFile paths checked only (30 files); diff not reviewed.`,
+      `${reviewMarker}\n${reviewRevision(rebased)}\nChecked file paths only (30 files).`,
     )
     expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1)
     expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(4)
@@ -460,6 +462,9 @@ describe('advisory PR comment', () => {
         set: (name: string, value: unknown) => {
           store.set(name, value)
         },
+        clear: (name: string) => {
+          store.delete(name)
+        },
         run: async <T>(_name: string, fn: () => Promise<T>) => fn(),
       }
       const signed = async (deliveryId: string) => ({
@@ -496,6 +501,134 @@ describe('advisory PR comment', () => {
       expect(fixture.state.feedbackEdits).toBe(1)
       expect(fixture.state.feedback).toEqual([
         `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${'e'.repeat(40)} -->\nNo issues found in 1 file.`,
+      ])
+      expect(fixture.errors).toEqual([])
+    } finally {
+      await fixture.stop()
+    }
+  })
+
+  it('invalidates the prior receipt on cache miss across A -> B (incomplete or unacknowledged write) -> force-push A while keeping successful replays cached', async () => {
+    vi.spyOn(restate.RestatePromise, 'all').mockImplementation(
+      (items) => Promise.all(items) as unknown as restate.RestatePromise<never>,
+    )
+    const fixture = await startGithubFixture()
+    try {
+      const secret = 'test-webhook-secret'
+      const signer = new Webhooks({ secret })
+      const reviewer = makeRiskReviewer(
+        {
+          github: { token: 'test-token', ackReaction: '+1', apiBaseUrl: fixture.origin, userAgent: 'froussard-test' },
+          webhookSecret: secret,
+        },
+        `${fixture.origin}/v1/chat/completions`,
+      )
+      const assess = (reviewer as unknown as { object: { assess: (ctx: unknown, input: unknown) => Promise<unknown> } })
+        .object.assess
+      const store = new Map<string, unknown>()
+      const ctx = {
+        key: approvalObjectKey(command),
+        get: async (name: string) => store.get(name) ?? null,
+        set: (name: string, value: unknown) => {
+          store.set(name, value)
+        },
+        clear: (name: string) => {
+          store.delete(name)
+        },
+        run: async <T>(_name: string, fn: () => Promise<T>) => fn(),
+      }
+      const signed = async (deliveryId: string) => ({
+        ...command,
+        deliveryId,
+        signature: await signer.sign(riskSignaturePayload({ ...command, deliveryId })),
+      })
+
+      const headA = 'a'.repeat(40)
+      const headB = 'b'.repeat(40)
+      const validPatch = fixture.state.patch
+
+      // 1. Successful A posts comment #1001 and caches receipt for A.
+      fixture.state.head = headA
+      expect(await assess(ctx, await signed('a-1'))).toMatchObject({
+        status: 'reviewed',
+        risk: 'high',
+        findings: 0,
+        commentId: 1001,
+      })
+      expect(fixture.state.feedbackPosts).toBe(1)
+      expect(fixture.state.feedbackEdits).toBe(0)
+      expect(fixture.state.compareCount).toBe(1)
+      expect(fixture.state.assessments).toHaveLength(2)
+
+      // Ordinary successful replay on A hits cache with zero extra work.
+      expect(await assess(ctx, await signed('a-replay'))).toMatchObject({
+        status: 'reviewed',
+        risk: 'high',
+        findings: 0,
+        commentId: 1001,
+      })
+      expect(fixture.state.compareCount).toBe(1)
+      expect(fixture.state.assessments).toHaveLength(2)
+      expect(fixture.state.feedbackPosts).toBe(1)
+      expect(fixture.state.feedbackEdits).toBe(0)
+
+      // 2. Push B with comparison unavailable: prior receipt is invalidated before PATCH writes B incomplete.
+      fixture.state.head = headB
+      fixture.state.patch = ''
+      expect(await assess(ctx, await signed('b-incomplete'))).toMatchObject({
+        status: 'unavailable',
+        reason: 'comparison',
+        commentId: 1001,
+      })
+      expect(store.has('receipt')).toBe(false)
+      expect(fixture.state.feedbackPosts).toBe(1)
+      expect(fixture.state.feedbackEdits).toBe(1)
+      expect(fixture.state.feedback).toEqual([
+        `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${headB} -->\nReview incomplete. Full diff unavailable.`,
+      ])
+
+      // 3. Force push back to A: must NOT serve stale cached A while comment says B incomplete.
+      fixture.state.head = headA
+      fixture.state.patch = validPatch
+      expect(await assess(ctx, await signed('a-restored'))).toMatchObject({
+        status: 'reviewed',
+        risk: 'high',
+        findings: 0,
+        commentId: 1001,
+      })
+      expect(fixture.state.feedbackPosts).toBe(1)
+      expect(fixture.state.feedbackEdits).toBe(2)
+      expect(fixture.state.feedback).toEqual([
+        `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${headA} -->\nNo issues found in 1 file.`,
+      ])
+      expect(store.has('receipt')).toBe(true)
+
+      // 4. Push B where PATCH mutates the single comment on GitHub but the write fails unacknowledged.
+      fixture.state.head = headB
+      fixture.state.afterFeedback = async () => {
+        // Simulate an unacknowledged write: comment #1001 was already mutated on GitHub before returning an error.
+        throw new Error('dropped response after PATCH')
+      }
+      await expect(assess(ctx, await signed('b-unack'))).rejects.toThrow('GitHub risk review HTTP 500')
+      fixture.state.afterFeedback = async () => {}
+      fixture.errors.length = 0
+      expect(store.has('receipt')).toBe(false)
+      expect(fixture.state.feedback).toEqual([
+        `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${headB} -->\nNo issues found in 1 file.`,
+      ])
+
+      // 5. Force push back to A after the unacknowledged write: receipt was cleared, so A repairs the comment.
+      fixture.state.head = headA
+      expect(await assess(ctx, await signed('a-after-unack'))).toMatchObject({
+        status: 'reviewed',
+        risk: 'high',
+        findings: 0,
+        commentId: 1001,
+      })
+      expect(fixture.state.feedbackPosts).toBe(1)
+      expect(fixture.state.feedbackEdits).toBe(4)
+      expect(fixture.state.feedback).toEqual([
+        `${reviewMarker}\n<!-- froussard:risk:revision ${fixture.state.base}...${headA} -->\nNo issues found in 1 file.`,
       ])
       expect(fixture.errors).toEqual([])
     } finally {
