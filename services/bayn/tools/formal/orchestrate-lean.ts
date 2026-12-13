@@ -6,7 +6,7 @@ import { basename, join, relative, resolve } from 'node:path'
 import { SQL } from 'bun'
 
 export const EXPECTED_KERNEL_TOOLCHAIN = 'leanprover/lean4:v4.35.0'
-export const DEFAULT_KERNEL_CONCURRENCY = 3
+export const DEFAULT_KERNEL_CONCURRENCY = 4
 
 export const NANODA_CONFIG = {
   use_stdin: false,
@@ -71,6 +71,7 @@ export type PoolJobResult = {
   readonly name: string
   readonly exitCode: number
   readonly durationMs: number
+  readonly maxRssBytes?: number | null
   readonly stdout: string
   readonly stderr: string
 }
@@ -129,9 +130,9 @@ const kernelSandbox = (
 ]
 
 // Exact six independent Lean 4.35.0 checkers from services/bayn/formal/check-kernels.sh, ordered
-// longest-processing-time-first from hosted CI measurements (lean4lean ~114s, lake check ~112s,
-// leanchecker-paranoid ~90s, con-leche ~41s, con-ron ~19s, multi-threaded nanoda_bin ~16s) to
-// eliminate the 3+3 wave barrier while keeping peak memory bounded to <=3 concurrent checkers.
+// longest-processing-time-first from hosted CI measurements (lean4lean ~105s, lake check ~106s,
+// leanchecker-paranoid ~104s, con-leche ~52s, con-ron ~34s, multi-threaded nanoda_bin ~43s) so
+// single-threaded Rust checkers backfill slot 4 after export.test.ts and nanoda_bin runs last.
 export const buildKernelSpecs = (
   leanPrefix: string,
   exportFile: string,
@@ -365,7 +366,14 @@ const createProcessTracker = () => {
         typeof proc.stdout === 'object' ? new Response(proc.stdout).text() : Promise.resolve(''),
         new Response(proc.stderr).text(),
       ])
-      return { name, exitCode, durationMs: Math.round(performance.now() - startedAt), stdout, stderr }
+      return {
+        name,
+        exitCode,
+        durationMs: Math.round(performance.now() - startedAt),
+        maxRssBytes: proc.resourceUsage()?.maxRSS ?? null,
+        stdout,
+        stderr,
+      }
     } finally {
       active.delete(proc)
     }
@@ -373,18 +381,26 @@ const createProcessTracker = () => {
   return { run, killAll }
 }
 
+const formatMaxRss = (bytes: number | null | undefined): string =>
+  bytes === null || bytes === undefined ? '' : `, maxRSS ${Math.round(bytes / (1024 * 1024))}MiB`
+
 export const runLeanFormalValidation = async (options: {
   readonly formalDir: string
   readonly env?: Record<string, string | undefined>
   readonly kernelConcurrency?: number
   readonly conformanceParallel?: number
+  readonly withPostgres?: boolean
 }): Promise<number> => {
   const env: Record<string, string | undefined> = { ...process.env, ...options.env }
+  const leanEnv: Record<string, string | undefined> = { ...env }
+  delete leanEnv['BAYN_TEST_POSTGRES_URL']
+  delete leanEnv['POSTGRES_CONTAINER']
+  delete leanEnv['BAYN_FORMAL_EXECUTABLE']
   if (process.platform !== 'linux') {
     console.error('Formal verification requires Linux with bubblewrap. Run this command in a Linux VM or container.')
     return 1
   }
-  const pathEnv = env['PATH'] ?? ''
+  const pathEnv = leanEnv['PATH'] ?? ''
   for (const tool of ['lean', 'bun', 'bwrap', 'findmnt', 'git']) {
     if (Bun.which(tool, { PATH: pathEnv }) === null) {
       console.error(`Formal verification requires ${tool} on PATH.`)
@@ -393,6 +409,9 @@ export const runLeanFormalValidation = async (options: {
   }
 
   const projectDir = resolve(options.formalDir)
+  const repoRoot = resolve(projectDir, '../../..')
+  const withPostgres = options.withPostgres === true
+  const pgAdminUrl = withPostgres ? localPostgresTestUrl(env['BAYN_TEST_POSTGRES_URL']) : null
   const toolchain = readFileSync(join(projectDir, 'lean-toolchain'), 'utf8').trim()
   if (toolchain !== EXPECTED_KERNEL_TOOLCHAIN) {
     console.error('Review the parallel checker commands against the new Lake.CLI.Check before upgrading.')
@@ -400,7 +419,7 @@ export const runLeanFormalValidation = async (options: {
   }
   const expectedVersion = toolchain.replace(/^leanprover\/lean4:v/, '')
   const runSync = (cmd: readonly string[]) =>
-    Bun.spawnSync([...cmd], { cwd: projectDir, env, stdout: 'pipe', stderr: 'pipe' })
+    Bun.spawnSync([...cmd], { cwd: projectDir, env: leanEnv, stdout: 'pipe', stderr: 'pipe' })
   const versionRes = runSync(['lean', '--version'])
   if (
     versionRes.exitCode !== 0 ||
@@ -421,7 +440,8 @@ export const runLeanFormalValidation = async (options: {
   }
   const modules = sources.map((source) => source.replace(/\.lean$/, '').replaceAll('/', '.'))
   const targets = modules.map((module) => `+${module}`)
-  const kernelConcurrency = options.kernelConcurrency ?? parseKernelConcurrency(env['BAYN_FORMAL_KERNEL_CONCURRENCY'])
+  const kernelConcurrency =
+    options.kernelConcurrency ?? parseKernelConcurrency(leanEnv['BAYN_FORMAL_KERNEL_CONCURRENCY'])
   const conformance = partitionConformanceFiles(projectDir)
 
   mkdirSync(join(projectDir, '.lake'), { recursive: true })
@@ -464,16 +484,20 @@ exec "$lean_prefix/bin/lake" -q build bayn-model bayn-export "$@"`,
         leanPrefix,
         ...targets,
       ],
-      { cwd: projectDir, env },
+      { cwd: projectDir, env: leanEnv },
     )
     process.stdout.write(build.stdout)
     process.stderr.write(build.stderr)
     if (build.exitCode !== 0) return build.exitCode
     console.log(`Built bayn-model, bayn-export, and ${modules.length} modules in ${build.durationMs}ms`)
 
-    const conformanceEnv = { ...env, BAYN_FORMAL_EXECUTABLE: join(projectDir, '.lake', 'build', 'bin', 'bayn-model') }
+    const conformanceEnv = {
+      ...leanEnv,
+      BAYN_FORMAL_EXECUTABLE: join(projectDir, '.lake', 'build', 'bin', 'bayn-model'),
+    }
+    const modelParallel = Math.min(options.conformanceParallel ?? (withPostgres ? 1 : 2), conformance.modelOnly.length)
     console.log(
-      `Exporting the complete model with bayn-export while running ${conformance.modelOnly.length} model-only conformance suite(s)`,
+      `Exporting the complete model with bayn-export while running ${conformance.modelOnly.length} model-only conformance suite(s)${withPostgres ? ' and isolated PostgreSQL Lean checks' : ''}`,
     )
     const modelConformancePromise =
       conformance.modelOnly.length === 0
@@ -483,13 +507,26 @@ exec "$lean_prefix/bin/lake" -q build bayn-model bayn-export "$@"`,
             [
               'bun',
               'test',
-              `--parallel=${Math.min(options.conformanceParallel ?? 2, conformance.modelOnly.length)}`,
+              `--parallel=${modelParallel}`,
               '--reporter=junit',
               `--reporter-outfile=${modelJunit}`,
               ...conformance.modelOnly,
             ],
             { cwd: projectDir, env: conformanceEnv },
           )
+
+    const pgAbort = { aborted: false }
+    const postgresPromise =
+      pgAdminUrl === null
+        ? Promise.resolve(null)
+        : runFormalPostgresChecks({
+            tracker,
+            repoRoot,
+            scratchDir,
+            adminUrl: pgAdminUrl,
+            conformanceEnv,
+            abortRef: pgAbort,
+          })
 
     const exported = await tracker.run(
       'bayn-export',
@@ -503,41 +540,67 @@ exec "$lean_prefix/bin/lake" -q build bayn-model bayn-export "$@"`,
         scopeFile,
         ...modules,
       ],
-      { cwd: projectDir, env, stdoutFile: exportFile },
+      { cwd: projectDir, env: leanEnv, stdoutFile: exportFile },
     )
     process.stderr.write(exported.stderr)
     if (exported.exitCode !== 0) {
+      pgAbort.aborted = true
       tracker.killAll()
-      await modelConformancePromise
+      await Promise.all([modelConformancePromise, postgresPromise])
       return exported.exitCode
     }
-    console.log(`Exported complete model in ${exported.durationMs}ms`)
+    console.log(`Exported complete model in ${exported.durationMs}ms${formatMaxRss(exported.maxRssBytes)}`)
 
-    const exportConformancePromise =
+    const drainStart = performance.now()
+    const [modelConformance, pgOutcome] = await Promise.all([modelConformancePromise, postgresPromise])
+    if (pgOutcome !== null) {
+      console.log(
+        `Completed ${pgOutcome.results.length} isolated PG task(s) in ${pgOutcome.durationMs}ms (post-export wait ${Math.round(performance.now() - drainStart)}ms)`,
+      )
+      if (pgOutcome.setupError !== null) {
+        console.error(`Formal PostgreSQL setup failed: ${pgOutcome.setupError}`)
+        return 1
+      }
+    }
+
+    const kernelSpecs = buildKernelSpecs(leanPrefix, exportFile, nanodaConfig)
+    const exportItem =
       conformance.postExport.length === 0
-        ? Promise.resolve<PoolJobResult | null>(null)
-        : tracker.run(
-            'export conformance',
-            ['bun', 'test', '--reporter=junit', `--reporter-outfile=${exportJunit}`, ...conformance.postExport],
-            { cwd: projectDir, env: conformanceEnv },
-          )
+        ? []
+        : [{ kind: 'conformance' as const, name: 'export conformance', files: conformance.postExport }]
+    const postExportWork = [
+      ...kernelSpecs.slice(0, 3).map((spec) => ({ kind: 'kernel' as const, spec })),
+      ...exportItem,
+      ...kernelSpecs.slice(3).map((spec) => ({ kind: 'kernel' as const, spec })),
+    ]
 
-    const kernelsStart = performance.now()
-    const kernels = await runBoundedPool(
-      buildKernelSpecs(leanPrefix, exportFile, nanodaConfig),
-      kernelConcurrency,
-      async (spec) => {
-        console.log(`Running ${spec.name}`)
-        const result = await tracker.run(spec.name, spec.cmd, { cwd: projectDir, env })
-        console.log(`Finished ${spec.name} in ${result.durationMs}ms (exit ${result.exitCode})`)
-        return result
-      },
-    )
+    const postExportStart = performance.now()
+    const postExportResults = await runBoundedPool(postExportWork, kernelConcurrency, async (item) => {
+      if (item.kind === 'kernel') {
+        console.log(`Running ${item.spec.name}`)
+        const result = await tracker.run(item.spec.name, item.spec.cmd, { cwd: projectDir, env: leanEnv })
+        console.log(
+          `Finished ${item.spec.name} in ${result.durationMs}ms (exit ${result.exitCode}${formatMaxRss(result.maxRssBytes)})`,
+        )
+        return { kind: 'kernel' as const, result }
+      }
+      console.log(`Running ${item.name}`)
+      const result = await tracker.run(
+        item.name,
+        ['bun', 'test', '--reporter=junit', `--reporter-outfile=${exportJunit}`, ...item.files],
+        { cwd: projectDir, env: conformanceEnv },
+      )
+      console.log(
+        `Finished ${item.name} in ${result.durationMs}ms (exit ${result.exitCode}${formatMaxRss(result.maxRssBytes)})`,
+      )
+      return { kind: 'conformance' as const, result }
+    })
+    const kernels = postExportResults.filter((entry) => entry.kind === 'kernel').map((entry) => entry.result)
+    const exportConformance = postExportResults.find((entry) => entry.kind === 'conformance')?.result ?? null
     console.log(
-      `Finished all ${kernels.length} independent kernels (concurrency=${kernelConcurrency}) in ${Math.round(performance.now() - kernelsStart)}ms`,
+      `Finished all ${kernels.length} independent kernels (concurrency=${kernelConcurrency}) in ${Math.round(performance.now() - postExportStart)}ms`,
     )
 
-    const [modelConformance, exportConformance] = await Promise.all([modelConformancePromise, exportConformancePromise])
     let status = 0
     for (const kernel of kernels) {
       process.stdout.write(kernel.stdout)
@@ -566,6 +629,35 @@ exec "$lean_prefix/bin/lake" -q build bayn-model bayn-export "$@"`,
         status = 1
       }
     }
+    if (pgOutcome !== null) {
+      let pgExecuted = 0
+      for (const { spec, junit, result } of pgOutcome.results) {
+        process.stdout.write(result.stdout)
+        process.stderr.write(result.stderr)
+        console.log(`Finished PG task [${spec.label}] in ${result.durationMs}ms (exit ${result.exitCode})`)
+        if (result.exitCode !== 0) {
+          status = 1
+          continue
+        }
+        try {
+          pgExecuted += verifyJunitReport(
+            junit,
+            spec.pattern === undefined
+              ? { expectedFiles: spec.files, minExecuted: spec.minExecuted, baseDir: repoRoot }
+              : {
+                  expectedFiles: spec.files,
+                  minExecuted: spec.minExecuted,
+                  baseDir: repoRoot,
+                  filterPattern: spec.pattern,
+                },
+          ).executed
+        } catch (error) {
+          console.error(error instanceof Error ? error.message : String(error))
+          status = 1
+        }
+      }
+      console.log(`Verified ${pgOutcome.results.length} isolated PG task(s) (${pgExecuted} tests)`)
+    }
     return status
   } finally {
     process.off('SIGINT', onSignal)
@@ -575,99 +667,103 @@ exec "$lean_prefix/bin/lake" -q build bayn-model bayn-export "$@"`,
   }
 }
 
-export const runPostgresShards = async (options: {
-  readonly file: string
-  readonly pattern: string
-  readonly timeoutMs?: number
-  readonly cwd?: string
-  readonly env?: Record<string, string | undefined>
-}): Promise<number> => {
-  const cwd = resolve(options.cwd ?? process.cwd())
-  const env: Record<string, string | undefined> = { ...process.env, ...options.env }
-  const formalExecutable = env['BAYN_FORMAL_EXECUTABLE']
-  if (formalExecutable === undefined || formalExecutable.trim() === '' || !existsSync(formalExecutable)) {
-    console.error('BAYN_FORMAL_EXECUTABLE must point to the built Lean bayn-model executable')
-    return 1
-  }
-  const adminUrl = localPostgresTestUrl(env['BAYN_TEST_POSTGRES_URL'])
-  const filePath = resolve(cwd, options.file)
-  const shards = buildCompleteShardPatterns(
-    options.pattern,
-    discoverStaticTestNames(readFileSync(filePath, 'utf8'), options.pattern),
+async function runFormalPostgresChecks(options: {
+  readonly tracker: ReturnType<typeof createProcessTracker>
+  readonly repoRoot: string
+  readonly scratchDir: string
+  readonly adminUrl: URL
+  readonly conformanceEnv: Record<string, string | undefined>
+  readonly abortRef: { aborted: boolean }
+}) {
+  const startedAt = performance.now()
+  const entryFile = 'services/bayn/src/db/entry-inference-postgres.integration.test.ts'
+  const entryPattern = 'conform to Lean'
+  const entryShards = buildCompleteShardPatterns(
+    entryPattern,
+    discoverStaticTestNames(readFileSync(resolve(options.repoRoot, entryFile), 'utf8'), entryPattern),
   )
-  const runPrefix = `bayn_formal_${randomUUID().replaceAll('-', '').slice(0, 16)}_`
-  const scratchDir = mkdtempSync(join(tmpdir(), 'bayn-formal-pg-'))
-  const admin = new SQL({ url: adminUrl.toString(), max: 1 })
-  const tracker = createProcessTracker()
-  const createdDbs: string[] = []
-  const onSignal = () => {
-    tracker.killAll()
-    process.exit(1)
-  }
-  process.on('SIGINT', onSignal)
-  process.on('SIGTERM', onSignal)
+  const systemFile = 'services/bayn/src/system-assessment/postgres.integration.test.ts'
+  const systemPattern =
+    'operational registration preserves capital|submission evidence certifies|mutation admission rejects ambient transactions'
+  const admissionFiles = [
+    'services/bayn/src/db/risk-clock-rejection.integration.test.ts',
+    'services/bayn/src/db/candidate-observation-window.integration.test.ts',
+  ] as const
 
+  // Interleave entry-inference template-cloning shards with admission suites under max-2 concurrency
+  // to avoid simultaneous CREATE DATABASE checkpoint stalls.
+  const specs: {
+    readonly label: string
+    readonly files: readonly string[]
+    readonly pattern?: string
+    readonly minExecuted: number
+  }[] = []
+  const extras = [
+    { label: basename(systemFile), files: [systemFile], pattern: systemPattern, minExecuted: 3 },
+    { label: admissionFiles.map((f) => basename(f)).join(' + '), files: admissionFiles, minExecuted: 2 },
+  ] as const
+  for (let i = 0; i < Math.max(entryShards.length, extras.length); i += 1) {
+    const shard = entryShards[i]
+    if (shard !== undefined) {
+      specs.push({
+        label: `${basename(entryFile)} :: ${shard.label}`,
+        files: [entryFile],
+        pattern: shard.pattern,
+        minExecuted: 1,
+      })
+    }
+    const extra = extras[i]
+    if (extra !== undefined) specs.push(extra)
+  }
+
+  const admin = new SQL({ url: options.adminUrl.toString(), max: 1 })
+  const createdDbs: string[] = []
   try {
+    const runPrefix = `bayn_formal_${randomUUID().replaceAll('-', '').slice(0, 16)}_`
     const jobs = []
-    for (let index = 0; index < shards.length; index += 1) {
-      const shard = shards[index]
-      if (shard === undefined) continue
+    for (let index = 0; index < specs.length; index += 1) {
+      if (options.abortRef.aborted) break
+      const spec = specs[index]
+      if (spec === undefined) continue
       const dbName = `${runPrefix}${index}_test`
       await admin`CREATE DATABASE ${admin(dbName)} TEMPLATE template0`
       createdDbs.push(dbName)
-      const url = new URL(adminUrl)
+      const url = new URL(options.adminUrl)
       url.pathname = `/${dbName}`
-      jobs.push({ shard, dbUrl: url.toString(), junit: join(scratchDir, `shard-${index}.xml`) })
+      jobs.push({ spec, dbUrl: url.toString(), junit: join(options.scratchDir, `pg-${index}.xml`) })
     }
-    const startedAt = performance.now()
-    const results = await runBoundedPool(jobs, Math.min(jobs.length, 4), async ({ shard, dbUrl, junit }) => ({
-      shard,
-      junit,
-      result: await tracker.run(
-        `${basename(filePath)} :: ${shard.label}`,
+    if (options.abortRef.aborted || jobs.length === 0) {
+      return { results: [], durationMs: Math.round(performance.now() - startedAt), setupError: null as string | null }
+    }
+    const raw = await runBoundedPool(jobs, Math.min(jobs.length, 2), async ({ spec, dbUrl, junit }) => {
+      if (options.abortRef.aborted) return null
+      const result = await options.tracker.run(
+        spec.label,
         [
           'bun',
           'test',
-          `--timeout=${options.timeoutMs ?? 15_000}`,
+          '--timeout=15000',
           '--reporter=junit',
           `--reporter-outfile=${junit}`,
-          options.file,
-          '--test-name-pattern',
-          shard.pattern,
+          ...spec.files,
+          ...(spec.pattern === undefined ? [] : ['--test-name-pattern', spec.pattern]),
         ],
-        { cwd, env: { ...env, BAYN_TEST_POSTGRES_URL: dbUrl } },
-      ),
-    }))
-    let status = 0
-    let executed = 0
-    for (const { shard, junit, result } of results) {
-      process.stdout.write(result.stdout)
-      process.stderr.write(result.stderr)
-      console.log(`Finished PG shard [${shard.label}] in ${result.durationMs}ms (exit ${result.exitCode})`)
-      if (result.exitCode !== 0) {
-        status = 1
-        continue
-      }
-      try {
-        executed += verifyJunitReport(junit, {
-          expectedFiles: [options.file],
-          minExecuted: 1,
-          baseDir: cwd,
-          filterPattern: shard.pattern,
-        }).executed
-      } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error))
-        status = 1
-      }
+        { cwd: options.repoRoot, env: { ...options.conformanceEnv, BAYN_TEST_POSTGRES_URL: dbUrl } },
+      )
+      return { spec, junit, result }
+    })
+    return {
+      results: raw.filter((item): item is NonNullable<typeof item> => item !== null),
+      durationMs: Math.round(performance.now() - startedAt),
+      setupError: null as string | null,
     }
-    console.log(
-      `Completed ${results.length} isolated PG shard(s) (${executed} tests) in ${Math.round(performance.now() - startedAt)}ms`,
-    )
-    return status
+  } catch (error) {
+    return {
+      results: [],
+      durationMs: Math.round(performance.now() - startedAt),
+      setupError: error instanceof Error ? error.message : String(error),
+    }
   } finally {
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
-    tracker.killAll()
     for (const dbName of createdDbs) {
       try {
         await admin`DROP DATABASE IF EXISTS ${admin(dbName)} WITH (FORCE)`
@@ -675,8 +771,11 @@ export const runPostgresShards = async (options: {
         // Best-effort cleanup.
       }
     }
-    await admin.close()
-    rmSync(scratchDir, { recursive: true, force: true })
+    try {
+      await admin.close()
+    } catch {
+      // Best-effort cleanup.
+    }
   }
 }
 
@@ -690,17 +789,10 @@ if (import.meta.main) {
   if (command === 'verify:formal') {
     code = await runLeanFormalValidation({
       formalDir: flag('--formal-dir') ?? resolve(import.meta.dir, '../../formal'),
+      withPostgres: args.includes('--with-postgres'),
     })
-  } else if (command === 'postgres-shards') {
-    const file = flag('--file')
-    const pattern = flag('--test-name-pattern')
-    if (file === undefined || pattern === undefined) {
-      console.error('Usage: orchestrate-lean.ts postgres-shards --file <path> --test-name-pattern <regex>')
-    } else {
-      code = await runPostgresShards({ file, pattern })
-    }
   } else {
-    console.error('Usage: orchestrate-lean.ts <verify:formal|postgres-shards> [...]')
+    console.error('Usage: orchestrate-lean.ts verify:formal [--formal-dir <dir>] [--with-postgres]')
   }
   process.exit(code)
 }

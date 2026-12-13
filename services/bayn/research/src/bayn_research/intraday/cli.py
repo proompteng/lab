@@ -101,7 +101,12 @@ def main() -> None:
     remote.add_argument("--npz", nargs=2, action="append", required=True, metavar=("PATH_OR_S3_URI", "SHA256"))
     remote.add_argument("--arg", action="append", help="override default NPZ basename argv; repeat for each argument")
     remote.add_argument("--fetch", nargs=2, action="append", default=[], metavar=("REMOTE_NAME", "LOCAL_PATH"))
-    remote.add_argument("--accelerator", choices=("L4", "auto"), default="L4", help="L4 then T4, or all eligible GPUs")
+    remote.add_argument(
+        "--accelerator",
+        choices=("L4", "T4", "auto"),
+        default="L4",
+        help="L4 then T4, T4 only, or all eligible GPUs",
+    )
     remote.add_argument("--chunk-kib", type=int, default=CHUNK_BYTES // 1024)
     remote.add_argument("--lease-minutes", type=int, default=60)
     args = parser.parse_args()

@@ -167,7 +167,7 @@ def _pack(bundle: BinaryIO, script: Path, inputs: Sequence[tuple[str | Path, str
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         archive.writestr(zipfile.ZipInfo(script.name), source, compress_type=zipfile.ZIP_DEFLATED)
         archive.writestr(zipfile.ZipInfo("bayn_research/__init__.py"), b"")
-        for name in ("__init__.py", "dataset.py", "gates.py", "fills.py", "freeze.py"):
+        for name in ("__init__.py", "dataset.py", "gates.py", "fills.py", "freeze.py", "quotes.py"):
             archive.writestr(
                 zipfile.ZipInfo(f"bayn_research/intraday/{name}"),
                 Path(__file__).with_name(name).read_bytes(),
@@ -477,8 +477,8 @@ async def run_colab(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> dict:
     """Pass the verified NPZ basenames as argv by default. Fetch named outputs before releasing the lease."""
-    if not inputs or script.suffix != ".py" or accelerator not in ("L4", "auto"):
-        raise ValueError("expected a Python script, one or more inputs and accelerator L4 or auto")
+    if not inputs or script.suffix != ".py" or accelerator not in ("L4", "T4", "auto"):
+        raise ValueError("expected a Python script, one or more inputs and accelerator L4, T4 or auto")
     if not MIN_CHUNK_BYTES <= chunk_bytes <= MAX_CHUNK_BYTES:
         raise ValueError(f"chunk_bytes must be {MIN_CHUNK_BYTES}..{MAX_CHUNK_BYTES}")
     if len(set(name for name, _ in fetch)) != len(fetch) or len(set(dest for _, dest in fetch)) != len(fetch):
@@ -543,7 +543,7 @@ async def run_colab(
             return await run_workload(
                 work,
                 _admitted(transport, accelerator, sleep),
-                accelerator="auto",
+                accelerator="T4" if accelerator == "T4" else "auto",
                 lease_minutes=lease_minutes,
                 pace_opaque_execute_errors=True,
                 sleep=sleep,
