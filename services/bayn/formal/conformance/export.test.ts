@@ -1,12 +1,32 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { Result, Schema } from 'effect'
 
 const formal = process.env['BAYN_FORMAL_EXECUTABLE'] === undefined ? describe.skip : describe
 const directory = resolve(import.meta.dir, '..')
-const exporter = ['lake', 'env', join(directory, '.lake/build/bin/bayn-export')]
+const exporter = join(directory, '.lake/build/bin/bayn-export')
+const LAKE_ENV_KEYS = [
+  'PATH',
+  'LEAN',
+  'LEAN_SYSROOT',
+  'LEAN_PATH',
+  'LEAN_SRC_PATH',
+  'LEAN_GITHASH',
+  'LEAN_AR',
+  'LEAN_CC',
+  'LAKE',
+  'LAKE_HOME',
+  'ELAN',
+  'ELAN_HOME',
+  'ELAN_TOOLCHAIN',
+  'LD_LIBRARY_PATH',
+  'DYLD_LIBRARY_PATH',
+] as const
+const MAX_LAKE_ENV_BYTES = 65_536
+const LakeEnvSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.NullOr(Schema.String)))
 const ScopeSchema = Schema.fromJsonString(
   Schema.Struct({
     modules: Schema.Array(Schema.String),
@@ -18,16 +38,15 @@ const ScopeSchema = Schema.fromJsonString(
 )
 const readScope = (path: string) =>
   Result.getOrThrow(Schema.decodeUnknownResult(ScopeSchema)(readFileSync(path, 'utf8')))
-const run = (args: readonly string[], fixture?: string) => {
+const run = (
+  args: readonly string[],
+  env: Record<string, string | undefined> = process.env,
+  cwd: string = directory,
+) => {
   const result = Bun.spawnSync({
     cmd: [...args],
-    cwd: directory,
-    env: {
-      ...process.env,
-      ...(fixture === undefined
-        ? {}
-        : { LEAN_PATH: [fixture, process.env['LEAN_PATH']].filter((path) => path !== undefined).join(delimiter) }),
-    },
+    cwd,
+    env,
     stdout: 'pipe',
     stderr: 'pipe',
   })
@@ -37,11 +56,111 @@ const run = (args: readonly string[], fixture?: string) => {
     errors: new TextDecoder().decode(result.stderr),
   }
 }
-const success = (args: readonly string[], fixture?: string) => {
-  const result = run(args, fixture)
+const success = (
+  args: readonly string[],
+  env: Record<string, string | undefined> = process.env,
+  cwd: string = directory,
+) => {
+  const result = run(args, env, cwd)
   if (result.code !== 0) throw new Error(`${args.join(' ')} failed: ${result.errors}${result.output}`)
   return result.output
 }
+const resolveLakeEnv = (
+  fixture: string,
+  baseEnv: Record<string, string | undefined> = process.env,
+  cwd: string = directory,
+) => {
+  const marker = `BAYN_LAKE_ENV_${randomUUID()}`
+  const leanPath = [fixture, baseEnv['LEAN_PATH']]
+    .filter((path): path is string => path !== undefined && path !== '')
+    .join(delimiter)
+  const result = run(
+    [
+      'lake',
+      'env',
+      process.execPath,
+      '-e',
+      'const [m,k]=process.argv.slice(1),o={};for(const n of JSON.parse(k))o[n]=process.env[n]??null;process.stdout.write(`\\n${m}${JSON.stringify(o)}${m}\\n`)',
+      marker,
+      JSON.stringify(LAKE_ENV_KEYS),
+    ],
+    { ...baseEnv, LEAN_PATH: leanPath },
+    cwd,
+  )
+  if (result.code !== 0) throw new Error(`lake env failed (exit ${result.code}): ${result.errors.trim()}`)
+  const start = result.output.indexOf(marker)
+  const payloadStart = start === -1 ? -1 : start + marker.length
+  const end = payloadStart === -1 ? -1 : result.output.indexOf(marker, payloadStart)
+  if (payloadStart === -1 || end === -1 || end - payloadStart > MAX_LAKE_ENV_BYTES)
+    throw new Error('lake env produced missing or oversized toolchain environment output')
+  const decoded = Schema.decodeUnknownResult(LakeEnvSchema)(result.output.slice(payloadStart, end))
+  if (Result.isFailure(decoded)) throw new Error('lake env produced malformed toolchain environment output')
+  const captured = decoded.success
+  const resolved: Record<string, string | undefined> = { ...baseEnv }
+  for (const key of LAKE_ENV_KEYS) {
+    const value = captured[key]
+    if (typeof value === 'string') resolved[key] = value
+    else delete resolved[key]
+  }
+  return resolved
+}
+
+test('resolveLakeEnv captures toolchain and project paths in memory without leaking ambient env', () => {
+  const root = mkdtempSync(join(tmpdir(), 'bayn lake env-'))
+  try {
+    const ambientBin = join(root, 'ambient bin')
+    const toolchainBin = join(root, 'toolchain bin')
+    const projectLib = join(root, 'project build lib')
+    const fixture = join(root, 'fixture dir')
+    const callsFile = join(root, 'lake-calls')
+    for (const dir of [ambientBin, toolchainBin, projectLib, fixture]) mkdirSync(dir, { recursive: true })
+    const script = (dir: string, name: string, body: string) =>
+      writeFileSync(join(dir, name), `#!/usr/bin/env bash\nset -eu\n${body}\n`, { mode: 0o755 })
+    script(ambientBin, 'lean', 'echo ambient-lean')
+    script(toolchainBin, 'lean', 'echo "selected-lean:$LEAN_PATH:$1"')
+    script(
+      ambientBin,
+      'lake',
+      `echo call >> "${callsFile}"
+if [[ "\${FAIL_LAKE:-0}" == 1 ]]; then
+  echo "RAW_STDOUT_TOKEN=do-not-leak"
+  echo "lake env failed" >&2
+  exit 1
+fi
+[[ "$1" == env ]] || exit 2
+shift
+echo "info: loading lake workspace"
+export PATH="${toolchainBin}${delimiter}$PATH"
+export LEAN_PATH="${projectLib}${delimiter}$LEAN_PATH"
+unset ELAN_TOOLCHAIN
+exec "$@"`,
+    )
+    const baseEnv = {
+      ...process.env,
+      PATH: `${ambientBin}${delimiter}${process.env['PATH'] ?? ''}`,
+      LEAN_PATH: '',
+      ELAN_TOOLCHAIN: 'stale-toolchain',
+    }
+    const lakeEnv = resolveLakeEnv(fixture, baseEnv, root)
+    expect(readdirSync(fixture)).toEqual([])
+    expect(lakeEnv['ELAN_TOOLCHAIN']).toBeUndefined()
+    expect(lakeEnv['LEAN_PATH']?.split(delimiter)).toEqual([projectLib, fixture])
+    expect(success(['lean', 'arg with space'], lakeEnv, root).trim()).toBe(
+      `selected-lean:${projectLib}${delimiter}${fixture}:arg with space`,
+    )
+    expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toHaveLength(1)
+    let failureMessage = ''
+    try {
+      resolveLakeEnv(fixture, { ...baseEnv, FAIL_LAKE: '1' }, root)
+    } catch (error) {
+      failureMessage = error instanceof Error ? error.message : String(error)
+    }
+    expect(failureMessage).toContain('lake env failed')
+    expect(failureMessage).not.toContain('RAW_STDOUT_TOKEN')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('the parallel checker waits for every sandbox and propagates each rejection', () => {
   const fixture = mkdtempSync(join(tmpdir(), 'bayn-check-kernels-'))
@@ -183,8 +302,16 @@ formal('complete owned Lean proof export', () => {
   })
 
   test('module ownership includes foreign namespaces and unused private proofs, with full used dependencies', () => {
-    const fixture = mkdtempSync(join(tmpdir(), 'bayn-export-scope-'))
+    const fixture = mkdtempSync(join(tmpdir(), 'bayn export scope-'))
     try {
+      const lakeEnv = resolveLakeEnv(fixture)
+      const expectedVersion = readFileSync(join(directory, 'lean-toolchain'), 'utf8')
+        .trim()
+        .replace(/^leanprover\/lean4:v/, '')
+      expect(success(['lean', '--version'], lakeEnv)).toContain(`Lean (version ${expectedVersion},`)
+      const projectImport = join(fixture, 'ScopeProjectImport.lean')
+      writeFileSync(projectImport, 'import Bayn.TradingScope\n#check Bayn.crypto_entry_is_disabled\n')
+      expect(success(['lean', projectImport], lakeEnv)).toContain('Bayn.crypto_entry_is_disabled')
       writeFileSync(
         join(fixture, 'ScopeDependency.lean'),
         'module\npublic section\nnamespace Dependency\ntheorem needed : True := True.intro\naxiom unrelatedForbidden : False\nend Dependency\n',
@@ -202,14 +329,11 @@ formal('complete owned Lean proof export', () => {
         'unsafe def uncheckable : Nat := 0\ntheorem stillFine : True := True.intro\n',
       )
       for (const name of ['ScopeDependency', 'ScopeOwned', 'ScopeBadOwned', 'ScopeUnsafeOwned'])
-        success(
-          ['lake', 'env', 'lean', '-R', fixture, '-o', join(fixture, `${name}.olean`), join(fixture, `${name}.lean`)],
-          fixture,
-        )
+        success(['lean', '-R', fixture, '-o', join(fixture, `${name}.olean`), join(fixture, `${name}.lean`)], lakeEnv)
       const manifest = join(fixture, 'scope.json')
-      const exported = success([...exporter, manifest, 'ScopeOwned'], fixture)
+      const exported = success([exporter, manifest, 'ScopeOwned'], lakeEnv)
       const scope = readScope(manifest)
-      expect(exported).toBe(success(['lake', 'env', 'lean', '--run', 'Export.lean', manifest, 'ScopeOwned'], fixture))
+      expect(exported).toBe(success(['lean', '--run', 'Export.lean', manifest, 'ScopeOwned'], lakeEnv))
       expect(readScope(manifest)).toEqual(scope)
       expect(scope.modules).toEqual(['ScopeOwned'])
       expect(scope.declarations.map((declaration) => declaration.name)).toContain('OutsideBayn.owned')
@@ -217,24 +341,26 @@ formal('complete owned Lean proof export', () => {
       expect(scope.declarations.every((declaration) => declaration.module === 'ScopeOwned')).toBe(true)
       expect(exported).toContain('"needed"')
       expect(exported).not.toContain('"unrelatedForbidden"')
-      const legacy = success(['lake', 'env', 'leanexport', 'ScopeOwned'], fixture)
+      const legacy = success(['leanexport', 'ScopeOwned'], lakeEnv)
       expect(legacy).toContain('"unrelatedForbidden"')
       const valid = join(fixture, 'valid.ndjson')
       const invalid = join(fixture, 'invalid.ndjson')
       writeFileSync(valid, exported)
-      writeFileSync(invalid, success([...exporter, manifest, 'ScopeBadOwned'], fixture))
+      writeFileSync(invalid, success([exporter, manifest, 'ScopeBadOwned'], lakeEnv))
       expect(readScope(manifest).declarations.some((declaration) => declaration.name === 'requiredForbidden')).toBe(
         true,
       )
-      expect(run([...exporter, manifest], fixture).code).not.toBe(0)
-      const unsafe = run([...exporter, manifest, 'ScopeUnsafeOwned'], fixture)
+      expect(run([exporter, manifest], lakeEnv).code).not.toBe(0)
+      const unsafe = run([exporter, manifest, 'ScopeUnsafeOwned'], lakeEnv)
       expect(unsafe.code).not.toBe(0)
       expect(unsafe.errors + unsafe.output).toContain('Non-logical model declaration')
       if (process.platform === 'linux') {
-        expect(run(['lake', 'check', '--from-export', valid, '--paranoid']).code).toBe(0)
-        expect(run(['lake', 'check', '--from-export', invalid, '--paranoid']).code).not.toBe(0)
-        expect(run(['bash', 'check-kernels.sh', valid]).code).toBe(0)
-        expect(run(['bash', 'check-kernels.sh', invalid]).code).not.toBe(0)
+        const paranoidValid = run(['lake', 'check', '--from-export', valid, '--paranoid'], lakeEnv)
+        expect(paranoidValid.code, paranoidValid.errors + paranoidValid.output).toBe(0)
+        expect(run(['lake', 'check', '--from-export', invalid, '--paranoid'], lakeEnv).code).not.toBe(0)
+        const parallelValid = run(['bash', 'check-kernels.sh', valid], lakeEnv)
+        expect(parallelValid.code, parallelValid.errors + parallelValid.output).toBe(0)
+        expect(run(['bash', 'check-kernels.sh', invalid], lakeEnv).code).not.toBe(0)
       }
     } finally {
       rmSync(fixture, { recursive: true, force: true })

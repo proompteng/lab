@@ -25,6 +25,7 @@ const capturedAt = '2026-12-09T03:28:50.000Z'
 const handoff = mode.startsWith('handoff-')
 const firstCursor = Promise.withResolvers<void>()
 let claimAtMs: number | undefined
+let cursorReadsAfterClaim = 0
 let restFillCalls = 0
 let publications = 0
 let publishedPendingCashFeeCount: number | null = null
@@ -65,15 +66,21 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
     }
     if (query.includes('FROM broker_activity_cursors')) {
       firstCursor.resolve()
+      if (claimAtMs !== undefined) cursorReadsAfterClaim += 1
       if (mode === 'handoff-absent') return []
       const elapsed = (yield* Clock.currentTimeMillis) - Date.parse(capturedAt)
       const arrived = mode === 'handoff-arrives' && elapsed >= 12_000
+      const reconnectedMidCapture = mode === 'handoff-session-changed' && cursorReadsAfterClaim >= 2
       if (mode === 'db-failure') return yield* Effect.fail(new Error('injected activity cursor query failure'))
       return [
         {
           cursor: '00000000000000000000000002',
           sourceRevision:
-            mode === 'ready' || mode === 'handoff-ready' || arrived || mode === 'handoff-stale'
+            mode === 'ready' ||
+            mode === 'handoff-ready' ||
+            mode === 'handoff-session-changed' ||
+            arrived ||
+            mode === 'handoff-stale'
               ? activeRevision
               : predecessorRevision,
           caughtUp: mode !== 'handoff-incomplete',
@@ -85,8 +92,8 @@ const sql = (strings: TemplateStringsArray, ...values: readonly unknown[]) =>
           completionHash: '3'.repeat(64),
           fillFeeComplete: mode !== 'handoff-missing-fees',
           fresh: mode !== 'handoff-stale',
-          sessionId: 'activity-session',
-          requestId: 'activity-request',
+          sessionId: reconnectedMidCapture ? 'reconnected-activity-session' : 'activity-session',
+          requestId: reconnectedMidCapture ? 'reconnected-activity-request' : 'activity-request',
         },
       ]
     }
@@ -156,6 +163,7 @@ const result = await Effect.runPromise(
       return {
         claimAtMs,
         pollTag: outcome.poll._tag,
+        activityEvidence: outcome.poll._tag === 'Published' ? (outcome.poll.activityEvidence ?? null) : null,
         restFillCalls,
         publications,
         publishedPendingCashFeeCount,
