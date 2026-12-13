@@ -233,8 +233,8 @@ gateway API key with them. Bayn execution policy and identities are unchanged.
                  AUTO_ONTOLOGY_MCP_GATEWAY_URL: http://agents-auto-ontology-mcp-gateway.agents.svc.cluster.local:8080/mcp
    ```
 
-   The [Google AgentProvider](../../argocd/applications/agents/google-agentprovider.yaml) uses
-   `google-triage-runner` and mounts the equivalent stdio configuration at
+   The [Ultra AgentProvider](../../argocd/applications/agents/agy-ultra-agent.yaml) uses
+   `agy-ultra` and mounts the equivalent stdio configuration at
    `/root/.gemini/config/mcp_config.json`.
    The [AnyPi AgentProvider](../../argocd/applications/agents/anypi-agentprovider.yaml) uses
    `anypi-auto-ontology-runner` and points the Pi client at the projected token file.
