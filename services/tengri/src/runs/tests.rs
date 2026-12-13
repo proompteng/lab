@@ -970,12 +970,32 @@ struct StopAuthorityProof {
 }
 #[workflow]
 impl StopAuthorityProof {
-    #[handler]
+    #[handler(inactivity_timeout = "0s")]
     async fn run(
         &self,
         ctx: WorkflowContext<'_>,
         input: Json<StopAuthorityProofInput>,
     ) -> HandlerResult<Json<Option<Control>>> {
+        // Reproduce a timer winning, then Reconnect resolving the old key
+        // before the resumed worker retires it. Exercise real journal replay.
+        let key = "recovery/1";
+        ctx.set("recovery_key", key.to_owned());
+        restate_sdk::select! {
+            _ = ctx.promise::<Json<Principal>>(key) => panic!("unexpected early reconnect"),
+            elapsed = ctx.sleep(Duration::from_millis(100)) => { elapsed?; },
+        }
+        ctx.resolve_promise(key, Json(input.0.fresh.principal.clone()));
+        let refreshed = finish_recovery_wait(&ctx, key, None).await?;
+        assert_eq!(
+            refreshed.unwrap().context.session_id,
+            input.0.fresh.principal.context.session_id
+        );
+        assert!(ctx.get::<String>("recovery_key").await?.is_none());
+        assert!(
+            finish_recovery_wait(&ctx, "recovery/2", None)
+                .await?
+                .is_none()
+        );
         let workspace =
             ctx.object_client::<TengriWorkspaceRunsClient>(&input.0.claim.workspace_uid);
         workspace.claim(Json(input.0.claim.clone())).call().await?;
