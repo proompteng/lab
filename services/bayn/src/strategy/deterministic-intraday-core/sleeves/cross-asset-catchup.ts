@@ -26,6 +26,14 @@ const groups = [
 ] as const
 type Group = (typeof groups)[number]
 
+export const catchupGroups = groups.map(({ leaders, coefficients, followers, panel, slot }) => ({
+  leaders,
+  coefficients,
+  followers,
+  panel,
+  slot,
+}))
+
 export const matchesCatchupSlot = (c: DeterministicIntradayCandidate) =>
   groups.some(
     (group) =>

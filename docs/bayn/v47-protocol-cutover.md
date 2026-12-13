@@ -68,7 +68,7 @@ reversal. Three eligible setups give at most 16 Stage 2 questions. Each request 
 
 ## What the checks establish
 
-The [replay fixtures](../../services/bayn/src/jev/retained-v40-v46-invariance.test.ts) compare each retained
+The [replay fixtures](../../services/bayn/src/jev/retained-v40-v47-invariance.test.ts) compare each retained
 parameter and protocol hash and complete entry targets with pre-cutover digests. The v47 checks use fixture
 responses, local PostgreSQL and a simulated broker. They cover the full request and funding path, recorded raw
 answers, and a checkpoint restart between stop replacement and execution. They make no paid Jev calls.

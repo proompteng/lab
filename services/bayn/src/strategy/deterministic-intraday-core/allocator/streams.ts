@@ -1,12 +1,10 @@
 import { Schema } from 'effect'
 import { SignalRowSymbolSchema } from '../../../schemas'
-import type { DeterministicIntradayCandidate, NativeOrder } from '../model'
+import { intradayLimits, type DeterministicIntradayCandidate, type NativeOrder } from '../model'
 import { matchesCatchupSlot } from '../sleeves/cross-asset-catchup'
 import { openingStocks } from '../sleeves/opening-hour-momentum'
 
-const benchmarks = ['QQQ', 'SMH', 'TLT']
-const extraLeaders = ['NVDA', 'XBI']
-const limit = 10
+const { benchmarks, extraLeaders, maxSymbols: limit } = intradayLimits
 const isSymbol = Schema.is(SignalRowSymbolSchema)
 
 export interface IexStreams {
@@ -18,7 +16,7 @@ export interface IexStreams {
 export const validIexStreams = ({ feed, symbols, channels }: IexStreams) =>
   feed === 'iex' &&
   symbols.length <= limit &&
-  channels === 3 * symbols.length &&
+  channels === intradayLimits.channels.length * symbols.length &&
   new Set(symbols).size === symbols.length &&
   symbols.every(isSymbol) &&
   benchmarks.every((symbol) => symbols.includes(symbol))
@@ -32,7 +30,7 @@ export const iexStreams = (reserved: Iterable<string>, watches: readonly string[
   }
   const roster = [...symbols]
   if (!roster.every(isSymbol)) throw new RangeError('Expected US equity stream symbols')
-  return { feed: 'iex', symbols: roster, channels: 3 * symbols.size }
+  return { feed: 'iex', symbols: roster, channels: intradayLimits.channels.length * symbols.size }
 }
 
 export const matchesNativeSlot = (c: DeterministicIntradayCandidate) =>
@@ -44,7 +42,7 @@ export const matchesNativeSlot = (c: DeterministicIntradayCandidate) =>
 export const canReserve = (
   reserved: ReadonlySet<string>,
   candidate: DeterministicIntradayCandidate,
-  streams: readonly IexStreams[],
+  streams: readonly (IexStreams | null)[],
 ) => {
   if (!matchesNativeSlot(candidate)) return false
   const needs = new Set([...reserved, ...benchmarks, candidate.symbol])
@@ -59,6 +57,13 @@ export const canReserve = (
 export interface ScheduledOrder extends NativeOrder {
   readonly admitted: boolean
 }
+
+export const intradayWatches = (minute: number, orbWatch: readonly string[], gapWatch: readonly string[]) =>
+  minute <= 30
+    ? openingStocks.filter(
+        (name) => (minute >= 5 && orbWatch.includes(name)) || (minute >= 1 && minute <= 11 && gapWatch.includes(name)),
+      )
+    : []
 
 export const scheduleStreams = (
   orders: readonly NativeOrder[],
@@ -77,12 +82,7 @@ export const scheduleStreams = (
   let next = 0
   let active: NativeOrder[] = []
   for (let m = 0; m <= through; m++) {
-    const watches =
-      m <= 30
-        ? openingStocks.filter(
-            (name) => (m >= 5 && orbWatch.includes(name)) || (m >= 1 && m <= 11 && gapWatch.includes(name)),
-          )
-        : []
+    const watches = intradayWatches(m, orbWatch, gapWatch)
     streams.push(
       iexStreams(
         active.map((o) => o.candidate.symbol),

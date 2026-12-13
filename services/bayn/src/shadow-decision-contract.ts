@@ -54,7 +54,7 @@ import { jevEntryQuoteMaximumAgeMs, jevPlanningTargetWeights } from './jev/decis
 import { maximumFundedBuyQuantities, maximumFundedSellQuantities } from './jev/entry-sizing'
 import { jevEntryPriceAllowances, jevMaximumEntryAskMicros } from './jev/entry-economics'
 import {
-  decodeJevProtocol,
+  decodeChartJevProtocol,
   defaultJevProtocolDocument,
   jevDocumentsByVersion,
   retainedJevProtocolV38Document,
@@ -2761,7 +2761,7 @@ export const decodeRegisteredJevExecutionDecisionDocument = (
   expectedProtocol: JevProtocol,
 ): Result.Result<ExecutionDecisionDocument, ShadowDecisionContractFailure> =>
   Result.gen(function* () {
-    const protocol = yield* Result.mapError(decodeJevProtocol(expectedProtocol), (cause) =>
+    const protocol = yield* Result.mapError(decodeChartJevProtocol(expectedProtocol), (cause) =>
       decodeDocumentFailure('contract', 'registered Jev protocol is invalid', cause),
     )
     const schema = ExecutionDecisionDocumentBaseSchema.check(

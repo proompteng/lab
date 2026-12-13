@@ -111,10 +111,12 @@ test('IEX capacity fails closed on bad history and keeps the strongest eligible 
   const one = allocateIntradayPortfolio(risk, all.toReversed(), { ...account, reservedSymbols })
   expect(one.streams.symbols).toHaveLength(10)
   expect(one.entries.map((e) => e.decision.candidate)).toEqual([all[0].candidate])
+  const first = account.streams[0]
+  if (first == null) throw new Error('Expected an acknowledged opening stream')
   for (const malformed of [
-    { ...account.streams[0], channels: 33 },
-    { ...account.streams[0], symbols: [...account.streams[0].symbols, 'QQQ'] },
-    { ...account.streams[0], symbols: ['SPY'] },
+    { ...first, channels: 33 },
+    { ...first, symbols: [...first.symbols, 'QQQ'] },
+    { ...first, symbols: ['SPY'] },
   ])
     expect(() =>
       allocateIntradayPortfolio(risk, all, { ...account, streams: [malformed, ...account.streams.slice(1)] }),
