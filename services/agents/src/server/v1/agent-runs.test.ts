@@ -1125,4 +1125,35 @@ describe('AgentRun v1 API', () => {
       kube,
     )
   })
+
+  it('validates runtime.config.execution at API submission', async () => {
+    const store = createStoreMock()
+    const kube = createKubeMock()
+    const deps = { storeFactory: () => store, kubeClient: kube, validatePolicies: vi.fn(async () => {}) }
+
+    for (const runtime of [
+      { type: 'job', config: { execution: 'unknown' } },
+      { type: 'workflow', config: { execution: 'restate' } },
+      { type: 'job', config: { execution: 'restate', backoffLimit: 1 } },
+      { type: 'job', config: 'not-an-object' },
+    ]) {
+      const rejected = await postAgentRunsHandler(
+        buildRequest({
+          implementation: { text: 'Test durable execution validation' },
+          runtime,
+        }),
+        deps,
+      )
+      expect(rejected.status).toBe(400)
+    }
+
+    const accepted = await postAgentRunsHandler(
+      buildRequest({
+        implementation: { text: 'Test valid durable execution' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+      }),
+      deps,
+    )
+    expect(accepted.status).toBe(201)
+  })
 })

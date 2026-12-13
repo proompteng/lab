@@ -298,8 +298,8 @@ let
   };
 
   depsHash = {
-    x86_64-linux = "sha256-MEqPQ4y+d6bR1yyjLzMEdaMs1H5sVx+gkmrZ3J82v3g=";
-    aarch64-linux = "sha256-7HG4VP/rO4TgaxtDqO64Ip9BSdYvBeYiM6xZzwjL88c=";
+    x86_64-linux = "sha256-Jat2pjadiRJouGDqiILhGApJIcs5HLqpRqqu0840+IU=";
+    aarch64-linux = "sha256-SoQ2TEctR4yop5hc9gHBe7j8vp+tNhKNeA4KIfoFfCc=";
   };
 
   installFilters = [
