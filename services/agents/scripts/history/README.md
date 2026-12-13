@@ -59,12 +59,52 @@ The same `lab-history agent-hook` command accepts Cursor's `postToolUse` and `po
 `Shell` and Gemini CLI's `AfterTool` events for `run_shell_command`. Configure it once per event in
 `~/.cursor/hooks.json` and `~/.gemini/settings.json`. For search, register `lab-history mcp` as a stdio server.
 
+## Connect a retained Tengri workspace
+
+Tengri uses the existing Nanoagent Relay client. The guest records commands locally with Atuin and searches
+the shared account through the Atuin connection in Settings. The private sync server and its account key stay
+outside the guest. Relay authenticates each call with a current, proof-bound delegation. The gateway requires
+the Relay workload identity and a dedicated audience on port 8081. Only the exact history path reaches that
+listener. The AgentRun memory endpoint stays on 8080.
+
+1. Release Agents, Ofz and Relay through their existing Kargo stages. In the platform workspace, assign
+   `atuin.commands.read` and `atuin.commands.contribute` on `atuin/lab` directly to the person who needs access.
+   Enrollment alone grants neither permission. In Tengri, open Settings → Connections → Atuin and choose
+   the approved operations. Search and contribution can be revoked separately.
+2. In that person's retained home, install Atuin 18.28.0 under `~/.local/bin`. From the reviewed source with the
+   Agents dependencies installed, build the client and enable the hooks.
+
+```sh
+mkdir -p "$HOME/.local/bin" "$HOME/.config/atuin"
+bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+  services/agents/scripts/history/lab-history.ts --outfile "$HOME/.local/bin/lab-history"
+install -m 600 services/agents/scripts/history/atuin-history.bash "$HOME/.config/atuin/lab-history.bash"
+atuin setup --only --no-import --agent-history --agents codex --shell-history --shells bash --no-up-arrow --ctrl-r
+codex mcp add lab_history_local -- "$HOME/.local/bin/lab-history" --tengri mcp
+```
+
+3. Source `~/.config/atuin/lab-history.bash` after `atuin init bash` in interactive Bash. Tengri's login shell
+   reads `~/.profile`. When that file skips `~/.bashrc`, initialize Atuin and source the picker in its interactive
+   Bash branch too. Open a fresh terminal and Codex session.
+4. Run `git --version`, then `lab-history --tengri sync`. Search for `tengri-shell` from the Mac.
+   Press Ctrl+R in Tengri to search local commands, up to 250 distinct shared commands and 250 recent summaries. Ctrl+X Ctrl+R
+   selects only the local user's commands. The picker requests shared entries on demand and keeps no remote cache.
+
+Bash prompts, the local history MCP server and grant renewals trigger publication. The client retains pending
+entries in local Atuin history and saves acknowledged IDs. A disconnected workspace can still search its own
+commands. The next successful sync catches up within the local search window. The local MCP tools use the
+`local_` prefix. Shared searches go through Relay. If they fail, reconnect in Settings and check
+`lab-history --tengri sync` for a confirmed result.
+
 ## Verify
 
 Run `git diff --check` and then `lab-history sync`. Check the new entry with
 `lab-history query search_commands 'git diff --check'`. Check the other direction by looking up a recent
 agent command in Ctrl+R. Local and shared entries appear newest first. Enter puts the selection into the editable buffer. Ctrl+X Ctrl+R limits the list to
-your own commands. Only complete shared commands enter the picker.
+your own commands. The picker lists complete commands first. Up to 250 recent shared
+summaries follow with a `[summary]` label and a UTC time. Search by source or tool to see them. Choosing a
+summary leaves the prompt unchanged. The unfiltered command stays on its original client when that client
+uses local Atuin.
 
 The shell requests a refresh at the prompt. The MCP process listens for local history changes and requests a
 refresh on search. Use `lab-history status` to see counts and `lab-history sync` for an immediate refresh.

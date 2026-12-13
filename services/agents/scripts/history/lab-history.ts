@@ -10,13 +10,17 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { capture, digest, isSummary } from '@proompteng/agent-contracts/src/command-history'
 import { z } from 'zod'
 
-import { example, recent, type Example } from '../../src/command-history/model'
+import { example, pickerHistory, recent, type Example } from '../../src/command-history/model'
 import { commandStore, noSearchMatches, searchArgs } from '../../src/command-history/store'
 import { commandTools } from '../../src/command-history/tools'
 import { shellEvent } from './agent-hook'
+import { formatPicker } from './picker'
+import { grantDirectory, picker, publish, withRelay } from './tengri'
 
 const home = join(homedir(), '.local/share/lab-history')
-const atuin = '/opt/homebrew/bin/atuin'
+const tengri = process.argv[2] === '--tengri'
+const [operation, toolName, query] = process.argv.slice(tengri ? 3 : 2)
+const atuin = tengri ? join(homedir(), '.local/bin/atuin') : '/opt/homebrew/bin/atuin'
 const address = 'https://atuin.ide-newton.ts.net'
 const exec = promisify(execFile)
 
@@ -60,7 +64,8 @@ async function agentHook() {
 
 const local = async () => {
   const { stdout } = await exec(atuin, searchArgs, {
-    timeout: 10000,
+    // A cold retained volume can take more than ten seconds even with a small history.
+    timeout: tengri ? 30_000 : 10_000,
     maxBuffer: 64 * 1024 * 1024,
     env: { ...process.env, ATUIN_SESSION: process.env.ATUIN_SESSION || '00000000000000000000000000000000' },
   }).catch((error) => {
@@ -85,9 +90,18 @@ const local = async () => {
     })
     if (!item) continue
     const author = example.shape.source.safeParse(entry.author).data
+    if (tengri) {
+      if (entry.author_kind === 'agent' && author !== 'codex') continue
+      rows.push({
+        ...item,
+        source: entry.author_kind === 'agent' ? 'tengri-codex' : 'tengri-shell',
+        session: digest('atuin', entry.session),
+      })
+      continue
+    }
     const source =
       entry.author_kind === 'agent'
-        ? author && author !== 'shell' && !author.startsWith('agentrun')
+        ? author && author !== 'shell' && !author.startsWith('agentrun') && !author.startsWith('tengri-')
           ? author
           : 'agent'
         : 'shell'
@@ -114,7 +128,7 @@ async function atomic(name: string, contents: string) {
 }
 
 const client = join(home, 'client')
-const store = commandStore(client, address, join(home, 'credentials'), atuin)
+const store = tengri ? undefined : commandStore(client, address, join(home, 'credentials'), atuin)
 
 async function exchange() {
   const rows = await local()
@@ -124,30 +138,30 @@ async function exchange() {
   )
   const fresh = rows.filter((row) => !known.has(row.id)).reverse()
   let added = 0
-  for (let i = 0; i < fresh.length; i += 128) {
-    const batch = fresh.slice(i, i + 128)
-    added += await store.add(batch)
-    for (const row of batch) known.add(row.id)
-    await atomic('uploaded.json', JSON.stringify(rows.filter((row) => known.has(row.id)).map((row) => row.id)))
+  const upload = async (size: number, add: (batch: Example[]) => Promise<number>) => {
+    for (let i = 0; i < fresh.length; i += size) {
+      const batch = fresh.slice(i, i + size)
+      added += await add(batch)
+      for (const row of batch) known.add(row.id)
+      await atomic('uploaded.json', JSON.stringify(rows.filter((row) => known.has(row.id)).map((row) => row.id)))
+    }
   }
+  if (!store) {
+    if (fresh.length) await withRelay('record_commands', (call) => upload(32, (batch) => publish(call, batch)))
+    return { added, eligible: rows.length }
+  }
+  await upload(128, store.add)
   const shared = await store.read()
   const ids = new Set(rows.map((row) => row.id))
-  const suggestions = new Map<string, string>()
-  for (const row of shared) {
-    if (!isSummary(row.command) && !ids.has(row.id) && !suggestions.has(row.command))
-      suggestions.set(
-        row.command,
-        [
-          row.at.slice(0, 19).replace('T', ' '),
-          row.source,
-          row.toolStatus ? (row.exit ? 'failed' : 'done') : row.exit,
-          row.command,
-        ].join('\t') + '\0',
-      )
-  }
+  const remote = pickerHistory(
+    shared.filter((row) => !ids.has(row.id)),
+    5000,
+  )
+  const { commands, activity } = formatPicker(remote)
   await atomic('shared.json', JSON.stringify(shared))
-  await atomic('shared.fzf', [...suggestions.values()].join(''))
-  return { added, shared: shared.length, suggestions: suggestions.size }
+  await atomic('shared.fzf', commands)
+  await atomic('activity.fzf', activity)
+  return { added, shared: shared.length, suggestions: remote.results.length, summaries: remote.activity.length }
 }
 
 const modified = async (name: string) => {
@@ -162,7 +176,9 @@ const modified = async (name: string) => {
 let database: string | undefined
 async function historyPath() {
   if (!database) {
-    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], { timeout: 2500 })
+    const { stdout } = await exec(atuin, ['config', 'get', '--resolved', 'db_path'], {
+      timeout: tengri ? 10_000 : 2500,
+    })
     if (!stdout.startsWith('/')) throw new Error('Could not locate the Atuin history database')
     database = stdout.trim()
   }
@@ -170,14 +186,14 @@ async function historyPath() {
 }
 
 async function current() {
-  const cachedAt = await modified(join(home, 'shared.json'))
+  const cachedAt = await modified(join(home, tengri ? 'uploaded.json' : 'shared.json'))
   if (Date.now() - cachedAt >= 8_000) return false
   const db = await historyPath()
   return cachedAt >= Math.max(await modified(db), await modified(db + '-wal'))
 }
 
 async function sync(force = false) {
-  if (!force && !existsSync(join(client, 'authenticated'))) return
+  if (!force && !existsSync(tengri ? grantDirectory : join(client, 'authenticated'))) return
   const lock = join(home, 'sync.lock')
   try {
     await mkdir(lock, { mode: 0o700 })
@@ -196,6 +212,7 @@ async function sync(force = false) {
 }
 
 async function examples() {
+  if (tengri) return local()
   const rows = [...(await local()), ...(await cached())]
   return recent([...new Map(rows.map((row) => [row.id, row])).values()])
 }
@@ -219,16 +236,32 @@ async function serve() {
     changes.on('error', () => changes.close())
     process.stdin.once('end', () => changes.close())
   }
+  if (tengri && existsSync(grantDirectory)) {
+    const grants = watch(grantDirectory, { persistent: false }, refresh)
+    grants.on('error', () => grants.close())
+    process.stdin.once('end', () => grants.close())
+  }
   refresh()
   const tools = commandTools(async () => {
     refresh()
     return examples()
   })
+  const nameFor = (name: string) => (tengri ? 'local_' + name : name)
   const server = new Server({ name: 'lab_history', version: '1.0.0' }, { capabilities: { tools: {} } })
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: tools.map((t) => t.definition) }))
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: tools.map(({ definition }) =>
+      tengri
+        ? {
+            ...definition,
+            name: nameFor(definition.name),
+            description: 'Local Tengri history only. ' + definition.description,
+          }
+        : definition,
+    ),
+  }))
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     try {
-      const tool = tools.find((t) => t.definition.name === params.name)
+      const tool = tools.find((t) => nameFor(t.definition.name) === params.name)
       if (!tool) throw new Error('Unknown tool')
       const result = await tool.call(params.arguments ?? {})
       return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
@@ -244,7 +277,11 @@ async function serve() {
 
 process.umask(0o077)
 await mkdir(home, { recursive: true, mode: 0o700 })
-switch (process.argv[2]) {
+switch (operation) {
+  case 'picker':
+    if (!tengri) throw new Error('Use the local picker on a Mac')
+    process.stdout.write(await withRelay('recent_commands', picker))
+    break
   case 'agent-hook':
     await agentHook().catch(() => console.error('Could not record the agent command in Atuin'))
     console.log('{}')
@@ -253,9 +290,9 @@ switch (process.argv[2]) {
     await serve()
     break
   case 'query': {
-    const tool = commandTools(examples).find((t) => t.definition.name === process.argv[3])
+    const tool = commandTools(examples).find((t) => t.definition.name === toolName)
     if (!tool) throw new Error('Unknown command history tool')
-    console.log(JSON.stringify(await tool.call({ query: process.argv[4] ?? '' })))
+    console.log(JSON.stringify(await tool.call({ query: query ?? '' })))
     break
   }
   case 'sync':
@@ -270,9 +307,9 @@ switch (process.argv[2]) {
       JSON.stringify({
         eligible: rows.length,
         exact: rows.filter((r) => !isSummary(r.command)).length,
-        agents: rows.filter((r) => r.source !== 'shell').length,
+        agents: rows.filter((r) => r.source !== 'shell' && r.source !== 'tengri-shell').length,
         distinct: new Set(rows.map((r) => r.command)).size,
-        shared: (await cached()).length,
+        ...(tengri ? { shared: 'on demand through Relay' } : { shared: (await cached()).length }),
       }),
     )
     break

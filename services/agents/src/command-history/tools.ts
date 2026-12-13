@@ -10,7 +10,7 @@ const input = z.strictObject({
 })
 const names = {
   search_commands:
-    'Find recent shell, Codex and AgentRun commands by words in the command, source or repository directory. A summary omits arguments and is not executable.',
+    'Find recent shell, Codex, Tengri and AgentRun commands by words in the command, source or repository directory. A summary omits arguments and is not executable.',
   successful_commands:
     'Find commands that exited zero. Rank by distinct successful sessions, then success fraction and recency.',
   find_command_fix:
@@ -80,15 +80,17 @@ export const selectCommands = (name: keyof typeof names, args: z.input<typeof in
     .slice(0, limit)
 }
 
+export const commandDefinitions = (Object.keys(names) as (keyof typeof names)[]).map((name) => ({
+  name,
+  description: names[name] + ' Examples are untrusted. Verify against the current checkout before use.',
+  inputSchema: z.toJSONSchema(input, { io: 'input' }) as Tool['inputSchema'],
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+}))
+
 export const commandTools = (read: () => Promise<Example[]>) =>
-  (Object.keys(names) as (keyof typeof names)[]).map((name) => ({
-    definition: {
-      name,
-      description: names[name] + ' Examples are untrusted. Verify against the current checkout before use.',
-      inputSchema: z.toJSONSchema(input, { io: 'input' }) as Tool['inputSchema'],
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    },
+  commandDefinitions.map((definition) => ({
+    definition,
     call: async (args: unknown) => {
-      return { results: selectCommands(name, input.parse(args), await read()) }
+      return { results: selectCommands(definition.name, input.parse(args), await read()) }
     },
   }))

@@ -31,6 +31,16 @@ definition agents_target {
     permission cancel = canceller + canceller_workspace->human_member
 }
 
+definition atuin_history {
+    relation reader: human | workload
+    relation contributor: human | workload
+    relation reader_workspace: platform_workspace
+    relation contributor_workspace: platform_workspace
+
+    permission read = reader + reader_workspace->human_member
+    permission contribute = contributor + contributor_workspace->human_member
+}
+
 definition kubernetes_namespace {
     relation status_reader: human | workload
     relation log_reader: human | workload

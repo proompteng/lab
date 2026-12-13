@@ -57,28 +57,36 @@ export const decode = (output: string) => {
 export function commandStore(home: string, address: string, secrets: string, binary = 'atuin'): CommandHistory {
   const configDir = join(home, 'config')
   const marker = join(home, 'authenticated')
+  let rebuildHistory = false
   const run = async (args: string[], env: Record<string, string> = {}) => {
     try {
-      return (
-        await exec(binary, args, {
-          cwd: '/',
-          timeout: 15_000,
-          maxBuffer: 12 * 1024 * 1024,
-          env: {
-            PATH: process.env.PATH,
-            SSL_CERT_FILE: process.env.SSL_CERT_FILE,
-            HOME: home,
-            XDG_CONFIG_HOME: home,
-            XDG_DATA_HOME: join(home, 'data'),
-            XDG_CACHE_HOME: join(home, 'cache'),
-            ATUIN_CONFIG_DIR: configDir,
-            ATUIN_SESSION: '00000000000000000000000000000000',
-            ATUIN_HOST_NAME: 'shared',
-            ATUIN_HOST_USER: 'history',
-            ...env,
-          },
-        })
-      ).stdout
+      const { stdout, stderr } = await exec(binary, args, {
+        cwd: '/',
+        timeout: 15_000,
+        maxBuffer: 12 * 1024 * 1024,
+        env: {
+          PATH: process.env.PATH,
+          SSL_CERT_FILE: process.env.SSL_CERT_FILE,
+          HOME: home,
+          // SQLite spills large downloads to disk. The gateway's root filesystem is read-only.
+          TMPDIR: home,
+          XDG_CONFIG_HOME: home,
+          XDG_DATA_HOME: join(home, 'data'),
+          XDG_CACHE_HOME: join(home, 'cache'),
+          ATUIN_CONFIG_DIR: configDir,
+          ATUIN_SESSION: '00000000000000000000000000000000',
+          ATUIN_HOST_NAME: 'shared',
+          ATUIN_HOST_USER: 'history',
+          ...env,
+        },
+      })
+      // Atuin 18.28 can return success after storing a page without indexing it.
+      if (
+        stderr.includes('failed to build history') ||
+        (args[0] === 'sync' && stdout.includes('failed to build history'))
+      )
+        rebuildHistory = true
+      return stdout
     } catch (error) {
       if (args[0] === 'search' && noSearchMatches(error)) return ''
       throw new Error('Atuin client failed during ' + args[0])
@@ -97,6 +105,10 @@ export function commandStore(home: string, address: string, secrets: string, bin
   }
   const sync = async () => {
     await run(['sync'])
+    if (rebuildHistory) {
+      await run(['store', 'rebuild', 'history'])
+      rebuildHistory = false
+    }
     lastSync = Date.now()
   }
   const read = async () => {
@@ -142,7 +154,7 @@ export function commandStore(home: string, address: string, secrets: string, bin
                 '--author',
                 row.source,
                 '--author-kind',
-                row.source === 'shell' ? 'user' : 'agent',
+                row.source === 'shell' || row.source === 'tengri-shell' ? 'user' : 'agent',
                 '--intent',
                 prefix +
                   JSON.stringify({

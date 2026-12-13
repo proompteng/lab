@@ -37,12 +37,18 @@ def _record(path, id_, hypothesis="Volatility-controlled cross-sectional signals
             universe=("TEST",),
             dev_cpcv_pbo=0.3,
             dev_dsr=0.4,
-            holdout_cost_surface={"not_run": {"status": "no_dev_finalist"}},
+            holdout_cost_surface={},
             corr_vs_b0=None,
             corr_vs_macro_v3=None,
             verdict="NO_PROMOTION",
             artifact_sha256="3" * 64,
-            notes="Development veto; no holdout scored.",
+            notes=json.dumps(
+                {
+                    "evidence_scope": "development",
+                    "dev_metrics": {f"strategy_{i}_net_usd": -i for i in range(150)},
+                    "failure_modes": ["Costs erased gross returns.", "Unstable across folds."],
+                }
+            ),
         ),
         ledger_path=path,
     )
@@ -129,6 +135,9 @@ def test_digest_uses_curated_context_without_sql_or_unbounded_history(tmp_path):
     digest = build_research_context_digest(ledger_path=ledger, knowledge_path=knowledge, limit=1)
     assert [row["experiment_id"] for row in digest["experiments"]] == ["ALPHA-14"]
     assert digest["experiments"][0]["verdict"] == "NO_PROMOTION"
+    assert digest["experiments"][0]["evidence_scope"] == "development"
+    assert digest["experiments"][0]["notes"] == "Costs erased gross returns."
+    assert "strategy_0_net_usd" not in json.dumps(digest)
     assert digest["acronyms"] == [ACRONYM]
     assert digest["rules"] == [RULE]
     assert digest["analyses"] == [{key: value for key, value in ANALYSIS.items() if key != "sql"}]

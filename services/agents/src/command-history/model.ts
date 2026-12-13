@@ -22,6 +22,8 @@ export const example = sample.extend({
   source: z.enum([
     'shell',
     'codex',
+    'tengri-shell',
+    'tengri-codex',
     'agentrun',
     'agentrun-codex',
     'agentrun-anypi',
@@ -52,6 +54,21 @@ export const recent = (rows: Example[], now = Date.now()) =>
       return age >= -60_000 && age < 90 * 86_400_000
     })
     .sort((a, b) => milliseconds(b) - milliseconds(a))
+
+// A tool label never contains enough information to reconstruct its original command.
+export const pickerHistory = (rows: Example[], limit = 250) => {
+  const commands = new Map<string, ReturnType<typeof context>>()
+  const activity: ReturnType<typeof context>[] = []
+  for (const row of rows) {
+    if (isSummary(row.command)) {
+      if (activity.length < 250) activity.push(context(row))
+    } else if (commands.size < limit && !commands.has(row.command)) {
+      commands.set(row.command, context(row))
+    }
+    if (activity.length === 250 && commands.size === limit) break
+  }
+  return { results: [...commands.values()], activity }
+}
 
 export const signature = (row: Sample) => row.cwd + '\t' + row.command
 export const context = (row: Example) => {
