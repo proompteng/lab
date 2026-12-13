@@ -56,10 +56,9 @@ export function DesktopWindowFrame({
   const [minimizeTarget, setMinimizeTarget] = useState({ x: 0, y: 0, scale: 0.1 })
 
   useLayoutEffect(() => {
-    if (!active || window.mode === 'minimized') return
-    // Expose restored content before focusing; Motion paints its visible target on the next frame.
+    if (window.mode === 'minimized') return
     if (elementRef.current) elementRef.current.style.visibility = 'visible'
-    focusWindowContent(frameRef.current)
+    if (active) focusWindowContent(frameRef.current)
   }, [active, window.mode, window.z])
 
   useLayoutEffect(() => {
@@ -170,13 +169,25 @@ export function DesktopWindowFrame({
               transform: reducedMotion
                 ? 'translate(0px, 0px) scale(1)'
                 : `translate(${minimizeTarget.x}px, ${minimizeTarget.y}px) scale(${minimizeTarget.scale})`,
-              pointerEvents: 'none',
-              transitionEnd: { visibility: 'hidden' },
             }
-          : { opacity: 1, transform: 'translate(0px, 0px) scale(1)', pointerEvents: 'auto', visibility: 'visible' }
+          : { opacity: 1, transform: 'translate(0px, 0px) scale(1)' }
       }
       transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 440, damping: 38, mass: 0.8 }}
+      onAnimationComplete={(target) => {
+        // A previous minimize spring can finish in the same frame as a Dock
+        // restore. Only the current, still minimized window may be hidden.
+        const element = elementRef.current
+        if (
+          element?.dataset.windowMode === 'minimized' &&
+          typeof target === 'object' &&
+          'opacity' in target &&
+          target.opacity === 0
+        ) {
+          element.style.visibility = 'hidden'
+        }
+      }}
       style={{
+        pointerEvents: window.mode === 'minimized' ? 'none' : 'auto',
         left: bounds.x - RESIZE_GUTTER,
         top: bounds.y - RESIZE_GUTTER,
         width: bounds.width + RESIZE_GUTTER * 2,
