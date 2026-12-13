@@ -122,6 +122,20 @@ const containsPaidSettingsKey = (value: unknown, seen = new Set<unknown>()): boo
 const MAX_RESULT_RESPONSE_CHARS = 64_000
 const MAX_STDERR_CHARS = 8_192
 
+const AGY_TRUNCATION_PLAIN_PREFIX =
+  "The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\n"
+const AGY_TRUNCATION_FILE_PREFIX =
+  "The tool's output was truncated due to being too long. You can find the full output in a file at "
+const AGY_TRUNCATION_FILE_SUFFIX = '.\n\nHere is a preview with the middle of the output truncated:\n'
+const AGY_RFC3339_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+const AGY_RUN_COMMAND_EXIT_LINE = /^Command exited with code (0|[1-9]\d{0,2})\.$/
+const AGY_RUN_COMMAND_SANDBOX_GUIDANCE =
+  'There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true to request explicit user permission.'
+const AGY_RUN_COMMAND_TRUSTED_CLI_GUIDANCE =
+  /^This command includes call\(s\) to `[^`\n]+`, which MUST run inside the sandbox, so `BypassSandbox` was not applied to this command\. If you really need to run the other parts outside the sandbox, run them as a separate command\.$/
+const AGY_RUN_COMMAND_NO_OUTPUT = 'No output from the command.'
+const AGY_RUN_COMMAND_OUTPUT_MARKER = 'Command output:\n'
+
 type AgentRunPayload = Record<string, unknown>
 
 export type AgyCliRunnerStatus = {
@@ -392,6 +406,58 @@ export const stageAgyCredentials = async (
       await rm(dir, { recursive: true, force: true })
     },
   }
+}
+
+export const parseAgyRunCommandExitCode = (output: string): number | null => {
+  let pos = 0
+
+  if (output.startsWith(AGY_TRUNCATION_PLAIN_PREFIX)) {
+    pos = AGY_TRUNCATION_PLAIN_PREFIX.length
+  } else if (output.startsWith(AGY_TRUNCATION_FILE_PREFIX)) {
+    const lineEnd = output.indexOf('\n', AGY_TRUNCATION_FILE_PREFIX.length)
+    if (lineEnd === -1) return null
+    const uriLine = output.slice(AGY_TRUNCATION_FILE_PREFIX.length, lineEnd)
+    if (!uriLine.endsWith('.') || uriLine.length <= 1) return null
+    const afterUri = lineEnd - 1
+    if (!output.startsWith(AGY_TRUNCATION_FILE_SUFFIX, afterUri)) return null
+    pos = afterUri + AGY_TRUNCATION_FILE_SUFFIX.length
+  }
+
+  if (output.startsWith('Created At: ', pos)) {
+    const createdEnd = output.indexOf('\n', pos)
+    if (createdEnd === -1) return null
+    const createdAt = output.slice(pos + 'Created At: '.length, createdEnd)
+    if (!AGY_RFC3339_TIMESTAMP.test(createdAt)) return null
+    const completedStart = createdEnd + 1
+    if (!output.startsWith('Completed At: ', completedStart)) return null
+    const completedEnd = output.indexOf('\n', completedStart)
+    if (completedEnd === -1) return null
+    const completedAt = output.slice(completedStart + 'Completed At: '.length, completedEnd)
+    if (!AGY_RFC3339_TIMESTAMP.test(completedAt)) return null
+    pos = completedEnd + 1
+  }
+
+  const statusEnd = output.indexOf('\n\n', pos)
+  if (statusEnd === -1) return null
+  const match = AGY_RUN_COMMAND_EXIT_LINE.exec(output.slice(pos, statusEnd))
+  if (!match) return null
+  const exitCode = Number(match[1])
+  if (!Number.isSafeInteger(exitCode) || exitCode < 0 || exitCode > 255) return null
+
+  let bodyPos = statusEnd + 2
+  if (output.startsWith(AGY_RUN_COMMAND_OUTPUT_MARKER, bodyPos)) return exitCode
+  if (output.slice(bodyPos) === AGY_RUN_COMMAND_NO_OUTPUT) return exitCode
+
+  const guidanceEnd = output.indexOf('\n\n', bodyPos)
+  if (guidanceEnd === -1) return null
+  const guidance = output.slice(bodyPos, guidanceEnd)
+  if (guidance !== AGY_RUN_COMMAND_SANDBOX_GUIDANCE && !AGY_RUN_COMMAND_TRUSTED_CLI_GUIDANCE.test(guidance)) {
+    return null
+  }
+  bodyPos = guidanceEnd + 2
+  if (output.startsWith(AGY_RUN_COMMAND_OUTPUT_MARKER, bodyPos)) return exitCode
+  if (output.slice(bodyPos) === AGY_RUN_COMMAND_NO_OUTPUT) return exitCode
+  return null
 }
 
 const mapAgyToolKind = (
@@ -701,11 +767,17 @@ export const runAgyCliAdapter = async (
                   /^mcp_(colab|auto_ontology)(?:_|$)/.exec(toolName)?.[1])
                 : undefined
             const item = { id: stepId, type: kind, tool: toolName, command: commandTitle, server, arguments: params }
+            const explicitExitCode = asNumber(toolInfo.exit_code)
+            const parsedExitCode =
+              explicitExitCode === null && state !== 'ACTIVE' && toolName === 'run_command'
+                ? parseAgyRunCommandExitCode(output)
+                : null
+            const resolvedExitCode = explicitExitCode ?? parsedExitCode
             const failed =
               ['FAILED', 'ERROR'].includes(state ?? '') ||
               toolInfo.is_error === true ||
               Boolean(toolInfo.error ?? step.error) ||
-              (asNumber(toolInfo.exit_code) ?? 0) !== 0
+              (resolvedExitCode ?? 0) !== 0
             const durationMs =
               asNumber(step.duration_seconds) !== null
                 ? Math.round((asNumber(step.duration_seconds) ?? 0) * 1000)
@@ -741,8 +813,8 @@ export const runAgyCliAdapter = async (
                   item: {
                     ...item,
                     cwd: nonEmptyString(params.Cwd) ?? adapter.cwd,
-                    exitCode: asNumber(toolInfo.exit_code) ?? (failed ? 1 : 0),
-                    toolStatus: asNumber(toolInfo.exit_code) === null,
+                    exitCode: resolvedExitCode ?? (failed ? 1 : 0),
+                    toolStatus: resolvedExitCode === null,
                     ...(failed
                       ? {
                           status: 'failed',

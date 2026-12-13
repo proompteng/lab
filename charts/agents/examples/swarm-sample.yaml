@@ -1,4 +1,4 @@
-# Install the codex-agent, google-agent, anypi-agent and github VCS provider first.
+# Install the codex-agent, anypi-agent and github VCS provider first.
 # Replace the repository with one the specified Agents are authorized to access.
 apiVersion: swarm.proompteng.ai/v1alpha1
 kind: Swarm
@@ -17,8 +17,6 @@ spec:
     providers:
       - name: codex
         agentRef: codex-agent
-      - name: google
-        agentRef: google-agent
       - name: anypi
         agentRef: anypi-agent
     vcs:
@@ -28,7 +26,7 @@ spec:
     steerMentions: true
     workers:
       - name: verifier
-        provider: google
+        provider: codex
         workspace: inherit
         brief: Review the API contract against current behavior and report gaps to @coordinator.
       - name: fixture

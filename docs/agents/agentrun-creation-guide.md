@@ -115,8 +115,9 @@ Notes:
 
 ## Run Antigravity With Personal Google AI
 
-Use Kubernetes mode for the owner-only `agy-ultra` Agent in `agents`. The
-shared `run google` command selects Google Cloud ADC. Submit directly to the personal Agent to use Antigravity sign-in.
+Use Kubernetes mode for the owner-only `agy-ultra` Agent in `agents`. Submit directly with
+`agentctl run submit --agent agy-ultra --runtime job` to use the personal Antigravity subscription sign-in without
+user-supplied model secrets.
 
 ```bash
 agentctl --kube --context galactic-tailscale -n agents run submit \
