@@ -460,6 +460,50 @@ kubectl -n agents get pod -l job-name=<job-name>
 kubectl -n agents describe pod <pod-name>
 ```
 
+## Durable Execution With Restate (Opt-In)
+
+Standalone `runtime.type: job` runs can opt into provider-neutral Restate activation and a per-run resumable checkout
+volume by setting `spec.runtime.config.execution: restate`:
+
+```yaml
+apiVersion: agents.proompteng.ai/v1alpha1
+kind: AgentRun
+metadata:
+  name: durable-job-example
+  namespace: agents
+spec:
+  agentRef:
+    name: codex-agent
+  implementation:
+    inline:
+      text: Implement the requested change and validate tests.
+  runtime:
+    type: job
+    config:
+      execution: restate
+```
+
+Contract and requirements:
+
+- Supported value: only `spec.runtime.config.execution: restate` is accepted; any other non-null value is rejected by
+  both the API and controller with no silent fallback.
+- Incompatible combinations: `execution: restate` requires `runtime.type: job` and rejects `spec.workflow`, Swarm
+  coordination runs, custom `spec.runtime.config.backoffLimit`, or user mounts/env colliding with `/workspace/lab` or
+  `AGENTS_DURABLE_WORKSPACE`.
+- Workspace isolation: the controller creates one `16Gi` `ReadWriteOncePod` `Filesystem` PVC on the cluster default
+  dynamic CSI `StorageClass` per immutable `AgentRun` UID, owned by the `AgentRun` for garbage collection, pinned in
+  `status.runtimeRef.workspaceUid`, and mounted at `/workspace/lab` using `subPath: checkout` only (never credentials).
+- Activation and recovery: the controller dispatches to Restate (`AgentRunExecution/<uid>/run/send`) before creating the
+  suspended Job (`spec.suspend: true`). Transient Restate outages or lost HTTP receipts keep the run `Pending` for safe
+  requeue with the same `AgentRun` UID without stranding a suspended Job. The signed `RestateDeployment` worker releases
+  the Job once via compare-and-swap only after verifying the `AgentRun` UID, spec hash, invocation ID, Job owner/UID
+  label, and live workspace PVC identity.
+- Provider retry and side-effect limitations: the Job uses `backoffLimit: 1`, `podReplacementPolicy: Failed`, and
+  `podFailurePolicy` so Kubernetes replaces a Pod once on `DisruptionTarget` eviction while failing immediately on any
+  non-zero container exit. Provider invocations are **not** automatically retried after non-zero exits, and **external
+  side effects (such as git pushes, API mutations, or external tool writes) are not guaranteed exactly-once** across
+  evictions or restarts. Keep task-level external writes idempotent.
+
 ## Loop Workflow Examples
 
 If you want one step to run multiple iterations while reusing the same workspace/state volume, start from:

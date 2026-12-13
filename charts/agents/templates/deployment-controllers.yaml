@@ -15,6 +15,9 @@
 {{- $_ := unset $controllersSharedEnvVars $reservedKey -}}
 {{- end }}
 {{- $envVars := merge $controllersSharedEnvVars (deepCopy $controllersEnvVars) -}}
+{{- with .Values.controllers.restate -}}
+{{- $_ := set $envVars "AGENTS_RESTATE_INGRESS_URL" (printf "http://%s.%s.svc.cluster.local:8080" .serviceName .serviceNamespace) -}}
+{{- end -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_ENABLED" (toString .Values.metrics.enabled) -}}
 {{- $_ := set $envVars "AGENTS_PROMETHEUS_METRICS_PATH" (.Values.metrics.path | default "/metrics") -}}
 {{- with .Values.telemetry.otlpEndpoint -}}

@@ -367,3 +367,78 @@ class SplitModeParityTest(unittest.TestCase):
         self.assertNotIn("AGENTS_SWARM_RUNNER_URL", self.env(legacy, "agents"))
         with self.assertRaisesRegex(AssertionError, "requires the Agents database"):
             render({"swarm": {"enabled": True, "coordination": {"enabled": True}}})
+
+    def test_restate_execution_is_opt_in_and_renders_signed_restate_deployment(self):
+        default_split = render({"controllers": {"enabled": True}})
+        self.assertNotIn(("RestateDeployment", "agents-execution"), default_split)
+        self.assertNotIn("AGENTS_RESTATE_INGRESS_URL", self.env(default_split, "agents-controllers"))
+
+        restate = {
+            "serviceName": "restate",
+            "serviceNamespace": "restate",
+            "requestIdentityKeys": ["publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL"],
+        }
+        with self.assertRaisesRegex(AssertionError, "Restate execution requires controllers.enabled"):
+            render({"controllers": {"enabled": False, "restate": restate}})
+
+        with self.assertRaises(AssertionError):
+            render(
+                {
+                    "controllers": {
+                        "enabled": True,
+                        "restate": {
+                            **restate,
+                            "requestIdentityKeys": ["privatekeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL"],
+                        },
+                    }
+                }
+            )
+
+        manifests = render(
+            {
+                "controllers": {
+                    "enabled": True,
+                    "image": {
+                        "repository": "registry.ide-newton.ts.net/lab/agents-controller",
+                        "tag": "sha-test",
+                        "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    },
+                    "restate": restate,
+                }
+            }
+        )
+        self.assertEqual(
+            self.env(manifests, "agents-controllers")["AGENTS_RESTATE_INGRESS_URL"]["value"],
+            "http://restate.restate.svc.cluster.local:8080",
+        )
+        self.assertNotIn("AGENTS_RESTATE_INGRESS_URL", self.env(manifests, "agents"))
+
+        execution = manifests["RestateDeployment", "agents-execution"]
+        self.assertEqual(execution["apiVersion"], "restate.dev/v1beta1")
+        self.assertEqual(
+            execution["spec"]["restate"],
+            {
+                "register": {"service": {"name": "restate", "namespace": "restate", "port": 9070}},
+                "useHttp11": True,
+            },
+        )
+        pod = execution["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "agents-sa")
+        container = pod["containers"][0]
+        self.assertEqual(
+            container["image"],
+            "registry.ide-newton.ts.net/lab/agents-controller:sha-test@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        self.assertEqual(container["command"], ["bun", "run", "src/server/durable-agent-run/server.ts"])
+        self.assertEqual(container["securityContext"]["readOnlyRootFilesystem"], True)
+        self.assertEqual(container["volumeMounts"], [{"name": "tmp", "mountPath": "/tmp"}])
+        self.assertEqual(pod["volumes"], [{"name": "tmp", "emptyDir": {"sizeLimit": "128Mi"}}])
+        env = {entry["name"]: entry["value"] for entry in container["env"]}
+        self.assertEqual(
+            env,
+            {
+                "RESTATE_REQUEST_IDENTITY_KEYS": "publickeyv1_6PArFXa3x8V1xx69kZVRyB7uP1fUoZ44wes6vAHYF6NL",
+                "AGENTS_CONTROLLER_NAMESPACES": "agents",
+            },
+        )
+        self.assertEqual(manifests["Role", "agents"], default_split["Role", "agents"])
