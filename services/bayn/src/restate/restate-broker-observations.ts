@@ -83,7 +83,7 @@ export interface BrokerObservationRuntime {
   ) => Promise<ProtectionReleaseReference | undefined>
   readonly poll: (
     signal: AbortSignal,
-    reservation: { readonly captureId: string },
+    reservation: { readonly captureId: string; readonly handoff?: boolean },
   ) => Promise<{
     readonly poll: BrokerObservationPoll
     readonly startedAtMs: number
@@ -136,21 +136,26 @@ export const makeBaynBrokerObservations = (
       delay: { milliseconds: Math.max(0, dueAt - transportClock.currentTimeMillisUnsafe()) },
       idempotencyKey: `broker-observations:${method}:${state.sourceRevision}:${state.epoch}:${state.sequence}`,
     })
-  const sample = async (ctx: restate.ObjectContext, waitForQuota: boolean): Promise<BrokerObservationPoll> => {
+  const sample = async (
+    ctx: restate.ObjectContext,
+    reason: 'handoff' | 'activate' | 'refresh',
+  ): Promise<BrokerObservationPoll> => {
     const request = ctx.request()
+    let handoff = reason === 'handoff'
     while (true) {
       let sampled: Awaited<ReturnType<BrokerObservationRuntime['poll']>>
       try {
         sampled = await ctx.run(
           'capture and publish broker observation',
-          () => runtime.poll(request.attemptCompletedSignal, { captureId: request.id }),
+          () => runtime.poll(request.attemptCompletedSignal, { captureId: request.id, handoff }),
           { maxRetryAttempts: 0 },
         )
       } catch {
         ctx.console.warn('Broker observation capture failed before publication; the durable claim retains quota')
         return { _tag: 'Unavailable', nextPollNotBeforeMs: 0 }
       }
-      if (!waitForQuota || sampled.poll._tag !== 'QuotaWait') return sampled.poll
+      if (reason === 'refresh' || sampled.poll._tag !== 'QuotaWait') return sampled.poll
+      handoff = false
       await ctx.sleep({ milliseconds: Math.max(0, sampled.poll.nextPollNotBeforeMs - sampled.completedAtMs) })
     }
   }
@@ -342,7 +347,8 @@ export const makeBaynBrokerObservations = (
           // One-way handover of the previous owner; no old handler or polling implementation is retained.
           const storedPrevious = current === null ? await ctx.get<unknown>(previousKey) : null
           const previous = storedPrevious === null ? null : decode(PreviousOwnerSchema, storedPrevious)
-          if (current?.sourceRevision !== config.sourceRevision) {
+          const handoff = current?.sourceRevision !== config.sourceRevision
+          if (handoff) {
             const storedBudget = await ctx.get<unknown>(budgetKey)
             const nextPollNotBeforeMs = Math.max(
               current?.nextCaptureNotBeforeMs ?? 0,
@@ -364,7 +370,7 @@ export const makeBaynBrokerObservations = (
                 : (current?.epoch ?? previous?.epoch ?? 0) + 1,
             sequence: (current?.sequence ?? previous?.sequence ?? 0) + 1,
           }
-          const state = await publish(ctx, binding, await sample(ctx, true))
+          const state = await publish(ctx, binding, await sample(ctx, handoff ? 'handoff' : 'activate'))
           ctx.clear(previousKey)
           return state
         },
@@ -376,7 +382,7 @@ export const makeBaynBrokerObservations = (
           const tick = decode(TickSchema, candidate)
           const current = await read(ctx)
           if (!matches(current, tick) || !current.captureScheduled) return
-          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, await sample(ctx, false))
+          await publish(ctx, { ...tick, sequence: tick.sequence + 1 }, await sample(ctx, 'refresh'))
         },
       ),
       freshness: restate.handlers.object.exclusive(

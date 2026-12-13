@@ -165,6 +165,10 @@ pub struct TicketStats {
 }
 
 impl TicketStore {
+    pub(crate) fn database(&self) -> &Database {
+        &self.database
+    }
+
     pub fn new(public_url: String, database: Arc<Database>) -> anyhow::Result<Self> {
         let public_url = public_url.trim_end_matches('/');
         validate_public_url(public_url)?;

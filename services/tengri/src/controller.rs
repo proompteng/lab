@@ -1579,10 +1579,10 @@ async fn cleanup(context: &ControllerContext, microvm: &MicroVM) -> anyhow::Resu
         .require_removing(microvm)
         .await
         .context("remove workspace authorization")?;
-    context
-        .tickets
-        .remove_agent(&microvm.uid().context("workspace UID required")?)
-        .await?;
+    let uid = microvm.uid().context("workspace UID required")?;
+    // Sleeping drops leases too. Remove public builds only during authorized deletion.
+    crate::publications::remove_workspace(context.tickets.database(), &uid).await?;
+    context.tickets.remove_agent(&uid).await?;
     metrics::global().clear_pty_sessions(&microvm.name_any());
     let client = &context.client;
     let namespace = &context.namespace;

@@ -1,17 +1,4 @@
-# Load after atuin init. Reapply the bindings from zvm_after_init when using zsh-vi-mode.
-_lab_history_candidates() {
-  emulate -L zsh
-  local -a filters
-  if [[ "$WIDGET" == lab-human-history ]]; then
-    filters=(--author '$all-user')
-  else
-    local shared="$HOME/.local/share/lab-history/shared.fzf"
-    [[ ! -r "$shared" ]] || command cat -- "$shared"
-  fi
-  command atuin search --filter-mode global --limit 10000 --timezone UTC --print0 \
-    --format '{time}\t{author}\t{exit}\t{command}' "${filters[@]}" -- ''
-}
-
+# Source after atuin init zsh. The standard Atuin widgets own the UI and key handling.
 _lab_history_refresh() {
   emulate -L zsh
   [[ -x "$HOME/.local/bin/lab-history" && -f "$HOME/.local/share/lab-history/client/authenticated" ]] || return 0
@@ -20,32 +7,32 @@ _lab_history_refresh() {
 autoload -Uz add-zsh-hook
 add-zsh-hook precmd _lab_history_refresh
 
-_lab_history_select() {
+_lab_atuin_search() {
   emulate -L zsh
-  local picked
-  _lab_history_refresh
+  local native=atuin-search original=$BUFFER cursor=$CURSOR
+  [[ $KEYMAP == viins ]] && native=atuin-search-viins
   zle -I
-  local activity="$HOME/.local/share/lab-history/activity.fzf"
-  picked=$({
-    _lab_history_candidates | LC_ALL=C command sort -zrs -k1,2
-    [[ "$WIDGET" == lab-human-history || ! -r "$activity" ]] || command cat -- "$activity"
-  } | FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE=/dev/null \
-    command fzf --read0 --delimiter=$'\t' --with-nth=2.. --scheme=history --no-multi --height=70% --layout=reverse \
-    --prompt='history > ' --header='Enter edits full commands · Summaries are read-only · Esc cancels' --query="$LBUFFER")
-  if [[ "$picked" == *$'\t'*$'\t'*$'\t'* ]]; then
-    BUFFER=${picked#*$'\t'*$'\t'*$'\t'}
-    CURSOR=$#BUFFER
+  if ! "$HOME/.local/bin/lab-history" native </dev/null; then
+    print -u2 'Shared history unavailable. Opening personal Atuin history.'
+    zle "$native"
+    return
   fi
-  zle reset-prompt
+  local -x ATUIN_DATA_DIR="$HOME/.local/share/lab-history/native"
+  local -x ATUIN_DB_PATH="$ATUIN_DATA_DIR/history.db"
+  local -x ATUIN_AUTO_SYNC=false ATUIN_DAEMON__ENABLED=false ATUIN_ENTER_ACCEPT=false
+  zle "$native"
+  if [[ "$BUFFER" == '# [summary] '* ]]; then
+    BUFFER=$original
+    CURSOR=$cursor
+    zle reset-prompt
+  fi
 }
 
 lab_bind_history() {
-  local keymap
-  for keymap in emacs viins; do
-    bindkey -M "$keymap" '^R' lab-combined-history
-    bindkey -M "$keymap" '^X^R' lab-human-history
-  done
+  bindkey -M emacs '^R' atuin-search-shared
+  bindkey -M viins '^R' atuin-search-shared
+  bindkey -M emacs '^X^R' atuin-search
+  bindkey -M viins '^X^R' atuin-search-viins
 }
-zle -N lab-combined-history _lab_history_select
-zle -N lab-human-history _lab_history_select
+zle -N atuin-search-shared _lab_atuin_search
 lab_bind_history
