@@ -77,16 +77,18 @@ jobs:
         working-directory: services/bayn/formal
         env:
           LAKE_CACHE_HIT: ${{ steps.lake-cache.outputs.cache-hit }}
-          BAYN_TEST_POSTGRES_URL: postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
+          if [[ "${LAKE_CACHE_HIT}" != 'true' ]]; then
+            env -u POSTGRES_CONTAINER -u BAYN_TEST_POSTGRES_URL \
+              lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
+          fi
           docker exec "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U bayn -d bayn_formal_test \
             -c 'ALTER ROLE bayn SET jit TO off; ALTER ROLE bayn SET synchronous_commit TO off'
-          if [[ "${LAKE_CACHE_HIT}" != 'true' ]]; then
-            lake exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping
-          fi
-          bun ../tools/formal/orchestrate-lean.ts verify:formal --with-postgres
+          env -u POSTGRES_CONTAINER \
+            BAYN_TEST_POSTGRES_URL=postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test \
+            bun ../tools/formal/orchestrate-lean.ts verify:formal --with-postgres
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -170,6 +170,46 @@ test('cache restores never select or skip the proof, TLA+, or database conforman
   }
 })
 
+test('Mathlib cache miss runs lake exe cache get without PostgreSQL service env vars', () => {
+  const formalStep = verify.steps.find((step: { run?: string }) => /verify:formal --with-postgres/.test(step.run ?? ''))
+  expect(formalStep).toBeDefined()
+  expect(formalStep.env?.BAYN_TEST_POSTGRES_URL).toBeUndefined()
+  const directory = mkdtempSync(join(tmpdir(), 'bayn-lake-cache-env-'))
+  try {
+    const log = join(directory, 'calls.log')
+    const bin = join(directory, 'bin')
+    Bun.spawnSync(['mkdir', '-p', bin])
+    const stub = (name: string, body: string) =>
+      writeFileSync(join(bin, name), `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`, { mode: 0o755 })
+    stub(
+      'lake',
+      `printf 'lake:%s:%s:%s\\n' "$*" "\${POSTGRES_CONTAINER:-UNSET}" "\${BAYN_TEST_POSTGRES_URL:-UNSET}" >> "${log}"`,
+    )
+    stub('docker', `printf 'docker:%s\\n' "$2" >> "${log}"`)
+    stub(
+      'bun',
+      `printf 'bun:%s:%s:%s\\n' "$*" "\${POSTGRES_CONTAINER:-UNSET}" "\${BAYN_TEST_POSTGRES_URL:-UNSET}" >> "${log}"`,
+    )
+    const result = Bun.spawnSync(['bash', '-c', formalStep.run], {
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env['PATH'] ?? ''}`,
+        LAKE_CACHE_HIT: 'false',
+        POSTGRES_CONTAINER: 'pg-container-xyz',
+        BAYN_TEST_POSTGRES_URL: 'postgresql://leaked@127.0.0.1:5432/leaked_test',
+      },
+    })
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual([
+      'lake:exe cache get Mathlib.Probability.Moments.SubGaussian Mathlib.Probability.Martingale.OptionalStopping:UNSET:UNSET',
+      'docker:pg-container-xyz',
+      'bun:../tools/formal/orchestrate-lean.ts verify:formal --with-postgres:UNSET:postgresql://bayn:bayn@127.0.0.1:5432/bayn_formal_test',
+    ])
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test('schedules the critical-path verify job ahead of tla and caches Temurin by its pinned SHA-256', () => {
   const workflow = YAML.parse(readFileSync(new URL('.github/workflows/bayn-formal.yml', root), 'utf8'))
   expect(Object.keys(workflow.jobs)).toEqual(['verify', 'tla'])
