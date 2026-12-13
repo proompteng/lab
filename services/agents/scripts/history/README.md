@@ -63,7 +63,7 @@ The same `lab-history agent-hook` command accepts Cursor's `postToolUse` and `po
 
 Run `git diff --check` and then `lab-history sync`. Check the new entry with
 `lab-history query search_commands 'git diff --check'`. Check the other direction by looking up a recent
-agent command in Ctrl+R. Enter puts the selection into the editable buffer. Ctrl+X Ctrl+R limits the list to
+agent command in Ctrl+R. Local and shared entries appear newest first. Enter puts the selection into the editable buffer. Ctrl+X Ctrl+R limits the list to
 your own commands. Only complete shared commands enter the picker.
 
 The shell requests a refresh at the prompt. The MCP process listens for local history changes and requests a

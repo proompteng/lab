@@ -137,7 +137,12 @@ async function exchange() {
     if (!isSummary(row.command) && !ids.has(row.id) && !suggestions.has(row.command))
       suggestions.set(
         row.command,
-        row.source + '\t' + (row.toolStatus ? (row.exit ? 'failed' : 'done') : row.exit) + '\t' + row.command + '\0',
+        [
+          row.at.slice(0, 19).replace('T', ' '),
+          row.source,
+          row.toolStatus ? (row.exit ? 'failed' : 'done') : row.exit,
+          row.command,
+        ].join('\t') + '\0',
       )
   }
   await atomic('shared.json', JSON.stringify(shared))

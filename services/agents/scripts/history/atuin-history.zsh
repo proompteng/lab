@@ -8,8 +8,8 @@ _lab_history_candidates() {
     local shared="$HOME/.local/share/lab-history/shared.fzf"
     [[ ! -r "$shared" ]] || command cat -- "$shared"
   fi
-  command atuin search --filter-mode global --limit 10000 --print0 \
-    --format '{author}\t{exit}\t{command}' "${filters[@]}" -- ''
+  command atuin search --filter-mode global --limit 10000 --timezone UTC --print0 \
+    --format '{time}\t{author}\t{exit}\t{command}' "${filters[@]}" -- ''
 }
 
 _lab_history_refresh() {
@@ -25,11 +25,11 @@ _lab_history_select() {
   local picked
   _lab_history_refresh
   zle -I
-  picked=$(_lab_history_candidates | FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE=/dev/null \
-    command fzf --read0 --scheme=history --no-multi --height=70% --layout=reverse \
+  picked=$(_lab_history_candidates | LC_ALL=C command sort -zrs -k1,2 | FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE=/dev/null \
+    command fzf --read0 --delimiter=$'\t' --with-nth=2.. --scheme=history --no-multi --height=70% --layout=reverse \
     --prompt='history > ' --header='author  exit  command    Enter to edit · Esc to cancel' --query="$LBUFFER")
-  if [[ "$picked" == *$'\t'*$'\t'* ]]; then
-    BUFFER=${picked#*$'\t'*$'\t'}
+  if [[ "$picked" == *$'\t'*$'\t'*$'\t'* ]]; then
+    BUFFER=${picked#*$'\t'*$'\t'*$'\t'}
     CURSOR=$#BUFFER
   fi
   zle reset-prompt
