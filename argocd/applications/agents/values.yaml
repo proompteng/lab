@@ -380,6 +380,25 @@ swarm:
       enabled: true
       staleAfterSeconds: 300
       checkIntervalSeconds: 30
+providerAuthorization:
+  enabled: true
+  ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443
+  ofzNamespace: ofz
+  spiffeTrustDomain: proompteng.ai
+  spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
+  webhook:
+    enabled: true
+    replicaCount: 2
+    port: 8443
+    servicePort: 443
+    timeoutSeconds: 10
+    tlsSecretName: agents-provider-admission-tls
+    certManagerInjectCaFrom: agents/agents-provider-admission-tls
+    namespaces:
+      - agents
+      - synthesis
+    gitopsPrincipals:
+      - system:serviceaccount:argocd:argocd-application-controller
 resources:
   requests:
     cpu: 200m
