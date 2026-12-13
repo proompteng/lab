@@ -248,11 +248,7 @@ mod tests {
         assert!(validate_result_recovery(&zero_gen).is_err());
 
         let mut bad_ref_only = valid;
-        bad_ref_only
-            .result_recovery
-            .as_mut()
-            .unwrap()
-            .retain_result = false;
+        bad_ref_only.result_recovery.as_mut().unwrap().retain_result = false;
         bad_ref_only
             .result_recovery
             .as_mut()

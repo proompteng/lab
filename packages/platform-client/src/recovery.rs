@@ -207,7 +207,10 @@ pub fn logical_operation_id(agent_run_uid: &str, step_id: &str) -> anyhow::Resul
         is_canonical_uuid(agent_run_uid),
         "canonical non-nil AgentRun UID required"
     );
-    ensure!(is_valid_step_id(step_id), "bounded logical step ID required");
+    ensure!(
+        is_valid_step_id(step_id),
+        "bounded logical step ID required"
+    );
     let digest = sha256(&[
         OPERATION_ID_DOMAIN,
         agent_run_uid.as_bytes(),
@@ -325,8 +328,11 @@ pub fn validate_result_recovery(
             "execution operationId differs from its AgentRun replay identity"
         );
     }
-    let canonical_input_hash =
-        canonical_input_digest(&payload.connector_id, &payload.operation, &payload.arguments)?;
+    let canonical_input_hash = canonical_input_digest(
+        &payload.connector_id,
+        &payload.operation,
+        &payload.arguments,
+    )?;
     if let Some(expected_hex) = &recovery.canonical_input_digest {
         let expected = hex_decode_32(expected_hex)?;
         ensure!(
@@ -532,7 +538,8 @@ where
                     reason: "caller requested status receipt only".into(),
                 };
             }
-            if !execution.result_available || !is_valid_result_reference(&execution.result_reference)
+            if !execution.result_available
+                || !is_valid_result_reference(&execution.result_reference)
             {
                 return RecoveredExecution::SucceededMissingBody {
                     execution,
