@@ -793,6 +793,11 @@ Copying it into a mandate fails strict account binding with `build-contract-risk
 validator reports `Rejected` while allowing broker read-only reconciliation; this status is not capital approval.
 Keep existing restrictions in place and verify the exact request with strict capital validation before proposing any rotation.
 
+For the Jev v46 repair, [migration 0244](../../../services/bayn/migrations/0244_paper_fee_recovery.ts) binds the
+approved successor to the version 2006 sandbox cash hold. The controller must obtain fresh broker evidence and
+verify both fee postings before normal rearm. Verify the transition through clear OBSERVE to PAPER in generation
+history. A new restriction requires separate investigation.
+
 Rotate the sealed request and its identity annotation together. Kargo derives the build lineage and activation
 generation from the reviewed Secret and the promoted build. Argo replaces the Secret in wave `-2`, rolls the controller in wave `-1`, and runs the idempotent activation hook in
 wave `0` alongside the broker feed. The read-only status service rolls in wave `1`. If the previous revision still owns

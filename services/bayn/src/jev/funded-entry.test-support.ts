@@ -19,9 +19,12 @@ import {
 
 // Historical financial-only fixtures. Never pass these to current execution codecs.
 export const makeFundedEvaluationRequest = (current: ReturnType<typeof currentRequestFixture>) => {
+  const { macro: _macro, ...numericalState } = current.request.numericalState
+  const { bidMicros, askMicros, capitalMicros, cryptoFeeTier } = current.request.funding
   const input = {
     ...current.request,
-    numericalState: { ...current.request.numericalState, schemaVersion: 'bayn.jev-entry-state.v22' },
+    funding: { bidMicros, askMicros, capitalMicros, cryptoFeeTier },
+    numericalState: { ...numericalState, schemaVersion: 'bayn.jev-entry-state.v22' },
     schemaVersion: 'bayn.entry-inference-input.v4' as const,
     protocol: {
       ...retainedJevProtocolV40Document,

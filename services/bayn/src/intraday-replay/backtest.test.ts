@@ -1,10 +1,11 @@
 import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
-import { defaultJevProtocolDocument } from '../jev/protocol'
+import { defaultJevProtocolDocument, retainedJevProtocolV46Document } from '../jev/protocol'
 import { makeExecutionRiskPolicy, resolveExecutionRiskPolicy } from '../execution/risk-policy'
 import { BrokerEnvironment } from '../broker/identity'
 import { replayRateCardFixture } from '../testing/inference-rate-card.test-support'
 import { registeredReplayInferenceTariff } from './inference-costs'
 import { jevInstructions } from '../jev/instructions'
+import { retainedBoxEntryInstructions } from '../jev/retained-entry-instructions'
 import { replayTestInstruments } from '../testing/replay-instruments'
 import { cryptoMarketProfile, currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
 import { ReconciliationStatus } from '../execution/contracts'
@@ -24,6 +25,8 @@ import { currentJevReplayFixture, retainedReplayCaptureFixture } from '../testin
 import { config } from '../testing/runtime-fixtures'
 import {
   prepareBacktest as prepareWithCapture,
+  reproduceRegisteredJevBacktest,
+  BacktestInputV11Schema,
   assessBacktestSession,
   BacktestIssue,
   qualifiesReplayValuation,
@@ -237,7 +240,7 @@ test.each([JevResearchPolicy.Candidate, JevResearchPolicy.Incumbent])(
     expect(Result.isFailure(prepareBacktest({ ...input, policy: JevResearchPolicy.Momentum }))).toBe(true)
     const legacy = Result.getOrThrow(prepareBacktest(old))
     expect(isIntradayAlphaRuntime(legacy.strategy)).toBe(false)
-    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v46')
+    expect(legacy.policyIdentity.strategy.parameterSchemaVersion).toBe('bayn.jev.protocol.v47')
   },
 )
 test('v13 preparation uses its explicit prospective source contract without accepting a v12 source fallback', () => {
@@ -592,7 +595,21 @@ test('registered latency replay preserves every equity session and the exact can
       ),
     ).toBe(true)
   for (const changed of [
-    { ...input, source: original.source },
+    {
+      ...input,
+      source: {
+        ...input.source,
+        marketSources: [
+          ...input.source.marketSources,
+          {
+            ...input.source.marketSources[0],
+            universeId: cryptoMarketProfile.universeId,
+            universeSymbolHash: cryptoMarketProfile.universeSymbolHash,
+            symbols: cryptoMarketProfile.universe,
+          },
+        ] as const,
+      },
+    },
     { ...input, inference: original.inference },
     {
       ...input,
@@ -740,7 +757,7 @@ test('native backtest binds Jev identity, provider cost assumptions and the unch
   const input = fixture()
   const prepared = Result.getOrThrow(prepareBacktest(input))
   expect(prepared.strategy.provenance.strategy.name).toBe('jev')
-  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v46')
+  expect(prepared.protocol.schemaVersion).toBe('bayn.jev.protocol.v47')
   expect(prepared.protocol.model).toBe(jevModel)
   expect(prepared.input.inference.inputDefinition).toBe(prepared.protocol.inputDefinition)
   expect(prepared.runtimeBuild).toMatchObject(input.build)
@@ -989,16 +1006,30 @@ test('a declared mixed-market weekend interval preserves one account, broker ass
       })),
     ],
   }
-  const prepared = Result.getOrThrow(prepareWithCapture(input, retainedReplayCaptureFixture(source)))
-  expect(prepared.openMs).toBe(Date.parse(interval.startAt))
-  expect(prepared.closeMs).toBe(Date.parse(interval.endAt))
+  const capture = retainedReplayCaptureFixture(source)
+  expect(prepareWithCapture(input, capture)).toMatchObject({
+    _tag: 'Failure',
+    failure: { message: 'Replay source market is outside the strategy' },
+  })
+  const retainedBuild = { ...input.build, strategyParameterHash: testHash(retainedJevProtocolV46Document) }
+  const prepared = Result.getOrThrow(
+    reproduceRegisteredJevBacktest(
+      Schema.decodeUnknownSync(BacktestInputV11Schema)({
+        ...input,
+        build: retainedBuild,
+        jevInstructionsHash: testHash(retainedBoxEntryInstructions),
+      }),
+      capture,
+      retainedJevProtocolV46Document,
+    ),
+  )
+  expect(prepared.reportingWindows[0]?.openAt).toBe(interval.startAt)
+  expect(prepared.reportingWindows.at(-1)?.closeAt).toBe(interval.endAt)
   expect(prepared.reportingWindows.map((session) => session.date)).toEqual(['2026-09-05', '2026-09-06'])
   expect(prepared.reportingWindows[0]?.closeAt).toBe('2026-09-06T00:00:00.000Z')
   expect(prepared.reportingWindows[1]?.openAt).toBe(prepared.reportingWindows[0]?.closeAt)
   expect(prepared.assets.map((asset) => asset.symbol)).toEqual(input.assets.map((asset) => asset.symbol).sort())
-  expect(prepared.strategy.provenance.strategy).toEqual(
-    Result.getOrThrow(prepareBacktest(base)).strategy.provenance.strategy,
-  )
+  expect(prepared.policyIdentity.strategy.parameterHash).toBe(retainedBuild.strategyParameterHash)
 })
 
 test('normalized asset attributes determine identity independent of response representation', () => {
@@ -1278,7 +1309,7 @@ test('prepared replay preserves the strict native protocol independently of the 
   const decoded = Result.getOrThrow(
     Schema.decodeUnknownResult(JevProtocolSchema, strictParseOptions)(prepared.protocol),
   )
-  expect(decoded.universe).toContain('BTC/USD')
+  expect(decoded.universe).toEqual(equityMarketProfile.universe)
   expect(prepared.input.source.marketSources.flatMap((source) => source.symbols)).toEqual([
     ...equityMarketProfile.universe,
   ])

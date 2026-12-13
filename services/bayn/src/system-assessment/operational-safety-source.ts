@@ -1,3 +1,5 @@
+import { attachBe30Receipts } from '../db/be30-receipts'
+import { Be30CommandSchema } from '../execution/be30'
 import { PgClient } from '@effect/sql-pg'
 import { Effect, Result, Schema } from 'effect'
 
@@ -80,6 +82,7 @@ export const OperationalSafetySourceSchema = Schema.Struct({
       contentHash: Sha256Schema,
       occurredAt: UtcInstantSchema,
       order: OrderSchema,
+      be30: Schema.optionalKey(Be30CommandSchema),
     }),
   ),
   fills: Schema.Array(
@@ -180,7 +183,11 @@ export const captureOperationalSafetySource = (
         const { protection, ...binding } = row
         return protection === null ? binding : row
       }),
-      orders,
+      orders: yield* attachBe30Receipts(
+        sql,
+        yield* Schema.decodeUnknownEffect(OperationalSafetySourceSchema.fields.orders)(orders),
+        (row) => row.order,
+      ),
       fills,
       intents,
     })

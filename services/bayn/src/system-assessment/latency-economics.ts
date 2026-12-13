@@ -44,10 +44,18 @@ export const ReplaySessionCostsSchema = Schema.Struct({
 })
 
 interface ReplayEconomicConfig {
+  readonly stopReplacement?: 'BE30'
   readonly openingCashMicros: string
   readonly feeModel: Pick<ExecutionModel, 'fees'>
   readonly feeMultiplierPpm: number
 }
+
+export const replayEconomicConfig = (config: ReplayBrokerEvidenceConfig): ReplayEconomicConfig => ({
+  openingCashMicros: config.openingCashMicros,
+  feeModel: config.protocol.executionModel,
+  feeMultiplierPpm: config.assumptions.feeMultiplierPpm,
+  ...(config.protocol.stopReplacement === undefined ? {} : { stopReplacement: config.protocol.stopReplacement }),
+})
 
 export interface ReplayFinancialCheckpoint {
   readonly checkpointHash: string
@@ -78,11 +86,7 @@ export const reproduceReplaySessionEconomics = (
     const retained = yield* restoreReplayBrokerCheckpoint(checkpoint, config)
     return yield* reproduceSessionEconomics(
       registration,
-      {
-        openingCashMicros: config.openingCashMicros,
-        feeModel: config.protocol.executionModel,
-        feeMultiplierPpm: config.assumptions.feeMultiplierPpm,
-      },
+      replayEconomicConfig(config),
       retained,
       rawCosts,
       verifiedSources,
@@ -216,6 +220,8 @@ export const reproduceScopedReplayEconomics = (
       OrderStatus.Expired,
       OrderStatus.Rejected,
     ])
+    // The native checkpoint has already authenticated both links and the zero-fill prior stop.
+    if (config.stopReplacement === 'BE30') terminalStatuses.add(OrderStatus.Replaced)
     for (const [index, window] of scope.sessions.entries()) {
       const openingCash = BigInt(ledger.cashMicros)
       const firstFill = nextFill

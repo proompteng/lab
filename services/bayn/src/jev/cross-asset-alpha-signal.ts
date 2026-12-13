@@ -391,7 +391,7 @@ type CausalBarWindowResult =
       readonly reason: CrossAssetLeadLagRejectionReason
     }
 
-const selectCausalBenchmarkBarPair = (
+export const selectCausalBenchmarkBarPair = (
   bars: readonly CrossAssetBenchmarkBar[],
   evaluatedAt: string,
   policy: CrossAssetLeadLagPolicy,
@@ -461,7 +461,7 @@ const selectCausalBenchmarkBarPair = (
   }
 }
 
-const isMissingBenchmarkAvailabilityReason = (reason: CrossAssetLeadLagRejectionReason): boolean =>
+export const isMissingBenchmarkAvailabilityReason = (reason: CrossAssetLeadLagRejectionReason): boolean =>
   reason === CrossAssetLeadLagRejectionReason.MissingBenchmarkBars ||
   reason === CrossAssetLeadLagRejectionReason.BenchmarkBarStale ||
   reason === CrossAssetLeadLagRejectionReason.InsufficientBenchmarkHistory

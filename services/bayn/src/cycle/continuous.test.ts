@@ -11,15 +11,15 @@ import { Result } from 'effect'
 
 import { continuousMarketHours, tradingWindow, continuousExecutionPolicy } from '../market-hours'
 import { JevPurpose } from '../jev/portfolio'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '../jev/protocol'
+import { decodeJevProtocol, defaultJevProtocolDocument, retainedJevProtocolV46Document } from '../jev/protocol'
 import { makeCycleExecutionPolicyFromModel } from './construction'
 import { makeInitialCycle } from './store/decisions'
 import { bindCycleExecutionSession } from '../execution-session'
-import { jevObservationQuery } from '../jev/runtime'
+import { jevObservationQuery, jevPricingQuery } from '../jev/runtime'
 
 for (const at of ['2026-10-09T23:59:50.000Z', '2026-10-11T00:00:10.000Z']) {
-  test(`the current execution lease and signal window survive midnight and weekends at ${at}`, () => {
-    const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+  test(`only retained v46, not active v47, admits continuous observations and pricing at ${at}`, () => {
+    const protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV46Document))
     const policy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
     if (policy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') throw new Error('Expected current policy')
     const lease = Result.getOrThrow(
@@ -55,6 +55,15 @@ for (const at of ['2026-10-09T23:59:50.000Z', '2026-10-11T00:00:10.000Z']) {
     const query = Result.getOrThrow(
       jevObservationQuery(cycle, protocol, continuousMarketHours, observedAt, JevPurpose.Entry),
     )
+    expect(Result.isSuccess(jevPricingQuery(cycle, protocol, continuousMarketHours, observedAt, ['BTC/USD']))).toBe(
+      true,
+    )
+    const equityOnly = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+    for (const purpose of [JevPurpose.Entry, JevPurpose.Manage])
+      expect(Result.isFailure(jevObservationQuery(cycle, equityOnly, continuousMarketHours, observedAt, purpose))).toBe(
+        true,
+      )
+    expect(Result.isFailure(jevPricingQuery(cycle, equityOnly, continuousMarketHours, observedAt, ['AAPL']))).toBe(true)
     expect(query.feed).toBe('us')
     expect(query.candidateSymbols).toEqual(['BTC/USD', 'ETH/USD', 'SOL/USD'])
     expect(Date.parse(query.rangeStartAt)).toBeLessThan(Date.parse(cycle.window.executionOpenAt))
@@ -75,7 +84,7 @@ for (const at of ['2026-10-09T23:59:50.000Z', '2026-10-11T00:00:10.000Z']) {
 }
 
 test('completed crypto cycles rearm after their old entry deadline with all crypto candidates', () => {
-  const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+  const protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV46Document))
   const policy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
   if (policy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') throw new Error('Expected current policy')
   let prior: ReturnType<typeof makeInitialCycle> | undefined
@@ -119,7 +128,7 @@ test('completed crypto cycles rearm after their old entry deadline with all cryp
 })
 
 test('an unused expired continuous lease rearms under the same approved contract after its original deadline', () => {
-  const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+  const protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV46Document))
   const policy = Result.getOrThrow(makeCycleExecutionPolicyFromModel(protocol.executionModel))
   if (policy.schemaVersion !== 'bayn.autonomous-cycle-execution-policy.v3') throw new Error('Expected current policy')
   const candidate = {

@@ -1,5 +1,7 @@
 import { isBracketProtection, isOcoProtection, isStopProtection, isEquityShortProtection } from '../execution/contracts'
 import { replayFeeActivity } from './broker-fees'
+import { applyReplayReplacement, replayPatchFailure } from './be30-broker'
+import type { Be30Command } from '../execution/be30'
 import { instrumentMarket, MarketKind } from '../instruments'
 import { readStableBrokerSnapshot } from '../simulation-reconciliation/broker-history'
 import { Cause, Chunk, Clock, Data, Effect, Exit, Fiber, Option, Ref, Result, Schema, SynchronizedRef } from 'effect'
@@ -89,7 +91,10 @@ export interface ReplayBrokerConfig {
   /** Commit terminal broker state before publishing it to readers or returning a response. */
   readonly retainSettlement?: (checkpoint: ReplayBrokerCheckpoint) => Effect.Effect<void, ReplayBrokerFailure>
   readonly openingCashMicros: string
-  readonly protocol: ReplayQuoteProtocol & { readonly executionModel: typeof ExecutionModelV6Schema.Type }
+  readonly protocol: ReplayQuoteProtocol & {
+    readonly executionModel: typeof ExecutionModelV6Schema.Type
+    readonly stopReplacement?: 'BE30'
+  }
   readonly equityExecutionTape?: EquityExecutionTape
   readonly assumptions: ReplayExecutionAssumptions & { readonly latencyMs: number; readonly feeMultiplierPpm: number }
   readonly fractionalTrading: boolean
@@ -127,6 +132,7 @@ export type ReplayOrder = Order & {
 }
 
 export interface ReplayBrokerOrder {
+  readonly be30?: Be30Command
   readonly executions: readonly ReplayOrderExecution[]
   readonly deliveryFailure?: Readonly<Record<string, string>>
   readonly requestHash: string
@@ -217,7 +223,9 @@ const publicOrder = (order: ReplayOrder, observedAt: string): Order => {
   return { ...value, observedAt }
 }
 const groupOrder = (order: ReplayOrder, orders: readonly ReplayBrokerPassOrder[], observedAt: string): Order => {
-  const legs = orders.filter((entry) => entry.order.parentBrokerOrderId === order.brokerOrderId)
+  const legs = orders.filter(
+    (entry) => entry.order.parentBrokerOrderId === order.brokerOrderId && entry.order.status !== OrderStatus.Replaced,
+  )
   return {
     ...publicOrder(order, observedAt),
     ...(legs.length === 0 ? {} : { legs: legs.map((entry) => publicOrder(entry.order, observedAt)) }),
@@ -232,7 +240,10 @@ const reconcileProtectionGroups = (
   for (const { order: parent } of orders) {
     const terms = parent.nativeProtection
     if (terms === undefined || isStopProtection(terms)) continue
-    const children = result.filter((entry) => entry.order.parentBrokerOrderId === parent.brokerOrderId)
+    const children = result.filter(
+      (entry) =>
+        entry.order.parentBrokerOrderId === parent.brokerOrderId && entry.order.status !== OrderStatus.Replaced,
+    )
     const profit = isOcoProtection(terms)
       ? parent
       : children.find((entry) => entry.order.orderType === OrderType.Limit)?.order
@@ -1106,7 +1117,8 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
               (order) =>
                 (query?.status === 'open'
                   ? isWorking(order)
-                  : order.parentBrokerOrderId === undefined && (query?.status !== 'closed' || !isWorking(order))) &&
+                  : (order.parentBrokerOrderId === undefined || order.status === OrderStatus.Replaced) &&
+                    (query?.status !== 'closed' || !isWorking(order))) &&
                 (query?.symbols === undefined || query.symbols.includes(order.symbol)) &&
                 (query?.side === undefined || query.side === order.side) &&
                 (query?.after === undefined || order.createdAt > query.after) &&
@@ -1223,7 +1235,54 @@ export const makeReplayBroker = (config: ReplayBrokerConfig) =>
         ),
       )
 
+    const replaceStopOrder: NonNullable<BrokerMutationShape['replaceStopOrder']> = (input) =>
+      Effect.gen(function* () {
+        const submittedAt = yield* config.submissionTime ?? now
+        if (input.be30 === undefined)
+          return yield* replayPatchFailure('Replay stop replacement requires a BE30 command')
+        const brokerOrderId = yield* Effect.fromResult(
+          simulatedReplayBrokerOrderId(config.runId, input.be30.replacementClientOrderId),
+        )
+        const arrivalMs = Date.parse(submittedAt) + config.assumptions.latencyMs
+        if (config.advanceToArrival === undefined) yield* Effect.sleep(config.assumptions.latencyMs)
+        else yield* config.advanceToArrival(arrivalMs)
+        const arrivedAt = yield* now
+        if (Date.parse(arrivedAt) !== arrivalMs)
+          return yield* replayPatchFailure('Replay stop arrived off its routing clock')
+        yield* readState
+        return yield* SynchronizedRef.modifyEffect(state, (current) =>
+          Effect.gen(function* () {
+            const { next, request, priorStop, replacementStop, takeProfitLeg, lineage } = yield* Effect.fromResult(
+              applyReplayReplacement(current, input, brokerOrderId, submittedAt, arrivedAt),
+            )
+            const prior = publicOrder(priorStop, arrivedAt)
+            const replacement = publicOrder(replacementStop, arrivedAt)
+            const receipt = {
+              request,
+              lineage,
+              priorStop: prior,
+              replacementStop: replacement,
+              takeProfitLeg: publicOrder(takeProfitLeg, arrivedAt),
+              patchEvidence: (yield* evidence(replacement, arrivedAt)).evidence,
+              priorReadbackEvidence: (yield* evidence(prior, arrivedAt)).evidence,
+            }
+            yield* retainState(next, arrivedAt)
+            return [receipt, next] as const
+          }),
+        )
+      }).pipe(
+        Effect.mapError((cause) =>
+          replayPatchFailure(
+            typeof cause === 'string'
+              ? cause
+              : 'message' in cause
+                ? cause.message
+                : 'Replay stop replacement hash failed',
+          ),
+        ),
+      )
     const mutation: BrokerMutationShape = {
+      ...(config.protocol.stopReplacement === 'BE30' ? { replaceStopOrder } : {}),
       submit: (intent: Intent) =>
         recordRouting(MutationOperation.Submit, (mark) =>
           Effect.gen(function* () {
