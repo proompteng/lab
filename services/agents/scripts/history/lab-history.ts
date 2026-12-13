@@ -13,11 +13,58 @@ import { z } from 'zod'
 import { example, recent, type Example } from '../../src/command-history/model'
 import { commandStore, searchArgs } from '../../src/command-history/store'
 import { commandTools } from '../../src/command-history/tools'
+import { isSensitiveMemoryText } from '../../src/memory-mcp/disclosure'
 
 const home = join(homedir(), '.local/share/lab-history')
 const atuin = '/opt/homebrew/bin/atuin'
 const address = 'https://atuin.ide-newton.ts.net'
 const exec = promisify(execFile)
+
+const toolIntent = 'lab-history-tool-outcome'
+
+async function antigravityHook() {
+  const event = z
+    .object({
+      hookEventName: z.literal('PostToolUse'),
+      conversationId: z.string().min(1),
+      cwd: z.string().optional(),
+      error: z.string().nullish(),
+      toolCall: z.object({
+        name: z.literal('run_command'),
+        args: z.object({ CommandLine: z.string().min(1).max(100_000), Cwd: z.string().optional() }),
+      }),
+    })
+    .safeParse(JSON.parse(await Bun.stdin.text()))
+  if (!event.success) return
+  const { conversationId, cwd, error, toolCall } = event.data
+  const directory = toolCall.args.Cwd || cwd || homedir()
+  const command = toolCall.args.CommandLine
+  if (!directory.startsWith('/') || isSensitiveMemoryText(command)) return
+  const options = {
+    cwd: directory,
+    timeout: 2500,
+    env: { ...process.env, PWD: directory, ATUIN_SESSION: digest('antigravity', conversationId).slice(0, 32) },
+  }
+  const reported = /^exit status (\d{1,3})$/.exec(error ?? '')
+  const exit = reported ? Number(reported[1]) : error ? 1 : 0
+  const { stdout } = await exec(
+    atuin,
+    [
+      'history',
+      'start',
+      '--author',
+      'antigravity',
+      '--author-kind',
+      'agent',
+      ...(reported ? [] : ['--intent', toolIntent]),
+      '--',
+      command,
+    ],
+    options,
+  )
+  const id = stdout.trim()
+  if (id) await exec(atuin, ['history', 'end', '--exit', String(exit), '--duration', '0', id], options)
+}
 
 const local = async () => {
   const { stdout } = await exec(atuin, searchArgs, {
@@ -39,7 +86,9 @@ const local = async () => {
       command: entry.command,
       cwd: entry.cwd,
       exit: entry.exit,
-      durationMs: Math.round(entry.duration_ns / 1e6),
+      ...(entry.author === 'antigravity'
+        ? { toolStatus: entry.intent === toolIntent }
+        : { durationMs: Math.round(entry.duration_ns / 1e6) }),
       at: new Date(entry.timestamp).toISOString(),
     })
     if (!item) continue
@@ -176,6 +225,10 @@ async function serve() {
 process.umask(0o077)
 await mkdir(home, { recursive: true, mode: 0o700 })
 switch (process.argv[2]) {
+  case 'antigravity-hook':
+    await antigravityHook().catch(() => console.error('Could not record Antigravity command in Atuin'))
+    console.log('{}')
+    break
   case 'mcp':
     await serve()
     break
@@ -205,5 +258,5 @@ switch (process.argv[2]) {
     break
   }
   default:
-    throw new Error('Use mcp, query, status or sync')
+    throw new Error('Use mcp, query, status, sync, refresh or antigravity-hook')
 }

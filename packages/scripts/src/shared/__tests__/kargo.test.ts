@@ -506,7 +506,7 @@ const expected = {
       imageRepo('agents-codex-runner'),
       imageRepo('anypi'),
     ],
-    apps: ['agents'],
+    apps: ['agents', 'atuin'],
     includePaths: [
       'packages/agent-contracts',
       'packages/codex',

@@ -20,7 +20,7 @@ exit codes. It never sends stdout, stderr, prompts, hostnames or absolute paths.
 
 ## Bring up a client
 
-1. Release the Agents application through Kargo. Verify the Atuin deployment, database, private ingress and sealed
+1. The Agents Kargo stage releases the `agents` and `atuin` applications together. Verify the Atuin deployment, database, private ingress and sealed
    secret. Registration stays closed. On the first deployment, use `atuin-server admin user create` inside the
    Atuin deployment for `lab-history`. Feed the shared password over standard input.
 2. On the Mac, install Atuin 18.28.0, fzf and the command client. Run the following from the repository root.
@@ -39,6 +39,21 @@ codex mcp add lab_history -- "$HOME/.local/bin/lab-history" mcp
 4. Enable Atuin's shell and agent command hooks. Source `~/.config/atuin/lab-history.zsh` after
    `atuin init zsh`. If a plugin changes key bindings, call `lab_bind_history` after it loads.
    Open a new shell and start fresh agent sessions.
+
+Antigravity's app and CLI share `~/.gemini/config/hooks.json`. Add the following entry to that object if Atuin
+does not provide native hooks. Only the `run_command` event contributes a command. The hook ignores the prompt,
+transcript, output and other tools. It marks outcomes without a reported exit code as tool status.
+
+```json
+{
+  "lab-history": {
+    "PostToolUse": [{
+      "matcher": "^run_command$",
+      "hooks": [{"type": "command", "command": "\"$HOME/.local/bin/lab-history\" antigravity-hook", "timeout": 8}]
+    }]
+  }
+}
+```
 
 ## Verify
 

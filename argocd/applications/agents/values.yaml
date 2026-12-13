@@ -384,7 +384,7 @@ readinessProbe:
 controller:
   admissionPolicy:
     secrets:
-      blocked: [agents-db-app, auto-ontology-mcp-token, bayn-research-writer-db]
+      blocked: [agents-db-app, atuin-shared, auto-ontology-mcp-token, bayn-research-writer-db]
   defaultWorkload:
     nodeSelector: {}
     tolerations:
