@@ -254,6 +254,12 @@ def test_vectorized_dsr_matches_deflated_sharpe_ratio():
                 else:
                     assert left == pytest.approx(right, rel=1e-14, abs=1e-14)
 
+    # Low-precision float16 inputs must promote to float64 so fourth moments do not underflow to NaN.
+    low_prec = np.tile(np.array([-0.01, 0.0, 0.01], dtype=np.float16), 20)[:, None]
+    stats = selection_statistics(low_prec, low_prec, n_eff=1, seed=7)
+    assert stats.dsr == (pytest.approx(0.5, abs=1e-12),)
+    assert _dsr_tier(low_prec, 1, 0.0, 0.0) == (pytest.approx(deflated_sharpe_ratio(low_prec[:, 0], 1, 0.0)[0]),)
+
 
 def test_locked_single_candidate_five_tier_evaluation(monkeypatch):
     candidates, controls, kw = _make_grid_fixture(125, 1, seed=55)

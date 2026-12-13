@@ -116,16 +116,17 @@ def _cscv_pbo_many(
     embargo: int,
     device: str | None = None,
 ) -> list[float]:
-    t, k = returns_list[0].shape
+    normalized = [np.asarray(r, dtype=np.float64) for r in returns_list]
+    t, k = normalized[0].shape
     if k < 2:
         raise ValueError("CSCV requires a family and 2..14 even groups")
     seg_starts, masks, counts = _cscv_plan(t, groups, purge, embargo)
-    cols = np.hstack([x for r in returns_list for x in (r, r**2)])
+    cols = np.hstack([x for r in normalized for x in (r, r**2)])
     seg_sums = np.add.reduceat(cols, seg_starts, axis=0)
     totals = _host(_array(masks, device) @ _array(seg_sums, device))
-    totals = totals.reshape(2, masks.shape[1], len(returns_list), 2, k)
+    totals = totals.reshape(2, masks.shape[1], len(normalized), 2, k)
     pbos: list[float] = []
-    for idx in range(len(returns_list)):
+    for idx in range(len(normalized)):
         train, test = _sharpe(totals[:, :, idx, 0, :], totals[:, :, idx, 1, :], counts)
         chosen = np.take_along_axis(test, train.argmax(axis=1, keepdims=True), axis=1)
         pbos.append(float(np.mean((test > chosen).sum(1) >= (test < chosen).sum(1))))
@@ -179,11 +180,12 @@ def _dsr_tier(
     trial_daily_sharpe_std: float,
     z_factor: float,
 ) -> tuple[float | None, ...]:
-    t, k = returns.shape
-    ptp = np.ptp(returns, axis=0)
-    mean = returns.mean(0)
-    std = returns.std(axis=0, ddof=1)
-    centered = returns - mean
+    arr = np.asarray(returns, dtype=np.float64)
+    t, k = arr.shape
+    ptp = np.ptp(arr, axis=0)
+    mean = arr.mean(0)
+    std = arr.std(axis=0, ddof=1)
+    centered = arr - mean
     c2 = centered * centered
     var = c2.mean(0)
     safe_var = np.where(var > 0.0, var, 1.0)
@@ -370,8 +372,12 @@ def selection_statistics_many(
     if len(stds_in) != len(returns_list):
         raise ValueError("invalid trial Sharpe dispersion")
 
+    normalized_returns: list[np.ndarray] = []
+    normalized_excess: list[np.ndarray] = []
     resolved_stds: list[float] = []
-    for r, e, std_in in zip(returns_list, excess_list, stds_in, strict=True):
+    for r_in, e_in, std_in in zip(returns_list, excess_list, stds_in, strict=True):
+        r = np.asarray(r_in, dtype=np.float64)
+        e = r if e_in is r_in else np.asarray(e_in, dtype=np.float64)
         if r.shape != (t, k) or e.shape != (t, k) or not np.isfinite(r).all() or not np.isfinite(e).all():
             raise ValueError("need aligned finite returns, at least five sessions and N_eff >= family size")
         if std_in is None:
@@ -383,17 +389,21 @@ def selection_statistics_many(
             std_val = std_in
         if not math.isfinite(std_val) or std_val < 0:
             raise ValueError("invalid trial Sharpe dispersion")
+        normalized_returns.append(r)
+        normalized_excess.append(e)
         resolved_stds.append(std_val)
 
     z_factor = _dsr_z_factor(n_eff)
-    dsrs = [_dsr_tier(r, n_eff, std_val, z_factor) for r, std_val in zip(returns_list, resolved_stds, strict=True)]
+    dsrs = [
+        _dsr_tier(r, n_eff, std_val, z_factor) for r, std_val in zip(normalized_returns, resolved_stds, strict=True)
+    ]
     pbos: list[float | None]
     if k > 1:
-        pbos = list(_cscv_pbo_many(returns_list, groups=groups, purge=purge, embargo=embargo, device=device))
+        pbos = list(_cscv_pbo_many(normalized_returns, groups=groups, purge=purge, embargo=embargo, device=device))
     else:
-        pbos = [None] * len(returns_list)
+        pbos = [None] * len(normalized_returns)
     boot_cis, prob_pos, white_ps, family_max_ps, romano_wolf_ps = _resample_many(
-        returns_list, excess_list, seed, device, ref_specs=ref_specs
+        normalized_returns, normalized_excess, seed, device, ref_specs=ref_specs
     )
     return [
         Inference(

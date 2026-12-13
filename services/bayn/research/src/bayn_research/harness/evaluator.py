@@ -13,7 +13,7 @@ import numpy as np
 
 from bayn_research.validation import ANNUAL_SESSIONS
 
-from ._inference import Inference, selection_statistics, selection_statistics_many
+from ._inference import Inference, selection_statistics_many
 
 COST_BPS = (0.5, 1, 2, 3, 5)
 
@@ -310,17 +310,6 @@ def _tier_metrics(
     norms = np.where(np.ptp(joint, axis=0) == 0, 0.0, np.linalg.norm(centered, axis=0))
     corr = _ratio(centered.T @ centered, np.outer(norms, norms))
     return risk_metrics(joint), matched, corr, active.T @ active / len(r), excess, (ref_col, ref_scale)
-
-
-def _tier(
-    r: np.ndarray,
-    controls: np.ndarray,
-    names: tuple[str, ...],
-    reference: str,
-    **inference: Any,
-) -> Tier:
-    metrics, matched, corr, overlap, excess, _ = _tier_metrics(r, controls, names, reference)
-    return Tier(metrics, matched, corr, overlap, selection_statistics(r, excess, **inference))
 
 
 def evaluate(
