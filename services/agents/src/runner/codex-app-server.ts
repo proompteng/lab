@@ -1634,6 +1634,7 @@ export const runCodexAppServerAdapter = async (
     }
     const diskLimit = Number(process.env.AGENTS_RUNNER_DISK_LIMIT_BYTES)
     state.telemetry = createRunnerTelemetry({
+      cwd: adapter.cwd,
       model: adapter.model,
       effort: state.currentEffort,
       now,

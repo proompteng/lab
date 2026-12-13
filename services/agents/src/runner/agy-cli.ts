@@ -323,6 +323,7 @@ export const runAgyCliAdapter = async (
     }
 
     telemetry = createRunnerTelemetry({
+      cwd: adapter.cwd,
       model: adapter.model,
       effort: adapter.effort,
       now,
@@ -555,11 +556,13 @@ export const runAgyCliAdapter = async (
                   turnId,
                   item: {
                     ...item,
+                    cwd: nonEmptyString(params.Cwd) ?? adapter.cwd,
+                    exitCode: asNumber(toolInfo.exit_code) ?? (failed ? 1 : 0),
+                    toolStatus: asNumber(toolInfo.exit_code) === null,
                     ...(failed
                       ? {
                           status: 'failed',
                           error: toolInfo.error ?? step.error,
-                          exitCode: asNumber(toolInfo.exit_code),
                         }
                       : {}),
                     aggregatedOutput: output,
