@@ -225,11 +225,16 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> => {
   return proto === Object.prototype || proto === null
 }
 
-const assertAllowedKeys = (record: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void => {
+const assertAllowedKeys = (
+  record: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  label: string,
+  errorCode: 400 | 500 = 400,
+): void => {
   for (const key of Object.keys(record)) {
     if (!allowed.has(key)) {
       throw new AgentRunContractValidationError(`${label} contains disallowed properties`, {
-        errorCode: 400,
+        errorCode,
         reason: 'DisallowedProperties',
       })
     }
@@ -342,7 +347,7 @@ export const parseAgentRunReconcileResult = (raw: unknown): AgentRunReconcileRes
 
   const outcome = raw.outcome
   if (outcome === 'wait') {
-    assertAllowedKeys(raw, WAIT_RESULT_ALLOWED_KEYS, 'AgentRun reconcile wait result')
+    assertAllowedKeys(raw, WAIT_RESULT_ALLOWED_KEYS, 'AgentRun reconcile wait result', 500)
     if (typeof raw.delayMs !== 'number' || !Number.isFinite(raw.delayMs) || raw.delayMs < 0) {
       throw new AgentRunContractValidationError('AgentRun reconcile wait result delayMs must be a finite number >= 0', {
         errorCode: 500,
@@ -365,7 +370,7 @@ export const parseAgentRunReconcileResult = (raw: unknown): AgentRunReconcileRes
   }
 
   if (outcome === 'completed') {
-    assertAllowedKeys(raw, COMPLETED_RESULT_ALLOWED_KEYS, 'AgentRun reconcile completed result')
+    assertAllowedKeys(raw, COMPLETED_RESULT_ALLOWED_KEYS, 'AgentRun reconcile completed result', 500)
     if (!isTerminalPhase(raw.phase)) {
       throw new AgentRunContractValidationError(
         'AgentRun reconcile completed result phase must be Succeeded, Failed, or Cancelled',
@@ -381,7 +386,7 @@ export const parseAgentRunReconcileResult = (raw: unknown): AgentRunReconcileRes
   }
 
   if (outcome === 'stopped') {
-    assertAllowedKeys(raw, STOPPED_RESULT_ALLOWED_KEYS, 'AgentRun reconcile stopped result')
+    assertAllowedKeys(raw, STOPPED_RESULT_ALLOWED_KEYS, 'AgentRun reconcile stopped result', 500)
     if (!isStopReason(raw.reason)) {
       throw new AgentRunContractValidationError(
         'AgentRun reconcile stopped result reason must be identity_lost or superseded',
@@ -416,7 +421,7 @@ export const parseAgentRunExecutionResult = (raw: unknown): AgentRunExecutionRes
   }
 
   if (raw.outcome === 'completed') {
-    assertAllowedKeys(raw, EXECUTION_COMPLETED_ALLOWED_KEYS, 'AgentRunExecution completed result')
+    assertAllowedKeys(raw, EXECUTION_COMPLETED_ALLOWED_KEYS, 'AgentRunExecution completed result', 500)
     if (!isTerminalPhase(raw.phase)) {
       throw new AgentRunContractValidationError('AgentRunExecution completed phase is invalid', {
         errorCode: 500,
@@ -434,7 +439,7 @@ export const parseAgentRunExecutionResult = (raw: unknown): AgentRunExecutionRes
   }
 
   if (raw.outcome === 'stopped') {
-    assertAllowedKeys(raw, EXECUTION_STOPPED_ALLOWED_KEYS, 'AgentRunExecution stopped result')
+    assertAllowedKeys(raw, EXECUTION_STOPPED_ALLOWED_KEYS, 'AgentRunExecution stopped result', 500)
     if (!isStopReason(raw.reason)) {
       throw new AgentRunContractValidationError('AgentRunExecution stopped reason is invalid', {
         errorCode: 500,

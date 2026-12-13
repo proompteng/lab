@@ -422,8 +422,12 @@ export const createAgentRunExecution = (deps: AgentRunExecutionDependencies) => 
               } else {
                 const wakePromise = ctx.promise<number>(wakeName, wakeSignalValueSerde).get()
                 const sleepPromise = ctx.sleep(boundedDelayMs, sleepTimerName(step))
-                const winner = await raceRestatePromises([wakePromise, sleepPromise])
-                nextWakeSource = winner === undefined ? 'timer' : 'signal'
+                await raceRestatePromises([wakePromise, sleepPromise])
+                // RestatePromise.race does not append a winner-selection journal entry; on replay
+                // both GetPromise and Sleep can already be completed in StartMessage. PeekPromise is
+                // journaled, so reading it after the race keeps wakeSource and debounce 100% deterministic.
+                const postRaceWake = await ctx.promise<number>(wakeName, wakeSignalValueSerde).peek()
+                nextWakeSource = postRaceWake !== undefined ? 'signal' : 'timer'
               }
 
               if (nextWakeSource === 'signal') {
@@ -461,6 +465,7 @@ export const createAgentRunExecution = (deps: AgentRunExecutionDependencies) => 
 
       wake: restate.handlers.workflow.shared(
         {
+          accept: '*/*',
           input: wakeSignalInputSerde,
           output: wakeSignalResultSerde,
           enableLazyState: false,
