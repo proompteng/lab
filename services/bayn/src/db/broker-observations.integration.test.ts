@@ -3636,6 +3636,12 @@ describePostgres('Durable per-account broker observations', () => {
           runEffect(successor.isNotificationCovered(eventId)),
         isSourceNotificationCovered: (_signal: AbortSignal, snapshotHash: string, eventId: string) =>
           runEffect(successor.isSourceNotificationCovered(snapshotHash, eventId)),
+        isActivityEventCovered: (
+          _signal: AbortSignal,
+          snapshotHash: string,
+          eventId: string,
+          activityEvidence: string,
+        ) => runEffect(successor.isActivityEventCovered(snapshotHash, eventId, activityEvidence)),
         isActivityHeartbeatCovered: (_signal: AbortSignal, snapshotHash: string, activityEvidence: string) =>
           runEffect(successor.isActivityHeartbeatCovered(snapshotHash, activityEvidence)),
         project: async (_signal: AbortSignal, eventId: string) =>
@@ -3776,6 +3782,12 @@ describePostgres('Durable per-account broker observations', () => {
         deliverActivity: (ev: BrokerActivityEvent, tag: string) =>
           drainSingleReconcile(tag, async () => {
             await activityHandlers.ingest(makeCtx(new Map(), `act-${tag}`), ev)
+          }),
+        drainReconcile: (parameter: unknown, tag: string) =>
+          Effect.gen(function* () {
+            queuedDeliveries.length = 0
+            yield* Effect.promise(() => obsHandlers.reconcile(makeCtx(obsDurable, `rec-${tag}`), parameter))
+            return queuedDeliveries.find((d) => d.method === 'capture')
           }),
         completeCapture,
       }
@@ -4049,5 +4061,376 @@ describePostgres('Durable per-account broker observations', () => {
       )`
       expect(yield* successor.isSourceNotificationCovered(hash3, '5'.repeat(64))).toBe(false)
       expect(yield* successor.isSourceNotificationCovered(hash3, reconnect.eventId)).toBe(false)
+    }))
+
+  test('activity event coverage proves covered fill/fee bursts and fails closed on canonical-only, unsupported, conflicts, expiry, and concurrent fences', async () =>
+    run(function* (sql, predecessor) {
+      const successorRevision = 'c'.repeat(40)
+      const successor = observationStore(sql, { revision: successorRevision })
+      const fill1 = activityEvent(1, 1, 'fill')
+      yield* seedReadyActivity(predecessor, fill1)
+      yield* successor.activate(0)
+
+      const makeSession = (sessionId: string, requestId: string) => ({
+        ...activitySession,
+        sourceRevision: successorRevision,
+        sessionId,
+        requestId,
+      })
+      const session1 = makeSession('act-cov-session-1', 'act-cov-request-1')
+      const hb1: BrokerActivityHeartbeat = { ...activityHeartbeat(fill1.sourceEventId), session: session1 }
+      const hb1Receipt = accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(hb1))
+
+      // Append a burst (fill2 + fee3) on the active session before publishing a single covering cut.
+      const fill2: BrokerActivityEvent = { ...activityEvent(2, 2, 'fill'), session: session1 }
+      const fee3: BrokerActivityEvent = { ...nonTradeActivityEvent(3, 3, 'FEE'), session: session1 }
+      accepted<BrokerActivityReceipt>(yield* successor.recordActivity(fill2, projectBrokerActivity(fill2)))
+      accepted<BrokerActivityReceipt>(yield* successor.recordActivity(fee3, projectBrokerActivity(fee3)))
+      const evidenceBurst = evidenceFor(successorRevision, fee3.sourceEventId, hb1Receipt.completionHash, hb1)
+      const { ticket, hash } = yield* publishCut(successor)
+
+      expect(yield* successor.isActivityEventCovered(hash, fill1.eventId, evidenceBurst)).toBe(true)
+      expect(yield* successor.isActivityEventCovered(hash, fill2.eventId, evidenceBurst)).toBe(true)
+      expect(yield* successor.isActivityEventCovered(hash, fee3.eventId, evidenceBurst)).toBe(true)
+
+      // Missing row, wrong snapshot hash, wrong evidence, and foreign revision fail closed.
+      expect(yield* successor.isActivityEventCovered(hash, '9'.repeat(64), evidenceBurst)).toBe(false)
+      expect(yield* successor.isActivityEventCovered('f'.repeat(64), fill2.eventId, evidenceBurst)).toBe(false)
+      expect(yield* successor.isActivityEventCovered(hash, fill2.eventId, 'f'.repeat(64))).toBe(false)
+      expect(yield* predecessor.isActivityEventCovered(hash, fill2.eventId, evidenceBurst)).toBe(false)
+
+      // Exact equality (notification_fence_at = event.recorded_at) is covered; NULL fence fails closed.
+      const [{ recordedAt }] = yield* sql<{ recordedAt: string }>`
+        SELECT recorded_at::text AS "recordedAt" FROM broker_activity_events
+        WHERE account_id = ${accountId} AND transport_event_id = ${fee3.eventId}`
+      yield* sql`UPDATE broker_observations SET notification_fence_at = ${recordedAt}::timestamptz
+        WHERE account_id = ${accountId}`
+      expect(yield* successor.isActivityEventCovered(hash, fee3.eventId, evidenceBurst)).toBe(true)
+      yield* sql`UPDATE broker_observations SET notification_fence_at = NULL WHERE account_id = ${accountId}`
+      expect(yield* successor.isActivityEventCovered(hash, fee3.eventId, evidenceBurst)).toBe(false)
+      yield* sql`UPDATE broker_observations SET notification_fence_at = ${recordedAt}::timestamptz
+        WHERE account_id = ${accountId}`
+
+      // Expiry (age >= 60_000ms), future observed_at (-1ms), stale heartbeat, and invalidation all fail closed.
+      for (const delta of [60_000, 60_001, -1]) {
+        yield* advanceToTicket(ticket, delta)
+        expect(yield* successor.isActivityEventCovered(hash, fill2.eventId, evidenceBurst), `delta=${delta}`).toBe(
+          false,
+        )
+      }
+      yield* advanceToTicket(ticket, 0)
+      yield* sql`UPDATE broker_activity_cursors SET heartbeat_at = clock_timestamp() - interval '60 seconds'
+        WHERE account_id = ${accountId}`
+      expect(yield* successor.isActivityEventCovered(hash, fill2.eventId, evidenceBurst)).toBe(false)
+      accepted<BrokerActivityHeartbeatReceipt>(
+        yield* successor.recordActivityHeartbeat({ ...activityHeartbeat(fee3.sourceEventId), session: session1 }),
+      )
+      expect(yield* successor.isActivityEventCovered(hash, fill2.eventId, evidenceBurst)).toBe(true)
+
+      // Reconnect invalidates prior session evidence; republishing under session2 restores coverage.
+      const session2 = makeSession('act-cov-session-2', 'act-cov-request-2')
+      const hb2: BrokerActivityHeartbeat = { ...activityHeartbeat(fee3.sourceEventId), session: session2 }
+      accepted<BrokerActivityHeartbeatReceipt>(yield* successor.recordActivityHeartbeat(hb2))
+      expect(yield* successor.isActivityEventCovered(hash, fill2.eventId, evidenceBurst)).toBe(false)
+      const evidence2 = evidenceFor(successorRevision, fee3.sourceEventId, hb1Receipt.completionHash, hb2)
+      const { ticket: ticket2, hash: hash2 } = yield* publishCut(successor)
+      expect(yield* successor.isActivityEventCovered(hash2, fill2.eventId, evidence2)).toBe(true)
+
+      // CanonicalOnly (outside fill/fee view) never satisfies isActivityEventCovered even when captured.
+      const canonical4: BrokerActivityEvent = { ...canonicalActivityEvent(4, 4), session: session2 }
+      accepted<BrokerActivityReceipt>(yield* successor.recordActivity(canonical4, projectBrokerActivity(canonical4)))
+      const evidence4 = evidenceFor(successorRevision, canonical4.sourceEventId, hb1Receipt.completionHash, hb2)
+      const { ticket: ticket4, hash: hash4 } = yield* publishCut(successor)
+      expect(yield* successor.isActivityEventCovered(hash4, canonical4.eventId, evidence4)).toBe(false)
+      expect(yield* successor.isActivityEventCovered(hash4, fill2.eventId, evidence4)).toBe(true)
+
+      // Concurrent trade_updates notification, mutation, and later activity each fail closed.
+      const notif = sourceEvent('7'.repeat(64), ticket4.startedAt)
+      yield* successor.recordNotification({
+        ...notif,
+        session: { ...notif.session, sourceRevision: successorRevision },
+      })
+      expect(yield* successor.isActivityEventCovered(hash4, fill2.eventId, evidence4)).toBe(false)
+
+      const { ticket: ticket5, hash: hash5 } = yield* publishCut(successor)
+      expect(yield* successor.isActivityEventCovered(hash5, fill2.eventId, evidence4)).toBe(true)
+
+      const conflict = { ...conflictingSourceActivity(fill1), session: session2 }
+      expect(yield* successor.recordActivity(conflict, projectBrokerActivity(conflict))).toEqual({
+        _tag: 'SourceConflict',
+        eventId: conflict.eventId,
+      })
+      expect(yield* successor.isActivityEventCovered(hash5, fill2.eventId, evidence4)).toBe(false)
+
+      const unsupported5: BrokerActivityEvent = { ...nonTradeActivityEvent(5, 5, 'FUTURE_TYPE'), session: session2 }
+      accepted<BrokerActivityReceipt>(
+        yield* successor.recordActivity(unsupported5, projectBrokerActivity(unsupported5)),
+      )
+      const { hash: hash6 } = yield* publishCut(successor)
+      expect(yield* successor.isActivityEventCovered(hash6, unsupported5.eventId, evidence4)).toBe(false)
+
+      // Restore ready cursor to verify concurrent mutation independently fails closed.
+      const { ticket: ticket7, hash: hash7 } = yield* publishCut(successor)
+      yield* sql`UPDATE broker_activity_cursors SET fill_fee_complete = true, session_id = ${session2.sessionId},
+        request_id = ${session2.requestId}, heartbeat_at = clock_timestamp() WHERE account_id = ${accountId}`
+      const evidence5 = evidenceFor(successorRevision, unsupported5.sourceEventId, hb1Receipt.completionHash, hb2)
+      expect(yield* successor.isActivityEventCovered(hash7, fill2.eventId, evidence5)).toBe(true)
+      yield* reserve(sql, '8'.repeat(64), utcInstantFromEpochMillis(Date.parse(ticket7.startedAt) + 1))
+      expect(yield* successor.isActivityEventCovered(hash7, fill2.eventId, evidence5)).toBe(false)
+      expect(ticket2.startedAt).toBeDefined()
+      expect(ticket5.startedAt).toBeDefined()
+    }))
+
+  test('queued live activity fill/fee burst before capture preserves the published cut while a later activity invalidates', async () =>
+    run(function* (sql, predecessor) {
+      const scenario = yield* runActivityHandoverScenario(sql, predecessor, 'ready-handoff')
+      const session = scenario.successorHeartbeat.session
+      const fill2: BrokerActivityEvent = { ...activityEvent(2, 2, 'fill'), session }
+      const fill3: BrokerActivityEvent = { ...activityEvent(3, 3, 'fill'), session }
+
+      // Ingest fill2 + fill3 while a capture is already pending (without draining fill3's reconcile yet).
+      const captureForFill = yield* scenario.deliverActivity(fill2, 'fill2')
+      expect({ invalidations: scenario.invalidations(), hasCapture: captureForFill !== undefined }).toEqual({
+        invalidations: 1,
+        hasCapture: true,
+      })
+      // Queue fill3 directly into PostgreSQL + capture covers both fill2 and fill3 before fill3's reconcile runs.
+      const fill3ReconcileDeliveries: unknown[] = []
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      const actObj = (
+        makeBaynBrokerActivities(
+          {
+            controllerKey: session.identityHash,
+            sourceRevision: session.sourceRevision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verify: (candidate) => Result.succeed(candidate as BrokerActivityEvent),
+            cursor: () => runEffect(scenario.successor.readActivityCursor),
+            record: (_signal, ev) => runEffect(scenario.successor.recordActivity(ev, projectBrokerActivity(ev))),
+            completeCatchup: () => Promise.reject(new Error('unexpected catchup')),
+            heartbeat: () => Promise.reject(new Error('unexpected heartbeat')),
+          },
+        ) as unknown as { object: { ingest: (ctx: ObjectContext, candidate: unknown) => Promise<unknown> } }
+      ).object
+      yield* Effect.promise(() =>
+        actObj.ingest(
+          {
+            key: session.identityHash,
+            request: () => ({ id: 'act-fill3', attemptCompletedSignal: new AbortController().signal }),
+            run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+            genericSend: (delivery: { parameter: unknown }) => fill3ReconcileDeliveries.push(delivery.parameter),
+          } as unknown as ObjectContext,
+          fill3,
+        ),
+      )
+      expect(fill3ReconcileDeliveries).toEqual([{ eventId: fill3.eventId, activityEvent: true }])
+      // Complete capture AFTER both fill2 and fill3 committed, then verify PostgreSQL proves both covered.
+      yield* scenario.completeCapture(captureForFill!, 'burst')
+      const [cursorRow] = yield* sql<{
+        cursor: string | null
+        completionHash: string | null
+        sourceRevision: string
+      }>`SELECT last_source_event_id AS cursor, completion_hash AS "completionHash", source_revision AS "sourceRevision"
+        FROM broker_activity_cursors WHERE account_id = ${accountId}`
+      const [obsRow] = yield* sql<{ snapshotHash: string }>`
+        SELECT snapshot_hash AS "snapshotHash" FROM broker_observations WHERE account_id = ${accountId}`
+      const evidence = evidenceFor(
+        cursorRow!.sourceRevision,
+        cursorRow!.cursor,
+        cursorRow!.completionHash,
+        scenario.successorHeartbeat,
+      )
+      expect(yield* scenario.successor.isActivityEventCovered(obsRow!.snapshotHash, fill2.eventId, evidence)).toBe(true)
+      expect(yield* scenario.successor.isActivityEventCovered(obsRow!.snapshotHash, fill3.eventId, evidence)).toBe(true)
+
+      // Draining the queued fill3 reconcile through BaynBrokerObservations.reconcile preserves the cut and readiness.
+      const redundantCapture = yield* scenario.drainReconcile(fill3ReconcileDeliveries[0], 'queued-fill3')
+      const postDrainRead = yield* Effect.result(scenario.successor.readForReconciliation)
+      const postDrainReadiness = yield* rolloutReadiness(sql, scenario.successor)
+      expect({
+        redundantCapture,
+        invalidations: scenario.invalidations(),
+        readOk: Result.isSuccess(postDrainRead),
+        tradingStatus: postDrainReadiness.trading.status,
+      }).toEqual({
+        redundantCapture: undefined,
+        invalidations: 1,
+        readOk: true,
+        tradingStatus: 200,
+      })
+
+      // A genuinely later activity arriving AFTER publication still invalidates once.
+      const lateFill: BrokerActivityEvent = { ...activityEvent(4, 4, 'fill'), session }
+      const lateCapture = yield* scenario.deliverActivity(lateFill, 'late-fill')
+      expect({ invalidations: scenario.invalidations(), hasCapture: lateCapture !== undefined }).toEqual({
+        invalidations: 2,
+        hasCapture: true,
+      })
+    }))
+
+  test('protection-probe quota reservation propagates through refresh into first-attempt capture without QuotaWait', async () =>
+    run(function* (sql, store) {
+      yield* store.activate(0)
+      const ticket0 = yield* claim(store)
+      yield* advanceToTicket(ticket0)
+      const allowanceExpiresAtMs = Date.now() + 60_000
+      yield* store.publish(ticket0, snapshot(ticket0), 0, { expiresAtMs: allowanceExpiresAtMs, requestCostMs: 600 })
+
+      const controllerKey = activitySession.identityHash
+      const cycleId = '2'.repeat(64)
+      const intentId = '1'.repeat(64)
+      const reqAt = utcInstantFromEpochMillis(Date.parse(ticket0.startedAt) - 10)
+      yield* sql`INSERT INTO authority_generations (generation_hash, schema_version, maximum, authority_version, activated_at)
+        VALUES (${'7'.repeat(64)}, 'bayn.authority-generation-history.v1', 'OBSERVE', 1, ${reqAt})`
+      yield* sql`INSERT INTO intents (
+        intent_id, schema_version, authority_generation_hash, strategy_name, cycle_id,
+        decision_hash, policy_hash, account_id, client_order_id, symbol, side, order_type,
+        time_in_force, quantity_atoms, notional_limit_micros, limit_price_micros, state,
+        created_at, updated_at
+      ) VALUES (
+        ${intentId}, 'bayn.execution-intent.v5', ${'7'.repeat(64)}, 'jev', ${cycleId},
+        ${'3'.repeat(64)}, ${'4'.repeat(64)}, ${accountId}, 'client-stop-1', 'NVDA', 'BUY', 'LIMIT',
+        'DAY', 10000000000, 1000000000, 100000000, 'PLANNED', ${reqAt}::timestamptz, ${reqAt}::timestamptz
+      )`
+      yield* sql`INSERT INTO native_protection_cancel_commands (intent_id, account_id, broker_order_id, requested_at, reanchor)
+        VALUES (${intentId}, ${accountId}, 'stop-order-1', ${reqAt}::timestamptz, false)`
+      yield* sql`INSERT INTO native_protection_cancel_receipts (
+        intent_id, account_id, broker_order_id, requested_at,
+        request_hash, request_id, response_status, response_content_hash, observed_at
+      ) VALUES (
+        ${intentId}, ${accountId}, 'stop-order-1', ${reqAt}::timestamptz,
+        ${'5'.repeat(64)}, 'cancel-req-1', 204, ${'6'.repeat(64)}, ${reqAt}::timestamptz
+      )`
+      const command = {
+        intentId,
+        accountId,
+        brokerOrderId: 'stop-order-1',
+        requestedAt: reqAt,
+      }
+      let quotaWaits = 0
+      let reservedClaims = 0
+      let observedPaidAtMs: number | undefined
+      const deliveries: Array<{
+        service: string
+        method: string
+        parameter: unknown
+        delay?: { milliseconds: number }
+      }> = []
+      const durable = new Map<string, unknown>([
+        [
+          'observation',
+          {
+            sourceRevision: revision,
+            epoch: 1,
+            sequence: 1,
+            captureScheduled: false,
+            nextCaptureNotBeforeMs: 0,
+            lastSnapshotHash: '1'.repeat(64),
+            lastObservedAt: ticket0.startedAt,
+          },
+        ],
+      ])
+      const runEffect = Effect.runPromiseWith(yield* Effect.context<never>())
+      const obsHandlers = (
+        makeBaynBrokerObservations(
+          {
+            controllerKey,
+            sourceRevision: revision,
+            maxAgeMs: 60_000,
+            freshnessLeadMs: 30_000,
+            operationTimeoutMs: 30_000,
+          },
+          {
+            verifyNotification: () => {
+              throw new Error('unexpected verifyNotification')
+            },
+            activate: () => Promise.reject(new Error('unexpected activate')),
+            recordNotification: () => Promise.reject(new Error('unexpected recordNotification')),
+            isNotificationCovered: async () => false,
+            isSourceNotificationCovered: async () => false,
+            isActivityEventCovered: async () => false,
+            isActivityHeartbeatCovered: async () => false,
+            project: () => Promise.reject(new Error('unexpected project')),
+            invalidate: () => runEffect(store.invalidate),
+            probeProtection: async (_signal, _cycleId, claimId) => {
+              const paidAtMs = await runEffect(store.reserveProtectionRead(command, claimId, 1_800))
+              if (paidAtMs === undefined) return undefined
+              observedPaidAtMs = paidAtMs
+              await runEffect(store.settleProtectionRead(claimId, paidAtMs))
+              return { nextPollNotBeforeMs: paidAtMs }
+            },
+            poll: async (_signal, reservation) => {
+              const startedAtMs = Date.now()
+              const claimResult = await runEffect(store.begin(reservation.captureId, startedAtMs + 60_000))
+              if (claimResult.status === BrokerObservationClaimStatus.QuotaWait) {
+                quotaWaits += 1
+                return {
+                  poll: { _tag: 'QuotaWait', nextPollNotBeforeMs: claimResult.nextPollNotBeforeMs },
+                  startedAtMs,
+                  completedAtMs: Date.now(),
+                }
+              }
+              if (claimResult.status !== BrokerObservationClaimStatus.Reserved)
+                throw new Error(`unexpected claim status: ${claimResult.status}`)
+              reservedClaims += 1
+              await runEffect(advanceToTicket(claimResult.ticket))
+              const hash = await runEffect(store.publish(claimResult.ticket, snapshot(claimResult.ticket), 0))
+              if (hash === undefined) throw new Error('expected publish')
+              return {
+                poll: {
+                  _tag: 'Published',
+                  snapshotHash: hash,
+                  observedAt: claimResult.ticket.startedAt,
+                  nextPollNotBeforeMs: 0,
+                },
+                startedAtMs,
+                completedAtMs: Date.now(),
+              }
+            },
+          },
+        ) as unknown as {
+          object: {
+            refresh: (ctx: ObjectContext, candidate: unknown) => Promise<void>
+            capture: (ctx: ObjectContext, candidate: unknown) => Promise<void>
+          }
+        }
+      ).object
+
+      const makeCtx = (id: string): ObjectContext =>
+        ({
+          key: controllerKey,
+          date: { now: async () => Date.now() },
+          console: { warn: () => undefined },
+          request: () => ({ id, attemptCompletedSignal: new AbortController().signal }),
+          get: async (k: string) => durable.get(k) ?? null,
+          set: (k: string, v: unknown) => durable.set(k, v),
+          clear: (k: string) => durable.delete(k),
+          run: async (_name: string, fn: () => Promise<unknown>) => fn(),
+          sleep: async () => undefined,
+          genericSend: (delivery: {
+            service: string
+            method: string
+            parameter: unknown
+            delay?: { milliseconds: number }
+          }) => deliveries.push(delivery),
+        }) as unknown as ObjectContext
+
+      yield* Effect.promise(() =>
+        obsHandlers.refresh(makeCtx('refresh-probe-1'), { sourceRevision: revision, cycleId }),
+      )
+      if (observedPaidAtMs === undefined) throw new Error('expected protection read reservation')
+      const stateAfterRefresh = durable.get('observation') as { nextCaptureNotBeforeMs: number }
+      expect(stateAfterRefresh.nextCaptureNotBeforeMs).toBe(observedPaidAtMs)
+      const captureDelivery = deliveries.find((d) => d.method === 'capture')
+      expect(captureDelivery?.delay?.milliseconds).toBeGreaterThan(1_000)
+
+      // Wait until PG clock passes next_poll_not_before, then deliver that single scheduled capture.
+      yield* sql`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+        to_timestamp(${observedPaidAtMs}::double precision / 1000.0) + interval '5 milliseconds' - clock_timestamp())))`
+      yield* Effect.promise(() => obsHandlers.capture(makeCtx('capture-probe-1'), captureDelivery!.parameter))
+      expect({ quotaWaits, reservedClaims }).toEqual({ quotaWaits: 0, reservedClaims: 1 })
     }))
 })
