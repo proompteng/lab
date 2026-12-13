@@ -2242,6 +2242,31 @@ test('retries cross-tab deletion refreshes after a transient failure', async ({ 
   await duplicate.close()
 })
 
+for (const width of [320, 390, 1440]) {
+  test('reserves space for the model name at ' + width, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.setViewportSize({ width, height: 844 })
+    const mock = await visitDesktop(page, { holdCodexModels: true })
+    const model = desktopWindow(page, 'Tengri').getByRole('combobox', { name: 'Model', exact: true })
+    await mock.heldCodexModelsStarted
+    const bounds = () =>
+      model.evaluate((node) => {
+        const { x, y, width, height } = node.getBoundingClientRect()
+        return [x, y, width, height]
+      })
+    let before: number[]
+    try {
+      await expect(model.locator('[data-slot="select-value"]')).toHaveText('Loading…')
+      await page.evaluate(() => document.fonts.ready)
+      before = await bounds()
+    } finally {
+      mock.releaseHeldCodexModels()
+    }
+    await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.3-Astra')
+    expect(await bounds()).toEqual(before)
+  })
+}
+
 test('can sleep and cancel a hanging model catalog without closing chat', async ({ page }) => {
   const mock = await visitDesktop(page, { holdCodexModels: true })
   await mock.heldCodexModelsStarted
@@ -4509,6 +4534,8 @@ test('matches the macOS desktop at required production viewports', async ({ page
   await visitDesktop(page)
   await expect(desktopDock(page)).toBeVisible()
   await expect(page.getByTestId('agent-event-stream')).toHaveAttribute('data-state', 'connected')
+  await expect(page.locator('link[href^="https://fonts.googleapis.com"]')).toHaveCount(0)
+  await expect(page.locator('link[rel="preload"][href="/tengri/wallpaper.webp"]')).toHaveCount(1)
   await expect(page.getByRole('button', { name: 'Open Next.js Dev Tools' })).toHaveCount(0)
   const dockIcons = desktopDock(page).locator('img')
   await expect(dockIcons).toHaveCount(6)

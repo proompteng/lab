@@ -7,6 +7,7 @@ import { Bot, CircleAlert, CircleUserRound, Cloud, LoaderCircle, Moon, Play, Rot
 import { AnimatePresence, motion } from 'motion/react'
 import type { ReactNode } from 'react'
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { preload } from 'react-dom'
 import { useForm } from 'react-hook-form'
 
 import { startSignIn } from '@/lib/platform/auth-client'
@@ -36,6 +37,7 @@ import { WindowControls } from './window-controls'
 const RecoveryOwnerContext = createContext<string | undefined>(undefined)
 
 export default function DesktopOnboarding() {
+  preload('/tengri/wallpaper.webp', { as: 'image', type: 'image/webp' })
   const mounted = useRef(false)
   const requestSequence = useRef(0)
   const snapshotRef = useRef<TengriDesktopSnapshot | null>(null)
@@ -175,7 +177,7 @@ export default function DesktopOnboarding() {
   return (
     <RecoveryOwnerContext value={recoveryOwnerId}>
       <main
-        className="font-geist relative min-h-[100svh] overflow-hidden bg-[#080b13] text-white selection:bg-[#6da8ff]/35"
+        className="font-geist relative min-h-[100svh] overflow-hidden bg-[#161827] text-white selection:bg-[#6da8ff]/35"
         style={gate.kind === 'loading' ? { fontFamily: 'system-ui, sans-serif' } : undefined}
       >
         <div aria-hidden="true" className="absolute inset-0 bg-[url('/tengri/wallpaper.webp')] bg-cover bg-center" />
@@ -185,7 +187,7 @@ export default function DesktopOnboarding() {
             <TengriMark />
             Tengri
           </div>
-          <span>{snapshot?.authenticated ? snapshot.user?.name || 'GitHub user' : 'Private microVM workspace'}</span>
+          <span>{snapshot?.authenticated ? snapshot.user?.name || 'GitHub user' : 'Private workspace'}</span>
         </header>
         <div className="relative z-10 grid min-h-[100svh] place-items-center px-5 pt-12 pb-8">
           <AnimatePresence mode="wait">

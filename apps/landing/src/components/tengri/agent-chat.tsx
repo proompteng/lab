@@ -2705,7 +2705,7 @@ function EmptyConversation({ onSelectPrompt }: { onSelectPrompt: (text: string) 
     },
   ]
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-[22rem] flex-col justify-center py-4">
+    <div className="mx-auto flex min-h-full w-full max-w-[18rem] flex-col justify-center py-4">
       <h3 className="px-3 text-[22px] font-semibold tracking-[-0.035em] text-zinc-100 @max-[22rem]/agent:text-xl">
         What should we build?
       </h3>
@@ -2775,7 +2775,10 @@ function CodexModelPicker({
         >
           <SelectTrigger
             aria-label="Model"
-            className={cn(composerSelectTriggerClass, 'min-w-[min(100%,6rem)] @max-[21rem]/composer:min-w-0')}
+            className={cn(
+              composerSelectTriggerClass,
+              'min-w-[min(100%,7.75rem)] @max-[21rem]/composer:min-w-[min(100%,5.75rem)]',
+            )}
             title={
               disabled
                 ? 'Model settings are available when the response and conversation recovery finish.'
