@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 from collections import defaultdict
@@ -9,19 +10,21 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from bayn_research.harness.acquire import acquire, alpaca_rest, plan_batches
+from bayn_research.harness.acquire import MissingCoverageError, acquire, alpaca_rest, plan_batches
 
 
-@given(st.integers(1, 40), st.sampled_from([1, 5]), st.sampled_from([None, 120]))
+@given(st.integers(1, 40), st.sampled_from([1, 5]), st.sampled_from([None, 120]), st.sampled_from(["iex", "sip"]))
 @settings(max_examples=25, deadline=None)
-def test_maximal_batches_cover_every_session_once(n, minutes, window):
+def test_maximal_batches_cover_every_session_once(n, minutes, window, feed):
     symbols = [f"S{i}" for i in range(n)]
-    plans = list(plan_batches(symbols, "2024-11-01", "2024-12-31", minutes=minutes, opening_minutes=window))
+    plans = list(plan_batches(symbols, "2024-11-01", "2024-12-31", feed=feed, minutes=minutes, opening_minutes=window))
     sessions = defaultdict(list)
     for batch in plans:
         slots = sum(d.max_bars for d in batch.sessions)
         assert len(batch.symbols) <= 12
         assert slots * len(batch.symbols) <= 10000
+        assert batch.feed == feed
+        assert batch.request()["feed"] == feed
         assert batch.request()["symbols"] == list(batch.symbols)
         for symbol in batch.symbols:
             sessions[symbol].extend(d.date for d in batch.sessions)
@@ -36,22 +39,25 @@ def test_maximal_batches_cover_every_session_once(n, minutes, window):
 
 
 def test_exchange_schedule_not_last_available_print():
-    (regular,) = plan_batches(["SPY"], "2026-07-02", "2026-07-03")
+    (regular,) = plan_batches(["SPY"], "2026-07-02", "2026-07-03", feed="sip")
     assert len(regular.sessions) == 1
+    assert regular.request()["feed"] == "sip"
     assert regular.request()["end"] == "2026-07-02T19:59:59+00:00"
-    (short,) = plan_batches(["SPY"], "2024-11-28", "2024-11-29")
+    (short,) = plan_batches(["SPY"], "2024-11-28", "2024-11-29", feed="iex")
     assert short.sessions[0].max_bars == 42
+    assert short.request()["feed"] == "iex"
     assert short.request()["end"] == "2024-11-29T17:59:59+00:00"
-    (dst,) = plan_batches(["SPY"], "2024-03-08", "2024-03-11", minutes=1, opening_minutes=120)
+    (dst,) = plan_batches(["SPY"], "2024-03-08", "2024-03-11", feed="iex", minutes=1, opening_minutes=120)
     assert [d.start for d in dst.sessions] == ["2024-03-08T14:30:00+00:00", "2024-03-11T13:30:00+00:00"]
     assert dst.request()["end"] == "2024-03-11T15:29:59+00:00"
 
 
-def bar(t):
-    return dict(t=t, o=100, h=101, l=99, c=101, v=5, vw=100.5)
+def bar(t, price=100):
+    return dict(t=t, o=price, h=price + 1, l=price - 1, c=price + 1, v=5, vw=price + 0.5)
 
 
-def test_rest_retry_paging_filter_and_verified_resume(s3, monkeypatch):
+@pytest.mark.parametrize("feed", ["sip", "iex"])
+def test_rest_retry_paging_filter_and_verified_resume(s3, monkeypatch, feed):
     history = []
     delays = []
     monkeypatch.setattr("bayn_research.harness.acquire.time.sleep", delays.append)
@@ -59,7 +65,7 @@ def test_rest_retry_paging_filter_and_verified_resume(s3, monkeypatch):
     def transport(req):
         history.append(req)
         assert req.url.params["symbols"] == "SPY,QQQ"
-        assert req.url.params["feed"] == "sip" and req.url.params["limit"] == "10000"
+        assert req.url.params["feed"] == feed and req.url.params["limit"] == "10000"
         if len(history) == 1:
             return httpx.Response(429, headers={"Retry-After": "3"})
         if "page_token" not in req.url.params:
@@ -83,12 +89,14 @@ def test_rest_retry_paging_filter_and_verified_resume(s3, monkeypatch):
             },
         )
 
-    plans = list(plan_batches(["SPY", "QQQ"], "2024-11-27", "2024-12-02"))
+    plans = list(plan_batches(["SPY", "QQQ"], "2024-11-27", "2024-12-02", feed=feed))
     with httpx.Client(transport=httpx.MockTransport(transport)) as client:
         (ref,) = acquire("run", plans, alpaca_rest(client))
     raw = s3.objects[ref.key]["Body"]
     assert hashlib.sha256(raw).hexdigest() == ref.sha256
-    assert json.loads(raw)["bars"] == {
+    payload = json.loads(raw)
+    assert payload["plan"]["request"]["feed"] == feed
+    assert payload["bars"] == {
         "QQQ": [bar("2024-11-29T14:30:00+00:00")],
         "SPY": [bar("2024-11-29T17:55:00+00:00")],
     }
@@ -101,9 +109,10 @@ def test_rest_retry_paging_filter_and_verified_resume(s3, monkeypatch):
 
 
 def test_retry_after_crash_skips_only_finished_windows(s3):
-    plans = list(plan_batches([f"S{i}" for i in range(13)], "2024-11-29", "2024-12-02"))
+    plans = list(plan_batches([f"S{i}" for i in range(13)], "2024-11-29", "2024-12-02", feed="iex"))
 
     def interrupted(request):
+        assert request["feed"] == "iex"
         if request["symbols"] == ["S12"]:
             raise RuntimeError("crash")
         return {"bars": {"S0": [bar("2024-11-29T14:30:00Z")]}}
@@ -113,6 +122,7 @@ def test_retry_after_crash_skips_only_finished_windows(s3):
     fetched = []
 
     def resume(request):
+        assert request["feed"] == "iex"
         fetched.append(request["symbols"])
         return {"bars": {"S12": [bar("2024-11-29T14:30:00Z")]}}
 
@@ -122,7 +132,7 @@ def test_retry_after_crash_skips_only_finished_windows(s3):
 
 
 def test_reject_invalid_batches_and_readbacks(s3):
-    (plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02")
+    (plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02", feed="sip")
     with pytest.raises(ValueError, match="oversized"):
         acquire("r", [replace(plan, symbols=tuple(f"S{i}" for i in range(13)))], lambda _: pytest.fail("over budget"))
     short, regular = plan.sessions
@@ -140,6 +150,9 @@ def test_reject_invalid_batches_and_readbacks(s3):
         {"bars": {"SPY": [bar("2024-11-29T14:30:00")]}},
         {"bars": {"SPY": [bar("2024-11-29T14:30:00Z")] * 10000}},
         {"bars": {}, "next_page_token": "same"},
+        {"not_bars": {}},
+        {"bars": []},
+        {"bars": {"SPY": "not-a-list"}},
     ]:
         with pytest.raises(ValueError):
             acquire("r", [plan], lambda _, result=page: result)
@@ -147,3 +160,254 @@ def test_reject_invalid_batches_and_readbacks(s3):
     s3.corrupt = True
     with pytest.raises(ValueError, match="SHA-256"):
         acquire("r", [plan], lambda _: {"bars": {"SPY": [bar("2024-11-29T14:30:00Z")]}})
+
+
+def test_invalid_or_missing_feed_fails_closed_before_transport(monkeypatch):
+    class SpoofStr(str):
+        pass
+
+    with pytest.raises(TypeError, match="feed"):
+        plan_batches(["SPY"], "2024-11-29", "2024-12-02")
+
+    (sip_plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02", feed="sip")
+    (iex_plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02", feed="iex")
+
+    monkeypatch.setattr("bayn_research.harness._storage.client", lambda: pytest.fail("storage must not open"))
+    transport_calls = 0
+
+    def fail_transport(_req):
+        nonlocal transport_calls
+        transport_calls += 1
+        pytest.fail("transport must not run on invalid feed")
+
+    with httpx.Client(transport=httpx.MockTransport(fail_transport)) as client:
+        rest_fetch = alpaca_rest(client)
+        base_request = sip_plan.request()
+        with pytest.raises(ValueError, match="feed"):
+            rest_fetch({k: v for k, v in base_request.items() if k != "feed"})
+
+        for bad_feed in ("", "SIP", "IEX", "otc", "sip ", "iex\n", None, 123, SpoofStr("iex")):
+            with pytest.raises(ValueError, match="feed"):
+                plan_batches(["SPY"], "2024-11-29", "2024-12-02", feed=bad_feed)
+            invalid_batch = replace(sip_plan, feed=bad_feed)
+            with pytest.raises(ValueError, match="feed"):
+                invalid_batch.request()
+            with pytest.raises(ValueError, match="feed"):
+                acquire("r", [sip_plan, invalid_batch], lambda _: pytest.fail("must reject invalid feed before fetch"))
+            with pytest.raises(ValueError, match="feed"):
+                rest_fetch({**base_request, "feed": bad_feed})
+
+    with pytest.raises(ValueError, match="one feed"):
+        acquire("r", [sip_plan, iex_plan], lambda _: pytest.fail("must reject mixed feeds before fetch"))
+
+    assert transport_calls == 0
+
+
+def test_separate_checkpoint_identities_for_iex_and_sip_plans(s3):
+    (sip_plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02", feed="sip")
+    (iex_plan,) = plan_batches(["SPY"], "2024-11-29", "2024-12-02", feed="iex")
+
+    sip_req = sip_plan.request()
+    iex_req = iex_plan.request()
+    assert {k: v for k, v in sip_req.items() if k != "feed"} == {k: v for k, v in iex_req.items() if k != "feed"}
+    assert sip_req["feed"] == "sip" and iex_req["feed"] == "iex"
+
+    seen_feeds = []
+
+    def transport(req):
+        feed = req.url.params["feed"]
+        seen_feeds.append(feed)
+        price = 100 if feed == "sip" else 101
+        payload = {"bars": {"SPY": [bar("2024-11-29T14:30:00Z", price)]}, "next_page_token": None}
+        return httpx.Response(200, json=payload)
+
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        fetch = alpaca_rest(client)
+        (sip_ref,) = acquire("shared-run", [sip_plan], fetch)
+        (iex_ref,) = acquire("shared-run", [iex_plan], fetch)
+
+    assert seen_feeds == ["sip", "iex"]
+    assert sip_ref.uri != iex_ref.uri
+    historical_sip_hash = "ad71f565a79d96b6e6a76aa10b1f2a73a04d61a9f01a02a63b4d97931c75a80f"
+    assert sip_ref.key == f"bayn-research/acquisition/shared-run/{historical_sip_hash}.json"
+    assert len(s3.objects) == 2
+
+    sip_payload = json.loads(s3.objects[sip_ref.key]["Body"])
+    iex_payload = json.loads(s3.objects[iex_ref.key]["Body"])
+    assert sip_payload["plan"]["request"]["feed"] == "sip"
+    assert iex_payload["plan"]["request"]["feed"] == "iex"
+    assert sip_payload["bars"]["SPY"][0]["o"] == 100
+    assert iex_payload["bars"]["SPY"][0]["o"] == 101
+
+    assert acquire("shared-run", [sip_plan], lambda _: pytest.fail("sip checkpoint should resume")) == [sip_ref]
+    assert acquire("shared-run", [iex_plan], lambda _: pytest.fail("iex checkpoint should resume")) == [iex_ref]
+
+    # Planting a valid SIP checkpoint body + matching SHA-256 at the IEX key must still fail closed.
+    s3.objects[iex_ref.key] = {**s3.objects[sip_ref.key]}
+    with pytest.raises(ValueError, match="checkpoint request mismatch"):
+        acquire("shared-run", [iex_plan], lambda _: pytest.fail("mismatched feed checkpoint must not fetch or pass"))
+
+
+def test_no_mutation_of_caller_identity_across_retries_and_pages(s3, monkeypatch):
+    monkeypatch.setattr("bayn_research.harness.acquire.time.sleep", lambda _: None)
+    caller_symbols = ["SPY", "QQQ"]
+    plan_iter = plan_batches(caller_symbols, "2024-11-29", "2024-12-02", feed="iex")
+    caller_symbols.append("MUTATED")
+    (plan,) = plan_iter
+    assert plan.symbols == ("SPY", "QQQ")
+    expected_identity = plan.request()
+
+    observed_snapshots = []
+    recorded_refs = []
+    attempts = 0
+
+    def mutating_fetch(request):
+        nonlocal attempts
+        attempts += 1
+        observed_snapshots.append(copy.deepcopy(request))
+        recorded_refs.append(request)
+        # Mutate the delivered request dict in place; retries, later pages, and checkpoint plan must stay pristine.
+        request["feed"] = "sip"
+        request["symbols"].append("POISON")
+        request["start"] = "1999-01-01T00:00:00+00:00"
+        request["page_token"] = "mutated-token"
+        if attempts == 1:
+            raise httpx.ReadTimeout("transient")
+        if attempts == 2:
+            return {"bars": {"SPY": [bar("2024-11-29T14:30:00Z")]}, "next_page_token": "p2"}
+        if attempts == 3:
+            return {"bars": {}, "next_page_token": "p3"}
+        return {"bars": {"QQQ": [bar("2024-12-02T14:30:00Z")]}, "next_page_token": None}
+
+    (ref,) = acquire("identity-run", [plan], mutating_fetch)
+    assert observed_snapshots == [
+        expected_identity,
+        expected_identity,
+        {**expected_identity, "page_token": "p2"},
+        {**expected_identity, "page_token": "p3"},
+    ]
+    assert len({id(r) for r in recorded_refs}) == 4
+    saved = json.loads(s3.objects[ref.key]["Body"])
+    assert saved["plan"]["request"] == expected_identity
+
+    # Verify alpaca_rest does not mutate a caller-owned request dict or its symbols list.
+    caller_request = plan.request()
+    caller_before = copy.deepcopy(caller_request)
+
+    def ok_transport(req):
+        assert req.url.params["feed"] == "iex"
+        assert req.url.params["symbols"] == "SPY,QQQ"
+        return httpx.Response(200, json={"bars": {"SPY": [bar("2024-11-29T14:30:00Z")]}, "next_page_token": None})
+
+    with httpx.Client(transport=httpx.MockTransport(ok_transport)) as client:
+        alpaca_rest(client)(caller_request)
+    assert caller_request == caller_before
+
+
+def test_empty_new_batch_raises_missing_coverage_without_publishing(s3):
+    (plan,) = plan_batches(["AAPL", "MSFT"], "2019-01-02", "2019-01-04", feed="iex")
+
+    # HTTP 200 with zero rows via real alpaca_rest must fail visibly as missing coverage, not publish.
+    empty_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={"bars": {}, "next_page_token": None}))
+    with (
+        httpx.Client(transport=empty_transport) as client,
+        pytest.raises(MissingCoverageError, match="missing iex coverage"),
+    ):
+        acquire("jev-2019", [plan], alpaca_rest(client))
+
+    # Empty symbol arrays and null bars payload must also fail closed as missing coverage.
+    for empty_page in (
+        {"bars": {"AAPL": [], "MSFT": []}, "next_page_token": None},
+        {"bars": None, "next_page_token": None},
+        {"bars": {}},
+    ):
+        with pytest.raises(MissingCoverageError, match="missing iex coverage"):
+            acquire("jev-2019", [plan], lambda _, page=empty_page: page)
+
+    # Multi-page responses with zero bars across all pages must fail as missing coverage.
+    pages = iter([{"bars": {}, "next_page_token": "p2"}, {"bars": {}, "next_page_token": None}])
+    with pytest.raises(MissingCoverageError, match="missing iex coverage"):
+        acquire("jev-2019", [plan], lambda _: next(pages))
+
+    # Out-of-session-only responses (holiday, pre-market, post-close) yield 0 scheduled bars -> missing coverage.
+    (short_plan,) = plan_batches(["SPY"], "2024-11-29", "2024-11-29", feed="iex")
+    off_session = {
+        "bars": {
+            "SPY": [
+                bar("2024-11-28T15:30:00Z"),
+                bar("2024-11-29T12:00:00Z"),
+                bar("2024-11-29T18:00:00Z"),
+            ]
+        },
+        "next_page_token": None,
+    }
+    with pytest.raises(MissingCoverageError, match=r"filtered 3 out-of-session bars"):
+        acquire("jev-2019", [short_plan], lambda _: off_session)
+
+    assert not s3.objects
+
+
+def test_partial_missingness_sparse_symbols_dst_and_empty_first_page_preserved(s3):
+    symbols = ["AAPL", "AMZN", "GOOGL", "INTC", "META", "MSFT", "MU", "NFLX", "NVDA", "TSLA"]
+    (dst_plan,) = plan_batches(symbols, "2024-03-08", "2024-03-11", feed="iex", minutes=5)
+
+    seen_tokens = []
+
+    def fetch(request):
+        assert request["feed"] == "iex"
+        token = request.get("page_token")
+        seen_tokens.append(token)
+        if token is None:
+            # Page 1 has only extended-hours bars before EST (14:30Z) and EDT (13:30Z) opens.
+            return {
+                "bars": {
+                    "AAPL": [bar("2024-03-08T13:30:00Z"), bar("2024-03-11T13:25:00Z")],
+                },
+                "next_page_token": "rth",
+            }
+        # Page 2 has sparse RTH coverage across DST boundary (with explicit ET offsets); 7 symbols have no prints.
+        return {
+            "bars": {
+                "AAPL": [bar("2024-03-08T09:30:00-05:00", 170), bar("2024-03-11T09:30:00-04:00", 172)],
+                "NVDA": [bar("2024-03-11T15:55:00-04:00", 850)],
+                "AMZN": [bar("2024-03-08T16:00:00-05:00", 175)],  # At close -> outside RTH bars, filtered out.
+            },
+            "next_page_token": None,
+        }
+
+    (ref,) = acquire("jev-sparse-dst", [dst_plan], fetch)
+    assert seen_tokens == [None, "rth"]
+    saved = json.loads(s3.objects[ref.key]["Body"])
+    assert saved["plan"]["request"]["feed"] == "iex"
+    assert saved["bars"]["AAPL"] == [
+        bar("2024-03-08T14:30:00+00:00", 170),
+        bar("2024-03-11T13:30:00+00:00", 172),
+    ]
+    assert saved["bars"]["NVDA"] == [bar("2024-03-11T19:55:00+00:00", 850)]
+    for sparse_symbol in ("AMZN", "GOOGL", "INTC", "META", "MSFT", "MU", "NFLX", "TSLA"):
+        assert saved["bars"][sparse_symbol] == []
+
+
+def test_multibatch_empty_batch_fails_without_poisoning_checkpoint(s3):
+    plans = list(plan_batches([f"S{i}" for i in range(13)], "2024-11-29", "2024-12-02", feed="iex"))
+    assert len(plans) == 2
+
+    def partial_outage(request):
+        if request["symbols"] == ["S12"]:
+            return {"bars": {}, "next_page_token": None}
+        return {"bars": {"S0": [bar("2024-11-29T14:30:00Z")]}, "next_page_token": None}
+
+    with pytest.raises(MissingCoverageError, match="missing iex coverage"):
+        acquire("partial-run", plans, partial_outage, workers=1)
+
+    # First batch with real data was checkpointed; empty second batch was NOT published.
+    assert len(s3.objects) == 1
+    fetched = []
+
+    def recovered(request):
+        fetched.append(request["symbols"])
+        return {"bars": {"S12": [bar("2024-11-29T14:30:00Z")]}, "next_page_token": None}
+
+    refs = acquire("partial-run", plans, recovered, workers=1)
+    assert len(refs) == 2
+    assert fetched == [["S12"]]
