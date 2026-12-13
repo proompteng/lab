@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { retainedJevProtocolV46Document } from '../jev/protocol'
 import { MarketKind } from '../instruments'
 import { currentEntryMarkets } from '../execution/trading-scope'
 import { cryptoMarketProfile, currentEquityMarketProfile as equityMarketProfile } from '../jev/markets'
@@ -11,6 +12,17 @@ import { validateSystemRegistration, verifyStoredSystemRegistration } from './po
 
 test('an explicit equity-only runtime can register and reproduce an equity-only financial evaluation', () => {
   const base = registrationFixture()
+  expect(base.calendar.tradingMarkets).toEqual([MarketKind.Equity])
+  expect(
+    Result.isFailure(
+      validateSystemRegistration(
+        withRegistrationCommitments({
+          ...base,
+          calendar: { ...base.calendar, tradingMarkets: [MarketKind.Equity, MarketKind.Crypto] },
+        }),
+      ),
+    ),
+  ).toBe(true)
   const registration = withRegistrationCommitments({
     ...base,
     calendar: { ...base.calendar, tradingMarkets: [...currentEntryMarkets] },
@@ -25,7 +37,7 @@ test('an explicit equity-only runtime can register and reproduce an equity-only 
 })
 
 test('unscoped registrations retain both native trading markets separately from the exchange session calendar', () => {
-  const registration = registrationFixture()
+  const registration = registrationFixture(undefined, 20, undefined, retainedJevProtocolV46Document)
   expect(registration.calendar).toMatchObject({
     referenceMarket: 'US_EQUITIES',
     tradingMarkets: [MarketKind.Equity, MarketKind.Crypto],
@@ -44,7 +56,7 @@ test('unscoped registrations retain both native trading markets separately from 
 })
 
 test('financial scope cannot omit a registered entry market and may retain native exit markets', () => {
-  const base = registrationFixture()
+  const base = registrationFixture(undefined, 20, undefined, retainedJevProtocolV46Document)
   for (const entryMarkets of [[MarketKind.Equity], [MarketKind.Equity, MarketKind.Crypto]]) {
     const registration = withRegistrationCommitments({
       ...base,
@@ -67,7 +79,7 @@ test('financial scope cannot omit a registered entry market and may retain nativ
 test.each([true, false])(
   'regular-session financial scope includes crypto evidence only when registered: %s',
   (includeCrypto) => {
-    const base = registrationFixture()
+    const base = registrationFixture(undefined, 20, undefined, retainedJevProtocolV46Document)
     const registration = withRegistrationCommitments({
       ...base,
       calendar: {

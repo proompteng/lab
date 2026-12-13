@@ -976,7 +976,8 @@ export const prepareControlStudy = (raw: unknown, receipt: BacktestSourceReceipt
     const falsification = input.falsificationCandidate != null
     const expectedHoldMinutes =
       prepared.protocol.schemaVersion === 'bayn.jev.protocol.v45' ||
-      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v46'
+      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v46' ||
+      prepared.protocol.schemaVersion === 'bayn.jev.protocol.v47'
         ? 45
         : 15
     if (

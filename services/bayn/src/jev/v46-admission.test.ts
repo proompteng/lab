@@ -23,17 +23,28 @@ import {
   minimumProtectiveStopDistanceBps,
 } from './entry-proposals'
 import { makeEntryJudgmentRequest } from './entry-questions'
+import {
+  evaluateFundedBuySizing,
+  evaluateFundedSellSizing,
+  maximumFundedBuyQuantities,
+  maximumFundedSellQuantities,
+} from './entry-sizing'
 import { nativeJevBatchResult, nativeJevDecisionEvidence, nativeJevFixture } from './native.test-support'
 import { makeJevObservation } from './observation'
 import { decodeJevPortfolio, JevPurpose } from './portfolio'
 import {
   decodeJevProtocol,
-  defaultJevProtocolDocument,
+  retainedJevProtocolV46Document,
   jevBehaviorHash,
   retainedJevProtocolV44Document,
   retainedJevProtocolV45Document,
   type JevProtocolMaterial,
 } from './protocol'
+import {
+  defaultRiskParitySizingPolicy,
+  RiskParityBindingConstraint,
+  RiskParityRejectionReason,
+} from './risk-parity-sizing'
 import { compileJevEntry, JevAwaitingEvidence, jevPricingQuery } from './runtime'
 import {
   deriveSessionStoppedSides,
@@ -220,7 +231,7 @@ const makeV46CompiledEntryFixture = (overrides: {
   readonly askSize?: number
   readonly quoteEventAt?: string
 }) => {
-  const protocolDoc = overrides.protocol ?? defaultJevProtocolDocument
+  const protocolDoc = overrides.protocol ?? retainedJevProtocolV46Document
   const fixture = nativeJevFixture(undefined, undefined, undefined, {
     ...protocolDoc,
     candidateSymbols: ['AAPL'],
@@ -289,7 +300,7 @@ const makeV46CompiledEntryFixture = (overrides: {
 
 describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', () => {
   test('Rule 1 & Identity: v46 compiles deterministic hashes, sets 45m hold, and retains v44 & v45 immutable', () => {
-    const v46 = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+    const v46 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV46Document))
     const v45 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV45Document))
     const v44 = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 
@@ -329,12 +340,12 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     // Holding invariants fail closed
     expect(
       Result.isFailure(
-        decodeJevProtocol({ ...defaultJevProtocolDocument, horizonMinutes: 61, maximumHoldingMinutes: 61 }),
+        decodeJevProtocol({ ...retainedJevProtocolV46Document, horizonMinutes: 61, maximumHoldingMinutes: 61 }),
       ),
     ).toBe(true)
     expect(
       Result.isFailure(
-        decodeJevProtocol({ ...defaultJevProtocolDocument, horizonMinutes: 15, maximumHoldingMinutes: 45 }),
+        decodeJevProtocol({ ...retainedJevProtocolV46Document, horizonMinutes: 15, maximumHoldingMinutes: 45 }),
       ),
     ).toBe(true)
   })
@@ -342,37 +353,37 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
   test('Rule 2A: v46 replaces v45 SHORT modeled_rr >= 1.20 starvation with exact-BigInt [0.25, 0.50) dead-zone exclusion on both LONG & SHORT', () => {
     // Exact BigInt boundaries: [2500, 5000) bps rejected, < 2500 and >= 5000 admitted for equity LONG and SHORT
     for (const side of ['long', 'short'] as const) {
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 24_999n, 100_000n, side)).toBe(
-        true,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 25_000n, 100_000n, side)).toBe(
-        false,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 45_810n, 100_000n, side)).toBe(
-        false,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 49_999n, 100_000n, side)).toBe(
-        false,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 50_000n, 100_000n, side)).toBe(
-        true,
-      )
-      expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Equity, 57_000n, 100_000n, side)).toBe(
-        true,
-      )
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 24_999n, 100_000n, side),
+      ).toBe(true)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 25_000n, 100_000n, side),
+      ).toBe(false)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 45_810n, 100_000n, side),
+      ).toBe(false)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 49_999n, 100_000n, side),
+      ).toBe(false)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 50_000n, 100_000n, side),
+      ).toBe(true)
+      expect(
+        hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Equity, 57_000n, 100_000n, side),
+      ).toBe(true)
     }
 
     // Crypto retains >= 1.20 floor
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Crypto, 119_999n, 100_000n, 'long')).toBe(
-      false,
-    )
-    expect(hasRequiredRewardRiskRatio(defaultJevProtocolDocument, MarketKind.Crypto, 120_000n, 100_000n, 'long')).toBe(
-      true,
-    )
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Crypto, 119_999n, 100_000n, 'long'),
+    ).toBe(false)
+    expect(
+      hasRequiredRewardRiskRatio(retainedJevProtocolV46Document, MarketKind.Crypto, 120_000n, 100_000n, 'long'),
+    ).toBe(true)
 
     // Retained v45 still enforces SHORT >= 1.20, whereas v46 admits healthy 0.57 modeled_rr short!
     expect(isShortPayoffFunded(retainedJevProtocolV45Document, 57_000n, -100_000n)).toBe(false)
-    expect(isShortPayoffFunded(defaultJevProtocolDocument, 57_000n, -100_000n)).toBe(true)
+    expect(isShortPayoffFunded(retainedJevProtocolV46Document, 57_000n, -100_000n)).toBe(true)
 
     // Real proposal proof: healthy plan_rr ≈ 1.50 / modeled_rr ≈ 0.57 short (bid=100.00, ask=100.02, stop=100.20, target=99.70)
     // After 5bp drift + 5bp entry slip + 5bp stop-limit slip (~15 bps buffer):
@@ -398,7 +409,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
       makeShortEntryProposals({
         chart: healthyShortChart.chart,
         assessments: healthyShortChart.assessments,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         bidMicros: 100_000_000n,
         askMicros: 100_020_000n,
         capitalMicros,
@@ -425,7 +436,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         makeShortEntryProposals({
           chart: deadZoneShortChart.chart,
           assessments: deadZoneShortChart.assessments,
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV46Document,
           bidMicros: 100_000_000n,
           askMicros: 100_020_000n,
           capitalMicros,
@@ -443,7 +454,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     const longEconV46 = Result.getOrThrow(
       jevEntryEconomics({
         feeAt: deadZoneLongChart.chart.windowEndAt,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         symbol: 'AAPL',
         bidMicros: 100_000_000n,
         askMicros: 100_000_000n,
@@ -467,7 +478,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         chart: deadZoneLongChart.chart,
         assessments: deadZoneLongChart.assessments,
         economics: longEconV46,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         bidMicros: 100_000_000n,
         capitalMicros,
       }),
@@ -489,13 +500,13 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     expect(v45DeadZoneLong.proposals.map((p) => p.source.setup)).toEqual([EntrySetup.SupportRecovery])
 
     // BASE_BREAKDOWN remains excluded in v46 and G1 >= 90% short bid-depth gate remains enforced
-    expect(allowsShortBaseBreakdown(defaultJevProtocolDocument)).toBe(false)
+    expect(allowsShortBaseBreakdown(retainedJevProtocolV46Document)).toBe(false)
     expect(
       Result.getOrThrow(
         makeShortEntryProposals({
           chart: healthyShortChart.chart,
           assessments: healthyShortChart.assessments,
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV46Document,
           bidMicros: 100_000_000n,
           askMicros: 100_020_000n,
           capitalMicros,
@@ -509,7 +520,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         makeShortEntryProposals({
           chart: healthyShortChart.chart,
           assessments: healthyShortChart.assessments,
-          protocol: defaultJevProtocolDocument,
+          protocol: retainedJevProtocolV46Document,
           bidMicros: 100_000_000n,
           askMicros: 100_020_000n,
           capitalMicros,
@@ -589,13 +600,16 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     expect(stopped).toEqual([{ symbol: 'INTC', side: 'LONG', stoppedAt: '2026-12-11T15:20:00.000Z' }])
 
     // 1ms before 15m expiry (15:34:59.999Z) -> BLOCKED in v46
-    const beforeExpiryWindow = postStopCooldownWindowForProtocol(defaultJevProtocolDocument, '2026-12-11T15:34:59.999Z')
+    const beforeExpiryWindow = postStopCooldownWindowForProtocol(
+      retainedJevProtocolV46Document,
+      '2026-12-11T15:34:59.999Z',
+    )
     expect(isSideInPostStopCooldown(stopped, 'INTC', 'LONG', beforeExpiryWindow)).toBe(true)
     expect(isSideInPostStopCooldown(stopped, 'INTC', 'SHORT', beforeExpiryWindow)).toBe(false)
     expect(symbolPostStopCooldownSides(stopped, 'INTC', beforeExpiryWindow)).toEqual(['LONG'])
 
     // Exact 15m expiry (900_000ms -> 15:35:00.000Z) -> ADMITTED in v46!
-    const atExpiryWindow = postStopCooldownWindowForProtocol(defaultJevProtocolDocument, '2026-12-11T15:35:00.000Z')
+    const atExpiryWindow = postStopCooldownWindowForProtocol(retainedJevProtocolV46Document, '2026-12-11T15:35:00.000Z')
     expect(isSideInPostStopCooldown(stopped, 'INTC', 'LONG', atExpiryWindow)).toBe(false)
     expect(symbolPostStopCooldownSides(stopped, 'INTC', atExpiryWindow)).toEqual([])
 
@@ -607,7 +621,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     // Fail-closed in v46 when stoppedAt is missing or future-dated
     const missingStoppedAt = [{ symbol: 'INTC', side: 'LONG' as const }]
     expect(isSideInPostStopCooldown(missingStoppedAt, 'INTC', 'LONG', atExpiryWindow)).toBe(true)
-    const futureWindow = postStopCooldownWindowForProtocol(defaultJevProtocolDocument, '2026-12-11T15:19:59.999Z')
+    const futureWindow = postStopCooldownWindowForProtocol(retainedJevProtocolV46Document, '2026-12-11T15:19:59.999Z')
     expect(isSideInPostStopCooldown(stopped, 'INTC', 'LONG', futureWindow)).toBe(true)
 
     // End-to-end batch & selectJevEntryCandidates proof: within 15m excludes AAPL; at >= 15m admits AAPL!
@@ -615,7 +629,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
       JevPurpose.Entry,
       undefined,
       accountId,
-      defaultJevProtocolDocument,
+      retainedJevProtocolV46Document,
       undefined,
       undefined,
       undefined,
@@ -674,7 +688,9 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     })
 
     // Defense-in-depth in selectJevEntryCandidates also honors 15m boundary on SHORT
-    const shortOpening = Result.getOrThrow(shortNativeEntryFixture('jev-v46-cooldown-defense'))
+    const shortOpening = Result.getOrThrow(
+      shortNativeEntryFixture('jev-v46-cooldown-defense', retainedJevProtocolV46Document),
+    )
     const shortObsMs = Date.parse(shortOpening.snapshot.manifest.observedAt)
     const shortActivePortfolio = Result.getOrThrow(
       decodeJevPortfolio({
@@ -727,7 +743,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     const econV46 = Result.getOrThrow(
       jevEntryEconomics({
         feeAt: wideLong.chart.windowEndAt,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         symbol: 'AAPL',
         bidMicros: 100_000_000n,
         askMicros: 100_020_000n,
@@ -753,7 +769,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         chart: wideLong.chart,
         assessments: wideLong.assessments,
         economics: econV46,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         bidMicros: 100_000_000n,
         capitalMicros,
       }),
@@ -779,16 +795,133 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
       120_000_000n,
     )
 
-    // Default v46 compileJevEntry (NO options) enforces risk-parity + >= 15 bps post-drift effective stop floor!
+    // Tight 30 bps stop ($100.00 entry, $99.70 stop) hits w = 20% MaxWeight cap
+    const tightChart = makeLongChartAndAssessments({ supportLow: 99.71, resistanceHigh: 102.0, lastClose: 100.0 })
+    const v46TightLong = Result.getOrThrow(
+      makeEntryProposals({
+        chart: tightChart.chart,
+        assessments: tightChart.assessments,
+        economics: econV46,
+        protocol: retainedJevProtocolV46Document,
+        bidMicros: 100_000_000n,
+        capitalMicros,
+      }),
+    )
+    expect(v46TightLong.proposals).toHaveLength(1)
+    expect(v46TightLong.proposals[0]!.funding.maximumQuantityAtoms).toBe(econV46.maximumQuantityAtoms)
+
+    // Missing capitalMicros under v46 risk-parity fails closed
+    expect(
+      Result.isFailure(
+        makeEntryProposals({
+          chart: wideLong.chart,
+          assessments: wideLong.assessments,
+          economics: econV46,
+          protocol: retainedJevProtocolV46Document,
+          bidMicros: 100_000_000n,
+        }),
+      ),
+    ).toBe(true)
+
+    // Default v46 compileJevEntry enforces risk-parity + >= 15 bps post-drift effective stop floor!
     const healthy = makeV46CompiledEntryFixture({ bidPrice: 100.0, askPrice: 100.02, tradePrice: null })
     const compiledHealthy = Result.getOrThrow(
       compileJevEntry(healthy.decision, healthy.fixture.snapshot, healthy.pricing),
     )
     expect(compiledHealthy.riskParityDecisions?.['AAPL']?.admitted).toBe(true)
+    expect(
+      [RiskParityBindingConstraint.RiskBudget, RiskParityBindingConstraint.MaxWeight].includes(
+        compiledHealthy.riskParityDecisions!['AAPL']!.bindingConstraint,
+      ),
+    ).toBe(true)
     expect(BigInt(compiledHealthy.maximumBuyQuantityAtoms['AAPL'] ?? '0')).toBeGreaterThan(0n)
 
-    const stopMicros = BigInt(healthy.decision.exitPolicy.plans['AAPL']!.levels.stopPriceMicros)
+    // Default v45 compileJevEntry preserves equal-notional without attaching v46 decision artifacts
+    const v45Healthy = makeV46CompiledEntryFixture({
+      protocol: retainedJevProtocolV45Document,
+      bidPrice: 100.0,
+      askPrice: 100.02,
+      tradePrice: 100.01,
+    })
+    const compiledV45Healthy = Result.getOrThrow(
+      compileJevEntry(v45Healthy.decision, v45Healthy.fixture.snapshot, v45Healthy.pricing),
+    )
+    expect('tradeAnchoredDecisions' in compiledV45Healthy).toBe(false)
+    expect('riskParityDecisions' in compiledV45Healthy).toBe(false)
+
+    const plan = healthy.decision.exitPolicy.plans['AAPL']!
+    const stopMicros = BigInt(plan.levels.stopPriceMicros)
     const driftedAskMicros = (stopMicros * 10_000n) / 9_986n // ~14 bps above stop (< 15 bps floor!)
+    const obsCapitalMicros = healthy.decision.evidence.observation.portfolio.brokerState.account.equityMicros
+
+    // Direct entry-sizing contrast: risk-parity rejects ~14 bps post-drift stop collapse; v45 equal-notional still admits
+    const driftedRpSizing = Result.getOrThrow(
+      evaluateFundedBuySizing({
+        plans: { AAPL: plan },
+        askPriceMicros: { AAPL: driftedAskMicros.toString() },
+        targetWeights: { AAPL: 0.2 },
+        capitalMicros: obsCapitalMicros,
+        precision: healthy.fixture.protocol.executionModel.precision,
+        sizingMode: { mode: 'risk-parity' },
+      }),
+    )
+    expect(driftedRpSizing.quantities['AAPL']).toBe('0')
+    expect(driftedRpSizing.riskParityDecisions['AAPL']?.admitted).toBe(false)
+    expect(driftedRpSizing.riskParityDecisions['AAPL']?.rejectionReasons).toEqual([
+      RiskParityRejectionReason.EffectiveStopCollapsedBelowFloor,
+    ])
+    const v45DriftedQuantities = Result.getOrThrow(
+      maximumFundedBuyQuantities({
+        plans: { AAPL: plan },
+        askPriceMicros: { AAPL: driftedAskMicros.toString() },
+        targetWeights: { AAPL: 0.2 },
+        capitalMicros: obsCapitalMicros,
+        precision: healthy.fixture.protocol.executionModel.precision,
+      }),
+    )
+    expect(BigInt(v45DriftedQuantities['AAPL'] ?? '0')).toBeGreaterThan(0n)
+
+    // Exact BigInt boundary: 15.000000 bps passes while 14.999999 bps fails closed
+    if (plan.schemaVersion !== 'bayn.jev-funded-exit-plan.v4') {
+      throw new Error('Expected long Jev funded exit plan')
+    }
+    const exact15BpsPlan = {
+      ...plan,
+      levels: {
+        ...plan.levels,
+        maximumEntryPriceMicros: '100000000',
+        stopPriceMicros: '99850000',
+        stopLimitPriceMicros: '99800000',
+      },
+    }
+    const exactPass = Result.getOrThrow(
+      evaluateFundedBuySizing({
+        plans: { AAPL: exact15BpsPlan },
+        askPriceMicros: { AAPL: '100000000' },
+        targetWeights: { AAPL: 0.2 },
+        capitalMicros: obsCapitalMicros,
+        precision: healthy.fixture.protocol.executionModel.precision,
+        sizingMode: { mode: 'risk-parity' },
+      }),
+    )
+    expect(exactPass.riskParityDecisions['AAPL']?.admitted).toBe(true)
+    expect(BigInt(exactPass.quantities['AAPL'] ?? '0')).toBeGreaterThan(0n)
+    const oneMicroBelow15Bps = Result.getOrThrow(
+      evaluateFundedBuySizing({
+        plans: { AAPL: exact15BpsPlan },
+        askPriceMicros: { AAPL: '99999999' },
+        targetWeights: { AAPL: 0.2 },
+        capitalMicros: obsCapitalMicros,
+        precision: healthy.fixture.protocol.executionModel.precision,
+        sizingMode: { mode: 'risk-parity' },
+      }),
+    )
+    expect(oneMicroBelow15Bps.quantities['AAPL']).toBe('0')
+    expect(oneMicroBelow15Bps.riskParityDecisions['AAPL']?.admitted).toBe(false)
+    expect(oneMicroBelow15Bps.riskParityDecisions['AAPL']?.rejectionReasons).toEqual([
+      RiskParityRejectionReason.EffectiveStopCollapsedBelowFloor,
+    ])
+
     const drifted = makeV46CompiledEntryFixture({
       bidPrice: Number(driftedAskMicros - 10_000n) / 1_000_000,
       askPrice: Number(driftedAskMicros) / 1_000_000,
@@ -803,6 +936,69 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         message: expect.stringContaining('EFFECTIVE_STOP_COLLAPSED_BELOW_FLOOR'),
       })
     }
+
+    // SHORT risk-parity scales wide-stop allocation down (so 100 shares displayed bid passes RP) and thin bid-depth < 90% zeroes allocation
+    const wideShort = makeShortChartAndAssessments({ resistanceHigh: 101.49, supportLow: 97.0, lastClose: 100.0 })
+    const v45WideShort = Result.getOrThrow(
+      makeShortEntryProposals({
+        chart: wideShort.chart,
+        assessments: wideShort.assessments,
+        protocol: retainedJevProtocolV45Document,
+        bidMicros: 100_000_000n,
+        askMicros: 100_020_000n,
+        capitalMicros,
+        displayedBidQuantityAtoms: 250_000_000_000n,
+      }),
+    )
+    const v46WideShort = Result.getOrThrow(
+      makeShortEntryProposals({
+        chart: wideShort.chart,
+        assessments: wideShort.assessments,
+        protocol: retainedJevProtocolV46Document,
+        bidMicros: 100_000_000n,
+        askMicros: 100_020_000n,
+        capitalMicros,
+        displayedBidQuantityAtoms: 100_000_000_000n,
+      }),
+    )
+    expect(v45WideShort).toHaveLength(1)
+    expect(v46WideShort).toHaveLength(1)
+    expect(v46WideShort[0]!.source.setup).toBe(ShortEntrySetup.ResistanceRejection)
+    expect(BigInt(v46WideShort[0]!.funding.maximumQuantityAtoms)).toBeLessThan(
+      BigInt(v45WideShort[0]!.funding.maximumQuantityAtoms),
+    )
+
+    const shortOpening = Result.getOrThrow(
+      shortNativeEntryFixture('jev-v46-rp-short-sizing', retainedJevProtocolV46Document),
+    )
+    const shortPlan = shortOpening.decision.exitPolicy.plans['AAPL']!
+    const evaluatedShort = Result.getOrThrow(
+      evaluateFundedSellSizing({
+        bidPriceMicros: { AAPL: '100000000' },
+        bidSize: { AAPL: 500 },
+        targetWeights: { AAPL: -0.2 },
+        capitalMicros,
+        precision: retainedJevProtocolV46Document.executionModel.precision,
+        plans: { AAPL: shortPlan },
+        minimumBidDepthCoverageBps: 9_000,
+        sizingMode: { mode: 'risk-parity', policy: defaultRiskParitySizingPolicy },
+      }),
+    )
+    const fullTargetShares = Number(BigInt(evaluatedShort.quantities['AAPL'] ?? '0') / 1_000_000_000n)
+    expect(fullTargetShares).toBeGreaterThan(0)
+    const thinShort = Result.getOrThrow(
+      maximumFundedSellQuantities({
+        bidPriceMicros: { AAPL: '100000000' },
+        bidSize: { AAPL: Math.max(1, Math.floor(fullTargetShares * 0.5)) },
+        targetWeights: { AAPL: -0.2 },
+        capitalMicros,
+        precision: retainedJevProtocolV46Document.executionModel.precision,
+        plans: { AAPL: shortPlan },
+        minimumBidDepthCoverageBps: 9_000,
+        sizingMode: { mode: 'risk-parity', policy: defaultRiskParitySizingPolicy },
+      }),
+    )
+    expect(thinShort['AAPL']).toBe('0')
   })
 
   test('Rule 4: v46 defaults equity entries to Trade-Anchored pricing — tight quotes pass without trade print, wide 25 bps spreads recover cleanly, >50 bps fails closed', () => {
@@ -824,7 +1020,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
 
     // 2. Wide 25 bps IEX spread recovers AUTOMATICALLY on v46 (without opt-in options) through batch, request, inference, decision, and compileJevEntry!
     const baseFixture = nativeJevFixture(undefined, undefined, undefined, {
-      ...defaultJevProtocolDocument,
+      ...retainedJevProtocolV46Document,
       candidateSymbols: ['AAPL'],
     })
     const latestBar = baseFixture.snapshot.bars
@@ -868,7 +1064,38 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
       Date.parse(wideSnapshot.manifest.observedAt) + baseFixture.protocol.inferenceValidityMs,
     ).toISOString()
 
-    // Default v46 batch ADMITS the 25 bps wide spread!
+    // Default v46 batch ADMITS the 25 bps wide spread while v45 excludes it on spread!
+    const v45WideObs = Result.getOrThrow(
+      makeJevObservation({
+        ...baseFixture.input,
+        protocol: Result.getOrThrow(
+          decodeJevProtocol({ ...retainedJevProtocolV45Document, candidateSymbols: ['AAPL'] }),
+        ),
+        snapshot: wideSnapshot,
+      }),
+    ).payload
+    const v45WideBatch = Result.getOrThrow(
+      makeJevTradingSignalBatch({
+        observation: v45WideObs,
+        expiresAt,
+        planVersion: JevBatchPlanVersion.V8,
+      }),
+    )
+    expect(v45WideBatch.candidates[0]).toMatchObject({
+      symbol: 'AAPL',
+      status: JevCandidatePlanStatus.Excluded,
+      reason: JevEntryExclusion.Spread,
+    })
+    const v45WideSpread = makeV46CompiledEntryFixture({
+      protocol: retainedJevProtocolV45Document,
+      bidPrice: 99.9,
+      askPrice: 100.15,
+      tradePrice: 100.02,
+    })
+    expect(
+      Result.isFailure(compileJevEntry(v45WideSpread.decision, v45WideSpread.fixture.snapshot, v45WideSpread.pricing)),
+    ).toBe(true)
+
     const v46Batch = Result.getOrThrow(
       makeJevTradingSignalBatch({
         observation: wideObs,
@@ -927,6 +1154,10 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     const wideCompiled = Result.getOrThrow(compileJevEntry(wideDecision, wideSnapshot, wideSnapshot))
     expect(wideCompiled.tradeAnchoredDecisions?.['AAPL']?.admitted).toBe(true)
     expect(wideCompiled.tradeAnchoredDecisions?.['AAPL']?.recoveredFromWideIexSpread).toBe(true)
+    expect(wideCompiled.askPriceMicros['AAPL']).toBe(
+      wideCompiled.tradeAnchoredDecisions!['AAPL']!.entryLimitPriceMicros!,
+    )
+    expect(wideCompiled.priceMicros['AAPL']).toBe(wideCompiled.tradeAnchoredDecisions!['AAPL']!.entryLimitPriceMicros!)
     expect(wideCompiled.riskParityDecisions?.['AAPL']?.admitted).toBe(true)
 
     // Direct v46 proposal construction automatically uses trade-anchored pricing when tradeAnchoredContext is provided
@@ -949,7 +1180,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     const longEcon = Result.getOrThrow(
       jevEntryEconomics({
         feeAt: longChart.chart.windowEndAt,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         symbol: 'AAPL',
         bidMicros: 99_880_000n,
         askMicros: 100_130_000n,
@@ -962,7 +1193,7 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         chart: longChart.chart,
         assessments: longChart.assessments,
         economics: longEcon,
-        protocol: defaultJevProtocolDocument,
+        protocol: retainedJevProtocolV46Document,
         bidMicros: 99_880_000n,
         capitalMicros: '100000000000',
         tradeAnchoredContext: tradeContext,
@@ -971,13 +1202,57 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
     expect(v46AnchoredLong.proposals).toHaveLength(1)
     expect(v46AnchoredLong.proposals[0]!.maximumEntryPriceMicros).toBe('100050000')
 
-    // 3. Fail-closed on > 50 bps spread ceiling in default v46 compileJevEntry
+    // Short RESISTANCE_REJECTION proposal anchored to freshTrade $100.00 - 5 bps = $99.95
+    const shortChart = makeShortChartAndAssessments({ resistanceHigh: 101.0, supportLow: 97.5, lastClose: 100.0 })
+    const v46AnchoredShort = Result.getOrThrow(
+      makeShortEntryProposals({
+        chart: shortChart.chart,
+        assessments: shortChart.assessments,
+        protocol: retainedJevProtocolV46Document,
+        bidMicros: 99_880_000n,
+        askMicros: 100_130_000n,
+        capitalMicros: '100000000000',
+        displayedBidQuantityAtoms: 200_000_000_000n,
+        tradeAnchoredContext: tradeContext,
+      }),
+    )
+    expect(v46AnchoredShort).toHaveLength(1)
+    expect(v46AnchoredShort[0]!.minimumEntryPriceMicros).toBe('99950000')
+
+    // Reject hair-trigger stop < 15 bps under trade-anchored proposal mode
+    const hairTriggerChart = makeLongChartAndAssessments({ supportLow: 99.91, resistanceHigh: 102.0, lastClose: 100.0 })
+    const rejectedHairTrigger = Result.getOrThrow(
+      makeEntryProposals({
+        chart: hairTriggerChart.chart,
+        assessments: hairTriggerChart.assessments,
+        economics: longEcon,
+        protocol: retainedJevProtocolV46Document,
+        bidMicros: 99_880_000n,
+        capitalMicros: '100000000000',
+        tradeAnchoredContext: tradeContext,
+      }),
+    )
+    expect(rejectedHairTrigger.proposals).toHaveLength(0)
+    expect(rejectedHairTrigger.rejections).toContainEqual({
+      setup: EntrySetup.SupportRecovery,
+      reason: ProposalRejection.InvalidPrices,
+    })
+
+    // 3. Fail-closed on > 50 bps spread ceiling and > 10 bps drifted trade in default v46 compileJevEntry
     const overCeiling = makeV46CompiledEntryFixture({ bidPrice: 99.7, askPrice: 100.3, tradePrice: 100.0 })
     expect(compileJevEntry(overCeiling.decision, overCeiling.fixture.snapshot, overCeiling.pricing)).toMatchObject({
       _tag: 'Failure',
       failure: {
         readiness: DecisionReadinessReason.NoEligibleCandidate,
         message: expect.stringContaining('DISPLAYED_IEX_SPREAD_EXCEEDS_CEILING'),
+      },
+    })
+    const driftedTrade = makeV46CompiledEntryFixture({ bidPrice: 99.88, askPrice: 100.25, tradePrice: 100.2 })
+    expect(compileJevEntry(driftedTrade.decision, driftedTrade.fixture.snapshot, driftedTrade.pricing)).toMatchObject({
+      _tag: 'Failure',
+      failure: {
+        readiness: DecisionReadinessReason.NoEligibleCandidate,
+        message: expect.stringContaining('TRADE_TO_BAR_CLOSE_DRIFT_EXCEEDS_CAP'),
       },
     })
 
@@ -1005,5 +1280,53 @@ describe('bayn.jev.protocol.v46 protocol identity and all 4 admission rules', ()
         message: expect.stringContaining('STALE_TRADE'),
       },
     })
+
+    // 6. SHORT (RESISTANCE_REJECTION) wide 25 bps IEX spread: fails closed on v45, recovers + risk-parity sizes on v46
+    const shortV45 = Result.getOrThrow(shortNativeEntryFixture('jev-v45-short-wide', retainedJevProtocolV45Document))
+    const shortV46 = Result.getOrThrow(shortNativeEntryFixture('jev-v46-short-wide', retainedJevProtocolV46Document))
+    const makeShortWidePricing = (opening: typeof shortV46) => {
+      const shortBar = opening.snapshot.bars
+        .filter((bar) => bar.symbol === 'AAPL')
+        .toSorted((left, right) => left.eventAt.localeCompare(right.eventAt))
+        .at(-1)!
+      const shortClose = shortBar.close
+      const shortQuote = opening.snapshot.latestQuotes['AAPL']!
+      return {
+        ...opening.snapshot,
+        latestQuotes: {
+          ...opening.snapshot.latestQuotes,
+          AAPL: {
+            ...shortQuote,
+            bidPrice: Number((shortClose * 0.9988).toFixed(2)),
+            askPrice: Number((shortClose * 1.0013).toFixed(2)),
+            bidSize: 500,
+            askSize: 500,
+          },
+        },
+        trades: opening.snapshot.trades.map((trade) =>
+          trade.symbol === 'AAPL'
+            ? {
+                ...trade,
+                price: shortClose,
+                eventAt: opening.snapshot.manifest.observedAt,
+                ingestedAt: opening.snapshot.manifest.observedAt,
+              }
+            : trade,
+        ),
+      }
+    }
+    expect(
+      Result.isFailure(compileJevEntry(shortV45.decision, shortV45.snapshot, makeShortWidePricing(shortV45))),
+    ).toBe(true)
+    const compiledShortV46 = Result.getOrThrow(
+      compileJevEntry(shortV46.decision, shortV46.snapshot, makeShortWidePricing(shortV46)),
+    )
+    expect(compiledShortV46.tradeAnchoredDecisions?.['AAPL']?.admitted).toBe(true)
+    expect(compiledShortV46.tradeAnchoredDecisions?.['AAPL']?.recoveredFromWideIexSpread).toBe(true)
+    expect(compiledShortV46.bidPriceMicros['AAPL']).toBe(
+      compiledShortV46.tradeAnchoredDecisions!['AAPL']!.entryLimitPriceMicros!,
+    )
+    expect(compiledShortV46.riskParityDecisions?.['AAPL']?.admitted).toBe(true)
+    expect(BigInt(compiledShortV46.maximumSellQuantityAtoms['AAPL'] ?? '0')).toBeGreaterThan(0n)
   })
 })

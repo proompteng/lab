@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js'
-import { CallToolResultSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { afterEach, expect, it, vi } from 'vitest'
+import { CallToolResultSchema, ErrorCode, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 
 import { McpRunIdentityError } from '../server/mcp-run-identity'
 import { __private } from '../server/metrics'
@@ -21,7 +21,7 @@ const identity = {
   agentRun: 'example-run',
   agentRunUid: 'example-run-uid',
   namespace: 'agents',
-  serviceAccount: 'google-triage-runner',
+  serviceAccount: 'codex-auto-ontology-runner',
 }
 const runCaller = `${identity.namespace}/${identity.agentRun}/${identity.agentRunUid}`
 const runPrefix = ownerPrefix(runCaller)
@@ -795,11 +795,12 @@ it('isolates runtimes and sessions per verified AgentRun and strips proxy creden
   expect(google).toHaveBeenCalledTimes(callsBeforeRecreatedForbidden)
 })
 
-it('bridges MCP discovery and calls with the rotated projected token, without network I/O', async () => {
+const withBridge = async (
+  handle: ReturnType<typeof fixture>['handle'],
+  run: (client: Client, tokenPath: string) => Promise<void>,
+) => {
   const directory = await mkdtemp(join(tmpdir(), 'colab-bridge-test-'))
   const tokenPath = join(directory, 'token')
-  const options = { credentials: true }
-  const { handle, rotateToken, verify } = fixture(options)
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
   const client = new Client({ name: 'stdio-test-client', version: '1.0.0' })
   let stop: Awaited<ReturnType<typeof connectColabBridge>> | undefined
@@ -811,6 +812,18 @@ it('bridges MCP discovery and calls with the rotated projected token, without ne
       fetch: (input, init) => handle(new Request(input, init)),
     })
     await client.connect(clientTransport)
+    await run(client, tokenPath)
+  } finally {
+    await client.close()
+    await stop?.()
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+it('bridges MCP discovery and calls with the rotated projected token, without network I/O', async () => {
+  const options = { credentials: true }
+  const { handle, rotateToken, verify } = fixture(options)
+  await withBridge(handle, async (client, tokenPath) => {
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([...COLAB_TOOLS])
     const cpuRuntime = ownedRuntime('cpu')
     await expect(
@@ -831,9 +844,93 @@ it('bridges MCP discovery and calls with the rotated projected token, without ne
       data: { code: 'colab_credentials_unavailable' },
     })
     expect(verify).toHaveBeenLastCalledWith('rotated-token')
-  } finally {
-    await client.close()
-    await stop?.()
-    await rm(directory, { recursive: true, force: true })
-  }
+  })
 })
+
+const useBridgeClock = () => {
+  vi.useFakeTimers({ now: 0, toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  onTestFinished(() => {
+    vi.useRealTimers()
+  })
+}
+
+it('aborts a stalled gateway POST when the bridge itself times out', async () => {
+  useBridgeClock()
+  const { handle } = fixture()
+  const posted = Promise.withResolvers<AbortSignal>()
+  const stalled = async (request: Request) => {
+    if (request.method === 'POST' && (await request.clone().json()).method === 'tools/call') {
+      posted.resolve(request.signal)
+      return new Promise<Response>((_, reject) => {
+        request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+      })
+    }
+    return handle(request)
+  }
+  await withBridge(stalled, async (client) => {
+    const call = client.callTool(
+      { name: 'execute_code', arguments: { runtime: ownedRuntime('cpu'), code: '1' } },
+      CallToolResultSchema,
+      { timeout: 990_000 },
+    )
+    const signal = await posted.promise
+    const rejected = expect(call).rejects.toMatchObject({ code: ErrorCode.RequestTimeout })
+    await vi.advanceTimersByTimeAsync(960_000)
+    await rejected
+    expect(signal.aborted).toBe(true)
+  })
+})
+
+it.each(['cancellation', 'timeout'])(
+  'skips a queued bridge call after client %s without costing a start',
+  async (end) => {
+    useBridgeClock()
+    const starts: [unknown, number][] = []
+    const rememberOwner = vi.fn()
+    const { handle, call, getMetrics } = fixture({
+      rememberOwner,
+      rateLimits: { executeCodePerMinute: 7 },
+      callTool: async ({ params }) => {
+        starts.push([params.arguments?.code, Date.now()])
+        return toolResult({ ok: true })
+      },
+    })
+    const peer = async (code: string) => {
+      const result = await call(
+        'execute_code',
+        { runtime: ownedRuntime('cpu', otherRunPrefix), code },
+        'other-run-token',
+      )
+      expect(result).toMatchObject({ result: { structuredContent: { ok: true } } })
+    }
+    await Promise.all(Array.from({ length: 7 }, () => peer('prime')))
+    expect(starts).toHaveLength(7)
+    await withBridge(handle, async (client) => {
+      const execute = (code: string) => ({ name: 'execute_code', arguments: { runtime: ownedRuntime('cpu'), code } })
+      const liveQueued = Promise.withResolvers<void>()
+      const abandonedQueued = Promise.withResolvers<void>()
+      rememberOwner.mockImplementationOnce(liveQueued.resolve).mockImplementationOnce(abandonedQueued.resolve)
+      const live = client.callTool(execute('live'), CallToolResultSchema, { timeout: 180_000 })
+      await liveQueued.promise
+      const controller = new AbortController()
+      const abandoned = client.callTool(execute('abandoned'), CallToolResultSchema, {
+        signal: controller.signal,
+        timeout: 1_000,
+      })
+      await abandonedQueued.promise
+      expect(await getMetrics()).toContain('agents_colab_mcp_queue_depth{tool="execute_code"} 2\n')
+      const rejected = expect(abandoned).rejects.toMatchObject({ code: ErrorCode.RequestTimeout })
+      if (end === 'cancellation') controller.abort()
+      else await vi.advanceTimersByTimeAsync(1_000)
+      await rejected
+
+      const peers = ['b1', 'b2', 'b3', 'b4', 'b5', 'b6']
+      const pending = peers.map(peer)
+      await vi.advanceTimersByTimeAsync(124_000)
+      await expect(live).resolves.toMatchObject({ structuredContent: { ok: true } })
+      await Promise.all(pending)
+      expect(starts.slice(7)).toEqual(['live', ...peers].map((code) => [code, 62_000]))
+      expect(await getMetrics()).toContain('agents_colab_mcp_queue_depth{tool="execute_code"} 0\n')
+    })
+  },
+)

@@ -75,6 +75,7 @@ const auditSession = (date: Session['date'], netUsd: number, slipBps: number): S
   return {
     date,
     asOf: at(date, '21:35'),
+    expectedSession: null,
     dayStartAt: at(date, '05:00'),
     calendar: { openAt: at(date, '14:30'), closeAt: at(date, '21:00') },
     openingEquityMicros: usdMicros(20_000),
@@ -96,7 +97,7 @@ const auditSession = (date: Session['date'], netUsd: number, slipBps: number): S
     controller: [
       {
         id: 'healthy',
-        at: at(date, '21:00'),
+        at: at(date, '15:00'),
         noAdmissibleCut: false,
         closeMarketDataUnavailable: false,
         closeWindowExpired: false,
@@ -401,7 +402,7 @@ const nextOpen = (index: number, reviewPlanSha?: string, manifest = manifestFor(
 
 const fixture = (count: number = dates.length, slipBps = 1) => {
   const audit = analyzeProfitability({
-    schemaVersion: 'bayn.live-profitability-evidence.v1',
+    schemaVersion: 'bayn.live-profitability-evidence.v3',
     sessions: dates.slice(0, count).map((date, i) => auditSession(date, 20 * (i + 1), slipBps)),
   })
   const review = nextOpen(0)

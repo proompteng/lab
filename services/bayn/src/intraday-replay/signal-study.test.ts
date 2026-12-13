@@ -13,7 +13,7 @@ import { JevResolutionStatus, makeJevResolution } from '../jev/resolution'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
 import { decideJevEntry } from '../jev/decision'
 import { shortNativeEntryFixture } from '../jev/short-entry.test-support'
-import { retainedJevProtocolV41Document } from '../jev/protocol'
+import { retainedJevProtocolV41Document, retainedJevProtocolV42Document } from '../jev/protocol'
 import { makeJevObservation } from '../jev/observation'
 import type { IntradayQuote } from '../market-data/intraday/model'
 import { streamingFixture, streamingFixtureFromRaw } from '../testing/streaming-market-fixture'
@@ -177,9 +177,12 @@ test('screen reproduces actual Jev selection and fixes deterministic selections 
   expect(factors?.status).toBe('AVAILABLE')
   if (factors?.status !== 'AVAILABLE') throw new Error('Missing native factors')
   expect(Object.keys(factors.answers)).toEqual([
+    'intraday_regime',
     'equity_support_recovery_confirmed',
     'equity_support_recovery_stop_invalidates',
-    'equity_support_recovery_target_obstructed',
+    'equity_support_recovery_setup_cleanliness',
+    'equity_support_recovery_momentum_conviction',
+    'equity_support_recovery_path_clarity',
   ])
   expect(factors.answers['equity_support_recovery_confirmed']).toMatchObject({
     type: 'noul',
@@ -188,7 +191,9 @@ test('screen reproduces actual Jev selection and fixes deterministic selections 
 })
 
 test('screen enforces v42 target obstruction thresholds and weighting in judgmentSupport', () => {
-  const base = batch()
+  const { decidedAt: _at, ...base } = nativeJevDecisionEvidence(
+    nativeJevFixture(undefined, undefined, undefined, retainedJevProtocolV42Document),
+  )
   const rebuildWithObstruction = (aaplObstruction: number) => {
     const at = base.batchResult!.completedAt
     const candidates = base.batchPlan.candidates.map((candidate) => {

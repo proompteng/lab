@@ -130,6 +130,55 @@ async fn grpc_stat_reads_native_kind_without_a_directory_listing() {
 }
 
 #[tokio::test]
+async fn download_requires_the_requested_slice_and_file_version() {
+    use std::sync::Arc;
+    for (offset, size, version, expected) in [
+        (3, 8, 'b', true),
+        (1, 8, 'b', false),
+        (3, 7, 'b', false),
+        (3, 8, 'c', false),
+    ] {
+        let fixture = TestServer::start(TestService {
+            read_file: Some(Arc::new(move |request| {
+                let range = request.into_inner().download.unwrap();
+                assert_eq!(range.offset, 3);
+                assert_eq!(range.length, 10);
+                let content = b"bytes";
+                Ok(proto::FileContent {
+                    content: content.to_vec(),
+                    revision: revision_for_content(content),
+                    download: Some(proto::DownloadInfo {
+                        offset,
+                        size,
+                        version: version.to_string().repeat(64),
+                    }),
+                    content_type: "application/octet-stream".into(),
+                })
+            })),
+            ..Default::default()
+        })
+        .await;
+        let result = fixture
+            .guest
+            .rpc
+            .download(
+                "/workspace/Downloads/demo.mp4",
+                proto::DownloadRange {
+                    offset: 3,
+                    length: 10,
+                    version: "b".repeat(64),
+                },
+            )
+            .await;
+        if expected {
+            assert_eq!(result.unwrap().content, b"bytes");
+        } else {
+            assert!(matches!(result, Err(GuestError::FileRevisionMismatch)));
+        }
+    }
+}
+
+#[tokio::test]
 async fn grpc_read_requires_valid_matching_revision() {
     use super::test_server::{TestServer, TestService};
     use std::sync::Arc;
@@ -142,6 +191,7 @@ async fn grpc_read_requires_valid_matching_revision() {
         let fixture = TestServer::start(TestService {
             read_file: Some(Arc::new(move |_| {
                 Ok(proto::FileContent {
+                    download: None,
                     content: b"content".to_vec(),
                     content_type: "text/plain".into(),
                     revision: revision.clone(),

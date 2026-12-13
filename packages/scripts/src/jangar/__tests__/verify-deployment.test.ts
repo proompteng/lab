@@ -189,6 +189,19 @@ describe('verify-deployment', () => {
     ...overrides,
   })
 
+  it.each(['', 'sha256:', 'sha256:abcd', 'image@', 'image@sha256:' + 'a'.repeat(64)])(
+    'rejects a missing or malformed Kustomize digest %s before checking deployment images',
+    (digest) => {
+      const source = JSON.stringify({
+        images: [
+          { name: 'jangar', digest },
+          { name: 'other', digest: 'sha256:' + 'a'.repeat(64) },
+        ],
+      })
+      expect(() => __private.extractExpectedDigest(source, 'jangar')).toThrow(/digest/)
+    },
+  )
+
   it('extracts expected digest for configured image', () => {
     const source = `images:
   - name: registry.ide-newton.ts.net/lab/jangar

@@ -21,9 +21,13 @@ test('native source and dependent requests survive canonical serialization', () 
   const completion = entryCompletionFixture(candidate.request)
   expect(completion.handoff.disposition.status).toBe('READY')
   if (completion.handoff.disposition.status !== 'READY') throw new Error('Missing dependent request')
-  expect(
-    Object.values(completion.handoff.disposition.jevRequest.questions).every((question) => question.type === 'noul'),
-  ).toBe(true)
+  const { jevRequest } = completion.handoff.disposition
+  expect(new Set(Object.values(jevRequest.questions).map((question) => question.type))).toEqual(
+    new Set(['noul', 'choice', 'score']),
+  )
+  expect(Result.getOrThrow(canonicalHashV1Result(JSON.parse(JSON.stringify(jevRequest))))).toBe(
+    completion.handoff.disposition.jevRequestHash,
+  )
 })
 
 test('negative own and relative returns reach chart inference without a momentum veto', () => {

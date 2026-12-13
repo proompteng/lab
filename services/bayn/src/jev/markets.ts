@@ -17,6 +17,34 @@ import {
   sp100EntrySymbols,
 } from '../strategy/intraday-market'
 import type { AutonomousCycle } from '../cycle/model'
+import { intradayLimits } from '../strategy/deterministic-intraday-core/model'
+import { openingStocks } from '../strategy/deterministic-intraday-core/sleeves/opening-hour-momentum'
+import { catchupGroups } from '../strategy/deterministic-intraday-core/sleeves/cross-asset-catchup'
+
+// The snapshot universe is larger than the single acknowledged IEX subscription.
+const v48Candidates = Object.freeze(
+  [...new Set([...openingStocks, ...catchupGroups.flatMap((g) => g.followers)])].sort(),
+)
+const v48Universe = Object.freeze(
+  [...new Set([...v48Candidates, ...intradayLimits.benchmarks, ...intradayLimits.extraLeaders, 'SPY'])].sort(),
+)
+export const v48EquityMarketProfile = Object.freeze({
+  market: MarketKind.Equity,
+  universeId: 'bayn-deterministic-intraday-iex-v1',
+  universeSymbolHash: sha256(v48Universe.join(',')),
+  universe: v48Universe,
+  candidateSymbols: v48Candidates,
+  hedgeSymbol: 'QQQ',
+  benchmarkSymbol: 'SPY',
+  feed: 'iex',
+  delayClass: 'real_time_exchange_only',
+  nativeBarMinutes: [1, 5],
+  maxSymbols: intradayLimits.maxSymbols,
+  channels: intradayLimits.channels,
+  benchmarks: intradayLimits.benchmarks,
+  extraLeaders: intradayLimits.extraLeaders,
+  maxChannels: intradayLimits.maxSymbols * intradayLimits.channels.length,
+} as const)
 
 export const retainedEquityMarketProfile = Object.freeze({
   market: MarketKind.Equity,
@@ -70,6 +98,15 @@ export const currentJevMarketProfiles = Object.freeze([currentEquityMarketProfil
 export const currentJevUniverse = Object.freeze(currentJevMarketProfiles.flatMap((profile) => profile.universe).sort())
 export const currentJevCandidateSymbols = Object.freeze(
   currentJevMarketProfiles.flatMap((profile) => profile.candidateSymbols).sort(),
+)
+
+export const equityOnlyJevMarketProfiles = Object.freeze([currentEquityMarketProfile])
+const equityProfilesHash = Result.getOrThrow(canonicalHashV1Result(equityOnlyJevMarketProfiles))
+export const EquityOnlyJevMarketProfilesSchema = Schema.declare<readonly JevMarketProfile[]>(
+  (input): input is readonly JevMarketProfile[] => {
+    const hash = canonicalHashV1Result(input)
+    return Result.isSuccess(hash) && hash.success === equityProfilesHash
+  },
 )
 
 const profilesHash = Result.getOrThrow(canonicalHashV1Result(jevMarketProfiles))

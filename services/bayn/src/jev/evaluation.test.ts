@@ -1,4 +1,4 @@
-import { entryProviderFixture } from './entry-inference.test-support'
+import { entryProviderFixture as provider, chartInferenceFixture } from './entry-inference.test-support'
 import { admitAndEvaluateFixture } from './evaluation.test-support'
 import { expect, test } from 'bun:test'
 import { Effect, Fiber, Layer, Redacted, Result } from 'effect'
@@ -15,6 +15,8 @@ import { evaluationRequestFixture } from './test-support'
 import { entryCompletionFixture, entryInferenceFixtureLayer } from './entry-inference.test-support'
 
 const request = evaluationRequestFixture()
+const entryProviderFixture = (service: JevClient['Service']) =>
+  provider(service, { evaluate: () => Effect.succeed(chartInferenceFixture(request.request, request.observedAt)) })
 const fixtureClock = Layer.effectDiscard(TestClock.setTime(Date.parse(request.observedAt))).pipe(
   Layer.provideMerge(TestClock.layer()),
 )

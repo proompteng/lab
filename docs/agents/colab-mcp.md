@@ -16,8 +16,8 @@ The runner uses its personal Ultra sign-in for model calls.
 1. Enable the Colab API and hosted MCP access for the quota project (`proompteng`). Use a Google user
    dedicated to this gateway, with a Colab entitlement and permission to use that quota project.
 2. Store that user's authorized-user ADC JSON in the 1Password item `colab-mcp-adc`, field `credentials.json`.
-   The ExternalSecret mounts it only on the gateway. Do not reuse `google-adc-auth`, which remains the
-   Google provider's model sign-in. AgentRuns never receive the gateway's ADC or OAuth access token.
+   Only the gateway mounts this Secret. AgentRuns never receive the gateway's ADC or OAuth access token.
+   The `agy-ultra` runner uses its subscription session for model access with ADC disabled.
 3. Promote the controller and runner images together through the normal Agents release path. The
    controller must recognize the additional token projection, and the runner must contain the bridge.
 
@@ -46,6 +46,10 @@ queue. It acquires OAuth credentials at dispatch and does not hold the queue whi
 Ten simultaneous creates need four full windows (248 seconds) before the last pair starts. Allow
 300 seconds for admission, including any retry waits, plus 630 seconds for execution. The stdio
 bridge and provider timeouts are 960 and 990 seconds respectively.
+
+When a client cancels a tool call or the bridge times out, the bridge aborts that call's HTTP
+request. If the gateway sees the disconnect while the call is queued, it skips the call without
+spending a start. After dispatch, cancellation does not refund a start or prove that code stopped.
 
 A Google HTTP 429 pauses the affected queue for `Retry-After` or one window if absent. Only
 `execute_code` requeues automatically, at most twice, with unchanged arguments. The gateway

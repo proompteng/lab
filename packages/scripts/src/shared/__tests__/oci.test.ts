@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { afterEach, describe, expect, it } from 'bun:test'
 
@@ -96,7 +97,6 @@ const headlampBuildScript = readRepoFile('packages/scripts/src/headlamp/build-im
 const symphonyBuildScript = readRepoFile('packages/scripts/src/symphony/build-image.ts')
 const sagBuildScript = readRepoFile('packages/scripts/src/sag/build-image.ts')
 const jangarBuildScript = readRepoFile('packages/scripts/src/jangar/build-image.ts')
-const jangarUpdateScript = readRepoFile('packages/scripts/src/jangar/update-manifests.ts')
 const agentsBuildScript = readRepoFile('packages/scripts/src/agents/build-image.ts')
 const torghutBuildScript = readRepoFile('packages/scripts/src/torghut/build-image.ts')
 const torghutImageBuildersScript = readRepoFile('packages/scripts/src/torghut/image-builders.ts')
@@ -123,6 +123,7 @@ const nixImageHelperInputs = [
 
 afterEach(() => {
   __private.setSpawnSync()
+  __private.setSleepSync()
   Bun.which = originalWhich
 })
 
@@ -578,6 +579,284 @@ describe('createOciIndex', () => {
         ],
       }),
     ).toThrow('Unable to inspect immutable OCI tag')
+  })
+
+  const html405 = '<html><body><h1>405 Method Not Allowed</h1>'
+  const labImage = 'registry.ide-newton.ts.net/lab/bayn'
+  const regctl405 = (img: string, tag = 'sha-123') =>
+    `failed to put manifest ${img}:${tag}: request failed: unexpected http status code: Method Not Allowed [http 405]: ${html405}`
+  const cranePut405 = (target: string) =>
+    `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/${target}: unexpected status code 405 Method Not Allowed: ${html405}`
+  const capMs = [15_000, 30_000, 45_000, 60_000, 60_000, 60_000, 60_000]
+
+  it.each([false, true])('handles lab index and tag writes (freeze=%s)', (freeze) => {
+    const [sha, kargoTag, digest] = [
+      '1'.repeat(40),
+      `kargo-sha-${'1'.repeat(40)}-run-123456`,
+      `sha256:${'d'.repeat(64)}`,
+    ]
+    const ref = `${labImage}:sha-${sha}`
+    const annotations = {
+      'ai.proompteng.github-actions-build-conclusion': 'success',
+      'ai.proompteng.github-actions-run-id': '123456',
+      'org.opencontainers.image.revision': sha,
+      'org.opencontainers.image.source': 'https://github.com/proompteng/lab',
+    }
+    const sleeps: number[] = []
+    const seen = new Set<string>()
+    let kargoReady = false
+    const hitOnce = (k: string, err: string) => (freeze && !seen.has(k) ? (seen.add(k), spawnResult(1, '', err)) : null)
+
+    Bun.which = ((b: string) => (b === 'crane' || b === 'regctl' ? `/bin/${b}` : null)) as typeof Bun.which
+    __private.setSleepSync(((ms: number) => void sleeps.push(ms)) as typeof Bun.sleepSync)
+    __private.setSpawnSync(((cmd: Parameters<typeof Bun.spawnSync>[0]) => {
+      const s = typeof cmd === 'string' ? cmd : cmd.join(' ')
+      if (s === `crane digest ${ref}-amd64`) return spawnResult(0, `sha256:${'a'.repeat(64)}`)
+      if (s === `crane digest ${ref}-arm64`) return spawnResult(0, `sha256:${'c'.repeat(64)}`)
+      if (s === `crane digest ${ref}` || s === `crane digest ${labImage}@${digest}`) return spawnResult(0, digest)
+      if (s === `crane manifest ${ref}` || s === `crane manifest ${labImage}@${digest}`)
+        return spawnResult(0, JSON.stringify({ ...JSON.parse(manifestList), annotations }))
+      if (s === `crane digest ${labImage}:${kargoTag}`)
+        return kargoReady ? spawnResult(0, digest) : spawnResult(1, '', 'MANIFEST_UNKNOWN: manifest unknown')
+      if (s.startsWith(`regctl index create ${ref} `))
+        return hitOnce('idx', regctl405(labImage, `sha-${sha}`)) ?? spawnResult(0)
+      if (s === `crane tag ${ref} latest`) return hitOnce('latest', cranePut405('latest')) ?? spawnResult(0)
+      if (s === `crane tag ${ref} ${kargoTag}` || s === `crane tag ${labImage}@${digest} ${kargoTag}`) {
+        const fail = hitOnce(s, cranePut405(kargoTag))
+        if (fail) return fail
+        kargoReady = true
+        return spawnResult(0)
+      }
+      return spawnResult(1, '', `unexpected: ${s}`)
+    }) as typeof Bun.spawnSync)
+
+    const archTags = [
+      { platform: 'linux/amd64', tag: `sha-${sha}-amd64` },
+      { platform: 'linux/arm64', tag: `sha-${sha}-arm64` },
+    ]
+    expect(
+      createOciIndex({ image: labImage, tag: `sha-${sha}`, latest: true, kargoTag, annotations, archTags }).digest,
+    ).toBe(digest)
+    kargoReady = false
+    expect(publishOciKargoTag({ image: labImage, reference: `${labImage}@${digest}`, kargoTag })).toMatchObject({
+      digest,
+      tag: kargoTag,
+    })
+    expect(sleeps).toEqual(freeze ? [15_000, 15_000, 15_000, 15_000] : [])
+  })
+
+  it.each([
+    ['persistent 405 caps', labImage, 1, regctl405(labImage), 8, capMs],
+    [
+      'JSON 405 fails fast',
+      labImage,
+      1,
+      regctl405(labImage).replace(html405, '{"errors":[{"code":"UNSUPPORTED"}]}'),
+      1,
+      [],
+    ],
+    [
+      '503 fails fast',
+      labImage,
+      1,
+      `failed to put manifest ${labImage}:sha-123: Service Unavailable [http 503]`,
+      1,
+      [],
+    ],
+    ['non-lab 405 fails fast', 'registry.example/lab/bayn', 1, regctl405('registry.example/lab/bayn'), 1, []],
+    ['exit 2 fails fast', labImage, 2, regctl405(labImage), 1, []],
+  ] as const)('oci.ts retry boundary: %s', (_name, image, code, stderr, attempts, expectedSleeps) => {
+    const sleeps: number[] = []
+    let count = 0
+    Bun.which = ((b: string) => (b === 'regctl' ? '/bin/regctl' : null)) as typeof Bun.which
+    __private.setSleepSync(((ms: number) => void sleeps.push(ms)) as typeof Bun.sleepSync)
+    __private.setSpawnSync((() => ((count += 1), spawnResult(code, '', stderr))) as typeof Bun.spawnSync)
+    expect(() =>
+      createOciIndex({
+        image,
+        tag: 'sha-123',
+        archTags: [{ platform: 'linux/amd64', tag: `${image}@sha256:${'a'.repeat(64)}` }],
+      }),
+    ).toThrow(stderr)
+    expect([count, sleeps]).toEqual([attempts, [...expectedSleeps]])
+  })
+})
+
+describe('nix/oci-push.sh write-freeze handling', () => {
+  const repoDir = fileURLToPath(repoRoot)
+  const headSha = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: repoDir }).stdout.toString().trim()
+  const headTs = Bun.spawnSync(['git', 'show', '-s', '--format=%cI', 'HEAD'], { cwd: repoDir }).stdout.toString().trim()
+  const [image, tag, digest] = [
+    'registry.ide-newton.ts.net/lab/bayn',
+    `sha-${headSha}-arm64`,
+    `sha256:${'a'.repeat(64)}`,
+  ]
+  const ref = `${image}:${tag}`
+  const html405 = '<html><body><h1>405 Method Not Allowed</h1>'
+  const blob405 = `time="2026-12-13T11:44:20Z" level=fatal msg="writing blob: initiating layer upload to /v2/lab/bayn/blobs/uploads/ in registry.ide-newton.ts.net: StatusCode: 405, \\"${html405}\\\\nA requ...\\""`
+  const manifest405 = `time="2026-12-13T11:43:39Z" level=fatal msg="writing manifest: uploading manifest ${tag} to registry.ide-newton.ts.net/lab/bayn-broker-feed: StatusCode: 405, \\"${html405}\\\\nA requ...\\""`
+  const post405 = `Error: POST https://registry.ide-newton.ts.net/v2/lab/bayn/blobs/uploads/: unexpected status code 405 Method Not Allowed: ${html405}`
+  const put405 = `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/${tag}: unexpected status code 405 Method Not Allowed: ${html405}`
+  const capSleeps = ['15', '30', '45', '60', '60', '60', '60']
+
+  type Step = [number, string?, boolean?]
+  const runPush = (plans: Record<string, Step[]>, rev = headSha) => {
+    const dir = mkdtempSync(join(tmpdir(), 'nix-oci-push-'))
+    try {
+      const [bin, tmp, tar, out] = [join(dir, 'bin'), join(dir, 'tmp'), join(dir, 'a.tar'), join(dir, 'out')]
+      mkdirSync(bin)
+      mkdirSync(tmp)
+      writeFileSync(tar, 'tar')
+      writeFileSync(out, '')
+      writeFileSync(join(dir, 'cfg.json'), JSON.stringify({ plans, ts: headTs, rev, dig: digest, ref }))
+      const rl = Bun.which('readlink') ?? '/bin/readlink'
+      writeFileSync(
+        join(bin, 'readlink'),
+        `#!/usr/bin/env bash\n[[ "\${1:-}" == -f && "\${2:-}" == "${tar}" ]] && { echo /nix/store/0-bayn.tar; exit 0; }\nexec "${rl}" "$@"\n`,
+        { mode: 0o755 },
+      )
+      writeFileSync(join(bin, 'sleep'), `#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "${dir}/sleeps"\n`, {
+        mode: 0o755,
+      })
+      const fake = `#!/usr/bin/env bun
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+const op = process.argv[1].endsWith('/skopeo') ? 'skopeo' : \`crane-\${process.argv[2]}\`, dir = ${JSON.stringify(dir)}
+appendFileSync(\`\${dir}/calls\`, \`\${op} \${process.argv.slice(2).join(' ')}\\n\`)
+const sp = \`\${dir}/s.json\`, s = existsSync(sp) ? JSON.parse(readFileSync(sp, 'utf8')) : {}, i = s[op] ?? 0
+s[op] = i + 1; writeFileSync(sp, JSON.stringify(s))
+const c = JSON.parse(readFileSync(\`\${dir}/cfg.json\`, 'utf8')), q = c.plans[op] ?? [], st = q[i] ?? (q.at(-1)?.[2] ? q.at(-1) : undefined)
+if (st?.[1]) process.stderr.write(\`\${st[1]}\\n\`)
+if (st && st[0] !== 0) process.exit(st[0])
+if (op === 'crane-config') console.log(JSON.stringify({ config: { Labels: { 'org.opencontainers.image.created': c.ts, 'org.opencontainers.image.revision': c.rev } } }))
+else if (op === 'crane-digest') console.log(c.dig)
+else if (op === 'crane-mutate') console.log(\`\${c.ref}@\${c.dig}\`)
+`
+      writeFileSync(join(bin, 'skopeo'), fake, { mode: 0o755 })
+      writeFileSync(join(bin, 'crane'), fake, { mode: 0o755 })
+      const cmd = `bash nix/oci-push.sh --image ${image} --tag ${tag} --tar ${tar} --source-sha ${headSha} --source-timestamp ${headTs} --latest-tag latest-arm64`
+      const env = {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TMPDIR: tmp,
+        GITHUB_OUTPUT: out,
+        REGISTRY_PASSWORD: 'synthetic-do-not-log-secret',
+      }
+      const res = Bun.spawnSync(cmd.split(' '), { cwd: repoDir, env })
+      const read = (f: string) =>
+        existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8').trim().split('\n').filter(Boolean) : []
+      return {
+        code: res.exitCode,
+        stdout: res.stdout.toString(),
+        stderr: res.stderr.toString(),
+        calls: read('calls'),
+        sleeps: read('sleeps'),
+        out: readFileSync(out, 'utf8'),
+        tmp: readdirSync(tmp),
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  const assertPush = (
+    r: ReturnType<typeof runPush>,
+    code: number,
+    sleeps: string[],
+    counts: Record<string, number>,
+    marker = '',
+  ) => {
+    expect([r.code, r.sleeps, r.tmp], r.stderr).toEqual([code, sleeps, []])
+    for (const [op, n] of Object.entries(counts)) expect(r.calls.filter((c) => c.startsWith(`${op} `))).toHaveLength(n)
+    if (marker) expect(r.stderr).toContain(marker)
+    if (code === 0) expect(r.calls).toContain(`crane-tag tag ${ref} latest-arm64`)
+    if (code === 0) expect(r.stdout).toContain(`Pushed ${ref}@${digest}.`)
+    expect(r.stdout + r.stderr).not.toContain('synthetic-do-not-log-secret')
+    expect(r.out).toBe(code === 0 ? `image=${image}\ntag=${tag}\ndigest=${digest}\nreference=${image}@${digest}\n` : '')
+  }
+
+  const ok = (skopeo: number, m: number, t: number) => ({
+    skopeo,
+    'crane-mutate': m,
+    'crane-config': 1,
+    'crane-tag': t,
+    'crane-digest': 1,
+  })
+  const cases: [string, Record<string, Step[]>, number, string[], Record<string, number>, string][] = [
+    ['fast path unchanged', {}, 0, [], ok(1, 1, 1), ''],
+    [
+      'observed blob+manifest 405 then ok',
+      {
+        skopeo: [
+          [1, blob405],
+          [1, manifest405],
+        ],
+      },
+      0,
+      ['15', '30'],
+      ok(3, 1, 1),
+      '',
+    ],
+    [
+      'stamp+tag 405 races',
+      {
+        'crane-mutate': [
+          [1, post405],
+          [1, put405],
+        ],
+        'crane-tag': [[1, put405.replace(tag, 'latest-arm64')]],
+      },
+      0,
+      ['15', '30', '15'],
+      ok(1, 3, 2),
+      '',
+    ],
+    [
+      'persistent skopeo 405 capped',
+      { skopeo: [[1, blob405, true]] },
+      1,
+      capSleeps,
+      { skopeo: 8, 'crane-mutate': 0, 'crane-tag': 0 },
+      'StatusCode: 405',
+    ],
+    [
+      'persistent stamp 405 capped',
+      { 'crane-mutate': [[1, put405, true]] },
+      1,
+      capSleeps,
+      { skopeo: 1, 'crane-mutate': 8, 'crane-config': 0, 'crane-tag': 0 },
+      '405 Method Not Allowed',
+    ],
+  ]
+  it.each(cases)('%s', (_n, plans, code, sleeps, counts, marker) =>
+    assertPush(runPush(plans), code, sleeps, counts, marker),
+  )
+
+  it.each([
+    [
+      'JSON 405',
+      'skopeo',
+      1,
+      'writing blob: StatusCode: 405, "{\\"errors\\":[{\\"code\\":\\"UNSUPPORTED\\"}]}"',
+      'UNSUPPORTED',
+    ],
+    ['auth 403', 'skopeo', 1, 'writing blob: StatusCode: 403, "denied"', 'StatusCode: 403'],
+    ['server 503', 'skopeo', 1, 'writing manifest: StatusCode: 503, "<html><body><h1>503</h1>"', 'StatusCode: 503'],
+    ['exit 23', 'skopeo', 23, blob405, 'StatusCode: 405'],
+    ['GET 405 stamp', 'crane-mutate', 1, put405.replace('PUT ', 'GET '), 'GET https://'],
+    [
+      'foreign host 405',
+      'crane-mutate',
+      1,
+      put405.replace('registry.ide-newton.ts.net', 'other.example'),
+      'other.example',
+    ],
+  ] as const)('fails fast on %s', (_n, op, code, stderr, marker) => {
+    const counts = op === 'skopeo' ? { skopeo: 1, 'crane-mutate': 0 } : { skopeo: 1, 'crane-mutate': 1, 'crane-tag': 0 }
+    assertPush(runPush({ [op]: [[code, stderr]] }), code, [], counts, marker)
+  })
+
+  it('fails fast on provenance mismatch without tagging', () => {
+    assertPush(runPush({}, '0'.repeat(40)), 1, [], { skopeo: 1, 'crane-mutate': 1, 'crane-config': 1, 'crane-tag': 0 })
   })
 })
 
@@ -1628,9 +1907,9 @@ ${prepare}`,
       expect(script).not.toContain('buildAndPushDockerImage')
       expect(script).not.toContain('inspectImageDigest')
     }
-    expect(jangarUpdateScript).not.toContain("from '../shared/docker'")
-    expect(jangarUpdateScript).not.toContain('inspectImageDigest')
-    expect(jangarUpdateScript).toContain('requireDigest')
+    for (const service of ['jangar', 'symphony']) {
+      expect(repoFileExists(`packages/scripts/src/${service}/update-manifests.ts`)).toBe(false)
+    }
     for (const command of [
       'deploy-service',
       'deploy-ta',

@@ -1,17 +1,17 @@
-// Read-only reproduction of dependent Jev requests retained in input v1 and v2 financial evidence.
+// Read-only reproduction of dependent Jev entry requests retained in historical financial evidence (v1–v31).
 import { Result, Schema } from 'effect'
 
+import { instrumentMarket, MarketKind } from '../instruments'
 import { SymbolSchema } from '../schemas'
+import type { ChartAssessmentsMaterial } from './chart-assessments'
 import type { NativeChartEvidence } from './chart-evidence'
-import type { ChartAssessmentsMaterial } from './/chart-assessments'
 import { JevContractError, retainedJevModel as jevModel, prepareJevRequest, type JevRequest } from './contract'
 import { EntrySetup, type EntryProposal } from './entry-proposals'
-const retainedEntryInstructions =
-  'Use candidate, benchmark and relativeSignals in the shared state together with sourceEvidence and chartAssessment in these instructions. Chart assessments are model judgments about the same source bars, not independent facts. Proposed order prices are conditional terms, not observations or promised future prices. Answer only the individual setup, invalidation or obstruction question supplied here.'
+import { retainedEntryInstructions as jevInstructions } from './retained-entry-instructions'
 
 const entryJudgmentThresholds = { affirmativeAtLeast: 0.7, negativeAtMost: 0.3 } as const
 
-const questionNames = (setup: EntrySetup) => {
+const retainedQuestionNames = (setup: EntrySetup) => {
   const prefix = setup === EntrySetup.SupportRecovery ? 'support_recovery' : 'base_breakout'
   return {
     setup: `${prefix}_confirmed`,
@@ -20,7 +20,16 @@ const questionNames = (setup: EntrySetup) => {
   }
 }
 
-const retainedEntryJudgmentDefinitions = (setup: EntrySetup) => ({
+const marketQuestionNames = (setup: EntrySetup, market: MarketKind) => {
+  const setupName = setup === EntrySetup.SupportRecovery ? 'support_recovery' : 'base_breakout'
+  const prefix = `${market === MarketKind.Equity ? 'equity' : 'crypto'}_${setupName}`
+  const common = { setup: `${prefix}_confirmed`, stop: `${prefix}_stop_invalidates` }
+  return market === MarketKind.Equity
+    ? ({ market: MarketKind.Equity, ...common } as const)
+    : ({ market: MarketKind.Crypto, ...common, obstruction: `${prefix}_target_obstructed` } as const)
+}
+
+const coreJudgmentDefinitions = (setup: EntrySetup) => ({
   setup: {
     question:
       setup === EntrySetup.SupportRecovery
@@ -45,34 +54,65 @@ const retainedEntryJudgmentDefinitions = (setup: EntrySetup) => ({
         'Ordinary movement within the same intact setup can reach the stop, or the selected level has no clear role in invalidating the setup.',
     },
   },
-  obstruction: {
-    question: 'Is there observed overhead resistance between the proposed entry and target?',
-    criteria: {
-      true: 'An identifiable resistance area in the supplied observations lies before the target.',
-      false:
-        'The supplied observations show clear space to the target, or their first identifiable overhead resistance is beyond it.',
-    },
+})
+
+const targetObstructionDefinition = {
+  question: 'Is there observed overhead resistance between the proposed entry and target?',
+  criteria: {
+    true: 'An identifiable resistance area in the supplied observations lies before the target.',
+    false:
+      'The supplied observations show clear space to the target, or their first identifiable overhead resistance is beyond it.',
   },
+}
+
+const fullJudgmentDefinitions = (setup: EntrySetup) => ({
+  ...coreJudgmentDefinitions(setup),
+  obstruction: targetObstructionDefinition,
+})
+
+const marketJudgmentPolicy = (market: MarketKind) => ({
+  costBasis: market === MarketKind.Equity ? 'equity-cash-fees' : 'crypto-received-asset-and-sell-fees',
+  setups: Object.fromEntries(
+    Object.values(EntrySetup).map((setup) => [
+      setup,
+      {
+        names: marketQuestionNames(setup, market),
+        judgments: market === MarketKind.Equity ? coreJudgmentDefinitions(setup) : fullJudgmentDefinitions(setup),
+      },
+    ]),
+  ),
 })
 
 export const retainedEntryJudgmentPolicy = {
   model: jevModel,
   thresholds: entryJudgmentThresholds,
-  evidenceInstructions: retainedEntryInstructions,
+  evidenceInstructions: jevInstructions.entry,
   setups: Object.fromEntries(
     Object.values(EntrySetup).map((setup) => [
       setup,
-      { names: questionNames(setup), judgments: retainedEntryJudgmentDefinitions(setup) },
+      { names: retainedQuestionNames(setup), judgments: fullJudgmentDefinitions(setup) },
     ]),
   ),
 }
 
-export const makeRetainedEntryJudgmentRequest = (input: {
+export const retainedMarketEntryJudgmentPolicy = {
+  model: jevModel,
+  thresholds: entryJudgmentThresholds,
+  evidenceInstructions: jevInstructions.entry,
+  markets: {
+    [MarketKind.Equity]: marketJudgmentPolicy(MarketKind.Equity),
+    [MarketKind.Crypto]: marketJudgmentPolicy(MarketKind.Crypto),
+  },
+}
+
+type RetainedEntryJudgmentInput = {
   readonly numericalState: Readonly<Record<string, Schema.Json>>
   readonly chart: NativeChartEvidence
   readonly assessments: ChartAssessmentsMaterial
   readonly proposals: readonly EntryProposal[]
-}) =>
+}
+
+const buildRetainedEntryJudgmentRequest = (input: RetainedEntryJudgmentInput, marketScoped: boolean) =>
   Result.gen(function* () {
     if (input.proposals.length === 0) return null
     const candidate = yield* Schema.decodeUnknownResult(Schema.Struct({ symbol: SymbolSchema }))(
@@ -91,8 +131,8 @@ export const makeRetainedEntryJudgmentRequest = (input: {
         new JevContractError({ message: 'Entry judgments require one source-bound proposal per setup' }),
       )
     const questions: Record<string, JevRequest['questions'][string]> = {}
+    const market = instrumentMarket(candidate.symbol)
     for (const proposal of input.proposals) {
-      const names = questionNames(proposal.source.setup)
       const source = proposal.source
       const selectedIds =
         source.setup === EntrySetup.SupportRecovery
@@ -107,6 +147,7 @@ export const makeRetainedEntryJudgmentRequest = (input: {
           ? input.chart.bars.filter((bar) => selectedIds.includes(bar.id))
           : input.chart.bars.filter((bar) => bar.id >= source.firstBarId && bar.id <= source.lastBarId)
       const context = {
+        ...(marketScoped ? { market } : {}),
         sourceEvidence,
         chartAssessment:
           source.setup === EntrySetup.SupportRecovery
@@ -121,10 +162,11 @@ export const makeRetainedEntryJudgmentRequest = (input: {
           maximumHoldingMinutes: proposal.maximumHoldingMinutes,
           targetBasis: proposal.source.targetBasis,
         },
-        evidence: retainedEntryInstructions,
+        evidence: jevInstructions.entry,
       }
-      const definitions = retainedEntryJudgmentDefinitions(source.setup)
-      for (const key of ['setup', 'stop', 'obstruction'] as const) {
+      const definitions = coreJudgmentDefinitions(source.setup)
+      const names = marketScoped ? marketQuestionNames(source.setup, market) : retainedQuestionNames(source.setup)
+      for (const key of ['setup', 'stop'] as const) {
         const definition = definitions[key]
         questions[names[key]] = {
           type: 'noul',
@@ -132,6 +174,12 @@ export const makeRetainedEntryJudgmentRequest = (input: {
           criteria: definition.criteria,
         }
       }
+      if ('obstruction' in names)
+        questions[names.obstruction] = {
+          type: 'noul',
+          instructions: { question: targetObstructionDefinition.question, ...context },
+          criteria: targetObstructionDefinition.criteria,
+        }
     }
     return yield* prepareJevRequest({
       model: jevModel,
@@ -146,3 +194,9 @@ export const makeRetainedEntryJudgmentRequest = (input: {
       (cause) => new JevContractError({ message: 'Proposal-specific Jev questions could not be constructed', cause }),
     ),
   )
+
+export const makeRetainedEntryJudgmentRequest = (input: RetainedEntryJudgmentInput) =>
+  buildRetainedEntryJudgmentRequest(input, false)
+
+export const makeRetainedMarketEntryJudgmentRequest = (input: RetainedEntryJudgmentInput) =>
+  buildRetainedEntryJudgmentRequest(input, true)

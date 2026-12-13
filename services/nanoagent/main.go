@@ -42,8 +42,21 @@ type evidence struct {
 type fileReader func(string) ([]byte, error)
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "browser-mcp" {
-		if err := runBrowserMCP(os.Stdin, os.Stdout, os.Getenv("HOME")); err != nil {
+	if len(os.Args) > 1 && os.Args[1] == "preview" {
+		if err := openThreadPreview(workspacePath, os.Getenv("CODEX_THREAD_ID"), os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 2 && (os.Args[1] == "browser-mcp" || os.Args[1] == "preview-mcp") {
+		var err error
+		if os.Args[1] == "preview-mcp" {
+			err = runAppPreviewMCP(os.Stdin, os.Stdout)
+		} else {
+			err = runBrowserMCP(os.Stdin, os.Stdout, os.Getenv("HOME"))
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

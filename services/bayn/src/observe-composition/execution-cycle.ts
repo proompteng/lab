@@ -337,6 +337,7 @@ export const decideExecutionCycleCloseDocument = (
 }
 
 const terminalOrderStatuses = new Set<OrderStatus>([
+  OrderStatus.Replaced,
   OrderStatus.Filled,
   OrderStatus.Canceled,
   OrderStatus.Expired,

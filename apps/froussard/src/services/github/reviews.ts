@@ -5,6 +5,8 @@ import type {
   PrepareApprovalOptions,
   PrepareApprovalResult,
   SubmitApprovalOptions,
+  VerifyApprovedReviewOptions,
+  VerifyApprovedReviewResult,
 } from './types'
 import { Effect, Schema } from 'effect'
 import { fetchPullRequest } from './pull-requests'
@@ -360,12 +362,16 @@ const CommitStatusesSchema = Schema.Struct({
   ),
 })
 
+const isPassingCheckRun = (run: (typeof CheckRunsSchema.Type.check_runs)[number]) =>
+  run.status === 'completed' && ['success', 'neutral', 'skipped'].includes(run.conclusion ?? '')
+
 const collectBlockingChecks = (
   fetchFn: FetchLike,
   checkRunsUrl: string,
   commitStatusUrl: string,
   workflowRunsUrl: string,
   headers: Record<string, string>,
+  stopOnBlockingCheck = false,
 ): Effect.Effect<PullRequestBlockingCheck[], ReviewApiError> =>
   Effect.gen(function* () {
     const blocked: PullRequestBlockingCheck[] = []
@@ -381,8 +387,35 @@ const collectBlockingChecks = (
       if (pageRuns.length < 100) break
     }
     observed += runs.length
+    const suiteIdsByName = new Map<string, Set<number>>()
+    for (const run of runs) {
+      if (run.check_suite === undefined) continue
+      let suites = suiteIdsByName.get(run.name)
+      if (!suites) {
+        suites = new Set<number>()
+        suiteIdsByName.set(run.name, suites)
+      }
+      suites.add(run.check_suite.id)
+    }
+    if (stopOnBlockingCheck) {
+      const definitiveBlocked = runs.filter(
+        (run) =>
+          !isPassingCheckRun(run) && (run.check_suite === undefined || (suiteIdsByName.get(run.name)?.size ?? 0) <= 1),
+      )
+      if (definitiveBlocked.length > 0) {
+        return definitiveBlocked.map((run) => ({
+          name: run.name,
+          conclusion: run.conclusion ?? run.status,
+          url: run.details_url ?? undefined,
+        }))
+      }
+    }
+    const needsWorkflowMetadata = runs.some(
+      (run) =>
+        !isPassingCheckRun(run) && run.check_suite !== undefined && (suiteIdsByName.get(run.name)?.size ?? 0) > 1,
+    )
     const workflows = new Map<number, (typeof WorkflowRunsSchema.Type.workflow_runs)[number]>()
-    if (runs.some((run) => run.check_suite !== undefined)) {
+    if (needsWorkflowMetadata) {
       for (let page = 1; ; page++) {
         const { workflow_runs: pageWorkflows } = yield* requestJson(fetchFn, `${workflowRunsUrl}${page}`, {
           headers,
@@ -412,9 +445,12 @@ const collectBlockingChecks = (
       const context = workflowContext(run)
       // GitHub's filter=latest still returns checks from superseded workflow executions.
       if (context && context.workflow.run_number < (latestRunNumbers.get(context.key) ?? 0)) continue
-      if (run.status !== 'completed' || !['success', 'neutral', 'skipped'].includes(run.conclusion ?? '')) {
+      if (!isPassingCheckRun(run)) {
         blocked.push({ name: run.name, conclusion: run.conclusion ?? run.status, url: run.details_url ?? undefined })
       }
+    }
+    if (stopOnBlockingCheck && blocked.length > 0) {
+      return blocked
     }
     for (let page = 1; ; page++) {
       const { statuses } = yield* requestJson(fetchFn, `${commitStatusUrl}?per_page=100&page=${page}`, {
@@ -482,6 +518,7 @@ export const listPullRequestBlockingChecks = (
   const {
     repositoryFullName,
     headSha,
+    stopOnBlockingCheck = false,
     token,
     apiBaseUrl = DEFAULT_API_BASE_URL,
     userAgent = DEFAULT_USER_AGENT,
@@ -505,7 +542,14 @@ export const listPullRequestBlockingChecks = (
     const commitStatusUrl = `${trimTrailingSlash(apiBaseUrl)}/repos/${owner}/${repo}/commits/${headSha}/status`
     const workflowRunsUrl = `${trimTrailingSlash(apiBaseUrl)}/repos/${owner}/${repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=100&page=`
 
-    const failures = yield* collectBlockingChecks(fetchFn, checkRunsUrl, commitStatusUrl, workflowRunsUrl, headers)
+    const failures = yield* collectBlockingChecks(
+      fetchFn,
+      checkRunsUrl,
+      commitStatusUrl,
+      workflowRunsUrl,
+      headers,
+      stopOnBlockingCheck,
+    )
     return failures
   }).pipe(
     Effect.map((checks) => ({ ok: true as const, checks })),
@@ -624,6 +668,69 @@ const approvalContext = (options: ApprovalReviewOptions) =>
       })
 
     return { ok: true as const, fetchFn, prefix, headers }
+  }).pipe(Effect.catch(approvalFailure))
+
+export const verifyApprovedPullRequestReview = (
+  options: VerifyApprovedReviewOptions,
+): Effect.Effect<VerifyApprovedReviewResult> =>
+  Effect.gen(function* () {
+    if (!options.token?.trim())
+      return yield* Effect.fail<ApprovalError>({
+        type: 'missing-token',
+        detail: 'Approval requires the tuslagch token',
+      })
+    const { owner, repo } = yield* parseRepository(options.repositoryFullName)
+    const fetchFn = yield* ensureFetch(options.fetchImplementation ?? globalFetch)
+    const pull = yield* fetchPullRequest({
+      repositoryFullName: options.repositoryFullName,
+      pullNumber: options.pullNumber,
+      token: options.token,
+      apiBaseUrl: options.apiBaseUrl,
+      userAgent: options.userAgent,
+      fetchImplementation: fetchFn,
+    })
+    if (!pull.ok) return pull
+    const pr = pull.pullRequest
+    if (
+      pr.state !== 'open' ||
+      pr.merged ||
+      pr.draft ||
+      !pr.headRef ||
+      !pr.headSha ||
+      !pr.baseRef ||
+      pr.authorLogin?.toLowerCase() === 'tuslagch'
+    ) {
+      return { ok: true as const, status: 'NOT_READY' as const }
+    }
+    if (pr.headSha !== options.previousReview.headSha) {
+      return { ok: true as const, status: 'RECHECK_REQUIRED' as const }
+    }
+    const base = trimTrailingSlash(options.apiBaseUrl ?? DEFAULT_API_BASE_URL)
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': options.userAgent ?? DEFAULT_USER_AGENT,
+      Authorization: `Bearer ${options.token}`,
+    }
+    const known = yield* requestJson(
+      fetchFn,
+      `${base}/repos/${owner}/${repo}/pulls/${options.pullNumber}/reviews/${options.previousReview.reviewId}`,
+      { headers },
+    ).pipe(
+      Effect.flatMap((value) =>
+        Schema.decodeUnknownEffect(AutomationReviewSchema)(value).pipe(Effect.mapError(toInvalidJson)),
+      ),
+    )
+    if (known.state === 'APPROVED' && known.commit_id === pr.headSha && known.user.login.toLowerCase() === 'tuslagch') {
+      return {
+        ok: true as const,
+        status: 'APPROVED' as const,
+        headSha: pr.headSha,
+        reviewId: known.id,
+        reviewUrl: known.html_url,
+      }
+    }
+    return { ok: true as const, status: 'RECHECK_REQUIRED' as const }
   }).pipe(Effect.catch(approvalFailure))
 
 export const preparePullRequestApproval = (options: PrepareApprovalOptions): Effect.Effect<PrepareApprovalResult> =>

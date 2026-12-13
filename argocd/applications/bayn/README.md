@@ -55,11 +55,36 @@ The recurring handler arms the following weekday before current-session work. Sa
 dispatch journal, including uncertain requests whose broker history may become visible later. Paper acknowledgements
 produce `phase: submitted` with `ok: false`; an empty plan is `idle`. A submission receipt is not a fill receipt.
 
-Startup accepts `ensureScheduled` only when its JSON response confirms `bayn.daily-sleeves-bootstrap.v1` and a valid
-schedule. That acknowledgement is returned after legacy observation recovery and both opening-owner recovery sends
-are durably requested. During a rollout, HTTP 200 from an older registered implementation is retried within the
-existing bounded startup budget; HTTP success alone cannot complete bootstrap. The marker proves compatible
-recovery behavior, not an exact source revision or trading authority.
+Startup waits for a valid schedule and the `bayn.daily-sleeves-bootstrap.v2` acknowledgement from `ensureScheduled`.
+The handler requests recovery of both opening schedules and arms the intraday shadows. During a rollout the worker
+retries older responses within the startup budget. Read each object's status to verify its next run.
+
+### Intraday shadow results
+
+The same worker hosts `BaynIntradayShadow/iex` on its own schedule. It measures sector catch-up (`W92-06`),
+core catch-up (`W81-01`) and opening gaps with a conditional QQQ hedge (`W9-1`). The object uses the existing W10
+admission order and a separate unit of starting capital for each strategy. It reads market data only and never
+submits orders. The primary paper strategy runs independently.
+
+Use the two read-only handlers on Restate ingress.
+
+- POST `/BaynIntradayShadow/iex/status` with `{}` for the exchange session, next wake in Unix milliseconds, pending
+  decision, latest recorded day and any scheduler fault. Preparation starts 15 minutes before the regular open.
+- POST `/BaynIntradayShadow/iex/results` with `{"session":"YYYY-MM-DD"}` for that New York trading date.
+  A null result means preparation has not completed. Each day retains the 40-session history hash, decision times,
+  input hashes, source revisions, bar coverage, tickets, quote misses and per-strategy scores. A late or missed
+  check, a wholly missing bar interval, an unpriced admitted entry or an open position leaves the day incomplete.
+
+The first check runs five seconds after the first regular minute closes. The worker records each opening minute
+through minute 120, then five-minute closes and the last four pre-close minutes. Prices use the first eligible
+IEX ask for a buy or bid for a sale strictly after the decision, within ten seconds and before the close.
+A paired hedge requires both quotes. Displayed prices do not guarantee fills or depth. Scores use basis points
+of starting capital. Net subtracts one basis point per side from simulated P&L, with five and ten basis point
+round-trip stress cases. Open positions leave net unset.
+
+Twenty minutes after close, `comparison` reprices closed tickets against historical consolidated quotes at the
+same decision times and share quantities. Compare `iex` and `sip` only on the reported matched subset. Missing
+quotes remain visible. This comparison never changes forward tickets.
 
 Before dispatch, the owning Restate object binds the plan hash, account, session, original requests and initial
 positions and schedules read-only execution observations at the regular open plus 10 and 30 minutes and the verified
@@ -157,8 +182,10 @@ the feed's `DORVUD_SOURCE_REVISION` from the selected image. Use the
 Rollout order and acceptance:
 
 1. Verify successful immutable publication of all three images, matching source/run annotations, the selected Freight,
-   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. After the
-   controller registers, Argo starts the feed and activation hook in the same sync wave. If the hook stalls after
+   automatic Bayn Stage promotion, its exact generated branch revision, and Argo's deployed images. Bayn uses full
+   syncs so retries still wait for the wave -1 controller to register with Restate after its manifest matches Git.
+   With `ApplyOutOfSyncOnly`, a retry can skip that health check and pin the Job's activation to the old controller.
+   After registration, Argo starts the feed and activation hook in the same sync wave. If the hook stalls after
    binding broker ownership, the feed can still deliver to the new revision. Feed readiness does not prove activation.
 2. After the streaming endpoint registers, retire any obsolete broker polling invocations using the procedure below.
    A removed handler can hold the account object lock and block activation even though the replacement pod is healthy.
@@ -210,6 +237,12 @@ The single broker-feed process owns both trade updates and Activity SSE. Bayn mi
 source, projection and cursor records. Verify the promoted Bayn worker and broker-feed images name the same source
 revision, then verify the new worker owns broker observations before accepting its Activity receipts. The finite
 publication range and live heartbeat must both be accepted before the feed reports Activity readiness.
+
+During a PAPER revision change, a complete activity cursor gets up to 15 seconds (at most half the operation
+timeout) for the new feed to confirm its heartbeat before the first broker read. The wait holds no database
+transaction or broker claim. An absent or incomplete cursor uses the full history read immediately. Check
+`broker.activity_handoff_wait_ms` on the poll span, the fill-history request count and the time to exact
+reconciliation. An expired wait does not authorize use of the previous revision's feed.
 
 Verify one durable cursor across a feed restart, inclusive redelivery with unchanged source and projection identities,
 and canonical PostgreSQL and TigerBeetle reconciliation for the same PAPER account. Use the
@@ -792,6 +825,11 @@ The image's `executionRiskPolicyHash` uses the synthetic account `build-contract
 Copying it into a mandate fails strict account binding with `build-contract-risk-policy`. The held OBSERVE
 validator reports `Rejected` while allowing broker read-only reconciliation; this status is not capital approval.
 Keep existing restrictions in place and verify the exact request with strict capital validation before proposing any rotation.
+
+For the Jev v46 repair, [migration 0244](../../../services/bayn/migrations/0244_paper_fee_recovery.ts) binds the
+approved successor to the version 2006 sandbox cash hold. The controller must obtain fresh broker evidence and
+verify both fee postings before normal rearm. Verify the transition through clear OBSERVE to PAPER in generation
+history. A new restriction requires separate investigation.
 
 Rotate the sealed request and its identity annotation together. Kargo derives the build lineage and activation
 generation from the reviewed Secret and the promoted build. Argo replaces the Secret in wave `-2`, rolls the controller in wave `-1`, and runs the idempotent activation hook in

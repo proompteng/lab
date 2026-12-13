@@ -1,10 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
 
+import { retainedJevProtocolV46Document } from './protocol'
 import { canonicalHashV1Result } from '../hash'
+import { freezeEvidence, isFrozenEvidence } from '../immutable-evidence'
 import {
   decodeJevBatchPlan,
   decodeJevBatchResult,
+  isVerifiedJevBatchPlan,
+  isVerifiedJevBatchResult,
   JevBatchPlanVersion,
   JevCandidatePlanStatus,
   JevCandidateResultStatus,
@@ -74,7 +78,7 @@ const planMaterial = {
 }
 const plan = Result.getOrThrow(makeJevBatchPlan(planMaterial))
 test('120-bar funded batch admission binds bounded CHART and complete selected-start policy', () => {
-  const original = entryEvaluationRequestFixture()
+  const original = entryEvaluationRequestFixture(undefined, undefined, undefined, retainedJevProtocolV46Document)
   const bars = Array.from({ length: 120 }, (_, index) => ({
     minuteBeforeWindowEnd: 120 - index,
     open: 100,
@@ -593,5 +597,76 @@ describe('complete Jev batch evidence', () => {
       expect(Result.isFailure(check)).toBe(true)
       expect(check).toMatchObject({ failure: { availabilityReason: JevAvailabilityReason.InvalidEvidence } })
     }
+  })
+
+  test('verified frozen batch plans and results reject cloning, alteration, cross-batch reuse, expiry, policy mismatch and proxies', () => {
+    const plan = Result.getOrThrow(makeJevBatchPlan(planMaterial))
+    const decodedPlan = Result.getOrThrow(decodeJevBatchPlan(JSON.parse(JSON.stringify(plan))))
+    const result = Result.getOrThrow(makeJevBatchResult(plan, resultMaterial(plan)))
+    const decodedResult = Result.getOrThrow(decodeJevBatchResult(decodedPlan, JSON.parse(JSON.stringify(result))))
+
+    expect(isVerifiedJevBatchPlan(plan)).toBe(true)
+    expect(isVerifiedJevBatchPlan(decodedPlan)).toBe(true)
+    expect(isVerifiedJevBatchResult(plan, result)).toBe(true)
+    expect(isVerifiedJevBatchResult(plan, decodedResult)).toBe(true)
+    expect(() => (plan.candidates as unknown[]).push(null)).toThrow()
+    expect(() => (result.candidates as unknown[]).push(null)).toThrow()
+
+    // Cloning loses verified provenance and altered copies are rejected.
+    const clonedPlan = structuredClone(plan)
+    const clonedResult = structuredClone(result)
+    expect(isVerifiedJevBatchPlan(clonedPlan)).toBe(false)
+    expect(isVerifiedJevBatchResult(plan, clonedResult)).toBe(false)
+    expect(isVerifiedJevBatchResult(clonedPlan, result)).toBe(false)
+
+    const alteredResult = structuredClone(result)
+    const first = alteredResult.candidates[0]
+    if (first?.status === JevCandidateResultStatus.Resolved) {
+      ;(first as { requestId: string }).requestId = '0'.repeat(64)
+    }
+    expect(Result.isFailure(decodeJevBatchResult(plan, alteredResult))).toBe(true)
+    expect(Result.isFailure(usableEntryBatchInferences(plan, alteredResult, time(450), JevBatchPlanVersion.V8))).toBe(
+      true,
+    )
+
+    // A result verified for one plan cannot be reused against a different plan.
+    const otherMaterial = {
+      ...planMaterial,
+      observationHash: '9'.repeat(64),
+    }
+    const otherPlan = Result.getOrThrow(makeJevBatchPlan(otherMaterial))
+    expect(isVerifiedJevBatchResult(otherPlan, result)).toBe(false)
+    expect(Result.isFailure(decodeJevBatchResult(otherPlan, result))).toBe(true)
+    expect(Result.isFailure(usableEntryBatchInferences(otherPlan, result, time(450), JevBatchPlanVersion.V8))).toBe(
+      true,
+    )
+
+    // Dynamic checks remain enforced on verified frozen plans/results.
+    expect(usableEntryBatchInferences(plan, result, time(399), JevBatchPlanVersion.V8)).toMatchObject({
+      _tag: 'Failure',
+      failure: { availabilityReason: JevAvailabilityReason.OutsideValidityWindow },
+    })
+    expect(usableEntryBatchInferences(plan, result, Date.parse(plan.expiresAt), JevBatchPlanVersion.V8)).toMatchObject({
+      _tag: 'Failure',
+      failure: { availabilityReason: JevAvailabilityReason.OutsideValidityWindow },
+    })
+    expect(usableEntryBatchInferences(plan, result, time(450), JevBatchPlanVersion.Ablation)).toMatchObject({
+      _tag: 'Failure',
+      failure: { availabilityReason: JevAvailabilityReason.PolicyMismatch },
+    })
+
+    // Proxies and getter-backed objects are never marked as frozen evidence.
+    const proxied = freezeEvidence(new Proxy({ a: 1 }, {}))
+    expect(isFrozenEvidence(proxied)).toBe(false)
+    const nestedProxied = freezeEvidence({ nested: new Proxy({ a: 1 }, {}) })
+    expect(isFrozenEvidence(nestedProxied)).toBe(false)
+    let reads = 0
+    const getterBacked = freezeEvidence({
+      get value() {
+        reads += 1
+        return reads
+      },
+    })
+    expect(isFrozenEvidence(getterBacked)).toBe(false)
   })
 })

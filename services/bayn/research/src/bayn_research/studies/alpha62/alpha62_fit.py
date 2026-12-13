@@ -14,6 +14,7 @@ import numpy as np
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from bayn_research.kernels.batched_spd import solve_batched_spd
 from bayn_research.studies.alpha62.alpha62_microstructure import (
     Microstructure,
     exact_episode,
@@ -101,7 +102,7 @@ class Calibrator:
         xy = torch.einsum("rt,sti->rsi", allowed, self.xy)
         # Shrink toward the unchanged neural score, with the same prior in every fold.
         eye = torch.eye(xx.shape[-1], dtype=xx.dtype, device=xx.device) * 128
-        return torch.linalg.solve(xx + eye, (xy + eye[0])[..., None]).squeeze(-1)
+        return solve_batched_spd(xx + eye, xy + eye[0])
 
     def book(self, fit):
         checkpoints = tuple(range(WARMUP, self.design.shape[1], REFIT))

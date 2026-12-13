@@ -78,7 +78,9 @@ export const makeExecutionCycleDriver = (
     const prepare = Effect.gen(function* () {
       if (configured !== null) {
         const authority = yield* readAuthority
-        if (executionAuthorityDisposition(authority) === 'ObserveHeld') {
+        if (
+          executionAuthorityDisposition({ ...authority, requestHash: configured.request.requestHash }) === 'ObserveHeld'
+        ) {
           const riskPolicyStatus = yield* validateHeldObserveCapitalConfiguration(plan, configured)
           return yield* makeHeldObserveCycleDriver({
             authority,
