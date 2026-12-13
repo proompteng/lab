@@ -8,6 +8,7 @@ import {
   Sha256Schema,
   SignalRowSymbolSchema,
   UtcInstantSchema,
+  isUtcInstant,
   strictParseOptions,
 } from '../schemas'
 import { intradaySession, settleIntradaySession, type IntradayTape } from '../strategy/deterministic-intraday-core'
@@ -46,17 +47,42 @@ export const v48Failure = (message: string, cause?: unknown) => new JevContractE
 export const v48Hash = (input: unknown) => Result.getOrThrow(canonicalHashV1Result(input))
 
 const universe = new Set<string>(protocol.universe)
+const openingSymbols = [...protocol.openingStocks, ...protocol.marketProfiles[0].benchmarks]
+const catchupSymbols = protocol.catchupGroups.flatMap((group) => [...group.followers, ...group.leaders])
+const isPositiveFinite = (value: number) => Number.isFinite(value) && value > 0
+
+const checkDailyShadowPanels = (tape: IntradayTape) => {
+  if (
+    openingSymbols.some((symbol) => tape.one[symbol] === undefined) ||
+    catchupSymbols.some((symbol) => tape.core[symbol] === undefined) ||
+    tape.one['QQQ']?.some(Boolean) !== true ||
+    tape.core['QQQ']?.some(Boolean) !== true
+  )
+    throw new RangeError('Incomplete daily shadow panels')
+}
+
 export const v48Tape = (source: V48NativeSource, decisionMinute?: number): IntradayTape => {
   const { calendar, previousClose, one, five } = source
+  if (source.feed !== 'iex') throw new RangeError('Expected an IEX native source')
   const session = intradaySession(calendar)
   const open = Date.parse(calendar.regularOpenAt)
   const sessionOpen = Date.parse(calendar.sessionOpenAt)
   const observed = Date.parse(source.observedAt)
   const count = decisionMinute === undefined ? session.minutes : decisionMinute + 1
-  if (count < 1 || count > session.minutes || observed < open + count * 60_000)
+  if (
+    !Number.isInteger(count) ||
+    count < 1 ||
+    count > session.minutes ||
+    !isUtcInstant(source.observedAt) ||
+    !(observed >= open + count * 60_000)
+  )
     throw new RangeError('Expected a completed regular-session prefix')
-  if (!Object.keys(previousClose).every((name) => universe.has(name)))
-    throw new RangeError('Unknown previous-close symbol')
+  if (
+    !Object.entries(previousClose).every(
+      ([name, close]) => universe.has(name) && (close === null || isPositiveFinite(close)),
+    )
+  )
+    throw new RangeError('Unknown or invalid previous-close entry')
   const pre = protocol.native.preOpenMinutes
   const panels = [
     [1, source.preOpen ?? {}, -pre, pre],
@@ -75,9 +101,16 @@ export const v48Tape = (source: V48NativeSource, decisionMinute?: number): Intra
         const received = Date.parse(bar.receivedAt)
         if (
           start < sessionOpen ||
+          !isUtcInstant(bar.barStartAt) ||
+          !isUtcInstant(bar.receivedAt) ||
           Date.parse(bar.barStartAt) !== start ||
-          received < start + interval * 60_000 ||
-          received > observed ||
+          !(received >= start + interval * 60_000 && received <= observed) ||
+          !isPositiveFinite(bar.open) ||
+          !isPositiveFinite(bar.high) ||
+          !isPositiveFinite(bar.low) ||
+          !isPositiveFinite(bar.close) ||
+          !isPositiveFinite(bar.vwap) ||
+          !isPositiveFinite(bar.volume) ||
           bar.low > Math.min(bar.open, bar.close, bar.vwap) ||
           bar.high < Math.max(bar.open, bar.close, bar.vwap)
         )
@@ -116,20 +149,46 @@ const verified = (day: V48ShadowDay) => {
 export const readV48ShadowDay = (input: unknown, hash: string): V48ShadowDay => {
   const document = Schema.decodeUnknownSync(historyDocument, strictParseOptions)(input)
   if (v48Hash(document) !== hash) throw new RangeError('Shadow history digest mismatch')
-  return verified({ hash, document, tape: v48Tape(document.source) })
+  const tape = v48Tape(document.source)
+  checkDailyShadowPanels(tape)
+  // Opening sleeves require 14 prior sessions and catch-up sleeves require 40; warmup lanes cannot emit returns.
+  if (
+    (document.priorHashes.length < 14 && document.returns.some((value) => value !== 0)) ||
+    (document.priorHashes.length < protocol.risk.lookback && (document.returns[0] !== 0 || document.returns[1] !== 0))
+  )
+    throw new RangeError('Shadow history warmup returns violate prior-only lookback')
+  return verified({ hash, document, tape })
 }
 
 export const v48Priors = (history: readonly V48ShadowDay[], source: V48NativeSource) => {
   if (history.length > protocol.risk.lookback) throw new RangeError('Too many shadow sessions')
+  const sourceOpen = Date.parse(source.calendar.regularOpenAt)
+  if (!Number.isFinite(sourceOpen)) throw new RangeError('Invalid equity session open')
   const returns = history.map((day, i) => {
     const { tape, document } = day
+    const dayObserved = Date.parse(document.source.observedAt)
     if (
       !verifiedDays.has(day) ||
       tape.session >= source.calendar.date ||
       tape.session <= (history[i - 1]?.tape.session ?? '') ||
-      Date.parse(document.source.observedAt) >= Date.parse(source.calendar.regularOpenAt)
+      !(dayObserved < sourceOpen)
     )
       throw new RangeError('Expected distinct prior shadow sessions available before the open')
+    const dayOpen = Date.parse(document.source.calendar.regularOpenAt)
+    const eligible: string[] = []
+    const forbidden = new Set<string>()
+    for (let j = 0; j < history.length; j++) {
+      const other = history[j]!
+      if (j < i && Date.parse(other.document.source.observedAt) < dayOpen) eligible.push(other.hash)
+      else forbidden.add(other.hash)
+    }
+    const { priorHashes } = document
+    if (
+      priorHashes.some((hash) => forbidden.has(hash)) ||
+      priorHashes.length < eligible.length ||
+      eligible.some((hash, offset) => priorHashes[priorHashes.length - eligible.length + offset] !== hash)
+    )
+      throw new RangeError('Inconsistent or noncausal shadow history lineage')
     return { session: tape.session, returns: document.returns }
   })
   return { returns, tapes: history.map((day) => day.tape), hashes: history.map((day) => day.hash) }
@@ -141,15 +200,7 @@ export const settleV48ShadowDay = (input: unknown, history: readonly V48ShadowDa
     try: (): V48ShadowDay => {
       const source = Schema.decodeUnknownSync(V48NativeSourceSchema, strictParseOptions)(input)
       const tape = v48Tape(source)
-      const opening = [...protocol.openingStocks, ...protocol.marketProfiles[0].benchmarks]
-      const catchup = protocol.catchupGroups.flatMap((group) => [...group.followers, ...group.leaders])
-      if (
-        opening.some((symbol) => tape.one[symbol] === undefined) ||
-        catchup.some((symbol) => tape.core[symbol] === undefined) ||
-        tape.one['QQQ']?.some(Boolean) !== true ||
-        tape.core['QQQ']?.some(Boolean) !== true
-      )
-        throw new RangeError('Incomplete daily shadow panels')
+      checkDailyShadowPanels(tape)
       const prior = v48Priors(history, source)
       const { shadow } = settleIntradaySession(tape, prior.tapes, prior.returns)
       const document = {

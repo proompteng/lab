@@ -22,6 +22,8 @@ import {
   usesRetainedObstructionNoul,
   usesTimedAlphaFilter,
 } from './protocol-features'
+import { readV48ShadowDay, settleV48ShadowDay, v48Hash, v48Priors, v48Tape } from './v48-source'
+import { priorSource, shadowHistory, stamp, v48Cut } from './v48.test-support'
 
 test('v48 is registered for shadow and replay only, never a funded chart observation', () => {
   expect(defaultJevProtocolDocument.schemaVersion).toBe('bayn.jev.protocol.v47')
@@ -73,4 +75,67 @@ test('a v48 label does not admit modified market, risk, question, execution or c
     { hardFlatBeforeCloseMinutes: 0 },
   ])
     expect(Result.isFailure(decodeJevProtocol({ ...document, ...patch }))).toBe(true)
+})
+
+test('v48Tape rejects fractional or out-of-session cuts, non-IEX sources, and NaN timestamps or prices', () => {
+  const { source } = v48Cut(14)
+  const late = stamp(source.calendar.regularOpenAt, 16)
+  expect(() => v48Tape({ ...source, observedAt: late, one: {}, preOpen: {} }, 14.5)).toThrow()
+  expect(() =>
+    v48Tape({ ...source, observedAt: stamp(source.calendar.regularOpenAt, 211), one: {}, five: {} }, 210),
+  ).toThrow()
+  expect(() => v48Tape({ ...source, feed: 'sip' as 'iex' }, 14)).toThrow()
+  expect(() => v48Tape({ ...source, observedAt: 'not-a-timestamp' }, 14)).toThrow()
+  expect(() => v48Tape({ ...source, previousClose: { ...source.previousClose, AMD: Number.NaN } }, 14)).toThrow()
+  const badBar = { ...source.one['SPY']![0]!, open: Number.NaN }
+  expect(() =>
+    v48Tape({ ...source, one: { ...source.one, SPY: [badBar, ...source.one['SPY']!.slice(1)] } }, 14),
+  ).toThrow()
+  const badRecv = { ...source.one['SPY']![0]!, receivedAt: 'not-a-timestamp' }
+  expect(() =>
+    v48Tape({ ...source, one: { ...source.one, SPY: [badRecv, ...source.one['SPY']!.slice(1)] } }, 14),
+  ).toThrow()
+})
+
+test('v48 shadow history seals enforce daily panels, warmup returns, and causal priorHashes lineage', () => {
+  const days = shadowHistory()
+  const today = v48Cut(14).source
+  const base = priorSource(0)
+
+  // Empty daily shadow panels fail closed even when the content digest matches.
+  const emptyDoc = {
+    protocolHash: v48DeterministicCoreIdentity.protocolHash,
+    source: { ...base, one: {}, five: {}, preOpen: {} },
+    roundTripBps: 2 as const,
+    returns: [0, 0, 0, 0],
+    priorHashes: [] as string[],
+  }
+  expect(() => readV48ShadowDay(emptyDoc, v48Hash(emptyDoc))).toThrow('Incomplete daily shadow panels')
+
+  // Warmup days (<14 priors for opening, <40 for catch-up) cannot carry fabricated non-zero returns.
+  const forgedWarmup = { ...days[0]!.document, returns: [0, 0, 0.02, 0] }
+  expect(() => readV48ShadowDay(forgedWarmup, v48Hash(forgedWarmup))).toThrow('warmup returns')
+  const forgedCatchup = { ...days[20]!.document, returns: [0.01, 0, 0, 0] }
+  expect(() => readV48ShadowDay(forgedCatchup, v48Hash(forgedCatchup))).toThrow('warmup returns')
+
+  // Dropped intermediate day, substituted prior day, and future/self hash contamination fail lineage checks.
+  expect(() => v48Priors([days[0]!, days[2]!], today)).toThrow('lineage')
+  const alt0 = Result.getOrThrow(settleV48ShadowDay({ ...base, previousClose: { ...base.previousClose, AMD: 99 } }, []))
+  expect(() => v48Priors([alt0, days[1]!], today)).toThrow('lineage')
+  const futureRefDoc = { ...days[0]!.document, priorHashes: [days[1]!.hash] }
+  const futureRefDay = readV48ShadowDay(futureRefDoc, v48Hash(futureRefDoc))
+  expect(() => v48Priors([futureRefDay, days[1]!], today)).toThrow('lineage')
+
+  // Rolling windows (dropping oldest session) and legitimate late-observed exclusions remain valid.
+  expect(v48Priors(days.slice(1), today).hashes).toHaveLength(39)
+  const late0Source = { ...priorSource(0), observedAt: priorSource(1).calendar.regularOpenAt }
+  const late0 = Result.getOrThrow(settleV48ShadowDay(late0Source, []))
+  const clean1 = Result.getOrThrow(settleV48ShadowDay(priorSource(1), []))
+  const clean2 = Result.getOrThrow(settleV48ShadowDay(priorSource(2), [late0, clean1]))
+  expect(v48Priors([late0, clean1, clean2], today).hashes).toEqual([late0.hash, clean1.hash, clean2.hash])
+
+  // A session that illegally includes a late-observed prior (observedAt >= regularOpenAt) fails lineage checks.
+  const noncausal1Doc = { ...clean1.document, priorHashes: [late0.hash] }
+  const noncausal1 = readV48ShadowDay(noncausal1Doc, v48Hash(noncausal1Doc))
+  expect(() => v48Priors([late0, noncausal1], today)).toThrow('lineage')
 })
