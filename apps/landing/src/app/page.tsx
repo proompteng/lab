@@ -52,7 +52,19 @@ export function generateMetadata(): Metadata {
 
 export default function Home() {
   if (isAdminPortal()) return <AdminPage />
-  return tengriAvailable() ? <DesktopOnboarding /> : <DesktopHero />
+  if (tengriAvailable()) return <DesktopOnboarding />
+  return (
+    <>
+      <link rel="preconnect" href="https://fonts.googleapis.com" />
+      <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
+      <link
+        rel="stylesheet"
+        precedence="marketing"
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@100..800&family=Space+Grotesk:wght@400;500;600;700&display=swap"
+      />
+      <DesktopHero />
+    </>
+  )
 }
 
 function tengriAvailable() {

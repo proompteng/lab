@@ -7594,7 +7594,7 @@ test.each([
 })
 
 test.each(['preflight', 'build-decision'] as const)(
-  'a preparation lease held during %s gates market wakes and retries on an admitted wake',
+  'a busy preparation lease during %s gates market wakes and schedules a fresh read in one second',
   async (phase) => {
     const fixture = await executionLifecycleFixture()
     const services = makeExactReconciliationServices(Authority.Execution)
@@ -7649,7 +7649,7 @@ test.each(['preflight', 'build-decision'] as const)(
         )
         const first = yield* driver.advance
         expect(first.observation).toMatchObject({ result: 'FAILURE', failure: 'database' })
-        const deadline = utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 30_000)
+        const deadline = utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 1_000)
         expect(first.nextWakeAt).toBe(deadline)
         expect(
           Result.getOrThrow(
@@ -7665,12 +7665,18 @@ test.each(['preflight', 'build-decision'] as const)(
         ).toEqual({ nextDueAt: deadline, marketEligibleAt: deadline })
         expect(reconciliationAttempts).toBe(phase === 'preflight' ? 1 : 2)
         expect(decisionAttempts).toBe(phase === 'preflight' ? 0 : 1)
-        held = false
         yield* TestClock.adjust(500)
+        const stillHeld = yield* driver.advance
+        expect(stillHeld.observation).toMatchObject({ result: 'FAILURE', failure: 'database' })
+        expect(stillHeld.nextWakeAt).toBe(utcInstantFromEpochMillis(Date.parse(evaluatedAt) + 1_500))
+        expect(reconciliationAttempts).toBe(phase === 'preflight' ? 2 : 3)
+        expect(decisionAttempts).toBe(phase === 'preflight' ? 0 : 2)
+        held = false
+        yield* TestClock.adjust(1_000)
         const afterWake = yield* driver.advance
         expect(afterWake.observation).toMatchObject({ result: 'SUCCESS', recoveryAction: 'WAITING' })
-        expect(reconciliationAttempts).toBe(phase === 'preflight' ? 2 : 3)
-        expect(decisionAttempts).toBe(phase === 'preflight' ? 1 : 2)
+        expect(reconciliationAttempts).toBe(phase === 'preflight' ? 3 : 4)
+        expect(decisionAttempts).toBe(phase === 'preflight' ? 1 : 3)
       }).pipe(
         Effect.provideService(BrokerRead, services.brokerRead),
         Effect.provideService(CycleStore, store),
