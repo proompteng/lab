@@ -7,7 +7,7 @@
 }
 .list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(232px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   gap: 0.5rem;
   margin-block: 1rem;
 }
@@ -17,7 +17,8 @@
   border: 1px solid rgb(255 255 255 /0.1);
   border-radius: 12px;
 }
-.artifact[data-open] {
+.artifact[data-open],
+.list:has(.artifact[data-open]):has(> :nth-child(2):last-child) > .artifact {
   grid-column: 1/-1;
 }
 .row {
@@ -93,7 +94,7 @@
 }
 .artifact :is(audio, video) {
   width: 100%;
-  max-height: 70vh;
+  max-height: min(54vh, 32rem);
   display: block;
   border-radius: 0 0 11px 11px;
   color-scheme: dark;
