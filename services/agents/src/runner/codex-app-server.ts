@@ -10,6 +10,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   statfs,
@@ -17,7 +18,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { finished } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -693,14 +694,103 @@ const cloneWorkspace = async (
   return 'origin'
 }
 
+const DURABLE_MARKER = '.agents-durable-checkout.json'
+const UNSAFE_DURABLE_CFG_RE =
+  /^(?:url\..*\.(?:push)?insteadof|credential\.|core\.(?:askpass|sshcommand|gitproxy)|http\..*extraheader|include\.|includeif\.)/i
+const lstatOrNull = (p: string) =>
+  lstat(p).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' || e.code === 'ENOTDIR' ? null : Promise.reject(e)))
+const hasSymlink = async (base: string, rels: string[]) =>
+  (await Promise.all(rels.map((p) => lstatOrNull(join(base, p))))).some((i) => i?.isSymbolicLink())
+const isDurableWorkspace = (cwd: string) => {
+  const cfg = nonEmptyString(process.env.AGENTS_DURABLE_WORKSPACE)
+  if (!cfg || process.env.AGENTS_SWARM_WORKSPACE === cwd || !isAbsolute(cfg) || !isAbsolute(cwd)) return false
+  return resolve(cfg) === resolve(cwd)
+}
+const readRegularFile = async (p: string) => {
+  const info = await lstatOrNull(p)
+  if (!info) return null
+  if (!info.isFile() || info.size > 4096) throw new Error(`Workspace file ${p} is invalid`)
+  return readFile(p, 'utf8')
+}
+function withDurableGit(runner: CommandRunner, cwd: string): CommandRunner {
+  const safe = 'core.hooksPath=/dev/null core.fsmonitor=false core.pager=cat protocol.ext.allow=never gc.auto=0'
+  const prefix = safe.split(' ').flatMap((kv) => ['-c', kv])
+  return async (cmd, args, opts) => {
+    if (cmd !== 'git') return runner(cmd, args, opts)
+    const p = dirname(resolve(cwd))
+    const r = await realpath(cwd).then(dirname, () => '')
+    const ceil = r && r !== p ? `${p}${delimiter}${r}` : p
+    const env = { ...opts?.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', GIT_CEILING_DIRECTORIES: ceil }
+    return runner(cmd, [...prefix, ...args], { ...opts, timeoutMs: opts?.timeoutMs ?? GIT_COMMAND_TIMEOUT_MS, env })
+  }
+}
+const verifyDurableCheckout = async (cwd: string, repo: string, url: string, git: CommandRunner, init: boolean) => {
+  const gitDir = join(cwd, '.git')
+  if (!(await lstatOrNull(gitDir))?.isDirectory()) throw new Error(`Durable workspace ${gitDir} must be a directory`)
+  const head = await readRegularFile(join(gitDir, 'HEAD'))
+  const ref = head?.trim().startsWith('ref:') ? head.trim().slice(4).trim() : null
+  const parts = ref ? ref.split('/') : []
+  const badRef = Boolean(ref && (!ref.startsWith('refs/') || ref.includes('\\') || ref.includes('\0')))
+  if (badRef || parts.some((s) => !s || s === '.' || s.includes('..')))
+    throw new Error(`Durable workspace HEAD ref "${ref}" is unsafe`)
+  const entries = await readdir(gitDir)
+  const fixed = 'objects/info refs/heads refs/remotes refs/remotes/origin'.split(' ')
+  const refParts = parts.map((_, i) => parts.slice(0, i + 1).join('/'))
+  const alt = await lstatOrNull(join(gitDir, 'objects/info/alternates'))
+  const bad = entries.some((e) => e === 'commondir' || e === 'gitdir') || Boolean(alt)
+  if (bad || (await hasSymlink(gitDir, [...entries, ...fixed, ...refParts])))
+    throw new Error(`Durable workspace ${gitDir} has unsafe git metadata`)
+  const marker = JSON.stringify({ version: 1, repository: repo })
+  if (!init && (await readRegularFile(join(gitDir, DURABLE_MARKER)))?.trim() !== marker)
+    throw new Error(`Durable workspace ${cwd} is partial, unconfirmed, or foreign`)
+  const revFlags =
+    'rev-parse --git-dir --git-common-dir --is-inside-work-tree --is-bare-repository --show-toplevel --verify HEAD^{commit}'
+  const rev = await git('git', revFlags.split(' '), { cwd })
+  assertCommandSuccess(rev, 'git rev-parse (durable workspace must be a valid git checkout)')
+  const [rGit, rCommon, inTree, bare, top, sha] = rev.stdout.trim().split(/\r?\n/)
+  if (!sha || inTree !== 'true' || bare !== 'false') throw new Error(`Durable workspace ${cwd} is not a valid checkout`)
+  const toReal = [cwd, gitDir, resolve(cwd, rGit!), resolve(cwd, rCommon!), top!]
+  const [eCwd, eGit, aGit, aCommon, aTop] = await Promise.all(toReal.map((p) => realpath(p)))
+  if (aGit !== eGit || aCommon !== eGit || aTop !== eCwd) throw new Error(`Durable workspace ${cwd} escapes checkout`)
+  const cfg = await git('git', ['config', '--local', '--null', '--list'], { cwd })
+  assertCommandSuccess(cfg, 'git config (durable workspace git config must be readable)')
+  const origins: string[] = []
+  for (const item of cfg.stdout.split('\0').filter(Boolean)) {
+    const [k, v = ''] = item.split(/\n([\s\S]*)/)
+    if (UNSAFE_DURABLE_CFG_RE.test(k!) || (k === 'remote.origin.pushurl' && v !== url))
+      throw new Error(`Durable workspace ${cwd} has disallowed git remote or credential config`)
+    if (k === 'remote.origin.url') origins.push(v)
+  }
+  if (origins.length !== 1 || origins[0] !== url) throw new Error(`Durable workspace ${cwd} origin remote mismatch`)
+  if (!init) return
+  if (!(await lstatOrNull(join(gitDir, 'index')))?.isFile() || (await lstatOrNull(join(gitDir, 'index.lock'))))
+    throw new Error(`Durable workspace ${cwd} initial checkout is incomplete`)
+  const tmp = join(gitDir, `${DURABLE_MARKER}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`)
+  try {
+    await writeFile(tmp, `${marker}\n`, { flag: 'wx', mode: 0o600 })
+    await rename(tmp, join(gitDir, DURABLE_MARKER))
+  } catch (e) {
+    await rm(tmp, { force: true }).catch(() => {})
+    throw e
+  }
+}
+
 const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoot: string, runner: CommandRunner) => {
   const cloneUrl = resolveCloneUrl(vcs)
+  const durable = isDurableWorkspace(cwd)
+  if (durable) {
+    const u = URL.parse(cloneUrl)
+    if (u && (u.password || (/^https?:$/.test(u.protocol) && u.username)))
+      throw new Error('Durable VCS checkout forbids embedded URL credentials; use token env or GIT_ASKPASS')
+    runner = withDurableGit(runner, cwd)
+  }
   await ensureGitAskpass()
   const gitDir = join(cwd, '.git')
   let source: CheckoutSource = 'existing'
 
-  if (await pathExists(gitDir)) {
+  if (durable ? (await lstatOrNull(gitDir)) !== null : await pathExists(gitDir)) {
     await checkWorkspaceDirectory(cwd)
+    if (durable) return verifyDurableCheckout(cwd, vcs.repository, cloneUrl, runner, false).then(() => source)
     assertCommandSuccess(
       await runner('git', ['remote', 'set-url', 'origin', cloneUrl], { cwd }),
       'git remote set-url origin (the workspace must be a valid checkout with an origin remote)',
@@ -754,6 +844,7 @@ const ensureVcsCheckout = async (cwd: string, vcs: VcsWorkspaceContext, cacheRoo
       `git checkout ${checkoutRef}`,
     )
   }
+  if (durable) await verifyDurableCheckout(cwd, vcs.repository, cloneUrl, runner, true)
   return source
 }
 
@@ -895,6 +986,8 @@ export const prepareRunnerWorkspace = async (
     if (vcs) throw new Error('adapter.codex.cwd is required when run.json requests a VCS checkout')
     return
   }
+  const durable = isDurableWorkspace(cwd)
+  if (durable && (await lstatOrNull(cwd))?.isSymbolicLink()) throw new Error(`Durable workspace ${cwd} is a symlink`)
   if (vcs) {
     const checkoutStarted = performance.now()
     let outcome = 'failed'
@@ -905,8 +998,11 @@ export const prepareRunnerWorkspace = async (
     }
     if (vcs.repository === LAB_REPOSITORY && isGitHubCloneBaseUrl(vcs.cloneBaseUrl)) {
       const bunStarted = performance.now()
-      reportStartupPhase('bun_bootstrap', bunStarted, await installWorkspaceContextDependencies(cwd, cacheRoot, runner))
-      await linkSharedOxTools(cwd, cacheRoot)
+      const tools = 'bun.lock node_modules node_modules/.bin node_modules/.agents-ox-tools services services/memories'
+      const skip = durable && (await hasSymlink(cwd, [...tools.split(' '), 'services/memories/package.json']))
+      const bunOutcome = skip ? 'skipped' : await installWorkspaceContextDependencies(cwd, cacheRoot, runner)
+      reportStartupPhase('bun_bootstrap', bunStarted, bunOutcome)
+      if (!skip) await linkSharedOxTools(cwd, cacheRoot)
     }
     return
   }
