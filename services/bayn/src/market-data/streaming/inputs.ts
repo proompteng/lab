@@ -9,6 +9,7 @@ import {
   IntradaySnapshotFailure,
   IntradaySnapshotPurpose,
   usesCompletedBarBenchmark,
+  usesOptionalSpyBars,
   usesWindowTradeEvidence,
   type IntradayBar,
   type IntradayQuote,
@@ -195,7 +196,7 @@ export const hasObservedEntryFeature = (state: StreamingProjection, query: Intra
   }
   const candidates = new Set(request.candidateSymbols)
   for (const symbol of symbols) {
-    if (!candidates.has(symbol) && !symbolReady(symbol)) return false
+    if (!candidates.has(symbol) && !usesOptionalSpyBars(request, symbol) && !symbolReady(symbol)) return false
   }
   return request.candidateSymbols !== undefined && request.candidateSymbols.length > 0
     ? request.candidateSymbols.some((symbol) => symbolReady(symbol))
@@ -266,11 +267,20 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
     )
     for (const symbol of symbols) {
       const quote = observedQuoteAt(state, symbol, observedAtMs)
-      if (request.purpose !== undefined && request.purpose !== IntradaySnapshotPurpose.PositionCheckpoint) {
+      if (
+        request.purpose !== undefined &&
+        request.purpose !== IntradaySnapshotPurpose.PositionCheckpoint &&
+        request.purpose !== IntradaySnapshotPurpose.ProtectionExcursion
+      ) {
         if (quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
         continue
       }
       const bars = observedBarsAt(state, symbol, start, end, observedAtMs)
+      if (
+        request.purpose === IntradaySnapshotPurpose.ProtectionExcursion &&
+        bars.length !== (rangeEndMs - rangeStartMs) / 60_000
+      )
+        return yield* Result.fail(failure('not-ready', 'Protection excursion requires complete post-fill bars'))
       if (request.purpose === IntradaySnapshotPurpose.PositionCheckpoint && bars.length !== 1)
         return yield* Result.fail(failure('not-ready', 'Position checkpoint awaits the completed minute'))
       entries.push(...bars)
@@ -283,6 +293,7 @@ export const selectStreamingInputs = (state: StreamingProjection, query: Intrada
           barPublications.push(publication)
         }
       }
+      if (usesOptionalSpyBars(request, symbol)) continue
       if (quote !== undefined && intradayInstantNanos(quote.value.eventAt) >= start) entries.push(quote)
       if (request.purpose !== undefined) continue
       const trade = state.tradeHistory.get(symbol)?.findLast((entry) => observedWithin(entry, observedAtMs))

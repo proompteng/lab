@@ -19,10 +19,12 @@ export enum IntradaySnapshotPurpose {
   EntryPricing = 'ENTRY_PRICING',
   Liquidation = 'LIQUIDATION',
   PositionCheckpoint = 'POSITION_CHECKPOINT',
+  ProtectionExcursion = 'PROTECTION_EXCURSION',
 }
 
 export enum IntradayBenchmarkEvidencePolicy {
   CompletedBars = 'bayn.benchmark-evidence.completed-bars.v1',
+  OptionalSpyBars = 'bayn.benchmark-evidence.optional-spy-bars.v1',
 }
 
 export enum IntradayCandidateEvidencePolicy {
@@ -99,6 +101,11 @@ export const usesOptionalTradeEvidence = (
   (request.candidateEvidencePolicy === IntradayCandidateEvidencePolicy.MarketQuotes ||
     request.candidateEvidencePolicy === IntradayCandidateEvidencePolicy.MarketQuotesV2) &&
   instrumentMarket(symbol) === MarketKind.Crypto
+
+export const usesOptionalSpyBars = (
+  request: Pick<IntradaySnapshotQuery, 'benchmarkEvidencePolicy'>,
+  symbol: string,
+): boolean => request.benchmarkEvidencePolicy === IntradayBenchmarkEvidencePolicy.OptionalSpyBars && symbol === 'SPY'
 
 export const usesCompletedBarBenchmark = (
   request: Pick<IntradaySnapshotQuery, 'benchmarkEvidencePolicy' | 'benchmarkSymbols' | 'candidateSymbols'>,

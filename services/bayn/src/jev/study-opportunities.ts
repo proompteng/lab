@@ -1,3 +1,4 @@
+import { Be30CommandSchema } from '../execution/be30'
 import { Data, Result, Schema } from 'effect'
 
 import { AccountingTransactionSchema } from '../accounting/schema'
@@ -48,6 +49,8 @@ export const JevStudyCycleSourcesSchema = Schema.Struct({
   orders: Schema.Array(
     Schema.Struct({
       ...OrderExecutionRow.fields,
+      status: Schema.Union([OrderExecutionRow.fields.status, Schema.Literal('REPLACED')]),
+      be30: Schema.optionalKey(Be30CommandSchema),
       schema_version: Schema.String,
       parent_broker_order_id: Schema.NullOr(Schema.String),
       order_type: Schema.String,
@@ -335,7 +338,12 @@ export const makeJevStudyCycleOpportunity = (
       })
       const plan = plans.get(order.intent_id)
       if (plan !== undefined) {
-        const observation = { eventId: order.event_id, occurredAt: order.occurred_at.toISOString(), order: value }
+        const observation = {
+          eventId: order.event_id,
+          occurredAt: order.occurred_at.toISOString(),
+          order: value,
+          ...(order.be30 === undefined ? {} : { be30: order.be30 }),
+        }
         orderReceipts.push({
           ...observation,
           intentId: order.intent_id,

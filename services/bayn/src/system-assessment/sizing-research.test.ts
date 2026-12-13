@@ -70,7 +70,7 @@ import { makeNativeChartEvidence } from '../jev/chart-evidence'
 import { decodeJevResponse, prepareJevRequest } from '../jev/contract'
 import { decideJevEntry } from '../jev/decision'
 import { makeEntryAblationPolicy } from '../jev/entry-ablation-policy'
-import { entryCompletionFixture } from '../jev/entry-inference.test-support'
+import { fixtureShortAnswers, entryCompletionFixture } from '../jev/entry-inference.test-support'
 import { JevOutcome, makeJevEvaluationReceipt } from '../jev/evidence'
 import { jevInstructions } from '../jev/instructions'
 import { currentEquityMarketProfile } from '../jev/markets'
@@ -182,7 +182,7 @@ const fixture = (
   const arms = {
     [Candidate]: useCandidateFreshAnchor
       ? { ...incumbent, accountBindingHash: hash({ expenseScope: `${Candidate}:fresh-anchor` }) }
-      : arm({ ...defaultJevProtocolDocument, horizonMinutes: 14, maximumHoldingMinutes: 14 }),
+      : arm({ ...defaultJevProtocolDocument, maximumDecisionLagMs: 59_000 }),
     [Incumbent]: incumbent,
     [SizeOnly]: { ...incumbent, accountBindingHash: hash({ expenseScope: SizeOnly }) },
   }
@@ -680,7 +680,7 @@ test('timed size-only preserves the incumbent build and protocol and retains a s
   const size = payload.registration.policies[SizeOnly]
   const incumbent = payload.registration.policies[Incumbent]
   const changedCaps = arm({ ...defaultJevProtocolDocument, maximumSymbolWeight: 0.15 })
-  const changedRule = arm({ ...defaultJevProtocolDocument, horizonMinutes: 12, maximumHoldingMinutes: 12 })
+  const changedRule = arm({ ...defaultJevProtocolDocument, maximumDecisionLagMs: 58_000 })
   for (const substitution of [
     { ...size, strategyBinding: changedCaps.strategyBinding },
     { ...size, strategyBinding: changedRule.strategyBinding },
@@ -1560,8 +1560,8 @@ test('size-only qualification enforces native Jev order authority, equity tape p
   expect(sizeOnlyNative.checkpoint.state.orders).toHaveLength(3)
   expect(sizeOnlyNative.checkpoint.state.ledger.fills).toHaveLength(2)
   expect(sizeOnlyNative.checkpoint.state.ledger.positions).toEqual([])
-  expect(incumbentNative.submitIntent.quantityAtoms).toBe((37n * 1_000_000_000n).toString())
-  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((31n * 1_000_000_000n).toString())
+  expect(incumbentNative.submitIntent.quantityAtoms).toBe((56n * 1_000_000_000n).toString())
+  expect(sizeOnlyNative.submitIntent.quantityAtoms).toBe((47n * 1_000_000_000n).toString())
   const legitimateCheckpoint = sizeOnlyNative.checkpoint
   const brokerConfig = sizeOnlyNative.brokerConfig
   const executionPnlMicros = (
@@ -2465,19 +2465,7 @@ const buildFreshAnchorEpisodeDecision = async (input: {
               const response = Result.getOrThrow(
                 decodeJevResponse(preparedReq.request, {
                   model: preparedReq.request.model,
-                  answers: Object.fromEntries(
-                    Object.keys(preparedReq.request.questions).map((name) => [
-                      name,
-                      {
-                        type: 'noul',
-                        noul:
-                          (name.includes('resistance_rejection') || name.includes('base_breakdown')) &&
-                          !name.endsWith('_target_obstructed')
-                            ? 0.9
-                            : 0.1,
-                      },
-                    ]),
-                  ),
+                  answers: fixtureShortAnswers(preparedReq.request),
                   usage: { input_tokens: 200, output_tokens: 0 },
                 }),
               )
