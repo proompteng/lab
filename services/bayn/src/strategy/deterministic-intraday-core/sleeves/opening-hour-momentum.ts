@@ -22,6 +22,47 @@ export const openingStocks = [
   'META',
   'NFLX',
 ] as const
+export const openingRunnerSlotStart = 10
+export const openingGapSlotStart = 22
+export const openingGapExitMinute = 60
+const openingRunnerFullDeadline = 119
+const openingRunnerShortDeadline = 115
+
+const openingBarCount = (series: Series | undefined) => {
+  if (series === undefined) return 0
+  let count = 0
+  for (const bar of series.slice(0, 120)) {
+    if (bar != null) count++
+  }
+  return count
+}
+
+const openingRunnerDeadlineFromMinBars = (minimum: number): 115 | 119 =>
+  minimum === 120 ? openingRunnerFullDeadline : openingRunnerShortDeadline
+
+/**
+ * Authoritative split-invariant exit deadline for opening slots (10..33).
+ * W8-2 (slots 10..21) uses 119 only when all 14 prior sessions have full 120/120 non-null opening bars and finite
+ * positive previous closes, and conservatively uses 115 otherwise; W9-1 (slots 22..33) always exits by minute 60.
+ */
+export const openingExitDeadline = (slot: number, symbol: string, prior: readonly IntradayTape[]): number | null => {
+  const runnerIndex = slot - openingRunnerSlotStart
+  if (runnerIndex >= 0 && runnerIndex < openingStocks.length) {
+    if (openingStocks[runnerIndex] !== symbol || prior.length < 14) return openingRunnerShortDeadline
+    let minimum = 120
+    for (const day of prior.slice(-14)) {
+      const previous = day.previousClose[symbol]
+      if (previous == null || !Number.isFinite(previous) || previous <= 0) return openingRunnerShortDeadline
+      minimum = Math.min(minimum, openingBarCount(day.one[symbol]))
+      if (minimum < 120) return openingRunnerShortDeadline
+    }
+    return openingRunnerDeadlineFromMinBars(minimum)
+  }
+  const gapIndex = slot - openingGapSlotStart
+  if (gapIndex >= 0 && gapIndex < openingStocks.length) return openingGapExitMinute
+  return null
+}
+
 const benchmarks = ['QQQ', 'SMH', 'TLT'] as const
 
 const median14 = (values: number[]) => {
@@ -78,7 +119,20 @@ const screen = (today: IntradayTape, prior: readonly IntradayTape[], through: nu
       through >= 4 && minimum >= 114
         ? prefixVolume(bars, 4) / median14(history.map((series) => prefixVolume(series, 4)))
         : NaN
-    return [{ symbol, index, bars, first, atr, history, gap, gapScore, orbRvol, deadline: minimum === 120 ? 119 : 115 }]
+    return [
+      {
+        symbol,
+        index,
+        bars,
+        first,
+        atr,
+        history,
+        gap,
+        gapScore,
+        orbRvol,
+        deadline: openingRunnerDeadlineFromMinBars(minimum),
+      },
+    ]
   })
 }
 type Stock = ReturnType<typeof screen>[number]
@@ -141,7 +195,13 @@ const findGap = (today: IntradayTape, stock: Stock, through: number) => {
   return null
 }
 
-export const openingExitSignals = (candidate: OpeningCandidate, bars: Series, price: number, through: number) => {
+export const openingExitSignals = (
+  candidate: OpeningCandidate,
+  bars: Series,
+  price: number,
+  through: number,
+  firstPostFillMinute = candidate.entryMinute,
+) => {
   const { entryMinute, exitByMinute, sleeve, atrFraction: atr } = candidate
   const risk = bars[entryMinute - 1]!.close * (0.2 * atr)
   let peak = 0,
@@ -150,7 +210,7 @@ export const openingExitSignals = (candidate: OpeningCandidate, bars: Series, pr
     under = false
   let scaleOutDecisionMinute = null,
     exitDecisionMinute = null
-  for (let b = entryMinute; b <= through; b++) {
+  for (let b = Math.max(entryMinute, firstPostFillMinute); b <= through; b++) {
     const bar = bars[b]
     if (b >= exitByMinute - 1) {
       exitDecisionMinute = b
@@ -181,6 +241,7 @@ const observeOpeningOrder = (
   bars: Series,
   candidate: OpeningCandidate,
   through: number,
+  requireReferenceLiquidation = true,
 ): NativeOrder => {
   const { entryMinute, sleeve, qqqIntentShares } = candidate
   const executable = (m: number) => bars[m] != null && (qqqIntentShares === 0 || today.one['QQQ']?.[m] != null)
@@ -204,7 +265,7 @@ const observeOpeningOrder = (
     scaleOutDecisionMinute !== null && scaleOutDecisionMinute < through && executable(scaleOutDecisionMinute + 1)
       ? scaleOutDecisionMinute + 1
       : null
-  const hardFlat = sleeve === 'W8-2' ? 119 : 60
+  const hardFlat = sleeve === 'W8-2' ? openingRunnerFullDeadline : openingGapExitMinute
   let exitFillMinute = null
   if (exitDecisionMinute !== null) {
     for (let m = exitDecisionMinute + 1; m <= Math.min(through, hardFlat); m++) {
@@ -214,7 +275,8 @@ const observeOpeningOrder = (
       }
     }
   }
-  if (through >= hardFlat && exitFillMinute === null) throw new RangeError('Unfilled opening liquidation at hard flat')
+  if (requireReferenceLiquidation && through >= hardFlat && exitFillMinute === null)
+    throw new RangeError('Unfilled opening liquidation at hard flat')
   return {
     candidate,
     entryFillMinute: entryMinute,
@@ -226,7 +288,12 @@ const observeOpeningOrder = (
   }
 }
 
-export const openingHourMomentum = (today: IntradayTape, prior: readonly IntradayTape[], through: number) => {
+export const openingHourMomentum = (
+  today: IntradayTape,
+  prior: readonly IntradayTape[],
+  through: number,
+  requireReferenceLiquidation = true,
+) => {
   const orders: NativeOrder[] = []
   const stocks = prior.length < 14 ? [] : screen(today, prior.slice(-14), through)
   const orb = stocks
@@ -251,13 +318,13 @@ export const openingHourMomentum = (today: IntradayTape, prior: readonly Intrada
         : Math.min(0.06, 0.0025 / Math.max(atr, Math.abs(stock.gap)))
       const candidate: OpeningCandidate = {
         session: today.session,
-        slot: (runner ? 10 : 22) + index,
+        slot: (runner ? openingRunnerSlotStart : openingGapSlotStart) + index,
         sleeve: runner ? 'W8-2' : 'W9-1',
         symbol,
         side: 'LONG',
         decisionMinute: b,
         entryMinute: b + 1,
-        exitByMinute: runner ? deadline : 60,
+        exitByMinute: runner ? deadline : openingGapExitMinute,
         sessionFlatMinute: today.minutes - 5,
         ...anchors(price, price - risk, price + reward),
         expectedCatchupBps: null,
@@ -272,7 +339,7 @@ export const openingHourMomentum = (today: IntradayTape, prior: readonly Intrada
         relativeVolume: rvol,
         leaders: runner ? benchmarks : ['QQQ'],
       }
-      orders.push(observeOpeningOrder(today, bars, candidate, through))
+      orders.push(observeOpeningOrder(today, bars, candidate, through, requireReferenceLiquidation))
     }
   }
   return { orders, orbWatch: orb.map((s) => s.symbol), gapWatch: gap.map((s) => s.symbol) }

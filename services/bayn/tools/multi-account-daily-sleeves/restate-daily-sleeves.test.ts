@@ -594,7 +594,7 @@ describe('versioned schedule bootstrap', () => {
     const incompatible = [
       Response.json({ ...bootstrapAcknowledgement, protocol: undefined }),
       new Response('not-json'),
-      Response.json({ ...bootstrapAcknowledgement, protocol: 'bayn.daily-sleeves-bootstrap.v0' }),
+      Response.json({ ...bootstrapAcknowledgement, protocol: 'bayn.daily-sleeves-bootstrap.v1' }),
       Response.json({ ...bootstrapAcknowledgement, scheduledFor: 'not-a-timestamp' }),
     ]
     let attempts = 0
@@ -605,11 +605,6 @@ describe('versioned schedule bootstrap', () => {
           const old = incompatible[attempts++]
           if (old !== undefined) return old
           const acknowledgement = await handlers.ensureScheduled(ctx as unknown as restate.ObjectContext)
-          expect(sends).toEqual([
-            expect.objectContaining({ method: 'runScheduled' }),
-            expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-canary' }),
-            expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-core' }),
-          ])
           return Response.json(acknowledgement)
         }).pipe(Effect.forkChild({ startImmediately: true }))
         for (const _response of incompatible) yield* TestClock.adjust('5 seconds')
@@ -617,6 +612,12 @@ describe('versioned schedule bootstrap', () => {
         // @effect-diagnostics-next-line strictEffectProvide:off -- test entry point owns the virtual retry clock
       }).pipe(Effect.provide(TestClock.layer())),
     )
+    expect(sends).toEqual([
+      expect.objectContaining({ method: 'runScheduled' }),
+      expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-canary' }),
+      expect.objectContaining({ method: 'ensurePaperObservations', key: 'macro-core' }),
+      expect.objectContaining({ service: 'BaynIntradayShadow', method: 'ensureScheduled', key: 'iex', parameter: {} }),
+    ])
     expect(attempts).toBe(5)
   })
 

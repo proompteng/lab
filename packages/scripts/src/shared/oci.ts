@@ -47,8 +47,13 @@ export type PublishOciKargoTagResult = {
 }
 
 type SpawnSync = typeof Bun.spawnSync
+type SleepSync = typeof Bun.sleepSync
 
 let spawnSyncImpl: SpawnSync = Bun.spawnSync
+let sleepSyncImpl: SleepSync = Bun.sleepSync
+
+const labRegistryPrefix = 'registry.ide-newton.ts.net/lab/'
+const writeFreezeDelaysMs = [15_000, 30_000, 45_000, 60_000, 60_000, 60_000, 60_000] as const
 
 const readProcessOutput = (value: unknown): string => {
   if (value instanceof Uint8Array) {
@@ -64,18 +69,40 @@ const readProcessOutput = (value: unknown): string => {
   }
 }
 
-const runRequired = (command: string, args: string[]): string => {
+const isLabRegistryWriteFreeze = (command: string, output: string): boolean =>
+  output.includes('<html><body><h1>405 Method Not Allowed</h1>') &&
+  (command === 'regctl'
+    ? /failed to put manifest registry\.ide-newton\.ts\.net\/lab\//i.test(output) &&
+      /Method Not Allowed \[http 405\]/i.test(output)
+    : command === 'crane' &&
+      /(?:POST|PUT|PATCH) https?:\/\/registry\.ide-newton\.ts\.net\/v2\/lab\/[^\n]*unexpected status code 405 Method Not Allowed:/i.test(
+        output,
+      ))
+
+const runRequired = (command: string, args: string[], retryLabWriteImage?: string): string => {
   ensureCli(command)
-  const result = spawnSyncImpl([command, ...args], { cwd: repoRoot })
-  const stdout = readProcessOutput(result.stdout).trim()
-  const stderr = readProcessOutput(result.stderr).trim()
-
-  if (result.exitCode !== 0) {
-    const output = [stdout, stderr].filter(Boolean).join('\n')
-    throw new Error(`${command} ${args.join(' ')} failed${output ? `:\n${output}` : ''}`)
+  const maxAttempts = retryLabWriteImage?.startsWith(labRegistryPrefix) ? writeFreezeDelaysMs.length + 1 : 1
+  for (let attempt = 1; ; attempt += 1) {
+    const result = spawnSyncImpl([command, ...args], { cwd: repoRoot })
+    const stdout = readProcessOutput(result.stdout).trim()
+    if (result.exitCode === 0) {
+      return stdout
+    }
+    const output = [stdout, readProcessOutput(result.stderr).trim()].filter(Boolean).join('\n')
+    const delayMs = writeFreezeDelaysMs[attempt - 1]
+    if (
+      attempt >= maxAttempts ||
+      delayMs === undefined ||
+      result.exitCode !== 1 ||
+      !isLabRegistryWriteFreeze(command, output)
+    ) {
+      throw new Error(`${command} ${args.join(' ')} failed${output ? `:\n${output}` : ''}`)
+    }
+    console.error(
+      `Lab registry write gate active (HTTP 405) during ${command} ${args[0] ?? 'write'} on ${retryLabWriteImage} (attempt ${attempt}/${maxAttempts}); retrying in ${delayMs / 1000}s.`,
+    )
+    sleepSyncImpl(delayMs)
   }
-
-  return stdout
 }
 
 const runOptional = (command: string, args: string[]): string | undefined => {
@@ -189,7 +216,7 @@ const publishImmutableKargoTag = (image: string, reference: string, digest: stri
     )
   }
   if (!existingDigest) {
-    runRequired('crane', ['tag', reference, kargoTag])
+    runRequired('crane', ['tag', reference, kargoTag], image)
   }
   const observedKargoDigest = probeDigest(kargoReference)
   if (!observedKargoDigest) {
@@ -337,7 +364,7 @@ export const createOciIndex = (options: CreateOciIndexOptions): CreateOciIndexRe
   for (const [key, value] of annotations) {
     args.push('--annotation', `${key}=${value}`)
   }
-  runRequired('regctl', args)
+  runRequired('regctl', args, options.image)
 
   if (annotations.length > 0) {
     const manifest = JSON.parse(runRequired('crane', ['manifest', reference])) as {
@@ -351,7 +378,7 @@ export const createOciIndex = (options: CreateOciIndexOptions): CreateOciIndexRe
   }
 
   if (options.latest) {
-    runRequired('crane', ['tag', reference, 'latest'])
+    runRequired('crane', ['tag', reference, 'latest'], options.image)
   }
 
   const digest = runRequired('crane', ['digest', reference])
@@ -611,5 +638,8 @@ export const __private = {
   resolveDigestReference,
   setSpawnSync: (impl: SpawnSync = Bun.spawnSync) => {
     spawnSyncImpl = impl
+  },
+  setSleepSync: (impl: SleepSync = Bun.sleepSync) => {
+    sleepSyncImpl = impl
   },
 }

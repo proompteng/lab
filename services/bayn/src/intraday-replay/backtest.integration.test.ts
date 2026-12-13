@@ -17,7 +17,6 @@ import { currentEquityMarketProfile as equityMarketProfile } from '../jev/market
 
 import { expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { gzipSync } from 'node:zlib'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Clock, Effect, FileSystem, Layer, Redacted, Result, Schema, Stream } from 'effect'
@@ -75,6 +74,11 @@ import { readEquityExecutionTape, EquityExecutionTapeReferenceSchema } from './e
 import { equityExecutionTapeFixture } from './equity-execution-tape.test-support'
 
 const durableTest = baynTestPostgresUrl === undefined || baynTestTigerBeetleAddress === undefined ? test.skip : test
+let cachedAlphaFixture: ReturnType<typeof alphaTradeReplayFixture> | undefined
+let cachedPreparedAlphaFixture: ReturnType<typeof preparedReplayAlphaBaselineFixture> | undefined
+let cachedMomentumFixture: ReturnType<typeof momentumTradeReplayFixture> | undefined
+let cachedRetainedFixture: ReturnType<typeof retainedReplayFixture> | undefined
+const compiledReplayCommandCache = new Map<string, Uint8Array>()
 
 durableTest(
   'measured cleanup consumes closing arrivals before valuing residual inventory',
@@ -278,10 +282,17 @@ durableTest.each([
       !/^127\.0\.0\.1:\d+$/.test(baynTestTigerBeetleAddress)
     )
       throw new Error('Backtest acceptance requires isolated local test databases')
-    const alphaFixture = boundary.startsWith('alpha-') ? alphaTradeReplayFixture() : null
-    const preparedFixture = boundary === 'alpha-prepared-trading' ? preparedReplayAlphaBaselineFixture() : null
+    const alphaFixture = boundary.startsWith('alpha-') ? (cachedAlphaFixture ??= alphaTradeReplayFixture()) : null
+    const preparedFixture =
+      boundary === 'alpha-prepared-trading'
+        ? (cachedPreparedAlphaFixture ??= preparedReplayAlphaBaselineFixture())
+        : null
     const trading = alphaFixture !== null || boundary === 'momentum-trading' || boundary === 'momentum-trading-sip'
-    const retained = alphaFixture ?? (trading ? momentumTradeReplayFixture() : retainedReplayFixture())
+    const retained =
+      alphaFixture ??
+      (trading
+        ? (cachedMomentumFixture ??= momentumTradeReplayFixture())
+        : (cachedRetainedFixture ??= retainedReplayFixture()))
     const market = alphaFixture === null ? equityMarketProfile : intradayAlphaEquityMarketProfile
     const openMs = Date.parse(
       trading
@@ -476,7 +487,7 @@ durableTest.each([
           prefix: '.backtest-cli-test-',
         })
         const path = `${directory}/arrivals.ndjson.gz`
-        yield* fs.writeFile(path, gzipSync(retained.body))
+        yield* fs.writeFile(path, retained.gzipped)
         const sql = yield* PgClient.PgClient
         yield* sql`DROP SCHEMA public CASCADE`
         yield* sql`CREATE SCHEMA public`
@@ -788,7 +799,13 @@ durableTest.each([
                 canonicalHashV1Result(Result.getOrThrow(loadActiveStrategyProtocol())),
               ),
             }
-            yield* writeCompiledReplayCommand(commandPath, undefined, alphaFixture === null ? undefined : activeBuild)
+            const bundleKey = alphaFixture === null ? 'default' : 'active'
+            const cachedBundle = compiledReplayCommandCache.get(bundleKey)
+            if (cachedBundle !== undefined) yield* fs.writeFile(commandPath, cachedBundle)
+            else {
+              yield* writeCompiledReplayCommand(commandPath, undefined, alphaFixture === null ? undefined : activeBuild)
+              compiledReplayCommandCache.set(bundleKey, yield* fs.readFile(commandPath))
+            }
           }
           const receipt = JSON.stringify(prepared.sourceReceipt.value)
           yield* fs.writeFileString(

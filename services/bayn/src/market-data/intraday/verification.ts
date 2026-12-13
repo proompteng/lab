@@ -65,7 +65,7 @@ const isIsoDate = Schema.is(IsoDateSchema)
 const isInstrumentSymbol = Schema.is(InstrumentSymbolSchema)
 const isIntradaySnapshotPurpose = Schema.is(Schema.Enum(IntradaySnapshotPurpose))
 const maximumNonNegativeInt32 = 2_147_483_647
-const maximumNonNegativeInt64 = 9_223_372_036_854_775_807n
+const maximumNonNegativeInt64Text = '9223372036854775807'
 
 const ReplayArchiveWatermarkSchema = Schema.Struct({
   sourceTopic: Schema.String,
@@ -148,8 +148,20 @@ const decodeReplaySnapshotEnvelope = Schema.decodeUnknownResult(ReplaySnapshotEn
 // are restricted to Kafka's ASCII name domain, so code-unit comparison is the
 // exact in-process equivalent and cannot vary with the host locale.
 const compareCanonicalText = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
+
+const isCanonicalUnsignedInt = (value: string): boolean => {
+  if (typeof value !== 'string') return false
+  const length = value.length
+  if (length === 0 || (length > 1 && value.charCodeAt(0) === 48)) return false
+  for (let index = 0; index < length; index++) {
+    const code = value.charCodeAt(index)
+    if (code < 48 || code > 57) return false
+  }
+  return true
+}
+
 const isCanonicalNonNegativeInt64 = (value: string): boolean =>
-  /^\d+$/.test(value) && String(BigInt(value)) === value && BigInt(value) <= maximumNonNegativeInt64
+  isCanonicalUnsignedInt(value) && (value.length < 19 || (value.length === 19 && value <= maximumNonNegativeInt64Text))
 
 const failure = (
   reason: IntradaySnapshotFailureReason,
@@ -443,17 +455,13 @@ export const verifyIntradaySnapshotQuery = (
     }),
   )
 
-const numberValue = (
-  value: string | number,
-  field: string,
-  positive: boolean,
-): Result.Result<number, IntradaySnapshotFailure> => {
+const parseNumericField = (value: string | number, positive: boolean): number => {
   const parsed = typeof value === 'number' ? value : numericStringPattern.test(value) ? Number(value) : Number.NaN
-  const valid = Number.isFinite(parsed) && (positive ? parsed > 0 : parsed >= 0)
-  return valid
-    ? Result.succeed(parsed)
-    : Result.fail(failure('rows', `intraday ${field} must be ${positive ? 'positive' : 'non-negative'} and finite`))
+  return Number.isFinite(parsed) && (positive ? parsed > 0 : parsed >= 0) ? parsed : Number.NaN
 }
+
+const invalidNumericField = (field: string, positive: boolean): IntradaySnapshotFailure =>
+  failure('rows', `intraday ${field} must be ${positive ? 'positive' : 'non-negative'} and finite`)
 
 const booleanValue = (value: 0 | 1 | '0' | '1'): boolean => value === 1 || value === '1'
 
@@ -545,54 +553,72 @@ export const verifyIntradaySnapshotRequest = (
     })
   })
 
-const recordIdentity = (
+const parseRowSourcePartition = (
   row: IntradayBarRow | IntradayQuoteRow | IntradayTradeRow,
-): Result.Result<IntradayRecordIdentity, IntradaySnapshotFailure> => {
+): number | IntradaySnapshotFailure => {
   const sourcePartition = typeof row.source_partition === 'number' ? row.source_partition : Number(row.source_partition)
   if (!Number.isSafeInteger(sourcePartition) || sourcePartition < 0 || sourcePartition > maximumNonNegativeInt32) {
-    return Result.fail(failure('lineage', 'intraday source partition must be a non-negative Kafka Int32'))
+    return failure('lineage', 'intraday source partition must be a non-negative Kafka Int32')
   }
   if (!isCanonicalNonNegativeInt64(row.source_offset)) {
-    return Result.fail(failure('lineage', 'intraday source offset must be a canonical Kafka Int64'))
+    return failure('lineage', 'intraday source offset must be a canonical Kafka Int64')
   }
-  return Result.succeed({
-    provider: row.provider,
-    universeId: row.universe_id,
-    universeSymbolHash: row.universe_symbol_hash,
-    feed: row.feed,
-    marketSession: row.market_session,
-    delayClass: row.delay_class,
-    symbol: row.symbol,
-    eventAt: row.event_at,
-    ingestedAt: row.ingested_at,
-    sourceTopic: row.source_topic,
-    sourcePartition,
-    sourceOffset: row.source_offset,
-    schemaVersion: 1,
-    ...(row.native_payload === undefined ? {} : { nativePayload: row.native_payload }),
-  })
+  return sourcePartition
 }
 
-export const normalizeBar = (row: IntradayBarRow): Result.Result<IntradayBar, IntradaySnapshotFailure> =>
-  Result.gen(function* () {
-    const identity = yield* recordIdentity(row)
-    const open = yield* numberValue(row.open, 'bar open', true)
-    const high = yield* numberValue(row.high, 'bar high', true)
-    const low = yield* numberValue(row.low, 'bar low', true)
-    const close = yield* numberValue(row.close, 'bar close', true)
-    const volume = yield* numberValue(row.volume, 'bar volume', false)
-    const vwap = row.vwap === null ? null : yield* numberValue(row.vwap, 'bar VWAP', true)
-    if (row.trade_count !== null && !isCanonicalNonNegativeInt64(row.trade_count)) {
-      return yield* Result.fail(failure('rows', 'intraday bar trade count must be a canonical non-negative Int64'))
-    }
-    if (high < Math.max(open, low, close) || low > Math.min(open, high, close)) {
-      return yield* Result.fail(failure('rows', 'intraday bar OHLC values are inconsistent'))
-    }
-    if (vwap !== null && (vwap < low || vwap > high)) {
-      return yield* Result.fail(failure('rows', 'intraday bar VWAP must remain within its low/high range'))
-    }
-    return Object.freeze({
-      ...identity,
+const normalizedIdentity = (
+  row: IntradayBarRow | IntradayQuoteRow | IntradayTradeRow,
+  sourcePartition: number,
+): IntradayRecordIdentity => ({
+  provider: row.provider,
+  universeId: row.universe_id,
+  universeSymbolHash: row.universe_symbol_hash,
+  feed: row.feed,
+  marketSession: row.market_session,
+  delayClass: row.delay_class,
+  symbol: row.symbol,
+  eventAt: row.event_at,
+  ingestedAt: row.ingested_at,
+  sourceTopic: row.source_topic,
+  sourcePartition,
+  sourceOffset: row.source_offset,
+  schemaVersion: 1,
+  ...(row.native_payload === undefined ? {} : { nativePayload: row.native_payload }),
+})
+
+export const normalizeBar = (row: IntradayBarRow): Result.Result<IntradayBar, IntradaySnapshotFailure> => {
+  const sourcePartition = parseRowSourcePartition(row)
+  if (typeof sourcePartition !== 'number') return Result.fail(sourcePartition)
+  const open = parseNumericField(row.open, true)
+  if (Number.isNaN(open)) return Result.fail(invalidNumericField('bar open', true))
+  const high = parseNumericField(row.high, true)
+  if (Number.isNaN(high)) return Result.fail(invalidNumericField('bar high', true))
+  const low = parseNumericField(row.low, true)
+  if (Number.isNaN(low)) return Result.fail(invalidNumericField('bar low', true))
+  const close = parseNumericField(row.close, true)
+  if (Number.isNaN(close)) return Result.fail(invalidNumericField('bar close', true))
+  const volume = parseNumericField(row.volume, false)
+  if (Number.isNaN(volume)) return Result.fail(invalidNumericField('bar volume', false))
+  let vwap: number | null
+  if (row.vwap === null) {
+    vwap = null
+  } else {
+    const parsedVwap = parseNumericField(row.vwap, true)
+    if (Number.isNaN(parsedVwap)) return Result.fail(invalidNumericField('bar VWAP', true))
+    vwap = parsedVwap
+  }
+  if (row.trade_count !== null && !isCanonicalNonNegativeInt64(row.trade_count)) {
+    return Result.fail(failure('rows', 'intraday bar trade count must be a canonical non-negative Int64'))
+  }
+  if (high < Math.max(open, low, close) || low > Math.min(open, high, close)) {
+    return Result.fail(failure('rows', 'intraday bar OHLC values are inconsistent'))
+  }
+  if (vwap !== null && (vwap < low || vwap > high)) {
+    return Result.fail(failure('rows', 'intraday bar VWAP must remain within its low/high range'))
+  }
+  return Result.succeed(
+    Object.freeze({
+      ...normalizedIdentity(row, sourcePartition),
       channel: row.channel,
       final: booleanValue(row.is_final),
       open,
@@ -602,30 +628,56 @@ export const normalizeBar = (row: IntradayBarRow): Result.Result<IntradayBar, In
       volume,
       vwap,
       tradeCount: row.trade_count,
-    })
-  })
+    }),
+  )
+}
 
-export const normalizeQuote = (row: IntradayQuoteRow): Result.Result<IntradayQuote, IntradaySnapshotFailure> =>
-  Result.gen(function* () {
-    const identity = yield* recordIdentity(row)
-    const bidPrice = yield* numberValue(row.bid_price, 'quote bid price', false)
-    const bidSize = yield* numberValue(row.bid_size, 'quote bid size', false)
-    const askPrice = yield* numberValue(row.ask_price, 'quote ask price', false)
-    const askSize = yield* numberValue(row.ask_size, 'quote ask size', false)
-    if (bidPrice > 0 && askPrice > 0 && bidPrice > askPrice)
-      return yield* Result.fail(failure('rows', 'intraday quote is crossed'))
-    return Object.freeze({ ...identity, bidPrice, bidSize, askPrice, askSize })
-  })
+export const normalizeQuote = (row: IntradayQuoteRow): Result.Result<IntradayQuote, IntradaySnapshotFailure> => {
+  const sourcePartition = parseRowSourcePartition(row)
+  if (typeof sourcePartition !== 'number') return Result.fail(sourcePartition)
+  const bidPrice = parseNumericField(row.bid_price, false)
+  if (Number.isNaN(bidPrice)) return Result.fail(invalidNumericField('quote bid price', false))
+  const bidSize = parseNumericField(row.bid_size, false)
+  if (Number.isNaN(bidSize)) return Result.fail(invalidNumericField('quote bid size', false))
+  const askPrice = parseNumericField(row.ask_price, false)
+  if (Number.isNaN(askPrice)) return Result.fail(invalidNumericField('quote ask price', false))
+  const askSize = parseNumericField(row.ask_size, false)
+  if (Number.isNaN(askSize)) return Result.fail(invalidNumericField('quote ask size', false))
+  if (bidPrice > 0 && askPrice > 0 && bidPrice > askPrice) {
+    return Result.fail(failure('rows', 'intraday quote is crossed'))
+  }
+  return Result.succeed(
+    Object.freeze({
+      ...normalizedIdentity(row, sourcePartition),
+      bidPrice,
+      bidSize,
+      askPrice,
+      askSize,
+    }),
+  )
+}
 
-export const normalizeTrade = (row: IntradayTradeRow): Result.Result<IntradayTrade, IntradaySnapshotFailure> =>
-  Result.gen(function* () {
-    const identity = yield* recordIdentity(row)
-    const price = yield* numberValue(row.price, 'trade price', true)
-    const size = yield* numberValue(row.size, 'trade size', true)
-    return Object.freeze({ ...identity, price, size })
-  })
+export const normalizeTrade = (row: IntradayTradeRow): Result.Result<IntradayTrade, IntradaySnapshotFailure> => {
+  const sourcePartition = parseRowSourcePartition(row)
+  if (typeof sourcePartition !== 'number') return Result.fail(sourcePartition)
+  const price = parseNumericField(row.price, true)
+  if (Number.isNaN(price)) return Result.fail(invalidNumericField('trade price', true))
+  const size = parseNumericField(row.size, true)
+  if (Number.isNaN(size)) return Result.fail(invalidNumericField('trade size', true))
+  return Result.succeed(
+    Object.freeze({
+      ...normalizedIdentity(row, sourcePartition),
+      price,
+      size,
+    }),
+  )
+}
 
 const compareOffsets = (left: string, right: string): number => {
+  if (isCanonicalUnsignedInt(left) && isCanonicalUnsignedInt(right)) {
+    if (left.length !== right.length) return left.length < right.length ? -1 : 1
+    return left < right ? -1 : left > right ? 1 : 0
+  }
   const leftOffset = BigInt(left)
   const rightOffset = BigInt(right)
   if (leftOffset < rightOffset) return -1

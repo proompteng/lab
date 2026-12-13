@@ -11,6 +11,7 @@ import { GitSourceRevisionSchema, Sha256Schema, UtcInstantSchema, strictParseOpt
 const key = 'observation'
 const previousKey = 'polling'
 const budgetKey = 'next-poll-not-before-ms'
+const activityEvidenceKey = 'activity-evidence'
 const recoveryDelayMs = 1_000
 const coalescingDelayMs = 100
 export const brokerSourceProjectionContract = 'bayn.broker-source-projection.v1'
@@ -37,7 +38,24 @@ const PreviousOwnerSchema = Schema.Struct({
   ...TickSchema.fields,
   lastSnapshotHash: Schema.optionalKey(Sha256Schema),
 })
-const ReceiptSchema = Schema.Struct({ eventId: Sha256Schema })
+const SourceEventReceiptSchema = Schema.Struct({
+  eventId: Sha256Schema,
+})
+const ReceiptSchema = Schema.Union([
+  SourceEventReceiptSchema,
+  Schema.Struct({
+    eventId: Sha256Schema,
+    activityEvidence: Sha256Schema,
+  }),
+  Schema.Struct({
+    eventId: Sha256Schema,
+    activityEvent: Schema.Literal(true),
+  }),
+])
+const ActivityEvidenceStateSchema = Schema.Struct({
+  snapshotHash: Sha256Schema,
+  activityEvidence: Sha256Schema,
+})
 export const BrokerObservationOwnerStateSchema = Schema.Struct({
   ...TickSchema.fields,
   captureScheduled: Schema.Boolean,
@@ -50,7 +68,12 @@ type State = typeof BrokerObservationOwnerStateSchema.Type
 type Tick = typeof TickSchema.Type
 
 export type BrokerObservationPoll = (
-  | { readonly _tag: 'Published'; readonly snapshotHash: string; readonly observedAt: string }
+  | {
+      readonly _tag: 'Published'
+      readonly snapshotHash: string
+      readonly observedAt: string
+      readonly activityEvidence?: string
+    }
   | { readonly _tag: 'Invalidated' }
   | { readonly _tag: 'QuotaWait' }
   | {
@@ -58,6 +81,11 @@ export type BrokerObservationPoll = (
       readonly captureNotStarted?: { readonly reason: 'ExpiredUnusedTicket'; readonly expiredByMs: number }
     }
 ) & { readonly nextPollNotBeforeMs: number }
+
+export interface ProtectionReleaseProbeResult {
+  readonly proof?: ProtectionReleaseReference
+  readonly nextPollNotBeforeMs?: number
+}
 
 export interface BrokerObservationRuntime {
   readonly verifyNotification: (
@@ -70,6 +98,18 @@ export interface BrokerObservationRuntime {
     notification: BrokerNotification,
   ) => Promise<{ readonly covered: boolean }>
   readonly isNotificationCovered: (signal: AbortSignal, eventId: string) => Promise<boolean>
+  readonly isSourceNotificationCovered: (signal: AbortSignal, snapshotHash: string, eventId: string) => Promise<boolean>
+  readonly isActivityEventCovered?: (
+    signal: AbortSignal,
+    snapshotHash: string,
+    eventId: string,
+    activityEvidence: string,
+  ) => Promise<boolean>
+  readonly isActivityHeartbeatCovered: (
+    signal: AbortSignal,
+    snapshotHash: string,
+    activityEvidence: string,
+  ) => Promise<boolean>
   readonly project: (
     signal: AbortSignal,
     eventId: string,
@@ -80,7 +120,7 @@ export interface BrokerObservationRuntime {
     signal: AbortSignal,
     cycleId: string,
     claimId: string,
-  ) => Promise<ProtectionReleaseReference | undefined>
+  ) => Promise<ProtectionReleaseProbeResult | undefined>
   readonly poll: (
     signal: AbortSignal,
     reservation: { readonly captureId: string; readonly handoff?: boolean },
@@ -116,6 +156,12 @@ export const makeBaynBrokerObservations = (
   const read = async (ctx: restate.ObjectSharedContext): Promise<State | null> => {
     const stored = await ctx.get<unknown>(key)
     return stored === null ? null : decode(BrokerObservationOwnerStateSchema, stored)
+  }
+  const readActivityEvidence = async (
+    ctx: restate.ObjectSharedContext,
+  ): Promise<typeof ActivityEvidenceStateSchema.Type | null> => {
+    const stored = await ctx.get<unknown>(activityEvidenceKey)
+    return stored === null ? null : decode(ActivityEvidenceStateSchema, stored)
   }
   const matches = (state: State | null, request: typeof FreshnessSchema.Type): state is State =>
     state !== null &&
@@ -168,6 +214,17 @@ export const makeBaynBrokerObservations = (
       ...(poll._tag === 'Published' ? { lastSnapshotHash: poll.snapshotHash, lastObservedAt: poll.observedAt } : {}),
     }
     ctx.set(key, state)
+    if (poll._tag === 'Published' && poll.activityEvidence !== undefined) {
+      ctx.set(
+        activityEvidenceKey,
+        decode(ActivityEvidenceStateSchema, {
+          snapshotHash: poll.snapshotHash,
+          activityEvidence: poll.activityEvidence,
+        }),
+      )
+    } else {
+      ctx.clear(activityEvidenceKey)
+    }
     if (poll._tag === 'Published') {
       ctx.genericSend({
         service: executionServiceName('controller', config.servicePrefix),
@@ -255,6 +312,48 @@ export const makeBaynBrokerObservations = (
           )
             return
           const signal = ctx.request().attemptCompletedSignal
+          if (!current.captureScheduled && current.lastSnapshotHash !== undefined) {
+            const snapshotHash = current.lastSnapshotHash
+            if ('activityEvidence' in receipt) {
+              const coveredEvidence = await readActivityEvidence(ctx)
+              if (
+                coveredEvidence !== null &&
+                coveredEvidence.snapshotHash === snapshotHash &&
+                coveredEvidence.activityEvidence === receipt.activityEvidence
+              ) {
+                const activityEvidence = receipt.activityEvidence
+                const covered = await ctx.run(
+                  'verify broker observation covers activity heartbeat',
+                  () => runtime.isActivityHeartbeatCovered(signal, snapshotHash, activityEvidence),
+                  persistenceRunOptions,
+                )
+                if (covered) return
+              }
+            } else if ('activityEvent' in receipt) {
+              const coveredEvidence = await readActivityEvidence(ctx)
+              const checkActivityEventCovered = runtime.isActivityEventCovered
+              if (
+                checkActivityEventCovered !== undefined &&
+                coveredEvidence !== null &&
+                coveredEvidence.snapshotHash === snapshotHash
+              ) {
+                const activityEvidence = coveredEvidence.activityEvidence
+                const covered = await ctx.run(
+                  'verify broker observation covers activity event',
+                  () => checkActivityEventCovered(signal, snapshotHash, receipt.eventId, activityEvidence),
+                  persistenceRunOptions,
+                )
+                if (covered) return
+              }
+            } else {
+              const covered = await ctx.run(
+                'verify broker observation covers source notification',
+                () => runtime.isSourceNotificationCovered(signal, snapshotHash, receipt.eventId),
+                persistenceRunOptions,
+              )
+              if (covered) return
+            }
+          }
           await ctx.run(
             'invalidate broker observation after source event',
             () => runtime.invalidate(signal),
@@ -269,6 +368,7 @@ export const makeBaynBrokerObservations = (
             pendingNotificationId: receipt.eventId,
           }
           ctx.set(key, state)
+          ctx.clear(activityEvidenceKey)
           if (current.captureScheduled) return
           schedule(
             ctx,
@@ -293,7 +393,7 @@ export const makeBaynBrokerObservations = (
             () => runtime.invalidate(request.attemptCompletedSignal),
             persistenceRunOptions,
           )
-          const state: State = {
+          let state: State = {
             sourceRevision: current.sourceRevision,
             epoch: current.epoch,
             sequence: current.sequence + 1,
@@ -304,11 +404,12 @@ export const makeBaynBrokerObservations = (
               : { pendingNotificationId: current.pendingNotificationId }),
           }
           ctx.set(key, state)
+          ctx.clear(activityEvidenceKey)
           const cycleId = binding.cycleId
           if (cycleId !== undefined) {
-            let proof: ProtectionReleaseReference | null = null
+            let probe: ProtectionReleaseProbeResult | null = null
             try {
-              proof = await ctx.run(
+              probe = await ctx.run(
                 'read and record exact protective release',
                 async () =>
                   (await runtime.probeProtection(request.attemptCompletedSignal, cycleId, request.id)) ?? null,
@@ -317,7 +418,17 @@ export const makeBaynBrokerObservations = (
             } catch {
               ctx.console.warn('Protective release read failed before the next complete broker capture')
             }
-            if (proof !== null)
+            const nextPollNotBeforeMs = probe?.nextPollNotBeforeMs
+            if (
+              nextPollNotBeforeMs !== undefined &&
+              Number.isSafeInteger(nextPollNotBeforeMs) &&
+              nextPollNotBeforeMs > state.nextCaptureNotBeforeMs
+            ) {
+              state = { ...state, nextCaptureNotBeforeMs: nextPollNotBeforeMs }
+              ctx.set(key, state)
+            }
+            const proof = probe?.proof
+            if (proof !== undefined)
               ctx.genericSend({
                 service: executionServiceName('controller', config.servicePrefix),
                 method: 'wake',
@@ -361,6 +472,7 @@ export const makeBaynBrokerObservations = (
               { maxRetryAttempts: 0 },
             )
             ctx.clear(budgetKey)
+            ctx.clear(activityEvidenceKey)
           }
           const binding: Tick = {
             sourceRevision: config.sourceRevision,
@@ -395,6 +507,7 @@ export const makeBaynBrokerObservations = (
           if (!matches(current, request) || current.captureScheduled) return
           const state: State = { ...current, sequence: current.sequence + 1, captureScheduled: true }
           ctx.set(key, state)
+          ctx.clear(activityEvidenceKey)
           schedule(ctx, 'capture', state, Math.max(await ctx.date.now(), state.nextCaptureNotBeforeMs))
         },
       ),
@@ -437,7 +550,7 @@ export const makeBaynBrokerSourceProjector = (
         { ingressPrivate: true, idempotencyRetention: { days: 7 } },
         async (ctx: restate.ObjectContext, candidate: unknown) => {
           verifyKey(ctx)
-          const receipt = decode(ReceiptSchema, candidate)
+          const receipt = decode(SourceEventReceiptSchema, candidate)
           const signal = ctx.request().attemptCompletedSignal
           let projection = await ctx.run(
             'project durable broker source event',

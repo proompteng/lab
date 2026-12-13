@@ -298,8 +298,8 @@ let
   };
 
   depsHash = {
-    x86_64-linux = "sha256-MEqPQ4y+d6bR1yyjLzMEdaMs1H5sVx+gkmrZ3J82v3g=";
-    aarch64-linux = "sha256-7HG4VP/rO4TgaxtDqO64Ip9BSdYvBeYiM6xZzwjL88c=";
+    x86_64-linux = "sha256-Jat2pjadiRJouGDqiILhGApJIcs5HLqpRqqu0840+IU=";
+    aarch64-linux = "sha256-SoQ2TEctR4yop5hc9gHBe7j8vp+tNhKNeA4KIfoFfCc=";
   };
 
   installFilters = [
@@ -574,6 +574,7 @@ let
     pkgs.git
     pkgs.jq
     pkgs.openssh
+    pkgs.tini
     runnerUv
     runnerPython
   ];
@@ -664,6 +665,9 @@ let
 
     cat > "$out/usr/local/bin/agent-runner" <<'EOF'
     #!${pkgs.bash}/bin/bash
+    if [ "$$" -eq 1 ]; then
+      exec ${pkgs.tini}/bin/tini -- ${bun}/bin/bun /app/services/agents/scripts/codex/agent-runner.js "$@"
+    fi
     exec ${bun}/bin/bun /app/services/agents/scripts/codex/agent-runner.js "$@"
     EOF
     cat > "$out/usr/local/bin/agents-fake-codex-app-server" <<'EOF'
@@ -704,6 +708,9 @@ let
       "$out/app/services/agents/scripts/codex/colab-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/linear-mcp-bridge.js" \
       "$out/app/services/agents/scripts/codex/fake-app-server.js"
+
+    ${pkgs.bash}/bin/bash -n "$out/usr/local/bin/agent-runner"
+    ${pkgs.tini}/bin/tini --version >/dev/null
 
     fake_server="$TMPDIR/agents-fake-codex-app-server"
     cat > "$fake_server" <<EOF

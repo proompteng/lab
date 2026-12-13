@@ -47,6 +47,9 @@ import {
   type VerifiedWindowResult,
 } from '@/tools/multi-account-daily-sleeves/restate-daily-sleeves'
 import { planMacroV3RebalanceRun, submitMacroV3Order } from '@/tools/multi-account-daily-sleeves/runner'
+import { shadowBars, shadowCloses, shadowCalendar } from './intraday-shadow/market'
+import { shadowAuditQuotes, shadowQuotes } from './intraday-shadow/quotes'
+import { makeIntradayShadow } from './intraday-shadow/runtime'
 import { runScorecard } from '@/tools/reports/scorecard/runner'
 
 export class DailySleevesServerError extends Data.TaggedError('DailySleevesServerError')<{
@@ -424,8 +427,26 @@ export const dailySleevesServerProgram = Effect.gen(function* () {
     macroCanaryAccountId: config.macroCanaryAccountId,
   })
   const dailySleeves = makeBaynDailySleeves(runtime, telemetry.hooks)
+  const readBudget = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.timeout(12_000)])
+  const shadow = makeIntradayShadow(
+    {
+      revision: config.sourceRevision,
+      calendar: (start, end, signal) => runWithLayer(shadowCalendar(start, end), readBudget(signal)),
+      closes: (start, end, signal) => runWithLayer(shadowCloses(start, end), readBudget(signal)),
+      bars: (day, after, through, signal) => {
+        const read = shadowBars(day, after, through)
+        // Historical warmup can request two panels per day. Keep it below the shared read limit.
+        return runWithLayer(through === day.minutes - 1 ? read.pipe(Effect.delay(750)) : read, readBudget(signal))
+      },
+      audit: (symbols, after, through, signal) =>
+        runWithLayer(shadowAuditQuotes(symbols, after, through), readBudget(signal)),
+      quotes: (symbols, after, through, signal) =>
+        runWithLayer(shadowQuotes(symbols, after, through), readBudget(signal)),
+    },
+    telemetry.hooks,
+  )
   yield* acquireRestateHttp2Server(
-    createServer(restate.createEndpointHandler({ services: [dailySleeves], identityKeys: [...identityKeys] })),
+    createServer(restate.createEndpointHandler({ services: [dailySleeves, shadow], identityKeys: [...identityKeys] })),
     config.port,
   )
   yield* bootstrapSchedule(config.ingressOrigin)

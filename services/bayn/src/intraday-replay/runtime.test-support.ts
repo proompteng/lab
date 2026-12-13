@@ -40,7 +40,7 @@ import { CandidateObservationStoreLive } from '../db/candidate-observation-postg
 import { makeSimulatedExecutionClock } from './clock'
 import type { RuntimeConfig } from '../config/model'
 import { randomUUID } from 'node:crypto'
-import { expect, test } from 'bun:test'
+import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
 import { Cause, Clock, Context, Deferred, Effect, Exit, Layer, Option, Redacted, Ref, Result, Schema } from 'effect'
@@ -86,6 +86,7 @@ import { postgresMigrations } from '../db/postgres-migrations'
 import { Journal, JournalLive } from '../ledger'
 import { canonicalHashV1Result } from '../hash'
 import { baynTestPostgresUrl, baynTestTigerBeetleAddress } from '../test-environment.test-support'
+import { prepareClonedPostgres, type PostgresTestTemplate } from '../testing/postgres-template.test-support'
 import { config as baseConfig, fixtureProtocol, fixtureRuntime } from '../testing/runtime-fixtures'
 import { makeJevStrategyRuntime } from '../strategy'
 import { makeEntryAblationRuntime, makeIntradayAlphaRuntime, makeRepeatedMomentumRuntime } from './strategy'
@@ -201,11 +202,35 @@ type RuntimeScenario = keyof typeof runtimeScenarios
 const registerRuntimeScenarios =
   (
     cases: typeof runtimeScenarios,
-    run: (scenario: { scenario: RuntimeScenario }) => Promise<void>,
+    run: (scenario: { scenario: RuntimeScenario }, postgresUrl: string) => Promise<void>,
     timeoutMs: number,
   ) =>
-  (worker: 1 | 2) =>
-    durableTest.each(
+  (worker: 1 | 2) => {
+    let template: PostgresTestTemplate | undefined
+    if (baynTestPostgresUrl !== undefined && baynTestTigerBeetleAddress !== undefined) {
+      const basePostgresUrl = baynTestPostgresUrl
+      beforeAll(async () => {
+        template = await prepareClonedPostgres(basePostgresUrl, async (templateUrl) => {
+          await Effect.runPromise(
+            Effect.scoped(
+              postgresMigrations.pipe(
+                Effect.provide(
+                  PostgresClientLive({
+                    operationTimeoutMs: 30_000,
+                    postgres: { url: Redacted.make(templateUrl), tls: false, caPath: '/unused' },
+                  }),
+                ),
+                Effect.provide(NodeServices.layer),
+              ),
+            ),
+          )
+        })
+      }, 60_000)
+      afterAll(async () => {
+        await template?.dispose()
+      }, 30_000)
+    }
+    return durableTest.each(
       (Object.keys(cases) as RuntimeScenario[])
         .filter((scenario) => cases[scenario] === worker)
         .map((scenario) => ({
@@ -214,11 +239,24 @@ const registerRuntimeScenarios =
             ? 'PostgreSQL untouched intent recovery'
             : 'native Jev production cycle and durable accounting',
         })),
-    )('$label: $scenario', run, timeoutMs)
+    )(
+      '$label: $scenario',
+      async (item) => {
+        if (template === undefined) throw new Error('Missing replay test database template')
+        const cloned = await template.clone()
+        try {
+          await run(item, cloned.url)
+        } finally {
+          await cloned.dispose()
+        }
+      },
+      timeoutMs,
+    )
+  }
 
 export const testReplayRuntime = registerRuntimeScenarios(
   runtimeScenarios,
-  async ({ scenario: mode }) => {
+  async ({ scenario: mode }, postgresUrl) => {
     const protectionCaptureExpiry = mode === 'partial-exit-reentry-protection-capture-expiry'
     const protectionCaptureRace = mode === 'partial-exit-reentry-protection-capture-race' || protectionCaptureExpiry
     const useProtectionProof = mode === 'partial-exit-reentry-protection-proof' || protectionCaptureRace
@@ -248,7 +286,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
     const latencyStress = scenario.startsWith('latency-stress-')
     if (baynTestPostgresUrl === undefined || baynTestTigerBeetleAddress === undefined)
       throw new Error('Missing replay test databases')
-    const url = new URL(baynTestPostgresUrl)
+    const url = new URL(postgresUrl)
     if (
       !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
       !url.pathname.endsWith('_test') ||
@@ -498,7 +536,7 @@ export const testReplayRuntime = registerRuntimeScenarios(
         brokerAccess: BrokerAccess.ReadOnly,
         capitalAuthority: noCapitalAuthority,
       },
-      postgres: { url: Redacted.make(baynTestPostgresUrl), tls: false, caPath: '/unused' },
+      postgres: { url: Redacted.make(postgresUrl), tls: false, caPath: '/unused' },
       tigerBeetle: {
         clusterId: 20912n,
         ledger: 70912,
@@ -573,9 +611,6 @@ export const testReplayRuntime = registerRuntimeScenarios(
           expect(measuredCalls.filter((call) => call.stage === 'JEV')).toHaveLength(eligibleEntrySymbols.length)
           expect(measuredCalls).toHaveLength(2 * eligibleEntrySymbols.length)
         })
-        yield* sql`DROP SCHEMA public CASCADE`
-        yield* sql`CREATE SCHEMA public`
-        yield* postgresMigrations
         const providerClock = yield* TestClock.make()
         const clock = yield* makeSimulatedExecutionClock(runId, source.sourceManifestHash, providerClock)
         let cursor: HistoricalMarketCursor = {

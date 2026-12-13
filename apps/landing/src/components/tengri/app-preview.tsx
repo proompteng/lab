@@ -141,6 +141,7 @@ function Toolbar({ children }: { children: ReactNode }) {
 function Control({
   icon: Icon,
   label,
+  caption,
   hint = label,
   pressed,
   disabled,
@@ -149,6 +150,7 @@ function Control({
 }: {
   icon: LucideIcon
   label: string
+  caption?: string
   hint?: string
   pressed?: boolean
   disabled?: boolean
@@ -168,11 +170,14 @@ function Control({
       onClick={onClick}
     >
       <Icon aria-hidden />
+      {caption && <span aria-hidden>{caption}</span>}
     </TooltipTrigger>
   )
 }
 
 function AddressForm({
+  port,
+  choices,
   value,
   onBrowse,
   onSubmit,
@@ -180,6 +185,8 @@ function AddressForm({
   ready,
   onReload,
 }: {
+  port: number
+  choices: AppPreviewTarget[]
   value: string
   onSubmit: (target: AppPreviewTarget) => void
   inputRef: RefObject<HTMLInputElement | null>
@@ -213,10 +220,35 @@ function AddressForm({
         else onSubmit(destination.target)
       }}
     >
-      <span
-        aria-hidden
-        className={cn('ml-3 size-1.5 shrink-0 rounded-full', ready ? 'bg-emerald-400' : 'bg-zinc-500')}
-      />
+      {choices.length > 1 ? (
+        <label title="Switch app" className={cn(styles.control, styles.switcher)}>
+          <ChevronDown aria-hidden />
+          <select
+            aria-label="Switch app"
+            className="absolute inset-0 w-full cursor-pointer opacity-0"
+            value={port}
+            onChange={(event) => {
+              const app = choices.find((entry) => entry.port === Number(event.target.value))
+              reset()
+              if (app) onSubmit(app)
+            }}
+          >
+            {choices.map((app) => (
+              <option key={app.port} value={app.port}>
+                localhost:{app.port}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : (
+        <span
+          aria-hidden
+          className={cn(
+            'ml-3 size-1.5 shrink-0 rounded-full',
+            draft !== null ? 'bg-blue-400' : ready ? 'bg-emerald-400' : 'bg-zinc-500',
+          )}
+        />
+      )}
       <input
         ref={inputRef}
         type="text"
@@ -252,6 +284,7 @@ function AddressForm({
           type="submit"
           onMouseDown={(event) => event.preventDefault()}
           className={styles.control}
+          data-selected="true"
           aria-label="Open app"
         >
           <ArrowRight aria-hidden />
@@ -318,12 +351,15 @@ export function AppPreview({
 }: PreviewProps) {
   const frame = useRef<HTMLIFrameElement>(null)
   const [windowId] = useState(() => crypto.randomUUID())
+  // A new address gets its own keyed pane. Preparing a build for the
+  // current app must leave its in-page state and lease intact.
+  const [initial] = useState(target)
   const preview = useDesktopPreview({
     action: 'preview-session',
     agentId,
     frame,
     previewGatewayOrigin,
-    target,
+    target: initial,
     windowId,
   })
   const { session, connectionGeneration } = preview
@@ -331,10 +367,16 @@ export function AppPreview({
   const [device, setDevice] = useState<Device | null>(null)
   const [inspect, setInspect] = useState('')
   const [commenting, setCommenting] = useState(false)
+  const [missingAsset, setMissingAsset] = useState(false)
   const [phase, setPhase] = useState<'loading' | 'ready' | 'unavailable' | 'timeout'>('loading')
   const [history, setHistory] = useState({ back: false, forward: false })
   const [navigation, setNavigation] = useState<{ id: number; destination: string } | null>(null)
   const ready = phase === 'ready' && !preview.error
+
+  const { remember } = discovery
+  useEffect(() => {
+    if (ready) remember(target)
+  }, [ready, remember, target])
 
   const saved = isSavedPreview(current.path)
   const [recheck, setRecheck] = useState(0)
@@ -355,11 +397,28 @@ export function AppPreview({
     }
   })
   useEffect(() => {
-    if (!visible || !(saved ? recheck > 0 : phase === 'unavailable' || phase === 'timeout')) return
+    if (!visible || !(saved ? recheck > 0 : phase === 'unavailable')) return
     const controller = new AbortController()
     void restore(controller.signal)
     return () => controller.abort()
   }, [visible, phase, saved, recheck])
+
+  // A dev server can be briefly unavailable during a rebuild. Retry only
+  // when the gateway confirms that the app is offline, never on slow loads.
+  const retries = useRef(0)
+  const retryApp = useEffectEvent(() => navigate(current))
+  useEffect(() => {
+    if (phase === 'ready') retries.current = 0
+    if (!visible || saved || preview.error || phase !== 'unavailable' || retries.current >= 3) return
+    const timer = window.setTimeout(
+      () => {
+        retries.current++
+        retryApp()
+      },
+      1_500 * 2 ** retries.current,
+    )
+    return () => window.clearTimeout(timer)
+  }, [visible, phase, saved, preview.error])
 
   function traverse(step: -1 | 1) {
     if (!session || !ready) return
@@ -387,6 +446,7 @@ export function AppPreview({
   }, [connectionGeneration])
   useLayoutEffect(() => {
     setPhase('loading')
+    setMissingAsset(false)
     setInspect('')
     setCommenting(false)
   }, [session, navigation])
@@ -439,6 +499,8 @@ export function AppPreview({
       return
     if (msg.type === 'unavailable') {
       setPhase('unavailable')
+    } else if (msg.type === 'missing-asset') {
+      setMissingAsset(true)
     } else if (msg.type === 'navigation' && 'url' in msg && typeof msg.url === 'string') {
       const url = URL.parse(msg.url)
       if (!url || url.origin !== session.previewOrigin || url.username || url.password) return
@@ -450,7 +512,10 @@ export function AppPreview({
         forward: 'canGoForward' in msg && msg.canGoForward === true,
       })
       setCurrent(next)
-      if ('mode' in msg && msg.mode === 'load') setInspect('')
+      if ('mode' in msg && msg.mode === 'load') {
+        setInspect('')
+        setMissingAsset('missingAsset' in msg && msg.missingAsset === true)
+      }
     } else if (!visible || !ready) return
     else if (msg.type === 'focus') onFocus()
     else if (msg.type === 'activity') {
@@ -480,9 +545,11 @@ export function AppPreview({
 
   const error =
     preview.error ||
-    (phase === 'timeout' || phase === 'unavailable'
-      ? `Check that the app is running on port ${target.port}, then try again.`
-      : '')
+    (phase === 'timeout'
+      ? `Waiting for the page on port ${target.port} to respond.`
+      : phase === 'unavailable'
+        ? `Check that the app is running on port ${target.port}, then try again.`
+        : '')
   const src = session && (navigation ? session.previewOrigin + navigation.destination : session.launchUrl)
 
   return (
@@ -505,16 +572,22 @@ export function AppPreview({
           </div>
         )}
         <AddressForm
+          port={target.port}
+          choices={discovery.choices}
           inputRef={addressRef}
           value={appAddress(current)}
           ready={ready}
           onReload={() => navigate(current)}
           onBrowse={onBrowse}
-          onSubmit={navigate}
+          onSubmit={(next) => {
+            discovery.dismiss()
+            navigate(next)
+          }}
         />
         <Control
           icon={MessageSquarePlus}
           label="Comment on preview"
+          caption="Comment"
           className={styles.comment}
           disabled={!ready}
           pressed={commenting}
@@ -568,6 +641,26 @@ export function AppPreview({
           )}
         </Viewport>
         {preview.renewalFrame}
+        {missingAsset && ready && !commenting && !inspect && (
+          <div className="absolute inset-x-3 bottom-3 mx-auto flex w-fit max-w-[94%] items-center gap-2 rounded-xl border border-white/10 bg-zinc-900/95 py-1 pr-1 pl-3 text-copy-12 text-zinc-100 shadow-lg backdrop-blur">
+            <span role="status">Some app files didn’t load.</span>
+            <button
+              type="button"
+              className="rounded-lg px-2 py-2 text-label-12 text-blue-300 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-blue-400"
+              onClick={() => navigate(current)}
+            >
+              Reload
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss loading warning"
+              className="grid size-8 shrink-0 place-items-center rounded-lg text-zinc-300 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-blue-400"
+              onClick={() => setMissingAsset(false)}
+            >
+              <X aria-hidden className="size-4" />
+            </button>
+          </div>
+        )}
         {session && ready && commenting && (
           <PreviewComments
             frame={frame}
@@ -593,7 +686,9 @@ export function AppPreview({
             {error ? (
               <div className="flex max-w-xs flex-col items-center gap-2">
                 <Unplug aria-hidden className="mb-2 size-6" />
-                <h3 className="text-heading-16 text-zinc-100">Preview unavailable</h3>
+                <h3 className="text-heading-16 text-zinc-100">
+                  {phase === 'timeout' && !preview.error ? 'Still connecting' : 'Preview unavailable'}
+                </h3>
                 <p role="alert" className="max-w-full text-pretty wrap-anywhere">
                   {error}
                 </p>
@@ -601,6 +696,7 @@ export function AppPreview({
                   type="button"
                   className="mt-2 rounded-lg bg-white/10 px-3 py-2 text-label-14 text-zinc-200 hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-blue-400 motion-safe:active:scale-[.97]"
                   onClick={() => {
+                    retries.current = 0
                     if (phase === 'unavailable' && !preview.error) navigate(current)
                     else {
                       setPhase('loading')

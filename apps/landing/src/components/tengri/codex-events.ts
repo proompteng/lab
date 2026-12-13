@@ -52,6 +52,7 @@ export type CodexTranscriptItem = {
   questionRequest?: QuestionRequest
   imageGeneration?: CodexImageGeneration
   appPreview?: AppPreviewTarget
+  previewCommand?: true
 }
 
 export type CodexApprovalDecision = (typeof CODEX_APPROVAL_DECISION_ORDER)[number]
@@ -341,14 +342,40 @@ export function codexEventActivityTitle(event: TengriCodexEvent) {
 // A recognized launch is only a signal to check the fixed development
 // ports. Neither arguments nor command output are ever used as an address.
 export function codexEventStartsApp(event: TengriCodexEvent) {
-  if (event.kind !== 'tool-call' || event.method !== 'item/started' || !event.threadId || !event.itemId) return false
+  const completed = event.kind === 'tool-output' && event.method === 'item/completed'
+  if (
+    (!completed && (event.kind !== 'tool-call' || event.method !== 'item/started')) ||
+    !event.threadId ||
+    !event.itemId
+  )
+    return false
   const params = record(parseRawEvent(event.rawJson).params)
   const item = record(params.item)
   if (params.threadId !== event.threadId || item.id !== event.itemId || item.type !== 'commandExecution') return false
+  if (completed && (item.status !== 'completed' || item.exitCode !== 0)) return false
   const command = commandText(item.command).slice(0, 4096)
   return /(?:^|&&\s*|;\s*| -[lc]*c ['"])(?:[a-zA-Z_][\w]*=[\w./:-]+\s+)*(?:(?:npm|bun|yarn|pnpm)\s+(?:run\s+)?(?:--cwd\s+[\w./-]+\s+)?(?:dev(?::preview)?|preview|start)|(?:(?:npx|bunx)\s+)?(?:vite|next dev|astro dev))(?:\s|$|['"])/.test(
     command,
   )
+}
+
+// A successful guest command can request a fresh read of this thread's
+// pointer. The command line and its output never supply the destination.
+function previewCommand(item: Record<string, unknown>) {
+  if (item.type !== 'commandExecution' || item.status !== 'completed' || item.exitCode !== 0) return false
+  const command = commandText(item.command).trim()
+  return (
+    command.length <= 8192 &&
+    /^(?:(?:\/[\w./-]+\/)?(?:ba|z)?sh -[lc]*c ['"])?(?:\/[\w./-]+\/)?nanoagent preview [^;&|\r\n]+$/.test(command)
+  )
+}
+
+export function codexEventOpensApp(event: TengriCodexEvent) {
+  if (event.kind !== 'tool-output' || event.method !== 'item/completed' || !event.threadId || !event.itemId)
+    return false
+  const params = record(parseRawEvent(event.rawJson).params)
+  const item = record(params.item)
+  return params.threadId === event.threadId && item.id === event.itemId && previewCommand(item)
 }
 
 export function codexEventAppPreview(event: TengriCodexEvent) {
@@ -466,6 +493,14 @@ export function codexApprovalDecisions(event: TengriCodexEvent): CodexApprovalDe
 export function codexEventMatchesThread(event: TengriCodexEvent, threadId: string) {
   if (event.kind === 'approval') return Boolean(threadId) && event.threadId === threadId
   return !event.threadId || event.threadId === threadId
+}
+
+// Nanoagent parsed the notification before capping its desktop copy. A protocol
+// input overflow has no original method and still needs a visible warning.
+export function codexEventIsReplayOmission(event: TengriCodexEvent) {
+  if (event.kind !== 'warning' || event.method !== 'tengri/eventOmitted' || event.approvalId) return false
+  const params = record(parseRawEvent(event.rawJson).params)
+  return Boolean(string(params.originalMethod)) && typeof params.bytes === 'number' && params.bytes > 0
 }
 
 export function codexEventIsIndependentOfThreadSnapshot(event: TengriCodexEvent) {
@@ -685,6 +720,7 @@ export function codexTranscriptFromThread(
           if (activityTitle) transcriptItem.activityTitle = activityTitle
           const appPreview = appPreviewResult(item)
           if (appPreview) transcriptItem.appPreview = appPreview
+          if (previewCommand(item)) transcriptItem.previewCommand = true
           const imageGeneration = codexGeneratedImageState(item)
           if (imageGeneration) transcriptItem.imageGeneration = imageGeneration
           if (Object.hasOwn(itemEventSequences, transcriptItem.id)) {

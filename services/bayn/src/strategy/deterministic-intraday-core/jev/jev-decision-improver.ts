@@ -1,7 +1,7 @@
 import { Effect, Result } from 'effect'
 import { canonicalHashV1Result, sha256 } from '../../../hash'
 import type { NativeChartEvidence } from '../../../jev/chart-evidence'
-import { JevClient } from '../../../jev/client'
+import { JevClient, type JevInference } from '../../../jev/client'
 import {
   decodeJevResponse,
   JevContractError,
@@ -12,13 +12,9 @@ import {
   type JevResponse,
 } from '../../../jev/contract'
 import type { ScreenedCandidate } from '../allocator/entry-evidence'
+import { descriptions, intradayJevPolicy, questions } from './questions'
 
-const descriptions = {
-  'W81-01': 'core leader catch-up',
-  'W92-06': 'sector leader catch-up',
-  'W8-2': 'opening range breakout',
-  'W9-1': 'gap-up VWAP continuation',
-}
+const { labels, minMultiplierBps, maxMultiplierBps } = intradayJevPolicy
 
 const state = (c: ScreenedCandidate, hasChart: boolean) => {
   const direction = c.side === 'LONG' ? 1 : -1
@@ -47,68 +43,7 @@ const state = (c: ScreenedCandidate, hasChart: boolean) => {
   }
 }
 
-const questions = (label: string, chartRef?: string) => {
-  const focus = `For \`${label}\` only, `
-  return {
-    execution_structure_intact: {
-      type: 'noul',
-      instructions:
-        focus +
-        'does participation support the stated direction rather than a failed move or chaotic chop?' +
-        (chartRef === undefined ? '' : ' Completed price candles above volume, oldest first: ' + chartRef),
-      criteria: {
-        true: 'Orderly directional participation holds.',
-        false: 'A failed break or chaotic swings disrupt participation.',
-      },
-    },
-    setup_cleanliness: {
-      type: 'score',
-      instructions: focus + 'judge how cleanly the setup supports the direction.',
-      criteria: [
-        'Overlapping whipsaw',
-        'Messy structure',
-        'Mixed structure',
-        'Orderly structure',
-        'Crisp directional structure',
-      ],
-    },
-    momentum_conviction: {
-      type: 'score',
-      instructions: focus + 'judge directional follow-through and volume support.',
-      criteria: [
-        'Exhausted move',
-        'Fading push',
-        'Mixed participation',
-        'Steady follow-through',
-        'Sustained volume-backed follow-through',
-      ],
-    },
-    exhaustion_trap_risk: {
-      type: 'score',
-      instructions: focus + 'judge the risk of exhaustion or reversal.',
-      criteria: [
-        'Clean room to move',
-        'Little stretch',
-        'Unclear exhaustion',
-        'Stretched move',
-        'Blow-off reversal trap',
-      ],
-    },
-    intraday_regime: {
-      type: 'choice',
-      instructions: focus + 'select the best description of the current action.',
-      criteria: {
-        clean_trend_continuation: 'An established move continues in order.',
-        leader_catchup_break: 'A laggard breaks in the direction of a clear leader impulse.',
-        choppy_whipsaw: 'Participation is mixed and direction is unstable.',
-        exhaustion_reversal: 'An overextended move is failing or reversing.',
-      },
-    },
-  } satisfies JevRequest['questions']
-}
-
 const invalid = (message: string) => Result.fail(new JevContractError({ message }))
-const labels = ['a', 'b', 'c', 'd', 'e', 'f'] as const
 export type IntradayChart = Pick<NativeChartEvidence, 'image' | 'pngHash' | 'symbol' | 'windowEndAt'>
 
 export const prepareIntradayJevRequest = (candidates: readonly ScreenedCandidate[], chart?: IntradayChart) =>
@@ -165,7 +100,9 @@ export interface IntradayDecision {
 export const convictionMultiplierBps = (qualityBps: number) => {
   if (!Number.isInteger(qualityBps) || qualityBps < 0 || qualityBps > 10_000)
     throw new RangeError('Invalid Jev quality')
-  return qualityBps < 5_000 ? Math.max(5_000, 2 * qualityBps) : Math.min(12_500, 5_000 + qualityBps)
+  return qualityBps < 5_000
+    ? Math.max(minMultiplierBps, 2 * qualityBps)
+    : Math.min(maxMultiplierBps, 5_000 + qualityBps)
 }
 
 const judge = (
@@ -187,9 +124,9 @@ const judge = (
   )
     return invalid('Incomplete Jev candidate assessment')
   const toxic =
-    structure.noul <= 0.3 ||
-    (risk.score >= 3.2 && risk.confidence >= 0.7) ||
-    (regime.choice === 'exhaustion_reversal' && regime.confidence >= 0.75)
+    structure.noul <= intradayJevPolicy.structureVetoAtOrBelow ||
+    (risk.score >= intradayJevPolicy.trapVetoAtOrAbove && risk.confidence >= intradayJevPolicy.trapConfidence) ||
+    (regime.choice === 'exhaustion_reversal' && regime.confidence >= intradayJevPolicy.reversalConfidence)
   // Quantize each observation once. The five-way mean and piecewise tilt use integer basis points.
   const favorable = regime.probabilities['clean_trend_continuation']! + regime.probabilities['leader_catchup_break']!
   const sum =
@@ -218,19 +155,28 @@ export const applyJevDecisionImprovement = (batch: Batch, input: unknown) =>
     return decisions.sort((a, b) => b.compositePriority - a.compositePriority || a.candidate.slot - b.candidate.slot)
   })
 
-// Use Bayn's one budgeted dispatch. Never reinterpret malformed evidence as a provider outage.
-export const evaluateIntradayJev = (batch: Batch, budgetMs: number, fallback: UnavailablePolicy = 'neutral') =>
-  Effect.gen(function* () {
-    const client = yield* JevClient
-    const outcome = yield* Effect.result(client.evaluate(batch.request, budgetMs))
-    if (Result.isFailure(outcome)) {
-      const error = outcome.failure
-      if (
-        error.failure !== JevFailure.Timeout &&
-        error.failure !== JevFailure.Transport &&
-        !(error.failure === JevFailure.Status && (error.status === 429 || (error.status ?? 0) >= 500))
-      )
-        return yield* error
+export type IntradayJevReceipt =
+  | { readonly inference: JevInference; readonly unavailable: null }
+  | { readonly inference: null; readonly unavailable: JevFailure; readonly status: number | null }
+
+const mayUseFallback = (failure: JevFailure, status: number | null) =>
+  failure === JevFailure.Timeout ||
+  failure === JevFailure.Transport ||
+  (failure === JevFailure.Status && status !== null && (status === 429 || (status >= 500 && status < 600)))
+
+/** Live and retained batches have the same validation, veto and fallback boundary. */
+export const resolveIntradayJev = (
+  batch: Batch,
+  receipt: IntradayJevReceipt,
+  budgetMs: number,
+  fallback: UnavailablePolicy = 'neutral',
+) =>
+  Result.gen(function* () {
+    if (!Number.isInteger(budgetMs) || budgetMs < 1 || budgetMs > intradayJevPolicy.maxBudgetMs)
+      return yield* invalid('Invalid Jev dispatch budget')
+    const { inference } = receipt
+    if (inference === null) {
+      if (!mayUseFallback(receipt.unavailable, receipt.status)) return yield* invalid('Invalid Jev outage receipt')
       const decisions = batch.candidates.map(
         (candidate): IntradayDecision => ({
           candidate,
@@ -240,21 +186,36 @@ export const evaluateIntradayJev = (batch: Batch, budgetMs: number, fallback: Un
           compositePriority: candidate.deterministicEdgeBps * 10_000,
         }),
       )
-      return { decisions, inference: null, unavailable: error.failure }
+      return { decisions, ...receipt }
     }
-    const inference = outcome.success
     const digest = canonicalHashV1Result(inference.response)
     if (
       inference.requestHash !== batch.requestHash ||
       Result.isFailure(digest) ||
       digest.success !== inference.responseHash
     )
-      return yield* new JevContractError({ message: 'Jev inference is not bound to this batch' })
+      return yield* invalid('Jev inference is not bound to this batch')
     const cut = Date.parse(batch.candidates[0]!.cutAt)
     const start = Date.parse(inference.startedAt)
     const finish = Date.parse(inference.completedAt)
     if (!(start >= cut && finish >= start && finish < cut + 60_000 && finish - start < budgetMs))
-      return yield* new JevContractError({ message: 'Jev inference outside the entry decision window' })
-    const decisions = yield* Effect.fromResult(applyJevDecisionImprovement(batch, inference.response))
-    return { decisions, inference, unavailable: null }
+      return yield* invalid('Jev inference outside the entry decision window')
+    const decisions = yield* applyJevDecisionImprovement(batch, inference.response)
+    return { decisions, ...receipt }
+  })
+
+export const evaluateIntradayJev = (batch: Batch, budgetMs: number, fallback: UnavailablePolicy = 'neutral') =>
+  Effect.gen(function* () {
+    const client = yield* JevClient
+    const outcome = yield* Effect.result(client.evaluate(batch.request, budgetMs))
+    if (Result.isSuccess(outcome))
+      return yield* Effect.fromResult(
+        resolveIntradayJev(batch, { inference: outcome.success, unavailable: null }, budgetMs, fallback),
+      )
+    const { failure, status, requestHash } = outcome.failure
+    if ((requestHash !== undefined && requestHash !== batch.requestHash) || !mayUseFallback(failure, status ?? null))
+      return yield* outcome.failure
+    return yield* Effect.fromResult(
+      resolveIntradayJev(batch, { inference: null, unavailable: failure, status: status ?? null }, budgetMs, fallback),
+    )
   })

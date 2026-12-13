@@ -26,7 +26,13 @@ import { PowerSettingsForm } from './power-settings-form'
 import { PasskeyRegistration } from './passkey-registration'
 import { AccessPanel } from './access-panel'
 import { ConnectionsPanel } from './connections-panel'
-import { formatAgentDate, formatAgentResources, formatAgentUptime, shouldRefreshCodexAccount } from './settings-model'
+import {
+  nextIdleCheck,
+  formatAgentDate,
+  formatAgentResources,
+  formatAgentUptime,
+  shouldRefreshCodexAccount,
+} from './settings-model'
 
 type BusyAction = 'delete' | 'sign-out' | 'sleep' | null
 
@@ -179,6 +185,7 @@ export function SettingsApp({
           : 'Not connected'
   const lifecycleBlocked = lifecycleBusy || lifecycleDisabled || powerSaving
   const hydrated = now !== null
+  const idleCheck = nextIdleCheck(agent, now)
   const pane = settingsNavigation.find((item) => item.id === selectedSection) ?? settingsNavigation[0]
   const headingId = `${instanceId}-settings-heading`
 
@@ -190,7 +197,7 @@ export function SettingsApp({
       />
       <aside
         aria-label="Settings sidebar"
-        className="flex w-[218px] shrink-0 flex-col border-r border-black/25 bg-zinc-700/65 px-3 pt-[58px] pb-4 @max-[560px]/settings:hidden"
+        className="flex w-[218px] shrink-0 flex-col border-r border-black/25 bg-white/[0.055] px-3 pt-[58px] pb-4 @max-[560px]/settings:hidden"
       >
         <div className="relative mb-4">
           <Search aria-hidden="true" className="pointer-events-none absolute top-2 left-2 size-3.5 text-zinc-400" />
@@ -307,6 +314,10 @@ export function SettingsApp({
                   onChanged={onChanged}
                   onSavingChange={setPowerSaving}
                 />
+                <SettingsSection title="Activity">
+                  <SettingRow label="Last activity" value={formatAgentDate(agent.lastActivityAt, hydrated)} />
+                  {idleCheck && !powerSaving ? <SettingRow label="Next idle check" value={idleCheck} /> : null}
+                </SettingsSection>
                 <div className={groupClass + ' flex items-center justify-between gap-4 px-3 py-3'}>
                   <div>
                     <p>Sleep now</p>
@@ -426,7 +437,7 @@ export function SettingsApp({
   )
 }
 
-const groupClass = 'overflow-hidden rounded-[10px] border border-white/[0.07] bg-white/[0.045]'
+const groupClass = 'overflow-hidden rounded-[16px] border border-white/[0.075] bg-white/[0.05]'
 const secondaryButton =
   'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md border border-white/[0.08] bg-zinc-600/45 px-2.5 py-1 text-[12px] shadow-sm outline-none hover:bg-zinc-600/70 focus-visible:ring-2 focus-visible:ring-blue-400 disabled:opacity-45'
 

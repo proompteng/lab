@@ -81,6 +81,11 @@ describe('agent-runner spec', () => {
     expect(() => normalizeRunnerSpec({ provider: 'google', adapter: { type: 'agy-cli', agy: [] } })).toThrow(
       'agent-runner spec adapter config must be an object',
     )
+    for (const adcAuth of ['true', 'false', 1, 0, null]) {
+      expect(() => normalizeRunnerSpec({ provider: 'google', adapter: { type: 'agy-cli', agy: { adcAuth } } })).toThrow(
+        'agent-runner spec adapter.agy.adcAuth must be a boolean',
+      )
+    }
   })
 
   it('rejects providerSpec-only specs instead of silently falling back to exec', () => {

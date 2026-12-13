@@ -1,4 +1,4 @@
-export type AppPreviewTarget = { port: number; path: string; fragment: string; registration?: string }
+export type AppPreviewTarget = { port: number; path: string; fragment: string; registration?: string; navigate?: true }
 
 const reservedPorts = new Set([8080, 8443, 13337, 13338, 13339])
 
@@ -43,7 +43,7 @@ export function appPreviewResult(item: Record<string, unknown>): AppPreviewTarge
   if (
     item.type !== 'mcpToolCall' ||
     item.server !== 'tengri_preview' ||
-    item.tool !== 'show_app' ||
+    (item.tool !== 'show_app' && item.tool !== 'navigate_app') ||
     item.status !== 'completed' ||
     item.error
   )
@@ -69,8 +69,9 @@ export function appPreviewResult(item: Record<string, unknown>): AppPreviewTarge
   )
     return null
   const target = parseAppAddress(`${data.port}${data.path}`)
+  if (!target || target.path.startsWith('/.tengri-previews/')) return null
+  if (item.tool === 'navigate_app') target.navigate = true
   if (
-    target &&
     'registration' in data &&
     typeof data.registration === 'string' &&
     /^[a-f0-9]{64}-[1-9]\d{3,4}$/.test(data.registration) &&
