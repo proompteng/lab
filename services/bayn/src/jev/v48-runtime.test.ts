@@ -783,17 +783,16 @@ test('manageV48Positions prioritizes live stop breach and replacement lineage ov
     held: [{ ...held, protection: confirmedProtection }],
     expectedInventoryHash: v48InventoryHash({ held: [{ ...held, protection: confirmedProtection }], working: [] }),
   }
-  const duplicateReplacements = Result.getOrThrow(
-    prepareV48Cut(
-      { ...cut, book: confirmedBook },
-      shadowHistory(),
-      [command, { ...command, brokerOrderId: 'stop-2' }],
-      cut.source.observedAt,
+  expect(
+    Result.isFailure(
+      prepareV48Cut(
+        { ...cut, book: confirmedBook },
+        shadowHistory(),
+        [command, { ...command, brokerOrderId: 'stop-2' }],
+        cut.source.observedAt,
+      ),
     ),
-  )
-  expect(duplicateReplacements.document.management).toEqual([
-    { slot: held.slot, symbol: held.symbol, action: 'reconcile' },
-  ])
+  ).toBe(true)
 
   // W8-2 position touching +2R (reduce_half) while live bid breaches active BE30 stop must flatten, not reduce_half.
   const openCut = v48Cut(6, 9)
@@ -902,6 +901,19 @@ test('manageV48Positions prioritizes live stop breach and replacement lineage ov
       6,
       openCut.source.observedAt,
       prior,
+      true,
+    ),
+  ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reconcile' }])
+  expect(
+    manageV48Positions(
+      w82Book,
+      tape,
+      [w82Candidate],
+      healthyQuotes,
+      openMs,
+      6,
+      openCut.source.observedAt,
+      [prior[0]!, { ...prior[0]!, brokerOrderId: 'stop-2' }],
       true,
     ),
   ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reconcile' }])
