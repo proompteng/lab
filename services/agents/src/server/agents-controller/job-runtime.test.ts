@@ -23,6 +23,12 @@ import {
   WORKSPACE_UID,
 } from '~/server/durable-agent-run/launch'
 import { DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH, runWorkspaceClaimName } from '~/server/durable-agent-run/workspace'
+import {
+  AgentProviderStage,
+  PROVIDER_AUTH_RECEIPT_ANNOTATION,
+  ProviderAuthorizationError,
+  setProviderAuthorizerForTest,
+} from '~/server/provider-auth'
 import * as swarmResources from '~/swarm/resources'
 
 const captureJobManifests = () => {
@@ -1256,18 +1262,51 @@ describe('agents controller job-runtime module', () => {
     const provider = parseAllDocuments(manifests)
       .map((document) => document.toJS())
       .find(({ kind }) => kind === 'AgentProvider')
-    await submitJobRun(
-      kube as never,
-      { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
-      { metadata: { name: 'agy-ultra' }, spec: {} },
-      provider,
-      { text: 'Reply OK' },
-      null,
-      namespace,
-      'registry.example/agents-codex-runner:standard',
-      'job',
+    const authorize = vi.fn(async () => ({
+      allowed: true,
+      auditReceiptId: 'audit-launch-1',
+      revision: '1',
+      recoveryGeneration: 1,
+      grantId: 'grant-1',
+      leaseId: 'receipt-launch-1',
+      issuerHumanId: 'human-greg',
+      expiresAtUnixMs: Date.now() + 120_000,
+      reason: '',
+    }))
+    setProviderAuthorizerForTest({ authorize, revoke: vi.fn() })
+    try {
+      await submitJobRun(
+        kube as never,
+        { metadata: { name: 'personal-agy', uid: 'run-uid', namespace }, spec: {} },
+        { metadata: { name: 'agy-ultra' }, spec: {} },
+        provider,
+        { text: 'Reply OK' },
+        null,
+        namespace,
+        'registry.example/agents-codex-runner:standard',
+        'job',
+      )
+    } finally {
+      setProviderAuthorizerForTest(null)
+    }
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: AgentProviderStage.LAUNCH_RECHECK,
+        action: 'launch',
+        namespace,
+        runName: 'personal-agy',
+        runUid: 'run-uid',
+        agentRef: 'agy-ultra',
+        providerResourceId: 'agents/agy-ultra',
+        providerAccount: 'personal-google-ai',
+        model: 'gemini-4-neon',
+      }),
     )
-    const pod = readJobPodSpec(applied.find(({ kind }) => kind === 'Job'))
+    const job = applied.find(({ kind }) => kind === 'Job')
+    expect((job?.metadata as { annotations?: Record<string, string> } | undefined)?.annotations).toMatchObject({
+      [PROVIDER_AUTH_RECEIPT_ANNOTATION]: 'receipt-launch-1',
+    })
+    const pod = readJobPodSpec(job)
     const [runner] = pod.containers as {
       volumeMounts: { name: string; mountPath: string }[]
       env: { name: string }[]
@@ -1327,6 +1366,73 @@ describe('agents controller job-runtime module', () => {
     )
     const config = JSON.parse((inputs?.data as Record<string, string> | undefined)?.['input-0'] ?? '{}')
     expect(Object.keys(config.mcpServers).sort()).toEqual(['agents_memory', 'auto_ontology', 'colab'])
+  })
+
+  it('fails closed before creating ConfigMaps or Jobs when Ofz denies or cannot verify Ultra launch recheck', async () => {
+    const namespace = 'agents'
+    const manifests = readFileSync(
+      new URL('../../../../../argocd/applications/agents/agy-ultra-agent.yaml', import.meta.url),
+      'utf8',
+    )
+    const provider = parseAllDocuments(manifests)
+      .map((document) => document.toJS())
+      .find(({ kind }) => kind === 'AgentProvider')
+
+    const denied = captureJobManifests()
+    setProviderAuthorizerForTest({
+      authorize: vi.fn(async () => ({
+        allowed: false,
+        auditReceiptId: 'audit-denied-1',
+        revision: '1',
+        recoveryGeneration: 1,
+        grantId: '',
+        leaseId: '',
+        issuerHumanId: '',
+        expiresAtUnixMs: 0,
+        reason: 'grant revoked before launch',
+      })),
+      revoke: vi.fn(),
+    })
+    try {
+      await expect(
+        submitJobRun(
+          denied.kube as never,
+          { metadata: { name: 'revoked-ultra', uid: 'run-revoked', namespace }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          provider,
+          { text: 'Reply OK' },
+          null,
+          namespace,
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(ProviderAuthorizationError)
+      expect(denied.applied).toHaveLength(0)
+
+      const unavailable = captureJobManifests()
+      setProviderAuthorizerForTest({
+        authorize: vi.fn(async () => {
+          throw new ProviderAuthorizationError(503, 'Ofz unavailable', 'ProviderAuthUnavailable')
+        }),
+        revoke: vi.fn(),
+      })
+      await expect(
+        submitJobRun(
+          unavailable.kube as never,
+          { metadata: { name: 'outage-ultra', uid: 'run-outage', namespace }, spec: {} },
+          { metadata: { name: 'agy-ultra' }, spec: {} },
+          provider,
+          { text: 'Reply OK' },
+          null,
+          namespace,
+          'registry.example/agents-codex-runner:standard',
+          'job',
+        ),
+      ).rejects.toThrow(ProviderAuthorizationError)
+      expect(unavailable.applied).toHaveLength(0)
+    } finally {
+      setProviderAuthorizerForTest(null)
+    }
   })
 
   it('rejects attempts to mount the gateway ADC as a runner workload volume or environment', async () => {
