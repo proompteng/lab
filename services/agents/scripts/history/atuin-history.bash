@@ -18,7 +18,7 @@ _lab_history_select() {
   local picked
   picked=$(_lab_history_candidates "$1" | FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE=/dev/null \
     command fzf --read0 --delimiter=$'\t' --with-nth=2.. --scheme=history --no-multi --height=70% --layout=reverse \
-      --prompt='history > ' --header='author  exit  command    Enter to edit · Esc to cancel' --query="$READLINE_LINE") || return 0
+      --prompt='history > ' --header='Enter edits full commands · Summaries are read-only · Esc cancels' --query="$READLINE_LINE") || return 0
   if [[ $picked == *$'\t'*$'\t'*$'\t'* ]]; then
     READLINE_LINE=${picked#*$'\t'*$'\t'*$'\t'}
     READLINE_POINT=${#READLINE_LINE}

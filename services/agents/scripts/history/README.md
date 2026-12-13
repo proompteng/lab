@@ -87,7 +87,7 @@ codex mcp add lab_history_local -- "$HOME/.local/bin/lab-history" --tengri mcp
    reads `~/.profile`. When that file skips `~/.bashrc`, initialize Atuin and source the picker in its interactive
    Bash branch too. Open a fresh terminal and Codex session.
 4. Run `git --version`, then `lab-history --tengri sync`. Search for `tengri-shell` from the Mac.
-   Press Ctrl+R in Tengri to search local commands and up to 250 recent distinct shared examples. Ctrl+X Ctrl+R
+   Press Ctrl+R in Tengri to search local commands, up to 250 distinct shared commands and 250 recent summaries. Ctrl+X Ctrl+R
    selects only the local user's commands. The picker requests shared entries on demand and keeps no remote cache.
 
 Bash prompts, the local history MCP server and grant renewals trigger publication. The client retains pending
@@ -101,7 +101,10 @@ commands. The next successful sync catches up within the local search window. Th
 Run `git diff --check` and then `lab-history sync`. Check the new entry with
 `lab-history query search_commands 'git diff --check'`. Check the other direction by looking up a recent
 agent command in Ctrl+R. Local and shared entries appear newest first. Enter puts the selection into the editable buffer. Ctrl+X Ctrl+R limits the list to
-your own commands. Only complete shared commands enter the picker.
+your own commands. The picker lists complete commands first. Up to 250 recent shared
+summaries follow with a `[summary]` label and a UTC time. Search by source or tool to see them. Choosing a
+summary leaves the prompt unchanged. The unfiltered command stays on its original client when that client
+uses local Atuin.
 
 The shell requests a refresh at the prompt. The MCP process listens for local history changes and requests a
 refresh on search. Use `lab-history status` to see counts and `lab-history sync` for an immediate refresh.

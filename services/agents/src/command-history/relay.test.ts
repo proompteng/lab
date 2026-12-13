@@ -105,7 +105,7 @@ describe('Tengri command history over Relay', () => {
     expect(add).not.toHaveBeenCalled()
     expect(readRows).not.toHaveBeenCalled()
   })
-  it('revalidates examples and never returns private fields or summaries to the picker', async () => {
+  it('revalidates examples and keeps read-only activity separate from editable commands', async () => {
     const { call, add, verify } = setup()
     for (const invalid of [
       { command: 'git status; echo unsafe' },
@@ -125,6 +125,9 @@ describe('Tengri command history over Relay', () => {
     verify.mockClear()
     const result = (await call('recent_commands', {}, meta(read))).structuredContent
     expect(verify).toHaveBeenCalledTimes(3)
+    expect(result.activity).toEqual([
+      { summary: 'git', cwd: item.cwd, source: 'tengri-shell', at: item.at, exit: 0, durationMs: 17 },
+    ])
     expect(result.results).toEqual([
       { command: item.command, cwd: item.cwd, source: 'tengri-codex', at: item.at, exit: 0, durationMs: 17 },
     ])

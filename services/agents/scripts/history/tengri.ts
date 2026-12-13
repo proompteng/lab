@@ -3,9 +3,9 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { isSummary } from '@proompteng/agent-contracts/src/command-history'
 import { z } from 'zod'
-import { example, type Example } from '../../src/command-history/model'
+import type { Example } from '../../src/command-history/model'
+import { formatPicker } from './picker'
 
 export const grantDirectory = join(homedir(), '.tengri', 'relay')
 const grantFile = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/
@@ -57,21 +57,7 @@ export const publish = async (call: CallRelay, rows: Example[]) => {
   return added
 }
 
-const suggestion = example
-  .pick({ command: true, source: true, at: true })
-  .and(z.union([z.object({ exit: example.shape.exit }), z.object({ toolOutcome: z.enum(['success', 'failure']) })]))
 export const picker = async (call: CallRelay) => {
-  const rows = z.object({ results: z.array(suggestion).max(250) }).parse(await call({})).results
-  return rows
-    .filter((row) => !isSummary(row.command))
-    .map(
-      (row) =>
-        [
-          row.at.slice(0, 19).replace('T', ' '),
-          row.source,
-          'exit' in row ? row.exit : row.toolOutcome,
-          row.command,
-        ].join('\t') + '\0',
-    )
-    .join('')
+  const { commands, activity } = formatPicker(await call({}))
+  return commands + activity
 }
