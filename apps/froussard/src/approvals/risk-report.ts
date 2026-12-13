@@ -1,70 +1,60 @@
-import { flamingoModel, type RiskFinding } from './flamingo'
-import { requiredReviewers, type Reviewer, type ReviewTarget, type Risk } from './risk-policy'
+import type { RiskFinding } from './flamingo'
+import type { Reviewer, ReviewTarget, Risk } from './risk-policy'
 
 export type RiskReport =
-  | { status: 'reviewed'; risk: Risk; pathRisk: Risk; examples: readonly string[]; findings: readonly RiskFinding[] }
+  | {
+      status: 'reviewed'
+      risk: Risk
+      reviewers: readonly Reviewer[]
+      noTextDiff: readonly string[]
+      findings: readonly RiskFinding[]
+    }
   | { status: 'unavailable'; reason: 'comparison' | 'inference' }
 
-const checks: Record<Reviewer, string> = {
-  correctness: 'Correctness · changed behavior, validation and edge cases',
-  reliability: 'Reliability · retries, concurrency and recovery',
-  adversarial: 'Adversarial · permissions, financial limits and trust boundaries',
-}
 const concerns: Record<RiskFinding['kind'], string> = {
-  'incorrect-result': 'Check the result against the expected behavior for this input.',
-  'duplicate-effect': 'A retry may apply the same operation twice.',
-  'lost-update': 'A concurrent write may overwrite a newer change.',
-  'data-loss': 'This change may discard data that should survive.',
-  'failed-recovery': 'A failure may leave the operation unable to resume.',
-  'access-control': 'Check whether the caller has permission for this action.',
-  'unsafe-execution': 'Check whether untrusted input can change the executed operation.',
-  'exposed-secret': 'Sensitive data may be exposed here.',
+  'incorrect-result': 'Check the result for this input.',
+  'duplicate-effect': 'A retry may run this twice.',
+  'lost-update': 'A concurrent write may overwrite this change.',
+  'data-loss': 'This may discard data.',
+  'failed-recovery': 'A failure may leave this operation stuck.',
+  'access-control': "Check the caller's permissions.",
+  'unsafe-execution': 'Untrusted input may change what runs.',
+  'exposed-secret': 'This may expose a secret.',
 }
 
+const alternatives = new Intl.ListFormat('en', { type: 'disjunction' })
 const displayPath = (path: string) => path.replace(/[^a-zA-Z0-9_./-]/g, '_').slice(0, 256)
-
 export const reviewMarker = (target: ReviewTarget) => `<!-- froussard:risk:v2 ${target.baseSha}...${target.headSha} -->`
 
 export const reviewBody = (target: ReviewTarget, report: RiskReport) => {
-  const lines = [
-    reviewMarker(target),
-    '### Tuslagch risk review',
-    '',
-    `Commit \`${target.headSha.slice(0, 12)}\` · ${target.changedFiles} ${target.changedFiles === 1 ? 'file' : 'files'} · +${target.additions} / −${target.deletions}`,
-    '',
-  ]
+  const marker = reviewMarker(target)
   if (report.status === 'unavailable') {
-    lines.push(
-      report.reason === 'comparison'
-        ? '**Review incomplete.** A complete GitHub comparison was unavailable or exceeded the review size limit.'
-        : '**Review incomplete.** Flamingo did not return a complete, valid assessment.',
-    )
-  } else {
-    const reviewers = requiredReviewers(report.risk)
-    lines.push(`**Risk level** · ${report.risk}`, '')
-    if (!reviewers.length) {
-      lines.push('The changed paths qualify for the low-risk policy. No model review ran.')
-    } else {
-      if (report.examples.length)
-        lines.push(
-          `Paths rated ${report.pathRisk} include ${report.examples.map((path) => '`' + displayPath(path) + '`').join(', ')}.`,
-          '',
-        )
-      if (report.risk !== report.pathRisk)
-        lines.push(`Flamingo raised the review level from ${report.pathRisk} to ${report.risk}.`, '')
-      lines.push(...reviewers.map((reviewer) => `- ${checks[reviewer]}`), '')
-      if (!report.findings.length) lines.push('**No confirmed findings.**')
-      else {
-        lines.push('**Findings**', '')
-        const items = report.findings.map((f) => {
-          const path = displayPath(f.path)
-          return `- \`${path}:${f.line}\` · ${f.reviewer} · ${concerns[f.kind]}`
-        })
-        lines.push(...new Set(items))
-      }
-      lines.push('', `Reviewed with internal Flamingo (\`${flamingoModel}\`).`)
-    }
+    const reason =
+      report.reason === 'comparison' ? "I couldn't read the full diff." : "Flamingo couldn't finish the review."
+    return `${marker}\n**Review incomplete.** ${reason}`
   }
-  lines.push('', '_Advisory only. Tuslagch evaluates approval separately._')
+
+  const { risk, reviewers, noTextDiff, findings } = report
+  const label = `**${risk.charAt(0).toUpperCase()}${risk.slice(1)} risk.**`
+  const files = `${target.changedFiles} ${target.changedFiles === 1 ? 'file' : 'files'}`
+  const scope = noTextDiff.length ? `${target.changedFiles - noTextDiff.length} of ${files}` : files
+  const issues = new Set(findings.map((f) => `- \`${displayPath(f.path)}:${f.line}\` ${concerns[f.kind]}`))
+  const lines = [marker]
+  if (!reviewers.length) {
+    lines.push(`${label} I checked file paths only.`)
+  } else if (issues.size) {
+    lines.push(`${label} I found ${issues.size} ${issues.size === 1 ? 'issue' : 'issues'} in ${scope}.`, '', ...issues)
+  } else {
+    const checks = alternatives.format(reviewers.map((role) => (role === 'adversarial' ? 'security' : role)))
+    lines.push(`${label} I found no ${checks} issues in ${scope}.`)
+  }
+  if (noTextDiff.length) {
+    const names = noTextDiff
+      .slice(0, 2)
+      .map((path) => `\`${displayPath(path.slice(path.lastIndexOf('/') + 1))}\``)
+      .join(', ')
+    const rest = noTextDiff.length > 2 ? ` and ${noTextDiff.length - 2} more` : ''
+    lines.push('', `GitHub provided no text diff for ${names}${rest}.`)
+  }
   return lines.join('\n')
 }

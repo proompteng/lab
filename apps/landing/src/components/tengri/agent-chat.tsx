@@ -61,6 +61,7 @@ import { cn } from '@/lib/utils'
 import { AppPreview, AppPreviewLink, describeElement, PreviewAttachment, type PreviewElement } from './app-preview'
 import { useAppDiscovery, useAppPreview } from './use-app-preview'
 import { PreviewPane } from './preview-pane'
+import { WorkspaceTools } from './workspace-tools'
 import { AgentSessionList } from './agent-session-list'
 import { CodexQuestionCard } from './codex-question-card'
 import { codexQuestionRequest } from './codex-question-model'
@@ -186,6 +187,9 @@ async function waitForRunCompletion(agentId: string, runId: string, threadId: st
 }
 
 type AgentChatProps = {
+  desktopId: string
+  side?: boolean
+  onPreview?: ReturnType<typeof useAppPreview>['open']
   active: boolean
   agentId: string
   previewGatewayOrigin: string
@@ -195,13 +199,24 @@ type AgentChatProps = {
 
 export function AgentChat(props: AgentChatProps) {
   return (
-    <WorkspaceFileLinkProvider key={props.agentId} agentId={props.agentId}>
+    <WorkspaceFileLinkProvider key={props.agentId} agentId={props.agentId} rememberTabs={!props.side}>
       <AgentChatView {...props} />
     </WorkspaceFileLinkProvider>
   )
 }
 
-function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocus }: AgentChatProps) {
+function AgentChatView({
+  active,
+  agentId,
+  desktopId,
+  side = false,
+  onPreview,
+  previewGatewayOrigin,
+  windowId,
+  onFocus,
+}: AgentChatProps) {
+  const conversationKey = side ? agentId + ':side' : agentId
+  const launcherRef = useRef<HTMLInputElement>(null)
   const { showChat } = useWorkspaceResources()
   const preview = useAppPreview()
   const previewToggle = useRef<HTMLButtonElement>(null)
@@ -212,14 +227,16 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
   const [models, setModels] = useState<TengriCodexModel[] | null>(null)
   const [modelError, setModelError] = useState('')
   const [modelReload, setModelReload] = useState(0)
-  const [selection, setSelection] = useState<TengriCodexSelection>(defaultCodexSelection)
+  const [selection, setSelection] = useState<TengriCodexSelection>(() => readStoredSelection(agentId))
   const [selectionWarning, setSelectionWarning] = useState('')
-  const [threadId, setThreadId] = useState('')
+  // AgentChat keys this subtree by workspace. Restore once per mount so Fast Refresh
+  // can re-run effects without discarding a draft or switching conversations.
+  const [threadId, setThreadId] = useState(() => readStoredThread(conversationKey))
   const [threadReady, setThreadReady] = useState(false)
   const [activeTurnId, setActiveTurnId] = useState('')
   const [runId, setRunId] = useState('')
   const [runRecovered, setRunRecovered] = useState(false)
-  const recoverInitialRun = useRef(true)
+  const recoverInitialRun = useRef(!side)
   const [workspaceRuns, setWorkspaceRuns] = useState<TengriCodexRun[]>([])
   const backgroundRunObservers = useRef(new Map<string, { stop: () => void }>())
   const [runRecoveryRevision, setRunRecoveryRevision] = useState(0)
@@ -232,7 +249,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
   const [events, setEvents] = useState<CodexBufferedEvent[]>([])
   const retainedEvents = useRef<CodexBufferedEvent[]>([])
   const [submittedPrompts, setSubmittedPrompts] = useState<SubmittedPrompt[]>([])
-  const [approvalMode, setApprovalMode] = useState<ApprovalMode>('ask')
+  const [approvalMode, setApprovalMode] = useState<ApprovalMode>(() => readApprovalMode(agentId))
   const autoApprovalAttempts = useRef(new Set<string>())
   const resolvedApprovals = useRef(new Set<string>())
   const [resolvedAsyncQuestions, setResolvedAsyncQuestions] = useState<ReadonlyMap<string, ReadonlySet<string>>>(
@@ -268,7 +285,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
   const [sidebarPinned, setSidebarPinned] = useState(true)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [wide, setWide] = useState(true)
-  const sidebarWide = wide && !preview.visible
+  const sidebarWide = wide && !preview.visible && !side
   const sidebarOpen = sidebarWide ? sidebarPinned : drawerOpen
   const setSidebarOpen = sidebarWide ? setSidebarPinned : setDrawerOpen
   const sidebarId = useId()
@@ -285,7 +302,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
   const completedTurns = useRef(new Set<string>())
   const clientTurnIds = useRef(new Map<string, string>())
   const loginIdRef = useRef('')
-  const threadIdRef = useRef('')
+  const threadIdRef = useRef(threadId)
   const activeTurnIdRef = useRef('')
   const lastEventSequence = useRef(0)
   const lastTurnLifecycleSequence = useRef(0)
@@ -409,7 +426,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
         if (active && ((!threadId && recoverInitialRun.current) || active.threadId === threadId)) {
           if (!threadId) {
             resetTranscriptUi(active.threadId)
-            writeStoredThread(agentId, active.threadId)
+            writeStoredThread(conversationKey, active.threadId)
           }
           setRun(active)
           setRunId(active.runId)
@@ -430,7 +447,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
       controller.abort()
       if (timer) clearTimeout(timer)
     }
-  }, [account?.authenticated, agentId, threadId, activeTurnId, runRecoveryRevision])
+  }, [account?.authenticated, agentId, conversationKey, threadId, activeTurnId, runRecoveryRevision])
 
   useEffect(() => {
     const observers = backgroundRunObservers.current
@@ -703,53 +720,6 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
     [recoverLogin, refreshAccount],
   )
 
-  useEffect(() => {
-    recoverInitialRun.current = true
-    setWorkspaceRuns([])
-    setAccount(null)
-    setModels(null)
-    setModelError('')
-    setSelection(readStoredSelection(agentId))
-    setSelectionWarning('')
-    loginIdRef.current = ''
-    setLogin(null)
-    setThreadReady(false)
-    setCurrentActiveTurnId('')
-    setHistoryItems([])
-    setRestoredHistorySequence(0)
-    setEvents([])
-    retainedEvents.current = []
-    setSubmittedPrompts([])
-    setApprovalMode(readApprovalMode(agentId))
-    autoApprovalAttempts.current.clear()
-    resolvedApprovals.current.clear()
-    draftsRef.current.clear()
-    creatingDraftRef.current = null
-    setRecoverableDrafts([])
-    lastScrollTop.current = 0
-    setPrompt('')
-    commitElement(undefined)
-    setFollowingConversation(true)
-    setReplayRecovering(false)
-    setRecoveryFailed(false)
-    setError('')
-    setEventStreamState('connecting')
-    completedTurns.current.clear()
-    clientTurnIds.current.clear()
-    lastEventSequence.current = 0
-    lastTurnLifecycleSequence.current = 0
-    restoredHistoryRef.current = new Map()
-    restoredItemSequencesRef.current = new Map()
-    restoredHistorySequenceRef.current = 0
-    replayRecoveryRef.current = false
-    threadResumeGeneration.current += 1
-    const stored = readStoredThread(agentId)
-    threadIdRef.current = stored
-    setThreadId(stored)
-    setSessionRevision(0)
-    setArchivedThread('')
-  }, [agentId, setCurrentActiveTurnId])
-
   useLayoutEffect(() => {
     const root = rootRef.current
     if (!root) return
@@ -840,7 +810,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
 
   const commitThreadState = useCallback(
     (thread: TengriCodexThread, commitActiveTurn = true) => {
-      const restored = commitThread(agentId, thread, threadIdRef, setThreadId, setHistoryItems)
+      const restored = commitThread(conversationKey, thread, threadIdRef, setThreadId, setHistoryItems)
       setRecoveryFailed(false)
       lastScrollTop.current = 0
       setFollowingConversation(true)
@@ -867,7 +837,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
       setCurrentActiveTurnId(activeTurnId)
       return { ...restored, activeTurnId }
     },
-    [agentId, setCurrentActiveTurnId],
+    [conversationKey, setCurrentActiveTurnId],
   )
 
   useEffect(() => {
@@ -1129,13 +1099,13 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
   )
   const announcement = renderedEvents.findLast((entry) => entry.appPreview)
   useEffect(() => {
-    if (threadReady && announcement?.appPreview && announcement.event.threadId === threadId) {
+    if (!side && threadReady && announcement?.appPreview && announcement.event.threadId === threadId) {
       preview.announce(announcement.appPreview, announcement.event.sequence, announcement.event.itemId)
     }
-  }, [threadId, threadReady, announcement, preview.announce])
+  }, [side, threadId, threadReady, announcement, preview.announce])
 
   const discovery = useAppDiscovery({
-    active: active && Boolean(account?.authenticated) && (!threadId || threadReady),
+    active: !side && active && Boolean(account?.authenticated) && (!threadId || threadReady),
     agentId,
     registrationId:
       preview.target?.registration ??
@@ -1144,7 +1114,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
       threadId,
     launch,
     preview,
-    address: previewAddress,
+    address: launcherRef,
   })
 
   const restoredItemUpdates = useMemo(
@@ -1412,6 +1382,18 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
         }
       }),
     )
+  }
+
+  function changePreview(next: Parameters<typeof preview.change>[0]) {
+    document.getElementById(previewId)?.focus({ preventScroll: true })
+    preview.change(next)
+  }
+
+  function closePreview() {
+    discovery.dismiss()
+    preview.setTab(preview.target ? 'app' : 'start')
+    preview.setMode('closed')
+    requestAnimationFrame(() => previewToggle.current?.focus())
   }
 
   function commitElement(element: PreviewElement | undefined) {
@@ -1792,7 +1774,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
       ...(hasDraft(displaced) ? [{ id: crypto.randomUUID(), ...displaced }] : []),
     ])
     showChat()
-    removeStoredThread(agentId)
+    removeStoredThread(conversationKey)
     resetTranscriptUi('')
     draftsRef.current.delete('')
     restoreComposer(recovered)
@@ -1859,7 +1841,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
   function newConversation() {
     if (!canChangeConversation) return
     showChat()
-    removeStoredThread(agentId)
+    removeStoredThread(conversationKey)
     resetTranscriptUi('')
     focusComposerAfterConversationChange()
   }
@@ -1868,7 +1850,7 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
     if (!canChangeConversation) return
     showChat()
     if (nextThreadId !== threadIdRef.current) {
-      writeStoredThread(agentId, nextThreadId)
+      writeStoredThread(conversationKey, nextThreadId)
       resetTranscriptUi(nextThreadId)
     }
     if (window.matchMedia('(pointer:coarse)').matches) {
@@ -2016,10 +1998,10 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
             type="button"
             disabled={!canChangeConversation}
             onClick={newConversation}
-            className="inline-flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 text-label-14 text-zinc-300 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 active:bg-white/10 disabled:opacity-35 [@media(pointer:coarse)]:min-h-11"
+            className="inline-flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-xl bg-white/[0.065] px-3 text-label-14 text-zinc-100 ring-1 ring-inset ring-white/[0.045] outline-none transition-[background-color,scale] duration-150 hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-blue-400 active:bg-white/[0.14] disabled:opacity-35 motion-safe:active:scale-[0.985] motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11"
             aria-label="New conversation"
           >
-            <Plus className="size-3.5" aria-hidden="true" />
+            <Plus className="size-4 text-blue-300" aria-hidden="true" />
             New chat
           </button>
         </div>
@@ -2106,31 +2088,35 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
           ) : (
             <span className="ml-auto" />
           )}
-          <button
-            ref={previewToggle}
-            type="button"
-            className="inline-flex min-h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-label-12 text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 transition-[scale,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 aria-expanded:bg-white/8 aria-expanded:text-zinc-100 [@media(pointer:coarse)]:min-h-10"
-            aria-label={preview.visible ? 'Hide app preview' : 'Show app preview'}
-            aria-controls={preview.mode === 'closed' ? undefined : previewId}
-            aria-expanded={preview.visible}
-            title={preview.visible ? 'Hide app preview' : 'Show app preview'}
-            onClick={(event) => {
-              if (!preview.visible) {
-                const target = preview.target ?? historyItems.findLast((item) => item.appPreview)?.appPreview
-                if (!preview.target && target) preview.change(target)
-                if (!target) discovery.search()
-                // Keep typing uninterrupted when the agent opens a preview.
-                // Touch users can read the empty state before summoning a keyboard.
-                if (event.detail === 0 || (!target && matchMedia('(pointer: fine)').matches)) {
-                  requestAnimationFrame(() => previewAddress.current?.focus({ preventScroll: true }))
+          {!side && (
+            <button
+              ref={previewToggle}
+              type="button"
+              className="inline-flex min-h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-label-12 text-zinc-400 outline-none hover:bg-white/5 hover:text-zinc-100 focus-visible:ring-1 focus-visible:ring-blue-400 transition-[scale,background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 aria-expanded:bg-white/8 aria-expanded:text-zinc-100 [@media(pointer:coarse)]:min-h-10"
+              aria-label={preview.visible ? 'Hide app preview' : 'Show app preview'}
+              aria-controls={preview.mode === 'closed' ? undefined : previewId}
+              aria-expanded={preview.visible}
+              title={preview.visible ? 'Hide app preview' : 'Show app preview'}
+              onClick={(event) => {
+                if (!preview.visible) {
+                  const target = preview.target ?? historyItems.findLast((item) => item.appPreview)?.appPreview
+                  if (!preview.target && target) preview.change(target)
+                  if (!target) discovery.search()
+                  // Keep typing uninterrupted when the agent opens a preview.
+                  // Touch users can read the empty state before summoning a keyboard.
+                  if (event.detail === 0 || (!target && matchMedia('(pointer: fine)').matches)) {
+                    requestAnimationFrame(() =>
+                      (target ? previewAddress : launcherRef).current?.focus({ preventScroll: true }),
+                    )
+                  }
                 }
-              }
-              preview.setMode(preview.visible ? 'chat' : 'split')
-            }}
-          >
-            <PanelsTopLeft className="size-3.5" aria-hidden />
-            <span className="hidden @[22rem]/agent:inline">Preview</span>
-          </button>
+                preview.setMode(preview.visible ? 'chat' : 'split')
+              }}
+            >
+              <PanelsTopLeft className="size-3.5" aria-hidden />
+              <span className="hidden @[22rem]/agent:inline">Preview</span>
+            </button>
+          )}
         </div>
 
         <WorkspaceFileTabs>
@@ -2195,7 +2181,11 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
                       {group.items.map((item) => item.card)}
                     </ToolActivityGroup>
                   ) : group.items[0].appPreview ? (
-                    <AppPreviewLink key={group.id} target={group.items[0].appPreview} onOpen={preview.open} />
+                    <AppPreviewLink
+                      key={group.id}
+                      target={group.items[0].appPreview}
+                      onOpen={onPreview ?? preview.open}
+                    />
                   ) : (
                     group.items[0].card
                   ),
@@ -2446,45 +2436,66 @@ function AgentChatView({ active, agentId, previewGatewayOrigin, windowId, onFocu
           </div>
         </WorkspaceFileTabs>
       </div>
-      {preview.mode !== 'closed' && (
+      {!side && preview.mode !== 'closed' && (
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
-          <AppPreview
-            key={preview.revision}
+          <WorkspaceTools
+            active={active}
             agentId={agentId}
-            addressRef={previewAddress}
-            discovery={discovery}
+            desktopId={desktopId}
+            windowId={windowId}
             previewGatewayOrigin={previewGatewayOrigin}
-            target={preview.target}
-            compact={preview.compact}
-            expanded={preview.expanded}
+            preview={preview}
+            discovery={discovery}
+            addressRef={launcherRef}
             onFocus={() => onFocus(windowId)}
-            visible={preview.visible}
-            onChange={(next) => {
-              // The address field is replaced when switching app sessions.
-              document.getElementById(previewId)?.focus({ preventScroll: true })
-              preview.change(next)
-            }}
-            onExpand={() => preview.setMode(preview.expanded ? 'split' : 'expanded')}
             onChat={() => {
               preview.setMode('chat')
               requestAnimationFrame(() => previewToggle.current?.focus())
             }}
-            onClose={() => {
-              discovery.dismiss()
-              preview.setMode('closed')
-              requestAnimationFrame(() => previewToggle.current?.focus())
-            }}
-            onComment={async (text) => {
-              if (asyncInputPending || approvalPending) throw new Error('Respond to the pending request in chat first.')
-              await send({ text })
-            }}
-            onSelect={(element) => {
-              showChat()
-              preview.setMode(preview.compact ? 'chat' : 'split')
-              commitElement(element)
-              requestAnimationFrame(() => promptRef.current?.focus({ preventScroll: true }))
-            }}
-          />
+            onClose={closePreview}
+            onApp={changePreview}
+            sideChat={(focused) => (
+              <AgentChat
+                side
+                onPreview={preview.open}
+                active={focused}
+                agentId={agentId}
+                desktopId={desktopId}
+                previewGatewayOrigin={previewGatewayOrigin}
+                windowId={windowId}
+                onFocus={onFocus}
+              />
+            )}
+          >
+            {(browse) =>
+              preview.target && (
+                <AppPreview
+                  onBrowse={browse}
+                  key={preview.revision}
+                  agentId={agentId}
+                  addressRef={previewAddress}
+                  discovery={discovery}
+                  previewGatewayOrigin={previewGatewayOrigin}
+                  target={preview.target}
+                  onFocus={() => onFocus(windowId)}
+                  visible={preview.visible && preview.tab === 'app'}
+                  onChange={changePreview}
+                  onClose={closePreview}
+                  onComment={async (text) => {
+                    if (asyncInputPending || approvalPending)
+                      throw new Error('Respond to the pending request in chat first.')
+                    await send({ text })
+                  }}
+                  onSelect={(element) => {
+                    showChat()
+                    preview.setMode(preview.compact ? 'chat' : 'split')
+                    commitElement(element)
+                    requestAnimationFrame(() => promptRef.current?.focus({ preventScroll: true }))
+                  }}
+                />
+              )
+            }
+          </WorkspaceTools>
           {preview.visible && !preview.split && (asyncInputPending || approvalPending) && (
             <button
               type="button"

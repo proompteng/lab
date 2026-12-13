@@ -21,8 +21,8 @@ const actor = { login: 'tuslagch' }
 const report: RiskReport = {
   status: 'reviewed',
   risk: 'medium',
-  pathRisk: 'medium',
-  examples: ['src/a.ts'],
+  reviewers: ['correctness'],
+  noTextDiff: [],
   findings: [],
 }
 const body = reviewBody(target, report)
@@ -52,8 +52,39 @@ describe('advisory PR review', () => {
     expect(url).toBe('https://github.test/repos/proompteng/lab/pulls/17/reviews')
     expect(init.method).toBe('POST')
     expect(JSON.parse(init.body)).toEqual({ event: 'COMMENT', commit_id: target.headSha, body })
-    expect(body).toContain('No confirmed findings')
-    expect(body).toContain('Advisory only')
+    expect(body).toBe(`${reviewMarker(target)}\n**Medium risk.** I found no correctness issues in 1 file.`)
+  })
+
+  it('keeps a clean review to one visible line', () => {
+    const change = { ...target, changedFiles: 5 }
+    expect(reviewBody(change, report)).toBe(
+      `${reviewMarker(change)}\n**Medium risk.** I found no correctness issues in 5 files.`,
+    )
+  })
+
+  it('gives a short reason when the review could not run', () => {
+    expect(reviewBody(target, { status: 'unavailable', reason: 'comparison' })).toBe(
+      `${reviewMarker(target)}\n**Review incomplete.** I couldn't read the full diff.`,
+    )
+    expect(reviewBody(target, { status: 'unavailable', reason: 'inference' })).toBe(
+      `${reviewMarker(target)}\n**Review incomplete.** Flamingo couldn't finish the review.`,
+    )
+  })
+
+  it('lists the same issue once when two checks find it', () => {
+    const issue = { kind: 'duplicate-effect', path: 'src/jobs.ts', line: 11 } as const
+    const text = reviewBody(target, {
+      ...report,
+      risk: 'high',
+      reviewers: ['correctness', 'reliability'],
+      findings: [
+        { ...issue, reviewer: 'correctness' },
+        { ...issue, reviewer: 'reliability' },
+      ],
+    })
+    expect(text).toBe(
+      `${reviewMarker(target)}\n**High risk.** I found 1 issue in 1 file.\n\n- \`src/jobs.ts:11\` A retry may run this twice.`,
+    )
   })
 
   it('finds its previous comment on later pages without a second write', async () => {
@@ -106,16 +137,29 @@ describe('advisory PR review', () => {
     await expect(publishReview(github, command, target, report)).rejects.toThrow('did not confirm')
   })
 
+  it('never claims a model ran when only metadata was available', () => {
+    const text = reviewBody(
+      { ...target, changedFiles: 3, additions: 0 },
+      {
+        ...report,
+        noTextDiff: ['img/@team/poster.png', 'b/wall.png', 'other/hidden.png'],
+        reviewers: [],
+      },
+    )
+    expect(text).toContain('I checked file paths only')
+    expect(text).toContain('GitHub provided no text diff for `poster.png`, `wall.png` and 1 more.')
+    expect(text).not.toMatch(/@team|I found no|Low risk|Reviewed with internal/)
+  })
+
   it('renders only controlled text and sanitized locations from the review', () => {
     const path = 'src/@team/`unsafe`\n[click](https://example.test)'
     const text = reviewBody(target, {
       ...report,
-      examples: [path],
       findings: [{ reviewer: 'correctness', kind: 'data-loss', path, line: 42 }],
     })
     expect(text.startsWith(reviewMarker(target))).toBe(true)
     expect(text).toContain(':42')
     expect(text).toContain('discard data')
-    expect(text).not.toMatch(/@team|https:|\[click\]|`unsafe`|No confirmed findings/)
+    expect(text).not.toMatch(/@team|https:|\[click\]|`unsafe`|I found no/)
   })
 })

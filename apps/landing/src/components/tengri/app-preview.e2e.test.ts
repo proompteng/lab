@@ -114,6 +114,36 @@ async function setup(
   return { window, requests, revoked, frame: window.getByTitle('Live app preview').contentFrame() }
 }
 
+test('navigates within the preview without moving the desktop or remounting the session', async ({ page }) => {
+  const { window, frame, requests } = await setup(page)
+  await announce(page)
+  const previous = exactButton(window, 'Go back')
+  const next = exactButton(window, 'Go forward')
+  const address = window.getByRole('textbox', { name: 'App address' })
+  await expect(address).toHaveValue('localhost:5173/demo')
+  await expect(previous).toHaveCount(0)
+  const desktop = page.url()
+  await frame.getByRole('link', { name: 'Cart' }).click()
+  await expect(address).toHaveValue('localhost:5173/cart')
+  await expect(next).toBeDisabled()
+  await previous.click()
+  await expect(address).toHaveValue('localhost:5173/demo')
+  await expect(previous).toBeDisabled()
+  await next.click()
+  await expect(address).toHaveValue('localhost:5173/cart')
+  expect(page.url()).toBe(desktop)
+  expect(requests.filter((r) => !r.renewal)).toHaveLength(1)
+  await address.fill('https://secret:user@example.org')
+  await address.press('Enter')
+  await expect(address).toHaveAttribute('aria-invalid', 'true')
+  await address.fill('https://example.org/demo')
+  await address.press('Enter')
+  await expect(window.getByRole('region', { name: 'Browser panel' })).toBeVisible()
+  await exactButton(window, 'Preview').click()
+  await expect(address).toHaveValue('localhost:5173/cart')
+  expect(requests.filter((r) => !r.renewal)).toHaveLength(1)
+})
+
 test('opens only a successful app tool result and keeps the app live while changing layouts', async ({ page }) => {
   const messagingErrors: string[] = []
   page.on('console', (message) => {
@@ -288,7 +318,7 @@ test('moves keyboard focus into a manually opened preview and leaves typing alon
   const toggle = exactButton(window, 'Show app preview')
   await toggle.press('Enter')
   const address = window.getByRole('textbox', { name: 'App address' })
-  await expect(address).toBeFocused()
+  await expect(window.getByRole('textbox', { name: 'Search files or enter a URL' })).toBeFocused()
   await page.keyboard.type('3000')
   await page.keyboard.press('Enter')
   await expect(frame.getByRole('button')).toBeVisible()
@@ -309,14 +339,15 @@ test('accepts local addresses and keeps a phone preview alive while returning to
   const { window, requests, frame } = await setup(page)
   await exactButton(window, 'Show app preview').click()
   const input = window.getByRole('textbox', { name: 'App address' })
-  for (const value of ['https://example.com', '8080', 'localhost:8443', '13337']) {
-    await input.fill(value)
-    await input.press('Enter')
-    await expect(input).toHaveAttribute('aria-invalid', 'true')
+  const search = window.getByRole('textbox', { name: 'Search files or enter a URL' })
+  for (const value of ['https://user:secret@example.com', '8080', 'localhost:8443', '13337']) {
+    await search.fill(value)
+    await search.press('Enter')
+    await expect(search).toHaveAttribute('aria-invalid', 'true')
   }
   expect(requests).toHaveLength(0)
-  await input.fill('http://127.0.0.1:3000/checkout?from=home#pay')
-  await input.press('Enter')
+  await search.fill('http://127.0.0.1:3000/checkout?from=home#pay')
+  await search.press('Enter')
   await frame.getByRole('button').click()
   expect(requests[0]).toMatchObject({ port: 3000, path: '/checkout?from=home', fragment: '#pay', renewal: false })
   await expect(input).toHaveValue('localhost:3000/checkout?from=home#pay')

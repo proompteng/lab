@@ -47,10 +47,13 @@ flowchart TD
 The two objects share a worker and run independently. The approval handler
 never waits for the model or consumes the review. The risk handler posts a
 GitHub review with `event: COMMENT` on the reviewed commit. It creates no
-inline threads, approval or change request. Its summary shows the risk level,
-example paths, checks performed and any confirmed findings. It also reports
-clean reviews, low-risk skips and incomplete reviews. A retry reconciles the
-existing comment for that base and head and updates it on recovery.
+inline threads, approval or change request. A clean review fits on one line.
+
+> **Medium risk.** I found no correctness issues in 5 files.
+
+Findings include a file, line number and short description. The review says
+when only paths were checked or the review failed. Retries update the same
+comment for that base and head.
 
 | Minimum risk | Examples                                           | Flamingo reviewers                       |
 | ------------ | -------------------------------------------------- | ---------------------------------------- |
@@ -62,6 +65,9 @@ existing comment for that base and head and updates it on recovery.
 The highest risk among old and new paths sets the minimum. The worker verifies
 file and line counts against the PR and sends numbered patches to the internal
 `qwen38-flash-next-flamingo` model. The model gets no GitHub credentials.
+If GitHub reports zero added and deleted lines and provides no text patch,
+the path still affects risk. The review names up to two such files and counts
+the rest. A missing patch for a file with changed lines makes the review incomplete.
 Reviewers may raise the level. A separate request checks proposed defects against
 the diff. GitHub receives sanitized locations and a fixed description of each
 confirmed defect type. The worker never publishes model-generated prose.

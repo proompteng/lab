@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
 import { appPreviewPath, appPreviewPort, type AppPreviewTarget } from '@/lib/tengri/app-preview'
 import { runTengriAction } from './client'
+import type { WorkspaceTab } from './workspace-tools-model'
 
 type PreviewMode = 'closed' | 'chat' | 'split' | 'expanded'
 
 export function useAppPreview() {
+  const [tab, setTab] = useState<WorkspaceTab>('start')
   const [mode, setMode] = useState<PreviewMode>('closed')
   const [target, setTarget] = useState<AppPreviewTarget | null>(null)
   const [compact, setCompact] = useState(false)
@@ -17,6 +19,7 @@ export function useAppPreview() {
   const split = visible && !compact && !expanded
 
   const change = useCallback((next: AppPreviewTarget) => {
+    setTab('app')
     setTarget(next)
     setRevision((value) => value + 1)
   }, [])
@@ -25,6 +28,7 @@ export function useAppPreview() {
       if (!target || target.port !== next.port || target.path !== next.path || target.fragment !== next.fragment)
         change(next)
       else if (target.registration !== next.registration) setTarget(next)
+      setTab('app')
       setMode((previous) => (previous === 'expanded' ? previous : 'split'))
     },
     [target, change],
@@ -40,6 +44,7 @@ export function useAppPreview() {
     [open],
   )
   function reset() {
+    setTab('start')
     setMode('closed')
     setTarget(null)
     lastEvent.current = { sequence: 0, itemId: '' }
@@ -50,6 +55,9 @@ export function useAppPreview() {
   }, [compact, expanded])
 
   return {
+    tab,
+    setTab,
+    clear: () => setTarget(null),
     target,
     mode,
     setMode,
@@ -85,7 +93,7 @@ export function useAppDiscovery({ active, agentId, registrationId, launch, previ
   const dismissed = useRef(false)
   const seen = useRef({ launch: '', request: 0 })
   const ready = useEffectEvent((found: AppPreviewTarget[]) => {
-    if (preview.target || preview.mode === 'chat' || dismissed.current) return
+    if (preview.target || preview.tab !== 'start' || preview.mode === 'chat' || dismissed.current) return
     setApps(found)
     if (address.current?.value) return
     if (found.length === 1) preview.open(found[0])
@@ -100,7 +108,7 @@ export function useAppDiscovery({ active, agentId, registrationId, launch, previ
     setRequest(0)
   }, [registrationId, agentId])
 
-  const enabled = active && !preview.target && preview.mode !== 'chat'
+  const enabled = active && !preview.target && preview.tab === 'start' && preview.mode !== 'chat'
   useEffect(() => {
     if (!enabled) return
     const manual = request > seen.current.request
