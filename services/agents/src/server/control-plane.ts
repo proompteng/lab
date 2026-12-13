@@ -53,6 +53,7 @@ const routeModules: AgentsServerRouteLoader[] = [
   () => import('../routes/v1/memory-operations'),
   () => import('../routes/v1/context'),
   () => import('../routes/v1/memory-notes'),
+  () => import('../routes/v1/memory-knowledge'),
   () => import('../routes/v1/memory-notes/retire'),
   () => import('../routes/v1/memory-notes/$id'),
   () => import('../routes/v1/memory-notes/count'),

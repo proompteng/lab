@@ -1617,6 +1617,56 @@ export const makeBrokerObservationStore = (
         )
       }),
     )
+  const isActivityEventCovered = (snapshotHash: string, eventId: string, activityEvidence: string) =>
+    run(
+      Effect.gen(function* () {
+        const now = yield* currentUtcInstant
+        const [row] = yield* sql`
+          SELECT
+            EXISTS (
+              SELECT 1 FROM broker_observations
+              WHERE ${freshAvailableProjection(snapshotHash, now)}
+                AND notification_fence_at IS NOT NULL
+                AND EXISTS (
+                  SELECT 1 FROM broker_activity_events AS event
+                  JOIN broker_activity_event_projections AS projection
+                    USING (account_id, source_event_id)
+                  WHERE event.account_id = ${accountId}
+                    AND event.transport_event_id = ${eventId}
+                    AND broker_activity_cursors.last_source_event_id IS NOT NULL
+                    AND event.source_event_id COLLATE "C" <= broker_activity_cursors.last_source_event_id COLLATE "C"
+                    AND broker_observations.notification_fence_at >= event.recorded_at
+                    AND projection.outcome IN ('FILL', 'FEE', 'BUST', 'DUPLICATE')
+                    AND NOT EXISTS (
+                      SELECT 1 FROM broker_activity_events AS newer
+                      WHERE newer.account_id = ${accountId}
+                        AND newer.source_event_id COLLATE "C" > broker_activity_cursors.last_source_event_id COLLATE "C"
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM broker_activity_source_conflicts AS conflict
+                      WHERE conflict.account_id = ${accountId}
+                        AND conflict.transport_event_id = ${eventId}
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM broker_activity_coverage_receipts AS coverage
+                      WHERE coverage.account_id = ${accountId}
+                        AND coverage.transport_event_id = ${eventId}
+                        AND coverage.status = 'POISONED'
+                    )
+                )
+            ) AS available,
+            ${activityCursorColumns()}
+          FROM broker_activity_cursors
+          WHERE account_id = ${accountId}
+        `.pipe(Effect.flatMap(Schema.decodeUnknownEffect(ActivityHeartbeatCoverageRows, strictParseOptions)))
+        return (
+          row !== undefined &&
+          row.available &&
+          brokerActivityCursorIsReady(row, sourceRevision) &&
+          brokerActivitySessionEvidence(row) === activityEvidence
+        )
+      }),
+    )
   const isSourceNotificationCovered = (snapshotHash: string, eventId: string) =>
     run(
       Effect.gen(function* () {
@@ -1726,6 +1776,7 @@ export const makeBrokerObservationStore = (
     readRetainedFeeWitnesses,
     readAccountActivityState,
     activityHandoffPending,
+    isActivityEventCovered,
     isActivityHeartbeatCovered,
     isNotificationCovered,
     isSourceNotificationCovered,

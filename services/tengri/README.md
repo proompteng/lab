@@ -147,9 +147,13 @@ resume restores that owner's latest committed snapshot. Neither request schedule
 kernel, or installs tools. Empty or preparing capacity returns an explicit error.
 
 The host runner reserves 12 GiB, including 4 GiB beyond guest RAM for VMM overhead and charged disk/snapshot cache.
-An awake production guest exhausted the former 9 GiB limit with 2.1 GiB of file cache. Artifact staging has a separate
-3 GiB limit so copying the boot disk does not exhaust a 128 MiB
-container through charged file pages. The namespace quota covers all six runners, supervisors, and the controller.
+An awake production guest exhausted the former 9 GiB limit with 2.1 GiB of file cache. To prevent unbounded raw home
+block-device page cache from exhausting the 12 GiB cgroup limit during active use, the Linux runner checks
+`/sys/fs/cgroup/memory.current` once per second outside the async lifecycle and readiness paths and advises
+`POSIX_FADV_DONTNEED` on `/dev/tengri-private-home` once usage reaches 10 GiB, leaving 2 GiB of burst headroom while
+preserving writeback and dirty data. Artifact staging has a separate 3 GiB limit so copying the boot disk does not
+exhaust a 128 MiB container through charged file pages. The namespace quota covers all six runners, supervisors, and
+the controller.
 
 Sleep freezes and snapshots the guest, flushes its disks, stops and reaps the VMM, and evicts the snapshot's file pages
 before acknowledging completion. The stable slot Pod, home PVC, TAP, and small host supervisor remain. Kubernetes

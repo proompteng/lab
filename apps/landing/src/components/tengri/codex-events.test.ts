@@ -5,6 +5,7 @@ import {
   appendCodexEvent,
   codexEventAppPreview,
   codexEventStartsApp,
+  codexEventOpensApp,
   appendCodexEventAfterRestore,
   codexAccountRefreshIsCurrent,
   codexThreadTurnState,
@@ -56,6 +57,39 @@ test('detects the local desktop launcher without matching build commands or outp
   for (const command of ['bun run --cwd apps/landing build', 'echo bun run dev:preview', 'bun run dev:preview-other']) {
     expect(codexEventStartsApp(launch(command))).toBe(false)
   }
+})
+
+test('only a completed same-thread preview command asks the desktop to reread the registration', () => {
+  const command = (value: string | string[], exitCode = 0) =>
+    makeEvent({
+      method: 'item/completed',
+      kind: 'tool-output',
+      text: 'App ready for preview at localhost:5173',
+      rawJson: codexParams({
+        threadId: 'thread-1',
+        item: { id: 'item-1', type: 'commandExecution', command: value, status: 'completed', exitCode },
+      }),
+    })
+  for (const value of [
+    'nanoagent preview 5173',
+    "/bin/bash -lc '/tmp/bin/nanoagent preview 5174/menu'",
+    ['/bin/sh', '-c', 'nanoagent preview 3000'],
+  ]) {
+    expect(codexEventOpensApp(command(value))).toBe(true)
+    expect(codexEventOpensApp(command(value, 1))).toBe(false)
+  }
+  for (const value of [
+    'echo nanoagent preview 5173',
+    'nanoagent preview-mcp',
+    'nanoagent preview 5173 || true',
+    'other preview 5173',
+  ]) {
+    expect(codexEventOpensApp(command(value))).toBe(false)
+  }
+  const event = command('nanoagent preview 5173')
+  expect(codexEventOpensApp({ ...event, itemId: 'other' })).toBe(false)
+  expect(codexEventOpensApp({ ...event, threadId: 'other' })).toBe(false)
+  expect(codexEventOpensApp({ ...event, method: 'item/started' })).toBe(false)
 })
 
 test('replaces native image progress with completion or failure without regressing on replay', () => {
@@ -1367,6 +1401,16 @@ describe('guest app preview announcements', () => {
     const expected = { ...target, fragment: '' }
     expect(codexEventAppPreview(event)).toEqual(expected)
     expect(codexTranscriptFromThread(codexHistory([completedTurn('turn-1', [item])]))[0]?.appPreview).toEqual(expected)
+  })
+  test('navigation uses the verified result and requests a fresh page even on the same port', () => {
+    const jump = { ...item, tool: 'navigate_app', arguments: { address: 'localhost:5174' } }
+    const rawJson = codexParams({ threadId: 'thread-1', item: jump })
+    expect(codexEventAppPreview({ ...event, rawJson })).toEqual({ ...target, fragment: '', navigate: true })
+    expect(codexTranscriptFromThread(codexHistory([completedTurn('turn-1', [jump])]))[0]?.appPreview?.navigate).toBe(
+      true,
+    )
+    const failed = codexParams({ threadId: 'thread-1', item: { ...jump, status: 'failed' } })
+    expect(codexEventAppPreview({ ...event, rawJson: failed })).toBeNull()
   })
   test('restores only bounded registration IDs for the announced port', () => {
     const withId = (registration: string) =>

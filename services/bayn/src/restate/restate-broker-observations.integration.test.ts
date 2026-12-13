@@ -143,6 +143,7 @@ const stubObservationRuntime = (
   recordNotification: async () => ({ covered: false }),
   isNotificationCovered: async () => false,
   isSourceNotificationCovered: async () => false,
+  isActivityEventCovered: async () => false,
   isActivityHeartbeatCovered: async () => false,
   project: () => Promise.reject(new Error('Unexpected projection')),
   invalidate: async () => undefined,
@@ -310,7 +311,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
           expect(yield* json(`${base}/cursor`, {})).toMatchObject({ cursor: activity.sourceEventId })
           yield* waitFor(() => Effect.sync(() => reconciliations.length > 0))
           expect(attempts).toBe(2)
-          expect(reconciliations).toEqual([{ eventId: activity.eventId }])
+          expect(reconciliations).toEqual([{ eventId: activity.eventId, activityEvent: true }])
         }).pipe(Effect.timeout('20 seconds')),
       ),
     )
@@ -332,7 +333,7 @@ describeRestate('Real always-replay Restate broker ingress', () => {
         expect(cycleId).toBe(protectionCycleId)
         captureCountsAtProbe.push(captures)
         const retained = proofReads.get(claimId)
-        if (retained !== undefined) return retained
+        if (retained !== undefined) return { proof: retained }
         proofReads.set(claimId, {
           proofId: sha256(claimId),
           cycleId,

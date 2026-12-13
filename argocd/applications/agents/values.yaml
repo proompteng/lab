@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-c152d038cb742e9ab3d4a3f4224c7900a790ba43-run-49128913553
-  digest: sha256:de7cf0bf6ec4a00e1cb300ded3a61520ef049dd77a75497e1b9a0c466259ba03
+  tag: kargo-sha-de8918e96433da6adbc64f62f76b8a821fc29a39-run-49177682481
+  digest: sha256:61fe1e5ee02d042a4c873fab0ad7b2aac43741153c242b9b99e051990ffed8c2
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-c152d038cb742e9ab3d4a3f4224c7900a790ba43-run-49128913553
-    digest: sha256:5acf0cbe42f8c30c0209293e82c204c0220a9bc4ad627ca5313591cabb0a45ab
+    tag: kargo-sha-de8918e96433da6adbc64f62f76b8a821fc29a39-run-49177682481
+    digest: sha256:6f4ff5ee99707b75fcaecf963a33724dd978fb70d8adc0f836b144baf61b632a
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,23 +24,26 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: c152d038cb742e9ab3d4a3f4224c7900a790ba43
-      AGENTS_GITOPS_REVISION: c152d038cb742e9ab3d4a3f4224c7900a790ba43
-      AGENTS_SOURCE_CI_RUN_ID: "49128913553"
+      AGENTS_SOURCE_HEAD_SHA: de8918e96433da6adbc64f62f76b8a821fc29a39
+      AGENTS_GITOPS_REVISION: de8918e96433da6adbc64f62f76b8a821fc29a39
+      AGENTS_SOURCE_CI_RUN_ID: "49177682481"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:5acf0cbe42f8c30c0209293e82c204c0220a9bc4ad627ca5313591cabb0a45ab
-      AGENTS_SERVING_BUILD_COMMIT: c152d038cb742e9ab3d4a3f4224c7900a790ba43
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:5acf0cbe42f8c30c0209293e82c204c0220a9bc4ad627ca5313591cabb0a45ab
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:6f4ff5ee99707b75fcaecf963a33724dd978fb70d8adc0f836b144baf61b632a
+      AGENTS_SERVING_BUILD_COMMIT: de8918e96433da6adbc64f62f76b8a821fc29a39
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:6f4ff5ee99707b75fcaecf963a33724dd978fb70d8adc0f836b144baf61b632a
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-c152d038cb742e9ab3d4a3f4224c7900a790ba43-run-49128913553
-    digest: sha256:0bec0faaf1c515cf451f6ced791ed85463fcef371e736788e76faa80d3cd052b
+    tag: kargo-sha-de8918e96433da6adbc64f62f76b8a821fc29a39-run-49177682481
+    digest: sha256:717b60954e0fb29407fb737dae6e4d2c0d08c60c6d633ce8971b1e68a3441368
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
   agents:
     agy-ultra: agy-ultra
+memoryKnowledge:
+  enabled: true
+
 memoryMcpGateway:
   enabled: true
   namespaces: [agents, synthesis]
@@ -197,8 +200,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-c152d038cb742e9ab3d4a3f4224c7900a790ba43-run-49128913553
-    digest: sha256:d7726cef0c443466fa865eee4507b7955edb39da95276578f00c510d013b063a
+    tag: kargo-sha-de8918e96433da6adbc64f62f76b8a821fc29a39-run-49177682481
+    digest: sha256:956e923fd3e8c44a285d0bc399a78520fa3af394306a6ea117a40ddc06b76b34
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -354,8 +357,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-c152d038cb742e9ab3d4a3f4224c7900a790ba43-run-49128913553
-    digest: sha256:de7cf0bf6ec4a00e1cb300ded3a61520ef049dd77a75497e1b9a0c466259ba03
+    tag: kargo-sha-de8918e96433da6adbc64f62f76b8a821fc29a39-run-49177682481
+    digest: sha256:61fe1e5ee02d042a4c873fab0ad7b2aac43741153c242b9b99e051990ffed8c2
   autoscaling:
     enabled: false
   resources:
@@ -532,6 +535,8 @@ env:
     AGENTS_ARTIFACTS_ENDPOINT: http://rook-ceph-rgw-objectstore.rook-ceph.svc:80
     AGENTS_ARTIFACTS_BUCKET: agents-artifacts
     OPENAI_API_BASE_URL: http://flamingo.flamingo.svc.cluster.local/v1
+    AGENTS_HINDSIGHT_URL: http://agents-hindsight.agents.svc.cluster.local:8888
+    AGENTS_HINDSIGHT_BANK: agents
     OPENAI_EMBEDDING_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
     OPENAI_EMBEDDING_MODEL: qwen3-embedding-saigak:8b
     OPENAI_EMBEDDING_DIMENSION: "4096"
@@ -540,6 +545,9 @@ env:
     - name: GITHUB_TOKEN
       secretName: github-token
       key: token
+    - name: AGENTS_HINDSIGHT_API_KEY
+      secretName: agents-hindsight-auth
+      key: api-key
 envFromSecretRefs: []
 
 extraVolumes:

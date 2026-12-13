@@ -340,6 +340,8 @@ describe('agents-shell MCP tools', () => {
         'memory_list',
         'memory_save',
         'memory_retire',
+        'memory_reflect',
+        'memory_page',
         'exec',
         'read',
         'cancel',
