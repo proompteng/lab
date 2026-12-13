@@ -64,7 +64,16 @@ def panel():
     stocks[(dates >= "2020-03-31") & (dates <= "2020-04-03"), STOCKS.index("RTX")] = np.nan
     etfs = bars(len(ETFS))
     base = rng.normal(0, 0.005, (len(dates), 2))
-    return Inputs(dates, stocks, etfs, base, ()), rng.normal(size=(*stocks.shape[:2], 9))
+    quality = rng.normal(size=(*stocks.shape[:2], 9))
+    for arr in (dates, stocks, etfs, base, quality):
+        arr.flags.writeable = False
+    return Inputs(dates, stocks, etfs, base, ()), quality
+
+
+@pytest.fixture(scope="module")
+def device_rows(panel):
+    inputs, quality = panel
+    return DeviceRows(inputs, quality, torch.device("cpu"))
 
 
 def test_admission_rejects_non_roster_and_post_cutoff(panel, tmp_path):
@@ -118,10 +127,10 @@ def test_observed_daily_turnover_is_required_and_matches_zero_fee_turnover():
 
 
 @requires_torch
-def test_future_market_macro_and_filing_changes_preserve_feature_prefix(panel):
+def test_future_market_macro_and_filing_changes_preserve_feature_prefix(panel, device_rows):
     inputs, quality = panel
     p = WARMUP + 95
-    expected = features(inputs, quality)
+    expected = device_rows.features
     prices, etfs, baseline, filings = (x.copy() for x in (inputs.stocks, inputs.etfs, inputs.baseline, quality))
     prices[p:, ::3, :4] *= 1.2
     etfs[p:, 0, :4] *= 1.3
@@ -193,7 +202,6 @@ def test_original_fit_queue_reuses_mature_checkpoints_across_masks(tmp_path, mon
 
 @requires_torch
 def test_quantile_head_decay_and_objective_are_differentiable():
-    torch.set_num_threads(2)
     torch.manual_seed(63)
     model = DistributionPolicy(38, 144, dynamic=True).eval()
     assert 2_000_000 <= sum(p.numel() for p in model.parameters()) <= 2_800_000
@@ -223,9 +231,8 @@ def test_reused_quantile_rule_preserves_masked_pinball_and_crps():
 
 
 @requires_torch
-def test_overlap_is_same_phase_and_hard_audited(panel):
-    inputs, quality = panel
-    rows = DeviceRows(inputs, quality, torch.device("cpu"))
+def test_overlap_is_same_phase_and_hard_audited(device_rows):
+    rows = device_rows
     torch.manual_seed(12)
     day = np.arange(WARMUP, WARMUP + 45)
     q = torch.randn(len(day), len(STOCKS), 9).sort(dim=-1).values
@@ -249,14 +256,14 @@ def test_overlap_is_same_phase_and_hard_audited(panel):
 
 
 @requires_torch
-def test_device_repair_matches_fp64_reference_at_exact_risk_boundary(panel):
+def test_device_repair_matches_fp64_reference_at_exact_risk_boundary(panel, device_rows):
     pytest.importorskip("triton")
     if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
         pytest.skip("requires CUDA or the Triton kernel interpreter for projection-only verification")
     from bayn_research.studies.alpha63.alpha63_device_projection import size
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    rows = DeviceRows(*panel, device)
+    rows = device_rows if device.type == "cpu" else DeviceRows(*panel, device)
     day = np.arange(WARMUP, WARMUP + 22)
     risk = rows.projection(day)
     raw = np.random.default_rng(63).standard_t(2, (len(day), 1, len(STOCKS)))
@@ -280,10 +287,9 @@ def test_cpu_training_is_refused(tmp_path):
 
 
 @requires_torch
-def test_book_prefix_uses_full_projection_shape_without_future_inputs(panel, monkeypatch):
-    inputs, quality = panel
-    torch.set_num_threads(2)
-    rows = DeviceRows(inputs, quality, torch.device("cpu"))
+def test_book_prefix_uses_full_projection_shape_without_future_inputs(panel, device_rows, monkeypatch):
+    inputs, _ = panel
+    rows = device_rows
     generator = torch.Generator().manual_seed(63)
     days = np.arange(WARMUP, len(inputs.dates))
     q = torch.randn(len(days), len(STOCKS), 9, generator=generator).sort(dim=-1).values
@@ -306,9 +312,9 @@ def test_book_prefix_uses_full_projection_shape_without_future_inputs(panel, mon
 
 
 @requires_torch
-def test_maturity_mask_keeps_one_row_per_decision_through_quote_gaps(panel):
-    inputs, quality = panel
-    rows = DeviceRows(inputs, quality, torch.device("cpu"))
+def test_maturity_mask_keeps_one_row_per_decision_through_quote_gaps(panel, device_rows):
+    inputs, _ = panel
+    rows = device_rows
     assert rows.label_observed.shape == rows.label.shape == (SESSIONS, len(STOCKS))
     rtx = STOCKS.index("RTX")
     gap = int(np.flatnonzero(np.isnan(inputs.stocks[:, rtx, 0]))[0])
