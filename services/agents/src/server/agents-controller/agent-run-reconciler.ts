@@ -1,3 +1,4 @@
+import { SWARM_LABEL } from '../../swarm/schema'
 import { asRecord, asString, readNested } from '../primitives'
 import {
   durableAttemptJobSuffix,
@@ -724,11 +725,13 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
       }
 
       const rawWorkflowSteps = readNested(spec, ['workflow', 'steps'])
+      const isSwarmRun = Boolean(asString(readNested(metadata, ['labels', SWARM_LABEL])))
       try {
         validateExecutionConfig({
           runtimeType,
           runtimeConfig,
           hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
+          isSwarm: isSwarmRun,
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)

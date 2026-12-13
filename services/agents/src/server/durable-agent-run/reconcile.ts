@@ -1,5 +1,7 @@
 import { posix as posixPath } from 'node:path'
 
+import { reconcileSwarmDurableActivation } from '../../swarm/durable'
+import { SWARM_LABEL } from '../../swarm/schema'
 import { deriveStandardConditionUpdates, normalizeConditions, upsertCondition } from '../agents-controller/conditions'
 import { hashAgentRunImmutableSpec } from '../agents-controller/immutable-spec'
 import { getJobAcceptanceSpecHash, isJobOwnedByAgentRun, makeName } from '../agents-controller/job-runtime'
@@ -95,8 +97,11 @@ export type DurableExecutionOutcome =
   | { kind: 'NeedsReconciliation'; reason: DurableNeedsReconciliationReason }
   | number
 
+export type SwarmDurableAssignmentLoader = Parameters<typeof reconcileSwarmDurableActivation>[0]['loadActiveAssignment']
+
 export type ReconcileExecutionOptions = {
   checkpointStore?: DurableCheckpointStore
+  loadSwarmAssignment?: SwarmDurableAssignmentLoader
   nowIso?: () => string
 }
 
@@ -699,6 +704,16 @@ export const reconcileExecution = async (
     readNested(run, ['spec', 'runtime', 'config', 'execution']) !== 'restate'
   ) {
     return 'Superseded'
+  }
+  if (asString(readNested(metadata, ['labels', SWARM_LABEL]))) {
+    if (!options.loadSwarmAssignment) return 'Superseded'
+    return reconcileSwarmDurableActivation({
+      kube,
+      namespaces,
+      identity,
+      invocationId,
+      loadActiveAssignment: options.loadSwarmAssignment,
+    })
   }
 
   const status = asRecord(run.status)

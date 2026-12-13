@@ -7,7 +7,19 @@ import { parseNamespaceScopeEnv } from '../namespace-scope'
 import { createRestateJwtVerifier, parseRestateIdentityKeys } from './auth'
 import { createCheckpointRecoveryBridge } from './checkpoint-recovery-bridge'
 import { createDurableCheckpointStore } from './checkpoints'
-import { reconcileExecution, type DurableCheckpointStore, type DurableExecutionKubeClient } from './reconcile'
+import {
+  createManagedExecutionControllerHandler,
+  createManagedExecutionJwtVerifier,
+  DURABLE_MANAGED_EXECUTION_BASE_PATH,
+  DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES,
+  type ManagedExecutionBackend,
+} from './managed'
+import {
+  reconcileExecution,
+  type DurableCheckpointStore,
+  type DurableExecutionKubeClient,
+  type SwarmDurableAssignmentLoader,
+} from './reconcile'
 import type { AgentRunExecutionDecision } from './workflow'
 
 export const DURABLE_EXECUTION_RECONCILE_PATH = '/internal/durable-agent-run/reconcile'
@@ -73,18 +85,35 @@ export const createExecutionControllerHandler = ({
   namespaces,
   verifyAuth,
   checkpointStore,
+  loadSwarmAssignment,
+  managedBackend,
+  verifyManagedAuth,
   nowIso,
 }: {
   kube: DurableExecutionKubeClient
   namespaces: readonly string[]
   verifyAuth: (headers: Headers) => Promise<boolean>
   checkpointStore?: DurableCheckpointStore
+  loadSwarmAssignment?: SwarmDurableAssignmentLoader
+  managedBackend?: ManagedExecutionBackend
+  verifyManagedAuth?: (headers: Headers) => Promise<boolean>
   nowIso?: () => string
 }) => {
+  const managedHandler =
+    managedBackend && verifyManagedAuth
+      ? createManagedExecutionControllerHandler({
+          backend: managedBackend,
+          verifyAuth: verifyManagedAuth,
+        })
+      : null
+
   return async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url)
     if (pathname === '/health/readiness') {
       return request.method === 'GET' ? new Response('ready') : jsonResponse(405, { error: 'Method not allowed' })
+    }
+    if (managedHandler && pathname.startsWith(`${DURABLE_MANAGED_EXECUTION_BASE_PATH}/`)) {
+      return managedHandler(request)
     }
     if (pathname !== DURABLE_EXECUTION_RECONCILE_PATH) {
       return jsonResponse(404, { error: 'Not found' })
@@ -121,7 +150,7 @@ export const createExecutionControllerHandler = ({
           uid: parsed.data.uid,
         },
         parsed.data.invocationId,
-        { checkpointStore, nowIso },
+        { checkpointStore, loadSwarmAssignment, nowIso },
       )
       return jsonResponse(200, toExecutionDecision(decision))
     } catch (error) {
@@ -134,6 +163,8 @@ export const createExecutionControllerHandler = ({
 export type ExecutionControllerServerOptions = {
   kube?: DurableExecutionKubeClient
   checkpointStore?: DurableCheckpointStore
+  loadSwarmAssignment?: SwarmDurableAssignmentLoader
+  managedBackend?: ManagedExecutionBackend
   nowIso?: () => string
 }
 
@@ -167,12 +198,17 @@ export const startExecutionControllerServer = (options: ExecutionControllerServe
     namespaces,
     verifyAuth: createRestateJwtVerifier(identityKeys),
     checkpointStore,
+    loadSwarmAssignment: options.loadSwarmAssignment,
+    managedBackend: options.managedBackend,
+    verifyManagedAuth: options.managedBackend ? createManagedExecutionJwtVerifier(identityKeys) : undefined,
     nowIso: options.nowIso,
   })
   const server = Bun.serve({
     port,
     hostname: '0.0.0.0',
-    maxRequestBodySize: DURABLE_EXECUTION_MAX_BODY_BYTES,
+    maxRequestBodySize: options.managedBackend
+      ? DURABLE_MANAGED_EXECUTION_MAX_BODY_BYTES
+      : DURABLE_EXECUTION_MAX_BODY_BYTES,
     fetch: handler,
   })
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
