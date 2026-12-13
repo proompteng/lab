@@ -4,6 +4,7 @@ import { Result } from 'effect'
 
 import {
   brokerActivityProjectionContract,
+  brokerActivitySessionEvidence,
   brokerActivityVersion,
   type BrokerActivityCatchupComplete,
   type BrokerActivityEvent,
@@ -47,6 +48,7 @@ const harness = (
   caughtUp: boolean,
   verified: BrokerActivityMessage = event,
   recordResult?: BrokerActivityRecordResult,
+  runtimeOverrides: Partial<BrokerActivityRuntime> = {},
 ) => {
   const deliveries: Delivery[] = []
   let recordCalls = 0
@@ -85,21 +87,28 @@ const harness = (
     heartbeat: async () => {
       throw new Error('unexpected heartbeat')
     },
+    ...runtimeOverrides,
   }
   const object = makeBaynBrokerActivities(
     { controllerKey, sourceRevision, maxAgeMs: 60_000, freshnessLeadMs: 30_000, operationTimeoutMs: 30_000 },
     runtime,
   )
-  const ingest = (
-    object as unknown as { object: { ingest: (context: ObjectContext, candidate: unknown) => Promise<unknown> } }
-  ).object.ingest
+  const handlers = (
+    object as unknown as {
+      object: {
+        ingest: (context: ObjectContext, candidate: unknown) => Promise<unknown>
+        catchup: (context: ObjectContext, candidate: unknown) => Promise<unknown>
+        heartbeat: (context: ObjectContext, candidate: unknown) => Promise<unknown>
+      }
+    }
+  ).object
   const context = {
     key: controllerKey,
     request: () => ({ attemptCompletedSignal: new AbortController().signal }),
     run: async (_name: string, action: () => Promise<unknown>) => action(),
     genericSend: (delivery: Delivery) => deliveries.push(delivery),
   } as unknown as ObjectContext
-  return { context, deliveries, ingest, recordCalls: () => recordCalls }
+  return { context, deliveries, ...handlers, recordCalls: () => recordCalls }
 }
 
 describe('durable broker activity owner', () => {
@@ -147,7 +156,7 @@ describe('durable broker activity owner', () => {
     ])
   })
 
-  test('keeps clean range completion separate from liveness and reconciles the first live heartbeat', async () => {
+  test('keeps clean range completion separate from liveness and attaches heartbeat activity evidence only when complete', async () => {
     const replayFromId = '00000000000000000000000000'
     const replayUntilId = '00000000000000000000000009'
     const completionHash = 'f'.repeat(64)
@@ -165,29 +174,26 @@ describe('durable broker activity owner', () => {
       rangeRequestHash: '3'.repeat(64),
       completionHash,
     }
-    const heartbeat: BrokerActivityHeartbeat = {
+    const heartbeat = (eventId: string, cursor: string | null): BrokerActivityHeartbeat => ({
       _tag: 'Heartbeat',
       schemaVersion: brokerActivityVersion,
-      eventId: '4'.repeat(64),
+      eventId,
       session: { ...event.session, sessionId: 'live-session', requestId: 'live-request' },
       receivedAt: at,
-      cursor: null,
+      cursor,
+    })
+    let nextReceipt = {
+      cursor: null as string | null,
+      caughtUp: true,
+      replayFromId,
+      replayUntilId,
+      completionHash,
+      fillFeeComplete: true,
+      sourceRevision,
+      activated: true,
     }
-    const deliveries: Delivery[] = []
-    const runtime: BrokerActivityRuntime = {
+    const h = harness(false, event, undefined, {
       verify: (candidate) => Result.succeed(candidate as BrokerActivityMessage),
-      cursor: async () => ({
-        cursor: null,
-        caughtUp: false,
-        replayFromId: null,
-        replayUntilId: null,
-        completionHash: null,
-        fillFeeComplete: true,
-        sourceRevision,
-      }),
-      record: async () => {
-        throw new Error('unexpected event')
-      },
       completeCatchup: async () => ({
         _tag: 'Accepted',
         receipt: {
@@ -200,48 +206,47 @@ describe('durable broker activity owner', () => {
           sourceRevision,
         },
       }),
-      heartbeat: async () => ({
-        _tag: 'Accepted',
-        receipt: {
-          cursor: null,
-          caughtUp: true,
-          replayFromId,
-          replayUntilId,
-          completionHash,
-          fillFeeComplete: true,
-          sourceRevision,
-          activated: true,
-        },
-      }),
-    }
-    const object = makeBaynBrokerActivities(
-      { controllerKey, sourceRevision, maxAgeMs: 60_000, freshnessLeadMs: 30_000, operationTimeoutMs: 30_000 },
-      runtime,
-    )
-    const handlers = (
-      object as unknown as {
-        object: {
-          catchup: (context: ObjectContext, candidate: unknown) => Promise<unknown>
-          heartbeat: (context: ObjectContext, candidate: unknown) => Promise<unknown>
-        }
-      }
-    ).object
-    const context = {
-      key: controllerKey,
-      request: () => ({ attemptCompletedSignal: new AbortController().signal }),
-      run: async (_name: string, action: () => Promise<unknown>) => action(),
-      genericSend: (delivery: Delivery) => deliveries.push(delivery),
-    } as unknown as ObjectContext
+      heartbeat: async () => ({ _tag: 'Accepted', receipt: nextReceipt }),
+    })
 
-    await handlers.catchup(context, catchup)
-    expect(deliveries).toEqual([])
-    await handlers.heartbeat(context, heartbeat)
-    expect(deliveries).toEqual([
+    await h.catchup(h.context, catchup)
+    expect(h.deliveries).toEqual([])
+
+    const readyHb = heartbeat('4'.repeat(64), null)
+    await h.heartbeat(h.context, readyHb)
+    expect(h.deliveries).toEqual([
       expect.objectContaining({
         service: 'BaynBrokerObservations',
         method: 'reconcile',
-        idempotencyKey: `broker-activity-reconcile:${heartbeat.eventId}`,
+        idempotencyKey: `broker-activity-reconcile:${readyHb.eventId}`,
+        parameter: {
+          eventId: readyHb.eventId,
+          activityEvidence: brokerActivitySessionEvidence({
+            sourceRevision,
+            cursor: null,
+            completionHash,
+            sessionId: readyHb.session.sessionId,
+            requestId: readyHb.session.requestId,
+          }),
+        },
       }),
     ])
+
+    // Impaired fill-fee completeness omits activityEvidence; steady-state heartbeats never reconcile.
+    const impairedHb = heartbeat('5'.repeat(64), event.sourceEventId)
+    nextReceipt = { ...nextReceipt, cursor: event.sourceEventId, fillFeeComplete: false, activated: true }
+    await h.heartbeat(h.context, impairedHb)
+    expect(h.deliveries[1]).toEqual(
+      expect.objectContaining({
+        service: 'BaynBrokerObservations',
+        method: 'reconcile',
+        idempotencyKey: `broker-activity-reconcile:${impairedHb.eventId}`,
+        parameter: { eventId: impairedHb.eventId },
+      }),
+    )
+
+    nextReceipt = { ...nextReceipt, fillFeeComplete: true, activated: false }
+    await h.heartbeat(h.context, impairedHb)
+    expect(h.deliveries).toHaveLength(2)
   })
 })
