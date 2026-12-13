@@ -11,7 +11,7 @@ import { makeJevDefinition } from './decision'
 import { v48DeterministicCoreProtocolDocument as protocol } from './protocol'
 import { decodeV48Cut, prepareV48Cut } from './v48-cut'
 import { completeV48Decision, v48InferenceInWindow, v48Rotation } from './v48-decision'
-import { v48InventoryHash } from './v48-management'
+import { manageV48Positions, v48InventoryHash, v48Reconciled } from './v48-management'
 import { runPreparedV48Cut } from './v48-runtime'
 import { readV48ShadowDay, settleV48ShadowDay, v48Hash } from './v48-source'
 import {
@@ -655,4 +655,222 @@ test('runPreparedV48Cut advances acknowledgment window past recordInference late
       }),
     ),
   ).toEqual(staleDuringPersist.decision)
+})
+
+test('v48Reconciled rejects duplicate slots across held and working books', () => {
+  const cut = holdingCut()
+  const held = cut.book.held[0]!
+  const working = [{ slot: held.slot, symbol: held.symbol, entryMinute: 15, weightBps: 500, hedgeWeightBps: 0 }]
+  const book = {
+    ...cut.book,
+    working,
+    expectedInventoryHash: v48InventoryHash({ held: cut.book.held, working }),
+  }
+  expect(v48Reconciled(book)).toBe(false)
+})
+
+test('manageV48Positions reconciles future working orders and noncausal held fills instead of admitting entries', () => {
+  const entry = v48Cut()
+  const futureWorking = [{ slot: 1, symbol: 'PLTR', entryMinute: 15, weightBps: 500, hedgeWeightBps: 0 }]
+  const withFutureWorking = {
+    ...entry,
+    book: {
+      ...entry.book,
+      working: futureWorking,
+      expectedInventoryHash: v48InventoryHash({ held: [], working: futureWorking }),
+    },
+  }
+  const workingPrepared = prepare(withFutureWorking)
+  expect(workingPrepared.document.status).toBe('manage')
+  expect(workingPrepared.document.batch).toBeNull()
+  expect(workingPrepared.document.management).toEqual([{ slot: 1, symbol: 'PLTR', action: 'reconcile' }])
+
+  const tslaHeld = {
+    session: entry.source.calendar.date,
+    slot: 2,
+    symbol: 'TSLA',
+    side: 'LONG' as const,
+    entryPriceMicros: '100000000',
+    filledAt: stamp(entry.source.calendar.regularOpenAt, 15, 1),
+    fullyFilled: true,
+    exitPending: false,
+    protection: { brokerOrderId: 'stop-1', clientOrderId: 'client-1', stopPriceMicros: '99710000', replaces: null },
+    weightBps: 500,
+    hedgeWeightBps: 0,
+  }
+  const withFutureHeld = {
+    ...entry,
+    book: {
+      ...entry.book,
+      held: [tslaHeld],
+      expectedInventoryHash: v48InventoryHash({ held: [tslaHeld], working: [] }),
+    },
+  }
+  const heldPrepared = prepare(withFutureHeld)
+  expect(heldPrepared.document.status).toBe('manage')
+  expect(heldPrepared.document.batch).toBeNull()
+  expect(heldPrepared.document.management).toEqual([{ slot: 2, symbol: 'TSLA', action: 'reconcile' }])
+})
+
+test('manageV48Positions reconciles same-session exitPending without protection and flattens overnight holdings', () => {
+  const cut = holdingCut()
+  const held = cut.book.held[0]!
+  const withHeld = (position: typeof held) =>
+    prepare({
+      ...cut,
+      book: {
+        ...cut.book,
+        held: [position],
+        expectedInventoryHash: v48InventoryHash({ held: [position], working: [] }),
+      },
+    }).document.management
+  expect(withHeld({ ...held, exitPending: true, protection: null })).toEqual([
+    { slot: held.slot, symbol: held.symbol, action: 'reconcile' },
+  ])
+  expect(withHeld({ ...held, session: '2026-11-26', exitPending: true, protection: null })).toEqual([
+    { slot: held.slot, symbol: held.symbol, action: 'flatten', closeHedge: false },
+  ])
+})
+
+test('manageV48Positions flattens on stop breach and BE30 retrace under wide or thin fresh quotes while stale or zero-size quotes reconcile', () => {
+  const cut = holdingCut()
+  const quote = cut.quotes[0]!
+  const withQuote = (patch: Partial<typeof quote>, peak = 100.3) => {
+    const base = holdingCut(16, peak)
+    return prepare({ ...base, quotes: [{ ...base.quotes[0]!, ...patch }] }).document.management
+  }
+  // Wide spread (10 bps > 5 bps entry cap) and thin positive size (< 10) must not suppress stop flatten or BE30 retrace.
+  expect(withQuote({ bid_price: 99.6, ask_price: 99.7 }, 100.1)).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  expect(withQuote({ bid_price: 99.6, ask_price: 99.62, bid_size: 5, ask_size: 5 }, 100.1)).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  expect(withQuote({ bid_price: 99.9, ask_price: 100.0 }, 100.35)).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'flatten', closeHedge: false },
+  ])
+  // Stale or zero-size quotes still fail closed to reconcile.
+  expect(withQuote({ bid_price: 99.6, ask_price: 99.62, bid_size: 0 }, 100.1)).toEqual([
+    { slot: 2, symbol: 'TSLA', action: 'reconcile' },
+  ])
+  expect(
+    withQuote(
+      {
+        bid_price: 99.6,
+        ask_price: 99.62,
+        event_at: stamp(cut.source.observedAt, 0, -2_000),
+        ingested_at: stamp(cut.source.observedAt, 0, -1_500),
+      },
+      100.1,
+    ),
+  ).toEqual([{ slot: 2, symbol: 'TSLA', action: 'reconcile' }])
+})
+
+test('manageV48Positions prioritizes live stop breach and replacement lineage over reduce_half and rejects duplicate slot replacements', () => {
+  const cut = holdingCut()
+  const held = cut.book.held[0]!
+  const command = prepare(cut).document.management[0]!
+  if (command.action !== 'replace') throw new Error('Expected BE30 replace')
+  const confirmedProtection = {
+    brokerOrderId: 'new-stop',
+    replaces: command.brokerOrderId,
+    clientOrderId: command.clientOrderId,
+    stopPriceMicros: command.stopPriceMicros,
+  }
+  const confirmedBook = {
+    ...cut.book,
+    held: [{ ...held, protection: confirmedProtection }],
+    expectedInventoryHash: v48InventoryHash({ held: [{ ...held, protection: confirmedProtection }], working: [] }),
+  }
+  const duplicateReplacements = Result.getOrThrow(
+    prepareV48Cut(
+      { ...cut, book: confirmedBook },
+      shadowHistory(),
+      [command, { ...command, brokerOrderId: 'stop-2' }],
+      cut.source.observedAt,
+    ),
+  )
+  expect(duplicateReplacements.document.management).toEqual([{ slot: held.slot, symbol: held.symbol, action: 'reconcile' }])
+
+  // W8-2 position touching +2R (reduce_half) while live bid breaches active BE30 stop must flatten, not reduce_half.
+  const openCut = v48Cut(6, 9)
+  const openMs = Date.parse(openCut.source.calendar.regularOpenAt)
+  const w82Candidate = {
+    session: openCut.source.calendar.date,
+    slot: 11,
+    symbol: 'TSLA',
+    sleeve: 'W8-2' as const,
+    side: 'LONG' as const,
+    decisionMinute: 5,
+    entryMinute: 6,
+    exitByMinute: 119,
+    sessionFlatMinute: 205,
+    entryPriceMicros: 100_000_000n,
+    stopPriceMicros: 99_500_000n,
+    targetPriceMicros: 102_000_000n,
+    deterministicEdgeBps: 200,
+    nativeWeight: 0.1,
+    intentUnits: 'shares' as const,
+    intent: 0.001,
+    atrFraction: 0.025,
+    qqqIntentShares: 0,
+    expectedCatchupBps: null,
+    openingDriveBps: 50,
+    vwapExtensionBps: 20,
+    relativeVolume: 2,
+    leaders: ['QQQ', 'SMH', 'TLT'],
+  }
+  const oneBars = Array.from({ length: 7 }, (_, i) =>
+    i === 6
+      ? { open: 100, high: 101.1, low: 99.9, close: 100.1, vwap: 100.2, volume: 1000 }
+      : { open: 100, high: 100.1, low: 99.9, close: 100, vwap: 100, volume: 1000 },
+  )
+  const tape = { session: openCut.source.calendar.date, minutes: 210 as const, previousClose: {}, one: { TSLA: oneBars }, core: {}, sectors: {} }
+  const w82Held = {
+    session: openCut.source.calendar.date,
+    slot: 11,
+    symbol: 'TSLA',
+    side: 'LONG' as const,
+    entryPriceMicros: '100000000',
+    filledAt: stamp(openCut.source.calendar.regularOpenAt, 6, 2),
+    fullyFilled: true,
+    exitPending: false,
+    protection: { brokerOrderId: 'stop-new', clientOrderId: 'client-be30', stopPriceMicros: '100000000', replaces: 'stop-orig' },
+    weightBps: 500,
+    hedgeWeightBps: 0,
+  }
+  const w82Book = {
+    ...openCut.book,
+    asOf: openCut.source.observedAt,
+    held: [w82Held],
+    expectedInventoryHash: v48InventoryHash({ held: [w82Held], working: [] }),
+  }
+  const baseQuote = openCut.quotes.find((q) => q.symbol === 'TSLA') ?? openCut.quotes[0]!
+  const prior = [{ slot: 11, brokerOrderId: 'stop-orig', clientOrderId: 'client-be30', stopPriceMicros: '100000000' }]
+  const breachedQuotes = new Map([['TSLA', { ...baseQuote, symbol: 'TSLA', bid_price: 99.9, ask_price: 99.92 }]])
+  expect(
+    manageV48Positions(w82Book, tape, [w82Candidate], breachedQuotes, openMs, 6, openCut.source.observedAt, prior, true),
+  ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'flatten', closeHedge: false }])
+
+  const healthyQuotes = new Map([['TSLA', { ...baseQuote, symbol: 'TSLA', bid_price: 101.0, ask_price: 101.02 }]])
+  const unconfirmedBook = {
+    ...w82Book,
+    held: [{ ...w82Held, protection: { brokerOrderId: 'stop-orig', clientOrderId: 'client-1', stopPriceMicros: '99500000', replaces: null } }],
+  }
+  expect(
+    manageV48Positions(
+      unconfirmedBook,
+      tape,
+      [w82Candidate],
+      healthyQuotes,
+      openMs,
+      6,
+      openCut.source.observedAt,
+      prior,
+      true,
+    ),
+  ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reconcile' }])
+  expect(
+    manageV48Positions(w82Book, tape, [w82Candidate], healthyQuotes, openMs, 6, openCut.source.observedAt, prior, true),
+  ).toEqual([{ slot: 11, symbol: 'TSLA', action: 'reduce_half' }])
 })

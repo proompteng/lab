@@ -64,10 +64,14 @@ export type V48Book = typeof V48BookSchema.Type
 
 // Compare the observed tickets with the independent, fill-reconciled projection, not a caller's "flat" flag.
 export const v48InventoryHash = ({ held, working }: Pick<V48Book, 'held' | 'working'>) => v48Hash({ held, working })
-export const v48Reconciled = (book: V48Book) =>
-  book.unknownOrderCount === 0 &&
-  book.expectedInventoryHash === v48InventoryHash(book) &&
-  [book.held, book.working].every((tickets) => new Set(tickets.map((t) => t.slot)).size === tickets.length)
+export const v48Reconciled = (book: V48Book) => {
+  const tickets = [...book.held, ...book.working]
+  return (
+    book.unknownOrderCount === 0 &&
+    book.expectedInventoryHash === v48InventoryHash(book) &&
+    new Set(tickets.map((t) => t.slot)).size === tickets.length
+  )
+}
 
 export const v48Exposure = (book: V48Book) =>
   [...book.working, ...book.held].flatMap(({ symbol, weightBps, hedgeWeightBps }) => [
@@ -100,6 +104,15 @@ export const v48FlatActions = (book: V48Book) => [
   })),
 ]
 
+const freshManagementQuote = (quote: IntradayQuoteRow | undefined, observedAt: string): quote is IntradayQuoteRow => {
+  if (quote?.market_session !== 'regular') return false
+  const spread = evaluateEntrySpreadGate({ policy: protocol.spread, observation: { observedAt, quote } })
+  return (
+    spread.admitted ||
+    (spread.spreadBpsMicros !== null && (spread.reason === 'DISPLAYED_SIZE' || spread.reason === 'SPREAD_EXCEEDS_CAP'))
+  )
+}
+
 /** Independent of the entry batch. No plan implies a fill or releases a held or working leg. */
 export const manageV48Positions = (
   book: V48Book,
@@ -117,14 +130,16 @@ export const manageV48Positions = (
     const ticket = { slot, symbol }
     const close = { ...ticket, action: 'flatten' as const, closeHedge: position.hedgeWeightBps > 0 }
     const reconcile = { ...ticket, action: 'reconcile' as const }
-    if (position.session !== tape.session || protection === null) return close
+    if (position.session !== tape.session) return close
     if (position.exitPending) return reconcile
+    if (protection === null) return close
     const candidate = candidates.find((item) => item.slot === slot)
     const fill = Date.parse(position.filledAt)
     if (
       candidate === undefined ||
       candidate.symbol !== symbol ||
       candidate.side !== position.side ||
+      candidate.entryMinute > throughMinute ||
       Math.floor((fill - openMs) / 60_000) !== candidate.entryMinute ||
       fill > Date.parse(book.asOf) ||
       (candidate.qqqIntentShares !== 0) !== position.hedgeWeightBps > 0
@@ -142,30 +157,32 @@ export const manageV48Positions = (
     })
     if (exit === 'flatten') return close
     if (!position.fullyFilled || !reconciled) return reconcile
-    if (exit === 'reduce_half') return { ...ticket, action: 'reduce_half' as const }
 
     const quote = quotes.get(symbol)
-    if (
-      quote?.market_session !== 'regular' ||
-      !evaluateEntrySpreadGate({ policy: protocol.spread, observation: { observedAt, quote } }).admitted
-    )
-      return reconcile
+    if (!freshManagementQuote(quote, observedAt)) return reconcile
     const long = candidate.side === 'LONG'
-    const currentMarketPriceMicros = micros(Number(long ? quote.bid_price : quote.ask_price))
+    const market = Math.round(Number(long ? quote.bid_price : quote.ask_price) * 1_000_000)
+    if (!Number.isSafeInteger(market) || market <= 0) return reconcile
+    const currentMarketPriceMicros = BigInt(market)
     const currentStopPriceMicros = BigInt(protection.stopPriceMicros)
     if (long ? currentMarketPriceMicros <= currentStopPriceMicros : currentMarketPriceMicros >= currentStopPriceMicros)
       return close
-    const prior = replacements.find((item) => item.slot === slot)
+    const priors = replacements.filter((item) => item.slot === slot)
+    if (priors.length > 1) return reconcile
+    const prior = priors[0]
     if (prior !== undefined) {
       // A reservation is not an accepted replacement. Never plan a second PATCH.
-      return protection.replaces === prior.brokerOrderId &&
+      if (
+        protection.replaces === prior.brokerOrderId &&
         protection.brokerOrderId !== prior.brokerOrderId &&
         protection.clientOrderId === prior.clientOrderId &&
         protection.stopPriceMicros === prior.stopPriceMicros
-        ? { ...ticket, action: 'hold' as const }
-        : reconcile
+      )
+        return exit === 'reduce_half' ? { ...ticket, action: 'reduce_half' as const } : { ...ticket, action: 'hold' as const }
+      return reconcile
     }
     if (protection.replaces !== null) return reconcile
+    if (exit === 'reduce_half') return { ...ticket, action: 'reduce_half' as const }
 
     // Exclude the partial minute containing a mid-bar fill. A missing full bar breaks the proof.
     const completedBars = []
@@ -209,6 +226,10 @@ export const manageV48Positions = (
       stopLimitPriceMicros: request.stopLimitPriceMicros.toString(),
     }
   })
-  const cancels = book.working.filter((order) => order.entryMinute <= throughMinute).map(cancel)
-  return [...cancels, ...held.filter((item) => item.action !== 'hold')]
+  const working = book.working.map((order) =>
+    order.entryMinute <= throughMinute
+      ? cancel(order)
+      : { slot: order.slot, symbol: order.symbol, action: 'reconcile' as const },
+  )
+  return [...working, ...held.filter((item) => item.action !== 'hold')]
 }
