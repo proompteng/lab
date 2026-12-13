@@ -98,6 +98,8 @@ import { decideJevPositionHold, type JevPositionHold } from './hold'
 import { hasShortBidDepthGateProtocol, type JevProtocol } from './protocol'
 import { jevEntryQuoteExclusion, jevStalePricingSymbols, prepareJevTradingSignalBatch } from './trading-signals'
 
+export { makeV48ShadowRuntime, type V48ShadowFeed } from './v48-runtime'
+
 export class JevAwaitingEvidence extends Data.TaggedError('JevAwaitingEvidence')<{
   readonly message: string
   readonly availableAt?: string

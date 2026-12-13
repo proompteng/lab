@@ -126,6 +126,11 @@ test('missing exits are reissued and unfillable deadlines fail instead of report
   const qqq = [...today.one['QQQ']!]
   qqq[60] = null
   expect(() => replayIntradayCore({ ...today, one: { ...today.one, QQQ: qqq } }, history, 209)).toThrow('hard flat')
+  expect(
+    replayIntradayCore({ ...today, one: { ...today.one, QQQ: qqq } }, history, 60, {
+      requireReferenceLiquidation: false,
+    }).attempts.some((o) => o.candidate.sleeve === 'W9-1' && o.exitFillMinute === null),
+  ).toBe(true)
 })
 
 test('runner scales at the next open, and never applies this bar’s newly armed trail to its own low', () => {
@@ -141,6 +146,21 @@ test('runner scales at the next open, and never applies this bar’s newly armed
   expect(planIntradayExit({ ...held, throughMinute: 6 })).toBe('reduce_half')
   expect(planIntradayExit({ ...held, throughMinute: 7 })).toBe('flatten')
   expect(planIntradayExit({ ...held, entryFillPriceMicros: 102_000_000n, throughMinute: 6 })).toBe('flatten')
+  // Unconfirmed scale-out persists across later bars until scaledOut confirms fill reconciliation.
+  const quiet7 = [...amd]
+  quiet7[7] = { ...bar(102.4, 102.4), high: 102.5, low: 102.3 }
+  expect(planIntradayExit({ ...held, oneMinuteBars: quiet7, throughMinute: 7, scaledOut: false })).toBe('reduce_half')
+  expect(planIntradayExit({ ...held, oneMinuteBars: quiet7, throughMinute: 7, scaledOut: true })).toBe('hold')
+  // Mid-bar fills exclude the partial entry bar while exact-at-open preserves it and invalid bounds fail closed.
+  expect(planIntradayExit({ ...held, throughMinute: 6, firstPostFillMinute: 6 })).toBe('reduce_half')
+  expect(planIntradayExit({ ...held, throughMinute: 6, firstPostFillMinute: 7 })).toBe('hold')
+  expect(planIntradayExit({ ...held, throughMinute: 7, firstPostFillMinute: 7 })).toBe('hold')
+  expect(
+    planIntradayExit({ ...held, entryFillPriceMicros: 102_000_000n, throughMinute: 6, firstPostFillMinute: 7 }),
+  ).toBe('hold')
+  for (const invalid of [5, 8, 6.5, Number.NaN]) {
+    expect(planIntradayExit({ ...held, throughMinute: 6, firstPostFillMinute: invalid })).toBe('flatten')
+  }
 })
 
 test('the broker ledger nets simultaneous sleeves, counts a separate paired hedge and closes every leg', () => {

@@ -1,12 +1,10 @@
 import { Schema } from 'effect'
 import { SignalRowSymbolSchema } from '../../../schemas'
-import type { DeterministicIntradayCandidate, NativeOrder } from '../model'
+import { intradayLimits, type DeterministicIntradayCandidate, type NativeOrder } from '../model'
 import { matchesCatchupSlot } from '../sleeves/cross-asset-catchup'
 import { openingStocks } from '../sleeves/opening-hour-momentum'
 
-const benchmarks = ['QQQ', 'SMH', 'TLT']
-const extraLeaders = ['NVDA', 'XBI']
-const limit = 10
+const { benchmarks, extraLeaders, maxSymbols: limit } = intradayLimits
 const isSymbol = Schema.is(SignalRowSymbolSchema)
 
 export interface IexStreams {
@@ -18,7 +16,7 @@ export interface IexStreams {
 export const validIexStreams = ({ feed, symbols, channels }: IexStreams) =>
   feed === 'iex' &&
   symbols.length <= limit &&
-  channels === 3 * symbols.length &&
+  channels === intradayLimits.channels.length * symbols.length &&
   new Set(symbols).size === symbols.length &&
   symbols.every(isSymbol) &&
   benchmarks.every((symbol) => symbols.includes(symbol))
@@ -32,19 +30,25 @@ export const iexStreams = (reserved: Iterable<string>, watches: readonly string[
   }
   const roster = [...symbols]
   if (!roster.every(isSymbol)) throw new RangeError('Expected US equity stream symbols')
-  return { feed: 'iex', symbols: roster, channels: 3 * symbols.size }
+  return { feed: 'iex', symbols: roster, channels: intradayLimits.channels.length * symbols.size }
 }
 
-export const matchesNativeSlot = (c: DeterministicIntradayCandidate) =>
-  c.intentUnits === 'signed_notional'
-    ? matchesCatchupSlot(c)
-    : openingStocks[c.slot - (c.sleeve === 'W8-2' ? 10 : 22)] === c.symbol
+export const matchesNativeSlot = (c: DeterministicIntradayCandidate) => {
+  if (c.intentUnits === 'signed_notional') return matchesCatchupSlot(c)
+  if (c.side !== 'LONG' || (c.sleeve !== 'W8-2' && c.sleeve !== 'W9-1')) return false
+  const offset = c.sleeve === 'W8-2' ? 10 : 22
+  if (openingStocks[c.slot - offset] !== c.symbol) return false
+  if (c.sleeve === 'W8-2' ? c.qqqIntentShares !== 0 : !(Number.isFinite(c.qqqIntentShares) && c.qqqIntentShares <= 0))
+    return false
+  const expectedLeaders: readonly string[] = c.sleeve === 'W8-2' ? benchmarks : ['QQQ']
+  return c.leaders.length === expectedLeaders.length && expectedLeaders.every((name, i) => name === c.leaders[i])
+}
 
 // A watch may be displaced. A pending or held name, including a paired hedge, may not.
 export const canReserve = (
   reserved: ReadonlySet<string>,
   candidate: DeterministicIntradayCandidate,
-  streams: readonly IexStreams[],
+  streams: readonly (IexStreams | null)[],
 ) => {
   if (!matchesNativeSlot(candidate)) return false
   const needs = new Set([...reserved, ...benchmarks, candidate.symbol])
@@ -59,6 +63,13 @@ export const canReserve = (
 export interface ScheduledOrder extends NativeOrder {
   readonly admitted: boolean
 }
+
+export const intradayWatches = (minute: number, orbWatch: readonly string[], gapWatch: readonly string[]) =>
+  minute <= 30
+    ? openingStocks.filter(
+        (name) => (minute >= 5 && orbWatch.includes(name)) || (minute >= 1 && minute <= 11 && gapWatch.includes(name)),
+      )
+    : []
 
 export const scheduleStreams = (
   orders: readonly NativeOrder[],
@@ -77,12 +88,7 @@ export const scheduleStreams = (
   let next = 0
   let active: NativeOrder[] = []
   for (let m = 0; m <= through; m++) {
-    const watches =
-      m <= 30
-        ? openingStocks.filter(
-            (name) => (m >= 5 && orbWatch.includes(name)) || (m >= 1 && m <= 11 && gapWatch.includes(name)),
-          )
-        : []
+    const watches = intradayWatches(m, orbWatch, gapWatch)
     streams.push(
       iexStreams(
         active.map((o) => o.candidate.symbol),

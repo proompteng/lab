@@ -141,7 +141,13 @@ const findGap = (today: IntradayTape, stock: Stock, through: number) => {
   return null
 }
 
-export const openingExitSignals = (candidate: OpeningCandidate, bars: Series, price: number, through: number) => {
+export const openingExitSignals = (
+  candidate: OpeningCandidate,
+  bars: Series,
+  price: number,
+  through: number,
+  firstPostFillMinute = candidate.entryMinute,
+) => {
   const { entryMinute, exitByMinute, sleeve, atrFraction: atr } = candidate
   const risk = bars[entryMinute - 1]!.close * (0.2 * atr)
   let peak = 0,
@@ -150,7 +156,7 @@ export const openingExitSignals = (candidate: OpeningCandidate, bars: Series, pr
     under = false
   let scaleOutDecisionMinute = null,
     exitDecisionMinute = null
-  for (let b = entryMinute; b <= through; b++) {
+  for (let b = Math.max(entryMinute, firstPostFillMinute); b <= through; b++) {
     const bar = bars[b]
     if (b >= exitByMinute - 1) {
       exitDecisionMinute = b
@@ -181,6 +187,7 @@ const observeOpeningOrder = (
   bars: Series,
   candidate: OpeningCandidate,
   through: number,
+  requireReferenceLiquidation = true,
 ): NativeOrder => {
   const { entryMinute, sleeve, qqqIntentShares } = candidate
   const executable = (m: number) => bars[m] != null && (qqqIntentShares === 0 || today.one['QQQ']?.[m] != null)
@@ -214,7 +221,8 @@ const observeOpeningOrder = (
       }
     }
   }
-  if (through >= hardFlat && exitFillMinute === null) throw new RangeError('Unfilled opening liquidation at hard flat')
+  if (requireReferenceLiquidation && through >= hardFlat && exitFillMinute === null)
+    throw new RangeError('Unfilled opening liquidation at hard flat')
   return {
     candidate,
     entryFillMinute: entryMinute,
@@ -226,7 +234,12 @@ const observeOpeningOrder = (
   }
 }
 
-export const openingHourMomentum = (today: IntradayTape, prior: readonly IntradayTape[], through: number) => {
+export const openingHourMomentum = (
+  today: IntradayTape,
+  prior: readonly IntradayTape[],
+  through: number,
+  requireReferenceLiquidation = true,
+) => {
   const orders: NativeOrder[] = []
   const stocks = prior.length < 14 ? [] : screen(today, prior.slice(-14), through)
   const orb = stocks
@@ -272,7 +285,7 @@ export const openingHourMomentum = (today: IntradayTape, prior: readonly Intrada
         relativeVolume: rvol,
         leaders: runner ? benchmarks : ['QQQ'],
       }
-      orders.push(observeOpeningOrder(today, bars, candidate, through))
+      orders.push(observeOpeningOrder(today, bars, candidate, through, requireReferenceLiquidation))
     }
   }
   return { orders, orbWatch: orb.map((s) => s.symbol), gapWatch: gap.map((s) => s.symbol) }

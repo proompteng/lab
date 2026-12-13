@@ -3,6 +3,24 @@ import { equityDataSession, type EquityProviderSession } from '../../equity-hour
 import { isIsoDate, isUtcInstant } from '../../schemas'
 
 export const sleeves = ['W81-01', 'W92-06', 'W8-2', 'W9-1'] as const
+export const intradayLimits = {
+  perNameBps: 2_000,
+  grossCapBps: 20_000,
+  maxSymbols: 10,
+  channels: ['bars', 'quotes', 'trades'],
+  benchmarks: ['QQQ', 'SMH', 'TLT'],
+  extraLeaders: ['NVDA', 'XBI'],
+} as const
+export const intradayRisk = {
+  allocation: 'inverse-vol',
+  lookback: 40,
+  shadowRoundTripBps: 2,
+  offDiagonalMultiplier: 0.5,
+  annualVolatilityTarget: 0.1,
+  annualSessions: 252,
+  scaleBounds: [0.5, 1.5],
+  incompleteHistory: 'equal-unscaled',
+} as const
 export type Sleeve = (typeof sleeves)[number]
 export type Direction = 'LONG' | 'SHORT'
 
