@@ -13,6 +13,7 @@ const { values } = parseArgs({
     width: { type: 'string', default: '1280' },
     height: { type: 'string', default: '800' },
     selector: { type: 'string' },
+    examples: { type: 'boolean', default: false },
     x: { type: 'string' },
     y: { type: 'string' },
   },
@@ -95,8 +96,13 @@ try {
   const page = await context.newPage()
   const errors = []
   page.on('pageerror', (error) => errors.push(error.name))
-  await page.goto(origin)
+  await page.goto(values.examples ? origin + '/examples' : origin)
   await page.getByRole('textbox', { name: 'Message your agent' }).first().waitFor()
+  if (values.examples) {
+    const article = page.getByRole('article', { name: 'Codex response' }).last()
+    await article.locator('[data-reply="checklist"]').waitFor()
+    if (values.selector) await page.locator(values.selector).first().scrollIntoViewIfNeeded()
+  }
   const target = await page.evaluate(
     async ({ selector, x, y }) => {
       await document.fonts.ready

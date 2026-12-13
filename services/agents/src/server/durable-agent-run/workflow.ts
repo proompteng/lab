@@ -10,9 +10,28 @@ const identity = z.strictObject({
   uid: z.uuid(),
 })
 
+export const DURABLE_NEEDS_RECONCILIATION_REASONS = [
+  'InterruptedTurnNeedsReconciliation',
+  'UnknownWriteOutcome',
+  'NoCommittedCheckpoint',
+  'CheckpointBodyMissing',
+  'CheckpointInputConflict',
+  'OperationIdentityMismatch',
+  'StopProofUnavailable',
+  'AttemptFenceConflict',
+  'RecoveryBudgetExhausted',
+  'WorkspaceBindingBroken',
+] as const
+
+export type DurableNeedsReconciliationReason = (typeof DURABLE_NEEDS_RECONCILIATION_REASONS)[number]
+
 export const agentRunExecutionDecisionSchema = z.discriminatedUnion('outcome', [
   z.strictObject({ outcome: z.literal('wait'), delayMs: z.number().int().min(1) }),
   z.strictObject({ outcome: z.literal('completed'), phase: z.enum(['Succeeded', 'Failed', 'Cancelled']) }),
+  z.strictObject({
+    outcome: z.literal('needs_reconciliation'),
+    reason: z.enum(DURABLE_NEEDS_RECONCILIATION_REASONS),
+  }),
   z.strictObject({ outcome: z.literal('stopped'), reason: z.enum(['identity_lost', 'superseded']) }),
 ])
 
@@ -48,9 +67,11 @@ export const createAgentRunExecution = ({
               retryIntervalFactor: 2,
             },
           )
-          if (result.outcome !== 'wait') return result
-          if (!Number.isSafeInteger(result.delayMs)) throw new restate.TerminalError('Invalid retry delay')
-          await ctx.sleep(Math.max(1000, Math.min(300000, result.delayMs)))
+          const decision = agentRunExecutionDecisionSchema.safeParse(result)
+          if (!decision.success) throw new restate.TerminalError('Invalid execution decision')
+          if (decision.data.outcome !== 'wait') return decision.data
+          if (!Number.isSafeInteger(decision.data.delayMs)) throw new restate.TerminalError('Invalid retry delay')
+          await ctx.sleep(Math.max(1000, Math.min(300000, decision.data.delayMs)))
         }
       },
     },

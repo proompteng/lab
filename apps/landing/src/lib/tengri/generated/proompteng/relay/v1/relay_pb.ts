@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file proompteng/relay/v1/relay.proto.
  */
 export const file_proompteng_relay_v1_relay: GenFile = /*@__PURE__*/
-  fileDesc("Ch9wcm9vbXB0ZW5nL3JlbGF5L3YxL3JlbGF5LnByb3RvEhNwcm9vbXB0ZW5nLnJlbGF5LnYxImQKFUxpc3RPcGVyYXRpb25zUmVxdWVzdBI1CgdzdWJqZWN0GAIgASgLMiQucHJvb21wdGVuZy5hdXRoei52MS5QbGF0Zm9ybVN1YmplY3RKBAgBEAJSDmNsaWVudF9zZXJ2aWNlIsIBChJDb25uZWN0b3JPcGVyYXRpb24SFAoMY29ubmVjdG9yX2lkGAEgASgJEgwKBG5hbWUYAiABKAkSEwoLZGVzY3JpcHRpb24YAyABKAkSDgoGYWN0aW9uGAQgASgJEhkKEWlucHV0X3NjaGVtYV9qc29uGAUgASgMEjUKB3RhcmdldHMYBiADKAsyJC5wcm9vbXB0ZW5nLnJlbGF5LnYxLkNvbm5lY3RvclRhcmdldBIRCglyZWFkX29ubHkYByABKAgiWAoPQ29ubmVjdG9yVGFyZ2V0EgwKBG5hbWUYASABKAkSNwoIcmVzb3VyY2UYAiABKAsyJS5wcm9vbXB0ZW5nLmF1dGh6LnYxLlBsYXRmb3JtUmVzb3VyY2UiVQoWTGlzdE9wZXJhdGlvbnNSZXNwb25zZRI7CgpvcGVyYXRpb25zGAEgAygLMicucHJvb21wdGVuZy5yZWxheS52MS5Db25uZWN0b3JPcGVyYXRpb24iVQoORXhlY3V0ZVJlcXVlc3QSNQoHc3ViamVjdBgBIAEoCzIkLnByb29tcHRlbmcuYXV0aHoudjEuUGxhdGZvcm1TdWJqZWN0EgwKBGJvZHkYAiABKAwijQEKD0V4ZWN1dGVSZXNwb25zZRIUCgxvcGVyYXRpb25faWQYASABKAkSDgoGcmVzdWx0GAIgASgMEhQKDGNvbnRlbnRfdHlwZRgDIAEoCRIgChhhdXRob3JpemF0aW9uX3JlY2VpcHRfaWQYBCABKAkSHAoUZXhlY3V0aW9uX3JlY2VpcHRfaWQYBSABKAkiWgoTR2V0RXhlY3V0aW9uUmVxdWVzdBI1CgdzdWJqZWN0GAEgASgLMiQucHJvb21wdGVuZy5hdXRoei52MS5QbGF0Zm9ybVN1YmplY3QSDAoEYm9keRgCIAEoDCJsChRHZXRFeGVjdXRpb25SZXNwb25zZRI5CglleGVjdXRpb24YASABKAsyJi5wcm9vbXB0ZW5nLmF1dGh6LnYxLlBsYXRmb3JtRXhlY3V0aW9uEhkKEWxvb2t1cF9yZWNlaXB0X2lkGAIgASgJMrQCCgxSZWxheVNlcnZpY2USaQoOTGlzdE9wZXJhdGlvbnMSKi5wcm9vbXB0ZW5nLnJlbGF5LnYxLkxpc3RPcGVyYXRpb25zUmVxdWVzdBorLnByb29tcHRlbmcucmVsYXkudjEuTGlzdE9wZXJhdGlvbnNSZXNwb25zZRJUCgdFeGVjdXRlEiMucHJvb21wdGVuZy5yZWxheS52MS5FeGVjdXRlUmVxdWVzdBokLnByb29tcHRlbmcucmVsYXkudjEuRXhlY3V0ZVJlc3BvbnNlEmMKDEdldEV4ZWN1dGlvbhIoLnByb29tcHRlbmcucmVsYXkudjEuR2V0RXhlY3V0aW9uUmVxdWVzdBopLnByb29tcHRlbmcucmVsYXkudjEuR2V0RXhlY3V0aW9uUmVzcG9uc2VCO1o5Z2l0aHViLmNvbS9wcm9vbXB0ZW5nL2xhYi9nZW4vcHJvb21wdGVuZy9yZWxheS92MTtyZWxheXYxYgZwcm90bzM", [file_proompteng_authz_v1_platform]);
+  fileDesc("Ch9wcm9vbXB0ZW5nL3JlbGF5L3YxL3JlbGF5LnByb3RvEhNwcm9vbXB0ZW5nLnJlbGF5LnYxImQKFUxpc3RPcGVyYXRpb25zUmVxdWVzdBI1CgdzdWJqZWN0GAIgASgLMiQucHJvb21wdGVuZy5hdXRoei52MS5QbGF0Zm9ybVN1YmplY3RKBAgBEAJSDmNsaWVudF9zZXJ2aWNlIsIBChJDb25uZWN0b3JPcGVyYXRpb24SFAoMY29ubmVjdG9yX2lkGAEgASgJEgwKBG5hbWUYAiABKAkSEwoLZGVzY3JpcHRpb24YAyABKAkSDgoGYWN0aW9uGAQgASgJEhkKEWlucHV0X3NjaGVtYV9qc29uGAUgASgMEjUKB3RhcmdldHMYBiADKAsyJC5wcm9vbXB0ZW5nLnJlbGF5LnYxLkNvbm5lY3RvclRhcmdldBIRCglyZWFkX29ubHkYByABKAgiWAoPQ29ubmVjdG9yVGFyZ2V0EgwKBG5hbWUYASABKAkSNwoIcmVzb3VyY2UYAiABKAsyJS5wcm9vbXB0ZW5nLmF1dGh6LnYxLlBsYXRmb3JtUmVzb3VyY2UiVQoWTGlzdE9wZXJhdGlvbnNSZXNwb25zZRI7CgpvcGVyYXRpb25zGAEgAygLMicucHJvb21wdGVuZy5yZWxheS52MS5Db25uZWN0b3JPcGVyYXRpb24iVQoORXhlY3V0ZVJlcXVlc3QSNQoHc3ViamVjdBgBIAEoCzIkLnByb29tcHRlbmcuYXV0aHoudjEuUGxhdGZvcm1TdWJqZWN0EgwKBGJvZHkYAiABKAwi3wEKD0V4ZWN1dGVSZXNwb25zZRIUCgxvcGVyYXRpb25faWQYASABKAkSDgoGcmVzdWx0GAIgASgMEhQKDGNvbnRlbnRfdHlwZRgDIAEoCRIgChhhdXRob3JpemF0aW9uX3JlY2VpcHRfaWQYBCABKAkSHAoUZXhlY3V0aW9uX3JlY2VpcHRfaWQYBSABKAkSGAoQcmVzdWx0X3JlZmVyZW5jZRgGIAEoCRITCgtyZXN1bHRfaGFzaBgHIAEoDBIhChlyZXN1bHRfZXhwaXJlc19hdF91bml4X21zGAggASgEIloKE0dldEV4ZWN1dGlvblJlcXVlc3QSNQoHc3ViamVjdBgBIAEoCzIkLnByb29tcHRlbmcuYXV0aHoudjEuUGxhdGZvcm1TdWJqZWN0EgwKBGJvZHkYAiABKAwibAoUR2V0RXhlY3V0aW9uUmVzcG9uc2USOQoJZXhlY3V0aW9uGAEgASgLMiYucHJvb21wdGVuZy5hdXRoei52MS5QbGF0Zm9ybUV4ZWN1dGlvbhIZChFsb29rdXBfcmVjZWlwdF9pZBgCIAEoCSJgChlHZXRFeGVjdXRpb25SZXN1bHRSZXF1ZXN0EjUKB3N1YmplY3QYASABKAsyJC5wcm9vbXB0ZW5nLmF1dGh6LnYxLlBsYXRmb3JtU3ViamVjdBIMCgRib2R5GAIgASgMIv4BChpHZXRFeGVjdXRpb25SZXN1bHRSZXNwb25zZRIUCgxvcGVyYXRpb25faWQYASABKAkSGAoQcmVzdWx0X3JlZmVyZW5jZRgCIAEoCRIOCgZyZXN1bHQYAyABKAwSFAoMY29udGVudF90eXBlGAQgASgJEhMKC3Jlc3VsdF9oYXNoGAUgASgMEiAKGGF1dGhvcml6YXRpb25fcmVjZWlwdF9pZBgGIAEoCRIcChRleGVjdXRpb25fcmVjZWlwdF9pZBgHIAEoCRIZChFsb29rdXBfcmVjZWlwdF9pZBgIIAEoCRIaChJleHBpcmVzX2F0X3VuaXhfbXMYCSABKAQyqwMKDFJlbGF5U2VydmljZRJpCg5MaXN0T3BlcmF0aW9ucxIqLnByb29tcHRlbmcucmVsYXkudjEuTGlzdE9wZXJhdGlvbnNSZXF1ZXN0GisucHJvb21wdGVuZy5yZWxheS52MS5MaXN0T3BlcmF0aW9uc1Jlc3BvbnNlElQKB0V4ZWN1dGUSIy5wcm9vbXB0ZW5nLnJlbGF5LnYxLkV4ZWN1dGVSZXF1ZXN0GiQucHJvb21wdGVuZy5yZWxheS52MS5FeGVjdXRlUmVzcG9uc2USYwoMR2V0RXhlY3V0aW9uEigucHJvb21wdGVuZy5yZWxheS52MS5HZXRFeGVjdXRpb25SZXF1ZXN0GikucHJvb21wdGVuZy5yZWxheS52MS5HZXRFeGVjdXRpb25SZXNwb25zZRJ1ChJHZXRFeGVjdXRpb25SZXN1bHQSLi5wcm9vbXB0ZW5nLnJlbGF5LnYxLkdldEV4ZWN1dGlvblJlc3VsdFJlcXVlc3QaLy5wcm9vbXB0ZW5nLnJlbGF5LnYxLkdldEV4ZWN1dGlvblJlc3VsdFJlc3BvbnNlQjtaOWdpdGh1Yi5jb20vcHJvb21wdGVuZy9sYWIvZ2VuL3Byb29tcHRlbmcvcmVsYXkvdjE7cmVsYXl2MWIGcHJvdG8z", [file_proompteng_authz_v1_platform]);
 
 /**
  * @generated from message proompteng.relay.v1.ListOperationsRequest
@@ -167,6 +167,21 @@ export type ExecuteResponse = Message<"proompteng.relay.v1.ExecuteResponse"> & {
    * @generated from field: string execution_receipt_id = 5;
    */
   executionReceiptId: string;
+
+  /**
+   * @generated from field: string result_reference = 6;
+   */
+  resultReference: string;
+
+  /**
+   * @generated from field: bytes result_hash = 7;
+   */
+  resultHash: Uint8Array;
+
+  /**
+   * @generated from field: uint64 result_expires_at_unix_ms = 8;
+   */
+  resultExpiresAtUnixMs: bigint;
 };
 
 /**
@@ -221,6 +236,85 @@ export const GetExecutionResponseSchema: GenMessage<GetExecutionResponse> = /*@_
   messageDesc(file_proompteng_relay_v1_relay, 7);
 
 /**
+ * @generated from message proompteng.relay.v1.GetExecutionResultRequest
+ */
+export type GetExecutionResultRequest = Message<"proompteng.relay.v1.GetExecutionResultRequest"> & {
+  /**
+   * @generated from field: proompteng.authz.v1.PlatformSubject subject = 1;
+   */
+  subject?: PlatformSubject | undefined;
+
+  /**
+   * @generated from field: bytes body = 2;
+   */
+  body: Uint8Array;
+};
+
+/**
+ * Describes the message proompteng.relay.v1.GetExecutionResultRequest.
+ * Use `create(GetExecutionResultRequestSchema)` to create a new message.
+ */
+export const GetExecutionResultRequestSchema: GenMessage<GetExecutionResultRequest> = /*@__PURE__*/
+  messageDesc(file_proompteng_relay_v1_relay, 8);
+
+/**
+ * @generated from message proompteng.relay.v1.GetExecutionResultResponse
+ */
+export type GetExecutionResultResponse = Message<"proompteng.relay.v1.GetExecutionResultResponse"> & {
+  /**
+   * @generated from field: string operation_id = 1;
+   */
+  operationId: string;
+
+  /**
+   * @generated from field: string result_reference = 2;
+   */
+  resultReference: string;
+
+  /**
+   * @generated from field: bytes result = 3;
+   */
+  result: Uint8Array;
+
+  /**
+   * @generated from field: string content_type = 4;
+   */
+  contentType: string;
+
+  /**
+   * @generated from field: bytes result_hash = 5;
+   */
+  resultHash: Uint8Array;
+
+  /**
+   * @generated from field: string authorization_receipt_id = 6;
+   */
+  authorizationReceiptId: string;
+
+  /**
+   * @generated from field: string execution_receipt_id = 7;
+   */
+  executionReceiptId: string;
+
+  /**
+   * @generated from field: string lookup_receipt_id = 8;
+   */
+  lookupReceiptId: string;
+
+  /**
+   * @generated from field: uint64 expires_at_unix_ms = 9;
+   */
+  expiresAtUnixMs: bigint;
+};
+
+/**
+ * Describes the message proompteng.relay.v1.GetExecutionResultResponse.
+ * Use `create(GetExecutionResultResponseSchema)` to create a new message.
+ */
+export const GetExecutionResultResponseSchema: GenMessage<GetExecutionResultResponse> = /*@__PURE__*/
+  messageDesc(file_proompteng_relay_v1_relay, 9);
+
+/**
  * @generated from service proompteng.relay.v1.RelayService
  */
 export const RelayService: GenService<{
@@ -247,6 +341,14 @@ export const RelayService: GenService<{
     methodKind: "unary";
     input: typeof GetExecutionRequestSchema;
     output: typeof GetExecutionResponseSchema;
+  },
+  /**
+   * @generated from rpc proompteng.relay.v1.RelayService.GetExecutionResult
+   */
+  getExecutionResult: {
+    methodKind: "unary";
+    input: typeof GetExecutionResultRequestSchema;
+    output: typeof GetExecutionResultResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_proompteng_relay_v1_relay, 0);

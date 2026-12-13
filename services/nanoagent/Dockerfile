@@ -27,7 +27,7 @@ COPY *.go ./
 COPY internal ./internal
 COPY vscode-extension ./vscode-extension
 COPY test-guest-admin.sh /out/test-guest-admin.sh
-COPY browser-client.html browser-client.js preview-inspect.cjs ./
+COPY browser-client.html browser-client.js preview-inspect.cjs reply-guide.md ./
 COPY developer-profile.sh ./
 RUN --mount=type=tmpfs,target=/tmp go test ./... && \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
