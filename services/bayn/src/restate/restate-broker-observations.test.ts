@@ -646,6 +646,51 @@ describe('event-driven Restate broker observation owner', () => {
     expect(h.timers()[1]?.delay?.milliseconds).toBe(100)
   })
   test.each([0, 16_800])(
+    'a rejected published cut advances its freshness timer once within the quota deadline (%s)',
+    async (delay) => {
+      const previous = active({ nextCaptureNotBeforeMs: initialNow + delay })
+      const request = { sourceRevision, rejectedSnapshotHash: previous.lastSnapshotHash }
+      const h = harness({ state: previous })
+      await h.handlers.freshness(h.context, request)
+      await h.handlers.freshness(h.context, request)
+      await h.handlers.freshness(h.context, tick(previous))
+      expect(h.invalidations()).toBe(0)
+      expect(h.calls().polls).toBe(0)
+      expect(h.state()).toEqual({ ...previous, sequence: 2, captureScheduled: true })
+      expect(h.deliveries).toHaveLength(1)
+      expect(h.timers()[0]).toMatchObject({
+        method: 'capture',
+        parameter: { sourceRevision, epoch: 1, sequence: 2 },
+        delay: { milliseconds: delay },
+      })
+    },
+  )
+
+  test('a rejection cannot change a newer publication, owner, notification or pending capture', async () => {
+    const request = { sourceRevision, rejectedSnapshotHash: 'c'.repeat(64) }
+    for (const state of [
+      undefined,
+      active({ lastSnapshotHash: 'b'.repeat(64) }),
+      active({ sourceRevision: 'd'.repeat(40) }),
+      active({ captureScheduled: true, pendingNotificationId: receipt.eventId }),
+    ]) {
+      const h = harness(state === undefined ? {} : { state })
+      await h.handlers.freshness(h.context, request)
+      expect(h.state()).toEqual(state)
+      expect(h.deliveries).toEqual([])
+      expect(h.invalidations()).toBe(0)
+    }
+    const h = harness({ state: active() })
+    await h.handlers.freshness(h.context, { ...request, sourceRevision: 'e'.repeat(40) })
+    expect(h.deliveries).toEqual([])
+    const invalid = await h.handlers
+      .freshness(h.context, { ...request, ...tick(active()) })
+      .catch((error: unknown) => error)
+    expect(String(invalid)).toContain('command failed validation')
+    expect(h.deliveries).toEqual([])
+  })
+
+  test.each([0, 16_800])(
     'a known execution mutation coalesces a capture behind its existing database deadline (%s)',
     async (quotaDelay) => {
       const previous = active({ nextCaptureNotBeforeMs: initialNow + quotaDelay })
