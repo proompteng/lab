@@ -53,11 +53,7 @@ import { formatWebullEntryContext, indexWebullEntryBars } from './webull-entry-c
 import type { ObservedWebullBar } from '../market-data/streaming/webull-projection'
 import { equityShortIsEligible, type EquityShortEligibility } from '../execution/equity-short'
 import { equityClockSession } from '../equity-hours'
-import {
-  evaluateTradeAnchoredQuoteAnchor,
-  type EntryPricingMode,
-  type TradeAnchoredEntryPolicy,
-} from './trade-anchored-entry'
+import { evaluateTradeAnchoredQuoteAnchor, type TradeAnchoredEntryPolicy } from './trade-anchored-entry'
 
 const unavailable = (message: string) => Result.fail(new JevContractError({ message }))
 const decodeCandidateExclusion = Schema.decodeUnknownResult(JevCandidateExclusionSchema, strictParseOptions)
@@ -821,7 +817,6 @@ const batchFromObservation = (
   observation: Result.Result.Success<ReturnType<typeof reproduceJevCandidateObservation>>,
   expiresAt: string,
   planVersion: JevBatchPlanVersion,
-  pricingMode?: EntryPricingMode,
 ) =>
   Result.gen(function* () {
     const { snapshot, protocol } = observation
@@ -897,15 +892,9 @@ const batchFromObservation = (
         }
         const quote = snapshot.latestQuotes[symbol]
         if (quote !== undefined) {
-          const effectivePricingMode: EntryPricingMode | undefined =
-            pricingMode ?? (usesTimedAlphaFilter(protocol) ? { mode: 'trade-anchored' } : undefined)
           const entryExclusion =
-            effectivePricingMode?.mode === 'trade-anchored' && instrumentMarket(symbol) === MarketKind.Equity
-              ? yield* jevTradeAnchoredQuoteExclusion({
-                  snapshot,
-                  symbol,
-                  ...(effectivePricingMode.policy === undefined ? {} : { policy: effectivePricingMode.policy }),
-                })
+            usesTimedAlphaFilter(protocol) && instrumentMarket(symbol) === MarketKind.Equity
+              ? yield* jevTradeAnchoredQuoteExclusion({ snapshot, symbol })
               : yield* jevEntryQuoteExclusion(quote)
           if (entryExclusion !== null) {
             candidates.push({
@@ -956,13 +945,9 @@ export const makeJevTradingSignalBatch = (input: {
   readonly observation: unknown
   readonly expiresAt: string
   readonly planVersion: JevBatchPlanVersion
-  /** Explicit opt-in pricing mode. Defaults to v45 quote spread gate when unset. */
-  readonly pricingMode?: EntryPricingMode
 }) =>
   reproduceJevCandidateObservation(input.observation).pipe(
-    Result.flatMap((observation) =>
-      batchFromObservation(observation, input.expiresAt, input.planVersion, input.pricingMode),
-    ),
+    Result.flatMap((observation) => batchFromObservation(observation, input.expiresAt, input.planVersion)),
     Result.map(({ plan }) => plan),
   )
 

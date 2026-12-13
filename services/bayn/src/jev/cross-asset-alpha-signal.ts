@@ -1,6 +1,5 @@
-import { Result, Schema } from 'effect'
+import { Schema } from 'effect'
 
-import { canonicalHashV1Result } from '../hash'
 import {
   compareIntradayInstants,
   intradayAgeNanos,
@@ -12,14 +11,11 @@ import {
   NonNegativeIntegerSchema,
   PositiveIntegerSchema,
   PositiveMicrosSchema,
-  Sha256Schema,
   SignedMicrosSchema,
   SymbolSchema,
   UnsignedMicrosSchema,
   UtcSourceTimestampSchema,
-  strictParseOptions,
 } from '../schemas'
-import { JevContractError } from './contract'
 
 const BPS_SCALE = 10_000n
 const MAX_MULTIPLIER_BPS = 10_000
@@ -119,7 +115,7 @@ export type CrossAssetLeadLagPolicy = typeof CrossAssetLeadLagPolicySchema.Type
  *     MaxDD $265.78 -> $224.31, PBO_Sh = 0.214 (0.111 REALIZED); v46-H (15mCD+BE30): Net +$1,469.52 ->
  *     +$1,581.24, Sharpe +22.55 -> +26.81, PBO_Sh = 0.119.
  */
-export const defaultCrossAssetLeadLagPolicy: CrossAssetLeadLagPolicy = Object.freeze({
+export const neutralFallbackCrossAssetLeadLagPolicy: CrossAssetLeadLagPolicy = Object.freeze({
   schemaVersion: 'bayn.jev-cross-asset-lead-lag-policy.v1',
   benchmarkSymbol: 'SPY',
   barDurationMs: 60_000,
@@ -129,25 +125,8 @@ export const defaultCrossAssetLeadLagPolicy: CrossAssetLeadLagPolicy = Object.fr
   headwindDeadbandBps: 5,
   headwindFullDampenBps: 15,
   minPositionMultiplierBps: 5_000,
-  missingBenchmarkBehavior: CrossAssetMissingBenchmarkBehavior.FailClosed,
-})
-
-/**
- * Explicit opt-in live-resilience preset: identical SPY 5-minute headwind dampener parameters, but
- * degrades to neutral 1.00x sizing (`NEUTRAL_BENCHMARK_UNAVAILABLE`) instead of rejecting candidate
- * execution if the benchmark bar stream temporarily gaps or lags beyond `maxBenchmarkBarAgeMs`.
- */
-export const neutralFallbackCrossAssetLeadLagPolicy: CrossAssetLeadLagPolicy = Object.freeze({
-  ...defaultCrossAssetLeadLagPolicy,
   missingBenchmarkBehavior: CrossAssetMissingBenchmarkBehavior.NeutralPassthrough,
 })
-
-export const defaultCrossAssetLeadLagPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result(defaultCrossAssetLeadLagPolicy),
-)
-export const neutralFallbackCrossAssetLeadLagPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result(neutralFallbackCrossAssetLeadLagPolicy),
-)
 
 export const CrossAssetBenchmarkBarSchema = Schema.Struct({
   symbol: SymbolSchema,
@@ -155,17 +134,6 @@ export const CrossAssetBenchmarkBarSchema = Schema.Struct({
   closePriceMicros: PositiveMicrosSchema,
 })
 export type CrossAssetBenchmarkBar = typeof CrossAssetBenchmarkBarSchema.Type
-
-export const CrossAssetLeadLagCandidateSchema = Schema.Struct({
-  symbol: SymbolSchema,
-  side: Schema.Enum(CrossAssetLeadLagSide),
-  evaluatedAt: UtcSourceTimestampSchema,
-  baseQuantityAtoms: PositiveMicrosSchema,
-  quantityIncrementAtoms: Schema.optionalKey(PositiveMicrosSchema),
-  maxQuantityAtoms: Schema.optionalKey(PositiveMicrosSchema),
-  benchmarkBars: Schema.Array(CrossAssetBenchmarkBarSchema),
-})
-export type CrossAssetLeadLagCandidate = typeof CrossAssetLeadLagCandidateSchema.Type
 
 export const CrossAssetHeadwindMultiplierEvaluationSchema = Schema.Struct({
   status: Schema.Enum(CrossAssetLeadLagStatus),
@@ -177,81 +145,6 @@ export const CrossAssetHeadwindMultiplierEvaluationSchema = Schema.Struct({
   minPositionMultiplierBps: MinMultiplierBpsSchema,
 })
 export type CrossAssetHeadwindMultiplierEvaluation = typeof CrossAssetHeadwindMultiplierEvaluationSchema.Type
-
-const CrossAssetLeadLagDecisionMaterialSchema = Schema.Struct({
-  schemaVersion: Schema.Literal('bayn.jev-cross-asset-lead-lag-decision.v1'),
-  policyHash: Sha256Schema,
-  symbol: SymbolSchema,
-  benchmarkSymbol: SymbolSchema,
-  side: Schema.Enum(CrossAssetLeadLagSide),
-  evaluatedAt: UtcSourceTimestampSchema,
-  admitted: Schema.Boolean,
-  status: Schema.Enum(CrossAssetLeadLagStatus),
-  rejectionReason: Schema.NullOr(Schema.Enum(CrossAssetLeadLagRejectionReason)),
-  baseQuantityAtoms: PositiveMicrosSchema,
-  adjustedQuantityAtoms: UnsignedMicrosSchema,
-  quantityIncrementAtoms: PositiveMicrosSchema,
-  multiplierBps: MultiplierBpsSchema,
-  signedBenchmarkReturnBpsTrunc: Schema.NullOr(SignedMicrosSchema),
-  adverseHeadwindBpsFloor: Schema.NullOr(UnsignedMicrosSchema),
-  selectedStartBar: Schema.NullOr(CrossAssetBenchmarkBarSchema),
-  selectedEndBar: Schema.NullOr(CrossAssetBenchmarkBarSchema),
-  latestBarAgeMsFloor: Schema.NullOr(UnsignedMicrosSchema),
-  lookbackSpanMsFloor: Schema.NullOr(UnsignedMicrosSchema),
-})
-
-export const CrossAssetLeadLagDecisionSchema = Schema.Struct({
-  ...CrossAssetLeadLagDecisionMaterialSchema.fields,
-  decisionHash: Sha256Schema,
-}).check(
-  Schema.makeFilter((decision) => {
-    const { decisionHash, ...material } = decision
-    const hash = canonicalHashV1Result(material)
-    const baseQty = BigInt(decision.baseQuantityAtoms)
-    const adjustedQty = BigInt(decision.adjustedQuantityAtoms)
-    const increment = BigInt(decision.quantityIncrementAtoms)
-    const qtyBoundsOk = decision.admitted
-      ? adjustedQty > 0n && adjustedQty <= baseQty && adjustedQty % increment === 0n
-      : adjustedQty === 0n
-    const statusOk = decision.admitted
-      ? decision.rejectionReason === null && decision.status !== CrossAssetLeadLagStatus.Rejected
-      : decision.rejectionReason !== null && decision.status === CrossAssetLeadLagStatus.Rejected
-    return qtyBoundsOk && statusOk && Result.isSuccess(hash) && hash.success === decisionHash
-      ? []
-      : [{ path: [], issue: 'cross-asset lead-lag decision verdict, quantity bounds, and decisionHash must agree' }]
-  }),
-)
-export type CrossAssetLeadLagDecision = typeof CrossAssetLeadLagDecisionSchema.Type
-
-export const decodeCrossAssetLeadLagPolicy = (
-  input: unknown,
-): Result.Result<CrossAssetLeadLagPolicy, JevContractError> =>
-  Schema.decodeUnknownResult(
-    CrossAssetLeadLagPolicySchema,
-    strictParseOptions,
-  )(input).pipe(
-    Result.mapError((cause) => new JevContractError({ message: 'Cross-asset lead-lag policy is invalid', cause })),
-  )
-
-export const decodeCrossAssetLeadLagCandidate = (
-  input: unknown,
-): Result.Result<CrossAssetLeadLagCandidate, JevContractError> =>
-  Schema.decodeUnknownResult(
-    CrossAssetLeadLagCandidateSchema,
-    strictParseOptions,
-  )(input).pipe(
-    Result.mapError((cause) => new JevContractError({ message: 'Cross-asset lead-lag candidate is invalid', cause })),
-  )
-
-export const crossAssetLeadLagPolicyHash = (policy: CrossAssetLeadLagPolicy): Result.Result<string, JevContractError> =>
-  Result.gen(function* () {
-    const valid = yield* decodeCrossAssetLeadLagPolicy(policy)
-    return yield* canonicalHashV1Result(valid).pipe(
-      Result.mapError(
-        (cause) => new JevContractError({ message: 'Unable to hash cross-asset lead-lag policy', cause }),
-      ),
-    )
-  })
 
 const isValidSafeIntInRange = (value: number, min: number, max: number): boolean =>
   Number.isSafeInteger(value) && value >= min && value <= max
@@ -271,9 +164,9 @@ export const evaluateCrossAssetHeadwindMultiplier = (input: {
   readonly headwindFullDampenBps?: number
   readonly minPositionMultiplierBps?: number
 }): CrossAssetHeadwindMultiplierEvaluation => {
-  const deadbandBps = input.headwindDeadbandBps ?? defaultCrossAssetLeadLagPolicy.headwindDeadbandBps
-  const fullDampenBps = input.headwindFullDampenBps ?? defaultCrossAssetLeadLagPolicy.headwindFullDampenBps
-  const minMultBps = input.minPositionMultiplierBps ?? defaultCrossAssetLeadLagPolicy.minPositionMultiplierBps
+  const deadbandBps = input.headwindDeadbandBps ?? neutralFallbackCrossAssetLeadLagPolicy.headwindDeadbandBps
+  const fullDampenBps = input.headwindFullDampenBps ?? neutralFallbackCrossAssetLeadLagPolicy.headwindFullDampenBps
+  const minMultBps = input.minPositionMultiplierBps ?? neutralFallbackCrossAssetLeadLagPolicy.minPositionMultiplierBps
 
   if (
     !isValidSafeIntInRange(deadbandBps, 0, MAX_HEADWIND_BPS) ||
@@ -288,9 +181,9 @@ export const evaluateCrossAssetHeadwindMultiplier = (input: {
       multiplierBps: MAX_MULTIPLIER_BPS,
       signedBenchmarkReturnBpsTrunc: null,
       adverseHeadwindBpsFloor: null,
-      headwindDeadbandBps: defaultCrossAssetLeadLagPolicy.headwindDeadbandBps,
-      headwindFullDampenBps: defaultCrossAssetLeadLagPolicy.headwindFullDampenBps,
-      minPositionMultiplierBps: defaultCrossAssetLeadLagPolicy.minPositionMultiplierBps,
+      headwindDeadbandBps: neutralFallbackCrossAssetLeadLagPolicy.headwindDeadbandBps,
+      headwindFullDampenBps: neutralFallbackCrossAssetLeadLagPolicy.headwindFullDampenBps,
+      minPositionMultiplierBps: neutralFallbackCrossAssetLeadLagPolicy.minPositionMultiplierBps,
     }
   }
 
@@ -465,168 +358,3 @@ export const isMissingBenchmarkAvailabilityReason = (reason: CrossAssetLeadLagRe
   reason === CrossAssetLeadLagRejectionReason.MissingBenchmarkBars ||
   reason === CrossAssetLeadLagRejectionReason.BenchmarkBarStale ||
   reason === CrossAssetLeadLagRejectionReason.InsufficientBenchmarkHistory
-
-/**
- * Composed, schema-validated, zero-lookahead evaluator for the causal cross-asset headwind
- * position-sizing dampener. Produces a deterministic SHA-256 hash-bound decision artifact via
- * `canonicalHashV1Result`.
- */
-export const evaluateCrossAssetLeadLagSignal = (
-  candidateInput: unknown,
-  policyInput: unknown = defaultCrossAssetLeadLagPolicy,
-): Result.Result<CrossAssetLeadLagDecision, JevContractError> =>
-  Result.gen(function* () {
-    const policy = yield* decodeCrossAssetLeadLagPolicy(policyInput)
-    const candidate = yield* decodeCrossAssetLeadLagCandidate(candidateInput)
-    const policyHash = yield* crossAssetLeadLagPolicyHash(policy)
-
-    const baseQty = BigInt(candidate.baseQuantityAtoms)
-    const increment =
-      candidate.quantityIncrementAtoms !== undefined ? BigInt(candidate.quantityIncrementAtoms) : quantityScale
-    const maxQty = candidate.maxQuantityAtoms !== undefined ? BigInt(candidate.maxQuantityAtoms) : undefined
-
-    const buildDecision = (fields: {
-      readonly admitted: boolean
-      readonly status: CrossAssetLeadLagStatus
-      readonly rejectionReason: CrossAssetLeadLagRejectionReason | null
-      readonly adjustedQuantityAtoms: bigint
-      readonly multiplierBps: number
-      readonly signedBenchmarkReturnBpsTrunc: string | null
-      readonly adverseHeadwindBpsFloor: string | null
-      readonly selectedStartBar: CrossAssetBenchmarkBar | null
-      readonly selectedEndBar: CrossAssetBenchmarkBar | null
-      readonly latestBarAgeMsFloor: string | null
-      readonly lookbackSpanMsFloor: string | null
-    }): Result.Result<CrossAssetLeadLagDecision, JevContractError> => {
-      const material = {
-        schemaVersion: 'bayn.jev-cross-asset-lead-lag-decision.v1' as const,
-        policyHash,
-        symbol: candidate.symbol,
-        benchmarkSymbol: policy.benchmarkSymbol,
-        side: candidate.side,
-        evaluatedAt: candidate.evaluatedAt,
-        admitted: fields.admitted,
-        status: fields.status,
-        rejectionReason: fields.rejectionReason,
-        baseQuantityAtoms: candidate.baseQuantityAtoms,
-        adjustedQuantityAtoms: fields.adjustedQuantityAtoms.toString(),
-        quantityIncrementAtoms: increment.toString(),
-        multiplierBps: fields.multiplierBps,
-        signedBenchmarkReturnBpsTrunc: fields.signedBenchmarkReturnBpsTrunc,
-        adverseHeadwindBpsFloor: fields.adverseHeadwindBpsFloor,
-        selectedStartBar: fields.selectedStartBar,
-        selectedEndBar: fields.selectedEndBar,
-        latestBarAgeMsFloor: fields.latestBarAgeMsFloor,
-        lookbackSpanMsFloor: fields.lookbackSpanMsFloor,
-      }
-      return canonicalHashV1Result(material).pipe(
-        Result.map((decisionHash) => ({ ...material, decisionHash })),
-        Result.mapError(
-          (cause) => new JevContractError({ message: 'Unable to hash cross-asset lead-lag decision', cause }),
-        ),
-      )
-    }
-
-    const window = selectCausalBenchmarkBarPair(candidate.benchmarkBars, candidate.evaluatedAt, policy)
-    if (!window.ok) {
-      if (
-        policy.missingBenchmarkBehavior === CrossAssetMissingBenchmarkBehavior.NeutralPassthrough &&
-        isMissingBenchmarkAvailabilityReason(window.reason)
-      ) {
-        const neutralQty = applyCrossAssetPositionMultiplier({
-          baseQuantityAtoms: baseQty,
-          multiplierBps: MAX_MULTIPLIER_BPS,
-          quantityIncrementAtoms: increment,
-          ...(maxQty !== undefined ? { maxQuantityAtoms: maxQty } : {}),
-        })
-        if (neutralQty === 0n) {
-          return yield* buildDecision({
-            admitted: false,
-            status: CrossAssetLeadLagStatus.Rejected,
-            rejectionReason: CrossAssetLeadLagRejectionReason.ZeroAdjustedQuantity,
-            adjustedQuantityAtoms: 0n,
-            multiplierBps: MAX_MULTIPLIER_BPS,
-            signedBenchmarkReturnBpsTrunc: null,
-            adverseHeadwindBpsFloor: null,
-            selectedStartBar: null,
-            selectedEndBar: null,
-            latestBarAgeMsFloor: null,
-            lookbackSpanMsFloor: null,
-          })
-        }
-        return yield* buildDecision({
-          admitted: true,
-          status: CrossAssetLeadLagStatus.NeutralBenchmarkUnavailable,
-          rejectionReason: null,
-          adjustedQuantityAtoms: neutralQty,
-          multiplierBps: MAX_MULTIPLIER_BPS,
-          signedBenchmarkReturnBpsTrunc: null,
-          adverseHeadwindBpsFloor: null,
-          selectedStartBar: null,
-          selectedEndBar: null,
-          latestBarAgeMsFloor: null,
-          lookbackSpanMsFloor: null,
-        })
-      }
-
-      return yield* buildDecision({
-        admitted: false,
-        status: CrossAssetLeadLagStatus.Rejected,
-        rejectionReason: window.reason,
-        adjustedQuantityAtoms: 0n,
-        multiplierBps: MAX_MULTIPLIER_BPS,
-        signedBenchmarkReturnBpsTrunc: null,
-        adverseHeadwindBpsFloor: null,
-        selectedStartBar: null,
-        selectedEndBar: null,
-        latestBarAgeMsFloor: null,
-        lookbackSpanMsFloor: null,
-      })
-    }
-
-    const multEval = evaluateCrossAssetHeadwindMultiplier({
-      side: candidate.side,
-      startClosePriceMicros: BigInt(window.startBar.closePriceMicros),
-      endClosePriceMicros: BigInt(window.endBar.closePriceMicros),
-      headwindDeadbandBps: policy.headwindDeadbandBps,
-      headwindFullDampenBps: policy.headwindFullDampenBps,
-      minPositionMultiplierBps: policy.minPositionMultiplierBps,
-    })
-
-    const adjustedQty = applyCrossAssetPositionMultiplier({
-      baseQuantityAtoms: baseQty,
-      multiplierBps: multEval.multiplierBps,
-      quantityIncrementAtoms: increment,
-      ...(maxQty !== undefined ? { maxQuantityAtoms: maxQty } : {}),
-    })
-
-    if (adjustedQty === 0n) {
-      return yield* buildDecision({
-        admitted: false,
-        status: CrossAssetLeadLagStatus.Rejected,
-        rejectionReason: CrossAssetLeadLagRejectionReason.ZeroAdjustedQuantity,
-        adjustedQuantityAtoms: 0n,
-        multiplierBps: multEval.multiplierBps,
-        signedBenchmarkReturnBpsTrunc: multEval.signedBenchmarkReturnBpsTrunc,
-        adverseHeadwindBpsFloor: multEval.adverseHeadwindBpsFloor,
-        selectedStartBar: window.startBar,
-        selectedEndBar: window.endBar,
-        latestBarAgeMsFloor: window.latestBarAgeMsFloor.toString(),
-        lookbackSpanMsFloor: window.lookbackSpanMsFloor.toString(),
-      })
-    }
-
-    return yield* buildDecision({
-      admitted: true,
-      status: multEval.status,
-      rejectionReason: null,
-      adjustedQuantityAtoms: adjustedQty,
-      multiplierBps: multEval.multiplierBps,
-      signedBenchmarkReturnBpsTrunc: multEval.signedBenchmarkReturnBpsTrunc,
-      adverseHeadwindBpsFloor: multEval.adverseHeadwindBpsFloor,
-      selectedStartBar: window.startBar,
-      selectedEndBar: window.endBar,
-      latestBarAgeMsFloor: window.latestBarAgeMsFloor.toString(),
-      lookbackSpanMsFloor: window.lookbackSpanMsFloor.toString(),
-    })
-  })

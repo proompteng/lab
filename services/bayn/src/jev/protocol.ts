@@ -29,11 +29,10 @@ import {
 import { JevContractError, jevModel, retainedJevModel } from './contract'
 import { stagedChartQuestionPolicy } from './staged-chart-questions'
 import { stagedChartQuestionPolicy as retainedJevChartPolicy } from './retained-jev-staged-chart-questions'
-import { stagedChartQuestionPolicy as observedChartQuestionPolicy } from './retained-observed-staged-chart-questions'
-import { stagedChartQuestionPolicy as retainedFilteredChartQuestionPolicy } from './retained-filtered-staged-chart-questions'
+import { retainedFilteredChartStages, retainedObservedChartStages } from './retained-chart-questions'
 import { entryJudgmentPolicy, retainedEntryJudgmentPolicy, symmetricEntryJudgmentPolicy } from './entry-questions'
 import { shortEntryJudgmentPolicy, symmetricShortEntryJudgmentPolicy } from './short-entry-questions'
-import { retainedMarketEntryJudgmentPolicy } from './retained-market-entry-questions'
+import { retainedMarketEntryJudgmentPolicy } from './retained-entry-questions'
 
 import { hasPostStopCooldownProtocol, hasRiskSymmetryProtocol, isJevProtocolV47 } from './protocol-features'
 import { compositeChartQuestionPolicy } from './chart-questions'
@@ -68,10 +67,16 @@ export const symmetricQuestionPolicyHash = Result.getOrThrow(
   }),
 )
 const observedQuestionPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result({ chart: observedChartQuestionPolicy, jev: retainedEntryJudgmentPolicy }),
+  canonicalHashV1Result({
+    chart: retainedObservedChartStages.stagedChartQuestionPolicy,
+    jev: retainedEntryJudgmentPolicy,
+  }),
 )
 const retainedMarketQuestionPolicyHash = Result.getOrThrow(
-  canonicalHashV1Result({ chart: retainedFilteredChartQuestionPolicy, jev: retainedMarketEntryJudgmentPolicy }),
+  canonicalHashV1Result({
+    chart: retainedFilteredChartStages.stagedChartQuestionPolicy,
+    jev: retainedMarketEntryJudgmentPolicy,
+  }),
 )
 
 const Minutes = PositiveIntegerSchema.check(Schema.isLessThanOrEqualTo(60))

@@ -6,92 +6,37 @@ import { quantityScale } from '../quantity'
 import { strictParseOptions } from '../schemas'
 import {
   type CrossAssetBenchmarkBar,
-  CrossAssetLeadLagDecisionSchema,
+  CrossAssetHeadwindMultiplierEvaluationSchema,
+  CrossAssetLeadLagPolicySchema,
   CrossAssetLeadLagRejectionReason,
   CrossAssetLeadLagSide,
   CrossAssetLeadLagStatus,
   CrossAssetMissingBenchmarkBehavior,
   applyCrossAssetPositionMultiplier,
-  crossAssetLeadLagPolicyHash,
-  decodeCrossAssetLeadLagCandidate,
-  decodeCrossAssetLeadLagPolicy,
-  defaultCrossAssetLeadLagPolicy,
-  defaultCrossAssetLeadLagPolicyHash,
   evaluateCrossAssetHeadwindMultiplier,
-  evaluateCrossAssetLeadLagSignal,
+  isMissingBenchmarkAvailabilityReason,
   neutralFallbackCrossAssetLeadLagPolicy,
-  neutralFallbackCrossAssetLeadLagPolicyHash,
+  selectCausalBenchmarkBarPair,
 } from './cross-asset-alpha-signal'
 
+const decodePolicy = Schema.decodeUnknownResult(CrossAssetLeadLagPolicySchema, strictParseOptions)
+
 describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)', () => {
-  it('validates default and neutral-fallback presets with deterministic SHA-256 hashes', () => {
-    const decodedDefault = Result.getOrThrow(decodeCrossAssetLeadLagPolicy(defaultCrossAssetLeadLagPolicy))
-    const decodedFallback = Result.getOrThrow(decodeCrossAssetLeadLagPolicy(neutralFallbackCrossAssetLeadLagPolicy))
+  it('validates the neutral-fallback policy and rejects malformed policies', () => {
+    const decoded = Result.getOrThrow(decodePolicy(neutralFallbackCrossAssetLeadLagPolicy))
+    expect(decoded).toEqual(neutralFallbackCrossAssetLeadLagPolicy)
+    expect(decoded.missingBenchmarkBehavior).toBe(CrossAssetMissingBenchmarkBehavior.NeutralPassthrough)
 
-    expect(decodedDefault).toEqual(defaultCrossAssetLeadLagPolicy)
-    expect(decodedFallback).toEqual(neutralFallbackCrossAssetLeadLagPolicy)
-    expect(decodedDefault.missingBenchmarkBehavior).toBe(CrossAssetMissingBenchmarkBehavior.FailClosed)
-    expect(decodedFallback.missingBenchmarkBehavior).toBe(CrossAssetMissingBenchmarkBehavior.NeutralPassthrough)
-    expect(defaultCrossAssetLeadLagPolicyHash).toMatch(/^[a-f0-9]{64}$/)
-    expect(neutralFallbackCrossAssetLeadLagPolicyHash).toMatch(/^[a-f0-9]{64}$/)
-    expect(defaultCrossAssetLeadLagPolicyHash).not.toBe(neutralFallbackCrossAssetLeadLagPolicyHash)
-    expect(Result.getOrThrow(crossAssetLeadLagPolicyHash(decodedDefault))).toBe(defaultCrossAssetLeadLagPolicyHash)
-    expect(Result.getOrThrow(crossAssetLeadLagPolicyHash(decodedFallback))).toBe(
-      neutralFallbackCrossAssetLeadLagPolicyHash,
-    )
-  })
-
-  it('rejects malformed policies (inverted deadband/full bounds, out-of-range multipliers, excess fields)', () => {
-    expect(
-      Result.isFailure(
-        decodeCrossAssetLeadLagPolicy({
-          ...defaultCrossAssetLeadLagPolicy,
-          headwindDeadbandBps: 15,
-          headwindFullDampenBps: 15,
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        decodeCrossAssetLeadLagPolicy({
-          ...defaultCrossAssetLeadLagPolicy,
-          headwindDeadbandBps: 20,
-          headwindFullDampenBps: 15,
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        decodeCrossAssetLeadLagPolicy({
-          ...defaultCrossAssetLeadLagPolicy,
-          minPositionMultiplierBps: 10_000,
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        decodeCrossAssetLeadLagPolicy({
-          ...defaultCrossAssetLeadLagPolicy,
-          minPositionMultiplierBps: 999,
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        decodeCrossAssetLeadLagPolicy({
-          ...defaultCrossAssetLeadLagPolicy,
-          lookbackBars: 0,
-        }),
-      ),
-    ).toBe(true)
-    expect(
-      Result.isFailure(
-        decodeCrossAssetLeadLagPolicy({
-          ...defaultCrossAssetLeadLagPolicy,
-          extraField: true,
-        }),
-      ),
-    ).toBe(true)
+    for (const badPolicy of [
+      { ...neutralFallbackCrossAssetLeadLagPolicy, headwindDeadbandBps: 15, headwindFullDampenBps: 15 },
+      { ...neutralFallbackCrossAssetLeadLagPolicy, headwindDeadbandBps: 20, headwindFullDampenBps: 15 },
+      { ...neutralFallbackCrossAssetLeadLagPolicy, minPositionMultiplierBps: 10_000 },
+      { ...neutralFallbackCrossAssetLeadLagPolicy, minPositionMultiplierBps: 999 },
+      { ...neutralFallbackCrossAssetLeadLagPolicy, lookbackBars: 0 },
+      { ...neutralFallbackCrossAssetLeadLagPolicy, extraField: true },
+    ]) {
+      expect(Result.isFailure(decodePolicy(badPolicy))).toBe(true)
+    }
   })
 
   describe('evaluateCrossAssetHeadwindMultiplier', () => {
@@ -108,6 +53,11 @@ describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)',
       expect(alignedShort.multiplierBps).toBe(10_000)
       expect(alignedShort.signedBenchmarkReturnBpsTrunc).toBe('10')
       expect(alignedShort.adverseHeadwindBpsFloor).toBe('0')
+      expect(
+        Result.getOrThrow(
+          Schema.decodeUnknownResult(CrossAssetHeadwindMultiplierEvaluationSchema, strictParseOptions)(alignedShort),
+        ),
+      ).toEqual(alignedShort)
 
       // Exact 5.00 bps adverse SHORT (SPY rose +5 bps = +$0.35): stays 10_000 bps
       const atDeadband = evaluateCrossAssetHeadwindMultiplier({
@@ -205,6 +155,15 @@ describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)',
         }),
       ).toBe(200n * quantityScale)
 
+      // Sub-increment maxQuantityAtoms fails closed to 0n
+      expect(
+        applyCrossAssetPositionMultiplier({
+          baseQuantityAtoms: 10n * quantityScale,
+          multiplierBps: 10_000,
+          maxQuantityAtoms: quantityScale - 1n,
+        }),
+      ).toBe(0n)
+
       expect(
         applyCrossAssetPositionMultiplier({
           baseQuantityAtoms: 0n,
@@ -214,39 +173,101 @@ describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)',
     })
   })
 
-  describe('evaluateCrossAssetLeadLagSignal', () => {
-    it('reproduces empirical Dec 11 OOS NFLX SHORT severe headwind dampening (305 -> 152 shares)', () => {
-      // Dec 11 Trade #10 NFLX SHORT at 16:24:15Z: SPY rallied +19.97 bps over prior 5m -> 0.50x
-      const bars = makeSpySeries('2026-12-11T16:18:00Z', [
+  describe('selectCausalBenchmarkBarPair & empirical dampening', () => {
+    it('reproduces empirical Dec 11 NFLX SHORT, Dec 07 INTC SHORT, and Dec 10 NFLX LONG dampening', () => {
+      // Dec 11 Trade #10 NFLX SHORT at 16:24:15Z: SPY rallied +19.97 bps over prior 5m -> 0.50x (305 -> 152 shares)
+      const nflxShortBars = makeSpySeries('2026-12-11T16:18:00Z', [
         704_000_000n,
         704_200_000n,
         704_600_000n,
         704_900_000n,
         705_100_000n,
-        705_406_000n, // +19.97 bps vs 16:18 bar, ends at 16:24:00Z
+        705_406_000n,
       ])
-
-      const decision = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'NFLX',
-          side: CrossAssetLeadLagSide.Short,
-          evaluatedAt: '2026-12-11T16:24:00.000Z',
-          baseQuantityAtoms: (305n * quantityScale).toString(),
-          benchmarkBars: bars,
-        }),
+      const nflxWindow = selectCausalBenchmarkBarPair(
+        nflxShortBars,
+        '2026-12-11T16:24:00.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
       )
-
-      expect(decision.admitted).toBe(true)
-      expect(decision.status).toBe(CrossAssetLeadLagStatus.MaxDampened)
-      expect(decision.multiplierBps).toBe(5_000)
-      expect(decision.adjustedQuantityAtoms).toBe((152n * quantityScale).toString())
-      expect(decision.signedBenchmarkReturnBpsTrunc).toBe('-19')
-      expect(decision.adverseHeadwindBpsFloor).toBe('19')
-      expect(decision.latestBarAgeMsFloor).toBe('0')
-      expect(decision.lookbackSpanMsFloor).toBe('300000')
+      expect(nflxWindow.ok).toBe(true)
+      if (!nflxWindow.ok) throw new Error('expected causal bar pair')
+      expect(nflxWindow.latestBarAgeMsFloor).toBe(0n)
+      expect(nflxWindow.lookbackSpanMsFloor).toBe(300_000n)
+      const nflxEval = evaluateCrossAssetHeadwindMultiplier({
+        side: CrossAssetLeadLagSide.Short,
+        startClosePriceMicros: BigInt(nflxWindow.startBar.closePriceMicros),
+        endClosePriceMicros: BigInt(nflxWindow.endBar.closePriceMicros),
+      })
+      expect(nflxEval.status).toBe(CrossAssetLeadLagStatus.MaxDampened)
+      expect(nflxEval.multiplierBps).toBe(5_000)
+      expect(nflxEval.signedBenchmarkReturnBpsTrunc).toBe('-19')
+      expect(nflxEval.adverseHeadwindBpsFloor).toBe('19')
       expect(
-        Result.isSuccess(Schema.decodeUnknownResult(CrossAssetLeadLagDecisionSchema, strictParseOptions)(decision)),
-      ).toBe(true)
+        applyCrossAssetPositionMultiplier({
+          baseQuantityAtoms: 305n * quantityScale,
+          multiplierBps: nflxEval.multiplierBps,
+        }),
+      ).toBe(152n * quantityScale)
+
+      // Dec 07 INTC SHORT: SPY +11.11 bps over 5m -> 6_945 bps -> 336 -> 233 shares
+      const intcBars = makeSpySeries('2026-12-07T18:11:00Z', [
+        700_000_000n,
+        700_100_000n,
+        700_250_000n,
+        700_400_000n,
+        700_600_000n,
+        700_777_700n,
+      ])
+      const intcWindow = selectCausalBenchmarkBarPair(
+        intcBars,
+        '2026-12-07T18:17:00.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
+      )
+      expect(intcWindow.ok).toBe(true)
+      if (!intcWindow.ok) throw new Error('expected causal bar pair')
+      const intcEval = evaluateCrossAssetHeadwindMultiplier({
+        side: CrossAssetLeadLagSide.Short,
+        startClosePriceMicros: BigInt(intcWindow.startBar.closePriceMicros),
+        endClosePriceMicros: BigInt(intcWindow.endBar.closePriceMicros),
+      })
+      expect(intcEval.status).toBe(CrossAssetLeadLagStatus.Dampened)
+      expect(intcEval.multiplierBps).toBe(6_945)
+      expect(
+        applyCrossAssetPositionMultiplier({
+          baseQuantityAtoms: 336n * quantityScale,
+          multiplierBps: intcEval.multiplierBps,
+        }),
+      ).toBe(233n * quantityScale)
+
+      // Dec 10 NFLX LONG: SPY -25.35 bps over 5m -> 5_000 bps -> 310 -> 155 shares
+      const nflxLongBars = makeSpySeries('2026-12-10T15:56:00Z', [
+        700_000_000n,
+        699_500_000n,
+        699_100_000n,
+        698_800_000n,
+        698_500_000n,
+        698_225_500n,
+      ])
+      const nflxLongWindow = selectCausalBenchmarkBarPair(
+        nflxLongBars,
+        '2026-12-10T16:02:00.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
+      )
+      expect(nflxLongWindow.ok).toBe(true)
+      if (!nflxLongWindow.ok) throw new Error('expected causal bar pair')
+      const nflxLongEval = evaluateCrossAssetHeadwindMultiplier({
+        side: CrossAssetLeadLagSide.Long,
+        startClosePriceMicros: BigInt(nflxLongWindow.startBar.closePriceMicros),
+        endClosePriceMicros: BigInt(nflxLongWindow.endBar.closePriceMicros),
+      })
+      expect(nflxLongEval.status).toBe(CrossAssetLeadLagStatus.MaxDampened)
+      expect(nflxLongEval.multiplierBps).toBe(5_000)
+      expect(
+        applyCrossAssetPositionMultiplier({
+          baseQuantityAtoms: 310n * quantityScale,
+          multiplierBps: nflxLongEval.multiplierBps,
+        }),
+      ).toBe(155n * quantityScale)
     })
 
     it('strictly ignores incomplete and future benchmark bars (zero-lookahead guarantee)', () => {
@@ -266,32 +287,29 @@ describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)',
         { symbol: 'SPY', barStartAt: '2026-12-11T16:25:00Z', closePriceMicros: '730000000' },
       ]
 
-      const baseline = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'INTC',
-          side: CrossAssetLeadLagSide.Short,
-          evaluatedAt: '2026-12-11T16:24:30.000Z',
-          baseQuantityAtoms: (300n * quantityScale).toString(),
-          benchmarkBars: causalBars,
-        }),
+      const baseline = selectCausalBenchmarkBarPair(
+        causalBars,
+        '2026-12-11T16:24:30.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
       )
-      const withFuture = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'INTC',
-          side: CrossAssetLeadLagSide.Short,
-          evaluatedAt: '2026-12-11T16:24:30.000Z',
-          baseQuantityAtoms: (300n * quantityScale).toString(),
-          benchmarkBars: withFutureBars,
-        }),
+      const withFuture = selectCausalBenchmarkBarPair(
+        withFutureBars,
+        '2026-12-11T16:24:30.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
       )
-
       expect(withFuture).toEqual(baseline)
-      expect(withFuture.status).toBe(CrossAssetLeadLagStatus.AlignedOrNeutral)
-      expect(withFuture.multiplierBps).toBe(10_000)
-      expect(withFuture.adjustedQuantityAtoms).toBe((300n * quantityScale).toString())
+      expect(withFuture.ok).toBe(true)
+      if (!withFuture.ok) throw new Error('expected causal bar pair')
+      const evaluation = evaluateCrossAssetHeadwindMultiplier({
+        side: CrossAssetLeadLagSide.Short,
+        startClosePriceMicros: BigInt(withFuture.startBar.closePriceMicros),
+        endClosePriceMicros: BigInt(withFuture.endBar.closePriceMicros),
+      })
+      expect(evaluation.status).toBe(CrossAssetLeadLagStatus.AlignedOrNeutral)
+      expect(evaluation.multiplierBps).toBe(10_000)
     })
 
-    it('handles missing/stale/insufficient benchmark bars according to missingBenchmarkBehavior', () => {
+    it('classifies stale/missing/single-bar availability vs corrupt series and tolerates gapped intermediate minutes', () => {
       const staleBars = makeSpySeries('2026-12-11T16:10:00Z', [
         704_000_000n,
         704_000_000n,
@@ -300,255 +318,81 @@ describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)',
         704_000_000n,
         704_000_000n,
       ])
-
-      const failClosedStale = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal(
-          {
-            symbol: 'NVDA',
-            side: CrossAssetLeadLagSide.Short,
-            evaluatedAt: '2026-12-11T16:24:00.000Z',
-            baseQuantityAtoms: (120n * quantityScale).toString(),
-            benchmarkBars: staleBars,
-          },
-          defaultCrossAssetLeadLagPolicy,
-        ),
+      const staleRes = selectCausalBenchmarkBarPair(
+        staleBars,
+        '2026-12-11T16:24:00.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
       )
-      expect(failClosedStale.admitted).toBe(false)
-      expect(failClosedStale.rejectionReason).toBe(CrossAssetLeadLagRejectionReason.BenchmarkBarStale)
-      expect(failClosedStale.adjustedQuantityAtoms).toBe('0')
+      expect(staleRes).toEqual({ ok: false, reason: CrossAssetLeadLagRejectionReason.BenchmarkBarStale })
+      expect(isMissingBenchmarkAvailabilityReason(CrossAssetLeadLagRejectionReason.BenchmarkBarStale)).toBe(true)
 
-      const neutralFallbackStale = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal(
-          {
-            symbol: 'NVDA',
-            side: CrossAssetLeadLagSide.Short,
-            evaluatedAt: '2026-12-11T16:24:00.000Z',
-            baseQuantityAtoms: (120n * quantityScale).toString(),
-            benchmarkBars: staleBars,
-          },
-          neutralFallbackCrossAssetLeadLagPolicy,
-        ),
+      const emptyRes = selectCausalBenchmarkBarPair(
+        [],
+        '2026-12-11T16:24:00.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
       )
-      expect(neutralFallbackStale.admitted).toBe(true)
-      expect(neutralFallbackStale.status).toBe(CrossAssetLeadLagStatus.NeutralBenchmarkUnavailable)
-      expect(neutralFallbackStale.multiplierBps).toBe(10_000)
-      expect(neutralFallbackStale.adjustedQuantityAtoms).toBe((120n * quantityScale).toString())
+      expect(emptyRes).toEqual({ ok: false, reason: CrossAssetLeadLagRejectionReason.MissingBenchmarkBars })
+      expect(isMissingBenchmarkAvailabilityReason(CrossAssetLeadLagRejectionReason.MissingBenchmarkBars)).toBe(true)
 
-      // Corrupt/unsorted benchmark bars ALWAYS fail closed even under neutralFallback policy
+      const singleRes = selectCausalBenchmarkBarPair(
+        [{ symbol: 'SPY', barStartAt: '2026-12-11T16:23:00Z', closePriceMicros: '704000000' }],
+        '2026-12-11T16:24:00.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
+      )
+      expect(singleRes).toEqual({ ok: false, reason: CrossAssetLeadLagRejectionReason.InsufficientBenchmarkHistory })
+      expect(isMissingBenchmarkAvailabilityReason(CrossAssetLeadLagRejectionReason.InsufficientBenchmarkHistory)).toBe(
+        true,
+      )
+
+      // Unsorted or wrong-symbol benchmark bars ALWAYS classify as corrupt series (NOT missing availability)
       const unsortedBars: readonly CrossAssetBenchmarkBar[] = [
         { symbol: 'SPY', barStartAt: '2026-12-11T16:23:00Z', closePriceMicros: '704000000' },
         { symbol: 'SPY', barStartAt: '2026-12-11T16:22:00Z', closePriceMicros: '704000000' },
       ]
-      const corrupted = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal(
-          {
-            symbol: 'NVDA',
-            side: CrossAssetLeadLagSide.Short,
-            evaluatedAt: '2026-12-11T16:24:00.000Z',
-            baseQuantityAtoms: (120n * quantityScale).toString(),
-            benchmarkBars: unsortedBars,
-          },
-          neutralFallbackCrossAssetLeadLagPolicy,
-        ),
+      expect(
+        selectCausalBenchmarkBarPair(unsortedBars, '2026-12-11T16:24:00.000Z', neutralFallbackCrossAssetLeadLagPolicy),
+      ).toEqual({ ok: false, reason: CrossAssetLeadLagRejectionReason.InvalidBenchmarkBarSeries })
+      expect(isMissingBenchmarkAvailabilityReason(CrossAssetLeadLagRejectionReason.InvalidBenchmarkBarSeries)).toBe(
+        false,
       )
-      expect(corrupted.admitted).toBe(false)
-      expect(corrupted.rejectionReason).toBe(CrossAssetLeadLagRejectionReason.InvalidBenchmarkBarSeries)
 
-      // Empty bars -> MissingBenchmarkBars (FailClosed) vs NeutralBenchmarkUnavailable (NeutralPassthrough)
-      const emptyFail = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal(
-          {
-            symbol: 'INTC',
-            side: CrossAssetLeadLagSide.Long,
-            evaluatedAt: '2026-12-11T16:24:00.000Z',
-            baseQuantityAtoms: (200n * quantityScale).toString(),
-            benchmarkBars: [],
-          },
-          defaultCrossAssetLeadLagPolicy,
-        ),
-      )
-      expect(emptyFail.admitted).toBe(false)
-      expect(emptyFail.rejectionReason).toBe(CrossAssetLeadLagRejectionReason.MissingBenchmarkBars)
-
-      const emptyNeutral = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal(
-          {
-            symbol: 'INTC',
-            side: CrossAssetLeadLagSide.Long,
-            evaluatedAt: '2026-12-11T16:24:00.000Z',
-            baseQuantityAtoms: (200n * quantityScale).toString(),
-            benchmarkBars: [],
-          },
-          neutralFallbackCrossAssetLeadLagPolicy,
-        ),
-      )
-      expect(emptyNeutral.admitted).toBe(true)
-      expect(emptyNeutral.status).toBe(CrossAssetLeadLagStatus.NeutralBenchmarkUnavailable)
-      expect(emptyNeutral.adjustedQuantityAtoms).toBe((200n * quantityScale).toString())
-
-      // Single bar (no 5m lookback) -> InsufficientBenchmarkHistory
-      const singleBarFail = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'INTC',
-          side: CrossAssetLeadLagSide.Long,
-          evaluatedAt: '2026-12-11T16:24:00.000Z',
-          baseQuantityAtoms: (200n * quantityScale).toString(),
-          benchmarkBars: [{ symbol: 'SPY', barStartAt: '2026-12-11T16:23:00Z', closePriceMicros: '704000000' }],
-        }),
-      )
-      expect(singleBarFail.admitted).toBe(false)
-      expect(singleBarFail.rejectionReason).toBe(CrossAssetLeadLagRejectionReason.InsufficientBenchmarkHistory)
-
-      // Sub-increment maxQuantityAtoms -> ZeroAdjustedQuantity fail-closed
-      const zeroQty = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'INTC',
-          side: CrossAssetLeadLagSide.Short,
-          evaluatedAt: '2026-12-11T16:24:00.000Z',
-          baseQuantityAtoms: (10n * quantityScale).toString(),
-          maxQuantityAtoms: (quantityScale - 1n).toString(),
-          benchmarkBars: makeSpySeries('2026-12-11T16:18:00Z', [
-            700_000_000n,
-            700_000_000n,
-            700_000_000n,
-            700_000_000n,
-            700_000_000n,
-            700_000_000n,
-          ]),
-        }),
-      )
-      expect(zeroQty.admitted).toBe(false)
-      expect(zeroQty.rejectionReason).toBe(CrossAssetLeadLagRejectionReason.ZeroAdjustedQuantity)
-      expect(zeroQty.adjustedQuantityAtoms).toBe('0')
-    })
-
-    it('reproduces empirical Dec 07 INTC SHORT partial ramp (-11.11 bps -> 336 -> 233 shares) and Dec 10 NFLX LONG (-25.35 bps -> 310 -> 155 shares)', () => {
-      // Dec 07 INTC SHORT: SPY +11.11 bps over 5m -> excess 6.11/10 => mult ~6_945 bps -> floor(336 * 6945 / 10000) = 233
-      const intcBars = makeSpySeries('2026-12-07T18:11:00Z', [
-        700_000_000n,
-        700_100_000n,
-        700_250_000n,
-        700_400_000n,
-        700_600_000n,
-        700_777_700n, // +11.11 bps exact
-      ])
-      const intcDec = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'INTC',
-          side: CrossAssetLeadLagSide.Short,
-          evaluatedAt: '2026-12-07T18:17:00.000Z',
-          baseQuantityAtoms: (336n * quantityScale).toString(),
-          benchmarkBars: intcBars,
-        }),
-      )
-      expect(intcDec.admitted).toBe(true)
-      expect(intcDec.status).toBe(CrossAssetLeadLagStatus.Dampened)
-      expect(intcDec.multiplierBps).toBe(6_945)
-      expect(intcDec.adjustedQuantityAtoms).toBe((233n * quantityScale).toString())
-
-      // Dec 10 NFLX LONG: SPY -25.35 bps over 5m -> MaxDampened 5_000 bps -> 310 -> 155 shares
-      const nflxBars = makeSpySeries('2026-12-10T15:56:00Z', [
-        700_000_000n,
-        699_500_000n,
-        699_100_000n,
-        698_800_000n,
-        698_500_000n,
-        698_225_500n, // -25.35 bps
-      ])
-      const nflxDec = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'NFLX',
-          side: CrossAssetLeadLagSide.Long,
-          evaluatedAt: '2026-12-10T16:02:00.000Z',
-          baseQuantityAtoms: (310n * quantityScale).toString(),
-          benchmarkBars: nflxBars,
-        }),
-      )
-      expect(nflxDec.admitted).toBe(true)
-      expect(nflxDec.status).toBe(CrossAssetLeadLagStatus.MaxDampened)
-      expect(nflxDec.multiplierBps).toBe(5_000)
-      expect(nflxDec.adjustedQuantityAtoms).toBe((155n * quantityScale).toString())
-    })
-
-    it('rejects wrong benchmark symbol and tolerates a single missing intermediate IEX minute within tolerance', () => {
       const wrongSymbolBars: readonly CrossAssetBenchmarkBar[] = [
         { symbol: 'QQQ', barStartAt: '2026-12-11T16:18:00Z', closePriceMicros: '640000000' },
         { symbol: 'QQQ', barStartAt: '2026-12-11T16:23:00Z', closePriceMicros: '640000000' },
       ]
-      const wrongSym = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'NFLX',
-          side: CrossAssetLeadLagSide.Long,
-          evaluatedAt: '2026-12-11T16:24:00.000Z',
-          baseQuantityAtoms: (100n * quantityScale).toString(),
-          benchmarkBars: wrongSymbolBars,
-        }),
-      )
-      expect(wrongSym.admitted).toBe(false)
-      expect(wrongSym.rejectionReason).toBe(CrossAssetLeadLagRejectionReason.InvalidBenchmarkBarSeries)
+      expect(
+        selectCausalBenchmarkBarPair(
+          wrongSymbolBars,
+          '2026-12-11T16:24:00.000Z',
+          neutralFallbackCrossAssetLeadLagPolicy,
+        ),
+      ).toEqual({ ok: false, reason: CrossAssetLeadLagRejectionReason.InvalidBenchmarkBarSeries })
 
       // Exact bar at t-5m missing, but bar at t-6m (360s span, within 300s + 300s tolerance) present
       const gappedBars: readonly CrossAssetBenchmarkBar[] = [
         { symbol: 'SPY', barStartAt: '2026-12-11T16:17:00Z', closePriceMicros: '700000000' },
         { symbol: 'SPY', barStartAt: '2026-12-11T16:23:00Z', closePriceMicros: '700700000' }, // +10 bps
       ]
-      const gapped = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'INTC',
-          side: CrossAssetLeadLagSide.Short,
-          evaluatedAt: '2026-12-11T16:24:00.000Z',
-          baseQuantityAtoms: (200n * quantityScale).toString(),
-          benchmarkBars: gappedBars,
-        }),
+      const gapped = selectCausalBenchmarkBarPair(
+        gappedBars,
+        '2026-12-11T16:24:00.000Z',
+        neutralFallbackCrossAssetLeadLagPolicy,
       )
-      expect(gapped.admitted).toBe(true)
-      expect(gapped.multiplierBps).toBe(7_500)
-      expect(gapped.adjustedQuantityAtoms).toBe((150n * quantityScale).toString())
-      expect(gapped.lookbackSpanMsFloor).toBe('360000')
-    })
-
-    it('rejects tampered decisionHash on schema decode and rejects invalid candidates', () => {
-      const bars = makeSpySeries('2026-12-11T16:18:00Z', [
-        700_000_000n,
-        700_100_000n,
-        700_200_000n,
-        700_300_000n,
-        700_500_000n,
-        700_700_000n,
-      ])
-      const decision = Result.getOrThrow(
-        evaluateCrossAssetLeadLagSignal({
-          symbol: 'NFLX',
-          side: CrossAssetLeadLagSide.Short,
-          evaluatedAt: '2026-12-11T16:24:00.000Z',
-          baseQuantityAtoms: (200n * quantityScale).toString(),
-          benchmarkBars: bars,
+      expect(gapped.ok).toBe(true)
+      if (!gapped.ok) throw new Error('expected gapped bar pair')
+      expect(gapped.lookbackSpanMsFloor).toBe(360_000n)
+      const gappedEval = evaluateCrossAssetHeadwindMultiplier({
+        side: CrossAssetLeadLagSide.Short,
+        startClosePriceMicros: BigInt(gapped.startBar.closePriceMicros),
+        endClosePriceMicros: BigInt(gapped.endBar.closePriceMicros),
+      })
+      expect(gappedEval.multiplierBps).toBe(7_500)
+      expect(
+        applyCrossAssetPositionMultiplier({
+          baseQuantityAtoms: 200n * quantityScale,
+          multiplierBps: gappedEval.multiplierBps,
         }),
-      )
-
-      expect(
-        Result.isFailure(
-          Schema.decodeUnknownResult(
-            CrossAssetLeadLagDecisionSchema,
-            strictParseOptions,
-          )({
-            ...decision,
-            multiplierBps: 10_000,
-          }),
-        ),
-      ).toBe(true)
-
-      expect(
-        Result.isFailure(
-          decodeCrossAssetLeadLagCandidate({
-            symbol: 'NFLX',
-            side: CrossAssetLeadLagSide.Short,
-            evaluatedAt: '2026-12-11T16:24:00.000Z',
-            baseQuantityAtoms: '0',
-            benchmarkBars: bars,
-          }),
-        ),
-      ).toBe(true)
+      ).toBe(150n * quantityScale)
     })
   })
 
@@ -629,7 +473,7 @@ describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)',
       )
     })
 
-    it('property: adjusted quantity never increases leverage, always respects increment and maxQuantityAtoms, and is invariant to appended future bars', () => {
+    it('property: causal bar selection is invariant to appended future bars and adjusted quantity respects bounds', () => {
       fc.assert(
         fc.property(
           fc.constantFrom(CrossAssetLeadLagSide.Long, CrossAssetLeadLagSide.Short),
@@ -661,44 +505,38 @@ describe('cross-asset lead-lag headwind sizing dampener (v47 empirical signal)',
               },
             ]
 
-            const decCausal = Result.getOrThrow(
-              evaluateCrossAssetLeadLagSignal({
-                symbol: 'INTC',
-                side,
-                evaluatedAt: '2026-12-11T16:24:00.000Z',
-                baseQuantityAtoms: baseQty.toString(),
-                maxQuantityAtoms: maxQty.toString(),
-                benchmarkBars: causalBars,
-              }),
+            const winCausal = selectCausalBenchmarkBarPair(
+              causalBars,
+              '2026-12-11T16:24:00.000Z',
+              neutralFallbackCrossAssetLeadLagPolicy,
             )
-            const decFuture = Result.getOrThrow(
-              evaluateCrossAssetLeadLagSignal({
-                symbol: 'INTC',
-                side,
-                evaluatedAt: '2026-12-11T16:24:00.000Z',
-                baseQuantityAtoms: baseQty.toString(),
-                maxQuantityAtoms: maxQty.toString(),
-                benchmarkBars: withFuture,
-              }),
+            const winFuture = selectCausalBenchmarkBarPair(
+              withFuture,
+              '2026-12-11T16:24:00.000Z',
+              neutralFallbackCrossAssetLeadLagPolicy,
             )
 
-            // Exact zero-lookahead invariance including decisionHash
-            expect(decFuture).toEqual(decCausal)
+            // Exact zero-lookahead invariance
+            expect(winFuture).toEqual(winCausal)
+            expect(winCausal.ok).toBe(true)
+            if (!winCausal.ok) return
+
+            const evalRes = evaluateCrossAssetHeadwindMultiplier({
+              side,
+              startClosePriceMicros: BigInt(winCausal.startBar.closePriceMicros),
+              endClosePriceMicros: BigInt(winCausal.endBar.closePriceMicros),
+            })
+            const adj = applyCrossAssetPositionMultiplier({
+              baseQuantityAtoms: baseQty,
+              multiplierBps: evalRes.multiplierBps,
+              maxQuantityAtoms: maxQty,
+            })
 
             // Unconditional quantity safety bounds
-            const adj = BigInt(decCausal.adjustedQuantityAtoms)
-            expect(decCausal.admitted).toBe(true)
             expect(adj).toBeGreaterThanOrEqual(quantityScale)
             expect(adj).toBeLessThanOrEqual(baseQty)
             expect(adj).toBeLessThanOrEqual(maxQty)
             expect(adj % quantityScale).toBe(0n)
-
-            // Schema roundtrip integrity
-            expect(
-              Result.isSuccess(
-                Schema.decodeUnknownResult(CrossAssetLeadLagDecisionSchema, strictParseOptions)(decCausal),
-              ),
-            ).toBe(true)
           },
         ),
         { numRuns: 300 },

@@ -14,17 +14,17 @@ import {
 import { decodeJevEvaluationRequest, type JevEvaluationRequest } from './evidence'
 import * as chartStages from './staged-chart-questions'
 import * as retainedJevChartStages from './retained-jev-staged-chart-questions'
-import * as observedChartStages from './retained-observed-staged-chart-questions'
+import type { DecisionsStagedChartCodecs } from './retained-chart-questions'
 import { hasFeasibleEntrySource } from './entry-inference'
 import type { EntryInferenceMaterial } from './entry-inference-input'
 import { JevProviderDiagnosticsSchema } from './provider-diagnostics'
 
 export const VisualStageSchema = Schema.Literals(['CHART', 'BASE_START'])
-export type ChartStageCodecs = typeof chartStages | typeof retainedJevChartStages | typeof observedChartStages
+export type ChartStageCodecs = typeof chartStages | typeof retainedJevChartStages | DecisionsStagedChartCodecs
 export type ChartCheckpointCodecs = Pick<ChartStageCodecs, 'makeInitialChartStageRequest'> & {
   readonly makeSelectedBaseStartStageRequest?: (
     | typeof retainedJevChartStages
-    | typeof observedChartStages
+    | DecisionsStagedChartCodecs
   )['makeSelectedBaseStartStageRequest']
 }
 export const VisualStageFailureSchema = Schema.Struct({
