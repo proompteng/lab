@@ -5,15 +5,23 @@ import { join } from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import type { RunnerTelemetry } from '../runner-telemetry'
+import type { AgentRunSteeringDirective, SteeringInput } from '../steering/schema'
 import {
   buildAgyArgs,
   composeAgyPrompt,
   DEFAULT_AGY_BINARY_PATH,
+  DEFAULT_AGY_QUOTA_RESET_BUFFER_MS,
+  isAgySubscriptionQuotaError,
+  isValidAgyConversationId,
+  MAX_AGY_QUOTA_RESET_MS,
   parseAgyRunCommandExitCode,
+  parseAgySubscriptionQuotaReset,
   resolveAgyBinaryPath,
   runAgyCliAdapter,
   stageAgyCredentials,
 } from './agy-cli'
+import type { SteeringTransport } from './steering'
 
 const envKeys = [
   'AGENT_RUN_UID',
@@ -1398,5 +1406,1042 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-1
       stuckReason: 'repeated_tool_errors',
       toolStats: [{ tool: 'run_command', calls: 3, errors: 3, maxDurationMs: 50, lastErrorCode: 'EXIT_127' }],
     })
+  })
+
+  it('parses only explicit finite AGY subscription-quota resets <= 60m and validates conversation IDs strictly', () => {
+    expect(
+      parseAgySubscriptionQuotaReset(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m57s.',
+      ),
+    ).toEqual({ resetMs: (53 * 60 + 57) * 1000, resetText: '53m57s' })
+    expect(
+      parseAgySubscriptionQuotaReset(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m28s.',
+      ),
+    ).toEqual({ resetMs: (53 * 60 + 28) * 1000, resetText: '53m28s' })
+    expect(parseAgySubscriptionQuotaReset('Individual quota reached. Resets in 45s.')).toEqual({
+      resetMs: 45_000,
+      resetText: '45s',
+    })
+    expect(
+      parseAgySubscriptionQuotaReset(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 60m.',
+      ),
+    ).toEqual({ resetMs: MAX_AGY_QUOTA_RESET_MS, resetText: '60m' })
+    expect(
+      parseAgySubscriptionQuotaReset(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h0m0s.',
+      ),
+    ).toEqual({ resetMs: MAX_AGY_QUOTA_RESET_MS, resetText: '1h0m0s' })
+    expect(
+      parseAgySubscriptionQuotaReset(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3600s.',
+      ),
+    ).toEqual({ resetMs: MAX_AGY_QUOTA_RESET_MS, resetText: '3600s' })
+    expect(
+      parseAgySubscriptionQuotaReset(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m07s.',
+      ),
+    ).toEqual({ resetMs: 307_000, resetText: '5m07s' })
+
+    const rejected = [
+      undefined,
+      '',
+      'Individual quota reached.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 60m1s.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h0m1s.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 61m.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3601s.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 0s.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 0m0s.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 0h0m0s.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m60s.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h60m.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 005m.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m 57s.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 500ms.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1d.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in -5m.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5.5m.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets at 2026-12-13T16:00:00Z.',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m. extra',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.\nmore',
+      'Tool error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+      'HTTP 429 Too Many Requests',
+      'RESOURCE_EXHAUSTED: 429',
+      'Quota exceeded. Resets in 5m.',
+    ]
+    for (const candidate of rejected) {
+      expect(parseAgySubscriptionQuotaReset(candidate), String(candidate)).toBeNull()
+    }
+
+    expect(
+      isAgySubscriptionQuotaError(
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.',
+      ),
+    ).toBe(true)
+    expect(isAgySubscriptionQuotaError('HTTP 429 Too Many Requests')).toBe(false)
+    expect(isAgySubscriptionQuotaError('Tool error: Individual quota reached. Resets in 5m.')).toBe(false)
+
+    expect(isValidAgyConversationId('c1e4be0c-5f86-4b52-8ae2-e450a8d9ebe9')).toBe(true)
+    expect(isValidAgyConversationId('conv-neon-1')).toBe(true)
+    expect(isValidAgyConversationId('')).toBe(false)
+    expect(isValidAgyConversationId('--model=paid')).toBe(false)
+    expect(isValidAgyConversationId('-r')).toBe(false)
+    expect(isValidAgyConversationId('conv with space')).toBe(false)
+    expect(isValidAgyConversationId('conv\nnewline')).toBe(false)
+    expect(isValidAgyConversationId('../escape')).toBe(false)
+    expect(isValidAgyConversationId('a'.repeat(257))).toBe(false)
+  })
+
+  it('waits once until reset via real timer and resumes the owned conversation in the same workspace without changing auth or model', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    onTestFinished(() => {
+      vi.useRealTimers()
+    })
+    vi.setSystemTime(new Date('2026-12-13T15:00:00.000Z'))
+
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-quota-resume-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const homeDir = join(dir, 'home')
+    const oauthDir = join(homeDir, '.gemini', 'antigravity-cli')
+    const oauthSeedPath = join(oauthDir, 'antigravity-oauth-token')
+    const workspaceDir = join(dir, 'workspace')
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const invocationsPath = join(dir, 'invocations.jsonl')
+    const fakeAgyPath = join(dir, 'fake-agy-quota-resume')
+
+    const oauthPayload = JSON.stringify({ token: { refresh_token: 'ultra-personal-seed' } })
+    await mkdir(oauthDir, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+    await writeFile(oauthSeedPath, oauthPayload, { mode: 0o600 })
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Original long task' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const stdinLine = readFileSync(0, 'utf8').trim()
+const input = JSON.parse(stdinLine).message.content
+const args = process.argv.slice(2)
+const isResume = args.includes('--resume')
+const oauthPath = join(process.env.HOME ?? '', '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify({
+  args,
+  input,
+  cwd: process.cwd(),
+  adcAuth: process.env.AGY_ADC_AUTH,
+  geminiApiKey: process.env.GEMINI_API_KEY,
+  googleCreds: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+  oauthIntact: existsSync(oauthPath) && readFileSync(oauthPath, 'utf8') === ${JSON.stringify(oauthPayload)},
+  workspaceProgressPresent: existsSync(join(process.cwd(), 'turn1-work.txt')),
+}) + '\\n')
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-ultra-53m57s' }))
+if (!isResume) {
+  writeFileSync(join(process.cwd(), 'turn1-work.txt'), 'kept-in-workspace')
+  console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-ultra-53m57s', step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'echo step1' } } } }))
+  console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-ultra-53m57s', step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'run_command', duration_seconds: 0.1, tool_info: { name: 'run_command', parameters: { CommandLine: 'echo step1' }, output: 'Command exited with code 0.\\n\\nCommand output:\\nstep1\\n' } } }))
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-ultra-53m57s', status: 'ERROR', response: '', error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m57s.' } }))
+  process.exit(1)
+}
+console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-ultra-53m57s', step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'echo step2' } } } }))
+console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-ultra-53m57s', step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', duration_seconds: 0.2, tool_info: { name: 'run_command', parameters: { CommandLine: 'echo step2' }, output: 'Command exited with code 0.\\n\\nCommand output:\\nstep2\\n' } } }))
+console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-ultra-53m57s', step_index: 3, state: 'DONE', step_type: 'agent_response', text_delta: 'Completed after reset' } }))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-ultra-53m57s', status: 'SUCCESS', response: 'Completed after reset' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const snapshots: RunnerTelemetry[] = []
+    let queuedResolve: () => void = () => {}
+    const waitQueued = new Promise<void>((resolve) => {
+      queuedResolve = resolve
+    })
+    const expectedWaitMs = (53 * 60 + 57) * 1000 + DEFAULT_AGY_QUOTA_RESET_BUFFER_MS
+
+    const runPromise = runAgyCliAdapter(
+      {
+        provider: 'agy-ultra',
+        payloads: { eventFilePath: runPath },
+        artifacts: { resultPath, statusPath, logPath },
+      },
+      {
+        binaryPath: fakeAgyPath,
+        cwd: workspaceDir,
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        adcAuth: false,
+        prompt: 'Original long task',
+      },
+      {
+        uploadArtifacts: async (artifacts) => artifacts,
+        publishTelemetry: async (snapshot) => {
+          snapshots.push(snapshot)
+          if (snapshot.quota?.limitId === 'agy-subscription') queuedResolve()
+        },
+        env: {
+          PATH: process.env.PATH,
+          HOME: homeDir,
+          AGENT_RUN_NAME: 'agy-ultra-test-1',
+          AGY_ADC_AUTH: 'true',
+          GEMINI_API_KEY: 'must-stay-stripped',
+          GOOGLE_APPLICATION_CREDENTIALS: '/nonexistent/paid.json',
+        },
+      },
+    )
+
+    await waitQueued
+
+    // Just before reset expires, only turn 1 has run (no busy loop or early retry).
+    await vi.advanceTimersByTimeAsync(expectedWaitMs - 1)
+    const beforeResetInvocations = (await readFile(invocationsPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(beforeResetInvocations).toHaveLength(1)
+    expect(snapshots.some((snapshot) => snapshot.quota?.limitId === 'agy-subscription')).toBe(true)
+
+    // At the exact reset boundary, turn 2 starts and finishes the run.
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await runPromise).toBe(0)
+
+    const invocations = (await readFile(invocationsPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(invocations).toHaveLength(2)
+    expect(invocations[0]).toMatchObject({
+      cwd: workspaceDir,
+      oauthIntact: true,
+      workspaceProgressPresent: false,
+    })
+    expect(invocations[0].args).not.toContain('--resume')
+    expect(invocations[1]).toMatchObject({
+      cwd: workspaceDir,
+      oauthIntact: true,
+      workspaceProgressPresent: true,
+    })
+    expect(invocations[1].args).toEqual([...invocations[0].args, '--resume', 'conv-ultra-53m57s'])
+    expect(invocations[1].adcAuth).toBeUndefined()
+    expect(invocations[1].geminiApiKey).toBeUndefined()
+    expect(invocations[1].googleCreds).toBeUndefined()
+    expect(invocations[1].input).not.toContain('Original long task')
+    expect(invocations[1].input).toContain('do not redo completed changes')
+    expect(invocations[1].input).toContain('do not replay already-completed external actions')
+    expect(await readFile(oauthSeedPath, 'utf8')).toBe(oauthPayload)
+
+    const events = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { event?: Record<string, unknown> })
+      .map((entry) => entry.event)
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'quota_reset_wait_queued',
+        adapter: 'agy-cli',
+        threadId: 'conv-ultra-53m57s',
+        turnId: 'turn-1',
+        attempt: 1,
+        maxAttempts: 1,
+        resetText: '53m57s',
+        resetMs: (53 * 60 + 57) * 1000,
+        waitMs: expectedWaitMs,
+      }),
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'quota_reset_continuation_started',
+        adapter: 'agy-cli',
+        threadId: 'conv-ultra-53m57s',
+        previousTurnId: 'turn-1',
+        turnId: 'turn-2',
+        attempt: 1,
+        waitedMs: expectedWaitMs,
+        steeringDirectives: 0,
+      }),
+    )
+
+    const result = JSON.parse(await readFile(resultPath, 'utf8'))
+    expect(result).toMatchObject({
+      threadId: 'conv-ultra-53m57s',
+      responseText: 'Completed after reset',
+      trajectory: expect.objectContaining({ commandTotal: 2, commandFailed: 0 }),
+    })
+
+    const status = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(status).toMatchObject({
+      status: 'succeeded',
+      exitCode: 0,
+      threadId: 'conv-ultra-53m57s',
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+      telemetry: expect.objectContaining({
+        state: 'finished',
+        threadId: 'conv-ultra-53m57s',
+        quota: expect.objectContaining({
+          limitId: 'agy-subscription',
+          limitName: 'Individual quota',
+          primary: expect.objectContaining({ usedPercent: 100, windowDurationMins: null }),
+          secondary: null,
+        }),
+      }),
+    })
+  })
+
+  it('aborts promptly on cancellation while waiting for a real 53m28s quota reset without spawning another turn', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-quota-abort-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const resultPath = join(dir, 'result.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const spawnCountPath = join(dir, 'spawns.txt')
+    const fakeAgyPath = join(dir, 'fake-agy-quota-abort')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Cancel during wait' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(spawnCountPath)}, '1\\n')
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-abort-wait' }))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-abort-wait', status: 'ERROR', response: '', error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m28s.' } }))
+process.exit(1)
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const abortController = new AbortController()
+    const startedAt = Date.now()
+    const runPromise = runAgyCliAdapter(
+      {
+        provider: 'agy-ultra',
+        payloads: { eventFilePath: runPath },
+        artifacts: { resultPath, statusPath, logPath },
+      },
+      {
+        binaryPath: fakeAgyPath,
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        adcAuth: false,
+        prompt: 'Cancel during wait',
+      },
+      {
+        abortSignal: abortController.signal,
+        uploadArtifacts: async (artifacts) => artifacts,
+        publishTelemetry: async (snapshot) => {
+          if (snapshot.quota?.limitId === 'agy-subscription' && !abortController.signal.aborted) {
+            abortController.abort('SIGTERM')
+          }
+        },
+        env: { PATH: process.env.PATH, HOME: join(dir, 'home') },
+      },
+    )
+
+    await expect(runPromise).rejects.toThrow('agy-cli cancelled while waiting for subscription quota reset')
+    expect(Date.now() - startedAt).toBeLessThan(5_000)
+    expect((await readFile(spawnCountPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+    expect(existsSync(resultPath)).toBe(false)
+
+    const events = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { event?: Record<string, unknown> })
+      .map((entry) => entry.event)
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'quota_reset_wait_queued',
+        threadId: 'conv-abort-wait',
+        resetText: '53m28s',
+      }),
+    )
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'quota_reset_wait_cancelled',
+        threadId: 'conv-abort-wait',
+        reason: 'aborted',
+      }),
+    )
+    const status = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(status).toMatchObject({
+      status: 'cancelled',
+      exitCode: 130,
+      threadId: 'conv-abort-wait',
+    })
+  })
+
+  it('never retries a second subscription-quota failure after one bounded recovery', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-quota-second-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const spawnCountPath = join(dir, 'spawns.txt')
+    const fakeAgyPath = join(dir, 'fake-agy-quota-second')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Second quota failure' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { appendFileSync } from 'node:fs'
+const isResume = process.argv.includes('--resume')
+appendFileSync(${JSON.stringify(spawnCountPath)}, (isResume ? 'resume' : 'first') + '\\n')
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-twice' }))
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-twice', status: 'ERROR', response: '', error: isResume ? 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m28s.' : 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m57s.' } }))
+process.exit(1)
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const waitSpy = vi.fn(async () => {})
+    await expect(
+      runAgyCliAdapter(
+        {
+          provider: 'agy-ultra',
+          payloads: { eventFilePath: runPath },
+          artifacts: { statusPath, logPath },
+        },
+        { binaryPath: fakeAgyPath, model: 'gemini-4-neon', effort: 'xhigh', adcAuth: false },
+        {
+          waitForQuotaReset: waitSpy,
+          uploadArtifacts: async (artifacts) => artifacts,
+          env: { PATH: process.env.PATH, HOME: join(dir, 'home') },
+        },
+      ),
+    ).rejects.toThrow('Resets in 53m28s.')
+
+    expect(waitSpy).toHaveBeenCalledTimes(1)
+    expect((await readFile(spawnCountPath, 'utf8')).trim().split('\n')).toEqual(['first', 'resume'])
+
+    const events = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { event?: Record<string, unknown> })
+      .map((entry) => entry.event)
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'quota_reset_wait_skipped',
+        threadId: 'conv-twice',
+        turnId: 'turn-2',
+        reason: 'quota_retry_limit_reached',
+      }),
+    )
+
+    const status = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(status).toMatchObject({
+      status: 'failed',
+      exitCode: 1,
+      threadId: 'conv-twice',
+      error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m28s.',
+    })
+  })
+
+  it.each([
+    {
+      name: 'explicit adcAuth: true',
+      adapter: { adcAuth: true as const },
+      env: { GOOGLE_APPLICATION_CREDENTIALS_JSON: JSON.stringify({ type: 'service_account', project_id: 'p' }) },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-adc' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-adc',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'adc_auth_enabled',
+    },
+    {
+      name: 'reset exceeding 60 minutes',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-long' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-long',
+            status: 'ERROR',
+            error:
+              'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 60m1s.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'reset_exceeds_max',
+    },
+    {
+      name: 'missing reset duration',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-no-reset' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-no-reset',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'invalid_or_missing_reset',
+    },
+    {
+      name: 'unsupported reset unit',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-day' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-day',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1d.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'invalid_or_missing_reset',
+    },
+    {
+      name: 'missing owned conversation ID on result',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-init-only' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: '',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'missing_owned_thread',
+    },
+    {
+      name: 'mismatched conversation ID between init and result',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-a' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-b',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'thread_id_mismatch',
+    },
+    {
+      name: 'mismatched conversation ID against configured adapter.threadId',
+      adapter: { adcAuth: false as const, threadId: 'conv-expected' },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-other' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-other',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'thread_id_mismatch',
+    },
+    {
+      name: 'invalid flag-like conversation ID',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: '--model=paid' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: '--model=paid',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'invalid_owned_thread',
+    },
+    {
+      name: 'session never emitted init or step_update',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-unstarted',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'session_not_started',
+    },
+    {
+      name: 'unfinished active tool step before quota error (prevents replaying external effects)',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-inflight' }),
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: 'conv-inflight',
+            step_index: 1,
+            state: 'ACTIVE',
+            step_type: 'tool',
+            tool_name: 'run_command',
+            tool_info: { name: 'run_command', parameters: { CommandLine: 'gh pr create' } },
+          },
+        }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-inflight',
+            status: 'ERROR',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+          },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: 'unfinished_tool_steps',
+    },
+    {
+      name: 'print_timeout exit code 3',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-timeout' }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-timeout',
+            status: 'ERROR',
+            finished_reason: 'print_timeout',
+            error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+          },
+        }),
+      ],
+      exitCode: 3,
+      expectedSkipReason: 'non_recoverable_exit',
+    },
+    {
+      name: 'naked 429 error on terminal result',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-429' }),
+        JSON.stringify({
+          event: 'result',
+          result: { conversation_id: 'conv-429', status: 'ERROR', error: 'HTTP 429 Too Many Requests' },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: null,
+    },
+    {
+      name: 'quota text only in plain stdout and tool output without terminal quota result',
+      adapter: { adcAuth: false as const },
+      lines: [
+        JSON.stringify({ event: 'init', conversation_id: 'conv-stdout' }),
+        'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: 'conv-stdout',
+            step_index: 1,
+            state: 'ERROR',
+            step_type: 'tool',
+            tool_name: 'run_command',
+            tool_info: {
+              name: 'run_command',
+              parameters: { CommandLine: 'echo quota' },
+              output:
+                'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+              error:
+                'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.',
+            },
+          },
+        }),
+        JSON.stringify({
+          event: 'result',
+          result: { conversation_id: 'conv-stdout', status: 'ERROR', error: 'command failed' },
+        }),
+      ],
+      exitCode: 1,
+      expectedSkipReason: null,
+    },
+  ])(
+    'fails closed without waiting or retrying on $name',
+    async ({ adapter, env, lines, exitCode, expectedSkipReason }) => {
+      const dir = await mkdtemp(join(tmpdir(), 'agents-agy-quota-reject-'))
+      onTestFinished(() => rm(dir, { recursive: true, force: true }))
+      const runPath = join(dir, 'run.json')
+      const statusPath = join(dir, 'status.json')
+      const logPath = join(dir, 'runner.log')
+      const spawnCountPath = join(dir, 'spawns.txt')
+      const fakeAgyPath = join(dir, 'fake-agy-reject')
+
+      await writeFile(runPath, JSON.stringify({ implementation: { text: 'Reject test' } }))
+      await writeFile(
+        fakeAgyPath,
+        `#!/usr/bin/env bun
+import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(spawnCountPath)}, '1\\n')
+for (const line of ${JSON.stringify(lines)}) console.log(line)
+process.exit(${exitCode})
+`,
+        'utf8',
+      )
+      await chmod(fakeAgyPath, 0o755)
+
+      const waitSpy = vi.fn(async () => {})
+      await expect(
+        runAgyCliAdapter(
+          {
+            provider: 'agy-ultra',
+            payloads: { eventFilePath: runPath },
+            artifacts: { statusPath, logPath },
+          },
+          { binaryPath: fakeAgyPath, model: 'gemini-4-neon', effort: 'xhigh', prompt: 'Reject test', ...adapter },
+          {
+            waitForQuotaReset: waitSpy,
+            uploadArtifacts: async (artifacts) => artifacts,
+            env: { PATH: process.env.PATH, HOME: join(dir, 'home'), ...env },
+          },
+        ),
+      ).rejects.toThrow()
+
+      expect(waitSpy).not.toHaveBeenCalled()
+      expect((await readFile(spawnCountPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+
+      const events = (await readFile(logPath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { event?: Record<string, unknown> })
+        .map((entry) => entry.event)
+      expect(events.some((event) => event?.type === 'quota_reset_wait_queued')).toBe(false)
+      if (expectedSkipReason) {
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: 'quota_reset_wait_skipped',
+            reason: expectedSkipReason,
+          }),
+        )
+      } else {
+        expect(events.some((event) => event?.type === 'quota_reset_wait_skipped')).toBe(false)
+      }
+
+      const status = JSON.parse(await readFile(statusPath, 'utf8'))
+      expect(status).toMatchObject({ status: 'failed', exitCode })
+    },
+  )
+
+  it('prevents steering from retrying before reset, preserves queued directives without duplication, and honors pause/resume', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-quota-steering-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const invocationsPath = join(dir, 'invocations.jsonl')
+    const readyPath = join(dir, 'turn1-ready')
+    const finishTurn1Path = join(dir, 'turn1-finish')
+    const fakeAgyPath = join(dir, 'fake-agy-quota-steering')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Original steering task' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+const input = JSON.parse(readFileSync(0, 'utf8').trim()).message.content
+const args = process.argv.slice(2)
+const isResume = args.includes('--resume')
+appendFileSync(${JSON.stringify(invocationsPath)}, JSON.stringify({ args, input }) + '\\n')
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-steer-quota' }))
+if (!isResume) {
+  writeFileSync(${JSON.stringify(readyPath)}, '')
+  while (!existsSync(${JSON.stringify(finishTurn1Path)})) await Bun.sleep(10)
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-steer-quota', status: 'ERROR', response: '', error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 53m57s.' } }))
+  process.exit(1)
+}
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-steer-quota', status: 'SUCCESS', response: 'Done with steering' } }))
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const directives: AgentRunSteeringDirective[] = []
+    const enqueue = (directive: SteeringInput) => {
+      const entry: AgentRunSteeringDirective = {
+        ...directive,
+        id: crypto.randomUUID(),
+        seq: directives.length + 1,
+        createdAt: new Date().toISOString(),
+        status: 'queued',
+        sender: 'supervisor',
+      }
+      directives.push(entry)
+      return entry
+    }
+    const transport: SteeringTransport = {
+      list: async (after) => structuredClone(directives.filter((entry) => entry.seq > after)),
+      ack: async (id, ack) => {
+        const entry = directives.find((item) => item.id === id)
+        if (!entry) throw new Error('Unknown directive')
+        Object.assign(entry, ack)
+        return { ...entry }
+      },
+    }
+
+    let waitStartedResolve: () => void = () => {}
+    const waitStarted = new Promise<void>((resolve) => {
+      waitStartedResolve = resolve
+    })
+    let releaseWait: () => void = () => {}
+    const waitGate = new Promise<void>((resolve) => {
+      releaseWait = resolve
+    })
+    const waitSpy = vi.fn(async () => {
+      waitStartedResolve()
+      await waitGate
+    })
+
+    const runPromise = runAgyCliAdapter(
+      {
+        provider: 'agy-ultra',
+        payloads: { eventFilePath: runPath },
+        artifacts: { statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', effort: 'xhigh', adcAuth: false },
+      {
+        steeringTransport: transport,
+        steeringPollIntervalMs: 10,
+        waitForQuotaReset: waitSpy,
+        uploadArtifacts: async (artifacts) => artifacts,
+        env: { PATH: process.env.PATH, HOME: join(dir, 'home'), GITHUB_TOKEN: 'ghp_secret_must_stay_literal' },
+      },
+    )
+
+    const waitUntil = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 3_000
+      while (!predicate()) {
+        if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+
+    await waitUntil(() => existsSync(readyPath), 'turn 1 start')
+    // Directive #1 arrives during turn 1 before quota fails.
+    const d1 = enqueue({ mode: 'steer', message: 'Use literal {{env.GITHUB_TOKEN}} check.' })
+    await waitUntil(() => d1.status === 'delivered', 'd1 delivered')
+    await writeFile(finishTurn1Path, '')
+
+    // Wait must be entered even though d1 is already queued (never retry before reset).
+    await waitStarted
+    expect(waitSpy).toHaveBeenCalledTimes(1)
+    expect((await readFile(invocationsPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+
+    // Directive #2 and pause arrive during the quota reset wait.
+    const d2 = enqueue({ mode: 'steer', message: 'Also verify edge case 2.' })
+    const pause = enqueue({ mode: 'pause' })
+    await waitUntil(() => d2.status === 'delivered' && pause.status === 'applied', 'd2 delivered and pause applied')
+    expect((await readFile(invocationsPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+
+    // Releasing the quota reset wait must still hold because pause is active.
+    releaseWait()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect((await readFile(invocationsPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+
+    // Resume releases the boundary and launches ONE single resumed turn with both directives.
+    const resumeDirective = enqueue({ mode: 'resume' })
+    expect(await runPromise).toBe(0)
+    expect(resumeDirective.status).toBe('applied')
+    expect(d1.status).toBe('applied')
+    expect(d2.status).toBe('applied')
+
+    const invocations = (await readFile(invocationsPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { args: string[]; input: string })
+    expect(invocations).toHaveLength(2)
+    expect(invocations[1].args.slice(-2)).toEqual(['--resume', 'conv-steer-quota'])
+    expect(invocations[1].input).toContain('[SUPERVISOR STEERING #1]: Use literal {{env.GITHUB_TOKEN}} check.')
+    expect(invocations[1].input).toContain('[SUPERVISOR STEERING #2]: Also verify edge case 2.')
+    expect(invocations[1].input).not.toContain('ghp_secret_must_stay_literal')
+    expect(invocations[1].input).not.toContain('Original steering task')
+
+    const events = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { event?: Record<string, unknown> })
+      .map((entry) => entry.event)
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'quota_reset_continuation_started',
+        threadId: 'conv-steer-quota',
+        steeringDirectives: 2,
+      }),
+    )
+  })
+
+  it('blocks queued steering from launching an early retry on an ineligible quota error (>60m reset)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-quota-steer-block-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const spawnCountPath = join(dir, 'spawns.txt')
+    const readyPath = join(dir, 'ready')
+    const finishPath = join(dir, 'finish')
+    const fakeAgyPath = join(dir, 'fake-agy-steer-block')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Ineligible quota with steering' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(spawnCountPath)}, '1\\n')
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-block-steer' }))
+writeFileSync(${JSON.stringify(readyPath)}, '')
+while (!existsSync(${JSON.stringify(finishPath)})) await Bun.sleep(10)
+console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-block-steer', status: 'ERROR', response: '', error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.' } }))
+process.exit(1)
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const directives: AgentRunSteeringDirective[] = []
+    const transport: SteeringTransport = {
+      list: async (after) => structuredClone(directives.filter((item) => item.seq > after)),
+      ack: async (id, ack) => {
+        const target = directives.find((item) => item.id === id)
+        if (!target) throw new Error('Unknown directive')
+        Object.assign(target, ack)
+        return { ...target }
+      },
+    }
+
+    const waitSpy = vi.fn(async () => {})
+    const runPromise = runAgyCliAdapter(
+      {
+        provider: 'agy-ultra',
+        payloads: { eventFilePath: runPath },
+        artifacts: { statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', effort: 'xhigh', adcAuth: false },
+      {
+        steeringTransport: transport,
+        steeringPollIntervalMs: 10,
+        waitForQuotaReset: waitSpy,
+        uploadArtifacts: async (artifacts) => artifacts,
+        env: { PATH: process.env.PATH, HOME: join(dir, 'home') },
+      },
+    )
+
+    const waitUntil = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 3_000
+      while (!predicate()) {
+        if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+
+    await waitUntil(() => existsSync(readyPath), 'turn 1 start')
+    const entry: AgentRunSteeringDirective = {
+      id: crypto.randomUUID(),
+      seq: 1,
+      mode: 'steer',
+      message: 'Keep going right away',
+      createdAt: new Date().toISOString(),
+      status: 'queued',
+      sender: 'supervisor',
+    }
+    directives.push(entry)
+    await waitUntil(() => entry.status === 'delivered', 'steer delivered during turn 1')
+    await writeFile(finishPath, '')
+
+    await expect(runPromise).rejects.toThrow('Resets in 2h.')
+    expect(waitSpy).not.toHaveBeenCalled()
+    expect((await readFile(spawnCountPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+    expect(entry.status).toBe('rejected')
+  })
+
+  it('never waits or retries when abortSignal expires before a quota terminal result completes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agents-agy-quota-expired-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    const runPath = join(dir, 'run.json')
+    const statusPath = join(dir, 'status.json')
+    const logPath = join(dir, 'runner.log')
+    const spawnCountPath = join(dir, 'spawns.txt')
+    const readyPath = join(dir, 'ready')
+    const fakeAgyPath = join(dir, 'fake-agy-quota-expired')
+
+    await writeFile(runPath, JSON.stringify({ implementation: { text: 'Expired run test' } }))
+    await writeFile(
+      fakeAgyPath,
+      `#!/usr/bin/env bun
+import { appendFileSync, writeFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(spawnCountPath)}, '1\\n')
+console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-expired' }))
+process.on('SIGTERM', () => {
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-expired', status: 'ERROR', response: '', error: 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.' } }))
+  process.exit(1)
+})
+writeFileSync(${JSON.stringify(readyPath)}, '')
+while (true) await Bun.sleep(20)
+`,
+      'utf8',
+    )
+    await chmod(fakeAgyPath, 0o755)
+
+    const abortController = new AbortController()
+    const waitSpy = vi.fn(async () => {})
+    const runPromise = runAgyCliAdapter(
+      {
+        provider: 'agy-ultra',
+        payloads: { eventFilePath: runPath },
+        artifacts: { statusPath, logPath },
+      },
+      { binaryPath: fakeAgyPath, model: 'gemini-4-neon', effort: 'xhigh', adcAuth: false },
+      {
+        abortSignal: abortController.signal,
+        waitForQuotaReset: waitSpy,
+        uploadArtifacts: async (artifacts) => artifacts,
+        env: { PATH: process.env.PATH, HOME: join(dir, 'home') },
+      },
+    )
+
+    const deadline = Date.now() + 3_000
+    while (!existsSync(readyPath) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(existsSync(readyPath)).toBe(true)
+    abortController.abort('SIGTERM')
+
+    await expect(runPromise).rejects.toThrow('agy-cli cancelled')
+    expect(waitSpy).not.toHaveBeenCalled()
+    expect((await readFile(spawnCountPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+    const status = JSON.parse(await readFile(statusPath, 'utf8'))
+    expect(status).toMatchObject({ status: 'cancelled', exitCode: 130, threadId: 'conv-expired' })
   })
 })
