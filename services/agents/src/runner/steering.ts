@@ -12,6 +12,7 @@ import {
 } from '../steering/schema'
 
 import { waitWithSignal } from './shutdown'
+import type { SteeringRecoveryState } from './session-recovery'
 import { steeringMachine, type TerminalAck } from './steering-machine'
 import type { createRunnerTelemetry } from './telemetry'
 
@@ -85,12 +86,14 @@ export const createRunnerSteering = ({
   signal: externalSignal,
   pollIntervalMs = POLL_MS,
   supportsEffort = false,
+  initialRecoveryState,
 }: {
   transport: SteeringTransport
   telemetry: Pick<ReturnType<typeof createRunnerTelemetry>, 'steeringEvent' | 'setPaused' | 'observe'>
   signal?: AbortSignal
   pollIntervalMs?: number
   supportsEffort?: boolean
+  initialRecoveryState?: SteeringRecoveryState
 }) => {
   const controller = new AbortController()
   const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal
@@ -98,9 +101,30 @@ export const createRunnerSteering = ({
   machine.on('directive', ({ directive, status }) => telemetry.steeringEvent(directive, status))
   machine.on('paused', ({ value }) => telemetry.setPaused(value))
   machine.start()
+  if (initialRecoveryState) machine.send({ type: 'hydrate', state: initialRecoveryState })
   const snapshot = () => machine.getSnapshot()
   const send = machine.send.bind(machine)
   const isOpen = () => snapshot().matches('open')
+  const exportRecoveryState = (): SteeringRecoveryState => {
+    const snap = snapshot()
+    const ctx = snap.context
+    const unconfirmed = new Map<string, number>()
+    if (ctx.delivery) {
+      unconfirmed.set(ctx.delivery.directive.id, ctx.delivery.directive.seq)
+    }
+    for (const [id, item] of ctx.work) {
+      if (item.stage === 'queued' || item.stage === 'starting') {
+        unconfirmed.set(id, item.directive.seq)
+      }
+    }
+    return {
+      checkpointAfterSeq: ctx.after,
+      gateSeq: ctx.gateSeq,
+      paused: snap.hasTag('holding'),
+      unconfirmedDeliveredIds: [...unconfirmed.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id),
+      appliedDirectiveIds: [...ctx.appliedIds],
+    }
+  }
   let active: ActiveSteering | undefined
   let pause: ((signal: AbortSignal) => Promise<void>) | undefined
   let inFlight: Promise<void> | undefined
@@ -226,6 +250,10 @@ export const createRunnerSteering = ({
   }
   return {
     machine,
+    hydrateRecoveryState: (state: SteeringRecoveryState) => {
+      send({ type: 'hydrate', state })
+    },
+    exportRecoveryState,
     start: () => {
       if (!isOpen()) return
       timer ??= setInterval(() => void poll(), pollIntervalMs)
