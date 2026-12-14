@@ -1,5 +1,6 @@
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { gunzipSync, gzipSync } from 'node:zlib'
 
 import {
   AGY_CLI_RECOVERY_CAPABILITIES,
@@ -17,6 +18,8 @@ import { asNumber, asString, isRecord } from './spec'
 
 export const AGY_STATE_ARCHIVE_FORMAT = 'agents.proompteng.ai/agy-session-state/v1' as const
 const MAX_AGY_STATE_ARCHIVE_BYTES = 16 * 1024 * 1024
+const MAX_AGY_STATE_RAW_BYTES = 64 * 1024 * 1024
+const MAX_AGY_STATE_INFLATED_JSON_BYTES = 96 * 1024 * 1024
 const SQLITE_HEADER_PREFIX = 'SQLite format 3\0'
 const SAFE_AGY_FILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const FORBIDDEN_STATE_FILE_RE = /(?:antigravity-oauth-token|oauth|token|secret|credential|auth|\.key$|\.pem$)/i
@@ -476,10 +479,10 @@ export const exportAgyNativeSessionState = async ({
     }
     const content = await readFile(fullPath, { signal })
     totalRawBytes += content.byteLength
-    if (totalRawBytes > MAX_AGY_STATE_ARCHIVE_BYTES) {
+    if (totalRawBytes > MAX_AGY_STATE_RAW_BYTES) {
       throw new DurableSessionRecoveryError(
         'unsafe_checkpoint_payload',
-        `AGY native state exceeds maximum checkpoint size of ${MAX_AGY_STATE_ARCHIVE_BYTES} bytes`,
+        `AGY native state exceeds maximum raw checkpoint size of ${MAX_AGY_STATE_RAW_BYTES} bytes`,
       )
     }
     files.push({
@@ -497,12 +500,19 @@ export const exportAgyNativeSessionState = async ({
     conversationId,
     files,
   }
-  const encoded = new TextEncoder().encode(JSON.stringify(envelope))
-  if (encoded.byteLength > MAX_AGY_STATE_ARCHIVE_BYTES) {
-    throw new DurableSessionRecoveryError(
-      'unsafe_checkpoint_payload',
-      `Encoded AGY native state exceeds ${MAX_AGY_STATE_ARCHIVE_BYTES} bytes`,
-    )
+  const encodedJson = new TextEncoder().encode(JSON.stringify(envelope))
+  let body: Uint8Array = encodedJson
+  let contentType = 'application/json'
+  if (encodedJson.byteLength > MAX_AGY_STATE_ARCHIVE_BYTES) {
+    const compressed = gzipSync(encodedJson)
+    if (compressed.byteLength > MAX_AGY_STATE_ARCHIVE_BYTES) {
+      throw new DurableSessionRecoveryError(
+        'unsafe_checkpoint_payload',
+        `Compressed AGY native state exceeds ${MAX_AGY_STATE_ARCHIVE_BYTES} bytes`,
+      )
+    }
+    body = compressed
+    contentType = 'application/gzip'
   }
   return checkpointStore.putStateBlob(
     {
@@ -510,8 +520,8 @@ export const exportAgyNativeSessionState = async ({
       provider: 'agy-cli',
       conversationId,
       operationId,
-      body: encoded,
-      contentType: 'application/json',
+      body,
+      contentType,
     },
     signal,
   )
@@ -541,10 +551,25 @@ export const restoreAgyNativeSessionState = async ({
   }
   const rawBody = await checkpointStore.getStateBlob({ fence, ref: stateRef }, signal)
   const verifiedBody = verifyArtifactBodyIntegrity(rawBody, stateRef, 'state')
+  const isGzip =
+    (verifiedBody.byteLength >= 2 && verifiedBody[0] === 0x1f && verifiedBody[1] === 0x8b) ||
+    stateRef.contentType === 'application/gzip'
+  let decodedBytes = verifiedBody
+  if (isGzip) {
+    try {
+      decodedBytes = gunzipSync(verifiedBody, { maxOutputLength: MAX_AGY_STATE_INFLATED_JSON_BYTES })
+    } catch (error) {
+      throw new DurableSessionRecoveryError(
+        'native_state_corrupted',
+        'AGY native state gzip archive could not be decompressed safely',
+        { cause: error },
+      )
+    }
+  }
 
   let parsed: unknown
   try {
-    parsed = JSON.parse(new TextDecoder().decode(verifiedBody))
+    parsed = JSON.parse(new TextDecoder().decode(decodedBytes))
   } catch (error) {
     throw new DurableSessionRecoveryError('native_state_corrupted', 'AGY native state archive is not valid JSON', {
       cause: error,

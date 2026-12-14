@@ -18,6 +18,7 @@ import {
   isDurableSessionRecoveryError,
   readPiCompletedTurnResult,
   resolveAnypiRecoveryCapabilities,
+  resolveAnypiRecoveryOptions,
   resolveDurableWriterFenceFromEnv,
   restorePiSessionState,
   SESSION_CHECKPOINT_SCHEMA_VERSION,
@@ -373,7 +374,7 @@ export const runAnypi = async (
       })
     : undefined
 
-  const recovery = options.recovery
+  const recovery = options.recovery ?? resolveAnypiRecoveryOptions(env)
   const recoveryFence = recovery ? resolveDurableWriterFenceFromEnv(env, recovery.fence) : null
   const recoveryCapabilities = recovery ? resolveAnypiRecoveryCapabilities(recovery) : null
   const inspectNative = recovery?.inspectNativeSession ?? inspectPiNativeSession
@@ -511,6 +512,9 @@ export const runAnypi = async (
     }
     await verifyRequiredRuntimeToolsImpl(config.requiredTools, config.workspace, logger.info)
     await prepareRepositoryImpl(config, git, logger.info)
+    if (recovery && recoveryFence && !checkpointState) {
+      await saveRecoveryCheckpoint('idle')
+    }
     if (telemetry) {
       telemetry.setDiffReader(await createAnypiWorkspaceDiffReader(config.worktree, abortController.signal))
       await telemetry.refreshDiff(abortController.signal)
@@ -1118,6 +1122,9 @@ export const runAnypi = async (
     status.status = 'failed'
     status.finishedAt = timestampUtc()
     status.error = toErrorMessage(error)
+    if (isDurableSessionRecoveryError(error)) {
+      status.reconciliationReason = error.code
+    }
     telemetry?.recordError(status.error)
     await steering?.close()
     if (telemetry) {
