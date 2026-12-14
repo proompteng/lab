@@ -52,8 +52,13 @@ This acceptance proof covers provider-agnostic durable `AgentRun` execution reus
   - `services/agents/src/swarm/{durable,durable-hooks,reconciler,resources,http}.ts` & `supporting-primitives-controller.ts`
     (wired Restate member dispatch reusing retained Swarm PVCs without allocating a second checkout, plus live
     `createSwarmDurableAssignmentLoader` in `controller-http.ts`).
-  - `services/agents/src/server/agent-run-tools/*` (durable AgentRun operation gateway with run-scoped identity,
-    workspace fencing, and canonical input digests).
+  - `services/agents/src/server/agent-run-tools/*`, `services/agents/src/server/v1/runner-tools.ts`,
+    `services/agents/src/server/migrations/20261214_agents_run_tool_operations.ts`,
+    `services/agents/src/runner/{tools-transport,steering}.ts`, and `services/anypi/src/steering.ts` (durable AgentRun
+    operation gateway mounted on `Service/agents-runner-steering:8091` under `/internal/agent-run-tools/operations*`
+    reusing `STEERING_AUDIENCE`, PostgreSQL `agent_run_tool_{fences,operations}`, SigV4 S3 verified readback, and
+    provider-neutral durable `steering.ack` lost-response recovery across `codex-app-server`, `agy-cli`, `exec`, and
+    `anypi`).
 - **Relay/Ofz & private artifact storage**: `services/ofz/src/platform/{result_store,executions,recovery_integration}.rs`,
   `services/ofz/migrations/0010_execution_result_recovery.sql`, `packages/platform-client/src/recovery.rs`,
   `services/relay/src/{connector,registered,mcp,service}.rs`, `services/agents/src/server/relay/{service,store,server,transport}.ts`,
@@ -154,6 +159,7 @@ implemented and verified on `codex/ar-durable-1213-integrate` (`AGENTS_DURABLE_I
    - `20261213_agents_durable_execution_checkpoints.ts` (`agent_run_durable_checkpoints`, `agent_run_durable_operations`).
    - `20261214_agents_durable_workflow_checkpoints.ts` (`durable_workflow_step_checkpoints`).
    - `20261214_agents_durable_managed_execution.ts` (`durable_managed_generations`, `durable_managed_operations`, `durable_managed_approvals`).
+   - `20261214_agents_run_tool_operations.ts` (`agent_run_tool_fences`, `agent_run_tool_operations`).
 2. **Ofz PostgreSQL**: apply `services/ofz/migrations/0010_execution_result_recovery.sql` during normal Ofz migration flow; provision `OFZ_EXECUTION_RESULT_KEY_FILE` via SealedSecret when enabling encrypted execution result retention in `ofz-api`.
 3. **Relay / Ofz gRPC contracts & catalog**: `proto/proompteng/authz/v1/platform.proto`, `proto/proompteng/relay/v1/relay.proto`, and `argocd/applications/relay/config.json` stay synchronized via `bun services/relay/generate.ts --check`.
 4. **AgentRun CRD (`charts/agents/crds/agents.proompteng.ai_agentruns.yaml`, chart `0.13.2`)**: extends `status.artifacts[]` with optional `sha256`, `bytes`, and `verifiedReadback` fields alongside `status.runner.artifacts.outputArtifacts`, synchronized with `services/agents/src/control-plane/primitive-registry.generated.ts`.

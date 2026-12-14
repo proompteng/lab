@@ -1482,8 +1482,8 @@ export const createAnypiHttpSessionCheckpointStore = (
       headers: {
         authorization: `Bearer ${token}`,
         'x-agent-run-uid': fence.agentRunUid,
-        'x-agents-workspace-uid': fence.workspaceUid,
-        'x-agents-attempt-generation': String(fence.attemptGeneration),
+        'x-agent-run-workspace-uid': fence.workspaceUid,
+        'x-agent-run-attempt-generation': String(fence.attemptGeneration),
         ...headers,
       },
       ...(body !== undefined ? { body } : {}),
