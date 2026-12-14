@@ -50,13 +50,37 @@
       "identities": ["spiffe://proompteng.ai/ns/opencode/sa/opencode"],
       "roles": ["relay.client", "platform.client"],
       "display_name": "OpenCode"
+    },
+    {
+      "id": "agents-provider-admission",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-provider-admission"],
+      "roles": ["agents.admission"],
+      "display_name": "Agents provider admission"
+    },
+    {
+      "id": "agents-controllers",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-sa"],
+      "roles": ["agents.controller"],
+      "display_name": "Agents controllers"
+    },
+    {
+      "id": "agents-swarm",
+      "identities": ["spiffe://proompteng.ai/ns/agents/sa/agents-swarm"],
+      "roles": ["agents.swarm"],
+      "display_name": "Agents swarm coordination"
     }
   ],
   "workspaces": [
     {
       "id": "e984074d-8b6d-5244-9fdb-59ff5d4a5836",
       "name": "Proompteng",
-      "resources": [],
+      "resources": [
+        {
+          "kind": "agents.provider",
+          "id": "agents/agy-ultra",
+          "name": "AGY Ultra personal provider"
+        }
+      ],
       "initial_clients": ["tengri-web", "opencode"],
       "import_platform_members": true
     }

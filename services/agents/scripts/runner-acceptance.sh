@@ -6,7 +6,7 @@ smoke() (
   temporary="$(mktemp -d)"
   trap 'rm -rf "$temporary"' EXIT
   test -x /usr/bin/env
-  for command in bun node codex python3 uv ruff git gh jq rg apply_patch openssl uuidgen buf cargo rustc rustfmt clippy-driver cc cmake protoc initdb postgres spicedb agentrun-chromium tini; do
+  for command in bun node codex python3 uv ruff git gh jq rg apply_patch openssl uuidgen buf cargo rustc rustfmt clippy-driver cc cmake protoc initdb postgres spicedb agentrun-chromium tini kubectl; do
     command -v "$command" >/dev/null
   done
   test -x /usr/local/bin/agent-runner
@@ -19,6 +19,7 @@ smoke() (
   postgres --version
   spicedb version
   tini --version
+  kubectl version --client
   uv venv --no-project --no-python-downloads --python "$(command -v python3)" "$temporary/wheel-venv"
   "$temporary/wheel-venv/bin/python" - <<'PY'
 from ctypes import CDLL

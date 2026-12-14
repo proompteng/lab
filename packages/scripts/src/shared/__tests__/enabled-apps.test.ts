@@ -812,17 +812,12 @@ describe('enabled app inventory', () => {
     expect(entry('jangar').workflowPaths).toContain('.github/workflows/jangar-build-push.yaml')
   })
 
-  it('keeps staged Symphony retirement overlays image-free while preserving PVCs', () => {
-    for (const name of ['symphony', 'symphony-jangar']) {
-      expect(entry(name)).toMatchObject({
-        class: 'vendor-manifest',
-        hasHelmChart: false,
-        repoImages: [],
-        workflowPaths: [],
-      })
-      expect(entry(name).nixImageAttr).toBeUndefined()
-      expect(entry(name).buildScriptPath).toBeUndefined()
+  it('excludes retired Symphony applications from the enabled inventory and GitOps overlays', () => {
+    for (const name of ['symphony', 'symphony-jangar', 'symphony-torghut']) {
+      expect(inventory.entries.some((candidate) => candidate.name === name)).toBe(false)
+      expect(existsSync(`argocd/applications/${name}`)).toBe(false)
     }
+    expect(existsSync('argocd/applications/symphony-base')).toBe(false)
   })
 
   it('excludes retired Torghut applications from the enabled inventory', () => {

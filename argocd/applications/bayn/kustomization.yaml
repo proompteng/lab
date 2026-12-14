@@ -44,6 +44,7 @@ resources:
 - research-networkpolicy.yaml
 - auto-ontology-networkpolicy.yaml
 - research-writer-networkpolicy.yaml
+- pg-access-networkpolicy.yaml
 configMapGenerator:
 - name: bayn-telemetry
   files:
@@ -57,10 +58,10 @@ configMapGenerator:
 images:
 - name: bayn-broker-feed
   newName: registry.ide-newton.ts.net/lab/bayn-broker-feed
-  digest: sha256:0872f81ba11f4408d7a2583b2b4167b25219be54f941e97a6c6a424660c1b270
+  digest: sha256:121e1c59b2bbdc758746673f1785004965d4e2d11767768557031b7437677194
 - name: bayn-main
   newName: registry.ide-newton.ts.net/lab/bayn
-  digest: sha256:616feeb49bb8abe09697c0e02d1b2ecabadb398217959a4ac2abc67183ec9bf5
+  digest: sha256:c7cdca18e3023f1e85f3fb17168babdc3134d9ffc1e5653459c648c1b54645df
 - name: bayn-research
   newName: registry.ide-newton.ts.net/lab/bayn-research
-  digest: sha256:d5d2d8000caaef834ae1b96a4020c52754d66e264395f4260f4bed9997e862b3
+  digest: sha256:675d4f999c38e5c387220145efddb4574386b19ae62ab724573db001a2c3600d

@@ -110,7 +110,7 @@ export const CodexEventCard = memo(function CodexEventCard({
         {body ? <Markdown text={codexAsyncQuestionReplyDisplayText(selection?.message ?? body)} /> : null}
         {selection && (
           <details className="group mt-2 max-w-full rounded-lg text-copy-12 text-zinc-300">
-            <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg bg-blue-400/10 px-2 text-blue-200 hover:bg-blue-400/15 focus-visible:outline-2 focus-visible:outline-blue-400 [@media(pointer:coarse)]:min-h-10">
+            <summary className="flex min-h-7 cursor-default list-none items-center gap-1.5 rounded-lg bg-blue-400/10 px-2 text-blue-200 hover:bg-blue-400/15 focus-visible:outline-2 focus-visible:outline-blue-400 [@media(pointer:coarse)]:min-h-10">
               <MousePointer2 className="size-3.5 shrink-0" aria-hidden />
               <span className="truncate">{selection.name}</span>
               <span className="shrink-0 text-blue-200/80">· {selection.width}px</span>
@@ -143,7 +143,7 @@ export const CodexEventCard = memo(function CodexEventCard({
                 <>
                   <p className="mt-0.5 text-label-12 text-zinc-400">The agent wants to use your Chrome browser.</p>
                   <details className="group mt-1 text-label-12 text-zinc-400">
-                    <summary className="inline-flex min-h-6 cursor-pointer list-none items-center gap-1 rounded outline-none marker:content-none hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400">
+                    <summary className="inline-flex min-h-6 cursor-default list-none items-center gap-1 rounded outline-none marker:content-none hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-blue-400">
                       <ChevronRight className="size-3 group-open:rotate-90" aria-hidden="true" />
                       Request details
                     </summary>
@@ -232,7 +232,7 @@ export const CodexEventCard = memo(function CodexEventCard({
   if (kind === 'reasoning-summary') {
     return (
       <details className="group text-copy-14 text-zinc-400">
-        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-lg px-1 text-label-14 outline-none marker:content-none transition-colors hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-blue-400 motion-reduce:transition-none">
+        <summary className="flex min-h-8 cursor-default list-none items-center gap-2 rounded-lg px-1 text-label-14 outline-none marker:content-none transition-colors hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-blue-400 motion-reduce:transition-none">
           <ChevronRight
             className="size-3.5 transition-transform group-open:rotate-90 motion-reduce:transition-none"
             aria-hidden="true"
@@ -267,7 +267,7 @@ export const CodexEventCard = memo(function CodexEventCard({
     return (
       <article aria-label={`Codex ${presentation.label.toLowerCase()}`} className="min-w-0 text-copy-14">
         <details className="group/activity-row min-w-0">
-          <summary className="flex min-h-6 cursor-pointer list-none items-center gap-2 rounded px-1 py-0.5 text-zinc-400 outline-none marker:content-none transition-colors hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 motion-reduce:transition-none">
+          <summary className="flex min-h-6 cursor-default list-none items-center gap-2 rounded px-1 py-0.5 text-zinc-400 outline-none marker:content-none transition-colors hover:text-zinc-200 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-400 motion-reduce:transition-none">
             <Icon className="size-3.5 shrink-0 opacity-80" aria-hidden="true" />
             <span className="min-w-0 truncate text-label-14">{preview}</span>
             <ChevronRight

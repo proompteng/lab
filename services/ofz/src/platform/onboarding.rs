@@ -93,12 +93,10 @@ async fn workspace_seed(
     let mut changes = Vec::new();
     for workspace in &registry::configured()?.workspaces {
         for resource in &workspace.resources {
-            if !catalog::configured()?
-                .resource(&resource.kind)?
-                .workspace_scoped
-            {
+            let definition = catalog::configured()?.resource(&resource.kind)?;
+            if !definition.workspace_scoped && !definition.admin_managed {
                 return Err(Status::failed_precondition(
-                    "workspace resource must use a scoped policy definition",
+                    "workspace resource must use a scoped or admin-managed policy definition",
                 ));
             }
         }

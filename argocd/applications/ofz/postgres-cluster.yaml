@@ -17,90 +17,105 @@ spec:
   enableSuperuserAccess: false
   managed:
     roles:
-    - name: ofz_migrator
-      ensure: present
-      login: true
-      inherit: false
-      superuser: false
-      createdb: false
-      createrole: false
-      replication: false
-      bypassrls: false
-      connectionLimit: 2
-      passwordSecret:
-        name: ofz-migrator-db-auth
-    - name: ofz_api
-      ensure: present
-      login: true
-      inherit: false
-      superuser: false
-      createdb: false
-      createrole: false
-      replication: false
-      bypassrls: false
-      connectionLimit: 42
-      passwordSecret:
-        name: ofz-api-db-auth
-    - name: ofz_archiver
-      ensure: present
-      login: true
-      inherit: false
-      superuser: false
-      createdb: false
-      createrole: false
-      replication: false
-      bypassrls: false
-      connectionLimit: 4
-      passwordSecret:
-        name: ofz-archiver-db-auth
-    - name: tengri_migrator
-      ensure: present
-      login: true
-      inherit: false
-      superuser: false
-      createdb: false
-      createrole: false
-      replication: false
-      bypassrls: false
-      connectionLimit: 2
-      passwordSecret:
-        name: tengri-migrator-db-auth
-    - name: tengri_controller
-      ensure: present
-      login: true
-      inherit: false
-      superuser: false
-      createdb: false
-      createrole: false
-      replication: false
-      bypassrls: false
-      connectionLimit: 42
-      passwordSecret:
-        name: tengri-controller-db-auth
-    - name: tengri_bff
-      ensure: present
-      login: true
-      inherit: false
-      superuser: false
-      createdb: false
-      createrole: false
-      replication: false
-      bypassrls: false
-      connectionLimit: 24
-      passwordSecret:
-        name: tengri-bff-db-auth
-    - name: tengri_supervisor
-      ensure: present
-      login: true
-      inherit: false
-      superuser: false
-      createdb: false
-      createrole: false
-      replication: false
-      bypassrls: false
-      connectionLimit: 24
-      passwordSecret:
-        name: tengri-supervisor-db-auth
+      - name: ofz_migrator
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 2
+        passwordSecret:
+          name: ofz-migrator-db-auth
+      - name: ofz_api
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 42
+        passwordSecret:
+          name: ofz-api-db-auth
+      - name: ofz_archiver
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 4
+        passwordSecret:
+          name: ofz-archiver-db-auth
+      - name: tengri_migrator
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 2
+        passwordSecret:
+          name: tengri-migrator-db-auth
+      - name: tengri_controller
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 42
+        passwordSecret:
+          name: tengri-controller-db-auth
+      - name: tengri_bff
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 24
+        passwordSecret:
+          name: tengri-bff-db-auth
+      - name: tengri_supervisor
+        ensure: present
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        connectionLimit: 24
+        passwordSecret:
+          name: tengri-supervisor-db-auth
+      - name: greg
+        ensure: present
+        login: true
+        inherit: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        disablePassword: true
+        comment: Interactive OIDC operator access via Keycloak platform realm
+        inRoles:
+          - spicedb
+          - pg_read_all_data
+          - pg_read_all_stats
   primaryUpdateStrategy: unsupervised
   primaryUpdateMethod: switchover
   affinity:
@@ -148,6 +163,18 @@ spec:
       max_connections: "220"
       password_encryption: scram-sha-256
       ssl_min_protocol_version: TLSv1.3
+      oauth_validator_libraries: pg_oidc_validator
+      pg_oidc_validator.authn_field: email
+    extensions:
+      - name: pg-oidc-validator
+        image:
+          reference: registry.ide-newton.ts.net/lab/pg-oidc-validator:1.1.0-pg18.7-trixie@sha256:f7f405ed0e93c647480241956ad44f5aab77c2d596b6867ae1355690b99a8883
+    pg_hba:
+      - hostssl all greg 0.0.0.0/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostssl all greg ::/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostnossl all greg all reject
+    pg_ident:
+      - keycloak greg@proompteng.ai greg
   plugins:
     - name: barman-cloud.cloudnative-pg.io
       enabled: true
