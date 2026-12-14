@@ -8,7 +8,9 @@ resources:
   - tailscale-ingress.yaml
   - server-upgrade-backup.yaml
   - auto-ontology-db-networkpolicy.yaml
+  - glitchtip-audit-ro-db-sealedsecret.yaml
   - glitchtip-audit-views-job.yaml
+  - auto-ontology-public-ca.yaml
   - glitchtip-oidc-sealedsecret.yaml
   - glitchtip-oidc-bootstrap-job.yaml
 
@@ -55,6 +57,21 @@ patches:
               bypassrls: false
               passwordSecret:
                 name: glitchtip-audit-ro-db
+            - name: greg
+              ensure: present
+              login: true
+              inherit: true
+              superuser: false
+              createdb: false
+              createrole: false
+              replication: false
+              bypassrls: false
+              disablePassword: true
+              comment: Interactive OIDC operator access via Keycloak platform realm
+              inRoles:
+                - glitchtip
+                - pg_read_all_data
+                - pg_read_all_stats
         backup:
           volumeSnapshot:
             className: rook-ceph-block
@@ -66,6 +83,10 @@ patches:
           limits:
             memory: 2Gi
         postgresql:
+          extensions:
+            - name: pg-oidc-validator
+              image:
+                reference: registry.ide-newton.ts.net/lab/pg-oidc-validator:1.1.0-pg18.7-trixie@sha256:f7f405ed0e93c647480241956ad44f5aab77c2d596b6867ae1355690b99a8883
           parameters:
             shared_buffers: 512MB
             effective_cache_size: 1536MB
@@ -74,6 +95,14 @@ patches:
             max_wal_size: 2GB
             checkpoint_timeout: 15min
             checkpoint_completion_target: "0.9"
+            oauth_validator_libraries: pg_oidc_validator
+            pg_oidc_validator.authn_field: email
+          pg_hba:
+            - hostssl all greg 0.0.0.0/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+            - hostssl all greg ::/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+            - hostnossl all greg all reject
+          pg_ident:
+            - keycloak greg@proompteng.ai greg
   - target:
       kind: Job
       name: glitchtip-migrate

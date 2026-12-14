@@ -10,7 +10,6 @@ import {
   createCohortRegistry,
   defaultCohortLifetimeAlphaBudget,
   hashRegisteredCohort,
-  unsafeBrandStoppedEValue,
   type RegisteredCohort,
 } from '../src/system-assessment/sequential-confidence'
 import { PositiveFiniteSchema, PositiveIntegerSchema, UtcInstantSchema } from '../src/schemas'
@@ -302,6 +301,18 @@ const runEvaluation = (inputFile: string, registryPath: string) =>
     const decoded = yield* Schema.decodeUnknownEffect(DiscoveryCliInputSchema)(raw).pipe(
       Effect.mapError((cause) => new RecursiveDiscoveryCliError({ message: 'Invalid evaluation input JSON', cause })),
     )
+    if (
+      decoded.prospectiveDates !== undefined ||
+      decoded.prospectiveReturnDiffsMicros !== undefined ||
+      decoded.cohortPeerSelectorEValues !== undefined
+    ) {
+      return yield* new RecursiveDiscoveryCliError({
+        message:
+          decoded.manifest.evaluationMode === 'retrospective-only'
+            ? 'Retrospective-only inputs cannot use prospective evidence'
+            : 'JSON evaluation cannot verify prospective evidence against an independently committed source',
+      })
+    }
     const computedDigest = yield* Effect.fromResult(hashRegisteredCohort(decoded.registeredCohort))
     if (computedDigest !== decoded.manifest.cohortDigest) {
       return yield* new RecursiveDiscoveryCliError({
@@ -326,18 +337,6 @@ const runEvaluation = (inputFile: string, registryPath: string) =>
         totalTrialsEvaluated: decoded.totalTrialsEvaluated,
         ...(decoded.cpcvDesign === undefined ? {} : { cpcvDesign: decoded.cpcvDesign }),
         ...(decoded.trialSharpeVariance === undefined ? {} : { trialSharpeVariance: decoded.trialSharpeVariance }),
-        ...(decoded.prospectiveDates === undefined ? {} : { prospectiveDates: decoded.prospectiveDates }),
-        ...(decoded.prospectiveReturnDiffsMicros === undefined
-          ? {}
-          : { prospectiveReturnDiffsMicros: decoded.prospectiveReturnDiffsMicros.map(BigInt) }),
-        ...(decoded.cohortPeerSelectorEValues === undefined
-          ? {}
-          : {
-              cohortPeerSelectorEValues: decoded.cohortPeerSelectorEValues.map((peer) => ({
-                strategyId: peer.strategyId,
-                selectorEValue: unsafeBrandStoppedEValue(BigInt(peer.eValue.wealth), BigInt(peer.eValue.initialWealth)),
-              })),
-            }),
       }),
     )
     yield* Effect.sync(() => {

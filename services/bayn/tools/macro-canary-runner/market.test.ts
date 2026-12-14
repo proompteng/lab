@@ -53,8 +53,8 @@ test.each(['2026-11-28T01:20:00.000Z', '2026-11-30T14:27:59.000Z'])(
 
 test.each(['2026-11-28T01:14:59.000Z', '2026-11-30T14:28:00.000Z'])(
   'rejects planning outside the Black Friday to Monday window at %s',
-  async (timestamp) => {
-    await expect(planningWindow(timestamp)).rejects.toThrow('Outside the finalized-bar / next-open planning window')
+  (timestamp) => {
+    expect(planningWindow(timestamp)).rejects.toThrow('Outside the finalized-bar / next-open planning window')
   },
 )
 

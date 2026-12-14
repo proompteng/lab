@@ -3,7 +3,9 @@ import { Context, Data, Effect, Schema } from 'effect'
 import { MutationOutcome } from '../../execution/contracts'
 import { StrictNonEmptyStringSchema as NonEmptyString, UtcInstantSchema as UtcInstant } from '../../schemas'
 import type { Intent } from '../../execution/contracts'
+import type { Be30Command } from '../../execution/be30'
 import type { BrokerReadError } from '../alpaca/failures'
+import type { ReplaceOrderError, ReplaceOrderReceipt, ReplaceStopOrderInput } from '../alpaca/client'
 import type { Order, ReadResult } from '../alpaca/model'
 
 import { submissionDenialReason, type SubmissionDenialReason } from '../../execution/submission-denial'
@@ -77,6 +79,9 @@ export interface CancelReceipt {
 export interface BrokerMutationShape {
   readonly submit: (intent: Intent) => Effect.Effect<SubmitReceipt, BrokerMutationError>
   readonly cancel: (brokerOrderId: string) => Effect.Effect<CancelReceipt, BrokerMutationError>
+  readonly replaceStopOrder?: (
+    input: ReplaceStopOrderInput & { readonly be30?: Be30Command },
+  ) => Effect.Effect<ReplaceOrderReceipt, ReplaceOrderError>
   readonly orderById?: (brokerOrderId: string) => Effect.Effect<ReadResult<Order>, BrokerReadError>
   readonly orderByClientId?: (clientOrderId: string) => Effect.Effect<ReadResult<Order>, BrokerReadError>
 }

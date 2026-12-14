@@ -34,10 +34,10 @@ import {
   decideExecutionMandateCycleTerminalization,
   executionCycleRestrictionSubject,
   executionMandateFailureRestrictionPrefix,
-  isExecutionMandateRecoveryRestriction,
+  executionAuthorityDisposition,
 } from '../execution/mandate'
 import { legacyCycleClosureSchemaVersion } from '../execution/legacy-wire'
-import { Authority, IntentState, KillState, OrderStatus, ReconciliationStatus } from '../execution/contracts'
+import { IntentState, OrderStatus, ReconciliationStatus } from '../execution/contracts'
 import { type ReconciliationPassResult } from '../reconciler'
 import { type Policy } from '../risk'
 import type { CycleDecisionDocument, ExecutionDecisionDocument } from '../shadow-decision-contract'
@@ -337,6 +337,7 @@ export const decideExecutionCycleCloseDocument = (
 }
 
 const terminalOrderStatuses = new Set<OrderStatus>([
+  OrderStatus.Replaced,
   OrderStatus.Filled,
   OrderStatus.Canceled,
   OrderStatus.Expired,
@@ -1370,15 +1371,10 @@ export const recoverExpiredEntryBeforeReconciliation = (
         }),
       ),
     )
+    const disposition = executionAuthorityDisposition(authority)
     if (
       authority.generationHash !== input.authorityGenerationHash ||
-      authority.maximum !== Authority.Execution ||
-      !(
-        (authority.effective === Authority.Execution && authority.kill === KillState.Clear) ||
-        (authority.effective === Authority.Observe &&
-          authority.kill === KillState.Active &&
-          isExecutionMandateRecoveryRestriction(authority.reason))
-      )
+      (disposition !== 'ExecutionClear' && disposition !== 'ExecutionRecovery')
     )
       return undefined
     const document = yield* readBoundMutationDocument(cycle)

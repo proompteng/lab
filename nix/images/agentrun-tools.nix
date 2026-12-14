@@ -79,7 +79,7 @@ in
 {
   inherit browser fontConfig postgres spicedb playwrightVersion;
   baynResearchPackages = ps: with ps; [
-    jsonschema pytest psycopg scipy scikit-learn statsmodels
+    boto3 hypothesis jsonschema pytest psycopg scipy scikit-learn statsmodels
   ];
 
   # Nix pins the image closure. Ordinary uv still uses its lock on another
@@ -93,7 +93,7 @@ in
     from importlib.metadata import version
     from packaging.requirements import Requirement
 
-    import jsonschema, mcp, numpy, psycopg, pyarrow, pytest, scipy, sklearn, statsmodels
+    import boto3, hypothesis, jsonschema, mcp, numpy, psycopg, pyarrow, pytest, scipy, sklearn, statsmodels
 
     with open(sys.argv[1], "rb") as handle:
         project = tomllib.load(handle)["project"]
@@ -103,6 +103,23 @@ in
         if actual not in req.specifier:
             raise SystemExit(f"{req.name} {actual} does not satisfy {req.specifier}")
     PY
+
+    torch_cache_key="$(${python}/bin/python - "$lock" <<'PY'
+    import sys
+    import tomllib
+
+    with open(sys.argv[1], "rb") as handle:
+        data = tomllib.load(handle)
+    versions = [
+        pkg["version"]
+        for pkg in data.get("package", [])
+        if pkg.get("name") == "torch" and isinstance(pkg.get("version"), str)
+    ]
+    if not versions:
+        raise SystemExit("torch version missing from uv.lock")
+    print(f"{sys.version_info.major}.{sys.version_info.minor} {versions[0]} cpu")
+    PY
+    )"
 
     mkdir -p "$out/bin" "$out/share"
     cp "$manifest" "$out/share/pyproject.toml"
@@ -114,11 +131,12 @@ in
       --replace-fail @ruff@ "${pkgs.ruff}/bin" \
       --replace-fail @coreutils@ "${pkgs.coreutils}/bin" \
       --replace-fail @diffutils@ "${pkgs.diffutils}/bin" \
-      --replace-fail @inputs@ "$out/share"
+      --replace-fail @inputs@ "$out/share" \
+      --replace-fail @torch_cache_key@ "$torch_cache_key"
     chmod +x "$out/bin/uv"
   '';
   contents = with pkgs; [
-    browser postgres spicedb openssl util-linux ripgrep buf rustc cargo rustfmt clippy
+    browser postgres spicedb openssl util-linux ripgrep ruff buf rustc cargo rustfmt clippy
     stdenv.cc pkg-config cmake protobuf gnumake gnugrep gnused gnutar gzip unzip
     file which
   ];

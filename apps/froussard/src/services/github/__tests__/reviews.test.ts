@@ -247,6 +247,116 @@ describe('listPullRequestBlockingChecks', () => {
     expect(result).toMatchObject({ ok: false, reason: 'invalid-json' })
   })
 
+  it('skips workflow_runs metadata when all checks pass or no non-passing check spans multiple suites', async () => {
+    const urls: string[] = []
+    const run = (
+      checkRuns: Array<{ name: string; status: string; conclusion: string | null; check_suite?: { id: number } }>,
+      stopOnBlockingCheck = false,
+    ) =>
+      Effect.runPromise(
+        listPullRequestBlockingChecks({
+          ...baseOptions,
+          stopOnBlockingCheck,
+          fetchImplementation: async (input) => {
+            urls.push(input)
+            if (input.includes('/check-runs')) return createResponse({ check_runs: checkRuns })
+            if (input.includes('/status?')) return createResponse({ statuses: [] })
+            throw new Error(`Unexpected request: ${input}`)
+          },
+        }),
+      )
+
+    expect(await run([{ name: 'CI', status: 'completed', conclusion: 'success', check_suite: { id: 10 } }])).toEqual({
+      ok: true,
+      checks: [],
+    })
+    expect(urls.some((u) => u.includes('/actions/runs'))).toBe(false)
+    expect(urls.some((u) => u.includes('/status?'))).toBe(true)
+
+    urls.length = 0
+    expect(
+      await run([{ name: 'CI', status: 'in_progress', conclusion: null, check_suite: { id: 10 } }], true),
+    ).toMatchObject({ ok: true, checks: [{ name: 'CI', conclusion: 'in_progress' }] })
+    expect(urls.some((u) => u.includes('/actions/runs'))).toBe(false)
+    expect(urls.some((u) => u.includes('/status?'))).toBe(false)
+  })
+
+  it('skips workflow_runs and commit statuses when stopOnBlockingCheck sees a definitive blocking check alongside a retried check, but preserves full coverage once definitive checks pass', async () => {
+    const urls: string[] = []
+    const fetchChecks = (inProgressUniqueCheck: boolean) =>
+      Effect.runPromise(
+        listPullRequestBlockingChecks({
+          ...baseOptions,
+          stopOnBlockingCheck: true,
+          fetchImplementation: async (input) => {
+            urls.push(input)
+            if (input.includes('/check-runs')) {
+              return createResponse({
+                check_runs: [
+                  checkRun(1, 'cancelled'),
+                  checkRun(2, 'success'),
+                  {
+                    name: 'unit-tests',
+                    status: inProgressUniqueCheck ? 'in_progress' : 'completed',
+                    conclusion: inProgressUniqueCheck ? null : 'success',
+                    check_suite: { id: 2 },
+                  },
+                ],
+              })
+            }
+            if (input.includes('/actions/runs?')) {
+              return createResponse({ workflow_runs: [workflowRun(1, 1), workflowRun(2, 2)] })
+            }
+            if (input.includes('/status?')) {
+              return createResponse({ statuses: [{ context: 'external', state: 'pending' }] })
+            }
+            throw new Error(`Unexpected request: ${input}`)
+          },
+        }),
+      )
+
+    expect(await fetchChecks(true)).toMatchObject({
+      ok: true,
+      checks: [{ name: 'unit-tests', conclusion: 'in_progress' }],
+    })
+    expect(urls.some((u) => u.includes('/actions/runs'))).toBe(false)
+    expect(urls.some((u) => u.includes('/status?'))).toBe(false)
+
+    urls.length = 0
+    expect(await fetchChecks(false)).toMatchObject({
+      ok: true,
+      checks: [{ name: 'external', conclusion: 'pending' }],
+    })
+    expect(urls.some((u) => u.includes('/actions/runs'))).toBe(true)
+    expect(urls.some((u) => u.includes('/status?'))).toBe(true)
+  })
+
+  it('never truncates multi-page check-runs when stopOnBlockingCheck is enabled', async () => {
+    const checkPages: string[] = []
+    const result = await Effect.runPromise(
+      listPullRequestBlockingChecks({
+        ...baseOptions,
+        stopOnBlockingCheck: true,
+        fetchImplementation: async (input) => {
+          const url = new URL(String(input))
+          const page = url.searchParams.get('page')
+          if (url.pathname.endsWith('/check-runs')) {
+            checkPages.push(page ?? '')
+            return createResponse({
+              check_runs: page === '1' ? Array(100).fill(checkRun(1, 'cancelled')) : [checkRun(2, 'success')],
+            })
+          }
+          if (url.pathname.endsWith('/actions/runs')) {
+            return createResponse({ workflow_runs: [workflowRun(1, 1), workflowRun(2, 2)] })
+          }
+          return createResponse({ statuses: [] })
+        },
+      }),
+    )
+    expect(checkPages).toEqual(['1', '2'])
+    expect(result).toEqual({ ok: true, checks: [] })
+  })
+
   it('propagates API errors as structured results', async () => {
     const fetchStub = vi.fn(async (input: string | URL) => {
       const url = String(input)

@@ -3,9 +3,14 @@ import type { TengriCodexEvent } from '@/lib/tengri/types'
 import { agentMessage, codexEvent, codexHistory, codexParams, completedTurn, runningTurn } from './codex.fixture'
 import {
   appendCodexEvent,
+  codexEventAppPreview,
+  codexEventSubagent,
+  codexEventStartsApp,
+  codexEventOpensApp,
   appendCodexEventAfterRestore,
   codexAccountRefreshIsCurrent,
   codexThreadTurnState,
+  threadContextUsage,
   codexEventClientTurnIds,
   codexApprovalDecisions,
   codexEventDisplayText,
@@ -41,6 +46,90 @@ function commandDelta(sequence: number, text: string) {
 function commandApproval(sequence: number, approvalId: string, text = event.text) {
   return makeEvent({ sequence, kind: 'approval', method: 'item/commandExecution/requestApproval', approvalId, text })
 }
+
+test('detects the local desktop launcher without matching build commands or output text', () => {
+  const launch = (command: string) =>
+    makeEvent({
+      kind: 'tool-call',
+      method: 'item/started',
+      rawJson: codexParams({ threadId: 'thread-1', item: { id: 'item-1', type: 'commandExecution', command } }),
+    })
+  expect(codexEventStartsApp(launch('bun run --cwd apps/landing dev:preview'))).toBe(true)
+  expect(codexEventStartsApp(launch('cd apps/landing && bun run dev:preview 4173'))).toBe(true)
+  for (const command of ['bun run --cwd apps/landing build', 'echo bun run dev:preview', 'bun run dev:preview-other']) {
+    expect(codexEventStartsApp(launch(command))).toBe(false)
+  }
+})
+
+test('only a completed same-thread preview command asks the desktop to reread the registration', () => {
+  const command = (value: string | string[], exitCode = 0) =>
+    makeEvent({
+      method: 'item/completed',
+      kind: 'tool-output',
+      text: 'App ready for preview at localhost:5173',
+      rawJson: codexParams({
+        threadId: 'thread-1',
+        item: { id: 'item-1', type: 'commandExecution', command: value, status: 'completed', exitCode },
+      }),
+    })
+  for (const value of [
+    'nanoagent preview 5173',
+    "/bin/bash -lc '/tmp/bin/nanoagent preview 5174/menu'",
+    ['/bin/sh', '-c', 'nanoagent preview 3000'],
+  ]) {
+    expect(codexEventOpensApp(command(value))).toBe(true)
+    expect(codexEventOpensApp(command(value, 1))).toBe(false)
+  }
+  for (const value of [
+    'echo nanoagent preview 5173',
+    'nanoagent preview-mcp',
+    'nanoagent preview 5173 || true',
+    'other preview 5173',
+  ]) {
+    expect(codexEventOpensApp(command(value))).toBe(false)
+  }
+  const event = command('nanoagent preview 5173')
+  expect(codexEventOpensApp({ ...event, itemId: 'other' })).toBe(false)
+  expect(codexEventOpensApp({ ...event, threadId: 'other' })).toBe(false)
+  expect(codexEventOpensApp({ ...event, method: 'item/started' })).toBe(false)
+})
+
+test('keeps one subagent operation across kind changes, completion and reconnects', () => {
+  const item = {
+    id: event.itemId,
+    type: 'collabAgentToolCall',
+    tool: 'wait',
+    status: 'inProgress',
+    receiverThreadIds: ['other', 'reviewer'],
+  }
+  const started = makeEvent({ sequence: 1, kind: 'tool-call', method: 'item/started', rawJson: codexParams({ item }) })
+  const finished = {
+    ...item,
+    status: 'completed',
+    agentsStates: {
+      reviewer: { status: 'completed', message: 'All checks passed' },
+      other: { status: 'errored', message: 'Failed to start' },
+    },
+  }
+  const completed = makeEvent({
+    sequence: 2,
+    kind: 'tool-output',
+    method: 'item/completed',
+    rawJson: codexParams({ item: finished }),
+  })
+  const current = appendCodexEvent([started], completed)
+  expect(current).toHaveLength(1)
+  expect(appendCodexEvent(current, { ...started, sequence: 3 })).toBe(current)
+  expect(appendCodexEvent(current, { ...started, turnId: 'other', sequence: 4 })).toHaveLength(2)
+  const view = codexEventSubagent(current[0]!)
+  expect(view?.agents).toEqual([
+    { id: 'other', path: '', status: 'errored', message: 'Failed to start' },
+    { id: 'reviewer', path: '', status: 'completed', message: 'All checks passed' },
+  ])
+  expect(view).toEqual(codexTranscriptFromThread(codexHistory([{ items: [finished] }]))[0]?.subagent)
+  expect(codexEventSubagent({ ...completed, kind: 'user-message' })).toBeUndefined()
+  expect(codexEventSubagent({ ...completed, rawJson: '{}', text: 'Sub-agent: started: /root/other' })).toBeUndefined()
+})
 
 test('replaces native image progress with completion or failure without regressing on replay', () => {
   const started: TengriCodexEvent = makeEvent({
@@ -497,6 +586,35 @@ describe('Codex event replay', () => {
 
     expect(new TextEncoder().encode(combined?.text).byteLength).toBeLessThanOrEqual(512 << 10)
     expect(combined?.text).toEndWith('… output truncated …')
+  })
+
+  test('reports only the latest context for the selected thread, never lifetime tokens or an invented limit', () => {
+    const usage = (sequence: number, used: number, capacity: number | null) =>
+      makeEvent({
+        kind: 'usage',
+        method: 'thread/tokenUsage/updated',
+        itemId: '',
+        sequence,
+        threadId: 'one',
+        rawJson: codexParams({
+          threadId: 'one',
+          tokenUsage: { last: { totalTokens: used }, total: { totalTokens: 970000 }, modelContextWindow: capacity },
+        }),
+      })
+    const events = [usage(1, 47000, 258000), usage(3, 6000, 258000), usage(2, 49000, 258000)].reduce<
+      TengriCodexEvent[]
+    >((events, next) => appendCodexEvent(events, next), [])
+    expect(threadContextUsage(events, 'one')).toEqual({ used: 6000, capacity: 258000 })
+    expect(threadContextUsage(events, 'other')).toBeNull()
+    expect(threadContextUsage(events, '')).toBeNull()
+    for (const event of [
+      usage(1, 1, null),
+      usage(1, 1, 0),
+      usage(1, -1, 42000),
+      { ...usage(1, 47000, 258000), rawJson: '{}' },
+    ]) {
+      expect(threadContextUsage([event], 'one')).toBeNull()
+    }
   })
 
   test('never stores or coalesces raw reasoning content deltas', () => {
@@ -1147,7 +1265,12 @@ describe('Codex thread restoration', () => {
       { id: 'reasoning-1', kind: 'reasoning-summary', text: 'Checked the result' },
       { id: 'command-1', kind: 'tool-output', text: '12 pass', activityTitle: 'bun test' },
       { id: 'command-2', kind: 'tool-output', text: 'Command completed (exit 0)', activityTitle: 'true' },
-      { id: 'file-1', kind: 'file-diff', text: '+export {}' },
+      {
+        id: 'file-1',
+        kind: 'file-diff',
+        text: '+export {}',
+        fileChanges: [{ path: '/workspace/app.ts', diff: '+export {}' }],
+      },
       {
         id: 'mcp-1',
         kind: 'tool-output',
@@ -1158,9 +1281,27 @@ describe('Codex thread restoration', () => {
       {
         id: 'collab-1',
         kind: 'tool-output',
+        subagent: {
+          action: 'spawnAgent',
+          status: 'completed',
+          model: '',
+          prompt: 'Review this change',
+          agents: [{ id: 'thread-child', path: '', status: '', message: '' }],
+        },
         text: 'Agent collaboration: spawnAgent: completed\nPrompt: Review this change\nAgents: thread-child',
       },
-      { id: 'subagent-1', kind: 'tool-call', text: 'Sub-agent: started: /root/reviewer' },
+      {
+        id: 'subagent-1',
+        kind: 'tool-call',
+        text: 'Sub-agent: started: /root/reviewer',
+        subagent: {
+          action: '',
+          status: 'started',
+          prompt: '',
+          model: '',
+          agents: [{ id: 'thread-child', path: '/root/reviewer', status: 'started', message: '' }],
+        },
+      },
     ])
   })
 
@@ -1326,4 +1467,96 @@ test('decodes complete JSON string connector results before adding tool labels',
     expect(codexEventDisplayText(output)).toBe(expected)
     expect(codexTranscriptFromThread(codexHistory([{ items: [item] }]))[0].text).toBe(expected)
   }
+})
+
+describe('guest app preview announcements', () => {
+  const target = { port: 5173, path: '/app' }
+  const item = {
+    type: 'mcpToolCall',
+    id: 'call-1',
+    server: 'tengri_preview',
+    tool: 'show_app',
+    status: 'completed',
+    arguments: target,
+    result: {
+      content: [{ type: 'text', text: 'App ready for preview at localhost:5173/app' }],
+      structuredContent: target,
+    },
+  }
+  const event = codexEvent({
+    kind: 'tool-output',
+    itemId: item.id,
+    rawJson: codexParams({ threadId: 'thread-1', item }),
+  })
+  test('reads the structured result in both completed calls and restored conversations', () => {
+    const expected = { ...target, fragment: '' }
+    expect(codexEventAppPreview(event)).toEqual(expected)
+    expect(codexTranscriptFromThread(codexHistory([completedTurn('turn-1', [item])]))[0]?.appPreview).toEqual(expected)
+  })
+  test('navigation uses the verified result and requests a fresh page even on the same port', () => {
+    const jump = { ...item, tool: 'navigate_app', arguments: { address: 'localhost:5174' } }
+    const rawJson = codexParams({ threadId: 'thread-1', item: jump })
+    expect(codexEventAppPreview({ ...event, rawJson })).toEqual({ ...target, fragment: '', navigate: true })
+    expect(codexTranscriptFromThread(codexHistory([completedTurn('turn-1', [jump])]))[0]?.appPreview?.navigate).toBe(
+      true,
+    )
+    const failed = codexParams({ threadId: 'thread-1', item: { ...jump, status: 'failed' } })
+    expect(codexEventAppPreview({ ...event, rawJson: failed })).toBeNull()
+  })
+  test('restores only bounded registration IDs for the announced port', () => {
+    const withId = (registration: string) =>
+      codexEventAppPreview({
+        ...event,
+        rawJson: codexParams({
+          threadId: 'thread-1',
+          item: { ...item, result: { ...item.result, structuredContent: { ...target, registration } } },
+        }),
+      })
+    const id = 'b'.repeat(64) + '-5173'
+    expect(withId(id)?.registration).toBe(id)
+    expect(withId('../secret')?.registration).toBeUndefined()
+    expect(withId('b'.repeat(64) + '-3000')?.registration).toBeUndefined()
+  })
+  test('coalesces a started tool, its result and replay into one preview link', () => {
+    const started = { ...event, kind: 'tool-call' as const, method: 'item/started', sequence: 1 }
+    const completed = appendCodexEvent([started], { ...event, sequence: 2 })
+    expect(completed).toHaveLength(1)
+    const replay = appendCodexEvent(completed, { ...event, sequence: 3 })
+    expect(replay).toHaveLength(1)
+    expect(codexEventAppPreview(replay[0]!)).toEqual({ ...target, fragment: '' })
+  })
+  test('does not turn logs, arguments, errors, or unrelated calls into previews', () => {
+    for (const change of [
+      { method: 'item/started' },
+      { kind: 'tool-call' as const },
+      { threadId: 'other-thread' },
+      { itemId: 'other-call' },
+      { rawJson: '{}', text: 'http://localhost:5173' },
+    ]) {
+      expect(codexEventAppPreview({ ...event, ...change })).toBeNull()
+    }
+    for (const change of [
+      { type: 'commandExecution' },
+      { server: 'other' },
+      { tool: 'other' },
+      { status: 'failed' },
+      { error: { message: 'failed' } },
+      { result: null },
+      { result: { ...item.result, isError: true } },
+      ...[
+        { port: 8080 },
+        { port: '5173' },
+        { path: '/app?secret=yes' },
+        { path: '//example.test' },
+        { path: '/app#section' },
+      ].map((overrides) => ({ result: { structuredContent: { ...target, ...overrides } } })),
+    ]) {
+      expect(
+        codexEventAppPreview({
+          ...event,
+          rawJson: codexParams({ threadId: event.threadId, item: { ...item, ...change } }),
+        }),
+      ).toBeNull()
+    }
+  })
 })

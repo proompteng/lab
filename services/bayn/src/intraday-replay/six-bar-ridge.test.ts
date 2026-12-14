@@ -178,8 +178,8 @@ describe('offline six-bar ridge numeric oracles', () => {
       ]),
     )
     expect(artifact.means[0]).toBe(1.5)
-    expect(artifact.scales[0]).toBeCloseTo(1.65831239517769992455746636833534334, 13)
-    expect(artifact.coefficients[0]).toBeCloseTo(1.73369023132214083021916938507785895, 13)
+    expect(artifact.scales[0]).toBeCloseTo(1.6583123951777, 13)
+    expect(artifact.coefficients[0]).toBeCloseTo(1.7336902313221407, 13)
     expect(artifact.trainingTargetMeanBps).toBeCloseTo(6.5, 13)
     expect(artifact.intercept).toBeCloseTo(6.5, 13)
     expect(artifact.nonemptyTrainingDays).toBe(2)
@@ -189,11 +189,8 @@ describe('offline six-bar ridge numeric oracles', () => {
       { date: '2026-09-02', rowCount: 0 },
       { date: '2026-09-03', rowCount: 1 },
     ])
-    expect(score(artifact, zeros).scores[0]!.scoreBps).toBeCloseTo(4.93181818181818181818181818181818182, 13)
-    expect(score(artifact, [3, 0, 0, 0, 0, 0, 0]).scores[0]!.scoreBps).toBeCloseTo(
-      8.06818181818181818181818181818181818,
-      13,
-    )
+    expect(score(artifact, zeros).scores[0]!.scoreBps).toBeCloseTo(4.931818181818182, 13)
+    expect(score(artifact, [3, 0, 0, 0, 0, 0, 0]).scores[0]!.scoreBps).toBeCloseTo(8.068181818181818, 13)
   })
 
   test('uses the fixed allocation for partial fills and zero for no entry fill', () => {
@@ -248,7 +245,7 @@ describe('offline six-bar ridge numeric oracles', () => {
             { date: '2026-09-03', rows: [row([3, 0, 0, 0, 0, 0, 0], 10)] },
           ]),
         )
-        expect(artifact.coefficients[0]).toBeCloseTo(1.73369023132214083021916938507785895, 12)
+        expect(artifact.coefficients[0]).toBeCloseTo(1.7336902313221407, 12)
         expect(artifact.intercept).toBeCloseTo(6.5, 12)
       }),
     )

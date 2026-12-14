@@ -14,6 +14,8 @@ import { acquireExecutionWriterFence } from '../../execution/writer-fence'
 import { sha256 } from '../../hash'
 import {
   strategyProtocolCutoverRestrictionReason,
+  executionAuthorityDisposition,
+  feeRecoveryGenerationHash,
   executionActivationExpiredRestrictionReason,
   reconciliationDiscrepancyRestrictionPattern,
   executionMandateCompletedRestrictionReason,
@@ -440,6 +442,27 @@ export const makeObserveAuthorityInterpreter = (
       yield* authority.requireUnusedGeneration(decision.generationHash, existing)
       const activatedAt = yield* authority.nextAuthorityInstant
       const identity = yield* requireBrokerIdentity()
+      const feeRecovery = decision.generationHash === feeRecoveryGenerationHash
+      if (feeRecovery || request.feeRecoveryRequestHash !== undefined) {
+        if (
+          !feeRecovery ||
+          request.feeRecoveryRequestHash === undefined ||
+          executionAuthorityDisposition({ ...decision.current, requestHash: request.feeRecoveryRequestHash }) !==
+            'ObserveFeeRecovery'
+        ) {
+          return yield* failExecutionStore(
+            'authority',
+            'invariant',
+            'fee recovery does not match the approved hold and mandate',
+          )
+        }
+        const approval = yield* sql`
+          SELECT 1 FROM authority_state s
+          WHERE s.singleton AND paper_fee_recovery_2006_eligible(s, ${decision.generationHash})
+        `
+        if (approval.length !== 1)
+          return yield* failExecutionStore('authority', 'invariant', 'fee recovery evidence is missing or stale')
+      }
       yield* sql`
         INSERT INTO authority_generations (
           generation_hash, schema_version, previous_generation_hash, maximum,
@@ -471,7 +494,7 @@ export const makeObserveAuthorityInterpreter = (
             state.maximum = 'OBSERVE'
             AND state.effective = 'OBSERVE'
             AND state.kill_state = 'ACTIVE'
-            AND state.reason = ${incompletePassReason}
+            AND (state.reason = ${incompletePassReason} OR ${feeRecovery})
             AND (
               (
                 previous_generation.broker_identity_schema_version = ${identity.schemaVersion}
@@ -577,6 +600,7 @@ export const makeObserveAuthorityInterpreter = (
         FROM recovery, research_rearm
         WHERE state.singleton
           AND (NOT research_rearm.candidate OR research_rearm.eligible)
+          AND (NOT ${feeRecovery} OR recovery.eligible)
         RETURNING
           state.schema_version, state.generation_hash, state.maximum, state.effective, state.kill_state, state.reason,
           state.version::text AS version, ${databaseUtcInstant(sql, sql`state.updated_at`)} AS updated_at

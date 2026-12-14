@@ -4,6 +4,7 @@ import { canonicalHashV1Result } from './hash'
 import type { InferenceCostReport } from './inference-costs'
 import {
   IsoDateSchema,
+  NonNegativeIntegerSchema,
   Sha256Schema,
   SignedMicrosSchema,
   StrictNonEmptyStringSchema,
@@ -105,38 +106,59 @@ export const operatingCostSourceHashes = (evidence: OperatingCostEvidence): read
     ]),
   ].sort()
 
-/** External expenses never become broker cash movements or overwrite immutable inference receipts. */
-export type OperatingInferenceCostBasis = Pick<
-  InferenceCostReport,
-  | 'accountBindingHash'
-  | 'sessionDate'
-  | 'asOf'
-  | 'reportHash'
-  | 'knownEstimatedCostMicros'
-  | 'estimatedTotalCostMicros'
-  | 'unknownUsageCount'
-  | 'unpricedUsageCount'
->
+const OperatingCostCategoryReportSchema = Schema.Struct({
+  category: Schema.Enum(OperatingCostCategory),
+  coverage: Schema.Enum(OperatingCostCoverage),
+  coverageSourceHash: Schema.NullOr(SourceHash),
+  knownInvoicedCostMicros: UnsignedMicrosSchema,
+})
 
-export const makeOperatingCostReport = (
-  inference: OperatingInferenceCostBasis,
-  input: unknown,
-  verifiedSourceHashes: ReadonlySet<string>,
+export const OperatingCostReportSchema = Schema.Struct({
+  schemaVersion: Schema.Literal('bayn.operating-cost-report.v2'),
+  accountBindingHash: Sha256Schema,
+  sessionDate: IsoDateSchema,
+  asOf: UtcInstantSchema,
+  currency: Schema.Literal('USD'),
+  sourceHashes: Schema.Array(SourceHash),
+  evidenceHash: Sha256Schema,
+  inferenceReportHash: Sha256Schema,
+  tradingSourceHash: Schema.NullOr(SourceHash),
+  netTradingPnlMicros: Schema.NullOr(SignedMicrosSchema),
+  categories: Schema.Array(OperatingCostCategoryReportSchema),
+  invoiceReconciled: Schema.Boolean,
+  fullyCosted: Schema.Boolean,
+  knownInvoicedOperatingCostMicros: UnsignedMicrosSchema,
+  netPnlAfterKnownInvoicedCostsMicros: Schema.NullOr(SignedMicrosSchema),
+  knownInferenceTariffCostMicros: UnsignedMicrosSchema,
+  netPnlAfterKnownInferenceTariffMicros: Schema.NullOr(SignedMicrosSchema),
+  totalOperatingCostMicros: Schema.NullOr(UnsignedMicrosSchema),
+  netEconomicPnlMicros: Schema.NullOr(SignedMicrosSchema),
+  qualificationInferenceCostMicros: Schema.NullOr(UnsignedMicrosSchema),
+  qualificationPremiumMicros: Schema.NullOr(UnsignedMicrosSchema),
+  qualificationPnlMicros: Schema.NullOr(SignedMicrosSchema),
+  unknownInferenceUsageCount: NonNegativeIntegerSchema,
+  unpricedInferenceUsageCount: NonNegativeIntegerSchema,
+  importedUnallocatedCostMicros: UnsignedMicrosSchema,
+  prepaidFunding: Schema.Struct({
+    scope: Schema.Literal('IMPORTED_DOCUMENTS_THROUGH_AS_OF'),
+    uniqueInvoices: NonNegativeIntegerSchema,
+    creditPurchasesMicros: UnsignedMicrosSchema,
+    providerReceiptedPaymentsMicros: UnsignedMicrosSchema,
+    providerReceiptedPaymentsOnSessionMicros: UnsignedMicrosSchema,
+    balanceMicros: Schema.Null,
+    balanceReconciled: Schema.Literal(false),
+  }),
+  limitations: Schema.Array(StrictNonEmptyStringSchema),
+  reportHash: Sha256Schema,
+})
+
+const reconcileDecodedOperatingCostEvidence = (
+  evidence: OperatingCostEvidence,
+  verifiedSourceHashes?: ReadonlySet<string>,
 ) =>
   Result.gen(function* () {
-    const evidence = yield* Schema.decodeUnknownResult(
-      OperatingCostEvidenceSchema,
-      strictParseOptions,
-    )(input).pipe(Result.mapError(() => fail('Operating-cost evidence is malformed')))
-    if (evidence.accountBindingHash !== inference.accountBindingHash || evidence.sessionDate !== inference.sessionDate)
-      return yield* Result.fail(fail('Operating costs and inference must bind the same account and session'))
-    if (evidence.asOf < inference.asOf || evidence.sessionDate > evidence.asOf.slice(0, 10))
-      return yield* Result.fail(fail('Cost evidence cannot predate its inference evidence or session'))
-    const { reportHash: inferenceHash, ...inferenceMaterial } = inference
-    if ((yield* hash(inferenceMaterial)) !== inferenceHash)
-      return yield* Result.fail(fail('Inference report hash differs from its material'))
     const sourceHashes = operatingCostSourceHashes(evidence)
-    if (sourceHashes.some((source) => !verifiedSourceHashes.has(source)))
+    if (verifiedSourceHashes !== undefined && sourceHashes.some((source) => !verifiedSourceHashes.has(source)))
       return yield* Result.fail(fail('A referenced expense artifact has not been verified'))
     const categories = Object.values(OperatingCostCategory)
     if (
@@ -283,9 +305,157 @@ export const makeOperatingCostReport = (
     const inferenceComplete = rows.some(
       (r) => r.category === OperatingCostCategory.Inference && r.coverage === OperatingCostCoverage.Complete,
     )
-    const allComplete = rows.every((r) => r.coverage === OperatingCostCoverage.Complete)
-    const actualInference = allocated.get(OperatingCostCategory.Inference) ?? 0n
-    const totalActual = [...allocated.values()].reduce((sum, value) => sum + value, 0n)
+    const sharedOperatingComplete = rows
+      .filter((r) => r.category !== OperatingCostCategory.Inference)
+      .every((r) => r.coverage === OperatingCostCoverage.Complete)
+    const allComplete = inferenceComplete && sharedOperatingComplete
+    const actualInferenceMicros = allocated.get(OperatingCostCategory.Inference) ?? 0n
+    const totalActualMicros = [...allocated.values()].reduce((sum, value) => sum + value, 0n)
+    return {
+      evidence,
+      sourceHashes,
+      categories: rows,
+      inferenceComplete,
+      sharedOperatingComplete,
+      allComplete,
+      actualInferenceMicros,
+      sharedOperatingMicros: totalActualMicros - actualInferenceMicros,
+      totalActualMicros,
+      unallocatedMicros,
+      funding,
+    }
+  })
+
+export const reconcileOperatingCostEvidence = (input: unknown, verifiedSourceHashes?: ReadonlySet<string>) =>
+  Result.gen(function* () {
+    const evidence = yield* Schema.decodeUnknownResult(
+      OperatingCostEvidenceSchema,
+      strictParseOptions,
+    )(input).pipe(Result.mapError(() => fail('Operating-cost evidence is malformed')))
+    if (evidence.sessionDate > evidence.asOf.slice(0, 10))
+      return yield* Result.fail(fail('Cost evidence cannot predate its inference evidence or session'))
+    return yield* reconcileDecodedOperatingCostEvidence(evidence, verifiedSourceHashes)
+  })
+
+export const verifyOperatingCostReport = (input: unknown) =>
+  Result.gen(function* () {
+    const report = yield* Schema.decodeUnknownResult(
+      OperatingCostReportSchema,
+      strictParseOptions,
+    )(input).pipe(
+      Result.mapError((cause) => new OperatingCostError({ message: 'Operating-cost report is malformed', cause })),
+    )
+    const { reportHash, ...material } = report
+    if ((yield* hash(material)) !== reportHash)
+      return yield* Result.fail(fail('Operating-cost report hash differs from its material'))
+    if (report.sessionDate > report.asOf.slice(0, 10))
+      return yield* Result.fail(fail('Operating-cost report cannot predate its session'))
+    if ((report.tradingSourceHash === null) !== (report.netTradingPnlMicros === null))
+      return yield* Result.fail(fail('Operating-cost report trading source and P&L presence must agree'))
+    const expectedCategories = Object.values(OperatingCostCategory)
+    if (
+      report.categories.length !== expectedCategories.length ||
+      new Set(report.categories.map((row) => row.category)).size !== expectedCategories.length
+    )
+      return yield* Result.fail(fail('Operating-cost report must list each category once'))
+    if (
+      report.categories.some((row) => row.coverage !== OperatingCostCoverage.Unknown && row.coverageSourceHash === null)
+    )
+      return yield* Result.fail(
+        fail('Partial and complete expense coverage require source evidence, including explicit zero costs'),
+      )
+    const inferenceRow = report.categories.find((row) => row.category === OperatingCostCategory.Inference)
+    if (inferenceRow === undefined) return yield* Result.fail(fail('Operating-cost report omits inference category'))
+    const inferenceComplete = inferenceRow.coverage === OperatingCostCoverage.Complete
+    const sharedOperatingComplete = report.categories
+      .filter((row) => row.category !== OperatingCostCategory.Inference)
+      .every((row) => row.coverage === OperatingCostCoverage.Complete)
+    const allComplete = inferenceComplete && sharedOperatingComplete
+    const actualInferenceMicros = BigInt(inferenceRow.knownInvoicedCostMicros)
+    const sharedOperatingMicros = report.categories
+      .filter((row) => row.category !== OperatingCostCategory.Inference)
+      .reduce((sum, row) => sum + BigInt(row.knownInvoicedCostMicros), 0n)
+    const totalActualMicros = actualInferenceMicros + sharedOperatingMicros
+    const tariff = BigInt(report.knownInferenceTariffCostMicros)
+    const qualificationInferenceMicros =
+      inferenceComplete && report.unknownInferenceUsageCount === 0 && report.unpricedInferenceUsageCount === 0
+        ? actualInferenceMicros > tariff
+          ? actualInferenceMicros
+          : tariff
+        : null
+    const qualificationPremiumMicros =
+      qualificationInferenceMicros === null ? null : qualificationInferenceMicros - actualInferenceMicros
+    const pnl = report.netTradingPnlMicros === null ? null : BigInt(report.netTradingPnlMicros)
+    const actualProfit = allComplete && pnl !== null ? pnl - totalActualMicros : null
+    if (
+      report.invoiceReconciled !== inferenceComplete ||
+      report.fullyCosted !== allComplete ||
+      report.knownInvoicedOperatingCostMicros !== totalActualMicros.toString() ||
+      report.totalOperatingCostMicros !== (allComplete ? totalActualMicros.toString() : null) ||
+      report.qualificationInferenceCostMicros !== (qualificationInferenceMicros?.toString() ?? null) ||
+      report.qualificationPremiumMicros !== (qualificationPremiumMicros?.toString() ?? null) ||
+      report.netPnlAfterKnownInvoicedCostsMicros !== (pnl === null ? null : (pnl - totalActualMicros).toString()) ||
+      report.netPnlAfterKnownInferenceTariffMicros !== (pnl === null ? null : (pnl - tariff).toString()) ||
+      report.netEconomicPnlMicros !== (actualProfit?.toString() ?? null) ||
+      report.qualificationPnlMicros !==
+        (actualProfit === null || qualificationPremiumMicros === null
+          ? null
+          : (actualProfit - qualificationPremiumMicros).toString())
+    )
+      return yield* Result.fail(fail('Operating-cost report totals disagree with its categories and coverage'))
+    return {
+      report,
+      inferenceComplete,
+      sharedOperatingComplete,
+      allComplete,
+      actualInferenceMicros,
+      sharedOperatingMicros,
+      totalActualMicros,
+      completeForQualification: allComplete && qualificationInferenceMicros !== null,
+    }
+  })
+
+/** External expenses never become broker cash movements or overwrite immutable inference receipts. */
+export type OperatingInferenceCostBasis = Pick<
+  InferenceCostReport,
+  | 'accountBindingHash'
+  | 'sessionDate'
+  | 'asOf'
+  | 'reportHash'
+  | 'knownEstimatedCostMicros'
+  | 'estimatedTotalCostMicros'
+  | 'unknownUsageCount'
+  | 'unpricedUsageCount'
+>
+
+export const makeOperatingCostReport = (
+  inference: OperatingInferenceCostBasis,
+  input: unknown,
+  verifiedSourceHashes: ReadonlySet<string>,
+) =>
+  Result.gen(function* () {
+    const evidence = yield* Schema.decodeUnknownResult(
+      OperatingCostEvidenceSchema,
+      strictParseOptions,
+    )(input).pipe(Result.mapError(() => fail('Operating-cost evidence is malformed')))
+    if (evidence.accountBindingHash !== inference.accountBindingHash || evidence.sessionDate !== inference.sessionDate)
+      return yield* Result.fail(fail('Operating costs and inference must bind the same account and session'))
+    if (evidence.asOf < inference.asOf || evidence.sessionDate > evidence.asOf.slice(0, 10))
+      return yield* Result.fail(fail('Cost evidence cannot predate its inference evidence or session'))
+    const { reportHash: inferenceHash, ...inferenceMaterial } = inference
+    if ((yield* hash(inferenceMaterial)) !== inferenceHash)
+      return yield* Result.fail(fail('Inference report hash differs from its material'))
+    const reconciled = yield* reconcileDecodedOperatingCostEvidence(evidence, verifiedSourceHashes)
+    const {
+      sourceHashes,
+      categories: rows,
+      inferenceComplete,
+      allComplete,
+      actualInferenceMicros: actualInference,
+      totalActualMicros: totalActual,
+      unallocatedMicros,
+      funding,
+    } = reconciled
     const pnl = evidence.trading === null ? null : BigInt(evidence.trading.netPnlAfterExecutionFeesMicros)
     const tariff = BigInt(inference.knownEstimatedCostMicros)
     const qualificationInference =

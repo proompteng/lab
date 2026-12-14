@@ -81,6 +81,7 @@ impl Client {
                             }),
                             target: terminal_id.into(),
                             stream_receipt_id: String::new(),
+                            skip_session_renewal: true,
                         },
                         recovery,
                         AuditScope::Observation,
@@ -209,6 +210,7 @@ impl Client {
                     }),
                     target: String::new(),
                     stream_receipt_id: String::new(),
+                    skip_session_renewal: true,
                 },
                 recovery,
                 AuditScope::Observation,
@@ -295,10 +297,21 @@ impl Client {
 
     pub async fn check(
         &self,
-        mut check: CheckRequest,
+        check: CheckRequest,
         recovery_generation: u64,
         scope: AuditScope,
     ) -> Result<CheckResponse, Status> {
+        self.check_with_created(check, recovery_generation, scope)
+            .await
+            .map(|(decision, _)| decision)
+    }
+
+    pub async fn check_with_created(
+        &self,
+        mut check: CheckRequest,
+        recovery_generation: u64,
+        scope: AuditScope,
+    ) -> Result<(CheckResponse, std::time::Instant), Status> {
         // Reuse receipts for repeated observations and the same run start. Each
         // distinct control submission still commits its own audit before access.
         let reusable = scope != AuditScope::Submission
@@ -311,9 +324,10 @@ impl Client {
                     | Action::BrowserObserve)
             );
         if !check.stream_receipt_id.is_empty() || !reusable {
-            return self
+            let decision = self
                 .check_request(check, recovery_generation, !reusable)
-                .await;
+                .await?;
+            return Ok((decision, std::time::Instant::now()));
         }
         let binding = self
             .receipts
@@ -327,8 +341,8 @@ impl Client {
                 matches!(scope, AuditScope::RunStart(_)),
             )
             .await?;
-        binding.record(decision.audit_receipt_id.clone());
-        Ok(decision)
+        let created = binding.record(decision.audit_receipt_id.clone());
+        Ok((decision, created))
     }
 
     async fn check_request(

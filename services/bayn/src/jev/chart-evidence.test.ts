@@ -1,8 +1,13 @@
 import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
-import { sha256 } from '../hash'
-import { makeNativeChartEvidence, makeRetainedChartEvidenceV1, renderNativeCandlesPng } from './chart-evidence'
+import { canonicalHashV1Result, sha256 } from '../hash'
+import {
+  decodeChartSource,
+  makeNativeChartEvidence,
+  makeRetainedChartEvidenceV1,
+  renderNativeCandlesPng,
+} from './chart-evidence'
 
 const source = {
   symbol: 'AAPL',
@@ -20,6 +25,42 @@ test('repeated chart evidence retains the exact uncached renderer bytes', () => 
   expect(first.pngHash).toBe(sha256(png))
   expect(first.image).toBe(`data:image/png;base64,${png.toString('base64')}`)
   expect(repeated).toEqual(first)
+})
+
+test('sparse fractional charts retain canonical v1 hashes and exact identified bars', () => {
+  const input = {
+    windowEndAt: '2026-09-04T14:30:00.000Z',
+    symbol: 'ETH/USD',
+    bars: [
+      { volume: -0, close: 1.1e-7, low: 1e-7, high: 1.2e-7, open: 1e-7, minuteBeforeWindowEnd: 120 },
+      { volume: 1e-8, close: 1.1e-7, low: 1e-7, high: 1.3e-7, open: 1.3e-7, minuteBeforeWindowEnd: 1 },
+    ],
+  }
+  const decoded = Result.getOrThrow(decodeChartSource(input))
+  const evidence = Result.getOrThrow(makeNativeChartEvidence(input))
+  expect(evidence.barsHash).toBe(Result.getOrThrow(canonicalHashV1Result(decoded)))
+  expect(evidence.bars).toStrictEqual([
+    { ...input.bars[0], id: 'bar_2026-09-04T12:30:00.000Z', timestamp: '2026-09-04T12:30:00.000Z', chartLabel: '120' },
+    { ...input.bars[1], id: 'bar_2026-09-04T14:29:00.000Z', timestamp: '2026-09-04T14:29:00.000Z', chartLabel: '1' },
+  ])
+  expect(Object.is(evidence.bars[0]?.volume, -0)).toBe(true)
+})
+
+test('chart validation reports schema errors before bar structure and minute alignment', () => {
+  const bars = [{ minuteBeforeWindowEnd: 1, open: 1, close: 1, high: 1, low: 0, volume: 0 }]
+  const input = { ...source, windowEndAt: '2026-09-04T14:30:01.000Z', bars }
+  expect(makeNativeChartEvidence({ ...input, extra: true })).toMatchObject({
+    _tag: 'Failure',
+    failure: { message: 'Chart source requires identified completed OHLCV bars' },
+  })
+  expect(makeNativeChartEvidence(input)).toMatchObject({
+    _tag: 'Failure',
+    failure: { message: 'Chart source contains malformed, unordered or impossible completed bars' },
+  })
+  expect(makeNativeChartEvidence({ ...input, bars: source.bars })).toMatchObject({
+    _tag: 'Failure',
+    failure: { message: 'Chart source requires a completed minute boundary' },
+  })
 })
 
 test('volume heights retain the same proportions for fractional asset units', () => {

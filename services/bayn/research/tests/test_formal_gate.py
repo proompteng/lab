@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import subprocess
@@ -12,7 +13,7 @@ from urllib.parse import urlsplit
 import numpy as np
 import pytest
 
-from bayn_research.playground.dev_pack import build_pack, load_daily
+from bayn_research.playground.dev_pack import load_daily
 from bayn_research.playground.evaluate import evaluate
 from bayn_research.playground.formal_gate import COHORT_REGISTRY, REPOSITORY, RUNNER, formal_evaluate
 from bayn_research.playground.store import upload_receipt
@@ -31,8 +32,8 @@ def _returns(seed: int, mean: float, amplitude: float) -> list[float]:
     return rows
 
 
-@pytest.fixture
-def evidence():
+@pytest.fixture(scope="module")
+def _evidence_template():
     registry = json.loads(COHORT_REGISTRY.read_bytes())
     registered = registry["records"][0]
     cohort = registered["cohort"]
@@ -74,6 +75,11 @@ def evidence():
         "incumbentPortfolioReturns": [(a + b) / 2 for a, b in zip(b0, macro, strict=True)],
         "totalTrialsEvaluated": 6,
     }, cohort
+
+
+@pytest.fixture
+def evidence(_evidence_template):
+    return copy.deepcopy(_evidence_template)
 
 
 def _write(path, payload):
@@ -132,27 +138,38 @@ def test_formal_cli_matches_exact_typescript_output_and_preserves_dev_only_witne
     assert weighted["gates"]["capacityPassed"] is True
 
 
-def test_formal_stops_at_the_full_cohort_ebh_hurdle(tmp_path, evidence):
-    payload, _ = evidence
+@pytest.mark.parametrize("with_dates", [False, True])
+def test_file_inputs_cannot_qualify_an_unattested_candidate(tmp_path, evidence, with_dates):
+    payload, cohort = evidence
     birth = date.fromisoformat(payload["manifest"]["bornAt"][:10])
     start = (birth + timedelta(days=1)).isoformat()
-
-    def check(length):
-        payload["prospectiveDates"] = _dates(start, length)
-        payload["prospectiveReturnDiffsMicros"] = ["7500" if i % 2 == 0 else "-1500" for i in range(length)]
-        return json.loads(formal_evaluate(_write(tmp_path / "formal.json", payload)))
-
-    interim = check(130)
-    witness = interim["prospectiveSelectorEValue"]
-    wealth, initial = int(witness["wealth"]), int(witness["initialWealth"])
-    assert 40 * initial <= wealth < 160 * initial  # A singleton would select; the three absent peers still count.
-    assert not interim["prospectivePromoted"]
-    assert interim["verdict"] == "HOLD_PAPER_SHADOW"
-    qualified = check(280)
-    assert qualified["verdict"] == "QUALIFIED_FOR_AUTHORITY_REVIEW"
-    assert qualified["prospectivePromoted"] is True
-    assert qualified["prospectiveSelectorEValue"] == check(320)["prospectiveSelectorEValue"]
-    assert qualified["grantsLiveCapitalAuthority"] is False
+    payload["prospectiveReturnDiffsMicros"] = ["7500" if i % 2 == 0 else "-1500" for i in range(280)]
+    if with_dates:
+        payload["prospectiveDates"] = _dates(start, 280)
+    original = payload["manifest"]
+    changed = original | {"parameters": original["parameters"] | {"lookbackSessions": 63}}
+    for manifest in (original, changed):
+        attempted = payload | {"manifest": manifest}
+        with pytest.raises(ValueError, match="independently committed source"):
+            formal_evaluate(_write(tmp_path / "formal.json", attempted))
+        direct = attempted | {"registeredCohort": cohort}
+        direct.pop("developmentDates")
+        result = subprocess.run(
+            [
+                "bun",
+                "--no-install",
+                str(RUNNER),
+                str(_write(tmp_path / "direct.json", direct)),
+                "--registry",
+                str(COHORT_REGISTRY),
+            ],
+            cwd=REPOSITORY,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert b"independently committed source" in result.stdout + result.stderr
+        assert b"QUALIFIED_FOR_AUTHORITY_REVIEW" not in result.stdout
 
 
 def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evidence):
@@ -180,8 +197,7 @@ def test_formal_cli_uses_capacity_and_rejects_manifest_mismatches(tmp_path, evid
         (lambda p: p["incumbentSleeveReturns"][1].pop(), "one return per development session"),
         (lambda p: p["familyReturnMatrix"].pop(0), "include the selected candidate"),
         (lambda p: p.update(totalTrialsEvaluated=1), "count cannot be smaller"),
-        (lambda p: p.update(prospectiveReturnDiffsMicros=["100"]), "provided together"),
-        (lambda p: p.update(prospectiveDates=p["developmentDates"], prospectiveReturnDiffsMicros=["100"]), "after"),
+        (lambda p: p.update(prospectiveDates=p["developmentDates"]), "independently committed source"),
         (lambda p: p.update(candidateDailyTurnover=[0.05] * len(p["developmentDates"])), "provided together"),
         (
             lambda p: p.update(
@@ -233,7 +249,7 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
             pass
 
     with HTTPServer(("127.0.0.1", 0), S3) as server:
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
             monkeypatch.setenv("AGENTS_ARTIFACTS_ENDPOINT", f"http://127.0.0.1:{server.server_port}")
@@ -257,8 +273,8 @@ def test_upload_checks_exact_bytes_and_readback_after_create_or_same_key(tmp_pat
             thread.join()
 
 
-def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(tmp_path, monkeypatch):
-    pack = build_pack(tmp_path, synthetic=True)
+def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(synthetic_pack, monkeypatch):
+    pack = synthetic_pack
     daily = load_daily(pack)
     missing = 125
     daily["equity_bars"][missing, 0] = np.nan
@@ -300,3 +316,9 @@ def test_canonical_receipt_fails_unexecutable_phase_without_averaging_survivors(
     assert report["verdict"] == "NO_PROMOTION"
     assert not report["eligible_to_request_sealed"]
     assert report["cost_surface"]["5"]["sharpe"] is not None
+
+
+def test_formal_gate_rejects_a_mismatched_archive_pin(monkeypatch, tmp_path):
+    monkeypatch.setenv("BAYN_RESEARCH_COHORT_REGISTRY_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="configured archive SHA-256"):
+        formal_evaluate(tmp_path / "unopened-request.json")

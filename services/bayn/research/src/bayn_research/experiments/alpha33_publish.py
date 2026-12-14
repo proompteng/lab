@@ -18,7 +18,7 @@ _RESULT = "bayn-research-results/ALPHA-33"
 _EXPERIMENT = "bayn-research-experiments/alpha33"
 _UPLOAD = """
 import { S3Client } from 'bun'
-const [key, digest, contentType] = process.argv.slice(1)
+const [key, digest, contentType, allowExisting] = process.argv.slice(1)
 const client = new S3Client({
   endpoint: Bun.env.AGENTS_ARTIFACTS_ENDPOINT,
   bucket: 'agents-artifacts',
@@ -31,7 +31,7 @@ const request = (method, init) => fetch(client.presign(key, { method, expiresIn:
 try {
   const put = await request('PUT', { headers: { 'If-None-Match': '*', 'Content-Type': contentType }, body: bytes })
   await put.body?.cancel()
-  if (!put.ok && put.status !== 412) throw new Error('PUT HTTP ' + put.status)
+  if (!put.ok && !(put.status === 412 && allowExisting === 'true')) throw new Error('PUT HTTP ' + put.status)
   const get = await request('GET')
   if (!get.ok || !get.body) throw new Error('GET HTTP ' + get.status)
   const hash = new Bun.CryptoHasher('sha256')
@@ -53,19 +53,24 @@ try {
 
 
 def upload(data: bytes, prefix: str, label: str, content_type: str) -> dict:
+    digest = hashlib.sha256(data).hexdigest()
+    return put_verified(data, f"{prefix}/{digest}.{label}", content_type, allow_existing=True)
+
+
+def put_verified(data: bytes, key: str, content_type: str, *, allow_existing: bool = False) -> dict:
+    """Create an object conditionally, then verify its exact bytes on readback."""
     if not os.getenv("AGENTS_ARTIFACTS_ENDPOINT"):
         raise ValueError("configure the approved artifact endpoint")
     digest = hashlib.sha256(data).hexdigest()
-    key = f"{prefix}/{digest}.{label}"
     result = subprocess.run(
-        ["bun", "--no-install", "-e", _UPLOAD, "--", key, digest, content_type],
+        ["bun", "--no-install", "-e", _UPLOAD, "--", key, digest, content_type, str(allow_existing).lower()],
         input=data,
         capture_output=True,
         check=False,
         timeout=60,
     )
     if result.returncode:
-        raise RuntimeError(f"{label}: {result.stderr.decode().strip()}")
+        raise RuntimeError(f"{key}: {result.stderr.decode().strip()}")
     return {"uri": f"s3://agents-artifacts/{key}", "sha256": digest, "bytes": len(data)}
 
 

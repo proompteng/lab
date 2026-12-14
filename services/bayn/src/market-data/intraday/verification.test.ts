@@ -15,7 +15,15 @@ import {
   type IntradaySnapshotRequest,
 } from './model'
 import type { IntradayBarRow, IntradayQuoteRow, IntradayTradeRow } from './rows'
-import { reverifyIntradayMarketSnapshot, verifyIntradaySnapshot, verifyIntradaySnapshotRequest } from './verification'
+import {
+  compareRecords,
+  normalizeBar,
+  normalizeQuote,
+  normalizeTrade,
+  reverifyIntradayMarketSnapshot,
+  verifyIntradaySnapshot,
+  verifyIntradaySnapshotRequest,
+} from './verification'
 
 const symbols = ['AMD', 'NVDA'] as const
 const barsTopic = 'torghut.bars.1m.v1'
@@ -1522,5 +1530,240 @@ describe('immutable intraday market snapshot', () => {
         }),
       ),
     ).toMatchObject({ reason: 'ordering' })
+  })
+
+  test('preserves exact first-error priority and numeric/int64 boundaries across row normalization', () => {
+    const rows = makeRows()
+    const baseBar = rows.bars[0]!
+    const baseQuote = rows.quotes[0]!
+    const baseTrade = rows.trades[0]!
+
+    // Bar first-error priority: partition > offset > open > high > low > close > volume > vwap > trade_count > OHLC > VWAP range
+    const brokenBar: IntradayBarRow = {
+      ...baseBar,
+      source_partition: '2147483648',
+      source_offset: '01',
+      open: '0',
+      high: '0',
+      low: '0',
+      close: '0',
+      volume: '-1',
+      vwap: '0',
+      trade_count: '01',
+    }
+    expect(error(normalizeBar(brokenBar))).toMatchObject({
+      reason: 'lineage',
+      message: 'intraday source partition must be a non-negative Kafka Int32',
+    })
+    expect(error(normalizeBar({ ...brokenBar, source_partition: '2147483647' }))).toMatchObject({
+      reason: 'lineage',
+      message: 'intraday source offset must be a canonical Kafka Int64',
+    })
+    expect(error(normalizeBar({ ...brokenBar, source_partition: 0, source_offset: '0' }))).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar open must be positive and finite',
+    })
+    expect(error(normalizeBar({ ...brokenBar, source_partition: 0, source_offset: '0', open: '100' }))).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar high must be positive and finite',
+    })
+    expect(
+      error(normalizeBar({ ...brokenBar, source_partition: 0, source_offset: '0', open: '100', high: '102' })),
+    ).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar low must be positive and finite',
+    })
+    expect(
+      error(
+        normalizeBar({ ...brokenBar, source_partition: 0, source_offset: '0', open: '100', high: '102', low: '99' }),
+      ),
+    ).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar close must be positive and finite',
+    })
+    expect(
+      error(
+        normalizeBar({
+          ...brokenBar,
+          source_partition: 0,
+          source_offset: '0',
+          open: '100',
+          high: '102',
+          low: '99',
+          close: '101',
+        }),
+      ),
+    ).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar volume must be non-negative and finite',
+    })
+    expect(
+      error(
+        normalizeBar({
+          ...brokenBar,
+          source_partition: 0,
+          source_offset: '0',
+          open: '100',
+          high: '102',
+          low: '99',
+          close: '101',
+          volume: '0',
+        }),
+      ),
+    ).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar VWAP must be positive and finite',
+    })
+    expect(
+      error(
+        normalizeBar({
+          ...baseBar,
+          high: '98',
+          vwap: '105',
+          trade_count: '9223372036854775808',
+        }),
+      ),
+    ).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar trade count must be a canonical non-negative Int64',
+    })
+    expect(error(normalizeBar({ ...baseBar, high: '98', vwap: '105' }))).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar OHLC values are inconsistent',
+    })
+    expect(error(normalizeBar({ ...baseBar, vwap: '105' }))).toMatchObject({
+      reason: 'rows',
+      message: 'intraday bar VWAP must remain within its low/high range',
+    })
+
+    // Quote & trade first-error priority
+    const brokenQuote: IntradayQuoteRow = {
+      ...baseQuote,
+      source_partition: '-1',
+      source_offset: '9223372036854775808',
+      bid_price: '-1',
+      bid_size: '-1',
+      ask_price: '-1',
+      ask_size: '-1',
+    }
+    expect(error(normalizeQuote(brokenQuote))).toMatchObject({
+      reason: 'lineage',
+      message: 'intraday source partition must be a non-negative Kafka Int32',
+    })
+    expect(error(normalizeQuote({ ...brokenQuote, source_partition: 0 }))).toMatchObject({
+      reason: 'lineage',
+      message: 'intraday source offset must be a canonical Kafka Int64',
+    })
+    expect(
+      error(normalizeQuote({ ...brokenQuote, source_partition: 0, source_offset: '9223372036854775807' })),
+    ).toMatchObject({
+      reason: 'rows',
+      message: 'intraday quote bid price must be non-negative and finite',
+    })
+    expect(
+      error(
+        normalizeQuote({
+          ...baseQuote,
+          bid_price: '101',
+          ask_price: '100',
+        }),
+      ),
+    ).toMatchObject({ reason: 'rows', message: 'intraday quote is crossed' })
+
+    const brokenTrade: IntradayTradeRow = {
+      ...baseTrade,
+      source_offset: '00',
+      price: '0',
+      size: '0',
+    }
+    expect(error(normalizeTrade(brokenTrade))).toMatchObject({
+      reason: 'lineage',
+      message: 'intraday source offset must be a canonical Kafka Int64',
+    })
+    expect(error(normalizeTrade({ ...brokenTrade, source_offset: '0' }))).toMatchObject({
+      reason: 'rows',
+      message: 'intraday trade price must be positive and finite',
+    })
+    expect(error(normalizeTrade({ ...brokenTrade, source_offset: '0', price: '10' }))).toMatchObject({
+      reason: 'rows',
+      message: 'intraday trade size must be positive and finite',
+    })
+
+    // Exact Int64 / Int32 / scientific / negative-zero / null / nativePayload boundaries
+    for (const invalidOffset of [
+      '',
+      '00',
+      '01',
+      '-0',
+      '-1',
+      '+1',
+      ' 1',
+      '1 ',
+      '9223372036854775808',
+      '10000000000000000000',
+    ]) {
+      expect(error(normalizeTrade({ ...baseTrade, source_offset: invalidOffset })).reason).toBe('lineage')
+    }
+    for (const invalidNumeric of ['0x64', '+100', '01', '1e+309', 'NaN', 'Infinity', ' 100', '']) {
+      expect(error(normalizeTrade({ ...baseTrade, price: invalidNumeric })).reason).toBe('rows')
+    }
+    const maxBoundaryBar = success(
+      normalizeBar({
+        ...baseBar,
+        source_partition: '2147483647',
+        source_offset: '9223372036854775807',
+        open: '1e2',
+        high: '1.02e2',
+        low: '9.9e1',
+        close: '1.01e2',
+        volume: '-0',
+        vwap: null,
+        trade_count: null,
+      }),
+    )
+    expect(Object.isFrozen(maxBoundaryBar)).toBe(true)
+    expect(Object.hasOwn(maxBoundaryBar, 'nativePayload')).toBe(false)
+    expect(maxBoundaryBar).toMatchObject({
+      sourcePartition: 2_147_483_647,
+      sourceOffset: '9223372036854775807',
+      open: 100,
+      high: 102,
+      low: 99,
+      close: 101,
+      vwap: null,
+      tradeCount: null,
+    })
+
+    const withNative = success(normalizeQuote({ ...baseQuote, native_payload: '{"T":"q"}' }))
+    expect(Object.isFrozen(withNative)).toBe(true)
+    expect(withNative.nativePayload).toBe('{"T":"q"}')
+  })
+
+  test('preserves exact numeric offset ordering in compareRecords across canonical and leading-zero inputs', () => {
+    const baseQuote = success(normalizeQuote(makeRows().quotes[0]!))
+    const offsets = [
+      '0',
+      '00',
+      '1',
+      '01',
+      '2',
+      '9',
+      '009',
+      '10',
+      '99',
+      '100',
+      '9223372036854775806',
+      '9223372036854775807',
+      '9223372036854775808',
+    ]
+    for (const leftOffset of offsets) {
+      for (const rightOffset of offsets) {
+        const left = { ...baseQuote, sourceOffset: leftOffset }
+        const right = { ...baseQuote, sourceOffset: rightOffset }
+        const expected =
+          BigInt(leftOffset) < BigInt(rightOffset) ? -1 : BigInt(leftOffset) > BigInt(rightOffset) ? 1 : 0
+        expect(Math.sign(compareRecords(left, right))).toBe(expected)
+      }
+    }
   })
 })

@@ -7,6 +7,7 @@ resources:
   - pvc.yaml
   - statefulset.yaml
   - service.yaml
+  - networkpolicy.yaml
 configMapGenerator:
   - name: saigak-runtime
     files:

@@ -22,7 +22,7 @@ helmCharts:
     includeCRDs: true
   - name: spire
     repo: https://spiffe.github.io/helm-charts-hardened
-    version: 0.31.0
+    version: 0.31.1
     releaseName: spire
     namespace: spire-server
     valuesFile: values.yaml

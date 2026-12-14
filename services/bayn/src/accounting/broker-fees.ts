@@ -1,4 +1,5 @@
 import { FeeActivitySchema } from '../broker/fee-activity'
+import type { FeeActivity } from '../broker/alpaca/model'
 import { Data, Result, Schema } from 'effect'
 import { canonicalHashV1Result } from '../hash'
 import { hashLedgerPlanResult, type LedgerPlan } from '../ledger-plan'
@@ -90,6 +91,27 @@ export const StoredFeeSchema = Schema.Struct({
 })
 
 export type StoredBrokerFee = typeof StoredFeeSchema.Type
+
+/** An activity-first debit can explain only the entire unreflected cohort, never a subset or a net credit. */
+export const pendingPostedCashFeeCount = (
+  fees: readonly FeeActivity[],
+  postings: readonly { readonly activityId: string; readonly confirmed: boolean }[],
+  cashDifferenceMicros: string,
+): number => {
+  const byId = new Map(fees.map((fee) => [fee.activityId, fee]))
+  if (byId.size !== fees.length) return 0
+  let debit = 0n
+  for (const { activityId, confirmed } of postings) {
+    const fee = byId.get(activityId)
+    if (!confirmed || fee === undefined || fee.cryptoCashFee === true || fee.coinDebit !== undefined) return 0
+    const amount = BigInt(fee.netAmountMicros)
+    if (amount >= 0n) return 0
+    debit -= amount
+    byId.delete(activityId)
+  }
+  return debit === BigInt(cashDifferenceMicros) ? postings.length : 0
+}
+
 export class BrokerFeeEvidenceError extends Data.TaggedError('BrokerFeeEvidenceError')<{ readonly message: string }> {}
 export const brokerFeeCashDeltaMicros = (record: StoredBrokerFee): string =>
   (

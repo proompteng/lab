@@ -48,35 +48,35 @@ resources:
 helmCharts:
   - name: loki
     repo: https://grafana-community.github.io/helm-charts
-    version: 21.4.3
+    version: 21.6.5
     releaseName: observability-loki-v3
     namespace: observability
     includeCRDs: true
     valuesFile: loki-v3-values.yaml
   - name: kube-state-metrics
     repo: https://prometheus-community.github.io/helm-charts
-    version: 9.1.0
+    version: 9.1.1
     releaseName: observability-kube-state-metrics
     namespace: observability
     includeCRDs: true
     valuesFile: kube-state-metrics-values.yaml
   - name: mimir-distributed
     repo: https://grafana.github.io/helm-charts
-    version: 6.2.2
+    version: 6.2.3
     releaseName: observability-mimir
     namespace: observability
     includeCRDs: true
     valuesFile: mimir-values.yaml
   - name: tempo-distributed
     repo: https://grafana-community.github.io/helm-charts
-    version: 3.29.1
+    version: 4.2.3
     releaseName: observability-tempo-v3
     namespace: observability
     includeCRDs: true
     valuesFile: tempo-v3-values.yaml
   - name: grafana
     repo: https://grafana-community.github.io/helm-charts
-    version: 14.5.1
+    version: 14.7.1
     releaseName: observability-grafana
     namespace: observability
     valuesFile: grafana-values.yaml

@@ -256,7 +256,7 @@ class OtlpMetricsExporter implements MetricsExporter {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(this.#headers ?? {}),
+            ...this.#headers,
           },
           body: JSON.stringify(payload),
         })

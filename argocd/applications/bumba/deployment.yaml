@@ -97,6 +97,12 @@ spec:
               value: otlp
             - name: TEMPORAL_METRICS_ENDPOINT
               value: http://observability-mimir-gateway.observability.svc.cluster.local/otlp/v1/metrics
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID)
             - name: OTEL_SERVICE_NAME
               value: bumba
             - name: OTEL_SERVICE_NAMESPACE
@@ -193,7 +199,7 @@ spec:
             - name: OPENAI_EMBEDDING_API_BASE_URL
               value: http://saigak.saigak.svc.cluster.local:11434/v1
             - name: OPENAI_EMBEDDING_BATCH_SIZE
-              value: "32"
+              value: "1"
             - name: OPENAI_EMBEDDING_KEEP_ALIVE
               value: 30m
             - name: OPENAI_EMBEDDING_TRUNCATE

@@ -38,7 +38,7 @@ ALPHA59 = replace(
     ALPHA50,
     experiment=EXPERIMENT,
     protocol=registration,
-    registration_path=ALPHA50.registration_path.with_name("alpha59.json"),
+    registration_path=ALPHA50.registration_path.parents[1] / "alpha59" / "preregistration.json",
     runner_path=Path(__file__),
     local_sources=(
         ROOT / "scripts" / "alpha14-inputs.ts",

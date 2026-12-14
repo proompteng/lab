@@ -103,7 +103,7 @@ export class TrailingBaselinePendingCoverage extends Data.TaggedError('TrailingB
   readonly regularOpenAt: string
 }> {}
 
-class TrailingBaselineInsufficientCoverage extends Data.TaggedError('TrailingBaselineInsufficientCoverage')<{
+export class TrailingBaselineInsufficientCoverage extends Data.TaggedError('TrailingBaselineInsufficientCoverage')<{
   readonly sessionDate: IsoDate
   readonly minimumSessions: number
 }> {}
@@ -150,6 +150,10 @@ export class IntradayTrailingBaseline extends Context.Service<
 >()('@proompteng/bayn/market-data/intraday/IntradayTrailingBaseline') {}
 
 const round6 = (value: number): number => Math.round(value * 1_000_000) / 1_000_000
+
+export const trailingBaselineLookbackCalendarDays = (lookbackSessions: number) => Math.max(35, lookbackSessions * 3)
+
+export const pureEtfFullSessionMinimumBars = 200
 
 /**
  * Pure, strictly causal 14-session baseline builder shared by live ClickHouse reads and offline replay.
@@ -432,26 +436,34 @@ export const makeClickhouseTrailingBaseline = (
           operation: 'trailing-baseline',
           message: 'Pure ETF history requires the provider regular-session calendar',
         })
-      const lookbackCalendarDays = Math.max(35, query.lookbackSessions * 3)
+      const lookbackCalendarDays = trailingBaselineLookbackCalendarDays(query.lookbackSessions)
       const checkpointMins =
         query.checkpointMinutesFromOpen === undefined ? [...noiseAreaCheckpointMinutes] : [...pureEtfCheckpointMinutes]
-      const regularSessions = (historySessions ?? []).map((session) => [
-        Date.parse(session.openAt) / 1000,
-        Date.parse(session.closeAt) / 1000,
-      ])
+      // The HTTP client encodes nested arrays as arrays, which ClickHouse cannot read as tuple parameters.
+      const regularSessions =
+        historySessions === undefined
+          ? undefined
+          : sql`arrayZip(
+              ${sql.param(
+                'Array(UInt32)',
+                historySessions.map((session) => Date.parse(session.openAt) / 1000),
+              )},
+              ${sql.param(
+                'Array(UInt32)',
+                historySessions.map((session) => Date.parse(session.closeAt) / 1000),
+              )}
+            )`
       const regularBar =
-        historySessions === undefined
+        regularSessions === undefined
           ? sql`(toHour(ny_ts) * 60 + toMinute(ny_ts)) >= 570 AND (toHour(ny_ts) * 60 + toMinute(ny_ts)) < 960`
-          : sql`arrayExists(s -> toUnixTimestamp(ny_ts) >= s.1 AND toUnixTimestamp(ny_ts) < s.2,
-                ${sql.param('Array(Tuple(UInt32, UInt32))', regularSessions)})`
-      const exactUniverse = pureEtf ? sql`AND universe_id = ${sql.param('String', universeId)}` : sql``
+          : sql`arrayExists(s -> toUnixTimestamp(ny_ts) >= s.1 AND toUnixTimestamp(ny_ts) < s.2, ${regularSessions})`
       const dailyCoverage =
-        historySessions === undefined
+        regularSessions === undefined
           ? sql`count() >= 200`
-          : sql`has(${sql.param('Array(Tuple(UInt32, UInt32))', regularSessions)},
+          : sql`has(${regularSessions},
               tuple(toUnixTimestamp(min(ny_ts)), toUnixTimestamp(max(ny_ts)) + 60))
-            AND count() * 390 * 60 >= 200 * (toUnixTimestamp(max(ny_ts)) + 60 - toUnixTimestamp(min(ny_ts)))`
-      const checkpointBar = pureEtf ? sql`m = cp - 1` : sql`m < cp`
+            AND count() * 390 * 60 >= ${sql.param('UInt32', pureEtfFullSessionMinimumBars)} * (toUnixTimestamp(max(ny_ts)) + 60 - toUnixTimestamp(min(ny_ts)))`
+      const checkpointHaving = pureEtf ? sql`countIf(m < cp) > 0 AND cp <= max(m) + 1` : sql`countIf(m < cp) > 0`
       const preferredUniverse = universeId ?? ''
 
       const intradayDailyRaw = yield* sql`
@@ -467,7 +479,6 @@ export const makeClickhouseTrailingBaseline = (
           WHERE provider = ${sql.param('String', provider)}
             AND feed = ${sql.param('String', feed)}
             AND source_topic = ${sql.param('String', sourceTopic)}
-            ${exactUniverse}
             AND is_final = 1
             AND has(${sql.param('Array(String)', sortedSymbols)}, symbol)
             AND event_ts >= parseDateTime64BestEffort(${sql.param('String', `${query.sessionDate}T00:00:00Z`)}, 3, 'UTC') - toIntervalDay(${sql.param('UInt32', lookbackCalendarDays)})
@@ -502,7 +513,6 @@ export const makeClickhouseTrailingBaseline = (
                 WHERE provider = ${sql.param('String', provider)}
                   AND feed = ${sql.param('String', feed)}
                   AND source_topic = ${sql.param('String', sourceTopic)}
-                  ${exactUniverse}
                   AND is_final = 1
                   AND has(${sql.param('Array(String)', sortedNoise)}, symbol)
                   AND event_ts >= parseDateTime64BestEffort(${sql.param('String', `${query.sessionDate}T00:00:00Z`)}, 3, 'UTC') - toIntervalDay(${sql.param('UInt32', lookbackCalendarDays)})
@@ -523,11 +533,11 @@ export const makeClickhouseTrailingBaseline = (
                 symbol,
                 session_date,
                 cp AS minute_from_open,
-                argMaxIf(close, m, ${checkpointBar}) AS close
+                argMaxIf(close, m, m < cp) AS close
               FROM rth
               ARRAY JOIN ${sql.param('Array(Int32)', checkpointMins)} AS cp
               GROUP BY symbol, session_date, cp
-              HAVING countIf(${checkpointBar}) > 0
+              HAVING ${checkpointHaving}
               ORDER BY symbol, session_date, cp
             `
 

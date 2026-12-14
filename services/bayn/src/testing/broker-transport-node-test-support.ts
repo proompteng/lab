@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { gzipSync } from 'node:zlib'
 import { NodeHttpClient } from '@effect/platform-node'
 import * as Undici from '@effect/platform-node/Undici'
 import { Effect, Logger, Redacted, Result } from 'effect'
 
-import { readTransportInterceptor, withReadTransportDiagnostics } from '../broker/alpaca/transport-diagnostics'
+import { brokerTransportInterceptor, withBrokerTransportDiagnostics } from '../broker/alpaca/transport-diagnostics'
+import { OrderCollection } from '../broker/alpaca/model'
 import { alpacaHttpLayer, make } from '../broker/alpaca/http'
 import { alpacaSandboxBaseUrl, decodeBrokerConnection } from '../broker/connection'
 import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
@@ -16,7 +18,9 @@ try {
     Effect.gen(function* () {
       const span = yield* Effect.currentSpan
       const client = yield* NodeHttpClient.makeUndici
-      const response = yield* client.get('https://broker.invalid/private').pipe(withReadTransportDiagnostics('account'))
+      const response = yield* client
+        .get('https://broker.invalid/private')
+        .pipe(withBrokerTransportDiagnostics('account'))
       assert.equal(response.status, 200)
       assert.deepEqual(yield* response.json, { ok: true })
       assert.equal(span.attributes.get('broker.transport.phase'), 'headers_received')
@@ -24,7 +28,7 @@ try {
       assert.equal(span.attributes.get('broker.transport.started'), 1)
     }).pipe(
       Effect.withSpan('node-transport'),
-      Effect.provideService(NodeHttpClient.Dispatcher, agent.compose(readTransportInterceptor)),
+      Effect.provideService(NodeHttpClient.Dispatcher, agent.compose(brokerTransportInterceptor)),
       Effect.provide(Logger.layer([])),
     ),
   )
@@ -35,6 +39,14 @@ try {
     .get(alpacaSandboxBaseUrl)
     .intercept({ path: '/v2/account/configurations', method: 'GET' })
     .reply(200, { fractional_trading: true }, { headers: { 'x-request-id': 'private-request-id' } })
+  brokerAgent
+    .get(alpacaSandboxBaseUrl)
+    .intercept({
+      path: '/v2/orders?nested=true&status=all&limit=500',
+      method: 'GET',
+      headers: { 'accept-encoding': 'gzip' },
+    })
+    .reply(200, gzipSync('[]'), { headers: { 'x-request-id': 'compressed-orders', 'content-encoding': 'gzip' } })
   const connection = Result.getOrThrow(
     decodeBrokerConnection({
       provider: BrokerProvider.Alpaca,
@@ -55,6 +67,9 @@ try {
         const broker = yield* make(connection)
         const result = yield* broker.accountConfiguration
         assert.equal(result.value.fractionalTrading, true)
+        const orders = yield* broker.orders({ status: OrderCollection.All, limit: 500 })
+        assert.deepEqual(orders.value, [])
+        assert.equal(orders.evidence.requestId, 'compressed-orders')
         assert.equal(destroyed, 0)
       }).pipe(
         Effect.provide(

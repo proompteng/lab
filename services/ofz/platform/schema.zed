@@ -15,6 +15,20 @@ definition platform_delegation {
     permission use = subject
 }
 
+definition agents_provider {
+    relation user: human | workload
+    relation delegator: human
+    relation interactive_user: human
+    relation administrator: human
+    relation user_workspace: platform_workspace
+    relation delegator_workspace: platform_workspace
+
+    permission use = user + user_workspace->human_member
+    permission delegate = delegator + delegator_workspace->human_member
+    permission interactive = interactive_user
+    permission administer = administrator
+}
+
 definition agents_target {
     relation reader: human | workload
     relation log_reader: human | workload
@@ -29,6 +43,16 @@ definition agents_target {
     permission read_logs = log_reader + log_reader_workspace->human_member
     permission start = starter + starter_workspace->human_member
     permission cancel = canceller + canceller_workspace->human_member
+}
+
+definition atuin_history {
+    relation reader: human | workload
+    relation contributor: human | workload
+    relation reader_workspace: platform_workspace
+    relation contributor_workspace: platform_workspace
+
+    permission read = reader + reader_workspace->human_member
+    permission contribute = contributor + contributor_workspace->human_member
 }
 
 definition kubernetes_namespace {

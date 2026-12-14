@@ -6,8 +6,8 @@ import { databaseUtcInstant } from '../db/clock'
 import { authorityStateFromRow } from '../db/execution-store/authority-shared'
 import { AuthorityStateObservationRow } from '../db/execution-store/rows'
 import { observeCycleGenerationHash, validateAuthorityObservation } from '../execution/capital-grant-algebra'
-import { Authority, KillState, type AuthorityState } from '../execution/contracts'
-import { isExecutionMandateRecoveryRestriction, isRetiredOneShotMandateRestriction } from '../execution/mandate'
+import type { AuthorityState } from '../execution/contracts'
+import { executionAuthorityDisposition } from '../execution/mandate'
 import { strictParseOptions } from '../schemas'
 import { configuredCapitalActivation } from './capital-activation'
 
@@ -19,13 +19,8 @@ export class NativeActivationPreflightError extends Data.TaggedError('NativeActi
 export const validateObserveActivationAuthority = (authority: AuthorityState | null): Result.Result<void, string> => {
   if (authority === null || Result.isSuccess(observeCycleGenerationHash(authority))) return Result.succeed(undefined)
   // Admission to the existing recovery path is not proof of settlement or permission to change authority.
-  if (
-    authority.maximum === Authority.Execution &&
-    authority.effective === Authority.Observe &&
-    authority.kill === KillState.Active &&
-    (isExecutionMandateRecoveryRestriction(authority.reason) || isRetiredOneShotMandateRestriction(authority.reason))
-  )
-    return Result.succeed(undefined)
+  const disposition = executionAuthorityDisposition(authority)
+  if (disposition === 'ExecutionRecovery' || disposition === 'ExecutionRetired') return Result.succeed(undefined)
   return Result.fail(
     'OBSERVE deployment requires OBSERVE authority or an existing recoverable restriction before controller handoff',
   )

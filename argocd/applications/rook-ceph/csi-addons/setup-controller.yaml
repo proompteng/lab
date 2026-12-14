@@ -35,6 +35,7 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
+        ops.proompteng.ai/config-revision: reclaim-stagger12h-conc4-v1
       labels:
         app.kubernetes.io/name: csi-addons
         control-plane: controller-manager

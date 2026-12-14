@@ -1,3 +1,4 @@
+import type { Tool } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 
 const run = z.strictObject({ runId: z.uuid() })
@@ -63,7 +64,7 @@ export const relayRunToolDefinitions = () =>
   Object.entries(relayRunTools).map(([name, tool]) => ({
     name,
     description: tool.description,
-    inputSchema: z.toJSONSchema(tool.schema, { target: 'draft-7' }),
+    inputSchema: z.toJSONSchema(tool.schema, { target: 'draft-7' }) as Tool['inputSchema'],
     annotations: {
       readOnlyHint: tool.readOnly,
       destructiveHint: name === 'cancel_run',
@@ -99,5 +100,6 @@ export const targetSchema = z.strictObject({
   secretBindingRef: z.string().min(1).max(128),
   secrets: z.array(z.string().min(1).max(128)).max(16),
   timeoutSeconds: z.number().int().min(60).max(86400),
+  execution: z.literal('restate').optional(),
 })
 export type Target = z.infer<typeof targetSchema>

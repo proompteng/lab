@@ -15,7 +15,7 @@ spec:
   template:
     metadata:
       annotations:
-        observability.proompteng.ai/config-sha256: f5934b683f3f6ef220d6a956300359955feb6cc2e4c773c5599fc9cff75be68b
+        observability.proompteng.ai/config-sha256: 5a6eb3487597df0ca52a2c599e5f1910ef0ff9cfe401874289195b5879a49c35
       labels:
         app.kubernetes.io/name: observability-cluster-metrics-alloy
         app.kubernetes.io/component: cluster-metrics
@@ -34,6 +34,7 @@ spec:
           image: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
           args:
             - run
+            - --stability.level=experimental
             - /etc/alloy/config.river
           workingDir: /var/lib/alloy
           ports:

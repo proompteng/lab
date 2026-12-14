@@ -464,15 +464,26 @@ export class SymphonyHttpServer<R, E> {
           request.method === 'GET' && url.pathname.startsWith('/api/v1/')
             ? parseIssueIdentifierPath(url.pathname)
             : null
-        const span = startSymphonySpan(resolveHttpRouteName(request, url.pathname), {
-          'http.method': request.method,
-          'http.route': url.pathname,
-          ...(params ? { 'issue.identifier': params.issueIdentifier } : {}),
-        })
+        const route = resolveHttpRouteName(request, url.pathname)
+        const probe = route === 'symphony.http.livez' || route === 'symphony.http.readyz'
+        const startedAt = Date.now()
+        const begin = () =>
+          startSymphonySpan(
+            route,
+            {
+              'http.method': request.method,
+              'http.route': url.pathname,
+              ...(params ? { 'issue.identifier': params.issueIdentifier } : {}),
+            },
+            { startTime: startedAt },
+          )
+        const span = probe ? null : begin()
 
-        const finishWithResponse = (response: Response) => {
-          span.setAttribute('http.status_code', response.status)
-          finishSymphonySpan(span)
+        const finish = (response: Response, error?: unknown) => {
+          if (probe && response.ok) return response
+          const recorded = span ?? begin()
+          recorded.setAttribute('http.status_code', response.status)
+          finishSymphonySpan(recorded, error ?? (probe ? new Error('Health probe failed') : undefined))
           return response
         }
 
@@ -486,13 +497,11 @@ export class SymphonyHttpServer<R, E> {
             },
             { status: 500 },
           )
-          span.setAttribute('http.status_code', response.status)
-          finishSymphonySpan(span, error)
-          return response
+          return finish(response, error)
         }
 
         return (this.runtime.runPromise(handleRequestEffect(request) as never) as Promise<Response>).then(
-          finishWithResponse,
+          finish,
           finishWithError,
         )
       },

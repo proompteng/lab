@@ -3,15 +3,39 @@ import { NodeServices } from '@effect/platform-node'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Deferred, Effect, Fiber, Result, Schema } from 'effect'
+import { Deferred, Effect, Fiber, Redacted, Result, Schema } from 'effect'
 import { TestClock } from 'effect/testing'
 
-import { BrokerEnvironment } from '../broker/identity'
-import { sha256 } from '../hash'
+import type { ApplicationPlan } from '../app'
+import { alpacaSandboxBaseUrl } from '../broker/connection'
+import { BrokerEnvironment, BrokerProvider } from '../broker/identity'
+import { readBoundCapitalActivationGeneration } from '../composition/capital-activation'
+import { makeStrategyProtocolHashResult } from '../contracts'
+import { BrokerAccess, CapitalAuthorityKind } from '../execution/authority'
+import {
+  makeResearchCapitalActivationRequest,
+  makeResearchCapitalPlanHash,
+  researchCapitalGrantProof,
+} from '../execution/configuration'
+import {
+  Authority,
+  KillState,
+  makeResearchCapitalGrantGenerationResult,
+  type AuthorityState,
+  type ResearchCapitalGrantGeneration,
+} from '../execution/contracts'
+import { makeExecutionRiskPolicy } from '../execution/risk-policy'
+import { canonicalHashV1Result, sha256 } from '../hash'
 import type { ReconciliationPassResult } from '../reconciler'
+import { config as baseConfig, fixtureRuntime } from '../testing/runtime-fixtures'
 import { ControlStudyOpeningSchema, ControlStudyPlanSchema } from './control-binding'
 import { controlBindingFixture } from './control-binding.test-support'
-import { captureControlStudyOpening, retainControlStudyOpening } from './control-opening'
+import { ControlStudyFailure } from './control-portfolio'
+import {
+  captureControlStudyOpening,
+  retainControlStudyOpening,
+  verifyControlStudyOpeningPreflight,
+} from './control-opening'
 
 const fixture = () => {
   const raw = controlBindingFixture()
@@ -82,6 +106,243 @@ test('native capture retains the exact preflight including accounting identity, 
   expect(Schema.is(ControlStudyOpeningSchema)(captured)).toBeTrue()
 })
 
+test('preflight verifies runtime and bound authority without reconciliation and reports generation mismatch hashes', async () => {
+  const x = fixture()
+  const matched = await Effect.runPromise(
+    verifyControlStudyOpeningPreflight(x.plan, x.runtime, {
+      readBoundGeneration: Effect.succeed(x.opening.inputs.authority.generationHash),
+    }),
+  )
+  expect(matched).toEqual({
+    brokerIdentityHash: x.runtime.broker.identityHash,
+    requestHash: x.runtime.requestHash,
+    authorityGenerationHash: x.plan.candidate.authorityGenerationHash,
+  })
+
+  const successor = sha256('successor generation')
+  const stale = await Effect.runPromise(
+    verifyControlStudyOpeningPreflight(x.plan, x.runtime, {
+      readBoundGeneration: Effect.succeed(successor),
+    }).pipe(Effect.result),
+  )
+  expect(Result.isFailure(stale)).toBeTrue()
+  if (Result.isFailure(stale)) {
+    expect(stale.failure).toBeInstanceOf(ControlStudyFailure)
+    if (stale.failure instanceof ControlStudyFailure) {
+      expect(stale.failure.message).toContain('Current authority differs from the frozen candidate')
+      expect(stale.failure.message).toContain(successor)
+      expect(stale.failure.message).toContain(x.plan.candidate.authorityGenerationHash)
+    }
+  }
+})
+
+test('preflight with real readBoundCapitalActivationGeneration catches successor drift without reconciliation and capture still re-checks', async () => {
+  const raw = controlBindingFixture()
+  const broker = raw.plan.candidate.broker
+  const accountId = broker.accountId
+  const policy = Result.getOrThrow(
+    makeExecutionRiskPolicy(accountId, fixtureRuntime.definition.parameters.universe, BrokerEnvironment.Sandbox),
+  )
+  const riskPolicyHash = Result.getOrThrow(canonicalHashV1Result(policy))
+  const strategy = {
+    ...fixtureRuntime.provenance.strategy,
+    protocolHash: Result.getOrThrow(makeStrategyProtocolHashResult(fixtureRuntime.provenance.strategy)),
+  }
+  const { verification: _verification, ...runtimeBuild } = baseConfig.build
+  const requestMaterial = {
+    activation: {
+      sourceRevision: runtimeBuild.sourceRevision,
+      imageRepository: runtimeBuild.imageRepository,
+      imageDigest: runtimeBuild.imageDigest,
+    },
+    strategy,
+    broker: { environment: BrokerEnvironment.Sandbox as const, accountId, identityHash: broker.identityHash },
+    riskPolicyHash,
+    limits: { maxOpenOrders: 0 as const, maxPositions: 0 as const },
+  }
+  const planHash = Result.getOrThrow(
+    makeResearchCapitalPlanHash({ schemaVersion: 'bayn.research-execution-plan.v1', ...requestMaterial }),
+  )
+  const sealedRequest = Result.getOrThrow(
+    makeResearchCapitalActivationRequest({
+      schemaVersion: 'bayn.research-execution-mandate.v1',
+      grant: { _tag: 'Research', planHash },
+      ...requestMaterial,
+    }),
+  )
+  const { schemaVersion: _proofSchema, ...proof } = researchCapitalGrantProof(sealedRequest)
+  const makeGeneration = (previousGenerationHash: string): ResearchCapitalGrantGeneration =>
+    Result.getOrThrow(
+      makeResearchCapitalGrantGenerationResult({
+        ...proof,
+        schemaVersion: 'bayn.paper-authority-generation.v3',
+        maximum: Authority.Execution,
+        previousGenerationHash,
+        reconciliationId: '2'.repeat(64),
+        reconciliationContentHash: '3'.repeat(64),
+      }),
+    )
+  const initialGeneration = makeGeneration('1'.repeat(64))
+  const successorGeneration = makeGeneration('2'.repeat(64))
+  expect(successorGeneration.generationHash).not.toBe(initialGeneration.generationHash)
+
+  const plan = Result.getOrThrow(
+    Schema.decodeUnknownResult(ControlStudyPlanSchema)({
+      ...raw.plan,
+      candidate: {
+        ...raw.plan.candidate,
+        requestHash: sealedRequest.requestHash,
+        authorityGenerationHash: initialGeneration.generationHash,
+        riskPolicy: policy,
+      },
+      controlTemplate: {
+        ...raw.plan.controlTemplate,
+        backtest: { ...raw.plan.controlTemplate.backtest, build: runtimeBuild },
+      },
+    }),
+  )
+  const opening = Result.getOrThrow(
+    Schema.decodeUnknownResult(ControlStudyOpeningSchema)({
+      ...raw.opening,
+      requestHash: sealedRequest.requestHash,
+      build: runtimeBuild,
+      inputs: {
+        ...raw.opening.inputs,
+        policy,
+        authority: { ...raw.opening.inputs.authority, generationHash: initialGeneration.generationHash },
+      },
+    }),
+  )
+  const runtime = { broker, requestHash: sealedRequest.requestHash, build: runtimeBuild, policy }
+  const application: ApplicationPlan = {
+    _tag: 'AutonomousService',
+    config: {
+      ...baseConfig,
+      runtimeMode: 'AutonomousService',
+      execution: {
+        brokerIdentity: broker,
+        brokerAccess: BrokerAccess.ReadOnly,
+        capitalAuthority: { _tag: CapitalAuthorityKind.None },
+      },
+      capitalActivationRequestJson: JSON.stringify(sealedRequest),
+      alpaca: {
+        provider: BrokerProvider.Alpaca,
+        environment: BrokerEnvironment.Sandbox,
+        identity: broker,
+        baseUrl: alpacaSandboxBaseUrl,
+        expectedAccountId: accountId,
+        authorityGenerationHash: initialGeneration.generationHash,
+        key: Redacted.make('alpaca-key-never-emit'),
+        secret: Redacted.make('alpaca-secret-never-emit'),
+        proxyUrl: 'http://proxy.test:3128',
+        operationTimeoutMs: 30_000,
+        retryAttempts: 0,
+        reconciliationIntervalMs: 30_000,
+      },
+    },
+    strategy: fixtureRuntime,
+    parameterHash: strategy.parameterHash,
+    strategyProtocolHash: strategy.protocolHash,
+  }
+  const generations = new Map<string, ResearchCapitalGrantGeneration>([
+    [initialGeneration.generationHash, initialGeneration],
+    [successorGeneration.generationHash, successorGeneration],
+  ])
+  let activeAuthority: AuthorityState = {
+    schemaVersion: 'bayn.paper-authority.v1',
+    generationHash: initialGeneration.generationHash,
+    maximum: Authority.Execution,
+    effective: Authority.Execution,
+    kill: KillState.Clear,
+    version: 1,
+    updatedAt: opening.inputs.observedAt,
+  }
+  const readBoundGeneration = readBoundCapitalActivationGeneration(application, sealedRequest, null, null, {
+    readAuthorityState: Effect.sync(() => activeAuthority),
+    readResearchAuthorityGeneration: (hash) => Effect.succeed(generations.get(hash)),
+  }).pipe(Effect.map((generation) => generation.generationHash))
+
+  const matched = await Effect.runPromise(verifyControlStudyOpeningPreflight(plan, runtime, { readBoundGeneration }))
+  expect(matched).toEqual({
+    brokerIdentityHash: broker.identityHash,
+    requestHash: sealedRequest.requestHash,
+    authorityGenerationHash: initialGeneration.generationHash,
+  })
+
+  // Legitimate release activates a bound successor generation before physical opening.
+  activeAuthority = { ...activeAuthority, generationHash: successorGeneration.generationHash, version: 2 }
+  const stale = await Effect.runPromise(
+    verifyControlStudyOpeningPreflight(plan, runtime, { readBoundGeneration }).pipe(Effect.result),
+  )
+  expect(Result.isFailure(stale)).toBeTrue()
+  if (Result.isFailure(stale)) {
+    expect(stale.failure).toBeInstanceOf(ControlStudyFailure)
+    if (stale.failure instanceof ControlStudyFailure) {
+      expect(stale.failure.message).toContain('Current authority differs from the frozen candidate')
+      expect(stale.failure.message).toContain(successorGeneration.generationHash)
+      expect(stale.failure.message).toContain(initialGeneration.generationHash)
+      expect(stale.failure.message).not.toContain('alpaca-key-never-emit')
+      expect(stale.failure.message).not.toContain('alpaca-secret-never-emit')
+    }
+  }
+
+  // Capture still re-checks at capture time and rejects drift before reconciliation or receipt publication.
+  const root = mkdtempSync(join(tmpdir(), 'bayn-opening-drift-capture-'))
+  try {
+    let reconciliations = 0
+    const output = join(root, 'capture')
+    const capture = captureControlStudyOpening(plan, runtime, {
+      readBoundGeneration,
+      reconcile: Effect.sync(() => {
+        reconciliations++
+        return fixture().pass
+      }),
+      now: Effect.succeed(opening.inputs.observedAt),
+    })
+    const drifted = await Effect.runPromiseExit(
+      retainControlStudyOpening(output, sha256('plan bytes'), capture).pipe(Effect.provide(NodeServices.layer)),
+    )
+    expect(drifted._tag).toBe('Failure')
+    expect(reconciliations).toBe(0)
+    expect(existsSync(join(output, 'opening.json'))).toBeFalse()
+    expect(existsSync(join(output, 'opening-receipt.json'))).toBeFalse()
+    expect(String(drifted)).toContain(successorGeneration.generationHash)
+    expect(String(drifted)).toContain(initialGeneration.generationHash)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+
+  // OBSERVE authority is rejected by readBoundCapitalActivationGeneration.
+  activeAuthority = { ...activeAuthority, maximum: Authority.Observe, effective: Authority.Observe }
+  const observe = await Effect.runPromise(
+    verifyControlStudyOpeningPreflight(plan, runtime, { readBoundGeneration }).pipe(Effect.result),
+  )
+  expect(Result.isFailure(observe)).toBeTrue()
+  expect(String(observe)).toContain('durable capital recovery requires mutation-capable authority')
+})
+
+test.each(['live account', 'other request', 'other build', 'changed policy'] as const)(
+  'preflight rejects %s before reading bound authority',
+  async (fault) => {
+    const x = fixture()
+    if (fault === 'live account') x.runtime.broker = { ...x.runtime.broker, environment: BrokerEnvironment.Live }
+    if (fault === 'other request') x.runtime.requestHash = sha256('other request')
+    if (fault === 'other build') x.runtime.build = { ...x.runtime.build, sourceRevision: 'f'.repeat(40) }
+    if (fault === 'changed policy') x.runtime.policy = { ...x.runtime.policy, maxDrawdownMicros: '1' }
+    let authorityReads = 0
+    const exit = await Effect.runPromiseExit(
+      verifyControlStudyOpeningPreflight(x.plan, x.runtime, {
+        readBoundGeneration: Effect.sync(() => {
+          authorityReads++
+          return x.opening.inputs.authority.generationHash
+        }),
+      }),
+    )
+    expect(exit._tag).toBe('Failure')
+    expect(authorityReads).toBe(0)
+  },
+)
+
 test.each(['live account', 'other request', 'other build', 'changed policy', 'other authority'] as const)(
   'capture rejects %s before native reconciliation',
   async (fault) => {
@@ -91,10 +352,11 @@ test.each(['live account', 'other request', 'other build', 'changed policy', 'ot
     if (fault === 'other build') x.runtime.build = { ...x.runtime.build, sourceRevision: 'f'.repeat(40) }
     if (fault === 'changed policy') x.runtime.policy = { ...x.runtime.policy, maxDrawdownMicros: '1' }
     let reconciliations = 0
+    const otherGeneration = sha256('other generation')
     const exit = await Effect.runPromiseExit(
       captureControlStudyOpening(x.plan, x.runtime, {
         readBoundGeneration: Effect.succeed(
-          fault === 'other authority' ? sha256('other generation') : x.opening.inputs.authority.generationHash,
+          fault === 'other authority' ? otherGeneration : x.opening.inputs.authority.generationHash,
         ),
         reconcile: Effect.sync(() => {
           reconciliations++
@@ -105,21 +367,28 @@ test.each(['live account', 'other request', 'other build', 'changed policy', 'ot
     )
     expect(exit._tag).toBe('Failure')
     expect(reconciliations).toBe(0)
+    if (fault === 'other authority') {
+      expect(String(exit)).toContain(otherGeneration)
+      expect(String(exit)).toContain(x.plan.candidate.authorityGenerationHash)
+    }
   },
 )
 
 test('capture rejects an authority change during the native pass', async () => {
   const x = fixture()
+  const rotatedGeneration = sha256('other generation')
   const changed = {
     ...x.pass,
     riskContext: {
       ...x.pass.riskContext,
-      authority: { ...x.opening.inputs.authority, generationHash: sha256('other generation') },
+      authority: { ...x.opening.inputs.authority, generationHash: rotatedGeneration },
       authorityObservedAt: x.opening.inputs.authorityObservedAt,
     },
   }
   const exit = await Effect.runPromiseExit(x.capture(Effect.succeed(changed)))
   expect(exit._tag).toBe('Failure')
+  expect(String(exit)).toContain(rotatedGeneration)
+  expect(String(exit)).toContain(x.plan.candidate.authorityGenerationHash)
 })
 
 test('failed native request-to-generation verification propagates before reconciliation', async () => {

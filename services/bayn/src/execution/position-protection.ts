@@ -1,6 +1,8 @@
 import { Result } from 'effect'
 import { getNextSnapshot, setup } from 'xstate'
 
+import type { VerifiedRatchetedProtectionGroup } from '../broker/alpaca/protection-group'
+import { JevPurpose } from '../jev/portfolio'
 import { JevExitReason, jevProtectiveStopCrossed, type JevExitTarget } from '../jev/exit'
 import { decodeIntradayQuoteRows } from '../market-data/intraday/rows'
 import { compareIntradayInstants } from '../market-data/intraday/time'
@@ -67,6 +69,12 @@ export interface PositionProtectionObservation {
     FundedEntryExitPlan['levels'],
     'stopPriceMicros' | 'stopLimitPriceMicros' | 'profitLimitPriceMicros'
   >
+  /**
+   * Optional verified atomic stop-ratchet state from `verifyRatchetedProtectionGroup`.
+   * Unset on v45 and unratcheted positions; when present, coverage verification matches the
+   * audited tightened stop leg while still proving the sealed initial stop and untouched take-profit.
+   */
+  readonly verifiedRatchet?: VerifiedRatchetedProtectionGroup
 }
 
 /**
@@ -96,7 +104,15 @@ export const armedNativeProtectionRequiresStopCancellation = (
   if (!Number.isFinite(oppositeSize) || oppositeSize <= 0) return false
   const oppositePrice = Number(short ? latest.bid_price : latest.ask_price)
   const oppositeMicros = priceNumberToMicros(oppositePrice, short ? 'bid' : 'ask', short ? 'DOWN' : 'UP')
-  return Result.isSuccess(oppositeMicros) && jevProtectiveStopCrossed(oppositeMicros.success, plan.levels)
+  const { portfolio } = target.evidence
+  return (
+    Result.isSuccess(oppositeMicros) &&
+    jevProtectiveStopCrossed(
+      oppositeMicros.success,
+      plan.levels,
+      portfolio.purpose === JevPurpose.Manage ? portfolio : undefined,
+    )
+  )
 }
 
 type ProtectionEvent =
@@ -119,13 +135,29 @@ const coverageMatches = ({
   exposure,
   method,
 }: Extract<ProtectionEvent, { readonly type: 'OBSERVE' }>): boolean => {
-  const { protection, plan, prices = plan.levels } = facts
+  const { protection, plan, prices = plan.levels, verifiedRatchet } = facts
   if (protection._tag !== 'Armed') return false
   // A native group can retain fractional inventory after a partial fill even if new orders cannot use it.
   const methodMatches =
     protection.method === 'STOP_LIMIT'
       ? method === 'STOP_LIMIT'
       : instrumentMarket(plan.levels.symbol) === MarketKind.Equity && equityClockSession(facts.observedAt) === 'regular'
+  if (verifiedRatchet !== undefined) {
+    if (
+      protection.method === 'STOP_LIMIT' ||
+      verifiedRatchet.sealedStopPriceMicros !== BigInt(prices.stopPriceMicros) ||
+      verifiedRatchet.profitLimitPriceMicros !== BigInt(prices.profitLimitPriceMicros)
+    ) {
+      return false
+    }
+    return (
+      methodMatches &&
+      protection.quantityAtoms === exposure &&
+      protection.stopPriceMicros === verifiedRatchet.activeStopPriceMicros &&
+      protection.stopLimitPriceMicros === verifiedRatchet.activeStopLimitPriceMicros &&
+      protection.profitLimitPriceMicros === verifiedRatchet.profitLimitPriceMicros
+    )
+  }
   return (
     methodMatches &&
     protection.quantityAtoms === exposure &&

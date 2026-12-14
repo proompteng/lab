@@ -154,6 +154,7 @@ export const prepareSignalStudyBatch = (input: unknown) =>
         inference?.handoff.disposition.status === 'READY' && inference.jev.status === 'RECEIVED'
           ? yield* evaluateSupportedEntryProposals({
               proposals: inference.handoff.disposition.evaluation.proposals,
+              verifiedRequest: inference.handoff.disposition.jevRequest,
               response: inference.jev.inference.response,
               protocol: observation.protocol,
             })

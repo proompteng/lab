@@ -40,13 +40,20 @@ import type {
   ThreadItem,
   ThreadItemsListParams,
   ThreadItemsListResponse,
+  ThreadReadParams,
+  ThreadReadResponse,
   ThreadResumeParams,
   ThreadResumeResponse,
+  ThreadSettingsUpdateParams,
+  ThreadSettingsUpdateResponse,
   ThreadStartParams,
   ThreadStartResponse,
   ThreadStatus,
   ThreadStatusChangedNotification,
   ThreadTokenUsageUpdatedNotification,
+  ThreadTurnsListParams,
+  ThreadTurnsListResponse,
+  ThreadTurnsListTurn,
   ToolRequestUserInputParams,
   ToolRequestUserInputResponse,
   Turn,
@@ -72,6 +79,9 @@ type JsonRpcRequestMethod =
   | 'initialize'
   | 'thread/start'
   | 'thread/resume'
+  | 'thread/read'
+  | 'thread/turns/list'
+  | 'thread/settings/update'
   | 'thread/items/list'
   | 'thread/goal/set'
   | 'thread/goal/get'
@@ -136,6 +146,53 @@ type SandboxModeInput = SandboxMode | LegacySandboxMode
 type LegacyApprovalMode = 'unlessTrusted' | 'onFailure' | 'onRequest' | 'on-failure'
 type ApprovalModeInput = AskForApproval | LegacyApprovalMode
 
+export type CodexApprovalRequestMethod =
+  | 'item/commandExecution/requestApproval'
+  | 'item/fileChange/requestApproval'
+  | 'item/permissions/requestApproval'
+  | 'item/tool/requestUserInput'
+  | 'mcpServer/elicitation/request'
+  | 'applyPatchApproval'
+  | 'execCommandApproval'
+
+export type CodexApprovalLifecycleEvent = {
+  readonly phase: 'requested' | 'resolved'
+  readonly requestId: RequestId
+  readonly method: CodexApprovalRequestMethod
+  readonly threadId?: string
+  readonly turnId?: string
+  readonly itemId?: string
+  readonly decision?: 'approved' | 'declined' | 'failed'
+}
+
+export type CodexThreadToolSummary = {
+  readonly itemId: string
+  readonly toolName: string
+  readonly kind: 'commandExecution' | 'mcpToolCall' | 'fileChange' | 'webSearch' | 'dynamicToolCall'
+  readonly status: 'in_progress' | 'completed' | 'failed' | 'declined' | 'unknown'
+  readonly exitCode?: number | null
+}
+
+export type CodexThreadRecoveryState = {
+  readonly available: boolean
+  readonly unavailableReason?: string
+  readonly threadId: string
+  readonly sessionExists: boolean
+  readonly status: ThreadStatus | null
+  readonly waitingOnApproval: boolean
+  readonly waitingOnUserInput: boolean
+  readonly latestTurn: {
+    readonly id: string
+    readonly clientTurnId: string | null
+    readonly status: Turn['status']
+    readonly itemsView: Turn['itemsView']
+    readonly hasAssistantResponse: boolean
+    readonly toolCalls: readonly CodexThreadToolSummary[]
+  } | null
+  readonly unresolvedToolCallIds: readonly string[]
+  readonly observedClientUserMessageIds: readonly string[]
+}
+
 export type CodexAppServerOptions = {
   binaryPath?: string
   cliConfigOverrides?: string[]
@@ -180,6 +237,7 @@ export type CodexAppServerOptions = {
   onPermissionsRequestApproval?: (
     params: PermissionsRequestApprovalParams,
   ) => PermissionsRequestApprovalResponse | Promise<PermissionsRequestApprovalResponse>
+  onApprovalLifecycle?: (event: CodexApprovalLifecycleEvent) => void
   onChatgptAuthTokensRefresh?: (
     params: ChatgptAuthTokensRefreshParams,
   ) => ChatgptAuthTokensRefreshResponse | Promise<ChatgptAuthTokensRefreshResponse>
@@ -201,6 +259,7 @@ export type CodexAppServerTurnOptions = {
   developerInstructions?: string | null
   personality?: ThreadStartParams['personality']
   goal?: CodexAppServerGoalOptions | null
+  clientUserMessageId?: string | null
 }
 
 export type ThreadIdleWaitOptions = {
@@ -311,6 +370,108 @@ const jsonRpcErrorToError = (error: unknown): Error => {
     return err
   }
   return new Error(String(error))
+}
+
+const isUnsupportedMethod = (error: unknown, method: JsonRpcRequestMethod) =>
+  error instanceof Error &&
+  'code' in error &&
+  (error.code === -32601 || (error.code === -32600 && error.message.includes(`unknown variant \`${method}\``)))
+
+const isThreadNotFoundError = (error: unknown): boolean =>
+  error instanceof Error && /\b(?:thread|session|rollout)\b[^.\n]*\bnot found\b|no rollout found/i.test(error.message)
+
+const isApprovalRequestMethod = (method: string): method is CodexApprovalRequestMethod =>
+  method === 'item/commandExecution/requestApproval' ||
+  method === 'item/fileChange/requestApproval' ||
+  method === 'item/permissions/requestApproval' ||
+  method === 'item/tool/requestUserInput' ||
+  method === 'mcpServer/elicitation/request' ||
+  method === 'applyPatchApproval' ||
+  method === 'execCommandApproval'
+
+const classifyApprovalDecision = (method: CodexApprovalRequestMethod, result: unknown): 'approved' | 'declined' => {
+  if (!result || typeof result !== 'object') return 'declined'
+  const record = result as Record<string, unknown>
+  if (method === 'item/permissions/requestApproval') {
+    const permissions = record.permissions
+    return permissions && typeof permissions === 'object' && Object.keys(permissions).length > 0
+      ? 'approved'
+      : 'declined'
+  }
+  if (method === 'item/tool/requestUserInput') {
+    const answers = record.answers
+    return answers && typeof answers === 'object' && Object.keys(answers).length > 0 ? 'approved' : 'declined'
+  }
+  if (method === 'mcpServer/elicitation/request') {
+    return record.action === 'accept' ? 'approved' : 'declined'
+  }
+  const decision = record.decision
+  if (decision === 'accept' || decision === 'approved' || decision === 'acceptForSession') return 'approved'
+  return 'declined'
+}
+
+const summarizeCodexThreadItemTool = (item: ThreadItem): CodexThreadToolSummary | null => {
+  switch (item.type) {
+    case 'commandExecution':
+      return {
+        itemId: item.id,
+        toolName: 'commandExecution',
+        kind: 'commandExecution',
+        status:
+          item.status === 'inProgress'
+            ? 'in_progress'
+            : item.status === 'completed'
+              ? 'completed'
+              : item.status === 'declined'
+                ? 'declined'
+                : 'failed',
+        exitCode: item.exitCode,
+      }
+    case 'fileChange':
+      return {
+        itemId: item.id,
+        toolName: 'fileChange',
+        kind: 'fileChange',
+        status:
+          item.status === 'inProgress'
+            ? 'in_progress'
+            : item.status === 'completed'
+              ? 'completed'
+              : item.status === 'declined'
+                ? 'declined'
+                : 'failed',
+      }
+    case 'mcpToolCall':
+      return {
+        itemId: item.id,
+        toolName: `${item.server}:${item.tool}`,
+        kind: 'mcpToolCall',
+        status: item.status === 'inProgress' ? 'in_progress' : item.status === 'completed' ? 'completed' : 'failed',
+      }
+    case 'dynamicToolCall':
+      return {
+        itemId: item.id,
+        toolName: item.tool,
+        kind: 'dynamicToolCall',
+        status: item.status === 'inProgress' ? 'in_progress' : item.status === 'completed' ? 'completed' : 'failed',
+      }
+    case 'collabAgentToolCall':
+      return {
+        itemId: item.id,
+        toolName: item.tool,
+        kind: 'dynamicToolCall',
+        status: item.status === 'inProgress' ? 'in_progress' : item.status === 'completed' ? 'completed' : 'failed',
+      }
+    case 'webSearch':
+      return {
+        itemId: item.id,
+        toolName: 'webSearch',
+        kind: 'webSearch',
+        status: 'completed',
+      }
+    default:
+      return null
+  }
 }
 
 const streamErrorToError = (payload: unknown): Error => {
@@ -534,6 +695,7 @@ export class CodexAppServerClient {
   private dynamicTools: DynamicToolSpec[] | null
   private onAttestationGenerate: NonNullable<CodexAppServerOptions['onAttestationGenerate']> | null
   private onPermissionsRequestApproval: NonNullable<CodexAppServerOptions['onPermissionsRequestApproval']> | null
+  private onApprovalLifecycle: NonNullable<CodexAppServerOptions['onApprovalLifecycle']> | null
   private onChatgptAuthTokensRefresh: NonNullable<CodexAppServerOptions['onChatgptAuthTokensRefresh']> | null
 
   constructor({
@@ -542,7 +704,7 @@ export class CodexAppServerClient {
     cwd,
     sandbox = 'danger-full-access',
     approval = 'never',
-    defaultModel = 'gpt-6.2-sol',
+    defaultModel = 'gpt-6.3-astra',
     defaultEffort = DEFAULT_EFFORT,
     threadConfig,
     experimentalRawEvents = false,
@@ -556,6 +718,7 @@ export class CodexAppServerClient {
     dynamicTools,
     onAttestationGenerate,
     onPermissionsRequestApproval,
+    onApprovalLifecycle,
     onChatgptAuthTokensRefresh,
     bootstrapTimeoutMs = DEFAULT_BOOTSTRAP_TIMEOUT_MS,
   }: CodexAppServerOptions = {}) {
@@ -574,6 +737,7 @@ export class CodexAppServerClient {
     this.dynamicTools = dynamicTools ? [...dynamicTools] : null
     this.onAttestationGenerate = onAttestationGenerate ?? null
     this.onPermissionsRequestApproval = onPermissionsRequestApproval ?? null
+    this.onApprovalLifecycle = onApprovalLifecycle ?? null
     this.onChatgptAuthTokensRefresh = onChatgptAuthTokensRefresh ?? null
 
     const args = ['--sandbox', this.sandbox]
@@ -689,6 +853,7 @@ export class CodexAppServerClient {
       developerInstructions,
       personality,
       goal,
+      clientUserMessageId,
     }: CodexAppServerTurnOptions = {},
   ): Promise<{ text: string; turn: Turn | null; threadId: string }> {
     const runOpts: CodexAppServerTurnOptions = {}
@@ -700,6 +865,7 @@ export class CodexAppServerClient {
     if (developerInstructions !== undefined) runOpts.developerInstructions = developerInstructions
     if (personality !== undefined) runOpts.personality = personality
     if (goal !== undefined) runOpts.goal = goal
+    if (clientUserMessageId !== undefined) runOpts.clientUserMessageId = clientUserMessageId
 
     const { stream, threadId: activeThreadId } = await this.runTurnStream(prompt, runOpts)
     let text = ''
@@ -729,6 +895,7 @@ export class CodexAppServerClient {
       developerInstructions,
       personality,
       goal,
+      clientUserMessageId,
     }: CodexAppServerTurnOptions = {},
   ): Promise<{ stream: AsyncGenerator<StreamDelta, Turn | null, void>; turnId: string; threadId: string }> {
     await this.ensureReady()
@@ -742,6 +909,7 @@ export class CodexAppServerClient {
     if (developerInstructions !== undefined) turnOptions.developerInstructions = developerInstructions
     if (personality !== undefined) turnOptions.personality = personality
     if (goal !== undefined) turnOptions.goal = goal
+    if (clientUserMessageId !== undefined) turnOptions.clientUserMessageId = clientUserMessageId
 
     let activeThreadId = turnOptions.threadId
 
@@ -795,6 +963,9 @@ export class CodexAppServerClient {
 
     const turnParams: TurnStartParams = {
       threadId: activeThreadId,
+      ...(turnOptions.clientUserMessageId !== undefined
+        ? { clientUserMessageId: turnOptions.clientUserMessageId }
+        : {}),
       input: [{ type: 'text', text: prompt, text_elements: [] }],
       cwd: turnOptions.cwd ?? this.cwd ?? null,
       approvalPolicy: this.approval,
@@ -872,6 +1043,150 @@ export class CodexAppServerClient {
       params,
     )) as ThreadGoalClearResponse
     return response.cleared
+  }
+
+  async readThread(threadId: string, options?: { includeTurns?: boolean }): Promise<ThreadReadResponse> {
+    await this.ensureReady()
+    const params: ThreadReadParams = {
+      threadId,
+      ...(options?.includeTurns !== undefined ? { includeTurns: options.includeTurns } : {}),
+    }
+    const response = await this.request<ThreadReadResponse>('thread/read', params)
+    this.threadStatuses.set(response.thread.id, response.thread.status)
+    return response
+  }
+
+  async listThreadTurns(
+    threadId: string,
+    options?: Omit<ThreadTurnsListParams, 'threadId'>,
+  ): Promise<ThreadTurnsListResponse> {
+    await this.ensureReady()
+    const params: ThreadTurnsListParams = {
+      threadId,
+      ...options,
+    }
+    return this.request<ThreadTurnsListResponse>('thread/turns/list', params)
+  }
+
+  async inspectThreadState(threadId: string, options?: { turnsLimit?: number }): Promise<CodexThreadRecoveryState> {
+    await this.ensureReady()
+    let readResp: ThreadReadResponse
+    try {
+      readResp = await this.readThread(threadId, { includeTurns: false })
+    } catch (error) {
+      if (isUnsupportedMethod(error, 'thread/read')) {
+        return {
+          available: false,
+          unavailableReason: 'thread/read_unsupported',
+          threadId,
+          sessionExists: false,
+          status: null,
+          waitingOnApproval: false,
+          waitingOnUserInput: false,
+          latestTurn: null,
+          unresolvedToolCallIds: [],
+          observedClientUserMessageIds: [],
+        }
+      }
+      if (isThreadNotFoundError(error)) {
+        return {
+          available: true,
+          threadId,
+          sessionExists: false,
+          status: { type: 'notLoaded' },
+          waitingOnApproval: false,
+          waitingOnUserInput: false,
+          latestTurn: null,
+          unresolvedToolCallIds: [],
+          observedClientUserMessageIds: [],
+        }
+      }
+      throw error
+    }
+
+    const thread = readResp.thread
+    const status = thread.status
+    const activeFlags = status.type === 'active' ? status.activeFlags : []
+    const waitingOnApproval = activeFlags.includes('waitingOnApproval')
+    const waitingOnUserInput = activeFlags.includes('waitingOnUserInput')
+
+    let turns: Array<Pick<ThreadTurnsListTurn, 'id' | 'clientTurnId' | 'status' | 'itemsView' | 'items'>> = []
+    try {
+      const page = await this.listThreadTurns(threadId, {
+        limit: options?.turnsLimit ?? 5,
+        sortDirection: 'desc',
+        itemsView: 'full',
+      })
+      turns = page.data
+    } catch (error) {
+      if (isUnsupportedMethod(error, 'thread/turns/list')) {
+        const hydrated = await this.readThread(threadId, { includeTurns: true })
+        turns = [...hydrated.thread.turns].reverse()
+      } else {
+        throw error
+      }
+    }
+
+    const latest = turns[0] ?? null
+    let latestItems: ThreadItem[] = latest ? [...latest.items] : []
+    let latestItemsView = latest?.itemsView ?? 'full'
+    if (latest && latestItemsView !== 'full') {
+      try {
+        latestItems = await this.getTurnItems(threadId, latest.id)
+        latestItemsView = 'full'
+      } catch (error) {
+        if (!isUnsupportedMethod(error, 'thread/items/list')) throw error
+      }
+    }
+
+    const observedClientUserMessageIds = new Set<string>()
+    let latestUserMessageClientId: string | null = null
+    if (latest) {
+      if (latest.clientTurnId) observedClientUserMessageIds.add(latest.clientTurnId)
+      for (const item of latestItems) {
+        if (item.type === 'userMessage' && item.clientId) {
+          observedClientUserMessageIds.add(item.clientId)
+          latestUserMessageClientId ??= item.clientId
+        }
+      }
+    }
+
+    const toolCalls: CodexThreadToolSummary[] = []
+    const unresolvedToolCallIds: string[] = []
+    let hasAssistantResponse = false
+    for (const item of latestItems) {
+      if (item.type === 'agentMessage' && item.phase !== 'commentary') {
+        hasAssistantResponse = true
+      }
+      const toolSummary = summarizeCodexThreadItemTool(item)
+      if (toolSummary) {
+        toolCalls.push(toolSummary)
+        if (toolSummary.status === 'in_progress') {
+          unresolvedToolCallIds.push(toolSummary.itemId)
+        }
+      }
+    }
+
+    return {
+      available: true,
+      threadId: thread.id,
+      sessionExists: true,
+      status,
+      waitingOnApproval,
+      waitingOnUserInput,
+      latestTurn: latest
+        ? {
+            id: latest.id,
+            clientTurnId: latest.clientTurnId ?? latestUserMessageClientId,
+            status: latest.status,
+            itemsView: latestItemsView,
+            hasAssistantResponse,
+            toolCalls,
+          }
+        : null,
+      unresolvedToolCallIds,
+      observedClientUserMessageIds: [...observedClientUserMessageIds],
+    }
   }
 
   async getTurnItems(threadId: string, turnId: string): Promise<ThreadItem[]> {
@@ -962,6 +1277,20 @@ export class CodexAppServerClient {
     })
   }
 
+  async updateThreadSettings(
+    threadId: string,
+    params: Omit<ThreadSettingsUpdateParams, 'threadId'>,
+  ): Promise<'applied' | 'unsupported'> {
+    await this.ensureReady()
+    try {
+      await this.request<ThreadSettingsUpdateResponse>('thread/settings/update', { threadId, ...params })
+      return 'applied'
+    } catch (error) {
+      if (isUnsupportedMethod(error, 'thread/settings/update')) return 'unsupported'
+      throw error
+    }
+  }
+
   async steerTurn(threadId: string, turnId: string, prompt: string): Promise<'applied' | 'unsupported' | 'inactive'> {
     await this.ensureReady()
     const params: TurnSteerParams = {
@@ -973,10 +1302,8 @@ export class CodexAppServerClient {
       await this.request<TurnSteerResponse>('turn/steer', params)
       return 'applied'
     } catch (error) {
+      if (isUnsupportedMethod(error, 'turn/steer')) return 'unsupported'
       const rpc = error as (Error & { code?: number }) | undefined
-      if (rpc?.code === -32601 || (rpc?.code === -32600 && rpc.message.includes('unknown variant `turn/steer`'))) {
-        return 'unsupported'
-      }
       if (rpc?.code === -32600 && rpc.message.startsWith('no active turn to steer')) return 'inactive'
       throw error
     }
@@ -1054,6 +1381,19 @@ export class CodexAppServerClient {
   private async handleServerRequest(message: { id: RequestId; method: string; params?: unknown }): Promise<void> {
     const { id, method, params } = message
     this.log('info', 'codex app-server request (server → client)', { id, method })
+    const approvalMethod = isApprovalRequestMethod(method) ? method : null
+    const approvalContext = approvalMethod
+      ? {
+          requestId: id,
+          method: approvalMethod,
+          ...(this.findThreadId(params) ? { threadId: this.findThreadId(params)! } : {}),
+          ...(this.findTurnId(params) ? { turnId: this.findTurnId(params)! } : {}),
+          ...(this.findItemId(params) ? { itemId: this.findItemId(params)! } : {}),
+        }
+      : null
+    if (approvalContext) {
+      this.onApprovalLifecycle?.({ phase: 'requested', ...approvalContext })
+    }
 
     try {
       // Auto-decline risky requests to avoid hangs; extend if approvals are needed later.
@@ -1116,8 +1456,22 @@ export class CodexAppServerClient {
           throw new Error(`Unsupported codex app-server request method: ${method}`)
       }
 
+      if (approvalContext) {
+        this.onApprovalLifecycle?.({
+          phase: 'resolved',
+          ...approvalContext,
+          decision: classifyApprovalDecision(approvalContext.method, result),
+        })
+      }
       this.send({ id, result })
     } catch (error) {
+      if (approvalContext) {
+        this.onApprovalLifecycle?.({
+          phase: 'resolved',
+          ...approvalContext,
+          decision: 'failed',
+        })
+      }
       const message = error instanceof Error ? error.message : String(error)
       this.log('error', 'codex app-server request handler failed', { id, method, error: message })
       this.send({ id, error: { code: -32_000, message } })
@@ -1584,6 +1938,9 @@ export class CodexAppServerClient {
         })
         break
       }
+      case 'thread/settings/updated':
+        this.log('debug', 'thread settings updated', { threadId })
+        break
       case 'thread/status/changed': {
         const params = notification.params as ThreadStatusChangedNotification
         this.threadStatuses.set(params.threadId, params.status)

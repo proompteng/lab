@@ -13,7 +13,7 @@ ALPHA50 = replace(
     primary=PRIMARY,
     labels=LABELS,
     protocol=registration,
-    registration_path=ALPHA49.registration_path.with_name("alpha50.json"),
+    registration_path=ALPHA49.registration_path.parents[1] / "alpha50" / "preregistration.json",
     runner_path=Path(__file__),
     sources=tuple(
         sorted(

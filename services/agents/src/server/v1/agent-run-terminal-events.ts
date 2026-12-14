@@ -386,7 +386,7 @@ export const ackAgentRunTerminalEventEffect = (
       [keys.outcome]: payload.outcome?.trim() || 'acked',
       [keys.message]: payload.message?.trim() || null,
       [keys.receipt]: payload.receiptRef?.trim() || null,
-      ...(payload.annotations ?? {}),
+      ...payload.annotations,
     }
     const patched = yield* kube.patchAgentRunAnnotations(ref.namespace, ref.name, annotations)
     return {

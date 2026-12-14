@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 
 import { redactInspectionText } from '../runner-redact'
+import { logicalOperationIdSchema, sha256DigestSchema } from '../server/agents-controller/workflow-checkpoint'
+import { swarmMemberCheckpointSchema, swarmWriteOutcomeSchema } from './durable'
 import { memberName, sequence, workspace, type BoardPost, type SwarmKey } from './schema'
 
 const time = z.iso.datetime()
@@ -31,9 +33,18 @@ const memberState = z.object({
       phase: z.string().optional(),
       activatedThrough: sequence,
       provider: z.string(),
+      leaseId: z.string().optional(),
+      operationId: logicalOperationIdSchema.optional(),
+      parentOperationId: logicalOperationIdSchema.optional(),
+      inputDigest: sha256DigestSchema.optional(),
+      writeOutcome: swarmWriteOutcomeSchema.optional(),
+      restateInvocationId: z.string().trim().min(1).max(256).optional(),
     })
     .optional(),
   lastRunPhase: z.string().optional(),
+  lastOperationId: logicalOperationIdSchema.optional(),
+  lastInputDigest: sha256DigestSchema.optional(),
+  checkpoint: swarmMemberCheckpointSchema.optional(),
   attempt: z.number().int().nonnegative(),
   session: z.object({ provider: z.string(), id: z.string() }).optional(),
   wait: z.object({ id: z.string(), since: sequence, mentionsOnly: z.boolean() }).optional(),
@@ -52,7 +63,7 @@ export const rosterSchema = z.object({
 })
 export type Roster = z.infer<typeof rosterSchema>
 export type Member = z.infer<typeof memberState>
-export type Actor = { name: 'human' } | { name: string; run: { name: string; uid: string } }
+export type Actor = { name: 'human'; principal?: string } | { name: string; run: { name: string; uid: string } }
 export const nowIso = () => new Date().toISOString()
 export const after = (left: string, right: string) => BigInt(left) > BigInt(right)
 
@@ -102,4 +113,21 @@ export const memberSnapshot = (member: Member) => ({
   ...(member.state === 'waiting' && member.wait ? { parkedSinceSeq: member.wait.since } : {}),
   ...(member.lastPost ? { lastPostSeq: member.lastPost.seq, lastPostAt: member.lastPost.at } : {}),
   unresolved: member.unresolved,
+})
+
+export const memberCheckpointSnapshot = (member: Member) => ({
+  name: member.name,
+  state: member.state,
+  attempt: member.attempt,
+  workspaceClaim: member.workspaceClaim,
+  ...(member.workspaceUid ? { workspaceUid: member.workspaceUid } : {}),
+  ...(member.branch ? { branch: member.branch } : {}),
+  ...(member.baseBranch ? { baseBranch: member.baseBranch } : {}),
+  ...(member.run?.operationId ? { operationId: member.run.operationId } : {}),
+  ...(member.run?.parentOperationId ? { parentOperationId: member.run.parentOperationId } : {}),
+  ...(member.run?.inputDigest ? { inputDigest: member.run.inputDigest } : {}),
+  ...(member.run?.writeOutcome ? { writeOutcome: member.run.writeOutcome } : {}),
+  ...(member.run?.restateInvocationId ? { restateInvocationId: member.run.restateInvocationId } : {}),
+  ...(member.lastOperationId ? { lastOperationId: member.lastOperationId } : {}),
+  ...(member.checkpoint ? { checkpoint: member.checkpoint } : {}),
 })

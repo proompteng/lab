@@ -24,6 +24,9 @@ export type AgentProviderOutputArtifact = {
   path?: string
   key?: string
   url?: string
+  sha256?: string
+  bytes?: number
+  verifiedReadback?: boolean
 }
 
 export type AgentProviderSpec = {
@@ -258,6 +261,9 @@ export const normalizeRunnerSpec = (spec: unknown): AgentRunnerSpec => {
     }
     const config = adapter[type === 'codex-app-server' ? 'codex' : type === 'agy-cli' ? 'agy' : 'exec']
     if (config !== undefined && !isRecord(config)) throw new Error('agent-runner spec adapter config must be an object')
+    if (type === 'agy-cli' && isRecord(config) && config.adcAuth !== undefined && typeof config.adcAuth !== 'boolean') {
+      throw new Error('agent-runner spec adapter.agy.adcAuth must be a boolean')
+    }
   }
   return {
     ...spec,

@@ -13,8 +13,8 @@ class ServingIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.revision = "a" * 40
         self.image = "sha256:" + "b" * 64
         self.model = SimpleNamespace(
-            model="nvidia/Qwen3.8-Flash-Next-NVFP4",
-            tokenizer="nvidia/Qwen3.8-Flash-Next-NVFP4",
+            model="local-inference-lab/Qwen3.8-Flash-Next-NVFP4",
+            tokenizer="local-inference-lab/Qwen3.8-Flash-Next-NVFP4",
             revision=self.revision,
             tokenizer_revision=self.revision,
             hf_config_path=None,

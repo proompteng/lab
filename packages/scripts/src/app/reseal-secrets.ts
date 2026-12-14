@@ -30,7 +30,6 @@ const capture = async (cmd: string[], stdin?: string): Promise<string> => {
   return stdout
 }
 
-const generateHex = (bytes: number): string => randomBytes(bytes).toString('hex')
 const generateBase64 = (bytes: number): string => randomBytes(bytes).toString('base64')
 
 const readSecretFromFile = (path: string): string | null => {

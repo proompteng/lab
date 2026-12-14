@@ -32,7 +32,7 @@ import {
   type EnvSource,
 } from '@proompteng/agent-contracts'
 
-import { createPostgresMemoriesStore, type MemoriesStore } from './memory-notes-store'
+import { createPostgresMemoriesStore, type MemoriesStore, type MemoryRetrievalResult } from './memory-notes-store'
 import { SteeringError } from '../steering/store'
 import { invokeSteeringMcp, steeringMcpDefinitions, type SteeringMcpActor } from './v1/steering-mcp'
 
@@ -59,8 +59,8 @@ type JsonRpcResponse = {
 }
 
 export type MemoryNotesMcpService = {
-  persist: (input: AgentsPersistMemoryNoteInput) => Effect.Effect<AgentsMemoryNoteRecord, Error>
-  retrieve: (input: AgentsRetrieveMemoryNotesInput) => Effect.Effect<AgentsMemoryNoteRecord[], Error>
+  persist: (input: AgentsPersistMemoryNoteInput, signal?: AbortSignal) => Effect.Effect<AgentsMemoryNoteRecord, Error>
+  retrieve: (input: AgentsRetrieveMemoryNotesInput, signal?: AbortSignal) => Effect.Effect<MemoryRetrievalResult, Error>
 }
 
 export type AgentRunsMcpService = {
@@ -725,14 +725,22 @@ const handleToolCallEffect = (
       const parsed = parseRetrieveMemoryNotesInput(args)
       if (!parsed.ok) return invalidParams(id, `Invalid params: ${parsed.message}`)
 
-      const recordsResult = yield* Effect.result(memories.retrieve(parsed.value))
+      const recordsResult = yield* Effect.result(memories.retrieve(parsed.value, request.signal))
       if (recordsResult._tag === 'Failure') return toolError(id, recordsResult.failure.message, { tool: toolName })
 
       return asJsonRpcResponse(
         id,
         toTextToolResult(
           JSON.stringify(
-            { ok: true, memories: recordsResult.success, mcp: { server: baseUrl.origin, tool: toolName } },
+            {
+              ok: true,
+              memories: recordsResult.success.memories,
+              status: recordsResult.success.status,
+              ...(recordsResult.success.status.state === 'degraded'
+                ? { degraded: true, message: recordsResult.success.status.message }
+                : {}),
+              mcp: { server: baseUrl.origin, tool: toolName },
+            },
             null,
             2,
           ),
@@ -948,8 +956,8 @@ const withStore = <T>(operation: (store: MemoriesStore) => Promise<T>) =>
   })
 
 export const MemoryNotesMcpLive = Layer.succeed(MemoryNotesMcp, {
-  persist: (input) => withStore((store) => store.persist(input)),
-  retrieve: (input) => withStore((store) => store.retrieve(input)),
+  persist: (input, signal) => withStore((store) => store.persist(input, signal)),
+  retrieve: (input, signal) => withStore((store) => store.retrieve(input, signal)),
 } satisfies MemoryNotesMcpService)
 
 export const AgentRunsMcpLive = Layer.succeed(AgentRunsMcp, {

@@ -37,8 +37,7 @@
     "RS256"
   ],
   "webAuthnPolicyAttestationConveyancePreference": "none",
-  "webAuthnPolicyAuthenticatorAttachment": "not specified",
-  "webAuthnPolicyRequireResidentKey": "No",
+  "webAuthnPolicyAuthenticatorAttachment": "cross-platform",
   "webAuthnPolicyResidentKey": "discouraged",
   "webAuthnPolicyUserVerificationRequirement": "discouraged",
   "webAuthnPolicyCreateTimeout": 60,
@@ -51,13 +50,12 @@
   ],
   "webAuthnPolicyPasswordlessAttestationConveyancePreference": "none",
   "webAuthnPolicyPasswordlessAuthenticatorAttachment": "not specified",
-  "webAuthnPolicyPasswordlessRequireResidentKey": "not specified",
-  "webAuthnPolicyPasswordlessResidentKey": "preferred",
+  "webAuthnPolicyPasswordlessResidentKey": "required",
   "webAuthnPolicyPasswordlessUserVerificationRequirement": "discouraged",
   "webAuthnPolicyPasswordlessCreateTimeout": 60,
   "webAuthnPolicyPasswordlessAvoidSameAuthenticatorRegister": true,
   "webAuthnPolicyPasswordlessPasskeysEnabled": true,
-  "webAuthnPolicyPasswordlessMediation": "conditional",
+  "webAuthnPolicyPasswordlessMediation": "none",
   "eventsEnabled": true,
   "eventsExpiration": 2592000,
   "adminEventsEnabled": true,
@@ -164,6 +162,17 @@
         "https://pgadmin.ide-newton.ts.net",
         "https://pgadmin.k8s.proompteng.ai"
       ],
+      "pkceRequired": false
+    },
+    {
+      "clientId": "postgres-cli",
+      "name": "PostgreSQL CLI",
+      "description": "Passwordless PostgreSQL 18 OAuth 2.0 Device Flow for psql over Tailscale",
+      "publicClient": true,
+      "deviceAuthEnabled": true,
+      "standardFlowEnabled": false,
+      "redirectUris": [],
+      "webOrigins": [],
       "pkceRequired": false
     }
   ]

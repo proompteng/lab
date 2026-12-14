@@ -20,6 +20,27 @@ import {
 
 export const alpacaHistoricalDataOrigin = 'https://data.alpaca.markets' as const
 export const alpacaHistoricalFeed = 'iex' as const
+// Alpaca historical REST began returning US equity quote sizes in shares on this New York trading date.
+export const alpacaHistoricalQuoteSharesCutoverMs = Date.parse('2025-11-03T05:00:00Z')
+export const alpacaRestArrivalNormalization = 'bayn.alpaca-rest-arrivals.v3'
+export const alpacaRestReplayReceiptVersion = 'bayn.alpaca-rest-replay-receipt.v4'
+export const LegacyQuoteLotSizesSchema = Schema.Record(
+  SymbolSchema,
+  Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 })),
+)
+export type LegacyQuoteLotSizes = typeof LegacyQuoteLotSizesSchema.Type
+
+export const matchesLegacyQuoteLotSizes = (
+  startMs: number,
+  acquiredSymbols: readonly string[],
+  lotSizes: LegacyQuoteLotSizes | undefined,
+) =>
+  startMs < alpacaHistoricalQuoteSharesCutoverMs
+    ? lotSizes !== undefined &&
+      Object.keys(lotSizes).length === acquiredSymbols.length &&
+      acquiredSymbols.every((symbol) => Object.hasOwn(lotSizes, symbol))
+    : lotSizes === undefined
+
 export const alpacaHistoricalPageLimit = 10_000 as const
 export const alpacaHistoricalRateLimitPerMinute = 180 as const
 export const alpacaHistoricalMaximumRetryAttempts = 3 as const

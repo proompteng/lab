@@ -57,7 +57,7 @@ const entryBrokerReads = (
               fractionable: true,
               marginable: true,
               shortable: shortingEnabled,
-              easy_to_borrow: shortingEnabled,
+              borrow_status: shortingEnabled ? 'easy_to_borrow' : 'hard_to_borrow',
             },
             symbol,
             observedAt,

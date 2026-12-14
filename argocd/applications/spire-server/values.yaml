@@ -191,6 +191,51 @@ spire-server:
             - k8s:container-name:ofz-api
           ttl: 2m
           fallback: false
+        agents-provider-admission:
+          enabled: true
+          spiffeIDTemplate: spiffe://{{ .TrustDomain }}/ns/agents/sa/agents-provider-admission
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-provider-admission
+              spiffe.io/spire-managed-identity: "true"
+          workloadSelectorTemplates:
+            - k8s:sa:agents-provider-admission
+            - k8s:container-name:provider-admission
+          ttl: 2m
+          fallback: false
+        agents-controllers:
+          enabled: true
+          spiffeIDTemplate: spiffe://{{ .TrustDomain }}/ns/agents/sa/agents-sa
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-controllers
+              spiffe.io/spire-managed-identity: "true"
+          workloadSelectorTemplates:
+            - k8s:sa:agents-sa
+            - k8s:container-name:agents-controllers
+          ttl: 2m
+          fallback: false
+        agents-swarm:
+          enabled: true
+          spiffeIDTemplate: spiffe://{{ .TrustDomain }}/ns/agents/sa/agents-swarm
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agents
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-swarm
+              spiffe.io/spire-managed-identity: "true"
+          workloadSelectorTemplates:
+            - k8s:sa:agents-swarm
+            - k8s:container-name:coordination
+          ttl: 2m
+          fallback: false
         tengri:
           enabled: true
           spiffeIDTemplate: spiffe://{{ .TrustDomain }}/ns/tengri/sa/tengri

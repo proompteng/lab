@@ -457,6 +457,9 @@ pub async fn evaluate(
         .as_ref()
         .ok_or_else(|| Status::unauthenticated("actor required"))?;
     let (actor_kind, subject) = actor.subject()?;
+    if action == Action::AppPublish && actor_kind != "human" {
+        return Err(Status::permission_denied("workspace owner required"));
+    }
     if kind == "workspace" && context.workspace_uid != resource.id {
         return Err(Status::permission_denied(
             "workspace context binding mismatch",
@@ -683,7 +686,12 @@ pub async fn check(
     receipt.revision = revision.clone();
     receipt.recovery_generation = state.recovery_generation;
     let receipt = database
-        .observation_audit(&receipt, &request.target, &request.stream_receipt_id)
+        .observation_audit(
+            &receipt,
+            &request.target,
+            &request.stream_receipt_id,
+            !request.skip_session_renewal,
+        )
         .await?;
     let (audit_receipt_id, audited_revision) = (receipt.id, receipt.revision);
     let finalized = evaluate(

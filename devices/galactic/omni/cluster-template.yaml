@@ -378,6 +378,14 @@ patches:
       ---
       cluster:
         allowSchedulingOnControlPlanes: true
+        apiServer:
+          extraArgs:
+            oidc-client-id: kubernetes
+            oidc-groups-claim: groups
+            oidc-groups-prefix: 'oidc:'
+            oidc-issuer-url: https://auth.proompteng.ai/realms/master
+            oidc-username-claim: preferred_username
+            oidc-username-prefix: 'oidc:'
         controlPlane: {}
         etcd:
           advertisedSubnets:

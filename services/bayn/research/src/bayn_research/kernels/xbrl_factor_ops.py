@@ -10,7 +10,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import astuple, dataclass
+from dataclasses import InitVar, astuple, dataclass
 from functools import cache
 from itertools import pairwise
 from pathlib import Path
@@ -106,14 +106,15 @@ class XbrlFact:
     accession: str
     priority: int
     value: float
+    through: InitVar[dt.date | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, through: dt.date | None) -> None:
         tags = _tags()
         if (
             self.concept not in tags
             or (self.start is None) != (self.concept in BALANCES)
             or (self.start is not None and self.start >= self.end)
-            or not self.end <= self.filed <= _cutoff()
+            or not self.end <= self.filed <= (through if through is not None else _cutoff())
             or not ACCESSION.fullmatch(self.accession)
             or not 0 <= self.priority < len(tags[self.concept])
             or not math.isfinite(self.value)
@@ -122,6 +123,10 @@ class XbrlFact:
 
 
 def parse_company_facts(payload: Mapping, cik: str) -> tuple[XbrlFact, ...]:
+    return parse_admitted_company_facts(payload, cik, through=_cutoff())
+
+
+def parse_admitted_company_facts(payload: Mapping, cik: str, *, through: dt.date) -> tuple[XbrlFact, ...]:
     """Filter on the SEC's filed date before accessing any economic field."""
     from bayn_research.models.sec_nlp_lazy_prices import FACT_FORMS, SEC_HISTORY_START
 
@@ -129,7 +134,7 @@ def parse_company_facts(payload: Mapping, cik: str) -> tuple[XbrlFact, ...]:
         raise ValueError(f"Company Facts CIK mismatch: {cik}")
     gaap = payload["facts"].get("us-gaap", {})
     facts = set()
-    cutoff = _cutoff().isoformat()
+    cutoff = through.isoformat()
     for concept, aliases in _tags().items():
         for priority, tag in enumerate(aliases):
             for row in gaap.get(tag, {}).get("units", {}).get("USD", ()):
@@ -148,6 +153,7 @@ def parse_company_facts(payload: Mapping, cik: str) -> tuple[XbrlFact, ...]:
                         row["accn"],
                         priority,
                         float(row["val"]),
+                        through=through,
                     )
                 )
     return tuple(
@@ -390,6 +396,18 @@ def align_snapshots(
     sessions = np.array([iso(day) for day in dates], dtype="datetime64[D]")
     if not len(sessions) or (np.diff(sessions).astype(int) <= 0).any() or sessions[-1] > np.datetime64(_cutoff()):
         raise ValueError("Expected an ordered development-only session calendar")
+    return align_admitted_filing_events(sessions, entities, width, evaluate, first_reported=first_reported)
+
+
+def align_admitted_filing_events(
+    sessions: np.ndarray,
+    entities: Mapping[str, Sequence[XbrlFact]],
+    width: int,
+    evaluate: Callable[[Book, dt.date], tuple[float, ...]],
+    *,
+    first_reported: bool,
+) -> np.ndarray:
+    """Align events after the calling study has admitted its session calendar."""
     books: dict[str, Book] = {cik: {tag: defaultdict(dict) for tag in _tags()} for cik in entities}
     events = defaultdict(lambda: defaultdict(list))
     for cik, facts in entities.items():

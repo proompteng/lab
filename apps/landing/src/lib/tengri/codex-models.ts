@@ -1,13 +1,30 @@
 import { z } from 'zod'
 
-export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol'
+export const DEFAULT_CODEX_MODEL = 'gpt-6.3-astra'
 
-export const codexModelIdSchema = z
+const catalogModelId = z
   .string()
   .min(1)
   .max(160)
   .regex(/^[A-Za-z0-9._:/-]+$/)
-export const codexReasoningEffortSchema = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+// A guest can still advertise retired models. Read its whole page without offering
+// those models in a new selection or accepting them in saved preferences or turns.
+export function isSelectableModel(id: string) {
+  return !/(?:^|[./:_-])luna(?:$|[./:_-])/i.test(id)
+}
+export const codexModelIdSchema = catalogModelId.refine(isSelectableModel, 'This model is no longer available')
+
+export const codexReasoningEffortSchema = z.enum([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+])
 
 export type TengriCodexReasoningEffort = z.infer<typeof codexReasoningEffortSchema>
 export type TengriCodexOptions = { model?: string; reasoningEffort?: TengriCodexReasoningEffort }
@@ -21,11 +38,12 @@ export const codexReasoningLabels = {
   xhigh: 'Extra high',
   max: 'Max',
   ultra: 'Ultra',
+  persistent: 'Persistent',
 } satisfies Record<TengriCodexReasoningEffort, string>
 
 const codexModelSchema = z
   .object({
-    model: codexModelIdSchema,
+    model: catalogModelId,
     displayName: z.string().min(1).max(256),
     description: z.string().max(4096),
     defaultReasoningEffort: codexReasoningEffortSchema,
@@ -60,13 +78,14 @@ export function defaultCodexSelection(): TengriCodexSelection {
 
 export function parseCodexModelPage(rawJson: string): TengriCodexModelPage {
   const page = codexModelPageSchema.parse(JSON.parse(rawJson))
-  return { models: page.data, nextCursor: page.nextCursor }
+  return { models: page.data.filter((entry) => isSelectableModel(entry.model)), nextCursor: page.nextCursor }
 }
 
 export function codexOptionsForSelection(
   selection: TengriCodexSelection,
   models: TengriCodexModel[],
 ): TengriCodexOptions | null {
+  if (!isSelectableModel(selection.model)) return null
   const model = models.find((model) => model.model === selection.model)
   if (!model) return null
   const effort = selection.reasoningEffort

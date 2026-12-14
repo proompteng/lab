@@ -24,6 +24,7 @@ import java.io.File
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -157,5 +158,119 @@ class ForwarderLatestMarketDataTest {
       }
       assertTrue(job.isCompleted)
       assertTrue(records.none { it.topic() == config.topics.quotes || it.topic() == config.topics.trades })
+    }
+
+  @Test
+  fun `channel publication pipelines Kafka sends before awaiting broker acks and preserves partial retries`() =
+    runBlocking {
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            respond(fixture.getValue("${request.url.encodedPath.split('/')[3]}Response").toString())
+          },
+        )
+      val metadata = mockk<RecordMetadata>()
+      val quoteLock = Any()
+      val pendingQuotes = mutableListOf<Pair<String, Callback>>()
+      val sentQuotes = mutableListOf<String>()
+      val failAaplQuote = AtomicBoolean(true)
+      val producer = mockk<KafkaProducer<String, String>>(relaxed = true)
+      every { producer.send(any<ProducerRecord<String, String>>(), any<Callback>()) } answers {
+        val record = firstArg<ProducerRecord<String, String>>()
+        val callback = secondArg<Callback>()
+        if (record.topic() == config.topics.quotes) {
+          val shouldFailAapl = failAaplQuote.get()
+          val toComplete =
+            synchronized(quoteLock) {
+              sentQuotes += record.key()
+              if (shouldFailAapl) {
+                pendingQuotes += record.key() to callback
+                // Complete both callbacks only after both symbols have been enqueued into Kafka.
+                if (pendingQuotes.size == 2) {
+                  pendingQuotes.toList().also { pendingQuotes.clear() }
+                } else {
+                  emptyList()
+                }
+              } else {
+                listOf(record.key() to callback)
+              }
+            }
+          for ((symbol, cb) in toComplete) {
+            if (shouldFailAapl && symbol == "AAPL") {
+              cb.onCompletion(null, RuntimeException("transient broker error"))
+            } else {
+              cb.onCompletion(metadata, null)
+            }
+          }
+        } else {
+          callback.onCompletion(metadata, null)
+        }
+        CompletableFuture.completedFuture(metadata)
+      }
+      val app = ForwarderApp(config, nowMs = { observedAt }, httpClient = client)
+      try {
+        withTimeout(15_000) {
+          app.pollLatestMarketData(producer)
+          assertEquals(listOf("AAPL", "AMD"), synchronized(quoteLock) { sentQuotes.toList() })
+          val afterPartialFailure = requireNotNull(app.readinessInfo().latestRestObservations)
+          assertEquals(listOf("AAPL"), afterPartialFailure.unavailableSymbols["quotes"])
+          assertTrue(afterPartialFailure.errors.containsKey("quotes"))
+          assertEquals(emptyList(), afterPartialFailure.unavailableSymbols["trades"])
+
+          failAaplQuote.set(false)
+          app.pollLatestMarketData(producer)
+          // AMD was already broker-acknowledged on pass 1 and must not be re-emitted; only AAPL retries.
+          assertEquals(listOf("AAPL", "AMD", "AAPL"), synchronized(quoteLock) { sentQuotes.toList() })
+          val afterRetry = requireNotNull(app.readinessInfo().latestRestObservations)
+          assertEquals(emptyList(), afterRetry.unavailableSymbols["quotes"])
+          assertEquals(emptyMap(), afterRetry.errors)
+        }
+      } finally {
+        app.stop()
+        client.close()
+      }
+    }
+
+  @Test
+  fun `asymmetric latest quote and trade channels publish independently to native Kafka topics`() =
+    runBlocking {
+      val splitConfig =
+        ForwarderConfig.fromEnv(
+          mapOf(
+            "ALPACA_KEY_ID" to "key",
+            "ALPACA_SECRET_KEY" to "secret",
+            "SYMBOLS" to "AAPL,AMD,SPY",
+            "ALPACA_MARKET_DATA_QUOTES_SYMBOLS" to "AAPL,SPY",
+            "ALPACA_MARKET_DATA_TRADES_SYMBOLS" to "SPY",
+            "ALPACA_LATEST_QUOTE_SYMBOLS" to "AMD",
+            "ALPACA_LATEST_TRADE_SYMBOLS" to "AAPL,AMD",
+          ),
+        )
+      val amdQuoteBody =
+        """{"quotes":{"AMD":${fixture.getValue("quotesResponse").jsonObject.getValue("quotes").jsonObject.getValue("AMD")}}}"""
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            val channel = request.url.encodedPath.split('/')[3]
+            respond(if (channel == "quotes") amdQuoteBody else fixture.getValue("tradesResponse").toString())
+          },
+        )
+      val records = ConcurrentLinkedQueue<ProducerRecord<String, String>>()
+      val app = ForwarderApp(splitConfig, nowMs = { observedAt }, httpClient = client)
+      try {
+        app.pollLatestMarketData(producer(records))
+        assertEquals(
+          listOf(splitConfig.topics.quotes to "AMD", splitConfig.topics.trades to "AAPL", splitConfig.topics.trades to "AMD"),
+          records.map { it.topic() to it.key() }.sortedWith(compareBy({ it.first }, { it.second })),
+        )
+        val coverage = requireNotNull(app.readinessInfo().latestRestObservations)
+        assertEquals(listOf("AMD"), coverage.quoteSymbols)
+        assertEquals(listOf("AAPL", "AMD"), coverage.tradeSymbols)
+        assertEquals(emptyList(), coverage.unavailableSymbols["quotes"])
+        assertEquals(emptyList(), coverage.unavailableSymbols["trades"])
+      } finally {
+        app.stop()
+        client.close()
+      }
     }
 }

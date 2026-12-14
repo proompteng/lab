@@ -174,6 +174,7 @@ identityTest(
       '0006_preview_lease_identity',
       '0007_ephemeral_oauth',
       '0008_platform_sign_in',
+      '0009_published_apps',
     ].map((name, index) => {
       const sql = readFileSync(path.join(root, 'services/tengri/migrations', name + '.sql'))
       return { version: index + 1, sql: sql.toString(), checksum: createHash('sha256').update(sql).digest() }
@@ -1486,7 +1487,7 @@ identityTest(
       return (await response.json()).url
     })
     expect(new URL(ssoUrl).searchParams.has('prompt')).toBe(false)
-    expect(new URL(ssoUrl).searchParams.get('max_age')).toBe('28800')
+    expect(new URL(ssoUrl).searchParams.get('max_age')).toBe('43200')
     await page.goto(ssoUrl)
     await page.waitForURL(base + '/')
     expect(webAuthnRequests).toHaveLength(challengesBeforeSso)
@@ -1495,7 +1496,7 @@ identityTest(
     expect(ssoIdentity?.session.id).toBe(survivingSession?.session.id)
     expect(ssoIdentity?.session.mfaAtUnixMs).toBe(survivingSession?.session.mfaAtUnixMs)
     expect(ssoIdentity?.session.expiresAtUnixMs).toBeLessThanOrEqual(
-      (survivingSession?.session.mfaAtUnixMs || BigInt(0)) + BigInt(28_800_000),
+      (survivingSession?.session.mfaAtUnixMs || BigInt(0)) + BigInt(43_200_000),
     )
     expect(await inspectCookie(replacement?.value)).toBeNull()
     replacement = ssoCookie
@@ -1526,7 +1527,7 @@ identityTest(
       response_type: 'code',
       scope: 'openid profile email',
       acr_values: '2',
-      max_age: '28800',
+      max_age: '43200',
       state,
       nonce,
       code_challenge: createHash('sha256').update(verifier).digest('base64url'),

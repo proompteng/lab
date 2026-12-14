@@ -114,11 +114,12 @@ type EventConsumerTickDependencies = {
   processPendingEvent?: typeof processEvent
 }
 
-type GithubEventConsumer = {
+export type ConsumerState = 'disabled' | 'stopped' | 'running'
+
+export type GithubEventConsumer = {
   start: () => Promise<void>
   stop: () => Promise<void>
-  tick: () => Promise<void>
-  isRunning: () => boolean
+  state: () => ConsumerState
 }
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
@@ -1298,10 +1299,7 @@ export const createGithubEventConsumer = (
         console.info('[bumba][event-consumer] stopped')
       }
     },
-    tick: async () => {
-      await queueTick()
-    },
-    isRunning: () => started,
+    state: () => (!config.enabled ? 'disabled' : started ? 'running' : 'stopped'),
   }
 }
 

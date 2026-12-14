@@ -1,6 +1,9 @@
 """Banked CUDA policy, constrained aim and differentiable next-open training for ALPHA-42."""
 
+import io
 import math
+from hashlib import sha256
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -100,16 +103,14 @@ class PolicyBank(nn.Module):
         super().__init__()
         if device.type != "cuda":
             raise ValueError("ALPHA-42 policy initialization and training require CUDA")
-        self.width = width
-        self.n_policies = len(arms) * len(seeds)
-        if feature_masks is None:
-            feature_masks = tuple(
-                (include_risk,) * len(RISK_NAMES) + (arm.tug,) * len(TUG_NAMES) + (arm.residual,) * len(RESIDUAL_NAMES)
-                for arm in arms
-            )
+        shapes = self._configure(n_macro, device, arms, include_risk, feature_masks, seeds, width)
         generators = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
 
-        def layer(fan_in: int, fan_out: int):
+        for name, shape in shapes.items():
+            if not shape:
+                setattr(self, name, nn.Parameter(torch.zeros(self.n_policies, device=device)))
+                continue
+            fan_in, fan_out = shape
             radius = 1 / math.sqrt(max(1, fan_in))
             bank = torch.stack(
                 [
@@ -117,16 +118,16 @@ class PolicyBank(nn.Module):
                     for generator in generators
                 ]
             )
-            return nn.Parameter(bank.repeat(len(arms), 1, 1))
+            setattr(self, name, nn.Parameter(bank.repeat(len(arms), 1, 1)))
 
-        self.embed = layer(len(feature_masks[0]), width)
-        self.attention = layer(width, 1)
-        # ALPHA-45 keeps its zero-width parameter; ALPHA-46 omits it from checkpoints.
-        self.regime = layer(n_macro, width) if n_macro is not None else None
-        self.gate = layer(width, width)
-        self.residual = layer(width, width)
-        self.score = layer(width, 1)
-        self.log_tau = nn.Parameter(torch.zeros(self.n_policies, device=device))
+    def _configure(self, n_macro, device, arms, include_risk, feature_masks, seeds, width):
+        self.width = width
+        self.n_policies = len(arms) * len(seeds)
+        if feature_masks is None:
+            feature_masks = tuple(
+                (include_risk,) * len(RISK_NAMES) + (arm.tug,) * len(TUG_NAMES) + (arm.residual,) * len(RESIDUAL_NAMES)
+                for arm in arms
+            )
         self.register_buffer(
             "feature_mask",
             torch.tensor(
@@ -141,6 +142,18 @@ class PolicyBank(nn.Module):
         self.register_buffer(
             "penalty", torch.tensor([arm.extra_cost_penalty for arm in arms for _ in seeds], device=device)
         )
+        # ALPHA-45 keeps its zero-width parameter; ALPHA-46 omits it from checkpoints.
+        if n_macro is None:
+            self.regime = None
+        return {
+            "embed": (len(feature_masks[0]), width),
+            "attention": (width, 1),
+            **({"regime": (n_macro, width)} if n_macro is not None else {}),
+            "gate": (width, width),
+            "residual": (width, width),
+            "score": (width, 1),
+            "log_tau": (),
+        }
 
     def tau(self):
         return (self.tau0 * self.log_tau.clamp(-1.4, 1.4).exp())[None, :, None]
@@ -164,6 +177,39 @@ class PolicyBank(nn.Module):
         return across_asset(h, self.score).squeeze(-1).transpose(0, 1).contiguous()
 
 
+class FrozenPolicyBank(PolicyBank):
+    """Read a digest-bound, macro-free PolicyBank checkpoint without constructing trainable parameters."""
+
+    def __init__(self, path: Path, digest: str, device: torch.device, *, arms: tuple[Arm, ...]):
+        nn.Module.__init__(self)
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != digest:
+            raise ValueError("frozen PolicyBank checkpoint SHA-256 mismatch")
+        shapes = self._configure(None, device, arms, True, None, SEEDS, WIDTH)
+        with np.load(io.BytesIO(raw), allow_pickle=False) as checkpoint:
+            if len(checkpoint.files) != len(shapes) or set(checkpoint.files) != shapes.keys():
+                raise ValueError("unexpected frozen PolicyBank checkpoint members")
+            for name, shape in shapes.items():
+                values = checkpoint[name]
+                if (
+                    values.shape != (self.n_policies, *shape)
+                    or values.dtype != np.float32
+                    or not np.isfinite(values).all()
+                ):
+                    raise ValueError(f"invalid frozen PolicyBank checkpoint tensor: {name}")
+                self.register_buffer(name, torch.as_tensor(values, device=device))
+        self.eval()
+
+    def train(self, mode: bool = True):
+        if mode:
+            raise ValueError("frozen PolicyBank is inference-only")
+        return super().train(mode)
+
+    @torch.no_grad()
+    def forward(self, stock, macro, available):
+        return super().forward(stock, macro, available)
+
+
 class CudaFitter:
     def __init__(
         self,
@@ -177,6 +223,8 @@ class CudaFitter:
         model: nn.Module | None = None,
         warmup=WARMUP,
     ):
+        if device.type != "cuda":
+            raise ValueError("ALPHA-42 policy training requires CUDA")
         self.cadence = cadence
         self.warmup = warmup
         self.device = device

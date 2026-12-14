@@ -415,6 +415,21 @@ test('pure-ETF ClickHouse daily summary query requires session-length-aware mini
   )
   expect(coverageFragment).toBeDefined()
   expect(coverageFragment?.sql).toContain(
-    'count() * 390 * 60 >= 200 * (toUnixTimestamp(max(ny_ts)) + 60 - toUnixTimestamp(min(ny_ts)))',
+    'count() * 390 * 60 >= ? * (toUnixTimestamp(max(ny_ts)) + 60 - toUnixTimestamp(min(ny_ts)))',
   )
+  expect(coverageFragment?.params).toContainEqual({ type: 'UInt32', value: 200 })
+  const intradayQueries = executed.filter((entry) => entry.sql.includes('FROM signal.intraday_bars_1m_v2'))
+  expect(intradayQueries).toHaveLength(2)
+  for (const entry of intradayQueries) {
+    // Pre-cutover universe_id rows share the exact provider/feed/source_topic contract and are
+    // deduplicated with universe_id = preferredUniverse priority rather than excluded.
+    expect(entry.sql).not.toContain('AND universe_id =')
+    expect(entry.sql).toContain('tuple(universe_id =')
+  }
+  const checkpointQuery = executed.find(
+    (entry) => entry.sql.includes('FROM signal.intraday_bars_1m_v2') && entry.sql.includes('ARRAY JOIN'),
+  )
+  expect(checkpointQuery?.sql).toContain('argMaxIf(close, m, m < cp)')
+  const checkpointHaving = executed.find((entry) => entry.sql.includes('countIf(m < cp) > 0 AND cp <= max(m) + 1'))
+  expect(checkpointHaving).toBeDefined()
 })

@@ -60,7 +60,7 @@ spire-agent:
       memory: 512Mi
 spiffe-csi-driver:
   image:
-    tag: "0.3.0"
+    tag: "0.4.0@sha256:c8852e1fd48421aae805847abb083abf50e709bce373476ef1bb86e6039f73a4"
   tolerations:
     - key: workload.proompteng.ai/compute-local
       operator: Equal

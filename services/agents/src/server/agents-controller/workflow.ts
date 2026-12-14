@@ -1,6 +1,15 @@
 import { asRecord, asString, readNested } from '../primitives'
 
 import { parseBooleanEnv, parseNumberEnv, parseOptionalNumber, readAgentsEnv } from './env-config'
+import {
+  logicalOperationIdSchema,
+  opaqueResultRefSchema,
+  sha256DigestSchema,
+  stepWriteOutcomeSchema,
+  workspaceUidSchema,
+  type OpaqueResultRef,
+  type StepWriteOutcome,
+} from './workflow-checkpoint'
 
 const PARAMETERS_MAX_ENTRIES = 100
 const PARAMETERS_MAX_VALUE_BYTES = 2048
@@ -120,6 +129,11 @@ export type WorkflowStepStatus = {
   jobObservedAt?: string
   nextRetryAt?: string
   loop?: WorkflowLoopStatus
+  logicalOperationId?: string
+  inputDigest?: string
+  workspaceUid?: string
+  writeOutcome?: StepWriteOutcome
+  resultRef?: OpaqueResultRef
 }
 
 export type WorkflowStatus = {
@@ -431,6 +445,11 @@ export const normalizeWorkflowStatus = (
     lastTransitionTime: asString(existing?.lastTransitionTime) ?? nowIso(),
     steps: steps.map((step) => {
       const current = byName.get(step.name) ?? {}
+      const logicalOperationId = logicalOperationIdSchema.safeParse(current.logicalOperationId).data
+      const inputDigest = sha256DigestSchema.safeParse(current.inputDigest).data
+      const workspaceUid = workspaceUidSchema.safeParse(current.workspaceUid).data
+      const writeOutcome = stepWriteOutcomeSchema.safeParse(current.writeOutcome).data
+      const resultRef = opaqueResultRefSchema.safeParse(current.resultRef).data
       return {
         name: step.name,
         phase: asString(current.phase) ?? 'Pending',
@@ -443,6 +462,11 @@ export const normalizeWorkflowStatus = (
         jobObservedAt: asString(current.jobObservedAt) ?? undefined,
         nextRetryAt: asString(current.nextRetryAt) ?? undefined,
         loop: normalizeWorkflowLoopStatus(step, current),
+        ...(logicalOperationId ? { logicalOperationId } : {}),
+        ...(inputDigest ? { inputDigest } : {}),
+        ...(workspaceUid ? { workspaceUid } : {}),
+        ...(writeOutcome ? { writeOutcome } : {}),
+        ...(resultRef ? { resultRef } : {}),
       }
     }),
   }

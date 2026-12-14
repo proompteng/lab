@@ -32,6 +32,9 @@ class LockGraph {
   readonly workspaces: Record<string, unknown>
   readonly packages: Record<string, unknown>
   readonly settings: string
+  private readonly dependenciesCache = new Map<string, Map<string, LockNode | undefined>>()
+  private readonly workspaceClosureCache = new Map<string, Set<string>>()
+  private readonly canonicalCache = new Map<string, string>()
 
   constructor(value: unknown) {
     const lock = record(value)
@@ -41,6 +44,14 @@ class LockGraph {
     this.settings = canonical(
       Object.fromEntries(Object.entries(lock).filter(([key]) => !['workspaces', 'packages'].includes(key))),
     )
+  }
+
+  canonicalValue(node: LockNode): string {
+    const cached = this.canonicalCache.get(node.id)
+    if (cached !== undefined) return cached
+    const serialized = canonical(node.value)
+    this.canonicalCache.set(node.id, serialized)
+    return serialized
   }
 
   workspace(path: string): LockNode {
@@ -67,6 +78,8 @@ class LockGraph {
   }
 
   dependencies(node: LockNode): Map<string, LockNode | undefined> {
+    const cached = this.dependenciesCache.get(node.id)
+    if (cached !== undefined) return cached
     const result = new Map<string, LockNode | undefined>()
     const fields = ['dependencies', 'optionalDependencies', 'peerDependencies']
     if (node.id.startsWith('workspace:')) fields.push('devDependencies')
@@ -78,18 +91,31 @@ class LockGraph {
         result.set(name, dependency)
       }
     }
-    return new Map([...result].sort(([a], [b]) => a.localeCompare(b)))
+    const sorted = new Map([...result].sort(([a], [b]) => a.localeCompare(b)))
+    this.dependenciesCache.set(node.id, sorted)
+    return sorted
   }
 
-  workspaceClosure(paths: string[]): Set<string> {
+  private singleWorkspaceClosure(path: string): Set<string> {
+    const cached = this.workspaceClosureCache.get(path)
+    if (cached !== undefined) return cached
     const workspaces = new Set<string>()
     const visited = new Set<string>()
-    const queue = paths.map((path) => this.workspace(path))
+    const queue = [this.workspace(path)]
     for (const node of queue) {
       if (visited.has(node.id)) continue
       visited.add(node.id)
       if (node.id.startsWith('workspace:')) workspaces.add(node.id.slice('workspace:'.length))
       for (const dependency of this.dependencies(node).values()) if (dependency) queue.push(dependency)
+    }
+    this.workspaceClosureCache.set(path, workspaces)
+    return workspaces
+  }
+
+  workspaceClosure(paths: string[]): Set<string> {
+    const workspaces = new Set<string>()
+    for (const path of paths) {
+      for (const member of this.singleWorkspaceClosure(path)) workspaces.add(member)
     }
     return workspaces
   }
@@ -100,10 +126,10 @@ const equalDependencies = (before: LockGraph, after: LockGraph, paths: string[])
   const visited = new Set<string>()
   const equal = (left: LockNode | undefined, right: LockNode | undefined): boolean => {
     if (!left || !right) return left === right
-    const pair = JSON.stringify([left.id, right.id])
+    const pair = `${left.id}\0${right.id}`
     if (visited.has(pair)) return true
     visited.add(pair)
-    if (canonical(left.value) !== canonical(right.value)) return false
+    if (left.value !== right.value && before.canonicalValue(left) !== after.canonicalValue(right)) return false
     const leftDependencies = before.dependencies(left)
     const rightDependencies = after.dependencies(right)
     return (
@@ -132,15 +158,21 @@ export const selectAffectedInputs = (
   afterValue: unknown,
 ): Record<string, boolean> => {
   const before = new LockGraph(beforeValue)
-  const after = new LockGraph(afterValue)
+  const after = beforeValue === afterValue ? before : new LockGraph(afterValue)
   return Object.fromEntries(
     Object.entries(targets).map(([name, target]) => {
       if (target.workspaces.some((path) => !(path in before.workspaces) || !(path in after.workspaces)))
         return [name, true]
-      const owned = new Set([
-        ...before.workspaceClosure(target.workspaces),
-        ...after.workspaceClosure(target.workspaces),
-      ])
+      let owned: Set<string> | undefined
+      const getOwned = () => {
+        if (owned === undefined) {
+          owned = new Set([
+            ...before.workspaceClosure(target.workspaces),
+            ...(after === before ? [] : after.workspaceClosure(target.workspaces)),
+          ])
+        }
+        return owned
+      }
       const changed = files.some((file) => {
         // Scripts CI owns the planner. Consumers can explicitly validate changes to the action they call.
         if (matchesGlob(file, 'packages/scripts/src/ci/**')) return false
@@ -149,7 +181,7 @@ export const selectAffectedInputs = (
         if (file === 'package.json') return true
         if (file.endsWith('/package.json')) {
           return (
-            owned.has(file.slice(0, -'/package.json'.length)) ||
+            getOwned().has(file.slice(0, -'/package.json'.length)) ||
             matchesPaths(
               file,
               target.paths.filter((pattern) => !pattern.endsWith('/package.json') || !pattern.includes('*')),

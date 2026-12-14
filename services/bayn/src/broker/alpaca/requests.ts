@@ -70,6 +70,12 @@ export const submitOrderUrl = (connection: BrokerConnection): URL => new URL('/v
 export const orderByIdUrl = (connection: BrokerConnection, orderId: string): URL =>
   new URL(`/v2/orders/${encodeURIComponent(orderId)}`, connection.baseUrl)
 
+export const nestedOrderByIdUrl = (connection: BrokerConnection, orderId: string): URL => {
+  const url = orderByIdUrl(connection, orderId)
+  url.searchParams.set('nested', 'true')
+  return url
+}
+
 export const cancelOrderUrl = (connection: BrokerConnection, orderId: string): URL => orderByIdUrl(connection, orderId)
 
 export const orderByClientIdUrl = (connection: BrokerConnection, clientOrderId: string): URL => {

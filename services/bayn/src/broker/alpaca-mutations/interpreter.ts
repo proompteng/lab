@@ -1,4 +1,4 @@
-import { Cause, Effect, Result, identity } from 'effect'
+import { Cause, Clock, Effect, Result, identity } from 'effect'
 import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 import type { ExecutionAuthority } from '../../execution/authority'
@@ -6,7 +6,9 @@ import type { Intent } from '../../execution/contracts'
 import { currentUtcInstant } from '../../time'
 import type { BrokerSessionShape } from '../alpaca/session'
 import { ResponseHeadersSchema, redactedHeaders, responseParseOptions } from '../alpaca/model'
+import { replaceOrder, type ReplaceStopOrderInput } from '../alpaca/client'
 import { cancelOrderUrl, submitOrderUrl } from '../alpaca/requests'
+import { withBrokerTransportDiagnostics } from '../alpaca/transport-diagnostics'
 import {
   classifyCancelResponse,
   classifySubmitResponse,
@@ -34,55 +36,119 @@ const credentials = (key: string, secret: string) => ({
   'APCA-API-SECRET-KEY': secret,
 })
 
+const elapsed = (start: bigint, end: bigint) => Math.max(0, Number(end - start) / 1_000_000)
+
+interface ObservedMutationResponse {
+  status?: number
+  requestId?: string
+  contentHash?: string
+  response?: { readonly observedAt: string; readonly monotonicAt: bigint }
+}
+
+interface MutationObservationCallbacks {
+  readonly markRequest: Effect.Effect<void>
+  readonly markResponse: typeof currentUtcInstant
+  readonly noteResponse: (fact: {
+    readonly status?: number
+    readonly requestId?: string
+    readonly contentHash?: string
+  }) => void
+}
+
 const withDeadline = <A extends { readonly evidence: MutationEvidence }, E>(
   operation: MutationOperation,
   requestHash: string,
   timeoutMs: number,
-  effect: (markRequest: Effect.Effect<void>) => Effect.Effect<A, E>,
+  effect: (callbacks: MutationObservationCallbacks) => Effect.Effect<A, E>,
 ): Effect.Effect<A, BrokerMutationError> =>
   Effect.gen(function* () {
+    const clock = yield* Clock.Clock
     const startedAt = yield* currentUtcInstant
     let requestDispatchedAt: string | null = null
+    const observed: ObservedMutationResponse = {}
     const markRequest = currentUtcInstant.pipe(
       Effect.map((at) => {
         requestDispatchedAt = at
       }),
     )
-    const result = yield* effect(markRequest).pipe(
-      Effect.timeout(`${timeoutMs} millis`),
-      Effect.mapError((cause) =>
-        cause instanceof BrokerMutationError
-          ? cause
-          : unknownOutcome({
-              operation,
-              message: Cause.isTimeoutError(cause)
-                ? `Alpaca ${operation.toLowerCase()} exceeded its ${timeoutMs}ms deadline`
-                : `Alpaca ${operation.toLowerCase()} outcome is unknown because no valid response was available`,
-              requestHash,
-              cause,
-            }),
-      ),
-      Effect.result,
-    )
-    const completedAt = yield* currentUtcInstant
-    const routing = { startedAt, requestDispatchedAt, completedAt }
-    if (Result.isFailure(result)) {
-      const error = result.failure
-      return yield* new BrokerMutationError({
-        operation: error.operation,
-        failure: error.failure,
-        outcome: error.outcome,
-        message: error.message,
-        ...(error.requestHash === undefined ? {} : { requestHash: error.requestHash }),
-        ...(error.brokerOrderId === undefined ? {} : { brokerOrderId: error.brokerOrderId }),
-        ...(error.brokerCode === undefined ? {} : { brokerCode: error.brokerCode }),
-        ...(error.denialReason === undefined ? {} : { denialReason: error.denialReason }),
-        ...(error.cause === undefined ? {} : { cause: error.cause }),
-        evidence: { ...error.evidence, observedAt: completedAt, routing },
-      })
+    const noteResponse: MutationObservationCallbacks['noteResponse'] = (fact) => {
+      if (fact.status !== undefined) observed.status = fact.status
+      if (fact.requestId !== undefined) observed.requestId = fact.requestId
+      if (fact.contentHash !== undefined) observed.contentHash = fact.contentHash
     }
-    return { ...result.success, evidence: { ...result.success.evidence, observedAt: completedAt, routing } }
-  }).pipe(withObservedStage('bayn.alpaca.mutation', { dependency: 'alpaca', operation }))
+    const markResponse = currentUtcInstant.pipe(
+      Effect.tap((observedAt) =>
+        Effect.sync(() => {
+          observed.response = { observedAt, monotonicAt: clock.monotonicTimeNanosUnsafe() }
+        }).pipe(Effect.catchCause((cause) => (Cause.hasInterrupts(cause) ? Effect.failCause(cause) : Effect.void))),
+      ),
+    )
+    return yield* Effect.gen(function* () {
+      const result = yield* effect({ markRequest, markResponse, noteResponse }).pipe(
+        Effect.timeout(`${timeoutMs} millis`),
+        Effect.mapError((cause) =>
+          cause instanceof BrokerMutationError
+            ? cause
+            : unknownOutcome({
+                operation,
+                message: Cause.isTimeoutError(cause)
+                  ? `Alpaca ${operation.toLowerCase()} exceeded its ${timeoutMs}ms deadline`
+                  : `Alpaca ${operation.toLowerCase()} outcome is unknown because no valid response was available`,
+                requestHash,
+                cause,
+              }),
+        ),
+        Effect.result,
+      )
+      const completedAt = yield* currentUtcInstant
+      const routing = { startedAt, requestDispatchedAt, completedAt }
+      if (Result.isFailure(result)) {
+        const error = result.failure
+        return yield* new BrokerMutationError({
+          operation: error.operation,
+          failure: error.failure,
+          outcome: error.outcome,
+          message: error.message,
+          ...(error.requestHash === undefined ? {} : { requestHash: error.requestHash }),
+          ...(error.brokerOrderId === undefined ? {} : { brokerOrderId: error.brokerOrderId }),
+          ...(error.brokerCode === undefined ? {} : { brokerCode: error.brokerCode }),
+          ...(error.denialReason === undefined ? {} : { denialReason: error.denialReason }),
+          ...(error.cause === undefined ? {} : { cause: error.cause }),
+          evidence: { ...error.evidence, observedAt: completedAt, routing },
+        })
+      }
+      return { ...result.success, evidence: { ...result.success.evidence, observedAt: completedAt, routing } }
+    }).pipe(
+      Effect.onExit(() =>
+        Effect.gen(function* () {
+          const attributes: Record<string, string | number> = {
+            ...(observed.status === undefined ? {} : { 'broker.status': observed.status }),
+            ...(observed.requestId === undefined ? {} : { 'broker.request_id': observed.requestId }),
+            ...(observed.contentHash === undefined ? {} : { 'broker.content_hash': observed.contentHash }),
+            ...(observed.response === undefined
+              ? {}
+              : {
+                  'broker.mutation.response_observed_at': observed.response.observedAt,
+                  'broker.mutation.after_response_ms': elapsed(
+                    observed.response.monotonicAt,
+                    clock.monotonicTimeNanosUnsafe(),
+                  ),
+                }),
+          }
+          if (Object.keys(attributes).length > 0) yield* Effect.annotateCurrentSpan(attributes)
+        }).pipe(Effect.ignoreCause),
+      ),
+    )
+  }).pipe(
+    withObservedStage('bayn.alpaca.mutation', {
+      dependency: 'alpaca',
+      operation,
+      attributes: {
+        'broker.operation': operation,
+        'broker.mutation.request_hash': requestHash,
+      },
+    }),
+  )
 
 const responseHeaders = (
   operation: MutationOperation,
@@ -178,22 +244,41 @@ export const makeMutation = (
           MutationOperation.Submit,
           prepared.requestHash,
           runtime.operationTimeoutMs,
-          (markRequest) =>
+          ({ markRequest, markResponse, noteResponse }) =>
             Effect.gen(function* () {
               yield* markRequest
-              const response = yield* client.execute(request)
-              const headers = yield* responseHeaders(MutationOperation.Submit, prepared.requestHash, response)
-              const body = yield* readSubmitBody(prepared.requestHash, response, headers)
-              const observedAt = yield* currentUtcInstant
-              return yield* Effect.fromResult(
-                classifySubmitResponse({
-                  ...prepared,
-                  status: response.status,
-                  requestId: headers['x-request-id'],
-                  body,
-                  observedAt,
+              const operation = MutationOperation.Submit
+              const response = yield* client.execute(request).pipe(
+                withBrokerTransportDiagnostics(operation),
+                withObservedStage('bayn.alpaca.mutation.headers', {
+                  dependency: 'alpaca',
+                  operation,
+                  diagnosticOnly: true,
                 }),
               )
+              noteResponse({ status: response.status })
+              const headers = yield* responseHeaders(MutationOperation.Submit, prepared.requestHash, response)
+              noteResponse({ requestId: headers['x-request-id'] })
+              const body = yield* readSubmitBody(prepared.requestHash, response, headers).pipe(
+                withObservedStage('bayn.alpaca.mutation.body', {
+                  dependency: 'alpaca',
+                  operation,
+                  diagnosticOnly: true,
+                }),
+              )
+              const observedAt = yield* markResponse
+              const classified = classifySubmitResponse({
+                ...prepared,
+                status: response.status,
+                requestId: headers['x-request-id'],
+                body,
+                observedAt,
+              })
+              const contentHash = Result.isSuccess(classified)
+                ? classified.success.evidence.contentHash
+                : classified.failure.evidence?.contentHash
+              if (contentHash !== undefined) noteResponse({ contentHash })
+              return yield* Effect.fromResult(classified)
             }).pipe(withMutation),
         )
       },
@@ -212,31 +297,54 @@ export const makeMutation = (
           MutationOperation.Cancel,
           prepared.requestHash,
           runtime.operationTimeoutMs,
-          (markRequest) =>
+          ({ markRequest, markResponse, noteResponse }) =>
             Effect.gen(function* () {
               yield* markRequest
-              const response = yield* client.execute(request)
-              const headers = yield* responseHeaders(MutationOperation.Cancel, prepared.requestHash, response)
-              const body = yield* readCancelBody(prepared.requestHash, response, headers)
-              const observedAt = yield* currentUtcInstant
-              return yield* Effect.fromResult(
-                classifyCancelResponse({
-                  ...prepared,
-                  status: response.status,
-                  requestId: headers['x-request-id'],
-                  ...(body === undefined ? {} : { body }),
-                  observedAt,
+              const operation = MutationOperation.Cancel
+              const response = yield* client.execute(request).pipe(
+                withBrokerTransportDiagnostics(operation),
+                withObservedStage('bayn.alpaca.mutation.headers', {
+                  dependency: 'alpaca',
+                  operation,
+                  diagnosticOnly: true,
                 }),
               )
+              noteResponse({ status: response.status })
+              const headers = yield* responseHeaders(MutationOperation.Cancel, prepared.requestHash, response)
+              noteResponse({ requestId: headers['x-request-id'] })
+              const body = yield* readCancelBody(prepared.requestHash, response, headers).pipe(
+                withObservedStage('bayn.alpaca.mutation.body', {
+                  dependency: 'alpaca',
+                  operation,
+                  diagnosticOnly: true,
+                }),
+              )
+              const observedAt = yield* markResponse
+              const classified = classifyCancelResponse({
+                ...prepared,
+                status: response.status,
+                requestId: headers['x-request-id'],
+                ...(body === undefined ? {} : { body }),
+                observedAt,
+              })
+              const contentHash = Result.isSuccess(classified)
+                ? classified.success.evidence.contentHash
+                : classified.failure.evidence?.contentHash
+              if (contentHash !== undefined) noteResponse({ contentHash })
+              return yield* Effect.fromResult(classified)
             }).pipe(withMutation),
         )
       },
       (effect) => effect.pipe(Effect.provideService(Headers.CurrentRedactedNames, redactedHeaders)),
     )
 
+    const replaceStopOrder = (input: ReplaceStopOrderInput) =>
+      replaceOrder(runtime.connection, client, input).pipe(withMutation)
+
     return {
       submit,
       cancel,
+      replaceStopOrder,
       orderById: session.read.orderById,
       orderByClientId: session.read.orderByClientId,
     }

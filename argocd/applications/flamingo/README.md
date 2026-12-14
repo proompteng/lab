@@ -12,7 +12,7 @@ agents. It is a normal Kubernetes Deployment, not a KubeVirt VM.
 - RuntimeClass: `nvidia`
 - Server: `vllm/vllm-openai:v0.34.0` with CUDA 13.0
 - Image digest: `sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1`
-- Model: `nvidia/Qwen3.8-Flash-Next-NVFP4`
+- Model: `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`
 - Served model name: `qwen38-flash-next-flamingo`
 - Internal URL: `http://flamingo.flamingo.svc.cluster.local/v1`
 - Tailnet URL: `http://flamingo.ide-newton.ts.net/v1`
@@ -23,9 +23,9 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 ## Current Launch Profile
 
 ```text
---model nvidia/Qwen3.8-Flash-Next-NVFP4
---revision fc694b54fb0174e0913e6adf86691ef85a4ead47
---tokenizer-revision fc694b54fb0174e0913e6adf86691ef85a4ead47
+--model local-inference-lab/Qwen3.8-Flash-Next-NVFP4
+--revision 6c01ac378d22f6652c9f392c87700496eca8e5dc
+--tokenizer-revision 6c01ac378d22f6652c9f392c87700496eca8e5dc
 --served-model-name qwen38-flash-next-flamingo
 --trust-remote-code
 --dtype bfloat16
@@ -33,6 +33,7 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --gpu-memory-utilization 0.90
 --kv-cache-dtype fp8
 --attention-config.indexer_kv_dtype fp8
+--safetensors-load-strategy eager
 --moe-backend marlin
 --engram-config '{"cpu_offload":true}'
 --max-num-seqs 8
@@ -44,6 +45,22 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --optimization-level 2
 ```
 
+Production uses `--moe-backend marlin` with vLLM's default MXFP8 linear kernel
+selection (`FlashInferCutlassMxfp8LinearKernel` / `MarlinMxfp8LinearKernel`),
+keeping `torch.compile` (`--optimization-level 2`), CUDA graph capture/replay,
+and asynchronous scheduling enabled. On December 13, 2026, the pinned
+`vllm v0.34.0` image with `--moe-backend b12x --linear-backend b12x` exited after
+`CUDA_ERROR_ILLEGAL_ADDRESS` surfaced at the asynchronous output synchronization
+boundary because `v0.34.0` lacks the B12X graph-program retention fix tracked in
+[vLLM #66277](https://github.com/vllm-project/vllm/pull/66277). Disabling CUDA
+graphs and async scheduling to keep B12X alive cut live decode throughput to
+~5 tok/s per request (~10.4 tok/s across 2 concurrent requests at 6% GPU
+utilization). Switching back to `marlin` avoids the B12X CuTe DSL graph-unload
+path while retaining the measured Phase 1a baseline (`105.5 tok/s` c=1,
+`171.81 tok/s` c=2, `11,026 tok/s` 155K prefill, `837,779` KV tokens). Only
+re-enable `b12x` after a pinned vLLM release includes `#66277` and passes both
+serving and Hindsight synthesis workloads.
+
 The production target remains full 262K server context. Bayn's GEPA editor uses this shared model; it has no separate GPU allocation. The operator authorized the full card for this migration. The 90% budget leaves headroom for CUDA and Plex. Eight active sequences do not guarantee eight simultaneous full-context requests. Validate startup, long-context inference, research latency, and actual GPU memory before tuning this profile. The historical Qwen3.6 benchmarks below do not establish Qwen3.8 Flash-Next throughput. Do not reduce context below 262K unless both vLLM KV/concurrency tuning and an SGLang validation path fail.
 
 NUMA auto-binding is intentionally disabled. The vLLM 0.23.0 rollout proved
@@ -52,24 +69,29 @@ that Turin's GPU-to-NUMA topology was not detected automatically and exited with
 automatically`. Test NUMA only with explicit `--numa-bind-nodes` values after a
 separate topology readback.
 
-NVIDIA's `Qwen3.8-Flash-Next-NVFP4` checkpoint uses `MIXED_PRECISION` ModelOpt
-quantization: NVFP4 for the 48 routed MoE expert layers, FP8 for the 51B PLE
-n-gram embedding table (offloaded to pinned host RAM via
-`--engram-config '{"cpu_offload":true}'`), and FP8 block scales for the optional
-MTP layer. `--moe-backend marlin` matches vLLM's RTX PRO 6000 (`sm_120`) recipe
-to avoid native SM120 NVFP4 grouped-GEMM corruption, while
-`--kv-cache-dtype fp8` and `--attention-config.indexer_kv_dtype fp8` keep the
+`local-inference-lab/Qwen3.8-Flash-Next-NVFP4` is a Quatrain QAD-distilled
+`MIXED_PRECISION` ModelOpt checkpoint: NVFP4 for the 48 routed MoE expert
+layers, NVFP4 for the 51B PLE n-gram embedding table (~26.8 GiB offloaded to
+pinned host RAM via `--engram-config '{"cpu_offload":true}'`), MXFP8 for GDN
+linear attention, QSA full attention, and shared experts, and W4A16 NVFP4 for
+the optional MTP layer (left disabled in production: enabling `MTP-3` on
+`vllm v0.34.0` cut KV cache from `821,564` to `514,488` tokens, measured
+`AL = 1.88` with per-position acceptance `0.500 / 0.250 / 0.125` on the
+un-distilled MTP head, and segfaulted `EngineCore` under concurrent requests).
+`--moe-backend marlin` (with default SM120 `FlashInferCutlass` / `Marlin` MXFP8
+dense linear kernels) runs NVFP4 W4A16 MoE without B12X CuTe DSL graph-program
+unloading,
+`--safetensors-load-strategy eager` avoids slow 4KB random `mmap` faults across
+Ceph RBD EXT4 shards (~2.3 GiB per shard), and
+`--kv-cache-dtype fp8` plus `--attention-config.indexer_kv_dtype fp8` keep the
 12 QSA full-attention layers compact at 262K context. An earlier rollout proved
 that `--kv-cache-dtype nvfp4` fails on this Blackwell Max-Q card with
 `requires sm100f`; do not retry NVFP4 KV unless the vLLM/image/GPU capability
 combination changes and is proven in a separate smoke.
 
-Safetensors eager loading remains a candidate, not a production default. The
-model cache is RBD-backed but appears to vLLM as local EXT4, and earlier rollout
-work showed lazy checkpoint loading can block for about 12 minutes in disk I/O
-before the HTTP server starts. The July 3, 2026 DBO/eager candidate also
-crash-looped, so isolate `--safetensors-load-strategy eager` in its own rollout
-before promoting it.
+Safetensors eager loading is the deployed checkpoint-loading strategy. The
+RBD-backed cache appears to vLLM as local EXT4; monitor shard-loading progress
+through cold starts.
 
 The active reasoning parser is `qwen3`, so reasoning text is returned through
 the OpenAI-compatible reasoning field instead of being mixed into normal
@@ -308,8 +330,8 @@ accepting the rollout. The results below remain historical Qwen3.6 evidence.
 
 ## Qwen3.8 Flash-Next hard migration
 
-The active checkpoint is `nvidia/Qwen3.8-Flash-Next-NVFP4`, pinned to
-`fc694b54fb0174e0913e6adf86691ef85a4ead47`. The only served alias is
+The active checkpoint is `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, pinned to
+`6c01ac378d22f6652c9f392c87700496eca8e5dc`. The only served alias is
 `qwen38-flash-next-flamingo`. Update every caller together. Bayn rejects new registrations
 for the retired checkpoint while retaining immutable research-receipt verification.
 
@@ -493,14 +515,14 @@ GPUs after Plex preservation; time-sliced replicas are not enough.
 
 ## References
 
-- [NVIDIA Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)
+- [local-inference-lab Qwen3.8-Flash-Next-NVFP4 (QAD)](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4)
 - [vLLM Qwen3.8-Flash-Next recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next)
 - [vLLM tool calling](https://docs.vllm.ai/en/stable/features/tool_calling/)
 - [vLLM optimization](https://docs.vllm.ai/en/stable/configuration/optimization/)
 
 ## Serving identity and availability
 
-Model and tokenizer revisions are pinned to `fc694b54fb0174e0913e6adf86691ef85a4ead47`.
+Model and tokenizer revisions are pinned to `6c01ac378d22f6652c9f392c87700496eca8e5dc`.
 The ASGI middleware emits `x-model-serving-identity` after matching the configured commit against the revision
 vLLM passes to its model loader. It also checks the configuration repository, tokenizer revision and chat-template
 source. Response bodies pass through without buffering. This metadata allows

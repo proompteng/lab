@@ -10,6 +10,7 @@ import {
   StrictNonEmptyStringSchema,
   UnsignedMicrosSchema,
   UtcInstantSchema,
+  UtcSourceTimestampSchema,
 } from '../schemas'
 import type { ReplayExecutionOutcome } from './execution-core'
 
@@ -27,13 +28,27 @@ export type ReplayQuoteProtocol = Pick<IntradaySnapshotQuery, 'feed' | 'delayCla
 }
 
 export const replayQuoteRejection = (
-  quote: ObservedMarketValue<IntradayQuote> | undefined,
+  quote:
+    | {
+        readonly availableAtMs: number
+        readonly value: {
+          readonly symbol: string
+          readonly feed: string
+          readonly delayClass: string
+          readonly marketSession: string
+          readonly eventAt: string
+          readonly bidPrice: number
+          readonly askPrice: number
+        }
+      }
+    | undefined,
   symbol: string,
   nowMs: number,
   protocol: ReplayQuoteProtocol,
 ): ReplayQuoteRejection | null => {
   if (quote === undefined) return ReplayQuoteRejection.Missing
   if (
+    !Schema.is(UtcSourceTimestampSchema)(quote.value.eventAt) ||
     quote.value.symbol !== symbol ||
     quote.value.feed !== protocol.feed ||
     quote.value.delayClass !== protocol.delayClass ||

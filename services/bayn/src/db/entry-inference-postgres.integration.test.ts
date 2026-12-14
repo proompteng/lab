@@ -2,6 +2,9 @@ import { beginRecordedJevBatch } from '../jev/batch-admission.test-support'
 import riskSymmetryAdmission from '../../migrations/0213_risk_symmetry_admission'
 import stopFloorRewardRiskAdmission from '../../migrations/0217_stop_floor_reward_risk_admission'
 import positiveNetTargetAdmission from '../../migrations/0219_positive_net_target_admission'
+import v45ProtocolCutover from '../../migrations/0240_v45_protocol_cutover'
+import v47ProtocolCutover from '../../migrations/0245_v47_protocol_cutover'
+import v46ProtocolCutover from '../../migrations/0241_v46_protocol_cutover'
 import jevBoxInference from '../../migrations/0188_jev_box_inference'
 import {
   defaultJevProtocolDocument,
@@ -10,6 +13,9 @@ import {
   retainedJevProtocolV41Document,
   retainedJevProtocolV42Document,
   retainedJevProtocolV43Document,
+  retainedJevProtocolV44Document,
+  retainedJevProtocolV45Document,
+  retainedJevProtocolV46Document,
 } from '../jev/protocol'
 import effectiveEntryAllowanceInput from '../../migrations/0184_effective_entry_allowance_input'
 import webullEntryContext from '../../migrations/0178_webull_entry_context'
@@ -17,12 +23,15 @@ import expenseSourceQueue from '../../migrations/0173_inference_expense_source_q
 import { entryProviderFixture } from '../jev/entry-inference.test-support'
 import jevOnlyInference from '../../migrations/0172_jev_only_inference'
 import datedExecutionFees from '../../migrations/0171_dated_execution_fees'
-import * as observedChartStages from '../jev/retained-observed-staged-chart-questions'
+import {
+  retainedCandidateChartStages,
+  retainedFilteredChartStages as retainedChartStages,
+  retainedObservedChartStages as observedChartStages,
+} from '../jev/retained-chart-questions'
 import { retainedIntradayExecutionModel } from '../strategy/intraday-market'
 import candidateEntryEvidence from '../../migrations/0166_candidate_entry_evidence'
 import chartStructureBeforeFunding from '../../migrations/0167_chart_structure_before_funding'
 import observedResistance from '../../migrations/0165_observed_resistance'
-import * as retainedCandidateChartStages from '../jev/retained-candidate-staged-chart-questions'
 import {
   jevProtocolSchemaForQuestionPolicy,
   RetainedJevProtocolV30Schema,
@@ -33,7 +42,6 @@ import {
   RetainedJevProtocolV35Schema,
   RetainedJevProtocolV36Schema,
 } from '../jev/protocol'
-import * as retainedChartStages from '../jev/retained-filtered-staged-chart-questions'
 import focusedEntryEvidence from '../../migrations/0164_focused_entry_evidence'
 import equityBenchmarkContext from '../../migrations/0162_equity_benchmark_context'
 import cryptoHistoryContext from '../../migrations/0161_crypto_history_context'
@@ -66,11 +74,14 @@ import { CycleStoreLive } from '../cycle/store/postgres'
 import { EntryInferenceJournal, type EntryHandoff } from '../jev/entry-inference'
 import { makeChartDispatchClaim, makeChartTerminalReceipt } from '../jev/chart-checkpoint'
 import {
+  conditionalEntryCompletionFixture as conditionalCompletionFixture,
+  decodeSequentialEvaluationRequest,
+  fundedChartInferenceFixture,
+  fundedEntryCompletionFixture as fundedCompletionFixture,
   makeFundedEvaluationRequest,
-  entryCompletionFixture as fundedCompletionFixture,
-  chartInferenceFixture as fundedChartInferenceFixture,
-  makeFundedEvaluationReceipt,
-} from '../jev/funded-entry.test-support'
+  makeSequentialEvaluationReceipt as makeConditionalEvaluationReceipt,
+  makeSequentialEvaluationReceipt as makeFundedEvaluationReceipt,
+} from '../jev/retained-sequential-entry.test-support'
 import {
   entryEvaluationRequestFixture,
   nativeChartInference,
@@ -93,14 +104,7 @@ import { JevPurpose } from '../jev/portfolio'
 import { makeNativeChartEvidence } from '../jev/chart-evidence'
 import { makeInitialChartStageRequest } from '../jev/staged-chart-questions'
 import { decodeEntryHandoff } from '../jev/entry-inference-evidence'
-import {
-  entryCompletionFixture as conditionalCompletionFixture,
-  makeConditionalEvaluationReceipt,
-} from '../jev/conditional-entry.test-support'
-import {
-  decodeConditionalEvaluationRequest,
-  retainedConditionalQuestionPolicyHash,
-} from '../jev/sequential-inference-cost-evidence'
+import { retainedConditionalQuestionPolicyHash } from '../jev/sequential-inference-cost-evidence'
 import { verifyEntryInferenceSource } from '../jev/entry-inference-input'
 import { JevResolutionStatus, makeJevResolution } from '../jev/resolution'
 import { nativeJevFixture, nativeJevInference } from '../jev/native.test-support'
@@ -164,8 +168,10 @@ const receipt = Result.getOrThrow(
     outcome: { status: JevOutcome.Completed, completion },
   }),
 )
+const { displayedBidQuantityAtoms: _depth, tradeAnchoredContext: _trade, ...legacyFunding } = request.request.funding
 const conditionalInput = {
   ...request.request,
+  funding: legacyFunding,
   numericalState: { ...request.request.numericalState, schemaVersion: 'bayn.jev-entry-state.v22' },
   schemaVersion: 'bayn.entry-inference-input.v3' as const,
   protocol: {
@@ -187,10 +193,13 @@ const conditionalMaterial = {
   requestHash: Result.getOrThrow(verifyEntryInferenceSource(conditionalInput)).requestHash,
 }
 const conditionalRequest = Result.getOrThrow(
-  decodeConditionalEvaluationRequest({
-    ...conditionalMaterial,
-    requestId: Result.getOrThrow(canonicalHashV1Result(conditionalMaterial)),
-  }),
+  decodeSequentialEvaluationRequest(
+    {
+      ...conditionalMaterial,
+      requestId: Result.getOrThrow(canonicalHashV1Result(conditionalMaterial)),
+    },
+    'bayn.entry-inference-input.v3',
+  ),
 )
 const conditionalCompletion = conditionalCompletionFixture(conditionalRequest)
 const conditionalReceipt = Result.getOrThrow(
@@ -2483,8 +2492,34 @@ integration('committed sequential provider handoff', () => {
         'positive net target migration 219 enforces OBSERVE cutover guard, admits v44 equity (5,5) and crypto (0,0), and rejects v43 claims',
       admission: positiveNetTargetAdmission,
       priorProtocol: retainedJevProtocolV43Document,
-      nextProtocol: defaultJevProtocolDocument,
+      nextProtocol: retainedJevProtocolV44Document,
       cutoverErrorPrefix: 'positive-net-target cutover requires',
+    },
+    {
+      migrationId: 240,
+      label:
+        'v45 protocol cutover migration 240 enforces OBSERVE cutover guard, admits v45 equity (5,5) and crypto (0,0), and rejects v44 claims',
+      admission: v45ProtocolCutover,
+      priorProtocol: retainedJevProtocolV44Document,
+      nextProtocol: retainedJevProtocolV45Document,
+      cutoverErrorPrefix: 'v45 protocol cutover requires',
+    },
+    {
+      migrationId: 241,
+      label:
+        'v46 protocol cutover migration 241 enforces OBSERVE cutover guard, admits v46 equity (5,5) and crypto (0,0), and rejects v45 claims',
+      admission: v46ProtocolCutover,
+      priorProtocol: retainedJevProtocolV45Document,
+      nextProtocol: retainedJevProtocolV46Document,
+      cutoverErrorPrefix: 'v46 protocol cutover requires',
+    },
+    {
+      migrationId: 244,
+      label: 'v47 admits only equity (5,5), preserves v46 receipts and rejects retired dispatch',
+      admission: v47ProtocolCutover,
+      priorProtocol: retainedJevProtocolV46Document,
+      nextProtocol: defaultJevProtocolDocument,
+      cutoverErrorPrefix: 'v47 protocol cutover requires',
     },
   ])
     test(label, async () =>
@@ -2511,10 +2546,17 @@ integration('committed sequential provider handoff', () => {
             entryEvaluationRequestFixture(request.observedAt, 'AAPL', undefined, nextProtocol),
             '2'.repeat(64),
           )
-          const nextCrypto = bindCycle(
-            entryEvaluationRequestFixture(request.observedAt, 'BTC/USD', undefined, nextProtocol),
+          const equityOnly = nextProtocol.schemaVersion === 'bayn.jev.protocol.v47'
+          const cryptoSource = bindCycle(
+            entryEvaluationRequestFixture(
+              request.observedAt,
+              'BTC/USD',
+              undefined,
+              equityOnly ? priorProtocol : nextProtocol,
+            ),
             '3'.repeat(64),
           )
+          const nextCrypto = { ...cryptoSource, request: { ...cryptoSource.request, protocol: nextProtocol } }
           const priorClaim = stagedCheckpointFixture(priorEquity).claims[0]
           if (priorClaim === undefined) throw new Error(`Expected ${priorProtocol.schemaVersion} CHART dispatch claim`)
           yield* sql`INSERT INTO simulated_execution_clocks(account_id,source_manifest_hash,observed_at)
@@ -2583,7 +2625,7 @@ integration('committed sequential provider handoff', () => {
           expect(
             yield* sql`SELECT payload::text FROM jev_staged_dispatch_claims WHERE request_id=${priorEquity.requestId}`,
           ).toEqual(priorClaimBefore)
-          for (const admitted of [nextEquity, nextCrypto])
+          for (const admitted of equityOnly ? [nextEquity] : [nextEquity, nextCrypto])
             yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
               VALUES (${admitted.requestId},${admitted.cycleId},${admitted.authorityGenerationHash},${sql.json(admitted)})`
           const wrongNextEquity = {
@@ -2609,7 +2651,7 @@ integration('committed sequential provider handoff', () => {
             },
           }
           const retiredPrior = { ...priorEquity, requestId: 'c'.repeat(64), snapshotId: '4'.repeat(64) }
-          for (const bad of [wrongNextEquity, wrongNextCrypto, retiredPrior]) {
+          for (const bad of [wrongNextEquity, wrongNextCrypto, retiredPrior, ...(equityOnly ? [nextCrypto] : [])]) {
             const rejected =
               yield* sql`INSERT INTO jev_evaluation_requests(request_id,cycle_id,authority_generation_hash,payload)
               VALUES (${bad.requestId},${bad.cycleId},${bad.authorityGenerationHash},${sql.json(bad)})`.pipe(
