@@ -4,6 +4,7 @@ import { parseDeclaredOutputArtifactsParameter, RUNNER_ARTIFACT_PARAM_KEY } from
 import { asRecord, asString, readNested } from '../primitives'
 import { parseProviderAuthorization } from '../provider-auth/contract'
 import { extractAllowedImplementationSourceProviders, extractImplementationSourceProvider } from '../primitives-policy'
+import { isWorkspaceClaimBindingPendingError } from '../durable-agent-run/workspace'
 import { type createKubernetesClient, RESOURCE_MAP } from '../kube-types'
 
 import { type Condition, upsertCondition } from './conditions'
@@ -125,6 +126,7 @@ export type WorkflowReconcilerDependencies = {
   isJobComplete: (job: Record<string, unknown>) => boolean
   isJobFailed: (job: Record<string, unknown>) => boolean
   durableExecution?: WorkflowDurableExecutionHooks
+  resolveDurableExecution?: (kube: KubeClient) => WorkflowDurableExecutionHooks | undefined
 }
 
 const LOOP_CONTROL_ANNOTATION = 'agents.proompteng.ai/loop-control'
@@ -545,13 +547,14 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
       return
     }
 
+    const resolvedDurableExecution = deps.durableExecution ?? deps.resolveDurableExecution?.(kube)
     let executionConfig: ReturnType<typeof validateWorkflowExecutionConfig>
     try {
       executionConfig = validateWorkflowExecutionConfig({
         agentRun,
         runtimeConfig,
         steps: workflowSteps,
-        durableExecution: deps.durableExecution,
+        durableExecution: resolvedDurableExecution,
       })
     } catch (error) {
       const reason = error instanceof WorkflowExecutionConfigError ? error.reason : 'InvalidExecutionConfig'
@@ -598,6 +601,20 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
+        if (isWorkspaceClaimBindingPendingError(error)) {
+          const updated = upsertCondition(conditions, {
+            type: 'Blocked',
+            status: 'True',
+            reason: 'WorkspaceBindingPending',
+            message,
+          })
+          await deps.setStatus(kube, agentRun, {
+            observedGeneration,
+            phase: 'Pending',
+            conditions: updated,
+          })
+          return Date.now() + 5_000
+        }
         const updated = upsertCondition(conditions, {
           type: 'Failed',
           status: 'True',
@@ -768,6 +785,8 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
       return { ok: false, reason, message: verified.message }
     }
 
+    let workflowRestateInvocationId = asString(parseRuntimeRef(status.runtimeRef)?.restateInvocationId) ?? undefined
+
     for (let index = 0; index < workflowSteps.length; index += 1) {
       const stepSpec = workflowSteps[index]
       const stepStatus = workflowStatus.steps[index]
@@ -794,6 +813,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             })
           : null
       const existingCheckpoint = durableHooks && stepIdentity ? await durableHooks.loadCheckpoint(stepIdentity) : null
+      if (!workflowRestateInvocationId && existingCheckpoint?.restateInvocationId) {
+        workflowRestateInvocationId = existingCheckpoint.restateInvocationId
+      }
 
       if (existingCheckpoint && durableWorkspace) {
         if (existingCheckpoint.fence.workspaceUid !== durableWorkspace.workspaceUid) {
@@ -1080,6 +1102,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
               break
             }
 
+            if (reconciled.restateInvocationId) {
+              workflowRestateInvocationId = reconciled.restateInvocationId
+            }
             if (reconciled.phase === 'Succeeded') {
               if (reconciled.resultRef) {
                 const verified = await verifyDurableResultRef(stepIdentity, reconciled.resultRef)
@@ -1317,6 +1342,15 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
                   systemPrompt: systemPromptResolution.systemPrompt,
                   systemPromptHash: systemPromptResolution.systemPromptHash,
                   systemPromptRef: systemPromptResolution.systemPromptRef,
+                  specHash: asString(status.specHash) ?? hashAgentRunImmutableSpec(agentRun),
+                  durableWorkflowStep: {
+                    workspace: durableWorkspace,
+                    identity: stepIdentity,
+                    inputDigest,
+                    fence,
+                    ...(workflowRestateInvocationId ? { restateInvocationId: workflowRestateInvocationId } : {}),
+                    ...(previousStepResultRef ? { priorResultRef: previousStepResultRef } : {}),
+                  },
                 },
               )
             } catch (error) {
@@ -1345,7 +1379,10 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
               namespace: asString(stepRuntimeRef.namespace) ?? namespace,
               uid: asString(stepRuntimeRef.uid) ?? undefined,
             }
-            restateInvocationId = asString(stepRuntimeRef.restateInvocationId) ?? undefined
+            restateInvocationId = asString(stepRuntimeRef.restateInvocationId) ?? workflowRestateInvocationId
+          }
+          if (restateInvocationId) {
+            workflowRestateInvocationId = restateInvocationId
           }
 
           await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Running', 'committed', {
@@ -2090,7 +2127,9 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
         conditions: updated,
         vcs: vcsStatus ?? undefined,
         contract: workflowContractStatus,
-        ...(options.initialSubmit ? { specHash: hashAgentRunImmutableSpec(agentRun) } : {}),
+        ...(options.initialSubmit || durableHooks
+          ? { specHash: asString(status.specHash) ?? hashAgentRunImmutableSpec(agentRun) }
+          : {}),
       })
     }
   }

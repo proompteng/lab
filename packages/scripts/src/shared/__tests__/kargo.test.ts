@@ -454,12 +454,6 @@ const expected = {
       'argocd/bootstrap/jangar',
     ],
   },
-  symphony: {
-    creationCriteria: 'external',
-    images: [],
-    apps: ['symphony', 'symphony-jangar'],
-    includePaths: ['argocd/applications/symphony', 'argocd/applications/symphony-jangar'],
-  },
   torghut: {
     creationCriteria: 'image-revision',
     images: [
@@ -1137,9 +1131,7 @@ describe('Kargo direct-push GitOps contract', () => {
       expect(serialized).not.toContain('updateTargetRevision')
 
       const imageUpdateSteps = steps.filter((step) => ['kustomize-set-image', 'yaml-update'].includes(step.uses))
-      if (contract.images.length > 0) {
-        expect(imageUpdateSteps.length).toBeGreaterThan(0)
-      }
+      expect(imageUpdateSteps.length).toBeGreaterThan(0)
       for (const step of imageUpdateSteps) expect(step.config?.path).toMatch(/^\.\/out\//)
       for (const step of steps.filter((candidate) => candidate.uses === 'kustomize-set-image')) {
         for (const image of step.config?.images ?? []) {

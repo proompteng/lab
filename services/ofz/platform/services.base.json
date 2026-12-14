@@ -74,7 +74,13 @@
     {
       "id": "e984074d-8b6d-5244-9fdb-59ff5d4a5836",
       "name": "Proompteng",
-      "resources": [],
+      "resources": [
+        {
+          "kind": "agents.provider",
+          "id": "agents/agy-ultra",
+          "name": "AGY Ultra personal provider"
+        }
+      ],
       "initial_clients": ["tengri-web", "opencode"],
       "import_platform_members": true
     }

@@ -20,7 +20,8 @@ import {
 } from '../../runner-artifacts'
 import { STEERING_AUDIENCE, STEERING_TOKEN_PATH, steeringReasoningEffortSchema } from '../../steering/schema'
 import { addSwarmRunnerFiles, projectSwarmAdapter, SWARM_BRIDGE_ENV } from '../../swarm/projection'
-import { validateSwarmLaunch } from '../../swarm/resources'
+import { validateSwarmDurableLaunch, validateSwarmLaunch } from '../../swarm/resources'
+import type { SwarmStore } from '../../swarm/store'
 import {
   SWARM_AUDIENCE,
   SWARM_BRIDGE_PATH,
@@ -48,11 +49,20 @@ import {
   ATTEMPT_GENERATION_LABEL,
   CHECKPOINT_ID,
   defaultDurableOperationId,
+  DURABLE_ATTEMPT_GENERATION_ENV,
+  DURABLE_CHECKPOINT_ID_ENV,
+  DURABLE_INPUT_DIGEST_ENV,
+  DURABLE_OPERATION_ID_ENV,
+  DURABLE_RESULT_DIGEST_ENV,
+  DURABLE_RESULT_REF_ENV,
+  DURABLE_WORKSPACE_ENV,
+  DURABLE_WORKSPACE_UID_ENV,
   durableAttemptJobSuffix,
   durableJobPolicy,
   durableJobReference,
   OPERATION_ID,
   prepareDurableJob,
+  RESTATE_EXECUTION_MODE,
   RESTATE_INVOCATION,
   RESULT_DIGEST,
   RESULT_REF,
@@ -62,6 +72,15 @@ import {
   type DurableAttemptLaunchSpec,
   type DurableResumeCheckpointBinding,
 } from '../durable-agent-run/launch'
+import {
+  WORKFLOW_ATTEMPT_GENERATION_ANNOTATION,
+  WORKFLOW_INPUT_DIGEST_ANNOTATION,
+  WORKFLOW_LOGICAL_OP_ID_ANNOTATION,
+  WORKFLOW_WORKSPACE_UID_ANNOTATION,
+  type OpaqueResultRef,
+  type WorkflowStepIdentity,
+  type WriterFence,
+} from './workflow-checkpoint'
 import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
 import type { createKubernetesClient } from '../kube-types'
 import { isGitHubCloneBaseUrl, LAB_REPOSITORY, SHARED_WORKSPACE_CACHE_MOUNT_PATH } from '../../workspace-cache'
@@ -865,6 +884,15 @@ export const AGENT_RUN_SPEC_HASH_ANNOTATION = 'agents.proompteng.ai/spec-hash'
 export const getJobAcceptanceSpecHash = (job: Record<string, unknown>) =>
   asString(readNested(job, ['metadata', 'annotations', AGENT_RUN_SPEC_HASH_ANNOTATION]))
 
+export type DurableWorkflowStepLaunchSpec = {
+  workspace: { claimName: string; workspaceUid: string }
+  identity: WorkflowStepIdentity
+  inputDigest: string
+  fence: WriterFence
+  restateInvocationId?: string
+  priorResultRef?: OpaqueResultRef
+}
+
 export type SubmitJobRunOptions = {
   nameSuffix?: string
   labels?: Record<string, string>
@@ -878,6 +906,9 @@ export type SubmitJobRunOptions = {
   specHash?: string | null
   providerAuthorizer?: AgentProviderAuthorizer
   durableAttempt?: DurableAttemptLaunchSpec
+  durableWorkflowStep?: DurableWorkflowStepLaunchSpec
+  allowSwarmDurable?: boolean
+  swarmStore?: SwarmStore
 }
 
 export const isJobOwnedByAgentRun = (job: Record<string, unknown>, agentRun: Record<string, unknown>) => {
@@ -898,9 +929,11 @@ type ExpectedExistingDurableAttempt = {
   attemptGeneration: number
   operationId: string
   inputDigest: string
+  stepInputDigest?: string
   restateInvocationId?: string
   workspaceUid?: string
   resumeCheckpoint?: DurableResumeCheckpointBinding | null
+  allowRetryWithoutCheckpoint?: boolean
 }
 
 const getExistingAgentRunJobRef = async (
@@ -935,15 +968,26 @@ const getExistingAgentRunJobRef = async (
     if (existingSpecHash && existingSpecHash !== expectedAttempt.inputDigest) {
       throw new Error(`job ${namespace}/${jobName} spec hash does not match expected durable input digest`)
     }
+    if (expectedAttempt.stepInputDigest) {
+      const existingStepDigest = asString(
+        readNested(existing, ['metadata', 'annotations', WORKFLOW_INPUT_DIGEST_ANNOTATION]),
+      )
+      if (existingStepDigest !== expectedAttempt.stepInputDigest) {
+        throw new Error(`job ${namespace}/${jobName} workflow step input digest does not match expected durable step`)
+      }
+    }
     if (expectedAttempt.attemptGeneration > 1) {
+      const missingRequiredCheckpoint =
+        !expectedAttempt.allowRetryWithoutCheckpoint &&
+        (!expectedAttempt.resumeCheckpoint ||
+          durableRef.resumeCheckpointId !== expectedAttempt.resumeCheckpoint.checkpointId ||
+          durableRef.resumeResultRef !== expectedAttempt.resumeCheckpoint.resultRef ||
+          durableRef.resumeResultDigest !== expectedAttempt.resumeCheckpoint.resultDigest)
       if (
         durableRef.attemptGeneration !== expectedAttempt.attemptGeneration ||
         durableRef.operationId !== expectedAttempt.operationId ||
         existingSpecHash !== expectedAttempt.inputDigest ||
-        !expectedAttempt.resumeCheckpoint ||
-        durableRef.resumeCheckpointId !== expectedAttempt.resumeCheckpoint.checkpointId ||
-        durableRef.resumeResultRef !== expectedAttempt.resumeCheckpoint.resultRef ||
-        durableRef.resumeResultDigest !== expectedAttempt.resumeCheckpoint.resultDigest
+        missingRequiredCheckpoint
       ) {
         throw new Error(`job ${namespace}/${jobName} durable recovery metadata does not match expected attempt`)
       }
@@ -1030,7 +1074,15 @@ export const submitJobRun = async (
   }
 
   const rawProviderSpec = asRecord(provider.spec) ?? {}
-  const swarm = await validateSwarmLaunch(kube, agentRun)
+  const initialRuntimeConfig =
+    options.runtimeConfig ?? asRecord(readNested(agentRun, ['spec', 'runtime', 'config'])) ?? {}
+  const requestsRestateSwarm =
+    initialRuntimeConfig.execution === RESTATE_EXECUTION_MODE &&
+    Boolean(readNested(agentRun, ['metadata', 'labels', SWARM_LABEL]))
+  const swarmDurable = requestsRestateSwarm
+    ? await validateSwarmDurableLaunch(kube, agentRun, options.swarmStore ? { store: options.swarmStore } : undefined)
+    : null
+  const swarm = swarmDurable ?? (await validateSwarmLaunch(kube, agentRun))
   const adapterType = resolveProviderAdapterType(rawProviderSpec)
   const providerSpec = swarm ? projectSwarmAdapter(rawProviderSpec, adapterType, swarm.config) : rawProviderSpec
   const inputFiles = Array.isArray(providerSpec.inputFiles) ? providerSpec.inputFiles : []
@@ -1273,22 +1325,34 @@ export const submitJobRun = async (
   const runName = asString(metadata.name) ?? 'agentrun'
   const runUid = asString(metadata.uid)
   const rawWorkflowSteps = readNested(agentRun, ['spec', 'workflow', 'steps'])
+  const durableWorkflowStep = options.durableWorkflowStep
   const durable = validateExecutionConfig({
     runtimeType,
     runtimeConfig,
     hasWorkflow: Array.isArray(rawWorkflowSteps) && rawWorkflowSteps.length > 0,
     isSwarm: Boolean(swarm),
     nameSuffix: options.nameSuffix,
+    allowWorkflow: Boolean(durableWorkflowStep),
+    allowSwarm: Boolean(options.allowSwarmDurable && swarmDurable),
   })
   const acceptanceSpecHash = asString(options.specHash) ?? hashAgentRunImmutableSpec(agentRun)
-  const durableAttemptGeneration = durable ? (options.durableAttempt?.attemptGeneration ?? 1) : 1
+  const durableAttemptGeneration = durable
+    ? (durableWorkflowStep?.fence.attemptGeneration ??
+      swarmDurable?.fence.attemptGeneration ??
+      options.durableAttempt?.attemptGeneration ??
+      1)
+    : 1
   if (durable && !runUid) {
     throw new Error('Restate execution requires a configured ingress and an assigned AgentRun UID')
   }
-  if (durable && durableAttemptGeneration === 1 && !process.env.AGENTS_RESTATE_INGRESS_URL?.trim()) {
+  const reusableRestateInvocationId =
+    durableWorkflowStep?.restateInvocationId ??
+    swarmDurable?.restateInvocationId ??
+    options.durableAttempt?.restateInvocationId
+  if (durable && !reusableRestateInvocationId && !process.env.AGENTS_RESTATE_INGRESS_URL?.trim()) {
     throw new Error('Restate execution requires a configured ingress and an assigned AgentRun UID')
   }
-  if (durable && durableAttemptGeneration > 1) {
+  if (durable && !durableWorkflowStep && !swarmDurable && durableAttemptGeneration > 1) {
     if (!options.durableAttempt?.restateInvocationId) {
       throw new Error('Durable recovery attempt requires the existing Restate invocationId')
     }
@@ -1296,33 +1360,69 @@ export const submitJobRun = async (
       throw new Error('Durable recovery attempt input digest conflicts with AgentRun immutable specHash')
     }
   }
-  const durableAttemptSpec: DurableAttemptLaunchSpec | undefined =
-    durable && runUid
-      ? {
-          attemptGeneration: durableAttemptGeneration,
-          operationId: options.durableAttempt?.operationId ?? defaultDurableOperationId(runUid),
-          inputDigest: acceptanceSpecHash,
-          ...(options.durableAttempt?.restateInvocationId
-            ? { restateInvocationId: options.durableAttempt.restateInvocationId }
-            : {}),
-          ...(options.durableAttempt?.resumeCheckpoint
-            ? { resumeCheckpoint: options.durableAttempt.resumeCheckpoint }
-            : {}),
-        }
-      : undefined
-  const expectedExistingAttempt: ExpectedExistingDurableAttempt | undefined = durableAttemptSpec
+  const workflowResumeCheckpoint: DurableResumeCheckpointBinding | undefined = durableWorkflowStep?.priorResultRef
     ? {
-        attemptGeneration: durableAttemptSpec.attemptGeneration,
-        operationId: durableAttemptSpec.operationId,
-        inputDigest: acceptanceSpecHash,
-        restateInvocationId: durableAttemptSpec.restateInvocationId,
-        workspaceUid: asString(readNested(agentRun, ['status', 'runtimeRef', 'workspaceUid'])) ?? undefined,
-        resumeCheckpoint: durableAttemptSpec.resumeCheckpoint,
+        checkpointId: durableWorkflowStep.priorResultRef.scope.logicalOperationId,
+        resultRef: durableWorkflowStep.priorResultRef.artifactKey,
+        resultDigest: durableWorkflowStep.priorResultRef.sha256,
       }
     : undefined
-  const jobName = durable
-    ? makeName(runName, durableAttemptJobSuffix(durableAttemptGeneration))
-    : makeName(runName, options.nameSuffix ?? 'job')
+  const durableAttemptSpec: DurableAttemptLaunchSpec | undefined =
+    durable && runUid && !swarmDurable
+      ? durableWorkflowStep
+        ? {
+            attemptGeneration: durableWorkflowStep.fence.attemptGeneration,
+            operationId: durableWorkflowStep.identity.logicalOperationId,
+            inputDigest: durableWorkflowStep.inputDigest,
+            ...(durableWorkflowStep.restateInvocationId
+              ? { restateInvocationId: durableWorkflowStep.restateInvocationId }
+              : {}),
+            ...(workflowResumeCheckpoint ? { resumeCheckpoint: workflowResumeCheckpoint } : {}),
+            allowRetryWithoutCheckpoint: true,
+          }
+        : {
+            attemptGeneration: durableAttemptGeneration,
+            operationId: options.durableAttempt?.operationId ?? defaultDurableOperationId(runUid),
+            inputDigest: acceptanceSpecHash,
+            ...(options.durableAttempt?.restateInvocationId
+              ? { restateInvocationId: options.durableAttempt.restateInvocationId }
+              : {}),
+            ...(options.durableAttempt?.resumeCheckpoint
+              ? { resumeCheckpoint: options.durableAttempt.resumeCheckpoint }
+              : {}),
+          }
+      : undefined
+  const expectedExistingAttempt: ExpectedExistingDurableAttempt | undefined =
+    durable && runUid
+      ? swarmDurable
+        ? {
+            attemptGeneration: swarmDurable.fence.attemptGeneration,
+            operationId: swarmDurable.identity.logicalOperationId,
+            inputDigest: acceptanceSpecHash,
+            restateInvocationId: swarmDurable.restateInvocationId,
+            workspaceUid: swarmDurable.workspace.workspaceUid,
+            allowRetryWithoutCheckpoint: true,
+          }
+        : durableAttemptSpec
+          ? {
+              attemptGeneration: durableAttemptSpec.attemptGeneration,
+              operationId: durableAttemptSpec.operationId,
+              inputDigest: acceptanceSpecHash,
+              ...(durableWorkflowStep ? { stepInputDigest: durableWorkflowStep.inputDigest } : {}),
+              restateInvocationId: durableAttemptSpec.restateInvocationId,
+              workspaceUid:
+                durableWorkflowStep?.workspace.workspaceUid ??
+                asString(readNested(agentRun, ['status', 'runtimeRef', 'workspaceUid'])) ??
+                undefined,
+              resumeCheckpoint: durableAttemptSpec.resumeCheckpoint,
+              allowRetryWithoutCheckpoint: durableAttemptSpec.allowRetryWithoutCheckpoint,
+            }
+          : undefined
+      : undefined
+  const jobName =
+    durable && !durableWorkflowStep && !swarmDurable
+      ? makeName(runName, durableAttemptJobSuffix(durableAttemptGeneration))
+      : makeName(runName, options.nameSuffix ?? 'job')
   const existingJobRef = await getExistingAgentRunJobRef(
     kube,
     jobName,
@@ -1729,7 +1829,26 @@ export const submitJobRun = async (
       { name: 'AGENTS_SWARM_WORKSPACE', value: SWARM_WORKSPACE_PATH },
       ...(adapterType === 'exec' ? [{ name: 'AGENTS_SWARM_SESSION_PATH', value: SWARM_SESSION_PATH }] : []),
       ...(swarm.config.model ? [{ name: 'AGENTS_SWARM_MODEL', value: swarm.config.model }] : []),
+      ...(durable && swarmDurable
+        ? [
+            { name: DURABLE_WORKSPACE_ENV, value: SWARM_WORKSPACE_PATH },
+            { name: DURABLE_WORKSPACE_UID_ENV, value: swarmDurable.fence.workspaceUid },
+            { name: DURABLE_ATTEMPT_GENERATION_ENV, value: String(swarmDurable.fence.attemptGeneration) },
+            { name: DURABLE_OPERATION_ID_ENV, value: swarmDurable.identity.logicalOperationId },
+            { name: DURABLE_INPUT_DIGEST_ENV, value: swarmDurable.inputDigest },
+            ...(swarmDurable.checkpoint?.resultRef
+              ? [
+                  { name: DURABLE_CHECKPOINT_ID_ENV, value: swarmDurable.checkpoint.operationId },
+                  { name: DURABLE_RESULT_REF_ENV, value: swarmDurable.checkpoint.resultRef.artifactKey },
+                  { name: DURABLE_RESULT_DIGEST_ENV, value: swarmDurable.checkpoint.resultRef.sha256 },
+                ]
+              : []),
+          ]
+        : []),
     )
+    if (durable && swarmDurable && env.some((entry) => entry.name.startsWith('AGENTS_DURABLE_'))) {
+      throw new Error('The durable checkout mount and environment are reserved')
+    }
     const managedNames = new Set([...SWARM_BRIDGE_ENV, ...swarmEnv.map((entry) => entry.name)])
     for (let i = env.length - 1; i >= 0; i--) {
       if (managedNames.has(env[i]!.name) || env[i]!.name.startsWith('AGENTS_SWARM_')) env.splice(i, 1)
@@ -1850,9 +1969,34 @@ export const submitJobRun = async (
   ]
 
   const mounts = [...volumeMounts, ...configVolumeMounts]
-  const workspace = durable
-    ? await prepareDurableJob(kube, agentRun, { mounts, volumes, env: containerEnv }, durableAttemptSpec)
-    : null
+  const workspace =
+    durable && !swarmDurable
+      ? await prepareDurableJob(kube, agentRun, { mounts, volumes, env: containerEnv }, durableAttemptSpec)
+      : null
+  if (durableWorkflowStep && workspace && workspace.uid !== durableWorkflowStep.workspace.workspaceUid) {
+    throw new Error('Durable workflow workspace UID drifted from pinned workflow checkpoint workspace')
+  }
+  const durableWorkspaceMetadata = workspace
+    ? {
+        uid: workspace.uid,
+        attemptGeneration: workspace.fence.attemptGeneration,
+        operationId: workspace.operationId,
+        resumeCheckpoint: workspace.resumeCheckpoint,
+      }
+    : durable && swarmDurable
+      ? {
+          uid: swarmDurable.workspace.workspaceUid,
+          attemptGeneration: swarmDurable.fence.attemptGeneration,
+          operationId: swarmDurable.identity.logicalOperationId,
+          resumeCheckpoint: swarmDurable.checkpoint?.resultRef
+            ? {
+                checkpointId: swarmDurable.checkpoint.operationId,
+                resultRef: swarmDurable.checkpoint.resultRef.artifactKey,
+                resultDigest: swarmDurable.checkpoint.resultRef.sha256,
+              }
+            : undefined,
+        }
+      : null
 
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
@@ -1903,15 +2047,11 @@ export const submitJobRun = async (
     jobPodSpec.schedulerName = schedulerName
   }
 
-  const invocation = workspace
-    ? durableAttemptGeneration > 1
-      ? durableAttemptSpec!.restateInvocationId!
-      : await sendExecution(agentRun)
-    : null
-  const jobLabels = workspace
+  const invocation = durableWorkspaceMetadata ? (reusableRestateInvocationId ?? (await sendExecution(agentRun))) : null
+  const jobLabels = durableWorkspaceMetadata
     ? {
         ...mergedLabels,
-        [ATTEMPT_GENERATION_LABEL]: String(workspace.fence.attemptGeneration),
+        [ATTEMPT_GENERATION_LABEL]: String(durableWorkspaceMetadata.attemptGeneration),
       }
     : mergedLabels
   const jobResource = {
@@ -1924,17 +2064,25 @@ export const submitJobRun = async (
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
         ...(providerAuthReceiptId ? { [PROVIDER_AUTH_RECEIPT_ANNOTATION]: providerAuthReceiptId } : {}),
-        ...(workspace && invocation
+        ...(durableWorkspaceMetadata && invocation
           ? {
-              [WORKSPACE_UID]: workspace.uid,
+              [WORKSPACE_UID]: durableWorkspaceMetadata.uid,
               [RESTATE_INVOCATION]: invocation,
-              [ATTEMPT_GENERATION]: String(workspace.fence.attemptGeneration),
-              [OPERATION_ID]: workspace.operationId,
-              ...(workspace.resumeCheckpoint
+              [ATTEMPT_GENERATION]: String(durableWorkspaceMetadata.attemptGeneration),
+              [OPERATION_ID]: durableWorkspaceMetadata.operationId,
+              ...(durableWorkspaceMetadata.resumeCheckpoint
                 ? {
-                    [CHECKPOINT_ID]: workspace.resumeCheckpoint.checkpointId,
-                    [RESULT_REF]: workspace.resumeCheckpoint.resultRef,
-                    [RESULT_DIGEST]: workspace.resumeCheckpoint.resultDigest,
+                    [CHECKPOINT_ID]: durableWorkspaceMetadata.resumeCheckpoint.checkpointId,
+                    [RESULT_REF]: durableWorkspaceMetadata.resumeCheckpoint.resultRef,
+                    [RESULT_DIGEST]: durableWorkspaceMetadata.resumeCheckpoint.resultDigest,
+                  }
+                : {}),
+              ...(durableWorkflowStep
+                ? {
+                    [WORKFLOW_LOGICAL_OP_ID_ANNOTATION]: durableWorkflowStep.identity.logicalOperationId,
+                    [WORKFLOW_INPUT_DIGEST_ANNOTATION]: durableWorkflowStep.inputDigest,
+                    [WORKFLOW_ATTEMPT_GENERATION_ANNOTATION]: String(durableWorkflowStep.fence.attemptGeneration),
+                    [WORKFLOW_WORKSPACE_UID_ANNOTATION]: durableWorkflowStep.workspace.workspaceUid,
                   }
                 : {}),
             }

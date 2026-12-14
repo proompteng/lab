@@ -58,8 +58,9 @@ reconciliation, and Swarm operations.
 - **RPC surface (`proto/proompteng/authz/v1/platform.proto`):**
   - `AuthorizeAgentProvider` (7 fail-closed stages below)
   - `RevokeAgentProviderGrant` (cascading revocation of grants and descendant leases/receipts)
-  - `PutPrincipalBinding` (fresh-MFA `platform.administration` management of verified external principal -> Ofz human
-    bindings; rejects reserved control-plane service accounts)
+  - `ListPrincipalBindings` / `PutPrincipalBinding` (`platform.administration` inspection and fresh-MFA management of
+    verified external principal -> Ofz human bindings via `https://admin.proompteng.ai` `/api/platform/principal-bindings`;
+    rejects reserved control-plane service accounts)
 
 ## End-to-End Decision Path
 
@@ -127,8 +128,13 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
      immediately reserving the `agents-swarm` and `agents-provider-admission` control-plane service accounts and Pods.
    - Existing `agy-ultra` standalone entitlements, `codex`, and `anypi` continue uninterrupted with zero risk of lock-out.
 2. **Stage 1 — Principal Binding & SpiceDB Grants (Gated on Platform Admin Fresh-MFA Approval):**
-   - Execute reviewed `PutPrincipalBinding` calls (`issuer_namespace: "kubernetes"`, approved `principal` -> `human_id`)
-     and SpiceDB `agents_provider:agents/agy-ultra` tuples (`user`, `delegator`, `interactive_user`, `administrator`).
+   - In `https://admin.proompteng.ai/workspaces/e984074d-8b6d-5244-9fdb-59ff5d4a5836/people` (**External principal
+     bindings**), bind the approved owner's Kubernetes principal (`issuer_namespace: "kubernetes"`, e.g. `oidc:greg`) to
+     their admitted Ofz human identity with fresh MFA (`PutPrincipalBinding` via `/api/platform/principal-bindings`).
+   - In `https://admin.proompteng.ai/workspaces/e984074d-8b6d-5244-9fdb-59ff5d4a5836/resources` (**Resource access**),
+     select the approved owner and **AGY Ultra personal provider** (`agents.provider` / `agents/agy-ultra`), and grant
+     only the owner relations (`user`, `delegator`, and optionally `interactive_user` / `administrator`) with fresh MFA
+     (`WritePolicyRelationships`). Never grant to "All workspace members" or any shared control-plane service account.
    - Audit-verify `ofz.audit` receipts, confirm zero bindings exist for `agents-sa`, `agents-swarm`, or
      `agents-provider-admission`, and run non-mutating `AuthorizeAgentProvider(dry_run: true)` / webhook checks.
 3. **Stage 2 — Zero-Window Admission Cutover (Active after Stage 1 MFA Approval):**
