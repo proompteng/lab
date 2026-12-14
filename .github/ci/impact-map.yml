@@ -340,15 +340,6 @@ targets:
       - docs/runbooks/rook-ceph-client-ops-performance.md
       - docs/nix-enabled-app-build-performance-rollout-plan.md
 
-  symphony:
-    kind: delegated
-    workflow: symphony-ci
-    paths:
-      - patches/effect@4.1.4.patch
-      - services/symphony/**
-      - packages/scripts/src/symphony/**
-      - argocd/applications/symphony/**
-
   synthesis:
     kind: delegated
     workflow: synthesis-ci

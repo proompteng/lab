@@ -9,7 +9,7 @@ import { type Condition, upsertCondition } from './conditions'
 import { referencedImplementation } from './implementation-contract'
 import { parseStringList } from './env-config'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
-import type { verifyJobConfigMaps } from './job-runtime'
+import { makeName, type verifyJobConfigMaps } from './job-runtime'
 import { resolveMemory } from './namespace-state'
 import {
   extractProviderSecretEnvNames,
@@ -44,6 +44,30 @@ import {
   type WorkflowStepStatus,
   type WorkflowStepSpec,
 } from './workflow'
+import {
+  assertMatchingInputDigest,
+  assertWriterFence,
+  buildWorkflowStepIdentity,
+  buildWorkflowStepJobLabels,
+  cancelWorkflowExecution,
+  computeWorkflowStepInputDigest,
+  deriveWorkflowStepOperationId,
+  extractOpaqueResultRefFromRunner,
+  validateOpaqueResultRef,
+  validateWorkflowExecutionConfig,
+  verifyOpaqueResultBody,
+  WORKFLOW_ATTEMPT_LABEL,
+  WORKFLOW_LOGICAL_OP_ID_LABEL,
+  WorkflowExecutionConfigError,
+  WorkflowInputDigestConflictError,
+  workspaceUidSchema,
+  WriterFenceError,
+  type OpaqueResultRef,
+  type WorkflowDurableExecutionHooks,
+  type WorkflowStepCheckpoint,
+  type WorkflowStepIdentity,
+  type WriterFence,
+} from './workflow-checkpoint'
 import { logAgentsControllerInfo, logAgentsControllerWarn } from './operational-logging'
 
 type KubeClient = ReturnType<typeof createKubernetesClient>
@@ -58,7 +82,7 @@ export type CompletedWorkflowRunner = {
   jobFinishedAt: string | null
 }
 
-type WorkflowReconcilerDependencies = {
+export type WorkflowReconcilerDependencies = {
   resolveRunnerServiceAccount: (
     runtimeConfig: Record<string, unknown>,
     provider?: Record<string, unknown> | null,
@@ -99,6 +123,7 @@ type WorkflowReconcilerDependencies = {
   verifyJobConfigMaps: typeof verifyJobConfigMaps
   isJobComplete: (job: Record<string, unknown>) => boolean
   isJobFailed: (job: Record<string, unknown>) => boolean
+  durableExecution?: WorkflowDurableExecutionHooks
 }
 
 const LOOP_CONTROL_ANNOTATION = 'agents.proompteng.ai/loop-control'
@@ -503,6 +528,77 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
       return
     }
 
+    let executionConfig: ReturnType<typeof validateWorkflowExecutionConfig>
+    try {
+      executionConfig = validateWorkflowExecutionConfig({
+        agentRun,
+        runtimeConfig,
+        steps: workflowSteps,
+        durableExecution: deps.durableExecution,
+      })
+    } catch (error) {
+      const reason = error instanceof WorkflowExecutionConfigError ? error.reason : 'InvalidExecutionConfig'
+      const message = error instanceof Error ? error.message : String(error)
+      const updated = upsertCondition(conditions, {
+        type: 'InvalidSpec',
+        status: 'True',
+        reason,
+        message,
+      })
+      logInvalidSpec(reason, message)
+      await deps.setStatus(kube, agentRun, {
+        observedGeneration,
+        phase: 'Failed',
+        finishedAt: deps.nowIso(),
+        conditions: updated,
+      })
+      return
+    }
+
+    const durableHooks = executionConfig.mode === 'restate' ? executionConfig.hooks : null
+    const agentRunUid = asString(metadata.uid) ?? ''
+    if (durableHooks && metadata.deletionTimestamp) {
+      await cancelWorkflowExecution({
+        agentRun,
+        namespace,
+        reason: 'AgentRunDeleting',
+        durableExecution: durableHooks,
+      })
+      return
+    }
+
+    let durableWorkspace: { claimName: string; workspaceUid: string } | null = null
+    if (durableHooks) {
+      try {
+        const bound = await durableHooks.ensureWorkspace({
+          agentRun,
+          namespace,
+          agentRunUid,
+        })
+        durableWorkspace = {
+          claimName: bound.claimName,
+          workspaceUid: workspaceUidSchema.parse(bound.workspaceUid),
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const updated = upsertCondition(conditions, {
+          type: 'Failed',
+          status: 'True',
+          reason: 'WorkflowWorkspaceUnavailable',
+          message,
+        })
+        await deps.setStatus(kube, agentRun, {
+          observedGeneration,
+          phase: 'Failed',
+          reason: 'WorkflowWorkspaceUnavailable',
+          message,
+          finishedAt: deps.nowIso(),
+          conditions: updated,
+        })
+        return
+      }
+    }
+
     const dependencies = await loadWorkflowDependencies(kube, agentRun, namespace, memories, runtimeConfig)
     if (!dependencies.ok) {
       const updated = upsertCondition(conditions, {
@@ -587,15 +683,146 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     let workflowFailure: { reason: string; message: string } | null = null
     let workflowRunning = false
     const now = Date.now()
-    const completedJobs: Array<{ job: Record<string, unknown>; namespace: string }> = []
+    const completedJobs: Array<{
+      job: Record<string, unknown>
+      namespace: string
+      observedRunner?: RunnerTerminalStatus | null
+    }> = []
+    let previousStepResultRef: OpaqueResultRef | undefined
+
+    const agentName = asString(readNested(dependencies.agent, ['metadata', 'name'])) ?? ''
+    const providerName = asString(readNested(dependencies.provider, ['metadata', 'name'])) ?? ''
+
+    const saveDurableCheckpoint = async (
+      identity: WorkflowStepIdentity,
+      inputDigest: string,
+      fence: WriterFence,
+      phase: WorkflowStepCheckpoint['phase'],
+      writeOutcome: WorkflowStepCheckpoint['writeOutcome'],
+      extra: {
+        jobRef?: { name: string; namespace: string; uid?: string }
+        restateInvocationId?: string
+        resultRef?: OpaqueResultRef
+      } = {},
+    ) => {
+      if (!durableHooks) return
+      await durableHooks.saveCheckpoint({
+        identity,
+        inputDigest,
+        fence,
+        phase,
+        writeOutcome,
+        ...(extra.jobRef ? { jobRef: extra.jobRef } : {}),
+        ...(extra.restateInvocationId ? { restateInvocationId: extra.restateInvocationId } : {}),
+        ...(extra.resultRef ? { resultRef: extra.resultRef } : {}),
+        updatedAt: deps.nowIso(),
+      })
+    }
+
+    const verifyDurableResultRef = async (
+      identity: WorkflowStepIdentity,
+      ref: OpaqueResultRef,
+    ): Promise<{ ok: true; ref: OpaqueResultRef } | { ok: false; reason: string; message: string }> => {
+      const scope = {
+        namespace: identity.namespace,
+        agentRunName: identity.agentRunName,
+        agentRunUid: identity.agentRunUid,
+        logicalOperationId: identity.logicalOperationId,
+      }
+      if (!durableHooks?.readResultBody) {
+        try {
+          return { ok: true, ref: validateOpaqueResultRef(ref, scope) }
+        } catch (error) {
+          return {
+            ok: false,
+            reason: 'WorkflowCheckpointAccessDenied',
+            message: error instanceof Error ? error.message : String(error),
+          }
+        }
+      }
+      const verified = await verifyOpaqueResultBody(ref, scope, { readResultBody: durableHooks.readResultBody })
+      if (verified.ok) return { ok: true, ref: verified.ref }
+      const reason =
+        verified.reason === 'missing_body'
+          ? 'WorkflowCheckpointBodyMissing'
+          : verified.reason === 'digest_mismatch'
+            ? 'WorkflowCheckpointBodyCorrupted'
+            : 'WorkflowCheckpointAccessDenied'
+      return { ok: false, reason, message: verified.message }
+    }
 
     for (let index = 0; index < workflowSteps.length; index += 1) {
       const stepSpec = workflowSteps[index]
       const stepStatus = workflowStatus.steps[index]
       const loopSpec = stepSpec.loop
       const loopStatus = loopSpec ? ensureWorkflowLoopStatus(stepStatus, loopSpec) : null
-      if (stepStatus.phase === 'Succeeded') {
+      const iterationIndex = loopStatus
+        ? Math.max(1, loopStatus.currentIteration || loopStatus.completedIterations + 1)
+        : 0
+      const logicalOperationId = deriveWorkflowStepOperationId({
+        stepIndex: index + 1,
+        stepName: stepSpec.name,
+        iteration: iterationIndex,
+      })
+      const stepIdentity =
+        durableHooks && durableWorkspace
+          ? buildWorkflowStepIdentity({
+              namespace,
+              agentRunName: runName,
+              agentRunUid,
+              stepIndex: index + 1,
+              stepName: stepSpec.name,
+              iteration: iterationIndex,
+              logicalOperationId,
+            })
+          : null
+      const existingCheckpoint = durableHooks && stepIdentity ? await durableHooks.loadCheckpoint(stepIdentity) : null
+
+      if (existingCheckpoint && durableWorkspace) {
+        if (existingCheckpoint.fence.workspaceUid !== durableWorkspace.workspaceUid) {
+          const message = `workflow step ${stepSpec.name} checkpoint workspace UID ${existingCheckpoint.fence.workspaceUid} conflicts with bound workspace ${durableWorkspace.workspaceUid}`
+          setWorkflowStepPhase(stepStatus, 'Failed', message)
+          stepStatus.finishedAt = deps.nowIso()
+          workflowFailure = { reason: 'WorkflowWorkspaceConflict', message }
+          break
+        }
+      }
+
+      if (stepStatus.phase === 'Succeeded' || existingCheckpoint?.phase === 'Succeeded') {
+        const resultRef = existingCheckpoint?.resultRef ?? stepStatus.resultRef
+        if (durableHooks && stepIdentity && resultRef) {
+          const verified = await verifyDurableResultRef(stepIdentity, resultRef)
+          if (!verified.ok) {
+            setWorkflowStepPhase(stepStatus, 'Failed', verified.message)
+            stepStatus.finishedAt = deps.nowIso()
+            workflowFailure = {
+              reason: verified.reason,
+              message: `workflow step ${stepSpec.name}: ${verified.message}`,
+            }
+            break
+          }
+          previousStepResultRef = verified.ref
+        } else {
+          previousStepResultRef = resultRef
+        }
+        if (stepStatus.phase !== 'Succeeded' && existingCheckpoint?.phase === 'Succeeded') {
+          setWorkflowStepPhase(stepStatus, 'Succeeded')
+          stepStatus.attempt = Math.max(stepStatus.attempt, existingCheckpoint.fence.attemptGeneration)
+          stepStatus.logicalOperationId = logicalOperationId
+          stepStatus.inputDigest = existingCheckpoint.inputDigest
+          stepStatus.workspaceUid = existingCheckpoint.fence.workspaceUid
+          stepStatus.writeOutcome = 'committed'
+          if (existingCheckpoint.jobRef) stepStatus.jobRef = existingCheckpoint.jobRef
+          if (existingCheckpoint.resultRef) stepStatus.resultRef = existingCheckpoint.resultRef
+        }
         continue
+      }
+      if (existingCheckpoint?.phase === 'Cancelled') {
+        const message = `workflow step ${stepSpec.name} was cancelled`
+        setWorkflowStepPhase(stepStatus, 'Failed', message)
+        stepStatus.finishedAt = deps.nowIso()
+        workflowFailure = { reason: 'WorkflowStepCancelled', message }
+        break
       }
       const maxAttempts = stepSpec.retries + 1
 
@@ -618,15 +845,19 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
         runtimeRefUpdate = buildRuntimeRef('workflow', asString(stepStatus.jobRef?.name) ?? '', namespace, {
           runName,
           stepName: stepSpec.name,
+          ...(durableWorkspace ? { workspaceUid: durableWorkspace.workspaceUid } : {}),
         })
         break
       }
 
       if (stepStatus.phase === 'Pending' || stepStatus.phase === 'Retrying') {
-        const attempt = stepStatus.attempt + 1
-        const iterationIndex = loopStatus
-          ? Math.max(1, loopStatus.currentIteration || loopStatus.completedIterations + 1)
-          : 0
+        const resumeInFlightAttempt =
+          durableHooks &&
+          existingCheckpoint &&
+          (existingCheckpoint.writeOutcome === 'dispatched' || existingCheckpoint.writeOutcome === 'unknown_outcome')
+        const attempt = resumeInFlightAttempt
+          ? existingCheckpoint.fence.attemptGeneration
+          : Math.max(stepStatus.attempt, existingCheckpoint?.fence.attemptGeneration ?? 0) + 1
         if (loopStatus) {
           loopStatus.currentIteration = iterationIndex
         }
@@ -758,11 +989,386 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
         const jobSuffix = loopStatus
           ? `step-${index + 1}-iter-${iterationIndex}-attempt-${attempt}`
           : `step-${index + 1}-attempt-${attempt}`
-        const stepLabels = {
-          'agents.proompteng.ai/step': deps.normalizeLabelValue(stepSpec.name),
-          'agents.proompteng.ai/step-index': String(index + 1),
-          ...(loopStatus ? { 'agents.proompteng.ai/step-iteration': String(iterationIndex) } : {}),
+        const stepLabels = durableHooks
+          ? buildWorkflowStepJobLabels({
+              stepNameLabel: deps.normalizeLabelValue(stepSpec.name),
+              stepIndex: index + 1,
+              iteration: iterationIndex,
+              logicalOperationId,
+              attempt,
+            })
+          : {
+              'agents.proompteng.ai/step': deps.normalizeLabelValue(stepSpec.name),
+              'agents.proompteng.ai/step-index': String(index + 1),
+              ...(loopStatus ? { 'agents.proompteng.ai/step-iteration': String(iterationIndex) } : {}),
+            }
+
+        if (durableHooks && stepIdentity && durableWorkspace) {
+          const inputDigest = computeWorkflowStepInputDigest({
+            identity: stepIdentity,
+            agentName,
+            providerName,
+            workloadImage,
+            implementation,
+            parameters: stepParameters,
+            workload: stepWorkload,
+            systemPromptHash: systemPromptResolution.systemPromptHash,
+            vcs: stepVcs.context ?? null,
+            loop: loopSpec,
+            priorResultRef: previousStepResultRef ?? null,
+          })
+          try {
+            if (existingCheckpoint) {
+              assertMatchingInputDigest(logicalOperationId, existingCheckpoint.inputDigest, inputDigest)
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            setWorkflowStepPhase(stepStatus, 'Failed', message)
+            stepStatus.finishedAt = deps.nowIso()
+            workflowFailure = {
+              reason:
+                error instanceof WorkflowInputDigestConflictError
+                  ? 'WorkflowStepInputConflict'
+                  : 'WorkflowStepConflict',
+              message,
+            }
+            break
+          }
+
+          const fence: WriterFence = {
+            workspaceUid: durableWorkspace.workspaceUid,
+            attemptGeneration: attempt,
+          }
+          const expectedJobName = makeName(runName, jobSuffix)
+          const reconciled = await durableHooks.reconcileStepWrite({
+            identity: stepIdentity,
+            expectedJobName,
+            expectedInputDigest: inputDigest,
+            expectedFence: fence,
+          })
+
+          if (reconciled.status === 'found') {
+            try {
+              assertMatchingInputDigest(logicalOperationId, inputDigest, reconciled.inputDigest)
+              assertWriterFence(fence, reconciled.fence)
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error)
+              setWorkflowStepPhase(stepStatus, 'Failed', message)
+              stepStatus.finishedAt = deps.nowIso()
+              workflowFailure = {
+                reason:
+                  error instanceof WriterFenceError ? 'WorkflowWriterFenceViolation' : 'WorkflowStepInputConflict',
+                message,
+              }
+              break
+            }
+
+            if (reconciled.phase === 'Succeeded') {
+              if (reconciled.resultRef) {
+                const verified = await verifyDurableResultRef(stepIdentity, reconciled.resultRef)
+                if (!verified.ok) {
+                  setWorkflowStepPhase(stepStatus, 'Failed', verified.message)
+                  stepStatus.finishedAt = deps.nowIso()
+                  workflowFailure = {
+                    reason: verified.reason,
+                    message: `workflow step ${stepSpec.name}: ${verified.message}`,
+                  }
+                  break
+                }
+                previousStepResultRef = verified.ref
+              } else {
+                previousStepResultRef = undefined
+              }
+              await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Succeeded', 'committed', {
+                jobRef: reconciled.jobRef,
+                restateInvocationId: reconciled.restateInvocationId,
+                resultRef: reconciled.resultRef,
+              })
+              stepStatus.attempt = attempt
+              stepStatus.logicalOperationId = logicalOperationId
+              stepStatus.inputDigest = inputDigest
+              stepStatus.workspaceUid = durableWorkspace.workspaceUid
+              stepStatus.writeOutcome = 'committed'
+              stepStatus.jobRef = reconciled.jobRef
+              stepStatus.resultRef = reconciled.resultRef
+              stepStatus.finishedAt = deps.nowIso()
+              setWorkflowStepPhase(stepStatus, 'Succeeded')
+              continue
+            }
+
+            if (reconciled.phase === 'Failed' || reconciled.phase === 'Cancelled') {
+              const terminalPhase = reconciled.phase === 'Cancelled' ? 'Cancelled' : 'Failed'
+              const message = `workflow step ${stepSpec.name} ${terminalPhase.toLowerCase()} before status commit`
+              await saveDurableCheckpoint(stepIdentity, inputDigest, fence, terminalPhase, 'failed', {
+                jobRef: reconciled.jobRef,
+                restateInvocationId: reconciled.restateInvocationId,
+              })
+              stepStatus.attempt = attempt
+              stepStatus.logicalOperationId = logicalOperationId
+              stepStatus.inputDigest = inputDigest
+              stepStatus.workspaceUid = durableWorkspace.workspaceUid
+              stepStatus.writeOutcome = 'failed'
+              stepStatus.jobRef = reconciled.jobRef
+              if (terminalPhase === 'Failed' && attempt < maxAttempts) {
+                setWorkflowStepPhase(stepStatus, 'Retrying', 'Adopted failed attempt; retrying')
+                stepStatus.finishedAt = deps.nowIso()
+                stepStatus.nextRetryAt =
+                  stepSpec.retryBackoffSeconds > 0
+                    ? new Date(now + stepSpec.retryBackoffSeconds * 1000).toISOString()
+                    : deps.nowIso()
+                workflowRunning = true
+                break
+              }
+              setWorkflowStepPhase(stepStatus, 'Failed', message)
+              stepStatus.finishedAt = deps.nowIso()
+              workflowFailure = {
+                reason: terminalPhase === 'Cancelled' ? 'WorkflowStepCancelled' : 'WorkflowStepFailed',
+                message,
+              }
+              break
+            }
+
+            await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Running', 'committed', {
+              jobRef: reconciled.jobRef,
+              restateInvocationId: reconciled.restateInvocationId,
+            })
+            const startedAt = stepStatus.startedAt ?? deps.nowIso()
+            stepStatus.attempt = attempt
+            stepStatus.startedAt = startedAt
+            stepStatus.finishedAt = undefined
+            stepStatus.nextRetryAt = undefined
+            stepStatus.jobObservedAt = undefined
+            stepStatus.logicalOperationId = logicalOperationId
+            stepStatus.inputDigest = inputDigest
+            stepStatus.workspaceUid = durableWorkspace.workspaceUid
+            stepStatus.writeOutcome = 'committed'
+            stepStatus.jobRef = reconciled.jobRef
+            setWorkflowStepPhase(stepStatus, 'Running')
+            runtimeRefUpdate = buildRuntimeRef('workflow', reconciled.jobRef.name, reconciled.jobRef.namespace, {
+              uid: reconciled.jobRef.uid,
+              runName,
+              stepName: stepSpec.name,
+              workspaceUid: durableWorkspace.workspaceUid,
+              ...(reconciled.restateInvocationId ? { restateInvocationId: reconciled.restateInvocationId } : {}),
+            })
+            workflowRunning = true
+            break
+          }
+
+          if (reconciled.status === 'unknown') {
+            await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Pending', 'unknown_outcome')
+            stepStatus.logicalOperationId = logicalOperationId
+            stepStatus.inputDigest = inputDigest
+            stepStatus.workspaceUid = durableWorkspace.workspaceUid
+            stepStatus.writeOutcome = 'unknown_outcome'
+            baseConditions = upsertCondition(baseConditions, {
+              type: 'Warning',
+              status: 'True',
+              reason: 'WorkflowStepWriteOutcomeUnknown',
+              message: `workflow step ${stepSpec.name} write outcome is unknown (${reconciled.reason}); waiting for authoritative readback`,
+            })
+            runtimeRefUpdate = buildRuntimeRef('workflow', expectedJobName, namespace, {
+              runName,
+              stepName: stepSpec.name,
+              workspaceUid: durableWorkspace.workspaceUid,
+            })
+            workflowRunning = true
+            break
+          }
+
+          if (reconciled.activeWriterPresent) {
+            baseConditions = upsertCondition(baseConditions, {
+              type: 'Warning',
+              status: 'True',
+              reason: 'WorkflowWriterDrainPending',
+              message: `workflow step ${stepSpec.name} is waiting for an active writer on workspace ${durableWorkspace.workspaceUid} to drain`,
+            })
+            runtimeRefUpdate = buildRuntimeRef(
+              'workflow',
+              asString(stepStatus.jobRef?.name) ?? expectedJobName,
+              namespace,
+              {
+                runName,
+                stepName: stepSpec.name,
+                workspaceUid: durableWorkspace.workspaceUid,
+              },
+            )
+            workflowRunning = true
+            break
+          }
+
+          const reservation = await options.reserveStart?.()
+          if (reservation && !reservation.ok) return reservation.retryAt
+          await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Pending', 'dispatched')
+
+          let dispatchedJobRef: { name: string; namespace: string; uid?: string }
+          let restateInvocationId: string | undefined
+          if (durableHooks.dispatchStep) {
+            let outcome: Awaited<ReturnType<NonNullable<typeof durableHooks.dispatchStep>>>
+            try {
+              outcome = await durableHooks.dispatchStep({
+                identity: stepIdentity,
+                inputDigest,
+                fence,
+                expectedJobName,
+                workspaceClaimName: durableWorkspace.claimName,
+                ...(previousStepResultRef ? { priorResultRef: previousStepResultRef } : {}),
+              })
+            } catch (error) {
+              reservation?.release()
+              await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Pending', 'unknown_outcome')
+              stepStatus.logicalOperationId = logicalOperationId
+              stepStatus.inputDigest = inputDigest
+              stepStatus.workspaceUid = durableWorkspace.workspaceUid
+              stepStatus.writeOutcome = 'unknown_outcome'
+              baseConditions = upsertCondition(baseConditions, {
+                type: 'Warning',
+                status: 'True',
+                reason: 'WorkflowStepWriteOutcomeUnknown',
+                message: `workflow step ${stepSpec.name} dispatch failed with unknown outcome (${error instanceof Error ? error.message : String(error)}); reconciliation required before retry`,
+              })
+              runtimeRefUpdate = buildRuntimeRef('workflow', expectedJobName, namespace, {
+                runName,
+                stepName: stepSpec.name,
+                workspaceUid: durableWorkspace.workspaceUid,
+              })
+              workflowRunning = true
+              break
+            }
+            if (outcome.status === 'unknown_outcome') {
+              reservation?.release()
+              await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Pending', 'unknown_outcome')
+              stepStatus.logicalOperationId = logicalOperationId
+              stepStatus.inputDigest = inputDigest
+              stepStatus.workspaceUid = durableWorkspace.workspaceUid
+              stepStatus.writeOutcome = 'unknown_outcome'
+              baseConditions = upsertCondition(baseConditions, {
+                type: 'Warning',
+                status: 'True',
+                reason: 'WorkflowStepWriteOutcomeUnknown',
+                message: `workflow step ${stepSpec.name} dispatch outcome unknown (${outcome.reason}); reconciliation required before retry`,
+              })
+              runtimeRefUpdate = buildRuntimeRef('workflow', expectedJobName, namespace, {
+                runName,
+                stepName: stepSpec.name,
+                workspaceUid: durableWorkspace.workspaceUid,
+              })
+              workflowRunning = true
+              break
+            }
+            if (outcome.status === 'rejected') {
+              reservation?.release()
+              if (outcome.retryable) {
+                await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Pending', 'not_started')
+                baseConditions = upsertCondition(baseConditions, {
+                  type: 'Blocked',
+                  status: 'True',
+                  reason: outcome.reason,
+                  message: outcome.message,
+                })
+                workflowRunning = true
+                break
+              }
+              await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Failed', 'failed')
+              setWorkflowStepPhase(stepStatus, 'Failed', outcome.message)
+              stepStatus.finishedAt = deps.nowIso()
+              workflowFailure = { reason: outcome.reason, message: outcome.message }
+              break
+            }
+            dispatchedJobRef = outcome.jobRef
+            restateInvocationId = outcome.restateInvocationId
+          } else {
+            let stepRuntimeRef: RuntimeRef
+            try {
+              stepRuntimeRef = await deps.submitJobRun(
+                kube,
+                agentRun,
+                dependencies.agent,
+                dependencies.provider,
+                implementation,
+                dependencies.memory,
+                namespace,
+                workloadImage,
+                'workflow',
+                {
+                  nameSuffix: jobSuffix,
+                  labels: stepLabels,
+                  workload: stepWorkload,
+                  parameters: stepParameters,
+                  runtimeConfig,
+                  vcs: stepVcs,
+                  systemPrompt: systemPromptResolution.systemPrompt,
+                  systemPromptHash: systemPromptResolution.systemPromptHash,
+                  systemPromptRef: systemPromptResolution.systemPromptRef,
+                },
+              )
+            } catch (error) {
+              reservation?.release()
+              await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Pending', 'unknown_outcome')
+              stepStatus.logicalOperationId = logicalOperationId
+              stepStatus.inputDigest = inputDigest
+              stepStatus.workspaceUid = durableWorkspace.workspaceUid
+              stepStatus.writeOutcome = 'unknown_outcome'
+              baseConditions = upsertCondition(baseConditions, {
+                type: 'Warning',
+                status: 'True',
+                reason: 'WorkflowStepWriteOutcomeUnknown',
+                message: `workflow step ${stepSpec.name} submission outcome unknown (${error instanceof Error ? error.message : String(error)}); reconciliation required before retry`,
+              })
+              runtimeRefUpdate = buildRuntimeRef('workflow', expectedJobName, namespace, {
+                runName,
+                stepName: stepSpec.name,
+                workspaceUid: durableWorkspace.workspaceUid,
+              })
+              workflowRunning = true
+              break
+            }
+            dispatchedJobRef = {
+              name: asString(stepRuntimeRef.name) ?? expectedJobName,
+              namespace: asString(stepRuntimeRef.namespace) ?? namespace,
+              uid: asString(stepRuntimeRef.uid) ?? undefined,
+            }
+            restateInvocationId = asString(stepRuntimeRef.restateInvocationId) ?? undefined
+          }
+
+          await saveDurableCheckpoint(stepIdentity, inputDigest, fence, 'Running', 'committed', {
+            jobRef: dispatchedJobRef,
+            restateInvocationId,
+          })
+          const startedAt = deps.nowIso()
+          stepStatus.attempt = attempt
+          stepStatus.startedAt = startedAt
+          stepStatus.finishedAt = undefined
+          stepStatus.nextRetryAt = undefined
+          stepStatus.jobObservedAt = undefined
+          stepStatus.logicalOperationId = logicalOperationId
+          stepStatus.inputDigest = inputDigest
+          stepStatus.workspaceUid = durableWorkspace.workspaceUid
+          stepStatus.writeOutcome = 'committed'
+          stepStatus.jobRef = dispatchedJobRef
+          if (loopStatus) {
+            loopStatus.stopReason = undefined
+            upsertWorkflowLoopIteration(loopStatus, iterationIndex, {
+              phase: 'Running',
+              attempts: attempt,
+              startedAt,
+              finishedAt: undefined,
+              message: undefined,
+              jobRef: stepStatus.jobRef,
+            })
+          }
+          setWorkflowStepPhase(stepStatus, 'Running')
+          runtimeRefUpdate = buildRuntimeRef('workflow', dispatchedJobRef.name, dispatchedJobRef.namespace, {
+            uid: dispatchedJobRef.uid,
+            runName,
+            stepName: stepSpec.name,
+            workspaceUid: durableWorkspace.workspaceUid,
+            ...(restateInvocationId ? { restateInvocationId } : {}),
+          })
+          workflowRunning = true
+          break
         }
+
         const reservation = await options.reserveStart?.()
         if (reservation && !reservation.ok) return reservation.retryAt
         let stepRuntimeRef: RuntimeRef
@@ -827,14 +1433,57 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
       }
 
       if (stepStatus.phase === 'Running') {
-        const iterationIndex = loopStatus
-          ? Math.max(1, loopStatus.currentIteration || loopStatus.completedIterations + 1)
-          : 0
         const jobName = asString(stepStatus.jobRef?.name) ?? ''
         const jobNamespace = asString(stepStatus.jobRef?.namespace) ?? namespace
+        const activeDurableDigest = existingCheckpoint?.inputDigest ?? stepStatus.inputDigest
+        const activeDurableFence: WriterFence | null = durableWorkspace
+          ? {
+              workspaceUid: durableWorkspace.workspaceUid,
+              attemptGeneration: Math.max(1, stepStatus.attempt || existingCheckpoint?.fence.attemptGeneration || 1),
+            }
+          : null
+        const activeDurableJobRef = jobName
+          ? {
+              name: jobName,
+              namespace: jobNamespace,
+              uid: asString(stepStatus.jobRef?.uid) ?? existingCheckpoint?.jobRef?.uid,
+            }
+          : existingCheckpoint?.jobRef
+        const recordRunningTransitionCheckpoint = async (
+          phase: WorkflowStepCheckpoint['phase'],
+          writeOutcome: WorkflowStepCheckpoint['writeOutcome'],
+          resultRef?: OpaqueResultRef,
+        ) => {
+          if (!durableHooks || !stepIdentity || !activeDurableFence || !activeDurableDigest) return
+          await saveDurableCheckpoint(stepIdentity, activeDurableDigest, activeDurableFence, phase, writeOutcome, {
+            jobRef: activeDurableJobRef,
+            restateInvocationId: existingCheckpoint?.restateInvocationId,
+            resultRef,
+          })
+        }
+
+        if (durableWorkspace && stepStatus.workspaceUid && stepStatus.workspaceUid !== durableWorkspace.workspaceUid) {
+          const message = `workflow step ${stepSpec.name} workspace UID ${stepStatus.workspaceUid} conflicts with bound workspace ${durableWorkspace.workspaceUid}`
+          setWorkflowStepPhase(stepStatus, 'Failed', message)
+          stepStatus.finishedAt = deps.nowIso()
+          workflowFailure = { reason: 'WorkflowWorkspaceConflict', message }
+          break
+        }
+
         let prefetchedJobForTimeout: Record<string, unknown> | null = null
-        const applyTimeoutOutcome = () => {
+        const applyTimeoutOutcome = async () => {
+          if (durableHooks && stepIdentity && activeDurableFence) {
+            await cancelWorkflowExecution({
+              agentRun,
+              namespace,
+              reason: 'WorkflowStepTimedOut',
+              logicalOperationId: stepIdentity.logicalOperationId,
+              fence: activeDurableFence,
+              durableExecution: durableHooks,
+            })
+          }
           if (stepStatus.attempt < maxAttempts) {
+            await recordRunningTransitionCheckpoint('Retrying', 'failed')
             setWorkflowStepPhase(stepStatus, 'Retrying', 'Step timed out; retrying')
             stepStatus.finishedAt = deps.nowIso()
             stepStatus.nextRetryAt =
@@ -854,6 +1503,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             workflowRunning = true
             return
           }
+          await recordRunningTransitionCheckpoint('Failed', 'failed')
           setWorkflowStepPhase(stepStatus, 'Failed', 'Step timed out')
           stepStatus.finishedAt = deps.nowIso()
           if (loopStatus) {
@@ -889,12 +1539,13 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
               }
             }
             if (!terminalJobStateObserved) {
-              applyTimeoutOutcome()
+              await applyTimeoutOutcome()
               break
             }
           }
         }
         if (!jobName) {
+          await recordRunningTransitionCheckpoint('Failed', 'failed')
           setWorkflowStepPhase(stepStatus, 'Failed', 'Job reference missing')
           stepStatus.finishedAt = deps.nowIso()
           if (loopStatus) {
@@ -922,6 +1573,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             runtimeRefUpdate = buildRuntimeRef('workflow', jobName, jobNamespace, {
               runName,
               stepName: stepSpec.name,
+              ...(durableWorkspace ? { workspaceUid: durableWorkspace.workspaceUid } : {}),
             })
             workflowRunning = true
             break
@@ -940,6 +1592,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             durationMs: Date.now() - reconcileStartedAt,
           })
           if (stepStatus.attempt < maxAttempts) {
+            await recordRunningTransitionCheckpoint('Retrying', 'failed')
             setWorkflowStepPhase(stepStatus, 'Retrying', 'Job missing; retrying')
             stepStatus.finishedAt = deps.nowIso()
             stepStatus.nextRetryAt =
@@ -959,6 +1612,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             workflowRunning = true
             break
           }
+          await recordRunningTransitionCheckpoint('Failed', 'failed')
           setWorkflowStepPhase(stepStatus, 'Failed', 'Job missing')
           stepStatus.finishedAt = deps.nowIso()
           if (loopStatus) {
@@ -978,6 +1632,27 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
           }
           break
         }
+
+        if (durableHooks && stepIdentity && activeDurableFence) {
+          const observedOp = asString(readNested(job, ['metadata', 'labels', WORKFLOW_LOGICAL_OP_ID_LABEL]))
+          const observedAttemptRaw = asString(readNested(job, ['metadata', 'labels', WORKFLOW_ATTEMPT_LABEL]))
+          const observedAttempt = observedAttemptRaw ? Number(observedAttemptRaw) : undefined
+          if (observedOp && observedOp !== stepIdentity.logicalOperationId) {
+            const message = `workflow step ${stepSpec.name} job ${jobName} logical operation ${observedOp} conflicts with ${stepIdentity.logicalOperationId}`
+            setWorkflowStepPhase(stepStatus, 'Failed', message)
+            stepStatus.finishedAt = deps.nowIso()
+            workflowFailure = { reason: 'WorkflowStepInputConflict', message }
+            break
+          }
+          if (observedAttempt !== undefined && observedAttempt !== activeDurableFence.attemptGeneration) {
+            const message = `workflow step ${stepSpec.name} job ${jobName} attempt generation ${observedAttempt} does not match active fence ${activeDurableFence.attemptGeneration}`
+            setWorkflowStepPhase(stepStatus, 'Failed', message)
+            stepStatus.finishedAt = deps.nowIso()
+            workflowFailure = { reason: 'WorkflowWriterFenceViolation', message }
+            break
+          }
+        }
+
         const jobStatus = asRecord(job.status) ?? {}
         if (!stepStatus.jobObservedAt) {
           stepStatus.jobObservedAt = deps.nowIso()
@@ -987,6 +1662,35 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
         if (succeeded > 0 || deps.isJobComplete(job)) {
           const startedAt = asString(jobStatus.startTime) ?? stepStatus.startedAt ?? undefined
           const finishedAt = asString(jobStatus.completionTime) ?? deps.nowIso()
+
+          let observedRunner: RunnerTerminalStatus | null | undefined
+          let stepResultRef: OpaqueResultRef | undefined
+          if (durableHooks && stepIdentity) {
+            observedRunner = (await observeJobRunner(kube, jobNamespace, jobName, 'Complete')).status
+            const extractedRef = extractOpaqueResultRefFromRunner(observedRunner, {
+              namespace: stepIdentity.namespace,
+              agentRunName: stepIdentity.agentRunName,
+              agentRunUid: stepIdentity.agentRunUid,
+              logicalOperationId: stepIdentity.logicalOperationId,
+            })
+            if (extractedRef) {
+              const verified = await verifyDurableResultRef(stepIdentity, extractedRef)
+              if (!verified.ok) {
+                await recordRunningTransitionCheckpoint('Failed', 'failed')
+                setWorkflowStepPhase(stepStatus, 'Failed', verified.message)
+                stepStatus.startedAt = startedAt
+                stepStatus.finishedAt = finishedAt
+                completedJobs.push({ job, namespace: jobNamespace, observedRunner })
+                workflowFailure = {
+                  reason: verified.reason,
+                  message: `workflow step ${stepSpec.name}: ${verified.message}`,
+                }
+                break
+              }
+              stepResultRef = verified.ref
+            }
+          }
+
           if (loopStatus && loopSpec) {
             loopStatus.currentIteration = iterationIndex
             loopStatus.completedIterations = Math.max(loopStatus.completedIterations, iterationIndex)
@@ -1047,6 +1751,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             }
 
             if (conditionFailure) {
+              await recordRunningTransitionCheckpoint('Failed', 'failed', stepResultRef)
               setWorkflowStepPhase(stepStatus, 'Failed', conditionFailure.message)
               stepStatus.startedAt = startedAt
               stepStatus.finishedAt = finishedAt
@@ -1059,7 +1764,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
                 message: conditionFailure.message,
                 jobRef: stepStatus.jobRef,
               })
-              completedJobs.push({ job, namespace: jobNamespace })
+              completedJobs.push({ job, namespace: jobNamespace, observedRunner })
               workflowFailure = {
                 reason: conditionFailure.reason,
                 message: conditionFailure.message,
@@ -1067,6 +1772,8 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
               break
             }
 
+            await recordRunningTransitionCheckpoint('Succeeded', 'committed', stepResultRef)
+            previousStepResultRef = stepResultRef
             upsertWorkflowLoopIteration(loopStatus, iterationIndex, {
               phase: 'Succeeded',
               attempts: stepStatus.attempt,
@@ -1086,7 +1793,8 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
               stepStatus.nextRetryAt = undefined
               stepStatus.jobObservedAt = undefined
               stepStatus.jobRef = undefined
-              completedJobs.push({ job, namespace: jobNamespace })
+              stepStatus.resultRef = stepResultRef
+              completedJobs.push({ job, namespace: jobNamespace, observedRunner })
               workflowRunning = true
               break
             }
@@ -1095,16 +1803,20 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             stepStatus.startedAt = startedAt
             stepStatus.finishedAt = finishedAt
             stepStatus.nextRetryAt = undefined
+            stepStatus.resultRef = stepResultRef
             loopStatus.stopReason = stopReason || 'LoopConditionFalse'
-            completedJobs.push({ job, namespace: jobNamespace })
+            completedJobs.push({ job, namespace: jobNamespace, observedRunner })
             continue
           }
 
+          await recordRunningTransitionCheckpoint('Succeeded', 'committed', stepResultRef)
+          previousStepResultRef = stepResultRef
           setWorkflowStepPhase(stepStatus, 'Succeeded')
           stepStatus.startedAt = startedAt
           stepStatus.finishedAt = finishedAt
           stepStatus.nextRetryAt = undefined
-          completedJobs.push({ job, namespace: jobNamespace })
+          if (stepResultRef) stepStatus.resultRef = stepResultRef
+          completedJobs.push({ job, namespace: jobNamespace, observedRunner })
           continue
         }
         if (failed > 0 && deps.isJobFailed(job)) {
@@ -1113,6 +1825,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             message: `workflow step ${stepSpec.name} failed`,
           })
           if (!isNonRetryableProviderFailure(failureDetail.reason) && stepStatus.attempt < maxAttempts) {
+            await recordRunningTransitionCheckpoint('Retrying', 'failed')
             const retryMessage =
               failureDetail.message === `workflow step ${stepSpec.name} failed`
                 ? 'Step failed; retrying'
@@ -1137,6 +1850,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             workflowRunning = true
             break
           }
+          await recordRunningTransitionCheckpoint('Failed', 'failed')
           setWorkflowStepPhase(stepStatus, 'Failed', failureDetail.message)
           stepStatus.finishedAt = deps.nowIso()
           if (loopStatus) {
@@ -1177,6 +1891,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             durationMs: Date.now() - reconcileStartedAt,
           })
           if (stepStatus.attempt < maxAttempts) {
+            await recordRunningTransitionCheckpoint('Retrying', 'failed')
             setWorkflowStepPhase(stepStatus, 'Retrying', 'Runtime ConfigMap missing; retrying')
             stepStatus.finishedAt = deps.nowIso()
             stepStatus.nextRetryAt =
@@ -1196,6 +1911,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
             workflowRunning = true
             break
           }
+          await recordRunningTransitionCheckpoint('Failed', 'failed')
           setWorkflowStepPhase(stepStatus, 'Failed', 'Runtime ConfigMap missing')
           stepStatus.finishedAt = deps.nowIso()
           if (loopStatus) {
@@ -1219,6 +1935,7 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
           uid: asString(readNested(job, ['metadata', 'uid'])) ?? undefined,
           runName,
           stepName: stepSpec.name,
+          ...(durableWorkspace ? { workspaceUid: durableWorkspace.workspaceUid } : {}),
         })
         workflowRunning = true
         break
@@ -1230,7 +1947,10 @@ export const createWorkflowReconciler = (deps: WorkflowReconcilerDependencies) =
     for (const entry of completedJobs) {
       const jobName = asString(readNested(entry.job, ['metadata', 'name']))
       if (!jobName) continue
-      const { status: runner } = await observeJobRunner(kube, entry.namespace, jobName, 'Complete')
+      const runner =
+        entry.observedRunner !== undefined
+          ? entry.observedRunner
+          : (await observeJobRunner(kube, entry.namespace, jobName, 'Complete')).status
       if (!runner) continue
       completedRunners.push({
         runner,

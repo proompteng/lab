@@ -46,9 +46,10 @@ def test_physical_coverage_and_seal_before_transport(s3, reads):
         assert years == list(range(2017, 2027))
     assert len({entry.sha256 for entry in CATALOG.values()}) == len(CATALOG)
     assert CATALOG["core-5m-2023-2025"].splits == (Split.DEV, Split.HOLDOUT_B)
+    assert CATALOG["fresh-5m-2019-2024"].splits == (Split.DEV, Split.HOLDOUT_B)
     assert CATALOG["w14-2-proof"].sha256 == "3ea6c3e22fe79958fd26faf020d7a1d572c46c5ba549a2b56714605c207851f0"
     for entry in CATALOG.values():
-        if not ("2019" <= entry.start[:4] <= entry.end[:4] <= "2024"):
+        if not ("2019-01-01" <= entry.start <= entry.end < "2024-01-02"):
             with pytest.raises(PermissionError):
                 load_dataset(entry)
             with pytest.raises(PermissionError):
@@ -56,10 +57,20 @@ def test_physical_coverage_and_seal_before_transport(s3, reads):
     assert reads == []
 
 
+def test_january_2024_boundary_is_sealed_before_transport(s3, reads):
+    base = CATALOG["core-5m-2019-2022"]
+    assert replace(base, end="2024-01-01").splits == (Split.DEV,)
+    assert replace(base, end="2024-01-02").splits == (Split.DEV, Split.HOLDOUT_B)
+    assert replace(base, start="2024-01-02", end="2024-01-02").splits == (Split.HOLDOUT_B,)
+    with pytest.raises(PermissionError, match="sealed dataset"):
+        load_dataset(CATALOG["fresh-5m-2019-2024"])
+    assert reads == []
+
+
 @given(st.sampled_from([e for e in CATALOG.values() if e.sealed]), st.sampled_from([None, "cpu", "cuda"]))
 def test_no_relabel_or_use_data_as_freeze(entry, device):
     with pytest.raises(PermissionError):
-        load_dataset(replace(entry, start="2019-01-02", end="2024-12-31"), device=device)
+        load_dataset(replace(entry, start="2019-01-02", end="2024-01-01"), device=device)
     with pytest.raises(PermissionError):
         load_dataset(entry, freeze_receipt=Artifact(entry.uri, entry.sha256), device=device)
 
@@ -103,7 +114,7 @@ def test_only_verified_bytes_are_decoded(monkeypatch, s3, reads):
     np.savez(buf, dates=np.array(["2017-01-03"]), open_px=np.array([12.5]))
     raw = buf.getvalue()
     entries = []
-    for original in (A, CATALOG["fresh-5m-2019-2024"]):
+    for original in (A, CATALOG["core-5m-2019-2022"]):
         entry = replace(original, sha256=hashlib.sha256(raw).hexdigest())
         monkeypatch.setitem(catalog._BY_URI, entry.uri, entry)
         s3.objects[entry.uri] = raw

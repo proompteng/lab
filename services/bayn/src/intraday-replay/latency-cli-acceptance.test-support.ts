@@ -25,10 +25,13 @@ export const latencyCliAcceptance = (policy: JevResearchPolicy, trading: boolean
           })
           const executablePath = `${directory}/backtest-command.js`
           const workerPath = `${directory}/latency-cli.js`
-          yield* Effect.gen(function* () {
-            yield* writeCompiledReplayCommand(executablePath, `${import.meta.dir}/replay-phase-command.test-support.ts`)
-            yield* writeCompiledReplayCommand(workerPath, `${import.meta.dir}/latency-cli.test-support.ts`)
-          }).pipe(withLatencyCliPhase('compile'))
+          yield* Effect.all(
+            [
+              writeCompiledReplayCommand(executablePath, `${import.meta.dir}/replay-phase-command.test-support.ts`),
+              writeCompiledReplayCommand(workerPath, `${import.meta.dir}/latency-cli.test-support.ts`),
+            ],
+            { concurrency: 2 },
+          ).pipe(withLatencyCliPhase('compile'))
           const node = Bun.which('node')
           if (node === null) throw new Error('Compiled replay acceptance requires the pinned Node runtime')
           const spawner = yield* ChildProcessSpawner.ChildProcessSpawner

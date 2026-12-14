@@ -12,7 +12,7 @@ pub(crate) struct TestService {
     pub open_browser: Option<Handler<proto::Empty, proto::Browser>>,
     pub stat_file: Option<Handler<proto::Path, proto::FileEntry>>,
     pub list_files: Option<Handler<proto::Path, proto::FileList>>,
-    pub read_file: Option<Handler<proto::Path, proto::FileContent>>,
+    pub read_file: Option<Handler<proto::FileRead, proto::FileContent>>,
     pub write_file: Option<Handler<proto::FileWrite, proto::FileWriteResult>>,
     pub create_directory: Option<Handler<proto::Path, proto::FileEntry>>,
     pub move_file: Option<Handler<proto::FileMove, proto::FileEntry>>,
@@ -74,7 +74,7 @@ impl proto::nanoagent_service_server::NanoagentService for TestService {
     }
     async fn read_file(
         &self,
-        request: Request<proto::Path>,
+        request: Request<proto::FileRead>,
     ) -> Result<Response<proto::FileContent>, Status> {
         self.read_file
             .as_ref()

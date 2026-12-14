@@ -92,7 +92,7 @@ spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: true
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 165
+      terminationGracePeriodSeconds: 300
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -138,7 +138,7 @@ spec:
             {{- end }}
             {{- $embeddingSecretNames := dict }}
             {{- range .Values.env.secrets }}
-            {{- if or (eq .name "OPENAI_API_KEY") (eq .name "OPENAI_API_BASE_URL") (eq .name "OPENAI_API_BASE") (hasPrefix "OPENAI_EMBEDDING_" .name) }}
+            {{- if or (eq .name "OPENAI_API_KEY") (eq .name "OPENAI_API_BASE_URL") (eq .name "OPENAI_API_BASE") (hasPrefix "OPENAI_EMBEDDING_" .name) (hasPrefix "AGENTS_HINDSIGHT_" .name) }}
             {{- $_ := set $embeddingSecretNames .name true }}
             - name: {{ .name }}
               valueFrom:
@@ -148,7 +148,7 @@ spec:
             {{- end }}
             {{- end }}
             {{- range $key := sortAlpha (keys (.Values.env.vars | default dict)) }}
-            {{- if and (not (hasKey $embeddingSecretNames $key)) (or (hasPrefix "OPENAI_EMBEDDING_" $key) (eq $key "OPENAI_API_BASE_URL") (eq $key "OPENAI_API_BASE") (eq $key "OPENAI_API_KEY") (eq $key "AGENTS_MEMORIES_IVFFLAT_PROBES") (eq $key "MEMORIES_IVFFLAT_PROBES")) }}
+            {{- if and (not (hasKey $embeddingSecretNames $key)) (or (hasPrefix "AGENTS_HINDSIGHT_" $key) (hasPrefix "OPENAI_EMBEDDING_" $key) (eq $key "OPENAI_API_BASE_URL") (eq $key "OPENAI_API_BASE") (eq $key "OPENAI_API_KEY") (eq $key "AGENTS_MEMORIES_IVFFLAT_PROBES") (eq $key "MEMORIES_IVFFLAT_PROBES")) }}
             - name: {{ $key }}
               value: {{ index $.Values.env.vars $key | quote }}
             {{- end }}
@@ -166,8 +166,9 @@ spec:
               port: http
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
+            timeoutSeconds: 8
           {{- with $config.researchWriterSecretRef }}
           volumeMounts:
             - name: bayn-research-writer-ca

@@ -34,13 +34,23 @@ import {
 
 import { asRecord, asString, readNested } from '../primitives'
 import {
-  WORKSPACE_UID,
-  RESTATE_INVOCATION,
+  ATTEMPT_GENERATION,
+  ATTEMPT_GENERATION_LABEL,
+  CHECKPOINT_ID,
+  defaultDurableOperationId,
+  durableAttemptJobSuffix,
   durableJobPolicy,
-  prepareDurableJob,
-  sendExecution,
   durableJobReference,
+  OPERATION_ID,
+  prepareDurableJob,
+  RESTATE_INVOCATION,
+  RESULT_DIGEST,
+  RESULT_REF,
+  sendExecution,
   validateExecutionConfig,
+  WORKSPACE_UID,
+  type DurableAttemptLaunchSpec,
+  type DurableResumeCheckpointBinding,
 } from '../durable-agent-run/launch'
 import { extractProviderServiceAccount, resolveEffectiveServiceAccount } from '../primitives-policy'
 import type { createKubernetesClient } from '../kube-types'
@@ -856,6 +866,7 @@ export type SubmitJobRunOptions = {
   systemPromptHash?: string | null
   systemPromptRef?: SystemPromptRef | null
   specHash?: string | null
+  durableAttempt?: DurableAttemptLaunchSpec
 }
 
 export const isJobOwnedByAgentRun = (job: Record<string, unknown>, agentRun: Record<string, unknown>) => {
@@ -872,6 +883,15 @@ export const isJobOwnedByAgentRun = (job: Record<string, unknown>, agentRun: Rec
   return labeledUid === uid || owner?.uid === uid
 }
 
+type ExpectedExistingDurableAttempt = {
+  attemptGeneration: number
+  operationId: string
+  inputDigest: string
+  restateInvocationId?: string
+  workspaceUid?: string
+  resumeCheckpoint?: DurableResumeCheckpointBinding | null
+}
+
 const getExistingAgentRunJobRef = async (
   kube: ReturnType<typeof createKubernetesClient>,
   jobName: string,
@@ -879,6 +899,7 @@ const getExistingAgentRunJobRef = async (
   agentRun: Record<string, unknown>,
   runtimeType: 'job' | 'workflow',
   durable = false,
+  expectedAttempt?: ExpectedExistingDurableAttempt,
 ) => {
   const existing = await kube.get('job', jobName, namespace)
   if (!existing) return null
@@ -892,9 +913,43 @@ const getExistingAgentRunJobRef = async (
     throw new Error(`job ${namespace}/${jobName} is missing Restate durable execution metadata`)
   }
 
+  const existingSpecHash = getJobAcceptanceSpecHash(existing)
+  if (durable && expectedAttempt) {
+    if (expectedAttempt.restateInvocationId && durableRef.restateInvocationId !== expectedAttempt.restateInvocationId) {
+      throw new Error(`job ${namespace}/${jobName} restateInvocationId does not match expected durable attempt`)
+    }
+    if (expectedAttempt.workspaceUid && durableRef.workspaceUid !== expectedAttempt.workspaceUid) {
+      throw new Error(`job ${namespace}/${jobName} workspaceUid does not match pinned durable workspace`)
+    }
+    if (existingSpecHash && existingSpecHash !== expectedAttempt.inputDigest) {
+      throw new Error(`job ${namespace}/${jobName} spec hash does not match expected durable input digest`)
+    }
+    if (expectedAttempt.attemptGeneration > 1) {
+      if (
+        durableRef.attemptGeneration !== expectedAttempt.attemptGeneration ||
+        durableRef.operationId !== expectedAttempt.operationId ||
+        existingSpecHash !== expectedAttempt.inputDigest ||
+        !expectedAttempt.resumeCheckpoint ||
+        durableRef.resumeCheckpointId !== expectedAttempt.resumeCheckpoint.checkpointId ||
+        durableRef.resumeResultRef !== expectedAttempt.resumeCheckpoint.resultRef ||
+        durableRef.resumeResultDigest !== expectedAttempt.resumeCheckpoint.resultDigest
+      ) {
+        throw new Error(`job ${namespace}/${jobName} durable recovery metadata does not match expected attempt`)
+      }
+    } else {
+      if (durableRef.attemptGeneration !== undefined && durableRef.attemptGeneration !== 1) {
+        throw new Error(`job ${namespace}/${jobName} attempt generation does not match initial attempt`)
+      }
+      if (durableRef.operationId !== undefined && durableRef.operationId !== expectedAttempt.operationId) {
+        throw new Error(`job ${namespace}/${jobName} operationId does not match expected initial operation`)
+      }
+    }
+  }
+
   return buildRuntimeRef(runtimeType, jobName, namespace, {
     uid: asString(readNested(existing, ['metadata', 'uid'])),
     ...durableRef,
+    ...(durable && existingSpecHash ? { inputDigest: existingSpecHash } : {}),
   })
 }
 
@@ -1214,11 +1269,58 @@ export const submitJobRun = async (
     isSwarm: Boolean(swarm),
     nameSuffix: options.nameSuffix,
   })
-  if (durable && (!process.env.AGENTS_RESTATE_INGRESS_URL?.trim() || !runUid)) {
+  const acceptanceSpecHash = asString(options.specHash) ?? hashAgentRunImmutableSpec(agentRun)
+  const durableAttemptGeneration = durable ? (options.durableAttempt?.attemptGeneration ?? 1) : 1
+  if (durable && !runUid) {
     throw new Error('Restate execution requires a configured ingress and an assigned AgentRun UID')
   }
-  const jobName = makeName(runName, options.nameSuffix ?? 'job')
-  const existingJobRef = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType, durable)
+  if (durable && durableAttemptGeneration === 1 && !process.env.AGENTS_RESTATE_INGRESS_URL?.trim()) {
+    throw new Error('Restate execution requires a configured ingress and an assigned AgentRun UID')
+  }
+  if (durable && durableAttemptGeneration > 1) {
+    if (!options.durableAttempt?.restateInvocationId) {
+      throw new Error('Durable recovery attempt requires the existing Restate invocationId')
+    }
+    if (options.durableAttempt.inputDigest && options.durableAttempt.inputDigest !== acceptanceSpecHash) {
+      throw new Error('Durable recovery attempt input digest conflicts with AgentRun immutable specHash')
+    }
+  }
+  const durableAttemptSpec: DurableAttemptLaunchSpec | undefined =
+    durable && runUid
+      ? {
+          attemptGeneration: durableAttemptGeneration,
+          operationId: options.durableAttempt?.operationId ?? defaultDurableOperationId(runUid),
+          inputDigest: acceptanceSpecHash,
+          ...(options.durableAttempt?.restateInvocationId
+            ? { restateInvocationId: options.durableAttempt.restateInvocationId }
+            : {}),
+          ...(options.durableAttempt?.resumeCheckpoint
+            ? { resumeCheckpoint: options.durableAttempt.resumeCheckpoint }
+            : {}),
+        }
+      : undefined
+  const expectedExistingAttempt: ExpectedExistingDurableAttempt | undefined = durableAttemptSpec
+    ? {
+        attemptGeneration: durableAttemptSpec.attemptGeneration,
+        operationId: durableAttemptSpec.operationId,
+        inputDigest: acceptanceSpecHash,
+        restateInvocationId: durableAttemptSpec.restateInvocationId,
+        workspaceUid: asString(readNested(agentRun, ['status', 'runtimeRef', 'workspaceUid'])) ?? undefined,
+        resumeCheckpoint: durableAttemptSpec.resumeCheckpoint,
+      }
+    : undefined
+  const jobName = durable
+    ? makeName(runName, durableAttemptJobSuffix(durableAttemptGeneration))
+    : makeName(runName, options.nameSuffix ?? 'job')
+  const existingJobRef = await getExistingAgentRunJobRef(
+    kube,
+    jobName,
+    namespace,
+    agentRun,
+    runtimeType,
+    durable,
+    expectedExistingAttempt,
+  )
 
   const agentName = asString(readNested(agent, ['metadata', 'name']))
   const implName = asString(readNested(agentRun, ['spec', 'implementationSpecRef', 'name']))
@@ -1670,7 +1772,9 @@ export const submitJobRun = async (
   ]
 
   const mounts = [...volumeMounts, ...configVolumeMounts]
-  const workspace = durable ? await prepareDurableJob(kube, agentRun, { mounts, volumes, env: containerEnv }) : null
+  const workspace = durable
+    ? await prepareDurableJob(kube, agentRun, { mounts, volumes, env: containerEnv }, durableAttemptSpec)
+    : null
 
   const jobPodSpec: Record<string, unknown> = {
     serviceAccountName: serviceAccount,
@@ -1721,18 +1825,41 @@ export const submitJobRun = async (
     jobPodSpec.schedulerName = schedulerName
   }
 
-  const acceptanceSpecHash = asString(options.specHash) ?? hashAgentRunImmutableSpec(agentRun)
-  const invocation = workspace ? await sendExecution(agentRun) : null
+  const invocation = workspace
+    ? durableAttemptGeneration > 1
+      ? durableAttemptSpec!.restateInvocationId!
+      : await sendExecution(agentRun)
+    : null
+  const jobLabels = workspace
+    ? {
+        ...mergedLabels,
+        [ATTEMPT_GENERATION_LABEL]: String(workspace.fence.attemptGeneration),
+      }
+    : mergedLabels
   const jobResource = {
     apiVersion: 'batch/v1',
     kind: 'Job',
     metadata: {
       name: jobName,
       namespace,
-      labels: mergedLabels,
+      labels: jobLabels,
       annotations: {
         [AGENT_RUN_SPEC_HASH_ANNOTATION]: acceptanceSpecHash,
-        ...(workspace && invocation ? { [WORKSPACE_UID]: workspace.uid, [RESTATE_INVOCATION]: invocation } : {}),
+        ...(workspace && invocation
+          ? {
+              [WORKSPACE_UID]: workspace.uid,
+              [RESTATE_INVOCATION]: invocation,
+              [ATTEMPT_GENERATION]: String(workspace.fence.attemptGeneration),
+              [OPERATION_ID]: workspace.operationId,
+              ...(workspace.resumeCheckpoint
+                ? {
+                    [CHECKPOINT_ID]: workspace.resumeCheckpoint.checkpointId,
+                    [RESULT_REF]: workspace.resumeCheckpoint.resultRef,
+                    [RESULT_DIGEST]: workspace.resumeCheckpoint.resultDigest,
+                  }
+                : {}),
+            }
+          : {}),
         ...(memoryReadOnly ? { [MEMORY_ACCESS_ANNOTATION]: 'read-only' } : {}),
       },
       ...(runUid
@@ -1753,7 +1880,7 @@ export const submitJobRun = async (
       ...(activeDeadlineSeconds === undefined ? {} : { activeDeadlineSeconds }),
       template: {
         metadata: {
-          labels: mergedLabels,
+          labels: jobLabels,
         },
         spec: jobPodSpec,
       },
@@ -1768,12 +1895,21 @@ export const submitJobRun = async (
       : await kube.apply(jobResource)
   } catch (error) {
     // The API server may have created the Job even if the request failed locally.
-    const recovered = await getExistingAgentRunJobRef(kube, jobName, namespace, agentRun, runtimeType, durable)
+    const recovered = await getExistingAgentRunJobRef(
+      kube,
+      jobName,
+      namespace,
+      agentRun,
+      runtimeType,
+      durable,
+      expectedExistingAttempt,
+    )
     if (recovered) return recovered
     throw error
   }
   return buildRuntimeRef(runtimeType, jobName, namespace, {
     uid: asString(readNested(applied, ['metadata', 'uid'])),
     ...durableJobReference(applied),
+    ...(durable ? { inputDigest: acceptanceSpecHash } : {}),
   })
 }

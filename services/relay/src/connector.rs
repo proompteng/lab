@@ -29,6 +29,15 @@ pub struct Failure {
     pub status: Status,
     pub upstream_status: u32,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconciliationSpec {
+    pub action: String,
+}
+pub enum ReconciliationOutcome {
+    ConfirmedSucceeded(Output),
+    ConfirmedFailed { upstream_status: u32 },
+    Unconfirmed,
+}
 impl From<Status> for Failure {
     fn from(status: Status) -> Self {
         let upstream_status = status
@@ -65,4 +74,19 @@ pub trait Connector: Send + Sync {
     fn operations(&self, access: Option<&[PlatformConnectionScope]>) -> Vec<ConnectorOperation>;
     fn normalize(&self, operation: &str, arguments: &[u8]) -> Result<Normalized, Status>;
     async fn execute(&self, request: &Normalized, bearer: Option<&str>) -> Result<Output, Failure>;
+    fn result_recovery(&self, _operation: &str) -> Option<crate::registered::ResultRecoveryPolicy> {
+        None
+    }
+    fn reconciliation_spec(&self, _operation: &str) -> Option<ReconciliationSpec> {
+        None
+    }
+    async fn reconcile(
+        &self,
+        _operation: &str,
+        _operation_id: &str,
+        _request: &Normalized,
+        _bearer: Option<&str>,
+    ) -> Result<ReconciliationOutcome, Failure> {
+        Ok(ReconciliationOutcome::Unconfirmed)
+    }
 }

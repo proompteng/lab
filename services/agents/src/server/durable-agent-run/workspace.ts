@@ -14,6 +14,24 @@ const UID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$/
 export const DURABLE_RUN_WORKSPACE_CHECKOUT_SUBPATH = 'checkout'
 export type RunWorkspaceKubeClient = Pick<KubernetesClient, 'get' | 'createManifest'>
 export type RunWorkspaceClaim = { claimName: string; uid: string }
+export type DurableWorkspaceFence = {
+  agentRunUid: string
+  workspaceUid: string
+  attemptGeneration: number
+}
+
+const POSITIVE_INT_RE = /^[1-9]\d*$/
+
+export const parseAttemptGeneration = (value: unknown): number | null => {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 ? value : null
+  }
+  if (typeof value === 'string' && POSITIVE_INT_RE.test(value)) {
+    const parsed = Number(value)
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null
+  }
+  return null
+}
 
 export class WorkspaceClaimBindingPendingError extends Error {
   constructor(namespace: string, claimName: string) {
@@ -63,6 +81,7 @@ const parseRun = (run: Record<string, unknown>) => {
   if (readNested(rec, ['metadata', 'deletionTimestamp']) != null) throw new Error('AgentRun is being deleted')
   return {
     namespace: namespace.data,
+    uid: uid as string,
     claimName: runWorkspaceClaimName(uid),
     pinnedUid: (pinnedUid as string | null) ?? null,
     labels: {
@@ -126,6 +145,79 @@ const checkClaim = (candidate: unknown, run: ReturnType<typeof parseRun>, expect
 
 export const validateRunWorkspaceClaim = (claim: unknown, run: Record<string, unknown>, uid?: string | null) =>
   checkClaim(claim, parseRun(run), uid)
+
+export const buildDurableWorkspaceFence = (
+  run: Record<string, unknown>,
+  workspaceUid: string,
+  attemptGeneration: number,
+): DurableWorkspaceFence => {
+  const target = parseRun(run)
+  if (!isUid(workspaceUid)) {
+    throw new Error('Invalid durable workspace UID for attempt fencing')
+  }
+  if (target.pinnedUid && workspaceUid !== target.pinnedUid) {
+    throw new Error(`Workspace UID ${workspaceUid} does not match pinned status.runtimeRef.workspaceUid`)
+  }
+  const parsedGeneration = parseAttemptGeneration(attemptGeneration)
+  if (parsedGeneration === null || parsedGeneration !== attemptGeneration) {
+    throw new Error('Attempt generation must be a positive integer')
+  }
+  return {
+    agentRunUid: target.uid,
+    workspaceUid,
+    attemptGeneration: parsedGeneration,
+  }
+}
+
+export const assertDurableWorkspaceFenceMatch = (
+  expected: DurableWorkspaceFence,
+  actual: DurableWorkspaceFence,
+): void => {
+  const expectedGen = parseAttemptGeneration(expected.attemptGeneration)
+  const actualGen = parseAttemptGeneration(actual.attemptGeneration)
+  if (
+    !isUid(expected.agentRunUid) ||
+    !isUid(expected.workspaceUid) ||
+    expectedGen === null ||
+    !isUid(actual.agentRunUid) ||
+    !isUid(actual.workspaceUid) ||
+    actualGen === null
+  ) {
+    throw new Error('Invalid durable workspace writer fence')
+  }
+  if (
+    expected.agentRunUid !== actual.agentRunUid ||
+    expected.workspaceUid !== actual.workspaceUid ||
+    expectedGen !== actualGen
+  ) {
+    throw new Error(
+      `Durable writer fence mismatch (expected run=${expected.agentRunUid} ws=${expected.workspaceUid} gen=${expectedGen}, got run=${actual.agentRunUid} ws=${actual.workspaceUid} gen=${actualGen})`,
+    )
+  }
+}
+
+export const isStaleDurableWorkspaceFence = (
+  current: DurableWorkspaceFence,
+  candidate: DurableWorkspaceFence,
+): boolean => {
+  const currentGen = parseAttemptGeneration(current.attemptGeneration)
+  const candidateGen = parseAttemptGeneration(candidate.attemptGeneration)
+  if (
+    !isUid(current.agentRunUid) ||
+    !isUid(current.workspaceUid) ||
+    currentGen === null ||
+    !isUid(candidate.agentRunUid) ||
+    !isUid(candidate.workspaceUid) ||
+    candidateGen === null
+  ) {
+    return true
+  }
+  return (
+    candidate.agentRunUid !== current.agentRunUid ||
+    candidate.workspaceUid !== current.workspaceUid ||
+    candidateGen < currentGen
+  )
+}
 
 export const ensureRunWorkspace = async (kube: RunWorkspaceKubeClient, run: Record<string, unknown>) => {
   const target = parseRun(run)

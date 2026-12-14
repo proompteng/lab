@@ -666,9 +666,25 @@ pub(crate) struct TengriAgentRun {
     service: Arc<ControlPlane>,
 }
 
+async fn finish_recovery_wait(
+    ctx: &WorkflowContext<'_>,
+    key: &str,
+    refreshed: Option<Json<Principal>>,
+) -> HandlerResult<Option<Principal>> {
+    ctx.clear("recovery_key");
+    // A timer can win before the worker resumes. Reconnect may already have
+    // resolved this key while the invocation was suspended or replaying.
+    let received = match refreshed {
+        Some(value) => Some(value),
+        None => ctx.peek_promise::<Json<Principal>>(key).await?,
+    };
+    Ok(received.map(Json::into_inner))
+}
+
 #[workflow(workflow_completion_retention = "7 days")]
 impl TengriAgentRun {
-    #[handler(ingress_private = true)]
+    // Keep the worker attached across the longest recovery sleep (60s).
+    #[handler(ingress_private = true, inactivity_timeout = "90s")]
     async fn run(
         &self,
         ctx: WorkflowContext<'_>,
@@ -781,17 +797,17 @@ impl TengriAgentRun {
                     2_u64.pow(recovery_attempt.min(5) + 1).min(60)
                 };
                 recovery_attempt = recovery_attempt.saturating_add(1);
-                restate_sdk::select! {
-                    refreshed = ctx.promise::<Json<Principal>>(&key) => {
-                        principal = refreshed?.into_inner();
-                        recovery_attempt = 0;
-                        if let Some(stop) = &mut stop {
-                            stop.principal = principal.clone();
-                        }
-                    },
-                    elapsed = ctx.sleep(Duration::from_secs(delay)) => { elapsed?; },
+                let refreshed = restate_sdk::select! {
+                    value = ctx.promise::<Json<Principal>>(&key) => Some(value?),
+                    elapsed = ctx.sleep(Duration::from_secs(delay)) => { elapsed?; None },
+                };
+                if let Some(fresh) = finish_recovery_wait(&ctx, &key, refreshed).await? {
+                    principal = fresh;
+                    recovery_attempt = 0;
+                    if let Some(stop) = &mut stop {
+                        stop.principal = principal.clone();
+                    }
                 }
-                ctx.clear("recovery_key");
             } else {
                 recovery_attempt = 0;
                 ctx.sleep(Duration::from_secs(2)).await?;

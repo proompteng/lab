@@ -1,6 +1,8 @@
+import { types } from 'node:util'
 import { Worker } from 'node:worker_threads'
 import { Context, Effect, Exit, Layer, Match, Semaphore } from 'effect'
 
+import { isOwnedJevEntryTarget } from './jev/decision'
 import { ShadowDecisionError, type ExecutionDecisionInput, type ObserveShadowDecisionInput } from './shadow-decision'
 import {
   retainVerifiedCycleDocument,
@@ -26,7 +28,11 @@ export type DecisionConstructionResponse =
     }
   | { readonly _tag: 'Defect'; readonly cause: unknown }
 
-export type DecisionConstructionJob = { readonly id: number; readonly request: DecisionConstructionRequest }
+export type DecisionConstructionJob = {
+  readonly id: number
+  readonly request: DecisionConstructionRequest
+  readonly ownedEntryTarget?: boolean
+}
 export type DecisionConstructionReply = {
   readonly id: number
   readonly response: DecisionConstructionResponse
@@ -41,6 +47,25 @@ export type DecisionConstructionShape = {
 }
 
 const failed = (message: string, cause?: unknown) => new ShadowDecisionError({ failure: 'contract', message, cause })
+
+const prepareWorkerJob = (id: number, request: DecisionConstructionRequest): DecisionConstructionJob => {
+  const input: unknown = request.input
+  if (typeof input !== 'object' || input === null || types.isProxy(input)) return { id, request }
+  const descriptor = Object.getOwnPropertyDescriptor(input, 'compiledDecision')
+  if (
+    descriptor === undefined ||
+    descriptor.enumerable !== true ||
+    !('value' in descriptor) ||
+    !isOwnedJevEntryTarget(descriptor.value)
+  )
+    return { id, request }
+  const compiledDecision = descriptor.value
+  const safeRequest: DecisionConstructionRequest =
+    request._tag === 'Observe'
+      ? { _tag: 'Observe', input: { ...request.input, compiledDecision } }
+      : { _tag: 'Execution', input: { ...request.input, compiledDecision } }
+  return { id, request: safeRequest, ownedEntryTarget: true }
+}
 
 export const makeDecisionConstruction = (
   spawn = () =>
@@ -140,7 +165,7 @@ export const makeDecisionConstruction = (
               try {
                 if (unhealthy || worker.threadId === -1)
                   settle(Effect.fail(failed('Decision construction worker is unavailable')))
-                else worker.postMessage({ id, request } satisfies DecisionConstructionJob)
+                else worker.postMessage(prepareWorkerJob(id, request))
               } catch (cause) {
                 settle(Effect.fail(failed('Decision construction worker could not receive the request', cause)))
               }
