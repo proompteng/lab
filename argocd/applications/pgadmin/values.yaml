@@ -34,6 +34,9 @@ existingSecret: pgadmin-auth
 strategy:
   type: Recreate
 
+podAnnotations:
+  pgadmin.proompteng.ai/oidc-config-revision: "2026-12-14-fas-key"
+
 startupProbe:
   # pgAdmin can take a while to initialize (first run + PV perms + db migrations).
   # The chart default (60s total) is too aggressive for this cluster.

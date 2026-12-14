@@ -1,4 +1,5 @@
 import { resolveStoreDb } from '../server/db'
+import { runnerErrorMessage } from '../runner-redact'
 import { ensureMigrations } from '../server/kysely-migrations'
 import { createHindsightClient } from '../server/memory-knowledge'
 import { refreshNextKnowledgePage } from '../server/memory-knowledge-pages'
@@ -81,8 +82,14 @@ const pages = async () => {
     try {
       const status = await knowledgeStatus(db)
       if (status.current > 0) await refreshNextKnowledgePage(db)
-    } catch {
-      console.error(JSON.stringify({ event: 'knowledge_page_refresh_failed' }))
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: 'knowledge_page_refresh_failed',
+          errorType: error instanceof Error ? error.name : typeof error,
+          error: runnerErrorMessage(error).slice(0, 1000),
+        }),
+      )
     }
     await Bun.sleep(5000)
   }

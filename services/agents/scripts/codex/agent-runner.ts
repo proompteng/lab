@@ -9,6 +9,7 @@ import { finished } from 'node:stream/promises'
 
 import { runAgyCliAdapter } from '../../src/runner/agy-cli'
 import { uploadOutputArtifacts } from '../../src/runner/artifact-upload'
+import { resolveRunnerRecoveryOptions } from '../../src/runner/checkpoint-transport'
 import {
   describeRunnerError,
   prepareRunnerWorkspace,
@@ -300,15 +301,16 @@ const runExecAdapter = async (
 
 const runAgentRunner = async (spec: AgentRunnerSpec, signal: AbortSignal): Promise<number> => {
   const adapter = resolveAdapter(spec)
+  const recovery = resolveRunnerRecoveryOptions(process.env)
   if (adapter.type === 'agy-cli') {
-    return runAgyCliAdapter(spec, adapter.agy, { abortSignal: signal })
+    return runAgyCliAdapter(spec, adapter.agy, { abortSignal: signal, ...(recovery ? { recovery } : {}) })
   }
   if (adapter.type === 'codex-app-server') {
     installPstackSkills({
       codexHome: process.env.CODEX_HOME || join(homedir(), '.codex'),
       enabled: process.env.AGENTS_RUNNER_PSTACK_ENABLED,
     })
-    return runCodexAppServerAdapter(spec, adapter.codex, { abortSignal: signal })
+    return runCodexAppServerAdapter(spec, adapter.codex, { abortSignal: signal, ...(recovery ? { recovery } : {}) })
   }
   return runExecAdapter(spec, adapter.provider, signal)
 }
