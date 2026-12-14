@@ -45,9 +45,16 @@ Chat, Finder, Code, Terminal, and the app preview share the guest home and `/wor
 
 Ask Codex to build or edit a web app. Once the development server serves HTML, Codex can open the app beside
 the conversation with `tengri_preview.show_app`. The successful tool result also leaves a **Preview** link in the
-transcript. A recognized development server launch or an explicit **Preview** request checks ports 5173, 3000 and
-4173 in the signed-in workspace. A single confirmed HTML app opens automatically. Choose which app to open when
-there are several. URLs in ordinary messages and command output never launch apps.
+transcript. Ask Codex to switch apps or revisit a route with `tengri_preview.navigate_app` (for example,
+`localhost:5174/play`). Only a verified local HTML response can open. URLs in ordinary messages and command
+output never launch apps.
+
+A recognized development server launch or an explicit **Preview** request can check ports 5173, 5174, 5175, 3000 and
+4173 in the signed-in workspace. A single confirmed app opens automatically. If you already have an app open,
+a new launch can switch to one newly discovered server. When there are several, use **Switch app** beside the
+address to choose a port. A conversation can contain more than one project. Keep a separate build folder
+for each app. When you switch back to an app opened with a prepared build, its publication controls stay
+with that build. If you switch desktop windows during discovery, the check resumes when you return.
 
 When a thread has a registered app, restoring the conversation checks just that app. If the server is offline and
 Codex saved a self-contained HTML build, the pane opens it as **Saved preview**. Use **Check live app** to reconnect.
@@ -70,9 +77,13 @@ resources and live updates require the server. A historical link alone never lau
 - Hide the preview or return to chat to keep the page mounted. Closing the preview, switching conversations or
   signing out releases its browser session. Closing the pane leaves the development server running.
 - Clicking, tapping and typing in the app count as workspace activity. Automatic preview refreshes and background
-  connection renewals leave the idle timer unchanged.
+  connection renewals leave the idle timer unchanged. Open **Settings → Power & Sleep** to see the current
+  interval, last reported activity and next scheduled idle check. Work in progress can defer the check.
+  The sleeping screen reports inactivity only when the controller recorded an idle stop for this runtime.
+  A saved interval or a past deadline alone cannot establish why a workspace stopped.
 - Live changes use the development server's own hot reload support. For a static server, use **Reload preview**.
-  If the server stops, restart it in the workspace and choose **Retry preview**.
+  If the server stops, the preview briefly retries the current route while you restart it. Choose **Retry preview**
+  to try again immediately. If a local stylesheet or script fails to load, the page stays open with a reload option.
 
 ### Publish a static app
 
@@ -113,10 +124,14 @@ browser without entering a URL or checks for running apps again.
 - **Terminal** starts a shell in this workspace. Switching tabs keeps the session running.
 - **Side chat** starts a separate conversation with the same agent. Returning to the original tab preserves its draft.
 - **Page** edits a Markdown file. Preview it before saving to the workspace. Saving checks for changes on disk.
-- **Files** opens Finder in the pane with its own file tabs.
+- **Files** opens a reader alongside the conversation. Expand folders in **All files** or filter the
+  workspace by name. Selecting a file opens it in a tab. Use the folder button to hide or reopen the tree.
+  Read highlighted source, switch Markdown between source and preview, or inspect images and media.
+  **Changed files** and **Show changes** use the latest file patches in this conversation. They can include
+  deleted files and do not represent the whole Git working tree. The desktop's Finder remains separate.
 
-Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the button beside
-the tabs. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
+Switch tools with the arrow keys on the tab strip. Close a selected tab with Delete or the **×** inside
+its tab. Use the outer **×** to close the pane and its sessions. Hide it from the chat header to keep them open.
 
 ### Develop Tengri inside Tengri
 
@@ -133,6 +148,28 @@ no production session. Guest commands, real messages and account changes are una
 Use **Comment on preview** in the outer window to select an inner control and send feedback to the
 agent editing the checkout. Save a change in `apps/landing/src`, wait for Fast Refresh, and inspect
 the same control again. Stop the development preview with Ctrl+C.
+
+To exercise real chat rendering with local sample history, start
+`bun run --cwd apps/landing dev:preview 4173 --examples` and open `localhost:4173/examples`.
+Choose **Preview and publish**, **Build report** or **Interactive replies** in the inner sidebar.
+Open **Files** and select `beacon-bay/src/light.ts` to try the reader with a sample project.
+The special route and the three conversations exist only in this development mode. To inspect the
+first sample, run `bun run --cwd apps/landing inspect:preview --examples --selector '[data-reply="cards"]'`.
+
+## Interactive responses
+
+Ask for a comparison, a chart, a calculator or a checklist in the conversation. The assistant can read
+`tengri_preview.reply_guide` for the supported [reply formats](../../services/nanoagent/reply-guide.md).
+Use Markdown for headings, links, task lists, tables, code, equations, image galleries and Mermaid diagrams.
+Tables support filtering, sorting and downloading the current rows as CSV. For a chart, focus the plot
+and press the arrow keys to inspect values, or choose **Data** to see the measurements as a table.
+
+Interactive blocks require a closed `tengri` fence in an assistant message with a supported JSON object.
+Unfinished and invalid blocks retain their original data. Controls work locally while the response is
+mounted. Save or copy edits before leaving the chat. A suggested question appends to your draft and
+waits for you to send it. External links require a click. These blocks do not execute scripts, connect to
+live feeds or publish apps. Information cards and maps show the data in the response. The map uses
+a bundled outline from [Natural Earth](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/).
 
 ## Model and reasoning selection
 
@@ -297,6 +334,14 @@ for protocol 10; draining old runs and pending-operation fences precedes the ret
   the existing conversation-history contract, verifies PNG/JPEG/WebP content within 4 MiB, and retains history's
   retrieval bounds. It does not read arbitrary files from the Codex home. Markdown image previews share the four-image
   budget with workspace images.
+- For a private download, save a regular file in `/workspace/Downloads` and link it in an assistant reply,
+  for example `[Review](sandbox:/workspace/Downloads/motion.mp4)`. Encode spaces in filenames as `%20`.
+  A paragraph containing only file links becomes a file list. Supported audio and video open on request.
+  Downloading and seeking require a running workspace and the signed-in owner's access. The file is read from
+  the current workspace, so moving it or deleting it breaks the link. The link does not publish a copy.
+- The desktop reads download ranges in 2 MiB chunks. It checks the content digest and pins one guest file
+  version per transfer. If the file changes, restart the download. Hidden paths and symlinks are excluded.
+  HTML and SVG files download as attachments. The editor, saved preview and publication limits stay separate.
 - Unscoped native SQLite diagnostic-log loss notices are recorded as operational warnings, once per event-stream
   connection. Their native events and cursors are retained; conversation rendering omits the CLI-only guidance.
   Scoped warnings, provider warnings and turn failures remain visible.

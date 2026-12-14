@@ -38,6 +38,7 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
+import { ReplyDraft } from './replies/context'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from 'react'
 import {
   codexOptionsForSelection,
@@ -68,6 +69,7 @@ import { cn } from '@/lib/utils'
 import { AppPreview, AppPreviewLink, describeElement, PreviewAttachment, type PreviewElement } from './app-preview'
 import { useAppDiscovery, useAppPreview } from './use-app-preview'
 import { PreviewPane } from './preview-pane'
+import { latestChanges } from './workspace-change-model'
 import { WorkspaceTools } from './workspace-tools'
 import { AgentSessionList } from './agent-session-list'
 import { CodexQuestionCard } from './codex-question-card'
@@ -96,7 +98,9 @@ import {
   codexEventDisplayText,
   codexEventActivityTitle,
   codexEventAppPreview,
+  codexEventFileChanges,
   codexEventStartsApp,
+  codexEventOpensApp,
   codexEventImageGeneration,
   codexEventWithThread,
   codexEventIsReplayOmission,
@@ -194,6 +198,7 @@ async function waitForRunCompletion(agentId: string, runId: string, threadId: st
 type AgentChatProps = {
   desktopId: string
   side?: boolean
+  onOpenCode?: (path: string) => void
   onPreview?: ReturnType<typeof useAppPreview>['open']
   active: boolean
   agentId: string
@@ -215,6 +220,7 @@ function AgentChatView({
   agentId,
   desktopId,
   side = false,
+  onOpenCode,
   onPreview,
   previewGatewayOrigin,
   windowId,
@@ -300,6 +306,15 @@ function AgentChatView({
   const lastScrollTop = useRef(0)
   const conversationContentRef = useRef<HTMLDivElement | null>(null)
   const promptRef = useRef<HTMLTextAreaElement | null>(null)
+  const appendSuggestion = useCallback((text: string) => {
+    setPrompt((current) => (current.trim() ? current.trimEnd() + '\n' + text : text))
+    requestAnimationFrame(() => {
+      const field = promptRef.current
+      if (!field) return
+      field.focus({ preventScroll: true })
+      field.setSelectionRange(field.value.length, field.value.length)
+    })
+  }, [])
   const imagePicker = useRef<HTMLInputElement | null>(null)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const focusComposerRequested = useRef(false)
@@ -1107,6 +1122,7 @@ function AgentChatView({
           activityTitle: codexEventActivityTitle(event),
           imageGeneration: codexEventImageGeneration(event),
           appPreview: codexEventAppPreview(event),
+          fileChanges: codexEventFileChanges(event),
           questionRequest: codexEventAsyncQuestionRequest(event),
         }))
         .filter(
@@ -1120,28 +1136,42 @@ function AgentChatView({
         ),
     [events, historyIds, restoredHistorySequence, threadId],
   )
-  const launch = useMemo(
-    () => renderedEvents.findLast(({ event }) => codexEventStartsApp(event))?.event.itemId,
-    [renderedEvents],
-  )
   const announcement = renderedEvents.findLast((entry) => entry.appPreview)
+  const latest = announcement?.event.sequence ?? 0
+  const trigger = useMemo(
+    () =>
+      events.findLast(
+        (event) =>
+          event.threadId === threadId &&
+          event.sequence > Math.max(latest, restoredHistorySequence) &&
+          (codexEventStartsApp(event) || codexEventOpensApp(event)),
+      ),
+    [events, threadId, latest, restoredHistorySequence],
+  )
+  const explicit = trigger && codexEventOpensApp(trigger)
+  const suggested = useMemo(
+    () => [...historyItems, ...renderedEvents].flatMap((entry) => (entry.appPreview ? [entry.appPreview] : [])),
+    [historyItems, renderedEvents],
+  )
+  const restored = historyItems.findLast((item) => item.appPreview || item.previewCommand)?.appPreview
   useEffect(() => {
     if (!side && threadReady && announcement?.appPreview && announcement.event.threadId === threadId) {
       preview.announce(announcement.appPreview, announcement.event.sequence, announcement.event.itemId)
     }
   }, [side, threadId, threadReady, announcement, preview.announce])
 
+  const selected = preview.target ?? announcement?.appPreview ?? restored
   const discovery = useAppDiscovery({
     active: !side && active && Boolean(account?.authenticated) && (!threadId || threadReady),
     agentId,
-    registrationId:
-      preview.target?.registration ??
-      announcement?.appPreview?.registration ??
-      historyItems.findLast((item) => item.appPreview)?.appPreview?.registration ??
-      threadId,
-    launch,
+    threadId,
+    registrationId: selected?.registration ?? (selected?.navigate ? '' : threadId),
+    launch: explicit ? undefined : trigger?.itemId,
+    command: explicit ? trigger.itemId : undefined,
+    suggested,
     preview,
     address: launcherRef,
+    appAddress: previewAddress,
   })
 
   const restoredItemUpdates = useMemo(
@@ -1156,6 +1186,7 @@ function AgentChatView({
     [historyById, renderedEvents, restoredHistorySequence],
   )
 
+  const fileChanges = useMemo(() => latestChanges([...historyItems, ...renderedEvents]), [historyItems, renderedEvents])
   const questionItems = useMemo(
     () => [
       ...historyItems.map((item) => {
@@ -2182,17 +2213,7 @@ function AgentChatView({
                 </div>
               ) : null}
               {(!threadId || threadReady) && transcriptCards.length === 0 && !responsePending ? (
-                <EmptyConversation
-                  onSelectPrompt={(suggestion) => {
-                    const text = prompt.trim() ? `${prompt.trimEnd()}\n${suggestion}` : suggestion
-                    setPrompt(text)
-                    requestAnimationFrame(() => {
-                      const textarea = promptRef.current
-                      textarea?.focus({ preventScroll: true })
-                      textarea?.setSelectionRange(text.length, text.length)
-                    })
-                  }}
-                />
+                <EmptyConversation onSelectPrompt={appendSuggestion} />
               ) : null}
               <div
                 ref={conversationContentRef}
@@ -2203,21 +2224,23 @@ function AgentChatView({
                 aria-live="polite"
                 aria-relevant="additions text"
               >
-                {groupCodexActivity(transcriptCards).map((group) =>
-                  group.activity ? (
-                    <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
-                      {group.items.map((item) => item.card)}
-                    </ToolActivityGroup>
-                  ) : group.items[0].appPreview ? (
-                    <AppPreviewLink
-                      key={group.id}
-                      target={group.items[0].appPreview}
-                      onOpen={onPreview ?? preview.open}
-                    />
-                  ) : (
-                    group.items[0].card
-                  ),
-                )}
+                <ReplyDraft.Provider value={appendSuggestion}>
+                  {groupCodexActivity(transcriptCards).map((group) =>
+                    group.activity ? (
+                      <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
+                        {group.items.map((item) => item.card)}
+                      </ToolActivityGroup>
+                    ) : group.items[0].appPreview ? (
+                      <AppPreviewLink
+                        key={group.id}
+                        target={group.items[0].appPreview}
+                        onOpen={onPreview ?? preview.open}
+                      />
+                    ) : (
+                      group.items[0].card
+                    ),
+                  )}
+                </ReplyDraft.Provider>
                 {runMatchesThread && run?.state.phase === 'unconfirmed' ? (
                   <p className="text-copy-14 text-zinc-400" role="status">
                     <span className="font-medium text-zinc-300">Response interrupted.</span> {run.state.reason}
@@ -2509,6 +2532,8 @@ function AgentChatView({
       {!side && preview.mode !== 'closed' && (
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
           <WorkspaceTools
+            changes={fileChanges}
+            onOpenCode={onOpenCode}
             active={active}
             agentId={agentId}
             desktopId={desktopId}

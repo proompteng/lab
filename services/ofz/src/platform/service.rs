@@ -3,7 +3,9 @@ use super::{
     mutations::{self, Command},
     onboarding,
     providers::Providers,
-    requests, workspaces,
+    requests,
+    result_store::ResultStore,
+    workspaces,
 };
 use crate::{
     native::Native,
@@ -23,15 +25,23 @@ pub struct Service {
     native: Native,
     issuer: Issuer,
     providers: Arc<Providers>,
+    results: Arc<ResultStore>,
     capacity: Arc<Semaphore>,
 }
 impl Service {
-    pub fn new(database: Database, native: Native, issuer: Issuer, providers: Providers) -> Self {
+    pub fn new(
+        database: Database,
+        native: Native,
+        issuer: Issuer,
+        providers: Providers,
+        results: ResultStore,
+    ) -> Self {
         Self {
             database,
             native,
             issuer,
             providers: Arc::new(providers),
+            results: Arc::new(results),
             capacity: Arc::new(Semaphore::new(128)),
         }
     }
@@ -584,7 +594,7 @@ impl PlatformAuthorizationService for Service {
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("platform audit service is busy"))?;
         Ok(Response::new(
-            executions::record(&self.database, &peer, request.into_inner()).await?,
+            executions::record(&self.database, &self.results, &peer, request.into_inner()).await?,
         ))
     }
     async fn get_platform_execution(
@@ -598,6 +608,26 @@ impl PlatformAuthorizationService for Service {
             .map_err(|_| Status::resource_exhausted("platform audit service is busy"))?;
         Ok(Response::new(
             executions::get(&self.database, &self.native, &peer, request.into_inner()).await?,
+        ))
+    }
+    async fn get_platform_execution_result(
+        &self,
+        request: Request<proto::GetPlatformExecutionResultRequest>,
+    ) -> Result<Response<proto::GetPlatformExecutionResultResponse>, Status> {
+        let peer = transport::peer(&request)?;
+        let _permit = self
+            .capacity
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("platform audit service is busy"))?;
+        Ok(Response::new(
+            executions::get_result(
+                &self.database,
+                &self.native,
+                &self.results,
+                &peer,
+                request.into_inner(),
+            )
+            .await?,
         ))
     }
     async fn write_policy_relationships(

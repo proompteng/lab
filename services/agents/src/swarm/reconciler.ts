@@ -1,21 +1,43 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
+import { assertWriterFence } from '../server/agents-controller/workflow-checkpoint'
 import { isKubeConflict, RESOURCE_MAP, type KubernetesClient } from '../server/kube-types'
 import { recordSwarmMonitorDiagnostic } from '../server/metrics'
 import { asString, readNested } from '../server/primitives'
 import { parseBooleanEnv, parsePositiveIntEnv } from '../server/runtime-env'
 import { createSteeringOperations } from '../server/v1/steering'
 import { requireSteerableRun } from '../steering/store'
+import {
+  assertSwarmInputDigestMatches,
+  boundSwarmMemberIdentitySchema,
+  buildSwarmMemberIdentity,
+  buildSwarmWorkspaceBinding,
+  computeSwarmMemberInputDigest,
+  deriveSwarmOperationId,
+  extractSwarmResultRefFromRun,
+  swarmMemberWriterFence,
+  validateSwarmExecutionConfig,
+  validateSwarmWorkspaceClaim,
+  verifySwarmResultBody,
+  type ReconcileSwarmOptions,
+  type SwarmMemberCheckpoint,
+} from './durable'
 import { advanceMember, pendingSteering, reservation, stallCandidate } from './member-machine'
 import { initializeSwarm, publish, handoffGuide } from './operations'
 import { belongsTo, objects, parseSwarm, type Swarm } from './resources'
 import {
   SWARM_API_VERSION,
+  SWARM_ATTEMPT_GENERATION,
+  SWARM_CHECKPOINT_DIGEST,
+  SWARM_EXECUTION_MODE_RESTATE,
+  SWARM_INPUT_DIGEST,
   SWARM_LABEL,
+  SWARM_LOGICAL_OP_ID,
   SWARM_MEMBER,
   SWARM_RUN_CONFIG,
   SWARM_WORKSPACE_BINDING,
+  SWARM_WORKSPACE_UID,
   SwarmError,
   swarmMemberLabel,
 } from './schema'
@@ -26,16 +48,7 @@ const terminalPhases = new Set(['Succeeded', 'Failed', 'Cancelled', 'Canceled', 
 const metadata = (resource: unknown, field: string) => asString(readNested(resource, ['metadata', field]))
 const status = (resource: unknown, field: string) => asString(readNested(resource, ['status', field]))
 
-const pvcMatches = (claim: unknown, swarm: Swarm, member: Member) => {
-  if (
-    readNested(claim, ['metadata', 'labels', SWARM_LABEL]) !== swarm.metadata.uid ||
-    readNested(claim, ['metadata', 'labels', SWARM_MEMBER]) !== swarmMemberLabel(member.name) ||
-    readNested(claim, ['metadata', 'annotations', SWARM_WORKSPACE_BINDING]) !== member.workspaceBinding ||
-    (member.workspaceUid && metadata(claim, 'uid') !== member.workspaceUid)
-  ) {
-    throw new SwarmError(409, 'Workspace PVC has a different swarm or member owner')
-  }
-}
+type ResolvedSwarmExecution = ReturnType<typeof validateSwarmExecutionConfig>
 
 const createIfAbsent = async (
   kube: KubernetesClient,
@@ -54,10 +67,18 @@ const createIfAbsent = async (
   }
 }
 
-const runManifest = (swarm: Swarm, member: Member, text: string) => {
+const runManifest = (swarm: Swarm, member: Member, text: string, execution: ResolvedSwarmExecution) => {
   const key = swarm.metadata
   const vcs = swarm.spec.coordination.vcs
   const labels = { [SWARM_LABEL]: key.uid, [SWARM_MEMBER]: swarmMemberLabel(member.name) }
+  const annotations: Record<string, string> = {
+    ...(member.run?.nonce ? { [SWARM_RUN_CONFIG]: member.run.nonce } : {}),
+    ...(member.run?.operationId ? { [SWARM_LOGICAL_OP_ID]: member.run.operationId } : {}),
+    ...(member.run?.inputDigest ? { [SWARM_INPUT_DIGEST]: member.run.inputDigest } : {}),
+    [SWARM_ATTEMPT_GENERATION]: String(member.attempt),
+    ...(member.workspaceUid ? { [SWARM_WORKSPACE_UID]: member.workspaceUid } : {}),
+    ...(member.checkpoint?.resultRef ? { [SWARM_CHECKPOINT_DIGEST]: member.checkpoint.resultRef.sha256 } : {}),
+  }
   return {
     apiVersion: 'agents.proompteng.ai/v1alpha1',
     kind: 'AgentRun',
@@ -65,14 +86,17 @@ const runManifest = (swarm: Swarm, member: Member, text: string) => {
       name: member.run?.name,
       namespace: key.namespace,
       labels,
-      annotations: { [SWARM_RUN_CONFIG]: member.run?.nonce },
+      annotations,
       ownerReferences: [
         { apiVersion: SWARM_API_VERSION, kind: 'Swarm', name: key.name, uid: key.uid, controller: true },
       ],
     },
     spec: {
       agentRef: { name: member.agentRef },
-      runtime: { type: 'job', config: { backoffLimit: 0 } },
+      runtime:
+        execution.mode === 'restate'
+          ? { type: 'job', config: { execution: SWARM_EXECUTION_MODE_RESTATE } }
+          : { type: 'job', config: { backoffLimit: 0 } },
       implementation: { inline: { summary: `Swarm ${key.name} / ${member.name}`.slice(0, 256), text } },
       vcsPolicy: {
         required: !!vcs,
@@ -117,11 +141,8 @@ const ensureWorkspace = async (kube: KubernetesClient, swarm: Swarm, member: Mem
           : {}),
       },
     }))
-  pvcMatches(claim, swarm, member)
-  if (metadata(claim, 'deletionTimestamp')) throw new SwarmError(409, 'Workspace PVC is being deleted')
-  const claimUid = metadata(claim, 'uid')
-  if (!claimUid) throw new SwarmError(502, 'Workspace PVC has no UID')
-  member.workspaceUid = claimUid
+  const validated = validateSwarmWorkspaceClaim(claim, swarm.metadata, member)
+  member.workspaceUid = validated.workspaceUid
 }
 
 const hasActivePod = async (kube: KubernetesClient, swarm: Swarm, member: Member) =>
@@ -156,7 +177,104 @@ const sendSteering = async (kube: KubernetesClient, swarm: Swarm, member: Member
   )
 }
 
-const reconcileMember = async (kube: KubernetesClient, swarm: Swarm, tx: BoardTransaction, member: Member) => {
+const memberOperationId = (member: Member, current: NonNullable<Member['run']>) =>
+  current.operationId ?? deriveSwarmOperationId(member.workspaceClaim, member.name, current.activatedThrough)
+
+const buildRunIdentity = (swarm: Swarm, member: Member, current: NonNullable<Member['run']>, uid?: string) =>
+  buildSwarmMemberIdentity({
+    key: swarm.metadata,
+    member: member.name,
+    agentRunName: current.name,
+    agentRunUid: uid ?? current.uid,
+    runNonce: current.nonce,
+    logicalOperationId: memberOperationId(member, current),
+    parentOperationId: current.parentOperationId,
+  })
+
+const reconcileBoundDurableDispatch = async (
+  swarm: Swarm,
+  member: Member,
+  current: NonNullable<Member['run']>,
+  uid: string,
+  execution: Extract<ResolvedSwarmExecution, { mode: 'restate' }>,
+): Promise<boolean> => {
+  if (current.restateInvocationId || !member.workspaceUid || !current.inputDigest) return false
+  const identity = boundSwarmMemberIdentitySchema.parse(buildRunIdentity(swarm, member, current, uid))
+  const fence = swarmMemberWriterFence(member)
+  const workspace = buildSwarmWorkspaceBinding(member)
+  const reconciled = await execution.hooks.reconcileMemberExecution({
+    identity,
+    inputDigest: current.inputDigest,
+    fence,
+    workspace,
+  })
+  if (reconciled.status === 'unknown') {
+    advanceMember(member, {
+      type: 'markWriteOutcome',
+      runNonce: current.nonce,
+      writeOutcome: 'unknown_outcome',
+    })
+    return true
+  }
+  if (reconciled.status === 'active') {
+    if (reconciled.agentRunUid !== uid) throw new SwarmError(409, 'Durable swarm AgentRun UID does not match')
+    assertSwarmInputDigestMatches(identity.logicalOperationId, current.inputDigest, reconciled.inputDigest)
+    assertWriterFence(fence, reconciled.fence)
+    advanceMember(member, {
+      type: 'markWriteOutcome',
+      runNonce: current.nonce,
+      writeOutcome: 'bound',
+      restateInvocationId: reconciled.restateInvocationId,
+    })
+    return false
+  }
+  if (reconciled.status === 'terminal') {
+    return false
+  }
+  let dispatched: Awaited<ReturnType<typeof execution.hooks.dispatchMemberExecution>>
+  try {
+    dispatched = await execution.hooks.dispatchMemberExecution({
+      identity,
+      inputDigest: current.inputDigest,
+      fence,
+      workspace,
+      priorCheckpoint: member.checkpoint,
+    })
+  } catch {
+    advanceMember(member, {
+      type: 'markWriteOutcome',
+      runNonce: current.nonce,
+      writeOutcome: 'unknown_outcome',
+    })
+    return true
+  }
+  if (dispatched.status === 'unknown_outcome') {
+    advanceMember(member, {
+      type: 'markWriteOutcome',
+      runNonce: current.nonce,
+      writeOutcome: 'unknown_outcome',
+    })
+    return true
+  }
+  if (dispatched.status === 'rejected') {
+    throw new SwarmError(dispatched.retryable ? 503 : 409, dispatched.message)
+  }
+  advanceMember(member, {
+    type: 'markWriteOutcome',
+    runNonce: current.nonce,
+    writeOutcome: 'bound',
+    restateInvocationId: dispatched.restateInvocationId,
+  })
+  return false
+}
+
+const reconcileMember = async (
+  kube: KubernetesClient,
+  swarm: Swarm,
+  tx: BoardTransaction,
+  member: Member,
+  execution: ResolvedSwarmExecution,
+): Promise<{ degraded: boolean }> => {
   const key = swarm.metadata
   const current = member.run
   const run = current ? await kube.get(RESOURCE_MAP.AgentRun, current.name, key.namespace) : null
@@ -164,14 +282,46 @@ const reconcileMember = async (kube: KubernetesClient, swarm: Swarm, tx: BoardTr
     throw new SwarmError(409, 'AgentRun name collision with a different assignment')
   const uid = metadata(run, 'uid')
   if (run && !uid) throw new SwarmError(502, 'Swarm AgentRun has no UID')
+  const observedInputDigest = run ? asString(readNested(run, ['metadata', 'annotations', SWARM_INPUT_DIGEST])) : null
+  if (run && current?.inputDigest && observedInputDigest) {
+    assertSwarmInputDigestMatches(memberOperationId(member, current), current.inputDigest, observedInputDigest)
+  }
   const phase = status(run, 'phase') ?? 'Pending'
   const terminal = terminalPhases.has(phase) || !!status(run, 'finishedAt')
   const observedRun = uid ? { uid, phase, terminal, deleting: !!metadata(run, 'deletionTimestamp') } : null
-  const plan = advanceMember(member, { type: 'reconcile', runNonce: current?.nonce, run: observedRun })
-  if (!plan) return
+  const plan = advanceMember(member, {
+    type: 'reconcile',
+    runNonce: current?.nonce,
+    run: observedRun,
+    ...(observedInputDigest ? { inputDigest: observedInputDigest } : {}),
+  })
+  if (!plan) {
+    if (
+      execution.mode === 'restate' &&
+      member.run &&
+      observedRun &&
+      !observedRun.terminal &&
+      !observedRun.deleting &&
+      !member.run.restateInvocationId
+    ) {
+      const degraded = await reconcileBoundDurableDispatch(swarm, member, member.run, observedRun.uid, execution)
+      return { degraded }
+    }
+    return { degraded: false }
+  }
 
   switch (plan.type) {
     case 'deleteRun': {
+      if (execution.mode === 'restate' && member.workspaceUid) {
+        const identity = buildRunIdentity(swarm, member, plan.run, plan.uid)
+        const fence = swarmMemberWriterFence(member)
+        await execution.hooks.cancelMemberExecution({
+          identity,
+          fence,
+          restateInvocationId: plan.run.restateInvocationId,
+          reason: member.state === 'killed' ? 'killed' : 'replaced',
+        })
+      }
       if (plan.preserveSession) {
         const steering = createSteeringOperations(kube)
         const observed = await steering.readRun({ name: plan.run.name, namespace: key.namespace })
@@ -183,36 +333,64 @@ const reconcileMember = async (kube: KubernetesClient, swarm: Swarm, tx: BoardTr
         })
       }
       await kube.delete(RESOURCE_MAP.AgentRun, plan.run.name, key.namespace, { uid: plan.uid, foreground: true })
-      return
+      return { degraded: false }
     }
-    case 'checkDrain':
-      if (await hasActivePod(kube, swarm, member)) return
+    case 'checkDrain': {
+      if (await hasActivePod(kube, swarm, member)) return { degraded: false }
+      const sessionId = asString(readNested(run, ['status', 'runner', 'threadId'])) ?? undefined
+      const opId = memberOperationId(member, plan.run)
+      const resultRef =
+        observedRun?.uid && run
+          ? extractSwarmResultRefFromRun(run, {
+              namespace: key.namespace,
+              agentRunName: plan.run.name,
+              agentRunUid: observedRun.uid,
+              logicalOperationId: opId,
+              swarmUid: key.uid,
+              member: member.name,
+            })
+          : undefined
+      const checkpoint: SwarmMemberCheckpoint | undefined =
+        member.workspaceUid && plan.run.inputDigest
+          ? {
+              operationId: opId,
+              inputDigest: plan.run.inputDigest,
+              workspaceUid: member.workspaceUid,
+              attempt: Math.max(1, member.attempt),
+              boardSeq: member.lastPost?.seq ?? plan.run.activatedThrough,
+              ...(member.branch ? { branch: member.branch } : {}),
+              ...(member.baseBranch ? { baseBranch: member.baseBranch } : {}),
+              ...(sessionId ? { session: { provider: plan.run.provider, id: sessionId } } : {}),
+              ...(resultRef ? { resultRef } : {}),
+              recordedAt: nowIso(),
+            }
+          : undefined
       advanceMember(member, {
         type: 'drained',
         runNonce: plan.run.nonce,
         observed: observedRun,
-        session: asString(readNested(run, ['status', 'runner', 'threadId'])) ?? undefined,
+        session: sessionId,
+        checkpoint,
         ...reservation(),
       })
       tx.notify()
-      return
+      return { degraded: false }
+    }
     case 'cleanupWorkspace': {
-      if (await hasActivePod(kube, swarm, member)) return
+      if (await hasActivePod(kube, swarm, member)) return { degraded: false }
       const claim = await kube.get('pvc', member.workspaceClaim, key.namespace)
       if (claim) {
-        pvcMatches(claim, swarm, member)
-        const claimUid = metadata(claim, 'uid')
-        if (!claimUid) throw new SwarmError(502, 'Workspace PVC has no UID')
-        if (!metadata(claim, 'deletionTimestamp'))
-          await kube.delete('pvc', member.workspaceClaim, key.namespace, { uid: claimUid })
+        const validated = validateSwarmWorkspaceClaim(claim, swarm.metadata, member)
+        await kube.delete('pvc', member.workspaceClaim, key.namespace, { uid: validated.workspaceUid })
       } else {
         advanceMember(member, { type: 'workspaceDeleted' })
       }
-      return
+      return { degraded: false }
     }
     case 'createRun':
       // A rolled-back creation can leave a Pod even if the unbound AgentRun no longer exists.
-      if (!(await hasActivePod(kube, swarm, member))) await createMemberRun(kube, swarm, tx, member, plan.run)
+      if (await hasActivePod(kube, swarm, member)) return { degraded: false }
+      return createMemberRun(kube, swarm, tx, member, plan.run, execution)
   }
 }
 
@@ -222,9 +400,18 @@ const createMemberRun = async (
   tx: BoardTransaction,
   member: Member,
   current: NonNullable<Member['run']>,
-) => {
+  execution: ResolvedSwarmExecution,
+): Promise<{ degraded: boolean }> => {
   const key = swarm.metadata
   await ensureWorkspace(kube, swarm, member)
+  if (execution.mode === 'restate' && member.checkpoint?.resultRef && execution.hooks.readResultBody) {
+    const verified = await verifySwarmResultBody(member.checkpoint.resultRef, member.checkpoint.resultRef.scope, {
+      readResultBody: execution.hooks.readResultBody,
+    })
+    if (!verified.ok) {
+      throw new SwarmError(409, verified.message)
+    }
+  }
   const [brief, wake] = await Promise.all([
     tx.read({ seqs: [member.briefSeq] }),
     tx.read({ seqs: [current.activatedThrough] }),
@@ -247,13 +434,99 @@ const createMemberRun = async (
   ]
     .filter(Boolean)
     .join('\n\n')
-  const created = await createIfAbsent(
-    kube,
-    RESOURCE_MAP.AgentRun,
-    current.name,
-    key.namespace,
-    runManifest(swarm, member, prompt),
-  )
+  const opId = memberOperationId(member, current)
+  const inputDigest = computeSwarmMemberInputDigest({
+    key,
+    member: {
+      name: member.name,
+      provider: member.provider,
+      model: member.model,
+      agentRef: member.agentRef,
+      workspaceMode: member.workspaceMode,
+      workspaceClaim: member.workspaceClaim,
+      workspaceBinding: member.workspaceBinding,
+      workspaceUid: member.workspaceUid!,
+      baseBranch: member.baseBranch,
+      branch: member.branch,
+      briefSeq: member.briefSeq,
+    },
+    logicalOperationId: opId,
+    activatedThrough: current.activatedThrough,
+    executionMode: execution.mode,
+    vcs: swarm.spec.coordination.vcs,
+    prompt,
+    resumedCheckpoint: member.checkpoint,
+  })
+  if (current.inputDigest) {
+    assertSwarmInputDigestMatches(opId, current.inputDigest, inputDigest)
+  }
+
+  if (execution.mode === 'restate') {
+    const identity = buildRunIdentity(swarm, member, current)
+    const fence = swarmMemberWriterFence(member)
+    const workspace = buildSwarmWorkspaceBinding(member)
+    const reconciled = await execution.hooks.reconcileMemberExecution({
+      identity,
+      inputDigest,
+      fence,
+      workspace,
+    })
+    if (reconciled.status === 'unknown') {
+      advanceMember(member, {
+        type: 'markWriteOutcome',
+        runNonce: current.nonce,
+        writeOutcome: 'unknown_outcome',
+        inputDigest,
+      })
+      return { degraded: true }
+    }
+    if (reconciled.status === 'active') {
+      assertSwarmInputDigestMatches(opId, inputDigest, reconciled.inputDigest)
+      assertWriterFence(fence, reconciled.fence)
+      advanceMember(member, {
+        type: 'reconcile',
+        runNonce: current.nonce,
+        run: { uid: reconciled.agentRunUid, phase: 'Running', terminal: false, deleting: false },
+        inputDigest,
+        restateInvocationId: reconciled.restateInvocationId,
+      })
+      return { degraded: false }
+    }
+    if (reconciled.status === 'terminal') {
+      advanceMember(member, {
+        type: 'reconcile',
+        runNonce: current.nonce,
+        run: { uid: reconciled.agentRunUid, phase: reconciled.phase, terminal: true, deleting: false },
+        inputDigest,
+      })
+      return { degraded: false }
+    }
+  }
+
+  advanceMember(member, {
+    type: 'markWriteOutcome',
+    runNonce: current.nonce,
+    writeOutcome: 'dispatched',
+    inputDigest,
+  })
+  let created: Record<string, unknown>
+  try {
+    created = await createIfAbsent(
+      kube,
+      RESOURCE_MAP.AgentRun,
+      current.name,
+      key.namespace,
+      runManifest(swarm, member, prompt, execution),
+    )
+  } catch {
+    advanceMember(member, {
+      type: 'markWriteOutcome',
+      runNonce: current.nonce,
+      writeOutcome: 'unknown_outcome',
+      inputDigest,
+    })
+    return { degraded: true }
+  }
   if (!belongsTo(created, key, member)) throw new SwarmError(409, 'AgentRun creation did not confirm ownership')
   const createdUid = metadata(created, 'uid')
   if (!createdUid) throw new SwarmError(502, 'Swarm AgentRun has no UID')
@@ -261,7 +534,13 @@ const createMemberRun = async (
     type: 'reconcile',
     runNonce: current.nonce,
     run: { uid: createdUid, phase: 'Pending', terminal: false, deleting: false },
+    inputDigest,
   })
+  if (execution.mode === 'restate' && member.run) {
+    const degraded = await reconcileBoundDurableDispatch(swarm, member, member.run, createdUid, execution)
+    return { degraded }
+  }
+  return { degraded: false }
 }
 
 type Inspect = Pick<
@@ -351,8 +630,13 @@ export const reconcileCoordinatedSwarm = async (
   store: SwarmStore,
   resource: Record<string, unknown>,
   signal: AbortSignal,
+  options: ReconcileSwarmOptions = {},
 ) => {
   const swarm = parseSwarm(resource)
+  const execution = validateSwarmExecutionConfig({
+    execution: swarm.spec.coordination.execution,
+    durableExecution: options.durableExecution,
+  })
   const key = swarm.metadata
   let degraded = false
   await initializeSwarm(store, kube, swarm)
@@ -360,13 +644,14 @@ export const reconcileCoordinatedSwarm = async (
   for (const { name } of members) {
     if (signal.aborted) return
     try {
-      const maySteer = await store.lock(key, async (tx) => {
-        if (signal.aborted) return false
+      const outcome = await store.lock(key, async (tx) => {
+        if (signal.aborted) return { maySteer: false, degraded: false }
         const member = tx.value.roster.members.find((entry) => entry.name === name)!
-        await reconcileMember(kube, swarm, tx, member)
-        return Boolean(pendingSteering(member))
+        const step = await reconcileMember(kube, swarm, tx, member, execution)
+        return { maySteer: Boolean(pendingSteering(member)), degraded: step.degraded }
       })
-      if (maySteer && !signal.aborted) {
+      if (outcome.degraded) degraded = true
+      if (outcome.maySteer && !signal.aborted) {
         await store.lock(key, async ({ value }) => {
           if (signal.aborted) return
           const member = value.roster.members.find((entry) => entry.name === name)!

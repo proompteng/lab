@@ -3,6 +3,9 @@
 Agents owns one PostgreSQL note store and its `/v1/memory-notes` API. The Bun CLI, Agent Shell and Agent Shell
 Tunnel use that API. The tunnel forwards to the same MCP server as Agent Shell.
 
+Production hybrid retrieval also uses the full-corpus [Hindsight knowledge projection](memory-knowledge.md),
+with canonical revision checks, evidence-backed reflection and maintained repository pages.
+
 ## Database and delivery
 
 Production notes live in `agents.memories.entries` on the Galactic cluster: namespace `agents`, CNPG cluster

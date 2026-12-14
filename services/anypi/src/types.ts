@@ -128,6 +128,7 @@ export type AnypiStatus = {
   promptHash: string
   tools: string[]
   requiredTools: string[]
+  sessionId?: string
   sessionFile?: string
   sessionFiles?: string[]
   commit?: string

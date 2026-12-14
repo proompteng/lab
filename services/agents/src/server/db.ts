@@ -1,4 +1,4 @@
-import { type Generated, Kysely, PostgresDialect } from 'kysely'
+import { type ColumnType, type Generated, Kysely, PostgresDialect } from 'kysely'
 import { Pool } from 'pg'
 
 import { resolveEffectiveSslMode, resolveSslConfig } from './postgres-ssl'
@@ -259,7 +259,60 @@ export type RelayRunSubmission = {
   created_at: Generated<Timestamp>
 }
 
+export type AgentRunDurableCheckpoints = {
+  agent_run_uid: string
+  agent_run_namespace: string
+  agent_run_name: string
+  spec_hash: string
+  workspace_uid: string
+  invocation_id: string | null
+  provider: string
+  adapter: string
+  current_attempt: number
+  attempt_owner_id: string | null
+  version: Generated<number>
+  status: string
+  turn_index: Generated<number>
+  completed_turns: Generated<number>
+  steering_last_observed_seq: ColumnType<string, number | string, number | string>
+  steering_last_acked_seq: ColumnType<string, number | string, number | string>
+  steering_gate_seq: ColumnType<string, number | string, number | string>
+  steering_paused: Generated<boolean>
+  cancellation_requested_at: Timestamp | null
+  terminal_status: string | null
+  terminal_operation_id: string | null
+  terminal_at: Timestamp | null
+  state: JsonValue
+  created_at: Generated<Timestamp>
+  updated_at: Generated<Timestamp>
+}
+
+export type AgentRunDurableOperations = {
+  agent_run_uid: string
+  operation_id: string
+  input_digest: string
+  kind: string
+  effect_class: string
+  resumable: Generated<boolean>
+  status: string
+  outcome_certainty: string
+  version: Generated<number>
+  created_attempt: number
+  fenced_attempt: number
+  dispatch_count: Generated<number>
+  result_ref: JsonValue | null
+  error_code: string | null
+  error_summary: string | null
+  retryable: Generated<boolean>
+  created_at: Generated<Timestamp>
+  started_at: Timestamp | null
+  completed_at: Timestamp | null
+  updated_at: Generated<Timestamp>
+}
+
 export type AgentsDatabase = {
+  agent_run_durable_checkpoints: AgentRunDurableCheckpoints
+  agent_run_durable_operations: AgentRunDurableOperations
   agent_swarm_boards: {
     uid: string
     namespace: string

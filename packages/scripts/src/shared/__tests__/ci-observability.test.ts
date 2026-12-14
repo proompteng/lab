@@ -17,7 +17,7 @@ describe('CI build observability', () => {
     expect(discovered).toContain('bayn-ci.yml')
     expect(discovered).toContain('pull-request.yml')
     expect(discovered).toContain('temporal-worker-images.yml')
-    expect(discovered).toContain('symphony-build-push.yaml')
+    expect(discovered).not.toContain('symphony-build-push.yaml')
     expect(discovered).toContain('arc-runner-build-push.yml')
     expect(discovered).not.toContain('semantic-pull-request.yml')
     expect(catalog).toEqual(generatedCatalog)

@@ -1,6 +1,7 @@
 import { assign, emit, enqueueActions, setup } from 'xstate'
 
 import type { AgentRunSteeringDirective as Directive, SteeringAck } from '../steering/schema'
+import type { SteeringRecoveryState } from './session-recovery'
 
 export type TerminalAck = SteeringAck & { status: 'applied' | 'rejected' }
 type Delivery = { stage: 'claiming' | 'applying'; directive: Directive }
@@ -11,6 +12,7 @@ type Turn = { threadId: string; turnId: string }
 type Context = {
   after: number
   handled: ReadonlyMap<string, number>
+  appliedIds: ReadonlySet<string>
   delivery?: Delivery
   work: ReadonlyMap<string, Work>
   gateSeq: number
@@ -21,6 +23,7 @@ type Context = {
 }
 
 export type SteeringEvent =
+  | { type: 'hydrate'; state: SteeringRecoveryState }
   | { type: 'offer'; directive: Directive }
   | { type: 'claim'; id: string; result: 'delivered' | 'missing' | 'retry' }
   | { type: 'result'; id: string; result: 'applied' | 'follow-up' | 'rejected'; note?: string }
@@ -52,11 +55,26 @@ const followUpAck = { status: 'rejected', note: 'Runner finished before starting
 const initial = (): Context => ({
   after: 0,
   handled: new Map(),
+  appliedIds: new Set(),
   work: new Map(),
   gateSeq: 0,
   completed: new Set(),
   steerSupport: 'unknown',
 })
+
+const MAX_APPLIED_IDS = 128
+
+const withAppliedId = (existing: ReadonlySet<string>, id: string): ReadonlySet<string> => {
+  const next = new Set(existing)
+  next.delete(id)
+  next.add(id)
+  while (next.size > MAX_APPLIED_IDS) {
+    const oldest = next.values().next().value
+    if (oldest === undefined) break
+    next.delete(oldest)
+  }
+  return next
+}
 
 export const steeringMachine = setup({
   types: {
@@ -69,7 +87,9 @@ export const steeringMachine = setup({
       event.type === 'offer' &&
       !context.delivery &&
       event.directive.seq > context.after &&
-      !context.handled.has(event.directive.id),
+      !context.handled.has(event.directive.id) &&
+      !context.appliedIds.has(event.directive.id),
+    hydratePaused: ({ event }) => event.type === 'hydrate' && event.state.paused,
     claiming: ({ context, event }) =>
       event.type === 'claim' && context.delivery?.stage === 'claiming' && context.delivery.directive.id === event.id,
     applying: ({ context, event }) =>
@@ -80,6 +100,16 @@ export const steeringMachine = setup({
       event.type === 'gate' && event.directive.mode === 'resume' && event.directive.seq > context.gateSeq,
   },
   actions: {
+    hydrate: assign(({ context, event }) => {
+      if (event.type !== 'hydrate') return {}
+      let appliedIds = context.appliedIds
+      for (const id of event.state.appliedDirectiveIds) appliedIds = withAppliedId(appliedIds, id)
+      return {
+        after: Math.max(context.after, event.state.checkpointAfterSeq),
+        gateSeq: Math.max(context.gateSeq, event.state.gateSeq),
+        appliedIds,
+      }
+    }),
     offer: assign(({ event }) =>
       event.type === 'offer' ? { delivery: { stage: 'claiming', directive: event.directive } } : {},
     ),
@@ -117,6 +147,7 @@ export const steeringMachine = setup({
       const work = new Map(context.work)
       if (event.result === 'follow-up' && !sealed) {
         work.set(directive.id, { stage: 'queued', directive })
+        enqueue.assign({ delivery: undefined, work })
       } else {
         const ack =
           event.result === 'follow-up'
@@ -128,8 +159,12 @@ export const steeringMachine = setup({
         work.set(directive.id, { stage: 'ack', directive, ack })
         enqueue.emit({ type: 'directive', directive, status: ack.status })
         if (ack.status === 'applied') enqueue.raise({ type: 'gate', directive })
+        enqueue.assign({
+          delivery: undefined,
+          work,
+          ...(ack.status === 'applied' ? { appliedIds: withAppliedId(context.appliedIds, directive.id) } : {}),
+        })
       }
-      enqueue.assign({ delivery: undefined, work })
     }),
     rememberGate: assign(({ event }) => (event.type === 'gate' ? { gateSeq: event.directive.seq } : {})),
     take: assign(({ context }) => ({
@@ -141,7 +176,10 @@ export const steeringMachine = setup({
       if (event.type !== 'settle') return
       const item = context.work.get(event.id)
       if (item?.stage !== 'starting') return
-      enqueue.assign({ work: new Map(context.work).set(event.id, { ...item, stage: 'ack', ack: event.ack }) })
+      enqueue.assign({
+        work: new Map(context.work).set(event.id, { ...item, stage: 'ack', ack: event.ack }),
+        ...(event.ack.status === 'applied' ? { appliedIds: withAppliedId(context.appliedIds, event.id) } : {}),
+      })
       enqueue.emit({ type: 'directive', directive: item.directive, status: event.ack.status })
     }),
     ack: assign(({ context, event }) => {
@@ -213,6 +251,7 @@ export const steeringMachine = setup({
       states: {
         running: {
           on: {
+            hydrate: [{ guard: 'hydratePaused', target: 'hold', actions: 'hydrate' }, { actions: 'hydrate' }],
             take: { actions: 'take' },
             gate: [
               { guard: 'newPause', target: 'hold', actions: 'rememberGate' },
@@ -224,6 +263,7 @@ export const steeringMachine = setup({
           tags: 'holding',
           initial: 'requested',
           on: {
+            hydrate: { actions: 'hydrate' },
             gate: [
               { guard: 'newResume', target: 'running', actions: 'rememberGate' },
               { guard: 'newPause', actions: 'rememberGate' },
