@@ -217,6 +217,8 @@ class DeploymentMcpChartTest(unittest.TestCase):
                 "--set",
                 "deploymentMcpGateway.enabled=true",
                 "--set",
+                "rbac.clusterScoped=true",
+                "--set",
                 "controller.namespaces={*}",
             ],
             text=True,
