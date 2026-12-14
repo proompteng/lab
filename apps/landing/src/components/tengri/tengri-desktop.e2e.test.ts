@@ -966,8 +966,11 @@ test('opens composer menus above the picker and supports keyboard selection on d
   await expect(menu).toHaveCount(0)
   await expect(model).toBeFocused()
   await model.press('ArrowDown')
-  await expect(menu).toBeVisible()
-  await page.keyboard.press('End')
+  // The popup mounts before it moves keyboard focus to the selected option.
+  const selected = menu.getByRole('option', { selected: true })
+  await expect(selected).toBeFocused()
+  await expect(selected).toHaveAttribute('data-highlighted', '')
+  await selected.press('End')
   await expect(page.getByRole('option', { name: 'GPT-6.2 Sol', exact: true })).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(model.locator('[data-slot="select-value"]')).toHaveText('GPT-6.2 Sol')
@@ -1087,6 +1090,10 @@ for (const savedThread of [false, true]) {
     test(`blocks new turns in ${savedThread ? 'saved' : 'new'} conversations after a ${catalogFailure.name}`, async ({
       page,
     }) => {
+      // Exercise the manual control without racing the automatic backoff.
+      // Automatic recovery is covered separately below.
+      await page.clock.install({ time: new Date('2026-09-08T12:00:00Z') })
+      await page.clock.pauseAt(new Date('2026-09-08T12:00:01Z'))
       const options: MockOptions = {
         codexModelsError: { ...catalogFailure, error: 'Codex model catalog unavailable' },
       }
@@ -1108,6 +1115,7 @@ for (const savedThread of [false, true]) {
       expect(mock.calls('create-thread', 'send-turn')).toHaveLength(0)
       options.codexModelsError = undefined
       await tengri.getByRole('button', { name: 'Retry models' }).click()
+      await page.clock.resume()
       await expect(tengri.getByRole('combobox', { name: 'Model', exact: true })).toBeEnabled()
       await chooseEffort(page, tengri.getByRole('button', { name: /^Reasoning effort,/ }), 'High')
       await tengri.getByRole('button', { name: 'Send message' }).click()
@@ -3511,6 +3519,8 @@ test('magnifies the Dock without relayout and minimizes with native transform an
   }
   await page.mouse.move(40, 60)
   const after = await metrics()
+  // Throttle only the measured sweeps, then check the normal window animation.
+  await client.send('Emulation.setCPUThrottlingRate', { rate: 1 })
   const delta = Object.fromEntries(
     ['LayoutCount', 'LayoutDuration', 'RecalcStyleDuration', 'ScriptDuration', 'TaskDuration'].map((key) => {
       const start = before.get(key)
@@ -5061,8 +5071,13 @@ test('coalesces Mermaid streaming updates before rendering the latest source', a
     await emitCodexEvent(page, { ...event, sequence, text: `A --> N${sequence}[Update ${sequence}]\n` })
   }
   await emitCodexEvent(page, { ...event, sequence: 10, text: 'A --> Z[Latest burst]\n```' })
-  await page.clock.resume()
+  // Flush the last event through the stream's animation frame before
+  // unfreezing the diagram timer. The total simulated burst takes 144 ms.
+  await page.clock.runFor(16)
   const response = page.getByRole('article', { name: 'Codex response' }).last()
+  await expect(response).toContainText('Latest burst')
+  await page.clock.runFor(150)
+  await page.clock.resume()
   await expect(response.getByRole('img', { name: 'Mermaid diagram', exact: true })).toContainText('Latest burst')
   expect(
     await page.evaluate(() => (window as typeof window & { mermaidRenders?: string[] }).mermaidRenders),
@@ -5713,8 +5728,17 @@ test('stops idle chat polling while retaining minute-level connection checks', a
   expect(mock.calls('active-codex-runs')).toHaveLength(1)
   // ReadyDesktop independently checks all conversations once per minute before
   // renewing platform connections, including when chat windows are closed.
+  // A request in the fixture log can still be in flight. The next interval
+  // deliberately skips its check while the preceding request is pending.
+  const checked = page.waitForEvent('requestfinished', {
+    predicate: (request) =>
+      request.url().endsWith('/api/tengri') &&
+      request.method() === 'POST' &&
+      request.postDataJSON()?.action === 'active-codex-runs',
+  })
   await page.clock.runFor(31_000)
-  await expect.poll(() => mock.calls('active-codex-runs').length).toBe(2)
+  await checked
+  expect(mock.calls('active-codex-runs')).toHaveLength(2)
   await page.clock.runFor(60_000)
   await expect.poll(() => mock.calls('active-codex-runs').length).toBe(3)
 })
