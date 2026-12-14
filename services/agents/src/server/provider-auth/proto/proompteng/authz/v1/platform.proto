@@ -40,6 +40,7 @@ service PlatformAuthorizationService {
   rpc ResolveProviderCredential(ResolveProviderCredentialRequest) returns (ResolveProviderCredentialResponse);
   rpc AuthorizeAgentProvider(AuthorizeAgentProviderRequest) returns (AuthorizeAgentProviderResponse);
   rpc RevokeAgentProviderGrant(RevokeAgentProviderGrantRequest) returns (RevokeAgentProviderGrantResponse);
+  rpc ListPrincipalBindings(ListPrincipalBindingsRequest) returns (ListPrincipalBindingsResponse);
   rpc PutPrincipalBinding(PutPrincipalBindingRequest) returns (PutPrincipalBindingResponse);
 }
 
@@ -674,6 +675,24 @@ message RevokeAgentProviderGrantResponse {
   PlatformDecision decision = 1;
   uint32 revoked_grants = 2;
   uint32 revoked_leases = 3;
+}
+
+message PrincipalBinding {
+  string issuer_namespace = 1;
+  string principal = 2;
+  string human_id = 3;
+  bool enabled = 4;
+  string reason = 5;
+  string updated_by = 6;
+  uint64 updated_at_unix_ms = 7;
+}
+
+message ListPrincipalBindingsRequest {
+  PlatformHumanSession administrator = 1;
+}
+
+message ListPrincipalBindingsResponse {
+  repeated PrincipalBinding bindings = 1;
 }
 
 message PutPrincipalBindingRequest {
