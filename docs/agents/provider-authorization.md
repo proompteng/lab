@@ -103,10 +103,11 @@ No production bindings, grants, cluster modifications, or live policy changes ar
    `interactive_user`, `administrator`). Shared `system:*` service accounts (including `argocd-application-controller`,
    `agents-sa`, `agents-swarm`, and `agents-provider-admission`) and the generic `admin` principal are strictly
    forbidden from asserting personal human provider authority or inheriting personal grants.
-5. **Verified Personal Owner Submission Path (`oidc:greg`):** Before enabling Stage 2 admission cutover, confirm the
-   owner's CLI submission path (`kubectl` / `agentctl`) authenticates as the verified personal identity (`oidc:greg`,
-   verified via `kubectl auth whoami`) rather than generic `admin`, and that interactive `agentctl swarm` calls carry a
-   personal OIDC bearer token rather than falling back to a shared ServiceAccount token.
+5. **Verified Personal Owner Submission Path (`oidc:greg`):** Before enabling Stage 2 admission cutover, configure and
+   verify the owner-only `galactic-oidc` (`kubernetes-cli`) PKCE OIDC context documented in
+   `docs/runbooks/galactic-kubernetes-access.md` (`kubectl --context galactic-oidc auth whoami` -> `oidc:greg`), rather
+   than generic `admin`. `agentctl swarm` natively executes `.users[0].user.exec` (`ExecCredential`) so personal OIDC
+   contexts authenticate directly to `agents-swarm` without falling back to a shared ServiceAccount token.
 6. **cert-manager Webhook Certificate Readiness:** Confirm cert-manager and cainjector are healthy in the cluster before
    enabling `providerAuthorization.webhook.enabled: true` so `Certificate/agents-provider-admission-tls` and
    `cert-manager.io/inject-ca-from: agents/agents-provider-admission-tls` populate cleanly.
@@ -189,11 +190,11 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
            final status handoff summarizing both coordinator and worker results and exit cleanly.
          coordinator:
            provider: agy-ultra
-           model: gemini-4-neon
+           model: gemini-pro-orchestrator-neon
          workers:
            - name: worker-1
              provider: agy-ultra
-             model: gemini-4-neon
+             model: gemini-pro-orchestrator-neon
              brief: >-
                Read-only canary worker. Do not modify files or run network writes. Wait for the coordinator's
                mention or read the brief, inspect the repository HEAD and AGENTS.md presence, post a concise
@@ -202,15 +203,22 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
            - name: agy-ultra
              agentRef: agy-ultra
              models:
-               - gemini-4-neon
+               - gemini-pro-orchestrator-neon
      ```
 
-   - Verify coordinator and `worker-1` `AgentRun`s carry `agents.proompteng.ai/provider-auth-lease`, Jobs carry
-     `agents.proompteng.ai/provider-auth-receipt`, `agy-ultra-shared-session` is mounted `readOnly: true`, board shows
-     delegation and `CANARY_OK` handoff, and normal cleanup succeeds cleanly via
-     `kubectl -n agents delete swarm agy-ultra-canary-authz` (revoking the Ofz Swarm grant and leases automatically).
-   - Verify standalone `agy-ultra` (`--dry-run=server` or bounded read-only run), `codex`, and `anypi` remain
-     unaffected.
+   - **Acceptance verification & cleanup commands (using `--context galactic-oidc`):**
+     - Non-mutating `--dry-run=server` checks:
+       - `kubectl --context galactic-oidc -n agents apply --dry-run=server -f -` with a standalone `agy-ultra` `AgentRun` (non-`agy-ultra-` name) -> admitted.
+       - Repeat with `--as=admin`, `--as=system:serviceaccount:argocd:argocd-application-controller`, `--as=oidc:unauthorized`, and `--as=system:serviceaccount:agents:agents-sa` -> all denied fail-closed.
+       - Verify `codex` and `anypi` standalone `--dry-run=server` `AgentRun`s remain admitted.
+     - Launch & verify Swarm canary:
+       - `kubectl --context galactic-oidc -n agents apply -f canary-swarm.yaml`
+       - `agentctl --context galactic-oidc -n agents swarm status agy-ultra-canary-authz`
+       - `agentctl --context galactic-oidc -n agents swarm board agy-ultra-canary-authz`
+       - Verify coordinator and `worker-1` `AgentRun`s carry `agents.proompteng.ai/provider-auth-lease`, Jobs carry `agents.proompteng.ai/provider-auth-receipt`, `agy-ultra-shared-session` is mounted `readOnly: true`, and the board records delegation and `CANARY_OK` handoff.
+       - Exercise recovery/resume (`agentctl --context galactic-oidc -n agents swarm post agy-ultra-canary-authz --text "@worker-1 confirm resume OK"` after worker waits, or verify automatic pod recovery), then verify normal completion.
+     - Cleanup & revocation:
+       - `kubectl --context galactic-oidc -n agents delete swarm agy-ultra-canary-authz` (automatically revokes the Ofz Swarm grant and leases; confirm zero lingering canary `AgentRun`s/`Job`s/`Pod`s).
 
 ## Safe Fail-Closed Rollback
 

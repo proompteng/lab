@@ -318,6 +318,38 @@ describe('atlas store', () => {
     expect(extensionQueries.some((query) => query.includes('vector') || query.includes('pgcrypto'))).toBe(false)
   })
 
+  it('retries schema initialization after a database outage and shares each initialization attempt', async () => {
+    let available = false
+    let bootstrapAttempts = 0
+    const { db } = makeFakeDb({
+      onQuery: ({ sql }) => {
+        if (!sql.toLowerCase().includes('create extension if not exists pg_trgm')) return
+        bootstrapAttempts += 1
+        if (!available) throw new Error('connect ECONNREFUSED')
+      },
+    })
+    const store = createPostgresAtlasStore({
+      url: 'postgresql://user:pass@localhost:5432/db',
+      createDb: () => db,
+    })
+    const write = () => store.upsertRepository({ name: 'acme', defaultRef: 'main' })
+
+    const failures = await Promise.allSettled([write(), write()])
+    for (const result of failures) {
+      expect(result.status).toBe('rejected')
+      if (result.status === 'rejected') expect(result.reason.message).toContain('connect ECONNREFUSED')
+    }
+    expect(bootstrapAttempts).toBe(1)
+
+    available = true
+    const recovered = await Promise.all([write(), write()])
+    expect(recovered.map((repository) => repository.id)).toEqual(['repo-1', 'repo-1'])
+    expect(bootstrapAttempts).toBe(2)
+    await write()
+    expect(bootstrapAttempts).toBe(2)
+    await store.close()
+  })
+
   it('does not let incidental repository upserts replace the authoritative ref or readiness metadata', async () => {
     const { db, calls } = makeFakeDb()
     const store = createPostgresAtlasStore({

@@ -49,6 +49,10 @@ const PLATFORM_MIGRATIONS: &[(i32, &str)] = &[
         10,
         include_str!("../migrations/0011_agent_provider_authz.sql"),
     ),
+    (
+        11,
+        include_str!("../migrations/0012_archive_gap_cursor.sql"),
+    ),
 ];
 
 fn known_platform_migrations(rows: &[tokio_postgres::Row]) -> bool {
