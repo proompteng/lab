@@ -1,3 +1,8 @@
+import {
+  DeploymentScopeError,
+  hasAgentRunDeploymentScope,
+  parseAgentRunDeploymentScope,
+} from '../../deployment-mcp/scope'
 import { SWARM_LABEL } from '../../swarm/schema'
 import { asRecord, asString, readNested } from '../primitives'
 import {
@@ -215,6 +220,11 @@ type AgentRunReconcilerDependencies = {
     namespace: string
     reasonCode: string
   }) => Promise<void>
+  checkDeliveryReceiptVerification?: (agentRunUid: string) => Promise<{
+    verified: boolean
+    receiptId?: string | null
+    reason?: string
+  }>
 }
 
 const MAX_SUBMIT_STATUS_CONFLICT_RETRIES = 5
@@ -275,7 +285,60 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
     submitManagedRun,
     observeManagedRun,
     cancelManagedRun,
+    checkDeliveryReceiptVerification,
   } = deps
+  const attachDeliveryVerificationCondition = async (
+    agentRun: Record<string, unknown>,
+    baseConditions: Condition[],
+    terminalPhase: 'Succeeded' | 'Failed' | 'Cancelled',
+  ): Promise<Condition[]> => {
+    if (!hasAgentRunDeploymentScope(agentRun)) return baseConditions
+    if (terminalPhase !== 'Succeeded') {
+      return upsertCondition(baseConditions, {
+        type: 'DeliveryVerified',
+        status: 'False',
+        reason: 'RunNotSucceeded',
+        message: `AgentRun terminated in phase ${terminalPhase}; production delivery is not verified.`,
+      })
+    }
+    const runUid = asString(readNested(agentRun, ['metadata', 'uid']))
+    if (!runUid || !checkDeliveryReceiptVerification) {
+      return upsertCondition(baseConditions, {
+        type: 'DeliveryVerified',
+        status: 'False',
+        reason: 'DeliveryNotVerified',
+        message:
+          'Job exited zero without a verified deployment MCP delivery receipt; Job exit alone does not count as production delivery.',
+      })
+    }
+    try {
+      const result = await checkDeliveryReceiptVerification(runUid)
+      if (result.verified) {
+        return upsertCondition(baseConditions, {
+          type: 'DeliveryVerified',
+          status: 'True',
+          reason: 'DeliveryReceiptVerified',
+          message: result.receiptId
+            ? `Verified deployment MCP delivery receipt ${result.receiptId}`
+            : 'Verified deployment MCP delivery receipt recorded',
+        })
+      }
+      return upsertCondition(baseConditions, {
+        type: 'DeliveryVerified',
+        status: 'False',
+        reason: result.reason ?? 'DeliveryNotVerified',
+        message:
+          'Job exited zero without a verified deployment MCP delivery receipt; Job exit alone does not count as production delivery.',
+      })
+    } catch {
+      return upsertCondition(baseConditions, {
+        type: 'DeliveryVerified',
+        status: 'False',
+        reason: 'ReceiptVerificationError',
+        message: 'Could not verify durable deployment MCP delivery receipt; treating delivery as unverified.',
+      })
+    }
+  }
   const isWorkflowDurableEnabled = () =>
     typeof workflowDurableEnabled === 'function' ? workflowDurableEnabled() : workflowDurableEnabled
   const isSwarmDurableEnabled = () =>
@@ -1111,6 +1174,30 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           message: contractCheck.message,
         })
         logInvalidSpec(contractCheck.reason, contractCheck.message)
+        await setStatus(kube, agentRun, {
+          observedGeneration,
+          conditions: updated,
+          phase: 'Failed',
+          contract: contractStatus,
+        })
+        return
+      }
+
+      try {
+        parseAgentRunDeploymentScope(agentRun)
+      } catch (error) {
+        const reason =
+          error instanceof DeploymentScopeError && error.code === 'parameter_authority_escalation'
+            ? 'DeploymentAuthorityEscalation'
+            : 'InvalidDeploymentScope'
+        const message = error instanceof Error ? error.message : 'invalid deployment scope'
+        const updated = upsertCondition(conditions, {
+          type: 'InvalidSpec',
+          status: 'True',
+          reason,
+          message,
+        })
+        logInvalidSpec(reason, message)
         await setStatus(kube, agentRun, {
           observedGeneration,
           conditions: updated,
@@ -2151,12 +2238,16 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
           if (storedRunnerStatus) {
             const runnerOutcome = runnerStatusToTerminalOutcome(storedRunnerStatus)
             const terminalMessage = runnerOutcome.message ?? message
-            const terminalConditions = upsertCondition(warningConditions, {
-              type: runnerOutcome.conditionType,
-              status: 'True',
-              reason: runnerOutcome.reason,
-              message: runnerOutcome.message,
-            })
+            const terminalConditions = await attachDeliveryVerificationCondition(
+              agentRun,
+              upsertCondition(warningConditions, {
+                type: runnerOutcome.conditionType,
+                status: 'True',
+                reason: runnerOutcome.reason,
+                message: runnerOutcome.message,
+              }),
+              runnerOutcome.phase,
+            )
             const runnerArtifacts = runnerStatusOutputArtifacts(storedRunnerStatus)
             logTerminalOutcome(runnerOutcome.phase, runnerOutcome.reason, terminalMessage)
             await setStatus(kube, agentRun, {
@@ -2234,12 +2325,16 @@ export const createAgentRunReconciler = (deps: AgentRunReconcilerDependencies) =
         const terminalPhase = runnerOutcome?.phase ?? 'Succeeded'
         const terminalReason = runnerOutcome?.reason ?? 'Completed'
         const terminalMessage = runnerOutcome?.message
-        const updated = upsertCondition(conditions, {
-          type: runnerOutcome?.conditionType ?? 'Succeeded',
-          status: 'True',
-          reason: terminalReason,
-          message: terminalMessage,
-        })
+        const updated = await attachDeliveryVerificationCondition(
+          agentRun,
+          upsertCondition(conditions, {
+            type: runnerOutcome?.conditionType ?? 'Succeeded',
+            status: 'True',
+            reason: terminalReason,
+            message: terminalMessage,
+          }),
+          terminalPhase,
+        )
         logTerminalOutcome(
           terminalPhase,
           terminalReason,

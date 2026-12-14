@@ -42,7 +42,7 @@ psql 19+ (~/.pg_service.conf)                 https://pgadmin.k8s.proompteng.ai 
 ### Security Invariants
 
 - **Zero DB passwords for human operators:** Role `greg` is reconciled with `disablePassword: true` and `superuser: false`. Password attempts fail and non-TLS connections are rejected by `hostnossl all greg all reject`.
-- **Least privilege in `pgadmin`:** The `pgadmin` ServiceAccount has **no** `Secret` read RBAC (`kubectl auth can-i get secrets --as=system:serviceaccount:pgadmin:pgadmin -A` → `no`). `pgAdmin` stores zero `*pgpass*` files; connections use each logged-in user's Keycloak OAuth2 access token (`oauth_direct`).
+- **Least privilege in `pgadmin`:** The `pgadmin` ServiceAccount has **no** `Secret` read RBAC (`kubectl auth can-i get secrets --as=system:serviceaccount:pgadmin:pgadmin -A` → `no`). `pgAdmin` stores zero `*pgpass*` files, disables the pgAdmin master password prompt (`MASTER_PASSWORD_REQUIRED = False`), and authenticates connections directly with each logged-in user's Keycloak OAuth2 access token (`oauth_direct`).
 - **Verified TLS everywhere:** Both `pgAdmin` (`sslrootcert=system` + `SSL_CERT_FILE=/etc/pgadmin/ca/ca-bundle.crt`) and local `psql` (`sslrootcert=~/.config/pg/cnpg-ca-bundle.crt`) enforce `sslmode=verify-full`.
 - **NetworkPolicy compatibility over Tailscale:** `atuin`, `bayn`, and `buzz` restrict TCP `5432` ingress. Their admin DB policies explicitly allow `pgadmin`, the in-cluster Tailscale subnet router, host-level subnet router SNAT addresses (`10.244.{0,3,4,5}.0/31`, `10.100.0.{11,12}/32`), and Tailscale CGNAT (`100.64.0.0/10`) because `kube-router` evaluates `filter/FORWARD` before `nat/POSTROUTING` masquerades packets targeting a DB pod running on the subnet router node itself (`turin`).
 

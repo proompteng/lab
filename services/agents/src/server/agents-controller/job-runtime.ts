@@ -4,6 +4,15 @@ import { quantityToScalar } from '@kubernetes/client-node/dist/util.js'
 
 import { canonicalizeAgyModelIdentifier, resolveAgyProviderAdapterConfig } from '../../agy-model'
 import {
+  DEPLOYMENT_MCP_AUDIENCE,
+  DEPLOYMENT_MCP_MOUNT_PATH,
+  DEPLOYMENT_MCP_SERVER,
+  DEPLOYMENT_MCP_TOKEN_PATH,
+  deploymentMcpUrl,
+} from '../../deployment-mcp/config'
+import { deploymentMcpBridge, deploymentMcpDescriptor, withDeploymentProtocol } from '../../deployment-mcp/projection'
+import { parseAgentRunDeploymentScope } from '../../deployment-mcp/scope'
+import {
   MEMORY_MCP_AUDIENCE,
   MEMORY_ACCESS_ANNOTATION,
   MEMORY_MCP_MOUNT_PATH,
@@ -678,6 +687,7 @@ const buildCodexAppServerAdapterForRunner = (
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
     memoryReadOnly?: boolean
+    deploymentMcpUrl?: string
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -691,7 +701,31 @@ const buildCodexAppServerAdapterForRunner = (
   const renderedBaseInstructions = renderOptionalString(codex.baseInstructions, context)
   const bootstrapTimeoutMs = parseOptionalNumber(codex.bootstrapTimeoutMs)
   const threadConfig = resolveCodexThreadConfig(codex.threadConfig)
-  const prompt = resolveCodexPrompt(codex, runSpec, context)
+  const rawPrompt = resolveCodexPrompt(codex, runSpec, context)
+  const memoryPrompt = options.memoryMcpUrl ? withMemoryProtocol(rawPrompt, options.memoryReadOnly) : rawPrompt
+  const prompt = options.deploymentMcpUrl ? withDeploymentProtocol(memoryPrompt) : memoryPrompt
+  const projectedMcpServers = {
+    ...(options.memoryMcpUrl
+      ? {
+          [MEMORY_MCP_SERVER]: {
+            ...memoryMcpBridge(options.memoryMcpUrl),
+            required: false,
+            startup_timeout_sec: 15,
+            tool_timeout_sec: 155,
+          },
+        }
+      : {}),
+    ...(options.deploymentMcpUrl
+      ? {
+          [DEPLOYMENT_MCP_SERVER]: {
+            ...deploymentMcpBridge(options.deploymentMcpUrl),
+            required: false,
+            startup_timeout_sec: 15,
+            tool_timeout_sec: 135,
+          },
+        }
+      : {}),
+  }
 
   return {
     type: 'codex-app-server',
@@ -704,26 +738,22 @@ const buildCodexAppServerAdapterForRunner = (
       sandbox: renderOptionalString(codex.sandbox, context) ?? DEFAULT_CODEX_APP_SERVER_SANDBOX,
       approval: renderOptionalString(codex.approval, context) ?? DEFAULT_CODEX_APP_SERVER_APPROVAL,
       threadId: renderOptionalString(codex.threadId, context),
-      threadConfig: options.memoryMcpUrl
-        ? {
-            ...threadConfig,
-            mcp_servers: {
-              ...asRecord(threadConfig?.mcp_servers),
-              [MEMORY_MCP_SERVER]: {
-                ...memoryMcpBridge(options.memoryMcpUrl),
-                required: false,
-                startup_timeout_sec: 15,
-                tool_timeout_sec: 155,
+      threadConfig:
+        Object.keys(projectedMcpServers).length > 0
+          ? {
+              ...threadConfig,
+              mcp_servers: {
+                ...asRecord(threadConfig?.mcp_servers),
+                ...projectedMcpServers,
               },
-            },
-          }
-        : threadConfig,
+            }
+          : threadConfig,
       experimentalRawEvents: copyBoolean(codex.experimentalRawEvents),
       persistExtendedHistory: copyBoolean(codex.persistExtendedHistory),
       bootstrapTimeoutMs,
       baseInstructions: renderedBaseInstructions,
       developerInstructions: renderOptionalString(codex.developerInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
+      prompt,
       goal: asRecord(codex.goal) ?? undefined,
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
@@ -740,6 +770,7 @@ const buildAgyCliAdapterForRunner = (
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
     memoryReadOnly?: boolean
+    deploymentMcpUrl?: string
   } = {},
 ) => {
   const explicitAdapter = asRecord(providerSpec.adapter) ?? {}
@@ -813,7 +844,10 @@ const buildAgyCliAdapterForRunner = (
       disableSlashCommands: copyBoolean(agy.disableSlashCommands),
       settings,
       baseInstructions: renderOptionalString(agy.baseInstructions, context),
-      prompt: options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt,
+      prompt: (() => {
+        const memoryPrompt = options.memoryMcpUrl ? withMemoryProtocol(prompt, options.memoryReadOnly) : prompt
+        return options.deploymentMcpUrl ? withDeploymentProtocol(memoryPrompt) : memoryPrompt
+      })(),
       systemPromptPath: options.systemPromptPath,
       systemPromptExpectedHash: options.systemPromptExpectedHash ?? undefined,
       adcAuth,
@@ -869,6 +903,7 @@ const buildAgentRunnerSpec = (
     systemPromptExpectedHash?: string | null
     memoryMcpUrl?: string
     memoryReadOnly?: boolean
+    deploymentMcpUrl?: string
     outputArtifacts?: DeclaredOutputArtifact[]
   } = {},
 ) => {
@@ -1133,6 +1168,20 @@ export const submitJobRun = async (
     configuredMemoryUrl && memoryAllowed && asString(readNested(agentRun, ['metadata', 'uid']))
       ? memoryMcpUrl(configuredMemoryUrl).href
       : undefined
+  const deploymentScope = parseAgentRunDeploymentScope(agentRun)
+  const configuredDeploymentUrl = process.env.AGENTS_DEPLOYMENT_MCP_URL?.trim()
+  const deploymentAllowed = process.env.AGENTS_DEPLOYMENT_MCP_NAMESPACES?.split(',').some(
+    (name) => name.trim() === namespace,
+  )
+  let deploymentUrl: string | undefined
+  if (deploymentScope) {
+    if (!configuredDeploymentUrl || !deploymentAllowed || !asString(readNested(agentRun, ['metadata', 'uid']))) {
+      throw new Error(
+        'AgentRun carries a deployment scope annotation but Deployment MCP gateway is not enabled for this namespace or metadata.uid is missing',
+      )
+    }
+    deploymentUrl = deploymentMcpUrl(configuredDeploymentUrl).href
+  }
   if (
     swarm &&
     (runtimeType !== 'job' || !process.env.AGENTS_SWARM_RUNNER_URL || swarm.config.provider !== providerName)
@@ -1177,15 +1226,26 @@ export const submitJobRun = async (
     vcsContext,
     options.systemPrompt ?? null,
   )
-  const runSpec = memoryUrl
-    ? {
-        ...baseRunSpec,
-        mcpServers: { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) },
-        ...(adapterType === 'exec' && {
-          prompt: withMemoryProtocol(resolveCodexPrompt({}, baseRunSpec, {}), memoryReadOnly),
-        }),
-      }
-    : baseRunSpec
+  const runSpecMcpServers = {
+    ...(memoryUrl ? { [MEMORY_MCP_SERVER]: memoryMcpDescriptor(memoryUrl) } : {}),
+    ...(deploymentUrl ? { [DEPLOYMENT_MCP_SERVER]: deploymentMcpDescriptor(deploymentUrl) } : {}),
+  }
+  const execPrompt =
+    adapterType === 'exec' && (memoryUrl || deploymentUrl)
+      ? (() => {
+          const basePrompt = resolveCodexPrompt({}, baseRunSpec, {})
+          const withMem = memoryUrl ? withMemoryProtocol(basePrompt, memoryReadOnly) : basePrompt
+          return deploymentUrl ? withDeploymentProtocol(withMem) : withMem
+        })()
+      : undefined
+  const runSpec =
+    Object.keys(runSpecMcpServers).length > 0
+      ? {
+          ...baseRunSpec,
+          mcpServers: runSpecMcpServers,
+          ...(execPrompt ? { prompt: execPrompt } : {}),
+        }
+      : baseRunSpec
   const runSecrets = parseStringList(readNested(agentRun, ['spec', 'secrets']))
   const envFrom = runSecrets.map((name) => ({ secretRef: { name } }))
   const usesControllerAuthSecret = providerUsesControllerAuthSecret(provider)
@@ -1215,6 +1275,9 @@ export const submitJobRun = async (
   if (swarm) addSwarmRunnerFiles(inputEntries, adapterType)
   if (memoryUrl && adapterType === 'agy-cli') {
     addAgyMcpServer(inputEntries, MEMORY_MCP_SERVER, { ...memoryMcpBridge(memoryUrl), timeoutSeconds: 155 })
+  }
+  if (deploymentUrl && adapterType === 'agy-cli') {
+    addAgyMcpServer(inputEntries, DEPLOYMENT_MCP_SERVER, { ...deploymentMcpBridge(deploymentUrl), timeoutSeconds: 135 })
   }
 
   const runtimeConfig = options.runtimeConfig ?? asRecord(readNested(agentRun, ['spec', 'runtime', 'config'])) ?? {}
@@ -1249,6 +1312,7 @@ export const submitJobRun = async (
         systemPromptExpectedHash: options.systemPromptHash,
         memoryMcpUrl: memoryUrl,
         memoryReadOnly,
+        deploymentMcpUrl: deploymentUrl,
         outputArtifacts: runnerProviderOutputArtifacts,
       })
     : null
@@ -1288,6 +1352,34 @@ export const submitJobRun = async (
       },
     ]
     for (const entry of binding) {
+      if (env.some(({ name }) => name === entry.name)) throw new Error(`${entry.name} is reserved by the controller`)
+      env.push(entry)
+    }
+  }
+  if (deploymentUrl) {
+    const deploymentTokens = serviceAccountTokens.filter(
+      ({ audience, mountPath }) => audience === DEPLOYMENT_MCP_AUDIENCE || mountPath === DEPLOYMENT_MCP_MOUNT_PATH,
+    )
+    if (
+      deploymentTokens.length > 1 ||
+      deploymentTokens.some(
+        ({ audience, mountPath }) => audience !== DEPLOYMENT_MCP_AUDIENCE || mountPath !== DEPLOYMENT_MCP_MOUNT_PATH,
+      )
+    ) {
+      throw new Error('AgentProvider conflicts with the reserved Deployment MCP token projection')
+    }
+    if (deploymentTokens.length === 0) {
+      serviceAccountTokens.push({
+        audience: DEPLOYMENT_MCP_AUDIENCE,
+        mountPath: DEPLOYMENT_MCP_MOUNT_PATH,
+        expirationSeconds: 600,
+      })
+    }
+    const deploymentBinding = [
+      { name: 'AGENTS_DEPLOYMENT_MCP_URL', value: deploymentUrl },
+      { name: 'AGENTS_DEPLOYMENT_MCP_TOKEN_PATH', value: DEPLOYMENT_MCP_TOKEN_PATH },
+    ]
+    for (const entry of deploymentBinding) {
       if (env.some(({ name }) => name === entry.name)) throw new Error(`${entry.name} is reserved by the controller`)
       env.push(entry)
     }
@@ -1819,7 +1911,12 @@ export const submitJobRun = async (
       mountPath: serviceAccountToken.mountPath,
       readOnly: true,
     })
-    if (index === 0 && primaryToken != null && serviceAccountToken.audience !== MEMORY_MCP_AUDIENCE) {
+    if (
+      index === 0 &&
+      primaryToken != null &&
+      serviceAccountToken.audience !== MEMORY_MCP_AUDIENCE &&
+      serviceAccountToken.audience !== DEPLOYMENT_MCP_AUDIENCE
+    ) {
       env.push({
         name: 'AGENTS_MCP_IDENTITY_TOKEN_PATH',
         value: `${serviceAccountToken.mountPath}/token`,

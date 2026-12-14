@@ -174,7 +174,12 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
   }),
   z.strictObject({ action: z.literal('set-thread-archived'), agentId, threadId: codexId, archived: z.boolean() }),
   z.strictObject({ action: z.literal('create-thread'), agentId, ...codexOptions }),
-  z.strictObject({ action: z.literal('resume-thread'), agentId, threadId: codexId }),
+  z.strictObject({
+    action: z.literal('resume-thread'),
+    agentId,
+    threadId: codexId,
+    cursor: z.string().min(1).max(4096).optional(),
+  }),
   z
     .strictObject({
       action: z.literal('send-turn'),
