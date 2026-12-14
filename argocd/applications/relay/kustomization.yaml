@@ -12,4 +12,4 @@ configMapGenerator:
 images:
 - name: relay-main
   newName: registry.ide-newton.ts.net/lab/relay
-  digest: sha256:f0a72331e5d64329e8838d9216f6937401efe4d743025ba5758e11bac07888c3
+  digest: sha256:e8b8e405b92ffe4269ce225ab7b5786a919ad0cbfed46feb2e419c75f761e150
