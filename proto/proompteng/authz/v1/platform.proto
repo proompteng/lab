@@ -38,6 +38,10 @@ service PlatformAuthorizationService {
   rpc CompleteProviderConnection(CompleteProviderConnectionRequest) returns (CompleteProviderConnectionResponse);
   rpc DisconnectProviderConnection(DisconnectProviderConnectionRequest) returns (DisconnectProviderConnectionResponse);
   rpc ResolveProviderCredential(ResolveProviderCredentialRequest) returns (ResolveProviderCredentialResponse);
+  rpc AuthorizeAgentProvider(AuthorizeAgentProviderRequest) returns (AuthorizeAgentProviderResponse);
+  rpc RevokeAgentProviderGrant(RevokeAgentProviderGrantRequest) returns (RevokeAgentProviderGrantResponse);
+  rpc ListPrincipalBindings(ListPrincipalBindingsRequest) returns (ListPrincipalBindingsResponse);
+  rpc PutPrincipalBinding(PutPrincipalBindingRequest) returns (PutPrincipalBindingResponse);
 }
 
 enum ProviderConnectionState {
@@ -594,5 +598,113 @@ message ActivatePlatformDelegationResponse {
 }
 
 message RevokePlatformDelegationResponse {
+  PlatformDecision decision = 1;
+}
+
+enum AgentProviderStage {
+  AGENT_PROVIDER_STAGE_UNSPECIFIED = 0;
+  AGENT_PROVIDER_STAGE_RUN_ADMISSION = 1;
+  AGENT_PROVIDER_STAGE_SWARM_ADMISSION = 2;
+  AGENT_PROVIDER_STAGE_SWARM_ACTION = 3;
+  AGENT_PROVIDER_STAGE_LAUNCH_RECHECK = 4;
+  AGENT_PROVIDER_STAGE_JOB_ADMISSION = 5;
+  AGENT_PROVIDER_STAGE_INTERACTIVE_ACCESS = 6;
+  AGENT_PROVIDER_STAGE_PROVIDER_ADMIN = 7;
+}
+
+message AgentProviderScope {
+  string provider_resource_id = 1;
+  string provider_account = 2;
+  repeated string allowed_agents = 3;
+  repeated string allowed_models = 4;
+}
+
+message AgentProviderPrincipal {
+  string issuer_namespace = 1;
+  string principal = 2;
+}
+
+message AuthorizeAgentProviderRequest {
+  string operation_id = 1;
+  AgentProviderStage stage = 2;
+  string action = 3;
+  string namespace = 4;
+  string resource_name = 5;
+  string resource_uid = 6;
+  string swarm_name = 7;
+  string swarm_uid = 8;
+  string member_name = 9;
+  string run_name = 10;
+  string run_uid = 11;
+  string run_nonce = 12;
+  uint32 attempt = 13;
+  string agent_ref = 14;
+  string provider_resource_id = 15;
+  string provider_account = 16;
+  string model = 17;
+  string lease_id = 18;
+  AgentProviderPrincipal principal = 19;
+  string actor_member_name = 20;
+  string actor_run_uid = 21;
+  repeated AgentProviderScope swarm_scopes = 22;
+  uint64 ttl_seconds = 23;
+  bool dry_run = 24;
+}
+
+message AuthorizeAgentProviderResponse {
+  PlatformDecision decision = 1;
+  string grant_id = 2;
+  string lease_id = 3;
+  string issuer_human_id = 4;
+  uint64 expires_at_unix_ms = 5;
+  string reason = 6;
+}
+
+message RevokeAgentProviderGrantRequest {
+  string operation_id = 1;
+  PlatformHumanSession administrator = 2;
+  AgentProviderPrincipal principal = 3;
+  string grant_id = 4;
+  string subject_kind = 5;
+  string namespace = 6;
+  string resource_uid = 7;
+  string reason = 8;
+}
+
+message RevokeAgentProviderGrantResponse {
+  PlatformDecision decision = 1;
+  uint32 revoked_grants = 2;
+  uint32 revoked_leases = 3;
+}
+
+message PrincipalBinding {
+  string issuer_namespace = 1;
+  string principal = 2;
+  string human_id = 3;
+  bool enabled = 4;
+  string reason = 5;
+  string updated_by = 6;
+  uint64 updated_at_unix_ms = 7;
+}
+
+message ListPrincipalBindingsRequest {
+  PlatformHumanSession administrator = 1;
+}
+
+message ListPrincipalBindingsResponse {
+  repeated PrincipalBinding bindings = 1;
+}
+
+message PutPrincipalBindingRequest {
+  string operation_id = 1;
+  PlatformHumanSession administrator = 2;
+  string issuer_namespace = 3;
+  string principal = 4;
+  string human_id = 5;
+  bool enabled = 6;
+  string reason = 7;
+}
+
+message PutPrincipalBindingResponse {
   PlatformDecision decision = 1;
 }

@@ -99,6 +99,11 @@ if (latest) {
   if (!response.body.ok) throw new Error('Agents memory API did not return success')
   if (flags.json === true) console.log(JSON.stringify(response.body))
   else {
+    if (response.body.status?.state === 'degraded') {
+      console.error(
+        `Warning: memory retrieval degraded: ${response.body.status.message ?? response.body.message ?? 'Hindsight recall unavailable.'}`,
+      )
+    }
     const rows = response.body.memories ?? []
     if (!rows.length) console.log('no memories matched your request')
     for (const note of rows) printNote(note)

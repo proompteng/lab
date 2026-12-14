@@ -310,9 +310,86 @@ export type AgentRunDurableOperations = {
   updated_at: Generated<Timestamp>
 }
 
+export type DurableWorkflowStepCheckpoints = {
+  agent_run_uid: string
+  logical_operation_id: string
+  namespace: string
+  agent_run_name: string
+  step_index: number
+  step_name: string
+  iteration: number
+  input_digest: string
+  workspace_uid: string
+  attempt_generation: number
+  phase: string
+  write_outcome: string
+  job_name: string | null
+  job_namespace: string | null
+  job_uid: string | null
+  restate_invocation_id: string | null
+  result_ref_json: JsonValue | null
+  updated_at: Timestamp
+}
+
+export type DurableManagedGenerations = {
+  agent_run_uid: string
+  invocation_id: string
+  generation: number
+  last_transition_id: string | null
+  updated_at: Generated<Timestamp>
+}
+
+export type DurableManagedOperations = {
+  agent_run_uid: string
+  operation_id: string
+  logical_step_id: string
+  kind: string
+  tool_name: string | null
+  effect_class: string | null
+  input_digest: string
+  workspace_uid: string
+  attempt_generation: number
+  state: string
+  response_ref_json: JsonValue | null
+  decision: string | null
+  tool_calls_json: unknown[] | null
+  usage_json: JsonValue | null
+  result_ref_json: JsonValue | null
+  denied_reason_code: string | null
+  unknown_reason_code: string | null
+  adopted_from_reconciliation: boolean | null
+  updated_at: Generated<Timestamp>
+}
+
+export type DurableManagedApprovals = {
+  approval_id: string
+  agent_run_uid: string
+  namespace: string
+  agent_run_name: string
+  provider: string
+  operation_id: string
+  logical_step_id: string
+  tool_name: string
+  effect_class: string
+  input_digest: string
+  input_ref_json: JsonValue
+  workspace_uid: string
+  attempt_generation: number
+  status: string
+  expires_at: Timestamp
+  decision_actor_ref: string | null
+  decision_receipt_id: string | null
+  decided_at: Timestamp | null
+  created_at: Generated<Timestamp>
+}
+
 export type AgentsDatabase = {
   agent_run_durable_checkpoints: AgentRunDurableCheckpoints
   agent_run_durable_operations: AgentRunDurableOperations
+  durable_workflow_step_checkpoints: DurableWorkflowStepCheckpoints
+  durable_managed_generations: DurableManagedGenerations
+  durable_managed_operations: DurableManagedOperations
+  durable_managed_approvals: DurableManagedApprovals
   agent_swarm_boards: {
     uid: string
     namespace: string

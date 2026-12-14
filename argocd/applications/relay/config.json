@@ -44,10 +44,18 @@
               ],
               "additionalProperties": false
             },
-            "read_only": false
+            "read_only": false,
+            "result_recovery": {
+              "retention_seconds": 900,
+              "max_result_bytes": 262144
+            }
           },
           "tool": "start_run",
-          "relay_context": true
+          "relay_context": true,
+          "reconcile": {
+            "kind": "agents_start_run",
+            "tool": "get_run"
+          }
         },
         {
           "operation": {
@@ -105,7 +113,11 @@
               ],
               "additionalProperties": false
             },
-            "read_only": true
+            "read_only": true,
+            "result_recovery": {
+              "retention_seconds": 900,
+              "max_result_bytes": 262144
+            }
           },
           "tool": "get_run",
           "relay_context": true
@@ -172,7 +184,11 @@
               ],
               "additionalProperties": false
             },
-            "read_only": true
+            "read_only": true,
+            "result_recovery": {
+              "retention_seconds": 900,
+              "max_result_bytes": 262144
+            }
           },
           "tool": "get_result",
           "relay_context": true
