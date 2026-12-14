@@ -22,13 +22,6 @@ import {
 } from '../../durable-execution/contract'
 import type { createKubernetesTokenReviewer } from '../../linear-mcp/identity'
 import {
-  assertJournalSafeCheckpoint,
-  DurableSessionRecoveryError,
-  isDurableSessionRecoveryError,
-  type SessionCheckpoint,
-  type SessionProviderKind,
-} from '../../runner/session-recovery'
-import {
   isRunScopedArtifactKey,
   MAX_RUNNER_ARTIFACT_BYTES,
   RUNNER_ARTIFACT_SHA256_HEADER,
@@ -64,6 +57,280 @@ const CHECKPOINT_S3_TIMEOUT_MS = 30_000
 const EMPTY_BYTES = new Uint8Array(0)
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 const SAFE_CONTENT_TYPE_RE = /^[a-z0-9][a-z0-9.+-]{0,63}\/[a-z0-9][a-z0-9.+-]{0,63}$/i
+const SESSION_CHECKPOINT_SCHEMA_VERSION = 'agents.proompteng.ai/session-checkpoint/v1' as const
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/
+const SESSION_PROVIDERS = new Set(['agy-cli', 'codex-app-server', 'anypi'] as const)
+const SESSION_CHECKPOINT_STATUSES = new Set([
+  'idle',
+  'starting',
+  'running',
+  'waiting_for_approval',
+  'paused',
+  'completed',
+  'failed',
+  'cancelled',
+  'needs_reconciliation',
+] as const)
+const FORBIDDEN_CHECKPOINT_KEYS = new Set([
+  'accesstoken',
+  'apikey',
+  'arguments',
+  'authorization',
+  'baseinstructions',
+  'content',
+  'credentials',
+  'developerinstructions',
+  'message',
+  'messages',
+  'modeltext',
+  'oauth',
+  'output',
+  'password',
+  'prompt',
+  'refreshtoken',
+  'response',
+  'responsetext',
+  'secret',
+  'stderr',
+  'stdout',
+  'systemprompt',
+  'text',
+  'thinking',
+  'token',
+])
+const FORBIDDEN_CREDENTIAL_PATH_RE =
+  /(?:antigravity-oauth-token|\/var\/run\/agy-ultra-session|\/var\/run\/secrets|google_application_credentials|\.codex\/auth\.json|(?:^|\/)auth\.json$|(?:^|\/)models\.json$|credentials\.json)/i
+const FORBIDDEN_SECRET_VALUE_RE =
+  /(?:\bbearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bhf_[A-Za-z0-9_]{20,}\b|\bsk-[A-Za-z0-9_-]{20,}\b|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b|-----BEGIN [A-Z ]+PRIVATE KEY-----)/i
+
+type SessionProviderKind = 'agy-cli' | 'codex-app-server' | 'anypi'
+type SessionCheckpointStatus =
+  | 'idle'
+  | 'starting'
+  | 'running'
+  | 'waiting_for_approval'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'needs_reconciliation'
+
+type SessionArtifactReference = {
+  readonly ref: string
+  readonly sha256: string
+  readonly bytes: number
+  readonly contentType?: string
+  readonly accessScope?: string
+}
+
+type SessionCheckpointTurn = {
+  readonly operationId: string
+  readonly inputDigest: string
+  readonly status: string
+  readonly resultRef?: SessionArtifactReference
+}
+
+type SessionCheckpoint = {
+  readonly schemaVersion: typeof SESSION_CHECKPOINT_SCHEMA_VERSION
+  readonly provider: SessionProviderKind
+  readonly fence: {
+    readonly agentRunUid: string
+    readonly workspaceUid: string
+    readonly attemptGeneration: number
+  }
+  readonly conversationId?: string
+  readonly status: SessionCheckpointStatus
+  readonly stateRef?: SessionArtifactReference
+  readonly resultRef?: SessionArtifactReference
+  readonly currentOperation?: {
+    readonly operationId: string
+    readonly inputDigest: string
+  }
+  readonly turns: readonly SessionCheckpointTurn[]
+  readonly steering: {
+    readonly checkpointAfterSeq: number
+    readonly gateSeq: number
+    readonly paused: boolean
+  }
+  readonly refusalReason?: string
+  readonly [key: string]: unknown
+}
+
+type RunnerCheckpointErrorCode =
+  | 'unsafe_checkpoint_payload'
+  | 'fence_agent_run_mismatch'
+  | 'fence_workspace_mismatch'
+  | 'stale_writer_fence'
+  | 'checkpoint_conflict'
+
+class RunnerCheckpointValidationError extends Error {
+  readonly code: RunnerCheckpointErrorCode
+
+  constructor(code: RunnerCheckpointErrorCode, message: string) {
+    super(message)
+    this.name = 'RunnerCheckpointValidationError'
+    this.code = code
+  }
+}
+
+const assertSafeArtifactReference = (raw: unknown, label: string): SessionArtifactReference => {
+  const ref = asRecord(raw)
+  if (!ref || typeof ref.ref !== 'string' || !ref.ref.trim() || ref.ref.length > 512) {
+    throw new RunnerCheckpointValidationError('unsafe_checkpoint_payload', `${label} requires a non-empty ref`)
+  }
+  if (FORBIDDEN_CREDENTIAL_PATH_RE.test(ref.ref) || FORBIDDEN_SECRET_VALUE_RE.test(ref.ref)) {
+    throw new RunnerCheckpointValidationError(
+      'unsafe_checkpoint_payload',
+      `${label} cannot reference credential paths or contain secret material`,
+    )
+  }
+  if (typeof ref.sha256 !== 'string' || !SHA256_HEX_RE.test(ref.sha256)) {
+    throw new RunnerCheckpointValidationError(
+      'unsafe_checkpoint_payload',
+      `${label} requires a lowercase 64-hex sha256`,
+    )
+  }
+  if (typeof ref.bytes !== 'number' || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0) {
+    throw new RunnerCheckpointValidationError(
+      'unsafe_checkpoint_payload',
+      `${label} requires a non-negative byte length`,
+    )
+  }
+  return {
+    ref: ref.ref,
+    sha256: ref.sha256,
+    bytes: ref.bytes,
+    ...(typeof ref.contentType === 'string' ? { contentType: ref.contentType } : {}),
+    ...(typeof ref.accessScope === 'string' ? { accessScope: ref.accessScope } : {}),
+  }
+}
+
+const scanForForbiddenPayload = (value: unknown, path: string, seen = new Set<unknown>()): void => {
+  if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') return
+  if (typeof value === 'string') {
+    if (FORBIDDEN_CREDENTIAL_PATH_RE.test(value) || FORBIDDEN_SECRET_VALUE_RE.test(value)) {
+      throw new RunnerCheckpointValidationError(
+        'unsafe_checkpoint_payload',
+        `Checkpoint field ${path} contains forbidden credential path or secret material`,
+      )
+    }
+    return
+  }
+  if (typeof value !== 'object' || seen.has(value)) return
+  seen.add(value)
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      scanForForbiddenPayload(value[i], `${path}[${i}]`, seen)
+    }
+    return
+  }
+  for (const [key, nested] of Object.entries(value)) {
+    const normalizedKey = key.toLowerCase().replaceAll('_', '')
+    if (FORBIDDEN_CHECKPOINT_KEYS.has(normalizedKey)) {
+      throw new RunnerCheckpointValidationError(
+        'unsafe_checkpoint_payload',
+        `Checkpoint field ${path}.${key} is forbidden in journal-safe checkpoints`,
+      )
+    }
+    scanForForbiddenPayload(nested, `${path}.${key}`, seen)
+  }
+}
+
+const parseJournalSafeSessionCheckpoint = (raw: unknown): SessionCheckpoint => {
+  const checkpoint = asRecord(raw)
+  if (!checkpoint) {
+    throw new RunnerCheckpointValidationError('unsafe_checkpoint_payload', 'Session checkpoint must be a JSON object')
+  }
+  if (checkpoint.schemaVersion !== SESSION_CHECKPOINT_SCHEMA_VERSION) {
+    throw new RunnerCheckpointValidationError(
+      'unsafe_checkpoint_payload',
+      `Unsupported session checkpoint schemaVersion: ${String(checkpoint.schemaVersion)}`,
+    )
+  }
+  if (typeof checkpoint.provider !== 'string' || !SESSION_PROVIDERS.has(checkpoint.provider as SessionProviderKind)) {
+    throw new RunnerCheckpointValidationError(
+      'unsafe_checkpoint_payload',
+      `Unsupported session checkpoint provider: ${String(checkpoint.provider)}`,
+    )
+  }
+  if (
+    typeof checkpoint.status !== 'string' ||
+    !SESSION_CHECKPOINT_STATUSES.has(checkpoint.status as SessionCheckpointStatus)
+  ) {
+    throw new RunnerCheckpointValidationError(
+      'unsafe_checkpoint_payload',
+      `Unsupported session checkpoint status: ${String(checkpoint.status)}`,
+    )
+  }
+  const fence = asRecord(checkpoint.fence)
+  const agentRunUid = typeof fence?.agentRunUid === 'string' ? fence.agentRunUid.trim() : ''
+  const workspaceUid = typeof fence?.workspaceUid === 'string' ? fence.workspaceUid.trim() : ''
+  const attemptGeneration = fence?.attemptGeneration
+  if (!agentRunUid || !SAFE_ID_RE.test(agentRunUid)) {
+    throw new RunnerCheckpointValidationError('unsafe_checkpoint_payload', 'Writer fence requires a valid agentRunUid')
+  }
+  if (!workspaceUid || !SAFE_ID_RE.test(workspaceUid)) {
+    throw new RunnerCheckpointValidationError('unsafe_checkpoint_payload', 'Writer fence requires a valid workspaceUid')
+  }
+  if (typeof attemptGeneration !== 'number' || !Number.isSafeInteger(attemptGeneration) || attemptGeneration < 1) {
+    throw new RunnerCheckpointValidationError(
+      'unsafe_checkpoint_payload',
+      'Writer fence requires a positive integer attemptGeneration',
+    )
+  }
+  if (checkpoint.stateRef !== undefined) assertSafeArtifactReference(checkpoint.stateRef, 'stateRef')
+  if (checkpoint.resultRef !== undefined) assertSafeArtifactReference(checkpoint.resultRef, 'resultRef')
+  if (checkpoint.currentOperation !== undefined) {
+    const op = asRecord(checkpoint.currentOperation)
+    if (!op || typeof op.operationId !== 'string' || !op.operationId.trim()) {
+      throw new RunnerCheckpointValidationError('unsafe_checkpoint_payload', 'currentOperation requires operationId')
+    }
+    if (typeof op.inputDigest !== 'string' || !SHA256_HEX_RE.test(op.inputDigest)) {
+      throw new RunnerCheckpointValidationError(
+        'unsafe_checkpoint_payload',
+        'currentOperation requires a lowercase 64-hex inputDigest',
+      )
+    }
+  }
+  if (!Array.isArray(checkpoint.turns)) {
+    throw new RunnerCheckpointValidationError('unsafe_checkpoint_payload', 'Checkpoint turns must be an array')
+  }
+  for (const rawTurn of checkpoint.turns) {
+    const turn = asRecord(rawTurn)
+    if (
+      !turn ||
+      typeof turn.operationId !== 'string' ||
+      !turn.operationId.trim() ||
+      typeof turn.inputDigest !== 'string' ||
+      !SHA256_HEX_RE.test(turn.inputDigest)
+    ) {
+      throw new RunnerCheckpointValidationError(
+        'unsafe_checkpoint_payload',
+        'Every checkpoint turn requires operationId and lowercase 64-hex inputDigest',
+      )
+    }
+    if (turn.resultRef !== undefined) assertSafeArtifactReference(turn.resultRef, 'turn.resultRef')
+  }
+  const steering = asRecord(checkpoint.steering)
+  if (
+    !steering ||
+    typeof steering.checkpointAfterSeq !== 'number' ||
+    !Number.isSafeInteger(steering.checkpointAfterSeq) ||
+    steering.checkpointAfterSeq < 0 ||
+    typeof steering.gateSeq !== 'number' ||
+    !Number.isSafeInteger(steering.gateSeq) ||
+    steering.gateSeq < 0 ||
+    typeof steering.paused !== 'boolean'
+  ) {
+    throw new RunnerCheckpointValidationError('unsafe_checkpoint_payload', 'Checkpoint steering state is invalid')
+  }
+  if (checkpoint.refusalReason !== undefined && typeof checkpoint.refusalReason !== 'string') {
+    throw new RunnerCheckpointValidationError('unsafe_checkpoint_payload', 'Checkpoint refusalReason must be a string')
+  }
+  scanForForbiddenPayload(checkpoint, 'checkpoint')
+  return checkpoint as SessionCheckpoint
+}
 
 export type RunnerCheckpointBlobKind = 'state' | 'result'
 
@@ -338,7 +605,7 @@ export const createRunnerCheckpointHandlers = (dependencies: RunnerCheckpointsDe
     if (error instanceof SteeringError) {
       return withHeaders(errorResponse(error.message, error.status))
     }
-    if (isDurableSessionRecoveryError(error)) {
+    if (error instanceof RunnerCheckpointValidationError) {
       const status =
         error.code === 'stale_writer_fence' || error.code === 'checkpoint_conflict'
           ? 409
@@ -417,8 +684,7 @@ export const createRunnerCheckpointHandlers = (dependencies: RunnerCheckpointsDe
         }
         let parsed: SessionCheckpoint
         try {
-          parsed = JSON.parse(new TextDecoder().decode(readback.body)) as SessionCheckpoint
-          assertJournalSafeCheckpoint(parsed)
+          parsed = parseJournalSafeSessionCheckpoint(JSON.parse(new TextDecoder().decode(readback.body)))
         } catch {
           return withHeaders(
             Response.json(
@@ -465,23 +731,22 @@ export const createRunnerCheckpointHandlers = (dependencies: RunnerCheckpointsDe
         }
         const expectedRevision = typeof expectedRevisionRaw === 'string' ? Number(expectedRevisionRaw) : null
 
-        const checkpoint = payload.checkpoint as SessionCheckpoint
-        assertJournalSafeCheckpoint(checkpoint)
+        const checkpoint = parseJournalSafeSessionCheckpoint(payload.checkpoint)
 
         if (checkpoint.fence.agentRunUid !== run.identity.uid) {
-          throw new DurableSessionRecoveryError(
+          throw new RunnerCheckpointValidationError(
             'fence_agent_run_mismatch',
             'Checkpoint fence agentRunUid does not match authenticated AgentRun',
           )
         }
         if (checkpoint.fence.workspaceUid !== workspaceUid) {
-          throw new DurableSessionRecoveryError(
+          throw new RunnerCheckpointValidationError(
             'fence_workspace_mismatch',
             'Checkpoint fence workspaceUid does not match pinned AgentRun workspace',
           )
         }
         if (checkpoint.fence.attemptGeneration !== attemptGeneration) {
-          throw new DurableSessionRecoveryError(
+          throw new RunnerCheckpointValidationError(
             'stale_writer_fence',
             `Checkpoint fence attemptGeneration ${checkpoint.fence.attemptGeneration} does not match active attempt ${attemptGeneration}`,
           )
