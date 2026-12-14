@@ -1,6 +1,12 @@
 import { Effect, Schema } from 'effect'
 
-import { BrokerRead, AccountStatus as BrokerAccountStatus, AssetClass, AssetStatus } from '../broker/alpaca/model'
+import {
+  BrokerRead,
+  AccountStatus as BrokerAccountStatus,
+  AssetClass,
+  AssetReadPurpose,
+  AssetStatus,
+} from '../broker/alpaca/model'
 import { canonicalHashV1Result } from '../hash'
 import { Sha256Schema, SymbolSchema, UtcInstantSchema } from '../schemas'
 
@@ -55,11 +61,18 @@ export const readEquityShortEligibility = (symbols: readonly string[]) =>
   Effect.gen(function* () {
     const read = yield* BrokerRead
     const fresh = read.projection?.fresh ?? read
+    // An asset cooldown should stop entry eligibility before it spends the shared account quota.
+    const assets = yield* Effect.forEach(
+      symbols,
+      (symbol) => fresh.assetBySymbol(symbol, AssetReadPurpose.EntryEligibility),
+      {
+        concurrency: 4,
+      },
+    )
     const common = yield* Effect.all(
       { account: fresh.account, configuration: fresh.accountConfiguration },
       { concurrency: 2 },
     )
-    const assets = yield* Effect.forEach(symbols, (symbol) => fresh.assetBySymbol(symbol), { concurrency: 4 })
     const accountHash = yield* Effect.fromResult(canonicalHashV1Result(common.account.value))
     return Object.fromEntries(
       yield* Effect.forEach(assets, (asset) =>

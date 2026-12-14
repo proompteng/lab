@@ -64,7 +64,6 @@ describe('Nix OCI build runner storage', () => {
     ['product-nix-images.yml', 'build-docs'],
     ['product-nix-images.yml', 'build-synthesis'],
     ['sag-build-push.yaml', 'nix-image'],
-    ['symphony-build-push.yaml', 'nix-image'],
     ['torghut-build-push.yaml', 'nix-image'],
     ['torghut-hyperliquid-feed-build-push.yaml', 'nix-image'],
     ['torghut-notebook-build-push.yaml', 'nix-image'],

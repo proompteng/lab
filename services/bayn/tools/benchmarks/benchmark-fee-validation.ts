@@ -5,7 +5,7 @@ import { Result } from 'effect'
 import { cryptoMaximumTakerFeeBps } from '@/src/broker/crypto-fees'
 import { jevEntryEconomics } from '@/src/jev/entry-economics'
 import { defaultJevProtocolDocument } from '@/src/jev/protocol'
-import { calculateSessionFees, equityTafRate } from '@/src/strategy/execution-model/fees'
+import { calculateSessionFees, equityFeeScheduleAt } from '@/src/strategy/execution-model/fees'
 import { intradayExecutionModel } from '@/src/strategy/intraday-market'
 
 const serialize = (value: unknown) =>
@@ -19,7 +19,12 @@ const dates = [
   'invalid',
 ]
 const digest = createHash('sha256')
-for (const at of dates) digest.update(serialize(equityTafRate(intradayExecutionModel, at)))
+for (const at of dates)
+  digest.update(
+    serialize(
+      equityFeeScheduleAt(intradayExecutionModel, at).pipe(Result.map((fees) => BigInt(fees.tafSellPerShareMicros))),
+    ),
+  )
 
 const cases: Readonly<Record<string, () => Result.Result<unknown, unknown>>> = {
   fee: () =>

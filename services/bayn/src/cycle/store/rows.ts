@@ -101,6 +101,8 @@ const StoredDecisionDocumentRowsSchema = Schema.Array(
     document: Schema.Unknown,
     matches_retained_document: Schema.Boolean,
     document_digest: Sha256Schema,
+    decision_hash: Schema.NullOr(Schema.String),
+    tuple_version: StrictNonEmptyStringSchema,
     execution_completion_evidence_matches: Schema.Boolean,
     execution_generation_is_superseded: Schema.Boolean,
   }),

@@ -4,10 +4,21 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } fr
 import { z } from 'zod'
 
 import { BodyTooLargeError, readBoundedText } from '../auto-ontology-mcp/body'
+import { digest } from '@proompteng/agent-contracts/src/command-history'
+import { sample } from '../command-history/model'
+import type { CommandHistory } from '../command-history/store'
+import { commandTools } from '../command-history/tools'
 import { McpRunIdentityError, type MemoryMcpRunIdentity } from '../server/mcp-run-identity'
 import { MEMORY_MCP_GATEWAY } from './config'
 import type { ResearchExperimentUpsert } from './research-experiments'
 import { createMemoryMcpTools, MemoryToolError, type MemoryStore } from './tools'
+
+const providerLabel = (provider: string) => {
+  if (provider === 'anypi') return 'agentrun-anypi' as const
+  if (provider === 'google' || provider === 'agy-ultra') return 'agentrun-google' as const
+  if (['codex', 'codex-smoke', 'agents-primitives-codex'].includes(provider)) return 'agentrun-codex' as const
+  return 'agentrun' as const
+}
 
 export const maxMemoryMcpRequestBytes = 32 * 1024
 
@@ -23,14 +34,15 @@ const toolError = (code: string, message: string): CallToolResult => ({
 export const createMemoryMcpHandler = (options: {
   verify: (token: string) => Promise<MemoryMcpRunIdentity>
   store: MemoryStore
+  history?: CommandHistory
   upsertExperiment?: ResearchExperimentUpsert
 }) => {
-  const tools = createMemoryMcpTools(options.upsertExperiment)
-  const definitions = tools.map(({ definition }) => definition)
+  const history = options.history
+  const tools = [...createMemoryMcpTools(options.upsertExperiment), ...(history ? commandTools(history.read) : [])]
   return async (request: Request) => {
     const path = new URL(request.url).pathname
     if (request.method === 'GET' && path === '/healthz') return json(200, { status: 'ok' })
-    if (path !== '/mcp') return json(404, { error: 'not_found' })
+    if (path !== '/mcp' && !(history && path === '/command-events')) return json(404, { error: 'not_found' })
     if (request.headers.has('origin')) return json(403, { error: 'origin_denied' })
 
     const authenticate = { 'www-authenticate': `Bearer realm="${MEMORY_MCP_GATEWAY}"` }
@@ -61,13 +73,36 @@ export const createMemoryMcpHandler = (options: {
       if (bodyDeadline.aborted) return json(408, { error: 'request_timeout' })
       return json(400, { error: 'invalid_json' })
     }
+    if (history && path === '/command-events') {
+      if (identity.memoryReadOnly) return json(403, { error: 'read_only' })
+      const result = z.strictObject({ items: z.array(sample).min(1).max(32) }).safeParse(parsedBody)
+      if (!result.success) return json(400, { error: 'invalid_examples' })
+      const session = digest('agentrun', identity.namespace, identity.agentRunUid)
+      const source = providerLabel(identity.providerName)
+      const rows = result.data.items.map((item) => ({
+        ...item,
+        session,
+        source,
+        id: digest(session, item.id),
+      }))
+      try {
+        return json(200, { added: await history.add(rows) })
+      } catch {
+        return json(503, { error: 'history_unavailable' })
+      }
+    }
     // One request per HTTP call keeps authorization and resource use tied to the caller for every tool.
     if (Array.isArray(parsedBody)) return json(400, { error: 'batch_not_supported' })
 
     const server = new Server({ name: MEMORY_MCP_GATEWAY, version: '1.0.0' }, { capabilities: { tools: {} } })
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: definitions }))
+    const available = identity.memoryReadOnly
+      ? tools.filter(({ definition }) => definition.annotations?.readOnlyHint === true)
+      : tools
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: available.map(({ definition }) => definition),
+    }))
     server.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
-      const tool = tools.find(({ definition }) => definition.name === message.params.name)
+      const tool = available.find(({ definition }) => definition.name === message.params.name)
       if (!tool) return toolError('tool_not_exposed', 'Requested tool is not exposed.')
       try {
         const result = await tool.call(message.params.arguments ?? {}, {

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { describe, expect, it } from 'bun:test'
 import { Language, type Tree } from 'web-tree-sitter'
 
@@ -242,6 +244,91 @@ describe('bumba embeddings', () => {
       expect(body.dimensions).toBe(4)
     } finally {
       globalThis.fetch = previousFetch
+      for (const [key, value] of Object.entries(previousEnv)) {
+        restoreEnv(key, value)
+      }
+    }
+  })
+
+  it('enforces configured embedding batch sizes over HTTP without a character cap and fails closed on 502', async () => {
+    const previousEnv = {
+      OPENAI_API_BASE_URL: process.env.OPENAI_API_BASE_URL,
+      OPENAI_EMBEDDING_API_BASE_URL: process.env.OPENAI_EMBEDDING_API_BASE_URL,
+      ATLAS_CODE_SEARCH_EMBEDDING_MODEL: process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL,
+      ATLAS_CODE_SEARCH_EMBEDDING_DIMENSION: process.env.ATLAS_CODE_SEARCH_EMBEDDING_DIMENSION,
+      OPENAI_EMBEDDING_BATCH_SIZE: process.env.OPENAI_EMBEDDING_BATCH_SIZE,
+      OPENAI_EMBEDDING_MAX_BATCH_CHARS: process.env.OPENAI_EMBEDDING_MAX_BATCH_CHARS,
+      OPENAI_EMBEDDING_MAX_ATTEMPTS: process.env.OPENAI_EMBEDDING_MAX_ATTEMPTS,
+      OPENAI_EMBEDDING_TIMEOUT_MS: process.env.OPENAI_EMBEDDING_TIMEOUT_MS,
+    }
+
+    const embedFor = (text: string): number[] => {
+      const digest = createHash('sha256').update(text).digest()
+      return [digest[0] ?? 0, digest[1] ?? 0, digest[2] ?? 0, digest[3] ?? 0]
+    }
+
+    let emittedItemCounts: number[] = []
+    let failOnRequest: number | null = null
+    let requestCount = 0
+
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: async (request) => {
+        requestCount += 1
+        const body = (await request.json()) as { input?: string | string[] }
+        const inputs = Array.isArray(body.input) ? body.input : [body.input ?? '']
+        emittedItemCounts.push(inputs.length)
+        if (failOnRequest !== null && requestCount >= failOnRequest) {
+          return Response.json({ error: 'invalid embedding' }, { status: 502 })
+        }
+        return Response.json({
+          data: inputs.map((text, index) => ({
+            index,
+            embedding: embedFor(text),
+          })),
+        })
+      },
+    })
+
+    process.env.OPENAI_API_BASE_URL = `http://127.0.0.1:${server.port}/v1`
+    process.env.OPENAI_EMBEDDING_API_BASE_URL = `http://127.0.0.1:${server.port}/v1`
+    process.env.ATLAS_CODE_SEARCH_EMBEDDING_MODEL = 'qwen3-embedding-saigak:8b'
+    process.env.ATLAS_CODE_SEARCH_EMBEDDING_DIMENSION = '4'
+    delete process.env.OPENAI_EMBEDDING_MAX_BATCH_CHARS
+    process.env.OPENAI_EMBEDDING_MAX_ATTEMPTS = '1'
+    process.env.OPENAI_EMBEDDING_TIMEOUT_MS = '5000'
+
+    try {
+      const cases = [
+        { batchSize: '1', inputCount: 4, expectedCounts: [1, 1, 1, 1] },
+        { batchSize: '32', inputCount: 65, expectedCounts: [32, 32, 1] },
+      ]
+
+      for (const testCase of cases) {
+        process.env.OPENAI_EMBEDDING_BATCH_SIZE = testCase.batchSize
+        emittedItemCounts = []
+        requestCount = 0
+        failOnRequest = null
+        const inputs = Array.from({ length: testCase.inputCount }, (_, index) => `chunk-${testCase.batchSize}-${index}`)
+
+        expect(await __test__.embedTexts(inputs)).toEqual(inputs.map(embedFor))
+        expect(emittedItemCounts).toEqual(testCase.expectedCounts)
+      }
+
+      process.env.OPENAI_EMBEDDING_BATCH_SIZE = '1'
+      emittedItemCounts = []
+      requestCount = 0
+      failOnRequest = 2
+      const failure = await __test__.embedTexts(['first', 'second', 'third']).then(
+        () => null,
+        (error: unknown) => error,
+      )
+      expect(failure).toBeInstanceOf(Error)
+      expect((failure as Error).message).toMatch(/embedding request failed \(502\):.*invalid embedding/)
+      expect(emittedItemCounts).toEqual([1, 1])
+    } finally {
+      await server.stop(true)
       for (const [key, value] of Object.entries(previousEnv)) {
         restoreEnv(key, value)
       }

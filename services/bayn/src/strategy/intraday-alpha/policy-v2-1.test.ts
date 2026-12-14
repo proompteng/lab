@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { Result, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../../hash'
-import { decodeJevProtocol, defaultJevProtocolDocument } from '../../jev/protocol'
+import { decodeJevProtocol, retainedJevProtocolV44Document } from '../../jev/protocol'
 import { strictParseOptions } from '../../schemas'
 import { makeIntradayAlphaFundedExitPlan } from './exit-plan'
 import { evaluateMiddayResidualProtection } from './midday-residual-protection'
@@ -19,7 +19,7 @@ import {
 } from './policy-v2-1'
 import { makeAlphaStreamingSnapshot, makeFlatAlphaPortfolio, makeTestTrailingBaseline } from './test-support'
 
-const protocol = Result.getOrThrow(decodeJevProtocol(defaultJevProtocolDocument))
+const protocol = Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document))
 const v2 = makeIntradayAlphaPolicy(protocol)
 const v21 = Result.getOrThrow(makeIntradayAlphaPolicyV21(protocol))
 const hash = (material: unknown) => Result.getOrThrow(canonicalHashV1Result(material))

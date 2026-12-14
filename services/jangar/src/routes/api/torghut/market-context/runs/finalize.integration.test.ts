@@ -67,15 +67,16 @@ describe('market-context finalize route integration', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
-    vi.unmock('~/server/db')
-    vi.unmock('~/server/kysely-migrations')
-    vi.unmock('~/server/torghut-market-context')
-    vi.unmock('~/server/metrics')
+    vi.unstubAllEnvs()
+    vi.doUnmock('~/server/db')
+    vi.doUnmock('~/server/kysely-migrations')
+    vi.doUnmock('~/server/torghut-market-context')
+    vi.doUnmock('~/server/metrics')
     delete process.env.JANGAR_MARKET_CONTEXT_INGEST_TOKEN
     delete process.env.JANGAR_MARKET_CONTEXT_INGEST_ALLOW_SERVICE_ACCOUNT_TOKEN
   })
 
-  it('persists batch finalize payloads through the public route without on-demand dispatch', async () => {
+  it.each([true, false])('gates batch persistence when an open session is required: %s', async (requireSession) => {
     const tracker = buildInsertTracker()
     const clearMarketContextCache = vi.fn()
     const recordTorghutMarketContextRunEvent = vi.fn()
@@ -96,7 +97,9 @@ describe('market-context finalize route integration', () => {
       recordTorghutMarketContextBatchRunDurationMs: vi.fn(),
       recordTorghutMarketContextBatchRunSymbols: vi.fn(),
     }))
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ market_session_open: true }) }))
+    vi.stubEnv('JANGAR_MARKET_CONTEXT_BATCH_REQUIRE_OPEN_SESSION', String(requireSession))
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
 
     const { postMarketContextRunFinalizeHandler } = await import('./finalize')
     const response = await postMarketContextRunFinalizeHandler(
@@ -141,18 +144,18 @@ describe('market-context finalize route integration', () => {
       domain: 'news',
       runStatus: 'partial',
       requestId: 'integration-finalize-batch-1',
-      batch: {
-        processedSymbols: 2,
-        updatedSymbols: 1,
-        failedSymbols: 1,
-      },
+      ...(requireSession
+        ? { skipped: 'market_session_unavailable', batch: { processedSymbols: 0, updatedSymbols: 0, failedSymbols: 0 } }
+        : { batch: { processedSymbols: 2, updatedSymbols: 1, failedSymbols: 1 } }),
     })
-
-    expect(tracker.tableCalls.filter((table) => table === 'torghut_market_context_snapshots')).toHaveLength(1)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(tracker.tableCalls.filter((table) => table === 'torghut_market_context_snapshots')).toHaveLength(
+      requireSession ? 0 : 1,
+    )
     expect(tracker.tableCalls).not.toContain('torghut_market_context_dispatch_state')
     expect(tracker.tableCalls).toContain('torghut_market_context_runs')
     expect(tracker.tableCalls).toContain('torghut_market_context_run_events')
-    expect(clearMarketContextCache).toHaveBeenCalledOnce()
+    expect(clearMarketContextCache).toHaveBeenCalledTimes(requireSession ? 0 : 1)
     expect(recordTorghutMarketContextRunEvent).toHaveBeenCalledWith({
       endpoint: 'finalize',
       outcome: 'accepted',

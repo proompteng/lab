@@ -41,6 +41,15 @@ The `offline_access` client scope alone is not enough for durable ChatGPT connec
 also have the realm `offline_access` role, otherwise Keycloak can issue ordinary access/refresh tokens but will not
 issue offline refresh tokens for long-lived reconnect-free sessions.
 
+### Local workstation client (`agents-shell-local`)
+
+The same bootstrap job also reconciles a public PKCE (`S256`) client `agents-shell-local` for local workstation MCP
+bridges (such as Antigravity). It shares the `agents-shell-audience` mapper (`https://agents-shell.proompteng.ai`) and
+the `agents-shell.read`, `agents-shell.write`, `agents-shell.admin`, and `offline_access` scopes, uses no client secret,
+and restricts callbacks to RFC 8252 loopback `http://127.0.0.1/callback` (any ephemeral loopback port). Existing allowed
+operator users (`admin`, `greg@proompteng.ai`) are also ensured to hold the `offline_access` realm role so local bridges
+can refresh tokens without frequent re-authentication.
+
 ### Secure MCP Tunnel
 
 The private Agents Shell endpoint is connected through OpenAI tunnel

@@ -41,6 +41,10 @@ const PLATFORM_MIGRATIONS: &[(i32, &str)] = &[
         8,
         include_str!("../migrations/0009_provider_connections.sql"),
     ),
+    (
+        9,
+        include_str!("../migrations/0010_execution_result_recovery.sql"),
+    ),
 ];
 
 fn known_platform_migrations(rows: &[tokio_postgres::Row]) -> bool {
@@ -304,6 +308,10 @@ impl Database {
                 8,
                 include_str!("../../tengri/migrations/0008_platform_sign_in.sql"),
             ),
+            (
+                9,
+                include_str!("../../tengri/migrations/0009_published_apps.sql"),
+            ),
         ];
         let mut client = self
             .pool
@@ -466,9 +474,12 @@ impl Database {
         expected: &AuditReceipt,
         target: &str,
         receipt_id: &str,
+        renew_session: bool,
     ) -> Result<AuditReceipt, Status> {
         if receipt_id.is_empty() {
-            self.audit(expected, target).await?;
+            self.audit_writer
+                .record_with_activity(expected, target, renew_session)
+                .await?;
             return Ok(expected.clone());
         }
         if !policy::canonical_uuid(receipt_id) {
@@ -522,6 +533,9 @@ pub async fn record_activity<C: GenericClient + Sync>(
     }
     let id =
         Uuid::parse_str(&receipt.session_id).map_err(|_| Status::internal("invalid session ID"))?;
+    let idle_timeout_ms = crate::sessions::SESSION_IDLE_TIMEOUT_MS as i64;
+    let idle_refresh_threshold_ms = (crate::sessions::SESSION_IDLE_TIMEOUT_MS
+        - crate::sessions::SESSION_IDLE_REFRESH_STEP_MS) as i64;
     let touched = client
         .execute(
             r#"
@@ -530,13 +544,13 @@ pub async fn record_activity<C: GenericClient + Sync>(
           WHERE id=$1 AND human_id=$2 AND NOT revoked
             AND expires_at_ms>ofz.now_ms() AND idle_deadline_ms>ofz.now_ms()
             AND recovery_generation=(SELECT recovery_generation FROM ofz.platform_state)
-            AND idle_deadline_ms<LEAST(expires_at_ms,ofz.now_ms()+1770000)
+            AND idle_deadline_ms<LEAST(expires_at_ms,ofz.now_ms()+$3)
           FOR UPDATE SKIP LOCKED
         )
-        UPDATE ofz.sessions SET idle_deadline_ms=LEAST(expires_at_ms,ofz.now_ms()+1800000)
+        UPDATE ofz.sessions SET idle_deadline_ms=LEAST(expires_at_ms,ofz.now_ms()+$4)
         WHERE id IN (SELECT id FROM refresh)
     "#,
-            &[&id, human],
+            &[&id, human, &idle_refresh_threshold_ms, &idle_timeout_ms],
         )
         .await
         .map_err(sql_error)?;

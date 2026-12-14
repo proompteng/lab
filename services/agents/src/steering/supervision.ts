@@ -216,6 +216,7 @@ export const inspectRun = async (run: Run, read: ReadTelemetry, now = Date.now()
       : null,
     recentEvents: snapshot?.recentEvents?.map((event) => ({ ...event, text: safe(event.text) })) ?? [],
     mcpTools: snapshot?.mcpTools?.map((entry) => ({ ...entry, server: safe(entry.server) })) ?? null,
+    trajectory: snapshot?.trajectory ?? null,
     errors: snapshot?.errors ?? null,
     lastError: snapshot?.lastError ? safe(snapshot.lastError) : null,
     diff: snapshot?.diff

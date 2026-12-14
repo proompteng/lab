@@ -10,7 +10,6 @@ import {
   createCohortRegistry,
   defaultCohortLifetimeAlphaBudget,
   hashRegisteredCohort,
-  unsafeBrandStoppedEValue,
   type RegisteredCohort,
 } from '../src/system-assessment/sequential-confidence'
 import { PositiveFiniteSchema, PositiveIntegerSchema, UtcInstantSchema } from '../src/schemas'
@@ -39,7 +38,9 @@ const DiscoveryCliInputSchema = Schema.fromJsonString(
     manifest: CandidateBirthManifestSchema,
     registeredCohort: RegisteredCohortSchema,
     candidateReturns: Schema.Array(Schema.Finite),
+    candidateDailyTurnover: Schema.optional(Schema.Array(Schema.Finite)),
     familyReturnMatrix: Schema.Array(Schema.Array(Schema.Finite)),
+    familyDailyTurnoverMatrix: Schema.optional(Schema.Array(Schema.Array(Schema.Finite))),
     incumbentSleeveReturns: Schema.Array(Schema.Array(Schema.Finite)),
     incumbentPortfolioReturns: Schema.Array(Schema.Finite),
     totalTrialsEvaluated: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -51,6 +52,7 @@ const DiscoveryCliInputSchema = Schema.fromJsonString(
       }),
     ),
     trialSharpeVariance: Schema.optional(PositiveFiniteSchema),
+    prospectiveDates: Schema.optional(Schema.Array(Schema.String)),
     prospectiveReturnDiffsMicros: Schema.optional(Schema.Array(Schema.String)),
     cohortPeerSelectorEValues: Schema.optional(Schema.Array(EBhCandidateSchema)),
   }),
@@ -299,6 +301,18 @@ const runEvaluation = (inputFile: string, registryPath: string) =>
     const decoded = yield* Schema.decodeUnknownEffect(DiscoveryCliInputSchema)(raw).pipe(
       Effect.mapError((cause) => new RecursiveDiscoveryCliError({ message: 'Invalid evaluation input JSON', cause })),
     )
+    if (
+      decoded.prospectiveDates !== undefined ||
+      decoded.prospectiveReturnDiffsMicros !== undefined ||
+      decoded.cohortPeerSelectorEValues !== undefined
+    ) {
+      return yield* new RecursiveDiscoveryCliError({
+        message:
+          decoded.manifest.evaluationMode === 'retrospective-only'
+            ? 'Retrospective-only inputs cannot use prospective evidence'
+            : 'JSON evaluation cannot verify prospective evidence against an independently committed source',
+      })
+    }
     const computedDigest = yield* Effect.fromResult(hashRegisteredCohort(decoded.registeredCohort))
     if (computedDigest !== decoded.manifest.cohortDigest) {
       return yield* new RecursiveDiscoveryCliError({
@@ -311,23 +325,18 @@ const runEvaluation = (inputFile: string, registryPath: string) =>
         registeredCohort: decoded.registeredCohort,
         cohortRegistry: registry,
         candidateReturns: decoded.candidateReturns,
+        ...(decoded.candidateDailyTurnover === undefined
+          ? {}
+          : { candidateDailyTurnover: decoded.candidateDailyTurnover }),
         familyReturnMatrix: decoded.familyReturnMatrix,
+        ...(decoded.familyDailyTurnoverMatrix === undefined
+          ? {}
+          : { familyDailyTurnoverMatrix: decoded.familyDailyTurnoverMatrix }),
         incumbentSleeveReturns: decoded.incumbentSleeveReturns,
         incumbentPortfolioReturns: decoded.incumbentPortfolioReturns,
         totalTrialsEvaluated: decoded.totalTrialsEvaluated,
         ...(decoded.cpcvDesign === undefined ? {} : { cpcvDesign: decoded.cpcvDesign }),
         ...(decoded.trialSharpeVariance === undefined ? {} : { trialSharpeVariance: decoded.trialSharpeVariance }),
-        ...(decoded.prospectiveReturnDiffsMicros === undefined
-          ? {}
-          : { prospectiveReturnDiffsMicros: decoded.prospectiveReturnDiffsMicros.map(BigInt) }),
-        ...(decoded.cohortPeerSelectorEValues === undefined
-          ? {}
-          : {
-              cohortPeerSelectorEValues: decoded.cohortPeerSelectorEValues.map((peer) => ({
-                strategyId: peer.strategyId,
-                selectorEValue: unsafeBrandStoppedEValue(BigInt(peer.eValue.wealth), BigInt(peer.eValue.initialWealth)),
-              })),
-            }),
       }),
     )
     yield* Effect.sync(() => {

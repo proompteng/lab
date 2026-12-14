@@ -191,6 +191,66 @@ describe('AgentRun v1 API', () => {
     expect(kube.createManifest).toHaveBeenCalled()
   })
 
+  it.each([
+    ['runtime.config.nodeSelector', { nodeSelector: { "'kubernetes.io/hostname'": 'turin' } }, {}, true],
+    ['runtime.config.resources.requests', { resources: { requests: { 'bad/key/gpu': '1' } } }, {}, false],
+    ['workload.resources.requests', {}, { resources: { requests: { '"nvidia.com/gpu"': '1' } } }, true],
+    ['workload.resources.limits', {}, { resources: { limits: { "'nvidia.com/gpu'": '1' } } }, false],
+    ['runtime.config.nodeSelector', { nodeSelector: { ['a'.repeat(64)]: 'value' } }, {}, false],
+  ] as const)(
+    'rejects invalid Kubernetes keys in %s before reserving a run',
+    async (path, config, workload, dryRun) => {
+      const store = createStoreMock()
+      const kube = createKubeMock()
+      const response = await postAgentRunsHandler(
+        buildRequest(
+          { implementation: { text: 'Run tests.' }, runtime: { type: 'job', config }, workload },
+          `http://agents.local/v1/agent-runs?dryRun=${dryRun}`,
+        ),
+        { storeFactory: () => store, kubeClient: kube, validatePolicies: vi.fn(async () => {}) },
+      )
+
+      expect(response.status).toBe(400)
+      expect(((await response.json()) as { error: string }).error).toContain(path)
+      expect(kube.createManifest).not.toHaveBeenCalled()
+      expect(store.reserveAgentRunIdempotencyKey).not.toHaveBeenCalled()
+      expect(store.createAgentRun).not.toHaveBeenCalled()
+    },
+  )
+
+  it('rejects invalid resource keys on the affected workflow step', async () => {
+    const kube = createKubeMock()
+    const response = await postAgentRunsHandler(
+      buildRequest({
+        implementationSpecRef: { name: 'demo-impl' },
+        runtime: { type: 'workflow' },
+        workflow: {
+          steps: [{ name: 'plan' }, { name: 'train', workload: { resources: { limits: { 'Bad.Prefix/gpu': '1' } } } }],
+        },
+      }),
+      { storeFactory: createStoreMock, kubeClient: kube, validatePolicies: vi.fn(async () => {}) },
+    )
+    expect(response.status).toBe(400)
+    expect(((await response.json()) as { error: string }).error).toContain(
+      'workflow.steps[1].workload.resources.limits',
+    )
+    expect(kube.createManifest).not.toHaveBeenCalled()
+  })
+
+  it('preserves qualified hardware names and unqualified resource names in the submitted job', async () => {
+    const config = { nodeSelector: { 'kubernetes.io/hostname': 'turin', 'Pool.Name_1': 'one' } }
+    const workload = { resources: { requests: { 'nvidia.com/gpu': '1', memory: '16Gi', 'hugepages-2Mi': '4Mi' } } }
+    const kube = createKubeMock()
+    const response = await postAgentRunsHandler(
+      buildRequest({ implementation: { text: 'Run tests.' }, runtime: { type: 'job', config }, workload }),
+      { storeFactory: createStoreMock, kubeClient: kube, validatePolicies: vi.fn(async () => {}) },
+    )
+    expect(response.status).toBe(201)
+    expect(JSON.parse(vi.mocked(kube.createManifest).mock.calls[0]![0])).toMatchObject({
+      spec: { runtime: { config }, workload },
+    })
+  })
+
   it('previews AgentRun dry-runs without creating resources or projection records', async () => {
     const store = createStoreMock()
     const kube = createKubeMock()
@@ -427,6 +487,45 @@ describe('AgentRun v1 API', () => {
     expect(store.createAgentRun).not.toHaveBeenCalled()
     expect(store.createAuditEvent).not.toHaveBeenCalled()
   })
+
+  it.each([
+    { agent: 'exempt-agent', sharedRunning: true, expectedStatus: 201 },
+    { agent: 'demo-agent', sharedRunning: false, expectedStatus: 201 },
+    { agent: 'demo-agent', sharedRunning: true, expectedStatus: 429 },
+  ])(
+    'enforces active admission limits only for capped agents ($agent, $sharedRunning)',
+    async ({ agent, sharedRunning, expectedStatus }) => {
+      const kube = createKubeMock()
+      vi.mocked(kube.get).mockResolvedValue({ spec: {} })
+      const running = (name: string) => ({ spec: { agentRef: { name } }, status: { phase: 'Running' } })
+      vi.mocked(kube.list).mockResolvedValue({
+        items: [running('exempt-agent'), ...(sharedRunning ? [running('demo-agent')] : [])],
+      })
+
+      const response = await postAgentRunsHandler(
+        buildRequest({
+          agentRef: { name: agent },
+          implementation: { text: 'Run the requested task.' },
+          runtime: { type: 'job' },
+        }),
+        {
+          storeFactory: createStoreMock,
+          kubeClient: kube,
+          validatePolicies: vi.fn(async () => {}),
+          runtimeConfig: {
+            env: {
+              AGENTS_CONTROLLER_NAMESPACES: 'agents',
+              AGENTS_CONTROLLER_CONCURRENCY_UNCAPPED_AGENTS: 'agents/exempt-agent',
+              AGENTS_CONTROLLER_CONCURRENCY_NAMESPACE: '1',
+              AGENTS_CONTROLLER_CONCURRENCY_CLUSTER: '1',
+            },
+          },
+        },
+      )
+
+      expect(response.status).toBe(expectedStatus)
+    },
+  )
 
   it('injects runtime config into admission queue limits instead of reading global process env', async () => {
     const store = createStoreMock()
@@ -1025,5 +1124,36 @@ describe('AgentRun v1 API', () => {
       }),
       kube,
     )
+  })
+
+  it('validates runtime.config.execution at API submission', async () => {
+    const store = createStoreMock()
+    const kube = createKubeMock()
+    const deps = { storeFactory: () => store, kubeClient: kube, validatePolicies: vi.fn(async () => {}) }
+
+    for (const runtime of [
+      { type: 'job', config: { execution: 'unknown' } },
+      { type: 'workflow', config: { execution: 'restate' } },
+      { type: 'job', config: { execution: 'restate', backoffLimit: 1 } },
+      { type: 'job', config: 'not-an-object' },
+    ]) {
+      const rejected = await postAgentRunsHandler(
+        buildRequest({
+          implementation: { text: 'Test durable execution validation' },
+          runtime,
+        }),
+        deps,
+      )
+      expect(rejected.status).toBe(400)
+    }
+
+    const accepted = await postAgentRunsHandler(
+      buildRequest({
+        implementation: { text: 'Test valid durable execution' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+      }),
+      deps,
+    )
+    expect(accepted.status).toBe(201)
   })
 })

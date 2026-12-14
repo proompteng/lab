@@ -377,7 +377,6 @@ test('closed CLI inputs and default QQQ/SMH coexistence', () => {
     ['--profile', 'f4'],
     ['--profile', 'O1'],
     ['--exclude-symbols', 'QQQ,'],
-    ['--mode', 'paper-submit', '--confirm-paper-account', accountId, '--exclude-symbols', ''],
     ['--mode', 'live'],
     ['--mode', 'paper-submit'],
     ['--confirm-paper-account', accountId],
@@ -392,7 +391,7 @@ test('closed CLI inputs and default QQQ/SMH coexistence', () => {
   expect(Result.isFailure(parseOptions([]))).toBe(true)
 })
 
-test('allows the full F4 allocation only on a verified isolated shadow account', () =>
+test('allows the full F4 allocation only on a verified isolated paper account', () =>
   inDirectory(async (dir) => {
     const flags = ['--mode', 'shadow', '--exclude-symbols', '', '--capital-budget-usd', '10000']
     const broker = mock({ scopedAccountId: accountId })
@@ -406,7 +405,7 @@ test('allows the full F4 allocation only on a verified isolated shadow account',
     expect(broker.posts).toEqual([])
 
     const unscoped = mock()
-    failure(await unscoped.run(join(dir, 'unscoped.json'), flags), 'require a verified isolated shadow account')
+    failure(await unscoped.run(join(dir, 'unscoped.json'), flags), 'require a verified isolated paper account')
     expect(unscoped.calls).toEqual([])
 
     const mismatched = mock({ scopedAccountId: 'ffffffff-ffff-ffff-ffff-ffffffffffff' })

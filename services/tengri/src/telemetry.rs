@@ -103,6 +103,19 @@ pub fn init(service: &'static str) -> anyhow::Result<Telemetry> {
                                 KeyValue::new("service.version", release.clone()),
                                 KeyValue::new("deployment.environment.name", "production"),
                             ])
+                            .with_attributes(
+                                [
+                                    ("TENGRI_NAMESPACE", "k8s.namespace.name"),
+                                    ("TENGRI_POD_NAME", "k8s.pod.name"),
+                                    ("TENGRI_POD_UID", "k8s.pod.uid"),
+                                ]
+                                .into_iter()
+                                .filter_map(|(variable, key)| {
+                                    env::var(variable)
+                                        .ok()
+                                        .map(|value| KeyValue::new(key, value))
+                                }),
+                            )
                             .build(),
                     )
                     .build(),

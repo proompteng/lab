@@ -7,7 +7,7 @@ import {
 } from '../features/crypto-contract'
 import type { NativeMarketFeature } from '../features/native-feature'
 import { sameBarMarketValues } from '../intraday/bar-publication'
-import { createHash } from 'node:crypto'
+import { sha256 } from '../../hash'
 import { Result, Schema } from 'effect'
 import type { RawMarketEvent } from './raw-events'
 import type { TechnicalMarketFeature } from '../features/technical-contract'
@@ -33,6 +33,8 @@ import {
 const decodeFeatureIdentity = Schema.decodeUnknownResult(
   Schema.Struct({ material: Schema.Struct({ definitionId: Schema.NonEmptyString }) }),
 )
+
+const clockSkewAllowanceNanos = BigInt(marketFeatureClockSkewAllowanceMs) * 1_000_000n
 
 export interface ObservedMarketValue<A> {
   readonly value: A
@@ -123,7 +125,15 @@ export const discardedRejectionsOverlap = (
   return false
 }
 
-const compareOffsets = (a: string, b: string) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0)
+const compareOffsets = (a: string, b: string) => {
+  if (a === b) return 0
+  const left = BigInt(a)
+  const right = BigInt(b)
+  return left < right ? -1 : left > right ? 1 : 0
+}
+const sameIntradayInstant = (left: string, right: string): boolean =>
+  left === right || (left.length !== right.length && compareIntradayInstants(left, right) === 0)
+
 export const compareBarRevisions = (a: IntradayBar, b: IntradayBar): number =>
   compareIntradayInstants(a.ingestedAt, b.ingestedAt) ||
   a.sourcePartition - b.sourcePartition ||
@@ -136,6 +146,20 @@ export const compareCurrentMarketRecord = (
   a.sourcePartition - b.sourcePartition ||
   compareOffsets(a.sourceOffset, b.sourceOffset)
 
+/** Copy a bounded immutable FIFO without triggering a second backing-store grow at capacity. */
+const appendBoundedHistory = <A>(previous: readonly A[] | undefined, entry: A, limit: number): readonly A[] => {
+  if (previous === undefined || previous.length === 0) return [entry]
+  if (previous.length === limit) {
+    const next = previous.slice()
+    next.splice(0, 1)
+    next.push(entry)
+    return next
+  }
+  const next = previous.length > limit ? previous.slice(-(limit - 1)) : previous.slice()
+  next.push(entry)
+  return next
+}
+
 const reject = (
   state: StreamingProjection,
   record: KafkaMarketRecord,
@@ -143,19 +167,113 @@ const reject = (
   reason: string,
 ): StreamingProjection => {
   const key = topicPartitionKey(record.topic, record.partition)
-  const history = [...(state.rejections.get(key) ?? []), { availableAtMs, offset: record.offset, reason }]
-  const discarded = history.length > 256 ? history[history.length - 257] : undefined
+  const existing = state.rejections.get(key)
+  const discarded = existing !== undefined && existing.length >= 256 ? existing[existing.length - 256] : undefined
+  const history = appendBoundedHistory(existing, { availableAtMs, offset: record.offset, reason }, 256)
+  let discardedRejectionsThroughMs = state.discardedRejectionsThroughMs
+  if (discarded !== undefined) {
+    const previousDiscarded = discardedRejectionsThroughMs.get(key)
+    const nextDiscarded = Math.max(previousDiscarded ?? -1, discarded.availableAtMs)
+    if (previousDiscarded === undefined || nextDiscarded !== previousDiscarded) {
+      discardedRejectionsThroughMs = new Map(discardedRejectionsThroughMs).set(key, nextDiscarded)
+    }
+  }
   return {
     ...state,
-    discardedRejectionsThroughMs:
-      discarded === undefined
-        ? state.discardedRejectionsThroughMs
-        : new Map(state.discardedRejectionsThroughMs).set(
-            key,
-            Math.max(state.discardedRejectionsThroughMs.get(key) ?? -1, discarded.availableAtMs),
-          ),
-    rejections: new Map(state.rejections).set(key, history.slice(-256)),
+    discardedRejectionsThroughMs,
+    rejections: new Map(state.rejections).set(key, history),
   }
+}
+
+const matchesRawCoordinate = (
+  entry: ObservedMarketValue<IntradayBar | IntradayQuote | IntradayTrade>,
+  topic: string,
+  partition: number,
+  offset: string,
+): boolean =>
+  entry.value.sourceOffset === offset && entry.value.sourcePartition === partition && entry.value.sourceTopic === topic
+
+const findCoordinateInValues = (
+  entries: ReadonlyMap<string, ObservedMarketValue<IntradayBar | IntradayQuote | IntradayTrade>>,
+  topic: string,
+  partition: number,
+  offset: string,
+): ObservedMarketValue<IntradayBar | IntradayQuote | IntradayTrade> | undefined => {
+  for (const entry of entries.values()) {
+    if (matchesRawCoordinate(entry, topic, partition, offset)) return entry
+  }
+  return undefined
+}
+
+const findCoordinateInHistories = (
+  histories: ReadonlyMap<string, readonly ObservedMarketValue<IntradayBar | IntradayQuote | IntradayTrade>[]>,
+  topic: string,
+  partition: number,
+  offset: string,
+  checkHeadFirst = false,
+): ObservedMarketValue<IntradayBar | IntradayQuote | IntradayTrade> | undefined => {
+  if (checkHeadFirst) {
+    for (const history of histories.values()) {
+      const head = history[0]
+      if (head !== undefined && matchesRawCoordinate(head, topic, partition, offset)) return head
+    }
+    for (const history of histories.values()) {
+      for (let index = 1; index < history.length; index++) {
+        const entry = history[index]!
+        if (matchesRawCoordinate(entry, topic, partition, offset)) return entry
+      }
+    }
+    return undefined
+  }
+  for (const history of histories.values()) {
+    for (let index = history.length - 1; index >= 0; index--) {
+      const entry = history[index]!
+      if (matchesRawCoordinate(entry, topic, partition, offset)) return entry
+    }
+  }
+  return undefined
+}
+
+const findRetainedCoordinate = (
+  previous: StreamingProjection,
+  record: KafkaMarketRecord,
+  universe: StreamingUniverse,
+): { readonly recordHash: string } | undefined => {
+  const { topic, partition, offset } = record
+  if (topic === universe.topics.features) {
+    for (const history of previous.features.values()) {
+      for (let index = 0; index < history.length; index++) {
+        const entry = history[index]!
+        if (entry.offset === offset && entry.partition === partition && entry.topic === topic) return entry
+      }
+    }
+    return undefined
+  }
+  if (topic === universe.topics.quotes && topic !== universe.topics.bars) {
+    return (
+      findCoordinateInValues(previous.quotes, topic, partition, offset) ??
+      findCoordinateInHistories(previous.quoteHistory, topic, partition, offset) ??
+      findCoordinateInHistories(previous.bars, topic, partition, offset, true) ??
+      findCoordinateInValues(previous.trades, topic, partition, offset) ??
+      findCoordinateInHistories(previous.tradeHistory, topic, partition, offset)
+    )
+  }
+  if (topic === universe.topics.trades && topic !== universe.topics.bars) {
+    return (
+      findCoordinateInValues(previous.trades, topic, partition, offset) ??
+      findCoordinateInHistories(previous.tradeHistory, topic, partition, offset) ??
+      findCoordinateInHistories(previous.bars, topic, partition, offset, true) ??
+      findCoordinateInValues(previous.quotes, topic, partition, offset) ??
+      findCoordinateInHistories(previous.quoteHistory, topic, partition, offset)
+    )
+  }
+  return (
+    findCoordinateInHistories(previous.bars, topic, partition, offset, true) ??
+    findCoordinateInValues(previous.quotes, topic, partition, offset) ??
+    findCoordinateInValues(previous.trades, topic, partition, offset) ??
+    findCoordinateInHistories(previous.quoteHistory, topic, partition, offset) ??
+    findCoordinateInHistories(previous.tradeHistory, topic, partition, offset)
+  )
 }
 
 const incorporateDecodedRecord = (
@@ -166,6 +284,7 @@ const incorporateDecodedRecord = (
   decodedEvent?: RawMarketEvent,
   featureRecordedAtMs = availableAtMs,
   technicalRecordedAtMs = availableAtMs,
+  acceptedQuote?: { quote: ObservedMarketValue<IntradayQuote> | null },
 ): StreamingProjection => {
   if (universe.topics.webullBars !== undefined && record.topic === universe.topics.webullBars)
     return incorporateWebullRecord(previous, record, universe, availableAtMs)
@@ -176,7 +295,6 @@ const incorporateDecodedRecord = (
     record.partition < 0 ||
     record.partition > 2_147_483_647 ||
     !/^(0|[1-9][0-9]*)$/.test(record.offset) ||
-    BigInt(record.offset) > 9_223_372_036_854_775_807n ||
     !Number.isSafeInteger(availableAtMs) ||
     availableAtMs < 0 ||
     !Number.isSafeInteger(featureRecordedAtMs) ||
@@ -184,43 +302,26 @@ const incorporateDecodedRecord = (
   ) {
     return reject(previous, record, availableAtMs, 'invalid-transport-coordinate')
   }
-  const recordHash = createHash('sha256').update(record.value).digest('hex')
+  const parsedOffset = BigInt(record.offset)
+  if (parsedOffset > 9_223_372_036_854_775_807n) {
+    return reject(previous, record, availableAtMs, 'invalid-transport-coordinate')
+  }
   const key = topicPartitionKey(record.topic, record.partition)
   const priorOffset = previous.offsets.get(key)
-  if (priorOffset !== undefined && compareOffsets(record.offset, priorOffset) <= 0) {
-    const sameRawCoordinate = (entry: ObservedMarketValue<IntradayBar | IntradayQuote | IntradayTrade>) =>
-      entry.value.sourceTopic === record.topic &&
-      entry.value.sourcePartition === record.partition &&
-      entry.value.sourceOffset === record.offset
-    const retainedHistory = (histories: Iterable<readonly ObservedMarketValue<IntradayQuote | IntradayTrade>[]>) => {
-      for (const history of histories) {
-        const entry = history.find(sameRawCoordinate)
-        if (entry !== undefined) return entry
-      }
-      return undefined
-    }
-    const retained =
-      record.topic === universe.topics.features
-        ? [...previous.features.values()]
-            .flat()
-            .find(
-              (entry) =>
-                entry.topic === record.topic && entry.partition === record.partition && entry.offset === record.offset,
-            )
-        : ([...previous.bars.values()].flat().find(sameRawCoordinate) ??
-          [...previous.quotes.values()].find(sameRawCoordinate) ??
-          [...previous.trades.values()].find(sameRawCoordinate) ??
-          retainedHistory(previous.quoteHistory.values()) ??
-          retainedHistory(previous.tradeHistory.values()))
-    return retained !== undefined && retained.recordHash !== recordHash
+  if (priorOffset !== undefined && (record.offset === priorOffset || parsedOffset <= BigInt(priorOffset))) {
+    const retained = findRetainedCoordinate(previous, record, universe)
+    return retained !== undefined && retained.recordHash !== sha256(record.value)
       ? reject(previous, record, availableAtMs, 'conflicting-immutable-record')
       : previous
   }
   const sequence = previous.sequence + 1
-  const state = {
+  const state: StreamingProjection = {
     ...previous,
     sequence,
-    sources: new Map(previous.sources).set(universe.universeId, universe),
+    sources:
+      previous.sources.get(universe.universeId) === universe
+        ? previous.sources
+        : new Map(previous.sources).set(universe.universeId, universe),
     featureArrival: null,
     technicalFeatureArrival: null,
     offsets: new Map(previous.offsets).set(key, record.offset),
@@ -261,7 +362,7 @@ const incorporateDecodedRecord = (
       value: feature,
       availableAtMs,
       sequence,
-      recordHash,
+      recordHash: sha256(record.value),
       topic: record.topic,
       partition: record.partition,
       offset: record.offset,
@@ -275,17 +376,39 @@ const incorporateDecodedRecord = (
   if (Result.isFailure(parsed)) return reject(state, record, availableAtMs, parsed.failure.reason)
   const event = parsed.success
   if (event.kind === RawMarketEventKind.Ignored) return state
-  const ingestedAtNanos = intradayInstantNanos(event.value.ingestedAt)
+  const { ingestedAt, eventAt } = event.value
+  const ingestedAtNanos = intradayInstantNanos(ingestedAt)
   if (
     ingestedAtNanos > (BigInt(availableAtMs + marketFeatureClockSkewAllowanceMs) + 1n) * 1_000_000n - 1n ||
-    ingestedAtNanos + BigInt(marketFeatureClockSkewAllowanceMs) * 1_000_000n < intradayInstantNanos(event.value.eventAt)
+    (!(eventAt.length === ingestedAt.length && eventAt <= ingestedAt) &&
+      ingestedAtNanos + clockSkewAllowanceNanos < intradayInstantNanos(eventAt))
   )
     return reject(state, record, availableAtMs, 'availability')
   switch (event.kind) {
     case RawMarketEventKind.Bar: {
       const bar = event.value
       const existing = state.bars.get(bar.symbol) ?? []
-      const current = existing.find((entry) => compareIntradayInstants(entry.value.eventAt, bar.eventAt) === 0)
+      const newest = existing[0]
+      const cmpNewest = newest === undefined ? 1 : compareIntradayInstants(bar.eventAt, newest.value.eventAt)
+      const newerMinute = cmpNewest > 0
+      let groupStart = 0
+      let current: ObservedBar | undefined
+      if (cmpNewest === 0) {
+        current = newest
+      } else if (cmpNewest < 0) {
+        // Histories are sorted descending by eventAt; binary search finds the first revision for this minute.
+        let lo = 1
+        let hi = existing.length
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1
+          if (compareIntradayInstants(existing[mid]!.value.eventAt, bar.eventAt) > 0) lo = mid + 1
+          else hi = mid
+        }
+        groupStart = lo
+        if (lo < existing.length && sameIntradayInstant(existing[lo]!.value.eventAt, bar.eventAt)) {
+          current = existing[lo]
+        }
+      }
       if (current !== undefined && compareBarRevisions(bar, current.value) <= 0) return state
       const firstPublication =
         current !== undefined && sameBarMarketValues(current.value, bar)
@@ -300,11 +423,46 @@ const incorporateDecodedRecord = (
         value: bar,
         availableAtMs,
         sequence,
-        recordHash,
+        recordHash: sha256(record.value),
         ...(firstPublication === undefined ? {} : { firstPublication }),
       }
+      const maximumMinutes = bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes
+      // A new minute cannot evict a revision, and below this bound it cannot evict a minute.
+      if (newerMinute && existing.length < maximumMinutes)
+        return { ...state, bars: new Map(state.bars).set(bar.symbol, [revision, ...existing]) }
+      // Updating an existing minute never increases the retained minute count; splice only its revision group.
+      if (current !== undefined) {
+        let groupEnd = groupStart + 1
+        while (groupEnd < existing.length && sameIntradayInstant(existing[groupEnd]!.value.eventAt, bar.eventAt)) {
+          groupEnd++
+        }
+        const groupCount = groupEnd - groupStart
+        const bars = existing.slice()
+        let minimumObservationMs = state.minimumObservationMs
+        if (groupCount < 4) {
+          bars.splice(groupStart, 0, revision)
+        } else {
+          minimumObservationMs = Math.max(minimumObservationMs, existing[groupStart + 2]!.availableAtMs)
+          if (groupCount === 4) {
+            bars[groupStart + 3] = existing[groupStart + 2]!
+            bars[groupStart + 2] = existing[groupStart + 1]!
+            bars[groupStart + 1] = existing[groupStart]!
+            bars[groupStart] = revision
+          } else {
+            bars.splice(
+              groupStart,
+              groupCount,
+              revision,
+              existing[groupStart]!,
+              existing[groupStart + 1]!,
+              existing[groupStart + 2]!,
+            )
+          }
+        }
+        return { ...state, minimumObservationMs, bars: new Map(state.bars).set(bar.symbol, bars) }
+      }
       // Histories are already sorted and bounded by this reducer. Merge the new
-      // revision without sorting or mutating an earlier projection's history.
+      // minute without sorting or mutating an earlier projection's history.
       const bars: ObservedBar[] = []
       let minimumObservationMs = state.minimumObservationMs
       let incoming = true
@@ -316,11 +474,7 @@ const incorporateDecodedRecord = (
       while (incoming || index < existing.length) {
         const prior = existing[index]
         let entry: ObservedBar
-        if (
-          incoming &&
-          (prior === undefined ||
-            (compareIntradayInstants(prior.value.eventAt, bar.eventAt) || compareBarRevisions(prior.value, bar)) < 0)
-        ) {
+        if (incoming && (prior === undefined || index === groupStart)) {
           entry = revision
           incoming = false
         } else if (prior !== undefined) {
@@ -328,9 +482,8 @@ const incorporateDecodedRecord = (
           index++
         } else break
         // Recorded timestamps may have three fractional digits; raw rows have nine.
-        if (previousMinute === undefined || compareIntradayInstants(entry.value.eventAt, previousMinute) !== 0) {
-          if (++minutes > (bar.feed === 'us' ? marketHistoryMinutes[MarketKind.Crypto] + 1 : equityRetainedBarMinutes))
-            break
+        if (previousMinute === undefined || !sameIntradayInstant(entry.value.eventAt, previousMinute)) {
+          if (++minutes > maximumMinutes) break
           previousMinute = entry.value.eventAt
           revisions = 0
         }
@@ -342,48 +495,59 @@ const incorporateDecodedRecord = (
       return { ...state, minimumObservationMs, bars: new Map(state.bars).set(bar.symbol, bars) }
     }
     case RawMarketEventKind.Quote: {
-      const current = state.quotes.get(event.value.symbol)
+      const symbol = event.value.symbol
+      const current = state.quotes.get(symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
-      const entry = { value: event.value, availableAtMs, sequence, recordHash }
-      const previousHistory = state.quoteHistory.get(event.value.symbol) ?? []
-      const evicted = previousHistory.length >= 512 ? previousHistory[previousHistory.length - 512] : undefined
-      const history = previousHistory.slice(-511)
-      history.push(entry)
+      const entry: ObservedMarketValue<IntradayQuote> = {
+        value: event.value,
+        availableAtMs,
+        sequence,
+        recordHash: sha256(record.value),
+      }
+      if (acceptedQuote !== undefined) acceptedQuote.quote = entry
+      const previousHistory = state.quoteHistory.get(symbol)
+      const evicted =
+        previousHistory !== undefined && previousHistory.length >= 512
+          ? previousHistory[previousHistory.length - 512]
+          : undefined
+      const history = appendBoundedHistory(previousHistory, entry, 512)
+      let minimumQuoteObservationMs = state.minimumQuoteObservationMs
+      if (evicted !== undefined) {
+        const previousMin = minimumQuoteObservationMs.get(symbol)
+        const nextMin = Math.max(previousMin ?? 0, evicted.availableAtMs)
+        if (previousMin === undefined || nextMin !== previousMin) {
+          minimumQuoteObservationMs = new Map(minimumQuoteObservationMs).set(symbol, nextMin)
+        }
+      }
       return {
         ...state,
-        quoteHistory: new Map(state.quoteHistory).set(event.value.symbol, history),
+        quoteHistory: new Map(state.quoteHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
-        minimumQuoteObservationMs:
-          evicted === undefined
-            ? state.minimumQuoteObservationMs
-            : new Map(state.minimumQuoteObservationMs).set(
-                event.value.symbol,
-                Math.max(state.minimumQuoteObservationMs.get(event.value.symbol) ?? 0, evicted.availableAtMs),
-              ),
-        quotes: new Map(state.quotes).set(event.value.symbol, {
-          value: event.value,
-          availableAtMs,
-          sequence,
-          recordHash,
-        }),
+        minimumQuoteObservationMs,
+        quotes: new Map(state.quotes).set(symbol, entry),
       }
     }
     case RawMarketEventKind.Trade: {
-      const current = state.trades.get(event.value.symbol)
+      const symbol = event.value.symbol
+      const current = state.trades.get(symbol)
       if (current !== undefined && compareCurrentMarketRecord(event.value, current.value) <= 0) return state
-      const entry = { value: event.value, availableAtMs, sequence, recordHash }
-      const history = [...(state.tradeHistory.get(event.value.symbol) ?? []), entry]
-      const evicted = history.length > 512 ? history[history.length - 513] : undefined
+      const entry: ObservedMarketValue<IntradayTrade> = {
+        value: event.value,
+        availableAtMs,
+        sequence,
+        recordHash: sha256(record.value),
+      }
+      const previousHistory = state.tradeHistory.get(symbol)
+      const evicted =
+        previousHistory !== undefined && previousHistory.length >= 512
+          ? previousHistory[previousHistory.length - 512]
+          : undefined
+      const history = appendBoundedHistory(previousHistory, entry, 512)
       return {
         ...state,
-        tradeHistory: new Map(state.tradeHistory).set(event.value.symbol, history.slice(-512)),
+        tradeHistory: new Map(state.tradeHistory).set(symbol, history),
         minimumObservationMs: Math.max(state.minimumObservationMs, evicted?.availableAtMs ?? 0),
-        trades: new Map(state.trades).set(event.value.symbol, {
-          value: event.value,
-          availableAtMs,
-          sequence,
-          recordHash,
-        }),
+        trades: new Map(state.trades).set(symbol, entry),
       }
     }
   }
@@ -406,7 +570,7 @@ export const incorporateSimulatedMarketRecord = (
   technicalRecordedAtMs = availableAtMs,
 ): StreamingProjection =>
   incorporateDecodedRecord(
-    { ...previous, availabilityMode: 'simulated' },
+    previous.availabilityMode === 'simulated' ? previous : { ...previous, availabilityMode: 'simulated' },
     record,
     universe,
     availableAtMs,
@@ -414,6 +578,32 @@ export const incorporateSimulatedMarketRecord = (
     featureRecordedAtMs,
     technicalRecordedAtMs,
   )
+
+/** Expose the single accepted quote entry from the reducer without enlarging StreamingProjection. */
+export const incorporateSimulatedMarketRecordWithQuote = (
+  previous: StreamingProjection,
+  record: KafkaMarketRecord,
+  universe: StreamingUniverse,
+  availableAtMs: number,
+  featureRecordedAtMs = availableAtMs,
+  technicalRecordedAtMs = availableAtMs,
+): {
+  readonly projection: StreamingProjection
+  readonly acceptedQuote: ObservedMarketValue<IntradayQuote> | null
+} => {
+  const accepted: { quote: ObservedMarketValue<IntradayQuote> | null } = { quote: null }
+  const projection = incorporateDecodedRecord(
+    previous.availabilityMode === 'simulated' ? previous : { ...previous, availabilityMode: 'simulated' },
+    record,
+    universe,
+    availableAtMs,
+    undefined,
+    featureRecordedAtMs,
+    technicalRecordedAtMs,
+    accepted,
+  )
+  return { projection, acceptedQuote: accepted.quote }
+}
 
 /** Recorded-decision replay passes decoded archived rows through the same reducer without re-encoding binary64 values. */
 export const incorporateRecordedMarketValue = (
@@ -470,8 +660,9 @@ export const observedBarsAt = (
 ): readonly ObservedBar[] => {
   const selected = new Map<bigint, ObservedBar>()
   for (const entry of state.bars.get(symbol) ?? []) {
+    if (entry.availableAtMs > observedAtMs) continue
     const minute = intradayInstantNanos(entry.value.eventAt)
-    if (entry.availableAtMs > observedAtMs || minute < startNanos || minute >= endNanos) continue
+    if (minute < startNanos || minute >= endNanos) continue
     const prior = selected.get(minute)
     if (prior === undefined || compareBarRevisions(entry.value, prior.value) > 0) selected.set(minute, entry)
   }

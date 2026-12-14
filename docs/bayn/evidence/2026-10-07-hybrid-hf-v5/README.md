@@ -58,7 +58,7 @@ recommended fallback. Full-session-quantile filtering remains invalid for a caus
 
 ## Preserved files
 
-- `ranked_v5.csv`: retained 11,520-configuration grid
+- [ranked_v5.csv](../archived-results.md#2026-10-07-hybrid-hf-v5) contains the original 11,520-configuration grid.
 - `summary_v5.json`: selected cells and original conclusions
 - `validate_winner.json`: reported cost stress and reason breakdown
 - `loo_symbol.json`: reported leave-one-symbol-out diagnostics

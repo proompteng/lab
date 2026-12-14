@@ -21,7 +21,8 @@ const add = (values: readonly bigint[]) => values.reduce((sum, value) => sum + v
 const sign = (side: OrderSide) => (side === OrderSide.Buy ? 1n : -1n)
 const ratio = (n: number, d: number) => (d === 0 ? null : n / d)
 const round = (value: number) => Number(value.toFixed(6))
-const usdMicros = (notional: bigint) => notional / ((priceScale / 1_000_000n) * quantityScale)
+const notionalPerMicro = (priceScale / 1_000_000n) * quantityScale
+const usdMicros = (notional: bigint) => notional / notionalPerMicro
 const fillNotional = (fill: Fill) => BigInt(fill.priceAtoms) * BigInt(fill.quantityAtoms)
 const quantity = (fills: readonly Fill[]) => add(fills.map((fill) => BigInt(fill.quantityAtoms)))
 const delta = (fill: Fill) => sign(fill.side) * BigInt(fill.quantityAtoms)
@@ -45,17 +46,26 @@ const presentBps = ({ samples, meanBps, medianBps }: ReturnType<typeof summarize
 })
 const distribution = (values: readonly number[]) => presentBps(summarizeBps(values))
 
-const slippage = (fills: readonly Fill[], benchmark: (fill: Fill) => string | null) => {
+const benchmarkFills = (fills: readonly Fill[], benchmark: (fill: Fill) => string | null) => {
+  let coveredFills = 0
+  let traded = 0n
   let reference = 0n
   let adverse = 0n
   for (const fill of fills) {
     const micros = benchmark(fill)
-    if (micros === null) return null
+    if (micros === null) continue
+    coveredFills++
+    traded += fillNotional(fill)
     const expected = BigInt(micros) * 1_000n * BigInt(fill.quantityAtoms)
     reference += expected
     adverse += sign(fill.side) * (fillNotional(fill) - expected)
   }
-  return reference === 0n ? null : (Number(adverse) / Number(reference)) * 10_000
+  return { coveredFills, traded, reference, adverse }
+}
+
+const slippage = (fills: readonly Fill[], benchmark: (fill: Fill) => string | null) => {
+  const { coveredFills, reference, adverse } = benchmarkFills(fills, benchmark)
+  return coveredFills !== fills.length || reference === 0n ? null : (Number(adverse) / Number(reference)) * 10_000
 }
 
 const group = <A>(rows: readonly A[], key: (row: A) => string) => {
@@ -67,6 +77,96 @@ const group = <A>(rows: readonly A[], key: (row: A) => string) => {
     else values.push(row)
   }
   return groups
+}
+
+type Quote = Session['market']['quotes'][number]
+
+const pastLimit = (order: Order, price: string) =>
+  order.limitMicros !== null && sign(order.side) * (BigInt(price) - BigInt(order.limitMicros)) > 0n
+
+const sipFillSensitivity = (
+  fills: readonly Fill[],
+  bySymbol: ReadonlyMap<string, readonly Fill[]>,
+  quotes: ReadonlyMap<string, readonly Quote[]>,
+  boundOrder: (fill: Fill) => Order | undefined,
+  calendar: Session['calendar'],
+  net: bigint | null,
+) => {
+  const prices = new Map<string, string>()
+  let overdrawnQuoteSides = 0
+  let outsideRecordedLimitFills = 0
+  let excess = 0n
+  if (calendar !== null) {
+    for (const [symbol, executions] of bySymbol) {
+      const book = (quotes.get(symbol) ?? []).filter((row) => row.feed === 'sip' && atOrBefore(calendar.openAt, row.at))
+      let next = 0
+      let last: Quote | undefined
+      let conflict = false
+      let bid = 0n
+      let ask = 0n
+      for (const fill of executions) {
+        if (!before(fill.at, calendar.closeAt)) break
+        while (next < book.length && before(book[next]!.at, fill.at)) {
+          const quote = book[next++]!
+          if (last !== undefined && compareIntradayInstants(quote.at, last.at) === 0) {
+            conflict ||=
+              quote.bidMicros !== last.bidMicros ||
+              quote.askMicros !== last.askMicros ||
+              quote.bidShares !== last.bidShares ||
+              quote.askShares !== last.askShares
+            continue
+          }
+          last = quote
+          conflict = false
+          bid = BigInt(quote.bidShares) * quantityScale
+          ask = BigInt(quote.askShares) * quantityScale
+        }
+        if (
+          last === undefined ||
+          conflict ||
+          last.bidMicros === null ||
+          last.askMicros === null ||
+          BigInt(last.bidMicros) >= BigInt(last.askMicros) ||
+          intradayAgeNanos(fill.at, last.at) > millisecondsAsNanos(2_000)
+        )
+          continue
+        const buy = fill.side === OrderSide.Buy
+        const price = buy ? last.askMicros : last.bidMicros
+        const available = buy ? ask : bid
+        const quantity = BigInt(fill.quantityAtoms)
+        prices.set(fill.id, price)
+        const order = boundOrder(fill)
+        if (order !== undefined && pastLimit(order, price)) outsideRecordedLimitFills++
+        if (quantity > available) {
+          if (available >= 0n) overdrawnQuoteSides++
+          excess += (available < 0n ? quantity : quantity - available) * BigInt(price)
+        }
+        if (buy) ask -= quantity
+        else bid -= quantity
+      }
+    }
+  }
+  const { coveredFills, traded, adverse } = benchmarkFills(fills, (fill) => prices.get(fill.id) ?? null)
+  const slippage = coveredFills === 0 ? null : usdMicros(adverse)
+  return {
+    coveredFills,
+    coveredTradedNotionalMicros: usdMicros(traded).toString(),
+    overdrawnQuoteSides,
+    outsideRecordedLimitFills,
+    excessNotionalMicros: coveredFills === 0 ? null : (excess / quantityScale).toString(),
+    touchSlippageMicros: slippage?.toString() ?? null,
+    repricedNetRealizedMicros: net === null || slippage === null ? null : (net + slippage).toString(),
+  }
+}
+
+const extraCostSensitivity = (fills: readonly Fill[], net: bigint | null) => {
+  const turnover = add(fills.map(fillNotional))
+  if (net === null || turnover === 0n) return { breakEvenBpsPerSide: null, netAfterOneBpPerSideMicros: null }
+  const denominator = notionalPerMicro * 10_000n
+  return {
+    breakEvenBpsPerSide: round(Number(net * denominator) / Number(turnover)),
+    netAfterOneBpPerSideMicros: (net - (turnover + denominator - 1n) / denominator).toString(),
+  }
 }
 
 const marketDrift = (session: Session) => {
@@ -103,6 +203,36 @@ const marketDrift = (session: Session) => {
     })
 }
 
+const controllerWindow = ({ calendar, expectedSession, asOf, controller }: Session) => {
+  // A retained schedule can establish a missed window. It cannot establish the exchange close.
+  const window =
+    calendar !== null
+      ? { source: 'REGULAR_SESSION' as const, startAt: calendar.openAt, endAt: calendar.closeAt }
+      : expectedSession !== null
+        ? {
+            source: 'CONTROLLER_SCHEDULE' as const,
+            startAt: expectedSession.firstObservationAt,
+            endAt: expectedSession.submissionCutoffAt,
+          }
+        : null
+  if (window === null) return null
+  const { startAt, endAt } = window
+  if (asOf < startAt) return { ...window, passes: 0, longestGapMs: null }
+  const completions = controller
+    .map(({ at }) => at)
+    .filter((at) => at >= startAt && at < endAt)
+    .sort()
+  let previous = Date.parse(startAt)
+  let longestGapMs = 0
+  for (const at of completions) {
+    const current = Date.parse(at)
+    longestGapMs = Math.max(longestGapMs, current - previous)
+    previous = current
+  }
+  const tail = Date.parse(asOf < endAt ? asOf : endAt) - previous
+  return { ...window, passes: completions.length, longestGapMs: Math.max(longestGapMs, tail) }
+}
+
 const auditSession = (session: Session) => {
   const orderById = new Map(session.orders.map((order) => [order.id, order]))
   const entryById = new Map(session.entries.map((entry) => [entry.id, entry]))
@@ -137,8 +267,6 @@ const auditSession = (session: Session) => {
   const marks = group(session.positionMarks, ({ symbol }) => symbol)
   const oppositePrice = (order: Order, quote: Session['market']['quotes'][number]) =>
     order.side === OrderSide.Buy ? quote.askMicros : quote.bidMicros
-  const pastLimit = (order: Order, price: string) =>
-    order.limitMicros !== null && sign(order.side) * (BigInt(price) - BigInt(order.limitMicros)) > 0n
   const orderFills = (order: Order) => (fillsByOrder.get(order.id) ?? []).filter((fill) => boundOrder(fill) === order)
   const entryReports = session.entries
     .toSorted((a, b) => byKey(a.id, b.id))
@@ -271,10 +399,10 @@ const auditSession = (session: Session) => {
     ({ openedAt }) => session.calendar !== null && atOrBefore(session.calendar.closeAt, openedAt),
   )
   const postCloseFills = fills.filter(({ at }) => session.calendar !== null && atOrBefore(session.calendar.closeAt, at))
-  const sleevesByFill = new Map<string, IntradayAlphaPhase>()
-  const openSleeves = new Map<string, IntradayAlphaPhase>()
-  const closeSleeves = new Map<string, IntradayAlphaPhase>()
-  type OwnedTrade = { entryId: string; symbol: string; sleeve: IntradayAlphaPhase }
+  const sleevesByFill = new Map<string, Entry['sleeve']>()
+  const openSleeves = new Map<string, Entry['sleeve']>()
+  const closeSleeves = new Map<string, Entry['sleeve']>()
+  type OwnedTrade = { entryId: string; symbol: string; sleeve: Entry['sleeve'] }
   const episodes: (OwnedTrade & { roundTripBps: number | null })[] = []
   const timedExitBreaches: (OwnedTrade & { dueAt: string; flatAt: string | null })[] = []
   for (const [symbol, rows] of symbolFills) {
@@ -494,7 +622,9 @@ const auditSession = (session: Session) => {
     recentBreakevenBps,
     recentBreakeven: compareBudget(recentBreakevenBps),
   }
+  const window = controllerWindow(session)
   const alerts = [
+    ...(window !== null && session.asOf >= window.endAt && window.passes === 0 ? ['NO_SESSION_CONTROLLER_PASSES'] : []),
     ...(noAdmissibleCut > 0 ? ['NO_ADMISSIBLE_CUT'] : []),
     ...(closeMarketDataUnavailable > 0 ? ['CLOSE_MARKET_DATA_UNAVAILABLE'] : []),
     ...(closeWindowExpired > 0 ? ['CLOSE_WINDOW_EXPIRED'] : []),
@@ -510,7 +640,8 @@ const auditSession = (session: Session) => {
   const incomplete =
     !eodEvidence ||
     !reconciliation.exact ||
-    session.controller.length === 0 ||
+    window === null ||
+    window.passes === 0 ||
     session.openingEquityMicros === null ||
     entryReports.some((row) => row.filledQuantityAtoms !== '0' && row.holdMinutes === null) ||
     unresolvedFills > 0 ||
@@ -518,6 +649,23 @@ const auditSession = (session: Session) => {
     session.missingFillEvents > 0 ||
     fills.some(({ id }) => !sleevesByFill.has(id)) ||
     priorSessionCarry.length > 0
+  const { coveredFills, traded, adverse } = benchmarkFills(fills, (fill) => {
+    const order = boundOrder(fill)
+    if (order === undefined || order.parentId !== null || order.protective) return null
+    return order.entryId === null ? order.exitReferenceMicros : (entryFor(order)?.referenceMicros ?? null)
+  })
+  const referenceSlippage = coveredFills === 0 ? null : usdMicros(adverse)
+  const settledFlat =
+    eodEvidence &&
+    reconciliation.exact &&
+    priorSessionCarry.length === 0 &&
+    eodNonFlat.length === 0 &&
+    !brokerInventoryMismatch &&
+    unresolvedFills === 0 &&
+    unresolvedOrders === 0 &&
+    session.unverifiedDecisions === 0 &&
+    session.pendingFees === 0
+  const settledNet = settledFlat && all.netRealizedMicros !== null ? BigInt(all.netRealizedMicros) : null
   const losses = all.netRealizedMicros !== null && BigInt(all.netRealizedMicros) < 0n
   return {
     date: session.date,
@@ -530,6 +678,15 @@ const auditSession = (session: Session) => {
           ? 'INSUFFICIENT_EVIDENCE'
           : 'PASS',
     metrics: all,
+    extraCostSensitivity: extraCostSensitivity(fills, settledNet),
+    sipFillSensitivity: sipFillSensitivity(fills, symbolFills, quotes, boundOrder, session.calendar, settledNet),
+    decisionPriceSensitivity: {
+      coveredFills,
+      coveredTradedNotionalMicros: usdMicros(traded).toString(),
+      referenceSlippageMicros: referenceSlippage?.toString() ?? null,
+      repricedNetRealizedMicros:
+        settledNet === null || referenceSlippage === null ? null : (settledNet + referenceSlippage).toString(),
+    },
     bySleeve: [
       ...new Set([
         ...entryReports.map(({ sleeve }) => sleeve),
@@ -550,7 +707,13 @@ const auditSession = (session: Session) => {
     slippageGate,
     marketDrift: marketDrift(session),
     alerts,
-    controller: { passes: session.controller.length, noAdmissibleCut, closeMarketDataUnavailable, closeWindowExpired },
+    controller: {
+      passes: session.controller.length,
+      window,
+      noAdmissibleCut,
+      closeMarketDataUnavailable,
+      closeWindowExpired,
+    },
     timedExitBreaches,
     regularCloseBreaches,
     eodNonFlat,
@@ -577,6 +740,6 @@ const auditSession = (session: Session) => {
 }
 
 export const analyzeProfitability = ({ sessions }: AuditInput) => ({
-  schemaVersion: 'bayn.live-profitability-audit.v1' as const,
+  schemaVersion: 'bayn.live-profitability-audit.v4' as const,
   sessions: sessions.toSorted((a, b) => byKey(a.date, b.date)).map(auditSession),
 })

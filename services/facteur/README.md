@@ -78,23 +78,9 @@ The service ships as `registry.ide-newton.ts.net/lab/facteur`. Pushes to `main` 
 
 ## Deploying
 
-The easiest way to ship a new build is the automation script in `packages/scripts`:
-
-```bash
-# From the repository root
-bun packages/scripts/src/facteur/deploy-service.ts
-```
-
-It will:
-
-1. Build `registry.ide-newton.ts.net/lab/facteur:<current commit>` (override with `FACTEUR_IMAGE_TAG`).
-2. Push the image.
-3. `kubectl apply -k argocd/applications/facteur/overlays/cluster` to reconcile config/Redis/Kafka sources.
-4. `kn service apply` the refreshed image so a new revision rolls out.
+Follow the [release process](../../docs/release-automation.md). Confirm CI and Kargo ownership before re-enabling Facteur.
 
 The new revision will apply database migrations on startup using `FACTEUR_POSTGRES_DSN`. Monitor the first pod logs for `migration …` messages to confirm goose finished before traffic arrives. Run `go run ./cmd/facteur migrate` ahead of time if you want to validate the schema without rolling pods.
-
-If you prefer to drive the deployment manually, you can still fall back to `kn service apply -f argocd/applications/facteur/overlays/cluster/facteur-service.yaml`, but you must ensure the container image tag in `argocd/applications/facteur/overlays/cluster/kustomization.yaml` is updated first.
 
 ## Infrastructure dependencies
 

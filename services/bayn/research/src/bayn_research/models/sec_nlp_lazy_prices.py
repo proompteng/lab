@@ -544,6 +544,8 @@ def _quarter(values: Mapping[tuple[str, str], float], end: str) -> float:
 
 def _quality_snapshot(
     known: Mapping[str, Mapping[tuple[str | None, str], float]],
+    *,
+    seasonal_on_assets: bool = False,
 ) -> tuple[str, tuple[float, float, float, float]] | None:
     assets = {end: value for (_, end), value in known["assets"].items() if value > 0}
     if not assets:
@@ -566,23 +568,25 @@ def _quality_snapshot(
     income = {stop: _quarter(flows["income"], stop) for stop in ends}
     prior = max((stop for stop in ends if 60 <= _days(end, stop) <= 120), default=None)
     delta = q["income"] / a - income[prior] / assets[prior] if prior is not None else math.nan
+    level = {stop: val / assets[stop] for stop, val in income.items()} if seasonal_on_assets else income
     seasonal = {}
     for i, stop in enumerate(ends):
         comparisons = [p for p in ends[:i] if 330 <= _days(stop, p) <= 400]
         if comparisons:
             last_year = min(comparisons, key=lambda p: (abs(_days(stop, p) - 365), p))
-            seasonal[stop] = income[stop] - income[last_year]
+            seasonal[stop] = level[stop] - level[last_year]
     prior_surprises = [seasonal[s] for s in ends if s < end and math.isfinite(seasonal.get(s, math.nan))][-8:]
     scale = float(np.std(prior_surprises, ddof=1)) if len(prior_surprises) >= 4 else math.nan
     sue = seasonal.get(end, math.nan) / scale if scale > 0 else math.nan
     return end, (gross / a, accrual, delta, sue)
 
 
-def align_xbrl_quality(dates: Sequence[str], facts: Sequence[Fact]) -> np.ndarray:
+def align_xbrl_quality(dates: Sequence[str], facts: Sequence[Fact], *, seasonal_on_assets: bool = False) -> np.ndarray:
     """Return (T, 4) gross profitability, accruals, sequential ΔROA, and seasonal SUE.
 
     Filed is date-only: a fact is first usable on a trading session strictly after
     that date. A same-day conflict at the preferred concept priority stays missing.
+    Use seasonal_on_assets for surprises in quarterly ROA rather than net income.
     """
     dates = _calendar(dates)
     known: dict[str, dict[tuple[str | None, str], float]] = {key: {} for key in FACT_TAGS}
@@ -611,7 +615,7 @@ def align_xbrl_quality(dates: Sequence[str], facts: Sequence[Fact]) -> np.ndarra
             changed = True
             pending = next(events, None)
         if changed:
-            snapshot = _quality_snapshot(known)
+            snapshot = _quality_snapshot(known, seasonal_on_assets=seasonal_on_assets)
         if snapshot is not None and _days(date, snapshot[0]) <= 183:
             output[t] = snapshot[1]
     return output

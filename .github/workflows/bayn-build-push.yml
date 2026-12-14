@@ -24,6 +24,12 @@ on:
       - '!services/bayn/formal/**'
       - '!services/bayn/**/*.md'
       - '!services/bayn/.gitignore'
+      # Bayn Python research, Colab, and standalone ontology sync tools are validated in CI and not shipped in the cohort.
+      - '!services/bayn/research/**'
+      # services/bayn/tools/jev/autoresearch/jaggedness.ts imports this JSON during tsc:all.
+      - 'services/bayn/research/src/bayn_research/jev/jaggedness.json'
+      - '!services/bayn/colab/**'
+      - '!services/bayn/tools/ontology/**'
       - '!services/bayn/tools/research-*.ts'
       - '!services/bayn/tools/research/**/research-*.ts'
       - '!services/bayn/tools/control/test-frozen-control.ts'
@@ -125,7 +131,8 @@ jobs:
     with:
       image_name: bayn
       package_attr: bayn-image
-      tmpfs: true
+      # Default arc-amd64 and arc-arm64 pools already provide 64Gi memory-backed tmpfs with warm idle runners.
+      tmpfs: false
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false
@@ -143,7 +150,8 @@ jobs:
     with:
       image_name: bayn-research
       package_attr: bayn-research-image
-      tmpfs: true
+      # Default arc-amd64 and arc-arm64 pools already provide 64Gi memory-backed tmpfs with warm idle runners.
+      tmpfs: false
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false
@@ -160,7 +168,8 @@ jobs:
     with:
       image_name: bayn-broker-feed
       package_attr: bayn-broker-feed-image
-      tmpfs: true
+      # Default arc-amd64 and arc-arm64 pools already provide 64Gi memory-backed tmpfs with warm idle runners.
+      tmpfs: false
       tag: sha-${{ github.sha }}
       publish_index: false
       publish_kargo_tag: false

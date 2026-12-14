@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import {
   preparePullRequestApproval,
   submitPullRequestApproval,
+  verifyApprovedPullRequestReview,
   listCommitPullRequests,
 } from '@/services/github/reviews'
 import type { FetchLike } from '@/services/github/types'
@@ -292,4 +293,95 @@ it('resolves open PRs from a commit when check events omit their PR list', async
     }),
   )
   expect(result).toEqual({ ok: true, pullNumbers: [7] })
+})
+
+describe('verifyApprovedPullRequestReview', () => {
+  const head = 'a'.repeat(40)
+  const previousReview: ApprovalReviewReference = { headSha: head, reviewId: 11, state: 'APPROVED' }
+
+  const runVerify = (overrides: {
+    pull?: Record<string, unknown>
+    review?: Record<string, unknown> | null
+    reviewStatus?: number
+  }) => {
+    const paths: string[] = []
+    return Effect.runPromise(
+      verifyApprovedPullRequestReview({
+        repositoryFullName: 'owner/repo',
+        pullNumber: 7,
+        previousReview,
+        token: 'test-token',
+        apiBaseUrl: 'https://github.test',
+        fetchImplementation: async (input) => {
+          const path = new URL(input).pathname
+          paths.push(path)
+          if (path.endsWith('/pulls/7')) {
+            return response({
+              number: 7,
+              title: 'Change',
+              html_url: 'https://github.com/owner/repo/pull/7',
+              state: 'open',
+              draft: false,
+              merged: false,
+              user: { login: 'gregkonush' },
+              head: { ref: 'feature', sha: head },
+              base: { ref: 'main' },
+              ...overrides.pull,
+            })
+          }
+          if (path.endsWith('/pulls/7/reviews/11')) {
+            if (overrides.reviewStatus) return response({ message: 'err' }, overrides.reviewStatus)
+            return response({
+              id: 11,
+              state: 'APPROVED',
+              commit_id: head,
+              user: { login: 'tuslagch' },
+              body: approvalBody(head),
+              html_url: 'https://github.com/owner/repo/pull/7#pullrequestreview-11',
+              ...overrides.review,
+            })
+          }
+          throw new Error(`Unexpected request: ${path}`)
+        },
+      }),
+    ).then((result) => ({ result, paths }))
+  }
+
+  it('confirms an intact same-head approval in 2 REST reads without reading threads, checks, reactions, or comments', async () => {
+    const { result, paths } = await runVerify({})
+    expect(result).toEqual({
+      ok: true,
+      status: 'APPROVED',
+      headSha: head,
+      reviewId: 11,
+      reviewUrl: 'https://github.com/owner/repo/pull/7#pullrequestreview-11',
+    })
+    expect(paths).toEqual(['/repos/owner/repo/pulls/7', '/repos/owner/repo/pulls/7/reviews/11'])
+  })
+
+  it('requires a full recheck when the approval was dismissed or the head changed', async () => {
+    const dismissed = await runVerify({ review: { state: 'DISMISSED' } })
+    expect(dismissed.result).toEqual({ ok: true, status: 'RECHECK_REQUIRED' })
+
+    const moved = await runVerify({ pull: { head: { ref: 'feature', sha: 'b'.repeat(40) } } })
+    expect(moved.result).toEqual({ ok: true, status: 'RECHECK_REQUIRED' })
+    expect(moved.paths).toEqual(['/repos/owner/repo/pulls/7'])
+  })
+
+  it.each([{ draft: true }, { state: 'closed' }, { merged: true }, { user: { login: 'tuslagch' } }])(
+    'returns NOT_READY in 1 REST read for unsafe PR state %j',
+    async (pullOverride) => {
+      const { result, paths } = await runVerify({ pull: pullOverride })
+      expect(result).toEqual({ ok: true, status: 'NOT_READY' })
+      expect(paths).toEqual(['/repos/owner/repo/pulls/7'])
+    },
+  )
+
+  it.each([404, 503])(
+    'preserves HTTP %s from exact review lookup instead of assuming approval or duplicating',
+    async (status) => {
+      const { result } = await runVerify({ reviewStatus: status })
+      expect(result).toMatchObject({ ok: false, reason: 'http-error', status })
+    },
+  )
 })

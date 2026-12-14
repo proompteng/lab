@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import { Result } from 'effect'
+import fc from 'fast-check'
 
 import type { EquityProviderSession } from '../../equity-hours'
 import { OrderSide } from '../../execution/contracts'
+import { quantityScale } from '../../quantity'
+import { checkProperty } from '../../testing/property-test-support'
 import { planNoiseAreaEntries, planNoiseAreaExit, planNoiseAreaProtection } from './exit-plan'
 import { defaultEtfNoiseAreaPolicy } from './policy'
 import { evaluateNoiseAreaCheckpoint, noiseAreaSessionSchedule, type PriorNoiseAreaSession } from './signals'
@@ -407,4 +410,67 @@ describe('causal Noise Area evaluator', () => {
       expect(planNoiseAreaExit(exit)).toMatchObject({ side: orderSide, reason: 'OppositeBandExit', reduceOnly: true })
     }
   })
+})
+
+test('property: ETF breakouts ignore future minutes and late revisions and never overfund a gap', () => {
+  const price = fc.oneof(
+    fc.constantFrom(1n, 98n * micros, 100n * micros, 102n * micros),
+    fc.bigInt({ min: 1n, max: 10n ** 15n }),
+  )
+  checkProperty(
+    'noise-area-causality-and-risk',
+    fc.property(
+      fc.record({
+        halfDay: fc.boolean(),
+        close: price,
+        future: price,
+        delay: fc.nat({ max: 390 }),
+        capitalBudgetMicros: fc.bigInt({ min: 0n, max: 1_000_000n * micros }),
+        usedGrossMicros: fc.bigInt({ min: 0n, max: 200_000n * micros }),
+      }),
+      ({ halfDay, close, future, delay, capitalBudgetMicros, usedGrossMicros }) => {
+        const input = fixture(halfDay ? '2026-11-27' : '2026-12-10', '15:00', halfDay, close)
+        const signal = evaluate(input)
+        const event = Date.parse(input.checkpointAt) + delay * 60_000
+        const revised = {
+          ...input.bars[1],
+          closePriceMicros: future,
+          availableAt: new Date(Date.parse(input.observedAt) + 1).toISOString(),
+        }
+        const later = {
+          ...revised,
+          eventAt: new Date(event).toISOString(),
+          availableAt: new Date(event + 60_001).toISOString(),
+        }
+        expect(evaluate({ ...input, bars: [later, revised, ...input.bars] })).toEqual(signal)
+        if (close >= 102n * micros) expect(signal._tag).toBe('LongBreakout')
+        if (close <= 98n * micros) expect(signal._tag).toBe('ShortBreakout')
+        if (signal._tag !== 'LongBreakout' && signal._tag !== 'ShortBreakout') return
+        const entries = Result.getOrThrow(
+          planNoiseAreaEntries({ policy: input.policy, signals: [signal], capitalBudgetMicros, usedGrossMicros }),
+        )
+        const remaining =
+          (capitalBudgetMicros < 180_000n * micros ? capitalBudgetMicros : 180_000n * micros) - usedGrossMicros
+        if (remaining <= 0n) expect(entries).toHaveLength(0)
+        if (remaining >= 200n * micros && (close === 102n * micros || close === 98n * micros))
+          expect(entries).toHaveLength(1)
+        for (const entry of entries) {
+          expect(entry.quantityAtoms).toBeGreaterThan(0n)
+          expect(entry.quantityAtoms % quantityScale).toBe(0n)
+          expect(entry.reservedGrossMicros).toBe((entry.quantityAtoms / quantityScale) * entry.grossReservePriceMicros)
+          expect(entry.reservedGrossMicros).toBeLessThanOrEqual(remaining)
+          const stop = Result.getOrThrow(planNoiseAreaProtection(input.policy, entry, entry.limitPriceMicros))
+          expect(stop.flattenAt).toBe(signal.flattenAt)
+          expect(stop.stopLimitPriceMicros).toBeGreaterThan(0n)
+          if (entry.side === OrderSide.Buy) {
+            expect(stop.stopPriceMicros).toBeLessThan(entry.limitPriceMicros)
+            expect(stop.stopLimitPriceMicros).toBeLessThanOrEqual(stop.stopPriceMicros)
+          } else {
+            expect(stop.stopPriceMicros).toBeGreaterThan(entry.limitPriceMicros)
+            expect(stop.stopLimitPriceMicros).toBeGreaterThanOrEqual(stop.stopPriceMicros)
+          }
+        }
+      },
+    ),
+  )
 })

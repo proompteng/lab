@@ -20,6 +20,7 @@ const localCodes = {
   colab_lease_delete_failed: 'UPSTREAM_ERROR',
   colab_lease_list_incomplete: 'UPSTREAM_ERROR',
   colab_lease_list_invalid: 'UPSTREAM_ERROR',
+  colab_rate_limit_timeout: 'RATE_LIMITED',
   colab_runtime_already_reserved: 'ALREADY_EXISTS',
   colab_runtime_count_unavailable: 'UPSTREAM_ERROR',
   colab_runtime_creation_unconfirmed: 'UPSTREAM_ERROR',
@@ -47,10 +48,11 @@ export const classifyColabUpstreamError = (status: string | null, message?: stri
   const text = message?.slice(0, 4096) ?? ''
   const explicit = codePattern.exec(text)?.[1]
   if (explicit) return explicit as ColabErrorCode
-  if (/\b(?:cannot assign|no available (?:gpu|tpu|backend|runtime))\b/i.test(text)) return 'FAILED_PRECONDITION'
+  if (/\b(?:rate limit(?:ed| exceeded)?|too many requests|requests per minute)\b/i.test(text)) return 'RATE_LIMITED'
+  if (/\b(?:precondition check failed|cannot assign|no available (?:gpu|tpu|backend|runtime))\b/i.test(text))
+    return 'FAILED_PRECONDITION'
   if (/\b(?:quota exceeded|insufficient compute units|usage limit)\b/i.test(text)) return 'RESOURCE_EXHAUSTED'
   if (/\b(?:deadline exceeded|timed out)\b/i.test(text)) return 'DEADLINE_EXCEEDED'
-  if (/\b(?:rate limit(?:ed| exceeded)?|too many requests)\b/i.test(text)) return 'RATE_LIMITED'
   return undefined
 }
 
@@ -60,7 +62,18 @@ export class ColabError extends Error {
     message: string,
     readonly creationRejected = false,
     readonly errorCode: ColabErrorCode = localCodes[code],
+    readonly retryAfterSeconds?: number,
   ) {
     super(message)
+  }
+}
+
+// Only an HTTP 429 is a definite rejection. A kernel or an MCP error can contain arbitrary quota text.
+export class ColabThrottleError extends ColabError {
+  constructor(
+    errorCode: ColabErrorCode,
+    override readonly retryAfterSeconds: number,
+  ) {
+    super('colab_upstream_error', 'Colab returned HTTP 429.', true, errorCode, retryAfterSeconds)
   }
 }

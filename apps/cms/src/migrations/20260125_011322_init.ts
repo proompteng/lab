@@ -1,6 +1,6 @@
 import { MigrateUpArgs, MigrateDownArgs, sql } from '@payloadcms/db-postgres'
 
-export async function up({ db, payload, req }: MigrateUpArgs): Promise<void> {
+export async function up({ db }: MigrateUpArgs): Promise<void> {
   await db.execute(sql`
    CREATE TYPE "public"."enum_landing_benefits_items_icon" AS ENUM('Layers', 'Cloud', 'Activity', 'Boxes', 'Eye', 'Server', 'Database', 'ShieldCheck', 'KeyRound', 'Lock', 'Network', 'Brain');
   CREATE TYPE "public"."enum_landing_showcase_sections_items_icon" AS ENUM('Layers', 'Cloud', 'Activity', 'Boxes', 'Eye', 'Server', 'Database', 'ShieldCheck', 'KeyRound', 'Lock', 'Network', 'Brain');
@@ -303,7 +303,7 @@ export async function up({ db, payload, req }: MigrateUpArgs): Promise<void> {
   CREATE INDEX "landing_faq_items_parent_id_idx" ON "landing_faq_items" USING btree ("_parent_id");`)
 }
 
-export async function down({ db, payload, req }: MigrateDownArgs): Promise<void> {
+export async function down({ db }: MigrateDownArgs): Promise<void> {
   await db.execute(sql`
    DROP TABLE "users_sessions" CASCADE;
   DROP TABLE "users" CASCADE;

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { afterEach, describe, expect, it } from 'bun:test'
 
@@ -47,10 +48,6 @@ const agentsCiWorkflow = readRepoFile('.github/workflows/agents-ci.yml')
 const arcRunnerBuildWorkflow = readRepoFile('.github/workflows/arc-runner-build-push.yml')
 const jangarBuildWorkflow = readRepoFile('.github/workflows/jangar-build-push.yaml')
 const jangarPostDeployVerifyWorkflow = readRepoFile('.github/workflows/jangar-post-deploy-verify.yml')
-const symphonyBuildWorkflow = readRepoFile('.github/workflows/symphony-build-push.yaml')
-const symphonyPostDeployVerifyWorkflow = readRepoFile('.github/workflows/symphony-post-deploy-verify.yml')
-const symphonyCiWorkflow = readRepoFile('.github/workflows/symphony-ci.yml')
-const symphonyReleaseMetadataScript = readRepoFile('packages/scripts/src/symphony/resolve-release-metadata.ts')
 const jangarReleaseMetadataScript = readRepoFile('packages/scripts/src/jangar/resolve-release-metadata.ts')
 const sagBuildWorkflow = readRepoFile('.github/workflows/sag-build-push.yaml')
 const sagPostDeployVerifyWorkflow = readRepoFile('.github/workflows/sag-post-deploy-verify.yml')
@@ -77,7 +74,6 @@ const productImageModules = [
 const allNixImageModules = readdirSync(new URL('nix/images/', repoRoot))
   .filter((name) => name.endsWith('.nix'))
   .map((name) => [name, readRepoFile(`nix/images/${name}`)] as const)
-const symphonyImageModule = readRepoFile('nix/images/symphony.nix')
 const sagImageModule = readRepoFile('nix/images/sag.nix')
 const jangarImageModule = readRepoFile('nix/images/jangar.nix')
 const bumbaImageModule = readRepoFile('nix/images/bumba.nix')
@@ -91,45 +87,22 @@ const openaiCodexCliModule = readRepoFile('nix/images/openai-codex-cli.nix')
 const oiratBuildScript = readRepoFile('packages/scripts/src/oirat/build-image.ts')
 const bumbaBuildScript = readRepoFile('packages/scripts/src/bumba/build-image.ts')
 const atticBuildScript = readRepoFile('packages/scripts/src/attic/build-image.ts')
-const atticDeployScript = readRepoFile('packages/scripts/src/attic/deploy-service.ts')
 const froussardBuildScript = readRepoFile('packages/scripts/src/froussard/build-image.ts')
-const froussardDeployScript = readRepoFile('packages/scripts/src/froussard/deploy-service.ts')
 const headlampBuildScript = readRepoFile('packages/scripts/src/headlamp/build-image.ts')
-const headlampDeployScript = readRepoFile('packages/scripts/src/headlamp/deploy-service.ts')
-const symphonyBuildScript = readRepoFile('packages/scripts/src/symphony/build-image.ts')
-const symphonyDeployScript = readRepoFile('packages/scripts/src/symphony/deploy-service.ts')
 const sagBuildScript = readRepoFile('packages/scripts/src/sag/build-image.ts')
-const sagDeployScript = readRepoFile('packages/scripts/src/sag/deploy-service.ts')
 const jangarBuildScript = readRepoFile('packages/scripts/src/jangar/build-image.ts')
-const jangarDeployScript = readRepoFile('packages/scripts/src/jangar/deploy-service.ts')
-const jangarUpdateScript = readRepoFile('packages/scripts/src/jangar/update-manifests.ts')
 const agentsBuildScript = readRepoFile('packages/scripts/src/agents/build-image.ts')
-const agentsDeployScript = readRepoFile('packages/scripts/src/agents/deploy-service.ts')
 const torghutBuildScript = readRepoFile('packages/scripts/src/torghut/build-image.ts')
 const torghutImageBuildersScript = readRepoFile('packages/scripts/src/torghut/image-builders.ts')
 const torghutWsBuildScript = readRepoFile('packages/scripts/src/torghut/build-ws-image.ts')
 const torghutTaBuildScript = readRepoFile('packages/scripts/src/torghut/build-ta-image.ts')
 const torghutHyperliquidFeedBuildScript = readRepoFile('packages/scripts/src/torghut/build-hyperliquid-feed-image.ts')
-const torghutDeployScript = readRepoFile('packages/scripts/src/torghut/deploy-service.ts')
-const torghutTaDeployScript = readRepoFile('packages/scripts/src/torghut/deploy-ta.ts')
-const torghutUpdateScripts = [
-  readRepoFile('packages/scripts/src/torghut/update-manifests.ts'),
-  readRepoFile('packages/scripts/src/torghut/update-ta-manifest.ts'),
-  readRepoFile('packages/scripts/src/torghut/update-ws-manifest.ts'),
-  readRepoFile('packages/scripts/src/torghut/update-hyperliquid-feed-manifest.ts'),
-]
 const productBuildScripts = [
   readRepoFile('packages/scripts/src/app/build-image.ts'),
   readRepoFile('packages/scripts/src/docs/build-image.ts'),
   readRepoFile('packages/scripts/src/proompteng/build-image.ts'),
   readRepoFile('packages/scripts/src/olden/build-image.ts'),
   readRepoFile('packages/scripts/src/synthesis/build-image.ts'),
-]
-const productDeployScripts = [
-  readRepoFile('packages/scripts/src/docs/deploy-service.ts'),
-  readRepoFile('packages/scripts/src/proompteng/deploy-service.ts'),
-  readRepoFile('packages/scripts/src/olden/deploy-service.ts'),
-  readRepoFile('packages/scripts/src/synthesis/deploy-service.ts'),
 ]
 const nixOciDeployScript = readRepoFile('packages/scripts/src/shared/nix-oci-deploy.ts')
 const nixOciPlanScript = readRepoFile('packages/scripts/src/shared/nix-oci.ts')
@@ -144,6 +117,7 @@ const nixImageHelperInputs = [
 
 afterEach(() => {
   __private.setSpawnSync()
+  __private.setSleepSync()
   Bun.which = originalWhich
 })
 
@@ -600,6 +574,284 @@ describe('createOciIndex', () => {
       }),
     ).toThrow('Unable to inspect immutable OCI tag')
   })
+
+  const html405 = '<html><body><h1>405 Method Not Allowed</h1>'
+  const labImage = 'registry.ide-newton.ts.net/lab/bayn'
+  const regctl405 = (img: string, tag = 'sha-123') =>
+    `failed to put manifest ${img}:${tag}: request failed: unexpected http status code: Method Not Allowed [http 405]: ${html405}`
+  const cranePut405 = (target: string) =>
+    `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/${target}: unexpected status code 405 Method Not Allowed: ${html405}`
+  const capMs = [15_000, 30_000, 45_000, 60_000, 60_000, 60_000, 60_000]
+
+  it.each([false, true])('handles lab index and tag writes (freeze=%s)', (freeze) => {
+    const [sha, kargoTag, digest] = [
+      '1'.repeat(40),
+      `kargo-sha-${'1'.repeat(40)}-run-123456`,
+      `sha256:${'d'.repeat(64)}`,
+    ]
+    const ref = `${labImage}:sha-${sha}`
+    const annotations = {
+      'ai.proompteng.github-actions-build-conclusion': 'success',
+      'ai.proompteng.github-actions-run-id': '123456',
+      'org.opencontainers.image.revision': sha,
+      'org.opencontainers.image.source': 'https://github.com/proompteng/lab',
+    }
+    const sleeps: number[] = []
+    const seen = new Set<string>()
+    let kargoReady = false
+    const hitOnce = (k: string, err: string) => (freeze && !seen.has(k) ? (seen.add(k), spawnResult(1, '', err)) : null)
+
+    Bun.which = ((b: string) => (b === 'crane' || b === 'regctl' ? `/bin/${b}` : null)) as typeof Bun.which
+    __private.setSleepSync(((ms: number) => void sleeps.push(ms)) as typeof Bun.sleepSync)
+    __private.setSpawnSync(((cmd: Parameters<typeof Bun.spawnSync>[0]) => {
+      const s = typeof cmd === 'string' ? cmd : cmd.join(' ')
+      if (s === `crane digest ${ref}-amd64`) return spawnResult(0, `sha256:${'a'.repeat(64)}`)
+      if (s === `crane digest ${ref}-arm64`) return spawnResult(0, `sha256:${'c'.repeat(64)}`)
+      if (s === `crane digest ${ref}` || s === `crane digest ${labImage}@${digest}`) return spawnResult(0, digest)
+      if (s === `crane manifest ${ref}` || s === `crane manifest ${labImage}@${digest}`)
+        return spawnResult(0, JSON.stringify({ ...JSON.parse(manifestList), annotations }))
+      if (s === `crane digest ${labImage}:${kargoTag}`)
+        return kargoReady ? spawnResult(0, digest) : spawnResult(1, '', 'MANIFEST_UNKNOWN: manifest unknown')
+      if (s.startsWith(`regctl index create ${ref} `))
+        return hitOnce('idx', regctl405(labImage, `sha-${sha}`)) ?? spawnResult(0)
+      if (s === `crane tag ${ref} latest`) return hitOnce('latest', cranePut405('latest')) ?? spawnResult(0)
+      if (s === `crane tag ${ref} ${kargoTag}` || s === `crane tag ${labImage}@${digest} ${kargoTag}`) {
+        const fail = hitOnce(s, cranePut405(kargoTag))
+        if (fail) return fail
+        kargoReady = true
+        return spawnResult(0)
+      }
+      return spawnResult(1, '', `unexpected: ${s}`)
+    }) as typeof Bun.spawnSync)
+
+    const archTags = [
+      { platform: 'linux/amd64', tag: `sha-${sha}-amd64` },
+      { platform: 'linux/arm64', tag: `sha-${sha}-arm64` },
+    ]
+    expect(
+      createOciIndex({ image: labImage, tag: `sha-${sha}`, latest: true, kargoTag, annotations, archTags }).digest,
+    ).toBe(digest)
+    kargoReady = false
+    expect(publishOciKargoTag({ image: labImage, reference: `${labImage}@${digest}`, kargoTag })).toMatchObject({
+      digest,
+      tag: kargoTag,
+    })
+    expect(sleeps).toEqual(freeze ? [15_000, 15_000, 15_000, 15_000] : [])
+  })
+
+  it.each([
+    ['persistent 405 caps', labImage, 1, regctl405(labImage), 8, capMs],
+    [
+      'JSON 405 fails fast',
+      labImage,
+      1,
+      regctl405(labImage).replace(html405, '{"errors":[{"code":"UNSUPPORTED"}]}'),
+      1,
+      [],
+    ],
+    [
+      '503 fails fast',
+      labImage,
+      1,
+      `failed to put manifest ${labImage}:sha-123: Service Unavailable [http 503]`,
+      1,
+      [],
+    ],
+    ['non-lab 405 fails fast', 'registry.example/lab/bayn', 1, regctl405('registry.example/lab/bayn'), 1, []],
+    ['exit 2 fails fast', labImage, 2, regctl405(labImage), 1, []],
+  ] as const)('oci.ts retry boundary: %s', (_name, image, code, stderr, attempts, expectedSleeps) => {
+    const sleeps: number[] = []
+    let count = 0
+    Bun.which = ((b: string) => (b === 'regctl' ? '/bin/regctl' : null)) as typeof Bun.which
+    __private.setSleepSync(((ms: number) => void sleeps.push(ms)) as typeof Bun.sleepSync)
+    __private.setSpawnSync((() => ((count += 1), spawnResult(code, '', stderr))) as typeof Bun.spawnSync)
+    expect(() =>
+      createOciIndex({
+        image,
+        tag: 'sha-123',
+        archTags: [{ platform: 'linux/amd64', tag: `${image}@sha256:${'a'.repeat(64)}` }],
+      }),
+    ).toThrow(stderr)
+    expect([count, sleeps]).toEqual([attempts, [...expectedSleeps]])
+  })
+})
+
+describe('nix/oci-push.sh write-freeze handling', () => {
+  const repoDir = fileURLToPath(repoRoot)
+  const headSha = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: repoDir }).stdout.toString().trim()
+  const headTs = Bun.spawnSync(['git', 'show', '-s', '--format=%cI', 'HEAD'], { cwd: repoDir }).stdout.toString().trim()
+  const [image, tag, digest] = [
+    'registry.ide-newton.ts.net/lab/bayn',
+    `sha-${headSha}-arm64`,
+    `sha256:${'a'.repeat(64)}`,
+  ]
+  const ref = `${image}:${tag}`
+  const html405 = '<html><body><h1>405 Method Not Allowed</h1>'
+  const blob405 = `time="2026-12-13T11:44:20Z" level=fatal msg="writing blob: initiating layer upload to /v2/lab/bayn/blobs/uploads/ in registry.ide-newton.ts.net: StatusCode: 405, \\"${html405}\\\\nA requ...\\""`
+  const manifest405 = `time="2026-12-13T11:43:39Z" level=fatal msg="writing manifest: uploading manifest ${tag} to registry.ide-newton.ts.net/lab/bayn-broker-feed: StatusCode: 405, \\"${html405}\\\\nA requ...\\""`
+  const post405 = `Error: POST https://registry.ide-newton.ts.net/v2/lab/bayn/blobs/uploads/: unexpected status code 405 Method Not Allowed: ${html405}`
+  const put405 = `Error: PUT https://registry.ide-newton.ts.net/v2/lab/bayn/manifests/${tag}: unexpected status code 405 Method Not Allowed: ${html405}`
+  const capSleeps = ['15', '30', '45', '60', '60', '60', '60']
+
+  type Step = [number, string?, boolean?]
+  const runPush = (plans: Record<string, Step[]>, rev = headSha) => {
+    const dir = mkdtempSync(join(tmpdir(), 'nix-oci-push-'))
+    try {
+      const [bin, tmp, tar, out] = [join(dir, 'bin'), join(dir, 'tmp'), join(dir, 'a.tar'), join(dir, 'out')]
+      mkdirSync(bin)
+      mkdirSync(tmp)
+      writeFileSync(tar, 'tar')
+      writeFileSync(out, '')
+      writeFileSync(join(dir, 'cfg.json'), JSON.stringify({ plans, ts: headTs, rev, dig: digest, ref }))
+      const rl = Bun.which('readlink') ?? '/bin/readlink'
+      writeFileSync(
+        join(bin, 'readlink'),
+        `#!/usr/bin/env bash\n[[ "\${1:-}" == -f && "\${2:-}" == "${tar}" ]] && { echo /nix/store/0-bayn.tar; exit 0; }\nexec "${rl}" "$@"\n`,
+        { mode: 0o755 },
+      )
+      writeFileSync(join(bin, 'sleep'), `#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "${dir}/sleeps"\n`, {
+        mode: 0o755,
+      })
+      const fake = `#!/usr/bin/env bun
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+const op = process.argv[1].endsWith('/skopeo') ? 'skopeo' : \`crane-\${process.argv[2]}\`, dir = ${JSON.stringify(dir)}
+appendFileSync(\`\${dir}/calls\`, \`\${op} \${process.argv.slice(2).join(' ')}\\n\`)
+const sp = \`\${dir}/s.json\`, s = existsSync(sp) ? JSON.parse(readFileSync(sp, 'utf8')) : {}, i = s[op] ?? 0
+s[op] = i + 1; writeFileSync(sp, JSON.stringify(s))
+const c = JSON.parse(readFileSync(\`\${dir}/cfg.json\`, 'utf8')), q = c.plans[op] ?? [], st = q[i] ?? (q.at(-1)?.[2] ? q.at(-1) : undefined)
+if (st?.[1]) process.stderr.write(\`\${st[1]}\\n\`)
+if (st && st[0] !== 0) process.exit(st[0])
+if (op === 'crane-config') console.log(JSON.stringify({ config: { Labels: { 'org.opencontainers.image.created': c.ts, 'org.opencontainers.image.revision': c.rev } } }))
+else if (op === 'crane-digest') console.log(c.dig)
+else if (op === 'crane-mutate') console.log(\`\${c.ref}@\${c.dig}\`)
+`
+      writeFileSync(join(bin, 'skopeo'), fake, { mode: 0o755 })
+      writeFileSync(join(bin, 'crane'), fake, { mode: 0o755 })
+      const cmd = `bash nix/oci-push.sh --image ${image} --tag ${tag} --tar ${tar} --source-sha ${headSha} --source-timestamp ${headTs} --latest-tag latest-arm64`
+      const env = {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        TMPDIR: tmp,
+        GITHUB_OUTPUT: out,
+        REGISTRY_PASSWORD: 'synthetic-do-not-log-secret',
+      }
+      const res = Bun.spawnSync(cmd.split(' '), { cwd: repoDir, env })
+      const read = (f: string) =>
+        existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8').trim().split('\n').filter(Boolean) : []
+      return {
+        code: res.exitCode,
+        stdout: res.stdout.toString(),
+        stderr: res.stderr.toString(),
+        calls: read('calls'),
+        sleeps: read('sleeps'),
+        out: readFileSync(out, 'utf8'),
+        tmp: readdirSync(tmp),
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  const assertPush = (
+    r: ReturnType<typeof runPush>,
+    code: number,
+    sleeps: string[],
+    counts: Record<string, number>,
+    marker = '',
+  ) => {
+    expect([r.code, r.sleeps, r.tmp], r.stderr).toEqual([code, sleeps, []])
+    for (const [op, n] of Object.entries(counts)) expect(r.calls.filter((c) => c.startsWith(`${op} `))).toHaveLength(n)
+    if (marker) expect(r.stderr).toContain(marker)
+    if (code === 0) expect(r.calls).toContain(`crane-tag tag ${ref} latest-arm64`)
+    if (code === 0) expect(r.stdout).toContain(`Pushed ${ref}@${digest}.`)
+    expect(r.stdout + r.stderr).not.toContain('synthetic-do-not-log-secret')
+    expect(r.out).toBe(code === 0 ? `image=${image}\ntag=${tag}\ndigest=${digest}\nreference=${image}@${digest}\n` : '')
+  }
+
+  const ok = (skopeo: number, m: number, t: number) => ({
+    skopeo,
+    'crane-mutate': m,
+    'crane-config': 1,
+    'crane-tag': t,
+    'crane-digest': 1,
+  })
+  const cases: [string, Record<string, Step[]>, number, string[], Record<string, number>, string][] = [
+    ['fast path unchanged', {}, 0, [], ok(1, 1, 1), ''],
+    [
+      'observed blob+manifest 405 then ok',
+      {
+        skopeo: [
+          [1, blob405],
+          [1, manifest405],
+        ],
+      },
+      0,
+      ['15', '30'],
+      ok(3, 1, 1),
+      '',
+    ],
+    [
+      'stamp+tag 405 races',
+      {
+        'crane-mutate': [
+          [1, post405],
+          [1, put405],
+        ],
+        'crane-tag': [[1, put405.replace(tag, 'latest-arm64')]],
+      },
+      0,
+      ['15', '30', '15'],
+      ok(1, 3, 2),
+      '',
+    ],
+    [
+      'persistent skopeo 405 capped',
+      { skopeo: [[1, blob405, true]] },
+      1,
+      capSleeps,
+      { skopeo: 8, 'crane-mutate': 0, 'crane-tag': 0 },
+      'StatusCode: 405',
+    ],
+    [
+      'persistent stamp 405 capped',
+      { 'crane-mutate': [[1, put405, true]] },
+      1,
+      capSleeps,
+      { skopeo: 1, 'crane-mutate': 8, 'crane-config': 0, 'crane-tag': 0 },
+      '405 Method Not Allowed',
+    ],
+  ]
+  it.each(cases)('%s', (_n, plans, code, sleeps, counts, marker) =>
+    assertPush(runPush(plans), code, sleeps, counts, marker),
+  )
+
+  it.each([
+    [
+      'JSON 405',
+      'skopeo',
+      1,
+      'writing blob: StatusCode: 405, "{\\"errors\\":[{\\"code\\":\\"UNSUPPORTED\\"}]}"',
+      'UNSUPPORTED',
+    ],
+    ['auth 403', 'skopeo', 1, 'writing blob: StatusCode: 403, "denied"', 'StatusCode: 403'],
+    ['server 503', 'skopeo', 1, 'writing manifest: StatusCode: 503, "<html><body><h1>503</h1>"', 'StatusCode: 503'],
+    ['exit 23', 'skopeo', 23, blob405, 'StatusCode: 405'],
+    ['GET 405 stamp', 'crane-mutate', 1, put405.replace('PUT ', 'GET '), 'GET https://'],
+    [
+      'foreign host 405',
+      'crane-mutate',
+      1,
+      put405.replace('registry.ide-newton.ts.net', 'other.example'),
+      'other.example',
+    ],
+  ] as const)('fails fast on %s', (_n, op, code, stderr, marker) => {
+    const counts = op === 'skopeo' ? { skopeo: 1, 'crane-mutate': 0 } : { skopeo: 1, 'crane-mutate': 1, 'crane-tag': 0 }
+    assertPush(runPush({ [op]: [[code, stderr]] }), code, [], counts, marker)
+  })
+
+  it('fails fast on provenance mismatch without tagging', () => {
+    assertPush(runPush({}, '0'.repeat(40)), 1, [], { skopeo: 1, 'crane-mutate': 1, 'crane-config': 1, 'crane-tag': 0 })
+  })
 })
 
 describe('native OCI build workflows', () => {
@@ -777,7 +1029,6 @@ describe('native OCI build workflows', () => {
       agentsBuildWorkflow,
       arcRunnerBuildWorkflow,
       jangarBuildWorkflow,
-      symphonyBuildWorkflow,
       sagBuildWorkflow,
       productNixWorkflow,
       torghutBuildWorkflow,
@@ -799,7 +1050,6 @@ describe('native OCI build workflows', () => {
       productNixWorkflow,
       agentsBuildWorkflow,
       jangarBuildWorkflow,
-      symphonyBuildWorkflow,
       sagBuildWorkflow,
     ]) {
       expect(workflow).not.toContain("'package.json'")
@@ -812,10 +1062,6 @@ describe('native OCI build workflows', () => {
       expect(workflow).not.toContain("'nix/images/bun-workspace-service.nix'")
       expect(workflow).not.toContain("- 'nix/oci-release-contract.sh'")
     }
-    expect(symphonyBuildWorkflow).not.toContain("'packages/scripts/src/symphony/**'")
-    expect(symphonyBuildWorkflow).not.toContain("'packages/scripts/src/shared/cli.ts'")
-    expect(symphonyBuildWorkflow).not.toContain("'packages/scripts/src/shared/git.ts'")
-    expect(symphonyBuildWorkflow).not.toContain("'packages/scripts/src/shared/docker.ts'")
     expect(sagBuildWorkflow).not.toContain("'packages/scripts/src/sag/**'")
     expect(sagBuildWorkflow).not.toContain("'packages/scripts/src/shared/cli.ts'")
     expect(sagBuildWorkflow).not.toContain("'packages/scripts/src/shared/git.ts'")
@@ -824,19 +1070,9 @@ describe('native OCI build workflows', () => {
     expect(headlampWorkflow).not.toContain("'docs/headlamp-setup.md'")
     expect(headlampWorkflow).not.toContain("'packages/scripts/src/headlamp/**'")
     expect(headlampWorkflow).not.toContain("'packages/scripts/src/shared/nix-oci-deploy.ts'")
-
-    expect(symphonyReleaseMetadataScript).not.toContain('packages\\/scripts\\/src\\/symphony')
-    expect(symphonyReleaseMetadataScript).not.toContain('packages\\/scripts\\/src\\/shared')
   })
 
   it('keeps release metadata scripts independent from build workflow files', () => {
-    expect(symphonyReleaseMetadataScript).not.toContain('.github\\/workflows\\/')
-    expect(symphonyReleaseMetadataScript).not.toContain('setup-nix-toolchain')
-    expect(symphonyReleaseMetadataScript).not.toContain('nix\\/oci-release-contract\\.sh')
-    for (const helperInput of nixImageHelperInputs) {
-      expect(symphonyReleaseMetadataScript).toContain(helperInput.replaceAll('/', '\\/').replaceAll('.', '\\.'))
-    }
-
     expect(jangarReleaseMetadataScript).not.toContain('.github\\/workflows\\/')
     expect(jangarReleaseMetadataScript).not.toContain('setup-nix-toolchain')
     expect(jangarReleaseMetadataScript).not.toContain('packages\\/scripts\\/src\\/jangar')
@@ -851,22 +1087,18 @@ describe('native OCI build workflows', () => {
   it('keeps published image metadata on full-SHA tags', () => {
     expect(jangarReleaseMetadataScript).toContain('`sha-${sourceSha}`')
     expect(jangarReleaseMetadataScript).not.toContain('sourceSha.slice(0, 8)')
-    expect(symphonyReleaseMetadataScript).toContain('`sha-${sourceSha}`')
-    expect(symphonyReleaseMetadataScript).not.toContain('sourceSha.slice(0, 8)')
   })
 
   it('does not fan out service CI on image workflow-only changes', () => {
-    for (const workflow of [agentsCiWorkflow, symphonyCiWorkflow, torghutCiWorkflow]) {
+    for (const workflow of [agentsCiWorkflow, torghutCiWorkflow]) {
       expect(workflow).not.toContain("- '.github/actions/setup-nix-toolchain/**'")
     }
     expect(agentsCiWorkflow).not.toContain("- '.github/workflows/")
-    expect(symphonyCiWorkflow).not.toContain("- '.github/workflows/")
     expect(torghutCiWorkflow.match(/- '\.github\/workflows\/[^']+'/g)).toEqual(["- '.github/workflows/torghut-ci.yml'"])
     expect(agentsCiWorkflow).toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
-    expect(symphonyCiWorkflow).not.toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
     expect(torghutCiWorkflow).not.toContain("- 'packages/scripts/src/shared/nix-oci-deploy.ts'")
     expect(agentsCiWorkflow).not.toContain("- 'package.json'")
-    expect(torghutCiWorkflow).not.toContain("- 'packages/scripts/src/shared/oci-digest.ts'")
+    expect(torghutCiWorkflow).not.toContain('oci-digest')
   })
 
   it('passes only the existing tailnet credentials to Agents CI', () => {
@@ -886,10 +1118,6 @@ describe('native OCI build workflows', () => {
     })
   })
 
-  it('runs Symphony deployment convergence regressions in service CI', () => {
-    expect(symphonyCiWorkflow).toContain('packages/scripts/src/symphony/verify-deployment.test.ts')
-  })
-
   it('does not fan out migrated image builds on unrelated flake attr changes', () => {
     for (const workflow of [
       atticWorkflow,
@@ -898,15 +1126,12 @@ describe('native OCI build workflows', () => {
       froussardWorkflow,
       agentsBuildWorkflow,
       jangarBuildWorkflow,
-      symphonyBuildWorkflow,
       sagBuildWorkflow,
     ]) {
       expect(workflow).not.toContain("- 'flake.nix'")
       expect(workflow).not.toContain('- flake.nix')
     }
 
-    expect(symphonyReleaseMetadataScript).not.toContain('flake\\.nix$')
-    expect(symphonyReleaseMetadataScript).toContain('nix\\/images\\/openai-codex-cli\\.nix$')
     for (const workflow of [
       oiratWorkflow,
       bumbaWorkflow,
@@ -994,7 +1219,6 @@ describe('native OCI build workflows', () => {
       productNixWorkflow,
       agentsBuildWorkflow,
       jangarBuildWorkflow,
-      symphonyBuildWorkflow,
       sagBuildWorkflow,
       sagPostDeployVerifyWorkflow,
       torghutBuildWorkflow,
@@ -1063,7 +1287,6 @@ describe('native OCI build workflows', () => {
       oiratWorkflow,
       bumbaWorkflow,
       froussardWorkflow,
-      symphonyBuildWorkflow,
       jangarBuildWorkflow,
       torghutBuildWorkflow,
       torghutTaBuildWorkflow,
@@ -1132,47 +1355,15 @@ describe('native OCI build workflows', () => {
     expect(headlampWorkflow).not.toContain('docker push')
   })
 
-  it('routes the enabled Symphony fleet image through a real Nix OCI attr', () => {
-    expect(flake).toContain('"symphony-image"')
-    expect(repoFileExists('nix/images/symphony.nix')).toBe(true)
-    expect(symphonyImageModule).toContain('import ./openai-codex-cli.nix')
+  it('retires the Symphony Nix OCI build, image workflow, and service CI', () => {
+    expect(flake).not.toContain('"symphony-image"')
+    expect(repoFileExists('nix/images/symphony.nix')).toBe(false)
+    expect(repoFileExists('.github/workflows/symphony-build-push.yaml')).toBe(false)
+    expect(repoFileExists('.github/workflows/symphony-ci.yml')).toBe(false)
+    expect(repoFileExists('packages/scripts/src/symphony/build-image.ts')).toBe(false)
+    expect(repoFileExists('packages/scripts/src/symphony/resolve-release-metadata.ts')).toBe(false)
     expect(openaiCodexCliModule).toContain('pname = "openai-codex-cli"')
     expect(openaiCodexCliModule).toContain('version = codexVersion')
-    expect(symphonyImageModule).toContain('dependencyClosure = "bunCache";')
-    expect(symphonyImageModule).toContain('"@proompteng/symphony"')
-    expect(symphonyImageModule).toContain('pkgs.uv')
-
-    expect(symphonyBuildWorkflow).toContain('uses: ./.github/workflows/nix-oci-build-common.yml')
-    expect(symphonyBuildWorkflow).toContain('image_name: symphony')
-    expect(symphonyBuildWorkflow).toContain('package_attr: symphony-image')
-    expect(symphonyBuildWorkflow).toContain("- 'nix/images/openai-codex-cli.nix'")
-    expect(symphonyBuildWorkflow).toContain('publish_kargo_tag: true')
-    expect(symphonyBuildWorkflow).not.toContain('release_artifact_name:')
-    expect(symphonyBuildWorkflow).toContain('tag: sha-${{ github.sha }}')
-    expect(symphonyBuildWorkflow).not.toContain("- '.github/workflows/symphony-post-deploy-verify.yml'")
-    expect(symphonyBuildWorkflow).not.toContain('oven-sh/setup-bun')
-    expect(symphonyBuildWorkflow).not.toContain('docker/setup-buildx-action')
-  })
-
-  it('keeps Symphony post-deploy verification observe-only on the Kargo branch', () => {
-    const pushTrigger = symphonyPostDeployVerifyWorkflow.slice(
-      symphonyPostDeployVerifyWorkflow.indexOf('  push:'),
-      symphonyPostDeployVerifyWorkflow.indexOf('  workflow_dispatch:'),
-    )
-
-    expect(symphonyPostDeployVerifyWorkflow).toContain('name: symphony-post-deploy-verify')
-    expect(pushTrigger).toContain('- kargo/symphony')
-    expect(pushTrigger).not.toContain('- main')
-    expect(pushTrigger).toContain("- 'argocd/applications/symphony/**'")
-    expect(pushTrigger).toContain("- 'argocd/applications/symphony-jangar/**'")
-    expect(pushTrigger).not.toContain('symphony-torghut')
-    expect(symphonyPostDeployVerifyWorkflow).toContain('contents: read')
-    expect(symphonyPostDeployVerifyWorkflow).toContain('Verify Symphony fleet deployment health and digest')
-    expect(symphonyPostDeployVerifyWorkflow).toContain('--expected-revision "${GITHUB_SHA}"')
-    expect(symphonyPostDeployVerifyWorkflow).not.toContain('contents: write')
-    expect(symphonyPostDeployVerifyWorkflow).not.toContain('pull-requests: write')
-    expect(symphonyPostDeployVerifyWorkflow).not.toContain('Prepare rollback manifests')
-    expect(symphonyPostDeployVerifyWorkflow).not.toContain('create-pull-request')
   })
 
   it('routes the enabled Sag image through a real Nix OCI attr', () => {
@@ -1630,18 +1821,16 @@ ${prepare}`,
     expect(headlampWorkflow).toContain("'argocd/applications/headlamp/**'")
   })
 
-  it('keeps manual migrated app deploy scripts on the shared Nix image helper', () => {
+  it('keeps migrated app builds on the shared Nix image helper', () => {
     for (const script of [
       oiratBuildScript,
       bumbaBuildScript,
       atticBuildScript,
       froussardBuildScript,
       headlampBuildScript,
-      symphonyBuildScript,
       sagBuildScript,
       jangarBuildScript,
       agentsBuildScript,
-      agentsDeployScript,
       torghutImageBuildersScript,
       ...productBuildScripts,
     ]) {
@@ -1650,58 +1839,23 @@ ${prepare}`,
       expect(script).not.toContain('buildAndPushDockerImage')
       expect(script).not.toContain('inspectImageDigest')
     }
-    for (const script of productDeployScripts) {
-      expect(script).not.toContain("from '../shared/docker'")
-      expect(script).not.toContain('inspectImageDigest')
-      expect(script).toContain('dryRun')
-      expect(script).toContain('noApply')
-      expect(script).toContain('digest:')
+    for (const service of ['jangar', 'symphony']) {
+      expect(repoFileExists(`packages/scripts/src/${service}/update-manifests.ts`)).toBe(false)
     }
-    expect(atticDeployScript).not.toContain("from '../shared/docker'")
-    expect(atticDeployScript).not.toContain('inspectImageDigest')
-    expect(atticDeployScript).toContain("from './build-image'")
-    expect(atticDeployScript).toContain('dryRun')
-    expect(atticDeployScript).toContain('no-apply')
-    expect(atticDeployScript).toContain('@sha256:<64 hex>')
-    expect(atticDeployScript).toContain('Non-dry attic:deploy requires --image-digest')
-    expect(atticDeployScript).toContain('assertDeployImagePlatforms(imageDigest)')
-    expect(atticDeployScript).toContain('gc-cronjob.yaml')
-    expect(froussardDeployScript).not.toContain("from '../shared/docker'")
-    expect(froussardDeployScript).not.toContain('buildAndPushDockerImage')
-    expect(froussardDeployScript).not.toContain('inspectImageDigest')
-    expect(froussardDeployScript).toContain("from './build-image'")
-    expect(headlampDeployScript).not.toContain("from '../shared/docker'")
-    expect(headlampDeployScript).not.toContain('inspectImageDigest')
-    expect(headlampDeployScript).toContain("from './build-image'")
-    expect(headlampDeployScript).toContain('dryRun')
-    expect(headlampDeployScript).toContain('no-apply')
-    expect(headlampDeployScript).toContain('registry.ide-newton.ts.net/lab/headlamp@sha256:<64 hex>')
-    expect(headlampDeployScript).toContain('values.yaml')
-    expect(symphonyDeployScript).not.toContain("from '../shared/docker'")
-    expect(symphonyDeployScript).not.toContain('inspectImageDigest')
-    expect(symphonyDeployScript).toContain('dryRun')
-    expect(symphonyDeployScript).toContain('noApply')
-    expect(symphonyDeployScript).toContain('digest:')
-    expect(sagDeployScript).not.toContain("from '../shared/docker'")
-    expect(sagDeployScript).not.toContain('inspectImageDigest')
-    expect(sagDeployScript).toContain('dryRun')
-    expect(sagDeployScript).toContain('noApply')
-    expect(sagDeployScript).toContain('digest:')
-    expect(jangarDeployScript).not.toContain("from '../shared/docker'")
-    expect(jangarDeployScript).not.toContain('inspectImageDigest')
-    expect(jangarDeployScript).toContain('dryRun')
-    expect(jangarDeployScript).toContain('noApply')
-    expect(jangarDeployScript).toContain('digest:')
-    expect(jangarUpdateScript).not.toContain("from '../shared/docker'")
-    expect(jangarUpdateScript).not.toContain('inspectImageDigest')
-    expect(jangarUpdateScript).toContain('requireDigest')
-    expect(agentsDeployScript).not.toContain("from '../shared/docker'")
-    expect(agentsDeployScript).not.toContain('inspectImageDigest')
-    expect(agentsDeployScript).toContain("from '../shared/nix-oci-deploy'")
-    expect(agentsDeployScript).toContain('dryRun')
-    expect(agentsDeployScript).toContain('runnerRepository')
-    expect(agentsDeployScript).toContain('agents-codex-runner-image')
-    expect(agentsDeployScript).not.toContain('readRunnerImagePin')
+    for (const command of [
+      'deploy-service',
+      'deploy-ta',
+      'deploy-agentruns',
+      'source-ci',
+      'update-manifests',
+      'update-ta-manifest',
+      'update-ws-manifest',
+      'update-notebook-manifest',
+      'update-hyperliquid-feed-manifest',
+      'generate-whitepaper-replay-workflows',
+    ]) {
+      expect(repoFileExists(`packages/scripts/src/torghut/${command}.ts`)).toBe(false)
+    }
     expect(torghutBuildScript).toContain("from './image-builders'")
     expect(torghutWsBuildScript).toContain("from './image-builders'")
     expect(torghutWsBuildScript).toContain("buildTorghutImage('ws'")
@@ -1709,24 +1863,6 @@ ${prepare}`,
     expect(torghutTaBuildScript).toContain("buildTorghutImage('ta'")
     expect(torghutHyperliquidFeedBuildScript).toContain("from './image-builders'")
     expect(torghutHyperliquidFeedBuildScript).toContain("buildTorghutImage('hyperliquid-feed'")
-    expect(torghutDeployScript).toContain('deploy:torghut has been retired')
-    expect(torghutDeployScript).not.toContain("from '../shared/docker'")
-    expect(torghutDeployScript).not.toContain('buildAndPushDockerImage')
-    expect(torghutDeployScript).not.toContain("from '../shared/nix-oci-deploy'")
-    expect(torghutDeployScript).not.toContain("from './build-image'")
-    expect(torghutDeployScript).not.toContain("from './build-ws-image'")
-    expect(torghutDeployScript).not.toContain("from './build-ta-image'")
-    expect(torghutTaDeployScript).not.toContain("from '../shared/docker'")
-    expect(torghutTaDeployScript).not.toContain('buildAndPushDockerImage')
-    expect(torghutTaDeployScript).not.toContain("from '../shared/nix-oci-deploy'")
-    expect(torghutTaDeployScript).toContain("from './build-ta-image'")
-
-    for (const script of torghutUpdateScripts) {
-      expect(script).not.toContain("from '../shared/docker'")
-      expect(script).not.toContain('inspectImageDigest')
-      expect(script).toContain("from '../shared/oci-digest'")
-      expect(script).toContain('inspectOciImageDigest')
-    }
 
     expect(nixOciDeployScript).toContain("await run('nix', ['build', `.#${packageAttr}`")
     expect(nixOciDeployScript).toContain("await run('nix', pushArgs")

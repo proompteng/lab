@@ -13,7 +13,7 @@ async function configureSelfSignedCertificate(kc: k8s.KubeConfig): Promise<void>
   try {
     logger.info(`Checking for certificate at ${certPath}`)
     await fsPromises.access(certPath)
-  } catch (_err) {
+  } catch {
     logger.warn(`Certificate file not found at ${certPath}`)
     return
   }

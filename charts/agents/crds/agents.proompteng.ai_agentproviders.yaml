@@ -195,6 +195,42 @@ spec:
                     - expirationSeconds
                     - mountPath
                     type: object
+                  volumes:
+                    description: Volumes mount provider-owned persistent volume claims
+                      into AgentRun Jobs.
+                    items:
+                      properties:
+                        claimName:
+                          type: string
+                        medium:
+                          type: string
+                        mountPath:
+                          type: string
+                        name:
+                          type: string
+                        readOnly:
+                          type: boolean
+                        secretName:
+                          type: string
+                        sizeLimit:
+                          type: string
+                        type:
+                          enum:
+                          - emptyDir
+                          - pvc
+                          - secret
+                          type: string
+                      required:
+                      - mountPath
+                      - name
+                      - type
+                      type: object
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-validations:
+                    - message: Provider volumes must reference persistent volume claims
+                      rule: self.all(volume, volume.type == 'pvc' && has(volume.claimName)
+                        && volume.claimName != '')
                 type: object
             required:
             - binary

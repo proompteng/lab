@@ -3,7 +3,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAgentRunReconciler, resolveProviderReadinessBlock } from './agent-run-reconciler'
 import { normalizeConditions } from './conditions'
 import { hashAgentRunImmutableSpec } from './immutable-spec'
-import { AGENT_RUN_SPEC_HASH_ANNOTATION, buildRunSpec, makeName } from './job-runtime'
+import { AGENT_RUN_SPEC_HASH_ANNOTATION, buildRunSpec, makeName, submitJobRun } from './job-runtime'
+import {
+  ATTEMPT_GENERATION_LABEL,
+  defaultDurableOperationId,
+  DISPATCHED_BY,
+  RESTATE_INVOCATION,
+  RestateDispatchError,
+  WORKSPACE_UID,
+} from '../durable-agent-run/launch'
+import {
+  DURABLE_NEEDS_RECONCILIATION_PHASE,
+  reconcileExecution,
+  type DurableCheckpointStore,
+} from '../durable-agent-run/reconcile'
+import { runWorkspaceClaimName } from '../durable-agent-run/workspace'
 import { PROVIDER_CAPACITY_EXHAUSTED_REASON } from './provider-capacity'
 import { isKubeConflict, RESOURCE_MAP } from '../kube-types'
 import { AgentRunIndex } from './queue-state'
@@ -14,6 +28,7 @@ const concurrency = {
   perNamespace: 10,
   perAgent: 10,
   cluster: 10,
+  uncappedAgents: new Set<string>(),
   repoConcurrency: { enabled: false, defaultLimit: 0, overrides: new Map<string, number>() },
 }
 
@@ -1030,5 +1045,636 @@ describe('agents controller agent-run reconciler', () => {
         specHash: hashAgentRunImmutableSpec(run),
       }),
     )
+  })
+
+  it('rejects unsupported runtime.config.execution and incompatible runtimes without silent fallback', async () => {
+    for (const badRun of [
+      {
+        metadata: { name: 'bad-exec', namespace: 'agents', uid: '11111111-2222-4333-8444-555555555551', generation: 1 },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'job', config: { execution: 'unknown' } },
+          implementation: { inline: { text: 'test' } },
+        },
+      },
+      {
+        metadata: { name: 'bad-wf', namespace: 'agents', uid: '11111111-2222-4333-8444-555555555552', generation: 1 },
+        spec: {
+          agentRef: { name: 'codex-agent' },
+          runtime: { type: 'workflow', config: { execution: 'restate' } },
+          workflow: { steps: [{ name: 'step-1' }] },
+          implementation: { inline: { text: 'test' } },
+        },
+      },
+    ]) {
+      const setStatus = vi.fn(async () => undefined)
+      const submitJobRun = vi.fn()
+      const kube = { patch: vi.fn(async () => ({})), get: vi.fn(async () => null) }
+      const reconciler = createAgentRunReconciler(createBaseDependencies({ setStatus, submitJobRun }))
+
+      await reconcileRun(reconciler, kube, badRun)
+
+      expect(submitJobRun).not.toHaveBeenCalled()
+      expect(setStatus).toHaveBeenCalledWith(
+        kube,
+        badRun,
+        expect.objectContaining({
+          phase: 'Failed',
+          conditions: expect.arrayContaining([
+            expect.objectContaining({ type: 'InvalidSpec', status: 'True', reason: 'InvalidExecutionConfig' }),
+          ]),
+        }),
+      )
+    }
+  })
+
+  it('keeps Pending and schedules retry on transient Restate dispatch outage, while failing on permanent 4xx', async () => {
+    const baseRun = {
+      metadata: {
+        name: 'durable-retry',
+        namespace: 'agents',
+        uid: '11111111-2222-4333-8444-555555555555',
+        generation: 1,
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'run task' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    const kube = {
+      patch: vi.fn(async () => ({})),
+      get: vi.fn(async (kind: string) => {
+        if (kind === RESOURCE_MAP.Agent) {
+          return {
+            metadata: { name: 'codex-agent' },
+            spec: { providerRef: { name: 'codex-runner' }, defaults: { systemPrompt: 'default system prompt' } },
+          }
+        }
+        if (kind === RESOURCE_MAP.AgentProvider) {
+          return {
+            metadata: { name: 'codex-runner' },
+            spec: { adapter: { type: 'codex-app-server' } },
+            status: { conditions: [{ type: 'Ready', status: 'True' }] },
+          }
+        }
+        return null
+      }),
+    }
+
+    const retrySetStatus = vi.fn(async () => undefined)
+    const retryReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: retrySetStatus,
+        submitJobRun: vi.fn(async () => {
+          throw new RestateDispatchError('Restate dispatch failed: 503', true)
+        }),
+      }),
+    )
+    const retryAt = await reconcileRun(retryReconciler, kube, baseRun)
+    expect(typeof retryAt).toBe('number')
+    expect(retryAt as number).toBeGreaterThan(Date.now())
+    expect(retrySetStatus).toHaveBeenCalledWith(
+      kube,
+      baseRun,
+      expect.objectContaining({
+        phase: 'Pending',
+        conditions: expect.arrayContaining([
+          expect.objectContaining({ type: 'Blocked', status: 'True', reason: 'RestateDispatchUnavailable' }),
+        ]),
+      }),
+    )
+
+    const permSetStatus = vi.fn(async () => undefined)
+    const permReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: permSetStatus,
+        submitJobRun: vi.fn(async () => {
+          throw new RestateDispatchError('Restate dispatch failed: 400', false)
+        }),
+      }),
+    )
+    const permResult = await reconcileRun(permReconciler, kube, baseRun)
+    expect(permResult).toBeUndefined()
+    expect(permSetStatus).toHaveBeenCalledWith(
+      kube,
+      baseRun,
+      expect.objectContaining({
+        phase: 'Failed',
+        conditions: expect.arrayContaining([
+          expect.objectContaining({ type: 'Failed', status: 'True', reason: 'SubmitFailed' }),
+        ]),
+      }),
+    )
+  })
+
+  it('preserves restateInvocationId and workspaceUid when recovering an existing durable Job', async () => {
+    const setStatus = vi.fn(async () => undefined)
+    const run = {
+      metadata: {
+        name: 'durable-adopted',
+        namespace: 'agents',
+        uid: '11111111-2222-4333-8444-555555555559',
+        generation: 1,
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'Durable implementation' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    const durableJob = {
+      metadata: {
+        name: 'durable-adopted-job',
+        namespace: 'agents',
+        uid: 'durable-job-uid-1',
+        labels: {
+          'agents.proompteng.ai/agent-run': 'durable-adopted',
+          'agents.proompteng.ai/run-uid': run.metadata.uid,
+        },
+        annotations: {
+          [AGENT_RUN_SPEC_HASH_ANNOTATION]: hashAgentRunImmutableSpec(run),
+          [RESTATE_INVOCATION]: 'inv_1recovered',
+          [WORKSPACE_UID]: 'pvc-uid-recovered',
+        },
+      },
+      spec: { suspend: true },
+      status: {},
+    }
+    const kube = {
+      patch: vi.fn(async () => ({})),
+      get: vi.fn(async (kind: string, name: string) =>
+        kind === 'job' && name === 'durable-adopted-job' ? durableJob : null,
+      ),
+    }
+
+    const reconciler = createAgentRunReconciler(createBaseDependencies({ setStatus }))
+    await reconcileRun(reconciler, kube, run)
+
+    expect(setStatus).toHaveBeenCalledWith(
+      kube,
+      run,
+      expect.objectContaining({
+        phase: 'Running',
+        runtimeRef: expect.objectContaining({
+          type: 'job',
+          name: 'durable-adopted-job',
+          namespace: 'agents',
+          uid: 'durable-job-uid-1',
+          restateInvocationId: 'inv_1recovered',
+          workspaceUid: 'pvc-uid-recovered',
+        }),
+      }),
+    )
+  })
+
+  it('defers durable infrastructure loss to RecoveryPending while failing provider terminal errors immediately', async () => {
+    const runUid = '11111111-2222-4333-8444-555555555561'
+    const baseRun = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: {
+        name: 'durable-fail-class',
+        namespace: 'agents',
+        uid: runUid,
+        generation: 1,
+        resourceVersion: '12',
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job', config: { execution: 'restate' } },
+        implementation: { inline: { text: 'Durable task' } },
+      },
+      status: {
+        phase: 'Running',
+        specHash: '',
+        runtimeRef: {
+          type: 'job',
+          name: 'durable-fail-class-job',
+          namespace: 'agents',
+          uid: 'job-uid-1',
+          restateInvocationId: 'inv_1cls',
+          workspaceUid: 'pvc-uid-1',
+          attemptGeneration: 1,
+          operationId: defaultDurableOperationId(runUid),
+        },
+      },
+    }
+    baseRun.status.specHash = hashAgentRunImmutableSpec(baseRun)
+
+    // 1. Infrastructure eviction -> keeps Running + RecoveryPending (not Failed).
+    const evictedJob = {
+      metadata: { name: 'durable-fail-class-job', namespace: 'agents', uid: 'job-uid-1' },
+      status: {
+        failed: 1,
+        conditions: [{ type: 'Failed', status: 'True', reason: 'PodFailurePolicy', message: 'DisruptionTarget' }],
+      },
+    }
+    const evictedPod = {
+      metadata: {
+        name: 'durable-fail-class-job-pod-1',
+        uid: 'pod-uid-1',
+        labels: { 'job-name': 'durable-fail-class-job', 'agents.proompteng.ai/run-uid': runUid },
+        ownerReferences: [{ kind: 'Job', name: 'durable-fail-class-job', uid: 'job-uid-1' }],
+      },
+      status: {
+        phase: 'Failed',
+        reason: 'Evicted',
+        conditions: [{ type: 'DisruptionTarget', status: 'True' }],
+        containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143 } } }],
+      },
+    }
+    const infraSetStatus = vi.fn(async () => undefined)
+    const infraReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: infraSetStatus,
+        isJobFailed: () => true,
+      }),
+    )
+    await reconcileRun(
+      infraReconciler,
+      {
+        get: vi.fn(async (kind: string) => (kind === 'job' ? evictedJob : null)),
+        list: vi.fn(async () => ({ items: [evictedPod] })),
+        logs: vi.fn(async () => ''),
+      },
+      baseRun,
+    )
+    expect(infraSetStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      baseRun,
+      expect.objectContaining({
+        phase: 'Running',
+        conditions: expect.arrayContaining([
+          expect.objectContaining({ type: 'RecoveryPending', status: 'True', reason: 'DisruptionTarget' }),
+        ]),
+      }),
+    )
+
+    // 2. Provider quota exhaustion -> terminal Failed immediately + TTL applied.
+    const quotaSetStatus = vi.fn(async () => undefined)
+    const applyJobTtlAfterStatus = vi.fn(async () => undefined)
+    const quotaReconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus: quotaSetStatus,
+        applyJobTtlAfterStatus,
+        isJobFailed: () => true,
+      }),
+    )
+    await reconcileRun(
+      quotaReconciler,
+      {
+        get: vi.fn(async (kind: string) => (kind === 'job' ? evictedJob : null)),
+        list: vi.fn(async () => ({ items: [evictedPod] })),
+        logs: vi.fn(async () => 'usage limit reached: insufficient_quota'),
+      },
+      baseRun,
+    )
+    expect(quotaSetStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      baseRun,
+      expect.objectContaining({
+        phase: 'Failed',
+        reason: PROVIDER_CAPACITY_EXHAUSTED_REASON,
+      }),
+    )
+    expect(applyJobTtlAfterStatus).toHaveBeenCalledTimes(1)
+  })
+
+  it('orchestrates full end-to-end replacement recovery across controller and Restate, survives lost replacement ACK, and preserves NeedsReconciliation/cancellation', async () => {
+    vi.stubEnv('AGENTS_RESTATE_INGRESS_URL', 'http://restate.restate.svc.cluster.local:8080')
+    const runUid = '11111111-2222-4333-8444-555555555562'
+    const claimName = runWorkspaceClaimName(runUid)
+    const invocationId = 'inv_1e2erecovery'
+    const resultDigest = 'c'.repeat(64)
+    const resultRef = `artifact://agents/${runUid}/checkpoints/cp-1`
+
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ invocationId, status: 'Accepted' }), { status: 202 }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    let rvSeq = 1
+    let run: Record<string, unknown> = {
+      apiVersion: 'agents.proompteng.ai/v1alpha1',
+      kind: 'AgentRun',
+      metadata: {
+        name: 'durable-e2e',
+        namespace: 'agents',
+        uid: runUid,
+        generation: 1,
+        resourceVersion: String(rvSeq),
+        finalizers: ['agents.proompteng.ai/runtime-cleanup'],
+      },
+      spec: {
+        agentRef: { name: 'codex-agent' },
+        runtime: { type: 'job', config: { execution: 'restate', maxRecoveryAttempts: 2 } },
+        implementation: { inline: { text: 'End-to-end durable execution' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    const jobs = new Map<string, Record<string, unknown>>()
+    const pvcs = new Map<string, Record<string, unknown>>()
+    const pods: Record<string, unknown>[] = []
+    const deletedJobs: string[] = []
+    let jobUidSeq = 0
+
+    const kube = {
+      get: vi.fn(async (kind: string, name: string) => {
+        if (kind === RESOURCE_MAP.AgentRun && name === 'durable-e2e') return structuredClone(run)
+        if (kind === RESOURCE_MAP.Agent && name === 'codex-agent') {
+          return {
+            metadata: { name: 'codex-agent', namespace: 'agents' },
+            spec: {
+              providerRef: { name: 'codex-runner' },
+              defaults: { systemPrompt: 'default system prompt' },
+            },
+          }
+        }
+        if (kind === RESOURCE_MAP.AgentProvider && name === 'codex-runner') {
+          return {
+            metadata: { name: 'codex-runner', namespace: 'agents' },
+            spec: { binary: '/usr/local/bin/agent-runner', adapter: { type: 'codex-app-server' } },
+            status: { conditions: [{ type: 'Ready', status: 'True' }] },
+          }
+        }
+        if (kind === 'job') return jobs.has(name) ? structuredClone(jobs.get(name)!) : null
+        if (kind === RESOURCE_MAP.PersistentVolumeClaim) return pvcs.has(name) ? structuredClone(pvcs.get(name)!) : null
+        return null
+      }),
+      apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+      createManifest: vi.fn(async (manifestText: string) => {
+        const parsed = JSON.parse(manifestText) as Record<string, unknown>
+        const meta = parsed.metadata as Record<string, unknown>
+        if (parsed.kind === 'PersistentVolumeClaim') {
+          const created = {
+            ...parsed,
+            metadata: { ...meta, uid: 'pvc-uid-e2e', resourceVersion: '10' },
+            spec: { ...(parsed.spec as Record<string, unknown>), storageClassName: 'rook-ceph-block' },
+            status: { phase: 'Bound' },
+          }
+          pvcs.set(String(meta.name), created)
+          return structuredClone(created)
+        }
+        jobUidSeq += 1
+        rvSeq += 1
+        const created = {
+          ...parsed,
+          metadata: { ...meta, uid: `job-uid-${jobUidSeq}`, resourceVersion: String(rvSeq) },
+          status: {},
+        }
+        jobs.set(String(meta.name), created)
+        return structuredClone(created)
+      }),
+      patch: vi.fn(async (kind: string, name: string, _ns: string, body: Record<string, unknown>) => {
+        if (kind === 'job') {
+          const existing = jobs.get(name)
+          if (!existing) throw new Error(`missing job ${name}`)
+          const existingMeta = existing.metadata as Record<string, unknown>
+          const patchMeta = (body.metadata ?? {}) as Record<string, unknown>
+          existingMeta.annotations = {
+            ...(existingMeta.annotations as Record<string, unknown> | undefined),
+            ...(patchMeta.annotations as Record<string, unknown> | undefined),
+          }
+          if (body.spec) {
+            existing.spec = {
+              ...(existing.spec as Record<string, unknown> | undefined),
+              ...(body.spec as Record<string, unknown>),
+            }
+          }
+          rvSeq += 1
+          existingMeta.resourceVersion = String(rvSeq)
+          return structuredClone(existing)
+        }
+        if (kind === RESOURCE_MAP.AgentRun) {
+          const patchMeta = (body.metadata ?? {}) as Record<string, unknown>
+          if (patchMeta.finalizers) (run.metadata as Record<string, unknown>).finalizers = patchMeta.finalizers
+        }
+        return structuredClone(run)
+      }),
+      applyStatus: vi.fn(async (resource: Record<string, unknown>) => {
+        const meta = resource.metadata as Record<string, unknown>
+        const runMeta = run.metadata as Record<string, unknown>
+        if (meta.resourceVersion !== runMeta.resourceVersion) {
+          throw Object.assign(new Error('conflict'), { code: 409 })
+        }
+        const nextStatus = structuredClone(resource.status as Record<string, unknown>)
+        const nextRef = nextStatus.runtimeRef as Record<string, unknown> | undefined
+        if (nextRef) {
+          if (nextRef.recovery === null) delete nextRef.recovery
+          if (nextRef.jobObservedAt === null) delete nextRef.jobObservedAt
+        }
+        run = { ...run, status: nextStatus }
+        rvSeq += 1
+        ;(run.metadata as Record<string, unknown>).resourceVersion = String(rvSeq)
+        return structuredClone(run)
+      }),
+      list: vi.fn(async (kind: string) => (kind === 'pods' ? { items: structuredClone(pods) } : { items: [] })),
+      logs: vi.fn(async () => ''),
+      delete: vi.fn(async (kind: string, name: string) => {
+        if (kind === 'job') {
+          deletedJobs.push(name)
+          jobs.delete(name)
+        }
+        return null
+      }),
+    }
+
+    const setStatus = vi.fn(
+      async (_k: unknown, resource: Record<string, unknown>, nextStatus: Record<string, unknown>) => {
+        await kube.applyStatus({
+          apiVersion: 'agents.proompteng.ai/v1alpha1',
+          kind: 'AgentRun',
+          metadata: {
+            name: (resource.metadata as Record<string, unknown>).name,
+            namespace: (resource.metadata as Record<string, unknown>).namespace,
+            resourceVersion: (resource.metadata as Record<string, unknown>).resourceVersion,
+          },
+          status: nextStatus,
+        })
+      },
+    )
+    const reconciler = createAgentRunReconciler(
+      createBaseDependencies({
+        setStatus,
+        submitJobRun: submitJobRun as never,
+        isJobComplete: (job) => Number((job.status as Record<string, unknown> | undefined)?.succeeded ?? 0) > 0,
+        isJobFailed: (job) =>
+          Array.isArray((job.status as Record<string, unknown> | undefined)?.conditions) &&
+          ((job.status as Record<string, unknown>).conditions as Array<Record<string, unknown>>).some(
+            (c) => c.type === 'Failed' && c.status === 'True',
+          ),
+      }),
+    )
+
+    const identity = { namespace: 'agents', name: 'durable-e2e', uid: runUid }
+    const fencedGenerations: number[] = []
+    const checkpointStore: DurableCheckpointStore = {
+      inspectRecovery: vi.fn<DurableCheckpointStore['inspectRecovery']>(async ({ inputDigest }) => ({
+        kind: 'resumable',
+        checkpoint: {
+          checkpointId: 'cp-1',
+          replayIdentity: { agentRunUid: runUid, operationId: defaultDurableOperationId(runUid) },
+          inputDigest,
+          fence: { agentRunUid: runUid, workspaceUid: 'pvc-uid-e2e', attemptGeneration: 1 },
+          result: { ref: resultRef, digest: resultDigest, bodyAvailable: true },
+          committedAt: '2026-12-13T21:10:00Z',
+        },
+        nextOperationId: 'op-step-2',
+        nextInputDigest: inputDigest,
+      })),
+      verifyResultBody: vi.fn(async () => true),
+      fenceAttempt: vi.fn<DurableCheckpointStore['fenceAttempt']>(async (req) => {
+        fencedGenerations.push(req.nextAttemptGeneration)
+        return {
+          ok: true,
+          fence: {
+            agentRunUid: req.agentRunUid,
+            workspaceUid: req.workspaceUid,
+            attemptGeneration: req.nextAttemptGeneration,
+          },
+        }
+      }),
+    }
+
+    // 1. Controller submits attempt 1 (suspended Job + RWOP PVC + single Restate dispatch).
+    await reconcileRun(reconciler, kube, structuredClone(run))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(pvcs.has(claimName)).toBe(true)
+    expect(jobs.get('durable-e2e-job')?.spec).toMatchObject({ suspend: true, backoffLimit: 0 })
+
+    // 2. Restate unsuspends attempt 1 once.
+    expect(await reconcileExecution(kube as never, ['agents'], identity, invocationId, { checkpointStore })).toBe(5000)
+    expect(jobs.get('durable-e2e-job')?.spec).toMatchObject({ suspend: false })
+    expect(
+      ((jobs.get('durable-e2e-job')!.metadata as Record<string, unknown>).annotations as Record<string, unknown>)[
+        DISPATCHED_BY
+      ],
+    ).toBe(invocationId)
+
+    // 3. Infrastructure loss evicts attempt 1 pod -> controller marks RecoveryPending (keeps Running).
+    const job1 = jobs.get('durable-e2e-job')!
+    job1.status = {
+      failed: 1,
+      active: 0,
+      conditions: [{ type: 'Failed', status: 'True', reason: 'PodFailurePolicy', message: 'DisruptionTarget' }],
+    }
+    pods.push({
+      metadata: {
+        name: 'durable-e2e-job-pod-1',
+        uid: 'pod-e2e-1',
+        labels: {
+          'job-name': 'durable-e2e-job',
+          'agents.proompteng.ai/run-uid': runUid,
+          [ATTEMPT_GENERATION_LABEL]: '1',
+        },
+        ownerReferences: [{ kind: 'Job', name: 'durable-e2e-job', uid: 'job-uid-1' }],
+      },
+      status: {
+        phase: 'Failed',
+        reason: 'Evicted',
+        conditions: [{ type: 'DisruptionTarget', status: 'True' }],
+        containerStatuses: [{ name: 'agent-runner', state: { terminated: { exitCode: 143 } } }],
+      },
+    })
+    await reconcileRun(reconciler, kube, structuredClone(run))
+    expect((run.status as Record<string, unknown>).phase).toBe('Running')
+
+    // 4. Restate verifies stop proof + checkpoint + body, fences attempt 2, commits runtimeRef.recovery.
+    expect(await reconcileExecution(kube as never, ['agents'], identity, invocationId, { checkpointStore })).toBe(1000)
+    expect(fencedGenerations).toEqual([2])
+    expect(((run.status as Record<string, unknown>).runtimeRef as Record<string, unknown>).recovery).toMatchObject({
+      fromAttemptGeneration: 1,
+      targetAttemptGeneration: 2,
+      operationId: 'op-step-2',
+      checkpointId: 'cp-1',
+    })
+
+    // 5. Controller creates suspended attempt 2 Job, simulates lost status ACK, then adopts existing attempt 2 Job on retry!
+    const realApplyStatus = kube.applyStatus.getMockImplementation()!
+    kube.applyStatus.mockImplementationOnce(async () => {
+      throw new Error('controller lost status ACK after creating attempt 2 job')
+    })
+    await expect(reconcileRun(reconciler, kube, structuredClone(run))).rejects.toThrow('controller lost status ACK')
+    expect(jobs.has('durable-e2e-job-a2')).toBe(true)
+    const createCountAfterAttempt2 = kube.createManifest.mock.calls.length
+
+    kube.applyStatus.mockImplementation(realApplyStatus)
+    await reconcileRun(reconciler, kube, structuredClone(run))
+    expect(kube.createManifest).toHaveBeenCalledTimes(createCountAfterAttempt2) // Adopted without duplicate Job creation!
+    expect(fetchMock).toHaveBeenCalledTimes(1) // Never re-dispatched Restate!
+    expect((run.status as Record<string, unknown>).runtimeRef).toMatchObject({
+      name: 'durable-e2e-job-a2',
+      uid: 'job-uid-2',
+      attemptGeneration: 2,
+      operationId: 'op-step-2',
+      resumeCheckpointId: 'cp-1',
+      resumeResultRef: resultRef,
+      resumeResultDigest: resultDigest,
+      recoveryAttempts: 1,
+      workspaceUid: 'pvc-uid-e2e',
+      restateInvocationId: invocationId,
+    })
+    expect(((run.status as Record<string, unknown>).runtimeRef as Record<string, unknown>).recovery).toBeUndefined()
+
+    // 6. Restate verifies attempt 2 fencing + checkpoint bindings and unsuspends attempt 2 Job once.
+    expect(await reconcileExecution(kube as never, ['agents'], identity, invocationId, { checkpointStore })).toBe(5000)
+    expect(jobs.get('durable-e2e-job-a2')?.spec).toMatchObject({ suspend: false })
+
+    // 7. Attempt 2 succeeds -> controller commits Succeeded -> Restate completes cleanly!
+    jobs.get('durable-e2e-job-a2')!.status = { succeeded: 1 }
+    await reconcileRun(reconciler, kube, structuredClone(run))
+    expect((run.status as Record<string, unknown>).phase).toBe('Succeeded')
+    expect(await reconcileExecution(kube as never, ['agents'], identity, invocationId, { checkpointStore })).toBe(
+      'Succeeded',
+    )
+
+    // 8. Verify NeedsReconciliation runs never re-submit and deletion during pending recovery cleans up BOTH Jobs!
+    const submitSpy = vi.fn()
+    const guardReconciler = createAgentRunReconciler(createBaseDependencies({ submitJobRun: submitSpy }))
+    await reconcileRun(guardReconciler, kube, {
+      ...run,
+      status: { phase: DURABLE_NEEDS_RECONCILIATION_PHASE, reason: 'InterruptedTurnNeedsReconciliation' },
+    })
+    expect(submitSpy).not.toHaveBeenCalled()
+
+    const deletingSpecHash = hashAgentRunImmutableSpec(run)
+    const deletingDuringRecovery = {
+      ...run,
+      metadata: { ...(run.metadata as Record<string, unknown>), deletionTimestamp: '2026-12-13T21:20:00Z' },
+      status: {
+        phase: 'Running',
+        specHash: deletingSpecHash,
+        runtimeRef: {
+          type: 'job',
+          name: 'durable-e2e-job',
+          namespace: 'agents',
+          uid: 'job-uid-1',
+          restateInvocationId: invocationId,
+          workspaceUid: 'pvc-uid-e2e',
+          attemptGeneration: 1,
+          recovery: {
+            fromAttemptGeneration: 1,
+            targetAttemptGeneration: 2,
+            operationId: 'op-step-2',
+            inputDigest: deletingSpecHash,
+            checkpointId: 'cp-1',
+            resultRef,
+            resultDigest,
+            workspaceUid: 'pvc-uid-e2e',
+            restateInvocationId: invocationId,
+            reason: 'DisruptionTarget',
+            authorizedAt: '2026-12-13T21:15:00Z',
+          },
+        },
+      },
+    }
+    await reconcileRun(guardReconciler, kube, deletingDuringRecovery)
+    expect(deletedJobs).toEqual(expect.arrayContaining(['durable-e2e-job', 'durable-e2e-job-a2']))
   })
 })

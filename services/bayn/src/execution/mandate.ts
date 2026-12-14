@@ -1,4 +1,5 @@
 import { Result, Schema } from 'effect'
+import { sha256 } from '../hash'
 
 import { notionalMicros, scaledNumber } from '../strategy/execution-model/fixed-point'
 import { WEIGHT_SCALE } from '../strategy/execution-model/model'
@@ -103,6 +104,7 @@ const currentSignedNetExposureMicros = (facts: ExecutionMandateAllocationFacts):
 
 // Keep a type-only import of OrderStatus so mandate.ts and contracts.ts never form a runtime ESM cycle.
 const TERMINAL_ORDER_STATUSES = new Set<string>([
+  'REPLACED',
   'FILLED',
   'CANCELED',
   'REJECTED',
@@ -303,6 +305,8 @@ export type ExecutionMandateFailure = { readonly _tag: 'IdentityDrift' }
 
 export interface ExecutionMandateAuthorityFacts {
   readonly generationHash: string
+  readonly version?: number
+  readonly requestHash?: string
   readonly sourceGenerationHash: string
   readonly currentGenerationMatchesRequest: boolean
   readonly maximum: 'OBSERVE' | 'PAPER'
@@ -362,72 +366,85 @@ export const isRetiredOneShotMandateRestriction = (reason: string | undefined): 
   reason === executionActivationExpiredRestrictionReason ||
   reason === legacyExecutionActivationExpiredRestrictionReason
 
+// This approval is consumed by rotating out of the exact held generation. Migration 0244 verifies the fee settlement.
+const feeHold = {
+  generationHash: 'e5c4f69f351df391be18f300567f1eaa1dede32b28a01894231adb1213edb7d7',
+  discrepancy: 'cf9a4fb90ac94c80dadf4d702be8e6fd9e557e19c799fd4595b97337a9097f80',
+  requestHash: 'e9cdb9e2063adc8804b3d7bebfa90a86d960168426c035cc22fbabcef542b8dc',
+} as const
+
+export const feeRecoveryGenerationHash = sha256(
+  ['bayn.paper-fee-recovery.v1', '2006', feeHold.generationHash, feeHold.discrepancy, feeHold.requestHash].join(':'),
+)
+
+export const executionAuthorityDisposition = (
+  facts: Pick<
+    ExecutionMandateAuthorityFacts,
+    'maximum' | 'effective' | 'kill' | 'reason' | 'requestHash' | 'version'
+  > & { readonly generationHash?: string },
+) => {
+  if (facts.maximum === 'OBSERVE' && facts.effective === 'OBSERVE') {
+    if (facts.kill === 'CLEAR') return 'ObserveClear'
+    if (
+      facts.kill === 'ACTIVE' &&
+      facts.version === 2006 &&
+      facts.generationHash === feeHold.generationHash &&
+      facts.reason === `reconciliation discrepancy ${feeHold.discrepancy}` &&
+      facts.requestHash === feeHold.requestHash
+    )
+      return 'ObserveFeeRecovery'
+    return facts.reason === reconciliationIncompleteRestrictionReason ? 'ObserveIncomplete' : 'ObserveHeld'
+  }
+  if (facts.maximum !== 'PAPER') return 'Unbound'
+  if (facts.effective === 'PAPER' && facts.kill === 'CLEAR') return 'ExecutionClear'
+  if (facts.effective !== 'OBSERVE' || facts.kill !== 'ACTIVE') return 'Unbound'
+  if (isExecutionMandateRecoveryRestriction(facts.reason)) return 'ExecutionRecovery'
+  if (isRetiredOneShotMandateRestriction(facts.reason)) return 'ExecutionRetired'
+  return 'ExecutionHeld'
+}
+
 export type ExecutionMandateAuthorityDecision =
   | { readonly _tag: 'Activate' }
-  | { readonly _tag: 'Rearm' }
+  | { readonly _tag: 'Rearm'; readonly feeRecoveryGenerationHash?: string }
   | { readonly _tag: 'Resume' }
   | { readonly _tag: 'ResumeRestricted' }
 
 export const decideExecutionMandateAuthority = (
   facts: ExecutionMandateAuthorityFacts,
 ): Result.Result<ExecutionMandateAuthorityDecision, ExecutionMandateFailure> => {
-  if (
-    facts.maximum === 'OBSERVE' &&
-    facts.effective === 'OBSERVE' &&
-    facts.kill === 'CLEAR' &&
-    facts.generationHash === facts.sourceGenerationHash
-  ) {
-    return Result.succeed({ _tag: 'Activate' })
-  }
-  if (
-    facts.maximum === 'OBSERVE' &&
-    facts.effective === 'OBSERVE' &&
-    facts.kill === 'ACTIVE' &&
-    facts.reason === reconciliationIncompleteRestrictionReason &&
-    facts.generationHash === facts.sourceGenerationHash
-  ) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (
-    facts.maximum === 'PAPER' &&
-    facts.effective === 'PAPER' &&
-    facts.kill === 'CLEAR' &&
-    facts.currentGenerationMatchesRequest
-  ) {
-    return Result.succeed({ _tag: 'Resume' })
-  }
-  if (
-    facts.maximum === 'PAPER' &&
-    facts.effective === 'PAPER' &&
-    facts.kill === 'CLEAR' &&
-    !facts.currentGenerationMatchesRequest &&
-    facts.generationHash !== facts.sourceGenerationHash
-  ) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  const isRestrictedPaperAuthority =
-    facts.maximum === 'PAPER' &&
-    facts.effective === 'OBSERVE' &&
-    facts.kill === 'ACTIVE' &&
-    facts.generationHash !== facts.sourceGenerationHash
-  if (
-    isRestrictedPaperAuthority &&
-    facts.reason === strategyProtocolCutoverRestrictionReason &&
-    !facts.currentGenerationMatchesRequest
-  ) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (isRestrictedPaperAuthority && facts.reason === reconciliationIncompleteRestrictionReason) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (isRestrictedPaperAuthority && isExecutionCyclePreflightStoreRestriction(facts.reason)) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (isRestrictedPaperAuthority && isRetiredOneShotMandateRestriction(facts.reason)) {
-    return Result.succeed({ _tag: 'Rearm' })
-  }
-  if (isRestrictedPaperAuthority && isExecutionMandateFailureRestriction(facts.reason)) {
-    return Result.succeed({ _tag: facts.currentGenerationMatchesRequest ? 'ResumeRestricted' : 'Rearm' })
+  const atSource = facts.generationHash === facts.sourceGenerationHash
+  switch (executionAuthorityDisposition(facts)) {
+    case 'ObserveClear':
+      if (atSource) return Result.succeed({ _tag: 'Activate' })
+      break
+    case 'ObserveIncomplete':
+      if (atSource) return Result.succeed({ _tag: 'Rearm' })
+      break
+    case 'ObserveFeeRecovery':
+      if (atSource) return Result.succeed({ _tag: 'Rearm', feeRecoveryGenerationHash })
+      break
+    case 'ExecutionClear':
+      if (facts.currentGenerationMatchesRequest) return Result.succeed({ _tag: 'Resume' })
+      if (!atSource) return Result.succeed({ _tag: 'Rearm' })
+      break
+    case 'ExecutionRetired':
+      if (!atSource) return Result.succeed({ _tag: 'Rearm' })
+      break
+    case 'ExecutionRecovery':
+      if (atSource) break
+      if (
+        (facts.reason === strategyProtocolCutoverRestrictionReason && !facts.currentGenerationMatchesRequest) ||
+        facts.reason === reconciliationIncompleteRestrictionReason ||
+        isExecutionCyclePreflightStoreRestriction(facts.reason)
+      )
+        return Result.succeed({ _tag: 'Rearm' })
+      if (isExecutionMandateFailureRestriction(facts.reason))
+        return Result.succeed({ _tag: facts.currentGenerationMatchesRequest ? 'ResumeRestricted' : 'Rearm' })
+      break
+    case 'ObserveHeld':
+    case 'ExecutionHeld':
+    case 'Unbound':
+      break
   }
   return Result.fail({ _tag: 'IdentityDrift' })
 }

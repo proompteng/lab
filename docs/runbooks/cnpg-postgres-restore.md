@@ -1,7 +1,5 @@
 # CNPG Postgres Restore Runbook (`jangar-db`)
 
-Last updated: 2026-02-24
-
 ## Scope
 
 This runbook restores the CloudNativePG cluster `jangar-db` in namespace `jangar` from object-store backups.
@@ -14,23 +12,10 @@ It covers:
 
 ## Current Backup Configuration (Source of Truth)
 
-From GitOps manifests:
-
-- Cluster: `argocd/applications/jangar/postgres-cluster.yaml`
-- Scheduled backup: `argocd/applications/jangar/postgres-scheduled-backup.yaml`
-
-Current values:
-
-- Cluster: `jangar-db`
-- Backup method: `barmanObjectStore`
-- Object store: `s3://cnpg/jangar-db`
-- Endpoint: `http://rook-ceph-rgw-objectstore.rook-ceph.svc.cluster.local:80`
-- Credentials secret: `cnpg-jangar-db` (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`)
-- Retention: `14d`
-- Scheduled backup CRON: `0 0 11 * * *` (CNPG cron includes seconds)
-
-Reference: `0 0 11 * * *` is 11:00 UTC daily (3:00 AM PST / 4:00 AM PDT).
-Always confirm the controller's effective schedule from `status.nextScheduleTime` on the `ScheduledBackup` object.
+Use the [Cluster manifest](../../argocd/applications/jangar/postgres-cluster.yaml) and
+[ScheduledBackup manifest](../../argocd/applications/jangar/postgres-scheduled-backup.yaml). Compare the live
+`jangar-db` image, storage, and `.spec.backup.barmanObjectStore` settings with GitOps before restoring. Check the
+effective schedule in `status.nextScheduleTime` on `jangar-db-daily`.
 
 ## Preconditions
 
@@ -44,7 +29,9 @@ kubectl -n jangar get scheduledbackup.postgresql.cnpg.io jangar-db-daily -o wide
 kubectl -n jangar get backup.postgresql.cnpg.io -o wide
 ```
 
-4. If the source cluster is still writable, plan a short write freeze before final cutover to avoid divergence.
+4. For an isolated drill, verify Ceph capacity for a new PVC of the source size and record the selected backup's
+   `status.backupId`, `status.serverName`, and `status.stoppedAt`.
+5. If the source cluster is still writable, plan a short write freeze before final cutover to avoid divergence.
 
 ## Step 1: Pick Recovery Mode
 
@@ -79,71 +66,60 @@ kubectl -n jangar get backup.postgresql.cnpg.io -w
 
 ## Step 3: Restore to a Temporary Cluster (Recommended)
 
-Create a restore manifest (example: latest backup):
-
-```yaml
-apiVersion: postgresql.cnpg.io/v1
-kind: Cluster
-metadata:
-  name: jangar-db-restore
-  namespace: jangar
-spec:
-  instances: 1
-  storage:
-    storageClass: rook-ceph-block
-    size: 50Gi
-  bootstrap:
-    recovery:
-      source: jangar-db-backups
-      # Optional: restore from a specific backup object
-      # backup:
-      #   name: jangar-db-daily-20260224000000
-      # Optional: point in time recovery
-      # recoveryTarget:
-      #   targetTime: '2026-02-24T05:35:00Z'
-  externalClusters:
-    - name: jangar-db-backups
-      barmanObjectStore:
-        destinationPath: s3://cnpg/jangar-db
-        endpointURL: http://rook-ceph-rgw-objectstore.rook-ceph.svc.cluster.local:80
-        serverName: jangar-db
-        s3Credentials:
-          accessKeyId:
-            name: cnpg-jangar-db
-            key: AWS_ACCESS_KEY_ID
-          secretAccessKey:
-            name: cnpg-jangar-db
-            key: AWS_SECRET_ACCESS_KEY
-```
-
-Apply and wait:
+Start from the live Cluster's image, storage, and archive settings. A physical backup requires a matching PostgreSQL
+major version. Keep the original `serverName` for archive reads and use a unique name for the restore Cluster. The
+command reads Kubernetes secret references from the Cluster resource.
 
 ```bash
-kubectl apply -f /tmp/jangar-db-restore.yaml
-kubectl -n jangar get cluster.postgresql.cnpg.io jangar-db-restore -w
-kubectl cnpg status -n jangar jangar-db-restore
+set -o pipefail
+restore_cluster="jangar-db-restore-$(date -u +%Y%m%d%H%M%S)"
+kubectl --context galactic-tailscale -n jangar get cluster.postgresql.cnpg.io jangar-db -o json |
+  jq -e --arg name "$restore_cluster" '
+    select(.spec.imageName and .spec.storage.size and .spec.storage.storageClass and .spec.backup.barmanObjectStore.serverName)
+    | {
+      apiVersion, kind,
+      metadata: {name: $name, namespace: .metadata.namespace},
+      spec: {
+        instances: 1,
+        imageName: .spec.imageName,
+        storage: (.spec.storage | {storageClass, size}),
+        bootstrap: {recovery: {source: "jangar-db-backups"}},
+        externalClusters: [{
+          name: "jangar-db-backups",
+          barmanObjectStore: (.spec.backup.barmanObjectStore | {destinationPath, endpointURL, serverName, s3Credentials})
+        }]
+      }
+    }' > "/tmp/$restore_cluster.json"
+kubectl --context galactic-tailscale -n jangar create --dry-run=server -f "/tmp/$restore_cluster.json"
 ```
 
-Important:
+Set the selected backup or recovery target when required. Review the manifest and use GitOps for a planned drill.
+The archive belongs under `externalClusters` for this drill so the temporary database only reads from it. After
+sync, wait for the temporary Cluster to become Ready and confirm it has a new Bound PVC.
 
-- Do not configure this temporary cluster to archive WAL back to the same source path using the same `serverName` while `jangar-db` is still active.
-- Temporary cluster generated secrets are `jangar-db-restore-app` and `jangar-db-restore-ca`.
+```bash
+kubectl --context galactic-tailscale -n jangar get cluster.postgresql.cnpg.io "$restore_cluster" -w
+kubectl cnpg status --context galactic-tailscale -n jangar "$restore_cluster"
+```
 
 ## Step 4: Validate the Restored Data
 
 Basic checks:
 
 ```bash
-kubectl cnpg psql -n jangar jangar-db-restore -- -d jangar -c "select now(), pg_is_in_recovery();"
-kubectl cnpg psql -n jangar jangar-db-restore -- -d jangar -c "select count(*) from information_schema.tables where table_schema='public';"
+kubectl cnpg psql --context galactic-tailscale -n jangar "$restore_cluster" -- -d jangar -c "select pg_is_in_recovery();"
+kubectl cnpg psql --context galactic-tailscale -n jangar "$restore_cluster" -- -d jangar -c "select count(*) from information_schema.tables where table_schema='public';"
 ```
 
 Application-specific checks (example):
 
 ```bash
-kubectl cnpg psql -n jangar jangar-db-restore -- -d jangar -c "select count(*) from atlas.github_events;"
-kubectl cnpg psql -n jangar jangar-db-restore -- -d jangar -c "select max(received_at) from atlas.github_events;"
+kubectl cnpg psql --context galactic-tailscale -n jangar "$restore_cluster" -- -d jangar -c "select count(*), max(received_at) from atlas.github_events;"
 ```
+
+Record the restore Cluster UID, observed PostgreSQL version, bound PVC and storage class, and the result of a
+query for a known record expected at the recovery target. Capture restore duration and the effective recovery
+point in the drill receipt.
 
 ## Step 5: Production Cutover Options
 
@@ -172,7 +148,7 @@ kubectl -n jangar delete cluster.postgresql.cnpg.io jangar-db
 
 - `bootstrap.recovery.source`
 - `externalClusters[].barmanObjectStore` pointing to `s3://cnpg/jangar-db`
-- `serverName: jangar-db`
+  - Use the source archive's exact `serverName` and image major version from the validated restore manifest.
 
 5. Wait for `Ready=True` and validate SQL checks.
 
@@ -193,11 +169,9 @@ kubectl -n jangar get scheduledbackup.postgresql.cnpg.io jangar-db-daily -o yaml
 
 ## Step 6: Cleanup Temporary Restore Cluster
 
-If you used `jangar-db-restore` only for validation:
-
-```bash
-kubectl -n jangar delete cluster.postgresql.cnpg.io jangar-db-restore
-```
+Remove the temporary Cluster through the same reviewed GitOps path. Verify that the drill's Cluster, PVC and
+generated resources are gone. If a volume remains under a Retain policy, identify it by the drill's claim UID
+before releasing the backing storage.
 
 ## Fast Troubleshooting
 

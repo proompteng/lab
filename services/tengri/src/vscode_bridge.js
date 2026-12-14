@@ -46,7 +46,23 @@
       socket.send(JSON.stringify({ type: 'state' }))
     }
   })
-  document.addEventListener('pointerdown', () => publish({ type: 'focus' }), { capture: true })
+  let lastActivityAt = 0
+  const noteActivity = () => {
+    const now = Date.now()
+    if (now - lastActivityAt < 15_000 || socket?.readyState !== WebSocket.OPEN) return
+    lastActivityAt = now
+    socket.send(JSON.stringify({ type: 'activity' }))
+  }
+  document.addEventListener(
+    'pointerdown',
+    () => {
+      publish({ type: 'focus' })
+      noteActivity()
+    },
+    { capture: true },
+  )
+  document.addEventListener('keydown', noteActivity, { capture: true })
+  document.addEventListener('wheel', noteActivity, { capture: true, passive: true })
   window.addEventListener('pagehide', () => {
     disposed = true
     clearTimeout(reconnect)

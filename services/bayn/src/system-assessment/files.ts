@@ -11,13 +11,18 @@ const PacketSchema = Schema.Struct({
 })
 
 /** Private source files remain local. A digest binds bytes; provider authenticity requires the recorded provenance audit. */
-export const readSystemEvidencePacket = (path: string) =>
+export const readSystemEvidencePacket = (path: string, expectedSha256?: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
-    const packet = yield* Schema.decodeUnknownEffect(
-      Schema.fromJsonString(PacketSchema),
-      strictParseOptions,
-    )(yield* fs.readFileString(path))
+    let text: string
+    if (expectedSha256 === undefined) text = yield* fs.readFileString(path)
+    else {
+      const bytes = yield* fs.readFile(path)
+      if (sha256(bytes) !== expectedSha256)
+        return yield* new SystemAssessmentError({ message: 'System evidence packet differs from its pinned digest' })
+      text = new TextDecoder().decode(bytes)
+    }
+    const packet = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(PacketSchema), strictParseOptions)(text)
     const verifiedSources = new Set<string>()
     const artifacts = new Map<string, Uint8Array>()
     for (const artifact of packet.artifacts) {
@@ -31,7 +36,9 @@ export const readSystemEvidencePacket = (path: string) =>
     }
     return { payload: packet.payload, verifiedSources, artifacts }
   }).pipe(
-    Effect.mapError(
-      (cause) => new SystemAssessmentError({ message: 'System evidence packet could not be read', cause }),
+    Effect.mapError((cause) =>
+      cause instanceof SystemAssessmentError
+        ? cause
+        : new SystemAssessmentError({ message: 'System evidence packet could not be read', cause }),
     ),
   )

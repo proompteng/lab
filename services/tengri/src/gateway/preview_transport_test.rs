@@ -66,7 +66,19 @@ async fn idle_preview_websockets_keep_both_hops_alive_without_user_activity() {
                         .await
                         .unwrap();
                     connected.notify_one();
-                    bridge_open_websocket(browser, upstream, activity, "agent-test".into()).await;
+                    bridge_open_websocket(
+                        browser,
+                        upstream,
+                        activity,
+                        crate::slot::Claim {
+                            microvm_id: "agent-test".into(),
+                            microvm_uid: "11111111-1111-4111-8111-111111111111".into(),
+                            runtime_epoch: "22222222-2222-4222-8222-222222222222".into(),
+                            epoch: 1,
+                        },
+                        None,
+                    )
+                    .await;
                 })
             }
         }),

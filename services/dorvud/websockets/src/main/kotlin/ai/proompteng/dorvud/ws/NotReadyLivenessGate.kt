@@ -19,6 +19,13 @@ internal class NotReadyLivenessGate(
     notReadySinceMs.compareAndSet(0, nowMs())
   }
 
+  // Completed upstream retries are progress, but do not exempt a stalled retry loop from liveness.
+  fun recordMarketDataTunnelRetry(gates: ReadinessGates) {
+    if (!gates.alpacaWs && gates.kafka && gates.tradeUpdates) {
+      notReadySinceMs.set(nowMs())
+    }
+  }
+
   fun shouldFailLiveness(): Boolean {
     val since = notReadySinceMs.get()
     if (since <= 0) return false

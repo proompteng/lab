@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly CODEX_VERSION='0.172.0'
-readonly CODEX_AMD64_SHA512='609aba5b3dcf1575792d9d0e41cdffa3e829337a4b990ffc9fcb8cdb317f9b43bff33103fae48f4fc2e7d4a191aea47c43a7a89fd61d5a586e780ba755367e7a'
-readonly CODEX_ARM64_SHA512='a8b1f955d79390f9649d680a914d7522518ccb2c4a5e9f6f723eb99626d3dd9a783f72adee011b2b86035e50c1a96b40d3df9f1a7214a56111b3a05a368f3a0c'
+readonly CODEX_VERSION='0.177.3'
+readonly CODEX_AMD64_SHA256='1f073be2c74e5e2377e7e0590ba428b1638f38e22939bc1796f8d9040187c008'
+readonly CODEX_ARM64_SHA256='b0e25a0111b6302ede307ce9736daa7623c88cfe174dab345d0a94f6840a91dd'
 readonly CODEX_REGISTRY='https://registry.npmjs.org'
 
 codex_platform=''
-codex_sha512=''
+codex_sha256=''
 codex_target=''
 temporary_directory=''
 
@@ -26,12 +26,12 @@ select_platform() {
   case "$(uname -m)" in
     x86_64)
       codex_platform='linux-x64'
-      codex_sha512="$CODEX_AMD64_SHA512"
+      codex_sha256="$CODEX_AMD64_SHA256"
       codex_target='x86_64-unknown-linux-musl'
       ;;
     aarch64 | arm64)
       codex_platform='linux-arm64'
-      codex_sha512="$CODEX_ARM64_SHA512"
+      codex_sha256="$CODEX_ARM64_SHA256"
       codex_target='aarch64-unknown-linux-musl'
       ;;
     *) fail "unsupported architecture: $(uname -m)" ;;
@@ -41,7 +41,7 @@ select_platform() {
 validate_manifest() {
   select_platform
   [[ "$CODEX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid Codex version'
-  [[ "$codex_sha512" =~ ^[0-9a-f]{128}$ ]] || fail 'invalid Codex SHA-512 digest'
+  [[ "$codex_sha256" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid Codex SHA-256 digest'
   [[ "$CODEX_REGISTRY" == 'https://registry.npmjs.org' ]] || fail 'unexpected Codex registry'
 }
 
@@ -51,11 +51,11 @@ install_codex() {
 
   umask 077
   local codex_root="$HOME/.tengri/codex"
-  local install_name="${CODEX_VERSION}-${codex_platform}-${codex_sha512:0:16}"
+  local install_name="${CODEX_VERSION}-${codex_platform}-${codex_sha256:0:16}"
   local install_root="$codex_root/$install_name"
   local native_binary="$install_root/package/vendor/$codex_target/bin/codex"
   local marker="$install_root/.tengri-codex-manifest"
-  local expected_marker="version=${CODEX_VERSION} platform=${codex_platform} sha512=${codex_sha512}"
+  local expected_marker="version=${CODEX_VERSION} platform=${codex_platform} sha256=${codex_sha256}"
   local binary_link="$HOME/.local/bin/codex"
 
   mkdir -p "$codex_root" "$HOME/.local/bin"
@@ -87,7 +87,7 @@ install_codex() {
       --max-time 600 \
       --output "$archive" \
       "$archive_url"
-    printf '%s  %s\n' "$codex_sha512" "$archive" | sha512sum --check --status -
+    printf '%s  %s\n' "$codex_sha256" "$archive" | sha256sum --check --status -
     tar --extract --gzip --file "$archive" --directory "$extracted" --no-same-owner --no-same-permissions
 
     local extracted_binary="$extracted/package/vendor/$codex_target/bin/codex"

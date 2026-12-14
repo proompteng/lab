@@ -82,6 +82,8 @@ the reason from the `Blocked` condition. Use `-o wide` to also see:
   - Agent: `spec.security.allowedImplementationSourceProviders[]` restricts inline and referenced
     implementation provenance providers.
   - AgentProvider: `spec.workload.serviceAccountName` supplies the provider workload identity.
+  - AgentProvider: `spec.workload.volumes` mounts provider-owned PVCs in the AgentRun namespace. Give each mount a
+    distinct name and path across the provider and run workloads.
   - AgentProvider: `spec.workload.automountServiceAccountToken` controls the default Kubernetes API token
     when a Job uses the provider's own service account.
   - AgentProvider: `spec.workload.serviceAccountToken` configures a projected token with required

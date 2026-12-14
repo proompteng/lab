@@ -14,7 +14,7 @@ and pushed in [`405c783b49`](https://github.com/proompteng/lab/commit/405c783b49
 before Holdout or SHY price access. The score command verified the published revision and regenerated the
 receipt on all 2,012 Train and Validation sessions before requesting either tape. Train's finalists were
 `V0/R1/X2`, `V1/R1/X2`, and `V0/R1/X1`; Validation chose `V0/R1/X1`. No Holdout selection followed.
-[Results](results.json) records the freeze hash, source identities, complete Holdout ablations, and split and
+[Results](../archived-results.md#2026-11-27-10yr-qqq-smh-conditioning) records the freeze hash, source identities, complete Holdout ablations, and split and
 annual metrics for the baseline, contender, standalone safety stop and separate XLK diagnostic.
 
 **B0 reproduced [Wave 6A](https://github.com/proompteng/lab/pull/16387) to the cent** on every split and on the

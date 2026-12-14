@@ -1,24 +1,30 @@
 'use client'
 
 import { useEffect, useRef, useState, type RefObject } from 'react'
+import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
 import type { TengriPreviewSession } from '@/lib/tengri/types'
 import { reportBrowserFailure } from '@/lib/observability/client'
 import { runTengriAction, TengriRequestError } from './client'
 import { safePreviewLaunchUrl, safePreviewSessionOrigin } from './preview-session'
 
+const ACTIVITY_INTERVAL_MS = 30_000
+
 export function useDesktopPreview({
   action,
+  target,
   agentId,
   frame,
   previewGatewayOrigin,
   windowId,
 }: {
-  action: 'editor-session' | 'browser-session'
   agentId: string
   frame: RefObject<HTMLIFrameElement | null>
   previewGatewayOrigin: string
   windowId: string
-}) {
+} & (
+  | { action: 'editor-session' | 'browser-session'; target?: never }
+  | { action: 'preview-session'; target: AppPreviewTarget }
+)) {
   const [session, setSession] = useState<TengriPreviewSession | null>(null)
   const [error, setError] = useState('')
   const [connectionGeneration, setConnectionGeneration] = useState(0)
@@ -28,6 +34,7 @@ export function useDesktopPreview({
   const [renewal, setRenewal] = useState<{ launchUrl: string; nonce: string } | null>(null)
   const renewalFrame = useRef<HTMLIFrameElement>(null)
   const retry = useRef(() => {})
+  const recordActivity = useRef(() => {})
 
   useEffect(() => {
     const controller = new AbortController()
@@ -42,6 +49,10 @@ export function useDesktopPreview({
     let acknowledged = false
     let leaseId: string | null = null
     let issuedAt = 0
+    let lastActivity = 0
+    let queuedInteraction = false
+    let expiresAtMs = 0
+    let renewAtMs = 0
     let reconnect = false
     const revoke = (value: TengriPreviewSession) =>
       runTengriAction(
@@ -77,15 +88,28 @@ export function useDesktopPreview({
       }
       setError(cause instanceof Error ? cause.message : 'Workspace connection failed')
     }
-    async function start(ensureRunning = false) {
+    async function start({
+      interaction = false,
+      forceReconnect = false,
+    }: {
+      interaction?: boolean
+      forceReconnect?: boolean
+    } = {}) {
       if (disposed || inFlight || pendingNonce) return
       window.clearTimeout(timer)
       setError('')
       inFlight = true
       try {
         issuedAt = performance.now()
+        const params = { agentId, windowId, renewal: acknowledged && !interaction && !queuedInteraction }
+        if (!params.renewal) {
+          queuedInteraction = false
+          lastActivity = issuedAt
+        }
         const value = await runTengriAction<TengriPreviewSession>(
-          { action, agentId, windowId, renewal: acknowledged && !ensureRunning },
+          action === 'preview-session'
+            ? { action, ...params, port: target.port, path: target.path, fragment: target.fragment }
+            : { action, ...params },
           controller.signal,
         )
         issued = value
@@ -105,7 +129,7 @@ export function useDesktopPreview({
           current = { ...value, launchUrl, previewOrigin }
           setSession(current)
         } else {
-          reconnect = ensureRunning
+          reconnect = forceReconnect
           pendingNonce = crypto.randomUUID()
           const url = new URL(launchUrl)
           url.searchParams.set('__tengri_renew', pendingNonce)
@@ -152,6 +176,10 @@ export function useDesktopPreview({
         return
       const remaining = message.expiresInMs - (performance.now() - issuedAt)
       if (remaining <= 0) return
+      const now = Date.now()
+      const renewalDelay = Math.max(1000, remaining / 2)
+      expiresAtMs = now + remaining
+      renewAtMs = now + renewalDelay
       if (acknowledged && (reconnect || leaseId !== message.leaseId)) setConnectionGeneration((value) => value + 1)
       leaseId = message.leaseId
       reconnect = false
@@ -161,32 +189,63 @@ export function useDesktopPreview({
       failures = 0
       setError('')
       setRenewal(null)
-      schedule(Math.max(1000, remaining / 2))
+      if (queuedInteraction) void start({ interaction: true })
+      else schedule(renewalDelay)
+    }
+    const catchUp = () => {
+      if (disposed || !acknowledged || inFlight || pendingNonce || expiresAtMs === 0) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now >= expiresAtMs) {
+        failures = 0
+        void start({ forceReconnect: true })
+      } else if (now >= renewAtMs) {
+        void start()
+      }
     }
     retry.current = () => {
       failures = 0
-      void start(true)
+      void start({ interaction: true, forceReconnect: true })
+    }
+    recordActivity.current = () => {
+      if (action !== 'preview-session' || !acknowledged || performance.now() - lastActivity < ACTIVITY_INTERVAL_MS)
+        return
+      // Never race a passive rotation. Coalesce input while it is in flight
+      // and send it once the gateway acknowledges the new lease.
+      if (inFlight || pendingNonce) {
+        queuedInteraction = true
+        return
+      }
+      // Reauthorize as an interaction using the hidden frame. Preserve the live app.
+      void start({ interaction: true })
     }
     setSession(null)
     setRenewal(null)
     setConnectionGeneration(0)
     setError('')
     window.addEventListener('message', receive)
+    document.addEventListener('visibilitychange', catchUp)
+    window.addEventListener('pageshow', catchUp)
+    window.addEventListener('online', catchUp)
     void start()
     return () => {
       disposed = true
       controller.abort()
       window.clearTimeout(timer)
       window.removeEventListener('message', receive)
+      document.removeEventListener('visibilitychange', catchUp)
+      window.removeEventListener('pageshow', catchUp)
+      window.removeEventListener('online', catchUp)
       if (issued) void revoke(issued)
       if (confirmed && confirmed !== issued) void revoke(confirmed)
     }
-  }, [action, agentId, frame, previewGatewayOrigin, windowId])
+  }, [action, agentId, frame, previewGatewayOrigin, target, windowId])
 
   return {
     session,
     error,
     retry: () => retry.current(),
+    recordActivity: () => recordActivity.current(),
     connectionGeneration,
     renewalFrame: renewal ? (
       <iframe

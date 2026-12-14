@@ -14,10 +14,10 @@ import {
   type InferenceExpenseQuote,
 } from './inference-expense'
 import {
-  entryEvaluationRequestFixture,
-  entryCompletionFixture,
-  makeConditionalEvaluationReceipt,
-} from './jev/conditional-entry.test-support'
+  conditionalEntryCompletionFixture as entryCompletionFixture,
+  conditionalEntryRequestFixture as entryEvaluationRequestFixture,
+  makeSequentialEvaluationReceipt as makeConditionalEvaluationReceipt,
+} from './jev/retained-sequential-entry.test-support'
 import { JevOutcome } from './jev/evidence'
 import { stagedCheckpointFixture } from './jev/entry-inference.test-support'
 import { makeJevResolution, JevResolutionStatus } from './jev/resolution'

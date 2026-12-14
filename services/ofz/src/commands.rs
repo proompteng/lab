@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     decision::{self, parse_uuid},
-    native::{Check, Native, Relationship, Update},
+    native::{Check, CommandCommit, Native, Relationship, Update},
     policy::{self, BFF_ID, CONTROLLER_ID},
     proto::{
         Action, CommandReceipt, CommandState, ExecuteCommandRequest, PlatformRole, Resource,
@@ -1121,27 +1121,23 @@ async fn apply_pending(
     client: &mut Client,
     prepared: &Prepared,
 ) -> Result<CommandReceipt, Status> {
-    let (applied, observed_revision) = native.applied(&prepared.request.operation_id).await?;
-    let revision = if applied {
-        observed_revision
-    } else {
-        native
-            .apply(
-                &prepared.request.operation_id,
-                prepared.request.expected_version,
-                &prepared.changes,
-            )
-            .await?
-    };
-    finalize(client, prepared, &revision, applied).await
+    let commit = native
+        .commit_command(
+            &prepared.request.operation_id,
+            prepared.request.expected_version,
+            &prepared.changes,
+        )
+        .await?;
+    finalize(client, prepared, commit).await
 }
 
 pub(crate) async fn finalize(
     client: &mut Client,
     prepared: &Prepared,
-    revision: &str,
-    recovered_revision: bool,
+    commit: CommandCommit,
 ) -> Result<CommandReceipt, Status> {
+    let recovered_revision = matches!(commit, CommandCommit::Recovered(_));
+    let revision = commit.into_revision();
     let tx = client.transaction().await.map_err(sql_error)?;
     let state = store::state(&tx).await?;
     if state.version != prepared.request.expected_version
@@ -1377,7 +1373,7 @@ pub(crate) async fn finalize(
     );
     audit.id = prepared.audit_id.clone();
     audit.policy_command = Some(prepared.request.clone());
-    audit.revision = revision.into();
+    audit.revision = revision.clone();
     store::record_audit(&tx, &audit, "").await?;
     // Recovery commits an already authorized intent even after its actor's
     // session expires; activity never revives that session.
@@ -1386,7 +1382,7 @@ pub(crate) async fn finalize(
         operation_id: prepared.request.operation_id.clone(),
         state: CommandState::Committed as i32,
         version: prepared.request.expected_version + 1,
-        revision: revision.into(),
+        revision,
         audit_receipt_id: audit.id,
         agent_credential: String::new(),
         recovered_revision,
@@ -1409,12 +1405,12 @@ pub(crate) async fn finalize(
     if updated != 1 {
         return Err(Status::aborted("control version changed"));
     }
-    tx.execute(
-        "UPDATE ofz.commands SET state=2,receipt=$2 WHERE operation_id=$1 AND state=1",
+    if tx.execute(
+        "UPDATE ofz.commands SET state=2,receipt=$2 WHERE operation_id=$1 AND state=1 AND receipt IS NULL",
         &[&operation, &value],
-    )
-    .await
-    .map_err(sql_error)?;
+    ).await.map_err(sql_error)? != 1 {
+        return Err(Status::aborted("control command is no longer pending"));
+    }
     tx.commit().await.map_err(sql_error)?;
     Ok(receipt)
 }

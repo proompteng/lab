@@ -13,10 +13,10 @@ import { JevFailure } from '@/src/jev/contract'
 import { prepareEntryInferenceInput } from '@/src/jev/entry-inference-input'
 import { JevResolutionStatus, makeJevResolution } from '@/src/jev/resolution'
 import {
-  entryCompletionFixture as retainedCompletionFixture,
-  entryEvaluationRequestFixture as retainedRequestFixture,
-  makeFundedEvaluationReceipt,
-} from '@/src/jev/funded-entry.test-support'
+  fundedEntryCompletionFixture as retainedCompletionFixture,
+  fundedEntryRequestFixture as retainedRequestFixture,
+  makeSequentialEvaluationReceipt as makeFundedEvaluationReceipt,
+} from '@/src/jev/retained-sequential-entry.test-support'
 import { verifyEntryFeasibility } from '@/tools/research/execution/verify-entry-feasibility'
 
 const stagedRow = (symbol: string) => {
@@ -48,7 +48,7 @@ const stagedRow = (symbol: string) => {
   }
 }
 
-test('verifies current staged equity and crypto evidence through the native dispatch probe without provider I/O', async () => {
+test('verifies current staged equity and retained crypto evidence through the native dispatch probe without provider I/O', async () => {
   const rows = [stagedRow('AAPL'), stagedRow('ETH/USD')]
   await Effect.runPromise(
     Effect.scoped(
@@ -65,12 +65,17 @@ test('verifies current staged equity and crypto evidence through the native disp
         expect(report.actualProviderCalls).toBe(0)
         expect(report.originalFundedSourcesStillFeasible).toBe(2)
         expect(report.results[0].originalJevQuestionNames).toEqual([
+          'intraday_regime',
           'equity_support_recovery_confirmed',
           'equity_support_recovery_stop_invalidates',
-          'equity_support_recovery_target_obstructed',
+          'equity_support_recovery_setup_cleanliness',
+          'equity_support_recovery_momentum_conviction',
+          'equity_support_recovery_path_clarity',
           'equity_base_breakout_confirmed',
           'equity_base_breakout_stop_invalidates',
-          'equity_base_breakout_target_obstructed',
+          'equity_base_breakout_setup_cleanliness',
+          'equity_base_breakout_momentum_conviction',
+          'equity_base_breakout_path_clarity',
         ])
         expect(report.results[1].originalJevQuestionNames).toContain('crypto_support_recovery_target_obstructed')
       }),

@@ -66,20 +66,31 @@ data:
       }
     }
 
+    discovery.relabel "jangar" {
+      targets = discovery.kubernetes.jangar.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+    }
+
     loki.source.kubernetes "jangar" {
-      targets    = discovery.kubernetes.jangar.targets
+      targets    = discovery.relabel.jangar.output
       forward_to = [loki.process.jangar.receiver]
     }
 
     loki.process "jangar" {
-      stage.labels {
-        values = {
-          namespace = "{{ .Labels.namespace }}",
-          pod       = "{{ .Labels.pod }}",
-          container = "{{ .Labels.container }}",
-        }
-      }
-
       stage.static_labels {
         values = {
           app = "jangar",
@@ -104,20 +115,31 @@ data:
       }
     }
 
+    discovery.relabel "jangar_openwebui" {
+      targets = discovery.kubernetes.jangar_openwebui.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+    }
+
     loki.source.kubernetes "jangar_openwebui" {
-      targets    = discovery.kubernetes.jangar_openwebui.targets
+      targets    = discovery.relabel.jangar_openwebui.output
       forward_to = [loki.process.jangar_openwebui.receiver]
     }
 
     loki.process "jangar_openwebui" {
-      stage.labels {
-        values = {
-          namespace = "{{ .Labels.namespace }}",
-          pod       = "{{ .Labels.pod }}",
-          container = "{{ .Labels.container }}",
-        }
-      }
-
       stage.static_labels {
         values = {
           app = "jangar-openwebui",
@@ -142,100 +164,35 @@ data:
       }
     }
 
+    discovery.relabel "bumba" {
+      targets = discovery.kubernetes.bumba.targets
+
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+    }
+
     loki.source.kubernetes "bumba" {
-      targets    = discovery.kubernetes.bumba.targets
+      targets    = discovery.relabel.bumba.output
       forward_to = [loki.process.bumba.receiver]
     }
 
     loki.process "bumba" {
-      stage.labels {
-        values = {
-          namespace = "{{ .Labels.namespace }}",
-          pod       = "{{ .Labels.pod }}",
-          container = "{{ .Labels.container }}",
-        }
-      }
-
       stage.static_labels {
         values = {
           app = "bumba",
           job = "bumba",
-        }
-      }
-
-      forward_to = [loki.write.default.receiver]
-    }
-
-    // Symphony self-hosting lane
-    discovery.kubernetes "symphony" {
-      role = "pod"
-
-      namespaces {
-        names = ["jangar"]
-      }
-
-      selectors {
-        role  = "pod"
-        label = "app.kubernetes.io/name=symphony"
-      }
-    }
-
-    loki.source.kubernetes "symphony" {
-      targets    = discovery.kubernetes.symphony.targets
-      forward_to = [loki.process.symphony.receiver]
-    }
-
-    loki.process "symphony" {
-      stage.labels {
-        values = {
-          namespace = "{{ .Labels.namespace }}",
-          pod       = "{{ .Labels.pod }}",
-          container = "{{ .Labels.container }}",
-        }
-      }
-
-      stage.static_labels {
-        values = {
-          app = "symphony",
-          job = "symphony",
-        }
-      }
-
-      forward_to = [loki.write.default.receiver]
-    }
-
-    // Symphony Jangar lane
-    discovery.kubernetes "symphony_jangar" {
-      role = "pod"
-
-      namespaces {
-        names = ["jangar"]
-      }
-
-      selectors {
-        role  = "pod"
-        label = "app.kubernetes.io/name=symphony-jangar"
-      }
-    }
-
-    loki.source.kubernetes "symphony_jangar" {
-      targets    = discovery.kubernetes.symphony_jangar.targets
-      forward_to = [loki.process.symphony_jangar.receiver]
-    }
-
-    loki.process "symphony_jangar" {
-      stage.labels {
-        values = {
-          namespace = "{{ .Labels.namespace }}",
-          pod       = "{{ .Labels.pod }}",
-          container = "{{ .Labels.container }}",
-        }
-      }
-
-      stage.static_labels {
-        values = {
-          app = "symphony-jangar",
-          job = "symphony-jangar",
         }
       }
 

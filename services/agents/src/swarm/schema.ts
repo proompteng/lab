@@ -9,6 +9,16 @@ export const SWARM_LABEL = 'agents.proompteng.ai/swarm-uid'
 export const SWARM_MEMBER = 'agents.proompteng.ai/swarm-member'
 export const SWARM_RUN_CONFIG = 'agents.proompteng.ai/swarm-run'
 export const SWARM_WORKSPACE_BINDING = 'agents.proompteng.ai/swarm-workspace'
+export const SWARM_WORKSPACE_VOLUME = 'agents-swarm-workspace'
+export const SWARM_EXECUTION_MODE_RESTATE = 'restate'
+export const SWARM_LOGICAL_OP_ID = 'agents.proompteng.ai/swarm-operation-id'
+export const SWARM_INPUT_DIGEST = 'agents.proompteng.ai/swarm-input-digest'
+export const SWARM_ATTEMPT_GENERATION = 'agents.proompteng.ai/swarm-attempt'
+export const SWARM_WORKSPACE_UID = 'agents.proompteng.ai/swarm-workspace-uid'
+export const SWARM_CHECKPOINT_DIGEST = 'agents.proompteng.ai/swarm-checkpoint-digest'
+export const SWARM_WORKSPACE_UID_HEADER = 'x-swarm-workspace-uid'
+export const SWARM_ATTEMPT_HEADER = 'x-swarm-attempt'
+export const SWARM_OPERATION_ID_HEADER = 'x-swarm-operation-id'
 export const SWARM_BRIDGE_PATH = '/var/run/agents-swarm/bridge.mjs'
 export const SWARM_WORKSPACE_PATH = '/workspace/lab'
 export const SWARM_SESSION_PATH = '/workspace/.swarm-sessions'
@@ -84,6 +94,7 @@ export const coordinationSchema = z
       .optional(),
     workspaceStorageClassName: z.union([z.literal(''), SWARM_NAME]).optional(),
     steerMentions: z.boolean().default(false),
+    execution: z.literal(SWARM_EXECUTION_MODE_RESTATE).optional(),
   })
   .superRefine((config, ctx) => {
     const unique = (values: string[]) => new Set(values).size === values.length

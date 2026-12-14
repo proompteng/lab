@@ -1,16 +1,18 @@
 name: symphony-post-deploy-verify
 
 on:
-  push:
-    branches:
-      - kargo/symphony
-    paths:
-      - 'argocd/applications/symphony/**'
-      - 'argocd/applications/symphony-jangar/**'
   workflow_dispatch:
     inputs:
+      mode:
+        description: Retirement verification mode (pruned or retired)
+        required: true
+        default: pruned
+        type: choice
+        options:
+          - pruned
+          - retired
       expected_revision:
-        description: Optional full commit SHA expected in Argo sync revision
+        description: Optional full main commit SHA expected in reconciled Argo applications
         required: false
         type: string
 
@@ -89,37 +91,21 @@ jobs:
           set -euo pipefail
           kubectl config current-context
 
-      - name: Verify Symphony fleet deployment health and digest
+      - name: Verify Symphony retirement state
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          RETIREMENT_MODE: ${{ inputs.mode }}
           EXPECTED_REVISION_INPUT: ${{ inputs.expected_revision || '' }}
         run: |
           set -euo pipefail
           ARGS=(
-            --require-synced
-            --health-attempts 90
-            --health-interval-seconds 10
+            --mode "${RETIREMENT_MODE}"
+            --attempts 60
+            --interval-seconds 10
           )
 
-          if [ "${EVENT_NAME}" = "push" ]; then
-            ARGS+=(--expected-revision "${GITHUB_SHA}" --expected-revision-mode ancestor)
-          elif [ -n "${EXPECTED_REVISION_INPUT}" ]; then
+          if [ -n "${EXPECTED_REVISION_INPUT}" ]; then
             ARGS+=(--expected-revision "${EXPECTED_REVISION_INPUT}")
           fi
 
-          bun run packages/scripts/src/symphony/verify-deployment.ts \
-            "${ARGS[@]}" \
-            --namespace jangar \
-            --deployment symphony \
-            --kustomization-path argocd/applications/symphony/kustomization.yaml \
-            --argo-application symphony \
-            --service-base-url http://symphony.jangar.svc.cluster.local:8080
-
-          bun run packages/scripts/src/symphony/verify-deployment.ts \
-            "${ARGS[@]}" \
-            --namespace jangar \
-            --deployment symphony-jangar \
-            --kustomization-path argocd/applications/symphony-jangar/kustomization.yaml \
-            --argo-application symphony-jangar \
-            --service-base-url http://symphony-jangar.jangar.svc.cluster.local:8080
+          bun run packages/scripts/src/symphony/verify-deployment.ts "${ARGS[@]}"

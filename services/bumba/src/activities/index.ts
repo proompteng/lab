@@ -363,15 +363,16 @@ const runCommandRaw = async (
   args: string[],
   cwd: string,
   env?: Record<string, string | undefined>,
+  timeoutMs = COMMAND_TIMEOUT_MS,
 ): Promise<CommandResult> => {
   try {
-    const result = await runCommandIsolated(args, cwd, COMMAND_TIMEOUT_MS, env)
+    const result = await runCommandIsolated(args, cwd, timeoutMs, env)
     const { stdout, stderr } = result
     if (result.exitCode === null) {
       return {
         exitCode: 1,
         stdout,
-        stderr: stderr || `command timed out after ${COMMAND_TIMEOUT_MS}ms`,
+        stderr: stderr || `command timed out after ${timeoutMs}ms`,
       }
     }
     return {
@@ -1112,9 +1113,6 @@ const embedTexts = async (texts: string[]): Promise<number[][]> => {
   const config = loadAtlasCodeSearchEmbeddingConfig()
   const batchSize = config.batchSize
   const batchMaxChars = loadEmbeddingBatchMaxChars()
-  if (batchSize <= 1 && !batchMaxChars) {
-    return await requestEmbeddingBatch(texts, config)
-  }
 
   const chunks: number[][] = []
   for (let i = 0; i < texts.length; ) {
@@ -1285,9 +1283,17 @@ const resolveAtlasTargetCommit = async (
 }
 
 const loadAtlasGitManifest = async (repoRoot: string, commit: string) => {
-  const result = await runCommandRaw(['git', '-C', repoRoot, 'ls-tree', '-r', '-z', '--long', commit], repoRoot, {
-    GIT_TERMINAL_PROMPT: '0',
-  })
+  // A cold, fragmented production clone can take longer than ordinary Git
+  // commands to read every blob's size. Keep the full manifest and a bounded
+  // timeout; the activity heartbeat also covers this preparation phase.
+  const result = await runCommandRaw(
+    ['git', '-C', repoRoot, 'ls-tree', '-r', '-z', '--long', commit],
+    repoRoot,
+    {
+      GIT_TERMINAL_PROMPT: '0',
+    },
+    300_000,
+  )
   if (result.exitCode !== 0) {
     throw new Error(`failed to enumerate Git tree ${commit}: ${result.stderr}`)
   }
@@ -1914,8 +1920,8 @@ const productionActivities = {
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null
 
     const sendHeartbeat = async () => {
-      if (!activityContext || !progress) return
-      await activityContext.heartbeat(progress)
+      if (!activityContext) return
+      await activityContext.heartbeat(progress ?? previousProgress ?? { phase: 'manifest', repository, ref })
       activityContext.throwIfCancelled()
     }
 
@@ -1932,8 +1938,21 @@ const productionActivities = {
     })
 
     try {
+      activityContext?.throwIfCancelled()
+      heartbeatTimer = setInterval(() => {
+        if (heartbeatInFlight) return
+        heartbeatInFlight = true
+        void sendHeartbeat()
+          .catch((error) => {
+            heartbeatFailure ??= error
+          })
+          .finally(() => {
+            heartbeatInFlight = false
+          })
+      }, ATLAS_RECONCILIATION_HEARTBEAT_INTERVAL_MS)
       const commit = await resolveAtlasTargetCommit(repoRoot, ref, requestedCommit, previousProgress?.commit ?? null)
       const manifest = await loadAtlasGitManifest(repoRoot, commit)
+      assertHeartbeatHealthy()
       const embeddingConfig = loadAtlasCodeSearchEmbeddingConfig()
       const planned = planAtlasFileChanges(manifest, initialState.files)
       const readyConfigurationMatches =
@@ -1981,17 +2000,6 @@ const productionActivities = {
         preparedFiles: preparedFileCount,
       })
       await sendHeartbeat()
-      heartbeatTimer = setInterval(() => {
-        if (heartbeatInFlight) return
-        heartbeatInFlight = true
-        void sendHeartbeat()
-          .catch((error) => {
-            heartbeatFailure ??= error
-          })
-          .finally(() => {
-            heartbeatInFlight = false
-          })
-      }, ATLAS_RECONCILIATION_HEARTBEAT_INTERVAL_MS)
 
       const prepareConcurrency = clampNumber(Number.parseInt(process.env.BUMBA_ATLAS_PREPARE_CONCURRENCY ?? '', 10), 4)
       let nextProgressLog = Math.floor(preparedFileCount / 100) * 100 + 100

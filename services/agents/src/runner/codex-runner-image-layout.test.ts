@@ -44,9 +44,17 @@ describe('Agents Codex runner image layout', () => {
     expect(content).toContain('runnerInterpreterCompat')
     expect(content).toContain('pkgs.stdenv.cc.bintools.dynamicLinker')
     expect(content).toContain('LD_LIBRARY_PATH=${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}')
-    expect(acceptance()).toContain('python3 uv git gh jq rg')
+    expect(acceptance()).toContain('python3 uv ruff git gh jq rg')
     expect(acceptance()).toContain("CDLL('libstdc++.so.6')")
     expect(acceptance()).toContain("CDLL('libz.so.1')")
+    expect(tools()).toContain('ripgrep ruff buf')
+  })
+
+  it('dispatches default Bayn research uv invocations to the baked Nix environment without network sync', async () => {
+    const { stdout } = await execFileAsync('bash', [join(repoRoot, 'nix/images/agentrun-bayn-uv.test.sh')], {
+      cwd: repoRoot,
+    })
+    expect(stdout).toContain('PASS: agentrun-bayn-uv wrapper dispatch and fallback contract')
   })
 
   it('includes the pinned pstack bundle in the runner outside the mounted Codex home', () => {

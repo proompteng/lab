@@ -18,12 +18,26 @@ import { requestEmbedding } from './embedding-client'
 import { resolveMemoryNoteSave } from './memory-note-save'
 import { ensureMigrations } from './kysely-migrations'
 import { resolveEmbeddingConfig, resolveMemoriesIvfflatProbes } from './memory-config'
+import {
+  fuseKnowledgeNotes,
+  knowledgeEnabled,
+  recallKnowledge,
+  reflectKnowledge,
+  type KnowledgeAnswer,
+} from './memory-knowledge'
+import { readKnowledgePage, type KnowledgePageInput } from './memory-knowledge-pages'
 
 export type { MemoriesStats, MemoriesStatsInput, MemoryRecord, PersistMemoryInput, RetrieveMemoryInput }
 
 export type MemoriesStore = {
+  reflect?: (input: RetrieveMemoryInput, signal?: AbortSignal) => Promise<KnowledgeAnswer>
+  knowledgePages?: (input: KnowledgePageInput, signal?: AbortSignal) => Promise<Record<string, unknown>>
   persist: (input: PersistMemoryInput, signal?: AbortSignal) => Promise<MemoryRecord>
-  retrieve: (input: RetrieveMemoryInput, signal?: AbortSignal) => Promise<MemoryRecord[]>
+  retrieve: (
+    input: RetrieveMemoryInput,
+    signal?: AbortSignal,
+    options?: { readOnly: boolean; mode?: 'hybrid' | 'lexical' },
+  ) => Promise<MemoryRecord[]>
   list: (input: AgentsListMemoryNotesInput) => Promise<AgentsListMemoryNotesResult>
   get: (id: string) => Promise<MemoryRecord | null>
   retire: (input: AgentsRetireMemoryNoteInput) => Promise<MemoryRecord>
@@ -53,6 +67,7 @@ const RETRIEVE_CANDIDATE_MULTIPLIER = 4
 const MAX_RETRIEVE_CANDIDATES = 200
 const MAX_RELEVANT_DISTANCE = 0.32
 const MAX_LEXICAL_MATCH_DISTANCE = 0.72
+const STRONG_LEXICAL_COVERAGE = 0.6
 const MIN_QUERY_TERM_LENGTH = 3
 const QUERY_STOP_WORDS = new Set([
   'the',
@@ -121,7 +136,7 @@ const noteColumns = [
   'replacement_id',
 ] as const
 type NoteRow = Pick<Selectable<AgentsDatabase['memories.entries']>, (typeof noteColumns)[number]> & {
-  distance?: number
+  distance?: number | null
 }
 const timestamp = (value: Date | string | null) => (value instanceof Date ? value.toISOString() : value)
 
@@ -136,7 +151,7 @@ const memoryRecord = (row: NoteRow): MemoryRecord => ({
   retiredAt: timestamp(row.retired_at),
   retirementReason: row.retirement_reason,
   replacementId: row.replacement_id,
-  ...(row.distance === undefined ? {} : { distance: Number(row.distance) }),
+  ...(row.distance === undefined || row.distance === null ? {} : { distance: Number(row.distance) }),
 })
 
 const filteredNotes = (db: Pick<Db, 'selectFrom'>, input: AgentsMemoryNoteFilters) => {
@@ -158,14 +173,18 @@ export const rankMemoryNotes = (records: MemoryRecord[], query: string, limit: n
   const terms = normalizeQueryTerms(query)
   return records
     .flatMap((record) => {
-      const distance = record.distance ?? Number.POSITIVE_INFINITY
-      if (!Number.isFinite(distance)) return []
+      const { distance } = record
       const hits = countQueryTermHits(terms, `${record.summary ?? ''}\n${record.content}\n${record.tags.join(' ')}`)
       const coverage = terms.length ? hits / terms.length : 0
+      if (distance === undefined) {
+        return coverage >= STRONG_LEXICAL_COVERAGE ? [{ record, score: coverage / 2 }] : []
+      }
+      if (!Number.isFinite(distance)) return []
       const relevant =
         distance <= MAX_RELEVANT_DISTANCE ||
         (distance <= MAX_LEXICAL_MATCH_DISTANCE &&
-          (coverage >= 0.6 || (distance <= 0.55 && hits >= Math.min(2, terms.length) && coverage >= 0.25)))
+          (coverage >= STRONG_LEXICAL_COVERAGE ||
+            (distance <= 0.55 && hits >= Math.min(2, terms.length) && coverage >= 0.25)))
       return relevant ? [{ record, score: (1 - distance + coverage) / 2 }] : []
     })
     .sort((left, right) => right.score - left.score || right.record.createdAt.localeCompare(left.record.createdAt))
@@ -283,7 +302,7 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     return memoryRecord(result)
   }
 
-  const retrieve: MemoriesStore['retrieve'] = async (input, signal) => {
+  const retrieve: MemoriesStore['retrieve'] = async (input, signal, { readOnly, mode } = { readOnly: false }) => {
     await ensureSchema()
     signal?.throwIfAborted()
     const resolvedQuery = input.query.trim()
@@ -298,23 +317,31 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     )
     const queryTerms = normalizeQueryTerms(resolvedQuery)
 
-    const embedding = await embed(resolvedQuery, signal)
+    const queryVector = mode === 'lexical' ? null : vectorToPgArray(await embed(resolvedQuery, signal))
     signal?.throwIfAborted()
-    const vectorString = vectorToPgArray(embedding)
 
-    const distanceExpr = sql<number>`embedding <=> ${vectorString}::vector`
-    const ivfflatProbes = loadIvfflatProbes()
-    const rows = await db.transaction().execute(async (trx) => {
-      // pgvector's ivfflat index is approximate; with the default probes=1 it can return too few (or even zero)
-      // results for some queries. Set a higher probes value for this retrieval call to improve recall.
-      await sql`SET LOCAL ivfflat.probes = ${sql.raw(String(ivfflatProbes))}`.execute(trx)
-
-      const candidates = selectNotes(trx, input).select(distanceExpr.as('distance'))
-      const semantic = await candidates.orderBy(distanceExpr).limit(candidateLimit).execute()
+    const distanceExpr = queryVector === null ? null : sql<number>`embedding <=> ${queryVector}::vector`
+    const lookup = db.transaction().setAccessMode('read only')
+    const rows = await lookup.execute(async (trx) => {
+      const candidates = selectNotes(trx, input)
+      let semantic: NoteRow[] = []
+      if (distanceExpr) {
+        // The ivfflat default of one probe can miss relevant candidates.
+        await sql`SET LOCAL ivfflat.probes = ${sql.raw(String(loadIvfflatProbes()))}`.execute(trx)
+        semantic = await candidates
+          .select(distanceExpr.as('distance'))
+          .orderBy(distanceExpr)
+          .limit(candidateLimit)
+          .execute()
+      }
       if (queryTerms.length === 0) return semantic
       const vector = sql`to_tsvector('simple', coalesce(summary, '') || ' ' || content)`
       const terms = sql`to_tsquery('simple', ${queryTerms.join(' | ')})`
+      const lexicalDistance = distanceExpr
+        ? sql<number | null>`CASE WHEN vector_norm(embedding) = 0 THEN NULL ELSE ${distanceExpr} END`
+        : sql<null>`NULL`
       const lexical = await candidates
+        .select(lexicalDistance.as('distance'))
         .where(sql<boolean>`${vector} @@ ${terms}`)
         .orderBy(sql`ts_rank_cd(${vector}, ${terms})`, 'desc')
         .limit(candidateLimit)
@@ -323,10 +350,15 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     })
 
     signal?.throwIfAborted()
-    const relevantRows = rankMemoryNotes(rows.map(memoryRecord), resolvedQuery, resolvedLimit)
+    const ranked = rankMemoryNotes(rows.map(memoryRecord), resolvedQuery, candidateLimit)
+    const knowledge =
+      mode !== 'lexical' && !input.includeRetired && knowledgeEnabled()
+        ? await recallKnowledge(db, { ...input, limit: candidateLimit }, signal)
+        : []
+    const relevantRows = fuseKnowledgeNotes(ranked, knowledge, resolvedLimit)
 
-    const ids = relevantRows.map((row) => row.id)
-    if (ids.length > 0) {
+    if (!readOnly && relevantRows.length > 0) {
+      const ids = relevantRows.map((row) => row.id)
       await db
         .updateTable('memories.entries')
         .set({
@@ -520,5 +552,22 @@ export const createPostgresMemoriesStore = (options: PostgresMemoriesStoreOption
     }
   }
 
-  return { persist, retrieve, list, get, retire, count, stats, close }
+  return {
+    persist,
+    retrieve,
+    list,
+    get,
+    retire,
+    count,
+    stats,
+    close,
+    reflect: async (input, signal) => {
+      await ensureSchema()
+      return reflectKnowledge(db, input, signal)
+    },
+    knowledgePages: async (input, signal) => {
+      await ensureSchema()
+      return readKnowledgePage(db, input, signal)
+    },
+  }
 }

@@ -10,6 +10,9 @@ spec:
   ingress:
     - from:
         - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agents-auto-ontology-mcp-gateway
+        - podSelector:
             matchExpressions:
               - key: agents.proompteng.ai/provider
                 operator: In

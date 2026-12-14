@@ -27,6 +27,7 @@ export type AgentsPrimitivesStoreRef = {
     namespace: string
     agentName: string
     idempotencyKey: string
+    agentRunUid: string
     terminalPhase: string
     terminalAt: string | null
   }) => Promise<unknown>

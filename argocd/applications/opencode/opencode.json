@@ -71,6 +71,11 @@
       "action": "relay_agents__cancel_run",
       "resource": "*",
       "effect": "ask"
+    },
+    {
+      "action": "relay_atuin__record_commands",
+      "resource": "*",
+      "effect": "ask"
     }
   ]
 }

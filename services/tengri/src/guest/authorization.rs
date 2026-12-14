@@ -426,6 +426,11 @@ impl GuestRequestIssuer {
 fn control_activity(method: &str, body: &[u8]) -> Result<crate::activity::ControlActivity, Status> {
     use crate::activity::ControlActivity;
     const PREFIX: &str = "/proompteng.runtime.guest.v1.NanoagentService/";
+    // Passive preview discovery, assets and reconnects do not represent input.
+    // Initial launches and confirmed user activity are admitted separately.
+    if matches!(method, "HTTP GET" | "HTTP HEAD" | "HTTP OPTIONS") {
+        return Ok(ControlActivity::Observation);
+    }
     match method.strip_prefix(PREFIX) {
         Some("WatchCodexEvents" | "AttachTerminal") => Ok(ControlActivity::Observation),
         Some("CodexCall") => {
@@ -438,7 +443,10 @@ fn control_activity(method: &str, body: &[u8]) -> Result<crate::activity::Contro
                 | "thread/list"
                 | "thread/read"
                 | "thread/turns/list"
-                | "thread/items/list" => ControlActivity::Observation,
+                | "thread/items/list"
+                | "tengri/operation"
+                | "tengri/pending"
+                | "tengri/reconcileOperation" => ControlActivity::Observation,
                 _ => ControlActivity::Interaction,
             })
         }
@@ -452,6 +460,20 @@ mod activity_tests {
     use crate::activity::ControlActivity;
 
     #[test]
+    fn discovery_requests_do_not_count_as_input() {
+        for method in ["HTTP GET", "HTTP HEAD", "HTTP OPTIONS"] {
+            assert!(matches!(
+                control_activity(method, &[]).unwrap(),
+                ControlActivity::Observation
+            ));
+        }
+        assert!(matches!(
+            control_activity("HTTP POST", &[]).unwrap(),
+            ControlActivity::Interaction
+        ));
+    }
+
+    #[test]
     fn background_codex_reads_do_not_count_as_user_activity() {
         let method = "/proompteng.runtime.guest.v1.NanoagentService/CodexCall";
         for call in [
@@ -462,6 +484,9 @@ mod activity_tests {
             "thread/read",
             "thread/turns/list",
             "thread/items/list",
+            "tengri/operation",
+            "tengri/pending",
+            "tengri/reconcileOperation",
         ] {
             let body = super::super::rpc::proto::CodexRequest {
                 method: call.into(),

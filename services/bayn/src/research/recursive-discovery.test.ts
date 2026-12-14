@@ -114,6 +114,36 @@ test('retrospective equity BAB manifest binds the preregistered signal and caden
   expect(() => parse({ ...input, parameters: { ...input.parameters, protocolSha256: 'unknown' } })).toThrow()
 })
 
+test('SDF-GAN Kelly manifests bind the study inputs and cannot opt into prospective evaluation', () => {
+  const { cohort } = makeSingletonSetup()
+  const parameters = {
+    objective: 'sdf_gan_kelly',
+    trainFeeBps: 15,
+    rebalanceSessions: 21,
+    seedCount: 5,
+    strategySourceSha256: '1'.repeat(64),
+    packSha256: '2'.repeat(64),
+    tensorSha256: '3'.repeat(64),
+  } as const
+  const input = {
+    ...makeManifest(cohort),
+    family: 'equity-sdf-gan-kelly',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT'],
+    parameters,
+  }
+  const decode = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  const manifest = decode(input)
+  expect(manifest.parameters).toEqual(parameters)
+  const withoutMode = { ...input, evaluationMode: undefined }
+  expect(() => decode(withoutMode)).toThrow()
+  expect(() => decode({ ...input, parameters: { ...parameters, trainFeeBps: 0 } })).toThrow()
+  const other = decode({ ...input, parameters: { ...parameters, tensorSha256: '4'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(manifest))).not.toBe(
+    Result.getOrThrow(hashCandidateBirthManifest(other)),
+  )
+})
+
 test('recursive discovery admits a bound intraday log-growth manifest without legacy tuning fields', () => {
   const { cohort } = makeSingletonSetup()
   const input = {
@@ -134,6 +164,57 @@ test('recursive discovery admits a bound intraday log-growth manifest without le
   expect(parse(input)).toEqual(input)
   expect(() => parse({ ...input, parameters: makeManifest(cohort).parameters })).toThrow()
   expect(() => parse({ ...input, parameters: { ...input.parameters, architecture: 'unregistered' } })).toThrow()
+})
+
+test('a spillover birth binds the frozen grid, source and development pack', () => {
+  const { cohort } = makeSingletonSetup()
+  const input = {
+    ...makeManifest(cohort),
+    family: 'cross-firm-spillover',
+    parameters: {
+      signal: 'combined',
+      neutrality: 'sector_beta',
+      refitEverySessions: 21,
+      registrationSha256: 'a'.repeat(64),
+      strategySourceSha256: 'b'.repeat(64),
+      packSha256: 'c'.repeat(64),
+    },
+  } satisfies CandidateBirthManifest
+  const parse = Schema.decodeUnknownSync(CandidateBirthManifestSchema)
+  expect(parse(input)).toEqual(input)
+  expect(() => parse({ ...input, parameters: { ...input.parameters, refitEverySessions: 5 } })).toThrow()
+  const { registrationSha256: _registrationSha256, ...unbound } = input.parameters
+  expect(() => parse({ ...input, parameters: unbound })).toThrow()
+  const digest = Result.getOrThrow(hashCandidateBirthManifest(input))
+  const changed = parse({ ...input, parameters: { ...input.parameters, registrationSha256: 'd'.repeat(64) } })
+  expect(Result.getOrThrow(hashCandidateBirthManifest(changed))).not.toBe(digest)
+})
+
+test('cost-aware residual PCA manifests bind the controller and are retrospective only', () => {
+  const cohort = { cohortId: 'alpha36-retrospective', memberIds: ['ALPHA-36'], alphaNumerator: 1, alphaDenominator: 40 }
+  const manifest = {
+    ...makeManifest(cohort),
+    family: 'equity-residual-pca-mpc',
+    evaluationMode: 'retrospective-only',
+    universe: ['AAPL', 'MSFT'],
+    parameters: {
+      pcaWindowSessions: 252,
+      eigenfactorCount: 3,
+      cadenceSessions: 5,
+      controller: 'l1_admm_kappa10bp',
+      strategySourceSha256: 'a'.repeat(64),
+      packSha256: 'b'.repeat(64),
+    },
+  }
+  const decode = Schema.decodeUnknownResult(CandidateBirthManifestSchema)
+  const registered = Result.getOrThrow(decode(manifest))
+  const changed = Result.getOrThrow(
+    decode({ ...manifest, parameters: { ...manifest.parameters, controller: 'l1_admm_kappa20bp' } }),
+  )
+  expect(Result.getOrThrow(hashCandidateBirthManifest(registered))).not.toBe(
+    Result.getOrThrow(hashCandidateBirthManifest(changed)),
+  )
+  expect(Result.isFailure(decode({ ...manifest, evaluationMode: undefined }))).toBe(true)
 })
 
 test('recursive discovery binds the residual-PCA design and input to its manifest hash', () => {
@@ -756,6 +837,195 @@ describe('programmatic recursive discovery funnel', () => {
     expect(spanEval.logGrowth.marginalAlpha).toBe(0)
     expect(spanEval.logGrowth.matrixDeltaLogGrowth).toBe(0)
     expect(spanEval.logGrowth.scalarOrthogonalityPassed).toBe(false)
+    expect(spanEval.gates.marginalOrthogonalityPassed).toBe(false)
     expect(spanEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectRedundant)
+  })
+
+  test('turnover-weighted execution costs avoid 252x/yr overcharging on low-turnover sleeves while staying fail-closed', () => {
+    const T = 504 // 2 trading years
+    const inc1 = seededSeries(101, T, 0.0001, 0.004)
+    const inc2 = seededSeries(202, T, 0.0001, 0.004)
+    const incPort = inc1.map((v, i) => 0.5 * v + 0.5 * (inc2[i] ?? 0))
+    // Realistic low-vol, low-turnover K4 sleeve (~9.5%/yr gross -> 0.00038/day, 4.3% annualized vol, 7x/yr turnover)
+    const grossCandidate = seededSeries(303, T, 0.00038, 0.0042)
+    const grossNoise = seededSeries(404, T, 0.0, 0.0045)
+    // Rebalance every 21 trading days with 0.583333 NAV traded => exactly 7.0x/yr turnover
+    const lowTurnover = Array.from({ length: T }, (_, t) => (t % 21 === 0 ? 7 / 12 : 0))
+    const setup = makeSingletonSetup('cand-low-turnover-k4', {
+      oneWaySlippageBps: 5,
+      impactCoeffBps: 10,
+      targetAumUsd: 250_000,
+      referenceAdvUsd: 500_000_000,
+      evaluationMode: 'retrospective-only',
+    })
+
+    // Without daily turnover (legacy tau=1.0 per bar): 5 bp/day = 1,260 bp/yr wipes out ~950 bp/yr gross edge -> REJECT_CAPACITY
+    const legacyEval = Result.getOrThrow(
+      evaluateRecursiveCandidate({
+        manifest: setup.manifest,
+        registeredCohort: setup.cohort,
+        cohortRegistry: setup.registry,
+        candidateReturns: grossCandidate,
+        familyReturnMatrix: [grossCandidate, grossNoise],
+        incumbentSleeveReturns: [inc1, inc2],
+        incumbentPortfolioReturns: incPort,
+        totalTrialsEvaluated: 2,
+      }),
+    )
+    expect(legacyEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectCapacity)
+    expect(legacyEval.gates.capacityPassed).toBe(false)
+    expect(legacyEval.logGrowth.turnoverWeightedCosts).toBe(false)
+    expect(legacyEval.logGrowth.annualizedTurnover).toBeCloseTo(252, 8)
+    expect(legacyEval.logGrowth.meanModeledPeriodCostBps).toBeGreaterThan(5)
+
+    // With true per-session turnover (7.0x/yr): ~35 bp/yr linear + ~1.2 bp/yr impact -> passes all retrospective gates!
+    const weightedEval = Result.getOrThrow(
+      evaluateRecursiveCandidate({
+        manifest: setup.manifest,
+        registeredCohort: setup.cohort,
+        cohortRegistry: setup.registry,
+        candidateReturns: grossCandidate,
+        candidateDailyTurnover: lowTurnover,
+        familyReturnMatrix: [grossCandidate, grossNoise],
+        familyDailyTurnoverMatrix: [lowTurnover, lowTurnover],
+        incumbentSleeveReturns: [inc1, inc2],
+        incumbentPortfolioReturns: incPort,
+        totalTrialsEvaluated: 2,
+      }),
+    )
+    expect(weightedEval.logGrowth.turnoverWeightedCosts).toBe(true)
+    expect(weightedEval.logGrowth.annualizedTurnover).toBeCloseTo(7.0, 6)
+    expect(weightedEval.logGrowth.meanModeledPeriodCostBps * 252).toBeGreaterThan(35)
+    expect(weightedEval.logGrowth.meanModeledPeriodCostBps * 252).toBeLessThan(38)
+    expect(weightedEval.gates.capacityPassed).toBe(true)
+    expect(weightedEval.gates.cpcvPboPassed).toBe(true)
+    expect(weightedEval.gates.dsrPassed).toBe(true)
+    expect(weightedEval.gates.incrementalLogGrowthPassed).toBe(true)
+    expect(weightedEval.gates.marginalOrthogonalityPassed).toBe(true)
+    expect(weightedEval.verdict).toBe(RecursiveDiscoveryVerdict.DevDiagnosticOnly)
+    expect(weightedEval.grantsLiveCapitalAuthority).toBe(false)
+
+    // At extreme AUM ($500B), capacity still fails closed while surfacing individual research gates
+    const overCapSetup = makeSingletonSetup('cand-low-turnover-overcap', {
+      oneWaySlippageBps: 5,
+      impactCoeffBps: 10,
+      targetAumUsd: 500_000_000_000,
+      referenceAdvUsd: 500_000_000,
+      evaluationMode: 'retrospective-only',
+    })
+    const overCapEval = Result.getOrThrow(
+      evaluateRecursiveCandidate({
+        manifest: overCapSetup.manifest,
+        registeredCohort: overCapSetup.cohort,
+        cohortRegistry: overCapSetup.registry,
+        candidateReturns: grossCandidate,
+        candidateDailyTurnover: lowTurnover,
+        familyReturnMatrix: [grossCandidate, grossNoise],
+        familyDailyTurnoverMatrix: [lowTurnover, lowTurnover],
+        incumbentSleeveReturns: [inc1, inc2],
+        incumbentPortfolioReturns: incPort,
+        totalTrialsEvaluated: 2,
+      }),
+    )
+    expect(overCapEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectCapacity)
+    expect(overCapEval.gates.capacityPassed).toBe(false)
+
+    // All-zero turnover fails closed on capacity (cannot claim infinite capacity with zero trades)
+    const zeroTurnover = Array.from({ length: T }, () => 0)
+    const zeroTurnEval = Result.getOrThrow(
+      evaluateRecursiveCandidate({
+        manifest: setup.manifest,
+        registeredCohort: setup.cohort,
+        cohortRegistry: setup.registry,
+        candidateReturns: grossCandidate,
+        candidateDailyTurnover: zeroTurnover,
+        familyReturnMatrix: [grossCandidate, grossNoise],
+        familyDailyTurnoverMatrix: [zeroTurnover, zeroTurnover],
+        incumbentSleeveReturns: [inc1, inc2],
+        incumbentPortfolioReturns: incPort,
+        totalTrialsEvaluated: 2,
+      }),
+    )
+    expect(zeroTurnEval.logGrowth.estimatedCapacityCeilingUsd).toBe(0)
+    expect(zeroTurnEval.gates.capacityPassed).toBe(false)
+    expect(zeroTurnEval.verdict).toBe(RecursiveDiscoveryVerdict.RejectCapacity)
+
+    // Missing familyDailyTurnoverMatrix or negative turnover must fail closed
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          manifest: setup.manifest,
+          registeredCohort: setup.cohort,
+          cohortRegistry: setup.registry,
+          candidateReturns: grossCandidate,
+          candidateDailyTurnover: lowTurnover,
+          familyReturnMatrix: [grossCandidate, grossNoise],
+          incumbentSleeveReturns: [inc1, inc2],
+          incumbentPortfolioReturns: incPort,
+          totalTrialsEvaluated: 2,
+        }),
+      ),
+    ).toBe(true)
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          manifest: setup.manifest,
+          registeredCohort: setup.cohort,
+          cohortRegistry: setup.registry,
+          candidateReturns: grossCandidate,
+          candidateDailyTurnover: lowTurnover.map((v, i) => (i === 0 ? -0.1 : v)),
+          familyReturnMatrix: [grossCandidate, grossNoise],
+          familyDailyTurnoverMatrix: [lowTurnover, lowTurnover],
+          incumbentSleeveReturns: [inc1, inc2],
+          incumbentPortfolioReturns: incPort,
+          totalTrialsEvaluated: 2,
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  test('prospectiveDates enforces strictly increasing post-birth session dates when supplied directly', () => {
+    const T = 240
+    const inc1 = seededSeries(11, T, 0.001, 0.006)
+    const ortho = seededSeries(77, T, 0.0038, 0.007)
+    const noise = seededSeries(88, T, 0.0, 0.007)
+    const setup = makeSingletonSetup('cand-prospective-dates')
+    const baseInput = {
+      manifest: setup.manifest,
+      registeredCohort: setup.cohort,
+      cohortRegistry: setup.registry,
+      candidateReturns: ortho,
+      familyReturnMatrix: [ortho, noise],
+      incumbentSleeveReturns: [inc1],
+      incumbentPortfolioReturns: inc1,
+      totalTrialsEvaluated: 2,
+      prospectiveReturnDiffsMicros: [5_000n, 6_000n] as const,
+    }
+    // Valid dates strictly after bornAt ('2026-10-01T13:30:00.000Z')
+    const ok = Result.getOrThrow(
+      evaluateRecursiveCandidate({
+        ...baseInput,
+        prospectiveDates: ['2026-10-02', '2026-10-05'],
+      }),
+    )
+    expect(ok.gates.prospectiveEvaluated).toBe(true)
+    // Date equal to bornAt date must fail closed
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          ...baseInput,
+          prospectiveDates: ['2026-10-01', '2026-10-02'],
+        }),
+      ),
+    ).toBe(true)
+    // Non-increasing dates must fail closed
+    expect(
+      Result.isFailure(
+        evaluateRecursiveCandidate({
+          ...baseInput,
+          prospectiveDates: ['2026-10-05', '2026-10-05'],
+        }),
+      ),
+    ).toBe(true)
   })
 })

@@ -17,3 +17,18 @@ model judgments and order submission. Validate actual activity with prospective 
 3. Seal the replacement mandate for the same sandbox account and risk policy using the
    [research mandate rotation procedure](../../argocd/applications/bayn/README.md#research-mandate-rotation).
    Verify effective PAPER authority and the first regular-session order through reconciliation.
+
+## Restoration after Pure ETF
+
+The Bayn application selects the existing Jev v44 strategy. New entries remain scoped to equities. Pure ETF remains an
+explicit offline research strategy with its existing frozen protocol.
+
+1. Before merging, verify the same sandbox account has no broker positions or open orders, fresh exact reconciliation,
+   and terminal cycles and intents. Migration 0236 repeats the settlement checks under locks and restricts only the exact
+   clear Pure ETF v3 PAPER generation. Existing operator holds remain in effect.
+2. Deliver the reviewed image through Kargo and Argo. The predecessor mandate is unmounted. Verify clear OBSERVE, exact
+   reconciliation, the compiled `bayn.jev.protocol.v44` identity, current IEX inputs, and the existing JEV inference binding.
+3. Rebind the [PAPER mandate](../../argocd/applications/bayn/README.md#research-mandate-rotation) to the verified OBSERVE
+   build, unchanged sandbox account, and its existing account-bound risk policy hash. Deliver the sealed request through
+   the normal release path. Verify effective PAPER and record an actual native inference outcome and any strategy-generated
+   submission, broker receipt, protection, and reconciliation during the first eligible session.
