@@ -203,8 +203,10 @@ spec:
             - name: HINDSIGHT_API_TENANT_API_KEY
               valueFrom:
                 secretKeyRef: {name: agents-hindsight-auth, key: api-key}
-            # Give interactive recall queries their own SplitEmbeddings semaphore separate from
-            # passage retain/workers; base URL cuts over to Saigak :11436 once saigak is synced.
+            # Route interactive recall query embeddings to Saigak's isolated interactive lane while
+            # background retention and workers stay on the background lane (11434).
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_BASE_URL
+              value: http://saigak.saigak.svc.cluster.local:11436/v1
             - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_CONCURRENT_REQUESTS
               value: "4"
             - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_RETRIES

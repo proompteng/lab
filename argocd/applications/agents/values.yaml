@@ -1,8 +1,8 @@
 replicaCount: 1
 image:
   repository: registry.ide-newton.ts.net/lab/agents-controller
-  tag: kargo-sha-92237081ae892656fb5b21cfd5639a186bda7c46-run-49194707044
-  digest: sha256:704b846f2c4b67de5671fcf5b7e9b8d7510a0dd8f1a9483a2c17e25932c37d27
+  tag: kargo-sha-fed36089cb6febcd24b12f2f15867cb760ef0533-run-49198964359
+  digest: sha256:f81a623b838c71accd1f8f38652240d9092c219f2b985d23629767dfeb40f871
   pullPolicy: IfNotPresent
 imagePolicy:
   requireDigest: true
@@ -14,8 +14,8 @@ tolerations:
 controlPlane:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-control-plane
-    tag: kargo-sha-92237081ae892656fb5b21cfd5639a186bda7c46-run-49194707044
-    digest: sha256:6259defb42718355a1c9ad8570902bdbf8c091a11f5b6f6739bc4d74c2efcd50
+    tag: kargo-sha-fed36089cb6febcd24b12f2f15867cb760ef0533-run-49198964359
+    digest: sha256:6736dc100d1e5c95f8233a233975410a2a3785c411a432788a2238c14c1cf582
   env:
     vars:
       AGENTS_DB_POOL_MAX: "16"
@@ -24,18 +24,18 @@ controlPlane:
       AGENTS_CONTROL_PLANE_CACHE_ALLOW_STALE: "false"
       AGENTS_CONTROL_PLANE_CACHE_RESYNC_SECONDS: "60"
       AGENTS_CONTROL_PLANE_CACHE_MAX_PENDING_WRITES: "5000"
-      AGENTS_SOURCE_HEAD_SHA: 92237081ae892656fb5b21cfd5639a186bda7c46
-      AGENTS_GITOPS_REVISION: 92237081ae892656fb5b21cfd5639a186bda7c46
-      AGENTS_SOURCE_CI_RUN_ID: "49194707044"
+      AGENTS_SOURCE_HEAD_SHA: fed36089cb6febcd24b12f2f15867cb760ef0533
+      AGENTS_GITOPS_REVISION: fed36089cb6febcd24b12f2f15867cb760ef0533
+      AGENTS_SOURCE_CI_RUN_ID: "49198964359"
       AGENTS_SOURCE_CI_CONCLUSION: success
-      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:6259defb42718355a1c9ad8570902bdbf8c091a11f5b6f6739bc4d74c2efcd50
-      AGENTS_SERVING_BUILD_COMMIT: 92237081ae892656fb5b21cfd5639a186bda7c46
-      AGENTS_SERVING_IMAGE_DIGEST: sha256:6259defb42718355a1c9ad8570902bdbf8c091a11f5b6f6739bc4d74c2efcd50
+      AGENTS_MANIFEST_IMAGE_DIGEST: sha256:6736dc100d1e5c95f8233a233975410a2a3785c411a432788a2238c14c1cf582
+      AGENTS_SERVING_BUILD_COMMIT: fed36089cb6febcd24b12f2f15867cb760ef0533
+      AGENTS_SERVING_IMAGE_DIGEST: sha256:6736dc100d1e5c95f8233a233975410a2a3785c411a432788a2238c14c1cf582
 runner:
   image:
     repository: registry.ide-newton.ts.net/lab/agents-codex-runner
-    tag: kargo-sha-92237081ae892656fb5b21cfd5639a186bda7c46-run-49194707044
-    digest: sha256:3ef32b8f245dd40714d2137601467ee3a4e6beae1e704b6cd8e510da371d7ff5
+    tag: kargo-sha-fed36089cb6febcd24b12f2f15867cb760ef0533-run-49198964359
+    digest: sha256:5b5589988d0bd7e0ee7090f5428712fc1cf2bc6b52f5d6cd7ea2b4fddc6b5d11
 autoOntologyMcpGateway:
   enabled: true
 mcpAdditionalRunnerBindings:
@@ -202,8 +202,8 @@ agentsShell:
   enabled: true
   image:
     repository: registry.ide-newton.ts.net/lab/agents-shell
-    tag: kargo-sha-92237081ae892656fb5b21cfd5639a186bda7c46-run-49194707044
-    digest: sha256:13c23f9b7d8641a28049c3171874070d86aa9a7f9e475a4b6e2b5084a7442e63
+    tag: kargo-sha-fed36089cb6febcd24b12f2f15867cb760ef0533-run-49198964359
+    digest: sha256:20f87173c0e06b4257e684b79364acdec770c3aa742e6c5b3086a87fa73c1268
     pullPolicy: IfNotPresent
   env:
     vars:
@@ -360,8 +360,8 @@ controllers:
   replicaCount: 2
   image:
     repository: registry.ide-newton.ts.net/lab/agents-controller
-    tag: kargo-sha-92237081ae892656fb5b21cfd5639a186bda7c46-run-49194707044
-    digest: sha256:704b846f2c4b67de5671fcf5b7e9b8d7510a0dd8f1a9483a2c17e25932c37d27
+    tag: kargo-sha-fed36089cb6febcd24b12f2f15867cb760ef0533-run-49198964359
+    digest: sha256:f81a623b838c71accd1f8f38652240d9092c219f2b985d23629767dfeb40f871
   autoscaling:
     enabled: false
   resources:
@@ -565,6 +565,7 @@ env:
     AGENTS_HINDSIGHT_BANK: agents
     AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS: "4000"
     OPENAI_EMBEDDING_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
+    OPENAI_EMBEDDING_INTERACTIVE_API_BASE_URL: http://saigak.saigak.svc.cluster.local:11436/v1
     OPENAI_EMBEDDING_MODEL: qwen3-embedding-saigak:8b
     OPENAI_EMBEDDING_DIMENSION: "4096"
     OPENAI_EMBEDDING_TIMEOUT_MS: "120000"
