@@ -614,14 +614,16 @@ integrationTest(
         activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' }),
       ).rejects.toThrow('Atlas embedding coverage mismatch')
       expect(corrupted).toBe(true)
-      const [failed] = await database`SELECT metadata->>'indexStatus' AS status FROM atlas.repositories WHERE name = ${repository};`
+      const [failed] =
+        await database`SELECT metadata->>'indexStatus' AS status FROM atlas.repositories WHERE name = ${repository};`
       expect(failed.status).toBe('failed')
     } finally {
       beforeEmbeddingResponse = null
     }
     const repaired = await activities.reconcileAtlasRepository({ repoRoot: checkout, repository, ref: 'main' })
     expect(repaired).toMatchObject({ commit, changedFiles: 1, chunks: repaired.embeddings })
-    const [ready] = await database`SELECT metadata->>'indexStatus' AS status FROM atlas.repositories WHERE name = ${repository};`
+    const [ready] =
+      await database`SELECT metadata->>'indexStatus' AS status FROM atlas.repositories WHERE name = ${repository};`
     expect(ready.status).toBe('ready')
   },
   120_000,
