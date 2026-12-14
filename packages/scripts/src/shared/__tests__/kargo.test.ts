@@ -454,20 +454,6 @@ const expected = {
       'argocd/bootstrap/jangar',
     ],
   },
-  symphony: {
-    creationCriteria: 'single',
-    images: [imageRepo('symphony')],
-    apps: ['symphony', 'symphony-jangar'],
-    includePaths: [
-      'services/symphony',
-      'patches/effect@4.1.4.patch',
-      'nix/images/symphony.nix',
-      'nix/images/openai-codex-cli.nix',
-      'argocd/applications/symphony',
-      'argocd/applications/symphony-jangar',
-      'argocd/applications/symphony-base',
-    ],
-  },
   torghut: {
     creationCriteria: 'image-revision',
     images: [
@@ -1024,7 +1010,7 @@ describe('Kargo direct-push GitOps contract', () => {
       })
       expect(push?.config?.force).toBeUndefined()
 
-      if (['jangar', 'symphony', 'torghut'].includes(stageName)) {
+      if (['jangar', 'torghut'].includes(stageName)) {
         const commit = steps.find((step) => step.uses === 'git-commit')
         expect(commit?.config?.message).toContain(
           contract.creationCriteria === 'image-revision'

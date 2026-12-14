@@ -202,7 +202,7 @@ test('trajectory dashboard queries distinguish healthy, failed, and absent obser
 test('Colab metrics reach Mimir via the scoped cluster Alloy scrape', () => {
   const alloy = readFileSync(new URL('cluster-metrics-alloy-config.river', observabilityDirectory), 'utf8')
   const scrape = alloy.match(/discovery.kubernetes "agents" \{[\s\S]*?prometheus.scrape "agents" \{[\s\S]*?\n\}/)?.[0]
-  expect(scrape).toContain('agents-colab-mcp-gateway)')
+  expect(scrape).toMatch(/[,(]agents-colab-mcp-gateway[,)]/)
   expect(scrape).toContain('gateway);http')
   expect(scrape).toContain('metrics_path    = "/metrics"')
   expect(scrape).toContain('prometheus.relabel.agents_metrics.receiver')
@@ -236,7 +236,6 @@ test.each([
   ['flannel-cbr0-ipam-alerts.yaml', ['flannel-cbr0-ipam.rules']],
   ['platform-alerts.yaml', ['ofz-relay-platform.rules', 'tengri-production.rules']],
   ['restate-alerts.yaml', ['restate-control-plane.rules']],
-  ['symphony-fleet-alerts.yaml', ['symphony-fleet.rules']],
 ] as const)(
   '%s fires, clears, and detects missing observations',
   (fixture, groupNames) => {

@@ -18,6 +18,7 @@ import {
   runnerArtifactUploadPath,
   runnerArtifactUploadResponseSchema,
 } from '../runner-artifacts'
+import { STEERING_ATTEMPT_GENERATION_HEADER, STEERING_WORKSPACE_UID_HEADER } from '../steering/schema'
 import type { AgentProviderOutputArtifact } from './spec'
 
 const RUNNER_UPLOAD_TIMEOUT_MS = 30_000
@@ -32,6 +33,8 @@ type RunnerArtifactTransportConfig = {
   runName: string
   namespace: string
   runUid: string
+  workspaceUid?: string
+  attemptGeneration?: string
 }
 
 const resolveRunnerArtifactTransportConfig = (
@@ -43,7 +46,9 @@ const resolveRunnerArtifactTransportConfig = (
   const namespace = normalizeNonEmpty(env.AGENT_RUN_NAMESPACE)
   const runUid = normalizeNonEmpty(env.AGENT_RUN_UID)
   if (!baseUrl || !tokenPath || !runName || !namespace || !runUid) return null
-  return { baseUrl, tokenPath, runName, namespace, runUid }
+  const workspaceUid = normalizeNonEmpty(env.AGENTS_DURABLE_WORKSPACE_UID) ?? undefined
+  const attemptGeneration = normalizeNonEmpty(env.AGENTS_DURABLE_ATTEMPT_GENERATION) ?? undefined
+  return { baseUrl, tokenPath, runName, namespace, runUid, workspaceUid, attemptGeneration }
 }
 
 const readBoundedHandle = async (
@@ -177,6 +182,8 @@ const uploadViaRunnerTransport = async (
           authorization: `Bearer ${token}`,
           'content-type': 'application/octet-stream',
           'x-agent-run-uid': transport.runUid,
+          ...(transport.workspaceUid ? { [STEERING_WORKSPACE_UID_HEADER]: transport.workspaceUid } : {}),
+          ...(transport.attemptGeneration ? { [STEERING_ATTEMPT_GENERATION_HEADER]: transport.attemptGeneration } : {}),
           [RUNNER_ARTIFACT_SHA256_HEADER]: sha256,
         },
         body,

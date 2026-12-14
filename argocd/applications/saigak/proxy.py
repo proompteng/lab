@@ -192,7 +192,9 @@ def ready():
             body = json.dumps(
                 {
                     "model": embedding_model,
-                    "input": ["saigak readiness gpu residency check"],
+                    # This token reproduces Qwen3 FP16 overflow while a greeting
+                    # can return a healthy vector from the same loaded runner.
+                    "input": ["import"],
                     "dimensions": embedding_dimension,
                 }
             ).encode()
