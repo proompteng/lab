@@ -966,17 +966,17 @@ export async function resolveCodexApproval(
 
 export async function getAppPublications(
   identity: PlatformIdentity,
-  { agentId, preview }: Extract<TengriAction, { action: 'get-app-publications' }>,
+  { agentId, preview, saved }: Extract<TengriAction, { action: 'get-app-publications' }>,
   signal: AbortSignal,
 ): Promise<AppPublications> {
   const result = await unary<AppPublications>(
     'getAppPublications',
-    { agentId, ...preview },
+    { agentId, ...preview, saved },
     identity,
     TENGRI_UNARY_TIMEOUT_MS,
     signal,
   )
-  return { prepared: result.prepared ?? null, published: result.published ?? [] }
+  return { prepared: result.prepared ?? null, published: result.published ?? [], saved: result.saved ?? undefined }
 }
 
 export async function publishApp(
