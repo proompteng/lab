@@ -226,11 +226,24 @@ export const tengriActionSchema = z.discriminatedUnion('action', [
       'deny',
     ]),
   }),
-  z.strictObject({
-    action: z.literal('get-app-publications'),
-    agentId,
-    preview: z.strictObject({ registrationId: codexId, port: previewPort }).optional(),
-  }),
+  z
+    .strictObject({
+      action: z.literal('get-app-publications'),
+      agentId,
+      preview: z.strictObject({ registrationId: codexId, port: previewPort }).optional(),
+      saved: z
+        .strictObject({
+          cursor: z.union([
+            z.literal(''),
+            z
+              .string()
+              .regex(/^[0-9a-f]{64}-[1-9][0-9]{3,4}$/)
+              .refine((id) => appPreviewPort(Number(id.slice(65)))),
+          ]),
+        })
+        .optional(),
+    })
+    .refine(({ preview, saved }) => !(preview && saved), 'Choose a preview or a page of saved apps.'),
   z.strictObject({
     action: z.literal('publish-app'),
     agentId,
