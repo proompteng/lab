@@ -2613,4 +2613,98 @@ describe('agents controller job-runtime module', () => {
       expect(volumes.find((volume) => volume.name === workspaceMount?.name)?.emptyDir).toEqual({ sizeLimit: '16Gi' })
     },
   )
+
+  it('passes durableAttempt.attemptGeneration to Ofz LAUNCH_RECHECK on standalone durable Attempt 2 recovery', async () => {
+    vi.stubEnv('AGENTS_RESTATE_INGRESS_URL', 'http://restate.restate.svc:8080')
+    const runUid = '11111111-1111-4111-8111-111111111111'
+    const expectedClaim = `agentrun-ws-${runUid.slice(0, 16)}`
+    let existingPvc: Record<string, unknown> | null = null
+    let existingJob: Record<string, unknown> | null = null
+    const kube = {
+      get: vi.fn(async (kind: string, name: string) => {
+        if (kind === 'persistentvolumeclaims' && name === expectedClaim)
+          return existingPvc ? structuredClone(existingPvc) : null
+        if (kind === 'job' && name === 'agy-a2-run-job-a2') return existingJob ? structuredClone(existingJob) : null
+        return null
+      }),
+      apply: vi.fn(async (resource: Record<string, unknown>) => resource),
+      createManifest: vi.fn(async (manifestText: string) => {
+        const parsed = JSON.parse(manifestText) as Record<string, unknown>
+        if (parsed.kind === 'PersistentVolumeClaim') {
+          existingPvc = {
+            ...parsed,
+            metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'pvc-a2-uid' },
+            spec: { ...(parsed.spec as Record<string, unknown>), storageClassName: 'rook-ceph-block' },
+            status: { phase: 'Bound' },
+          }
+          return structuredClone(existingPvc)
+        }
+        existingJob = {
+          ...parsed,
+          metadata: { ...(parsed.metadata as Record<string, unknown>), uid: 'job-a2-uid' },
+        }
+        return structuredClone(existingJob)
+      }),
+    }
+    const authorize = vi.fn(async () => ({
+      allowed: true,
+      auditReceiptId: 'audit-rec-a2',
+      revision: '1',
+      recoveryGeneration: 0,
+      grantId: 'grant-a2',
+      leaseId: 'lease-a2',
+      issuerHumanId: 'oidc:greg',
+      expiresAtUnixMs: Date.now() + 600_000,
+      reason: 'ok',
+    }))
+    await submitJobRun(
+      kube as never,
+      {
+        metadata: { name: 'agy-a2-run', namespace: 'agents', uid: '11111111-1111-4111-8111-111111111111' },
+        spec: {
+          agentRef: { name: 'agy-ultra' },
+          runtime: { type: 'job', config: { execution: 'restate' } },
+          parameters: { prompt: 'Recover step 2' },
+        },
+      },
+      { metadata: { name: 'agy-ultra', namespace: 'agents' }, spec: { providerRef: { name: 'agy-ultra' } } },
+      {
+        metadata: { name: 'agy-ultra', namespace: 'agents' },
+        spec: {
+          binary: '/usr/local/bin/agent-runner',
+          adapter: { type: 'agy-cli', agy: { model: 'gemini-4-neon', adcAuth: false } },
+          authorization: { mode: 'ofz', resourceId: 'agents/agy-ultra', account: 'personal-google-ai' },
+        },
+      },
+      { summary: 'Recover step 2' },
+      null,
+      'agents',
+      'registry.example/runner:latest',
+      'job',
+      {
+        specHash: 'a'.repeat(64),
+        providerAuthorizer: { authorize, revoke: vi.fn() },
+        durableAttempt: {
+          attemptGeneration: 2,
+          operationId: 'op-step-2',
+          inputDigest: 'a'.repeat(64),
+          restateInvocationId: 'inv_a2_test',
+          resumeCheckpoint: {
+            checkpointId: 'cp-1',
+            resultRef: 'agentruns/agents/agy-a2-run/11111111-1111-4111-8111-111111111111/cp-1.json',
+            resultDigest: 'b'.repeat(64),
+          },
+        },
+      },
+    )
+
+    expect(authorize).toHaveBeenCalledTimes(1)
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'launch',
+        attempt: 2,
+        runName: 'agy-a2-run',
+      }),
+    )
+  })
 })

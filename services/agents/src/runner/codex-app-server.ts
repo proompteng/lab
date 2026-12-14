@@ -1848,6 +1848,7 @@ const runCodexAppServerAdapterEffect = ({
               nativeState,
               resultBodyVerified,
               canReadAuthoritativeTurnResult: Boolean(state.client?.getTurnItems),
+              inProcessPendingDirectiveIds: pending.directives.map((directive) => directive.id),
             })
 
             if (decision.action === 'refuse') {
@@ -2057,12 +2058,21 @@ const runCodexAppServerAdapterEffect = ({
               : nextStatus === 'completed'
                 ? 'idle'
                 : nextStatus === 'interrupted'
-                  ? 'cancelled'
+                  ? steering && !options.abortSignal?.aborted
+                    ? 'idle'
+                    : 'cancelled'
                   : 'failed'
             await saveRecoveryCheckpoint(
               nextCheckpointStatus,
               hasUnfinishedTool ? { refusalReason: 'unresolved_tool_calls' } : undefined,
             )
+            if (hasUnfinishedTool) {
+              steering?.seal()
+              throw new DurableSessionRecoveryError(
+                'unresolved_tool_calls',
+                'Codex app-server turn ended with unresolved tool call(s) requiring reconciliation',
+              )
+            }
           }
         })
       }
@@ -2078,6 +2088,14 @@ const runCodexAppServerAdapterEffect = ({
 
     const terminalError = terminalErrorForTurn(state.finalTurn, state.threadId, state.turnId)
     if (terminalError) {
+      if (recovery && terminalError instanceof CodexRunnerCancellationError) {
+        yield* runRecoveryEffect(async () => {
+          const currentStatus = checkpointState?.status
+          if (currentStatus && currentStatus !== 'cancelled' && currentStatus !== 'needs_reconciliation') {
+            await saveRecoveryCheckpoint('cancelled')
+          }
+        })
+      }
       yield* Effect.fail(terminalError)
     }
 
