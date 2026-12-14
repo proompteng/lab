@@ -13,9 +13,9 @@
     <meta charset="utf-8">
     <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title><#if hasClientName && isSignInPage>${appDisplayName} · proompteng<#elseif pageId == "login-oauth2-device-verify-user-code">${msg("oauth2DeviceVerificationTitle")} · proompteng<#elseif pageId == "login-oauth-grant">${msg("oauthGrantTitle", appDisplayName)} · proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
+    <title><#if hasClientName && isSignInPage>${appDisplayName} · proompteng<#elseif pageId == "login-oauth2-device-verify-user-code">${msg("oauth2DeviceVerificationTitle")} · proompteng<#elseif pageId == "login-oauth-grant">${msg("oauthGrantTitle", appDisplayName)} · proompteng<#elseif pageId == "logout-confirm">${msg("logoutConfirmTitle")} · proompteng<#elseif pageId == "login-config-totp">${msg("loginTotpTitle")} · proompteng<#elseif pageId == "login-recovery-authn-code-config">${msg("recovery-code-config-header")} · proompteng<#elseif pageId == "login-update-password">${msg("updatePasswordTitle")} · proompteng<#elseif pageId == "error">${msg("errorTitle")} · proompteng<#else>${msg("proomptengPageTitle")}</#if></title>
     <meta name="color-scheme" content="dark" />
-    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg?v=20261214a" />
+    <link rel="icon" type="image/svg+xml" href="${url.resourcesPath}/img/proompteng-mark.svg?v=20261214b" />
     <link rel="preload" href="${url.resourcesPath}/fonts/GeistSans.woff2" as="font" type="font/woff2" crossorigin />
     <#if themeResources?? && themeResources.stylesCommon?has_content>
         <@themeResourceTags.renderStyles themeResources.stylesCommon url.resourcesCommonPath />
@@ -26,7 +26,7 @@
     </#if>
     <#if properties.styles?has_content>
         <#list properties.styles?split(' ') as style>
-            <link href="${url.resourcesPath}/${style}?v=20261214a" rel="stylesheet" />
+            <link href="${url.resourcesPath}/${style}?v=20261214b" rel="stylesheet" />
         </#list>
     <#elseif themeResources?? && themeResources.styles?has_content>
         <@themeResourceTags.renderStyles themeResources.styles url.resourcesPath />
@@ -95,7 +95,7 @@
     <main class="pt-shell">
         <section class="pt-card" aria-labelledby="kc-page-title">
             <div class="pt-brand">
-                <img src="${url.resourcesPath}/img/proompteng-mark.svg?v=20261214a" width="24" height="24" alt="" />
+                <img src="${url.resourcesPath}/img/proompteng-mark.svg?v=20261214b" width="24" height="24" alt="" />
                 <span>proompteng</span>
             </div>
 
@@ -113,6 +113,22 @@
                     <p class="pt-subtitle">${msg("oauth2DeviceVerificationSubtitle")}</p>
                 <#elseif pageId == "login-oauth-grant">
                     <p class="pt-subtitle">${msg("oauthGrantSubtitle")}</p>
+                <#elseif pageId == "logout-confirm">
+                    <p class="pt-subtitle">${msg("logoutConfirmHeader")}</p>
+                <#elseif pageId == "login-reset-password">
+                    <p class="pt-subtitle">${msg("proomptengResetPasswordSubtitle")}</p>
+                <#elseif pageId == "login-update-password">
+                    <p class="pt-subtitle">${msg("proomptengUpdatePasswordSubtitle")}</p>
+                <#elseif pageId == "login-otp">
+                    <p class="pt-subtitle">${msg("proomptengOtpSubtitle")}</p>
+                <#elseif pageId == "login-config-totp">
+                    <p class="pt-subtitle">${msg("proomptengTotpSubtitle")}</p>
+                <#elseif pageId == "login-recovery-authn-code-config">
+                    <p class="pt-subtitle">${msg("proomptengRecoveryConfigSubtitle")}</p>
+                <#elseif pageId == "login-recovery-authn-code-input">
+                    <p class="pt-subtitle">${msg("proomptengRecoveryInputSubtitle")}</p>
+                <#elseif pageId == "select-authenticator">
+                    <p class="pt-subtitle">${msg("proomptengSelectAuthSubtitle")}</p>
                 <#elseif hasClientName && isSignInPage>
                     <p class="pt-subtitle">${msg("proomptengContinueTo", appDisplayName)}</p>
                 </#if>
