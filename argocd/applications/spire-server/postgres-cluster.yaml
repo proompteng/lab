@@ -46,7 +46,36 @@ spec:
       ssl_min_protocol_version: TLSv1.3
       log_parameter_max_length: "0"
       log_parameter_max_length_on_error: "0"
+      oauth_validator_libraries: pg_oidc_validator
+      pg_oidc_validator.authn_field: email
+    extensions:
+      - name: pg-oidc-validator
+        image:
+          reference: registry.ide-newton.ts.net/lab/pg-oidc-validator:1.1.0-pg18.7-trixie@sha256:f7f405ed0e93c647480241956ad44f5aab77c2d596b6867ae1355690b99a8883
+    pg_hba:
+      - hostssl all greg 0.0.0.0/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostssl all greg ::/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostnossl all greg all reject
+    pg_ident:
+      - keycloak greg@proompteng.ai greg
   backup:
     volumeSnapshot:
       className: rook-ceph-block
       snapshotOwnerReference: backup
+  managed:
+    roles:
+      - name: greg
+        ensure: present
+        login: true
+        inherit: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        disablePassword: true
+        comment: Interactive OIDC operator access via Keycloak platform realm
+        inRoles:
+          - spire
+          - pg_read_all_data
+          - pg_read_all_stats
