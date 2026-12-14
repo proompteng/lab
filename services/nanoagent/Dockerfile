@@ -27,7 +27,7 @@ COPY *.go ./
 COPY internal ./internal
 COPY vscode-extension ./vscode-extension
 COPY test-guest-admin.sh /out/test-guest-admin.sh
-COPY browser-client.html browser-client.js ./
+COPY browser-client.html browser-client.js preview-inspect.cjs reply-guide.md ./
 COPY developer-profile.sh ./
 RUN --mount=type=tmpfs,target=/tmp go test ./... && \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
@@ -150,12 +150,15 @@ COPY --chmod=0555 bootstrap-browser.sh /usr/local/bin/bootstrap-browser
 COPY --chmod=0555 bootstrap-browser-runtime.sh /usr/local/bin/bootstrap-browser-runtime
 COPY --chmod=0555 launch-browser.sh /usr/local/bin/launch-browser
 COPY --chmod=0555 browser-xkbcomp.sh /usr/bin/xkbcomp
-RUN set -eux; \
+RUN --mount=type=bind,from=bun-runtime,source=/usr/local/bin/bun,target=/tmp/bun,ro set -eux; \
     curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 \
       https://registry.npmjs.org/@novnc/novnc/-/novnc-1.7.0.tgz --output /tmp/novnc.tgz; \
     printf '32689f18d6abe96bc6530828a6bd0b9ae33bda07c083a6575ed255b5a8f2e903  /tmp/novnc.tgz\n' | sha256sum --check --status -; \
     mkdir -p /usr/share/nanoagent/novnc; \
     tar -xzf /tmp/novnc.tgz --strip-components=1 --no-same-owner --no-same-permissions -C /usr/share/nanoagent/novnc; \
+    /tmp/bun build /usr/share/nanoagent/novnc/core/rfb.js --target=browser --format=esm --outfile=/tmp/rfb.js; \
+    mv /usr/share/nanoagent/novnc/core/rfb.js /usr/share/nanoagent/novnc/core/rfb.source.js; \
+    mv /tmp/rfb.js /usr/share/nanoagent/novnc/core/rfb.js; \
     chmod -R a+rX /usr/share/nanoagent/novnc; \
     rm /tmp/novnc.tgz
 COPY --chmod=0555 bootstrap-codex.sh /usr/local/bin/bootstrap-codex
@@ -397,6 +400,10 @@ RUN --network=none bootstrap-browser-runtime "$BROWSER_RUNTIME_ARCHIVE" && \
     test -s "$HOME/.tengri/browser/runtime-path"
 RUN bootstrap-toolchain --install-only && bootstrap-browser --install-only && \
     launch-browser --validate-install > /tmp/browser-version
+RUN --network=none set -eu; \
+    previous="$(stat -c '%i' "$CHROMIUM_BINARY")"; \
+    bootstrap-browser --install-only; \
+    test "$(stat -c '%i' "$CHROMIUM_BINARY")" = "$previous"
 
 FROM runtime-with-toolchain AS toolchain-smoke
 

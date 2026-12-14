@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -171,6 +172,102 @@ class RestateBrokerPublisherTest {
         client.close()
       }
     }
+
+  @Test
+  fun `revision skew reports the cursor mismatch and notify conflict without logging untrusted input`() =
+    runBlocking {
+      val otherRevision = "a".repeat(40)
+      var requests = 0
+      val client =
+        HttpClient(
+          MockEngine { request ->
+            requests += 1
+            when (request.url.encodedPath.substringAfterLast('/')) {
+              "cursor" ->
+                respond(
+                  """{"cursor":null,"caughtUp":true,"fillFeeComplete":true,"sourceRevision":"$otherRevision","projectionContract":"$BROKER_ACTIVITY_PROJECTION_CONTRACT"}""",
+                )
+              "notify" -> respond("Authorization: Bearer must-not-log", HttpStatusCode.Conflict)
+              else -> error("unexpected handler")
+            }
+          },
+        )
+      try {
+        val publisher = RestateBrokerPublisher(client, "http://restate:8080", sourceRevision)
+        val cursor = assertFailsWith<BrokerFeedRejection> { publisher.activityCursor(key) }
+        val notify = assertFailsWith<BrokerFeedRejection> { publisher.publish(key, notificationDelivery, notification) }
+        assertEquals(
+          "Verified broker feed session ended stream=activities failure_class=BrokerFeedRejection " +
+            "stage=cursor reason=source_revision_mismatch http_status=200",
+          brokerFeedFailureLog("activities", cursor),
+        )
+        assertEquals(
+          "Verified broker feed session ended stream=trade_updates failure_class=BrokerFeedRejection " +
+            "stage=notify reason=http_rejected http_status=409",
+          brokerFeedFailureLog("trade_updates", notify),
+        )
+        assertEquals(2, requests)
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `notifications require a complete matching receipt`() =
+    runBlocking {
+      val invalidReceipts =
+        listOf(
+          "not JSON: must-not-log" to BrokerFeedReason.INVALID_RECEIPT,
+          receipt.replace(sourceRevision, "a".repeat(40)) to BrokerFeedReason.SOURCE_REVISION_MISMATCH,
+          receipt.replace(BROKER_SOURCE_PROJECTION_CONTRACT, "other") to BrokerFeedReason.PROJECTION_CONTRACT_MISMATCH,
+          receipt.replace(eventId, "9".repeat(64)) to BrokerFeedReason.EVENT_MISMATCH,
+          receipt.replace("true", "false") to BrokerFeedReason.EVENT_MISMATCH,
+        )
+      for ((response, expected) in invalidReceipts) {
+        val client = HttpClient(MockEngine { respond(response) })
+        try {
+          val publisher = RestateBrokerPublisher(client, "http://restate:8080", sourceRevision)
+          val failure = assertFailsWith<BrokerFeedRejection> { publisher.publish(key, notificationDelivery, notification) }
+          assertEquals(expected, failure.reason)
+        } finally {
+          client.close()
+        }
+      }
+    }
+
+  @Test
+  fun `transient activity ingress errors retain the operation and status after retries`() =
+    runBlocking {
+      var requests = 0
+      val client =
+        HttpClient(
+          MockEngine {
+            requests += 1
+            respond("must-not-log", HttpStatusCode.ServiceUnavailable)
+          },
+        )
+      try {
+        val publisher = RestateBrokerPublisher(client, "http://restate:8080", sourceRevision, retryDelaysMs = listOf(0))
+        val failure = assertFailsWith<IOException> { publisher.activityCursor(key) }
+        assertEquals(2, requests)
+        assertEquals(
+          "Verified broker feed session ended stream=activities failure_class=BrokerIngressUnavailable " +
+            "stage=cursor reason=unavailable http_status=503",
+          brokerFeedFailureLog("activities", failure),
+        )
+      } finally {
+        client.close()
+      }
+    }
+
+  @Test
+  fun `exception messages and nested causes are not safe diagnostic fields`() {
+    val failure = IOException("APCA-API-SECRET-KEY: must-not-log\n", IllegalStateException("token=must-not-log"))
+    assertEquals(
+      "Verified broker feed session ended stream=activities failure_class=IOException stage=session",
+      brokerFeedFailureLog("activities", failure),
+    )
+  }
 
   @Test
   fun `rejects an acceptance from the retired identity-only handler`() =

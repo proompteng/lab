@@ -61,6 +61,9 @@ const events = (world: World, fuzz = false): Event[] => {
   const runNonce = world.member.run?.nonce ?? 'stale'
   const result: Event[] = [
     { type: 'assign', seq: '1', ...next },
+    { type: 'retry', ...next },
+    { type: 'markWriteOutcome', runNonce, writeOutcome: 'unknown_outcome' },
+    { type: 'markWriteOutcome', runNonce: 'stale', writeOutcome: 'unknown_outcome' },
     { type: 'kill', cleanupWorkspace: false, at },
     { type: 'kill', cleanupWorkspace: true, at },
     { type: 'poll' },
@@ -146,6 +149,15 @@ const step = (prior: World, event: Event): World => {
   if (member.run && member.run.nonce !== prior.member.run?.nonce) {
     assert.equal(member.attempt, prior.member.attempt + 1)
     assert.equal(prior.writer, undefined, 'reserved a second assignment while a Pod was still active')
+    assert.ok(member.run.operationId, 'every reserved assignment must bind a logical operation ID')
+  }
+  if (event.type === 'retry' && member.run && member.run.nonce !== prior.member.run?.nonce) {
+    assert.equal(prior.member.state, 'stopped', 'retry transitioned from a non-stopped state')
+    assert.equal(
+      member.run.operationId,
+      prior.member.lastOperationId,
+      'retry MUST preserve the prior logical operation ID',
+    )
   }
   if (event.type === 'post' && member.run?.nonce !== prior.member.run?.nonce) {
     assert.equal(member.pendingSteer, undefined, 'the wake post was redundantly steered into its new run')
@@ -161,7 +173,8 @@ const key = ({ member, resource, writer }: World) =>
     member.addressed,
     member.wait?.id,
     member.pendingSteer,
-    member.run && [member.run.activatedThrough, Boolean(member.run.uid), member.run.phase],
+    member.run && [member.run.activatedThrough, Boolean(member.run.uid), member.run.phase, member.run.writeOutcome],
+    Boolean(member.lastOperationId),
     member.workspaceCleanup,
     resource,
     Boolean(writer),

@@ -40,9 +40,7 @@ const run = ({
         ? { implementation: { inline: { source: { provider: inlineProvider } } } }
         : {}),
   },
-  status: {
-    ...(phase ? { phase } : {}),
-  },
+  status: phase ? { phase } : {},
 })
 
 describe('AgentRun list query sort state', () => {

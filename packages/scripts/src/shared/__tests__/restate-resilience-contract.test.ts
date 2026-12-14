@@ -86,7 +86,7 @@ test.each([
   expect(matchesPaths(path, workflow.on.push.paths)).toBe(affected)
 })
 
-test('Restate 1.8.1 preserves retained HA state while Kargo owns runtime image selection', () => {
+test('Restate 1.8.1-hotfix.3 preserves retained HA state while Kargo owns runtime image selection', () => {
   const statefulSet = YAML.parse(readRepoFile('argocd/applications/restate/statefulset.yaml')) as Record<string, any>
   const env = new Map(
     statefulSet.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [
@@ -102,8 +102,8 @@ test('Restate 1.8.1 preserves retained HA state while Kargo owns runtime image s
     {
       name: 'restate-runtime',
       newName: 'docker.restate.dev/restatedev/restate',
-      newTag: '1.8.1',
-      digest: 'sha256:cd5ee1abb1b3f91e813e327a024779280938aaff991ccdc5b241a3a3a4bddce1',
+      newTag: '1.8.1-hotfix.3',
+      digest: 'sha256:a08ba07bd867dff3b2b399ccb0575ce8c8c0ca32e47e17c1f023533c8a9a7b69',
     },
   ])
   expect(env.get('RESTATE_METADATA_SERVER__RAFT_ELECTION_TICK')).toBe('450')
@@ -282,17 +282,56 @@ test('Restate recovery proof opens all snapshots offline without exposing OBC cr
   expect(kustomization).toContain('- snapshot-restore-drill-cronjob.yaml')
 })
 
-test('Restate recovery proof never accepts success markers from a failed doctor command', () => {
+const largeRestorePadding = 'partition checkpoint verified 0123456789abcdef\n'.repeat(1600)
+
+test.each([
+  {
+    name: 'failed doctor with positive markers retries until status zero',
+    responses: [
+      { status: 17, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+      { status: 0, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+    ],
+  },
+  {
+    name: 'missing markers retry until both markers appear',
+    responses: [
+      { status: 0, output: 'Found 24 partition(s): 0-23\n' },
+      { status: 0, output: 'INVOCATION_ROWS\n' },
+      { status: 0, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+    ],
+  },
+  {
+    name: 'large multi-line output after partitions marker succeeds without pipefail retry',
+    responses: [
+      { status: 17, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+      { status: 0, output: `Found 24 partition(s): 0-23\nINVOCATION_ROWS\n${largeRestorePadding}` },
+    ],
+  },
+  {
+    name: 'large multi-line output after invocation_rows marker succeeds without pipefail retry',
+    responses: [
+      { status: 17, output: 'Found 24 partition(s): 0-23\nINVOCATION_ROWS\n' },
+      { status: 0, output: `INVOCATION_ROWS\n${largeRestorePadding}Found 24 partition(s): 0-23\n` },
+    ],
+  },
+])('Restate recovery proof enforces doctor status and markers without pipefail retries: $name', ({ responses }) => {
   const configMap = YAML.parse(readRepoFile('argocd/applications/restate/resilience-scripts-configmap.yaml')) as {
     data: Record<string, string>
   }
   const script = configMap.data['snapshot-restore.sh']
+  expect(script).toContain('/tmp/restate-snapshot-restore')
   const tempDir = mkdtempSync('/tmp/restate-restore-status-')
+  const isolatedScript = script.replaceAll('/tmp/restate-snapshot-restore', `${tempDir}/cache`)
   const doctor = `${tempDir}/restate-doctor`
   const sleep = `${tempDir}/sleep`
   const attempts = `${tempDir}/attempts`
 
   try {
+    expect(isolatedScript).not.toContain('/tmp/restate-snapshot-restore')
+    responses.forEach((response, index) => {
+      writeFileSync(`${tempDir}/out-${index + 1}`, response.output)
+      writeFileSync(`${tempDir}/rc-${index + 1}`, `${response.status}\n`)
+    })
     writeFileSync(
       doctor,
       `#!/bin/sh
@@ -300,25 +339,36 @@ set -eu
 n=$(cat "${attempts}" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" >"${attempts}"
+if [ -f "${tempDir}/out-$n" ]; then
+  cat "${tempDir}/out-$n"
+  exit "$(cat "${tempDir}/rc-$n")"
+fi
 echo 'Found 24 partition(s): 0-23'
 echo 'INVOCATION_ROWS'
-[ "$n" -gt 1 ] || exit 17
 `,
     )
     writeFileSync(sleep, '#!/bin/sh\nexit 0\n')
     chmodSync(doctor, 0o755)
     chmodSync(sleep, 0o755)
 
-    const result = Bun.spawnSync(['/bin/bash', '-ceu', script], {
-      env: { ...process.env, AWS_REGION: 'us-east-1', PATH: `${tempDir}:${process.env.PATH ?? ''}` },
+    const result = Bun.spawnSync(['/bin/bash', '-ceu', isolatedScript], {
+      env: {
+        ...process.env,
+        AWS_REGION: 'us-east-1',
+        TMPDIR: tempDir,
+        PATH: `${tempDir}:${process.env.PATH ?? ''}`,
+      },
       stdout: 'pipe',
       stderr: 'pipe',
     })
 
+    const retryMatches =
+      result.stderr.toString().match(/Snapshot repository is not complete yet; retrying isolated restore proof/g) ?? []
     expect(result.exitCode).toBe(0)
-    expect(readFileSync(attempts, 'utf8').trim()).toBe('2')
-    expect(result.stderr.toString()).toContain(
-      'Snapshot repository is not complete yet; retrying isolated restore proof',
+    expect(readFileSync(attempts, 'utf8').trim()).toBe(String(responses.length))
+    expect(retryMatches).toHaveLength(responses.length - 1)
+    expect(result.stdout.toString()).toContain(
+      'All 24 latest Restate partition snapshots opened in an isolated read-only store',
     )
   } finally {
     rmSync(tempDir, { recursive: true, force: true })

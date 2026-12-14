@@ -2,11 +2,11 @@ import { Effect, FileSystem, Schema } from 'effect'
 
 import { canonicalHashV1Result } from '../hash'
 import { JevPurpose } from '../jev/portfolio'
-import { defaultJevProtocolDocument } from '../jev/protocol'
 import { observedQuoteAt } from '../market-data/streaming/projection'
 import { Sha256Schema, SourceRevisionSchema, StrictNonEmptyStringSchema, strictParseOptions } from '../schemas'
 import {
   capitalAblationDefinition,
+  capitalPopulationProtocol,
   capitalEvents,
   capitalNetDifference,
   CapitalArm,
@@ -83,16 +83,17 @@ export const runCapitalStudy = (raw: unknown) =>
         return { dataset, receipt, matched, source, opportunities, manifest: dataset.matched.study.source }
       }),
     )
-    const { contexts, startMs, endMs, protocolHash } = yield* replayCapitalSources(input.capital, datasets)
+    const { contexts, startMs, endMs, protocolHash, protocol } = yield* replayCapitalSources(input.capital, datasets)
     const evidenceComplete = datasets.every((dataset) => dataset.matched.summary.completion === 'COMPLETE')
+    const definition = capitalAblationDefinition(protocol)
     const report = {
       schemaVersion: 'bayn.capital-study.v1',
       classification: 'DEVELOPMENT_SCENARIO',
-      definition: capitalAblationDefinition,
-      definitionHash: yield* Effect.fromResult(canonicalHashV1Result(capitalAblationDefinition)),
+      definition,
+      definitionHash: yield* Effect.fromResult(canonicalHashV1Result(definition)),
       protocolHash,
-      protocolVersion: defaultJevProtocolDocument.schemaVersion,
-      inputDefinition: defaultJevProtocolDocument.inputDefinition,
+      protocolVersion: protocol.schemaVersion,
+      inputDefinition: protocol.inputDefinition,
       registeredSourceRevisions: datasets.map((context) => context.dataset.registration.sourceRevision),
       evaluatorSourceRevision: input.evaluatorSourceRevision,
       inputHash: yield* Effect.fromResult(canonicalHashV1Result(input)),
@@ -207,5 +208,5 @@ export const replayCapitalSources = (
       }
     }
     for (const dataset of datasets) yield* dataset.source.finish
-    return { contexts, startMs, endMs, protocolHash }
+    return { contexts, startMs, endMs, protocolHash, protocol: capitalPopulationProtocol(opportunities) }
   })

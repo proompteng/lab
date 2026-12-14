@@ -12,8 +12,6 @@ import {
 } from '../intraday-replay/inference-costs'
 import { JevResearchPolicy } from '../jev/acceptance'
 import { makeRepeatedMomentumPolicy, repeatedMomentumPromptPolicy } from '../strategy/repeated-momentum/policy'
-import { stagedChartQuestionPolicy } from '../jev/staged-chart-questions'
-import { entryJudgmentPolicy } from '../jev/entry-questions'
 import { jevPositionExitPolicy } from '../jev/exit-policy'
 import { JevProtocolSchema, type JevProtocol } from '../jev/protocol'
 import { approvedExecutionRiskPolicyHashes } from '../execution/risk-policy'
@@ -25,6 +23,7 @@ import { derivePreparedAlphaBaselineSources } from './alpha-baseline-witness'
 import { verifyRegisteredAlphaBaselinePreparations } from './alpha-baseline-capture'
 import {
   isAlphaBinding,
+  nativeJevPolicyPrompts,
   ResearchStrategyEngine,
   researchStrategyPolicyMaterial,
   validateResearchStrategyBinding,
@@ -82,9 +81,7 @@ export const latencyReplayPolicyMaterial = (
       prompts:
         policy === JevResearchPolicy.Momentum
           ? repeatedMomentumPromptPolicy
-          : policy === JevResearchPolicy.Ablation
-            ? stagedChartQuestionPolicy
-            : { chart: stagedChartQuestionPolicy, jev: entryJudgmentPolicy },
+          : nativeJevPolicyPrompts(protocol, policy === JevResearchPolicy.Ablation),
       continuationAndExits: {
         schemaVersion: 'bayn.native-continuation-policy.v1',
         protocol,
@@ -101,6 +98,10 @@ export const bindLatencyReplayInput = (
 ) =>
   Result.gen(function* () {
     const fail = (message: string) => Result.fail(new SystemAssessmentError({ message }))
+    if (input.entrySizingControl !== undefined)
+      return yield* fail('Registered latency replay cannot bind an unregistered replay entry sizing control')
+    if (input.freshAnchorControl !== undefined)
+      return yield* fail('Registered latency replay cannot bind an unregistered replay fresh-anchor control')
     if (isStrategyBoundSystemRegistration(registration))
       return yield* bindStrategyLatencyReplayInput(input, registration, brokerIdentity)
     if (input.schemaVersion !== 'bayn.backtest.v11')

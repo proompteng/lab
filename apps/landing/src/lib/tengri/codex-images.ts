@@ -78,7 +78,7 @@ export function codexImageUrl(image: TengriCodexImage): string {
 }
 
 export function isCodexAttachmentPath(path: string): boolean {
-  return /^\/workspace\/\.tengri-attachments\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpe?g|webp)$/.test(
+  return /^\/workspace\/\.tengri-attachments\/(?:[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(png|jpe?g|webp)$/.test(
     path,
   )
 }

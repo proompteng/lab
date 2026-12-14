@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 
 import { AgentRunIndex, resolveRepoConcurrencyLimit } from './queue-state'
 
-const run = (phase: string, repository: string, head = '') => ({
+const run = (phase: string, repository: string, head = '', agent = 'codex') => ({
   status: { phase },
-  spec: { agentRef: { name: 'codex' }, parameters: { repository, head } },
+  spec: { agentRef: { name: agent }, parameters: { repository, head } },
 })
 
 describe('AgentRun admission index', () => {
@@ -48,6 +48,28 @@ describe('AgentRun admission index', () => {
       queuedRepo: 0,
     })
     expect(index.admission('b', 'absent', 'codex', 'org/third').queuedRepo).toBe(1)
+  })
+
+  it('excludes uncapped runs from shared active counts and still tracks their queued work', () => {
+    const index = new AgentRunIndex(new Set(['agents/agy-ultra']))
+    index.update('agents', 'shared', run('Running', 'org/repo'))
+    index.update('agents', 'personal', run('Running', 'org/repo', '', 'agy-ultra'))
+    index.update('agents', 'queued', run('Queued', 'org/repo', '', 'agy-ultra'))
+    index.update('other', 'same-agent-name', run('Running', 'org/repo', '', 'agy-ultra'))
+
+    expect(index.admission('agents', 'new', 'codex', 'org/repo')).toEqual({
+      runningNamespace: 1,
+      runningAgent: 1,
+      runningCluster: 2,
+      runningRepo: 2,
+      queuedNamespace: 1,
+      queuedCluster: 1,
+      queuedRepo: 1,
+    })
+    expect(index.admission('agents', 'new', 'agy-ultra', 'org/repo').runningAgent).toBe(0)
+    expect(index.admission('other', 'new', 'agy-ultra', 'org/repo').runningAgent).toBe(1)
+    index.update('agents', 'personal', null)
+    expect(index.admission('agents', 'new', 'codex', 'org/repo').runningCluster).toBe(2)
   })
 
   it('detects branch conflicts only for other active runs in the same namespace, repo, and branch', () => {

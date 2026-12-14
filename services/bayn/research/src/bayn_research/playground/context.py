@@ -1,4 +1,4 @@
-"""Compact context from the audit database and checked-in research evidence."""
+"""Compact context from the audit database and private research archive."""
 
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ def _read_audit(url: str) -> list[ExperimentRecord]:
 def context(limit: int = 8) -> dict:
     if not 1 <= limit <= 25:
         raise ValueError("context limit must be between 1 and 25")
+    if not DEFAULT_LEDGER_PATH.is_file():
+        raise ValueError("Materialize the private Bayn experiment archive before reading research context")
     fallback = build_research_context_digest(ledger_path=DEFAULT_LEDGER_PATH, limit=1)
     fallback_rows = {row.experiment_id: row.to_dict() for row in load_ledger(DEFAULT_LEDGER_PATH)}
     catalog = fallback_rows.copy()
@@ -44,7 +46,7 @@ def context(limit: int = 8) -> dict:
             source, database_status = "public.research_experiments + ledger + ontology", "read-only query succeeded"
         except (psycopg.Error, ValueError):
             # libpq errors can contain connection details; never print the DSN.
-            database_status = "unavailable or incompatible; using checked-in evidence"
+            database_status = "unavailable or incompatible; using archived evidence"
 
     def brief(row: dict) -> dict:
         return {key: row.get(key) for key in ("experiment_id", "verdict", "hypothesis", "artifact_sha256")}

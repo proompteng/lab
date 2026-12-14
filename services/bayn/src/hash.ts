@@ -1,9 +1,37 @@
-import { hash } from 'node:crypto'
+import { createHash, hash } from 'node:crypto'
 import { types } from 'node:util'
 
-import { pipe, Result } from 'effect'
+import { Result } from 'effect'
 
 export const sha256 = (value: string | Uint8Array): string => hash('sha256', value, 'hex')
+
+const hasEnumerableOwnProperty = (value: object, key: PropertyKey): boolean =>
+  Object.prototype.propertyIsEnumerable.call(value, key)
+const CANONICAL_CHUNK_SIZE = 32_768
+
+const needsJsonEscape = (value: string): boolean => {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index)
+    if (code < 32 || code === 34 || code === 92) return true
+  }
+  return false
+}
+
+const isSortedStrings = (keys: readonly string[]): boolean => {
+  for (let index = 1; index < keys.length; index++) {
+    const previous = keys[index - 1]
+    const current = keys[index]
+    if (previous !== undefined && current !== undefined && previous > current) return false
+  }
+  return true
+}
+
+// JSON escapes quotes, backslashes, and code points below U+0020 in well-formed strings.
+const quoteCanonicalString = (value: string): string => (needsJsonEscape(value) ? JSON.stringify(value) : `"${value}"`)
+
+interface CanonicalWriter {
+  write: (chunk: string) => void
+}
 
 type CanonicalJsonValidationReason =
   | 'cycle'
@@ -160,65 +188,166 @@ const canonicalObjectKeys = (value: object, path: CanonicalJsonPath): string[] =
   return keys.sort()
 }
 
-const serializeArray = (
+const assertDenseNonProxyArray = (value: readonly unknown[], path: CanonicalJsonPath): number => {
+  const length = value.length
+  if (
+    !Number.isSafeInteger(length) ||
+    length < 0 ||
+    Object.getOwnPropertySymbols(value).length !== 0 ||
+    Object.getOwnPropertyNames(value).length !== length + 1
+  ) {
+    return validationFailure(path, 'non-dense-array', 'array')
+  }
+  for (let index = 0; index < length; index++) {
+    if (!hasEnumerableOwnProperty(value, index)) {
+      return validationFailure(path, 'non-dense-array', 'array')
+    }
+  }
+  return length
+}
+
+const canonicalNonProxyObjectKeys = (value: object, path: CanonicalJsonPath): string[] => {
+  const prototype: unknown = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return validationFailure(path, 'non-plain-object', 'object')
+  if (Object.getOwnPropertySymbols(value).length !== 0) return validationFailure(path, 'symbol-key', 'object')
+  const keys = Object.getOwnPropertyNames(value)
+  if (keys.length > 1 && !isSortedStrings(keys)) keys.sort()
+  return keys
+}
+
+const serializeProxyArray = (
   value: readonly unknown[],
   ancestors: Set<object>,
   path: CanonicalJsonPath,
   quotedKeys: Map<string, string>,
-): string => {
-  if (ancestors.has(value)) return validationFailure(path, 'cycle', 'array')
+  writer: CanonicalWriter,
+): void => {
+  if (ancestors.has(value)) validationFailure(path, 'cycle', 'array')
 
   const enumerableKeys = canonicalArrayKeys(value, path)
 
   ancestors.add(value)
-  const entries: string[] = []
-  for (const key of enumerableKeys) {
+  writer.write('[')
+  for (let index = 0; index < enumerableKeys.length; index++) {
+    const key = enumerableKeys[index]
+    if (key === undefined) continue
+    if (index > 0) writer.write(',')
     path.push(Number(key))
     try {
-      entries.push(serializeCanonicalValue(dataProperty(value, key, path, 'array'), ancestors, path, quotedKeys))
+      serializeCanonicalValue(dataProperty(value, key, path, 'array'), ancestors, path, quotedKeys, writer)
     } finally {
       path.pop()
     }
   }
+  writer.write(']')
   ancestors.delete(value)
-  return `[${entries.join(',')}]`
 }
 
-// Most evidence keys and scalar values need no JSON escaping.
-const quoteCanonicalString = (value: string): string =>
-  /["\\\u0000-\u001f]/u.test(value) ? JSON.stringify(value) : `"${value}"`
+const serializeNonProxyArray = (
+  value: readonly unknown[],
+  ancestors: Set<object>,
+  path: CanonicalJsonPath,
+  quotedKeys: Map<string, string>,
+  writer: CanonicalWriter,
+): void => {
+  if (ancestors.has(value)) validationFailure(path, 'cycle', 'array')
 
-const serializeObject = (
+  const length = assertDenseNonProxyArray(value, path)
+
+  ancestors.add(value)
+  writer.write('[')
+  for (let index = 0; index < length; index++) {
+    if (index > 0) writer.write(',')
+    path.push(index)
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(value, index)
+      if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) {
+        return validationFailure(path, 'non-data-property', 'array-property')
+      }
+      serializeCanonicalValue(descriptor.value, ancestors, path, quotedKeys, writer)
+    } finally {
+      path.pop()
+    }
+  }
+  writer.write(']')
+  ancestors.delete(value)
+}
+
+const serializeProxyObject = (
   value: object,
   ancestors: Set<object>,
   path: CanonicalJsonPath,
   quotedKeys: Map<string, string>,
-): string => {
-  if (ancestors.has(value)) return validationFailure(path, 'cycle', 'object')
+  writer: CanonicalWriter,
+): void => {
+  if (ancestors.has(value)) validationFailure(path, 'cycle', 'object')
 
   const keys = canonicalObjectKeys(value, path)
 
   ancestors.add(value)
-  let body = '{'
-  let separator = ''
-  for (const key of keys) {
-    if (!key.isWellFormed()) return validationFailure(path, 'invalid-unicode-key', 'string')
+  writer.write('{')
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]
+    if (key === undefined) continue
+    if (!key.isWellFormed()) validationFailure(path, 'invalid-unicode-key', 'string')
+    if (index > 0) writer.write(',')
     path.push(key)
     try {
-      const nested = serializeCanonicalValue(dataProperty(value, key, path, 'object'), ancestors, path, quotedKeys)
+      const item = dataProperty(value, key, path, 'object')
       let quotedKey = quotedKeys.get(key)
       if (quotedKey === undefined) {
         quotedKey = quoteCanonicalString(key)
         quotedKeys.set(key, quotedKey)
       }
-      body += `${separator}${quotedKey}:${nested}`
-      separator = ','
+      writer.write(quotedKey)
+      writer.write(':')
+      serializeCanonicalValue(item, ancestors, path, quotedKeys, writer)
     } finally {
       path.pop()
     }
   }
+  writer.write('}')
   ancestors.delete(value)
-  return `${body}}`
+}
+
+const serializeNonProxyObject = (
+  value: object,
+  ancestors: Set<object>,
+  path: CanonicalJsonPath,
+  quotedKeys: Map<string, string>,
+  writer: CanonicalWriter,
+): void => {
+  if (ancestors.has(value)) validationFailure(path, 'cycle', 'object')
+
+  const keys = canonicalNonProxyObjectKeys(value, path)
+
+  ancestors.add(value)
+  writer.write('{')
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]
+    if (key === undefined) continue
+    if (!key.isWellFormed()) validationFailure(path, 'invalid-unicode-key', 'string')
+    if (index > 0) writer.write(',')
+    path.push(key)
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)
+      if (descriptor === undefined || descriptor.enumerable !== true || !('value' in descriptor)) {
+        return validationFailure(path, 'non-data-property', 'object-property')
+      }
+      let quotedKey = quotedKeys.get(key)
+      if (quotedKey === undefined) {
+        quotedKey = quoteCanonicalString(key)
+        quotedKeys.set(key, quotedKey)
+      }
+      writer.write(quotedKey)
+      writer.write(':')
+      serializeCanonicalValue(descriptor.value, ancestors, path, quotedKeys, writer)
+    } finally {
+      path.pop()
+    }
+  }
+  writer.write('}')
+  ancestors.delete(value)
 }
 
 const serializeCanonicalValue = (
@@ -226,28 +355,61 @@ const serializeCanonicalValue = (
   ancestors: Set<object>,
   path: CanonicalJsonPath,
   quotedKeys: Map<string, string>,
-): string => {
-  if (value === null) return 'null'
-  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  writer: CanonicalWriter,
+): void => {
+  if (value === null) {
+    writer.write('null')
+    return
+  }
   if (typeof value === 'string') {
-    return value.isWellFormed()
-      ? quoteCanonicalString(value)
-      : validationFailure(path, 'invalid-unicode-surrogate', 'string')
+    if (!value.isWellFormed()) validationFailure(path, 'invalid-unicode-surrogate', 'string')
+    writer.write(quoteCanonicalString(value))
+    return
+  }
+  if (typeof value === 'boolean') {
+    writer.write(value ? 'true' : 'false')
+    return
   }
   if (typeof value === 'number') {
-    return Number.isFinite(value) ? String(value) : validationFailure(path, 'non-finite-number', 'number')
+    if (!Number.isFinite(value)) validationFailure(path, 'non-finite-number', 'number')
+    writer.write(String(value))
+    return
   }
   if (typeof value !== 'object') return validationFailure(path, 'non-json-type', typeof value)
 
-  return inspect(path, 'object', 'array-classification', () => Array.isArray(value))
-    ? serializeArray(value as readonly unknown[], ancestors, path, quotedKeys)
-    : serializeObject(value, ancestors, path, quotedKeys)
+  if (types.isProxy(value)) {
+    if (inspect(path, 'object', 'array-classification', () => Array.isArray(value))) {
+      serializeProxyArray(value as readonly unknown[], ancestors, path, quotedKeys, writer)
+    } else {
+      serializeProxyObject(value, ancestors, path, quotedKeys, writer)
+    }
+    return
+  }
+  if (Array.isArray(value)) {
+    serializeNonProxyArray(value, ancestors, path, quotedKeys, writer)
+  } else {
+    serializeNonProxyObject(value, ancestors, path, quotedKeys, writer)
+  }
 }
 
 export const canonicalJsonV1Result = (value: unknown): Result.Result<string, CanonicalJsonFailure> => {
   try {
+    const chunks: string[] = []
+    let buffer = ''
+    const writer: CanonicalWriter = {
+      write: (chunk) => {
+        buffer += chunk
+        if (buffer.length >= CANONICAL_CHUNK_SIZE) {
+          chunks.push(buffer)
+          buffer = ''
+        }
+      },
+    }
     // Reuse only immutable key encodings within this call; every property and value is still inspected.
-    return Result.succeed(serializeCanonicalValue(value, new Set(), [], new Map()))
+    serializeCanonicalValue(value, new Set(), [], new Map(), writer)
+    if (chunks.length === 0) return Result.succeed(buffer)
+    if (buffer.length > 0) chunks.push(buffer)
+    return Result.succeed(chunks.join(''))
   } catch (cause) {
     if (cause instanceof CanonicalJsonError) return Result.fail(cause.failure)
     throw cause
@@ -310,26 +472,83 @@ export const canonicalJsonEqualV1 = (left: unknown, right: unknown): boolean => 
   return Result.isSuccess(a) && Result.isSuccess(b) && a.success === b.success
 }
 
-const hashCanonicalJsonResult = (canonicalJson: string): Result.Result<string, CanonicalJsonFailure> =>
-  Result.try({
-    try: () => sha256(canonicalJson),
-    catch: (cause): CanonicalJsonHashFailure => ({
-      _tag: 'CanonicalJsonFailure',
-      path: '$',
-      reason: 'sha256-failed',
-      actualType: 'canonical-json',
-      operation: 'sha256',
-      cause,
-    }),
-  })
+class CanonicalHashError extends Error {
+  constructor(readonly failure: CanonicalJsonHashFailure) {
+    super(renderCanonicalJsonFailure(failure))
+  }
+}
 
-export const canonicalHashV1Result = (value: unknown): Result.Result<string, CanonicalHashFailure> =>
-  pipe(canonicalJsonV1Result(value), Result.flatMap(hashCanonicalJsonResult))
+const sha256Failure = (cause: unknown): CanonicalJsonHashFailure => ({
+  _tag: 'CanonicalJsonFailure',
+  path: '$',
+  reason: 'sha256-failed',
+  actualType: 'canonical-json',
+  operation: 'sha256',
+  cause,
+})
 
-export const canonicalJsonWithHashV1Result = (value: unknown) =>
-  canonicalJsonV1Result(value).pipe(
-    Result.flatMap((body) => hashCanonicalJsonResult(body).pipe(Result.map((hash) => ({ body, hash })))),
-  )
+const hashStep = <A>(evaluate: () => A): A => {
+  try {
+    return evaluate()
+  } catch (cause) {
+    throw new CanonicalHashError(sha256Failure(cause))
+  }
+}
+
+export const canonicalHashV1Result = (value: unknown): Result.Result<string, CanonicalHashFailure> => {
+  try {
+    const hasher = hashStep(() => createHash('sha256'))
+    let buffer = ''
+    const writer: CanonicalWriter = {
+      write: (chunk) => {
+        buffer += chunk
+        if (buffer.length >= CANONICAL_CHUNK_SIZE) {
+          const pending = buffer
+          buffer = ''
+          hashStep(() => hasher.update(pending))
+        }
+      },
+    }
+    serializeCanonicalValue(value, new Set(), [], new Map(), writer)
+    if (buffer.length > 0) hashStep(() => hasher.update(buffer))
+    return Result.succeed(hashStep(() => hasher.digest('hex')))
+  } catch (cause) {
+    if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
+    throw cause
+  }
+}
+
+export const canonicalJsonWithHashV1Result = (
+  value: unknown,
+): Result.Result<{ readonly body: string; readonly hash: string }, CanonicalHashFailure> => {
+  try {
+    const hasher = hashStep(() => createHash('sha256'))
+    const chunks: string[] = []
+    let buffer = ''
+    const writer: CanonicalWriter = {
+      write: (chunk) => {
+        buffer += chunk
+        if (buffer.length >= CANONICAL_CHUNK_SIZE) {
+          const pending = buffer
+          buffer = ''
+          chunks.push(pending)
+          hashStep(() => hasher.update(pending))
+        }
+      },
+    }
+    serializeCanonicalValue(value, new Set(), [], new Map(), writer)
+    if (buffer.length > 0) {
+      chunks.push(buffer)
+      hashStep(() => hasher.update(buffer))
+    }
+    const body = chunks.length === 0 ? '' : chunks.length === 1 ? (chunks[0] ?? '') : chunks.join('')
+    const digest = hashStep(() => hasher.digest('hex'))
+    return Result.succeed({ body, hash: digest })
+  } catch (cause) {
+    if (cause instanceof CanonicalJsonError || cause instanceof CanonicalHashError) return Result.fail(cause.failure)
+    throw cause
+  }
+}
 
 export const stableU128 = (...parts: readonly string[]): bigint => {
   const value = BigInt(`0x${sha256(parts.join('\u001f')).slice(0, 32)}`)

@@ -102,6 +102,8 @@ extraEnvVars:
         key: DEFAULT_FROM_EMAIL
   - name: ENABLE_OBSERVABILITY_API
     value: "true"
+  - name: SESSION_COOKIE_AGE
+    value: "2592000"
 
 # The Helm test Pods are on-demand checks, not long-running GitOps workloads.
 tests:

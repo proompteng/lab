@@ -4,6 +4,7 @@ import { tengriCreateAgentSchema } from '@/lib/tengri/schemas'
 import { renewWorkspaceConnections } from '@/lib/tengri/connection-client'
 import { z } from 'zod'
 import { reportBrowserFailure } from '@/lib/observability/client'
+import { type DesignSamples, loadDesignSamples, sampleResponse } from './design-samples'
 
 export class TengriRequestError extends Error {
   readonly status: number
@@ -25,7 +26,10 @@ export async function getDesktopSnapshot(signal?: AbortSignal): Promise<TengriDe
       throw error
     },
   )
-  return decodeResponse<TengriDesktopSnapshot>(response)
+  const snapshot = await decodeResponse<TengriDesktopSnapshot & { designSamples?: DesignSamples }>(response)
+  if (process.env.NODE_ENV === 'development')
+    loadDesignSamples(response, snapshot.agents[0]?.id, snapshot.designSamples)
+  return snapshot
 }
 
 type TengriActionOptions = {
@@ -95,6 +99,7 @@ export async function runTengriAction<Result>(
   options?.signal?.addEventListener('abort', abortFromCaller, { once: true })
   scope.active.set(controller, {
     blocksLifecycle:
+      action.action !== 'find-preview-apps' &&
       action.action !== 'codex-models' &&
       action.action !== 'list-threads' &&
       action.action !== 'resume-thread' &&
@@ -120,19 +125,22 @@ async function postTengriAction<Result>(
   reconcileCreation = true,
 ): Promise<Result> {
   const pending = await prepareLifecycleRequest(action, options?.principalId)
-  const response = await fetch('/api/tengri', {
-    method: 'POST',
-    body: JSON.stringify(pending.action),
-    cache: 'no-store',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    keepalive: options?.keepalive,
-    signal: options?.signal,
-  }).catch((error: unknown) => {
-    if (!options?.signal?.aborted && !(error instanceof DOMException && error.name === 'AbortError'))
-      reportBrowserFailure('tengri.request')
-    throw error
-  })
+  const sample = process.env.NODE_ENV === 'development' ? sampleResponse(action) : undefined
+  const response =
+    sample ??
+    (await fetch('/api/tengri', {
+      method: 'POST',
+      body: JSON.stringify(pending.action),
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: options?.keepalive,
+      signal: options?.signal,
+    }).catch((error: unknown) => {
+      if (!options?.signal?.aborted && !(error instanceof DOMException && error.name === 'AbortError'))
+        reportBrowserFailure('tengri.request')
+      throw error
+    }))
   if (action.action === 'resume-thread' && response.ok) {
     return (await readCodexHistory(response, action.threadId, options?.signal, (record) =>
       requestFailure(
@@ -238,6 +246,9 @@ async function sha256Hex(value: string) {
 
 function guestActionAgentId(action: TengriAction) {
   switch (action.action) {
+    case 'get-app-publications':
+      return action.preview ? action.agentId : null
+    case 'unpublish-app':
     case 'create-agent':
     case 'delete-agent':
     case 'resume-agent':

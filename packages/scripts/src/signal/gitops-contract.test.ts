@@ -11,9 +11,6 @@ const clickhouseDirectory = resolve(root, 'argocd/applications/torghut/clickhous
 const read = (path: string) => readFileSync(resolve(clickhouseDirectory, path), 'utf8')
 const readWsConfig = () => readFileSync(resolve(root, 'argocd/applications/torghut/ws/configmap.yaml'), 'utf8')
 const readWsDeployment = () => readFileSync(resolve(root, 'argocd/applications/torghut/ws/deployment.yaml'), 'utf8')
-const readSchedulerDeployment = () =>
-  readFileSync(resolve(root, 'argocd/applications/torghut/scheduler-deployment.yaml'), 'utf8')
-
 const csv = (value: string): string[] => value.split(',').map((item) => item.trim())
 const environment = (container: { env: Array<{ name: string }> }) =>
   new Map(container.env.map((entry) => [entry.name, entry]))
@@ -68,16 +65,14 @@ describe('Signal publisher GitOps authority contract', () => {
     const universe = parse(read('bayn-universe-v2-configmap.yaml'))
     const websocketConfig = parse(readWsConfig())
     const websocketDeployment = parse(readWsDeployment())
-    const schedulerDeployment = parse(readSchedulerDeployment())
     const cronJob = parse(read('signal-publisher-cronjob.yaml'))
     const selected = csv(universe.data.UNIVERSE_SYMBOLS)
     const expectedHash = createHash('sha256').update(selected.join(',')).digest('hex')
     const websocketVariables = environment(websocketDeployment.spec.template.spec.containers[0])
-    const schedulerVariables = environment(schedulerDeployment.spec.template.spec.containers[0])
     const cronVariables = environment(cronJob.spec.jobTemplate.spec.template.spec.containers[0])
     const coreSymbols = csv(websocketConfig.data.SYMBOLS)
-    const schedulerSymbols = csv(schedulerVariables.get('TRADING_UNIVERSE_SYMBOL_ALLOWLIST')?.value ?? '')
-    const decisionSymbols = ['AAPL', 'AMZN', 'NVDA', 'SPY']
+    const quoteStreamSymbols = ['AAPL', 'AMZN', 'GOOGL', 'META', 'MSFT', 'NVDA', 'TSLA']
+    const tradeStreamSymbols = ['NVDA']
     const channels = csv(websocketConfig.data.ALPACA_MARKET_DATA_CHANNELS)
     const symbolsByChannel = {
       bars: csv(websocketConfig.data.ALPACA_MARKET_DATA_BARS_SYMBOLS),
@@ -93,21 +88,25 @@ describe('Signal publisher GitOps authority contract', () => {
       HISTORY_START_DATE: '2016-01-04',
       HISTORY_FEED: 'sip',
     })
-    expect(schedulerSymbols.every((symbol) => coreSymbols.includes(symbol))).toBe(true)
     expect(csv(websocketConfig.data.SYMBOLS_ALLOWLIST)).toEqual(coreSymbols)
     expect(symbolsByChannel.bars).toEqual(coreSymbols)
     expect(symbolsByChannel.bars).toHaveLength(22)
     expect(websocketConfig.data.ALPACA_LATEST_BAR_SYMBOLS).toBeUndefined()
     expect(channels).toEqual(['trades', 'quotes', 'bars'])
-    expect(symbolsByChannel.quotes).toEqual(decisionSymbols)
-    expect(symbolsByChannel.trades).toEqual(decisionSymbols)
-    expect(csv(websocketConfig.data.ALPACA_LATEST_SYMBOLS)).toEqual(
-      coreSymbols.filter((symbol) => !decisionSymbols.includes(symbol)),
+    expect(symbolsByChannel.quotes).toEqual(quoteStreamSymbols)
+    expect(symbolsByChannel.trades).toEqual(tradeStreamSymbols)
+    expect(websocketConfig.data.ALPACA_LATEST_SYMBOLS).toBeUndefined()
+    expect(csv(websocketConfig.data.ALPACA_LATEST_QUOTE_SYMBOLS)).toEqual(
+      coreSymbols.filter((symbol) => !quoteStreamSymbols.includes(symbol)),
     )
+    expect(csv(websocketConfig.data.ALPACA_LATEST_TRADE_SYMBOLS)).toEqual(
+      coreSymbols.filter((symbol) => !tradeStreamSymbols.includes(symbol)),
+    )
+    expect(websocketConfig.data.ALPACA_LATEST_POLL_INTERVAL_MS).toBe('1000')
     expect(channels.reduce((total, channel) => total + symbolsByChannel[channel].length, 0)).toBe(30)
     expect(
       websocketDeployment.spec.template.metadata.annotations['torghut.proompteng.ai/market-data-subscription-plan'],
-    ).toBe('iex-all-bars-v1')
+    ).toBe('iex-all-bars-v3')
     expect(selected.length * 4).toBeLessThanOrEqual(30)
     expect(websocketVariables.get('ALPACA_OBSERVATION_SYMBOLS')).toMatchObject(universeRef('UNIVERSE_SYMBOLS'))
     expect(websocketVariables.get('MARKET_DATA_UNIVERSE_ID')).toMatchObject(universeRef('UNIVERSE_ID'))
@@ -314,14 +313,22 @@ describe('Signal publisher GitOps authority contract', () => {
     })
     const liveCoreSymbols = csv(websocket.data.SYMBOLS)
     const liveCoreChannels = csv(websocket.data.ALPACA_MARKET_DATA_CHANNELS)
-    const liveDecisionSymbols = ['AAPL', 'AMZN', 'NVDA', 'SPY']
+    const liveQuoteSymbols = ['AAPL', 'AMZN', 'GOOGL', 'META', 'MSFT', 'NVDA', 'TSLA']
+    const liveTradeSymbols = ['NVDA']
     expect(liveCoreSymbols).toEqual(coreArchiveSymbols)
     expect(csv(websocket.data.SYMBOLS_ALLOWLIST)).toEqual(liveCoreSymbols)
-    expect(csv(websocket.data.ALPACA_MARKET_DATA_QUOTES_SYMBOLS)).toEqual(liveDecisionSymbols)
-    expect(csv(websocket.data.ALPACA_MARKET_DATA_TRADES_SYMBOLS)).toEqual(liveDecisionSymbols)
+    expect(csv(websocket.data.ALPACA_MARKET_DATA_QUOTES_SYMBOLS)).toEqual(liveQuoteSymbols)
+    expect(csv(websocket.data.ALPACA_MARKET_DATA_TRADES_SYMBOLS)).toEqual(liveTradeSymbols)
+    expect(websocket.data.ALPACA_LATEST_SYMBOLS).toBeUndefined()
+    expect(csv(websocket.data.ALPACA_LATEST_QUOTE_SYMBOLS)).toEqual(
+      liveCoreSymbols.filter((symbol) => !liveQuoteSymbols.includes(symbol)),
+    )
+    expect(csv(websocket.data.ALPACA_LATEST_TRADE_SYMBOLS)).toEqual(
+      liveCoreSymbols.filter((symbol) => !liveTradeSymbols.includes(symbol)),
+    )
     expect(liveCoreChannels).toEqual(['trades', 'quotes', 'bars'])
     const websocketBars = csv(websocket.data.ALPACA_MARKET_DATA_BARS_SYMBOLS)
-    expect(websocketBars.length + liveDecisionSymbols.length * 2).toBe(30)
+    expect(websocketBars.length + liveQuoteSymbols.length + liveTradeSymbols.length).toBe(30)
     expect(websocketBars).toEqual(coreArchiveSymbols)
     expect(websocket.data.ALPACA_LATEST_BAR_SYMBOLS).toBeUndefined()
     expect(coreTopics.find((topic) => topic.metadata.name === 'torghut.quotes.v1')?.spec.partitions).toBe(13)
@@ -402,6 +409,8 @@ describe('Signal publisher GitOps authority contract', () => {
       TOPIC_STATUS: 'bayn.market-data.sip.status.v1',
     })
     expect(sip.data.ALPACA_LATEST_SYMBOLS).toBeUndefined()
+    expect(sip.data.ALPACA_LATEST_QUOTE_SYMBOLS).toBeUndefined()
+    expect(sip.data.ALPACA_LATEST_TRADE_SYMBOLS).toBeUndefined()
     expect(sip.data.ALPACA_OBSERVATION_FEEDS).toBeUndefined()
     expect(load('ws/kustomization.yaml').resources).toEqual(
       expect.arrayContaining(['sip-configmap.yaml', 'sip-deployment.yaml', 'sip-service.yaml']),

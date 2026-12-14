@@ -7,11 +7,18 @@ import { MarketCalendarObservationSchema } from '@/src/broker/alpaca/model'
 import { normalizeMarketCalendarResult } from '@/src/broker/alpaca/normalizers'
 import { DecisionConstruction } from '@/src/decision-construction'
 import { retryableOperationalError } from '@/src/errors'
-import { OrderStatus, type Position } from '@/src/execution/contracts'
+import { OrderSide, OrderStatus, type Position } from '@/src/execution/contracts'
+import {
+  defaultJevProtocolDocument,
+  retainedJevProtocolV44Document,
+  retainedJevProtocolV45Document,
+  retainedJevProtocolV46Document,
+} from '@/src/jev/protocol'
 import { prepareClosingExecutionCycleDecision } from '@/src/observe-composition/decision-builder'
 import { constructExecutionDecision, constructObserveShadowDecision } from '@/src/shadow-decision'
 import { reconciledStateHash } from '@/src/simulation-reconciliation/broker-model'
 import { nativeAlphaDecisionFixture } from '@/src/strategy/intraday-alpha/alpha-decision.test-support'
+import { makePersistenceDocumentFixture } from '@/src/system-assessment/decision-persistence.test-support'
 import { postgresQueryFixture } from '@/src/testing/postgres-fixture.test-support'
 import { analyzeProfitability } from '@/tools/reports/live-profitability/live-profitability-audit-core'
 import { decodeAuditInput } from '@/tools/reports/live-profitability/evidence'
@@ -39,6 +46,99 @@ test('sandbox audit uses only retained sandbox bindings inside a read-only trans
   expect(queries[0]).toBe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
   expect(queries.some((query) => query.includes('live_capital_grants'))).toBe(false)
   expect(result.sessions).toEqual([])
+})
+
+test('rejects a late commit that adds a decision before the original session cut', async () => {
+  const date = '2026-11-25'
+  const endAt = new Date('2026-11-26T05:00:00.000Z')
+  let reads = 0
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
+        const statement = parts.join('?').trimStart()
+        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (statement.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (statement.startsWith('WITH bounds'))
+          return Effect.succeed([{ startAt: new Date(`${date}T05:00:00.000Z`), endAt }])
+        if (!statement.startsWith('WITH cycles')) return Effect.die('The audit accepted different decision inventories')
+        expect(values.slice(2)).toEqual([endAt, endAt, endAt, endAt])
+        return Effect.succeed(
+          reads++ === 0
+            ? []
+            : [{ source: 'entry', key: 'cycle', cycle_id: 'cycle', decision_hash: 'hash', created_at: new Date(date) }],
+        )
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  const error = await Effect.runPromise(
+    Effect.flip(readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)),
+  )
+  expect(error).toMatchObject({
+    _tag: 'AuditScopeError',
+    message: `Retained decision inventory changed during audit for ${date}`,
+  })
+  expect(reads).toBe(2)
+})
+
+test.each([
+  [retainedJevProtocolV44Document, 'JEV_V44'],
+  [retainedJevProtocolV45Document, 'JEV_V45'],
+  [retainedJevProtocolV46Document, 'JEV_V46'],
+  [defaultJevProtocolDocument, 'JEV_V47'],
+] as const)('attributes verified entries to their own Jev protocol', async (protocol, sleeve) => {
+  for (const side of [OrderSide.Buy, OrderSide.Sell]) {
+    const account = 'paper-fixture'
+    const document = await Effect.runPromise(
+      makePersistenceDocumentFixture(account, 1, side === OrderSide.Sell, protocol),
+    )
+    const target = document.strategyDecision
+    if (target?.schemaVersion !== 'bayn.jev-entry-target.v7') throw new Error('Expected a native Jev entry fixture')
+    expect(target.evidence.observation.protocol.schemaVersion).toBe(protocol.schemaVersion)
+    const [leg] = document.targetPlan.intentTargets
+    if (leg === undefined) throw new Error('Expected a planned entry leg')
+    const date = target.sessionDate
+    const ref = {
+      source: 'entry',
+      key: document.bindings.cycleId,
+      cycle_id: document.bindings.cycleId,
+      decision_hash: document.contentHash,
+      created_at: new Date(document.createdAt),
+    }
+    const sql = postgresQueryFixture(
+      Object.assign(
+        (parts: TemplateStringsArray) => {
+          const query = parts.join('?').trimStart()
+          if (query.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+          if (query.startsWith('WITH bounds'))
+            return Effect.succeed([
+              { startAt: new Date(`${date}T04:00:00.000Z`), endAt: new Date(`${date}T23:00:00.000Z`) },
+            ])
+          if (query.startsWith('WITH cycles')) return Effect.succeed([ref])
+          if (query.includes('AS document_json'))
+            return Effect.succeed([{ ...ref, document_json: JSON.stringify(document) }])
+          if (query.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+          return Effect.succeed([])
+        },
+        { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+      ),
+    )
+    const evidence = Result.getOrThrow(
+      decodeAuditInput(await Effect.runPromise(readProfitability(sql, account, [date], BrokerEnvironment.Sandbox))),
+    )
+    expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
+    expect(evidence.sessions[0]?.entries).toEqual([
+      expect.objectContaining({
+        id: document.orderedIntentIds[0],
+        side,
+        symbol: leg.symbol,
+        sleeve,
+        signalMicros: expect.stringMatching(/^\d+$/),
+        referenceMicros: expect.stringMatching(/^\d+$/),
+        holdMinutes: target.exitPolicy.plans[leg.symbol]?.levels.maximumHoldingMinutes,
+      }),
+    ])
+  }
 })
 
 test('measures timed and regular-close fills against separate benchmarks when a replan reuses the strategy hash', async () => {
@@ -173,12 +273,14 @@ test('measures timed and regular-close fills against separate benchmarks when a 
 
   const documents = [entry, timed, regular]
   const decisions = documents.map((document) => ({
+    source: document === entry ? 'entry' : document === timed ? 'closure' : 'replan',
+    key: document === regular ? 'close-replan' : document.bindings.cycleId,
     cycle_id: document.bindings.cycleId,
     decision_hash: document.contentHash,
     document_json: JSON.stringify(document),
     created_at: new Date(document.createdAt),
-    entry: document === entry,
   }))
+  const refs = decisions.map(({ document_json: _documentJson, ...ref }) => ref)
   const orders = documents.map((document) => {
     const [intent] = document.targetPlan.intentTargets
     if (intent === undefined) throw new Error('Expected a planned intent')
@@ -219,10 +321,22 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     feed: 'iex' as const,
     bidMicros: '271080000',
     askMicros: '271090000',
+    bidShares: 100,
+    askShares: 100,
+  }
+  const observations = Array.from({ length: 17 }, (_, index) => `obs-${index + 1}`)
+  let marketReads = 0
+  const controllerRefs = Array.from({ length: 513 }, (_, index) => ({ id: String(index + 1), version: '1' }))
+  const receipt = {
+    id: 'live-fixture:receipt',
+    at: `${date}T15:02:02.000Z`,
+    noAdmissibleCut: false,
+    closeMarketDataUnavailable: false,
+    closeWindowExpired: false,
   }
   const sql = postgresQueryFixture(
     Object.assign(
-      (parts: TemplateStringsArray) => {
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
         const statement = parts.join('?').trimStart()
         if (statement.startsWith('SET ')) return Effect.succeed([])
         if (statement.includes('FROM authority_generations')) return Effect.succeed([])
@@ -232,21 +346,48 @@ test('measures timed and regular-close fills against separate benchmarks when a 
             {
               startAt: new Date(`${date}T05:00:00.000Z`),
               endAt: new Date(`${date}T23:00:00.000Z`),
-              missingFillEvents: 0,
             },
           ])
-        if (statement.startsWith('WITH cycles')) return Effect.succeed(decisions)
+        if (statement.startsWith('WITH cycles')) return Effect.succeed(refs)
+        if (statement.includes('AS document_json')) {
+          expect(values).toEqual([[entry.bindings.cycleId], [timed.bindings.cycleId], ['close-replan']])
+          return Effect.succeed(decisions)
+        }
+        if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
         if (statement.includes('FROM fills f JOIN broker_events')) return Effect.succeed(fills)
         if (statement.startsWith('WITH history')) return Effect.succeed(orders)
-        if (statement.includes("'{rows,quotes}'")) return Effect.succeed([quote])
+        if (statement.includes('SELECT observation_id::text AS id')) return Effect.succeed(controllerRefs)
+        if (statement.startsWith('WITH projected')) {
+          const ids = values.find((value) => Array.isArray(value))
+          if (!Array.isArray(ids)) return Effect.die('Expected a bounded controller batch')
+          expect(ids.length).toBe(ids[0] === '1' ? 512 : 1)
+          return Effect.succeed(
+            controllerRefs
+              .filter(({ id }) => ids.includes(id))
+              .map((observation) => ({
+                ...receipt,
+                observation,
+                expectedSession: null,
+                inWindow: observation.id !== '513',
+                id: observation.id === '512' ? 'live-fixture:other' : receipt.id,
+              })),
+          )
+        }
+        if (statement.includes('SELECT o.content_hash AS key'))
+          return Effect.succeed(observations.map((key) => ({ key })))
+        if (statement.includes('count(*)::integer AS count FROM intraday_candidate_observations'))
+          return Effect.succeed([{ count: Array.isArray(values[0]) ? values[0].length : 0 }])
+        if (statement.includes("'{rows,quotes}'")) {
+          expect(values[0]).toEqual(marketReads++ === 0 ? observations.slice(0, 16) : observations.slice(16))
+          return Effect.succeed([quote])
+        }
         if (
           statement.includes('FROM intraday_alpha_baseline_preparations') ||
           statement.startsWith('WITH movements') ||
           statement.includes('FROM account_snapshots') ||
           statement.includes('FROM reconciliations') ||
-          statement.startsWith('WITH passes') ||
           statement.includes('FROM broker_fee_accounting') ||
-          statement.includes('JOIN intraday_candidate_observations')
+          statement.includes("'{rows,bars}'")
         )
           return Effect.succeed([])
         return Effect.die(`Unexpected audit query: ${statement}`)
@@ -257,7 +398,9 @@ test('measures timed and regular-close fills against separate benchmarks when a 
   const evidence = Result.getOrThrow(
     decodeAuditInput(await Effect.runPromise(readProfitability(sql, accountId, [date], BrokerEnvironment.Live))),
   )
+  expect(marketReads).toBe(2)
   expect(evidence.sessions[0]?.unverifiedDecisions).toBe(0)
+  expect(evidence.sessions[0]?.controller).toEqual([{ ...receipt, id: 'live-fixture:other' }])
   expect(evidence.sessions[0]?.market.quotes).toEqual([quote])
   expect(evidence.sessions[0]?.orders.map(({ exitReferenceMicros }) => exitReferenceMicros)).toEqual([
     null,
@@ -268,4 +411,76 @@ test('measures timed and regular-close fills against separate benchmarks when a 
     roundTrip: { samples: 1, meanBps: 1 },
     unmeasuredRoundTrips: 0,
   })
+})
+
+const readQuietSession = (queries: string[], schedules: readonly unknown[]) => {
+  const date = '2026-12-10'
+  const sql = postgresQueryFixture(
+    Object.assign(
+      (parts: TemplateStringsArray, ...values: readonly unknown[]) => {
+        const statement = parts.join('?').trimStart()
+        queries.push(statement)
+        if (statement.startsWith('SET ')) return Effect.succeed([])
+        if (statement.includes('FROM authority_generations')) return Effect.succeed([{ key: 'paper-fixture' }])
+        if (statement.startsWith('WITH bounds'))
+          return Effect.succeed([
+            {
+              startAt: new Date(`${date}T05:00:00.000Z`),
+              endAt: new Date('2026-12-11T05:00:00.000Z'),
+            },
+          ])
+        if (statement.startsWith('WITH cycles')) return Effect.succeed([])
+        if (statement.includes('count(*)::integer AS count FROM broker_events')) return Effect.succeed([{ count: 0 }])
+        if (statement.startsWith('WITH retained')) {
+          expect(values[3]).toEqual(['paper-fixture'])
+          return Effect.succeed(schedules.map((_, i) => ({ id: String(i), version: '1' })))
+        }
+        if (statement.startsWith('WITH projected')) {
+          expect(values[0]).toBe(date)
+          return Effect.succeed(
+            schedules.map((expectedSession, i) => ({
+              observation: { id: String(i), version: '1' },
+              id: null,
+              at: null,
+              expectedSession,
+              inWindow: false,
+              noAdmissibleCut: false,
+              closeMarketDataUnavailable: false,
+              closeWindowExpired: false,
+            })),
+          )
+        }
+        return Effect.succeed([])
+      },
+      { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+    ),
+  )
+  return readProfitability(sql, 'paper-account', [date], BrokerEnvironment.Sandbox)
+}
+
+test('a prior schedule alone can expose a silent session and conflicting schedules fail the audit', async () => {
+  const expectedSession = {
+    date: '2026-12-10',
+    submissionOpenAt: '2026-12-10T14:30:00.000Z',
+    firstObservationAt: '2026-12-10T14:31:02.000Z',
+    submissionCutoffAt: '2026-12-10T20:55:00.000Z',
+  }
+  const evidence = Result.getOrThrow(decodeAuditInput(await Effect.runPromise(readQuietSession([], [expectedSession]))))
+  expect(evidence.sessions[0]).toMatchObject({ calendar: null, expectedSession, controller: [] })
+  expect(analyzeProfitability(evidence).sessions[0]?.alerts).toContain('NO_SESSION_CONTROLLER_PASSES')
+  const conflict = { ...expectedSession, submissionCutoffAt: '2026-12-10T17:55:00.000Z' }
+  const error = await Effect.runPromise(Effect.flip(readQuietSession([], [expectedSession, conflict])))
+  expect(error).toMatchObject({ _tag: 'AuditScopeError', message: 'Conflicting controller schedules for 2026-12-10' })
+})
+
+test('readDecisionRefs excludes NO_TRADE shadow cycles unless falling back to one row for calendar discovery', async () => {
+  const queries: string[] = []
+  await Effect.runPromise(readQuietSession(queries, []))
+  const decisionRefQuery = queries.find((statement) => statement.startsWith('WITH cycles'))
+  expect(decisionRefQuery).toBeDefined()
+  expect(decisionRefQuery).toContain("WHERE c.state<>'NO_TRADE'")
+  expect(decisionRefQuery).toContain('fallback_entry AS')
+  expect(decisionRefQuery).toContain("WHERE c.state='NO_TRADE'")
+  expect(decisionRefQuery).toContain('AND NOT EXISTS (SELECT 1 FROM actionable_entries)')
+  expect(decisionRefQuery).toContain('LIMIT 1')
 })

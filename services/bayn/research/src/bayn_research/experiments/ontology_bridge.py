@@ -1,4 +1,4 @@
-"""Build reviewable Auto Ontology proposals and bounded prompt context from Git evidence.
+"""Build reviewable Auto Ontology proposals and bounded prompt context from verified experiment evidence.
 
 This bridge cannot write to the catalog. It consumes the checked-in JSON Schema
 generated from the TypeScript contract; SQL semantics still require Bayn dry-run.
@@ -14,15 +14,15 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from bayn_research.experiments.layout import REPO_ROOT
 from bayn_research.experiments.ledger import (
     _UNSET,
-    DEFAULT_LEDGER_PATH,
     ExperimentRecord,
     LedgerValidationError,
     load_ledger,
 )
 
-ONTOLOGY_DIR = DEFAULT_LEDGER_PATH.parents[4] / "docs" / "bayn" / "ontology"
+ONTOLOGY_DIR = REPO_ROOT / "docs" / "bayn" / "ontology"
 DEFAULT_SCHEMA = ONTOLOGY_DIR / "knowledge-delta.schema.json"
 DEFAULT_KNOWLEDGE = ONTOLOGY_DIR / "bayn-knowledge.json"
 _KINDS = (("acronyms", "acronym"), ("rules", "rule"), ("analyses", "analysis"))
@@ -117,6 +117,7 @@ def build_research_context_digest(
         raise ValueError("limit must be between 1 and 25")
     schema = _read_json(schema_path)["properties"]
     notes_schema = schema["verificationNote"]
+    notes_validator = Draft202012Validator(notes_schema)
     changes = schema["changes"]["items"]
     knowledge = _read_json(knowledge_path)
     if not isinstance(knowledge, dict) or knowledge.get("schemaVersion") != "bayn.ontology.knowledge.v1":
@@ -142,8 +143,17 @@ def build_research_context_digest(
             for f in fields(record)
             if f.name not in {"holdout_cost_surface", "universe"}
         }
+        if not record.holdout_cost_surface:
+            # Leave the full measurements in the ledger. Only the primary reason enters bounded prompt context.
+            row["evidence_scope"] = "development"
+            row["notes"] = json.loads(record.notes)["failure_modes"][0]
+        # Full ledger notes can include artifact links or lengthy diagnostics. Never truncate
+        # unsafe text into the prompt. Keep the record and explicitly flag the omission.
+        if row["notes"] is not None and not notes_validator.is_valid(row["notes"]):
+            row["notes"] = None
+            row["notes_withheld"] = True
         for key, value in row.items():
-            if isinstance(value, str):
+            if key != "notes" and isinstance(value, str):
                 _validate(value, notes_schema, f"ledger {key}")
         context["experiments"].append(row)
     return context

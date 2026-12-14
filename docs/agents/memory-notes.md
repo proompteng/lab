@@ -3,6 +3,9 @@
 Agents owns one PostgreSQL note store and its `/v1/memory-notes` API. The Bun CLI, Agent Shell and Agent Shell
 Tunnel use that API. The tunnel forwards to the same MCP server as Agent Shell.
 
+Production hybrid retrieval also uses the full-corpus [Hindsight knowledge projection](memory-knowledge.md),
+with canonical revision checks, evidence-backed reflection and maintained repository pages.
+
 ## Database and delivery
 
 Production notes live in `agents.memories.entries` on the Galactic cluster: namespace `agents`, CNPG cluster
@@ -37,10 +40,14 @@ creation time and source commit. Excerpts are bounded UTF-8 previews with explic
 the repository scope, which defaults to `proompteng/lab`.
 
 `code.state` and `memory.state` distinguish usable results from stale, degraded or unavailable sources. An available
-source with no matches has `state=ready` and an empty result list. One source failure preserves the other source's
-evidence. Neither source establishes current runtime behavior; use the existing operational tools for live readback.
-Each source has a 15-second deadline, below the shared client's 35-second deadline. A stalled memory embedding is
-cancelled and reported as unavailable while usable code is retained.
+source with no matches has `state=ready` and an empty result list. When Hindsight recall stalls or errors within
+its bounded sub-budget while canonical search succeeds, `memory.state` is `degraded` with a diagnostic `message`
+and the usable canonical `items` preserved; stale Atlas code never claims `snapshotVerified=true` or returns code
+hits. One source failure preserves the other source's evidence. Neither source establishes current runtime behavior;
+use the existing operational tools for live readback. Each source has a 15-second deadline, below the shared client's
+35-second deadline. Interactive embeddings route through Saigak's priority lane (`:11436`), and caller cancellation
+aborts in-flight retrieval cleanly. A stalled canonical memory embedding is cancelled and reported as unavailable
+while usable code is retained.
 
 The same API powers the CLI and the `retrieve_context` tool on both Agent Shell connectors. It replaces `memory_search`.
 The MCP reply budget includes structured and text content plus transport metadata.
@@ -49,6 +56,8 @@ The MCP reply budget includes structured and text content plus transport metadat
 
 Before substantial work, search for the task and its identifiers. Scope the repository and tags when known.
 Search combines semantic and lexical candidates, ranks their relevance, and can return fewer results than requested.
+Notes with zero-vector embeddings can still match when most query terms appear in the note. Those matches have
+no semantic distance.
 An unrelated request should return no notes.
 
 ```sh
@@ -61,7 +70,7 @@ For recent changes, list by creation time instead of using a semantic query:
 
 ```sh
 bun run --cwd services/memories retrieve-memory --latest \
-  --repository proompteng/lab --model qwen38-flamingo --after 2026-11-01 --limit 5 --json
+  --repository proompteng/lab --model qwen38-flash-next-flamingo --after 2026-11-01 --limit 5 --json
 ```
 
 `--after` is inclusive and `--before` is exclusive. Both accept ISO dates or timestamps with a time zone.

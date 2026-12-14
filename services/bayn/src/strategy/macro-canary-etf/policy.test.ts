@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { Result } from 'effect'
 
 import { canonicalHashV1Result } from '../../hash'
-import { loadSharedJevProtocol } from '../../strategy'
+import { decodeJevProtocol, retainedJevProtocolV44Document } from '../../jev/protocol'
 import { makeIntradayAlphaPolicy } from '../intraday-alpha/policy'
 import { decodeMacroCanaryEtfPolicy, defaultMacroCanaryEtfPolicy } from './policy'
 
@@ -49,7 +49,7 @@ test('rejects unreviewed equations, symbols, roles, extraneous keys and inconsis
 })
 
 test('retains the historical intraday v2 parameter hash independently of the active strategy', () => {
-  const retained = makeIntradayAlphaPolicy(Result.getOrThrow(loadSharedJevProtocol()))
+  const retained = makeIntradayAlphaPolicy(Result.getOrThrow(decodeJevProtocol(retainedJevProtocolV44Document)))
   expect(retained.schemaVersion).toBe('bayn.intraday-alpha-policy.v2')
   expect(Result.getOrThrow(canonicalHashV1Result(retained))).toBe(
     'f632170473534577a59a98c800bca69917b710c3857a68d0c52ec776ebcdd509',

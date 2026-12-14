@@ -130,6 +130,7 @@ pub fn build_slot_pod(
         {"name": "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "valueFrom": {"configMapKeyRef": {"name": "tengri-observability", "key": "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"}}},
         {"name": "NANOAGENT_SENTRY_DSN", "valueFrom": {"configMapKeyRef": {"name": "tengri-observability", "key": "NANOAGENT_SENTRY_DSN"}}}
     ]);
+    let pod_name = json!({"name": "TENGRI_POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}});
     let env = json!([
         {"name": "TENGRI_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
         {"name": "TENGRI_POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
@@ -138,7 +139,7 @@ pub fn build_slot_pod(
         {"name": "TENGRI_GUEST_VERIFICATION_KEY_FILE", "value": "/var/run/tengri/guest-verification/key"},
         {"name": "TENGRI_GUEST_RECOVERY_GENERATION_FILE", "value": "/var/run/tengri/guest-verification/recovery-generation"},
         {"name": "TENGRI_INITIALIZE_HOME", "value": if initialized {"false"} else {"true"}},
-        telemetry[0], telemetry[1], telemetry[2]
+        telemetry[0], telemetry[1], telemetry[2], pod_name
     ]);
     let restricted = json!({"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
         "privileged": false, "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
@@ -166,7 +167,7 @@ pub fn build_slot_pod(
         ],
         "containers": [
             {"name": "supervisor", "image": runtime_image, "args": ["slot-supervisor"],
-                "env": [env[0], env[1], env[4], env[5], telemetry[0], telemetry[1], {"name": "SPIFFE_ENDPOINT_SOCKET", "value": "unix:///spiffe-workload-api/spire-agent.sock"},
+                "env": [env[0], env[1], env[4], env[5], telemetry[0], telemetry[1], pod_name, {"name": "SPIFFE_ENDPOINT_SOCKET", "value": "unix:///spiffe-workload-api/spire-agent.sock"},
                     {"name": "SPIFFE_TRUST_DOMAIN", "value": "proompteng.ai"},
                     {"name": "TENGRI_DATABASE_DSN", "value": "host=ofz-db-rw.ofz.svc.cluster.local port=5432 dbname=tengri_control user=tengri_supervisor sslmode=require"},
                     {"name": "TENGRI_DATABASE_PASSWORD_FILE", "value": "/var/run/tengri/database/password"},
@@ -332,6 +333,23 @@ mod tests {
         );
         let supervisor = &spec.containers[0];
         let runner = &spec.containers[1];
+        for container in [supervisor, runner] {
+            for (name, path) in [
+                ("TENGRI_NAMESPACE", "metadata.namespace"),
+                ("TENGRI_POD_NAME", "metadata.name"),
+                ("TENGRI_POD_UID", "metadata.uid"),
+            ] {
+                let identity = container
+                    .env
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .and_then(|entry| entry.value_from.as_ref())
+                    .and_then(|source| source.field_ref.as_ref());
+                assert_eq!(identity.map(|field| field.field_path.as_str()), Some(path));
+            }
+        }
         let profile = runner
             .security_context
             .as_ref()

@@ -201,6 +201,7 @@ export type PendingMutationObservationDecision =
   | { readonly _tag: 'Recover'; readonly reason: 'missing' | 'terminal'; readonly order?: Order }
 
 const terminalOrderStatuses = new Set<OrderStatus>([
+  OrderStatus.Replaced,
   OrderStatus.Filled,
   OrderStatus.Canceled,
   OrderStatus.Expired,

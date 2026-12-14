@@ -114,11 +114,12 @@ type EventConsumerTickDependencies = {
   processPendingEvent?: typeof processEvent
 }
 
-type GithubEventConsumer = {
+export type ConsumerState = 'disabled' | 'stopped' | 'running'
+
+export type GithubEventConsumer = {
   start: () => Promise<void>
   stop: () => Promise<void>
-  tick: () => Promise<void>
-  isRunning: () => boolean
+  state: () => ConsumerState
 }
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
@@ -544,7 +545,7 @@ const generateMainMergeMemoryNoteEffect = (
         process.env.OPENAI_API_BASE ??
         'http://flamingo.flamingo.svc.cluster.local/v1'
       ).replace(/\/+$/, '')
-      const model = normalizeOptionalText(process.env.OPENAI_COMPLETION_MODEL) ?? 'qwen38-flamingo'
+      const model = normalizeOptionalText(process.env.OPENAI_COMPLETION_MODEL) ?? 'qwen38-flash-next-flamingo'
       const reasoningEffort = normalizeGpt6ReasoningEffort(
         model,
         normalizeOptionalText(process.env.BUMBA_MERGE_NOTE_REASONING_EFFORT) ?? 'none',
@@ -742,7 +743,7 @@ const publishMainMergeMemoryNoteEffect = (
         ingestionFailed: counts.failed,
         enrichmentCount: enrichments.length,
         diffFileCount: diffFiles.length,
-        noteModel: normalizeOptionalText(process.env.OPENAI_COMPLETION_MODEL) ?? 'qwen38-flamingo',
+        noteModel: normalizeOptionalText(process.env.OPENAI_COMPLETION_MODEL) ?? 'qwen38-flash-next-flamingo',
       },
     })
   })
@@ -1298,10 +1299,7 @@ export const createGithubEventConsumer = (
         console.info('[bumba][event-consumer] stopped')
       }
     },
-    tick: async () => {
-      await queueTick()
-    },
-    isRunning: () => started,
+    state: () => (!config.enabled ? 'disabled' : started ? 'running' : 'stopped'),
   }
 }
 

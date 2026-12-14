@@ -17,6 +17,8 @@ import {
 const activityNames: Record<string, string> = {
   'ofz.relationships.write': 'Access changed',
   'ofz.relationships.read': 'Access viewed',
+  'ofz.principal_bindings.put': 'Principal binding updated',
+  'ofz.principal_bindings.list': 'Principal bindings viewed',
   'ofz.workspaces.read': 'Workspace viewed',
   'ofz.workspaces.activity': 'Activity viewed',
   'ofz.connections.put': 'Connection saved',

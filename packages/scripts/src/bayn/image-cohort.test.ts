@@ -22,14 +22,14 @@ const digests = {
   'bayn-research': `sha256:${'b'.repeat(64)}`,
   'bayn-broker-feed': `sha256:${'c'.repeat(64)}`,
 }
+const imageJobs = ['image', 'research-image', 'broker-feed-image']
 
 test('one cohort publisher prepares all indexes without weakening terminal or discovery gates', () => {
   const cohort = workflow.jobs['publish-cohort']
-  expect(cohort.needs).toEqual(['image', 'research-image', 'broker-feed-image'])
+  expect(cohort.needs).toEqual(['validation', 'broker-feed-validation', ...imageJobs])
   expect(cohort['runs-on']).toBe('arc-amd64')
   expect(cohort['timeout-minutes']).toBe(15)
   expect(cohort.env).toEqual({ KARGO_TAG: 'kargo-sha-${{ github.sha }}-run-${{ github.run_id }}' })
-  for (const member of cohort.needs) expect(workflow.jobs[member].with.publish_index).toBe(false)
   const prepareIndex = steps.findIndex((step: { id?: string }) => step.id === 'indexes')
   const preparation = steps[prepareIndex]
   expect(preparation.run).toBe('bun run packages/scripts/src/bayn/prepare-image-cohort.ts')
@@ -65,15 +65,75 @@ test('one cohort publisher prepares all indexes without weakening terminal or di
   }
 })
 
-test('every native cohort image waits for the same nonpublishing hosted broker validation', () => {
+test('native image jobs prepare only platform tags', () => {
   expect(workflow.jobs['broker-feed-validation']).toEqual({
     needs: 'changes',
     if: "needs.changes.outputs.image == 'true'",
     uses: './.github/workflows/bayn-broker-feed-validation.yml',
   })
-  for (const image of ['image', 'research-image', 'broker-feed-image']) {
-    expect(workflow.jobs[image].needs).toEqual(['validation', 'broker-feed-validation'])
+  for (const member of imageJobs) {
+    const image = workflow.jobs[member]
+    expect(image.uses).toBe('./.github/workflows/nix-oci-build-common.yml')
+    expect(image.with).toMatchObject({
+      tmpfs: false,
+      publish_index: false,
+      publish_kargo_tag: false,
+      publish_on_dispatch: false,
+      latest: false,
+      source_revision: '${{ github.sha }}',
+    })
+    expect(image['continue-on-error']).toBeUndefined()
   }
+})
+
+test('cohort platform builds use the warm 64Gi tmpfs arc-amd64 and arc-arm64 runner pools', () => {
+  const common = YAML.parse(
+    readFileSync(new URL('../../../../.github/workflows/nix-oci-build-common.yml', import.meta.url), 'utf8'),
+  )
+  const arc = YAML.parse(
+    readFileSync(new URL('../../../../argocd/applications/arc/application.yaml', import.meta.url), 'utf8'),
+  )
+  const expression = String(common.jobs['build-platform']['runs-on']).replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const matrix = common.jobs['build-platform'].strategy.matrix.include as Array<{ arch: string; runner: string }>
+
+  for (const member of imageJobs) {
+    const inputs = {
+      tmpfs: Boolean(workflow.jobs[member].with.tmpfs),
+      amd64_tmpfs_large: Boolean(workflow.jobs[member].with.amd64_tmpfs_large),
+    }
+    const labels = matrix.map((entry) =>
+      runInNewContext(expression, {
+        format: (_pattern: string, runner: string, suffix: string) => runner + suffix,
+        inputs,
+        matrix: entry,
+      }),
+    )
+    expect(labels).toEqual(['arc-amd64', 'arc-arm64'])
+  }
+
+  for (const label of ['arc-amd64', 'arc-arm64']) {
+    const source = (
+      arc.spec.sources as Array<{
+        helm?: {
+          valuesObject?: {
+            runnerScaleSetName?: string
+            minRunners?: number
+            template?: {
+              spec?: { volumes?: Array<{ name?: string; emptyDir?: { medium?: string; sizeLimit?: string } }> }
+            }
+          }
+        }
+      }>
+    ).find((item) => item.helm?.valuesObject?.runnerScaleSetName === label)
+    expect(source?.helm?.valuesObject?.minRunners).toBeGreaterThanOrEqual(5)
+    expect(source?.helm?.valuesObject?.template?.spec?.volumes).toContainEqual({
+      name: 'scratch',
+      emptyDir: { medium: 'Memory', sizeLimit: '64Gi' },
+    })
+  }
+})
+
+test('Bayn retains the nonpublishing hosted broker validation', () => {
   expect(brokerValidation.on).toEqual({ workflow_call: null, workflow_dispatch: null })
   expect(Object.keys(brokerValidation.jobs)).toEqual(['verify'])
   expect(brokerValidation.jobs.verify['runs-on']).toBe('ubuntu-22.04')

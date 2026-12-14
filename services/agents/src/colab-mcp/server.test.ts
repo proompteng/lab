@@ -5,15 +5,15 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js'
-import { CallToolResultSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { afterEach, expect, it, vi } from 'vitest'
+import { CallToolResultSchema, ErrorCode, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 
 import { McpRunIdentityError } from '../server/mcp-run-identity'
 import { __private } from '../server/metrics'
 import { connectColabBridge } from './bridge'
 import { resolveColabGatewayConfig } from './config'
 import { createColabTokenProvider } from './oauth'
-import { ownerPrefix } from './policy'
+import { type ColabRateLimitOptions, ownerPrefix } from './policy'
 import { COLAB_MAX_REQUEST_BYTES, createColabGatewayHandler } from './server'
 import { COLAB_TOOLS, createColabUpstream } from './upstream'
 
@@ -21,7 +21,7 @@ const identity = {
   agentRun: 'example-run',
   agentRunUid: 'example-run-uid',
   namespace: 'agents',
-  serviceAccount: 'google-triage-runner',
+  serviceAccount: 'codex-auto-ontology-runner',
 }
 const runCaller = `${identity.namespace}/${identity.agentRun}/${identity.agentRunUid}`
 const runPrefix = ownerPrefix(runCaller)
@@ -40,7 +40,12 @@ type GoogleRequest = {
 }
 
 const fixture = (
-  options: { credentials?: boolean; callTool?: (rpc: GoogleRequest) => Promise<CallToolResult | Response> } = {},
+  options: {
+    credentials?: boolean
+    callTool?: (rpc: GoogleRequest) => Promise<CallToolResult | Response>
+    rateLimits?: ColabRateLimitOptions
+    rememberOwner?: (owner: typeof identity) => void
+  } = {},
 ) => {
   let projectedToken = 'projected-runner-token'
   const readAdc = vi.fn(async () => {
@@ -100,6 +105,8 @@ const fixture = (
   })
   const handle = createColabGatewayHandler({
     verify,
+    rateLimits: options.rateLimits,
+    rememberOwner: options.rememberOwner,
     upstream: createColabUpstream({ quotaProject: config.quotaProject, tokens, fetch: google }),
     credentialsReady: tokens.credentialsReady,
     maxConcurrentRuntimes: config.maxConcurrentRuntimes,
@@ -263,6 +270,117 @@ it.each([
     `agents_colab_mcp_tool_calls_total{error_code="${errorCode}",status="rpc_error",tool="create_runtime"} 1\n`,
   )
   expect(JSON.stringify(audit.mock.calls) + metrics).not.toContain(privateProxy)
+})
+
+it('requeues an HTTP 429 with the identical owned session, execution ID and upload, not a new tool call', async () => {
+  const attempts: GoogleRequest[] = []
+  const { call, audit } = fixture({
+    callTool: async (rpc) => {
+      attempts.push(rpc)
+      if (attempts.length === 1) return new Response(privateProxy, { status: 429, headers: { 'retry-after': '1' } })
+      return toolResult({ stdout: 'ok' })
+    },
+  })
+  const args = {
+    session: `${ownedRuntime('gpu')}/sessions/s1`,
+    executionId: crypto.randomUUID(),
+    code: 'a'.repeat(240 * 1024),
+  }
+  const started = performance.now()
+  expect(await call('execute_code', args)).toMatchObject({ result: { structuredContent: { stdout: 'ok' } } })
+  expect(performance.now() - started).toBeGreaterThanOrEqual(990)
+  expect(attempts.map((rpc) => rpc.params.arguments)).toEqual([args, args])
+  expect(audit).toHaveBeenCalledTimes(1)
+  expect(audit).toHaveBeenCalledWith(expect.objectContaining({ status: 'ok', upstream429s: 1 }))
+  expect(JSON.stringify(audit.mock.calls)).not.toContain(privateProxy)
+})
+
+it('passes through long Retry-After hints in the HTTP and JSON-RPC responses without replay', async () => {
+  const { call, rpc, google } = fixture({
+    callTool: async () => new Response(privateProxy, { status: 429, headers: { 'retry-after': '1200' } }),
+  })
+  const response = await rpc('tools/call', {
+    name: 'execute_code',
+    arguments: { runtime: ownedRuntime('gpu'), code: 'private' },
+  })
+  expect(response.status).toBe(200)
+  expect(response.headers.get('retry-after')).toBe('1200')
+  const payload = await response.json()
+  expect(payload).toMatchObject({
+    error: { data: { code: 'colab_upstream_error', errorCode: 'RATE_LIMITED', retryAfterSeconds: 1200 } },
+  })
+  expect(JSON.stringify(payload)).not.toContain('private')
+  // No other run needs to spend its entire wait budget on a known twenty-minute pause.
+  expect(await call('execute_code', { runtime: ownedRuntime('gpu'), code: '2' })).toMatchObject({
+    error: { data: { errorCode: 'RATE_LIMITED', retryAfterSeconds: expect.any(Number) } },
+  })
+  expect(google).toHaveBeenCalledTimes(1)
+})
+
+it('does not replay ambiguous execute failures or a kernel error mentioning throttling', async () => {
+  for (const result of [
+    new Response(null, { status: 503 }),
+    { isError: true, content: [{ type: 'text' as const, text: 'rate limit exceeded' }] },
+    toolResult({ executionError: { name: 'Error', message: 'HTTP 429' } }),
+  ]) {
+    const { call, google } = fixture({ callTool: async () => result })
+    await call('execute_code', { session: `${ownedRuntime('gpu')}/sessions/s1`, code: 'private' })
+    expect(google).toHaveBeenCalledTimes(1)
+  }
+})
+
+it.each(['create_runtime', 'execute_code'])(
+  'reports %s waiters, then drains the gauge on quota timeout',
+  async (tool) => {
+    const rememberOwner = vi.fn()
+    const { call, rpc, getMetrics } = fixture({
+      rememberOwner,
+      rateLimits: { createRuntimePerMinute: 1, executeCodePerMinute: 1, waitTimeoutMs: 300 },
+      callTool: async ({ params }) => (params.name === 'list_runtimes' ? toolResult({ runtimes: [] }) : toolResult({})),
+    })
+    const args = tool === 'execute_code' ? { runtime: ownedRuntime('gpu'), code: 'private' } : { runtime: {} }
+    const series = `agents_colab_mcp_queue_depth{tool="${tool}"}`
+    expect(await call(tool, args)).toHaveProperty('result')
+    expect(rememberOwner).toHaveBeenCalledWith(identity)
+    expect(await getMetrics()).toContain(`${series} 0\n`)
+    const queued = rpc('tools/call', { name: tool, arguments: args })
+    await vi.waitFor(async () => expect(await getMetrics()).toContain(`${series} 1\n`))
+    const response = await queued
+    const seconds = Number(response.headers.get('retry-after'))
+    expect(seconds).toBeGreaterThan(0)
+    expect(await response.json()).toMatchObject({
+      error: { data: { code: 'colab_rate_limit_timeout', errorCode: 'RATE_LIMITED', retryAfterSeconds: seconds } },
+    })
+    const metrics = await getMetrics()
+    expect(metrics).toContain(`${series} 0\n`)
+    expect(metrics).not.toContain(identity.agentRunUid)
+  },
+)
+
+it('adds structured backoff to tool and JSON-RPC rate limits without replaying tool errors', async () => {
+  const { rpc, google } = fixture({
+    callTool: async ({ id, params }) =>
+      params.name === 'create_runtime'
+        ? Response.json({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32000, message: 'busy', data: { errorCode: 'RATE_LIMITED', retryAfterSeconds: 89 } },
+          })
+        : params.name === 'list_runtimes'
+          ? toolResult({ runtimes: [] })
+          : { isError: true, content: [{ type: 'text', text: 'Too many requests' }] },
+  })
+  const response = await rpc('tools/call', { name: 'execute_code', arguments: { runtime: ownedRuntime('gpu') } })
+  expect(response.headers.get('retry-after')).toBe('62')
+  expect(await response.json()).toMatchObject({
+    result: { isError: true, structuredContent: { errorCode: 'RATE_LIMITED', retryAfterSeconds: 62 } },
+  })
+  expect(google).toHaveBeenCalledOnce()
+  const rejected = await rpc('tools/call', { name: 'create_runtime', arguments: { runtime: {} } })
+  expect(rejected.headers.get('retry-after')).toBe('89')
+  expect(await rejected.json()).toMatchObject({
+    error: { data: { code: 'colab_runtime_creation_unconfirmed', errorCode: 'RATE_LIMITED', retryAfterSeconds: 89 } },
+  })
 })
 
 it('accepts multi-megabyte execute_code payloads up to 4 MiB and rejects payloads above 4 MiB with 413', async () => {
@@ -677,11 +795,12 @@ it('isolates runtimes and sessions per verified AgentRun and strips proxy creden
   expect(google).toHaveBeenCalledTimes(callsBeforeRecreatedForbidden)
 })
 
-it('bridges MCP discovery and calls with the rotated projected token, without network I/O', async () => {
+const withBridge = async (
+  handle: ReturnType<typeof fixture>['handle'],
+  run: (client: Client, tokenPath: string) => Promise<void>,
+) => {
   const directory = await mkdtemp(join(tmpdir(), 'colab-bridge-test-'))
   const tokenPath = join(directory, 'token')
-  const options = { credentials: true }
-  const { handle, rotateToken, verify } = fixture(options)
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
   const client = new Client({ name: 'stdio-test-client', version: '1.0.0' })
   let stop: Awaited<ReturnType<typeof connectColabBridge>> | undefined
@@ -693,6 +812,18 @@ it('bridges MCP discovery and calls with the rotated projected token, without ne
       fetch: (input, init) => handle(new Request(input, init)),
     })
     await client.connect(clientTransport)
+    await run(client, tokenPath)
+  } finally {
+    await client.close()
+    await stop?.()
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+it('bridges MCP discovery and calls with the rotated projected token, without network I/O', async () => {
+  const options = { credentials: true }
+  const { handle, rotateToken, verify } = fixture(options)
+  await withBridge(handle, async (client, tokenPath) => {
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual([...COLAB_TOOLS])
     const cpuRuntime = ownedRuntime('cpu')
     await expect(
@@ -713,9 +844,93 @@ it('bridges MCP discovery and calls with the rotated projected token, without ne
       data: { code: 'colab_credentials_unavailable' },
     })
     expect(verify).toHaveBeenLastCalledWith('rotated-token')
-  } finally {
-    await client.close()
-    await stop?.()
-    await rm(directory, { recursive: true, force: true })
-  }
+  })
 })
+
+const useBridgeClock = () => {
+  vi.useFakeTimers({ now: 0, toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  onTestFinished(() => {
+    vi.useRealTimers()
+  })
+}
+
+it('aborts a stalled gateway POST when the bridge itself times out', async () => {
+  useBridgeClock()
+  const { handle } = fixture()
+  const posted = Promise.withResolvers<AbortSignal>()
+  const stalled = async (request: Request) => {
+    if (request.method === 'POST' && (await request.clone().json()).method === 'tools/call') {
+      posted.resolve(request.signal)
+      return new Promise<Response>((_, reject) => {
+        request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true })
+      })
+    }
+    return handle(request)
+  }
+  await withBridge(stalled, async (client) => {
+    const call = client.callTool(
+      { name: 'execute_code', arguments: { runtime: ownedRuntime('cpu'), code: '1' } },
+      CallToolResultSchema,
+      { timeout: 990_000 },
+    )
+    const signal = await posted.promise
+    const rejected = expect(call).rejects.toMatchObject({ code: ErrorCode.RequestTimeout })
+    await vi.advanceTimersByTimeAsync(960_000)
+    await rejected
+    expect(signal.aborted).toBe(true)
+  })
+})
+
+it.each(['cancellation', 'timeout'])(
+  'skips a queued bridge call after client %s without costing a start',
+  async (end) => {
+    useBridgeClock()
+    const starts: [unknown, number][] = []
+    const rememberOwner = vi.fn()
+    const { handle, call, getMetrics } = fixture({
+      rememberOwner,
+      rateLimits: { executeCodePerMinute: 7 },
+      callTool: async ({ params }) => {
+        starts.push([params.arguments?.code, Date.now()])
+        return toolResult({ ok: true })
+      },
+    })
+    const peer = async (code: string) => {
+      const result = await call(
+        'execute_code',
+        { runtime: ownedRuntime('cpu', otherRunPrefix), code },
+        'other-run-token',
+      )
+      expect(result).toMatchObject({ result: { structuredContent: { ok: true } } })
+    }
+    await Promise.all(Array.from({ length: 7 }, () => peer('prime')))
+    expect(starts).toHaveLength(7)
+    await withBridge(handle, async (client) => {
+      const execute = (code: string) => ({ name: 'execute_code', arguments: { runtime: ownedRuntime('cpu'), code } })
+      const liveQueued = Promise.withResolvers<void>()
+      const abandonedQueued = Promise.withResolvers<void>()
+      rememberOwner.mockImplementationOnce(liveQueued.resolve).mockImplementationOnce(abandonedQueued.resolve)
+      const live = client.callTool(execute('live'), CallToolResultSchema, { timeout: 180_000 })
+      await liveQueued.promise
+      const controller = new AbortController()
+      const abandoned = client.callTool(execute('abandoned'), CallToolResultSchema, {
+        signal: controller.signal,
+        timeout: 1_000,
+      })
+      await abandonedQueued.promise
+      expect(await getMetrics()).toContain('agents_colab_mcp_queue_depth{tool="execute_code"} 2\n')
+      const rejected = expect(abandoned).rejects.toMatchObject({ code: ErrorCode.RequestTimeout })
+      if (end === 'cancellation') controller.abort()
+      else await vi.advanceTimersByTimeAsync(1_000)
+      await rejected
+
+      const peers = ['b1', 'b2', 'b3', 'b4', 'b5', 'b6']
+      const pending = peers.map(peer)
+      await vi.advanceTimersByTimeAsync(124_000)
+      await expect(live).resolves.toMatchObject({ structuredContent: { ok: true } })
+      await Promise.all(pending)
+      expect(starts.slice(7)).toEqual(['live', ...peers].map((code) => [code, 62_000]))
+      expect(await getMetrics()).toContain('agents_colab_mcp_queue_depth{tool="execute_code"} 0\n')
+    })
+  },
+)

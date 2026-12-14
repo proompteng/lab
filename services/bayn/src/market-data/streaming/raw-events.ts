@@ -1,9 +1,13 @@
-import { equityClockSession } from '../../equity-hours'
 import { Result, Schema } from 'effect'
 
 import { MarketFeatureFailure } from '../features/contract'
 import { normalizeBar, normalizeQuote, normalizeTrade } from '../intraday/verification'
-import { decodeIntradayBarRows, decodeIntradayQuoteRows, decodeIntradayTradeRows } from '../intraday/rows'
+import {
+  decodeGeneratedIntradayBarRows,
+  decodeGeneratedIntradayQuoteRows,
+  decodeGeneratedIntradayTradeRows,
+} from '../intraday/rows'
+import { intradayEquityClockSession, isCanonicalIntradaySecond } from '../intraday/time'
 import type { IntradayBar, IntradayQuote, IntradayTrade } from '../intraday/model'
 import { nativePayloadCanonicalJson } from '../native-json'
 import { instrumentMarket, MarketKind } from '../../instruments'
@@ -66,6 +70,23 @@ export const MarketSourcesSchema = Schema.NonEmptyArray(MarketSourceSchema).chec
 )
 export const marketSourceKind = (source: MarketSource): MarketKind => instrumentMarket(source.symbols[0] ?? '')
 
+// The shared producer owns the socket. Bound the complete live IEX symbol roster before
+// starting a worker, without imposing today's entitlement on archived market evidence.
+const basicIexSymbolLimit = 30
+export const isLiveMarketRoster = Schema.is(
+  MarketSourcesSchema.check(
+    Schema.makeFilter((sources) => {
+      let equities = 0
+      for (const source of sources) {
+        const market = marketSourceKind(source)
+        if (source.symbols.some((symbol) => instrumentMarket(symbol) !== market)) return false
+        if (market === MarketKind.Equity) equities += source.symbols.length
+      }
+      return equities <= basicIexSymbolLimit
+    }),
+  ),
+)
+
 export type StreamingUniverse = MarketSource
 export type MarketSources = typeof MarketSourcesSchema.Type
 
@@ -115,6 +136,9 @@ const decodeEnvelope = Schema.decodeUnknownResult(EnvelopeSchema)
 const decodeBarPayload = Schema.decodeUnknownResult(BarPayloadSchema)
 const decodeQuotePayload = Schema.decodeUnknownResult(QuotePayloadSchema)
 const decodeTradePayload = Schema.decodeUnknownResult(TradePayloadSchema)
+const decodeCryptoPayloadIdentity = Schema.decodeUnknownResult(
+  Schema.Struct({ S: Schema.String, T: Schema.String, t: Schema.String }),
+)
 const fail = (message: string, cause?: unknown) =>
   new MarketFeatureFailure({ reason: 'schema', message, ...(cause === undefined ? {} : { cause }) })
 
@@ -122,9 +146,7 @@ export const canonicalRawTimestamp = (value: string): Result.Result<string, Mark
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(value)
   const seconds = match?.[1]
   if (seconds === undefined) return Result.fail(fail('raw market timestamp must be a UTC instant'))
-  const epoch = Date.parse(`${seconds}.000Z`)
-  if (!Number.isFinite(epoch) || new Date(epoch).toISOString().slice(0, 19) !== seconds)
-    return Result.fail(fail('invalid raw market timestamp'))
+  if (!isCanonicalIntradaySecond(seconds)) return Result.fail(fail('invalid raw market timestamp'))
   return Result.succeed(`${seconds}.${(match?.[2] ?? '').padEnd(9, '0')}Z`)
 }
 
@@ -174,9 +196,9 @@ export const decodeRawMarketRecord = (
     )
       return yield* Result.fail(fail('Kafka timestamp violates the producer clock contract'))
     if (crypto) {
-      const payload = yield* Schema.decodeUnknownResult(
-        Schema.Struct({ S: Schema.String, T: Schema.String, t: Schema.String }),
-      )(envelope.payload).pipe(Result.mapError((cause) => fail('crypto payload identity is invalid', cause)))
+      const payload = yield* decodeCryptoPayloadIdentity(envelope.payload).pipe(
+        Result.mapError((cause) => fail('crypto payload identity is invalid', cause)),
+      )
       const types: Readonly<Record<typeof envelope.channel, string>> = {
         bars: 'b',
         updatedBars: 'u',
@@ -226,9 +248,9 @@ export const decodeRawMarketRecord = (
         )
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('bar payload timestamp differs from envelope'))
-        if (envelope.marketSession !== (crypto ? 'continuous' : equityClockSession(eventAt)))
+        if (envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt)))
           return { kind: RawMarketEventKind.Ignored }
-        const decoded = yield* decodeIntradayBarRows([
+        const decoded = yield* decodeGeneratedIntradayBarRows([
           {
             ...identity,
             channel: envelope.channel,
@@ -253,9 +275,9 @@ export const decodeRawMarketRecord = (
         )
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('quote payload timestamp differs from envelope'))
-        if (envelope.marketSession !== (crypto ? 'continuous' : equityClockSession(eventAt)))
+        if (envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt)))
           return { kind: RawMarketEventKind.Ignored }
-        const decoded = yield* decodeIntradayQuoteRows([
+        const decoded = yield* decodeGeneratedIntradayQuoteRows([
           { ...identity, bid_price: payload.bp, bid_size: payload.bs, ask_price: payload.ap, ask_size: payload.as },
         ]).pipe(Result.mapError((cause) => fail('invalid raw quote row', cause)))
         const row = decoded[0]
@@ -271,11 +293,11 @@ export const decodeRawMarketRecord = (
         )
         if (payload.t !== envelope.eventTs && (yield* canonicalRawTimestamp(payload.t)) !== eventAt)
           return yield* Result.fail(fail('trade payload timestamp differs from envelope'))
-        if (envelope.marketSession !== (crypto ? 'continuous' : equityClockSession(eventAt)))
+        if (envelope.marketSession !== (crypto ? 'continuous' : intradayEquityClockSession(eventAt)))
           return { kind: RawMarketEventKind.Ignored }
-        const decoded = yield* decodeIntradayTradeRows([{ ...identity, price: payload.p, size: payload.s }]).pipe(
-          Result.mapError((cause) => fail('invalid raw trade row', cause)),
-        )
+        const decoded = yield* decodeGeneratedIntradayTradeRows([
+          { ...identity, price: payload.p, size: payload.s },
+        ]).pipe(Result.mapError((cause) => fail('invalid raw trade row', cause)))
         const row = decoded[0]
         if (row === undefined) return yield* Result.fail(fail('decoded trade is missing'))
         const value = yield* normalizeTrade(row).pipe(

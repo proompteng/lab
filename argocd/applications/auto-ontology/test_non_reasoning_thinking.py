@@ -253,7 +253,7 @@ def _load_patched_llm_invoke():
         ao_mc = types.ModuleType("auto_ontology.utils.model_config")
         ao_mc.resolve = lambda prefix, field: {
             "ENDPOINT": "http://flamingo.flamingo.svc.cluster.local/v1",
-            "MODEL": "qwen38-flamingo",
+            "MODEL": "qwen38-flash-next-flamingo",
             "API_KEY": "local",
         }[field]
         stub_modules["auto_ontology"] = ao_pkg
@@ -297,7 +297,7 @@ class NonReasoningThinkingPatchTests(unittest.TestCase):
 
     def test_json_payload_injects_enable_thinking_false_without_mutating_caller(self) -> None:
         session = self.mod._TimeoutSession(30, disable_thinking=True)
-        payload = {"model": "qwen38-flamingo", "messages": [{"role": "user", "content": "hi"}]}
+        payload = {"model": "qwen38-flash-next-flamingo", "messages": [{"role": "user", "content": "hi"}]}
         captured = self._capture_request(
             session,
             "POST",
@@ -314,7 +314,7 @@ class NonReasoningThinkingPatchTests(unittest.TestCase):
     def test_json_payload_preserves_existing_chat_template_kwargs(self) -> None:
         session = self.mod._TimeoutSession(30, disable_thinking=True)
         existing_ctk = {"add_generation_prompt": True}
-        payload = {"model": "qwen38-flamingo", "chat_template_kwargs": existing_ctk}
+        payload = {"model": "qwen38-flash-next-flamingo", "chat_template_kwargs": existing_ctk}
         captured = self._capture_request(
             session,
             "POST",
@@ -328,7 +328,7 @@ class NonReasoningThinkingPatchTests(unittest.TestCase):
         self.assertEqual(existing_ctk, {"add_generation_prompt": True})
 
         explicit_payload = {
-            "model": "qwen38-flamingo",
+            "model": "qwen38-flash-next-flamingo",
             "chat_template_kwargs": {"enable_thinking": True},
         }
         explicit_captured = self._capture_request(
@@ -344,7 +344,7 @@ class NonReasoningThinkingPatchTests(unittest.TestCase):
 
     def test_data_str_and_bytes_payloads_inject_and_drop_stale_content_length(self) -> None:
         session = self.mod._TimeoutSession(45, disable_thinking=True)
-        body_str = json.dumps({"model": "qwen38-flamingo", "messages": []})
+        body_str = json.dumps({"model": "qwen38-flash-next-flamingo", "messages": []})
         headers = CaseInsensitiveDict(
             {"Content-Type": "application/json", "Content-Length": str(len(body_str)), "X-Test": "1"}
         )
@@ -383,9 +383,9 @@ class NonReasoningThinkingPatchTests(unittest.TestCase):
             session,
             "GET",
             "http://flamingo.flamingo.svc.cluster.local/v1/models",
-            json={"model": "qwen38-flamingo"},
+            json={"model": "qwen38-flash-next-flamingo"},
         )
-        self.assertEqual(get_req["kwargs"]["json"], {"model": "qwen38-flamingo"})
+        self.assertEqual(get_req["kwargs"]["json"], {"model": "qwen38-flash-next-flamingo"})
 
         embed_req = self._capture_request(
             session,
@@ -412,7 +412,7 @@ class NonReasoningThinkingPatchTests(unittest.TestCase):
             session = reasoning_client._client.get_session_fn()
 
         self.assertFalse(session._disable_thinking)
-        payload = {"model": "qwen38-flamingo", "messages": []}
+        payload = {"model": "qwen38-flash-next-flamingo", "messages": []}
         captured = self._capture_request(
             session,
             "POST",
@@ -433,7 +433,7 @@ class NonReasoningThinkingPatchTests(unittest.TestCase):
             nr_session,
             "POST",
             "http://flamingo.flamingo.svc.cluster.local/v1/chat/completions",
-            json={"model": "qwen38-flamingo", "messages": []},
+            json={"model": "qwen38-flash-next-flamingo", "messages": []},
         )
         self.assertEqual(
             captured["kwargs"]["json"]["chat_template_kwargs"],

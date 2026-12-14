@@ -3,17 +3,19 @@ import { z } from 'zod'
 
 import { AutoOntologyUpstreamError, type AutoOntologyUpstream } from './upstream'
 
-const defineTool = <S extends z.ZodObject>(
-  description: string,
-  input: S,
-  call: (args: z.output<S>, upstream: AutoOntologyUpstream, signal: AbortSignal) => Promise<Record<string, unknown>>,
-) => ({
-  description,
-  inputSchema: ToolSchema.shape.inputSchema.parse(z.toJSONSchema(input, { io: 'input', target: 'draft-07' })),
-  parse: (value: unknown) => input.safeParse(value),
-  call: (value: unknown, upstream: AutoOntologyUpstream, signal: AbortSignal) =>
-    call(input.parse(value), upstream, signal),
-})
+export const defineToolFor =
+  <Upstream>() =>
+  <S extends z.ZodObject>(
+    description: string,
+    input: S,
+    call: (args: z.output<S>, upstream: Upstream, signal: AbortSignal) => Promise<Record<string, unknown>>,
+  ) => ({
+    description,
+    inputSchema: ToolSchema.shape.inputSchema.parse(z.toJSONSchema(input, { io: 'input', target: 'draft-07' })),
+    call: (value: unknown, upstream: Upstream, signal: AbortSignal) => call(input.parse(value), upstream, signal),
+  })
+
+const defineTool = defineToolFor<AutoOntologyUpstream>()
 
 const id = z
   .string()
@@ -104,12 +106,15 @@ const tools = {
   ),
 }
 
-export const AUTO_ONTOLOGY_TOOLS: Tool[] = Object.entries(tools).map(([name, { description, inputSchema }]) => ({
-  name,
-  description,
-  inputSchema,
-  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-}))
+export const describeTools = (definitions: Record<string, Pick<Tool, 'description' | 'inputSchema'>>): Tool[] =>
+  Object.entries(definitions).map(([name, { description, inputSchema }]) => ({
+    name,
+    description,
+    inputSchema,
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  }))
+
+export const AUTO_ONTOLOGY_TOOLS = describeTools(tools)
 
 export const getAutoOntologyTool = (name: string) =>
   Object.hasOwn(tools, name) ? tools[name as keyof typeof tools] : undefined

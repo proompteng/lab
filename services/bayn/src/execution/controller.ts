@@ -394,12 +394,13 @@ export const executionControllerSuccessorSchedule = (
   Pick<ExecutionControllerState, 'nextDueAt' | 'marketEligibleAt' | 'marketDataWakeSuppressed'>,
   ExecutionControllerDecisionError
 > => {
-  const brokerReconciliationRetry =
+  const reconciliationOrAuthorityRetry =
     result.outcome._tag === ExecutionControllerOutcome.Blocked &&
     result.observation?.result === 'FAILURE' &&
-    result.observation.failure === 'market-data' &&
     (result.observation.operation === 'reconcile' ||
+      (result.observation.operation === 'read-authority-slot' && result.observation.failure === 'context') ||
       (result.observation.operation === 'build-decision' &&
+        result.observation.failure === 'market-data' &&
         result.observation.brokerObservationFailure === 'NO_ADMISSIBLE_CUT'))
   const nextDueAt = Result.try({
     try: () => {
@@ -427,19 +428,19 @@ export const executionControllerSuccessorSchedule = (
   }
   const brokerObservationPending =
     result.observation?.result === 'SUCCESS' && result.observation.waitReason === 'BROKER_OBSERVATION_PENDING'
-  // An early broker wake can revalidate and still wait. Keep its existing future obligation instead
+  // An early broker or control wake can revalidate and still wait. Keep its existing future obligation instead
   // of restarting the backoff; a pass completing at or after that deadline establishes a new one.
   const dueAt =
-    (brokerReconciliationRetry || brokerObservationPending) &&
+    (reconciliationOrAuthorityRetry || brokerObservationPending) &&
     state.nextDueAt !== undefined &&
     state.nextDueAt > result.completedAt &&
     decodedNextDueAt.success !== undefined &&
     state.nextDueAt < decodedNextDueAt.success
       ? state.nextDueAt
       : decodedNextDueAt.success
-  // Market bursts cannot repair failed broker reconciliation. Honor its existing retry deadline,
-  // without inventing polling from a legacy delay; broker observations can still wake promptly.
-  const availableAt = brokerReconciliationRetry
+  // Market data cannot repair broker reconciliation or an authority-context restriction. Honor its deadline
+  // without inventing polling from a legacy delay; broker and control events can still wake promptly.
+  const availableAt = reconciliationOrAuthorityRetry
     ? dueAt
     : result.observation?.result !== 'SUCCESS'
       ? undefined
@@ -546,17 +547,26 @@ export const decodeExecutionAdvanceStepResult = Schema.decodeUnknownResult(
   strictParseOptions,
 )
 
-export const executionControllerSuccessorPassCompleted = (
+type ExecutionDeploymentProgress =
+  | { readonly _tag: 'AwaitingState' | 'AwaitingPass' | 'Superseded' | 'Inactive' | 'InconsistentSequence' }
+  | { readonly _tag: 'Completed'; readonly state: ExecutionControllerState }
+
+export const executionDeploymentProgress = (
   state: ExecutionControllerState | null,
   activation: Pick<ExecutionControllerActivation, 'epoch' | 'firstSequence' | 'planHash' | 'sourceRevision'>,
-): state is ExecutionControllerState & {
-  readonly lastCompletion: NonNullable<ExecutionControllerState['lastCompletion']>
-} =>
-  state !== null &&
-  state.active &&
-  state.epoch === activation.epoch &&
-  state.planHash === activation.planHash &&
-  state.sourceRevision === activation.sourceRevision &&
-  state.lastCompletion !== undefined &&
-  state.lastCompletion.sequence >= activation.firstSequence &&
-  state.nextSequence === state.lastCompletion.sequence + 1
+): ExecutionDeploymentProgress => {
+  if (state === null) return { _tag: 'AwaitingState' }
+  if (
+    state.epoch !== activation.epoch ||
+    state.planHash !== activation.planHash ||
+    state.sourceRevision !== activation.sourceRevision
+  )
+    return { _tag: 'Superseded' }
+  if (!state.active) return { _tag: 'Inactive' }
+  const completion = state.lastCompletion
+  if (completion === undefined) return { _tag: 'AwaitingPass' }
+  if (completion.sequence < state.initialSequence || state.nextSequence !== completion.sequence + 1)
+    return { _tag: 'InconsistentSequence' }
+  if (completion.sequence < activation.firstSequence) return { _tag: 'AwaitingPass' }
+  return { _tag: 'Completed', state }
+}

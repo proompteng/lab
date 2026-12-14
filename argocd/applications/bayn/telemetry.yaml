@@ -144,7 +144,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [bayn, bayn-execution-controller, bayn-execution-activate, bayn-research]
+                values: [bayn, bayn-execution-controller, bayn-execution-activate, bayn-research, bayn-daily-sleeves]
       ports:
         - port: 4318
           protocol: TCP

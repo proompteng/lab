@@ -13,6 +13,7 @@ describe('Memory MCP AgentRun identity', () => {
       serviceAccount: 'test-runner',
       providerName: 'custom-provider',
       repository: 'proompteng/lab',
+      memoryReadOnly: false,
     })
   })
 

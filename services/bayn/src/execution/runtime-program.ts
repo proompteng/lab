@@ -7,9 +7,16 @@ import type { JevExitTarget } from '../jev/exit'
 import { BrokerEnvironment } from '../broker/identity'
 import type { VerifiedProtectionReleaseSchema } from './protection-release'
 
-import { BrokerRead, type Account, type BrokerReadShape } from '../broker/alpaca/model'
+import { AssetReadPurpose, BrokerRead, type Account, type BrokerReadShape } from '../broker/alpaca/model'
+import { ReplaceOrderError, ReplaceOrderErrorKind, type ReplaceStopOrderInput } from '../broker/alpaca/client'
+import { StopReplaceHttpRecoveryAction } from '../broker/alpaca/replace-order'
 import { BrokerMutation, type BrokerMutationShape } from '../broker/alpaca-mutations/model'
 import { unknownOutcome } from '../broker/alpaca-mutations/model'
+import {
+  abortRatchet,
+  executeProtectionGroupBreakevenRatchet,
+  type ExecuteProtectionGroupRatchetInput,
+} from './breakeven-ratchet'
 import type { PersistedCapitalGrantStoreShape } from '../db/persisted-capital-grant'
 import { canonicalHashV1Result, canonicalJsonEqualV1 } from '../hash'
 import type { Policy } from '../risk'
@@ -44,7 +51,7 @@ import {
   type FinalSubmitAuthorizationFailure,
   type ExecutionBrokerSubmitSnapshot,
 } from './mutation-authority'
-import { WriterFenceError, type WriterFenceService } from './writer-fence'
+import { WriterFence, WriterFenceError, type WriterFenceService } from './writer-fence'
 
 import type { BrokerStateCache, BrokerStateVersion } from './broker-state-cache'
 import { withObservedStage } from '../telemetry'
@@ -178,7 +185,7 @@ const finalBrokerAuthorization = (
         dependencies.readProtectionSubmit === undefined
       )
         return yield* Effect.fail({ _tag: 'ProtectionReleaseUnavailable' as const })
-      const asset = yield* dependencies.brokerRead.assetBySymbol(intent.symbol)
+      const asset = yield* dependencies.brokerRead.assetBySymbol(intent.symbol, AssetReadPurpose.ExecutionAuthorization)
       const proof = yield* dependencies.readProtectionSubmit(intent.intentId, protectionProofId)
       if (proof === undefined) return yield* Effect.fail({ _tag: 'BrokerStateStale' as const, protectionProofId })
       snapshot = {
@@ -340,6 +347,7 @@ const provideCoordinatorDependencies = <A, E, R>(
     Effect.provideService(BrokerMutation, dependencies.brokerMutation),
     Effect.provideService(IntentStore, dependencies.intentStore),
     Effect.provideService(MutationStore, dependencies.mutationStore),
+    Effect.provideService(WriterFence, dependencies.writerFence),
   )
 
 const earlierDefinedInstant = (left: string | undefined, right: string | undefined): string | undefined => {
@@ -408,6 +416,73 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
         submitProtectionClose(prepared, consistencyDelayMs),
         coordinatorDependencies(prepared.submitExpiresAt, prepared.proofId),
       ),
+    ratchetProtectionStopOrder: (input: ExecuteProtectionGroupRatchetInput) => {
+      const guardedReplaceStopOrder = (replaceInput: ReplaceStopOrderInput) => {
+        const replacer = defaultCoordinatorDependencies.brokerMutation.replaceStopOrder
+        if (replacer === undefined) {
+          return Effect.fail(
+            new ReplaceOrderError({
+              kind: ReplaceOrderErrorKind.FatalContract,
+              recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+              message: 'broker mutation capability does not expose atomic replaceStopOrder',
+              retryable: false,
+              sentToBroker: false,
+              brokerOrderId: replaceInput.request.brokerOrderId,
+            }),
+          )
+        }
+        return dependencies.brokerStateCache.invalidate.pipe(
+          Effect.andThen(replacer(input.be30 === undefined ? replaceInput : { ...replaceInput, be30: input.be30 })),
+          Effect.ensuring(dependencies.brokerStateCache.invalidate),
+        )
+      }
+      const command = input.be30
+      const v47 = authority.strategy.parameterSchemaVersion === 'bayn.jev.protocol.v47'
+      if (command === undefined && !v47) return executeProtectionGroupBreakevenRatchet(input, guardedReplaceStopOrder)
+      const transmit = dependencies.intentStore.transmitBe30
+      if (
+        !v47 ||
+        command === undefined ||
+        authority.strategy.name !== 'jev' ||
+        command.authorityGenerationHash !== authority.capitalAuthority.authorityGenerationHash ||
+        command.accountId !== authority.brokerIdentity.accountId ||
+        command.accountId !== input.parent.accountId ||
+        transmit === undefined ||
+        defaultCoordinatorDependencies.brokerMutation.replaceStopOrder === undefined
+      ) {
+        return Effect.fail(
+          new ReplaceOrderError({
+            kind: ReplaceOrderErrorKind.FatalContract,
+            recoveryAction: StopReplaceHttpRecoveryAction.FatalContract,
+            message: 'BE30 requires matching v47 mutation authority, a fenced reservation and atomic stop replacement',
+            retryable: false,
+            sentToBroker: false,
+            brokerOrderId: input.parent.brokerOrderId,
+          }),
+        )
+      }
+      return transmit(
+        command,
+        Effect.gen(function* () {
+          const now = yield* dependencies.currentUtcInstant
+          if (now < input.observedAt || now >= command.validUntil)
+            return abortRatchet('STALE_OR_INVALID_QUOTE', 'BE30 transmission lease expired')
+          return yield* executeProtectionGroupBreakevenRatchet(
+            {
+              ...input,
+              observedAt: now,
+              timeoutMs: Math.min(input.timeoutMs ?? 5000, Date.parse(command.validUntil) - Date.parse(now)),
+            },
+            guardedReplaceStopOrder,
+          )
+        }),
+      ).pipe(
+        Effect.map(
+          (outcome) =>
+            outcome ?? abortRatchet('UNVERIFIED_PROTECTION_GROUP', 'BE30 reservation is spent or no longer current'),
+        ),
+      )
+    },
     cancelProtectionOrder: (
       intentId: string,
       brokerOrderId: string,
@@ -466,4 +541,8 @@ export const makeExecutionProgram = (authority: ExecutionAuthority, dependencies
   })
 }
 
-export type ExecutionProgram = Result.Result.Success<ReturnType<typeof makeExecutionProgram>>
+type ConstructedExecutionProgram = Result.Result.Success<ReturnType<typeof makeExecutionProgram>>
+
+export type ExecutionProgram = Omit<ConstructedExecutionProgram, 'ratchetProtectionStopOrder'> & {
+  readonly ratchetProtectionStopOrder?: ConstructedExecutionProgram['ratchetProtectionStopOrder']
+}

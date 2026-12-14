@@ -77,7 +77,7 @@ import {
   type MutationStartInput,
   type MutationStoreShape,
 } from './mutations/model'
-import { WriterFenceError } from './writer-fence'
+import { WriterFence, WriterFenceError } from './writer-fence'
 import { strategyProtocolCutoverRestrictionReason } from './mandate'
 
 const intentId = 'a'.repeat(64)
@@ -1243,6 +1243,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
   let intentReads = 0
   let mutationReads = 0
   let submittedIntent: Intent | undefined
+  const retainedOrders: Order[] = []
 
   const event = (
     operation: MutationOperation,
@@ -1337,14 +1338,15 @@ const makeHarness = (options: HarnessOptions = {}) => {
         yield* options.afterBeginSubmit ?? Effect.void
         return { event: started, started: true }
       }),
-    submitAccepted: (_intentId, requestHash, brokerOrderId, response, terminal) => {
+    submitAccepted: (_intentId, requestHash, order, response, terminal) => {
+      retainedOrders.push(order)
       const accepted = event(
         MutationOperation.Submit,
         MutationEventType.SubmitAccepted,
         requestHash,
         latest.get(MutationOperation.Submit)?.consistencyDelayMs ?? 1,
         response.observedAt,
-        brokerOrderId,
+        order.brokerOrderId,
         response,
       )
       setState(terminal === undefined ? IntentState.Acknowledged : IntentState.Terminal, response.observedAt, terminal)
@@ -1457,7 +1459,8 @@ const makeHarness = (options: HarnessOptions = {}) => {
           completeEvidence(response),
         ),
       ),
-    recoveryFound: (_intentId, operation, requestHash, brokerOrderId, response, terminal) => {
+    recoveryFound: (_intentId, operation, requestHash, brokerOrderId, response, terminal, order) => {
+      if (order !== undefined) retainedOrders.push(order)
       const found = event(
         operation,
         MutationEventType.RecoveryFound,
@@ -1600,6 +1603,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
       Effect.provideService(IntentStore, intentStore),
       Effect.provideService(MutationStore, mutationStore),
       Effect.provideService(BrokerMutation, mutation),
+      Effect.provideService(WriterFence, { check: Effect.void, transaction: (effect) => effect }),
       Effect.provideService(BrokerRead, read),
       (self) => provideTestLayer(self, TestClock.layer()),
     )
@@ -1623,6 +1627,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
     calls: () => ({ submit: submitCalls, cancel: cancelCalls, lookup: lookupCalls }),
     storeReads: () => ({ intent: intentReads, mutation: mutationReads }),
     submittedIntent: () => submittedIntent,
+    retainedOrders: () => retainedOrders,
     lookupClientOrderId: () => lookupClientOrderId,
     intent: () => stored.intent,
     state: () => stored.intent.state,
@@ -1701,6 +1706,7 @@ describe('execution coordinator', () => {
     )
 
     expect(result.settled.eventType).toBe(MutationEventType.SubmitAccepted)
+    expect(harness.retainedOrders()).toEqual([brokerOrder()])
     expect(result.elapsedMs).toBe(40)
     expect(harness.storeReads()).toEqual({ intent: 1, mutation: 0 })
     expect(harness.calls()).toEqual({ submit: 1, cancel: 0, lookup: 0 })
@@ -2238,6 +2244,7 @@ describe('execution coordinator', () => {
     expect(result.found.eventType).toBe(MutationEventType.RecoveryFound)
     expect(harness.calls()).toEqual({ submit: 1, cancel: 1, lookup: 1 })
     expect(harness.state()).toBe(IntentState.Terminal)
+    expect(harness.retainedOrders()).toEqual([])
   })
 
   test('keeps a partially filled mismatched order UNKNOWN after cancellation', async () => {
@@ -2273,6 +2280,31 @@ describe('execution coordinator', () => {
     expect(failure).toBeInstanceOf(WriterFenceError)
     expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
     expect(harness.state()).toBe(IntentState.Approved)
+  })
+
+  test('leaves a committed start for lookup when the final writer is busy before transport', async () => {
+    const harness = makeHarness()
+    const busy = new WriterFenceError({
+      failure: 'busy',
+      operation: 'transaction',
+      message: 'a competing writer took the lock after admission',
+    })
+    const result = await Effect.runPromise(
+      harness.provide(
+        Effect.gen(function* () {
+          const failure = yield* submit(intentId, 1_000).pipe(
+            Effect.provideService(WriterFence, { check: Effect.void, transaction: () => Effect.fail(busy) }),
+            Effect.flip,
+          )
+          const replay = yield* submit(intentId, 1_000)
+          return { failure, replay }
+        }),
+      ),
+    )
+    expect(result.failure).toBe(busy)
+    expect(result.replay.eventType).toBe(MutationEventType.SubmitStarted)
+    expect(harness.calls()).toEqual({ submit: 0, cancel: 0, lookup: 0 })
+    expect(harness.state()).toBe(IntentState.IoStarted)
   })
 
   test('recovers an ambiguous POST through verified read lookup after the committed delay', async () => {
@@ -2388,7 +2420,12 @@ describe('execution coordinator', () => {
             if (operation === MutationOperation.Submit) {
               yield* harness.mutations.submitUnknown(intentId, requestHash, initialTime)
             } else {
-              yield* harness.mutations.submitAccepted(intentId, requestHash, orderId, evidence(200, initialTime))
+              yield* harness.mutations.submitAccepted(
+                intentId,
+                requestHash,
+                brokerOrder(OrderStatus.Accepted, initialTime),
+                evidence(200, initialTime),
+              )
               yield* harness.mutations.beginCancel(
                 intentId,
                 Result.getOrThrow(prepareCancel(orderId)).requestHash,
@@ -2469,7 +2506,7 @@ describe('execution coordinator', () => {
           yield* harness.mutations.submitAccepted(
             intentId,
             requestHash,
-            orderId,
+            brokerOrder(OrderStatus.Accepted, '1970-01-01T00:00:00.100Z'),
             evidence(200, '1970-01-01T00:00:00.100Z'),
           )
           yield* harness.mutations.beginCancel(

@@ -1,3 +1,5 @@
+import { structuredChanges, unifiedChanges, type FileChange } from './workspace-change-model'
+import { appPreviewResult, type AppPreviewTarget } from '@/lib/tengri/app-preview'
 import { parseAgentRunView } from '@/lib/tengri/agent-runs'
 import { isCodexDiagnosticLogWarning } from '@/lib/tengri/codex-diagnostics'
 import { codexToolText } from './codex-tool-text'
@@ -50,6 +52,10 @@ export type CodexTranscriptItem = {
   activityTitle?: string
   questionRequest?: QuestionRequest
   imageGeneration?: CodexImageGeneration
+  subagent?: SubagentActivity
+  appPreview?: AppPreviewTarget
+  fileChanges?: FileChange[]
+  previewCommand?: true
 }
 
 export type CodexApprovalDecision = (typeof CODEX_APPROVAL_DECISION_ORDER)[number]
@@ -203,6 +209,8 @@ export function appendCodexEvent(
   const imageGeneration = CODEX_ITEM_LIFECYCLE_METHODS.has(event.method.toLowerCase())
     ? codexEventImageGeneration(event)
     : undefined
+  const preview = codexEventAppPreview(event)
+  const subagent = codexEventSubagent(event)
   const itemIndex = event.itemId
     ? current.findIndex((candidate) => {
         if (
@@ -211,6 +219,11 @@ export function appendCodexEvent(
           candidate.itemId !== event.itemId
         )
           return false
+        // Collaboration calls change kind on completion. Keep one row per call.
+        if (subagent && codexEventSubagent(candidate)) return true
+        // A single native tool call owns one preview link, including when
+        // completion arrives again after stream recovery.
+        if (preview && CODEX_ITEM_LIFECYCLE_METHODS.has(candidate.method.toLowerCase())) return true
         if (
           imageGeneration &&
           CODEX_ITEM_LIFECYCLE_METHODS.has(candidate.method.toLowerCase()) &&
@@ -227,6 +240,8 @@ export function appendCodexEvent(
   if (itemIndex >= 0) {
     const previous = current[itemIndex]!
     if (event.sequence <= previous.sequence) return current
+    if (subagent && previous.method.toLowerCase() === 'item/completed' && event.method.toLowerCase() === 'item/started')
+      return current
     if (imageGeneration?.status === 'generating' && previous.method.toLowerCase() === 'item/completed') return current
     const next = [...current]
     next[itemIndex] = isDeltaEvent(event)
@@ -327,9 +342,113 @@ export function parseCodexEvent(data: string): TengriCodexEvent | null {
   }
 }
 
+export type SubagentActivity = {
+  action: string
+  status: string
+  prompt: string
+  model: string
+  agents: { id: string; path: string; status: string; message: string }[]
+}
+
+function subagentActivity(item: Record<string, unknown>): SubagentActivity | undefined {
+  if (item.type !== 'subAgentActivity' && item.type !== 'collabAgentToolCall') return
+  const model = [string(item.model), string(item.reasoningEffort)].filter(Boolean).join(' · ')
+  if (item.type === 'subAgentActivity') {
+    const path = string(item.agentPath)
+    const id = string(item.agentThreadId) || path
+    if (!id) return
+    const status = string(item.kind)
+    return { action: '', status, model, prompt: '', agents: [{ id, path, status, message: '' }] }
+  }
+  const states = new Map(Object.entries(record(item.agentsStates)))
+  const ids = new Set([...stringArray(item.receiverThreadIds), ...states.keys()])
+  return {
+    action: string(item.tool),
+    status: string(item.status),
+    prompt: truncateEventText(codexToolText(string(item.prompt))),
+    model,
+    agents: Array.from(ids, (id) => {
+      const state = record(states.get(id))
+      return {
+        id,
+        path: '',
+        status: string(state.status),
+        message: truncateEventText(codexToolText(string(state.message))),
+      }
+    }),
+  }
+}
+
+export function codexEventSubagent(event: TengriCodexEvent) {
+  if (
+    (event.kind !== 'tool-call' && event.kind !== 'tool-output') ||
+    !CODEX_ITEM_LIFECYCLE_METHODS.has(event.method.toLowerCase())
+  )
+    return
+  return subagentActivity(record(record(parseRawEvent(event.rawJson).params).item))
+}
+
 export function codexEventActivityTitle(event: TengriCodexEvent) {
   if (event.kind !== 'tool-call' && event.kind !== 'tool-output') return undefined
   return codexItemActivityTitle(record(record(parseRawEvent(event.rawJson).params).item))
+}
+
+// A recognized launch is only a signal to check the fixed development
+// ports. Neither arguments nor command output are ever used as an address.
+export function codexEventStartsApp(event: TengriCodexEvent) {
+  const completed = event.kind === 'tool-output' && event.method === 'item/completed'
+  if (
+    (!completed && (event.kind !== 'tool-call' || event.method !== 'item/started')) ||
+    !event.threadId ||
+    !event.itemId
+  )
+    return false
+  const params = record(parseRawEvent(event.rawJson).params)
+  const item = record(params.item)
+  if (params.threadId !== event.threadId || item.id !== event.itemId || item.type !== 'commandExecution') return false
+  if (completed && (item.status !== 'completed' || item.exitCode !== 0)) return false
+  const command = commandText(item.command).slice(0, 4096)
+  return /(?:^|&&\s*|;\s*| -[lc]*c ['"])(?:[a-zA-Z_][\w]*=[\w./:-]+\s+)*(?:(?:npm|bun|yarn|pnpm)\s+(?:run\s+)?(?:--cwd\s+[\w./-]+\s+)?(?:dev(?::preview)?|preview|start)|(?:(?:npx|bunx)\s+)?(?:vite|next dev|astro dev))(?:\s|$|['"])/.test(
+    command,
+  )
+}
+
+// A successful guest command can request a fresh read of this thread's
+// pointer. The command line and its output never supply the destination.
+function previewCommand(item: Record<string, unknown>) {
+  if (item.type !== 'commandExecution' || item.status !== 'completed' || item.exitCode !== 0) return false
+  const command = commandText(item.command).trim()
+  return (
+    command.length <= 8192 &&
+    /^(?:(?:\/[\w./-]+\/)?(?:ba|z)?sh -[lc]*c ['"])?(?:\/[\w./-]+\/)?nanoagent preview [^;&|\r\n]+$/.test(command)
+  )
+}
+
+export function codexEventOpensApp(event: TengriCodexEvent) {
+  if (event.kind !== 'tool-output' || event.method !== 'item/completed' || !event.threadId || !event.itemId)
+    return false
+  const params = record(parseRawEvent(event.rawJson).params)
+  const item = record(params.item)
+  return params.threadId === event.threadId && item.id === event.itemId && previewCommand(item)
+}
+
+export function codexEventAppPreview(event: TengriCodexEvent) {
+  if (event.kind !== 'tool-output' || event.method !== 'item/completed' || !event.threadId) return null
+  const params = record(parseRawEvent(event.rawJson).params)
+  const item = record(params.item)
+  if (params.threadId !== event.threadId || !event.itemId || item.id !== event.itemId) return null
+  return appPreviewResult(item)
+}
+
+export function codexEventFileChanges(event: TengriCodexEvent) {
+  if (event.kind !== 'file-diff') return
+  const params = record(parseRawEvent(event.rawJson).params)
+  const item = record(params.item)
+  if (item.type === 'fileChange' && item.id === event.itemId && params.threadId === event.threadId) {
+    const changes = structuredChanges(item.changes)
+    if (changes.length) return changes
+  }
+  return unifiedChanges(event.text)
 }
 
 export function codexEventImageGeneration(event: TengriCodexEvent) {
@@ -370,6 +489,7 @@ export function codexEventDisplayText(event: TengriCodexEvent) {
       ? `${text}\nArguments were omitted because the request is too large to display.`
       : text
   }
+  if (event.kind === 'file-diff' && !event.text && item.type === 'fileChange') return fileChangesText(item.changes)
   if (event.kind === 'usage') return usageDisplayText(params) || event.text
 
   if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
@@ -439,6 +559,14 @@ export function codexApprovalDecisions(event: TengriCodexEvent): CodexApprovalDe
 export function codexEventMatchesThread(event: TengriCodexEvent, threadId: string) {
   if (event.kind === 'approval') return Boolean(threadId) && event.threadId === threadId
   return !event.threadId || event.threadId === threadId
+}
+
+// Nanoagent parsed the notification before capping its desktop copy. A protocol
+// input overflow has no original method and still needs a visible warning.
+export function codexEventIsReplayOmission(event: TengriCodexEvent) {
+  if (event.kind !== 'warning' || event.method !== 'tengri/eventOmitted' || event.approvalId) return false
+  const params = record(parseRawEvent(event.rawJson).params)
+  return Boolean(string(params.originalMethod)) && typeof params.bytes === 'number' && params.bytes > 0
 }
 
 export function codexEventIsIndependentOfThreadSnapshot(event: TengriCodexEvent) {
@@ -656,6 +784,12 @@ export function codexTranscriptFromThread(
         if (transcriptItem && !seen.has(transcriptItem.id)) {
           const activityTitle = codexItemActivityTitle(item)
           if (activityTitle) transcriptItem.activityTitle = activityTitle
+          const subagent = subagentActivity(item)
+          if (subagent) transcriptItem.subagent = subagent
+          const appPreview = appPreviewResult(item)
+          if (appPreview) transcriptItem.appPreview = appPreview
+          if (item.type === 'fileChange') transcriptItem.fileChanges = structuredChanges(item.changes)
+          if (previewCommand(item)) transcriptItem.previewCommand = true
           const imageGeneration = codexGeneratedImageState(item)
           if (imageGeneration) transcriptItem.imageGeneration = imageGeneration
           if (Object.hasOwn(itemEventSequences, transcriptItem.id)) {
@@ -865,6 +999,25 @@ function permissionPath(value: unknown) {
   if (string(path.pattern)) return string(path.pattern)
   if (typeof path.value === 'string') return path.value
   return ''
+}
+
+export type ThreadContextUsage = { used: number; capacity: number }
+
+export function threadContextUsage(events: readonly TengriCodexEvent[], threadId: string): ThreadContextUsage | null {
+  if (!threadId) return null
+  // The buffer retains one authoritative usage snapshot per conversation. "total"
+  // sums every turn, including inputs that have been read more than once.
+  const event = events.find(
+    (item) => item.threadId === threadId && item.kind === 'usage' && item.method === 'thread/tokenUsage/updated',
+  )
+  if (!event) return null
+  const params = record(parseRawEvent(event.rawJson).params)
+  if (params.threadId && params.threadId !== threadId) return null
+  const usage = record(params.tokenUsage)
+  const used = nonNegativeNumber(record(usage.last).totalTokens)
+  const capacity = nonNegativeNumber(usage.modelContextWindow)
+  if (used === null || !capacity || !Number.isSafeInteger(used) || !Number.isSafeInteger(capacity)) return null
+  return { used, capacity }
 }
 
 function usageDisplayText(params: Record<string, unknown>) {

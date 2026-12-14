@@ -167,4 +167,45 @@ describe('Omni cluster template secret rendering', () => {
     expect(udevRules.match(/ATTR\{queue\/nr_requests\}="256"/g)).toHaveLength(6)
     expect(udevRules).toContain('KERNEL=="rbd[0-9]*", ATTR{queue/read_ahead_kb}="256"')
   })
+
+  test('configures Keycloak OIDC kube-apiserver flags on every control-plane machine', () => {
+    const clusterTemplate = readFileSync(new URL('./cluster-template.yaml', import.meta.url), 'utf8')
+    const documents = clusterTemplate.split('\n---\n')
+
+    for (const machine of [
+      '12345678-9abc-deff-1234-56789abcdeff',
+      '8bf7ec00-171c-11f1-8000-7cc255f16774',
+      'ff115a00-c307-11f0-a28f-648eab3e4100',
+    ]) {
+      const doc = documents.find((entry) => entry.startsWith(`kind: Machine\nname: ${machine}\n`))
+      expect(doc).toContain('oidc-client-id: kubernetes')
+      expect(doc).toContain('oidc-groups-claim: groups')
+      expect(doc).toContain("oidc-groups-prefix: 'oidc:'")
+      expect(doc).toContain('oidc-issuer-url: https://auth.proompteng.ai/realms/master')
+      expect(doc).toContain('oidc-username-claim: preferred_username')
+      expect(doc).toContain("oidc-username-prefix: 'oidc:'")
+    }
+  })
+
+  test('keeps every machine.files[].path entry unique within each machine patch stack', () => {
+    const clusterTemplate = readFileSync(new URL('./cluster-template.yaml', import.meta.url), 'utf8')
+    const documents = clusterTemplate.split('\n---\n')
+    const extractFilePaths = (doc: string): string[] =>
+      [...doc.matchAll(/^\s+path:\s*"?([^"\n]+)"?\s*$/gm)]
+        .map((match) => match[1]?.trim() ?? '')
+        .filter((path) => path.startsWith('/'))
+
+    const sharedPaths = documents
+      .filter((doc) => doc.startsWith('kind: Cluster\n') || doc.startsWith('kind: ControlPlane\n'))
+      .flatMap(extractFilePaths)
+    const machineDocs = documents.filter((doc) => doc.startsWith('kind: Machine\n'))
+    expect(machineDocs.length).toBeGreaterThan(0)
+
+    for (const machineDoc of machineDocs) {
+      const name = machineDoc.match(/^name:\s*(.+)$/m)?.[1]?.trim() ?? 'unknown'
+      const paths = [...sharedPaths, ...extractFilePaths(machineDoc)]
+      const duplicates = paths.filter((path, index) => paths.indexOf(path) !== index)
+      expect(duplicates, `duplicate Talos machine.files[].path on ${name}`).toEqual([])
+    }
+  })
 })

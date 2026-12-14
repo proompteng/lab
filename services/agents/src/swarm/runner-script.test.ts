@@ -24,6 +24,9 @@ it('renews a parked MCP call without a model response and rereads the rotated to
       url: request.url,
       authorization: request.headers.authorization,
       uid: request.headers['x-swarm-uid'],
+      workspaceUid: request.headers['x-swarm-workspace-uid'],
+      attempt: request.headers['x-swarm-attempt'],
+      operationId: request.headers['x-swarm-operation-id'],
       message,
     })
     const timedOut = received.length === 1
@@ -47,6 +50,9 @@ it('renews a parked MCP call without a model response and rereads the rotated to
       AGENTS_SWARM_URL: 'http://127.0.0.1:' + address.port,
       AGENTS_SWARM_NAME: 'hive',
       AGENTS_SWARM_UID: 'swarm-uid',
+      AGENTS_SWARM_WORKSPACE_UID: 'ws-pvc-uid-1',
+      AGENTS_SWARM_ATTEMPT: '2',
+      AGENTS_SWARM_OPERATION_ID: 'sm-12345678-worker-s2',
       AGENTS_SWARM_TOKEN_PATH: token,
       AGENT_RUN_NAME: 'agent-run',
       AGENT_RUN_UID: 'agent-uid',
@@ -68,7 +74,14 @@ it('renews a parked MCP call without a model response and rereads the rotated to
       jsonrpc: '2.0',
       result: { structuredContent: { posts: ['woke'] } },
     })
-    const expected = { url: '/v1/swarms/hive/mcp?namespace=test-agents', uid: 'swarm-uid', message }
+    const expected = {
+      url: '/v1/swarms/hive/mcp?namespace=test-agents',
+      uid: 'swarm-uid',
+      workspaceUid: 'ws-pvc-uid-1',
+      attempt: '2',
+      operationId: 'sm-12345678-worker-s2',
+      message,
+    }
     expect(received).toEqual([
       { ...expected, authorization: 'Bearer old-fixture' },
       { ...expected, authorization: 'Bearer rotated-fixture' },

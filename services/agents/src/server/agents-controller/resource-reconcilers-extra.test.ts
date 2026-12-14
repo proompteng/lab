@@ -61,6 +61,32 @@ describe('agents controller resource reconcilers module', () => {
     )
   })
 
+  it('clears a stale missing-provider condition when the referenced provider becomes ready', async () => {
+    const { deps, setStatus } = makeDeps()
+    const { reconcileAgent } = createResourceReconcilers(deps)
+    const agent = { metadata: { generation: 1 }, spec: { providerRef: { name: 'personal' } } }
+    const kube = { get: vi.fn() }
+
+    await reconcileAgent(kube, agent, 'private', [], [])
+    const [, , missing] = setStatus.mock.calls[0]!
+    expect(missing.conditions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'InvalidSpec', status: 'True', reason: 'MissingProvider' }),
+        expect.objectContaining({ type: 'Ready', status: 'False', reason: 'MissingProvider' }),
+      ]),
+    )
+
+    const provider = { metadata: { name: 'personal' }, status: { conditions: [{ type: 'Ready', status: 'True' }] } }
+    await reconcileAgent(kube, { ...agent, status: missing }, 'private', [provider], [])
+    const [, , recovered] = setStatus.mock.calls[1]!
+    expect(recovered.conditions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'InvalidSpec', status: 'False', reason: 'ValidSpec' }),
+        expect.objectContaining({ type: 'Ready', status: 'True', reason: 'ValidSpec' }),
+      ]),
+    )
+  })
+
   it('marks implementation spec invalid when text is missing', async () => {
     const { deps, setStatus } = makeDeps()
     const { reconcileImplementationSpec } = createResourceReconcilers(deps)

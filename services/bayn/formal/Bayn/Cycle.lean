@@ -210,29 +210,35 @@ theorem expired_inference_cannot_retry_after_original_deadline (expiredWaiting :
 
 /-- Reuse is a read optimization for a flat, unbound source wait, never submit authority. -/
 def sourceWaitReconciliationReusable
-    (exact accounting sameGeneration sameVersion flat clearMutations clearOrders : Bool)
+    (exact accounting sameGeneration sameVersion sameCut sameReconciliation flat clearMutations clearOrders : Bool)
     (oldest newest now maximumAge : Int) : Bool :=
   decide (exact = true ∧ accounting = true ∧ sameGeneration = true ∧ sameVersion = true ∧
-    flat = true ∧ clearMutations = true ∧ clearOrders = true ∧ newest ≤ now ∧ now < oldest + maximumAge)
+    sameCut = true ∧ sameReconciliation = true ∧ flat = true ∧ clearMutations = true ∧ clearOrders = true ∧
+    newest ≤ now ∧ now < oldest + maximumAge)
 
-theorem source_wait_reuse_preserves_authority_and_original_freshness
-    (exact accounting sameGeneration sameVersion flat clearMutations clearOrders : Bool)
+theorem source_wait_reuse_preserves_broker_cut_authority_and_original_freshness
+    (exact accounting sameGeneration sameVersion sameCut sameReconciliation flat clearMutations clearOrders : Bool)
     (oldest newest now maximumAge : Int)
-    (reused : sourceWaitReconciliationReusable exact accounting sameGeneration sameVersion flat clearMutations
-      clearOrders oldest newest now maximumAge = true) :
+    (reused : sourceWaitReconciliationReusable exact accounting sameGeneration sameVersion sameCut sameReconciliation
+      flat clearMutations clearOrders oldest newest now maximumAge = true) :
     exact = true ∧ accounting = true ∧ sameGeneration = true ∧ sameVersion = true ∧
-      flat = true ∧ clearMutations = true ∧ clearOrders = true ∧ newest ≤ now ∧ now < oldest + maximumAge := by
+      sameCut = true ∧ sameReconciliation = true ∧ flat = true ∧ clearMutations = true ∧ clearOrders = true ∧
+      newest ≤ now ∧ now < oldest + maximumAge := by
   simpa [sourceWaitReconciliationReusable] using reused
 
 theorem source_wait_cannot_reuse_at_original_freshness_boundary
-    (exact accounting sameGeneration sameVersion flat clearMutations clearOrders : Bool)
+    (exact accounting sameGeneration sameVersion sameCut sameReconciliation flat clearMutations clearOrders : Bool)
     (oldest newest now maximumAge : Int) (expired : oldest + maximumAge ≤ now) :
-    sourceWaitReconciliationReusable exact accounting sameGeneration sameVersion flat clearMutations
-      clearOrders oldest newest now maximumAge = false := by
+    sourceWaitReconciliationReusable exact accounting sameGeneration sameVersion sameCut sameReconciliation
+      flat clearMutations clearOrders oldest newest now maximumAge = false := by
   simp [sourceWaitReconciliationReusable, show ¬now < oldest + maximumAge by omega]
 
-example : sourceWaitReconciliationReusable true true true true true true true 0 0 1000 30000 = true := by decide
-example : sourceWaitReconciliationReusable true true true true true true true 0 0 30000 30000 = false := by decide
+example : sourceWaitReconciliationReusable true true true true true true true true true 0 0 1000 30000 = true :=
+  by decide
+example : sourceWaitReconciliationReusable true true true true false true true true true 0 0 1000 30000 = false :=
+  by decide
+example : sourceWaitReconciliationReusable true true true true true true true true true 0 0 30000 30000 = false :=
+  by decide
 
 def sourceWindowContinuation (known : Bool) (cycle : CycleEvidence) (now availableAt : Int)
     (normalDelay : Nat) : Option Nat :=

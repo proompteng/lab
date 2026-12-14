@@ -10,6 +10,8 @@ use kube::ResourceExt;
 use super::{Allocation, Claim, runner, runner::SlotStatus};
 use crate::{crd::MicroVM, identity::WorkloadIdentity};
 
+pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct SlotClient {
     http: reqwest::Client,
     url: String,
@@ -71,6 +73,7 @@ impl SlotClient {
         let response = self
             .http
             .get(format!("{}/slot/status", self.url))
+            .timeout(STATUS_TIMEOUT)
             .headers(crate::telemetry::headers())
             .send()
             .await?;
@@ -273,4 +276,53 @@ pub fn claim_for(microvm: &MicroVM) -> anyhow::Result<Claim> {
     };
     claim.validate()?;
     Ok(claim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::get};
+
+    #[tokio::test]
+    async fn status_uses_a_short_independent_timeout() {
+        let router = Router::new().route(
+            "/slot/status",
+            get(|| async {
+                tokio::time::sleep(STATUS_TIMEOUT + Duration::from_secs(2)).await;
+                axum::http::StatusCode::OK
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "slot-test", "uid": "pod-uid"},
+            "status": {"podIP": "127.0.0.1"}
+        }))
+        .unwrap();
+        let client = SlotClient::new(
+            &WorkloadIdentity::Fixture(port),
+            "tengri",
+            &pod,
+            "pvc-uid",
+            "guest-image",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let Err(error) = client.status().await else {
+            panic!("expected status timeout error");
+        };
+        let elapsed = started.elapsed();
+        server.abort();
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected status timeout error, got: {error:#}"
+        );
+        assert!(
+            elapsed < STATUS_TIMEOUT + Duration::from_secs(2),
+            "status waited too long: {elapsed:?}"
+        );
+    }
 }

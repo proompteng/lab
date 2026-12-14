@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { expect, test } from 'bun:test'
 import { NodeServices } from '@effect/platform-node'
 import { PgClient } from '@effect/sql-pg'
-import { Effect, FileSystem, Layer, Path, Redacted, Result, Schema } from 'effect'
+import { Context, Effect, FileSystem, Layer, Path, Redacted, Result, Schema } from 'effect'
 
 import { canonicalHashV1Result, sha256 } from '../hash'
 import { nativeJevDecisionEvidence, nativeJevFixture } from '../jev/native.test-support'
@@ -22,6 +22,71 @@ import { PostgresClientLive } from './postgres-client'
 
 const testUrl = process.env['BAYN_TEST_POSTGRES_URL']
 const postgresTest = testUrl === undefined ? test.skip : test
+
+const createStudyExportTables = (sql: PgClient.PgClient) =>
+  Effect.gen(function* () {
+    yield* sql`CREATE TABLE autonomous_cycles (
+      cycle_id text PRIMARY KEY, account_id text, execution_session_date date, strategy_name text,
+      strategy_protocol_hash text, state text, decision_hash text
+    )`
+    yield* sql`CREATE TABLE jev_batch_plans (
+      batch_id text PRIMARY KEY, cycle_id text, observation_hash text, payload jsonb
+    )`
+    yield* sql`CREATE TABLE jev_batch_results (batch_id text PRIMARY KEY, payload jsonb)`
+    yield* sql`CREATE TABLE intraday_candidate_observations (content_hash text PRIMARY KEY, payload jsonb)`
+    yield* sql`CREATE TABLE autonomous_cycle_shadow_decisions (
+      cycle_id text, decision_hash text, document jsonb, created_at timestamptz, schema_version text
+    )`
+    yield* sql`CREATE TABLE autonomous_cycle_paper_closures (cycle_id text, document jsonb)`
+    yield* sql`CREATE TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb)`
+    yield* sql`CREATE TABLE intents (
+      intent_id text PRIMARY KEY, account_id text, client_order_id text, cycle_id text, decision_hash text,
+      symbol text, side text, quantity_atoms numeric, notional_limit_micros numeric,
+      replan_generation_hash text, terminal_outcome text, created_at timestamptz, updated_at timestamptz,
+      authority_generation_hash text, state text, protection jsonb, risk_decision_id text
+    )`
+    yield* sql`CREATE TABLE broker_events (
+      event_id text PRIMARY KEY, source_sequence bigint, occurred_at timestamptz, observed_at timestamptz
+    )`
+    yield* sql`CREATE TABLE orders (
+      event_id text PRIMARY KEY, schema_version text, parent_broker_order_id text, order_type text,
+      time_in_force text, limit_price_micros numeric, stop_price_micros numeric,
+      broker_order_id text, client_order_id text, intent_id text, account_id text, symbol text, side text,
+      quantity_atoms numeric, notional_micros numeric, filled_quantity_atoms numeric, status text
+    )`
+    yield* sql`CREATE TABLE fills (
+      event_id text PRIMARY KEY, fill_id text, broker_order_id text, client_order_id text, intent_id text,
+      account_id text, symbol text, side text, quantity_atoms numeric, price_atoms numeric, fee_micros numeric,
+      source_timestamp text
+    )`
+    yield* sql`CREATE TABLE mutation_events (
+      schema_version text, event_id text, mutation_id text, intent_id text, sequence bigint, operation text,
+      event_type text, request_hash text, consistency_delay_ms integer, broker_order_id text,
+      request_id text, response_status integer, response_content_hash text, routing jsonb, denial_reason text,
+      occurred_at timestamptz
+    )`
+    yield* sql`CREATE TABLE accounting_transactions (
+      schema_version text, transaction_id text, broker_event_id text, intent_id text, account_id text,
+      symbol text, side text, quantity_atoms numeric, price_atoms numeric, notional_micros numeric,
+      fee_micros numeric, cost_basis_micros numeric, realized_pnl_micros numeric,
+      quantity_delta_atoms numeric, cost_basis_delta_micros numeric, cash_delta_micros numeric,
+      ledger_plan_hash text, content_hash text, occurred_at timestamptz
+    )`
+    yield* sql`CREATE TABLE jev_evaluation_requests (
+      request_id text PRIMARY KEY, cycle_id text, authority_generation_hash text, payload jsonb, schema_version text
+    )`
+    yield* sql`CREATE TABLE jev_evaluation_receipts (request_id text PRIMARY KEY, payload jsonb)`
+    yield* sql`CREATE TABLE jev_evaluation_resolutions (request_id text PRIMARY KEY, payload jsonb)`
+    yield* sql`CREATE TABLE jev_inference_handoffs (request_id text PRIMARY KEY, payload jsonb)`
+    yield* sql`CREATE TABLE jev_chart_dispatch_claims (request_id text PRIMARY KEY, payload jsonb)`
+    yield* sql`CREATE TABLE jev_chart_terminal_receipts (request_id text PRIMARY KEY, payload jsonb)`
+    yield* sql`CREATE TABLE jev_staged_dispatch_claims (request_id text, stage text, payload jsonb)`
+    yield* sql`CREATE TABLE jev_staged_terminal_receipts (request_id text, stage text, payload jsonb)`
+    yield* sql`CREATE TABLE jev_staged_skip_receipts (request_id text, stage text, payload jsonb)`
+    yield* sql`CREATE TABLE inference_expense_quotes (
+      quote_hash text PRIMARY KEY, account_id text, session_date date, payload jsonb, verified_at timestamptz
+    )`
+  })
 
 postgresTest(
   'exports a complete read-only cut with pending batches and rejects overwrite or corrupt source',
@@ -51,67 +116,7 @@ postgresTest(
           const directory = yield* fs.makeTempDirectoryScoped({ prefix: 'bayn-study-export-' })
           yield* sql.unsafe(`CREATE SCHEMA ${schema}`)
           yield* Effect.addFinalizer(() => sql.unsafe(`DROP SCHEMA ${schema} CASCADE`).pipe(Effect.orDie))
-          yield* sql`CREATE TABLE autonomous_cycles (
-          cycle_id text PRIMARY KEY, account_id text, execution_session_date date, strategy_name text,
-          strategy_protocol_hash text, state text, decision_hash text
-        )`
-          yield* sql`CREATE TABLE jev_batch_plans (
-          batch_id text PRIMARY KEY, cycle_id text, observation_hash text, payload jsonb
-        )`
-          yield* sql`CREATE TABLE jev_batch_results (batch_id text PRIMARY KEY, payload jsonb)`
-          yield* sql`CREATE TABLE intraday_candidate_observations (content_hash text PRIMARY KEY, payload jsonb)`
-          yield* sql`CREATE TABLE autonomous_cycle_shadow_decisions (
-            cycle_id text, decision_hash text, document jsonb, created_at timestamptz, schema_version text
-          )`
-          yield* sql`CREATE TABLE autonomous_cycle_paper_closures (cycle_id text, document jsonb)`
-          yield* sql`CREATE TABLE autonomous_cycle_paper_close_replans (cycle_id text, document jsonb)`
-          yield* sql`CREATE TABLE intents (
-            intent_id text PRIMARY KEY, account_id text, client_order_id text, cycle_id text, decision_hash text,
-            symbol text, side text, quantity_atoms numeric, notional_limit_micros numeric,
-            replan_generation_hash text, terminal_outcome text, created_at timestamptz, updated_at timestamptz,
-            authority_generation_hash text, state text, protection jsonb, risk_decision_id text
-          )`
-          yield* sql`CREATE TABLE broker_events (
-            event_id text PRIMARY KEY, source_sequence bigint, occurred_at timestamptz, observed_at timestamptz
-          )`
-          yield* sql`CREATE TABLE orders (
-            event_id text PRIMARY KEY, schema_version text, parent_broker_order_id text, order_type text,
-            time_in_force text, limit_price_micros numeric, stop_price_micros numeric,
-            broker_order_id text, client_order_id text, intent_id text, account_id text, symbol text, side text,
-            quantity_atoms numeric, notional_micros numeric, filled_quantity_atoms numeric, status text
-          )`
-          yield* sql`CREATE TABLE fills (
-            event_id text PRIMARY KEY, fill_id text, broker_order_id text, client_order_id text, intent_id text,
-            account_id text, symbol text, side text, quantity_atoms numeric, price_atoms numeric, fee_micros numeric,
-            source_timestamp text
-          )`
-          yield* sql`CREATE TABLE mutation_events (
-            schema_version text, event_id text, mutation_id text, intent_id text, sequence bigint, operation text,
-            event_type text, request_hash text, consistency_delay_ms integer, broker_order_id text,
-            request_id text, response_status integer, response_content_hash text, routing jsonb, denial_reason text,
-            occurred_at timestamptz
-          )`
-          yield* sql`CREATE TABLE accounting_transactions (
-            schema_version text, transaction_id text, broker_event_id text, intent_id text, account_id text,
-            symbol text, side text, quantity_atoms numeric, price_atoms numeric, notional_micros numeric,
-            fee_micros numeric, cost_basis_micros numeric, realized_pnl_micros numeric,
-            quantity_delta_atoms numeric, cost_basis_delta_micros numeric, cash_delta_micros numeric,
-            ledger_plan_hash text, content_hash text, occurred_at timestamptz
-          )`
-          yield* sql`CREATE TABLE jev_evaluation_requests (
-            request_id text PRIMARY KEY, cycle_id text, authority_generation_hash text, payload jsonb, schema_version text
-          )`
-          yield* sql`CREATE TABLE jev_evaluation_receipts (request_id text PRIMARY KEY, payload jsonb)`
-          yield* sql`CREATE TABLE jev_evaluation_resolutions (request_id text PRIMARY KEY, payload jsonb)`
-          yield* sql`CREATE TABLE jev_inference_handoffs (request_id text PRIMARY KEY, payload jsonb)`
-          yield* sql`CREATE TABLE jev_chart_dispatch_claims (request_id text PRIMARY KEY, payload jsonb)`
-          yield* sql`CREATE TABLE jev_chart_terminal_receipts (request_id text PRIMARY KEY, payload jsonb)`
-          yield* sql`CREATE TABLE jev_staged_dispatch_claims (request_id text, stage text, payload jsonb)`
-          yield* sql`CREATE TABLE jev_staged_terminal_receipts (request_id text, stage text, payload jsonb)`
-          yield* sql`CREATE TABLE jev_staged_skip_receipts (request_id text, stage text, payload jsonb)`
-          yield* sql`CREATE TABLE inference_expense_quotes (
-            quote_hash text PRIMARY KEY, account_id text, session_date date, payload jsonb, verified_at timestamptz
-          )`
+          yield* createStudyExportTables(sql)
           yield* sql`INSERT INTO autonomous_cycles VALUES (${plan.cycleId}, ${accountId}, ${sessionDate}::date,
           'jev', ${native.draft.identity.strategyProtocolHash}, 'COMPLETED', NULL)`
           // A no-batch cycle must remain in the session denominator; a foreign account must not enter it.
@@ -465,6 +470,231 @@ postgresTest(
             operationTimeoutMs: 30_000,
             postgres: { url: Redacted.make(url.toString()), tls: false, caPath: '/unused' },
           }).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+    )
+  },
+  30_000,
+)
+
+postgresTest(
+  'attests the repeatable-read snapshot bound after pre-snapshot commits and excludes post-snapshot commits',
+  async () => {
+    if (testUrl === undefined) throw new Error('PostgreSQL test URL is unavailable')
+    const url = new URL(testUrl)
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || !url.pathname.endsWith('_test'))
+      throw new Error('Study export tests require a local _test database')
+    const schema = `study_snapshot_clock_${randomUUID().replaceAll('-', '')}`
+    url.searchParams.set('options', `-c search_path=${schema}`)
+    const postgres = { url: Redacted.make(url.toString()), tls: false, caPath: '/unused' }
+    const accountId = 'snapshot-clock-account'
+    const sessionDate = '2026-09-04' as const
+    const protocolHash = 'a'.repeat(64)
+    const postSnapshotCycleId = 'e'.repeat(64)
+    const rates = {
+      ...expenseRateFixture,
+      rates: expenseRateFixture.rates.map((rate) => ({ ...rate, effectiveUntil: '9999-12-31T23:59:59.999Z' })),
+    }
+    const source = {
+      ...expenseSourceFixture({
+        key: 'a',
+        accountId,
+        observedAt: `${sessionDate}T15:00:00.000Z`,
+        notDispatched: false,
+      }),
+      sessionDate,
+    }
+    const [quote] = Result.getOrThrow(makeInferenceExpenseQuotes(source, rates))
+    if (quote === undefined) throw new Error('Expected one inference expense quote')
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const writer = yield* PgClient.PgClient
+          const reader = Context.get(
+            yield* Layer.build(
+              PostgresClientLive(
+                { operationTimeoutMs: 30_000, postgres },
+                { maxConnections: 1, applicationName: `bayn-study-reader-${schema}`, readOnly: true },
+              ),
+            ),
+            PgClient.PgClient,
+          )
+          const fs = yield* FileSystem.FileSystem
+          const paths = yield* Path.Path
+          const directory = yield* fs.makeTempDirectoryScoped({ prefix: 'bayn-study-snapshot-clock-' })
+          const PidRow = Schema.Tuple([Schema.Struct({ pid: Schema.Int })])
+          const [writerBackend] = yield* Schema.decodeUnknownEffect(PidRow)(
+            yield* writer`SELECT pg_backend_pid() AS pid`,
+          )
+          const [readerBackend] = yield* Schema.decodeUnknownEffect(PidRow)(
+            yield* reader`SELECT pg_backend_pid() AS pid`,
+          )
+          expect(readerBackend.pid).not.toBe(writerBackend.pid)
+
+          yield* writer.unsafe(`CREATE SCHEMA ${schema}`)
+          yield* Effect.addFinalizer(() => writer.unsafe(`DROP SCHEMA ${schema} CASCADE`).pipe(Effect.orDie))
+          yield* createStudyExportTables(writer)
+          yield* writer`INSERT INTO autonomous_cycles VALUES (
+            ${source.cycleId}, ${accountId}, ${sessionDate}::date, 'jev', ${protocolHash}, 'BLOCKED', NULL
+          )`
+          yield* writer`INSERT INTO jev_evaluation_requests VALUES (
+            ${source.requestId}, ${source.cycleId}, ${source.authorityGenerationHash},
+            ${writer.json(source.request)}, ${source.request.schemaVersion}
+          )`
+          yield* writer`INSERT INTO jev_evaluation_receipts VALUES (${source.requestId}, ${writer.json(source.receipt)})`
+          yield* writer`INSERT INTO jev_evaluation_resolutions VALUES (${source.requestId}, ${writer.json(source.resolution)})`
+          yield* writer`INSERT INTO inference_expense_quotes VALUES (
+            ${quote.quoteHash}, ${accountId}, ${sessionDate}::date, ${writer.json(quote)}, NULL
+          )`
+
+          const waitUntilClockAfter = (boundary: string) =>
+            Effect.gen(function* () {
+              for (let attempt = 0; attempt < 2_000; attempt++) {
+                const [status] = yield* Schema.decodeUnknownEffect(
+                  Schema.Tuple([Schema.Struct({ ready: Schema.Boolean })]),
+                )(
+                  yield* writer`
+                    SELECT date_trunc('milliseconds', clock_timestamp()) > date_trunc('milliseconds', ${boundary}::timestamptz) AS ready
+                  `,
+                )
+                if (status.ready) return
+              }
+              throw new Error('PostgreSQL clock did not advance past the target millisecond')
+            })
+
+          let txStartMs = ''
+          let preSnapshotVerifiedAt = ''
+          let preSnapshotVerifiedAtUs = ''
+          let postSnapshotVerifiedAt = ''
+          let hooks = 0
+
+          const commitPreSnapshot = Effect.gen(function* () {
+            const [activity] = yield* Schema.decodeUnknownEffect(
+              Schema.Tuple([
+                Schema.Struct({ state: Schema.String, xactStart: Schema.String, txStartMs: Schema.String }),
+              ]),
+            )(
+              yield* writer`
+                SELECT state, xact_start::text AS "xactStart",
+                  to_char(xact_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "txStartMs"
+                FROM pg_stat_activity WHERE pid = ${readerBackend.pid}
+              `,
+            )
+            expect(activity.state).toBe('idle in transaction')
+            txStartMs = activity.txStartMs
+            // Commit a real verified cost row strictly between BEGIN and snapshot acquisition.
+            yield* waitUntilClockAfter(activity.xactStart)
+            const [updated] = yield* Schema.decodeUnknownEffect(
+              Schema.Tuple([Schema.Struct({ verifiedAt: Schema.String, verifiedAtUs: Schema.String })]),
+            )(
+              yield* writer`
+                UPDATE inference_expense_quotes SET verified_at = transaction_timestamp()
+                WHERE quote_hash = ${quote.quoteHash}
+                RETURNING to_char(verified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "verifiedAt",
+                  to_char(verified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "verifiedAtUs"
+              `,
+            )
+            preSnapshotVerifiedAt = updated.verifiedAt
+            preSnapshotVerifiedAtUs = updated.verifiedAtUs
+            hooks += 1
+          })
+
+          const commitPostSnapshot = (observedAsOf: string) =>
+            Effect.gen(function* () {
+              // Commit a new cycle and newer verification strictly after the snapshot cut query.
+              yield* waitUntilClockAfter(observedAsOf)
+              const [updated] = yield* writer.withTransaction(
+                Effect.gen(function* () {
+                  yield* writer`INSERT INTO autonomous_cycles VALUES (
+                    ${postSnapshotCycleId}, ${accountId}, ${sessionDate}::date, 'jev', ${protocolHash}, 'BLOCKED', NULL
+                  )`
+                  return yield* Schema.decodeUnknownEffect(
+                    Schema.Tuple([Schema.Struct({ verifiedAt: Schema.String })]),
+                  )(
+                    yield* writer`
+                      UPDATE inference_expense_quotes SET verified_at = transaction_timestamp()
+                      WHERE quote_hash = ${quote.quoteHash}
+                      RETURNING to_char(verified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "verifiedAt"
+                    `,
+                  )
+                }),
+              )
+              postSnapshotVerifiedAt = updated.verifiedAt
+              hooks += 1
+            })
+
+          const observedReader = new Proxy(reader, {
+            apply(target, thisArg, args: readonly unknown[]) {
+              const result: unknown = Reflect.apply(target, thisArg, args)
+              const first = args[0]
+              if (!Array.isArray(first) || !Effect.isEffect(result)) return result
+              const text = first.join('')
+              if (text.includes('SET LOCAL statement_timeout')) return result.pipe(Effect.tap(() => commitPreSnapshot))
+              if (text.includes('AS "asOf"'))
+                return result.pipe(
+                  Effect.tap((rows) =>
+                    Schema.decodeUnknownEffect(Schema.Tuple([Schema.Struct({ asOf: Schema.String })]))(rows).pipe(
+                      Effect.flatMap(([cut]) => commitPostSnapshot(cut.asOf)),
+                    ),
+                  ),
+                )
+              return result
+            },
+          })
+
+          const concurrentPath = paths.join(directory, 'concurrent')
+          const report = yield* exportJevStudySession(observedReader, accountId, sessionDate, concurrentPath)
+          expect(hooks).toBe(2)
+          expect(txStartMs < preSnapshotVerifiedAt).toBe(true)
+          expect(preSnapshotVerifiedAt <= report.asOf).toBe(true)
+          expect(preSnapshotVerifiedAtUs <= `${report.asOf.slice(0, -1)}000Z`).toBe(true)
+          expect(report.asOf < postSnapshotVerifiedAt).toBe(true)
+          expect(report.cycleCount).toBe(1)
+
+          const opportunityLines = (yield* fs.readFileString(paths.join(concurrentPath, 'opportunities.ndjson')))
+            .trimEnd()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+          const requestRecord = opportunityLines.find((line) => line.recordType === 'INFERENCE_REQUEST')
+          expect(requestRecord?.frozenQuotes.map((item: { readonly verifiedAt: string }) => item.verifiedAt)).toEqual([
+            preSnapshotVerifiedAt,
+          ])
+
+          // Confirm the post-snapshot commit landed in PostgreSQL despite being invisible to the export.
+          expect(
+            yield* writer`
+              SELECT count(*)::int AS cycles FROM autonomous_cycles
+              WHERE account_id = ${accountId} AND execution_session_date = ${sessionDate}::date AND strategy_name = 'jev'
+            `,
+          ).toEqual([{ cycles: 2 }])
+          expect(
+            yield* writer`
+              SELECT to_char(verified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "verifiedAt"
+              FROM inference_expense_quotes WHERE quote_hash = ${quote.quoteHash}
+            `,
+          ).toEqual([{ verifiedAt: postSnapshotVerifiedAt }])
+
+          // Preserve verified cutoff gates: a source timestamp genuinely newer than the snapshot cut must fail closed.
+          yield* writer`
+            UPDATE inference_expense_quotes SET verified_at = clock_timestamp() + interval '1 minute'
+            WHERE quote_hash = ${quote.quoteHash}
+          `
+          const futureCutPath = paths.join(directory, 'future-cut')
+          expect(
+            yield* Effect.result(exportJevStudySession(reader, accountId, sessionDate, futureCutPath)),
+          ).toMatchObject({
+            _tag: 'Failure',
+            failure: { message: 'Frozen quote account or verification cut differs' },
+          })
+          expect(yield* fs.exists(paths.join(futureCutPath, 'receipt.json'))).toBe(false)
+          expect(yield* fs.exists(paths.join(futureCutPath, 'opportunities.receipt.json'))).toBe(false)
+        }),
+      ).pipe(
+        Effect.provide(
+          PostgresClientLive(
+            { operationTimeoutMs: 30_000, postgres },
+            { maxConnections: 1, applicationName: `bayn-study-writer-${schema}` },
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
         ),
       ),
     )

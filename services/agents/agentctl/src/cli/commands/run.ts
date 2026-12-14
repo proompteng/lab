@@ -26,12 +26,7 @@ import {
   readNestedValue,
   RESOURCE_SPECS,
 } from '../../runtime'
-import {
-  type AgentRunParams,
-  buildAgentRunSpec,
-  DEFAULT_GOOGLE_AGENT,
-  resolveGoogleRunSecrets,
-} from '../../templates/agent-run'
+import { type AgentRunParams, buildAgentRunSpec } from '../../templates/agent-run'
 import { type Transport, TransportService } from '../../transport'
 import { AgentctlContext } from '../context'
 import { asAgentctlError, validationError } from '../errors'
@@ -424,54 +419,6 @@ export const makeRunCommand = () => {
       }),
   ).pipe(Command.withDescription('Submit a Codex run from a literal prompt or a locally generated ImplementationSpec.'))
 
-  const google = Command.make(
-    'google',
-    {
-      impl: optionalText('impl', 'Reference an existing ImplementationSpec instead of an inline prompt.'),
-      agent: textFlag('agent', `Agent to execute the task (default: ${DEFAULT_GOOGLE_AGENT}).`).pipe(
-        Flag.withDefault(DEFAULT_GOOGLE_AGENT),
-      ),
-      runtime: runtimeFlag.pipe(Flag.withDefault('workflow')),
-      ...commonFlags,
-    },
-    ({ impl, agent, runtime, ...flags }) =>
-      Effect.gen(function* () {
-        const {
-          resolved: { namespace, output },
-        } = yield* AgentctlContext
-        const transport = yield* TransportService
-        const implName = get(impl)
-        const { implementationText, ...inputs } = yield* readInputs(flags, transport, implName)
-        if (transport.mode !== 'kube') {
-          return yield* Effect.fail(validationError('run google requires Kubernetes mode.'))
-        }
-        if (flags.verify && !isJobRuntime(runtime)) {
-          return yield* Effect.fail(validationError('--verify requires the job or workflow runtime.'))
-        }
-        if (implementationText === undefined && !implName) {
-          return yield* Effect.fail(validationError('Provide --impl, --inline-prompt, or --prompt-file.'))
-        }
-        const secrets = resolveGoogleRunSecrets({
-          secrets: inputs.secrets,
-          repository: inputs.parameters.repository,
-          vcsPolicyMode: inputs.vcsPolicyMode,
-        })
-        const input: AgentRunParams = {
-          agentName: agent,
-          runtimeType: runtime,
-          ...inputs,
-          secrets,
-          ...(implementationText !== undefined ? { implementationText } : { implName: implName ?? '' }),
-        }
-        const expected = flags.verify ? yield* readVerification(transport.backend, namespace, input) : undefined
-        yield* submitRun(transport, namespace, output, input, flags.wait, expected)
-      }),
-  ).pipe(
-    Command.withDescription(
-      'Submit a Google (agy-cli) AgentRun with google-adc-auth and repo VCS secret wiring (kube only).',
-    ),
-  )
-
   const logs = Command.make(
     'logs',
     {
@@ -647,7 +594,6 @@ export const makeRunCommand = () => {
     Command.withSubcommands([
       submit,
       codex,
-      google,
       makeRunBatchCommand(),
       makeRunListCommand(),
       makeRunSummaryCommand(),

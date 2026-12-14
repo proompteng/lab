@@ -13,7 +13,7 @@ import { makeBrokerObservationStore } from './broker-observations'
 const unavailableRead = (diagnostic: Effect.Effect<readonly unknown[], unknown>) => {
   let queries = 0
   const sql = (() =>
-    Effect.suspend(() => (++queries <= 2 ? Effect.succeed([]) : diagnostic))) as unknown as PgClient.PgClient
+    Effect.suspend(() => (++queries === 1 ? Effect.succeed([]) : diagnostic))) as unknown as PgClient.PgClient
   return makeBrokerObservationStore(sql, 'private-account', 'a'.repeat(40), 60_000, valkeyFixture().cache).readState
 }
 
@@ -44,7 +44,7 @@ const projectedRead = (fences: readonly PendingFences[], admitted = false, broke
       Effect.gen(function* () {
         if (publishing) return [{ account_id: accountId }]
         reads++
-        if (reads === 1) return admitted ? [row] : []
+        if (reads === 1) return admitted ? [{ ...row, postedCashFeeCount: 0 }] : []
         span = yield* Effect.currentSpan.pipe(Effect.orDie)
         if (brokenDiagnostic) {
           const attribute = span.attribute.bind(span)
@@ -53,10 +53,10 @@ const projectedRead = (fences: readonly PendingFences[], admitted = false, broke
             attribute(key, value)
           }
         }
-        return fences.map((flags) => ({ ...row, ...flags }))
+        return fences.map((flags) => ({ ...row, status: 'available', ...flags }))
       })) as unknown as PgClient.PgClient
     const store = makeBrokerObservationStore(sql, accountId, 'a'.repeat(40), 60_000, valkeyFixture().cache)
-    expect(yield* store.publish({ generation: 1, startedAt: at }, snapshot, 0)).toBe(true)
+    expect(yield* store.publish({ generation: 1, startedAt: at }, snapshot, 0)).toBe(snapshotHash)
     publishing = false
     const result = yield* store.readState.pipe(Effect.result)
     return { result, reads, attributes: pendingAttributes(span), state: observedBrokerState(snapshot) }
@@ -122,18 +122,31 @@ describe('Broker pending-cut diagnostics', () => {
   })
 })
 
-describe('Broker observation revision diagnostic', () => {
-  test.each([false, true])(
-    'reports a verified foreign revision without changing rejection: %s',
-    async (foreignRevision) => {
-      const failure = await unavailableRead(Effect.succeed([{ foreignRevision }])).pipe(Effect.flip, Effect.runPromise)
+describe('Broker observation rejection evidence', () => {
+  test.each(['foreign-revision', 'unpublished', 'incomplete', 'invalid-clock', 'expired', 'invalidated', 'available'])(
+    'reports only the fixed projection status without changing rejection: %s',
+    async (status) => {
+      const failure = await unavailableRead(
+        Effect.succeed([
+          {
+            status,
+            generation: 1,
+            snapshot_hash: null,
+            state_hash: null,
+            observedAt: null,
+            newerMutation: false,
+            newerBrokerEvent: false,
+            newerNotification: false,
+          },
+        ]),
+      ).pipe(Effect.flip, Effect.runPromise)
       expect(failure.kind).toBe(BrokerReadErrorKind.Timeout)
       expect(failure.retryable).toBe(true)
       expect(failure.observationFailure).toBe('NO_ADMISSIBLE_CUT')
       expect(failure.message).toBe(
-        foreignRevision
+        status === 'foreign-revision'
           ? 'Broker observation source revision differs from this runtime'
-          : 'Broker observation is unavailable or invalidated by a mutation',
+          : `Broker observation rejected (latest projection: ${status})`,
       )
       expect(failure.message).not.toContain('private-account')
     },
@@ -149,10 +162,20 @@ describe('Broker observation revision diagnostic', () => {
   })
 
   test('malformed diagnostic evidence cannot assert a revision mismatch', async () => {
-    const failure = await unavailableRead(Effect.succeed([{ foreignRevision: 'true' }])).pipe(
-      Effect.flip,
-      Effect.runPromise,
-    )
+    const failure = await unavailableRead(
+      Effect.succeed([
+        {
+          status: 'private-account',
+          generation: 1,
+          snapshot_hash: null,
+          state_hash: null,
+          observedAt: null,
+          newerMutation: false,
+          newerBrokerEvent: false,
+          newerNotification: false,
+        },
+      ]),
+    ).pipe(Effect.flip, Effect.runPromise)
     expect(failure.message).toBe('Broker observation persistence failed')
   })
 
