@@ -250,7 +250,7 @@ describe('bumba embeddings', () => {
     }
   })
 
-  it('enforces configured embedding batch sizes over HTTP without a character cap and fails closed on 502', async () => {
+  it('enforces HTTP embedding batch sizes and rejects provider failures and zero vectors', async () => {
     const previousEnv = {
       OPENAI_API_BASE_URL: process.env.OPENAI_API_BASE_URL,
       OPENAI_EMBEDDING_API_BASE_URL: process.env.OPENAI_EMBEDDING_API_BASE_URL,
@@ -270,6 +270,7 @@ describe('bumba embeddings', () => {
     let emittedItemCounts: number[] = []
     let failOnRequest: number | null = null
     let requestCount = 0
+    let returnZeroVector = false
 
     const server = Bun.serve({
       hostname: '127.0.0.1',
@@ -285,7 +286,7 @@ describe('bumba embeddings', () => {
         return Response.json({
           data: inputs.map((text, index) => ({
             index,
-            embedding: embedFor(text),
+            embedding: returnZeroVector ? [0, 0, 0, 0] : embedFor(text),
           })),
         })
       },
@@ -327,6 +328,13 @@ describe('bumba embeddings', () => {
       expect(failure).toBeInstanceOf(Error)
       expect((failure as Error).message).toMatch(/embedding request failed \(502\):.*invalid embedding/)
       expect(emittedItemCounts).toEqual([1, 1])
+
+      failOnRequest = null
+      requestCount = 0
+      returnZeroVector = true
+      process.env.OPENAI_EMBEDDING_MAX_ATTEMPTS = '3'
+      await expect(__test__.embedTexts(['zero-vector'])).rejects.toThrow('embedding response contains a zero vector')
+      expect(requestCount).toBe(1)
     } finally {
       await server.stop(true)
       for (const [key, value] of Object.entries(previousEnv)) {
