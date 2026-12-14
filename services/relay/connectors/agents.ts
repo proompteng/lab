@@ -12,6 +12,13 @@ const profile = JSON.parse(
 )
 const target = targetSchema.parse(profile.lab)
 
+const RESULT_RECOVERY_POLICY = {
+  retention_seconds: 900,
+  max_result_bytes: 262_144,
+} as const
+
+const RESULT_RECOVERY_OPERATIONS = new Set(['start_run', 'get_run', 'get_result'])
+
 export default {
   connector: {
     type: 'mcp',
@@ -31,9 +38,11 @@ export default {
           target: { name: target.name, kind: 'agents.target', id: target.id },
           input_schema: tool.inputSchema,
           read_only: tool.annotations.readOnlyHint,
+          ...(RESULT_RECOVERY_OPERATIONS.has(tool.name) ? { result_recovery: RESULT_RECOVERY_POLICY } : {}),
         },
         tool: tool.name,
         relay_context: true,
+        ...(tool.name === 'start_run' ? { reconcile: { kind: 'agents_start_run', tool: 'get_run' } } : {}),
       }
     }),
   },
