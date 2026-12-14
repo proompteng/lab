@@ -3377,51 +3377,158 @@ fn agent_provider_authorization<'a>(
             Code::InvalidArgument
         );
 
-        let version = owner.state().await.unwrap().version;
-        native
-            .apply(
-                &Uuid::new_v4().to_string(),
-                version,
-                &[
-                    Update::touch(Relationship::new(
-                        "agents_provider",
-                        PROVIDER,
-                        "user",
-                        "human",
-                        owner_human,
-                    )),
-                    Update::touch(Relationship::new(
-                        "agents_provider",
-                        PROVIDER,
-                        "delegator",
-                        "human",
-                        owner_human,
-                    )),
-                    Update::touch(Relationship::new(
-                        "agents_provider",
-                        PROVIDER,
-                        "interactive_user",
-                        "human",
-                        owner_human,
-                    )),
-                    Update::touch(Relationship::new(
-                        "agents_provider",
-                        PROVIDER,
-                        "administrator",
-                        "human",
-                        owner_human,
-                    )),
-                    Update::touch(Relationship::new(
-                        "agents_provider",
-                        PROVIDER,
-                        "user",
-                        "human",
-                        user_only_human,
-                    )),
-                ],
+        let listed_bindings = agent_providers::list_principal_bindings(
+            database,
+            native,
+            ADMIN,
+            p::ListPrincipalBindingsRequest {
+                administrator: Some(administrator.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            listed_bindings
+                .bindings
+                .iter()
+                .map(|binding| (
+                    binding.issuer_namespace.as_str(),
+                    binding.principal.as_str(),
+                    binding.human_id.as_str(),
+                    binding.enabled,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("kubernetes", "oidc:outsider", outsider_human.as_str(), true),
+                ("kubernetes", "oidc:owner", owner_human.as_str(), true),
+                (
+                    "kubernetes",
+                    "oidc:user-only",
+                    user_only_human.as_str(),
+                    true,
+                ),
+            ]
+        );
+        assert_eq!(
+            agent_providers::list_principal_bindings(
+                database,
+                native,
+                OPENCODE,
+                p::ListPrincipalBindingsRequest {
+                    administrator: Some(administrator.clone()),
+                },
             )
             .await
+            .unwrap_err()
+            .code(),
+            Code::PermissionDenied
+        );
+
+        let workspace_id = crate::registry::configured().unwrap().workspaces[0]
+            .id
+            .clone();
+        let provider_resource = p::PlatformResource {
+            kind: "agents.provider".into(),
+            id: PROVIDER.into(),
+            target: String::new(),
+        };
+        let written = Box::pin(mutations::execute(
+            database,
+            native,
+            ADMIN,
+            Command::Relationships(p::WritePolicyRelationshipsRequest {
+                operation_id: Uuid::new_v4().to_string(),
+                administrator: Some(administrator.clone()),
+                expected_policy_version: database.state().await.unwrap().version,
+                workspace_id: workspace_id.clone(),
+                reason: "Stage 1 reviewed owner provider grants".into(),
+                relationships: vec![
+                    p::PolicyRelationship {
+                        resource: Some(provider_resource.clone()),
+                        relation: "user".into(),
+                        subject_kind: "human".into(),
+                        subject_id: owner_human.clone(),
+                        enabled: true,
+                    },
+                    p::PolicyRelationship {
+                        resource: Some(provider_resource.clone()),
+                        relation: "delegator".into(),
+                        subject_kind: "human".into(),
+                        subject_id: owner_human.clone(),
+                        enabled: true,
+                    },
+                    p::PolicyRelationship {
+                        resource: Some(provider_resource.clone()),
+                        relation: "interactive_user".into(),
+                        subject_kind: "human".into(),
+                        subject_id: owner_human.clone(),
+                        enabled: true,
+                    },
+                    p::PolicyRelationship {
+                        resource: Some(provider_resource.clone()),
+                        relation: "administrator".into(),
+                        subject_kind: "human".into(),
+                        subject_id: owner_human.clone(),
+                        enabled: true,
+                    },
+                    p::PolicyRelationship {
+                        resource: Some(provider_resource.clone()),
+                        relation: "user".into(),
+                        subject_kind: "human".into(),
+                        subject_id: user_only_human.clone(),
+                        enabled: true,
+                    },
+                ],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(written.decision.allowed);
+
+        let tengri_client = crate::registry::configured()
+            .unwrap()
+            .by_id("tengri-web")
             .unwrap();
+        let discovered = super::discovery::scopes(native, tengri_client, "human", owner_human)
+            .await
+            .unwrap();
+        assert!(
+            !discovered.iter().any(|scope| {
+                scope
+                    .resource
+                    .as_ref()
+                    .is_some_and(|res| res.kind == "agents.provider")
+            }),
+            "agents.provider must remain isolated from Relay connector discovery"
+        );
+        let requestable = super::requests::requestable(native, tengri_client, owner_human)
+            .await
+            .unwrap();
+        assert!(
+            !requestable.iter().any(|scope| {
+                scope
+                    .resource
+                    .as_ref()
+                    .is_some_and(|res| res.kind == "agents.provider")
+            }),
+            "agents.provider must remain non-requestable via self-service access requests"
+        );
+        assert_eq!(
+            connections::scope_authority(
+                database,
+                native,
+                tengri_client,
+                &["agents.provider.use".into()],
+                std::slice::from_ref(&provider_resource),
+                None,
+                owner_human,
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            Code::PermissionDenied
+        );
+        let _ = owner;
 
         // 2. Standalone AgentRun with arbitrary non-agy-ultra name: dry-run authorizes without creating a grant,
         // and live admission creates a UID-bound grant that succeeds end-to-end.
@@ -3735,6 +3842,78 @@ fn agent_provider_authorization<'a>(
                 .allowed
         );
 
+        // 4b. Least-privilege originating owners can delete their own AgentRuns and Swarms
+        // without interactive_user or administrator, while non-owner users are denied.
+        let user_only_run_uid = Uuid::new_v4().to_string();
+        let mut user_only_run = req(p::AgentProviderStage::RunAdmission, "create");
+        user_only_run.resource_name = "user-only-standalone-run".into();
+        user_only_run.resource_uid = user_only_run_uid.clone();
+        user_only_run.agent_ref = "agy-ultra".into();
+        user_only_run.model = "gemini-4-neon".into();
+        user_only_run.principal = principal("oidc:user-only");
+        assert!(
+            agent_providers::authorize(database, native, ADMISSION, user_only_run)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+        let mut del_own_run = req(p::AgentProviderStage::RunAdmission, "delete");
+        del_own_run.resource_name = "user-only-standalone-run".into();
+        del_own_run.resource_uid = user_only_run_uid;
+        del_own_run.agent_ref = "agy-ultra".into();
+        del_own_run.principal = principal("oidc:user-only");
+        assert!(
+            agent_providers::authorize(database, native, ADMISSION, del_own_run)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+        let mut del_other_run = req(p::AgentProviderStage::RunAdmission, "delete");
+        del_other_run.resource_name = "arbitrary-standalone-run".into();
+        del_other_run.resource_uid = standalone_uid.clone();
+        del_other_run.agent_ref = "agy-ultra".into();
+        del_other_run.principal = principal("oidc:user-only");
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, del_other_run)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+        let mut del_swarm = req(p::AgentProviderStage::SwarmAdmission, "delete");
+        del_swarm.resource_name = "owner-ultra-swarm".into();
+        del_swarm.resource_uid = swarm_uid.clone();
+        del_swarm.swarm_scopes = vec![p::AgentProviderScope {
+            provider_resource_id: PROVIDER.into(),
+            provider_account: "personal-google-ai".into(),
+            allowed_agents: vec!["agy-ultra".into()],
+            allowed_models: vec!["gemini-4-neon".into()],
+        }];
+        del_swarm.principal = principal("oidc:user-only");
+        assert!(
+            !agent_providers::authorize(database, native, ADMISSION, del_swarm.clone())
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+        del_swarm.operation_id = Uuid::new_v4().to_string();
+        del_swarm.principal = principal("oidc:owner");
+        assert!(
+            agent_providers::authorize(database, native, ADMISSION, del_swarm)
+                .await
+                .unwrap()
+                .decision
+                .unwrap()
+                .allowed
+        );
+
         // 5. Revoking Swarm grant cascades to all leases immediately.
         let revoked = agent_providers::revoke(
             database,
@@ -3773,21 +3952,29 @@ fn agent_provider_authorization<'a>(
                 .allowed
         );
 
-        // 6. Live SpiceDB permission removal revokes standalone launch recheck immediately.
-        native
-            .apply(
-                &Uuid::new_v4().to_string(),
-                version + 1,
-                &[Update::delete(Relationship::new(
-                    "agents_provider",
-                    PROVIDER,
-                    "user",
-                    "human",
-                    owner_human,
-                ))],
-            )
-            .await
-            .unwrap();
+        // 6. Live SpiceDB permission removal via reviewed admin policy write revokes standalone launch recheck immediately.
+        let revoked_policy = Box::pin(mutations::execute(
+            database,
+            native,
+            ADMIN,
+            Command::Relationships(p::WritePolicyRelationshipsRequest {
+                operation_id: Uuid::new_v4().to_string(),
+                administrator: Some(administrator.clone()),
+                expected_policy_version: database.state().await.unwrap().version,
+                workspace_id,
+                reason: "revoke provider use in fixture".into(),
+                relationships: vec![p::PolicyRelationship {
+                    resource: Some(provider_resource),
+                    relation: "user".into(),
+                    subject_kind: "human".into(),
+                    subject_id: owner_human.clone(),
+                    enabled: false,
+                }],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert!(revoked_policy.decision.allowed);
         let mut recheck = req(p::AgentProviderStage::LaunchRecheck, "launch");
         recheck.run_name = "arbitrary-standalone-run".into();
         recheck.run_uid = standalone_uid;

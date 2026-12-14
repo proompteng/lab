@@ -3,6 +3,7 @@ import { Context, Data, Effect, Layer } from 'effect'
 import { buildDeliveryIdLabels } from '../agent-resource-labels'
 import { resolvePrimitiveKind, type ControlPlaneResourceKind } from '../control-plane-primitive-kinds'
 import { validateExecutionConfig } from '../durable-agent-run/launch'
+import { isManagedExecutionEnabled } from '../durable-agent-run/managed'
 import { errorResponse, okResponse, parseJsonBody, requireIdempotencyKey } from '../http'
 import { createKubernetesClient, type KubernetesClient } from '../kube-types'
 import { asRecord, asString, normalizeNamespace } from '../primitives'
@@ -220,6 +221,7 @@ const normalizeTypedResourcePayload = (expectedKind: string, payload: Record<str
         runtimeConfig: asRecord(rawConfig),
         hasWorkflow,
         allowWorkflow: hasWorkflow && !hasWorkflowLoop,
+        allowManaged: isManagedExecutionEnabled(),
       })
     } catch (error) {
       throw new TypedResourceInvalidRequestError({
