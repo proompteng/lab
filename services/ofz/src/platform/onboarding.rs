@@ -427,6 +427,13 @@ pub async fn execute(database: &Database, native: &Native) -> Result<String, Sta
         .await
         .map_err(sql_error)?;
 
+    tx.execute(
+        "UPDATE ofz.principal_bindings SET enabled=false, reason='remediated non-personal principal binding from onboarding seed', updated_by='ofz-onboarding', updated_at_ms=ofz.now_ms() WHERE updated_by='ofz-onboarding' AND enabled AND (principal LIKE 'system:%' OR lower(principal)='admin')",
+        &[],
+    )
+    .await
+    .map_err(sql_error)?;
+
     let seeded_markers: BTreeSet<&str> = workspace_changes
         .iter()
         .filter(|update| update.relationship.resource.object_type == "applied_command")
