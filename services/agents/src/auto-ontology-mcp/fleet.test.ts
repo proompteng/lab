@@ -1293,3 +1293,121 @@ it('reads exact Kafka partition offsets from a registered vertex and preserves t
     `/jobs/${jobId}/checkpoints`,
   ])
 })
+
+it('projects bounded Argo comparison/operation errors and Kargo warehouse, stage, and promotion diagnostics', async () => {
+  const signal = new AbortController().signal
+  const longMessage = 'x'.repeat(1200)
+  const fixtures: Record<string, Record<string, unknown>> = {
+    '/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/ofz': {
+      metadata: { namespace: 'argocd', name: 'ofz', uid: 'app-uid' },
+      spec: {
+        destination: { namespace: 'ofz' },
+        source: { path: 'argocd/applications/ofz', targetRevision: 'kargo/ofz' },
+      },
+      status: {
+        sync: { status: 'Unknown', revision: 'abc123' },
+        health: { status: 'Degraded', message: 'Deployment ofz-api has 0 ready replicas' },
+        operationState: { phase: 'Failed', finishedAt: '2026-12-14T00:10:00Z', message: longMessage },
+        conditions: [
+          {
+            type: 'ComparisonError',
+            message: 'Failed to load target state: failed to generate manifest for source 1 of 1',
+            lastTransitionTime: '2026-12-14T00:09:00Z',
+          },
+        ],
+      },
+    },
+    '/apis/kargo.akuity.io/v1alpha1/namespaces/ofz-release/warehouses/ofz': {
+      metadata: { namespace: 'ofz-release', name: 'ofz', uid: 'wh-uid' },
+      status: {
+        lastHandledRefresh: '2026-12-14T00:11:00Z',
+        message: 'failed to discover artifacts',
+        discoveredArtifacts: {
+          discoveredAt: '2026-12-14T00:10:50Z',
+          git: [{ commit: 'abc123' }],
+          images: [{ digest: 'sha256:1' }, { digest: 'sha256:2' }],
+          charts: [],
+        },
+        conditions: [{ type: 'Ready', status: 'False', reason: 'DiscoveryError', message: 'registry timeout' }],
+      },
+    },
+    '/apis/kargo.akuity.io/v1alpha1/namespaces/ofz-release/stages/ofz': {
+      metadata: { namespace: 'ofz-release', name: 'ofz', uid: 'stage-uid' },
+      status: {
+        freightSummary: '1 selected',
+        message: 'verification failed',
+        lastPromotion: {
+          name: 'ofz.01abc',
+          finishedAt: '2026-12-14T00:12:00Z',
+          status: { phase: 'Errored', message: 'argocd-update timed out waiting for Synced' },
+        },
+        conditions: [{ type: 'Healthy', status: 'False', reason: 'Unhealthy', message: 'Argo app is Degraded' }],
+      },
+    },
+    '/apis/kargo.akuity.io/v1alpha1/namespaces/ofz-release/promotions/ofz.01abc': {
+      metadata: { namespace: 'ofz-release', name: 'ofz.01abc', uid: 'promo-uid' },
+      spec: { stage: 'ofz', freight: 'freight-1' },
+      status: {
+        phase: 'Errored',
+        message: 'step 4 failed: ComparisonError',
+        conditions: [{ type: 'Ready', status: 'False', reason: 'Errored', message: 'sync rejected' }],
+      },
+    },
+  }
+  const read = vi.fn(async (path: string) => {
+    const entry = fixtures[path]
+    if (!entry) throw new Error(`Unexpected path ${path}`)
+    return entry
+  })
+
+  const app = await readFleetEvidence({ resource: 'applications', namespace: 'argocd', name: 'ofz' }, read, signal)
+  expect(app.result).toMatchObject({
+    conditions: [
+      {
+        type: 'ComparisonError',
+        message: 'Failed to load target state: failed to generate manifest for source 1 of 1',
+      },
+    ],
+    health: { status: 'Degraded', message: 'Deployment ofz-api has 0 ready replicas' },
+    operation: { phase: 'Failed', message: `${'x'.repeat(1021)}...` },
+  })
+
+  const warehouse = await readFleetEvidence(
+    { resource: 'warehouses', namespace: 'ofz-release', name: 'ofz' },
+    read,
+    signal,
+  )
+  expect(warehouse.result).toMatchObject({
+    message: 'failed to discover artifacts',
+    warehouse: {
+      lastHandledRefresh: '2026-12-14T00:11:00Z',
+      discovered_at: '2026-12-14T00:10:50Z',
+      git_commits: 1,
+      images: 2,
+      charts: 0,
+    },
+    conditions: [{ type: 'Ready', status: 'False', reason: 'DiscoveryError', message: 'registry timeout' }],
+  })
+
+  const stage = await readFleetEvidence({ resource: 'stages', namespace: 'ofz-release', name: 'ofz' }, read, signal)
+  expect(stage.result).toMatchObject({
+    message: 'verification failed',
+    promotion: {
+      name: 'ofz.01abc',
+      phase: 'Errored',
+      message: 'argocd-update timed out waiting for Synced',
+    },
+    conditions: [{ type: 'Healthy', status: 'False', reason: 'Unhealthy', message: 'Argo app is Degraded' }],
+  })
+
+  const promo = await readFleetEvidence(
+    { resource: 'promotions', namespace: 'ofz-release', name: 'ofz.01abc' },
+    read,
+    signal,
+  )
+  expect(promo.result).toMatchObject({
+    message: 'step 4 failed: ComparisonError',
+    release: { stage: 'ofz', freight: 'freight-1' },
+    conditions: [{ type: 'Ready', status: 'False', reason: 'Errored', message: 'sync rejected' }],
+  })
+})

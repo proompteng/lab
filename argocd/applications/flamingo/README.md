@@ -44,7 +44,22 @@ model as an active fallback in GitOps, Pi, AnyPi, or OpenWebUI config.
 --enable-auto-tool-choice
 --tool-call-parser qwen3_coder
 --optimization-level 2
+--no-async-scheduling
+-cc.mode=none
+-cc.cudagraph_mode=none
 ```
+
+Production disables CUDA graph capture and scheduler overlap, retaining JIT
+kernel warmup, with `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. On December 13, 2026,
+the pinned vLLM/B12X server exited after `CUDA_ERROR_ILLEGAL_ADDRESS` surfaced
+at its asynchronous output synchronization boundary. The installed image lacks
+the B12X graph-program retention change tracked in
+[vLLM #66277](https://github.com/vllm-project/vllm/pull/66277). That defect is a
+plausible mechanism; the synchronization traceback does not identify the
+offending kernel. This recovery configuration removes the graph-lifetime and
+scheduler-overlap paths while keeping the pinned checkpoint, numeric formats,
+full context, and tool parsers. Re-enable those optimizations only after a
+pinned upstream fix passes the serving and Hindsight synthesis workloads.
 
 The production target remains full 262K server context. Bayn's GEPA editor uses this shared model; it has no separate GPU allocation. The operator authorized the full card for this migration. The 90% budget leaves headroom for CUDA and Plex. Eight active sequences do not guarantee eight simultaneous full-context requests. Validate startup, long-context inference, research latency, and actual GPU memory before tuning this profile. The historical Qwen3.6 benchmarks below do not establish Qwen3.8 Flash-Next throughput. Do not reduce context below 262K unless both vLLM KV/concurrency tuning and an SGLang validation path fail.
 
@@ -74,12 +89,10 @@ that `--kv-cache-dtype nvfp4` fails on this Blackwell Max-Q card with
 `requires sm100f`; do not retry NVFP4 KV unless the vLLM/image/GPU capability
 combination changes and is proven in a separate smoke.
 
-Safetensors eager loading remains a candidate, not a production default. The
-model cache is RBD-backed but appears to vLLM as local EXT4, and earlier rollout
-work showed lazy checkpoint loading can block for about 12 minutes in disk I/O
-before the HTTP server starts. The July 3, 2026 DBO/eager candidate also
-crash-looped, so isolate `--safetensors-load-strategy eager` in its own rollout
-before promoting it.
+Safetensors eager loading is the deployed checkpoint-loading strategy. The
+RBD-backed cache appears to vLLM as local EXT4; monitor shard-loading progress
+through cold starts. Checkpoint eager loading and CUDA graph execution are
+separate controls: the graph overrides above preserve JIT kernel warmup.
 
 The active reasoning parser is `qwen3`, so reasoning text is returned through
 the OpenAI-compatible reasoning field instead of being mixed into normal

@@ -7,6 +7,8 @@ import {
   retireMemoryNoteInAgentsService,
   retrieveRepoContextFromAgentsService,
   fitRepoContext,
+  postAgentsJson,
+  clampUtf8,
   type AgentsServiceJsonResult,
   type RepoContextInput,
   type AgentsListMemoryNotesInput,
@@ -68,14 +70,97 @@ const mutationResult = (response: AgentsServiceJsonResult<AgentsPersistMemoryNot
   })
 }
 
+const knowledgeReply = (body: Record<string, unknown>, maxBytes: number) => {
+  const result: Record<string, unknown> = { ...body }
+  if (Array.isArray(body.evidence))
+    result.evidence = body.evidence.map((source) => ({
+      id: source.id,
+      revision: source.revision,
+      checksum: source.checksum,
+      repository: source.note?.metadata?.repository,
+      commit: source.note?.metadata?.commit,
+    }))
+  if (typeof result.text === 'string') {
+    const room = Math.max(0, maxBytes - replyBytes({ ...result, text: '', textTruncated: true }) - 256)
+    const clamped = clampUtf8(result.text, room)
+    result.text = clamped.value
+    result.textTruncated = clamped.value !== body.text
+  }
+  if (replyBytes(result) > maxBytes)
+    throw new Error('Knowledge response exceeds the reply budget; request a more focused query.')
+  return jsonTextResult(result)
+}
+
 export const createMemoryTools = (): EffectTool[] => [
+  {
+    name: 'memory_reflect',
+    title: 'Synthesize repository knowledge',
+    auditArguments: false,
+    auditResult: false,
+    description:
+      'Synthesize a focused answer from current memory revisions. Returns source evidence; verify code and deployments independently.',
+    inputSchema: Schema.Struct({
+      query: Schema.String.pipe(Schema.check(Schema.isMinLength(1)), Schema.check(Schema.isMaxLength(2000))),
+      repository: Schema.optionalKey(Schema.String),
+    }),
+    annotations: readOnlyAnnotations,
+    scopes: READ_SCOPES,
+    ...toolSecurityMeta([READ_SCOPES[0]]),
+    handler: (input: { query: string; repository?: string }, { config }) =>
+      Effect.tryPromise({
+        try: async (signal) =>
+          knowledgeReply(
+            responseBody(
+              await postAgentsJson<{ ok: boolean } & Record<string, unknown>>(
+                '/v1/memory-knowledge',
+                { action: 'reflect', ...input, repository: input.repository ?? 'proompteng/lab' },
+                { signal },
+              ),
+            ),
+            config.defaultOutputBytes,
+          ),
+        catch: agentsShellErrorFromUnknown,
+      }),
+  },
+  {
+    name: 'memory_page',
+    title: 'Maintain repository knowledge pages',
+    auditArguments: false,
+    auditResult: false,
+    description:
+      'List or read knowledge pages. Supply a query to create/update; refresh regenerates. Stale source evidence is withheld.',
+    inputSchema: Schema.Struct({
+      repository: Schema.optionalKey(Schema.String),
+      name: Schema.optionalKey(Schema.String.pipe(Schema.check(Schema.isMaxLength(100)))),
+      query: Schema.optionalKey(Schema.String.pipe(Schema.check(Schema.isMaxLength(2000)))),
+      refresh: Schema.optionalKey(Schema.Boolean),
+    }),
+    annotations: writeAnnotations,
+    scopes: WRITE_SCOPES,
+    ...toolSecurityMeta([WRITE_SCOPES[0]]),
+    handler: (input: { repository?: string; name?: string; query?: string; refresh?: boolean }, { config }) =>
+      Effect.tryPromise({
+        try: async (signal) =>
+          knowledgeReply(
+            responseBody(
+              await postAgentsJson<{ ok: boolean } & Record<string, unknown>>(
+                '/v1/memory-knowledge',
+                { action: 'page', ...input, repository: input.repository ?? 'proompteng/lab' },
+                { signal },
+              ),
+            ),
+            config.defaultOutputBytes,
+          ),
+        catch: agentsShellErrorFromUnknown,
+      }),
+  },
   {
     name: 'retrieve_context',
     title: 'Retrieve repository context',
     auditArguments: false,
     auditResult: false,
     description:
-      'Search code and notes together. Supply expectedCommit for freshness. Open note IDs with memory_get. Reports unavailable sources.',
+      'Search code and notes together. Supply expectedCommit for freshness. Open note IDs with memory_get. Reports degraded/unavailable sources.',
     inputSchema: Schema.Struct({
       query: Schema.String.pipe(Schema.check(Schema.isMinLength(1))),
       repository: Schema.optionalKey(Schema.String),
@@ -91,12 +176,16 @@ export const createMemoryTools = (): EffectTool[] => [
     ...toolSecurityMeta([READ_SCOPES[0]]),
     handler: (input: RepoContextInput, { config }) =>
       Effect.tryPromise({
-        try: async () => {
+        try: async (signal) => {
           const body = responseBody(
-            await retrieveRepoContextFromAgentsService({
-              ...input,
-              maxBytes: Math.min(config.defaultOutputBytes, 64_000),
-            }),
+            await retrieveRepoContextFromAgentsService(
+              {
+                ...input,
+                maxBytes: Math.min(config.defaultOutputBytes, 64_000),
+              },
+              process.env,
+              { signal },
+            ),
           )
           return jsonTextResult(
             fitRepoContext(

@@ -549,7 +549,7 @@ describe('agy-ultra private artifact handoff integration', () => {
     const [container] = podSpec.containers as Array<Record<string, unknown>>
     const containerEnvNames = ((container?.env as Array<{ name: string }>) ?? []).map((entry) => entry.name)
     expect(podSpec.serviceAccountName).toBe('agy-ultra')
-    expect(podSpec.automountServiceAccountToken).toBe(false)
+    expect(podSpec.automountServiceAccountToken).toBe(true)
     expect(container?.envFrom).toBeUndefined()
     expect(containerEnvNames.some((name) => /^(AWS_|MINIO_|AGENTS_ARTIFACTS_)/.test(name))).toBe(false)
 
@@ -674,6 +674,9 @@ describe('agy-ultra private artifact handoff integration', () => {
       path: stagedPath,
       key: expectedKey,
       url: `s3://agents-artifacts/${expectedKey}`,
+      sha256: expectedSha256,
+      bytes: Buffer.byteLength(canonicalPayload),
+      verifiedReadback: true,
     })
 
     // Idempotent retry: re-uploading identical bytes hits RGW 412 and succeeds via independent GET readback.
@@ -1630,7 +1633,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-r
     expect(String(allowedBody.logs)).toContain('"state":"finished"')
     expect(String(allowedBody.logs)).toBe(rgw.state.objects.get(expectedLogKey)?.toString('utf8'))
     expect(rgw.state.requests.slice(rgwCountBeforeRead)).toMatchObject([
-      { method: 'GET', path: `/agents-artifacts/${expectedLogKey}`, status: 206 },
+      { method: 'GET', path: `/agents-artifacts/${expectedLogKey}`, status: 200 },
     ])
 
     // Disallowed: declared key without verified controller receipt must not read credentials or RGW.

@@ -912,6 +912,7 @@ export function ReadyDesktop({
                 />
               ) : desktopWindow.app === 'tengri' ? (
                 <MemoizedAgentChat
+                  onOpenCode={openCode}
                   desktopId={desktopId}
                   active={desktopWindow.id === windowState.activeWindowId}
                   agentId={agent.id}
@@ -1067,7 +1068,7 @@ function DesktopWallpaper() {
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute inset-0 bg-[#161827] bg-[url('/tengri/wallpaper.webp')] bg-cover bg-center"
+      className="pointer-events-none absolute inset-0 bg-[#161827] tengri-wallpaper bg-cover bg-center"
     />
   )
 }

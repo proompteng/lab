@@ -1,41 +1,32 @@
 'use client'
 
-import { ChevronLeft, Expand, Minimize, Plus, X } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { ChevronLeft, Expand, Minimize, X } from 'lucide-react'
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import type { AppPreviewTarget } from '@/lib/tengri/app-preview'
-import type { TengriFileEntry } from '@/lib/tengri/types'
 import { ChromeApp } from './chrome-app'
-import { FinderApp } from './finder-app'
+import { WorkspaceReader } from './workspace-reader'
+import { FileIcon } from './workspace-tree'
+import { WorkspaceTabStrip, type PanelTab } from './workspace-tab-strip'
 import { TerminalApp } from './terminal-app'
 import type { useAppDiscovery, useAppPreview } from './use-app-preview'
 import { useWorkspaceResources } from './workspace-file-context'
-import { WorkspaceFileLinkProvider, WorkspaceFileTabs } from './workspace-file-link'
+import { WorkspaceFileLinkProvider } from './workspace-file-link'
 import { WorkspaceLauncher, workspaceTools } from './workspace-launcher'
 import { WorkspacePage } from './workspace-page'
 import type { BrowserNavigation, SideTool, WorkspaceTab } from './workspace-tools-model'
 import styles from './workspace-tools.module.css'
 
-type FileRequest = { entry: TengriFileEntry; requestId: number }
-function WorkspaceFiles({ active, agentId, request }: { active: boolean; agentId: string; request?: FileRequest }) {
-  const { openFile, showChat, activePath } = useWorkspaceResources()
-  useEffect(() => {
-    if (!request) return
-    if (request.entry.directory) showChat()
-    else openFile({ path: request.entry.path })
-  }, [openFile, request, showChat])
+export function WorkspaceTools(props: Parameters<typeof ToolPanels>[0]) {
   return (
-    <WorkspaceFileTabs home="Files">
-      <FinderApp
-        agentId={agentId}
-        active={active && !activePath}
-        request={request?.entry.directory ? { path: request.entry.path, requestId: request.requestId } : null}
-        onOpenFile={(path) => openFile({ path })}
-      />
-    </WorkspaceFileTabs>
+    <WorkspaceFileLinkProvider key={props.agentId} agentId={props.agentId} rememberTabs={false}>
+      <ToolPanels {...props} />
+    </WorkspaceFileLinkProvider>
   )
 }
 
-export function WorkspaceTools({
+function ToolPanels({
+  onOpenCode,
+  changes,
   agentId,
   active,
   desktopId,
@@ -51,6 +42,8 @@ export function WorkspaceTools({
   children,
   sideChat,
 }: {
+  onOpenCode?: (path: string) => void
+  changes: ReadonlyMap<string, string>
   agentId: string
   active: boolean
   desktopId: string
@@ -69,10 +62,10 @@ export function WorkspaceTools({
   const { tab, setTab } = preview
   const [tools, setTools] = useState<SideTool[]>([])
   const [navigation, setNavigation] = useState<BrowserNavigation>()
-  const [file, setFile] = useState<FileRequest>()
+  const { openFile, closeFile, files, activePath } = useWorkspaceResources()
+  const [folder, setFolder] = useState<{ path: string }>()
   const [paneId] = useState(() => crypto.randomUUID())
   const terminal = useRef<(() => void) | null>(null)
-  const selected = useRef<HTMLButtonElement>(null)
   const registerClose = useCallback((_id: string, close: () => void) => {
     terminal.current = close
     return () => {
@@ -93,31 +86,64 @@ export function WorkspaceTools({
     setNavigation({ id: crypto.randomUUID(), url })
     open('browser')
   }
-  const tabs: WorkspaceTab[] = []
-  if (preview.target) tabs.push('app')
-  tabs.push(...tools)
-  if (tab === 'start') tabs.push('start')
   function choose(key: WorkspaceTab) {
     setTab(key)
     if (key === 'start') requestAnimationFrame(() => addressRef.current?.focus({ preventScroll: true }))
   }
-  function closeCurrent() {
-    if (tab === 'terminal') terminal.current?.()
-    if (tab === 'browser') setNavigation(undefined)
-    if (tab === 'files') setFile(undefined)
-    if (tab === 'app') {
+  function closeTool(key: WorkspaceTab) {
+    if (key === 'terminal') terminal.current?.()
+    if (key === 'browser') setNavigation(undefined)
+    if (key === 'files') setFolder(undefined)
+    if (key === 'app') {
       discovery.dismiss()
       preview.clear()
-    } else setTools((current) => current.filter((tool) => tool !== tab))
-    const remaining = tabs.filter((key) => key !== tab)
-    choose(remaining.at(-1) ?? 'start')
-    requestAnimationFrame(() => {
-      if (remaining.length) selected.current?.focus({ preventScroll: true })
+    } else setTools((current) => current.filter((tool) => tool !== key))
+    if (key !== tab) return
+    const idx = tabs.findIndex((item) => item.active)
+    const neighbor = tabs[idx - 1] ?? tabs[idx + 1]
+    if (neighbor) neighbor.select()
+    else choose('start')
+  }
+  const tabs: PanelTab[] = []
+  function add(key: WorkspaceTab) {
+    const { label, Icon } = workspaceTools[key]
+    tabs.push({
+      id: key,
+      label,
+      icon: <Icon aria-hidden />,
+      active: key === tab,
+      select: () => choose(key),
+      close: key === 'start' && !tabs.length ? undefined : () => closeTool(key),
     })
   }
-  useLayoutEffect(() => {
-    if (preview.visible) selected.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [tab, preview.visible])
+  if (preview.target) add('app')
+  for (const tool of tools) {
+    if (tool !== 'files') {
+      add(tool)
+      continue
+    }
+    if (!activePath) add('files')
+    for (const [i, file] of files.entries()) {
+      const { path } = file
+      tabs.push({
+        id: path,
+        label: path.split('/').at(-1)!,
+        title: path,
+        icon: <FileIcon path={path} />,
+        active: tab === 'files' && activePath === path,
+        select: () => {
+          openFile(file)
+          choose('files')
+        },
+        close: () => {
+          closeFile(path)
+          const neighbor = files[i + 1] ?? files[i - 1]
+          if (path === activePath && neighbor) openFile(neighbor)
+        },
+      })
+    }
+  }
+  if (tab === 'start') add('start')
   return (
     <>
       <div className={styles.strip}>
@@ -126,64 +152,11 @@ export function WorkspaceTools({
             <ChevronLeft aria-hidden />
           </button>
         )}
-        <div className={styles.tabs} role="group" aria-label="Open tools">
-          {tabs.map((key) => {
-            const { label, Icon } = workspaceTools[key]
-            return (
-              <button
-                key={key}
-                ref={tab === key ? selected : null}
-                type="button"
-                aria-pressed={tab === key}
-                title={label}
-                aria-label={label}
-                onClick={() => choose(key)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Delete' && tab === key && tabs.length > 1) {
-                    e.preventDefault()
-                    closeCurrent()
-                    return
-                  }
-                  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return
-                  e.preventDefault()
-                  const index =
-                    e.key === 'Home'
-                      ? 0
-                      : e.key === 'End'
-                        ? tabs.length - 1
-                        : (tabs.indexOf(key) + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
-                  choose(tabs[index])
-                  requestAnimationFrame(() => selected.current?.focus({ preventScroll: true }))
-                }}
-              >
-                <Icon aria-hidden />
-                <span>{label}</span>
-              </button>
-            )
-          })}
-        </div>
-        {tabs.length > 1 && (
-          <button
-            type="button"
-            className={styles.icon}
-            onClick={closeCurrent}
-            title="Close tab"
-            aria-label={'Close ' + workspaceTools[tab].label + ' tab'}
-          >
-            <X aria-hidden />
-          </button>
-        )}
-        {tab !== 'start' && (
-          <button
-            type="button"
-            className={styles.icon}
-            onClick={() => choose('start')}
-            aria-label="New tab"
-            title="New tab"
-          >
-            <Plus aria-hidden />
-          </button>
-        )}
+        <WorkspaceTabStrip
+          visible={preview.visible}
+          tabs={tabs}
+          onNew={tab === 'start' ? undefined : () => choose('start')}
+        />
         <div className="min-w-1 flex-1" />
         {!preview.compact && (
           <button
@@ -214,7 +187,9 @@ export function WorkspaceTools({
           onApp={onApp}
           onOpen={open}
           onFile={(entry) => {
-            setFile((previous) => ({ entry, requestId: (previous?.requestId ?? 0) + 1 }))
+            if (entry.directory) {
+              setFolder({ path: entry.path })
+            } else openFile({ path: entry.path })
             open('files')
           }}
           onBrowse={browse}
@@ -231,9 +206,7 @@ export function WorkspaceTools({
             aria-label={workspaceTools[tool].label + ' panel'}
           >
             {tool === 'files' ? (
-              <WorkspaceFileLinkProvider agentId={agentId} rememberTabs={false}>
-                <WorkspaceFiles active={focused} agentId={agentId} request={file} />
-              </WorkspaceFileLinkProvider>
+              <WorkspaceReader onOpenCode={onOpenCode} active={focused} folder={folder} changes={changes} />
             ) : tool === 'terminal' ? (
               <TerminalApp
                 agentId={agentId}

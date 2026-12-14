@@ -573,6 +573,7 @@ let
     pkgs.gh
     pkgs.git
     pkgs.jq
+    kubectl
     pkgs.openssh
     pkgs.tini
     runnerUv

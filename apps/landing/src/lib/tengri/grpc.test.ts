@@ -1538,7 +1538,7 @@ describe('Tengri gRPC BFF transport', () => {
     const agentId = 'agent-test'
     const preview = { registrationId: 'thread-1', port: 5173 }
     const apps = await client.getAppPublications(identity, { action: 'get-app-publications', agentId, preview }, signal)
-    expect(receivedRequest).toEqual({ agentId, ...preview })
+    expect(receivedRequest).toEqual({ agentId, ...preview, saved: null })
     expect(apps.prepared?.files).toEqual(['index.html'])
     expect(apps.published).toEqual([])
     const publish = { agentId, ...preview, revision: 'b'.repeat(64), expectedVersion: '' }

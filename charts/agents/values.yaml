@@ -145,6 +145,9 @@ autoOntologyMcpGateway:
       memory: 512Mi
 
 # Requires the memory gateway and bridge in the promoted controller and runner images.
+memoryKnowledge:
+  enabled: false
+
 memoryMcpGateway:
   enabled: false
   replicaCount: 2
@@ -342,6 +345,41 @@ swarm:
       staleAfterSeconds: 300
       checkIntervalSeconds: 30
       steer: false
+
+providerAuthorization:
+  # Enable only after Ofz platform migration 0011, SPIRE workload identities, and
+  # the provider-admission TLS certificate are in place.
+  enabled: false
+  ofzEndpoint: ofz-api.ofz.svc.cluster.local:9443
+  ofzNamespace: ofz
+  spiffeTrustDomain: proompteng.ai
+  spiffeSocketPath: unix:///spiffe-workload-api/spire-agent.sock
+  webhook:
+    enabled: false
+    # Set false during Stage 0 rollout to deploy the HA webhook Deployment/Service/TLS
+    # without registering ValidatingWebhookConfiguration before Ofz principal bindings and
+    # provider grants exist.
+    registerValidatingWebhook: true
+    replicaCount: 2
+    port: 8443
+    servicePort: 443
+    timeoutSeconds: 10
+    tlsSecretName: agents-provider-admission-tls
+    caBundle: ''
+    certManagerInjectCaFrom: ''
+    namespaces: []
+    gitopsPrincipals:
+      - system:serviceaccount:argocd:argocd-application-controller
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: '1'
+        memory: 512Mi
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
 
 validation:
   reservedEnvKeysEnforced: true

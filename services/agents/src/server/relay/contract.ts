@@ -100,5 +100,6 @@ export const targetSchema = z.strictObject({
   secretBindingRef: z.string().min(1).max(128),
   secrets: z.array(z.string().min(1).max(128)).max(16),
   timeoutSeconds: z.number().int().min(60).max(86400),
+  execution: z.literal('restate').optional(),
 })
 export type Target = z.infer<typeof targetSchema>

@@ -8,9 +8,10 @@ import {
   PostgresQueryCompiler,
   type QueryResult,
 } from 'kysely'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentsDatabase } from './db'
+import type { EmbeddingRequestOptions } from './embedding-client'
 import { createPostgresMemoriesStore, rankMemoryNotes } from './memory-notes-store'
 
 type SqlCall = { sql: string; params: readonly unknown[] }
@@ -120,13 +121,23 @@ describe('memories store', () => {
   const previousEnv: Record<string, string | undefined> = {}
 
   beforeEach(() => {
-    for (const key of ['OPENAI_EMBEDDING_DIMENSION']) {
+    for (const key of [
+      'OPENAI_EMBEDDING_DIMENSION',
+      'AGENTS_HINDSIGHT_URL',
+      'AGENTS_HINDSIGHT_API_KEY',
+      'AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS',
+    ]) {
       previousEnv[key] = process.env[key]
     }
     process.env.OPENAI_EMBEDDING_DIMENSION = '3'
+    delete process.env.AGENTS_HINDSIGHT_URL
+    delete process.env.AGENTS_HINDSIGHT_API_KEY
+    delete process.env.AGENTS_HINDSIGHT_RECALL_TIMEOUT_MS
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
     for (const [key, value] of Object.entries(previousEnv)) {
       if (value === undefined) {
         delete process.env[key]
@@ -208,8 +219,9 @@ describe('memories store', () => {
     const parsedMetadata = JSON.parse(metadataParam as string) as Record<string, unknown>
     expect(parsedMetadata).toMatchObject({ namespace: 'default', foo: 'bar' })
 
-    const records = await store.retrieve({ query: 'hello', limit: 1 })
-    expect(records[0]?.metadata).toEqual({ foo: 'bar' })
+    const result = await store.retrieve({ query: 'hello', limit: 1 })
+    expect(result.memories[0]?.metadata).toEqual({ foo: 'bar' })
+    expect(result.status).toEqual({ state: 'ready', canonical: 'ready', knowledge: 'disabled' })
   })
 
   it('filters out semantically distant rows when there is no lexical overlap', async () => {
@@ -243,12 +255,12 @@ describe('memories store', () => {
       embedText: async () => [0, 0, 0],
     })
 
-    const records = await store.retrieve({
+    const result = await store.retrieve({
       query: 'ivfflat probes tuning embedding dimension checks',
       limit: 5,
     })
 
-    expect(records).toEqual([])
+    expect(result.memories).toEqual([])
   })
 
   it('keeps lexical matches even when semantic distance is outside the strict cutoff', async () => {
@@ -282,9 +294,9 @@ describe('memories store', () => {
       embedText: async () => [0, 0, 0],
     })
 
-    const records = await store.retrieve({ query: 'git pull bengaluru', limit: 5 })
+    const result = await store.retrieve({ query: 'git pull bengaluru', limit: 5 })
 
-    expect(records.map((record) => record.id)).toEqual(['mem-1', 'mem-2'])
+    expect(result.memories.map((record) => record.id)).toEqual(['mem-1', 'mem-2'])
   })
 
   it('retries schema bootstrap after transient failure', async () => {
@@ -298,8 +310,8 @@ describe('memories store', () => {
     await expect(store.retrieve({ query: 'hello', limit: 1 })).rejects.toThrow(/transient extension lookup failure/i)
     const firstAttemptCalls = calls.length
 
-    const records = await store.retrieve({ query: 'hello', limit: 1 })
-    expect(records).toHaveLength(1)
+    const result = await store.retrieve({ query: 'hello', limit: 1 })
+    expect(result.memories).toHaveLength(1)
     expect(calls.length).toBeGreaterThan(firstAttemptCalls)
 
     const extensionLookupCount = calls.filter((call) =>
@@ -366,5 +378,145 @@ describe('memories store', () => {
     expect(
       rankMemoryNotes(records, 'copy verification returns partial database output', 5).map((row) => row.id),
     ).toEqual(['copy'])
+  })
+
+  it('returns canonical notes with explicit degraded status when Hindsight recall times out and aborts the upstream recall', async () => {
+    vi.useFakeTimers()
+    process.env.AGENTS_HINDSIGHT_URL = 'http://hindsight.test'
+    process.env.AGENTS_HINDSIGHT_API_KEY = 'test-key'
+    let recallSignal: AbortSignal | undefined
+    let recallQuery: string | undefined
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      recallSignal = init?.signal ?? undefined
+      recallQuery = JSON.parse(String(init?.body)).query
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    })
+    const seenEmbedOptions: Array<EmbeddingRequestOptions | undefined> = []
+    const { db } = makeFakeDb()
+    const store = createPostgresMemoriesStore({
+      url: 'postgresql://user:pass@localhost:5432/db',
+      createDb: () => db,
+      embedText: async (_text, _signal, options) => {
+        seenEmbedOptions.push(options)
+        return [1, 0, 0]
+      },
+    })
+
+    const pending = store.retrieve({ query: '  hello  ', limit: 5 }, undefined, {
+      readOnly: true,
+      deadlineMs: 15_000,
+      knowledgeTimeoutMs: 4_000,
+    })
+    await vi.advanceTimersByTimeAsync(4_000)
+    const result = await pending
+
+    expect(result.memories.map((row) => row.id)).toEqual(['mem-1'])
+    expect(result.status).toEqual({
+      state: 'degraded',
+      canonical: 'ready',
+      knowledge: 'degraded',
+      message: 'Hindsight recall timed out; returning canonical memory notes only.',
+    })
+    expect(recallQuery).toBe('hello')
+    expect(recallSignal?.aborted).toBe(true)
+    expect(seenEmbedOptions[0]?.trafficClass).toBe('interactive')
+    expect(seenEmbedOptions[0]?.deadlineMs).toBeGreaterThan(10_000)
+  })
+
+  it('returns explicit degraded canonical notes on Hindsight HTTP 503 and malformed responses while keeping persist on background class', async () => {
+    process.env.AGENTS_HINDSIGHT_URL = 'http://hindsight.test'
+    process.env.AGENTS_HINDSIGHT_API_KEY = 'test-key'
+    const embedCalls: Array<EmbeddingRequestOptions | undefined> = []
+    const { db } = makeFakeDb()
+    const store = createPostgresMemoriesStore({
+      url: 'postgresql://user:pass@localhost:5432/db',
+      createDb: () => db,
+      embedText: async (_text, _signal, options) => {
+        embedCalls.push(options)
+        return [1, 0, 0]
+      },
+    })
+
+    await store.persist({ content: 'hello', summary: 'hi', tags: ['smoke'] })
+    expect(embedCalls[0]?.trafficClass).toBe('background')
+
+    for (const response of [
+      new Response('upstream overloaded', { status: 503 }),
+      Response.json({ unexpected: true }),
+    ]) {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(response)
+      const result = await store.retrieve({ query: 'hello', limit: 5 }, undefined, { readOnly: true })
+      expect(result.memories.map((row) => row.id)).toEqual(['mem-1'])
+      expect(result.status).toEqual({
+        state: 'degraded',
+        canonical: 'ready',
+        knowledge: 'degraded',
+        message: 'Hindsight recall unavailable; returning canonical memory notes only.',
+      })
+    }
+  })
+
+  it('respects caller cancellation instead of swallowing abort as degraded', async () => {
+    process.env.AGENTS_HINDSIGHT_URL = 'http://hindsight.test'
+    process.env.AGENTS_HINDSIGHT_API_KEY = 'test-key'
+    let recallSignal: AbortSignal | undefined
+    let markRecallStarted: (() => void) | undefined
+    const recallStarted = new Promise<void>((resolve) => {
+      markRecallStarted = resolve
+    })
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      recallSignal = init?.signal ?? undefined
+      markRecallStarted?.()
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    })
+    const { db } = makeFakeDb()
+    const store = createPostgresMemoriesStore({
+      url: 'postgresql://user:pass@localhost:5432/db',
+      createDb: () => db,
+      embedText: async () => [1, 0, 0],
+    })
+
+    const controller = new AbortController()
+    const pending = store.retrieve({ query: 'hello', limit: 5 }, controller.signal, { readOnly: true })
+    await recallStarted
+    controller.abort(new Error('client disconnected'))
+    await expect(pending).rejects.toThrow('client disconnected')
+    expect(recallSignal?.aborted).toBe(true)
+  })
+
+  it('skips Hindsight recall cleanly when canonical embedding leaves insufficient budget inside caller deadline', async () => {
+    vi.useFakeTimers()
+    process.env.AGENTS_HINDSIGHT_URL = 'http://hindsight.test'
+    process.env.AGENTS_HINDSIGHT_API_KEY = 'test-key'
+    const fetcher = vi.spyOn(globalThis, 'fetch')
+    const { db } = makeFakeDb()
+    const store = createPostgresMemoriesStore({
+      url: 'postgresql://user:pass@localhost:5432/db',
+      createDb: () => db,
+      embedText: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 14_000))
+        return [1, 0, 0]
+      },
+    })
+
+    const pending = store.retrieve({ query: 'hello', limit: 5 }, undefined, {
+      readOnly: true,
+      deadlineMs: 15_000,
+    })
+    await vi.advanceTimersByTimeAsync(14_000)
+    const result = await pending
+
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(result.memories.map((row) => row.id)).toEqual(['mem-1'])
+    expect(result.status).toEqual({
+      state: 'degraded',
+      canonical: 'ready',
+      knowledge: 'degraded',
+      message: 'Hindsight recall skipped to preserve retrieval deadline; returning canonical memory notes only.',
+    })
   })
 })
