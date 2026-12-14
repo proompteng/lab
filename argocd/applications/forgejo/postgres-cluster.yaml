@@ -4,6 +4,12 @@ metadata:
   name: forgejo-db
   namespace: forgejo
 spec:
+  inheritedMetadata:
+    annotations:
+      reflector.v1.k8s.emberstack.com/reflection-allowed: "true"
+      reflector.v1.k8s.emberstack.com/reflection-allowed-namespaces: pgadmin
+      reflector.v1.k8s.emberstack.com/reflection-auto-enabled: "true"
+      reflector.v1.k8s.emberstack.com/reflection-auto-namespaces: pgadmin
   instances: 1
   resources:
     requests:

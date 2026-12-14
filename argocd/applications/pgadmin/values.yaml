@@ -62,37 +62,21 @@ extraVolumes:
     projected:
       sources:
         - secret:
-            name: keycloak-db-app
+            name: agents-db-next-app
             optional: true
             items:
               - key: uri
-                path: keycloak-db-app/uri
+                path: agents-db-next-app/uri
               - key: password
-                path: keycloak-db-app/password
+                path: agents-db-next-app/password
         - secret:
-            name: coder-cluster-app
+            name: agents-hindsight-db-app
             optional: true
             items:
               - key: uri
-                path: coder-cluster-app/uri
+                path: agents-hindsight-db-app/uri
               - key: password
-                path: coder-cluster-app/password
-        - secret:
-            name: convex-db-app
-            optional: true
-            items:
-              - key: uri
-                path: convex-db-app/uri
-              - key: password
-                path: convex-db-app/password
-        - secret:
-            name: cms-db-app
-            optional: true
-            items:
-              - key: uri
-                path: cms-db-app/uri
-              - key: password
-                path: cms-db-app/password
+                path: agents-hindsight-db-app/password
         - secret:
             name: app-db-app
             optional: true
@@ -102,6 +86,70 @@ extraVolumes:
               - key: password
                 path: app-db-app/password
         - secret:
+            name: attic-db-app
+            optional: true
+            items:
+              - key: uri
+                path: attic-db-app/uri
+              - key: password
+                path: attic-db-app/password
+        - secret:
+            name: atuin-db-app
+            optional: true
+            items:
+              - key: uri
+                path: atuin-db-app/uri
+              - key: password
+                path: atuin-db-app/password
+        - secret:
+            name: bayn-db-app
+            optional: true
+            items:
+              - key: uri
+                path: bayn-db-app/uri
+              - key: password
+                path: bayn-db-app/password
+        - secret:
+            name: bilig-db-app
+            optional: true
+            items:
+              - key: uri
+                path: bilig-db-app/uri
+              - key: password
+                path: bilig-db-app/password
+        - secret:
+            name: buzz-db-app
+            optional: true
+            items:
+              - key: uri
+                path: buzz-db-app/uri
+              - key: password
+                path: buzz-db-app/password
+        - secret:
+            name: coder-cluster-app
+            optional: true
+            items:
+              - key: uri
+                path: coder-cluster-app/uri
+              - key: password
+                path: coder-cluster-app/password
+        - secret:
+            name: forgejo-db-app
+            optional: true
+            items:
+              - key: uri
+                path: forgejo-db-app/uri
+              - key: password
+                path: forgejo-db-app/password
+        - secret:
+            name: glitchtip-pg-app
+            optional: true
+            items:
+              - key: uri
+                path: glitchtip-pg-app/uri
+              - key: password
+                path: glitchtip-pg-app/password
+        - secret:
             name: jangar-db-app
             optional: true
             items:
@@ -110,37 +158,53 @@ extraVolumes:
               - key: password
                 path: jangar-db-app/password
         - secret:
-            name: golink-db-app
+            name: keycloak-db-app
             optional: true
             items:
               - key: uri
-                path: golink-db-app/uri
+                path: keycloak-db-app/uri
               - key: password
-                path: golink-db-app/password
+                path: keycloak-db-app/password
         - secret:
-            name: facteur-vector-cluster-app
+            name: ofz-db-app
             optional: true
             items:
               - key: uri
-                path: facteur-vector-cluster-app/uri
+                path: ofz-db-app/uri
               - key: password
-                path: facteur-vector-cluster-app/password
+                path: ofz-db-app/password
         - secret:
-            name: dernier-db-app
+            name: paperless-db-app
             optional: true
             items:
               - key: uri
-                path: dernier-db-app/uri
+                path: paperless-db-app/uri
               - key: password
-                path: dernier-db-app/password
+                path: paperless-db-app/password
         - secret:
-            name: torghut-db-app
+            name: penpot-db-app
             optional: true
             items:
               - key: uri
-                path: torghut-db-app/uri
+                path: penpot-db-app/uri
               - key: password
-                path: torghut-db-app/password
+                path: penpot-db-app/password
+        - secret:
+            name: spire-db-app
+            optional: true
+            items:
+              - key: uri
+                path: spire-db-app/uri
+              - key: password
+                path: spire-db-app/password
+        - secret:
+            name: synthesis-db-app
+            optional: true
+            items:
+              - key: uri
+                path: synthesis-db-app/uri
+              - key: password
+                path: synthesis-db-app/password
 
 extraVolumeMounts:
   - name: pgadmin-oidc-config
