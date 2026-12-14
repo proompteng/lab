@@ -21,6 +21,8 @@ resources:
   - auto-ontology-db-networkpolicy.yaml
   - postgres-scheduled-backup.yaml
   - openwebui-redis.yaml
+  - openwebui-secret-key-sealedsecret.yaml
+  - openwebui-agents-shell-oauth-sealedsecret.yaml
   - redis-upgrade-backup.yaml
   - pvc-rwo.yaml
   - vscode-tailscale-service.yaml
@@ -34,7 +36,7 @@ resources:
   - limitrange-defaults.yaml
 helmCharts:
   - name: open-webui
-    repo: https://helm.openwebui.com
+    repo: oci://ghcr.io/open-webui/helm-charts
     version: 18.5.0
     releaseName: jangar-openwebui
     namespace: jangar
@@ -44,5 +46,5 @@ images:
     newTag: v0.13.5
     digest: sha256:e0dc5a8bf5c71cadf339d1e7b9408b357da75fb2854f82cad57a1609fadf2a22
   - name: registry.ide-newton.ts.net/lab/jangar
-    newTag: kargo-sha-b5a685a2a19940718c55338c7a8e139d4114a002-run-49197249033
-    digest: sha256:c11d7c114cf0849dd3c5c98569c38dff2a3df9a219898d352c5f5865f9b4750c
+    newTag: kargo-sha-b8d7a4ff4ee38c98a50637aa63fbadb7b2f04f47-run-49200396987
+    digest: sha256:ccac4ca038805e5faf29d9dcc7afe1803aaea1e9647440de5fd6a10a5b54f038
