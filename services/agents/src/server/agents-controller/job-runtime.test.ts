@@ -1264,7 +1264,7 @@ describe('agents controller job-runtime module', () => {
     ])
   })
 
-  it('renders the private Ultra session and scoped MCP tokens without Kubernetes or Google credentials', async () => {
+  it('renders the private Ultra session, triage Kubernetes token opt-in, and scoped MCP tokens without Google ADC credentials', async () => {
     vi.stubEnv('AGENTS_MEMORY_MCP_URL', 'http://agents-memory-mcp-gateway.agents.svc.cluster.local:8080/mcp')
     const namespace = 'agents'
     vi.stubEnv('AGENTS_MEMORY_MCP_NAMESPACES', namespace)
@@ -1327,7 +1327,7 @@ describe('agents controller job-runtime module', () => {
     }[]
     const mounts = runner?.volumeMounts ?? []
     expect(pod.serviceAccountName).toBe('agy-ultra')
-    expect(pod.automountServiceAccountToken).toBe(false)
+    expect(pod.automountServiceAccountToken).toBe(true)
     expect(pod.volumes).toContainEqual({
       name: 'agy-session',
       persistentVolumeClaim: { claimName: 'agy-ultra-shared-session', readOnly: true },

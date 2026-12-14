@@ -97,15 +97,17 @@ No production bindings, grants, cluster modifications, or live policy changes ar
    - `spiffe://proompteng.ai/ns/agents/sa/agents-sa` (scoped strictly to `app.kubernetes.io/name=agents-controllers`,
      container `agents-controllers` — never `agents` control-plane pods)
    - `spiffe://proompteng.ai/ns/agents/sa/agents-swarm` (container `coordination`)
-4. **Reviewed Human Principal Bindings & Provider Grants (Platform Admin Approval):** With fresh MFA, a platform
-   administrator must:
-   - Bind approved human Kubernetes principals to their Ofz human IDs via `PutPrincipalBinding` (e.g.,
-     `issuer_namespace: "kubernetes"`, `principal: "oidc:greg"` and/or `principal: "admin"` as explicitly approved).
-   - Grant approved SpiceDB tuples on `agents_provider:agents/agy-ultra` (`user`, `delegator`, `interactive_user`,
-     `administrator`) for the approved owner human ID.
-   - Confirm `ofz.principal_bindings` contains zero entries for `agents-sa`, `agents-swarm`, or
-     `agents-provider-admission`.
-5. **cert-manager Webhook Certificate Readiness:** Confirm cert-manager and cainjector are healthy in the cluster before
+4. **Reviewed Personal Human Principal Binding & Provider Grants:** Confirm the owner's verified personal Kubernetes
+   OIDC principal (`issuer_namespace: "kubernetes"`, `principal: "oidc:greg"`) is bound to their admitted Ofz human ID
+   and granted the required SpiceDB tuples on `agents_provider:agents/agy-ultra` (`user`, `delegator`,
+   `interactive_user`, `administrator`). Shared `system:*` service accounts (including `argocd-application-controller`,
+   `agents-sa`, `agents-swarm`, and `agents-provider-admission`) and the generic `admin` principal are strictly
+   forbidden from asserting personal human provider authority or inheriting personal grants.
+5. **Verified Personal Owner Submission Path (`oidc:greg`):** Before enabling Stage 2 admission cutover, confirm the
+   owner's CLI submission path (`kubectl` / `agentctl`) authenticates as the verified personal identity (`oidc:greg`,
+   verified via `kubectl auth whoami`) rather than generic `admin`, and that interactive `agentctl swarm` calls carry a
+   personal OIDC bearer token rather than falling back to a shared ServiceAccount token.
+6. **cert-manager Webhook Certificate Readiness:** Confirm cert-manager and cainjector are healthy in the cluster before
    enabling `providerAuthorization.webhook.enabled: true` so `Certificate/agents-provider-admission-tls` and
    `cert-manager.io/inject-ca-from: agents/agents-provider-admission-tls` populate cleanly.
 
@@ -127,19 +129,29 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
      `argocd/applications/agents/agy-ultra-admission.yaml` keeps the existing static fail-closed owner VAPs active while
      immediately reserving the `agents-swarm` and `agents-provider-admission` control-plane service accounts and Pods.
    - Existing `agy-ultra` standalone entitlements, `codex`, and `anypi` continue uninterrupted with zero risk of lock-out.
-2. **Stage 1 — Principal Binding & SpiceDB Grants (Gated on Platform Admin Fresh-MFA Approval):**
-   - In `https://admin.proompteng.ai/workspaces/e984074d-8b6d-5244-9fdb-59ff5d4a5836/people` (**External principal
-     bindings**), bind the approved owner's Kubernetes principal (`issuer_namespace: "kubernetes"`, e.g. `oidc:greg`) to
-     their admitted Ofz human identity with fresh MFA (`PutPrincipalBinding` via `/api/platform/principal-bindings`).
-   - In `https://admin.proompteng.ai/workspaces/e984074d-8b6d-5244-9fdb-59ff5d4a5836/resources` (**Resource access**),
-     select the approved owner and **AGY Ultra personal provider** (`agents.provider` / `agents/agy-ultra`), and grant
-     only the owner relations (`user`, `delegator`, and optionally `interactive_user` / `administrator`) with fresh MFA
-     (`WritePolicyRelationships`). Never grant to "All workspace members" or any shared control-plane service account.
+2. **Stage 1 — Principal Binding & SpiceDB Grants (One-Time Personal Owner Seed + Admin Management):**
+   - `ofz-policies-onboard` (`services/ofz/platform/services.base.json` -> `services/ofz/src/platform/onboarding.rs`)
+     performs a one-time, `applied_command`-marker-guarded seed strictly for the verified personal identity of an
+     **existing admitted platform administrator** (`ofz.memberships` `role IN (1, 2)`, matching `github_id` `12027037`):
+     - Seeds `ofz.principal_bindings` exclusively for the owner's verified personal Kubernetes OIDC principal
+       (`kubernetes:oidc:greg`) using `ON CONFLICT DO NOTHING`. Shared `system:*` service accounts (including
+       `argocd-application-controller`, `agents-sa`, `agents-swarm`, and `agents-provider-admission`) and the generic
+       `admin` principal are strictly forbidden from asserting personal human provider authority or inheriting personal
+       grants, and any unintended `ofz-onboarding` rows for them are automatically disabled on onboarding.
+     - Seeds owner relations (`user`, `delegator`, `interactive_user`, `administrator`) on
+       `agents_provider:agents/agy-ultra` for that verified existing personal administrator only (never workspace-wide).
+     - Once each one-time `applied_command` marker is committed in SpiceDB, any subsequent disable or revocation via
+       `https://admin.proompteng.ai` persists across all future onboarding runs.
+   - Additional principals, owner updates, or revocations are managed through
+     `https://admin.proompteng.ai/workspaces/e984074d-8b6d-5244-9fdb-59ff5d4a5836/people` (**External principal
+     bindings**, `PutPrincipalBinding`) and `/resources` (**Resource access**, `WritePolicyRelationships`) with fresh
+     MFA. Never grant to "All workspace members" or any shared control-plane service account.
    - Audit-verify `ofz.audit` receipts, confirm zero bindings exist for `agents-sa`, `agents-swarm`, or
      `agents-provider-admission`, and run non-mutating `AuthorizeAgentProvider(dry_run: true)` / webhook checks.
-3. **Stage 2 — Zero-Window Admission Cutover (Active after Stage 1 MFA Approval):**
-   - Confirm Ofz migration `0011`, SPIRE SVIDs, Stage 1 bindings/grants, and `Deployment/agents-provider-admission`
-     `/readyz` are all Ready before merging.
+3. **Stage 2 — Zero-Window Admission Cutover (Gated on Isolation & Verified Personal Owner Path):**
+   - Confirm Ofz migration `0011`, SPIRE SVIDs, Stage 1 personal-only (`oidc:greg`) binding/grants (with zero enabled
+     `admin` or `system:*` bindings), a verified personal `oidc:greg` CLI submission path (`kubectl auth whoami`), and
+     `Deployment/agents-provider-admission` `/readyz` are all Ready before merging.
    - Enables the 3-file GitOps cutover:
      1. `argocd/applications/agents/values.yaml`: `providerAuthorization.webhook.registerValidatingWebhook: true`.
      2. `argocd/applications/agents/agy-ultra-agent.yaml`: `spec.authorization` (`mode: ofz`,
@@ -153,9 +165,10 @@ Roll out in stages so naming-based authorization and blanket Swarm exclusion are
      (`failurePolicy: Fail`) -> Wave `-2` transitions `agy-ultra-admission.yaml`.
 4. **Stage 3 — Post-Cutover Acceptance Verification & Bounded AGY Ultra Swarm Canary:**
    - **Non-mutating admission checks (`--dry-run=server`):**
-     - Authorized owner (`oidc:greg`) standalone `AgentRun` with a non-`agy-ultra-` name -> admitted.
-     - Unauthorized user (`--as=oidc:unauthorized`) standalone `AgentRun`, `Swarm`, `pods/exec`, or PVC copy -> denied
-       fail-closed.
+     - Authorized personal owner (`oidc:greg`) standalone `AgentRun` with a non-`agy-ultra-` name -> admitted.
+     - Generic `admin` (`--as=admin`), Argo CD controller (`--as=system:serviceaccount:argocd:argocd-application-controller`),
+       and unauthorized user (`--as=oidc:unauthorized`) standalone `AgentRun`, `Swarm`, `pods/exec`, or PVC copy ->
+       denied fail-closed.
      - Shared `agents-sa` (`--as=system:serviceaccount:agents:agents-sa`) standalone `agy-ultra` `AgentRun` -> denied
        fail-closed.
    - **Bounded harmless AGY Ultra Swarm canary (existing subscription, zero external writes/mutations):**

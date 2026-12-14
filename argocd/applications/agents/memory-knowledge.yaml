@@ -54,6 +54,10 @@ spec:
         value: "true"
         effect: NoSchedule
   postgresql:
+    extensions:
+      - name: pg-oidc-validator
+        image:
+          reference: registry.ide-newton.ts.net/lab/pg-oidc-validator:1.1.0-pg18.7-trixie@sha256:f7f405ed0e93c647480241956ad44f5aab77c2d596b6867ae1355690b99a8883
     synchronous:
       method: any
       number: 1
@@ -65,6 +69,31 @@ spec:
       effective_cache_size: 3GB
       work_mem: 16MB
       wal_compression: lz4
+      oauth_validator_libraries: pg_oidc_validator
+      pg_oidc_validator.authn_field: email
+    pg_hba:
+      - hostssl all greg 0.0.0.0/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostssl all greg ::/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostnossl all greg all reject
+    pg_ident:
+      - keycloak greg@proompteng.ai greg
+  managed:
+    roles:
+      - name: greg
+        ensure: present
+        login: true
+        inherit: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        disablePassword: true
+        comment: Interactive OIDC operator access via Keycloak platform realm
+        inRoles:
+          - hindsight
+          - pg_read_all_data
+          - pg_read_all_stats
   resources:
     requests: {cpu: "1", memory: 2Gi}
     limits: {memory: 8Gi}
@@ -142,8 +171,8 @@ data:
   # asynchronous consolidation can finish larger batches without retrying them.
   HINDSIGHT_API_LLM_EXTRA_BODY: '{"chat_template_kwargs":{"enable_thinking":false}}'
   HINDSIGHT_API_CONSOLIDATION_LLM_TIMEOUT: "600"
-  HINDSIGHT_API_REFLECT_LLM_TIMEOUT: "180"
-  HINDSIGHT_API_REFLECT_WALL_TIMEOUT: "210"
+  HINDSIGHT_API_REFLECT_LLM_TIMEOUT: "300"
+  HINDSIGHT_API_REFLECT_WALL_TIMEOUT: "420"
   HINDSIGHT_API_EMBEDDINGS_PROVIDER: openai
   HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL: http://saigak.saigak.svc.cluster.local:11434/v1
   HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL: qwen3-embedding-saigak:8b
@@ -176,7 +205,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
       annotations:
-        checksum/config-version: v1.3.2-3
+        checksum/config-version: v1.3.2-4
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
@@ -203,6 +232,14 @@ spec:
             - name: HINDSIGHT_API_TENANT_API_KEY
               valueFrom:
                 secretKeyRef: {name: agents-hindsight-auth, key: api-key}
+            # Route interactive recall query embeddings to Saigak's isolated interactive lane while
+            # background retention and workers stay on the background lane (11434).
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_OPENAI_BASE_URL
+              value: http://saigak.saigak.svc.cluster.local:11436/v1
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_CONCURRENT_REQUESTS
+              value: "4"
+            - name: HINDSIGHT_API_QUERY_EMBEDDINGS_MAX_RETRIES
+              value: "1"
           ports: [{name: http, containerPort: 8888}]
           startupProbe:
             httpGet: {path: /health/ready, port: http}
@@ -231,7 +268,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: worker}
       annotations:
-        checksum/config-version: v1.3.2-3
+        checksum/config-version: v1.3.2-4
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 90
@@ -339,6 +376,22 @@ spec:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: flamingo}
       ports: [{protocol: TCP, port: 8000}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-hindsight-api-interactive-egress
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: agents-hindsight, app.kubernetes.io/component: api}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: saigak}
+      ports: [{protocol: TCP, port: 11436}]
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

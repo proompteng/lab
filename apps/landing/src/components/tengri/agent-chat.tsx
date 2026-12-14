@@ -42,6 +42,7 @@ import {
   type TengriCodexSelection,
 } from '@/lib/tengri/codex-models'
 import type {
+  TengriUser,
   TengriCodexAccount,
   TengriCodexEvent,
   TengriCodexLogin,
@@ -72,6 +73,7 @@ import {
   codexEventAsyncQuestionRequest,
 } from './codex-async-questions'
 import { CodexEventCard } from './codex-event-card'
+import { SubagentGroup, subagentNames } from './subagent-group'
 import { groupCodexActivity } from './codex-activity'
 import { automaticApprovalDecision, readApprovalMode, writeApprovalMode, type ApprovalMode } from './approval-mode'
 import { useWorkspaceResources } from './workspace-file-context'
@@ -88,6 +90,7 @@ import {
   codexEventConfirmsRuntimeReady,
   codexEventDisplayText,
   codexEventActivityTitle,
+  codexEventSubagent,
   codexEventAppPreview,
   codexEventFileChanges,
   codexEventStartsApp,
@@ -122,6 +125,7 @@ import {
 import { runTengriAction, TengriRequestError } from './client'
 import { completeCodexOperation, prepareCodexOperation } from '@/lib/tengri/codex-operation'
 import { codexRunCanStop, codexRunIsTerminal, recoveredCodexRun, type TengriCodexRun } from '@/lib/tengri/codex-run'
+import { SettingsButtons, useTengriSettings } from './tengri-settings'
 import { useModalFocus } from './modal-focus'
 
 type EventStreamState = 'connected' | 'connecting' | 'reconnecting'
@@ -188,6 +192,8 @@ async function waitForRunCompletion(agentId: string, runId: string, threadId: st
 }
 
 type AgentChatProps = {
+  user: TengriUser
+  workspaceName: string
   desktopId: string
   side?: boolean
   onOpenCode?: (path: string) => void
@@ -208,6 +214,8 @@ export function AgentChat(props: AgentChatProps) {
 }
 
 function AgentChatView({
+  user,
+  workspaceName,
   active,
   agentId,
   desktopId,
@@ -226,6 +234,18 @@ function AgentChatView({
   const previewAddress = useRef<HTMLInputElement>(null)
   const previewId = useId()
   const [account, setAccount] = useState<TengriCodexAccount | null>(null)
+  const settings = useTengriSettings({
+    user,
+    workspaceName,
+    account,
+    agentId,
+    active: active && !side,
+    onPreview(target) {
+      setDrawerOpen(false)
+      preview.open(target)
+      requestAnimationFrame(() => document.getElementById(previewId)?.focus({ preventScroll: true }))
+    },
+  })
   const [login, setLogin] = useState<TengriCodexLogin | null>(null)
   const [models, setModels] = useState<TengriCodexModel[] | null>(null)
   const [modelError, setModelError] = useState('')
@@ -310,7 +330,7 @@ function AgentChatView({
   const imagePicker = useRef<HTMLInputElement | null>(null)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const focusComposerRequested = useRef(false)
-  const compactDrawerOpen = Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
+  const compactDrawerOpen = !settings.panel && Boolean(account?.authenticated) && !sidebarWide && sidebarOpen
   const drawerFocus = useModalFocus<HTMLElement>(compactDrawerOpen)
   const accountRefreshGeneration = useRef(0)
   const completedTurns = useRef(new Set<string>())
@@ -1045,27 +1065,22 @@ function AgentChatView({
     }
   }, [accountChecked, agentId, recoverThreadState, refreshAccount, retireApproval, setCurrentActiveTurnId])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active || !followingConversation || (threadId && !threadReady)) return
     const conversation = conversationRef.current
     const content = conversationContentRef.current
     if (!conversation || !content) return
-    let frame = 0
+    // Pin before paint. A second animation frame can outlive a scroll up
+    // and pull the reader back to the end of a restored or expanding thread.
     const follow = () => {
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        conversation.scrollTop = conversation.scrollHeight
-        lastScrollTop.current = conversation.scrollTop
-      })
+      conversation.scrollTop = conversation.scrollHeight
+      lastScrollTop.current = conversation.scrollTop
     }
     follow()
     const observer = new ResizeObserver(follow)
     observer.observe(conversation)
     observer.observe(content)
-    return () => {
-      observer.disconnect()
-      cancelAnimationFrame(frame)
-    }
+    return () => observer.disconnect()
   }, [account?.authenticated, active, followingConversation, threadId, threadReady])
 
   const resizePrompt = useCallback(() => {
@@ -1113,13 +1128,15 @@ function AgentChatView({
           event,
           text: codexEventDisplayText(event),
           activityTitle: codexEventActivityTitle(event),
+          subagent: codexEventSubagent(event),
           imageGeneration: codexEventImageGeneration(event),
           appPreview: codexEventAppPreview(event),
           fileChanges: codexEventFileChanges(event),
           questionRequest: codexEventAsyncQuestionRequest(event),
         }))
         .filter(
-          ({ event, text, questionRequest, appPreview }) =>
+          ({ event, text, questionRequest, appPreview, subagent }) =>
+            Boolean(subagent) ||
             Boolean(appPreview) ||
             Boolean(text) ||
             Boolean(questionRequest) ||
@@ -1216,6 +1233,7 @@ function AgentChatView({
         kind: item.kind,
         appPreview: update?.appPreview ?? item.appPreview,
         imageGeneration: update?.imageGeneration ?? item.imageGeneration,
+        subagent: update?.subagent ?? item.subagent,
         text: update?.text ?? item.text,
         card: update ? (
           renderEvent(update)
@@ -1240,10 +1258,12 @@ function AgentChatView({
         kind: update.event.kind,
         appPreview: update.appPreview,
         imageGeneration: update.imageGeneration,
+        subagent: update.subagent,
         text: update.text,
         card: renderEvent(update),
       })),
   ]
+  const names = subagentNames(transcriptCards)
   const currentSubmissions = submittedPrompts.filter((prompt) => prompt.threadId === threadId)
   const { pending: pendingPrompts, matches: livePromptMatches } = reconcileSubmittedPrompts(
     transcriptCards,
@@ -1303,6 +1323,7 @@ function AgentChatView({
       kind: 'user-message',
       text: prompt.text,
       imageGeneration: undefined,
+      subagent: undefined,
       appPreview: undefined,
       card: (
         <CodexEventCard
@@ -1949,13 +1970,23 @@ function AgentChatView({
 
   if (!account.authenticated) {
     return (
-      <CodexLogin
-        busy={loginBusy}
-        error={errorMessage}
-        login={login}
-        onRefresh={() => void refreshAccount()}
-        onStart={() => void startLogin()}
-      />
+      <>
+        {settings.panel}
+        <div
+          className="flex h-full flex-col bg-zinc-950 text-zinc-100"
+          hidden={!!settings.panel}
+          inert={!!settings.panel}
+        >
+          <CodexLogin
+            busy={loginBusy}
+            error={errorMessage}
+            login={login}
+            onRefresh={() => void refreshAccount()}
+            onStart={() => void startLogin()}
+          />
+          {!side && <SettingsButtons open={settings.open} />}
+        </div>
+      </>
     )
   }
 
@@ -1999,10 +2030,12 @@ function AgentChatView({
                 : eventStreamState !== 'connected'
                   ? 'Connecting'
                   : 'Ready'))
-  return (
+  const chat = (
     <div
       ref={rootRef}
-      data-chat-layout={sidebarWide ? (sidebarPinned ? 'sidebar' : 'collapsed') : undefined}
+      inert={!!settings.panel}
+      style={settings.panel ? { visibility: 'hidden' } : undefined}
+      data-chat-layout={!settings.panel && sidebarWide ? (sidebarPinned ? 'sidebar' : 'collapsed') : undefined}
       className="@container/agent relative isolate flex h-full min-h-0 text-zinc-100"
     >
       {compactDrawerOpen ? (
@@ -2076,6 +2109,7 @@ function AgentChatView({
           onSelect={switchConversation}
           onArchived={setArchivedThread}
         />
+        {!side && <SettingsButtons open={settings.open} />}
       </aside>
 
       <div
@@ -2226,7 +2260,9 @@ function AgentChatView({
               >
                 <ReplyDraft.Provider value={appendSuggestion}>
                   {groupCodexActivity(transcriptCards).map((group) =>
-                    group.activity ? (
+                    group.subagents ? (
+                      <SubagentGroup key={`agents-${threadId}-${group.id}`} events={group.subagents} names={names} />
+                    ) : group.activity ? (
                       <ToolActivityGroup key={`activity-${threadId}-${group.id}`}>
                         {group.items.map((item) => item.card)}
                       </ToolActivityGroup>
@@ -2378,7 +2414,12 @@ function AgentChatView({
                       void attachImages(files)
                     }}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      if (
+                        event.key === 'Enter' &&
+                        !event.shiftKey &&
+                        !event.nativeEvent.isComposing &&
+                        (settings.sendOnEnter || event.metaKey || event.ctrlKey)
+                      ) {
                         event.preventDefault()
                         void send()
                       }
@@ -2497,7 +2538,7 @@ function AgentChatView({
                     </SelectContent>
                   </Select>
                   <CodexModelPicker
-                    usage={contextUsage}
+                    usage={settings.showUsage ? contextUsage : undefined}
                     disabled={Boolean(activeTurnId) || submitting || replayRecovering}
                     error={modelError}
                     models={models}
@@ -2540,6 +2581,7 @@ function AgentChatView({
       {!side && preview.mode !== 'closed' && (
         <PreviewPane id={previewId} inert={compactDrawerOpen} visible={preview.visible} split={preview.split}>
           <WorkspaceTools
+            onSettings={settings.open}
             changes={fileChanges}
             onOpenCode={onOpenCode}
             active={active}
@@ -2559,6 +2601,8 @@ function AgentChatView({
             onApp={changePreview}
             sideChat={(focused) => (
               <AgentChat
+                user={user}
+                workspaceName={workspaceName}
                 side
                 onPreview={preview.open}
                 active={focused}
@@ -2614,6 +2658,12 @@ function AgentChatView({
         </PreviewPane>
       )}
     </div>
+  )
+  return (
+    <>
+      {settings.panel}
+      {chat}
+    </>
   )
 }
 

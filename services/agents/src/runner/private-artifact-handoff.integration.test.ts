@@ -565,7 +565,7 @@ describe('agy-ultra private artifact handoff integration', () => {
     const [container] = podSpec.containers as Array<Record<string, unknown>>
     const containerEnvNames = ((container?.env as Array<{ name: string }>) ?? []).map((entry) => entry.name)
     expect(podSpec.serviceAccountName).toBe('agy-ultra')
-    expect(podSpec.automountServiceAccountToken).toBe(false)
+    expect(podSpec.automountServiceAccountToken).toBe(true)
     expect(container?.envFrom).toBeUndefined()
     expect(containerEnvNames.some((name) => /^(AWS_|MINIO_|AGENTS_ARTIFACTS_)/.test(name))).toBe(false)
 

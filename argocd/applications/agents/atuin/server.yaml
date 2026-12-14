@@ -26,6 +26,37 @@ spec:
     volumeSnapshot:
       className: rook-ceph-block
       snapshotOwnerReference: backup
+  managed:
+    roles:
+      - name: greg
+        ensure: present
+        login: true
+        inherit: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        disablePassword: true
+        comment: Interactive OIDC operator access via Keycloak platform realm
+        inRoles:
+          - atuin
+          - pg_read_all_data
+          - pg_read_all_stats
+  postgresql:
+    extensions:
+      - name: pg-oidc-validator
+        image:
+          reference: registry.ide-newton.ts.net/lab/pg-oidc-validator:1.1.0-pg18.7-trixie@sha256:f7f405ed0e93c647480241956ad44f5aab77c2d596b6867ae1355690b99a8883
+    parameters:
+      oauth_validator_libraries: pg_oidc_validator
+      pg_oidc_validator.authn_field: email
+    pg_hba:
+      - hostssl all greg 0.0.0.0/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostssl all greg ::/0 oauth issuer="https://auth.proompteng.ai/realms/platform" scope="openid email" validator="pg_oidc_validator" map="keycloak"
+      - hostnossl all greg all reject
+    pg_ident:
+      - keycloak greg@proompteng.ai greg
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -54,7 +85,7 @@ spec:
       containers:
         - name: server
           image: ghcr.io/atuinsh/atuin:18.28.0@sha256:a48cb1a4821244db2e6c5dd05016acacc95fa0a0f2a4c0083c6e879bee28d80a
-          args: ["start", "--host", "0.0.0.0", "--port", "8888"]
+          args: [ "start", "--host", "0.0.0.0", "--port", "8888" ]
           ports:
             - name: http
               containerPort: 8888
@@ -70,7 +101,7 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
-              drop: ["ALL"]
+              drop: [ "ALL" ]
           volumeMounts:
             - name: config
               mountPath: /config
@@ -141,7 +172,7 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: atuin
-  policyTypes: [Ingress]
+  policyTypes: [ Ingress ]
   ingress:
     - from:
         - namespaceSelector:
@@ -168,12 +199,38 @@ spec:
   podSelector:
     matchLabels:
       cnpg.io/cluster: atuin-db
-  policyTypes: [Ingress]
+  policyTypes: [ Ingress ]
   ingress:
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: atuin
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pgadmin
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pgadmin4
+              app.kubernetes.io/instance: pgadmin
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+          podSelector:
+            matchLabels:
+              tailscale.com/parent-resource: kubernetes-subnet-router
+        # Host-level Tailscale subnet router SNAT addresses (local cni0 .1, Flannel VTEP .0, and 100G inter-node links).
+        - ipBlock:
+            cidr: 10.244.0.0/31
+        - ipBlock:
+            cidr: 10.244.3.0/31
+        - ipBlock:
+            cidr: 10.244.4.0/31
+        - ipBlock:
+            cidr: 10.244.5.0/31
+        - ipBlock:
+            cidr: 10.100.0.11/32
+        - ipBlock:
+            cidr: 10.100.0.12/32
       ports:
         - protocol: TCP
           port: 5432

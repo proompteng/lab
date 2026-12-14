@@ -51,6 +51,8 @@ spec:
               admin_password = require_env('KEYCLOAK_ADMIN_PASSWORD')
               client_id = require_env('AGENTS_SHELL_OIDC_CLIENT_ID')
               client_secret = require_env('AGENTS_SHELL_OIDC_CLIENT_SECRET')
+              openwebui_client_id = require_env('AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_ID')
+              openwebui_client_secret = require_env('AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_SECRET')
               local_client_id = require_env('AGENTS_SHELL_LOCAL_OIDC_CLIENT_ID')
               resource_audience = require_env('AGENTS_SHELL_RESOURCE_AUDIENCE')
               chatgpt_username = require_env('AGENTS_SHELL_CHATGPT_USERNAME')
@@ -249,6 +251,36 @@ spec:
 
               reconcile_client(
                 {
+                  'clientId': openwebui_client_id,
+                  'name': 'Open WebUI agents-shell',
+                  'description': 'Confidential OAuth client for the Open WebUI agents-shell MCP integration.',
+                  'enabled': True,
+                  'protocol': 'openid-connect',
+                  'publicClient': False,
+                  'clientAuthenticatorType': 'client-secret',
+                  'secret': openwebui_client_secret,
+                  'standardFlowEnabled': True,
+                  'directAccessGrantsEnabled': False,
+                  'implicitFlowEnabled': False,
+                  'serviceAccountsEnabled': False,
+                  'fullScopeAllowed': False,
+                  'redirectUris': [
+                    'https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell-openwebui/callback',
+                    'https://openwebui.k8s.proompteng.ai/oauth/clients/mcp:agents-shell/callback',
+                  ],
+                  'webOrigins': ['https://openwebui.k8s.proompteng.ai'],
+                  'attributes': {
+                    'access.token.lifespan': '28800',
+                    'client.session.idle.timeout': '28800',
+                    'client.session.max.lifespan': '86400',
+                    'pkce.code.challenge.required': 'true',
+                    'pkce.code.challenge.method': 'S256',
+                  },
+                },
+              )
+
+              reconcile_client(
+                {
                   'clientId': local_client_id,
                   'name': 'Local agents-shell',
                   'description': 'Public PKCE OAuth client for local workstation agents-shell MCP bridges.',
@@ -346,7 +378,7 @@ spec:
                 ensure_offline_access_role(local_user_id)
 
               print(
-                f'Configured Keycloak clients {client_id} and {local_client_id} and user {chatgpt_username} in realm {realm}',
+                f'Configured Keycloak clients {client_id}, {openwebui_client_id}, and {local_client_id} and user {chatgpt_username} in realm {realm}',
               )
               PY
           securityContext:
@@ -397,6 +429,16 @@ spec:
                 secretKeyRef:
                   name: keycloak-agents-shell-client
                   key: AGENTS_SHELL_OIDC_CLIENT_SECRET
+            - name: AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-agents-shell-openwebui-client
+                  key: AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_ID
+            - name: AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-agents-shell-openwebui-client
+                  key: AGENTS_SHELL_OPENWEBUI_OIDC_CLIENT_SECRET
             - name: AGENTS_SHELL_CHATGPT_PASSWORD
               valueFrom:
                 secretKeyRef:
