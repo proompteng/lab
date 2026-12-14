@@ -1,0 +1,10 @@
+# DISABLED REFERENCE OVERLAY — NOT REFERENCED BY argocd/applications/ofz/kustomization.yaml.
+# Kept strictly inert until explicit owner approval and real SealedSecret provisioning.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ofz
+resources:
+  - ../../control-plane
+  - execution-result-key-sealedsecret.template.yaml
+patches:
+  - path: api-result-key-patch.yaml
